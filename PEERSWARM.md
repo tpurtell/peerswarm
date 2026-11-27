@@ -10,7 +10,8 @@ Run `peerswarm --help` or `peerswarm <subcommand> --help` to discover every opti
   - Breaks ties, owns the integration branch (`project.integration_branch`), manages GitHub PR/milestone mirroring, and cuts releases (with operator approval).
   - **Throughput & GPU Utilization Mandate**: actively keeps cluster GPUs/hardware and peer coordinators productively utilized (check `peerswarm budget` and `peerswarm resource status` instead of wasting LLM turns polling hardware).
   - **WIP & Rebase Control**: drains the merge queue promptly and throttles spawning overlapping parallel branches whenever pending merges or rebase risk climb.
-  - **Dynamic Subscription Pacing**: routes work using `peerswarm budget` — balancing model fitness against each vendor's live 5h/7d remaining quota, weekly reset pacing, and multi-account headroom (never throttling a multi-account vendor until its *last* available account drops ≤ 20%).
+  - **Dynamic Subscription Pacing & Auto-Scheduling (`peerswarm schedule`)**: before assigning any new task, run `peerswarm schedule --kind <kind> --tier <tier> --title "..."` to rank eligible vendors across `schedule_state` (skipping `draining`/`paused` peers!), live health, multi-account budget headroom (never throttling until a vendor's *last* available account drops ≤ 20%), WIP load, task-kind affinity, and merge-queue rebase risk.
+  - **Operator drain/pause control**: the operator can take any vendor out of new task scheduling with `peerswarm peer drain <peer>` (finish existing work only) or `peerswarm peer pause <peer>`, and restore it with `peerswarm peer resume <peer>`. Always honor `draining`/`paused` states.
 - **Peer coordinators**: own work items assigned to them or started by them. They may propose work, file issues/bugs/perf items, review peers' branches, and take direct operator requests from their own console.
 - **Autonomy + notification**: if the operator asks any coordinator to start a task directly, start it when safe and immediately inform the master via `peerswarm item create` + `peerswarm mail send --to master`.
 - **Collaborative evolution**: coordinators may propose improvements to shared rules, briefs, tooling, and process via `peerswarm mail send --kind proposal`. The master ratifies or breaks ties.
@@ -53,9 +54,38 @@ peerswarm wait --peer "$PEERSWARM_PEER" --timeout 600 --merges
 
 ## 4. Core Workflows
 
+### Crash-Proof Durable Background Jobs (`peerswarm job`) & Session Recovery
+
+Long-running builds, gates, benchmarks, goldens, and quant runs MUST survive coordinator exits/restarts (e.g., Claude random exits or CLI upgrades):
+
+```bash
+# Launch a detached systemd-run --user job (local or --host <ssh_host>),
+# automatically forwarding PATH/HOME, logging under work/data/, wrapping locks,
+# and alerting owner/master on failure so GPUs never sit idle:
+peerswarm job run --name glm5-gate --peer codex --item 12 --locks build --notify-master -- \
+  ./scripts/dev/cpu-gate --task glm5
+
+# Run a durable remote job on a cluster host (e.g. maxq):
+peerswarm job run --name maxq-quant --peer agy --host maxq --workdir ~/Developer/cuteafd -- \
+  ./quantization/launch.py
+
+# Inspect, view logs, wait reactively (0 tokens), stop gracefully, or prune failed units:
+peerswarm job list --all --probe-remotes
+peerswarm job logs glm5-gate --lines 120
+peerswarm job wait glm5-gate --timeout 3600
+peerswarm job stop glm5-gate
+peerswarm job prune --prefix peerswarm-
+```
+
+- **Auto-recovery & managed restarts**: `peerswarm launch` starts all peers + the watchdog/dashboard and automatically sends the `"activate peerswarm"` kickoff once each CLI reaches `idle`. If any coordinator exits unexpectedly, the watchdog auto-restarts it with `--resume` and sends a recovery prompt. To upgrade a vendor CLI cleanly, update the binary externally and run `peerswarm restart --peer <id> --reason "CLI upgrade"` (`--kill` uses `SIGKILL`, default for Claude so async subagents aren't marked cancelled). To shut down cleanly without triggering auto-restart, use `peerswarm stop [--peer <id>]`.
+- **On any restart/resume recovery**: immediately run `peerswarm activate --peer "$PEERSWARM_PEER"` and `peerswarm job list --all --peer "$PEERSWARM_PEER"`, reattach to surviving durable jobs, and resume or respawn any interrupted subagents from their task worktrees and briefs.
+
 ### Assigning or Proposing Work
 
 ```bash
+# 0. Ask the auto-scheduling helper which vendor should take the task (respects drain/pause, budget, WIP & affinity)
+peerswarm schedule --kind perf --tier premium --title "Fuse K8 trellis decode path"
+
 # Create a local work item (defaults to active milestone)
 peerswarm item create \
   --title "Fuse K8 trellis decode path" \

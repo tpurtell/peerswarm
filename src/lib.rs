@@ -5,12 +5,14 @@ pub mod config;
 pub mod db;
 pub mod gc;
 pub mod github;
+pub mod jobs;
 pub mod mail;
 pub mod merge;
 pub mod models;
 pub mod pm;
 pub mod proc_util;
 pub mod resource;
+pub mod schedule;
 pub mod server;
 pub mod state;
 pub mod tmux;
@@ -91,6 +93,8 @@ pub fn run(cli: Cli) -> Result<i32> {
             let merges = merge::list_merges(&conn, None)?;
             let resources = resource::resource_status(&ws, &mut conn)?;
             let budget = usage::compute_budget_report(&ws, &conn)?;
+            let running_jobs = jobs::list_jobs(&ws, &conn, false, None, None, false)?;
+            let recent_subagents = usage::list_subagents(&conn, Some(&peer_id), 15)?;
             let peer_cfg = &ws.config.peers[&peer_id];
             let is_master = peer_id == ws.config.project.master;
 
@@ -109,6 +113,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                 my_items: Vec<models::WorkItem>,
                 open_items_count: usize,
                 pending_merges: Vec<models::MergeEntry>,
+                running_jobs: Vec<models::JobRecord>,
+                recent_subagents: Vec<models::SubagentRecord>,
                 peers: Vec<tmux::PeerHealth>,
                 resources: resource::ResourceStatusReport,
                 budget: usage::BudgetReport,
@@ -128,6 +134,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                 my_items: my_items.clone(),
                 open_items_count: all_open_items.len(),
                 pending_merges: merges.clone(),
+                running_jobs: running_jobs.clone(),
+                recent_subagents: recent_subagents.clone(),
                 peers: peers.clone(),
                 resources: resources.clone(),
                 budget: budget.clone(),
@@ -225,6 +233,33 @@ pub fn run(cli: Cli) -> Result<i32> {
                         );
                     }
                 }
+                println!("\n-- Running Durable Jobs ({}) --", running_jobs.len());
+                if running_jobs.is_empty() {
+                    println!("  (none)");
+                } else {
+                    for j in &running_jobs {
+                        println!(
+                            "  #{} [{}|{}] {} (peer={} unit={} log={})",
+                            j.id,
+                            j.status,
+                            j.host,
+                            j.name,
+                            j.peer_id.as_deref().unwrap_or("-"),
+                            j.unit_name,
+                            j.log_path
+                        );
+                    }
+                }
+                let active_subs: Vec<_> = recent_subagents
+                    .iter()
+                    .filter(|s| s.status == "running")
+                    .collect();
+                if !active_subs.is_empty() {
+                    println!("\n-- Recently Active Subagents for {} ({}) --", peer_id, active_subs.len());
+                    for s in active_subs {
+                        println!("  [{}] {} ({}) tokens={}", s.role, s.name, s.model, usage::fmt_tokens(s.total_tokens));
+                    }
+                }
                 println!("\n-- Subscription Budgets & Cluster Advice --");
                 print_budget_brief(&budget);
                 println!("\nNext: read/ack any unread mail, resume owned work (delegating bulk work to native subagents in `peerswarm worktree create --peer {peer_id} --task <slug>`), or wait reactively via `peerswarm wait --peer {peer_id}{}`.",
@@ -257,6 +292,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                             cli: cfg.cli.clone(),
                             model: cfg.model.clone(),
                             active_account_id: r.active_account_id,
+                            desired_state: r.desired_state,
+                            schedule_state: r.schedule_state,
+                            schedule_note: r.schedule_note,
+                            restart_count: r.restart_count,
+                            last_restart_at: r.last_restart_at,
                             tmux_target: r.tmux_target.unwrap_or_default(),
                             pane_alive: r.status != "dead",
                             pane_pid: r.pane_pid,
@@ -359,20 +399,22 @@ pub fn run(cli: Cli) -> Result<i32> {
             fresh,
             dry_run,
             attach,
-            auto_activate,
+            auto_activate: _,
+            no_activate,
             no_dashboard,
         } => {
             if !dry_run {
                 let _ = state::init_workspace(&ws, false)?;
             }
             let conn = db::open_workspace_db(&ws)?;
+            let send_activate = !no_activate;
             let plans = tmux::launch_peers(
                 &ws,
                 &conn,
                 peer.as_deref(),
                 fresh,
                 dry_run,
-                auto_activate,
+                send_activate,
                 no_dashboard,
             )?;
             if json_mode {
@@ -415,13 +457,52 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Stop { peer, kill_session } => {
+        Commands::Restart {
+            peer,
+            kill,
+            fresh,
+            no_recover_prompt,
+            reason,
+        } => {
             let conn = db::open_workspace_db(&ws)?;
-            let stopped = tmux::stop_peers(&ws, &conn, peer.as_deref(), kill_session)?;
+            let list = tmux::restart_peers(
+                &ws,
+                &conn,
+                peer.as_deref(),
+                kill,
+                fresh,
+                !no_recover_prompt,
+                &reason,
+            )?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                for r in &list {
+                    println!(
+                        "RESTARTED [{}] target={} resumed={} sigkill={} recovery_prompt={} ({})",
+                        r.peer_id,
+                        r.tmux_target,
+                        r.resumed,
+                        r.used_sigkill,
+                        r.recovery_prompt_sent,
+                        r.reason
+                    );
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Stop {
+            peer,
+            kill_session,
+            kill,
+        } => {
+            let conn = db::open_workspace_db(&ws)?;
+            let stopped = tmux::stop_peers(&ws, &conn, peer.as_deref(), kill_session, kill)?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&stopped)?);
             } else {
-                println!("Stopped peers: {}", stopped.join(", "));
+                println!("Stopped peers (desired_state=stopped): {}", stopped.join(", "));
             }
             Ok(0)
         }
@@ -494,6 +575,51 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("{}", serde_json::json!({"ok": true, "peer": peer, "session_id": session_id}));
                     } else {
                         println!("Pinned session ID for {peer} -> {session_id}");
+                    }
+                }
+                PeerCmd::Drain { peer, reason } => {
+                    schedule::set_schedule_state(&ws, &conn, &peer, "draining", reason.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"ok": true, "peer": peer, "schedule_state": "draining", "reason": reason}));
+                    } else {
+                        println!("Draining {peer}: existing work continues, no new tasks will be scheduled to it.");
+                    }
+                }
+                PeerCmd::Pause { peer, reason } => {
+                    schedule::set_schedule_state(&ws, &conn, &peer, "paused", reason.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"ok": true, "peer": peer, "schedule_state": "paused", "reason": reason}));
+                    } else {
+                        println!("Paused {peer}: marked out-of-service for scheduling.");
+                    }
+                }
+                PeerCmd::Resume { peer } => {
+                    schedule::set_schedule_state(&ws, &conn, &peer, "active", None)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"ok": true, "peer": peer, "schedule_state": "active"}));
+                    } else {
+                        println!("Resumed scheduling for {peer} (schedule_state=active).");
+                    }
+                }
+                PeerCmd::Subagents { peer, limit } => {
+                    let _ = usage::sync_token_usage(&ws, &conn);
+                    let list = usage::list_subagents(&conn, peer.as_deref(), limit)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        println!("Tracked Subagents ({}):", list.len());
+                        for s in &list {
+                            println!(
+                                "  [{}] {:<8} {:<16} model={:<20} tokens={:<8} {} (started={})",
+                                s.status,
+                                s.peer_id,
+                                s.role,
+                                s.model,
+                                usage::fmt_tokens(s.total_tokens),
+                                s.name,
+                                s.started_at
+                            );
+                        }
                     }
                 }
             }
@@ -1620,17 +1746,240 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
+        Commands::Schedule {
+            kind,
+            tier,
+            title,
+            no_probe,
+        } => {
+            let conn = db::open_workspace_db(&ws)?;
+            let _ = usage::sync_token_usage(&ws, &conn);
+            let advice = schedule::recommend_peer(&ws, &conn, &kind, &tier, title.as_deref(), no_probe)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&advice)?);
+            } else {
+                println!(
+                    "=== PeerSwarm Schedule Advisor (kind={} tier={}{}) ===",
+                    advice.kind,
+                    advice.tier,
+                    advice
+                        .title
+                        .as_deref()
+                        .map(|t| format!(" title={t:?}"))
+                        .unwrap_or_default()
+                );
+                println!(
+                    "Recommended peer: {}",
+                    advice.recommended_peer.as_deref().unwrap_or("(NONE ELIGIBLE)")
+                );
+                if let Some(w) = &advice.merge_queue_warning {
+                    println!("WARNING: {w}");
+                }
+                if let Some(g) = &advice.gpu_advisory {
+                    println!("GPU:     {g}");
+                }
+                println!("\nRanked Candidates:");
+                for c in &advice.candidates {
+                    let elig = if c.eligible { "OK  " } else { "SKIP" };
+                    println!(
+                        "  [{elig}] {:<8} score={:>5.1} sched={:<8} health={:<14} budget={:<14} wip={}/{} model={} | {}",
+                        c.peer_id,
+                        c.score,
+                        c.schedule_state,
+                        c.health_status,
+                        c.routing_status,
+                        c.active_wip,
+                        c.max_wip,
+                        c.tier_model,
+                        c.reasons.join("; ")
+                    );
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Job { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                JobCmd::Run {
+                    name,
+                    peer,
+                    host,
+                    item,
+                    workdir,
+                    locks,
+                    exclusive,
+                    max_run,
+                    brief,
+                    notify_master,
+                    command,
+                } => {
+                    let peer_id = peer.or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()));
+                    let rec = jobs::run_job(
+                        &ws,
+                        &conn,
+                        jobs::RunJobArgs {
+                            name,
+                            peer_id,
+                            host,
+                            item_id: item,
+                            workdir,
+                            locks,
+                            exclusive,
+                            max_run,
+                            brief_path: brief,
+                            notify_master,
+                            command,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rec)?);
+                    } else {
+                        println!(
+                            "Started durable job #{} '{}' on {} (unit={} log={})",
+                            rec.id, rec.name, rec.host, rec.unit_name, rec.log_path
+                        );
+                    }
+                    Ok(0)
+                }
+                JobCmd::List {
+                    all,
+                    peer,
+                    host,
+                    probe_remotes,
+                } => {
+                    let list = jobs::list_jobs(
+                        &ws,
+                        &conn,
+                        all,
+                        peer.as_deref(),
+                        host.as_deref(),
+                        probe_remotes,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        println!("Durable Jobs ({}):", list.len());
+                        for j in &list {
+                            let code = j
+                                .exit_code
+                                .map(|c| format!(" exit={c}"))
+                                .unwrap_or_default();
+                            println!(
+                                "  #{:<4} [{:<9}|{}] {:<24} peer={:<7} unit={} log={}{}",
+                                j.id,
+                                j.status,
+                                j.host,
+                                j.name,
+                                j.peer_id.as_deref().unwrap_or("-"),
+                                j.unit_name,
+                                j.log_path,
+                                code
+                            );
+                        }
+                    }
+                    Ok(0)
+                }
+                JobCmd::Logs { target, lines } => {
+                    let text = jobs::read_job_logs(&ws, &conn, &target, lines)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"target": target, "logs": text}));
+                    } else {
+                        println!("{text}");
+                    }
+                    Ok(0)
+                }
+                JobCmd::Stop { target } => {
+                    let rec = jobs::stop_job(&ws, &conn, &target)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rec)?);
+                    } else {
+                        println!("Stopped job #{} '{}' ({})", rec.id, rec.name, rec.unit_name);
+                    }
+                    Ok(0)
+                }
+                JobCmd::Wait { target, timeout } => {
+                    let (rec, timed_out) = jobs::wait_job(&ws, &conn, &target, timeout)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"job": rec, "timed_out": timed_out}));
+                    } else if timed_out {
+                        println!("Timed out waiting for job #{} '{}' (still {})", rec.id, rec.name, rec.status);
+                    } else {
+                        println!(
+                            "Job #{} '{}' finished: status={} exit={:?}",
+                            rec.id, rec.name, rec.status, rec.exit_code
+                        );
+                    }
+                    if timed_out {
+                        Ok(124)
+                    } else if rec.status == "succeeded" {
+                        Ok(0)
+                    } else {
+                        Ok(rec.exit_code.unwrap_or(1) as i32)
+                    }
+                }
+                JobCmd::Adopt {
+                    unit,
+                    name,
+                    host,
+                    peer,
+                    item,
+                    log,
+                    workdir,
+                } => {
+                    let rec = jobs::adopt_job(
+                        &conn,
+                        &unit,
+                        name.as_deref(),
+                        host.as_deref(),
+                        peer.as_deref(),
+                        item,
+                        log.as_deref(),
+                        workdir.as_deref(),
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rec)?);
+                    } else {
+                        println!("Adopted systemd unit {} as job #{}", rec.unit_name, rec.id);
+                    }
+                    Ok(0)
+                }
+                JobCmd::Prune { host, prefix } => {
+                    let rep = jobs::prune_failed_units(host.as_deref(), prefix.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!(
+                            "Reset {} failed systemd unit(s) on {}",
+                            rep.reset_failed_units.len(),
+                            rep.host
+                        );
+                    }
+                    Ok(0)
+                }
+                JobCmd::Finish { job_id, exit_code } => {
+                    let rec = jobs::mark_job_finished(&ws, &conn, job_id, exit_code)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rec)?);
+                    }
+                    Ok(0)
+                }
+            }
+        }
+
         Commands::Serve {
             bind,
             port,
             no_usage_probe,
             no_auto_failover,
+            no_watchdog,
         } => {
             let opts = server::ServeOptions {
                 bind: bind.unwrap_or_else(|| ws.config.dashboard.bind.clone()),
                 port: port.unwrap_or(ws.config.dashboard.port),
                 enable_usage_probe: !no_usage_probe,
                 enable_auto_failover: !no_auto_failover && ws.config.budget.auto_failover,
+                enable_watchdog: !no_watchdog && ws.config.watchdog.auto_restart,
             };
             server::run_server(ws, opts)?;
             Ok(0)
@@ -1757,8 +2106,18 @@ fn print_peer_table(peers: &[tmux::PeerHealth]) {
             .filter(|a| *a != "default")
             .map(|a| format!(" acc={a}"))
             .unwrap_or_default();
+        let sched = if p.schedule_state != "active" {
+            format!(" sched={}", p.schedule_state.to_uppercase())
+        } else {
+            String::new()
+        };
+        let rst = if p.restart_count > 0 {
+            format!(" restarts={}", p.restart_count)
+        } else {
+            String::new()
+        };
         println!(
-            "  {:<8} [{:<11}|{}] cli={:<6} status={:<15} inbox={} {} target={}{}{}",
+            "  {:<8} [{:<11}|{}] cli={:<6} status={:<15} inbox={} {} target={}{}{}{}{}",
             p.id,
             p.role,
             p.vendor,
@@ -1768,6 +2127,8 @@ fn print_peer_table(peers: &[tmux::PeerHealth]) {
             breaker,
             p.tmux_target,
             acc,
+            sched,
+            rst,
             p.active_item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
         );
     }

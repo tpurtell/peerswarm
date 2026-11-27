@@ -2,6 +2,7 @@ use crate::accounts;
 use crate::artifact;
 use crate::config::Workspace;
 use crate::db;
+use crate::jobs;
 use crate::mail;
 use crate::merge;
 use crate::models::{now_iso, GpuSnapshotRecord, PaneSnapshotRecord};
@@ -31,6 +32,7 @@ pub struct ServeOptions {
     pub port: u16,
     pub enable_usage_probe: bool,
     pub enable_auto_failover: bool,
+    pub enable_watchdog: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,18 +139,26 @@ pub fn serve_listener(
     Ok(())
 }
 
-/// Run one full collector pass (panes, status-bar usage, JSONL tokens, optional GPU & `/usage` & failover).
+/// Run one full collector pass (panes, status-bar usage, JSONL tokens/subagents, durable jobs,
+/// optional GPU & `/usage`, auto-failover, and watchdog auto-recovery).
 pub fn collect_once(
     ws: &Workspace,
     conn: &mut Connection,
     sample_gpus: bool,
     probe_usage: bool,
     run_failover: bool,
+    run_watchdog: bool,
 ) {
-    // 1. Reap dead resource leases
+    // 1. Reap dead resource leases & refresh local durable systemd jobs
     let _ = resource::reap_dead_tickets(conn);
+    let _ = jobs::refresh_running_jobs(ws, conn, false);
 
-    // 2. Probe peer health + capture live ANSI panes + passive status-bar scrape
+    // 2. Watchdog auto-recovery for unexpectedly exited peers (skips intentionally stopped peers)
+    if run_watchdog {
+        let _ = tmux::check_and_recover_crashed_peers(ws, conn);
+    }
+
+    // 3. Probe peer health + capture live ANSI panes + passive status-bar scrape
     for (peer_id, peer_cfg) in &ws.config.peers {
         let Ok(health) = tmux::probe_peer_health(ws, conn, peer_id) else {
             continue;
@@ -177,22 +187,22 @@ pub fn collect_once(
         }
     }
 
-    // 3. Incremental JSONL token tailing (<5ms) + Codex JSONL rate limits
+    // 4. Incremental JSONL token + subagent tailing (<5ms) + Codex JSONL rate limits
     let _ = usage::sync_token_usage(ws, conn);
 
-    // 4. Local GPU sampling
+    // 5. Local GPU sampling
     if sample_gpus {
         let _ = usage::sample_local_gpus(conn);
     }
 
-    // 5. Idle-gated `/usage` probe
+    // 6. Idle-gated `/usage` probe
     if probe_usage {
         for peer_id in ws.config.peers.keys() {
             let _ = usage::probe_peer_usage(ws, conn, peer_id, false);
         }
     }
 
-    // 6. Automatic bidirectional multi-account failover
+    // 7. Automatic bidirectional multi-account failover
     if run_failover {
         let _ = accounts::evaluate_auto_failover(ws, conn);
     }
@@ -217,7 +227,14 @@ fn collector_loop(
         let do_usage = opts.enable_usage_probe && last_usage.elapsed() >= usage_every;
 
         if let Ok(mut conn) = db::open_workspace_db(&ws) {
-            collect_once(&ws, &mut conn, do_gpu, do_usage, opts.enable_auto_failover);
+            collect_once(
+                &ws,
+                &mut conn,
+                do_gpu,
+                do_usage,
+                opts.enable_auto_failover,
+                opts.enable_watchdog,
+            );
             if do_gpu {
                 last_gpu = Instant::now();
             }
@@ -320,6 +337,16 @@ fn handle_connection(
             };
             serve_artifact(&mut stream, &ws, &rel)
         }
+        "/api/job-log" => {
+            let Some(id_s) = parse_query_param(query, "id") else {
+                return write_json_error(&mut stream, 400, "missing ?id= parameter");
+            };
+            let lines = parse_query_param(query, "lines")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(200)
+                .clamp(10, 2000);
+            serve_job_log(&mut stream, &ws, &id_s, lines)
+        }
         "/api/stream" => handle_sse_stream(&mut stream, &ws, &stop, &version),
         _ => write_response(&mut stream, 404, "Not Found", "text/plain", b"Not Found"),
     }
@@ -410,6 +437,28 @@ fn serve_artifact(stream: &mut TcpStream, ws: &Workspace, rel_raw: &str) -> Resu
     write_response(stream, 200, "OK", "application/json", payload.as_bytes())
 }
 
+fn serve_job_log(stream: &mut TcpStream, ws: &Workspace, id_s: &str, lines: usize) -> Result<()> {
+    let conn = db::open_workspace_db(ws)?;
+    let job = match jobs::resolve_job(&conn, id_s) {
+        Ok(j) => j,
+        Err(e) => return write_json_error(stream, 404, &e.to_string()),
+    };
+    let content = jobs::read_job_logs(ws, &conn, &job.id.to_string(), lines)
+        .unwrap_or_else(|e| format!("(failed reading log: {e})"));
+    let payload = serde_json::json!({
+        "id": job.id,
+        "name": job.name,
+        "unit_name": job.unit_name,
+        "host": job.host,
+        "status": job.status,
+        "exit_code": job.exit_code,
+        "log_path": job.log_path,
+        "content": content,
+    })
+    .to_string();
+    write_response(stream, 200, "OK", "application/json", payload.as_bytes())
+}
+
 pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
     let mut conn = db::open_workspace_db(ws)?;
     let peers = cached_peer_health(ws, &conn)?;
@@ -428,6 +477,8 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
     let recent_mail = mail::list_all_mail(&conn, None, None, 80)?;
     let artifacts = artifact::list_artifacts(&conn, None, 40)?;
     let events = db::recent_events(&conn, 100)?;
+    let all_jobs = jobs::list_jobs_raw(&conn, true, None, None)?;
+    let all_subagents = usage::list_subagents(&conn, None, 80)?;
     let token_series = load_token_series(&conn, 12)?;
     let gpu_series = load_gpu_series(&conn, 120)?;
 
@@ -451,6 +502,8 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
         "item_deps": deps,
         "merges": merges,
         "resources": resources,
+        "jobs": all_jobs,
+        "subagents": all_subagents,
         "mail": recent_mail,
         "artifacts": artifacts,
         "events": events,
@@ -748,6 +801,38 @@ pub fn build_replay_json(ws: &Workspace, hours: f64) -> Result<String> {
         }
     }
 
+    // 7. Subagent launches
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, peer_id, name, role, model, total_tokens, started_at
+             FROM subagents WHERE started_at >= ?1 ORDER BY started_at ASC LIMIT 300",
+        )?;
+        let rows = stmt.query_map(params![start_iso], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, peer, name, role, model, toks, ts) = r?;
+            frames.push(ReplayEvent {
+                ts,
+                category: "subagent".to_string(),
+                actor: peer,
+                target: None,
+                kind: role.clone(),
+                label: format!("spawned subagent '{name}' ({model})"),
+                value: Some(toks as f64),
+                meta: Some(serde_json::json!({"id": id, "name": name, "role": role, "model": model})),
+            });
+        }
+    }
+
     frames.sort_by(|a, b| a.ts.cmp(&b.ts));
 
     Ok(serde_json::to_string(&serde_json::json!({
@@ -787,6 +872,11 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
             cli: cfg.cli.clone(),
             model: cfg.model.clone(),
             active_account_id: r.active_account_id,
+            desired_state: r.desired_state,
+            schedule_state: r.schedule_state,
+            schedule_note: r.schedule_note,
+            restart_count: r.restart_count,
+            last_restart_at: r.last_restart_at,
             tmux_target: r.tmux_target.unwrap_or_else(|| ws.tmux_target_for(id)),
             pane_alive: r.status != "dead",
             pane_pid: r.pane_pid,

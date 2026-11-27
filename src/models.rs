@@ -21,7 +21,66 @@ pub struct PeerRecord {
     pub active_item_id: Option<i64>,
     #[serde(default)]
     pub active_account_id: Option<String>,
+    #[serde(default = "default_desired_stopped")]
+    pub desired_state: String,
+    #[serde(default = "default_schedule_active")]
+    pub schedule_state: String,
+    #[serde(default)]
+    pub schedule_note: Option<String>,
+    #[serde(default)]
+    pub restart_count: i64,
+    #[serde(default)]
+    pub last_restart_at: Option<String>,
     pub note: Option<String>,
+}
+
+fn default_desired_stopped() -> String {
+    "stopped".to_string()
+}
+
+fn default_schedule_active() -> String {
+    "active".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub id: i64,
+    pub name: String,
+    pub unit_name: String,
+    pub host: String,
+    pub peer_id: Option<String>,
+    pub item_id: Option<i64>,
+    pub workdir: String,
+    pub locks_json: String,
+    pub command: String,
+    pub brief_path: Option<String>,
+    pub log_path: String,
+    pub exit_file: String,
+    pub status: String,
+    pub exit_code: Option<i64>,
+    pub pid: Option<i64>,
+    pub notify_master: bool,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub last_checked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentRecord {
+    pub id: String,
+    pub peer_id: String,
+    pub parent_session_id: String,
+    pub name: String,
+    pub role: String,
+    pub model: String,
+    pub brief: String,
+    pub worktree_path: Option<String>,
+    pub status: String,
+    pub started_at: String,
+    pub last_seen_at: String,
+    pub ended_at: Option<String>,
+    pub total_tokens: i64,
+    pub source_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

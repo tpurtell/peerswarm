@@ -1,6 +1,6 @@
 use crate::config::Workspace;
 use crate::db::log_event;
-use crate::models::{now_iso, AccountRecord, GpuSnapshotRecord};
+use crate::models::{now_iso, AccountRecord, GpuSnapshotRecord, SubagentRecord};
 use crate::tmux;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Utc};
@@ -1138,12 +1138,123 @@ pub fn tail_claude_jsonl(
             break; // partial line being written; stop before advancing offset
         }
         offset += n as u64;
-        if !line.contains("\"usage\"") {
+        if !line.contains("\"usage\"")
+            && !line.contains("\"Agent\"")
+            && !line.contains("\"agentId\"")
+            && !is_subagent
+        {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
+        let ts = v
+            .get("timestamp")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(now_iso);
+
+        // Extract subagent metadata & launch briefs from Claude subagent files or parent `Agent` calls
+        if is_subagent {
+            let aid = v
+                .get("agentId")
+                .and_then(|x| x.as_str())
+                .map(|s| format!("claude:{s}"))
+                .unwrap_or_else(|| format!("claude:{session_id}"));
+            let role = v
+                .get("querySource")
+                .and_then(|x| x.as_str())
+                .unwrap_or("subagent");
+            let model_hint = v
+                .get("params")
+                .and_then(|p| p.get("model"))
+                .and_then(|m| m.as_str())
+                .or_else(|| v.get("message").and_then(|m| m.get("model")).and_then(|x| x.as_str()))
+                .unwrap_or("");
+            let brief_opt = if v.get("type").and_then(|x| x.as_str()) == Some("user") {
+                v.get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_str())
+                    .map(|s| truncate_brief(s, 16384))
+            } else {
+                None
+            };
+            let name_hint = brief_opt
+                .as_deref()
+                .map(|b| first_line_title(b, 64))
+                .unwrap_or_default();
+            let stop_reason = v
+                .get("message")
+                .and_then(|m| m.get("stop_reason"))
+                .and_then(|x| x.as_str());
+            let sub_status = if stop_reason == Some("end_turn") {
+                "completed"
+            } else {
+                "running"
+            };
+            let _ = upsert_subagent(
+                conn,
+                &aid,
+                peer_id,
+                v.get("sessionId").and_then(|x| x.as_str()).unwrap_or(""),
+                &name_hint,
+                role,
+                model_hint,
+                brief_opt.as_deref(),
+                None,
+                sub_status,
+                &ts,
+                0,
+                Some(&path.display().to_string()),
+            );
+        } else if let Some(arr) = v
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_array())
+        {
+            for item in arr {
+                if item.get("type").and_then(|x| x.as_str()) == Some("tool_use")
+                    && item.get("name").and_then(|x| x.as_str()) == Some("Agent")
+                {
+                    let tid = item.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                    let inp_obj = item.get("input");
+                    let desc = inp_obj
+                        .and_then(|i| i.get("description"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("Claude subagent");
+                    let stype = inp_obj
+                        .and_then(|i| i.get("subagent_type"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("general-purpose");
+                    let smodel = inp_obj
+                        .and_then(|i| i.get("model"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    let prompt = inp_obj
+                        .and_then(|i| i.get("prompt"))
+                        .and_then(|x| x.as_str())
+                        .map(|s| truncate_brief(s, 16384));
+                    if !tid.is_empty() {
+                        let _ = upsert_subagent(
+                            conn,
+                            &format!("claude:{tid}"),
+                            peer_id,
+                            &session_id,
+                            desc,
+                            stype,
+                            smodel,
+                            prompt.as_deref(),
+                            None,
+                            "running",
+                            &ts,
+                            0,
+                            Some(&path.display().to_string()),
+                        );
+                    }
+                }
+            }
+        }
+
         let Some(msg) = v.get("message") else {
             continue;
         };
@@ -1183,11 +1294,17 @@ pub fn tail_claude_jsonl(
         if sum <= 0 {
             continue;
         }
-        let ts = v
-            .get("timestamp")
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(now_iso);
+        if is_subagent {
+            let aid = v
+                .get("agentId")
+                .and_then(|x| x.as_str())
+                .map(|s| format!("claude:{s}"))
+                .unwrap_or_else(|| format!("claude:{session_id}"));
+            let _ = conn.execute(
+                "UPDATE subagents SET total_tokens = total_tokens + ?1, last_seen_at = ?2, model = CASE WHEN model = '' THEN ?3 ELSE model END WHERE id = ?4",
+                params![sum, ts, model, aid],
+            );
+        }
 
         conn.execute(
             "INSERT INTO token_deltas
@@ -1264,7 +1381,7 @@ pub fn tail_codex_jsonl(
             break;
         }
         offset += n as u64;
-        if !line.contains("\"token_count\"") {
+        if !line.contains("\"token_count\"") && !line.contains("\"spawn_agent\"") {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -1273,6 +1390,66 @@ pub fn tail_codex_jsonl(
         let Some(payload) = v.get("payload") else {
             continue;
         };
+        // Capture Codex subagent spawns (`spawn_agent` tool calls)
+        if payload.get("name").and_then(|x| x.as_str()) == Some("spawn_agent")
+            || payload
+                .get("type")
+                .and_then(|x| x.as_str())
+                .map(|t| t == "function_call")
+                .unwrap_or(false)
+                && payload.get("name").and_then(|x| x.as_str()) == Some("spawn_agent")
+        {
+            let ts = v
+                .get("timestamp")
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(now_iso);
+            let call_id = payload
+                .get("call_id")
+                .or_else(|| payload.get("id"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("sub");
+            let args_v: serde_json::Value = payload
+                .get("arguments")
+                .and_then(|a| a.as_str())
+                .and_then(|s| serde_json::from_str(s).ok())
+                .or_else(|| payload.get("arguments").cloned())
+                .unwrap_or(serde_json::Value::Null);
+            let role = args_v
+                .get("agent_type")
+                .or_else(|| args_v.get("role"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("worker");
+            let prompt = args_v
+                .get("message")
+                .or_else(|| args_v.get("prompt"))
+                .or_else(|| args_v.get("task"))
+                .and_then(|x| x.as_str())
+                .map(|s| truncate_brief(s, 16384));
+            let name = args_v
+                .get("nickname")
+                .or_else(|| args_v.get("name"))
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+                .or_else(|| prompt.as_deref().map(|b| first_line_title(b, 56)))
+                .unwrap_or_else(|| format!("codex-{role}"));
+            let _ = upsert_subagent(
+                conn,
+                &format!("codex:{call_id}"),
+                peer_id,
+                &session_id,
+                &name,
+                role,
+                args_v.get("model").and_then(|x| x.as_str()).unwrap_or("codex"),
+                prompt.as_deref(),
+                None,
+                "running",
+                &ts,
+                0,
+                Some(&path.display().to_string()),
+            );
+            continue;
+        }
         if payload.get("type").and_then(|x| x.as_str()) != Some("token_count") {
             continue;
         }
@@ -1422,12 +1599,64 @@ pub fn tail_agy_jsonl(
             break;
         }
         offset += n as u64;
-        if !line.contains("\"input_tokens\"") && !line.contains("\"output_tokens\"") {
+        if !line.contains("\"input_tokens\"")
+            && !line.contains("\"output_tokens\"")
+            && !line.contains("invoke_subagent")
+            && !line.contains("conversationId")
+        {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
+        let ts = v
+            .get("created_at")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(now_iso);
+
+        // Extract Agy `invoke_subagent` calls (Role, TypeName, Model, Prompt brief!)
+        if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
+            for (idx, tc) in tcs.iter().enumerate() {
+                if tc.get("name").and_then(|x| x.as_str()) == Some("invoke_subagent") {
+                    let args = tc.get("args").unwrap_or(&serde_json::Value::Null);
+                    let role = args
+                        .get("Role")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("Subagent");
+                    let tname = args
+                        .get("TypeName")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("self");
+                    let smodel = args
+                        .get("Model")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("inherit");
+                    let prompt = args
+                        .get("Prompt")
+                        .and_then(|x| x.as_str())
+                        .map(|s| truncate_brief(s, 16384));
+                    let step = v.get("step_index").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let sid = format!("agy:{session_id}:s{step}:{idx}");
+                    let _ = upsert_subagent(
+                        conn,
+                        &sid,
+                        peer_id,
+                        &session_id,
+                        role,
+                        tname,
+                        smodel,
+                        prompt.as_deref(),
+                        None,
+                        "running",
+                        &ts,
+                        0,
+                        Some(&path.display().to_string()),
+                    );
+                }
+            }
+        }
+
         let inp = v.get("input_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
         let cr = v.get("cache_read_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
         let out = v.get("output_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
@@ -1440,11 +1669,23 @@ pub fn tail_agy_jsonl(
             .and_then(|x| x.as_str())
             .unwrap_or("agy")
             .to_string();
-        let ts = v
-            .get("created_at")
-            .and_then(|x| x.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(now_iso);
+        if is_subagent {
+            let _ = upsert_subagent(
+                conn,
+                &format!("agy:{session_id}"),
+                peer_id,
+                "",
+                &format!("agy-sub-{}", &session_id[..session_id.len().min(8)]),
+                "subagent",
+                &model,
+                None,
+                None,
+                "running",
+                &ts,
+                sum,
+                Some(&path.display().to_string()),
+            );
+        }
 
         conn.execute(
             "INSERT INTO token_deltas
@@ -2083,4 +2324,140 @@ pub fn set_account_quota(
             ..Default::default()
         },
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_subagent(
+    conn: &Connection,
+    id: &str,
+    peer_id: &str,
+    parent_session_id: &str,
+    name: &str,
+    role: &str,
+    model: &str,
+    brief: Option<&str>,
+    worktree_path: Option<&str>,
+    status: &str,
+    ts: &str,
+    add_tokens: i64,
+    source_path: Option<&str>,
+) -> Result<()> {
+    let ended_at = if status == "completed" {
+        Some(ts)
+    } else {
+        None
+    };
+    conn.execute(
+        "INSERT INTO subagents
+            (id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
+             status, started_at, last_seen_at, ended_at, total_tokens, source_path)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+           name = CASE WHEN excluded.name != '' AND subagents.name = '' THEN excluded.name ELSE subagents.name END,
+           role = CASE WHEN excluded.role != '' AND (subagents.role = '' OR subagents.role = 'subagent') THEN excluded.role ELSE subagents.role END,
+           model = CASE WHEN excluded.model != '' THEN excluded.model ELSE subagents.model END,
+           brief = CASE WHEN excluded.brief != '' AND subagents.brief = '' THEN excluded.brief ELSE subagents.brief END,
+           worktree_path = COALESCE(excluded.worktree_path, subagents.worktree_path),
+           status = excluded.status,
+           last_seen_at = CASE WHEN excluded.last_seen_at > subagents.last_seen_at THEN excluded.last_seen_at ELSE subagents.last_seen_at END,
+           ended_at = COALESCE(excluded.ended_at, subagents.ended_at),
+           total_tokens = subagents.total_tokens + excluded.total_tokens",
+        params![
+            id,
+            peer_id,
+            parent_session_id,
+            name,
+            role,
+            model,
+            brief.unwrap_or(""),
+            worktree_path,
+            status,
+            ts,
+            ended_at,
+            add_tokens,
+            source_path,
+        ],
+    )?;
+    Ok(())
+}
+
+/// List recent & active subagents tracked from JSONL tailing. Marks subagents idle >10m without
+/// updates as `idle`/`completed` dynamically so counts stay realistic.
+pub fn list_subagents(
+    conn: &Connection,
+    peer_filter: Option<&str>,
+    limit: i64,
+) -> Result<Vec<SubagentRecord>> {
+    // Auto-age stale "running" subagents whose JSONL hasn't moved in 10 minutes
+    let stale_cutoff = (Utc::now() - ChronoDuration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let _ = conn.execute(
+        "UPDATE subagents SET status = 'completed', ended_at = COALESCE(ended_at, last_seen_at)
+         WHERE status = 'running' AND last_seen_at < ?1",
+        params![stale_cutoff],
+    );
+
+    let sql = if peer_filter.is_some() {
+        "SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
+                status, started_at, last_seen_at, ended_at, total_tokens, source_path
+         FROM subagents WHERE peer_id = ?1
+         ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, last_seen_at DESC
+         LIMIT ?2"
+    } else {
+        "SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
+                status, started_at, last_seen_at, ended_at, total_tokens, source_path
+         FROM subagents
+         ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, last_seen_at DESC
+         LIMIT ?1"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SubagentRecord> {
+        Ok(SubagentRecord {
+            id: r.get(0)?,
+            peer_id: r.get(1)?,
+            parent_session_id: r.get(2)?,
+            name: r.get(3)?,
+            role: r.get(4)?,
+            model: r.get(5)?,
+            brief: r.get(6)?,
+            worktree_path: r.get(7)?,
+            status: r.get(8)?,
+            started_at: r.get(9)?,
+            last_seen_at: r.get(10)?,
+            ended_at: r.get(11)?,
+            total_tokens: r.get(12)?,
+            source_path: r.get(13)?,
+        })
+    };
+    let mut out = Vec::new();
+    if let Some(p) = peer_filter {
+        for r in stmt.query_map(params![p, limit], map_row)? {
+            out.push(r?);
+        }
+    } else {
+        for r in stmt.query_map(params![limit], map_row)? {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
+fn truncate_brief(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...\n[truncated]", &s[..end])
+}
+
+fn first_line_title(s: &str, max_chars: usize) -> String {
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("subagent");
+    line.chars().take(max_chars).collect()
 }

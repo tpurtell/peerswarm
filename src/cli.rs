@@ -58,15 +58,37 @@ pub enum Commands {
         /// Attach terminal after launching
         #[arg(long)]
         attach: bool,
-        /// Send an automatic "activate peerswarm" prompt after startup commands
+        /// Send an automatic "activate peerswarm" kickoff prompt after startup (default: true; kept for compatibility)
         #[arg(long)]
         auto_activate: bool,
+        /// Skip sending the automatic "activate peerswarm" kickoff prompt after startup
+        #[arg(long)]
+        no_activate: bool,
         /// Do not auto-start the background collector & read-only LAN dashboard window
         #[arg(long)]
         no_dashboard: bool,
     },
 
-    /// Stop running coordinator tmux window(s) or session(s)
+    /// Cleanly restart one peer or the entire swarm (e.g. after CLI upgrade), resuming sessions & prompting recovery
+    Restart {
+        /// Restart only a single peer ID (omit to restart all configured peers)
+        #[arg(long)]
+        peer: Option<String>,
+        /// Use SIGKILL before respawning (avoids graceful-exit subagent cancellation)
+        #[arg(long)]
+        kill: bool,
+        /// Start fresh session(s) instead of resuming saved session IDs
+        #[arg(long)]
+        fresh: bool,
+        /// Do not send the recovery kickoff prompt after restart
+        #[arg(long)]
+        no_recover_prompt: bool,
+        /// Reason recorded in the event log & recovery prompt
+        #[arg(long, default_value = "managed restart / CLI update")]
+        reason: String,
+    },
+
+    /// Stop running coordinator tmux window(s) or session(s) (marks desired_state=stopped so watchdog won't auto-restart)
     Stop {
         /// Stop only a single peer ID
         #[arg(long)]
@@ -74,6 +96,9 @@ pub enum Commands {
         /// Kill the entire tmux session instead of only the peer's window
         #[arg(long)]
         kill_session: bool,
+        /// Send SIGKILL instead of SIGTERM before stopping
+        #[arg(long)]
+        kill: bool,
     },
 
     /// Attach operator terminal to the swarm tmux session (optionally focusing a peer)
@@ -176,6 +201,28 @@ pub enum Commands {
         cmd: AccountCmd,
     },
 
+    /// Auto-scheduling advisor: ranks eligible vendors for a new task (respects drain/pause, budgets, WIP & affinity)
+    Schedule {
+        /// Work kind: feature|bug|perf|duel|task|infra|research
+        #[arg(long, default_value = "task")]
+        kind: String,
+        /// Suggested model tier: fast|standard|premium
+        #[arg(long, default_value = "standard")]
+        tier: String,
+        /// Optional task title (logged/echoed for context)
+        #[arg(long)]
+        title: Option<String>,
+        /// Use cached DB peer state without live tmux probing
+        #[arg(long)]
+        no_probe: bool,
+    },
+
+    /// Restart-proof durable detached background jobs (systemd-run --user locally or over SSH)
+    Job {
+        #[command(subcommand)]
+        cmd: JobCmd,
+    },
+
     /// Run persistent telemetry collector + animated read-only LAN web dashboard (SSE)
     Serve {
         /// Bind address (defaults to [dashboard].bind, e.g. 0.0.0.0)
@@ -190,6 +237,9 @@ pub enum Commands {
         /// Disable automatic multi-account failover
         #[arg(long)]
         no_auto_failover: bool,
+        /// Disable watchdog auto-restart of unexpectedly exited peers
+        #[arg(long)]
+        no_watchdog: bool,
     },
 
     /// Safe garbage collection of Rust target dirs, merged worktrees, and stale builds (dry-run by default)
@@ -255,6 +305,29 @@ pub enum PeerCmd {
         peer: String,
         #[arg(long)]
         session_id: String,
+    },
+    /// Stop scheduling new tasks to a peer while letting it finish existing work
+    Drain {
+        peer: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Mark a peer out-of-service for scheduling
+    Pause {
+        peer: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Resume scheduling new tasks to a drained or paused peer
+    Resume {
+        peer: String,
+    },
+    /// List active & recent subagents tracked from CLI session logs (with lifetimes and token burn)
+    Subagents {
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: i64,
     },
 }
 
@@ -781,5 +854,105 @@ pub enum AccountCmd {
         five_hour: Option<f64>,
         #[arg(long)]
         weekly_resets: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum JobCmd {
+    /// Launch a crash-proof detached background job via systemd-run --user (local or --host <ssh>)
+    Run {
+        /// Short job name/slug (e.g. "v7-cpu-gate", "glm5-card-ab")
+        #[arg(long)]
+        name: String,
+        /// Owning peer ID (defaults to PEERSWARM_PEER)
+        #[arg(long)]
+        peer: Option<String>,
+        /// Target SSH host (omit or "local" to run on this host)
+        #[arg(long)]
+        host: Option<String>,
+        /// Related local work item ID
+        #[arg(long)]
+        item: Option<i64>,
+        /// Working directory (defaults to CWD locally)
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+        /// Optional comma-separated resource locks to wrap via `peerswarm resource exec`
+        #[arg(long, value_delimiter = ',')]
+        locks: Vec<String>,
+        /// Acquire counting locks exclusively
+        #[arg(long)]
+        exclusive: bool,
+        /// Optional max-run seconds passed to `peerswarm resource exec`
+        #[arg(long)]
+        max_run: Option<u64>,
+        /// Optional related brief artifact path
+        #[arg(long)]
+        brief: Option<String>,
+        /// Also send high-priority alert mail to master if this job fails
+        #[arg(long)]
+        notify_master: bool,
+        /// Command and arguments to run in the detached unit
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// List durable detached jobs (defaults to running; pass --all for recent completed/failed)
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        /// Also probe SSH remote hosts for live remote unit status
+        #[arg(long)]
+        probe_remotes: bool,
+    },
+    /// Show recent log output for a durable job (by numeric ID, name, or unit name)
+    Logs {
+        target: String,
+        #[arg(long, default_value_t = 120)]
+        lines: usize,
+    },
+    /// Gracefully stop a durable job (`systemctl --user stop`, respecting 90s teardown grace)
+    Stop {
+        target: String,
+    },
+    /// Zero-token blocking wait for a durable job to complete (exits 124 on timeout)
+    Wait {
+        target: String,
+        #[arg(long, default_value_t = 0)]
+        timeout: u64,
+    },
+    /// Adopt an externally started systemd user unit into the PeerSwarm job registry
+    Adopt {
+        #[arg(long)]
+        unit: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long)]
+        item: Option<i64>,
+        #[arg(long)]
+        log: Option<String>,
+        #[arg(long)]
+        workdir: Option<String>,
+    },
+    /// Reset failed systemd user units (`systemctl --user reset-failed`) locally or on --host
+    Prune {
+        #[arg(long)]
+        host: Option<String>,
+        /// Optional unit-name prefix filter (e.g. "peerswarm-" or "cuteafd-")
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// Internal callback executed when a durable job exits
+    #[command(name = "_finish", hide = true)]
+    Finish {
+        job_id: i64,
+        #[arg(long)]
+        exit_code: i64,
     },
 }

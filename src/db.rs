@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS peers (
     nudge_count INTEGER NOT NULL DEFAULT 0,
     active_item_id INTEGER,
     active_account_id TEXT,
+    desired_state TEXT NOT NULL DEFAULT 'stopped',
+    schedule_state TEXT NOT NULL DEFAULT 'active',
+    schedule_note TEXT,
+    restart_count INTEGER NOT NULL DEFAULT 0,
+    last_restart_at TEXT,
     note TEXT
 );
 
@@ -267,6 +272,49 @@ CREATE TABLE IF NOT EXISTS pane_snapshots (
     content_hash TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    unit_name TEXT NOT NULL UNIQUE,
+    host TEXT NOT NULL DEFAULT 'local',
+    peer_id TEXT,
+    item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,
+    workdir TEXT NOT NULL,
+    locks_json TEXT NOT NULL DEFAULT '[]',
+    command TEXT NOT NULL,
+    brief_path TEXT,
+    log_path TEXT NOT NULL,
+    exit_file TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    exit_code INTEGER,
+    pid INTEGER,
+    notify_master INTEGER NOT NULL DEFAULT 0,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    last_checked_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
+
+CREATE TABLE IF NOT EXISTS subagents (
+    id TEXT PRIMARY KEY,
+    peer_id TEXT NOT NULL,
+    parent_session_id TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    brief TEXT NOT NULL DEFAULT '',
+    worktree_path TEXT,
+    status TEXT NOT NULL DEFAULT 'running',
+    started_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    ended_at TEXT,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    source_path TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_subagents_peer_time ON subagents(peer_id, last_seen_at);
 "#;
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
@@ -300,6 +348,11 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
     ensure_column(&conn, "peers", "active_account_id", "TEXT")?;
+    ensure_column(&conn, "peers", "desired_state", "TEXT NOT NULL DEFAULT 'stopped'")?;
+    ensure_column(&conn, "peers", "schedule_state", "TEXT NOT NULL DEFAULT 'active'")?;
+    ensure_column(&conn, "peers", "schedule_note", "TEXT")?;
+    ensure_column(&conn, "peers", "restart_count", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "peers", "last_restart_at", "TEXT")?;
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
         params![SCHEMA_VERSION],

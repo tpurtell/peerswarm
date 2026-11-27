@@ -20,6 +20,11 @@ pub struct PeerHealth {
     pub cli: String,
     pub model: String,
     pub active_account_id: Option<String>,
+    pub desired_state: String,
+    pub schedule_state: String,
+    pub schedule_note: Option<String>,
+    pub restart_count: i64,
+    pub last_restart_at: Option<String>,
     pub tmux_target: String,
     pub pane_alive: bool,
     pub pane_pid: Option<i64>,
@@ -285,8 +290,14 @@ pub fn launch_peers(
             fresh,
         );
         if send_activate && peer.activate_prompt.is_none() {
-            plan.post_start_commands.push(format!(
-                "activate peerswarm (peer id: {peer_id}; run `peerswarm activate --peer {peer_id}`)"
+            plan.post_start_commands.push(build_kickoff_prompt(
+                conn,
+                peer_id,
+                if plan.resumed {
+                    KickoffKind::ResumeLaunch
+                } else {
+                    KickoffKind::FreshLaunch
+                },
             ));
         }
         plans.push(plan);
@@ -331,6 +342,7 @@ pub fn launch_peers(
             }
             if ws.config.tmux.remain_on_exit {
                 let _ = tmux_cmd(&["set-option", "-t", &sess_name, "remain-on-exit", "on"]);
+                let _ = tmux_cmd(&["set-window-option", "-t", &plan.tmux_target, "remain-on-exit", "on"]);
             }
         } else if let Some(w) = &win_name {
             let target = format!("{sess_name}:{w}");
@@ -364,7 +376,7 @@ pub fn launch_peers(
                     }
                 } else {
                     eprintln!(
-                        "peerswarm: {} is already alive in tmux target {}; skipping launch (use `peerswarm stop --peer {}` first to relaunch)",
+                        "peerswarm: {} is already alive in tmux target {}; skipping launch (use `peerswarm restart --peer {}` to relaunch)",
                         plan.peer_id, target, plan.peer_id
                     );
                     continue;
@@ -387,6 +399,9 @@ pub fn launch_peers(
                         plan.peer_id,
                         String::from_utf8_lossy(&out.stderr).trim()
                     );
+                }
+                if ws.config.tmux.remain_on_exit {
+                    let _ = tmux_cmd(&["set-window-option", "-t", &target, "remain-on-exit", "on"]);
                 }
             }
         } else {
@@ -421,6 +436,8 @@ pub fn launch_peers(
                 tmux_target = ?2,
                 pane_pid = ?3,
                 status = 'starting',
+                desired_state = 'running',
+                restart_count = 0,
                 breaker_state = 'closed',
                 breaker_reason = NULL,
                 breaker_tripped_at = NULL,
@@ -448,17 +465,18 @@ pub fn launch_peers(
 
     sessions.save(&ws.sessions_path)?;
 
-    // Send post-start commands (e.g. /remote-control or initial activate prompt)
+    // Smart ready-wait + post-start commands / kickoff activation prompts
     let has_post = plans.iter().any(|p| !p.post_start_commands.is_empty());
     if has_post {
-        thread::sleep(Duration::from_millis(ws.config.tmux.post_start_delay_ms));
+        let ready_timeout = ws.config.watchdog.ready_timeout_secs.max(5);
         for plan in &plans {
             if plan.post_start_commands.is_empty() {
                 continue;
             }
+            let _ = wait_until_pane_ready(&plan.tmux_target, &plan.cli, ready_timeout);
             for cmd in &plan.post_start_commands {
-                send_tmux_line(&plan.tmux_target, cmd)?;
-                thread::sleep(Duration::from_millis(1200));
+                let _ = send_tmux_line(&plan.tmux_target, cmd);
+                thread::sleep(Duration::from_millis(900));
             }
         }
     }
@@ -471,6 +489,512 @@ pub fn launch_peers(
     }
 
     Ok(plans)
+}
+
+#[derive(Debug, Clone)]
+pub enum KickoffKind {
+    FreshLaunch,
+    ResumeLaunch,
+    CrashRecovery,
+    ManagedRestart(String),
+}
+
+/// Build a concise kickoff/recovery prompt tailored to launch, resume, crash, or CLI-upgrade restart.
+pub fn build_kickoff_prompt(conn: &Connection, peer_id: &str, kind: KickoffKind) -> String {
+    let running_jobs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM jobs WHERE status = 'running' AND (peer_id = ?1 OR peer_id IS NULL)",
+            params![peer_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let open_items: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM items WHERE owner_peer = ?1 AND status IN ('open', 'in_progress', 'review')",
+            params![peer_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let recent_subs: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM subagents WHERE peer_id = ?1 AND status = 'running'",
+            params![peer_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    match kind {
+        KickoffKind::FreshLaunch => format!(
+            "activate peerswarm (peer id: {peer_id}; run `peerswarm activate --peer {peer_id}`)"
+        ),
+        KickoffKind::ResumeLaunch => {
+            if running_jobs > 0 || open_items > 0 || recent_subs > 0 {
+                format!(
+                    "activate peerswarm (resumed session for {peer_id}; open_items={open_items}, running_jobs={running_jobs}, tracked_subagents={recent_subs}). Run `peerswarm activate --peer {peer_id}` and `peerswarm job list --all --peer {peer_id}`, reattach to surviving durable jobs, and resume or respawn any interrupted subagents."
+                )
+            } else {
+                format!(
+                    "activate peerswarm (peer id: {peer_id}; run `peerswarm activate --peer {peer_id}`)"
+                )
+            }
+        }
+        KickoffKind::CrashRecovery => format!(
+            "PeerSwarm watchdog auto-restarted your session after an unexpected exit (peer={peer_id}, open_items={open_items}, running_jobs={running_jobs}, tracked_subagents={recent_subs}). Immediately run `peerswarm activate --peer {peer_id}` and `peerswarm job list --all --peer {peer_id}`: verify which durable systemd jobs and subagents survived, and resume or respawn any interrupted subagents from their task worktrees/briefs."
+        ),
+        KickoffKind::ManagedRestart(reason) => format!(
+            "PeerSwarm restarted your session ({reason}; peer={peer_id}, open_items={open_items}, running_jobs={running_jobs}, tracked_subagents={recent_subs}). Run `peerswarm activate --peer {peer_id}` and `peerswarm job list --all --peer {peer_id}` to reattach to running durable jobs and resume or respawn any interrupted subagents."
+        ),
+    }
+}
+
+/// Poll a tmux pane until its CLI reaches an `idle` prompt (or `timeout_secs` elapses).
+/// Avoids sending kickoff prompts prematurely while a CLI is still booting or stuck on a splash screen.
+pub fn wait_until_pane_ready(target: &str, cli: &str, timeout_secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let mut consecutive_idle = 0u8;
+    while std::time::Instant::now() < deadline {
+        if let Some((dead, _)) = pane_info(target) {
+            if dead {
+                return false;
+            }
+            if let Ok(screen) = capture_pane(target, 80) {
+                let (cls, _) = classify_screen(cli, &screen);
+                if cls == "idle" {
+                    consecutive_idle += 1;
+                    if consecutive_idle >= 2 {
+                        return true;
+                    }
+                } else {
+                    consecutive_idle = 0;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(450));
+    }
+    false
+}
+
+/// Signal the pane's process group cleanly before respawn/stop.
+/// Uses SIGKILL for `claude` when `preserve_agents` is true (prevents Claude's graceful-exit
+/// handler from marking async subagents cancelled) or when `--kill` / `stop_signal = "SIGKILL"`.
+fn terminate_pane_process(peer_cfg: &PeerConfig, target: &str, force_kill: bool, for_restart: bool) {
+    let Some((dead, pid)) = pane_info(target) else {
+        return;
+    };
+    if dead || pid <= 0 {
+        return;
+    }
+    let use_sigkill = force_kill
+        || peer_cfg
+            .stop_signal
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("SIGKILL") || s == "9")
+            .unwrap_or(for_restart && peer_cfg.cli == "claude");
+
+    let sig = if use_sigkill {
+        libc::SIGKILL
+    } else {
+        libc::SIGTERM
+    };
+    // Signal direct children and process group so neither Claude nor Codex lingers on interactive prompts
+    for p in process_tree(pid).into_iter().rev() {
+        unsafe {
+            libc::kill(p.pid as libc::pid_t, sig);
+        }
+    }
+    thread::sleep(Duration::from_millis(if use_sigkill { 200 } else { 500 }));
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RestartOutcome {
+    pub peer_id: String,
+    pub tmux_target: String,
+    pub session_id: String,
+    pub resumed: bool,
+    pub used_sigkill: bool,
+    pub recovery_prompt_sent: bool,
+    pub reason: String,
+}
+
+/// Managed restart of one peer or the entire swarm (e.g. after a vendor CLI update or recovery).
+/// Preserves session resume + active account + remote-control and sends a structured recovery prompt.
+pub fn restart_peers(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_filter: Option<&str>,
+    force_kill: bool,
+    fresh: bool,
+    send_recover_prompt: bool,
+    reason: &str,
+) -> Result<Vec<RestartOutcome>> {
+    if !tmux_available() {
+        bail!("tmux is required on PATH to restart peerswarm coordinators");
+    }
+    let ids: Vec<String> = match peer_filter {
+        Some(id) => {
+            if !ws.config.peers.contains_key(id) {
+                bail!("unknown peer '{id}'");
+            }
+            vec![id.to_string()]
+        }
+        None => {
+            let mut v = vec![ws.config.project.master.clone()];
+            for k in ws.config.peers.keys() {
+                if k != &ws.config.project.master {
+                    v.push(k.clone());
+                }
+            }
+            v
+        }
+    };
+
+    let mut sessions = SessionsStore::load(&ws.sessions_path);
+    let mut outcomes = Vec::new();
+    let ready_timeout = ws.config.watchdog.ready_timeout_secs.max(5);
+
+    for peer_id in ids {
+        let peer_cfg = &ws.config.peers[&peer_id];
+        let target = ws.tmux_target_for(&peer_id);
+        let used_sigkill = force_kill
+            || peer_cfg
+                .stop_signal
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("SIGKILL") || s == "9")
+                .unwrap_or(peer_cfg.cli == "claude");
+
+        terminate_pane_process(peer_cfg, &target, force_kill, true);
+
+        let active_acc_id = crate::accounts::active_account_id(conn, &peer_id)?;
+        let active_acc = peer_cfg.find_account(&active_acc_id);
+        let plan = build_launch_plan(ws, &peer_id, peer_cfg, active_acc.as_ref(), &mut sessions, fresh);
+        let shell_cmd = render_shell_command(ws, &peer_id, peer_cfg, active_acc.as_ref(), &plan.argv);
+
+        spawn_or_respawn_peer(ws, &plan, &shell_cmd)?;
+
+        sessions
+            .peers
+            .insert(plan.peer_id.clone(), plan.session_id.clone());
+        let pane_pid = pane_info(&plan.tmux_target).and_then(|(dead, pid)| (!dead).then_some(pid));
+        let now = now_iso();
+        conn.execute(
+            "UPDATE peers SET
+                session_id = ?1,
+                tmux_target = ?2,
+                pane_pid = ?3,
+                status = 'starting',
+                desired_state = 'running',
+                restart_count = restart_count + 1,
+                last_restart_at = ?4,
+                breaker_state = 'closed',
+                breaker_reason = NULL,
+                breaker_tripped_at = NULL,
+                last_seen_at = ?4
+             WHERE id = ?5",
+            params![plan.session_id, plan.tmux_target, pane_pid, now, peer_id],
+        )?;
+
+        let mut prompt_sent = false;
+        if send_recover_prompt {
+            let ready = wait_until_pane_ready(&plan.tmux_target, &plan.cli, ready_timeout);
+            for cmd in &peer_cfg.post_start_commands {
+                let _ = send_tmux_line(&plan.tmux_target, cmd);
+                thread::sleep(Duration::from_millis(800));
+            }
+            let prompt = build_kickoff_prompt(
+                conn,
+                &peer_id,
+                KickoffKind::ManagedRestart(reason.to_string()),
+            );
+            if ready || pane_info(&plan.tmux_target).map(|(d, _)| !d).unwrap_or(false) {
+                prompt_sent = send_tmux_line(&plan.tmux_target, &prompt).is_ok();
+            }
+        }
+
+        log_event(
+            conn,
+            "peer.restart",
+            &peer_id,
+            &format!(
+                "Restarted {peer_id} ({reason}; sigkill={used_sigkill}, resumed={}, prompt_sent={prompt_sent})",
+                plan.resumed
+            ),
+            Some(&serde_json::json!({
+                "peer_id": peer_id,
+                "reason": reason,
+                "used_sigkill": used_sigkill,
+                "resumed": plan.resumed,
+                "prompt_sent": prompt_sent,
+            })),
+        )?;
+
+        outcomes.push(RestartOutcome {
+            peer_id,
+            tmux_target: plan.tmux_target,
+            session_id: plan.session_id,
+            resumed: plan.resumed,
+            used_sigkill,
+            recovery_prompt_sent: prompt_sent,
+            reason: reason.to_string(),
+        });
+    }
+
+    sessions.save(&ws.sessions_path)?;
+    Ok(outcomes)
+}
+
+fn spawn_or_respawn_peer(ws: &Workspace, plan: &LaunchPlan, shell_cmd: &str) -> Result<()> {
+    let (sess_name, win_name) = ws.tmux_session_for(&plan.peer_id);
+    let session_exists = tmux_cmd(&["has-session", "-t", &sess_name])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if !session_exists {
+        let mut args: Vec<String> = vec![
+            "new-session".into(),
+            "-d".into(),
+            "-s".into(),
+            sess_name.clone(),
+            "-c".into(),
+            plan.worktree.clone(),
+        ];
+        if let Some(w) = &win_name {
+            args.push("-n".into());
+            args.push(w.clone());
+        }
+        args.push(shell_cmd.to_string());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = tmux_cmd(&refs)?;
+        if !out.status.success() {
+            bail!(
+                "tmux new-session failed for {}: {}",
+                plan.peer_id,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        if ws.config.tmux.remain_on_exit {
+            let _ = tmux_cmd(&["set-option", "-t", &sess_name, "remain-on-exit", "on"]);
+            let _ = tmux_cmd(&["set-window-option", "-t", &plan.tmux_target, "remain-on-exit", "on"]);
+        }
+    } else if pane_info(&plan.tmux_target).is_some() {
+        let out = tmux_cmd(&[
+            "respawn-pane",
+            "-k",
+            "-t",
+            &plan.tmux_target,
+            "-c",
+            &plan.worktree,
+            shell_cmd,
+        ])?;
+        if !out.status.success() {
+            bail!(
+                "tmux respawn-pane failed for {}: {}",
+                plan.peer_id,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    } else if let Some(w) = &win_name {
+        let out = tmux_cmd(&[
+            "new-window",
+            "-d",
+            "-t",
+            &sess_name,
+            "-n",
+            w,
+            "-c",
+            &plan.worktree,
+            shell_cmd,
+        ])?;
+        if !out.status.success() {
+            bail!(
+                "tmux new-window failed for {}: {}",
+                plan.peer_id,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        if ws.config.tmux.remain_on_exit {
+            let _ = tmux_cmd(&["set-window-option", "-t", &plan.tmux_target, "remain-on-exit", "on"]);
+        }
+    }
+    Ok(())
+}
+
+/// Watchdog invoked by the collector loop: detects unexpected full exits (where `desired_state == 'running'`
+/// yet the tmux pane is dead/missing), enforces crash-loop backoff, auto-restarts with `--resume`,
+/// asynchronously sends a crash-recovery kickoff prompt once idle, and alerts master.
+pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Result<Vec<String>> {
+    if !ws.config.watchdog.auto_restart || !tmux_available() {
+        return Ok(Vec::new());
+    }
+    let mut recovered = Vec::new();
+    let now = chrono::Utc::now();
+    let window_start = (now - chrono::Duration::seconds(ws.config.watchdog.restart_window_secs as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    for (peer_id, peer_cfg) in &ws.config.peers {
+        let Ok(rec) = get_peer_record(conn, peer_id) else {
+            continue;
+        };
+        if rec.desired_state != "running" {
+            continue; // intentionally stopped or crash-loop halted
+        }
+        let target = rec
+            .tmux_target
+            .clone()
+            .unwrap_or_else(|| ws.tmux_target_for(peer_id));
+        let alive = pane_info(&target).map(|(dead, _)| !dead).unwrap_or(false);
+        if alive {
+            continue;
+        }
+
+        // Count recent auto-restarts inside crash-loop window
+        let recent_restarts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events
+                 WHERE kind = 'peer.auto_restart' AND actor = ?1 AND created_at >= ?2",
+                params![peer_id, window_start],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        if recent_restarts as u32 >= ws.config.watchdog.max_restarts_per_window {
+            let reason = format!(
+                "crash loop detected: {} unexpected exits in {}s — auto-restart paused (run `peerswarm restart --peer {}` after fixing)",
+                recent_restarts, ws.config.watchdog.restart_window_secs, peer_id
+            );
+            conn.execute(
+                "UPDATE peers SET desired_state = 'crashed', breaker_state = 'open', breaker_reason = ?1, breaker_tripped_at = ?2 WHERE id = ?3",
+                params![reason, now_iso(), peer_id],
+            )?;
+            let _ = log_event(conn, "peer.crash_loop", peer_id, &reason, None);
+            if peer_id != &ws.config.project.master {
+                let _ = crate::mail::send_mail(
+                    ws,
+                    conn,
+                    crate::mail::SendMailInput {
+                        from_peer: "operator",
+                        to_target: "master",
+                        kind: "alert",
+                        priority: "urgent",
+                        subject: &format!("Crash loop: {peer_id} auto-restart halted"),
+                        body: &reason,
+                        item_id: None,
+                        tier_hint: None,
+                        thread_id: None,
+                        artifact_path: None,
+                        allow_nudge: true,
+                    },
+                );
+            }
+            continue;
+        }
+
+        // Exponential backoff between consecutive restarts
+        let backoff = ws
+            .config
+            .watchdog
+            .base_backoff_secs
+            .saturating_mul(1u64 << (recent_restarts.min(4) as u32));
+        if let Some(last_r) = rec
+            .last_restart_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        {
+            let elapsed = (now - last_r.with_timezone(&chrono::Utc)).num_seconds();
+            if elapsed < backoff as i64 {
+                continue;
+            }
+        }
+
+        // Auto-restart with `--resume` and active account credentials!
+        let mut sessions = SessionsStore::load(&ws.sessions_path);
+        let active_acc_id = crate::accounts::active_account_id(conn, peer_id)?;
+        let active_acc = peer_cfg.find_account(&active_acc_id);
+        let plan = build_launch_plan(ws, peer_id, peer_cfg, active_acc.as_ref(), &mut sessions, false);
+        let shell_cmd = render_shell_command(ws, peer_id, peer_cfg, active_acc.as_ref(), &plan.argv);
+
+        if spawn_or_respawn_peer(ws, &plan, &shell_cmd).is_err() {
+            continue;
+        }
+        sessions.peers.insert(peer_id.clone(), plan.session_id.clone());
+        let _ = sessions.save(&ws.sessions_path);
+
+        let pane_pid = pane_info(&plan.tmux_target).and_then(|(dead, pid)| (!dead).then_some(pid));
+        let now_s = now_iso();
+        let _ = conn.execute(
+            "UPDATE peers SET
+                session_id = ?1,
+                tmux_target = ?2,
+                pane_pid = ?3,
+                status = 'starting',
+                restart_count = restart_count + 1,
+                last_restart_at = ?4,
+                breaker_state = 'closed',
+                breaker_reason = NULL,
+                breaker_tripped_at = NULL,
+                last_seen_at = ?4
+             WHERE id = ?5",
+            params![plan.session_id, plan.tmux_target, pane_pid, now_s, peer_id],
+        );
+
+        let _ = log_event(
+            conn,
+            "peer.auto_restart",
+            peer_id,
+            &format!(
+                "Watchdog auto-restarted {peer_id} after unexpected exit (attempt #{}, resumed={})",
+                recent_restarts + 1,
+                plan.resumed
+            ),
+            Some(&serde_json::json!({
+                "peer_id": peer_id,
+                "attempt": recent_restarts + 1,
+                "account_id": active_acc_id,
+                "resumed": plan.resumed,
+            })),
+        );
+
+        // Send post-start commands & crash-recovery kickoff asynchronously so collector loop never stalls
+        let prompt = build_kickoff_prompt(conn, peer_id, KickoffKind::CrashRecovery);
+        let bg_target = plan.tmux_target.clone();
+        let bg_cli = plan.cli.clone();
+        let bg_post = peer_cfg.post_start_commands.clone();
+        let bg_timeout = ws.config.watchdog.ready_timeout_secs.max(5);
+        thread::spawn(move || {
+            let _ = wait_until_pane_ready(&bg_target, &bg_cli, bg_timeout);
+            for cmd in &bg_post {
+                let _ = send_tmux_line(&bg_target, cmd);
+                thread::sleep(Duration::from_millis(800));
+            }
+            let _ = send_tmux_line(&bg_target, &prompt);
+        });
+
+        if peer_id != &ws.config.project.master {
+            let _ = crate::mail::send_mail(
+                ws,
+                conn,
+                crate::mail::SendMailInput {
+                    from_peer: "operator",
+                    to_target: "master",
+                    kind: "alert",
+                    priority: "high",
+                    subject: &format!("Watchdog auto-restarted {peer_id} after unexpected exit"),
+                    body: &format!(
+                        "Peer `{peer_id}` exited unexpectedly and was automatically relaunched with `--resume` on account `{active_acc_id}` (attempt #{}). A crash-recovery prompt has been sent so it checks running durable jobs and interrupted subagents.",
+                        recent_restarts + 1
+                    ),
+                    item_id: None,
+                    tier_hint: None,
+                    thread_id: None,
+                    artifact_path: None,
+                    allow_nudge: true,
+                },
+            );
+        }
+
+        recovered.push(peer_id.clone());
+    }
+
+    Ok(recovered)
 }
 
 /// Relaunch an already-configured peer pane on its current active account (preserving `--resume`).
@@ -621,6 +1145,7 @@ pub fn stop_peers(
     conn: &Connection,
     peer_filter: Option<&str>,
     kill_session: bool,
+    force_kill: bool,
 ) -> Result<Vec<String>> {
     let ids: Vec<String> = match peer_filter {
         Some(id) => {
@@ -633,17 +1158,21 @@ pub fn stop_peers(
     };
     let mut stopped = Vec::new();
     for id in ids {
+        // Mark desired_state='stopped' FIRST so watchdog never races an intentional stop!
+        conn.execute(
+            "UPDATE peers SET desired_state = 'stopped', status = 'dead', pane_pid = NULL, waiter_pid = NULL WHERE id = ?1",
+            params![id],
+        )?;
         let target = ws.tmux_target_for(&id);
         let (sess, win) = ws.tmux_session_for(&id);
+        if let Some(peer_cfg) = ws.config.peers.get(&id) {
+            terminate_pane_process(peer_cfg, &target, force_kill, false);
+        }
         if kill_session || win.is_none() {
             let _ = tmux_cmd(&["kill-session", "-t", &sess]);
         } else {
             let _ = tmux_cmd(&["kill-window", "-t", &target]);
         }
-        conn.execute(
-            "UPDATE peers SET status = 'dead', pane_pid = NULL, waiter_pid = NULL WHERE id = ?1",
-            params![id],
-        )?;
         log_event(conn, "peer.stop", &id, &format!("Stopped tmux target {target}"), None)?;
         stopped.push(id);
     }
@@ -865,7 +1394,8 @@ pub fn get_peer_record(conn: &Connection, peer_id: &str) -> Result<PeerRecord> {
         "SELECT id, vendor, role, status, breaker_state, breaker_reason, breaker_tripped_at,
                 session_id, tmux_target, pane_pid, waiter_pid, waiter_start_ticks,
                 last_heartbeat_at, last_seen_at, last_nudge_at, nudge_count, active_item_id,
-                active_account_id, note
+                active_account_id, desired_state, schedule_state, schedule_note,
+                restart_count, last_restart_at, note
          FROM peers WHERE id = ?1",
         params![peer_id],
         |r| {
@@ -888,7 +1418,12 @@ pub fn get_peer_record(conn: &Connection, peer_id: &str) -> Result<PeerRecord> {
                 nudge_count: r.get(15)?,
                 active_item_id: r.get(16)?,
                 active_account_id: r.get(17)?,
-                note: r.get(18)?,
+                desired_state: r.get(18)?,
+                schedule_state: r.get(19)?,
+                schedule_note: r.get(20)?,
+                restart_count: r.get(21)?,
+                last_restart_at: r.get(22)?,
+                note: r.get(23)?,
             })
         },
     )
@@ -1037,6 +1572,11 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         cli: peer_cfg.cli.clone(),
         model: peer_cfg.model.clone(),
         active_account_id: rec.active_account_id,
+        desired_state: rec.desired_state,
+        schedule_state: rec.schedule_state,
+        schedule_note: rec.schedule_note,
+        restart_count: rec.restart_count,
+        last_restart_at: rec.last_restart_at,
         tmux_target: target,
         pane_alive,
         pane_pid,

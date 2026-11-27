@@ -20,6 +20,15 @@ max_unacked_depth = 8
 max_unacked_age_secs = 1800
 auto_nudge_on_mail = true
 
+[watchdog]
+# Auto-restart any peer whose tmux pane exits unexpectedly while desired_state == "running"
+# (intentional `peerswarm stop` sets desired_state = "stopped" and is never restarted)
+auto_restart = true
+max_restarts_per_window = 4
+restart_window_secs = 900
+base_backoff_secs = 15
+ready_timeout_secs = 25
+
 [budget]
 # Moderate vendor load only when its LAST available account drops <= 20% remaining
 moderate_below_pct = 20.0

@@ -13,6 +13,8 @@ pub struct Config {
     #[serde(default)]
     pub health: HealthConfig,
     #[serde(default)]
+    pub watchdog: WatchdogConfig,
+    #[serde(default)]
     pub budget: BudgetConfig,
     #[serde(default)]
     pub dashboard: DashboardConfig,
@@ -123,6 +125,50 @@ fn default_max_unacked_depth() -> i64 {
 
 fn default_max_unacked_age_secs() -> i64 {
     1800
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchdogConfig {
+    /// Automatically restart a peer whose tmux pane exits unexpectedly while desired_state == 'running'
+    #[serde(default = "default_true")]
+    pub auto_restart: bool,
+    /// Maximum automatic restarts allowed within `restart_window_secs` before halting crash-looping peer
+    #[serde(default = "default_max_restarts_per_window")]
+    pub max_restarts_per_window: u32,
+    /// Rolling crash-loop detection window in seconds
+    #[serde(default = "default_restart_window_secs")]
+    pub restart_window_secs: u64,
+    /// Base backoff seconds before auto-restarting a crashed peer (doubles on consecutive crashes)
+    #[serde(default = "default_base_backoff_secs")]
+    pub base_backoff_secs: u64,
+    /// Seconds to wait for a newly launched/restarted CLI pane to reach idle before sending kickoff prompt
+    #[serde(default = "default_ready_timeout_secs")]
+    pub ready_timeout_secs: u64,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            auto_restart: true,
+            max_restarts_per_window: default_max_restarts_per_window(),
+            restart_window_secs: default_restart_window_secs(),
+            base_backoff_secs: default_base_backoff_secs(),
+            ready_timeout_secs: default_ready_timeout_secs(),
+        }
+    }
+}
+
+fn default_max_restarts_per_window() -> u32 {
+    4
+}
+fn default_restart_window_secs() -> u64 {
+    900
+}
+fn default_base_backoff_secs() -> u64 {
+    15
+}
+fn default_ready_timeout_secs() -> u64 {
+    25
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,6 +368,11 @@ pub struct PeerConfig {
     /// Monthly subscription cost in USD (used when `accounts` is empty)
     #[serde(default)]
     pub plan_usd: Option<f64>,
+    /// Optional stop/restart signal override ("SIGKILL" or "SIGTERM"; defaults to SIGKILL for claude on restart to avoid marking async subagents cancelled, SIGTERM otherwise)
+    pub stop_signal: Option<String>,
+    /// Optional task-kind affinity boost for `peerswarm schedule` (e.g. ["perf", "duel", "research"])
+    #[serde(default)]
+    pub affinity_kinds: Vec<String>,
     /// Optional multi-account pool (e.g. multiple Claude subscriptions with distinct credential dirs)
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,

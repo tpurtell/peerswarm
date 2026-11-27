@@ -69,12 +69,17 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | Command | Purpose |
 | --- | --- |
 | `peerswarm init` | Create `peerswarm.state/`, SQLite DB, and per-peer git worktrees |
-| `peerswarm launch [--fresh] [--attach]` | Launch coordinators + read-only LAN dashboard in tmux with yolo flags, remote-control, session resume & post-start commands |
-| `peerswarm activate --peer <id>` | Heartbeat + print role, unread mail, owned items, merges, resources, budgets & peer health |
+| `peerswarm launch [--fresh] [--no-activate] [--attach]` | Launch coordinators + watchdog/LAN dashboard in tmux and auto-kickoff `"activate peerswarm"` once each CLI is ready |
+| `peerswarm restart [--peer <id>] [--kill] [--reason ...]` | Cleanly restart one peer or the swarm (e.g. after CLI updates), resuming sessions & prompting subagent/job recovery |
+| `peerswarm stop [--peer <id>] [--kill-session]` | Cleanly stop peer(s) (sets `desired_state=stopped` so watchdog will not auto-restart) |
+| `peerswarm activate --peer <id>` | Heartbeat + print role, unread mail, owned items, merges, running durable jobs, active subagents, resources, budgets & peer health |
 | `peerswarm status` | Live swarm dashboard across peers, budgets/GPUs, milestone, items, merge queue, and resources |
+| `peerswarm schedule --kind <k> --tier <t>` | Auto-scheduling advisor ranking eligible vendors (respects `drain`/`pause`, multi-account pacing, WIP & affinity) |
+| `peerswarm job run/list/logs/stop/wait/adopt/prune` | Restart-proof detached systemd background jobs (local & SSH remote hosts) with log capture & failure alerting |
 | `peerswarm budget [--probe]` | Subscription 5h/7d quotas, weekly pacing, incremental token burn, GPU utilization & Neon scheduling advice |
 | `peerswarm account list/switch/recheck` | Multi-account pool status, bidirectional `--resume` failover, and manual exhaustion recheck |
-| `peerswarm serve [--bind 0.0.0.0] [--port 7788]` | Persistent collector + animated read-only LAN Mission Control dashboard with time-lapse replay & ANSI tmux mirror |
+| `peerswarm peer health/drain/pause/resume/subagents/nudge` | Tmux pane + process-tree spy, drain/pause scheduling control, tracked subagents & circuit breaker |
+| `peerswarm serve [--bind 0.0.0.0] [--port 7788]` | Persistent watchdog + telemetry collector + animated read-only LAN Mission Control dashboard (replay, ANSI mirror, clickable subagent briefs, job logs) |
 | `peerswarm mail send/inbox/read/ack/thread` | Agent mail with health warnings and guarded idle nudging |
 | `peerswarm wait --peer <id>` | Zero-token blocking wake listener (registers waiter PID in SQLite) |
 | `peerswarm milestone ...` / `peerswarm item ...` | Local PM tracking with priority, model tier hints (`fast`/`standard`/`premium`), deps & comments |

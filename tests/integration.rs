@@ -893,7 +893,264 @@ yolo = true
     let screen = tmux::capture_pane(&ws.tmux_target_for("agy"), 50).unwrap();
     assert!(screen.contains("GOT:hello-nudge"), "screen was:\n{screen}");
 
-    tmux::stop_peers(&ws, &conn, None, true).unwrap();
+    tmux::stop_peers(&ws, &conn, None, true, false).unwrap();
+}
+
+#[test]
+fn test_watchdog_auto_recovery_restart_and_intentional_stop() {
+    if !tmux::tmux_available() {
+        eprintln!("skipping watchdog tmux test: tmux unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let sess_name = format!("ps-wdog-{}", std::process::id());
+
+    let fake_cli = root.join("fake-wdog-cli.sh");
+    std::fs::write(
+        &fake_cli,
+        "#!/usr/bin/env bash\nprintf 'BOOT PID=%s\\n>\\n' \"$$\"\nwhile IFS= read -r line; do\n  printf 'RX:%s\\n>\\n' \"$line\"\ndone\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let cfg = format!(
+        r#"
+[project]
+name = "wdogtest"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[tmux]
+layout = "windows"
+session_name = "{sess_name}"
+remain_on_exit = true
+
+[watchdog]
+auto_restart = true
+max_restarts_per_window = 3
+restart_window_secs = 600
+base_backoff_secs = 1
+ready_timeout_secs = 6
+
+[peers.agy]
+cli = "custom"
+vendor = "google"
+executable = "{}"
+model = "fake-neon"
+yolo = true
+"#,
+        fake_cli.display()
+    );
+    std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
+
+    struct TmuxCleanup(String);
+    impl Drop for TmuxCleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("tmux")
+                .args(["kill-session", "-t", &self.0])
+                .output();
+        }
+    }
+    let _cleanup = TmuxCleanup(sess_name);
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // 1. Launch with auto-activate ON -> receives kickoff prompt once idle
+    let plans = tmux::launch_peers(&ws, &conn, None, true, false, true, true).unwrap();
+    assert_eq!(plans.len(), 1);
+    thread::sleep(Duration::from_millis(600));
+    let screen1 = tmux::capture_pane(&ws.tmux_target_for("agy"), 50).unwrap();
+    assert!(screen1.contains("RX:activate peerswarm"), "expected auto-kickoff, got:\n{screen1}");
+
+    // 2. Simulate unexpected crash (kill pane PID directly without `peerswarm stop`)
+    let h1 = tmux::probe_peer_health(&ws, &conn, "agy").unwrap();
+    assert_eq!(h1.desired_state, "running");
+    let pid1 = h1.pane_pid.unwrap();
+    unsafe {
+        libc::kill(pid1 as libc::pid_t, libc::SIGKILL);
+    }
+    thread::sleep(Duration::from_millis(500));
+    let h_dead = tmux::probe_peer_health(&ws, &conn, "agy").unwrap();
+    assert!(!h_dead.pane_alive);
+
+    // 3. Watchdog detects unexpected exit and auto-restarts + sends CrashRecovery kickoff!
+    let recovered = tmux::check_and_recover_crashed_peers(&ws, &conn).unwrap();
+    assert_eq!(recovered, vec!["agy".to_string()]);
+    thread::sleep(Duration::from_millis(2000));
+    let h_rec = tmux::probe_peer_health(&ws, &conn, "agy").unwrap();
+    assert!(h_rec.pane_alive);
+    assert_eq!(h_rec.restart_count, 1);
+    let screen2 = tmux::capture_pane(&ws.tmux_target_for("agy"), 50).unwrap();
+    assert!(
+        screen2.contains("watchdog auto-restarted"),
+        "expected crash-recovery kickoff, got:\n{screen2}"
+    );
+
+    // 4. Managed restart (`peerswarm restart --kill --reason "CLI upgrade"`)
+    let rst = tmux::restart_peers(&ws, &conn, Some("agy"), true, false, true, "CLI upgrade").unwrap();
+    assert_eq!(rst.len(), 1);
+    assert!(rst[0].used_sigkill);
+    assert!(rst[0].recovery_prompt_sent);
+    thread::sleep(Duration::from_millis(500));
+    let screen3 = tmux::capture_pane(&ws.tmux_target_for("agy"), 50).unwrap();
+    assert!(
+        screen3.contains("CLI upgrade"),
+        "expected managed restart recovery prompt, got:\n{screen3}"
+    );
+
+    // 5. Intentional `peerswarm stop` sets desired_state='stopped' -> watchdog MUST NOT restart it!
+    tmux::stop_peers(&ws, &conn, None, true, false).unwrap();
+    let rec_stopped = tmux::get_peer_record(&conn, "agy").unwrap();
+    assert_eq!(rec_stopped.desired_state, "stopped");
+    let recovered_after_stop = tmux::check_and_recover_crashed_peers(&ws, &conn).unwrap();
+    assert!(recovered_after_stop.is_empty());
+}
+
+#[test]
+fn test_drain_pause_resume_and_schedule_advisor() {
+    use peerswarm::{schedule, usage};
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Drain claude -> excluded from new scheduling while staying active for existing work
+    schedule::set_schedule_state(&ws, &conn, "claude", "draining", Some("winding down plan")).unwrap();
+    let adv1 = schedule::recommend_peer(&ws, &conn, "feature", "standard", Some("Add parser"), true).unwrap();
+    let cl1 = adv1.candidates.iter().find(|c| c.peer_id == "claude").unwrap();
+    assert!(!cl1.eligible);
+    assert_eq!(cl1.schedule_state, "draining");
+    assert_ne!(adv1.recommended_peer.as_deref(), Some("claude"));
+
+    // Pause codex too -> only agy remains eligible
+    schedule::set_schedule_state(&ws, &conn, "codex", "paused", Some("CLI update")).unwrap();
+    let adv2 = schedule::recommend_peer(&ws, &conn, "perf", "premium", None, true).unwrap();
+    assert_eq!(adv2.recommended_peer.as_deref(), Some("agy"));
+
+    // Resume all; put claude at 15% (last account -> MODERATE) vs codex at 90% -> codex beats claude on feature
+    schedule::set_schedule_state(&ws, &conn, "claude", "active", None).unwrap();
+    schedule::set_schedule_state(&ws, &conn, "codex", "active", None).unwrap();
+    usage::set_account_quota(&conn, "claude", "default", Some(15.0), None, None).unwrap();
+    usage::set_account_quota(&conn, "codex", "default", Some(90.0), None, None).unwrap();
+    let adv3 = schedule::recommend_peer(&ws, &conn, "feature", "standard", None, true).unwrap();
+    assert_eq!(adv3.recommended_peer.as_deref(), Some("codex"));
+}
+
+#[test]
+fn test_durable_jobs_logs_wait_and_failure_alert() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // 1. Successful detached job
+    let ok_job = jobs::run_job(
+        &ws,
+        &conn,
+        jobs::RunJobArgs {
+            name: "smoke-ok".into(),
+            peer_id: Some("codex".into()),
+            host: None,
+            item_id: None,
+            workdir: Some(root.clone()),
+            locks: vec![],
+            exclusive: false,
+            max_run: None,
+            brief_path: None,
+            notify_master: false,
+            command: vec!["bash".into(), "-lc".into(), "echo HELLO_DURABLE_JOB".into()],
+        },
+    )
+    .unwrap();
+    let (done_ok, timed_out) = jobs::wait_job(&ws, &conn, &ok_job.id.to_string(), 15).unwrap();
+    assert!(!timed_out);
+    assert_eq!(done_ok.status, "succeeded");
+    assert_eq!(done_ok.exit_code, Some(0));
+    let log_txt = jobs::read_job_logs(&ws, &conn, &ok_job.id.to_string(), 50).unwrap();
+    assert!(log_txt.contains("HELLO_DURABLE_JOB"), "log was:\n{log_txt}");
+
+    // 2. Failing detached job automatically alerts owner AND master so GPUs don't sit idle
+    let fail_job = jobs::run_job(
+        &ws,
+        &conn,
+        jobs::RunJobArgs {
+            name: "smoke-fail".into(),
+            peer_id: Some("codex".into()),
+            host: None,
+            item_id: None,
+            workdir: Some(root.clone()),
+            locks: vec![],
+            exclusive: false,
+            max_run: None,
+            brief_path: None,
+            notify_master: true,
+            command: vec!["bash".into(), "-lc".into(), "echo BOOM_FAIL >&2; exit 7".into()],
+        },
+    )
+    .unwrap();
+    let (done_fail, timed_out2) = jobs::wait_job(&ws, &conn, &fail_job.id.to_string(), 15).unwrap();
+    assert!(!timed_out2);
+    assert_eq!(done_fail.status, "failed");
+    assert_eq!(done_fail.exit_code, Some(7));
+
+    let codex_inbox = mail::inbox(&conn, "codex", true, 10).unwrap();
+    assert!(
+        codex_inbox.iter().any(|m| m.kind == "alert" && m.subject.contains("smoke-fail")),
+        "expected failure alert mail to codex, got: {:?}",
+        codex_inbox
+    );
+    let master_inbox = mail::inbox(&conn, "agy", true, 10).unwrap();
+    assert!(
+        master_inbox.iter().any(|m| m.kind == "alert" && m.subject.contains("smoke-fail")),
+        "expected failure alert mail to master agy, got: {:?}",
+        master_inbox
+    );
+}
+
+#[test]
+fn test_subagent_brief_extraction_across_three_vendors() {
+    use peerswarm::usage;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // 1. Claude subagent file + parent Agent tool_use
+    let cl_sub = ws.work_dir.join("agent-a123.jsonl");
+    let cl_sub_line = r#"{"timestamp":"2026-11-28T02:00:00Z","agentId":"a123","type":"user","querySource":"agent:builtin:Explore","message":{"role":"user","content":"Audit CUDA graph prewarm invariants across all families."}}"#;
+    std::fs::write(&cl_sub, format!("{cl_sub_line}\n")).unwrap();
+    usage::tail_claude_jsonl(&conn, "claude", "default", &cl_sub, true).unwrap();
+
+    // 2. Agy invoke_subagent in transcript.jsonl
+    let agy_tr = ws.work_dir.join("agy-sub-tr.jsonl");
+    let agy_line = r#"{"step_index":5,"created_at":"2026-11-28T02:01:00Z","model":"gemini-4-neon-xhigh","input_tokens":5000,"output_tokens":300,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"Kernel Auditor","TypeName":"research","Model":"pro","Prompt":"Inspect NVFP4 W4A4 scale layout on SM120."}}]}"#;
+    std::fs::write(&agy_tr, format!("{agy_line}\n")).unwrap();
+    usage::tail_agy_jsonl(&conn, "agy", "default", &agy_tr, false).unwrap();
+
+    // 3. Codex spawn_agent
+    let cx_tr = ws.work_dir.join("codex-sub.jsonl");
+    let cx_line = r#"{"timestamp":"2026-11-28T02:02:00Z","type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call_99","arguments":"{\"role\":\"worker\",\"nickname\":\"rust-gate\",\"message\":\"Fix cpu-gate test regression in rust workspace.\"}"}}"#;
+    std::fs::write(&cx_tr, format!("{cx_line}\n")).unwrap();
+    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_tr).unwrap();
+
+    let subs = usage::list_subagents(&conn, None, 20).unwrap();
+    assert_eq!(subs.len(), 3, "expected 3 tracked subagents, got {:?}", subs);
+    assert!(subs.iter().any(|s| s.peer_id == "claude" && s.brief.contains("CUDA graph prewarm")));
+    assert!(subs.iter().any(|s| s.peer_id == "agy" && s.name == "Kernel Auditor" && s.brief.contains("NVFP4 W4A4")));
+    assert!(subs.iter().any(|s| s.peer_id == "codex" && s.name == "rust-gate" && s.brief.contains("cpu-gate")));
 }
 
 #[test]
