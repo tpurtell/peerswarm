@@ -1,0 +1,112 @@
+# Example PeerSwarm configuration (place at repository root as `peerswarm.toml`)
+
+[project]
+name = "my-project"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[tmux]
+# "windows" = one tmux session with one window per peer (recommended)
+# "sessions" = one tmux session per peer
+layout = "windows"
+session_name = "peerswarm-my-project"
+remain_on_exit = true
+post_start_delay_ms = 4500
+
+[health]
+nudge_cooldown_secs = 120
+max_unacked_depth = 8
+max_unacked_age_secs = 1800
+auto_nudge_on_mail = true
+
+[github]
+enabled = true
+# repo = "owner/my-project" # optional; inferred from `gh repo view` if omitted
+issue_kinds = ["feature"]
+pr_on_merge = true
+
+[worktrees]
+# Optional shell command run inside each newly created worktree (e.g. local submodule init)
+# post_create_hook = "git submodule update --init --recursive"
+extra_roots = []
+
+[caches]
+subdir = "caches"
+extra_paths = []
+
+# ---------------------------------------------------------------------------
+# Coordinator Peers (each runs its official first-party CLI natively in tmux)
+# ---------------------------------------------------------------------------
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+yolo = true
+remote_control = true
+post_start_commands = []
+# activate_prompt = "activate peerswarm"
+
+[peers.agy.tiers]
+fast = "gemini-4-hydrogen-high"
+standard = "gemini-4-neon-high"
+premium = "gemini-4-carbon-high"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+yolo = true
+remote_control = true
+remote_control_name = "my-project-claude"
+# If your setup prefers slash-command remote control instead of --remote-control,
+# set remote_control = false and add post_start_commands = ["/remote-control"].
+post_start_commands = []
+
+[peers.claude.tiers]
+fast = "sonnet"
+standard = "opus"
+premium = "fable"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+effort = "high"
+yolo = true
+post_start_commands = []
+
+[peers.codex.tiers]
+fast = "gpt-6.2-sol"
+standard = "gpt-6.2-sol"
+premium = "gpt-6.2-astra"
+
+# ---------------------------------------------------------------------------
+# Shared Resources & Build Slots (fair FIFO SQLite leases with backfill)
+# ---------------------------------------------------------------------------
+
+[resources]
+order = ["gpu0", "gpu1", "build"]
+
+[resources.definitions.gpu0]
+capacity = 1
+description = "Primary GPU 0"
+
+[resources.definitions.gpu1]
+capacity = 1
+description = "Secondary GPU 1"
+
+[resources.definitions.build]
+capacity = 4
+description = "Concurrent CPU compile slots"
+
+[resources.pools.gpus]
+members = ["gpu0", "gpu1"]
+fallback = []
+
+# Optional SSH build/worker hosts monitored by `peerswarm disk --remotes` / `gc --remotes`
+# [[remote_hosts]]
+# host = "build-box"
+# role = "build-worker"
+# watch_paths = ["~/Developer/my-project/peerswarm.state"]

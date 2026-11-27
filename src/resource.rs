@@ -1,0 +1,1140 @@
+use crate::config::Workspace;
+use crate::db::log_event;
+use crate::models::{now_epoch, now_iso, ResourceTicket};
+use crate::proc_util::{
+    ancestor_pids, current_pid_and_ticks, is_process_alive, set_nice, signal_process_group,
+};
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const EXIT_WAIT_TIMEOUT: i32 = 75;
+pub const EXIT_NESTED_REFUSED: i32 = 77;
+pub const EXIT_PREFLIGHT_FAILED: i32 = 78;
+pub const EXIT_MAX_RUN_OVERRAN: i32 = 124;
+
+static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn handle_signal(sig: libc::c_int) {
+    RECEIVED_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    RECEIVED_SIGNAL.store(0, Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResourceStatusEntry {
+    pub name: String,
+    pub capacity: usize,
+    pub held_slots: usize,
+    pub description: String,
+    pub holders: Vec<HolderSummary>,
+    pub queued: Vec<QueueSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HolderSummary {
+    pub seq: i64,
+    pub slots: Vec<i64>,
+    pub exclusive: bool,
+    pub is_gate: bool,
+    pub pid: i64,
+    pub owner: String,
+    pub command: String,
+    pub granted_at: Option<String>,
+    pub release_by_epoch: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QueueSummary {
+    pub seq: i64,
+    pub resources: Vec<String>,
+    pub exclusive: bool,
+    pub pid: i64,
+    pub owner: String,
+    pub max_run_secs: Option<i64>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResourceStatusReport {
+    pub reaped: usize,
+    pub resources: Vec<ResourceStatusEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GrantInfo {
+    pub ticket_seq: i64,
+    pub host: Option<String>,
+    pub resources: Vec<String>,
+    pub slots: BTreeMap<String, Vec<i64>>,
+    pub exclusive: bool,
+    pub is_gate: bool,
+    pub pid: i64,
+    pub owner: String,
+    pub backfilled_ahead_of: Option<i64>,
+    pub release_by_epoch: Option<f64>,
+    pub granted_at: String,
+}
+
+#[derive(Debug)]
+pub struct ExecOptions<'a> {
+    pub locks: Vec<String>,
+    pub exclusive: bool,
+    pub wait_secs: u64,
+    pub max_run_secs: Option<u64>,
+    pub stop_grace_secs: u64,
+    pub is_gate: bool,
+    pub preflight: Option<&'a str>,
+    pub preflight_at_grant: bool,
+    pub preflight_timeout_secs: u64,
+    pub owner: &'a str,
+    pub nice: Option<i32>,
+    pub command: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct HoldOptions<'a> {
+    pub locks: Vec<String>,
+    pub pool: Option<&'a str>,
+    pub prefer: Option<&'a str>,
+    pub fallback: Vec<String>,
+    pub probe_ssh: bool,
+    pub exclusive: bool,
+    pub wait_secs: u64,
+    pub max_run_secs: Option<u64>,
+    pub stop_grace_secs: u64,
+    pub is_gate: bool,
+    pub ready_file: Option<&'a Path>,
+    pub container: Option<&'a str>,
+    pub owner: &'a str,
+}
+
+/// Remove tickets and allocations belonging to dead or PID-recycled processes.
+pub fn reap_dead_tickets(conn: &mut Connection) -> Result<usize> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let count = reap_dead_in_tx(&tx)?;
+    tx.commit()?;
+    Ok(count)
+}
+
+fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
+    let live_rows: Vec<(i64, i64, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT seq, pid, pid_start_ticks FROM resource_tickets WHERE state IN ('queued', 'held')",
+        )?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let now = now_iso();
+    let mut reaped = 0usize;
+    for (seq, pid, ticks) in live_rows {
+        if !is_process_alive(pid, ticks) {
+            tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
+            tx.execute(
+                "UPDATE resource_tickets SET state = 'released', released_at = ?1 WHERE seq = ?2",
+                params![now, seq],
+            )?;
+            reaped += 1;
+        }
+    }
+    Ok(reaped)
+}
+
+pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<ResourceStatusReport> {
+    let reaped = reap_dead_tickets(conn)?;
+
+    let active_tickets = load_active_tickets(conn)?;
+    let allocs = load_allocations(conn)?;
+
+    let mut names: Vec<String> = ws.config.resources.order.clone();
+    for k in ws.config.resources.definitions.keys() {
+        if !names.contains(k) {
+            names.push(k.clone());
+        }
+    }
+    for t in &active_tickets {
+        for r in &t.resources {
+            if !names.contains(r) {
+                names.push(r.clone());
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    for name in names {
+        let cap = ws.resource_capacity(&name);
+        let desc = ws
+            .config
+            .resources
+            .definitions
+            .get(&name)
+            .map(|d| d.description.clone())
+            .unwrap_or_default();
+
+        let mut holders = Vec::new();
+        let mut queued = Vec::new();
+        let mut held_slots = 0usize;
+
+        for t in &active_tickets {
+            if !t.resources.contains(&name) {
+                continue;
+            }
+            if t.state == "held" {
+                let slots: Vec<i64> = allocs
+                    .get(&t.seq)
+                    .and_then(|m| m.get(&name))
+                    .cloned()
+                    .unwrap_or_default();
+                held_slots += slots.len();
+                holders.push(HolderSummary {
+                    seq: t.seq,
+                    slots,
+                    exclusive: t.exclusive,
+                    is_gate: t.is_gate,
+                    pid: t.pid,
+                    owner: t.owner.clone(),
+                    command: t.command.clone(),
+                    granted_at: t.granted_at.clone(),
+                    release_by_epoch: t.release_by_epoch,
+                });
+            } else if t.state == "queued" {
+                queued.push(QueueSummary {
+                    seq: t.seq,
+                    resources: t.resources.clone(),
+                    exclusive: t.exclusive,
+                    pid: t.pid,
+                    owner: t.owner.clone(),
+                    max_run_secs: t.max_run_secs,
+                    created_at: t.created_at.clone(),
+                });
+            }
+        }
+
+        entries.push(ResourceStatusEntry {
+            name,
+            capacity: cap,
+            held_slots,
+            description: desc,
+            holders,
+            queued,
+        });
+    }
+
+    Ok(ResourceStatusReport { reaped, resources: entries })
+}
+
+pub fn pick_from_pool(
+    ws: &Workspace,
+    conn: &mut Connection,
+    pool_name: &str,
+    prefer: Option<&str>,
+    extra_fallback: &[String],
+    probe_ssh: bool,
+) -> Result<String> {
+    let _ = reap_dead_tickets(conn)?;
+    let pool = ws
+        .config
+        .resources
+        .pools
+        .get(pool_name)
+        .ok_or_else(|| anyhow::anyhow!("unknown resource pool '{}'", pool_name))?;
+
+    let active = load_active_tickets(conn)?;
+    let allocs = load_allocations(conn)?;
+
+    let held_count = |res: &str| -> usize {
+        active
+            .iter()
+            .filter(|t| t.state == "held")
+            .filter_map(|t| allocs.get(&t.seq).and_then(|m| m.get(res)))
+            .map(Vec::len)
+            .sum()
+    };
+
+    let mut candidates: Vec<(usize, bool, usize, String)> = Vec::new();
+    for (idx, member) in pool.members.iter().enumerate() {
+        if probe_ssh {
+            let host = ws
+                .config
+                .resources
+                .definitions
+                .get(member)
+                .and_then(|d| d.ssh_host.as_deref())
+                .unwrap_or(member.as_str());
+            if !ssh_host_reachable(host) {
+                continue;
+            }
+        }
+        let held = held_count(member);
+        let cap = ws.resource_capacity(member);
+        if held < cap {
+            candidates.push((held, prefer != Some(member.as_str()), idx, member.clone()));
+        }
+    }
+    if !candidates.is_empty() {
+        candidates.sort();
+        return Ok(candidates[0].3.clone());
+    }
+
+    // Try fallbacks that are completely free
+    let fallbacks: Vec<String> = if !extra_fallback.is_empty() {
+        extra_fallback.to_vec()
+    } else {
+        pool.fallback.clone()
+    };
+    for fb in &fallbacks {
+        let held = held_count(fb);
+        let cap = ws.resource_capacity(fb);
+        if held < cap {
+            if probe_ssh {
+                let host = ws
+                    .config
+                    .resources
+                    .definitions
+                    .get(fb)
+                    .and_then(|d| d.ssh_host.as_deref())
+                    .unwrap_or(fb.as_str());
+                if !ssh_host_reachable(host) {
+                    continue;
+                }
+            }
+            return Ok(fb.clone());
+        }
+    }
+
+    // If all pool members are currently full, return the least-loaded reachable primary member so caller can queue on it
+    if let Some(first) = pool.members.first() {
+        let mut all_members: Vec<(usize, bool, usize, String)> = pool
+            .members
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (held_count(m), prefer != Some(m.as_str()), i, m.clone()))
+            .collect();
+        all_members.sort();
+        return Ok(all_members.first().map(|x| x.3.clone()).unwrap_or_else(|| first.clone()));
+    }
+    bail!("resource pool '{}' has no usable members", pool_name);
+}
+
+fn ssh_host_reachable(host: &str) -> bool {
+    Command::new("ssh")
+        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "true"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn run_preflight(cmd: &str, timeout_secs: u64) -> Result<()> {
+    let mut child = Command::new("bash")
+        .args(["-lc", cmd])
+        .spawn()
+        .with_context(|| format!("failed spawning preflight '{}'", cmd))?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            bail!("preflight exited with {}", status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("preflight timed out after {}s", timeout_secs);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+enum NestCheck {
+    Clean,
+    InsideGate(i64),
+    Refused(String),
+}
+
+fn check_nesting_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    requested: &[String],
+) -> Result<NestCheck> {
+    let my_pid = std::process::id() as i64;
+    let ancestors: HashSet<(i64, i64)> = ancestor_pids(my_pid).into_iter().collect();
+
+    let held_tickets = load_tickets_by_state_in_tx(tx, "held")?;
+    let mut enclosing_gate: Option<i64> = None;
+
+    for t in &held_tickets {
+        if !ancestors.contains(&(t.pid, t.pid_start_ticks)) {
+            continue;
+        }
+        if !t.is_gate {
+            let bf_note = t
+                .backfilled_ahead_of
+                .map(|b| format!(" (backfilled ahead of ticket #{b})"))
+                .unwrap_or_default();
+            return Ok(NestCheck::Refused(format!(
+                "refusing nested lock acquisition for {:?}: ancestor PID {} already holds non-gate ticket #{} on {:?}{bf_note}; request all needed locks in the outer call",
+                requested, t.pid, t.seq, t.resources
+            )));
+        }
+        // Enclosing gate: every requested resource must be declared by the enclosing gate
+        for req in requested {
+            if !t.resources.contains(req) {
+                return Ok(NestCheck::Refused(format!(
+                    "refusing nested lock '{}' inside enclosing gate ticket #{} which only declares {:?}",
+                    req, t.seq, t.resources
+                )));
+            }
+        }
+        enclosing_gate = Some(t.seq);
+    }
+
+    Ok(match enclosing_gate {
+        Some(seq) => NestCheck::InsideGate(seq),
+        None => NestCheck::Clean,
+    })
+}
+
+/// Acquire resources via fair FIFO SQLite queue with optional bounded backfill.
+pub fn acquire_ticket(
+    ws: &Workspace,
+    conn: &mut Connection,
+    locks: &[String],
+    exclusive: bool,
+    is_gate: bool,
+    wait_secs: u64,
+    max_run_secs: Option<u64>,
+    stop_grace_secs: u64,
+    owner: &str,
+    command_label: &str,
+) -> Result<std::result::Result<GrantInfo, i32>> {
+    let canonical = ws.canonicalize_resources(locks)?;
+    let (pid, ticks) = current_pid_and_ticks();
+
+    // Enqueue atomically after checking nesting
+    let (seq, enclosing_gate_seq) = {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        reap_dead_in_tx(&tx)?;
+        let gate_seq = match check_nesting_in_tx(&tx, &canonical)? {
+            NestCheck::Clean => None,
+            NestCheck::InsideGate(g) => Some(g),
+            NestCheck::Refused(msg) => {
+                eprintln!("peerswarm resource: {msg}");
+                return Ok(Err(EXIT_NESTED_REFUSED));
+            }
+        };
+        let res_json = serde_json::to_string(&canonical)?;
+        tx.execute(
+            "INSERT INTO resource_tickets (
+                resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, max_run_secs, stop_grace_secs, enclosing_gate_seq, created_at
+            ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                res_json,
+                if exclusive { 1 } else { 0 },
+                if is_gate { 1 } else { 0 },
+                pid,
+                ticks,
+                owner,
+                command_label,
+                max_run_secs.map(|v| v as i64),
+                stop_grace_secs as i64,
+                gate_seq,
+                now_iso()
+            ],
+        )?;
+        let seq = tx.last_insert_rowid();
+        tx.commit()?;
+        (seq, gate_seq)
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    let gate_ancestors: HashSet<i64> = std::env::var("PEERSWARM_GATE_TICKETS")
+        .or_else(|_| std::env::var("CUTEAFD_HW_GATE_TICKETS"))
+        .unwrap_or_default()
+        .split(':')
+        .filter_map(|s| s.parse::<i64>().ok())
+        .chain(enclosing_gate_seq)
+        .collect();
+
+    loop {
+        let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+        if sig != 0 {
+            let _ = release_ticket(conn, seq);
+            return Ok(Err(128 + sig));
+        }
+
+        let attempt = try_grant_ticket(
+            ws,
+            conn,
+            seq,
+            &canonical,
+            exclusive,
+            is_gate,
+            max_run_secs,
+            stop_grace_secs,
+            &gate_ancestors,
+            enclosing_gate_seq,
+        )?;
+        if let Some(grant) = attempt {
+            return Ok(Ok(grant));
+        }
+
+        if Instant::now() >= deadline {
+            let _ = release_ticket(conn, seq);
+            eprintln!(
+                "peerswarm resource: timed out after {}s waiting for {:?}",
+                wait_secs, canonical
+            );
+            return Ok(Err(EXIT_WAIT_TIMEOUT));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_grant_ticket(
+    ws: &Workspace,
+    conn: &mut Connection,
+    seq: i64,
+    canonical: &[String],
+    exclusive: bool,
+    is_gate: bool,
+    max_run_secs: Option<u64>,
+    stop_grace_secs: u64,
+    gate_ancestors: &HashSet<i64>,
+    enclosing_gate_seq: Option<i64>,
+) -> Result<Option<GrantInfo>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    reap_dead_in_tx(&tx)?;
+
+    // Inside an enclosing gate, the gate already holds our turn on the declared resources!
+    if enclosing_gate_seq.is_some() {
+        let granted_at = now_iso();
+        let release_by = max_run_secs.map(|m| now_epoch() + m as f64 + stop_grace_secs as f64 + 5.0);
+        tx.execute(
+            "UPDATE resource_tickets SET state = 'held', granted_at = ?1, release_by_epoch = ?2 WHERE seq = ?3",
+            params![granted_at, release_by, seq],
+        )?;
+        tx.commit()?;
+        return Ok(Some(GrantInfo {
+            ticket_seq: seq,
+            host: canonical.first().cloned(),
+            resources: canonical.to_vec(),
+            slots: BTreeMap::new(),
+            exclusive,
+            is_gate,
+            pid: std::process::id() as i64,
+            owner: String::new(),
+            backfilled_ahead_of: None,
+            release_by_epoch: release_by,
+            granted_at,
+        }));
+    }
+
+    let held = load_tickets_by_state_in_tx(&tx, "held")?;
+    let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
+    let allocs = load_allocations_in_tx(&tx)?;
+
+    // 1. Check whether slots are physically available for every requested resource right now.
+    let mut chosen_slots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for res in canonical {
+        let cap = ws.resource_capacity(res) as i64;
+        let used: HashSet<i64> = allocs
+            .values()
+            .filter_map(|m| m.get(res))
+            .flatten()
+            .copied()
+            .collect();
+        if exclusive {
+            if !used.is_empty() {
+                tx.commit()?;
+                return Ok(None);
+            }
+            chosen_slots.insert(res.clone(), (0..cap).collect());
+        } else {
+            let free = (0..cap).find(|s| !used.contains(s));
+            match free {
+                Some(slot) => {
+                    chosen_slots.insert(res.clone(), vec![slot]);
+                }
+                None => {
+                    tx.commit()?;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    // 2. Check older overlapping queued tickets (FIFO + bounded backfill).
+    let older_overlapping: Vec<&ResourceTicket> = queued
+        .iter()
+        .filter(|t| {
+            t.seq < seq
+                && !gate_ancestors.contains(&t.seq)
+                && t.resources.iter().any(|r| canonical.contains(r))
+        })
+        .collect();
+
+    let now_ep = now_epoch();
+    let hard_margin = stop_grace_secs as f64 + 5.0;
+    let release_by = max_run_secs.map(|m| now_ep + m as f64 + hard_margin);
+    let mut backfilled_ahead_of: Option<i64> = None;
+
+    if !older_overlapping.is_empty() {
+        // Only bounded, non-gate requests may backfill ahead of older tickets.
+        let Some(my_rel) = release_by else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if is_gate {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        // Compute blocking deadline W(T) in ticket order for all older queued tickets
+        let w_map = compute_blocking_deadlines(ws, &held, &queued, &allocs, seq, now_ep);
+        for older in &older_overlapping {
+            match w_map.get(&older.seq).copied().flatten() {
+                Some(deadline) if my_rel <= deadline => {}
+                _ => {
+                    tx.commit()?;
+                    return Ok(None);
+                }
+            }
+        }
+        backfilled_ahead_of = Some(older_overlapping[0].seq);
+    }
+
+    // 3. Grant atomically!
+    let granted_at = now_iso();
+    for (res, slots) in &chosen_slots {
+        for slot in slots {
+            tx.execute(
+                "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, ?2, ?3)",
+                params![seq, res, slot],
+            )?;
+        }
+    }
+    tx.execute(
+        "UPDATE resource_tickets SET
+            state = 'held',
+            granted_at = ?1,
+            release_by_epoch = ?2,
+            backfilled_ahead_of = ?3
+         WHERE seq = ?4",
+        params![granted_at, release_by, backfilled_ahead_of, seq],
+    )?;
+    let owner: String = tx.query_row(
+        "SELECT owner FROM resource_tickets WHERE seq = ?1",
+        params![seq],
+        |r| r.get(0),
+    )?;
+    tx.commit()?;
+
+    Ok(Some(GrantInfo {
+        ticket_seq: seq,
+        host: canonical.first().cloned(),
+        resources: canonical.to_vec(),
+        slots: chosen_slots,
+        exclusive,
+        is_gate,
+        pid: std::process::id() as i64,
+        owner,
+        backfilled_ahead_of,
+        release_by_epoch: release_by,
+        granted_at,
+    }))
+}
+
+/// Compute W(T), the earliest time an older queued ticket T could possibly start,
+/// preserving the strict no-delay guarantee for bounded backfill.
+fn compute_blocking_deadlines(
+    ws: &Workspace,
+    held: &[ResourceTicket],
+    queued: &[ResourceTicket],
+    allocs: &HashMap<i64, HashMap<String, Vec<i64>>>,
+    before_seq: i64,
+    now_ep: f64,
+) -> HashMap<i64, Option<f64>> {
+    let mut w: HashMap<i64, Option<f64>> = HashMap::new();
+    let mut older_queued: Vec<&ResourceTicket> = queued.iter().filter(|t| t.seq < before_seq).collect();
+    older_queued.sort_by_key(|t| t.seq);
+
+    for t in &older_queued {
+        // Check if any of T's required resources lack free capacity because of held leases
+        let mut blocker_deadlines: Vec<Option<f64>> = Vec::new();
+        for res in &t.resources {
+            let cap = ws.resource_capacity(res);
+            let used_count: usize = allocs
+                .values()
+                .filter_map(|m| m.get(res))
+                .map(Vec::len)
+                .sum();
+            let needs_wait = if t.exclusive { used_count > 0 } else { used_count >= cap };
+            if needs_wait {
+                for h in held {
+                    if h.resources.contains(res) {
+                        blocker_deadlines.push(h.release_by_epoch);
+                    }
+                }
+            }
+        }
+        if !blocker_deadlines.is_empty() {
+            // If any blocker is unbounded (None), T may wake any moment -> None (no backfill past T)
+            if blocker_deadlines.iter().any(Option::is_none) {
+                w.insert(t.seq, None);
+            } else {
+                let earliest = blocker_deadlines
+                    .into_iter()
+                    .flatten()
+                    .fold(f64::INFINITY, f64::min);
+                w.insert(t.seq, Some(earliest));
+            }
+            continue;
+        }
+
+        // All T's resources are physically free; check older queued tickets blocking T
+        let mut prev_blockers = Vec::new();
+        for prev in &older_queued {
+            if prev.seq >= t.seq {
+                break;
+            }
+            if prev.resources.iter().any(|r| t.resources.contains(r)) {
+                prev_blockers.push(w.get(&prev.seq).copied().flatten());
+            }
+        }
+        if prev_blockers.is_empty() {
+            // T could start right now
+            w.insert(t.seq, Some(now_ep));
+        } else if prev_blockers.iter().any(Option::is_none) {
+            w.insert(t.seq, None);
+        } else {
+            let earliest = prev_blockers
+                .into_iter()
+                .flatten()
+                .fold(f64::INFINITY, f64::min);
+            w.insert(t.seq, Some(earliest));
+        }
+    }
+    w
+}
+
+pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
+    tx.execute(
+        "UPDATE resource_tickets SET state = 'released', released_at = ?1 WHERE seq = ?2 AND state != 'released'",
+        params![now_iso(), seq],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Full execution wrapper: preflight -> acquire FIFO/backfill locks -> run CMD in its own process group
+/// -> forward SIGTERM/SIGINT/SIGHUP with teardown grace -> enforce --max-run -> release locks.
+pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<'_>) -> Result<i32> {
+    if opts.command.is_empty() {
+        bail!("no command specified after `--`");
+    }
+    install_signal_handlers();
+
+    // Pre-enqueue preflight
+    if let Some(pf) = opts.preflight {
+        if !opts.preflight_at_grant {
+            if let Err(err) = run_preflight(pf, opts.preflight_timeout_secs) {
+                eprintln!("peerswarm resource: preflight failed before enqueue: {err}");
+                return Ok(EXIT_PREFLIGHT_FAILED);
+            }
+        }
+    }
+
+    let cmd_label = opts.command.join(" ");
+    let grant = match acquire_ticket(
+        ws,
+        conn,
+        &opts.locks,
+        opts.exclusive,
+        opts.is_gate,
+        opts.wait_secs,
+        opts.max_run_secs,
+        opts.stop_grace_secs,
+        opts.owner,
+        &cmd_label,
+    )? {
+        Ok(g) => g,
+        Err(code) => return Ok(code),
+    };
+
+    let seq = grant.ticket_seq;
+    let grant_instant = Instant::now();
+
+    // Post-grant preflight while holding locks
+    if let Some(pf) = opts.preflight {
+        if let Err(err) = run_preflight(pf, opts.preflight_timeout_secs) {
+            eprintln!("peerswarm resource: at-grant preflight failed: {err}");
+            let _ = release_ticket(conn, seq);
+            return Ok(EXIT_PREFLIGHT_FAILED);
+        }
+    }
+
+    // Build environment for child
+    let held_csv = merge_held_env("PEERSWARM_LOCKS_HELD", &grant.resources);
+    let gate_env = if opts.is_gate {
+        let existing = std::env::var("PEERSWARM_GATE_TICKETS").unwrap_or_default();
+        if existing.is_empty() {
+            seq.to_string()
+        } else {
+            format!("{existing}:{seq}")
+        }
+    } else {
+        std::env::var("PEERSWARM_GATE_TICKETS").unwrap_or_default()
+    };
+
+    let mut cmd = Command::new(&opts.command[0]);
+    cmd.args(&opts.command[1..]);
+    cmd.env("PEERSWARM_LOCKS_HELD", &held_csv);
+    cmd.env("PEERSWARM_RESOURCE_TICKET", seq.to_string());
+    if !gate_env.is_empty() {
+        cmd.env("PEERSWARM_GATE_TICKETS", &gate_env);
+    }
+    if let Some(prefix) = &ws.config.resources.compat_env_prefix {
+        let compat_held = merge_held_env(&format!("{prefix}_LOCKS_HELD"), &grant.resources);
+        cmd.env(format!("{prefix}_LOCKS_HELD"), &compat_held);
+        if !gate_env.is_empty() {
+            cmd.env(format!("{prefix}_GATE_TICKETS"), &gate_env);
+        }
+    }
+    let nice_val = opts.nice;
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::setpgid(0, 0);
+            if let Some(n) = nice_val {
+                set_nice(n);
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = release_ticket(conn, seq);
+            return Err(err).with_context(|| format!("failed spawning '{}'", opts.command[0]));
+        }
+    };
+
+    let exit_code = supervise_child(
+        &mut child,
+        opts.max_run_secs,
+        grant_instant,
+        opts.stop_grace_secs,
+    )?;
+
+    let _ = release_ticket(conn, seq);
+    Ok(exit_code)
+}
+
+fn supervise_child(
+    child: &mut Child,
+    max_run_secs: Option<u64>,
+    grant_instant: Instant,
+    stop_grace_secs: u64,
+) -> Result<i32> {
+    let pgid = child.id() as i32;
+    let mut stopping_since: Option<Instant> = None;
+    let mut stop_reason_sig: Option<i32> = None;
+    let mut overran = false;
+
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if overran {
+                return Ok(EXIT_MAX_RUN_OVERRAN);
+            }
+            if let Some(sig) = stop_reason_sig {
+                return Ok(128 + sig);
+            }
+            return Ok(status.code().unwrap_or(1));
+        }
+
+        if stopping_since.is_none() {
+            let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+            if sig != 0 {
+                stop_reason_sig = Some(sig);
+                stopping_since = Some(Instant::now());
+                signal_process_group(pgid, sig);
+            } else if let Some(max_s) = max_run_secs {
+                if grant_instant.elapsed() >= Duration::from_secs(max_s) {
+                    overran = true;
+                    stopping_since = Some(Instant::now());
+                    eprintln!(
+                        "peerswarm resource: --max-run {}s exceeded; sending SIGTERM to process group {}",
+                        max_s, pgid
+                    );
+                    signal_process_group(pgid, libc::SIGTERM);
+                }
+            }
+        } else if let Some(started) = stopping_since {
+            if started.elapsed() >= Duration::from_secs(stop_grace_secs) {
+                eprintln!(
+                    "peerswarm resource: stop grace {}s elapsed; sending SIGKILL to process group {}",
+                    stop_grace_secs, pgid
+                );
+                signal_process_group(pgid, libc::SIGKILL);
+                let _ = child.wait();
+                if overran {
+                    return Ok(EXIT_MAX_RUN_OVERRAN);
+                }
+                return Ok(stop_reason_sig.map(|s| 128 + s).unwrap_or(137));
+            }
+        }
+
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Daemon lease holder (replaces `build-resource.py` long-lived leases and Python `with` locks).
+pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) -> Result<i32> {
+    install_signal_handlers();
+
+    let resolved_locks = if let Some(pool) = opts.pool {
+        let picked = pick_from_pool(ws, conn, pool, opts.prefer, &opts.fallback, opts.probe_ssh)?;
+        vec![picked]
+    } else {
+        opts.locks
+    };
+
+    let grant = match acquire_ticket(
+        ws,
+        conn,
+        &resolved_locks,
+        opts.exclusive,
+        opts.is_gate,
+        opts.wait_secs,
+        opts.max_run_secs,
+        opts.stop_grace_secs,
+        opts.owner,
+        "peerswarm resource hold",
+    )? {
+        Ok(g) => g,
+        Err(code) => return Ok(code),
+    };
+
+    if let Some(ready) = opts.ready_file {
+        if let Some(parent) = ready.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = ready.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(&grant)?)?;
+        std::fs::rename(&tmp, ready)?;
+    }
+
+    let grant_instant = Instant::now();
+    let initial_ppid = unsafe { libc::getppid() };
+    let mut exit_code = 0;
+
+    loop {
+        let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+        if sig != 0 {
+            exit_code = 128 + sig;
+            break;
+        }
+        if initial_ppid > 1 && unsafe { libc::getppid() } != initial_ppid {
+            // Parent exited without signalling us; clean up automatically
+            break;
+        }
+        if let Some(max_s) = opts.max_run_secs {
+            if grant_instant.elapsed() >= Duration::from_secs(max_s) {
+                exit_code = EXIT_MAX_RUN_OVERRAN;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    // Stop optional owned container before releasing lease!
+    if let Some(container) = opts.container {
+        let ssh_host = grant
+            .resources
+            .first()
+            .and_then(|r| ws.config.resources.definitions.get(r))
+            .and_then(|d| d.ssh_host.as_deref());
+        stop_container_best_effort(container, ssh_host);
+    }
+
+    let _ = release_ticket(conn, grant.ticket_seq);
+    Ok(exit_code)
+}
+
+fn stop_container_best_effort(container: &str, ssh_host: Option<&str>) {
+    if let Some(host) = ssh_host {
+        let _ = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                host,
+                "docker",
+                "rm",
+                "-f",
+                container,
+            ])
+            .output();
+    } else {
+        let _ = Command::new("docker")
+            .args(["rm", "-f", container])
+            .output();
+    }
+}
+
+pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row: Option<(String, i64, i64)> = tx
+        .query_row(
+            "SELECT state, pid, pid_start_ticks FROM resource_tickets WHERE seq = ?1",
+            params![seq],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((state, pid, ticks)) = row else {
+        bail!("resource ticket #{seq} not found");
+    };
+    if state == "released" {
+        tx.commit()?;
+        return Ok(());
+    }
+    if is_process_alive(pid, ticks) && !force {
+        bail!(
+            "ticket #{seq} is still owned by live PID {pid}; pass --force to forcibly release"
+        );
+    }
+    tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
+    tx.execute(
+        "UPDATE resource_tickets SET state = 'released', released_at = ?1 WHERE seq = ?2",
+        params![now_iso(), seq],
+    )?;
+    log_event(
+        &tx,
+        "resource.release",
+        "operator",
+        &format!("Manually released resource ticket #{seq}"),
+        None,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn merge_held_env(var: &str, added: &[String]) -> String {
+    let mut list: Vec<String> = std::env::var(var)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for a in added {
+        if !list.contains(a) {
+            list.push(a.clone());
+        }
+    }
+    list.join(",")
+}
+
+fn load_active_tickets(conn: &Connection) -> Result<Vec<ResourceTicket>> {
+    let mut stmt = conn.prepare(
+        "SELECT seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, max_run_secs, stop_grace_secs, release_by_epoch,
+                backfilled_ahead_of, enclosing_gate_seq, created_at, granted_at, released_at
+         FROM resource_tickets WHERE state IN ('queued', 'held') ORDER BY seq ASC",
+    )?;
+    let mut out = Vec::new();
+    for r in stmt.query_map([], map_ticket)? {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn load_tickets_by_state_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    state: &str,
+) -> Result<Vec<ResourceTicket>> {
+    let mut stmt = tx.prepare(
+        "SELECT seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, max_run_secs, stop_grace_secs, release_by_epoch,
+                backfilled_ahead_of, enclosing_gate_seq, created_at, granted_at, released_at
+         FROM resource_tickets WHERE state = ?1 ORDER BY seq ASC",
+    )?;
+    let mut out = Vec::new();
+    for r in stmt.query_map(params![state], map_ticket)? {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn load_allocations(conn: &Connection) -> Result<HashMap<i64, HashMap<String, Vec<i64>>>> {
+    let mut stmt = conn.prepare(
+        "SELECT ticket_seq, resource, slot_index FROM resource_allocations ORDER BY resource, slot_index",
+    )?;
+    let mut out: HashMap<i64, HashMap<String, Vec<i64>>> = HashMap::new();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))? {
+        let (seq, res, slot) = row?;
+        out.entry(seq).or_default().entry(res).or_default().push(slot);
+    }
+    Ok(out)
+}
+
+fn load_allocations_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<HashMap<i64, HashMap<String, Vec<i64>>>> {
+    let mut stmt = tx.prepare(
+        "SELECT ticket_seq, resource, slot_index FROM resource_allocations ORDER BY resource, slot_index",
+    )?;
+    let mut out: HashMap<i64, HashMap<String, Vec<i64>>> = HashMap::new();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))? {
+        let (seq, res, slot) = row?;
+        out.entry(seq).or_default().entry(res).or_default().push(slot);
+    }
+    Ok(out)
+}
+
+fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceTicket> {
+    let res_json: String = r.get(1)?;
+    let resources: Vec<String> = serde_json::from_str(&res_json).unwrap_or_default();
+    Ok(ResourceTicket {
+        seq: r.get(0)?,
+        resources,
+        exclusive: r.get::<_, i64>(2)? != 0,
+        is_gate: r.get::<_, i64>(3)? != 0,
+        state: r.get(4)?,
+        pid: r.get(5)?,
+        pid_start_ticks: r.get(6)?,
+        owner: r.get(7)?,
+        command: r.get(8)?,
+        max_run_secs: r.get(9)?,
+        stop_grace_secs: r.get(10)?,
+        release_by_epoch: r.get(11)?,
+        backfilled_ahead_of: r.get(12)?,
+        enclosing_gate_seq: r.get(13)?,
+        created_at: r.get(14)?,
+        granted_at: r.get(15)?,
+        released_at: r.get(16)?,
+    })
+}

@@ -1,0 +1,426 @@
+use crate::config::Workspace;
+use crate::db::log_event;
+use crate::models::{now_iso, MailMessage};
+use crate::proc_util::current_pid_and_ticks;
+use crate::tmux::{maybe_nudge_peer, probe_peer_health, NudgeOutcome};
+use anyhow::{bail, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub const VALID_MAIL_KINDS: &[&str] = &[
+    "request", "assign", "status", "proposal", "review", "decision", "blocker", "alert", "reply",
+];
+pub const VALID_MAIL_PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];
+
+#[derive(Debug, Clone)]
+pub struct SendMailInput<'a> {
+    pub from_peer: &'a str,
+    pub to_target: &'a str,
+    pub kind: &'a str,
+    pub priority: &'a str,
+    pub subject: &'a str,
+    pub body: &'a str,
+    pub item_id: Option<i64>,
+    pub tier_hint: Option<&'a str>,
+    pub thread_id: Option<&'a str>,
+    pub artifact_path: Option<&'a str>,
+    pub allow_nudge: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SendMailResult {
+    pub messages: Vec<MailMessage>,
+    pub warnings: Vec<String>,
+    pub nudges: Vec<NudgeOutcome>,
+}
+
+pub fn send_mail(ws: &Workspace, conn: &Connection, input: SendMailInput<'_>) -> Result<SendMailResult> {
+    if !VALID_MAIL_KINDS.contains(&input.kind) {
+        bail!(
+            "invalid mail kind '{}' (expected one of: {})",
+            input.kind,
+            VALID_MAIL_KINDS.join(", ")
+        );
+    }
+    if !VALID_MAIL_PRIORITIES.contains(&input.priority) {
+        bail!(
+            "invalid mail priority '{}' (expected one of: {})",
+            input.priority,
+            VALID_MAIL_PRIORITIES.join(", ")
+        );
+    }
+
+    let recipients: Vec<String> = match input.to_target {
+        "all" => ws
+            .config
+            .peers
+            .keys()
+            .filter(|k| k.as_str() != input.from_peer)
+            .cloned()
+            .collect(),
+        "master" => vec![ws.config.project.master.clone()],
+        other => {
+            if !ws.config.peers.contains_key(other) && other != "operator" {
+                bail!(
+                    "unknown recipient '{}' (configured peers: {})",
+                    other,
+                    ws.config.peers.keys().cloned().collect::<Vec<_>>().join(", ")
+                );
+            }
+            vec![other.to_string()]
+        }
+    };
+
+    if recipients.is_empty() {
+        bail!("no recipients resolved for '{}'", input.to_target);
+    }
+
+    let thread_id = input
+        .thread_id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("thr-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+    let now = now_iso();
+
+    let mut messages = Vec::new();
+    let mut warnings = Vec::new();
+    let mut nudges = Vec::new();
+
+    for recipient in &recipients {
+        if ws.config.peers.contains_key(recipient) {
+            if let Ok(health) = probe_peer_health(ws, conn, recipient) {
+                if health.status == "quota_exhausted" {
+                    warnings.push(format!(
+                        "WARNING: recipient '{}' appears QUOTA/AUTH EXHAUSTED ({}). Message queued in SQLite; avoid hammering or route work to another peer.",
+                        recipient,
+                        health.diagnostic.unwrap_or_default()
+                    ));
+                } else if health.breaker_state == "open" {
+                    warnings.push(format!(
+                        "WARNING: recipient '{}' circuit breaker is OPEN ({}). Message stored in SQLite; auto-nudge suppressed.",
+                        recipient,
+                        health.breaker_reason.unwrap_or_default()
+                    ));
+                } else if health.unacked_count >= ws.config.health.max_unacked_depth - 2 {
+                    warnings.push(format!(
+                        "NOTE: recipient '{}' already has {} unacked messages (threshold {}).",
+                        recipient, health.unacked_count, ws.config.health.max_unacked_depth
+                    ));
+                }
+            }
+        }
+
+        conn.execute(
+            "INSERT INTO messages (
+                thread_id, from_peer, to_peer, kind, priority, subject, body,
+                item_id, tier_hint, artifact_path, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                thread_id,
+                input.from_peer,
+                recipient,
+                input.kind,
+                input.priority,
+                input.subject,
+                input.body,
+                input.item_id,
+                input.tier_hint,
+                input.artifact_path,
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        messages.push(get_message(conn, id)?);
+
+        if input.allow_nudge
+            && ws.config.health.auto_nudge_on_mail
+            && ws.config.peers.contains_key(recipient)
+        {
+            if let Ok(outcome) = maybe_nudge_peer(ws, conn, recipient, None, false) {
+                nudges.push(outcome);
+            }
+        }
+    }
+
+    log_event(
+        conn,
+        "mail.send",
+        input.from_peer,
+        &format!(
+            "[{}] {} -> {}: {}",
+            input.kind, input.from_peer, input.to_target, input.subject
+        ),
+        None,
+    )?;
+
+    Ok(SendMailResult {
+        messages,
+        warnings,
+        nudges,
+    })
+}
+
+pub fn get_message(conn: &Connection, id: i64) -> Result<MailMessage> {
+    conn.query_row(
+        "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
+                item_id, tier_hint, artifact_path, created_at, read_at, acked_at
+         FROM messages WHERE id = ?1",
+        params![id],
+        map_message,
+    )
+    .optional()?
+    .ok_or_else(|| anyhow::anyhow!("message #{id} not found"))
+}
+
+pub fn inbox(
+    conn: &Connection,
+    peer: &str,
+    unread_only: bool,
+    limit: i64,
+) -> Result<Vec<MailMessage>> {
+    let sql = if unread_only {
+        "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
+                item_id, tier_hint, artifact_path, created_at, read_at, acked_at
+         FROM messages WHERE to_peer = ?1 AND acked_at IS NULL
+         ORDER BY
+           CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
+           id ASC
+         LIMIT ?2"
+    } else {
+        "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
+                item_id, tier_hint, artifact_path, created_at, read_at, acked_at
+         FROM messages WHERE to_peer = ?1
+         ORDER BY id DESC LIMIT ?2"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let mut out = Vec::new();
+    for r in stmt.query_map(params![peer, limit], map_message)? {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn read_message(
+    conn: &Connection,
+    id: i64,
+    ack: bool,
+    peer: Option<&str>,
+) -> Result<MailMessage> {
+    let _msg = get_message(conn, id)?;
+    let now = now_iso();
+    if ack {
+        conn.execute(
+            "UPDATE messages SET read_at = COALESCE(read_at, ?1), acked_at = COALESCE(acked_at, ?1) WHERE id = ?2",
+            params![now, id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE messages SET read_at = COALESCE(read_at, ?1) WHERE id = ?2",
+            params![now, id],
+        )?;
+    }
+    if let Some(p) = peer {
+        let _ = conn.execute(
+            "UPDATE peers SET last_heartbeat_at = ?1, last_seen_at = ?1 WHERE id = ?2",
+            params![now, p],
+        );
+    }
+    get_message(conn, id)
+}
+
+pub fn ack_messages(conn: &Connection, ids: &[i64], peer: Option<&str>) -> Result<usize> {
+    let now = now_iso();
+    let mut count = 0usize;
+    for id in ids {
+        let n = conn.execute(
+            "UPDATE messages SET read_at = COALESCE(read_at, ?1), acked_at = COALESCE(acked_at, ?1) WHERE id = ?2",
+            params![now, id],
+        )?;
+        count += n;
+    }
+    if let Some(p) = peer {
+        let _ = conn.execute(
+            "UPDATE peers SET last_heartbeat_at = ?1, last_seen_at = ?1 WHERE id = ?2",
+            params![now, p],
+        );
+    }
+    Ok(count)
+}
+
+pub fn list_thread(conn: &Connection, thread_id: &str) -> Result<Vec<MailMessage>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
+                item_id, tier_hint, artifact_path, created_at, read_at, acked_at
+         FROM messages WHERE thread_id = ?1 ORDER BY id ASC",
+    )?;
+    let mut out = Vec::new();
+    for r in stmt.query_map(params![thread_id], map_message)? {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn list_all_mail(
+    conn: &Connection,
+    peer_filter: Option<&str>,
+    item_id: Option<i64>,
+    limit: i64,
+) -> Result<Vec<MailMessage>> {
+    let mut clauses = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(p) = peer_filter {
+        clauses.push(format!("(from_peer = ?{} OR to_peer = ?{})", values.len() + 1, values.len() + 1));
+        values.push(rusqlite::types::Value::Text(p.to_string()));
+    }
+    if let Some(iid) = item_id {
+        clauses.push(format!("item_id = ?{}", values.len() + 1));
+        values.push(rusqlite::types::Value::Integer(iid));
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
+                item_id, tier_hint, artifact_path, created_at, read_at, acked_at
+         FROM messages {where_sql} ORDER BY id DESC LIMIT ?{}",
+        values.len() + 1
+    );
+    values.push(rusqlite::types::Value::Integer(limit));
+    let mut stmt = conn.prepare(&sql)?;
+    let mut out = Vec::new();
+    for r in stmt.query_map(rusqlite::params_from_iter(values.iter()), map_message)? {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WaitWakePayload {
+    pub woken: bool,
+    pub peer: String,
+    pub unread_messages: Vec<MailMessage>,
+    pub open_assigned_items: i64,
+    pub pending_merges: i64,
+}
+
+/// Zero-token reactive waiter: registers PID in SQLite so peers know this coordinator is
+/// actively listening (suppressing tmux nudges), and wakes immediately on unread mail or
+/// requested work/merge triggers.
+pub fn wait_for_events(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    timeout_secs: u64,
+    poll_ms: u64,
+    wake_on_merges: bool,
+) -> Result<WaitWakePayload> {
+    if !ws.config.peers.contains_key(peer_id) {
+        bail!("unknown peer '{}'", peer_id);
+    }
+    let (pid, ticks) = current_pid_and_ticks();
+    let now = now_iso();
+    conn.execute(
+        "UPDATE peers SET
+            waiter_pid = ?1,
+            waiter_start_ticks = ?2,
+            status = 'waiting',
+            last_heartbeat_at = ?3,
+            last_seen_at = ?3
+         WHERE id = ?4",
+        params![pid, ticks, now, peer_id],
+    )?;
+
+    struct WaiterGuard<'a> {
+        conn: &'a Connection,
+        peer_id: String,
+        pid: i64,
+    }
+    impl Drop for WaiterGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.conn.execute(
+                "UPDATE peers SET waiter_pid = NULL, waiter_start_ticks = NULL WHERE id = ?1 AND waiter_pid = ?2",
+                params![self.peer_id, self.pid],
+            );
+        }
+    }
+    let _guard = WaiterGuard {
+        conn,
+        peer_id: peer_id.to_string(),
+        pid,
+    };
+
+    let deadline = if timeout_secs > 0 {
+        Some(Instant::now() + Duration::from_secs(timeout_secs))
+    } else {
+        None
+    };
+    let sleep_dur = Duration::from_millis(poll_ms.clamp(50, 5000));
+    let mut last_hb = Instant::now();
+
+    loop {
+        let unread = inbox(conn, peer_id, true, 50)?;
+        let pending_merges: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM merges WHERE status = 'pending'",
+            [],
+            |r| r.get(0),
+        )?;
+        let open_assigned_items: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE owner_peer = ?1 AND status IN ('open', 'in_progress')",
+            params![peer_id],
+            |r| r.get(0),
+        )?;
+
+        if !unread.is_empty() || (wake_on_merges && pending_merges > 0) {
+            return Ok(WaitWakePayload {
+                woken: true,
+                peer: peer_id.to_string(),
+                unread_messages: unread,
+                open_assigned_items,
+                pending_merges,
+            });
+        }
+
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                return Ok(WaitWakePayload {
+                    woken: false,
+                    peer: peer_id.to_string(),
+                    unread_messages: Vec::new(),
+                    open_assigned_items,
+                    pending_merges,
+                });
+            }
+        }
+
+        if last_hb.elapsed() >= Duration::from_secs(30) {
+            let _ = conn.execute(
+                "UPDATE peers SET last_heartbeat_at = ?1, last_seen_at = ?1 WHERE id = ?2",
+                params![now_iso(), peer_id],
+            );
+            last_hb = Instant::now();
+        }
+        thread::sleep(sleep_dur);
+    }
+}
+
+fn map_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessage> {
+    Ok(MailMessage {
+        id: r.get(0)?,
+        thread_id: r.get(1)?,
+        from_peer: r.get(2)?,
+        to_peer: r.get(3)?,
+        kind: r.get(4)?,
+        priority: r.get(5)?,
+        subject: r.get(6)?,
+        body: r.get(7)?,
+        item_id: r.get(8)?,
+        tier_hint: r.get(9)?,
+        artifact_path: r.get(10)?,
+        created_at: r.get(11)?,
+        read_at: r.get(12)?,
+        acked_at: r.get(13)?,
+    })
+}

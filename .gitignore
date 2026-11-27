@@ -1,0 +1,5 @@
+/target/
+peerswarm.state/
+*.swp
+*~
+.DS_Store

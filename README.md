@@ -1,1 +1,92 @@
-A toolkit to add to a repository you want codeveloped by a cohort of Google, Anthropic, and OpenAI agents with their respective first party CLI through same host collaboration ontop of pool of shared resources with resources and merge scheduling capability.  Fully local issue, milestone, merge tracking, with optional replication of key information to github, e.g. by default, major feature -> issue, merges -> PRs.
+# PeerSwarm
+
+A lightweight, vendor-friendly Rust + SQLite toolkit that turns first-party AI coding CLIs—**Google Antigravity (`agy`)**, **Anthropic Claude Code (`claude`)**, and **OpenAI Codex (`codex`)**—into a collaborative same-host engineering swarm with **zero binary patching, zero API proxies, and zero cloud infrastructure**.
+
+Drop `peerswarm` into your repository as a git submodule, configure `peerswarm.toml`, run `peerswarm launch`, and open all three native CLIs side by side in tmux. Every vendor keeps 100% of its native capabilities (native subagents, native search, native remote control, native auth) while interoperating over shared local SQLite agent mail, PM tracking, merge queues, fair FIFO resource leases, and automated disk/worktree hygiene.
+
+## Why PeerSwarm?
+
+- **Vendor-native, zero hacks**: Each CLI runs untouched with its official subscription and native subagent system. No proxy gateways, no client binary patches, no vendor lock-in.
+- **One Master + Peer Coordinators**: Designate one vendor (e.g., Google `agy` running Gemini Neon High) as **master coordinator** for tie-breaking, cluster build/test scheduling, and merges/releases. All coordinators retain autonomy to propose work, accept operator input from any console, and evolve the workflow collaboratively.
+- **Local-first PM & Agent Mail**: Milestones, work items (features/tasks/bugs/perf/duels), dependencies, threads, artifacts, and merge queues live in one WAL-mode SQLite database (`peerswarm.state/work/peerswarm.db`). If GitHub goes down, development continues uninterrupted; GitHub optionally mirrors milestones, major features (issues), and significant merges (PRs).
+- **Zero-spam Health Spy & Circuit Breaker**: `peerswarm` inspects tmux panes, child process trees, and unacked inbox depth to detect `idle`, `busy`, `waiting`, `rate_limited`, `quota_exhausted`, and `dead` peers. Coordinators wake reactively via zero-token `peerswarm wait`, with rate-limited idle nudges and automatic circuit breakers so no agent ever hammers an out-of-budget peer.
+- **Fair FIFO Resource & Lock Scheduler**: Built-in SQLite lease engine supporting exclusive mutexes, counting slots (e.g., CPU build slots or build-host pools), canonical lock ordering (deadlock-free), bounded backfill (`--max-run`), `--gate` scopes, nested-hold refusal, preflight checks, dead-PID auto-reaping, and graceful `SIGTERM` teardown.
+- **Contained Intermediates & Trash Visibility**: All peer worktrees, shared build caches, artifacts, and SQLite state live inside a single gitignored `peerswarm.state/` directory. `peerswarm disk` and `peerswarm gc` expose and safely clean Rust `target/` bloat and merged/orphaned worktrees locally and across configured SSH build hosts.
+
+## Layout Inside Your Project
+
+```text
+<your-repo>/
+├── peerswarm/                    # Git submodule (this repo)
+├── peerswarm.toml                # Committed swarm & resource configuration
+├── AGENTS.md                     # Project rules pointing coordinators to peerswarm/PEERSWARM.md
+└── peerswarm.state/              # Gitignored runtime state (all intermediates stay here)
+    ├── peers/
+    │   ├── agy/{main,tasks/}     # Google Antigravity worktree + task worktrees
+    │   ├── claude/{main,tasks/}  # Anthropic Claude worktree + task worktrees
+    │   └── codex/{main,tasks/}   # OpenAI Codex worktree + task worktrees
+    ├── caches/                   # Shared build/compiler caches across all workers
+    └── work/
+        ├── peerswarm.db          # SQLite WAL database (mail, PM, merges, resources, peers)
+        ├── sessions.json         # Persisted CLI session IDs for restart/resume
+        └── data/YYYY/MM/DD/      # Structured cross-agent briefs, reviews, reports, logs
+```
+
+## Quickstart
+
+```bash
+# 1. Add peerswarm as a submodule and gitignore runtime state
+git submodule add git@github.com:tpurtell/peerswarm.git peerswarm
+echo "peerswarm.state/" >> .gitignore
+
+# 2. Build the Rust CLI (single static-SQLite binary)
+cargo build --release --manifest-path peerswarm/Cargo.toml
+# Optional: put peerswarm/target/release on PATH or symlink into ~/.local/bin
+
+# 3. Configure peers, master coordinator, and resources
+cp peerswarm/peerswarm.example.toml peerswarm.toml
+$EDITOR peerswarm.toml
+
+# 4. Initialize state directories, SQLite DB, and per-peer worktrees
+peerswarm init
+
+# 5. Launch all configured coordinators in tmux (resuming saved sessions)
+peerswarm launch --attach
+```
+
+In any coordinator's terminal (or automatically via `--auto-activate`), tell it:
+
+```text
+activate peerswarm
+```
+
+## Core Commands (`peerswarm --help`)
+
+Every command supports `--help` for self-discovery and `--json` for structured output:
+
+| Command | Purpose |
+| --- | --- |
+| `peerswarm init` | Create `peerswarm.state/`, SQLite DB, and per-peer git worktrees |
+| `peerswarm launch [--fresh] [--attach]` | Launch coordinators in tmux with yolo flags, remote-control, session resume & post-start commands |
+| `peerswarm activate --peer <id>` | Heartbeat + print role, unread mail, owned items, merges, resources & peer health |
+| `peerswarm status` | Live swarm dashboard across peers, milestone, items, merge queue, and resources |
+| `peerswarm mail send/inbox/read/ack/thread` | Agent mail with health warnings and guarded idle nudging |
+| `peerswarm wait --peer <id>` | Zero-token blocking wake listener (registers waiter PID in SQLite) |
+| `peerswarm milestone ...` / `peerswarm item ...` | Local PM tracking with priority, model tier hints (`fast`/`standard`/`premium`), deps & comments |
+| `peerswarm merge enqueue/list/claim/set-status` | Master-coordinated integration & merge queue |
+| `peerswarm resource exec/hold/pick/status/reap` | Fair FIFO SQLite resource & build-slot scheduler with backfill and teardown grace |
+| `peerswarm worktree create/list/remove` | Per-peer task worktrees under `peerswarm.state/peers/<peer>/tasks/` |
+| `peerswarm artifact put/path/list` | Date-partitioned `data/YYYY/MM/DD/` cross-agent file exchange |
+| `peerswarm peer health/capture/nudge/reset-breaker` | Tmux pane + process-tree spy and circuit-breaker control |
+| `peerswarm gh status/sync/import/pr-create` | Optional GitHub mirror (graceful offline operation) |
+| `peerswarm disk [--remotes]` / `peerswarm gc` | Disk visibility and live-checked cleanup of Rust targets & merged worktrees |
+
+## Documentation
+
+- [PEERSWARM.md](PEERSWARM.md) — Coordinator operating handbook & workflow examples
+- [SKILL.md](SKILL.md) — Portable agent skill definition for `"activate peerswarm"`
+- [peerswarm.example.toml](peerswarm.example.toml) — Annotated configuration template
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,1531 @@
+pub mod artifact;
+pub mod cli;
+pub mod config;
+pub mod db;
+pub mod gc;
+pub mod github;
+pub mod mail;
+pub mod merge;
+pub mod models;
+pub mod pm;
+pub mod proc_util;
+pub mod resource;
+pub mod state;
+pub mod tmux;
+
+use anyhow::{bail, Result};
+use cli::*;
+use config::Workspace;
+use serde::Serialize;
+use std::path::Path;
+
+pub fn resolve_peer_arg(explicit: Option<String>) -> Result<String> {
+    if let Some(p) = explicit {
+        return Ok(p);
+    }
+    if let Ok(env_p) = std::env::var("PEERSWARM_PEER") {
+        if !env_p.trim().is_empty() {
+            return Ok(env_p);
+        }
+    }
+    bail!("missing --peer (or set PEERSWARM_PEER in environment)")
+}
+
+fn read_text_arg(inline: Option<String>, file: Option<&Path>) -> Result<Option<String>> {
+    if let Some(path) = file {
+        return Ok(Some(std::fs::read_to_string(path)?));
+    }
+    Ok(inline)
+}
+
+pub fn run(cli: Cli) -> Result<i32> {
+    let ws = Workspace::discover(cli.root.as_deref())?;
+    let json_mode = cli.json;
+
+    match cli.command {
+        Commands::Init { skip_worktrees } => {
+            let report = state::init_workspace(&ws, skip_worktrees)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("Initialized peerswarm for project '{}'", ws.config.project.name);
+                println!("  state dir:  {}", report.state_dir);
+                println!("  sqlite db:  {}", report.db_path);
+                println!("  caches dir: {}", report.caches_dir);
+                println!("  data dir:   {}", report.data_dir);
+                for wt in &report.created_worktrees {
+                    println!("  + worktree: {wt}");
+                }
+                for wt in &report.existing_worktrees {
+                    println!("  = worktree: {wt} (existing)");
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Activate { peer } => {
+            let peer_id = resolve_peer_arg(peer)?;
+            if !ws.config.peers.contains_key(&peer_id) {
+                bail!(
+                    "unknown peer '{}' (configured: {})",
+                    peer_id,
+                    ws.config.peers.keys().cloned().collect::<Vec<_>>().join(", ")
+                );
+            }
+            let mut conn = db::open_workspace_db(&ws)?;
+            tmux::record_heartbeat(&conn, &peer_id, Some("activated"))?;
+            let peers = tmux::probe_all_peers(&ws, &conn)?;
+            let unread = mail::inbox(&conn, &peer_id, true, 50)?;
+            let active_ms = pm::active_milestone(&conn)?;
+            let my_items = pm::list_items(
+                &conn,
+                &pm::ItemFilter {
+                    owner: Some(&peer_id),
+                    ..Default::default()
+                },
+            )?;
+            let all_open_items = pm::list_items(&conn, &pm::ItemFilter::default())?;
+            let merges = merge::list_merges(&conn, None)?;
+            let resources = resource::resource_status(&ws, &mut conn)?;
+            let peer_cfg = &ws.config.peers[&peer_id];
+            let is_master = peer_id == ws.config.project.master;
+
+            #[derive(Serialize)]
+            struct ActivateSnapshot<'a> {
+                project: &'a str,
+                peer_id: &'a str,
+                role: &'a str,
+                master: &'a str,
+                integration_branch: &'a str,
+                worktree: String,
+                caches_dir: String,
+                tiers: &'a config::TierModels,
+                active_milestone: Option<models::Milestone>,
+                unread_mail: Vec<models::MailMessage>,
+                my_items: Vec<models::WorkItem>,
+                open_items_count: usize,
+                pending_merges: Vec<models::MergeEntry>,
+                peers: Vec<tmux::PeerHealth>,
+                resources: resource::ResourceStatusReport,
+            }
+
+            let snap = ActivateSnapshot {
+                project: &ws.config.project.name,
+                peer_id: &peer_id,
+                role: if is_master { "master" } else { "coordinator" },
+                master: &ws.config.project.master,
+                integration_branch: &ws.config.project.integration_branch,
+                worktree: ws.peer_main_worktree(&peer_id).display().to_string(),
+                caches_dir: ws.caches_dir.display().to_string(),
+                tiers: &peer_cfg.tiers,
+                active_milestone: active_ms.clone(),
+                unread_mail: unread.clone(),
+                my_items: my_items.clone(),
+                open_items_count: all_open_items.len(),
+                pending_merges: merges.clone(),
+                peers: peers.clone(),
+                resources: resources.clone(),
+            };
+
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                println!(
+                    "=== PeerSwarm Activated: {} ({} / {}) ===",
+                    peer_id,
+                    snap.role.to_uppercase(),
+                    peer_cfg.vendor
+                );
+                println!(
+                    "Project: {} | Master: {} | Integration branch: {}",
+                    ws.config.project.name,
+                    ws.config.project.master,
+                    ws.config.project.integration_branch
+                );
+                println!("Your worktree: {}", snap.worktree);
+                println!("Shared caches: {}", snap.caches_dir);
+                println!(
+                    "Your subagent tiers: fast={} | standard={} | premium={}",
+                    peer_cfg.tiers.fast.as_deref().unwrap_or("-"),
+                    peer_cfg.tiers.standard.as_deref().unwrap_or(&peer_cfg.model),
+                    peer_cfg.tiers.premium.as_deref().unwrap_or(&peer_cfg.model),
+                );
+                if let Some(ms) = &active_ms {
+                    println!("Active milestone: #{} '{}' ({})", ms.id, ms.title, ms.status);
+                } else {
+                    println!("Active milestone: (none set)");
+                }
+                println!("\n-- Peer Health ({}) --", peers.len());
+                print_peer_table(&peers);
+                println!("\n-- Unread Mail for {} ({}) --", peer_id, unread.len());
+                if unread.is_empty() {
+                    println!("  (none)");
+                } else {
+                    for m in &unread {
+                        println!(
+                            "  #{} [{}|{}] from={} subj={:?}{}",
+                            m.id,
+                            m.priority,
+                            m.kind,
+                            m.from_peer,
+                            m.subject,
+                            m.item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
+                        );
+                    }
+                }
+                println!("\n-- Assigned Open Items ({} / {} total open) --", my_items.len(), all_open_items.len());
+                if my_items.is_empty() {
+                    println!("  (none assigned to {peer_id})");
+                } else {
+                    for it in &my_items {
+                        println!(
+                            "  #{} [{}|{}|{}|tier={}] {}",
+                            it.id, it.status, it.priority, it.kind, it.tier, it.title
+                        );
+                    }
+                }
+                println!("\n-- Merge Queue ({}) --", merges.len());
+                if merges.is_empty() {
+                    println!("  (empty)");
+                } else {
+                    for mg in &merges {
+                        println!(
+                            "  #{} [{}] {} -> {} (by {}){}",
+                            mg.id,
+                            mg.status,
+                            mg.branch,
+                            mg.base_branch,
+                            mg.submitted_by,
+                            mg.item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
+                        );
+                    }
+                }
+                let busy_res: Vec<_> = resources
+                    .resources
+                    .iter()
+                    .filter(|r| r.held_slots > 0 || !r.queued.is_empty())
+                    .collect();
+                println!("\n-- Busy/Queued Resources ({}) --", busy_res.len());
+                if busy_res.is_empty() {
+                    println!("  (all resources idle)");
+                } else {
+                    for r in busy_res {
+                        println!(
+                            "  {}: {}/{} held, {} queued",
+                            r.name,
+                            r.held_slots,
+                            r.capacity,
+                            r.queued.len()
+                        );
+                    }
+                }
+                println!("\nNext: read/ack any unread mail, resume owned work (delegating bulk work to native subagents in `peerswarm worktree create --peer {peer_id} --task <slug>`), or wait reactively via `peerswarm wait --peer {peer_id}{}`.",
+                    if is_master { " --merges" } else { "" }
+                );
+            }
+            Ok(0)
+        }
+
+        Commands::Status { no_probe } => {
+            let mut conn = db::open_workspace_db(&ws)?;
+            let peers = if no_probe {
+                ws.config
+                    .peers
+                    .keys()
+                    .filter_map(|id| tmux::get_peer_record(&conn, id).ok())
+                    .map(|r| {
+                        let cfg = &ws.config.peers[&r.id];
+                        let unacked: i64 = conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM messages WHERE to_peer = ?1 AND acked_at IS NULL",
+                                rusqlite::params![r.id],
+                                |row| row.get(0),
+                            )
+                            .unwrap_or(0);
+                        tmux::PeerHealth {
+                            id: r.id,
+                            vendor: cfg.vendor.clone(),
+                            role: r.role,
+                            cli: cfg.cli.clone(),
+                            model: cfg.model.clone(),
+                            tmux_target: r.tmux_target.unwrap_or_default(),
+                            pane_alive: r.status != "dead",
+                            pane_pid: r.pane_pid,
+                            child_count: 0,
+                            waiter_alive: r.waiter_pid.is_some(),
+                            status: r.status,
+                            breaker_state: r.breaker_state,
+                            breaker_reason: r.breaker_reason,
+                            unacked_count: unacked,
+                            oldest_unacked_age_secs: None,
+                            last_heartbeat_at: r.last_heartbeat_at,
+                            last_nudge_at: r.last_nudge_at,
+                            nudge_count: r.nudge_count,
+                            active_item_id: r.active_item_id,
+                            diagnostic: r.note,
+                        }
+                    })
+                    .collect()
+            } else {
+                tmux::probe_all_peers(&ws, &conn)?
+            };
+            let active_ms = pm::active_milestone(&conn)?;
+            let open_items = pm::list_items(&conn, &pm::ItemFilter::default())?;
+            let merges = merge::list_merges(&conn, None)?;
+            let res = resource::resource_status(&ws, &mut conn)?;
+            let events = db::recent_events(&conn, 10)?;
+
+            #[derive(Serialize)]
+            struct SwarmStatus {
+                project: String,
+                master: String,
+                active_milestone: Option<models::Milestone>,
+                peers: Vec<tmux::PeerHealth>,
+                open_items: Vec<models::WorkItem>,
+                merges: Vec<models::MergeEntry>,
+                resources: resource::ResourceStatusReport,
+                recent_events: Vec<models::EventRecord>,
+            }
+            let report = SwarmStatus {
+                project: ws.config.project.name.clone(),
+                master: ws.config.project.master.clone(),
+                active_milestone: active_ms,
+                peers,
+                open_items,
+                merges,
+                resources: res,
+                recent_events: events,
+            };
+
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "=== PeerSwarm Status: {} (master: {}) ===",
+                    report.project, report.master
+                );
+                if let Some(m) = &report.active_milestone {
+                    println!("Milestone: #{} '{}' ({})", m.id, m.title, m.status);
+                }
+                println!("\nPeers:");
+                print_peer_table(&report.peers);
+                println!("\nOpen Items ({}):", report.open_items.len());
+                for it in report.open_items.iter().take(20) {
+                    println!(
+                        "  #{} [{}|{}|{}|tier={}|owner={}] {}",
+                        it.id,
+                        it.status,
+                        it.priority,
+                        it.kind,
+                        it.tier,
+                        it.owner_peer.as_deref().unwrap_or("-"),
+                        it.title
+                    );
+                }
+                println!("\nMerge Queue ({}):", report.merges.len());
+                for m in &report.merges {
+                    println!(
+                        "  #{} [{}] {} -> {} (by {}, claimed={})",
+                        m.id,
+                        m.status,
+                        m.branch,
+                        m.base_branch,
+                        m.submitted_by,
+                        m.claimed_by.as_deref().unwrap_or("-")
+                    );
+                }
+                println!("\nResources (reaped {} dead):", report.resources.reaped);
+                print_resource_table(&report.resources);
+            }
+            Ok(0)
+        }
+
+        Commands::Launch {
+            peer,
+            fresh,
+            dry_run,
+            attach,
+            auto_activate,
+        } => {
+            if !dry_run {
+                let _ = state::init_workspace(&ws, false)?;
+            }
+            let conn = db::open_workspace_db(&ws)?;
+            let plans = tmux::launch_peers(&ws, &conn, peer.as_deref(), fresh, dry_run, auto_activate)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&plans)?);
+            } else {
+                for p in &plans {
+                    println!(
+                        "{} [{}] target={} worktree={} resumed={} session={}",
+                        if dry_run { "DRY-RUN" } else { "LAUNCHED" },
+                        p.peer_id,
+                        p.tmux_target,
+                        p.worktree,
+                        p.resumed,
+                        p.session_id
+                    );
+                    println!("  cmd: {}", p.argv.join(" "));
+                    if !p.post_start_commands.is_empty() {
+                        println!("  post-start: {:?}", p.post_start_commands);
+                    }
+                }
+            }
+            if attach && !dry_run {
+                tmux::attach_peer(&ws, peer.as_deref())?;
+            }
+            Ok(0)
+        }
+
+        Commands::Stop { peer, kill_session } => {
+            let conn = db::open_workspace_db(&ws)?;
+            let stopped = tmux::stop_peers(&ws, &conn, peer.as_deref(), kill_session)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&stopped)?);
+            } else {
+                println!("Stopped peers: {}", stopped.join(", "));
+            }
+            Ok(0)
+        }
+
+        Commands::Attach { peer } => {
+            tmux::attach_peer(&ws, peer.as_deref())?;
+            Ok(0)
+        }
+
+        Commands::Peer { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                PeerCmd::Health { peer } => {
+                    let list = match peer {
+                        Some(p) => vec![tmux::probe_peer_health(&ws, &conn, &p)?],
+                        None => tmux::probe_all_peers(&ws, &conn)?,
+                    };
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        print_peer_table(&list);
+                    }
+                }
+                PeerCmd::Heartbeat { peer, note } => {
+                    let p = resolve_peer_arg(peer)?;
+                    tmux::record_heartbeat(&conn, &p, note.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"ok": true, "peer": p}));
+                    } else {
+                        println!("Heartbeat recorded for {p}");
+                    }
+                }
+                PeerCmd::Capture { peer, lines } => {
+                    let target = ws.tmux_target_for(&peer);
+                    let text = tmux::capture_pane(&target, lines)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"peer": peer, "target": target, "screen": text}));
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                PeerCmd::Nudge {
+                    peer,
+                    message,
+                    force,
+                } => {
+                    let out = tmux::maybe_nudge_peer(&ws, &conn, &peer, message.as_deref(), force)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&out)?);
+                    } else {
+                        println!(
+                            "nudge {}: {} ({})",
+                            out.peer_id,
+                            if out.nudged { "SENT" } else { "SKIPPED" },
+                            out.reason
+                        );
+                    }
+                }
+                PeerCmd::ResetBreaker { peer } => {
+                    tmux::reset_breaker(&conn, &peer)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"ok": true, "peer": peer, "breaker": "closed"}));
+                    } else {
+                        println!("Circuit breaker reset for {peer}");
+                    }
+                }
+                PeerCmd::SetSession { peer, session_id } => {
+                    tmux::set_session_id(&ws, &conn, &peer, &session_id)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"ok": true, "peer": peer, "session_id": session_id}));
+                    } else {
+                        println!("Pinned session ID for {peer} -> {session_id}");
+                    }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Mail { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                MailCmd::Send {
+                    from,
+                    to,
+                    subject,
+                    body,
+                    body_file,
+                    kind,
+                    priority,
+                    item,
+                    tier,
+                    thread,
+                    artifact,
+                    no_nudge,
+                } => {
+                    let from_peer = from
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "operator".to_string());
+                    let body_text = read_text_arg(body, body_file.as_deref())?.unwrap_or_default();
+                    let res = mail::send_mail(
+                        &ws,
+                        &conn,
+                        mail::SendMailInput {
+                            from_peer: &from_peer,
+                            to_target: &to,
+                            kind: &kind,
+                            priority: &priority,
+                            subject: &subject,
+                            body: &body_text,
+                            item_id: item,
+                            tier_hint: tier.as_deref(),
+                            thread_id: thread.as_deref(),
+                            artifact_path: artifact.as_deref(),
+                            allow_nudge: !no_nudge,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        for m in &res.messages {
+                            println!(
+                                "Sent mail #{} (thread={}) {} -> {} [{}|{}]: {}",
+                                m.id, m.thread_id, m.from_peer, m.to_peer, m.kind, m.priority, m.subject
+                            );
+                        }
+                        for w in &res.warnings {
+                            eprintln!("{w}");
+                        }
+                        for n in &res.nudges {
+                            if n.nudged {
+                                println!("  nudged {} via tmux", n.peer_id);
+                            }
+                        }
+                    }
+                }
+                MailCmd::Inbox {
+                    peer,
+                    unread,
+                    limit,
+                } => {
+                    let p = resolve_peer_arg(peer)?;
+                    let msgs = mail::inbox(&conn, &p, unread, limit)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&msgs)?);
+                    } else if msgs.is_empty() {
+                        println!("No {}messages for {p}.", if unread { "unread " } else { "" });
+                    } else {
+                        for m in &msgs {
+                            let state = if m.acked_at.is_some() {
+                                "acked"
+                            } else if m.read_at.is_some() {
+                                "read"
+                            } else {
+                                "NEW"
+                            };
+                            println!(
+                                "#{} [{}|{}|{}] {} from={} thread={} subj={:?}{}",
+                                m.id,
+                                state,
+                                m.priority,
+                                m.kind,
+                                &m.created_at,
+                                m.from_peer,
+                                m.thread_id,
+                                m.subject,
+                                m.item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+                MailCmd::Read { id, ack, peer } => {
+                    let p = peer.or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()));
+                    let m = mail::read_message(&conn, id, ack, p.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&m)?);
+                    } else {
+                        println!("Mail #{} (thread: {})", m.id, m.thread_id);
+                        println!("From: {} -> To: {}", m.from_peer, m.to_peer);
+                        println!("Kind: {} | Priority: {} | Sent: {}", m.kind, m.priority, m.created_at);
+                        if let Some(i) = m.item_id {
+                            println!("Item: #{i}");
+                        }
+                        if let Some(t) = &m.tier_hint {
+                            println!("Suggested tier: {t}");
+                        }
+                        if let Some(a) = &m.artifact_path {
+                            println!("Artifact: {a}");
+                        }
+                        println!("Subject: {}", m.subject);
+                        if !m.body.is_empty() {
+                            println!("\n{}", m.body);
+                        }
+                    }
+                }
+                MailCmd::Ack { ids, peer } => {
+                    let p = peer.or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()));
+                    let n = mail::ack_messages(&conn, &ids, p.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"acked": n, "ids": ids}));
+                    } else {
+                        println!("Acknowledged {n} message(s)");
+                    }
+                }
+                MailCmd::Thread { thread_id } => {
+                    let msgs = mail::list_thread(&conn, &thread_id)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&msgs)?);
+                    } else {
+                        for m in &msgs {
+                            println!(
+                                "#{} [{}] {} -> {} ({}): {}\n{}\n---",
+                                m.id, m.created_at, m.from_peer, m.to_peer, m.kind, m.subject, m.body
+                            );
+                        }
+                    }
+                }
+                MailCmd::List { peer, item, limit } => {
+                    let msgs = mail::list_all_mail(&conn, peer.as_deref(), item, limit)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&msgs)?);
+                    } else {
+                        for m in &msgs {
+                            println!(
+                                "#{} [{}|{}] {} -> {} subj={:?} acked={}",
+                                m.id,
+                                m.kind,
+                                m.priority,
+                                m.from_peer,
+                                m.to_peer,
+                                m.subject,
+                                m.acked_at.is_some()
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Wait {
+            peer,
+            timeout,
+            poll_ms,
+            merges,
+        } => {
+            let p = resolve_peer_arg(peer)?;
+            let conn = db::open_workspace_db(&ws)?;
+            let wake = mail::wait_for_events(&ws, &conn, &p, timeout, poll_ms, merges)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&wake)?);
+            } else if wake.woken {
+                println!(
+                    "Woke peer '{}': {} unread mail, {} pending merges, {} open assigned items",
+                    wake.peer,
+                    wake.unread_messages.len(),
+                    wake.pending_merges,
+                    wake.open_assigned_items
+                );
+                for m in &wake.unread_messages {
+                    println!("  mail #{} [{}|{}] from={}: {}", m.id, m.priority, m.kind, m.from_peer, m.subject);
+                }
+            } else {
+                println!("Wait timed out for '{}' after {}s", wake.peer, timeout);
+            }
+            Ok(if wake.woken { 0 } else { resource::EXIT_MAX_RUN_OVERRAN })
+        }
+
+        Commands::Milestone { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                MilestoneCmd::Create {
+                    title,
+                    description,
+                    active,
+                    due,
+                } => {
+                    let m = pm::create_milestone(&conn, &title, &description, active, due.as_deref(), None)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&m)?);
+                    } else {
+                        println!("Created milestone #{} '{}' (active={})", m.id, m.title, m.is_active);
+                    }
+                }
+                MilestoneCmd::List { all } => {
+                    let list = pm::list_milestones(&conn, all)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        for m in &list {
+                            println!(
+                                "#{} {} [{}]{} {}",
+                                m.id,
+                                if m.is_active { "*" } else { " " },
+                                m.status,
+                                m.gh_number.map(|g| format!(" (gh:#{g})")).unwrap_or_default(),
+                                m.title
+                            );
+                        }
+                    }
+                }
+                MilestoneCmd::Show { milestone } => {
+                    let m = pm::get_milestone(&conn, &milestone)?;
+                    let items = pm::list_items(
+                        &conn,
+                        &pm::ItemFilter {
+                            milestone: Some(&m.title),
+                            include_closed: true,
+                            ..Default::default()
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"milestone": m, "items": items}));
+                    } else {
+                        println!("Milestone #{} '{}' [{}] active={}", m.id, m.title, m.status, m.is_active);
+                        if !m.description.is_empty() {
+                            println!("{}", m.description);
+                        }
+                        println!("Items ({}):", items.len());
+                        for it in &items {
+                            println!(
+                                "  #{} [{}|{}|{}|owner={}] {}",
+                                it.id,
+                                it.status,
+                                it.priority,
+                                it.kind,
+                                it.owner_peer.as_deref().unwrap_or("-"),
+                                it.title
+                            );
+                        }
+                    }
+                }
+                MilestoneCmd::Activate { milestone } => {
+                    let m = pm::activate_milestone(&conn, &milestone)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&m)?);
+                    } else {
+                        println!("Active milestone is now #{} '{}'", m.id, m.title);
+                    }
+                }
+                MilestoneCmd::Close { milestone } => {
+                    let m = pm::close_milestone(&conn, &milestone)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&m)?);
+                    } else {
+                        println!("Closed milestone #{} '{}'", m.id, m.title);
+                    }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Item { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                ItemCmd::Create {
+                    title,
+                    kind,
+                    priority,
+                    tier,
+                    milestone,
+                    parent,
+                    owner,
+                    created_by,
+                    branch,
+                    labels,
+                    body,
+                    body_file,
+                    gh_issue,
+                } => {
+                    let body_text = read_text_arg(body, body_file.as_deref())?.unwrap_or_default();
+                    let creator = created_by
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "operator".to_string());
+                    let it = pm::create_item(
+                        &conn,
+                        pm::CreateItemInput {
+                            title: &title,
+                            body: &body_text,
+                            kind: &kind,
+                            priority: &priority,
+                            tier: &tier,
+                            milestone: milestone.as_deref(),
+                            parent_id: parent,
+                            owner_peer: owner.as_deref(),
+                            created_by: &creator,
+                            branch: branch.as_deref(),
+                            labels: &labels,
+                            gh_issue_number: gh_issue,
+                            gh_pr_number: None,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&it)?);
+                    } else {
+                        println!(
+                            "Created item #{} [{}|{}|tier={}|ms={}] {}",
+                            it.id,
+                            it.kind,
+                            it.priority,
+                            it.tier,
+                            it.milestone_title.as_deref().unwrap_or("-"),
+                            it.title
+                        );
+                    }
+                }
+                ItemCmd::List {
+                    milestone,
+                    owner,
+                    status,
+                    kind,
+                    tier,
+                    all,
+                } => {
+                    let items = pm::list_items(
+                        &conn,
+                        &pm::ItemFilter {
+                            milestone: milestone.as_deref(),
+                            owner: owner.as_deref(),
+                            status: status.as_deref(),
+                            kind: kind.as_deref(),
+                            tier: tier.as_deref(),
+                            include_closed: all,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&items)?);
+                    } else if items.is_empty() {
+                        println!("No matching work items.");
+                    } else {
+                        for it in &items {
+                            println!(
+                                "#{} [{}|{}|{}|tier={}|owner={}|ms={}] {}{}",
+                                it.id,
+                                it.status,
+                                it.priority,
+                                it.kind,
+                                it.tier,
+                                it.owner_peer.as_deref().unwrap_or("-"),
+                                it.milestone_title.as_deref().unwrap_or("-"),
+                                it.title,
+                                it.gh_issue_number.map(|g| format!(" (gh:#{g})")).unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+                ItemCmd::Show { id } => {
+                    let it = pm::get_item(&conn, id)?;
+                    let (blocked_by, blocks) = pm::item_deps(&conn, id)?;
+                    let comments = pm::list_comments(&conn, id)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({
+                            "item": it,
+                            "blocked_by": blocked_by,
+                            "blocks": blocks,
+                            "comments": comments
+                        }));
+                    } else {
+                        println!("Item #{}: {}", it.id, it.title);
+                        println!(
+                            "Status: {} | Priority: {} | Kind: {} | Tier: {} | Owner: {}",
+                            it.status,
+                            it.priority,
+                            it.kind,
+                            it.tier,
+                            it.owner_peer.as_deref().unwrap_or("-")
+                        );
+                        println!(
+                            "Milestone: {} | Branch: {} | GH Issue: {:?} | GH PR: {:?}",
+                            it.milestone_title.as_deref().unwrap_or("-"),
+                            it.branch.as_deref().unwrap_or("-"),
+                            it.gh_issue_number,
+                            it.gh_pr_number
+                        );
+                        if !blocked_by.is_empty() || !blocks.is_empty() {
+                            println!("Deps: blocked_by={:?} blocks={:?}", blocked_by, blocks);
+                        }
+                        if !it.body.is_empty() {
+                            println!("\n{}", it.body);
+                        }
+                        if !comments.is_empty() {
+                            println!("\nComments ({}):", comments.len());
+                            for c in &comments {
+                                println!("  [{}] {}: {}", c.created_at, c.author, c.body);
+                            }
+                        }
+                    }
+                }
+                ItemCmd::Update {
+                    id,
+                    title,
+                    body,
+                    body_file,
+                    status,
+                    priority,
+                    tier,
+                    owner,
+                    milestone,
+                    branch,
+                    worktree,
+                    labels,
+                    gh_issue,
+                    gh_pr,
+                    actor,
+                } => {
+                    let body_text = read_text_arg(body, body_file.as_deref())?;
+                    let actor_s = actor
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "operator".to_string());
+                    let it = pm::update_item(
+                        &conn,
+                        id,
+                        pm::UpdateItemInput {
+                            title: title.as_deref(),
+                            body: body_text.as_deref(),
+                            status: status.as_deref(),
+                            priority: priority.as_deref(),
+                            tier: tier.as_deref(),
+                            owner_peer: owner.as_deref(),
+                            milestone: milestone.as_deref(),
+                            branch: branch.as_deref(),
+                            worktree_path: worktree.as_deref(),
+                            labels: labels.as_deref(),
+                            gh_issue_number: gh_issue,
+                            gh_pr_number: gh_pr,
+                            actor: &actor_s,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&it)?);
+                    } else {
+                        println!("Updated item #{} [{}|owner={}] {}", it.id, it.status, it.owner_peer.as_deref().unwrap_or("-"), it.title);
+                    }
+                }
+                ItemCmd::Claim { id, peer } => {
+                    let p = resolve_peer_arg(peer)?;
+                    let it = pm::claim_item(&conn, id, &p)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&it)?);
+                    } else {
+                        println!("Peer '{p}' claimed item #{}: {}", it.id, it.title);
+                    }
+                }
+                ItemCmd::Comment {
+                    id,
+                    author,
+                    body,
+                    body_file,
+                } => {
+                    let text = read_text_arg(body, body_file.as_deref())?
+                        .ok_or_else(|| anyhow::anyhow!("provide --body or --body-file"))?;
+                    let who = author
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "operator".to_string());
+                    let c = pm::add_comment(&conn, id, &who, &text)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&c)?);
+                    } else {
+                        println!("Added comment #{} on item #{id}", c.id);
+                    }
+                }
+                ItemCmd::Dep { cmd } => match cmd {
+                    DepCmd::Add { blocker_id, blocks } => {
+                        pm::add_dep(&conn, blocker_id, blocks)?;
+                        println!("Item #{blocker_id} now blocks #{blocks}");
+                    }
+                    DepCmd::Rm { blocker_id, blocks } => {
+                        pm::remove_dep(&conn, blocker_id, blocks)?;
+                        println!("Removed dependency #{blocker_id} -> #{blocks}");
+                    }
+                },
+            }
+            Ok(0)
+        }
+
+        Commands::Merge { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                MergeCmd::Enqueue {
+                    item,
+                    branch,
+                    base,
+                    sha,
+                    peer,
+                    summary,
+                    pr,
+                } => {
+                    let by = peer
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "operator".to_string());
+                    let base_branch = base.unwrap_or_else(|| ws.config.project.integration_branch.clone());
+                    let m = merge::enqueue_merge(
+                        &conn,
+                        item,
+                        &branch,
+                        &base_branch,
+                        sha.as_deref(),
+                        &by,
+                        &summary,
+                        pr,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&m)?);
+                    } else {
+                        println!("Enqueued merge #{} ({} -> {})", m.id, m.branch, m.base_branch);
+                    }
+                }
+                MergeCmd::List { status } => {
+                    let list = merge::list_merges(&conn, status.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else if list.is_empty() {
+                        println!("Merge queue is empty.");
+                    } else {
+                        for m in &list {
+                            println!(
+                                "#{} [{}] {} -> {} by={} claimed={} sha={} pr={:?} {}",
+                                m.id,
+                                m.status,
+                                m.branch,
+                                m.base_branch,
+                                m.submitted_by,
+                                m.claimed_by.as_deref().unwrap_or("-"),
+                                m.head_sha.as_deref().unwrap_or("-"),
+                                m.gh_pr_number,
+                                m.summary
+                            );
+                        }
+                    }
+                }
+                MergeCmd::Claim { id, peer } => {
+                    let p = resolve_peer_arg(peer)?;
+                    let m = merge::claim_merge(&conn, id, &p)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&m)?);
+                    } else {
+                        println!("Claimed merge #{} ({}) for {p}", m.id, m.branch);
+                    }
+                }
+                MergeCmd::SetStatus {
+                    id,
+                    status,
+                    actor,
+                    note,
+                    sha,
+                    pr,
+                } => {
+                    let who = actor
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "operator".to_string());
+                    let m = merge::set_merge_status(
+                        &conn,
+                        id,
+                        &status,
+                        &who,
+                        note.as_deref(),
+                        sha.as_deref(),
+                        pr,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&m)?);
+                    } else {
+                        println!("Merge #{} ({}) -> {}", m.id, m.branch, m.status);
+                    }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Resource { cmd } => {
+            let mut conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                ResourceCmd::Status => {
+                    let rep = resource::resource_status(&ws, &mut conn)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!("Resource Status (reaped {} dead tickets):", rep.reaped);
+                        print_resource_table(&rep);
+                    }
+                    Ok(0)
+                }
+                ResourceCmd::Exec(a) => {
+                    let owner = a
+                        .owner
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .or_else(|| std::env::var("USER").ok())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    resource::exec_with_locks(
+                        &ws,
+                        &mut conn,
+                        resource::ExecOptions {
+                            locks: a.locks,
+                            exclusive: a.exclusive,
+                            wait_secs: a.wait,
+                            max_run_secs: a.max_run,
+                            stop_grace_secs: a.stop_grace,
+                            is_gate: a.gate,
+                            preflight: a.preflight.as_deref(),
+                            preflight_at_grant: a.preflight_at_grant,
+                            preflight_timeout_secs: a.preflight_timeout,
+                            owner: &owner,
+                            nice: a.nice,
+                            command: a.command,
+                        },
+                    )
+                }
+                ResourceCmd::Hold(a) => {
+                    if a.locks.is_empty() && a.pool.is_none() {
+                        bail!("provide --locks or --pool");
+                    }
+                    let owner = a
+                        .owner
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .or_else(|| std::env::var("USER").ok())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    resource::hold_locks(
+                        &ws,
+                        &mut conn,
+                        resource::HoldOptions {
+                            locks: a.locks,
+                            pool: a.pool.as_deref(),
+                            prefer: a.prefer.as_deref(),
+                            fallback: a.fallback,
+                            probe_ssh: a.probe_ssh,
+                            exclusive: a.exclusive,
+                            wait_secs: a.wait,
+                            max_run_secs: a.max_run,
+                            stop_grace_secs: a.stop_grace,
+                            is_gate: a.gate,
+                            ready_file: a.ready_file.as_deref(),
+                            container: a.container.as_deref(),
+                            owner: &owner,
+                        },
+                    )
+                }
+                ResourceCmd::Pick {
+                    pool,
+                    prefer,
+                    fallback,
+                    probe_ssh,
+                } => {
+                    let picked = resource::pick_from_pool(
+                        &ws,
+                        &mut conn,
+                        &pool,
+                        prefer.as_deref(),
+                        &fallback,
+                        probe_ssh,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"pool": pool, "picked": picked}));
+                    } else {
+                        println!("{picked}");
+                    }
+                    Ok(0)
+                }
+                ResourceCmd::Reap => {
+                    let n = resource::reap_dead_tickets(&mut conn)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"reaped": n}));
+                    } else {
+                        println!("Reaped {n} dead resource ticket(s)");
+                    }
+                    Ok(0)
+                }
+                ResourceCmd::Canonical { locks } => {
+                    let canon = ws.canonicalize_resources(&locks)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&canon)?);
+                    } else {
+                        println!("{}", canon.join(","));
+                    }
+                    Ok(0)
+                }
+                ResourceCmd::Release { seq, force } => {
+                    resource::manual_release(&mut conn, seq, force)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"released": seq}));
+                    } else {
+                        println!("Released resource ticket #{seq}");
+                    }
+                    Ok(0)
+                }
+            }
+        }
+
+        Commands::Worktree { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                WorktreeCmd::Create {
+                    peer,
+                    task,
+                    base,
+                    branch,
+                    item,
+                    no_hook,
+                } => {
+                    let p = resolve_peer_arg(peer)?;
+                    let rec = state::create_task_worktree(
+                        &ws,
+                        &conn,
+                        &p,
+                        &task,
+                        base.as_deref(),
+                        branch.as_deref(),
+                        item,
+                        !no_hook,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rec)?);
+                    } else {
+                        println!("Created worktree: {} (branch: {})", rec.path, rec.branch);
+                    }
+                }
+                WorktreeCmd::List { peer } => {
+                    let list = state::list_worktrees(&ws, &conn, peer.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        for w in &list {
+                            println!(
+                                "{} [peer={} branch={} dirty={} merged={} pids={}]",
+                                w.path,
+                                w.peer_id.as_deref().unwrap_or("-"),
+                                w.branch.as_deref().unwrap_or("(detached)"),
+                                w.dirty,
+                                w.merged_into_base,
+                                w.active_pids.len()
+                            );
+                        }
+                    }
+                }
+                WorktreeCmd::Remove { target, force } => {
+                    let removed = state::remove_worktree(&ws, &conn, &target, force)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"removed": removed}));
+                    } else {
+                        println!("Removed worktree: {removed}");
+                    }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Artifact { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                ArtifactCmd::Put {
+                    name,
+                    from_file,
+                    content,
+                    kind,
+                    item,
+                    peer,
+                    description,
+                } => {
+                    let p = peer.or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()));
+                    let (rec, full_path) = artifact::put_artifact(
+                        &ws,
+                        &conn,
+                        &name,
+                        from_file.as_deref(),
+                        content.as_deref(),
+                        &kind,
+                        item,
+                        p.as_deref(),
+                        &description,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"artifact": rec, "path": full_path}));
+                    } else {
+                        println!("{}", full_path.display());
+                    }
+                }
+                ArtifactCmd::Path { name } => {
+                    let (full, rel) = artifact::allocate_path(&ws, &name)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"path": full, "rel_path": rel}));
+                    } else {
+                        println!("{}", full.display());
+                    }
+                }
+                ArtifactCmd::List { item, limit } => {
+                    let list = artifact::list_artifacts(&conn, item, limit)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        for a in &list {
+                            println!(
+                                "#{} [{}|{}B] {} (peer={}, item={:?}) {}",
+                                a.id,
+                                a.kind,
+                                a.size_bytes,
+                                a.rel_path,
+                                a.peer_id.as_deref().unwrap_or("-"),
+                                a.item_id,
+                                a.description
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Gh { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                GhCmd::Status => {
+                    let st = github::check_gh_status(&ws);
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&st)?);
+                    } else {
+                        println!(
+                            "GitHub: enabled={} online={} repo={} ({})",
+                            st.enabled,
+                            st.online,
+                            st.repo.as_deref().unwrap_or("-"),
+                            st.detail
+                        );
+                    }
+                }
+                GhCmd::Sync {
+                    milestone,
+                    dry_run,
+                    best_effort,
+                } => {
+                    let rep = github::sync_to_github(
+                        &ws,
+                        &conn,
+                        milestone.as_deref(),
+                        dry_run,
+                        best_effort,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!(
+                            "GitHub sync (online={}): {} issues created, {} milestones linked",
+                            rep.online,
+                            rep.issues_created.len(),
+                            rep.milestones_linked.len()
+                        );
+                        for w in &rep.warnings {
+                            eprintln!("  warning: {w}");
+                        }
+                    }
+                }
+                GhCmd::Import { milestone, prs } => {
+                    let rep = github::import_from_github(&ws, &conn, milestone.as_deref(), prs)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!(
+                            "Imported from GitHub: {} milestones, {} issues, {} PRs",
+                            rep.milestones_imported, rep.issues_imported, rep.prs_imported
+                        );
+                    }
+                }
+                GhCmd::PrCreate {
+                    item,
+                    branch,
+                    base,
+                    title,
+                    body_file,
+                    draft,
+                } => {
+                    let base_b = base.unwrap_or_else(|| ws.config.project.integration_branch.clone());
+                    let (num, url) = github::create_pr_for_item(
+                        &ws,
+                        &conn,
+                        item,
+                        &branch,
+                        &base_b,
+                        title.as_deref(),
+                        body_file.as_deref(),
+                        draft,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"pr_number": num, "url": url}));
+                    } else {
+                        println!("Created PR #{num}: {url}");
+                    }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Disk { remotes } => {
+            let conn = db::open_workspace_db(&ws)?;
+            let rep = gc::disk_report(&ws, &conn, remotes)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("=== PeerSwarm Disk Usage ({}) ===", rep.repo_root);
+                println!("\nState directories:");
+                for e in &rep.state_entries {
+                    println!("  {:>10}  {} ({})", e.human, e.path, e.kind);
+                }
+                if !rep.extra_caches.is_empty() {
+                    println!("\nExtra cache paths:");
+                    for e in &rep.extra_caches {
+                        println!("  {:>10}  {}", e.human, e.path);
+                    }
+                }
+                println!("\nRust target directories ({}):", rep.rust_targets.len());
+                for t in rep.rust_targets.iter().take(25) {
+                    println!("  {:>10}  {}", t.human, t.path);
+                }
+                println!("\nGit worktrees ({}):", rep.worktrees.len());
+                for w in &rep.worktrees {
+                    println!(
+                        "  {} [branch={} dirty={} merged={} pids={}]",
+                        w.path,
+                        w.branch.as_deref().unwrap_or("(detached)"),
+                        w.dirty,
+                        w.merged_into_base,
+                        w.active_pids.len()
+                    );
+                }
+                if !rep.remotes.is_empty() {
+                    println!("\nRemote hosts:");
+                    for r in &rep.remotes {
+                        println!("  [{} | {} | reachable={}]", r.host, r.role, r.reachable);
+                        for line in r.summary.lines() {
+                            println!("    {line}");
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Gc {
+            apply,
+            targets,
+            merged_worktrees,
+            stale_builds_days,
+            remotes,
+        } => {
+            let conn = db::open_workspace_db(&ws)?;
+            let any_flag = targets || merged_worktrees || stale_builds_days.is_some() || remotes;
+            let rep = gc::run_gc(
+                &ws,
+                &conn,
+                &gc::GcOptions {
+                    apply,
+                    clean_targets: if any_flag { targets } else { true },
+                    clean_merged_worktrees: if any_flag { merged_worktrees } else { true },
+                    stale_builds_days,
+                    include_remotes: remotes,
+                },
+            )?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "=== PeerSwarm GC ({}) ===",
+                    if rep.dry_run { "DRY-RUN" } else { "APPLIED" }
+                );
+                for a in &rep.actions {
+                    let status = if let Some(reason) = &a.skipped_reason {
+                        format!("SKIP ({reason})")
+                    } else if a.applied {
+                        "DELETED".to_string()
+                    } else {
+                        "WOULD DELETE".to_string()
+                    };
+                    println!(
+                        "  [{status}] {:>10}  {} ({})",
+                        gc::human_bytes(a.bytes),
+                        a.target,
+                        a.kind
+                    );
+                }
+                println!(
+                    "Total reclaimable: {} | Reclaimed: {}",
+                    gc::human_bytes(rep.total_reclaimable_bytes),
+                    gc::human_bytes(rep.total_reclaimed_bytes)
+                );
+                if rep.dry_run && rep.total_reclaimable_bytes > 0 {
+                    println!("Re-run with `--apply` to execute deletions.");
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn print_peer_table(peers: &[tmux::PeerHealth]) {
+    for p in peers {
+        let breaker = if p.breaker_state == "open" {
+            format!("BREAKER=OPEN({})", p.breaker_reason.as_deref().unwrap_or("?"))
+        } else {
+            "breaker=ok".to_string()
+        };
+        println!(
+            "  {:<8} [{:<11}|{}] cli={:<6} status={:<15} inbox={} {} target={}{}",
+            p.id,
+            p.role,
+            p.vendor,
+            p.cli,
+            p.status,
+            p.unacked_count,
+            breaker,
+            p.tmux_target,
+            p.active_item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
+        );
+    }
+}
+
+fn print_resource_table(rep: &resource::ResourceStatusReport) {
+    for r in &rep.resources {
+        let holders: Vec<String> = r
+            .holders
+            .iter()
+            .map(|h| {
+                let bound = h
+                    .release_by_epoch
+                    .map(|e| format!(" rel_in={}s", (e - models::now_epoch()).max(0.0) as i64))
+                    .unwrap_or_default();
+                format!(
+                    "#{}({}:pid={}{})",
+                    h.seq,
+                    h.owner,
+                    h.pid,
+                    if h.is_gate { ",gate" } else { &bound }
+                )
+            })
+            .collect();
+        let queued: Vec<String> = r
+            .queued
+            .iter()
+            .map(|q| format!("#{}({})", q.seq, q.owner))
+            .collect();
+        println!(
+            "  {:<12} {}/{} held=[{}] queued=[{}]",
+            r.name,
+            r.held_slots,
+            r.capacity,
+            holders.join(", "),
+            queued.join(", ")
+        );
+    }
+}

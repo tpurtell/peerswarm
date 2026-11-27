@@ -1,0 +1,519 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const CONFIG_FILENAME: &str = "peerswarm.toml";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    pub project: ProjectConfig,
+    #[serde(default)]
+    pub tmux: TmuxConfig,
+    #[serde(default)]
+    pub health: HealthConfig,
+    #[serde(default)]
+    pub github: GithubConfig,
+    #[serde(default)]
+    pub worktrees: WorktreeConfig,
+    #[serde(default)]
+    pub caches: CacheConfig,
+    #[serde(default)]
+    pub peers: BTreeMap<String, PeerConfig>,
+    #[serde(default)]
+    pub resources: ResourcesConfig,
+    #[serde(default)]
+    pub remote_hosts: Vec<RemoteHostConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectConfig {
+    pub name: String,
+    #[serde(default = "default_integration_branch")]
+    pub integration_branch: String,
+    #[serde(default = "default_state_dir")]
+    pub state_dir: String,
+    pub master: String,
+}
+
+fn default_integration_branch() -> String {
+    "main".to_string()
+}
+
+fn default_state_dir() -> String {
+    "peerswarm.state".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TmuxConfig {
+    /// "windows" = single session with one window per peer; "sessions" = one session per peer
+    #[serde(default = "default_tmux_layout")]
+    pub layout: String,
+    /// Session name (for "windows") or prefix (for "sessions")
+    #[serde(default)]
+    pub session_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub remain_on_exit: bool,
+    /// Delay in ms after launching CLI before sending post_start_commands
+    #[serde(default = "default_post_start_delay_ms")]
+    pub post_start_delay_ms: u64,
+}
+
+impl Default for TmuxConfig {
+    fn default() -> Self {
+        Self {
+            layout: default_tmux_layout(),
+            session_name: None,
+            remain_on_exit: true,
+            post_start_delay_ms: default_post_start_delay_ms(),
+        }
+    }
+}
+
+fn default_tmux_layout() -> String {
+    "windows".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_post_start_delay_ms() -> u64 {
+    4500
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthConfig {
+    /// Minimum seconds between automated idle tmux nudges to the same peer
+    #[serde(default = "default_nudge_cooldown_secs")]
+    pub nudge_cooldown_secs: u64,
+    /// Unacked inbox depth above which circuit breaker trips to stop hammering
+    #[serde(default = "default_max_unacked_depth")]
+    pub max_unacked_depth: i64,
+    /// Oldest unacked message age (seconds) before flagging peer stalled/degraded
+    #[serde(default = "default_max_unacked_age_secs")]
+    pub max_unacked_age_secs: i64,
+    /// Auto-nudge idle peer via tmux when mail arrives and no waiter PID is active
+    #[serde(default = "default_true")]
+    pub auto_nudge_on_mail: bool,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            nudge_cooldown_secs: default_nudge_cooldown_secs(),
+            max_unacked_depth: default_max_unacked_depth(),
+            max_unacked_age_secs: default_max_unacked_age_secs(),
+            auto_nudge_on_mail: true,
+        }
+    }
+}
+
+fn default_nudge_cooldown_secs() -> u64 {
+    120
+}
+
+fn default_max_unacked_depth() -> i64 {
+    8
+}
+
+fn default_max_unacked_age_secs() -> i64 {
+    1800
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GithubConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub repo: Option<String>,
+    /// Sync item kinds automatically when gh sync runs (default: ["feature"])
+    #[serde(default = "default_gh_issue_kinds")]
+    pub issue_kinds: Vec<String>,
+    #[serde(default = "default_true")]
+    pub pr_on_merge: bool,
+}
+
+fn default_gh_issue_kinds() -> Vec<String> {
+    vec!["feature".to_string()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WorktreeConfig {
+    /// Optional shell command executed inside a freshly created worktree
+    pub post_create_hook: Option<String>,
+    /// Optional extra directories to watch for leaked worktrees in `disk`/`gc`
+    #[serde(default)]
+    pub extra_roots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CacheConfig {
+    /// Subdirectory under state_dir (default: "caches")
+    #[serde(default = "default_caches_subdir")]
+    pub subdir: String,
+    /// Optional extra cache paths to display in `peerswarm disk`
+    #[serde(default)]
+    pub extra_paths: Vec<String>,
+}
+
+fn default_caches_subdir() -> String {
+    "caches".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerConfig {
+    /// Adapter type: "agy", "claude", "codex", or "custom"
+    pub cli: String,
+    /// Vendor label: "google", "anthropic", "openai", etc.
+    pub vendor: String,
+    /// Executable path or command name (defaults to `cli`)
+    pub executable: Option<String>,
+    /// Primary coordinator model ID
+    pub model: String,
+    /// Optional reasoning effort ("low", "medium", "high", "xhigh", "max")
+    pub effort: Option<String>,
+    /// Run in full autonomous/yolo permission bypass mode
+    #[serde(default = "default_true")]
+    pub yolo: bool,
+    /// Enable vendor remote-control flag if supported (e.g. --remote-control)
+    #[serde(default)]
+    pub remote_control: bool,
+    /// Optional remote-control session name (for claude --remote-control <name>)
+    pub remote_control_name: Option<String>,
+    /// Extra CLI arguments appended on launch
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    /// Extra writable directories passed via --add-dir
+    #[serde(default)]
+    pub add_dirs: Vec<String>,
+    /// Extra environment variables exported in the peer's tmux pane
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Commands typed into the TUI via tmux after launch (e.g. ["/remote-control"])
+    #[serde(default)]
+    pub post_start_commands: Vec<String>,
+    /// Optional initial activation prompt sent after post_start_commands
+    pub activate_prompt: Option<String>,
+    /// Optional pinned session ID to resume across launches (otherwise auto-generated & persisted)
+    pub session_id: Option<String>,
+    /// Subagent tier mapping hints (fast / standard / premium)
+    #[serde(default)]
+    pub tiers: TierModels,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TierModels {
+    pub fast: Option<String>,
+    pub standard: Option<String>,
+    pub premium: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ResourcesConfig {
+    /// Canonical lock order; every multi-lock acquisition sorts by this order to prevent deadlock.
+    #[serde(default)]
+    pub order: Vec<String>,
+    /// Named resources with capacity (1 = exclusive mutex, >1 = counting slots)
+    #[serde(default)]
+    pub definitions: BTreeMap<String, ResourceDef>,
+    /// Named resource pools for `peerswarm resource pick --pool <name>`
+    #[serde(default)]
+    pub pools: BTreeMap<String, ResourcePoolDef>,
+    /// Optional legacy env var compatibility prefix (e.g. "CUTEAFD_HW" exports CUTEAFD_HW_LOCKS_HELD)
+    pub compat_env_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourceDef {
+    #[serde(default = "default_one")]
+    pub capacity: usize,
+    #[serde(default)]
+    pub description: String,
+    /// Optional SSH host for liveness/capacity probing in `resource pick --probe-ssh`
+    pub ssh_host: Option<String>,
+}
+
+fn default_one() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResourcePoolDef {
+    pub members: Vec<String>,
+    #[serde(default)]
+    pub fallback: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteHostConfig {
+    pub host: String,
+    #[serde(default)]
+    pub role: String,
+    /// Paths on the remote host to inspect/clean with `peerswarm disk --remotes` / `gc --remotes`
+    #[serde(default)]
+    pub watch_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    pub repo_root: PathBuf,
+    pub config_path: PathBuf,
+    pub config: Config,
+    pub state_dir: PathBuf,
+    pub peers_dir: PathBuf,
+    pub caches_dir: PathBuf,
+    pub work_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub db_path: PathBuf,
+    pub sessions_path: PathBuf,
+}
+
+impl Workspace {
+    /// Discover workspace by checking explicit override, `PEERSWARM_ROOT`, or walking upward
+    /// from CWD (resolving git common dir so worktrees inside `peerswarm.state/peers/...`
+    /// automatically share the main checkout's `peerswarm.toml` and `peerswarm.state/`!).
+    pub fn discover(explicit_root: Option<&Path>) -> Result<Self> {
+        let start = if let Some(p) = explicit_root {
+            p.to_path_buf()
+        } else if let Ok(env_root) = std::env::var("PEERSWARM_ROOT") {
+            PathBuf::from(env_root)
+        } else {
+            std::env::current_dir().context("cannot determine current directory")?
+        };
+
+        let start = start.canonicalize().unwrap_or(start);
+        // Walk up looking for peerswarm.toml; if we are inside a peerswarm.state/ worktree,
+        // keep walking above peerswarm.state to find the owning repo root!
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut cur = start.as_path();
+        loop {
+            let cfg = cur.join(CONFIG_FILENAME);
+            if cfg.is_file() {
+                candidates.push(cur.to_path_buf());
+            }
+            match cur.parent() {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+
+        // Prefer the outermost candidate whose state_dir contains `start` (so peer worktrees
+        // inside `<root>/peerswarm.state/peers/<vendor>/...` ALWAYS bind to `<root>`'s DB!).
+        let repo_root = if let Some(outer) = candidates.iter().rev().find(|root| {
+            if let Ok(text) = std::fs::read_to_string(root.join(CONFIG_FILENAME)) {
+                if let Ok(cfg) = toml::from_str::<Config>(&text) {
+                    let sd = resolve_state_dir(root, &cfg.project.state_dir);
+                    return start.starts_with(&sd);
+                }
+            }
+            false
+        }) {
+            outer.clone()
+        } else if let Some(inner) = candidates.first() {
+            inner.clone()
+        } else if let Some(common_root) = git_main_worktree_root(&start) {
+            if common_root.join(CONFIG_FILENAME).is_file() {
+                common_root
+            } else {
+                bail!(
+                    "could not find {} in {} or any parent directory (set --root or PEERSWARM_ROOT)",
+                    CONFIG_FILENAME,
+                    start.display()
+                );
+            }
+        } else {
+            bail!(
+                "could not find {} in {} or any parent directory (set --root or PEERSWARM_ROOT)",
+                CONFIG_FILENAME,
+                start.display()
+            );
+        };
+
+        Self::load_from_root(repo_root)
+    }
+
+    pub fn load_from_root(repo_root: PathBuf) -> Result<Self> {
+        let config_path = repo_root.join(CONFIG_FILENAME);
+        let raw = std::fs::read_to_string(&config_path)
+            .with_context(|| format!("failed reading {}", config_path.display()))?;
+        let config: Config = toml::from_str(&raw)
+            .with_context(|| format!("failed parsing {}", config_path.display()))?;
+        validate_config(&config)?;
+
+        let state_dir = if let Ok(env_state) = std::env::var("PEERSWARM_STATE_DIR") {
+            if !env_state.trim().is_empty() {
+                resolve_state_dir(&repo_root, env_state.trim())
+            } else {
+                resolve_state_dir(&repo_root, &config.project.state_dir)
+            }
+        } else {
+            resolve_state_dir(&repo_root, &config.project.state_dir)
+        };
+        let peers_dir = state_dir.join("peers");
+        let caches_dir = if config.caches.subdir.starts_with('/') {
+            PathBuf::from(&config.caches.subdir)
+        } else {
+            state_dir.join(&config.caches.subdir)
+        };
+        let work_dir = state_dir.join("work");
+        let data_dir = work_dir.join("data");
+        let db_path = work_dir.join("peerswarm.db");
+        let sessions_path = work_dir.join("sessions.json");
+
+        Ok(Self {
+            repo_root,
+            config_path,
+            config,
+            state_dir,
+            peers_dir,
+            caches_dir,
+            work_dir,
+            data_dir,
+            db_path,
+            sessions_path,
+        })
+    }
+
+    pub fn tmux_session_for(&self, peer_id: &str) -> (String, Option<String>) {
+        let base = self
+            .config
+            .tmux
+            .session_name
+            .clone()
+            .unwrap_or_else(|| format!("peerswarm-{}", sanitize_tmux_name(&self.config.project.name)));
+        if self.config.tmux.layout == "sessions" {
+            (format!("{base}-{}", sanitize_tmux_name(peer_id)), None)
+        } else {
+            (base, Some(sanitize_tmux_name(peer_id)))
+        }
+    }
+
+    pub fn tmux_target_for(&self, peer_id: &str) -> String {
+        let (sess, win) = self.tmux_session_for(peer_id);
+        match win {
+            Some(w) => format!("{sess}:{w}"),
+            None => sess,
+        }
+    }
+
+    pub fn peer_main_worktree(&self, peer_id: &str) -> PathBuf {
+        self.peers_dir.join(peer_id).join("main")
+    }
+
+    pub fn peer_tasks_dir(&self, peer_id: &str) -> PathBuf {
+        self.peers_dir.join(peer_id).join("tasks")
+    }
+
+    pub fn canonicalize_resources(&self, names: &[String]) -> Result<Vec<String>> {
+        let mut unique: Vec<String> = Vec::new();
+        for raw in names {
+            let clean = raw.trim().trim_end_matches(".lock").to_string();
+            if clean.is_empty() {
+                continue;
+            }
+            if !self.config.resources.definitions.is_empty()
+                && !self.config.resources.definitions.contains_key(&clean)
+                && !self.config.resources.order.contains(&clean)
+            {
+                bail!("unknown resource '{}' (check [resources] in {})", clean, CONFIG_FILENAME);
+            }
+            if !unique.contains(&clean) {
+                unique.push(clean);
+            }
+        }
+        if unique.is_empty() {
+            bail!("at least one resource lock must be specified");
+        }
+        unique.sort_by_key(|name| {
+            self.config
+                .resources
+                .order
+                .iter()
+                .position(|o| o == name)
+                .unwrap_or(usize::MAX)
+        });
+        Ok(unique)
+    }
+
+    pub fn resource_capacity(&self, name: &str) -> usize {
+        self.config
+            .resources
+            .definitions
+            .get(name)
+            .map(|d| d.capacity.max(1))
+            .unwrap_or(1)
+    }
+}
+
+fn resolve_state_dir(repo_root: &Path, raw: &str) -> PathBuf {
+    if raw.starts_with('/') {
+        PathBuf::from(raw)
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+        PathBuf::from(home).join(rest)
+    } else {
+        repo_root.join(raw)
+    }
+}
+
+fn validate_config(cfg: &Config) -> Result<()> {
+    if cfg.project.name.trim().is_empty() {
+        bail!("project.name must not be empty");
+    }
+    if cfg.peers.is_empty() {
+        bail!("at least one [peers.<id>] entry is required");
+    }
+    if !cfg.peers.contains_key(&cfg.project.master) {
+        bail!(
+            "project.master '{}' is not defined in [peers.*]",
+            cfg.project.master
+        );
+    }
+    for (id, peer) in &cfg.peers {
+        if !matches!(peer.cli.as_str(), "agy" | "claude" | "codex" | "custom") {
+            bail!(
+                "peer '{}' has unsupported cli '{}' (expected agy, claude, codex, or custom)",
+                id,
+                peer.cli
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn sanitize_tmux_name(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+fn git_main_worktree_root(dir: &Path) -> Option<PathBuf> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let common_path = if Path::new(&common).is_absolute() {
+        PathBuf::from(common)
+    } else {
+        dir.join(common)
+    };
+    let canonical = common_path.canonicalize().ok()?;
+    // If common dir is `<repo>/.git`, return `<repo>`
+    if canonical.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        canonical.parent().map(|p| p.to_path_buf())
+    } else {
+        None
+    }
+}

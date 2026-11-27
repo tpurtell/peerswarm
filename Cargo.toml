@@ -1,0 +1,25 @@
+[package]
+name = "peerswarm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Same-host multi-vendor AI coding coordinator swarm toolkit (Google Antigravity, Anthropic Claude Code, OpenAI Codex)"
+
+[[bin]]
+name = "peerswarm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+clap = { version = "4", features = ["derive", "wrap_help"] }
+libc = "0.2"
+regex = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
