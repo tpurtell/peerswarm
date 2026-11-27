@@ -107,11 +107,24 @@ pub fn process_tree(root_pid: i64) -> Vec<ProcStat> {
 
 /// Find PIDs whose `/proc/<pid>/cwd` or `/proc/<pid>/fd/*` points inside `dir`.
 pub fn pids_using_path(dir: &Path) -> Vec<(i64, String)> {
-    let target = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let mut found = Vec::new();
+    let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    pids_using_paths(&[key.clone()]).remove(&key).unwrap_or_default()
+}
+
+/// Single-pass `/proc` scan mapping each target directory to active `(pid, comm)` users.
+pub fn pids_using_paths(dirs: &[std::path::PathBuf]) -> std::collections::HashMap<std::path::PathBuf, Vec<(i64, String)>> {
+    let mut result: std::collections::HashMap<std::path::PathBuf, Vec<(i64, String)>> =
+        std::collections::HashMap::new();
+    if dirs.is_empty() {
+        return result;
+    }
+    let targets: Vec<std::path::PathBuf> = dirs
+        .iter()
+        .map(|d| d.canonicalize().unwrap_or_else(|_| d.to_path_buf()))
+        .collect();
     let my_pid = std::process::id() as i64;
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return found;
+        return result;
     };
     for entry in entries.flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<i64>() else {
@@ -121,26 +134,41 @@ pub fn pids_using_path(dir: &Path) -> Vec<(i64, String)> {
             continue;
         }
         let proc_dir = entry.path();
+        let mut matched: HashSet<usize> = HashSet::new();
         if let Ok(cwd) = std::fs::read_link(proc_dir.join("cwd")) {
-            if cwd.starts_with(&target) {
-                let comm = read_proc_stat(pid).map(|s| s.comm).unwrap_or_default();
-                found.push((pid, comm));
-                continue;
+            for (i, t) in targets.iter().enumerate() {
+                if cwd.starts_with(t) {
+                    matched.insert(i);
+                }
             }
         }
-        if let Ok(fds) = std::fs::read_dir(proc_dir.join("fd")) {
-            for fd in fds.flatten() {
-                if let Ok(link) = std::fs::read_link(fd.path()) {
-                    if link.starts_with(&target) {
-                        let comm = read_proc_stat(pid).map(|s| s.comm).unwrap_or_default();
-                        found.push((pid, comm));
-                        break;
+        if matched.len() < targets.len() {
+            if let Ok(fds) = std::fs::read_dir(proc_dir.join("fd")) {
+                for fd in fds.flatten() {
+                    if let Ok(link) = std::fs::read_link(fd.path()) {
+                        for (i, t) in targets.iter().enumerate() {
+                            if !matched.contains(&i) && link.starts_with(t) {
+                                matched.insert(i);
+                            }
+                        }
+                        if matched.len() == targets.len() {
+                            break;
+                        }
                     }
                 }
             }
         }
+        if !matched.is_empty() {
+            let comm = read_proc_stat(pid).map(|s| s.comm).unwrap_or_default();
+            for i in matched {
+                result
+                    .entry(targets[i].clone())
+                    .or_default()
+                    .push((pid, comm.clone()));
+            }
+        }
     }
-    found
+    result
 }
 
 pub fn signal_process_group(pgid: i32, sig: i32) {

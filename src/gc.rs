@@ -499,8 +499,8 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
     if !path.exists() {
         return 0;
     }
-    // Use `du -sb` on Linux for speed & hardlink handling (fallback to walk if unavailable)
-    if let Ok(out) = Command::new("du").args(["-sb", "--"]).arg(path).output() {
+    // Use `du -s -B1` for true allocated bytes (avoids apparent-size inflation on Btrfs reflinks/hardlinks)
+    if let Ok(out) = Command::new("du").args(["-s", "-B1", "--"]).arg(path).output() {
         if out.status.success() {
             if let Some(first) = String::from_utf8_lossy(&out.stdout).split_whitespace().next() {
                 if let Ok(v) = first.parse::<u64>() {

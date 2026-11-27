@@ -1,7 +1,7 @@
 use crate::config::Workspace;
 use crate::db::{log_event, open_workspace_db};
 use crate::models::{now_iso, WorktreeRecord};
-use crate::proc_util::pids_using_path;
+use crate::proc_util::{pids_using_path, pids_using_paths};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -242,6 +242,13 @@ pub fn list_worktrees(ws: &Workspace, conn: &Connection, peer_filter: Option<&st
 
     let git_wts = parse_git_worktrees(&ws.repo_root)?;
     let base_ref = resolve_base_ref(&ws.repo_root, &ws.config.project.integration_branch);
+    let existing_paths: Vec<PathBuf> = git_wts
+        .iter()
+        .map(|g| PathBuf::from(&g.path))
+        .filter(|p| p.exists())
+        .map(|p| p.canonicalize().unwrap_or(p))
+        .collect();
+    let mut pid_map = pids_using_paths(&existing_paths);
     let mut out = Vec::new();
     for g in git_wts {
         let db_rec = db_map.get(&g.path);
@@ -256,11 +263,8 @@ pub fn list_worktrees(ws: &Workspace, conn: &Connection, peer_filter: Option<&st
         let path_buf = PathBuf::from(&g.path);
         let dirty = is_worktree_dirty(&path_buf);
         let merged_into_base = !g.head.is_empty() && is_ancestor(&ws.repo_root, &g.head, &base_ref);
-        let active_pids = if path_buf.exists() {
-            pids_using_path(&path_buf)
-        } else {
-            Vec::new()
-        };
+        let canon = path_buf.canonicalize().unwrap_or_else(|_| path_buf.clone());
+        let active_pids = pid_map.remove(&canon).unwrap_or_default();
         out.push(WorktreeStatus {
             path: g.path,
             head: g.head,
@@ -448,8 +452,8 @@ pub fn resolve_base_ref(repo_root: &Path, branch: &str) -> String {
             .arg("-C")
             .arg(repo_root)
             .args(["rev-parse", "--verify", "--quiet", &candidate])
-            .status()
-            .map(|s| s.success())
+            .output()
+            .map(|o| o.status.success())
             .unwrap_or(false);
         if ok {
             return candidate;
