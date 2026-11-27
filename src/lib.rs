@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod artifact;
 pub mod cli;
 pub mod config;
@@ -10,8 +11,10 @@ pub mod models;
 pub mod pm;
 pub mod proc_util;
 pub mod resource;
+pub mod server;
 pub mod state;
 pub mod tmux;
+pub mod usage;
 
 use anyhow::{bail, Result};
 use cli::*;
@@ -87,6 +90,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             let all_open_items = pm::list_items(&conn, &pm::ItemFilter::default())?;
             let merges = merge::list_merges(&conn, None)?;
             let resources = resource::resource_status(&ws, &mut conn)?;
+            let budget = usage::compute_budget_report(&ws, &conn)?;
             let peer_cfg = &ws.config.peers[&peer_id];
             let is_master = peer_id == ws.config.project.master;
 
@@ -107,6 +111,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 pending_merges: Vec<models::MergeEntry>,
                 peers: Vec<tmux::PeerHealth>,
                 resources: resource::ResourceStatusReport,
+                budget: usage::BudgetReport,
             }
 
             let snap = ActivateSnapshot {
@@ -125,6 +130,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 pending_merges: merges.clone(),
                 peers: peers.clone(),
                 resources: resources.clone(),
+                budget: budget.clone(),
             };
 
             if json_mode {
@@ -219,6 +225,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                         );
                     }
                 }
+                println!("\n-- Subscription Budgets & Cluster Advice --");
+                print_budget_brief(&budget);
                 println!("\nNext: read/ack any unread mail, resume owned work (delegating bulk work to native subagents in `peerswarm worktree create --peer {peer_id} --task <slug>`), or wait reactively via `peerswarm wait --peer {peer_id}{}`.",
                     if is_master { " --merges" } else { "" }
                 );
@@ -248,6 +256,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             role: r.role,
                             cli: cfg.cli.clone(),
                             model: cfg.model.clone(),
+                            active_account_id: r.active_account_id,
                             tmux_target: r.tmux_target.unwrap_or_default(),
                             pane_alive: r.status != "dead",
                             pane_pid: r.pane_pid,
@@ -273,6 +282,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             let open_items = pm::list_items(&conn, &pm::ItemFilter::default())?;
             let merges = merge::list_merges(&conn, None)?;
             let res = resource::resource_status(&ws, &mut conn)?;
+            let budget = usage::compute_budget_report(&ws, &conn)?;
             let events = db::recent_events(&conn, 10)?;
 
             #[derive(Serialize)]
@@ -281,6 +291,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 master: String,
                 active_milestone: Option<models::Milestone>,
                 peers: Vec<tmux::PeerHealth>,
+                budget: usage::BudgetReport,
                 open_items: Vec<models::WorkItem>,
                 merges: Vec<models::MergeEntry>,
                 resources: resource::ResourceStatusReport,
@@ -291,6 +302,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 master: ws.config.project.master.clone(),
                 active_milestone: active_ms,
                 peers,
+                budget,
                 open_items,
                 merges,
                 resources: res,
@@ -309,6 +321,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
                 println!("\nPeers:");
                 print_peer_table(&report.peers);
+                println!("\nBudgets & Cluster:");
+                print_budget_brief(&report.budget);
                 println!("\nOpen Items ({}):", report.open_items.len());
                 for it in report.open_items.iter().take(20) {
                     println!(
@@ -346,20 +360,30 @@ pub fn run(cli: Cli) -> Result<i32> {
             dry_run,
             attach,
             auto_activate,
+            no_dashboard,
         } => {
             if !dry_run {
                 let _ = state::init_workspace(&ws, false)?;
             }
             let conn = db::open_workspace_db(&ws)?;
-            let plans = tmux::launch_peers(&ws, &conn, peer.as_deref(), fresh, dry_run, auto_activate)?;
+            let plans = tmux::launch_peers(
+                &ws,
+                &conn,
+                peer.as_deref(),
+                fresh,
+                dry_run,
+                auto_activate,
+                no_dashboard,
+            )?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&plans)?);
             } else {
                 for p in &plans {
                     println!(
-                        "{} [{}] target={} worktree={} resumed={} session={}",
+                        "{} [{}|acc={}] target={} worktree={} resumed={} session={}",
                         if dry_run { "DRY-RUN" } else { "LAUNCHED" },
                         p.peer_id,
+                        p.account_id,
                         p.tmux_target,
                         p.worktree,
                         p.resumed,
@@ -369,6 +393,20 @@ pub fn run(cli: Cli) -> Result<i32> {
                     if !p.post_start_commands.is_empty() {
                         println!("  post-start: {:?}", p.post_start_commands);
                     }
+                }
+                if !no_dashboard && ws.config.dashboard.enabled {
+                    let host = std::fs::read_to_string("/etc/hostname")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "localhost".to_string());
+                    println!(
+                        "{} [dashboard] target={} url=http://{}:{} (read-only LAN)",
+                        if dry_run { "DRY-RUN" } else { "LAUNCHED" },
+                        ws.dashboard_tmux_target(),
+                        host,
+                        ws.config.dashboard.port
+                    );
                 }
             }
             if attach && !dry_run {
@@ -1470,6 +1508,239 @@ pub fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
+
+        Commands::Budget { probe, force_probe } => {
+            let conn = db::open_workspace_db(&ws)?;
+            if probe || force_probe {
+                let _ = usage::sync_token_usage(&ws, &conn);
+                let _ = usage::sample_local_gpus(&conn);
+                for peer_id in ws.config.peers.keys() {
+                    let _ = usage::probe_peer_usage(&ws, &conn, peer_id, force_probe);
+                }
+            } else {
+                let _ = usage::sync_token_usage(&ws, &conn);
+            }
+            let rep = usage::compute_budget_report(&ws, &conn)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                print_budget_full(&rep);
+            }
+            Ok(0)
+        }
+
+        Commands::Account { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                AccountCmd::List { peer } => {
+                    let list = accounts::list_accounts(&conn, peer.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        println!("Accounts ({}):", list.len());
+                        for a in &list {
+                            let act = if a.is_active { "*" } else { " " };
+                            let ex = if a.exhausted { " [EXHAUSTED]" } else { "" };
+                            println!(
+                                "  {act} {:<8} {:<12} ${:<5.0} weekly={:<7} 5h={:<7} resets={} src={}{}",
+                                a.peer_id,
+                                a.account_id,
+                                a.plan_usd,
+                                usage::fmt_opt_pct(a.weekly_remaining_pct),
+                                usage::fmt_opt_pct(a.five_hour_remaining_pct),
+                                a.weekly_resets_at.as_deref().unwrap_or("-"),
+                                a.source.as_deref().unwrap_or("-"),
+                                ex,
+                            );
+                        }
+                    }
+                }
+                AccountCmd::Switch {
+                    peer,
+                    account,
+                    no_probe,
+                    reason,
+                } => {
+                    let out = accounts::switch_account(
+                        &ws,
+                        &conn,
+                        &peer,
+                        account.as_deref(),
+                        reason.as_deref().unwrap_or("operator account switch"),
+                        !no_probe,
+                        true,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&out)?);
+                    } else {
+                        println!(
+                            "Switched {} account: {} -> {} (relaunched={}, probed={})",
+                            out.peer_id, out.from_account, out.to_account, out.relaunched, out.probed
+                        );
+                    }
+                }
+                AccountCmd::Recheck { peer, auto_switch } => {
+                    let list = accounts::recheck_accounts(&ws, &conn, peer.as_deref(), auto_switch)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else {
+                        for r in &list {
+                            println!(
+                                "Rechecked {} (active={} cleared={} probed={} switched_to={})",
+                                r.peer_id,
+                                r.active_account,
+                                r.cleared_exhaustion,
+                                r.probed,
+                                r.switched_to.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                AccountCmd::SetQuota {
+                    peer,
+                    account,
+                    weekly,
+                    five_hour,
+                    weekly_resets,
+                } => {
+                    usage::set_account_quota(&conn, &peer, &account, weekly, five_hour, weekly_resets)?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"ok": true, "peer": peer, "account": account}));
+                    } else {
+                        println!(
+                            "Updated quota for {}[{}]: weekly={} 5h={}",
+                            peer,
+                            account,
+                            usage::fmt_opt_pct(weekly),
+                            usage::fmt_opt_pct(five_hour)
+                        );
+                    }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Serve {
+            bind,
+            port,
+            no_usage_probe,
+            no_auto_failover,
+        } => {
+            let opts = server::ServeOptions {
+                bind: bind.unwrap_or_else(|| ws.config.dashboard.bind.clone()),
+                port: port.unwrap_or(ws.config.dashboard.port),
+                enable_usage_probe: !no_usage_probe,
+                enable_auto_failover: !no_auto_failover && ws.config.budget.auto_failover,
+            };
+            server::run_server(ws, opts)?;
+            Ok(0)
+        }
+    }
+}
+
+fn print_budget_brief(rep: &usage::BudgetReport) {
+    for p in &rep.peers {
+        let acc_summary: Vec<String> = p
+            .accounts
+            .iter()
+            .map(|a| {
+                format!(
+                    "{}{}:w={}",
+                    if a.is_active { "*" } else { "" },
+                    a.account_id,
+                    usage::fmt_opt_pct(a.weekly_remaining_pct)
+                )
+            })
+            .collect();
+        println!(
+            "  {:<8} [{:<14}] agg={:<6} 24h={:<7} accounts=[{}]",
+            p.peer_id,
+            p.routing_status,
+            usage::fmt_opt_pct(p.aggregate_remaining_pct),
+            usage::fmt_tokens(p.tokens_24h),
+            acc_summary.join(", ")
+        );
+    }
+    let cl = &rep.cluster;
+    println!(
+        "  Cluster: GPUs={} ({}) | WIP={} | pending_merges={} (rebase_risk={}) | hw_locks={}/{}",
+        cl.gpu_avg_util_pct
+            .map(|u| format!("{u:.0}%"))
+            .unwrap_or_else(|| "-".to_string()),
+        cl.gpu_feed_status,
+        cl.active_wip_items,
+        cl.pending_merges,
+        cl.rebase_risk,
+        cl.busy_hw_resources,
+        cl.total_hw_resources
+    );
+    for rec in &rep.recommendations {
+        println!("  -> {rec}");
+    }
+}
+
+fn print_budget_full(rep: &usage::BudgetReport) {
+    println!(
+        "=== PeerSwarm Subscription Budget & Scheduling Advisor (${:.0}/mo total) ===",
+        rep.total_monthly_usd
+    );
+    for p in &rep.peers {
+        println!(
+            "\n{} ({} | {} | ${:.0}/mo) -> {} (weight={:.2})",
+            p.peer_id, p.vendor, p.model, p.total_plan_usd, p.routing_status, p.routing_weight
+        );
+        println!("  reason: {}", p.routing_reason);
+        for a in &p.accounts {
+            let act = if a.is_active { "*" } else { " " };
+            let pace = a
+                .pace_delta_pct
+                .map(|d| format!(" pace={:+.1}%", d))
+                .unwrap_or_default();
+            let emp = a
+                .empirical_tokens_per_pct
+                .map(|t| format!(" {}/1%", usage::fmt_tokens(t as i64)))
+                .unwrap_or_default();
+            let hrs = a
+                .est_hours_left
+                .map(|h| format!(" ~{h:.1}h left"))
+                .unwrap_or_default();
+            println!(
+                "  {act} {:<12} ${:<4.0} weekly={:<6} 5h={:<6}{} | 1h={} 24h={} 7d={}{}{} | resets={}",
+                a.account_id,
+                a.plan_usd,
+                usage::fmt_opt_pct(a.weekly_remaining_pct),
+                usage::fmt_opt_pct(a.five_hour_remaining_pct),
+                pace,
+                usage::fmt_tokens(a.tokens_1h),
+                usage::fmt_tokens(a.tokens_24h),
+                usage::fmt_tokens(a.tokens_7d),
+                emp,
+                hrs,
+                a.weekly_resets_at.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    let cl = &rep.cluster;
+    println!("\nCluster & Throughput:");
+    for g in &cl.gpus {
+        println!(
+            "  GPU {}: {} | util={:.0}% | VRAM={}/{} MiB | {:.0}C | {:.0}W",
+            g.gpu_index, g.name, g.util_pct, g.mem_used_mb, g.mem_total_mb, g.temp_c, g.power_w
+        );
+    }
+    println!(
+        "  WIP items: {} {:?} | Pending merges: {} (oldest={}m, rebase_risk={}) | HW locks: {}/{}",
+        cl.active_wip_items,
+        cl.active_wip_by_peer,
+        cl.pending_merges,
+        cl.oldest_pending_merge_mins.unwrap_or(0),
+        cl.rebase_risk,
+        cl.busy_hw_resources,
+        cl.total_hw_resources
+    );
+    println!("\nScheduling Advice (for Master Coordinator):");
+    for r in &rep.recommendations {
+        println!("  * {r}");
     }
 }
 
@@ -1480,8 +1751,14 @@ fn print_peer_table(peers: &[tmux::PeerHealth]) {
         } else {
             "breaker=ok".to_string()
         };
+        let acc = p
+            .active_account_id
+            .as_deref()
+            .filter(|a| *a != "default")
+            .map(|a| format!(" acc={a}"))
+            .unwrap_or_default();
         println!(
-            "  {:<8} [{:<11}|{}] cli={:<6} status={:<15} inbox={} {} target={}{}",
+            "  {:<8} [{:<11}|{}] cli={:<6} status={:<15} inbox={} {} target={}{}{}",
             p.id,
             p.role,
             p.vendor,
@@ -1490,6 +1767,7 @@ fn print_peer_table(peers: &[tmux::PeerHealth]) {
             p.unacked_count,
             breaker,
             p.tmux_target,
+            acc,
             p.active_item_id.map(|i| format!(" item=#{i}")).unwrap_or_default()
         );
     }

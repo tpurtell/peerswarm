@@ -1,4 +1,4 @@
-use crate::config::{PeerConfig, Workspace};
+use crate::config::{expand_env_value, AccountConfig, PeerConfig, Workspace};
 use crate::db::log_event;
 use crate::models::{now_iso, PeerRecord};
 use crate::proc_util::{is_process_alive, process_tree};
@@ -19,6 +19,7 @@ pub struct PeerHealth {
     pub role: String,
     pub cli: String,
     pub model: String,
+    pub active_account_id: Option<String>,
     pub tmux_target: String,
     pub pane_alive: bool,
     pub pane_pid: Option<i64>,
@@ -40,6 +41,7 @@ pub struct PeerHealth {
 pub struct LaunchPlan {
     pub peer_id: String,
     pub cli: String,
+    pub account_id: String,
     pub tmux_target: String,
     pub worktree: String,
     pub session_id: String,
@@ -74,6 +76,7 @@ pub fn build_launch_plan(
     ws: &Workspace,
     peer_id: &str,
     peer: &PeerConfig,
+    account: Option<&AccountConfig>,
     sessions: &mut SessionsStore,
     fresh: bool,
 ) -> LaunchPlan {
@@ -94,9 +97,12 @@ pub fn build_launch_plan(
     let resumed = existing_session.is_some();
     let session_id = existing_session.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-    let exe = peer
-        .executable
-        .clone()
+    let account_id = account
+        .map(|a| a.id.clone())
+        .unwrap_or_else(|| "default".to_string());
+    let exe = account
+        .and_then(|a| a.executable.clone())
+        .or_else(|| peer.executable.clone())
         .unwrap_or_else(|| peer.cli.clone());
     let mut argv = vec![exe];
 
@@ -209,6 +215,10 @@ pub fn build_launch_plan(
         }
     }
 
+    if let Some(acc) = account {
+        argv.extend(acc.extra_args.clone());
+    }
+
     let mut post_cmds = peer.post_start_commands.clone();
     if let Some(act) = &peer.activate_prompt {
         if !act.trim().is_empty() {
@@ -219,6 +229,7 @@ pub fn build_launch_plan(
     LaunchPlan {
         peer_id: peer_id.to_string(),
         cli: peer.cli.clone(),
+        account_id,
         tmux_target: ws.tmux_target_for(peer_id),
         worktree: wt_path.display().to_string(),
         session_id,
@@ -235,6 +246,7 @@ pub fn launch_peers(
     fresh: bool,
     dry_run: bool,
     send_activate: bool,
+    no_dashboard: bool,
 ) -> Result<Vec<LaunchPlan>> {
     if !dry_run && !tmux_available() {
         bail!("tmux is required on PATH to launch peerswarm coordinators");
@@ -262,7 +274,16 @@ pub fn launch_peers(
     let mut plans = Vec::new();
     for peer_id in &peer_ids {
         let peer = &ws.config.peers[peer_id];
-        let mut plan = build_launch_plan(ws, peer_id, peer, &mut sessions, fresh);
+        let active_acc_id = crate::accounts::active_account_id(conn, peer_id)?;
+        let active_acc = peer.find_account(&active_acc_id);
+        let mut plan = build_launch_plan(
+            ws,
+            peer_id,
+            peer,
+            active_acc.as_ref(),
+            &mut sessions,
+            fresh,
+        );
         if send_activate && peer.activate_prompt.is_none() {
             plan.post_start_commands.push(format!(
                 "activate peerswarm (peer id: {peer_id}; run `peerswarm activate --peer {peer_id}`)"
@@ -277,8 +298,9 @@ pub fn launch_peers(
 
     for plan in &plans {
         let peer = &ws.config.peers[&plan.peer_id];
+        let active_acc = peer.find_account(&plan.account_id);
         let (sess_name, win_name) = ws.tmux_session_for(&plan.peer_id);
-        let shell_cmd = render_shell_command(ws, &plan.peer_id, peer, &plan.argv);
+        let shell_cmd = render_shell_command(ws, &plan.peer_id, peer, active_acc.as_ref(), &plan.argv);
 
         let session_exists = tmux_cmd(&["has-session", "-t", &sess_name])
             .map(|o| o.status.success())
@@ -441,7 +463,157 @@ pub fn launch_peers(
         }
     }
 
+    // Auto-start persistent collector + read-only LAN web dashboard whenever the swarm launches
+    if !no_dashboard && ws.config.dashboard.enabled {
+        if let Err(err) = ensure_dashboard_window(ws) {
+            eprintln!("peerswarm: warning: failed starting dashboard window: {err:#}");
+        }
+    }
+
     Ok(plans)
+}
+
+/// Relaunch an already-configured peer pane on its current active account (preserving `--resume`).
+/// Returns `true` if a live tmux pane was respawned, `false` if no tmux session existed yet.
+pub fn relaunch_peer_with_active_account(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+) -> Result<bool> {
+    if !tmux_available() {
+        return Ok(false);
+    }
+    let peer = ws
+        .config
+        .peers
+        .get(peer_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown peer '{peer_id}'"))?;
+    let target = ws.tmux_target_for(peer_id);
+    if pane_info(&target).is_none() {
+        return Ok(false);
+    }
+
+    let mut sessions = SessionsStore::load(&ws.sessions_path);
+    let active_acc_id = crate::accounts::active_account_id(conn, peer_id)?;
+    let active_acc = peer.find_account(&active_acc_id);
+    let plan = build_launch_plan(ws, peer_id, peer, active_acc.as_ref(), &mut sessions, false);
+    let shell_cmd = render_shell_command(ws, peer_id, peer, active_acc.as_ref(), &plan.argv);
+
+    let out = tmux_cmd(&[
+        "respawn-pane",
+        "-k",
+        "-t",
+        &target,
+        "-c",
+        &plan.worktree,
+        &shell_cmd,
+    ])?;
+    if !out.status.success() {
+        bail!(
+            "tmux respawn-pane failed for {} while switching to {}: {}",
+            peer_id,
+            active_acc_id,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+
+    sessions
+        .peers
+        .insert(plan.peer_id.clone(), plan.session_id.clone());
+    sessions.save(&ws.sessions_path)?;
+
+    let pane_pid = pane_info(&target).and_then(|(dead, pid)| (!dead).then_some(pid));
+    conn.execute(
+        "UPDATE peers SET
+            session_id = ?1,
+            pane_pid = ?2,
+            active_account_id = ?3,
+            status = 'starting',
+            last_seen_at = ?4
+         WHERE id = ?5",
+        params![plan.session_id, pane_pid, active_acc_id, now_iso(), peer_id],
+    )?;
+
+    Ok(true)
+}
+
+pub fn ensure_dashboard_window(ws: &Workspace) -> Result<()> {
+    if !tmux_available() {
+        return Ok(());
+    }
+    let (sess, win) = ws.dashboard_tmux_session();
+    let target = ws.dashboard_tmux_target();
+    if let Some((dead, _)) = pane_info(&target) {
+        if !dead {
+            return Ok(()); // already running
+        }
+    }
+
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "peerswarm".to_string());
+    let inner = format!(
+        "export PEERSWARM_ROOT={}; exec {} serve --bind {} --port {}",
+        shell_quote(&ws.repo_root.display().to_string()),
+        shell_quote(&exe),
+        shell_quote(&ws.config.dashboard.bind),
+        ws.config.dashboard.port
+    );
+    let shell_cmd = format!("bash -lc {}", shell_quote(&inner));
+    let workdir = ws.repo_root.display().to_string();
+
+    let session_exists = tmux_cmd(&["has-session", "-t", &sess])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if !session_exists {
+        let mut args = vec![
+            "new-session".to_string(),
+            "-d".to_string(),
+            "-s".to_string(),
+            sess.clone(),
+            "-c".to_string(),
+            workdir,
+        ];
+        if let Some(w) = &win {
+            args.push("-n".to_string());
+            args.push(w.clone());
+        }
+        args.push(shell_cmd);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = tmux_cmd(&refs)?;
+        if !out.status.success() {
+            bail!(
+                "tmux new-session failed for dashboard: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    } else if let Some(w) = &win {
+        if pane_info(&target).is_some() {
+            let _ = tmux_cmd(&["respawn-pane", "-k", "-t", &target, "-c", &workdir, &shell_cmd]);
+        } else {
+            let out = tmux_cmd(&[
+                "new-window",
+                "-d",
+                "-t",
+                &sess,
+                "-n",
+                w,
+                "-c",
+                &workdir,
+                &shell_cmd,
+            ])?;
+            if !out.status.success() {
+                bail!(
+                    "tmux new-window failed for dashboard: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+        }
+    } else {
+        let _ = tmux_cmd(&["respawn-pane", "-k", "-t", &sess, "-c", &workdir, &shell_cmd]);
+    }
+    Ok(())
 }
 
 pub fn stop_peers(
@@ -474,6 +646,14 @@ pub fn stop_peers(
         )?;
         log_event(conn, "peer.stop", &id, &format!("Stopped tmux target {target}"), None)?;
         stopped.push(id);
+    }
+    if peer_filter.is_none() {
+        let (dsess, dwin) = ws.dashboard_tmux_session();
+        if kill_session || dwin.is_none() {
+            let _ = tmux_cmd(&["kill-session", "-t", &dsess]);
+        } else {
+            let _ = tmux_cmd(&["kill-window", "-t", &ws.dashboard_tmux_target()]);
+        }
     }
     Ok(stopped)
 }
@@ -517,6 +697,45 @@ pub fn capture_pane(target: &str, lines: usize) -> Result<String> {
         );
     }
     Ok(strip_ansi(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Capture read-only live terminal screen preserving ANSI color escape sequences (`-e`)
+/// and exact pane dimensions, without attaching or resizing tmux.
+pub fn capture_pane_ansi(target: &str, lines: usize) -> Result<(String, String, i64, i64)> {
+    let dims = tmux_cmd(&["display-message", "-p", "-t", target, "#{pane_width}:#{pane_height}"])
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8_lossy(&o.stdout);
+            let (w, h) = s.trim().split_once(':')?;
+            Some((w.parse::<i64>().ok()?, h.parse::<i64>().ok()?))
+        })
+        .unwrap_or((140, 45));
+    let start = format!("-{lines}");
+    let out = tmux_cmd(&["capture-pane", "-e", "-p", "-t", target, "-S", &start])?;
+    if !out.status.success() {
+        bail!(
+            "tmux capture-pane -e failed for {}: {}",
+            target,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let ansi = String::from_utf8_lossy(&out.stdout).to_string();
+    let plain = strip_ansi(&ansi);
+    Ok((ansi, plain, dims.0, dims.1))
+}
+
+pub fn send_tmux_key(target: &str, key: &str) -> Result<()> {
+    let out = tmux_cmd(&["send-keys", "-t", target, key])?;
+    if !out.status.success() {
+        bail!(
+            "tmux send-keys {} failed for {}: {}",
+            key,
+            target,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
@@ -594,7 +813,10 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
     }
 
     static PROMPT_RE: OnceLock<Regex> = OnceLock::new();
-    let prompt_re = PROMPT_RE.get_or_init(|| Regex::new(r"^\s*[>❯›]\s*$").unwrap());
+    let prompt_re = PROMPT_RE.get_or_init(|| {
+        Regex::new(r#"^\s*(?:>\s*$|[❯›](?:[\s\u{a0}]*|[\s\u{a0}]+(?:Try\s+"|Ask\s+Codex).*)$)"#)
+            .unwrap()
+    });
     let prompt_scan_start = lines.len().saturating_sub(12);
     let prompt_at = (prompt_scan_start..lines.len())
         .rev()
@@ -625,7 +847,7 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
 
     static TRUST_RE: OnceLock<Regex> = OnceLock::new();
     let trust_re = TRUST_RE.get_or_init(|| {
-        Regex::new(r"(?i)do you trust the contents|permission required|allow this tool|approve\?|press enter to confirm").unwrap()
+        Regex::new(r"(?i)do you trust the contents|quick safety check|yes,\s*i trust this folder|permission required|allow this tool|approve\?|press enter to confirm").unwrap()
     });
     if trust_re.is_match(&tail) {
         return ("asking", Some("waiting on interactive trust/approval prompt".to_string()));
@@ -642,7 +864,8 @@ pub fn get_peer_record(conn: &Connection, peer_id: &str) -> Result<PeerRecord> {
     conn.query_row(
         "SELECT id, vendor, role, status, breaker_state, breaker_reason, breaker_tripped_at,
                 session_id, tmux_target, pane_pid, waiter_pid, waiter_start_ticks,
-                last_heartbeat_at, last_seen_at, last_nudge_at, nudge_count, active_item_id, note
+                last_heartbeat_at, last_seen_at, last_nudge_at, nudge_count, active_item_id,
+                active_account_id, note
          FROM peers WHERE id = ?1",
         params![peer_id],
         |r| {
@@ -664,7 +887,8 @@ pub fn get_peer_record(conn: &Connection, peer_id: &str) -> Result<PeerRecord> {
                 last_nudge_at: r.get(14)?,
                 nudge_count: r.get(15)?,
                 active_item_id: r.get(16)?,
-                note: r.get(17)?,
+                active_account_id: r.get(17)?,
+                note: r.get(18)?,
             })
         },
     )
@@ -812,6 +1036,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         role: rec.role,
         cli: peer_cfg.cli.clone(),
         model: peer_cfg.model.clone(),
+        active_account_id: rec.active_account_id,
         tmux_target: target,
         pane_alive,
         pane_pid,
@@ -978,7 +1203,13 @@ pub fn set_session_id(ws: &Workspace, conn: &Connection, peer_id: &str, session_
     Ok(())
 }
 
-fn render_shell_command(ws: &Workspace, peer_id: &str, peer: &PeerConfig, argv: &[String]) -> String {
+fn render_shell_command(
+    ws: &Workspace,
+    peer_id: &str,
+    peer: &PeerConfig,
+    account: Option<&AccountConfig>,
+    argv: &[String],
+) -> String {
     let mut parts = Vec::new();
     parts.push(format!(
         "export PEERSWARM_ROOT={}",
@@ -989,6 +1220,12 @@ fn render_shell_command(ws: &Workspace, peer_id: &str, peer: &PeerConfig, argv: 
         "export PEERSWARM_CACHES={}",
         shell_quote(&ws.caches_dir.display().to_string())
     ));
+    if let Some(acc) = account {
+        parts.push(format!(
+            "export PEERSWARM_ACCOUNT={}",
+            shell_quote(&acc.id)
+        ));
+    }
     // Ensure peerswarm binary directory is on PATH inside the pane
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -999,7 +1236,23 @@ fn render_shell_command(ws: &Workspace, peer_id: &str, peer: &PeerConfig, argv: 
         }
     }
     for (k, v) in &peer.env {
-        parts.push(format!("export {}={}", k, shell_quote(v)));
+        parts.push(format!(
+            "export {}={}",
+            k,
+            shell_quote(&expand_env_value(v))
+        ));
+    }
+    if let Some(acc) = account {
+        if !acc.unset_env.is_empty() {
+            parts.push(format!("unset {}", acc.unset_env.join(" ")));
+        }
+        for (k, v) in &acc.env {
+            parts.push(format!(
+                "export {}={}",
+                k,
+                shell_quote(&expand_env_value(v))
+            ));
+        }
     }
     let cmd_str = argv
         .iter()

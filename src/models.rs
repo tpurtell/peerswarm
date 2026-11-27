@@ -19,7 +19,85 @@ pub struct PeerRecord {
     pub last_nudge_at: Option<String>,
     pub nudge_count: i64,
     pub active_item_id: Option<i64>,
+    #[serde(default)]
+    pub active_account_id: Option<String>,
     pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountRecord {
+    pub peer_id: String,
+    pub account_id: String,
+    pub plan_usd: f64,
+    pub is_active: bool,
+    pub five_hour_remaining_pct: Option<f64>,
+    pub five_hour_resets_at: Option<String>,
+    pub weekly_remaining_pct: Option<f64>,
+    pub weekly_resets_at: Option<String>,
+    pub secondary_pool_remaining_pct: Option<f64>,
+    pub credits_balance: Option<f64>,
+    pub exhausted: bool,
+    pub exhausted_at: Option<String>,
+    pub last_checked_at: Option<String>,
+    pub last_switched_at: Option<String>,
+    pub source: Option<String>,
+    pub raw_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageSnapshotRecord {
+    pub id: i64,
+    pub peer_id: String,
+    pub account_id: String,
+    pub five_hour_remaining_pct: Option<f64>,
+    pub weekly_remaining_pct: Option<f64>,
+    pub five_hour_resets_at: Option<String>,
+    pub weekly_resets_at: Option<String>,
+    pub secondary_pool_remaining_pct: Option<f64>,
+    pub credits_balance: Option<f64>,
+    pub source: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenDeltaRecord {
+    pub id: i64,
+    pub peer_id: String,
+    pub account_id: String,
+    pub model: String,
+    pub session_id: String,
+    pub is_subagent: bool,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+    pub thinking_tokens: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuSnapshotRecord {
+    pub id: i64,
+    pub host: String,
+    pub gpu_index: i64,
+    pub name: String,
+    pub util_pct: f64,
+    pub mem_used_mb: i64,
+    pub mem_total_mb: i64,
+    pub temp_c: f64,
+    pub power_w: f64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaneSnapshotRecord {
+    pub peer_id: String,
+    pub ansi_content: String,
+    pub plain_content: String,
+    pub width: i64,
+    pub height: i64,
+    pub content_hash: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -61,6 +61,9 @@ pub enum Commands {
         /// Send an automatic "activate peerswarm" prompt after startup commands
         #[arg(long)]
         auto_activate: bool,
+        /// Do not auto-start the background collector & read-only LAN dashboard window
+        #[arg(long)]
+        no_dashboard: bool,
     },
 
     /// Stop running coordinator tmux window(s) or session(s)
@@ -155,6 +158,38 @@ pub enum Commands {
         /// Also probe configured [[remote_hosts]] over passwordless SSH
         #[arg(long)]
         remotes: bool,
+    },
+
+    /// Subscription quota budgets, token burn telemetry, GPU utilization, and scheduling advice
+    Budget {
+        /// Sync token JSONLs, sample local GPUs, and probe idle peers' `/usage` before reporting
+        #[arg(long)]
+        probe: bool,
+        /// Force `/usage` probe even on non-idle panes
+        #[arg(long)]
+        force_probe: bool,
+    },
+
+    /// Manage multi-account pools, bidirectional failover, and manual quota rechecks
+    Account {
+        #[command(subcommand)]
+        cmd: AccountCmd,
+    },
+
+    /// Run persistent telemetry collector + animated read-only LAN web dashboard (SSE)
+    Serve {
+        /// Bind address (defaults to [dashboard].bind, e.g. 0.0.0.0)
+        #[arg(long)]
+        bind: Option<String>,
+        /// HTTP port (defaults to [dashboard].port, e.g. 7788)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Disable periodic idle-gated tmux `/usage` probing
+        #[arg(long)]
+        no_usage_probe: bool,
+        /// Disable automatic multi-account failover
+        #[arg(long)]
+        no_auto_failover: bool,
     },
 
     /// Safe garbage collection of Rust target dirs, merged worktrees, and stale builds (dry-run by default)
@@ -706,5 +741,45 @@ pub enum GhCmd {
         body_file: Option<PathBuf>,
         #[arg(long)]
         draft: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AccountCmd {
+    /// List configured accounts across peers with active status, 5h/7d %, and reset times
+    List {
+        #[arg(long)]
+        peer: Option<String>,
+    },
+    /// Switch a peer's active account (relaunches tmux pane with `--resume` to preserve session)
+    Switch {
+        peer: String,
+        /// Target account ID (omit to automatically pick the best standby account)
+        account: Option<String>,
+        /// Skip probing `/usage` after switching
+        #[arg(long)]
+        no_probe: bool,
+        /// Optional reason recorded in the event log & master alert
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Clear exhaustion/cooldown flags, immediately re-probe `/usage`, and optionally failover
+    Recheck {
+        #[arg(long)]
+        peer: Option<String>,
+        /// Automatically switch to a standby account if the active account is still depleted
+        #[arg(long)]
+        auto_switch: bool,
+    },
+    /// Manually record an account's remaining quota % (operator override / calibration)
+    SetQuota {
+        peer: String,
+        account: String,
+        #[arg(long)]
+        weekly: Option<f64>,
+        #[arg(long)]
+        five_hour: Option<f64>,
+        #[arg(long)]
+        weekly_resets: Option<String>,
     },
 }

@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS peers (
     last_nudge_at TEXT,
     nudge_count INTEGER NOT NULL DEFAULT 0,
     active_item_id INTEGER,
+    active_account_id TEXT,
     note TEXT
 );
 
@@ -176,7 +177,112 @@ CREATE TABLE IF NOT EXISTS events (
     details_json TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS accounts (
+    peer_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    plan_usd REAL NOT NULL DEFAULT 0.0,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    five_hour_remaining_pct REAL,
+    five_hour_resets_at TEXT,
+    weekly_remaining_pct REAL,
+    weekly_resets_at TEXT,
+    secondary_pool_remaining_pct REAL,
+    credits_balance REAL,
+    exhausted INTEGER NOT NULL DEFAULT 0,
+    exhausted_at TEXT,
+    last_checked_at TEXT,
+    last_switched_at TEXT,
+    source TEXT,
+    raw_note TEXT,
+    PRIMARY KEY (peer_id, account_id)
+);
+
+CREATE TABLE IF NOT EXISTS usage_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    peer_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    five_hour_remaining_pct REAL,
+    weekly_remaining_pct REAL,
+    five_hour_resets_at TEXT,
+    weekly_resets_at TEXT,
+    secondary_pool_remaining_pct REAL,
+    credits_balance REAL,
+    source TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_snapshots_peer_time
+    ON usage_snapshots(peer_id, account_id, created_at);
+
+CREATE TABLE IF NOT EXISTS token_cursors (
+    file_path TEXT PRIMARY KEY,
+    peer_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    cli TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL DEFAULT 0,
+    last_total_tokens INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS token_deltas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    peer_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    session_id TEXT NOT NULL DEFAULT '',
+    is_subagent INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    thinking_tokens INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_token_deltas_time ON token_deltas(created_at);
+CREATE INDEX IF NOT EXISTS idx_token_deltas_peer_time ON token_deltas(peer_id, account_id, created_at);
+
+CREATE TABLE IF NOT EXISTS gpu_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host TEXT NOT NULL DEFAULT 'local',
+    gpu_index INTEGER NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    util_pct REAL NOT NULL DEFAULT 0.0,
+    mem_used_mb INTEGER NOT NULL DEFAULT 0,
+    mem_total_mb INTEGER NOT NULL DEFAULT 0,
+    temp_c REAL NOT NULL DEFAULT 0.0,
+    power_w REAL NOT NULL DEFAULT 0.0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_gpu_snapshots_time ON gpu_snapshots(created_at);
+
+CREATE TABLE IF NOT EXISTS pane_snapshots (
+    peer_id TEXT PRIMARY KEY,
+    ansi_content TEXT NOT NULL DEFAULT '',
+    plain_content TEXT NOT NULL DEFAULT '',
+    width INTEGER NOT NULL DEFAULT 120,
+    height INTEGER NOT NULL DEFAULT 40,
+    content_hash TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 "#;
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !existing.iter().any(|c| c == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 pub fn open_db(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
@@ -193,6 +299,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
          PRAGMA temp_store = MEMORY;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
+    ensure_column(&conn, "peers", "active_account_id", "TEXT")?;
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
         params![SCHEMA_VERSION],
@@ -214,15 +321,61 @@ pub fn sync_configured_peers(conn: &Connection, ws: &Workspace) -> Result<()> {
             "coordinator"
         };
         let target = ws.tmux_target_for(id);
+        let accounts = peer.effective_accounts();
+        let default_acc_id = accounts
+            .first()
+            .map(|a| a.id.clone())
+            .unwrap_or_else(|| "default".to_string());
+
         conn.execute(
-            "INSERT INTO peers (id, vendor, role, tmux_target, session_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO peers (id, vendor, role, tmux_target, session_id, active_account_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET
                vendor = excluded.vendor,
                role = excluded.role,
                tmux_target = excluded.tmux_target,
-               session_id = COALESCE(peers.session_id, excluded.session_id)",
-            params![id, peer.vendor, role, target, peer.session_id],
+               session_id = COALESCE(peers.session_id, excluded.session_id),
+               active_account_id = COALESCE(peers.active_account_id, excluded.active_account_id)",
+            params![id, peer.vendor, role, target, peer.session_id, default_acc_id],
+        )?;
+
+        for acc in &accounts {
+            let plan_usd = acc.plan_usd.or(peer.plan_usd).unwrap_or(0.0);
+            conn.execute(
+                "INSERT INTO accounts (peer_id, account_id, plan_usd, is_active)
+                 VALUES (?1, ?2, ?3, 0)
+                 ON CONFLICT(peer_id, account_id) DO UPDATE SET
+                   plan_usd = excluded.plan_usd",
+                params![id, acc.id, plan_usd],
+            )?;
+        }
+
+        // Remove stale synthetic "default" account if real named accounts were added later
+        if !peer.accounts.is_empty() && !peer.accounts.iter().any(|a| a.id == "default") {
+            conn.execute(
+                "DELETE FROM accounts WHERE peer_id = ?1 AND account_id = 'default'",
+                params![id],
+            )?;
+        }
+
+        // Ensure exactly one configured account is active for this peer
+        let active_valid: Option<String> = conn
+            .query_row(
+                "SELECT account_id FROM accounts WHERE peer_id = ?1 AND is_active = 1 LIMIT 1",
+                params![id],
+                |r| r.get(0),
+            )
+            .ok()
+            .filter(|a| accounts.iter().any(|cfg| &cfg.id == a));
+
+        let chosen = active_valid.unwrap_or(default_acc_id);
+        conn.execute(
+            "UPDATE accounts SET is_active = CASE WHEN account_id = ?2 THEN 1 ELSE 0 END WHERE peer_id = ?1",
+            params![id, chosen],
+        )?;
+        conn.execute(
+            "UPDATE peers SET active_account_id = ?1 WHERE id = ?2",
+            params![chosen, id],
         )?;
     }
     Ok(())

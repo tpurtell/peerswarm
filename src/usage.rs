@@ -1,0 +1,2086 @@
+use crate::config::Workspace;
+use crate::db::log_event;
+use crate::models::{now_iso, AccountRecord, GpuSnapshotRecord};
+use crate::tmux;
+use anyhow::{bail, Result};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Utc};
+use regex::Regex;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::thread;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ParsedUsage {
+    pub five_hour_remaining_pct: Option<f64>,
+    pub five_hour_resets_at: Option<String>,
+    pub weekly_remaining_pct: Option<f64>,
+    pub weekly_resets_at: Option<String>,
+    pub secondary_pool_remaining_pct: Option<f64>,
+    pub credits_balance: Option<f64>,
+    pub account_label: Option<String>,
+    pub exhausted: bool,
+    pub source: String,
+    pub raw_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountBudgetView {
+    pub peer_id: String,
+    pub account_id: String,
+    pub plan_usd: f64,
+    pub is_active: bool,
+    pub five_hour_remaining_pct: Option<f64>,
+    pub five_hour_resets_at: Option<String>,
+    pub weekly_remaining_pct: Option<f64>,
+    pub weekly_resets_at: Option<String>,
+    pub ideal_weekly_remaining_pct: Option<f64>,
+    pub pace_delta_pct: Option<f64>,
+    pub secondary_pool_remaining_pct: Option<f64>,
+    pub credits_balance: Option<f64>,
+    pub exhausted: bool,
+    pub exhausted_at: Option<String>,
+    pub last_checked_at: Option<String>,
+    pub source: Option<String>,
+    pub tokens_1h: i64,
+    pub tokens_24h: i64,
+    pub tokens_7d: i64,
+    pub subagent_tokens_24h: i64,
+    pub empirical_tokens_per_pct: Option<f64>,
+    pub est_hours_left: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PeerBudgetSummary {
+    pub peer_id: String,
+    pub vendor: String,
+    pub cli: String,
+    pub model: String,
+    pub active_account_id: String,
+    pub total_plan_usd: f64,
+    pub aggregate_remaining_pct: Option<f64>,
+    pub routing_status: String,
+    pub routing_weight: f64,
+    pub standby_accounts_ready: usize,
+    pub routing_reason: String,
+    pub tokens_1h: i64,
+    pub tokens_24h: i64,
+    pub tokens_7d: i64,
+    pub accounts: Vec<AccountBudgetView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterUtilization {
+    pub gpus: Vec<GpuSnapshotRecord>,
+    pub gpu_avg_util_pct: Option<f64>,
+    pub gpu_1h_avg_util_pct: Option<f64>,
+    pub gpu_feed_status: String,
+    pub active_wip_items: usize,
+    pub active_wip_by_peer: BTreeMap<String, usize>,
+    pub pending_merges: usize,
+    pub oldest_pending_merge_mins: Option<i64>,
+    pub rebase_risk: String,
+    pub busy_hw_resources: usize,
+    pub total_hw_resources: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BudgetReport {
+    pub generated_at: String,
+    pub total_monthly_usd: f64,
+    pub peers: Vec<PeerBudgetSummary>,
+    pub cluster: ClusterUtilization,
+    pub recommendations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct TokenSyncStats {
+    pub files_scanned: usize,
+    pub deltas_recorded: usize,
+    pub total_new_tokens: i64,
+    pub codex_rate_limits_updated: usize,
+}
+
+/// Parse Google Antigravity `agy /usage` output.
+/// Reports REMAINING percentages for GEMINI MODELS and CLAUDE AND GPT MODELS.
+pub fn parse_agy_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
+    let text = tmux::strip_ansi(raw);
+    if !text.contains("Limit Remaining") && !text.contains("Models & Quota") {
+        return None;
+    }
+
+    let mut out = ParsedUsage {
+        source: "usage_cmd".to_string(),
+        ..Default::default()
+    };
+
+    static ACC_RE: OnceLock<Regex> = OnceLock::new();
+    let acc_re = ACC_RE.get_or_init(|| Regex::new(r"(?im)^\s*Account:\s*(\S+)").unwrap());
+    if let Some(c) = acc_re.captures(&text) {
+        out.account_label = Some(c[1].to_string());
+    }
+
+    // Split primary GEMINI MODELS section vs secondary CLAUDE AND GPT MODELS section
+    let (gemini_sec, secondary_sec) = if let Some(idx) = text.find("CLAUDE AND GPT MODELS") {
+        let start = text.find("GEMINI MODELS").unwrap_or(0);
+        if start < idx {
+            (&text[start..idx], Some(&text[idx..]))
+        } else {
+            (text.as_str(), None)
+        }
+    } else {
+        let start = text.find("GEMINI MODELS").unwrap_or(0);
+        (&text[start..], None)
+    };
+
+    if let Some((pct, reset)) = extract_agy_block(gemini_sec, "Weekly Limit Remaining", now) {
+        out.weekly_remaining_pct = Some(pct);
+        out.weekly_resets_at = reset;
+    }
+    if let Some((pct, reset)) = extract_agy_block(gemini_sec, "Five Hour Limit Remaining", now) {
+        out.five_hour_remaining_pct = Some(pct);
+        out.five_hour_resets_at = reset;
+    }
+    if let Some(sec) = secondary_sec {
+        if let Some((pct, _)) = extract_agy_block(sec, "Weekly Limit Remaining", now) {
+            out.secondary_pool_remaining_pct = Some(pct);
+        }
+    }
+
+    if out.weekly_remaining_pct.is_none() && out.five_hour_remaining_pct.is_none() {
+        return None;
+    }
+    out.exhausted = out.weekly_remaining_pct.map(|p| p <= 0.5).unwrap_or(false)
+        || out.five_hour_remaining_pct.map(|p| p <= 0.5).unwrap_or(false);
+    Some(out)
+}
+
+fn extract_agy_block(
+    section: &str,
+    header: &str,
+    now: DateTime<Utc>,
+) -> Option<(f64, Option<String>)> {
+    let idx = section.find(header)?;
+    let tail = &section[idx + header.len()..];
+    let lines: Vec<&str> = tail.lines().take(5).collect();
+    let window = lines.join("\n");
+
+    static PCT_RE: OnceLock<Regex> = OnceLock::new();
+    let pct_re = PCT_RE.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)\s*%").unwrap());
+    let pct = pct_re
+        .captures(&window)?
+        .get(1)?
+        .as_str()
+        .parse::<f64>()
+        .ok()?
+        .clamp(0.0, 100.0);
+
+    static REF_RE: OnceLock<Regex> = OnceLock::new();
+    let ref_re = REF_RE.get_or_init(|| Regex::new(r"(?i)Refreshes\s+in\s+([^\n]+)").unwrap());
+    let reset = ref_re
+        .captures(&window)
+        .and_then(|c| parse_relative_duration(c[1].trim(), now));
+
+    Some((pct, reset))
+}
+
+/// Parse Anthropic Claude Code `claude /usage` output.
+/// Reports USED percentages (e.g. `41% used`), which we invert to remaining %.
+pub fn parse_claude_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
+    let text = tmux::strip_ansi(raw);
+    if !text.contains("Current week") && !text.contains("Current session") {
+        return None;
+    }
+
+    let mut out = ParsedUsage {
+        source: "usage_cmd".to_string(),
+        ..Default::default()
+    };
+
+    if let Some((rem, reset)) = extract_claude_section(&text, "Current session", now) {
+        out.five_hour_remaining_pct = Some(rem);
+        out.five_hour_resets_at = reset;
+    }
+    if let Some((rem, reset)) = extract_claude_section(&text, "Current week (all models)", now)
+        .or_else(|| extract_claude_section(&text, "Current week", now))
+    {
+        out.weekly_remaining_pct = Some(rem);
+        out.weekly_resets_at = reset;
+    }
+    for sub in [
+        "Current week (Fable)",
+        "Current week (Opus)",
+        "Current week (Sonnet)",
+    ] {
+        if let Some((rem, _)) = extract_claude_section(&text, sub, now) {
+            out.secondary_pool_remaining_pct = Some(rem);
+            break;
+        }
+    }
+
+    if out.weekly_remaining_pct.is_none() && out.five_hour_remaining_pct.is_none() {
+        return None;
+    }
+    out.exhausted = out.weekly_remaining_pct.map(|p| p <= 0.5).unwrap_or(false)
+        || out.five_hour_remaining_pct.map(|p| p <= 0.5).unwrap_or(false);
+    Some(out)
+}
+
+fn extract_claude_section(
+    text: &str,
+    header: &str,
+    now: DateTime<Utc>,
+) -> Option<(f64, Option<String>)> {
+    let idx = text.find(header)?;
+    let tail = &text[idx + header.len()..];
+    let lines: Vec<&str> = tail.lines().take(5).collect();
+    let window = lines.join("\n");
+
+    static PCT_RE: OnceLock<Regex> = OnceLock::new();
+    let pct_re = PCT_RE.get_or_init(|| {
+        Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*%\s*(used|left|remaining)").unwrap()
+    });
+    let caps = pct_re.captures(&window)?;
+    let val = caps[1].parse::<f64>().ok()?;
+    let rem = if caps[2].eq_ignore_ascii_case("used") {
+        (100.0 - val).clamp(0.0, 100.0)
+    } else {
+        val.clamp(0.0, 100.0)
+    };
+
+    static RESET_RE: OnceLock<Regex> = OnceLock::new();
+    let reset_re = RESET_RE.get_or_init(|| Regex::new(r"(?i)Resets\s+([^\n]+)").unwrap());
+    let reset = reset_re
+        .captures(&window)
+        .and_then(|c| parse_reset_time(c[1].trim(), now));
+
+    Some((rem, reset))
+}
+
+/// Parse OpenAI Codex `/status` or status-bar output.
+/// Both report `% left` (remaining).
+pub fn parse_codex_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
+    let text = tmux::strip_ansi(raw);
+    let mut out = ParsedUsage {
+        source: "usage_cmd".to_string(),
+        ..Default::default()
+    };
+
+    static ACC_RE: OnceLock<Regex> = OnceLock::new();
+    let acc_re = ACC_RE.get_or_init(|| Regex::new(r"(?im)^\s*Account:\s*([^\n]+)").unwrap());
+    if let Some(c) = acc_re.captures(&text) {
+        out.account_label = Some(c[1].trim().to_string());
+    }
+
+    static WEEKLY_RE: OnceLock<Regex> = OnceLock::new();
+    let weekly_re = WEEKLY_RE.get_or_init(|| {
+        Regex::new(r"(?i)Weekly\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
+    });
+    if let Some(c) = weekly_re.captures(&text) {
+        let v = c[1].parse::<f64>().ok()?;
+        let rem = if c[2].eq_ignore_ascii_case("used") {
+            (100.0 - v).clamp(0.0, 100.0)
+        } else {
+            v.clamp(0.0, 100.0)
+        };
+        out.weekly_remaining_pct = Some(rem);
+        if let Some(rm) = c.get(3) {
+            out.weekly_resets_at = parse_reset_time(rm.as_str().trim(), now);
+        }
+    }
+
+    static FIVEH_RE: OnceLock<Regex> = OnceLock::new();
+    let fiveh_re = FIVEH_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:5h|5-hour|five[- ]hour|session)\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
+    });
+    if let Some(c) = fiveh_re.captures(&text) {
+        if let Ok(v) = c[1].parse::<f64>() {
+            let rem = if c[2].eq_ignore_ascii_case("used") {
+                (100.0 - v).clamp(0.0, 100.0)
+            } else {
+                v.clamp(0.0, 100.0)
+            };
+            out.five_hour_remaining_pct = Some(rem);
+            if let Some(rm) = c.get(3) {
+                out.five_hour_resets_at = parse_reset_time(rm.as_str().trim(), now);
+            }
+        }
+    }
+
+    static CREDITS_RE: OnceLock<Regex> = OnceLock::new();
+    let credits_re = CREDITS_RE
+        .get_or_init(|| Regex::new(r"(?i)Credits:\s*([\d,]+(?:\.\d+)?)").unwrap());
+    if let Some(c) = credits_re.captures(&text) {
+        let num = c[1].replace(',', "");
+        out.credits_balance = num.parse::<f64>().ok();
+    }
+
+    // Fallback: Codex bottom status bar (`weekly 88% left`)
+    if out.weekly_remaining_pct.is_none() {
+        if let Some(bar) = parse_status_bar_usage("codex", &text, now) {
+            return Some(bar);
+        }
+    }
+
+    if out.weekly_remaining_pct.is_none() && out.five_hour_remaining_pct.is_none() {
+        return None;
+    }
+    out.exhausted = out.weekly_remaining_pct.map(|p| p <= 0.5).unwrap_or(false)
+        || out.five_hour_remaining_pct.map(|p| p <= 0.5).unwrap_or(false);
+    Some(out)
+}
+
+/// Passive zero-keystroke scrape of bottom status lines (works great for Codex `weekly 88% left`).
+pub fn parse_status_bar_usage(cli: &str, raw: &str, _now: DateTime<Utc>) -> Option<ParsedUsage> {
+    let text = tmux::strip_ansi(raw);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let tail = lines[lines.len().saturating_sub(6)..].join("\n");
+    let mut out = ParsedUsage {
+        source: "status_bar".to_string(),
+        ..Default::default()
+    };
+
+    static BAR_WEEKLY_RE: OnceLock<Regex> = OnceLock::new();
+    let w_re = BAR_WEEKLY_RE.get_or_init(|| {
+        Regex::new(r"(?i)\bweekly\s+(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)").unwrap()
+    });
+    if let Some(c) = w_re.captures(&tail) {
+        if let Ok(v) = c[1].parse::<f64>() {
+            let rem = if c[2].eq_ignore_ascii_case("used") {
+                (100.0 - v).clamp(0.0, 100.0)
+            } else {
+                v.clamp(0.0, 100.0)
+            };
+            out.weekly_remaining_pct = Some(rem);
+        }
+    }
+
+    static BAR_5H_RE: OnceLock<Regex> = OnceLock::new();
+    let f_re = BAR_5H_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:5h|5hr|session)\s+(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)")
+            .unwrap()
+    });
+    if let Some(c) = f_re.captures(&tail) {
+        if let Ok(v) = c[1].parse::<f64>() {
+            let rem = if c[2].eq_ignore_ascii_case("used") {
+                (100.0 - v).clamp(0.0, 100.0)
+            } else {
+                v.clamp(0.0, 100.0)
+            };
+            out.five_hour_remaining_pct = Some(rem);
+        }
+    }
+
+    if out.weekly_remaining_pct.is_none() && out.five_hour_remaining_pct.is_none() {
+        // Check if screen already happens to have full /usage output open
+        return match cli {
+            "agy" => parse_agy_usage(&text, Utc::now()),
+            "claude" => parse_claude_usage(&text, Utc::now()),
+            _ => None,
+        };
+    }
+
+    out.exhausted = out.weekly_remaining_pct.map(|p| p <= 0.5).unwrap_or(false)
+        || out.five_hour_remaining_pct.map(|p| p <= 0.5).unwrap_or(false);
+    Some(out)
+}
+
+/// Parse relative durations like `5d 18h 30m`, `30m`, `2h 15m`.
+pub fn parse_relative_duration(s: &str, now: DateTime<Utc>) -> Option<String> {
+    static PART_RE: OnceLock<Regex> = OnceLock::new();
+    let re = PART_RE.get_or_init(|| Regex::new(r"(?i)(\d+)\s*([dhms])").unwrap());
+    let mut total_secs: i64 = 0;
+    let mut matched = false;
+    for cap in re.captures_iter(s) {
+        let n: i64 = cap[1].parse().ok()?;
+        let mult = match cap[2].to_ascii_lowercase().as_str() {
+            "d" => 86400,
+            "h" => 3600,
+            "m" => 60,
+            "s" => 1,
+            _ => 0,
+        };
+        total_secs += n * mult;
+        matched = true;
+    }
+    if !matched {
+        return None;
+    }
+    let dt = now + ChronoDuration::seconds(total_secs);
+    Some(dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
+/// Parse human reset strings from Claude (`Nov 28, 10am (Asia/Taipei)`) or Codex (`3:41 AM on 2 Dec`).
+pub fn parse_reset_time(raw: &str, now: DateTime<Utc>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.to_ascii_lowercase().starts_with("in ") {
+        return parse_relative_duration(&trimmed[3..], now);
+    }
+    if let Some(rel) = parse_relative_duration(trimmed, now) {
+        if !trimmed.contains(':') && !trimmed.to_ascii_lowercase().contains("am") && !trimmed.to_ascii_lowercase().contains("pm") {
+            return Some(rel);
+        }
+    }
+
+    // Determine timezone offset (default to host local offset)
+    let offset = extract_tz_offset(trimmed).unwrap_or_else(|| *Local::now().offset());
+    let now_local = now.with_timezone(&offset);
+
+    // Pattern A: Claude style "Nov 28, 10am (Asia/Taipei)" or "Nov 28, 10:30pm"
+    static CLAUDE_DT_RE: OnceLock<Regex> = OnceLock::new();
+    let claude_re = CLAUDE_DT_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b([A-Za-z]{3,9})\s+(\d{1,2})(?:,\s*|\s+at\s+|\s+)(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b").unwrap()
+    });
+    if let Some(c) = claude_re.captures(trimmed) {
+        if let (Some(month), Ok(day), Ok(hr), Ok(min)) = (
+            parse_month(&c[1]),
+            c[2].parse::<u32>(),
+            c[3].parse::<u32>(),
+            c.get(4)
+                .map(|m| m.as_str().parse::<u32>())
+                .unwrap_or(Ok(0)),
+        ) {
+            let hr24 = to_24h(hr, &c[5]);
+            return resolve_future_date_time(now_local, offset, month, day, hr24, min);
+        }
+    }
+
+    // Pattern B: Codex style "3:41 AM on 2 Dec" or "10:00 PM on 28 Nov"
+    static CODEX_DT_RE: OnceLock<Regex> = OnceLock::new();
+    let codex_re = CODEX_DT_RE.get_or_init(|| {
+        Regex::new(r"(?i)(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s+on\s+(\d{1,2})\s+([A-Za-z]{3,9})").unwrap()
+    });
+    if let Some(c) = codex_re.captures(trimmed) {
+        if let (Ok(hr), Ok(min), Ok(day), Some(month)) = (
+            c[1].parse::<u32>(),
+            c.get(2)
+                .map(|m| m.as_str().parse::<u32>())
+                .unwrap_or(Ok(0)),
+            c[4].parse::<u32>(),
+            parse_month(&c[5]),
+        ) {
+            let hr24 = to_24h(hr, &c[3]);
+            return resolve_future_date_time(now_local, offset, month, day, hr24, min);
+        }
+    }
+
+    // Pattern C: Time-only today/tomorrow e.g. "10pm (Asia/Taipei)" or "4:30 PM"
+    static TIME_ONLY_RE: OnceLock<Regex> = OnceLock::new();
+    let time_re =
+        TIME_ONLY_RE.get_or_init(|| Regex::new(r"(?i)\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b").unwrap());
+    if let Some(c) = time_re.captures(trimmed) {
+        if let (Ok(hr), Ok(min)) = (
+            c[1].parse::<u32>(),
+            c.get(2)
+                .map(|m| m.as_str().parse::<u32>())
+                .unwrap_or(Ok(0)),
+        ) {
+            let hr24 = to_24h(hr, &c[3]);
+            if let Some(t) = NaiveTime::from_hms_opt(hr24, min, 0) {
+                let mut date = now_local.date_naive();
+                let mut dt = offset.from_local_datetime(&date.and_time(t)).single()?;
+                if dt <= now_local {
+                    date = date.succ_opt()?;
+                    dt = offset.from_local_datetime(&date.and_time(t)).single()?;
+                }
+                return Some(
+                    dt.with_timezone(&Utc)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                );
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_future_date_time(
+    now_local: DateTime<FixedOffset>,
+    offset: FixedOffset,
+    month: u32,
+    day: u32,
+    hr24: u32,
+    min: u32,
+) -> Option<String> {
+    let t = NaiveTime::from_hms_opt(hr24, min, 0)?;
+    let mut year = now_local.year();
+    let mut date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let mut dt = offset.from_local_datetime(&date.and_time(t)).single()?;
+    // If more than 24h in the past, assume next year (Dec -> Jan wrap)
+    if dt < now_local - ChronoDuration::hours(24) {
+        year += 1;
+        date = NaiveDate::from_ymd_opt(year, month, day)?;
+        dt = offset.from_local_datetime(&date.and_time(t)).single()?;
+    }
+    Some(
+        dt.with_timezone(&Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    )
+}
+
+fn to_24h(hr: u32, ampm: &str) -> u32 {
+    let is_pm = ampm.eq_ignore_ascii_case("pm");
+    match (hr, is_pm) {
+        (12, false) => 0,
+        (12, true) => 12,
+        (h, true) => (h + 12).min(23),
+        (h, false) => h.min(23),
+    }
+}
+
+fn parse_month(s: &str) -> Option<u32> {
+    match s.to_ascii_lowercase().get(..3)? {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn extract_tz_offset(s: &str) -> Option<FixedOffset> {
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("utc") || lower.contains("gmt") {
+        return FixedOffset::east_opt(0);
+    }
+    if lower.contains("asia/taipei")
+        || lower.contains("asia/shanghai")
+        || lower.contains("asia/singapore")
+        || lower.contains("asia/hong_kong")
+    {
+        return FixedOffset::east_opt(8 * 3600);
+    }
+    if lower.contains("asia/tokyo") || lower.contains("asia/seoul") {
+        return FixedOffset::east_opt(9 * 3600);
+    }
+    if lower.contains("america/los_angeles") || lower.contains("pst") {
+        return FixedOffset::west_opt(8 * 3600);
+    }
+    if lower.contains("pdt") {
+        return FixedOffset::west_opt(7 * 3600);
+    }
+    if lower.contains("america/new_york") || lower.contains("est") {
+        return FixedOffset::west_opt(5 * 3600);
+    }
+    if lower.contains("edt") {
+        return FixedOffset::west_opt(4 * 3600);
+    }
+    None
+}
+
+/// Persist a parsed quota snapshot to `accounts` and (throttled) `usage_snapshots`.
+pub fn record_usage_snapshot(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    parsed: &ParsedUsage,
+) -> Result<()> {
+    let now = now_iso();
+    // Load previous state to preserve fields not present in a partial status-bar read
+    let prev: Option<(Option<f64>, Option<f64>, bool)> = conn
+        .query_row(
+            "SELECT five_hour_remaining_pct, weekly_remaining_pct, exhausted
+             FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
+            params![peer_id, account_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+        )
+        .optional()?;
+
+    let eff_weekly = parsed
+        .weekly_remaining_pct
+        .or_else(|| prev.as_ref().and_then(|p| p.1));
+    let eff_5h = parsed
+        .five_hour_remaining_pct
+        .or_else(|| prev.as_ref().and_then(|p| p.0));
+    let is_exhausted = parsed.exhausted
+        || eff_weekly.map(|p| p <= 0.5).unwrap_or(false)
+        || eff_5h.map(|p| p <= 0.5).unwrap_or(false);
+
+    let exhausted_at: Option<String> = if is_exhausted {
+        Some(now.clone())
+    } else {
+        None
+    };
+
+    conn.execute(
+        "UPDATE accounts SET
+            five_hour_remaining_pct = COALESCE(?1, five_hour_remaining_pct),
+            five_hour_resets_at = COALESCE(?2, five_hour_resets_at),
+            weekly_remaining_pct = COALESCE(?3, weekly_remaining_pct),
+            weekly_resets_at = COALESCE(?4, weekly_resets_at),
+            secondary_pool_remaining_pct = COALESCE(?5, secondary_pool_remaining_pct),
+            credits_balance = COALESCE(?6, credits_balance),
+            exhausted = ?7,
+            exhausted_at = CASE WHEN ?7 = 1 THEN COALESCE(exhausted_at, ?8) ELSE NULL END,
+            last_checked_at = ?9,
+            source = ?10,
+            raw_note = COALESCE(?11, raw_note)
+         WHERE peer_id = ?12 AND account_id = ?13",
+        params![
+            parsed.five_hour_remaining_pct,
+            parsed.five_hour_resets_at,
+            parsed.weekly_remaining_pct,
+            parsed.weekly_resets_at,
+            parsed.secondary_pool_remaining_pct,
+            parsed.credits_balance,
+            if is_exhausted { 1 } else { 0 },
+            exhausted_at,
+            now,
+            parsed.source,
+            parsed.raw_note.as_deref().or(parsed.account_label.as_deref()),
+            peer_id,
+            account_id,
+        ],
+    )?;
+
+    // Append to time-series `usage_snapshots` if values changed or >= 5 minutes elapsed
+    let last_snap: Option<(Option<f64>, Option<f64>, String)> = conn
+        .query_row(
+            "SELECT five_hour_remaining_pct, weekly_remaining_pct, created_at
+             FROM usage_snapshots
+             WHERE peer_id = ?1 AND account_id = ?2
+             ORDER BY id DESC LIMIT 1",
+            params![peer_id, account_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    let should_insert = match last_snap {
+        None => true,
+        Some((prev_5h, prev_w, prev_ts)) => {
+            let changed = prev_5h != eff_5h || prev_w != eff_weekly;
+            let age_secs = DateTime::parse_from_rfc3339(&prev_ts)
+                .ok()
+                .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds())
+                .unwrap_or(9999);
+            changed || age_secs >= 300
+        }
+    };
+
+    if should_insert {
+        conn.execute(
+            "INSERT INTO usage_snapshots
+                (peer_id, account_id, five_hour_remaining_pct, weekly_remaining_pct,
+                 five_hour_resets_at, weekly_resets_at, secondary_pool_remaining_pct,
+                 credits_balance, source, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                peer_id,
+                account_id,
+                eff_5h,
+                eff_weekly,
+                parsed.five_hour_resets_at,
+                parsed.weekly_resets_at,
+                parsed.secondary_pool_remaining_pct,
+                parsed.credits_balance,
+                parsed.source,
+                now,
+            ],
+        )?;
+    }
+
+    Ok(())
+}
+
+/// Idle-gated tmux `/usage` (or `/status` for codex) probe for a single peer.
+pub fn probe_peer_usage(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    force: bool,
+) -> Result<Option<ParsedUsage>> {
+    let peer_cfg = ws
+        .config
+        .peers
+        .get(peer_id)
+        .ok_or_else(|| anyhow::anyhow!("unknown peer '{peer_id}'"))?;
+    let health = tmux::probe_peer_health(ws, conn, peer_id)?;
+    if !health.pane_alive {
+        return Ok(None);
+    }
+    let account_id = crate::accounts::active_account_id(conn, peer_id)?;
+
+    // First try passive status-bar scrape (zero keystrokes)
+    let initial_screen = tmux::capture_pane(&health.tmux_target, 120).unwrap_or_default();
+    if let Some(bar) = parse_status_bar_usage(&peer_cfg.cli, &initial_screen, Utc::now()) {
+        record_usage_snapshot(conn, peer_id, &account_id, &bar)?;
+    }
+
+    // Only drive `/usage` / `/status` when peer is idle (or quota_exhausted), unless forced.
+    // Never stomp on a busy, waiting, or trust-prompt pane.
+    if !force && !matches!(health.status.as_str(), "idle" | "quota_exhausted") {
+        return Ok(None);
+    }
+
+    let cmd = match peer_cfg.cli.as_str() {
+        "codex" => "/status",
+        "agy" | "claude" => "/usage",
+        _ => return Ok(None),
+    };
+
+    tmux::send_tmux_line(&health.tmux_target, cmd)?;
+
+    let mut parsed: Option<ParsedUsage> = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(7);
+    while std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(600));
+        let cap = tmux::capture_pane(&health.tmux_target, 140).unwrap_or_default();
+        let now = Utc::now();
+        parsed = match peer_cfg.cli.as_str() {
+            "agy" => parse_agy_usage(&cap, now),
+            "claude" => parse_claude_usage(&cap, now),
+            "codex" => parse_codex_usage(&cap, now),
+            _ => None,
+        };
+        if parsed
+            .as_ref()
+            .map(|p| p.source == "usage_cmd")
+            .unwrap_or(false)
+        {
+            break;
+        }
+    }
+
+    // Dismiss `/usage` overlay cleanly for agy and claude
+    if matches!(peer_cfg.cli.as_str(), "agy" | "claude") {
+        let _ = tmux::send_tmux_key(&health.tmux_target, "Escape");
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    if let Some(ref p) = parsed {
+        record_usage_snapshot(conn, peer_id, &account_id, p)?;
+        let _ = log_event(
+            conn,
+            "usage.probe",
+            peer_id,
+            &format!(
+                "Usage probe {}[{}]: weekly={} 5h={}",
+                peer_id,
+                account_id,
+                fmt_opt_pct(p.weekly_remaining_pct),
+                fmt_opt_pct(p.five_hour_remaining_pct)
+            ),
+            Some(&serde_json::json!({
+                "peer_id": peer_id,
+                "account_id": account_id,
+                "weekly_remaining_pct": p.weekly_remaining_pct,
+                "five_hour_remaining_pct": p.five_hour_remaining_pct,
+                "weekly_resets_at": p.weekly_resets_at,
+                "source": p.source,
+            })),
+        );
+    }
+
+    Ok(parsed)
+}
+
+/// Incrementally tail local CLI session JSONL files for all configured peers.
+/// Uses byte-offset cursors in `token_cursors` so each poll takes <5ms with zero CLI interruption.
+pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncStats> {
+    let mut stats = TokenSyncStats::default();
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root"));
+    let repo_str = ws.repo_root.display().to_string();
+
+    for (peer_id, peer_cfg) in &ws.config.peers {
+        let account_id = crate::accounts::active_account_id(conn, peer_id)?;
+        let session_id: Option<String> = conn
+            .query_row(
+                "SELECT session_id FROM peers WHERE id = ?1",
+                params![peer_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+
+        match peer_cfg.cli.as_str() {
+            "claude" => {
+                let files = discover_claude_jsonl_files(&home, ws, peer_id, session_id.as_deref());
+                for (path, is_subagent) in files {
+                    stats.files_scanned += 1;
+                    let (n, toks) =
+                        tail_claude_jsonl(conn, peer_id, &account_id, &path, is_subagent)?;
+                    stats.deltas_recorded += n;
+                    stats.total_new_tokens += toks;
+                }
+            }
+            "codex" => {
+                let files = discover_codex_jsonl_files(&home, &repo_str, session_id.as_deref());
+                for path in files {
+                    stats.files_scanned += 1;
+                    let (n, toks, rl_updated) =
+                        tail_codex_jsonl(conn, peer_id, &account_id, &path)?;
+                    stats.deltas_recorded += n;
+                    stats.total_new_tokens += toks;
+                    stats.codex_rate_limits_updated += rl_updated;
+                }
+            }
+            "agy" => {
+                let files = discover_agy_jsonl_files(&home, &repo_str, session_id.as_deref());
+                for (path, is_subagent) in files {
+                    stats.files_scanned += 1;
+                    let (n, toks) =
+                        tail_agy_jsonl(conn, peer_id, &account_id, &path, is_subagent)?;
+                    stats.deltas_recorded += n;
+                    stats.total_new_tokens += toks;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(stats)
+}
+
+fn encode_claude_project_dir(p: &Path) -> String {
+    p.display()
+        .to_string()
+        .chars()
+        .map(|c| if c == '/' || c == '.' || c == '_' { '-' } else { c })
+        .collect()
+}
+
+fn discover_claude_jsonl_files(
+    home: &Path,
+    ws: &Workspace,
+    peer_id: &str,
+    session_id: Option<&str>,
+) -> Vec<(PathBuf, bool)> {
+    let projects_dir = home.join(".claude").join("projects");
+    if !projects_dir.is_dir() {
+        return Vec::new();
+    }
+    let root_prefix = encode_claude_project_dir(&ws.repo_root);
+    let peer_prefix = encode_claude_project_dir(&ws.peers_dir.join(peer_id));
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(7 * 86400))
+        .unwrap_or(std::time::UNIX_EPOCH);
+
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&projects_dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with(&root_prefix) && !name.starts_with(&peer_prefix) {
+            continue;
+        }
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let p = f.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let mtime_ok = f
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(|t| t >= cutoff)
+                    .unwrap_or(false);
+                let is_pinned = session_id
+                    .map(|sid| p.file_stem().and_then(|s| s.to_str()) == Some(sid))
+                    .unwrap_or(false);
+                if mtime_ok || is_pinned {
+                    out.push((p, false));
+                }
+            } else if p.is_dir() {
+                let sub = p.join("subagents");
+                if sub.is_dir() {
+                    if let Ok(srd) = std::fs::read_dir(&sub) {
+                        for sf in srd.flatten() {
+                            let sp = sf.path();
+                            if sp.is_file()
+                                && sp.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                            {
+                                let mtime_ok = sf
+                                    .metadata()
+                                    .and_then(|m| m.modified())
+                                    .map(|t| t >= cutoff)
+                                    .unwrap_or(false);
+                                if mtime_ok {
+                                    out.push((sp, true));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn discover_codex_jsonl_files(
+    home: &Path,
+    repo_str: &str,
+    session_id: Option<&str>,
+) -> Vec<PathBuf> {
+    let sessions_root = home.join(".codex").join("sessions");
+    if !sessions_root.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let now = Utc::now();
+    // Scan last 7 days of YYYY/MM/DD directories
+    for days_ago in 0..=7 {
+        let day = now - ChronoDuration::days(days_ago);
+        let dir = sessions_root
+            .join(format!("{:04}", day.year()))
+            .join(format!("{:02}", day.month()))
+            .join(format!("{:02}", day.day()));
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let sid_match = session_id.map(|sid| name.contains(sid)).unwrap_or(false);
+            if sid_match || codex_file_matches_repo(&p, repo_str) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn codex_file_matches_repo(path: &Path, repo_str: &str) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(f);
+    let mut first = String::new();
+    if reader.read_line(&mut first).is_err() {
+        return false;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&first) {
+        if let Some(cwd) = v
+            .get("payload")
+            .and_then(|p| p.get("cwd"))
+            .and_then(|c| c.as_str())
+        {
+            return cwd.starts_with(repo_str);
+        }
+    }
+    false
+}
+
+fn discover_agy_jsonl_files(
+    home: &Path,
+    repo_str: &str,
+    session_id: Option<&str>,
+) -> Vec<(PathBuf, bool)> {
+    let brain_root = home.join(".gemini").join("antigravity-cli").join("brain");
+    if !brain_root.is_dir() {
+        return Vec::new();
+    }
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(7 * 86400))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&brain_root) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let conv_dir = entry.path();
+        if !conv_dir.is_dir() {
+            continue;
+        }
+        let transcript = conv_dir
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        if !transcript.is_file() {
+            continue;
+        }
+        let mtime_ok = std::fs::metadata(&transcript)
+            .and_then(|m| m.modified())
+            .map(|t| t >= cutoff)
+            .unwrap_or(false);
+        let conv_name = entry.file_name().to_string_lossy().to_string();
+        let is_pinned = session_id.map(|s| s == conv_name).unwrap_or(false);
+        if !mtime_ok && !is_pinned {
+            continue;
+        }
+        if is_pinned || agy_file_matches_repo(&transcript, repo_str) {
+            let is_subagent = !is_pinned && session_id.is_some();
+            out.push((transcript, is_subagent));
+        }
+    }
+    out
+}
+
+fn agy_file_matches_repo(path: &Path, repo_str: &str) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(f);
+    let mut line = String::new();
+    for _ in 0..8 {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if line.contains(repo_str) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn load_cursor(conn: &Connection, path: &Path) -> Result<(u64, i64)> {
+    let key = path.display().to_string();
+    let row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT byte_offset, last_total_tokens FROM token_cursors WHERE file_path = ?1",
+            params![key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(o, t)| (o.max(0) as u64, t)).unwrap_or((0, 0)))
+}
+
+fn save_cursor(
+    conn: &Connection,
+    path: &Path,
+    peer_id: &str,
+    account_id: &str,
+    cli: &str,
+    byte_offset: u64,
+    last_total: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO token_cursors (file_path, peer_id, account_id, cli, byte_offset, last_total_tokens, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(file_path) DO UPDATE SET
+           byte_offset = excluded.byte_offset,
+           last_total_tokens = excluded.last_total_tokens,
+           updated_at = excluded.updated_at",
+        params![
+            path.display().to_string(),
+            peer_id,
+            account_id,
+            cli,
+            byte_offset as i64,
+            last_total,
+            now_iso(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn tail_claude_jsonl(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    path: &Path,
+    is_subagent: bool,
+) -> Result<(usize, i64)> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Ok((0, 0)),
+    };
+    let (mut offset, last_total) = load_cursor(conn, path)?;
+    if meta.len() <= offset {
+        return Ok((0, 0));
+    }
+
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new(file);
+    let session_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut deltas = 0usize;
+    let mut total_new = 0i64;
+    let mut line = String::new();
+    let mut seen_msg_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            break; // partial line being written; stop before advancing offset
+        }
+        offset += n as u64;
+        if !line.contains("\"usage\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(msg) = v.get("message") else {
+            continue;
+        };
+        let Some(usage) = msg.get("usage") else {
+            continue;
+        };
+        // Claude emits multiple streaming records per assistant message ID; count only rows with
+        // stop_reason or deduplicate by message.id + output_tokens
+        if let Some(mid) = msg.get("id").and_then(|x| x.as_str()) {
+            let stop = msg.get("stop_reason").and_then(|x| x.as_str()).unwrap_or("");
+            let dedup_key = format!("{mid}:{stop}");
+            if stop.is_empty() || !seen_msg_ids.insert(dedup_key) {
+                continue;
+            }
+        }
+        let model = msg
+            .get("model")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let inp = usage.get("input_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+        let cr = usage
+            .get("cache_read_input_tokens")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        let cw = usage
+            .get("cache_creation_input_tokens")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        let out = usage.get("output_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+        let think = usage
+            .get("output_tokens_details")
+            .and_then(|d| d.get("thinking_tokens"))
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        let sum = inp + cr + cw + out;
+        if sum <= 0 {
+            continue;
+        }
+        let ts = v
+            .get("timestamp")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(now_iso);
+
+        conn.execute(
+            "INSERT INTO token_deltas
+                (peer_id, account_id, model, session_id, is_subagent,
+                 input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                peer_id,
+                account_id,
+                model,
+                session_id,
+                if is_subagent { 1 } else { 0 },
+                inp,
+                cr,
+                cw,
+                out,
+                think,
+                ts,
+            ],
+        )?;
+        deltas += 1;
+        total_new += sum;
+    }
+
+    save_cursor(
+        conn,
+        path,
+        peer_id,
+        account_id,
+        "claude",
+        offset,
+        last_total + total_new,
+    )?;
+    Ok((deltas, total_new))
+}
+
+pub fn tail_codex_jsonl(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    path: &Path,
+) -> Result<(usize, i64, usize)> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Ok((0, 0, 0)),
+    };
+    let (mut offset, mut last_total) = load_cursor(conn, path)?;
+    if meta.len() <= offset {
+        return Ok((0, 0, 0));
+    }
+
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new(file);
+    let session_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut deltas = 0usize;
+    let mut total_new = 0i64;
+    let mut rl_updated = 0usize;
+    let mut latest_rl: Option<ParsedUsage> = None;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            break;
+        }
+        offset += n as u64;
+        if !line.contains("\"token_count\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(payload) = v.get("payload") else {
+            continue;
+        };
+        if payload.get("type").and_then(|x| x.as_str()) != Some("token_count") {
+            continue;
+        }
+        if let Some(info) = payload.get("info") {
+            let cum_total = info
+                .get("total_token_usage")
+                .and_then(|t| t.get("total_tokens"))
+                .and_then(|x| x.as_i64())
+                .unwrap_or(0);
+            if cum_total > last_total {
+                if let Some(last_u) = info.get("last_token_usage") {
+                    let inp_all = last_u.get("input_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let cr = last_u
+                        .get("cached_input_tokens")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0);
+                    let cw = last_u
+                        .get("cache_write_input_tokens")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0);
+                    let inp = (inp_all - cr).max(0);
+                    let out = last_u.get("output_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let think = last_u
+                        .get("reasoning_output_tokens")
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0);
+                    let sum = inp + cr + cw + out;
+                    if sum > 0 {
+                        let ts = v
+                            .get("timestamp")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(now_iso);
+                        conn.execute(
+                            "INSERT INTO token_deltas
+                                (peer_id, account_id, model, session_id, is_subagent,
+                                 input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+                             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10)",
+                            params![peer_id, account_id, "codex", session_id, inp, cr, cw, out, think, ts],
+                        )?;
+                        deltas += 1;
+                        total_new += sum;
+                    }
+                }
+                last_total = cum_total;
+            }
+        }
+
+        if let Some(rl) = payload.get("rate_limits") {
+            if let Some(parsed) = parse_codex_jsonl_rate_limits(rl) {
+                latest_rl = Some(parsed);
+            }
+        }
+    }
+
+    if let Some(rl) = latest_rl {
+        record_usage_snapshot(conn, peer_id, account_id, &rl)?;
+        rl_updated += 1;
+    }
+
+    save_cursor(conn, path, peer_id, account_id, "codex", offset, last_total)?;
+    Ok((deltas, total_new, rl_updated))
+}
+
+pub fn parse_codex_jsonl_rate_limits(rl: &serde_json::Value) -> Option<ParsedUsage> {
+    let mut out = ParsedUsage {
+        source: "jsonl".to_string(),
+        ..Default::default()
+    };
+    let mut any = false;
+    for key in ["primary", "secondary"] {
+        if let Some(obj) = rl.get(key).filter(|v| v.is_object()) {
+            let used = obj.get("used_percent").and_then(|x| x.as_f64());
+            let win_mins = obj.get("window_minutes").and_then(|x| x.as_i64()).unwrap_or(0);
+            let resets_at = obj
+                .get("resets_at")
+                .and_then(|x| x.as_i64())
+                .and_then(|ep| DateTime::<Utc>::from_timestamp(ep, 0))
+                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            if let Some(u) = used {
+                let rem = (100.0 - u).clamp(0.0, 100.0);
+                if win_mins >= 1440 || (win_mins == 0 && key == "primary") {
+                    out.weekly_remaining_pct = Some(rem);
+                    out.weekly_resets_at = resets_at;
+                } else {
+                    out.five_hour_remaining_pct = Some(rem);
+                    out.five_hour_resets_at = resets_at;
+                }
+                any = true;
+            }
+        }
+    }
+    if let Some(bal) = rl
+        .get("credits")
+        .and_then(|c| c.get("balance"))
+        .and_then(|b| b.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| b.as_f64()))
+    {
+        out.credits_balance = Some(bal);
+    }
+    if !any {
+        return None;
+    }
+    out.exhausted = out.weekly_remaining_pct.map(|p| p <= 0.5).unwrap_or(false)
+        || out.five_hour_remaining_pct.map(|p| p <= 0.5).unwrap_or(false);
+    Some(out)
+}
+
+pub fn tail_agy_jsonl(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    path: &Path,
+    is_subagent: bool,
+) -> Result<(usize, i64)> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return Ok((0, 0)),
+    };
+    let (mut offset, last_total) = load_cursor(conn, path)?;
+    if meta.len() <= offset {
+        return Ok((0, 0));
+    }
+
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new(file);
+    let session_id = path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut deltas = 0usize;
+    let mut total_new = 0i64;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        if !line.ends_with('\n') {
+            break;
+        }
+        offset += n as u64;
+        if !line.contains("\"input_tokens\"") && !line.contains("\"output_tokens\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let inp = v.get("input_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+        let cr = v.get("cache_read_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+        let out = v.get("output_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
+        let sum = inp + cr + out;
+        if sum <= 0 {
+            continue;
+        }
+        let model = v
+            .get("model")
+            .and_then(|x| x.as_str())
+            .unwrap_or("agy")
+            .to_string();
+        let ts = v
+            .get("created_at")
+            .and_then(|x| x.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(now_iso);
+
+        conn.execute(
+            "INSERT INTO token_deltas
+                (peer_id, account_id, model, session_id, is_subagent,
+                 input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, 0, ?9)",
+            params![
+                peer_id,
+                account_id,
+                model,
+                session_id,
+                if is_subagent { 1 } else { 0 },
+                inp,
+                cr,
+                out,
+                ts,
+            ],
+        )?;
+        deltas += 1;
+        total_new += sum;
+    }
+
+    save_cursor(
+        conn,
+        path,
+        peer_id,
+        account_id,
+        "agy",
+        offset,
+        last_total + total_new,
+    )?;
+    Ok((deltas, total_new))
+}
+
+/// Sample local GPUs via `nvidia-smi` and record snapshots in SQLite.
+pub fn sample_local_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
+    let out = match Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Ok(Vec::new()),
+    };
+
+    let now = now_iso();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut records = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let idx = parts[0].parse::<i64>().unwrap_or(0);
+        let name = parts[1].to_string();
+        let util = parts[2].parse::<f64>().unwrap_or(0.0);
+        let mem_used = parts[3].parse::<i64>().unwrap_or(0);
+        let mem_total = parts[4].parse::<i64>().unwrap_or(0);
+        let temp = parts[5].parse::<f64>().unwrap_or(0.0);
+        let power = parts[6].parse::<f64>().unwrap_or(0.0);
+
+        conn.execute(
+            "INSERT INTO gpu_snapshots (host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at)
+             VALUES ('local', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![idx, name, util, mem_used, mem_total, temp, power, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        records.push(GpuSnapshotRecord {
+            id,
+            host: "local".to_string(),
+            gpu_index: idx,
+            name,
+            util_pct: util,
+            mem_used_mb: mem_used,
+            mem_total_mb: mem_total,
+            temp_c: temp,
+            power_w: power,
+            created_at: now.clone(),
+        });
+    }
+
+    // Retain 7 days of GPU snapshots
+    let cutoff = (Utc::now() - ChronoDuration::days(7))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let _ = conn.execute(
+        "DELETE FROM gpu_snapshots WHERE created_at < ?1",
+        params![cutoff],
+    );
+
+    Ok(records)
+}
+
+pub fn latest_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT g.id, g.host, g.gpu_index, g.name, g.util_pct, g.mem_used_mb, g.mem_total_mb,
+                g.temp_c, g.power_w, g.created_at
+         FROM gpu_snapshots g
+         INNER JOIN (
+             SELECT host, gpu_index, MAX(id) AS max_id
+             FROM gpu_snapshots
+             GROUP BY host, gpu_index
+         ) latest ON g.id = latest.max_id
+         ORDER BY g.host, g.gpu_index",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(GpuSnapshotRecord {
+            id: r.get(0)?,
+            host: r.get(1)?,
+            gpu_index: r.get(2)?,
+            name: r.get(3)?,
+            util_pct: r.get(4)?,
+            mem_used_mb: r.get(5)?,
+            mem_total_mb: r.get(6)?,
+            temp_c: r.get(7)?,
+            power_w: r.get(8)?,
+            created_at: r.get(9)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Compute comprehensive subscription budget, pacing, GPU utilization, and scheduling advice.
+pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<BudgetReport> {
+    let now = Utc::now();
+    let t_1h = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let t_24h = (now - ChronoDuration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let t_7d = (now - ChronoDuration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let budget_cfg = &ws.config.budget;
+    let mut peer_summaries = Vec::new();
+    let mut total_monthly_usd = 0.0;
+    let mut recommendations = Vec::new();
+
+    for (peer_id, peer_cfg) in &ws.config.peers {
+        let accounts = crate::accounts::list_accounts(conn, Some(peer_id))?;
+        let active_id = accounts
+            .iter()
+            .find(|a| a.is_active)
+            .map(|a| a.account_id.clone())
+            .unwrap_or_else(|| "default".to_string());
+
+        let mut acc_views = Vec::new();
+        let mut peer_plan_usd = 0.0;
+        let mut peer_tok_1h = 0i64;
+        let mut peer_tok_24h = 0i64;
+        let mut peer_tok_7d = 0i64;
+
+        for acc in &accounts {
+            peer_plan_usd += acc.plan_usd;
+            let tok_1h = sum_tokens(conn, peer_id, &acc.account_id, &t_1h, false)?;
+            let tok_24h = sum_tokens(conn, peer_id, &acc.account_id, &t_24h, false)?;
+            let tok_7d = sum_tokens(conn, peer_id, &acc.account_id, &t_7d, false)?;
+            let sub_24h = sum_tokens(conn, peer_id, &acc.account_id, &t_24h, true)?;
+            peer_tok_1h += tok_1h;
+            peer_tok_24h += tok_24h;
+            peer_tok_7d += tok_7d;
+
+            let ideal_weekly = acc
+                .weekly_resets_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| {
+                    let secs_left = (dt.with_timezone(&Utc) - now).num_seconds().max(0) as f64;
+                    (secs_left / (7.0 * 86400.0) * 100.0).clamp(0.0, 100.0)
+                });
+            let pace_delta = match (acc.weekly_remaining_pct, ideal_weekly) {
+                (Some(actual), Some(ideal)) => Some(((actual - ideal) * 10.0).round() / 10.0),
+                _ => None,
+            };
+
+            let empirical = estimate_tokens_per_pct(conn, peer_id, &acc.account_id)?;
+            let est_hours_left = match (acc.weekly_remaining_pct, empirical, tok_24h) {
+                (Some(rem), Some(tpp), t24) if t24 > 0 && tpp > 0.0 => {
+                    let tok_per_hr = t24 as f64 / 24.0;
+                    Some(((rem * tpp) / tok_per_hr * 10.0).round() / 10.0)
+                }
+                _ => None,
+            };
+
+            acc_views.push(AccountBudgetView {
+                peer_id: peer_id.clone(),
+                account_id: acc.account_id.clone(),
+                plan_usd: acc.plan_usd,
+                is_active: acc.is_active,
+                five_hour_remaining_pct: acc.five_hour_remaining_pct,
+                five_hour_resets_at: acc.five_hour_resets_at.clone(),
+                weekly_remaining_pct: acc.weekly_remaining_pct,
+                weekly_resets_at: acc.weekly_resets_at.clone(),
+                ideal_weekly_remaining_pct: ideal_weekly.map(|v| (v * 10.0).round() / 10.0),
+                pace_delta_pct: pace_delta,
+                secondary_pool_remaining_pct: acc.secondary_pool_remaining_pct,
+                credits_balance: acc.credits_balance,
+                exhausted: acc.exhausted && !account_past_reset(acc, now),
+                exhausted_at: acc.exhausted_at.clone(),
+                last_checked_at: acc.last_checked_at.clone(),
+                source: acc.source.clone(),
+                tokens_1h: tok_1h,
+                tokens_24h: tok_24h,
+                tokens_7d: tok_7d,
+                subagent_tokens_24h: sub_24h,
+                empirical_tokens_per_pct: empirical,
+                est_hours_left,
+            });
+        }
+
+        total_monthly_usd += peer_plan_usd;
+
+        // Multi-account headroom & routing calculation:
+        // Moderate ONLY when the LAST available account drops <= moderate_below_pct!
+        let active_acc = accounts.iter().find(|a| a.is_active);
+        let active_eff_rem = active_acc.and_then(|a| effective_remaining(a, now));
+        let active_exhausted = active_acc
+            .map(|a| (a.exhausted && !account_past_reset(a, now)) || active_eff_rem.map(|r| r <= 0.5).unwrap_or(false))
+            .unwrap_or(false);
+
+        let standby_ready: Vec<&AccountRecord> = accounts
+            .iter()
+            .filter(|a| !a.is_active && is_standby_available(a, budget_cfg.failover_below_pct, now))
+            .collect();
+        let standby_above_mod = standby_ready.iter().any(|a| {
+            effective_remaining(a, now)
+                .map(|r| r > budget_cfg.moderate_below_pct)
+                .unwrap_or(true) // unchecked standby assumed fresh ("try switch and see")
+        });
+
+        let (routing_status, routing_weight, routing_reason) = if active_exhausted {
+            if !standby_ready.is_empty() {
+                (
+                    "FAILOVER_READY".to_string(),
+                    1.0,
+                    format!(
+                        "{} exhausted; {} standby account(s) ready ({})",
+                        active_id,
+                        standby_ready.len(),
+                        standby_ready
+                            .iter()
+                            .map(|a| a.account_id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+            } else {
+                (
+                    "EXHAUSTED".to_string(),
+                    0.0,
+                    "all configured accounts exhausted; wait for reset or run `peerswarm account recheck`"
+                        .to_string(),
+                )
+            }
+        } else if let Some(rem) = active_eff_rem {
+            if rem <= budget_cfg.failover_below_pct && !standby_ready.is_empty() {
+                (
+                    "FAILOVER_READY".to_string(),
+                    1.0,
+                    format!(
+                        "{} at {:.1}% left; auto-failover queued to {}",
+                        active_id, rem, standby_ready[0].account_id
+                    ),
+                )
+            } else if standby_above_mod {
+                (
+                    "FULL".to_string(),
+                    1.0,
+                    format!(
+                        "{} at {:.1}% left; standby account available (no throttling needed)",
+                        active_id, rem
+                    ),
+                )
+            } else if rem <= budget_cfg.conserve_below_pct {
+                (
+                    "CONSERVE".to_string(),
+                    0.25,
+                    format!(
+                        "last available account {} at {:.1}% <= {:.0}% conserve threshold",
+                        active_id, rem, budget_cfg.conserve_below_pct
+                    ),
+                )
+            } else if rem <= budget_cfg.moderate_below_pct {
+                (
+                    "MODERATE".to_string(),
+                    0.5,
+                    format!(
+                        "last available account {} at {:.1}% <= {:.0}% moderate threshold",
+                        active_id, rem, budget_cfg.moderate_below_pct
+                    ),
+                )
+            } else {
+                (
+                    "FULL".to_string(),
+                    1.0,
+                    format!("{} healthy at {:.1}% remaining", active_id, rem),
+                )
+            }
+        } else {
+            (
+                "FULL".to_string(),
+                1.0,
+                format!("{} awaiting first /usage probe", active_id),
+            )
+        };
+
+        // Aggregate remaining % across all accounts for this peer
+        let mut known_w = 0.0;
+        let mut known_sum = 0.0;
+        for a in &accounts {
+            let w = if a.plan_usd > 0.0 { a.plan_usd } else { 1.0 };
+            if let Some(r) = effective_remaining(a, now) {
+                known_sum += r * w;
+                known_w += w;
+            } else if a.exhausted && !account_past_reset(a, now) {
+                known_w += w;
+            }
+        }
+        let aggregate_remaining_pct = if known_w > 0.0 {
+            Some(((known_sum / known_w) * 10.0).round() / 10.0)
+        } else {
+            None
+        };
+
+        if matches!(routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED") {
+            recommendations.push(format!(
+                "{peer_id} ({}): {routing_status} — {routing_reason}",
+                peer_cfg.vendor
+            ));
+        } else if routing_status == "FAILOVER_READY" {
+            recommendations.push(format!(
+                "{peer_id}: {routing_reason} (run `peerswarm account switch {peer_id}` or let auto-failover switch on idle)"
+            ));
+        }
+
+        peer_summaries.push(PeerBudgetSummary {
+            peer_id: peer_id.clone(),
+            vendor: peer_cfg.vendor.clone(),
+            cli: peer_cfg.cli.clone(),
+            model: peer_cfg.model.clone(),
+            active_account_id: active_id,
+            total_plan_usd: peer_plan_usd,
+            aggregate_remaining_pct,
+            routing_status,
+            routing_weight,
+            standby_accounts_ready: standby_ready.len(),
+            routing_reason,
+            tokens_1h: peer_tok_1h,
+            tokens_24h: peer_tok_24h,
+            tokens_7d: peer_tok_7d,
+            accounts: acc_views,
+        });
+    }
+
+    // Cluster & throughput metrics
+    let gpus = latest_gpus(conn)?;
+    let gpu_avg_util_pct = if !gpus.is_empty() {
+        let avg = gpus.iter().map(|g| g.util_pct).sum::<f64>() / gpus.len() as f64;
+        Some((avg * 10.0).round() / 10.0)
+    } else {
+        None
+    };
+    let gpu_1h_avg_util_pct: Option<f64> = conn
+        .query_row(
+            "SELECT AVG(util_pct) FROM gpu_snapshots WHERE created_at >= ?1",
+            params![t_1h],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten()
+        .map(|v: f64| (v * 10.0).round() / 10.0);
+
+    let gpu_feed_status = match gpu_1h_avg_util_pct.or(gpu_avg_util_pct) {
+        Some(u) if u >= 70.0 => "saturated".to_string(),
+        Some(u) if u >= 25.0 => "moderate".to_string(),
+        Some(_) => "underutilized".to_string(),
+        None => "unknown".to_string(),
+    };
+
+    // WIP & merge queue pressure
+    let mut wip_by_peer: BTreeMap<String, usize> = BTreeMap::new();
+    let mut active_wip_items = 0usize;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(owner_peer, 'unassigned'), COUNT(*)
+             FROM items WHERE status IN ('in_progress', 'review')
+             GROUP BY COALESCE(owner_peer, 'unassigned')",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for r in rows {
+            let (owner, cnt) = r?;
+            active_wip_items += cnt as usize;
+            wip_by_peer.insert(owner, cnt as usize);
+        }
+    }
+
+    let (pending_merges, oldest_merge_ts): (i64, Option<String>) = conn.query_row(
+        "SELECT COUNT(*), MIN(created_at) FROM merges WHERE status IN ('pending', 'testing', 'approved')",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let oldest_pending_merge_mins = oldest_merge_ts
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| (now - dt.with_timezone(&Utc)).num_minutes().max(0));
+
+    let total_hw_resources = ws.config.resources.definitions.len();
+    let busy_hw_resources: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT resource) FROM resource_allocations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let rebase_risk = if pending_merges as usize >= budget_cfg.max_pending_merges_before_throttle
+        || oldest_pending_merge_mins.unwrap_or(0) >= 180
+    {
+        "high".to_string()
+    } else if pending_merges >= 2
+        || wip_by_peer
+            .values()
+            .any(|&c| c > budget_cfg.max_concurrent_wip_per_peer)
+    {
+        "elevated".to_string()
+    } else {
+        "low".to_string()
+    };
+
+    if rebase_risk == "high" {
+        recommendations.push(format!(
+            "Rebase risk HIGH: {} merges pending (oldest {}m) — prioritize landing/rebasing merges before opening more overlapping branches",
+            pending_merges,
+            oldest_pending_merge_mins.unwrap_or(0)
+        ));
+    }
+    if gpu_feed_status == "underutilized" {
+        recommendations.push(format!(
+            "Local GPUs underutilized ({:.0}% avg) — schedule GPU-bound benchmarks, duels, or evaluations to keep hardware fed",
+            gpu_1h_avg_util_pct.or(gpu_avg_util_pct).unwrap_or(0.0)
+        ));
+    }
+    if recommendations.is_empty() {
+        recommendations.push(
+            "All vendors healthy and merge queue clear — keep full parallel throughput across peers"
+                .to_string(),
+        );
+    }
+
+    Ok(BudgetReport {
+        generated_at: now_iso(),
+        total_monthly_usd,
+        peers: peer_summaries,
+        cluster: ClusterUtilization {
+            gpus,
+            gpu_avg_util_pct,
+            gpu_1h_avg_util_pct,
+            gpu_feed_status,
+            active_wip_items,
+            active_wip_by_peer: wip_by_peer,
+            pending_merges: pending_merges as usize,
+            oldest_pending_merge_mins,
+            rebase_risk,
+            busy_hw_resources: busy_hw_resources as usize,
+            total_hw_resources,
+        },
+        recommendations,
+    })
+}
+
+pub fn account_past_reset(acc: &AccountRecord, now: DateTime<Utc>) -> bool {
+    let weekly_past = acc
+        .weekly_resets_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| now >= dt.with_timezone(&Utc))
+        .unwrap_or(false);
+    let fiveh_past = acc
+        .five_hour_resets_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| now >= dt.with_timezone(&Utc))
+        .unwrap_or(false);
+    // If only 5h was exhausted and 5h reset passed, or weekly reset passed
+    if weekly_past {
+        return true;
+    }
+    if fiveh_past && acc.weekly_remaining_pct.map(|w| w > 2.0).unwrap_or(true) {
+        return true;
+    }
+    false
+}
+
+pub fn effective_remaining(acc: &AccountRecord, now: DateTime<Utc>) -> Option<f64> {
+    if account_past_reset(acc, now) {
+        return None; // stale reading from prior window; needs fresh check
+    }
+    match (acc.weekly_remaining_pct, acc.five_hour_remaining_pct) {
+        (Some(w), Some(f)) => Some(w.min(f)),
+        (Some(w), None) => Some(w),
+        (None, Some(f)) => Some(f),
+        (None, None) => None,
+    }
+}
+
+pub fn is_standby_available(
+    acc: &AccountRecord,
+    failover_below_pct: f64,
+    now: DateTime<Utc>,
+) -> bool {
+    if account_past_reset(acc, now) {
+        return true;
+    }
+    if acc.exhausted {
+        return false;
+    }
+    match effective_remaining(acc, now) {
+        Some(rem) => rem > failover_below_pct,
+        None => true, // never checked yet -> "try switch and see"
+    }
+}
+
+fn sum_tokens(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    since_iso: &str,
+    subagent_only: bool,
+) -> Result<i64> {
+    let sql = if subagent_only {
+        "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0)
+         FROM token_deltas
+         WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3 AND is_subagent = 1"
+    } else {
+        "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0)
+         FROM token_deltas
+         WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3"
+    };
+    let val: i64 = conn.query_row(sql, params![peer_id, account_id, since_iso], |r| r.get(0))?;
+    Ok(val)
+}
+
+/// Empirically estimate tokens consumed per 1% of weekly quota from historical snapshot pairs.
+fn estimate_tokens_per_pct(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> Result<Option<f64>> {
+    let mut stmt = conn.prepare(
+        "SELECT weekly_remaining_pct, created_at
+         FROM usage_snapshots
+         WHERE peer_id = ?1 AND account_id = ?2 AND weekly_remaining_pct IS NOT NULL
+         ORDER BY id DESC LIMIT 40",
+    )?;
+    let rows: Vec<(f64, String)> = stmt
+        .query_map(params![peer_id, account_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if rows.len() < 2 {
+        return Ok(None);
+    }
+    // Walk backward until we hit a weekly reset jump (remaining increased significantly)
+    let mut total_pct_drop = 0.0;
+    let mut earliest_ts = rows[0].1.clone();
+    let latest_ts = rows[0].1.clone();
+    for pair in rows.windows(2) {
+        let newer = pair[0].0;
+        let older = pair[1].0;
+        if newer > older + 5.0 {
+            break; // weekly reset boundary
+        }
+        if older > newer {
+            total_pct_drop += older - newer;
+        }
+        earliest_ts = pair[1].1.clone();
+    }
+    if total_pct_drop < 1.0 {
+        return Ok(None);
+    }
+    let toks: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0)
+         FROM token_deltas
+         WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3 AND created_at <= ?4",
+        params![peer_id, account_id, earliest_ts, latest_ts],
+        |r| r.get(0),
+    )?;
+    if toks <= 0 {
+        return Ok(None);
+    }
+    Ok(Some((toks as f64 / total_pct_drop).round()))
+}
+
+pub fn fmt_opt_pct(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:.1}%")).unwrap_or_else(|| "-".to_string())
+}
+
+pub fn fmt_tokens(n: i64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1e3)
+    } else {
+        format!("{n}")
+    }
+}
+
+/// Manually mark an account's quota (useful for testing or operator override).
+pub fn set_account_quota(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    weekly_remaining_pct: Option<f64>,
+    five_hour_remaining_pct: Option<f64>,
+    weekly_resets_at: Option<String>,
+) -> Result<()> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
+        params![peer_id, account_id],
+        |r| r.get(0),
+    )?;
+    if exists == 0 {
+        bail!("unknown account '{account_id}' for peer '{peer_id}'");
+    }
+    record_usage_snapshot(
+        conn,
+        peer_id,
+        account_id,
+        &ParsedUsage {
+            five_hour_remaining_pct,
+            weekly_remaining_pct,
+            weekly_resets_at,
+            source: "manual".to_string(),
+            ..Default::default()
+        },
+    )
+}

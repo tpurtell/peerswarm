@@ -7,7 +7,9 @@ Drop `peerswarm` into your repository as a git submodule, configure `peerswarm.t
 ## Why PeerSwarm?
 
 - **Vendor-native, zero hacks**: Each CLI runs untouched with its official subscription and native subagent system. No proxy gateways, no client binary patches, no vendor lock-in.
-- **One Master + Peer Coordinators**: Designate one vendor (e.g., Google `agy` running Gemini Neon High) as **master coordinator** for tie-breaking, cluster build/test scheduling, and merges/releases. All coordinators retain autonomy to propose work, accept operator input from any console, and evolve the workflow collaboratively.
+- **One Master + Peer Coordinators**: Designate one vendor (e.g., Google `agy` running Gemini Neon High, escalating premium work to Neon XHigh) as **master coordinator** for tie-breaking, cluster build/test scheduling, GPU utilization, merge-queue/rebase control, and dynamic subscription pacing. All coordinators retain autonomy to propose work, accept operator input from any console, and evolve the workflow collaboratively.
+- **Subscription Budget, Token Burn & Multi-Account Failover**: Incrementally tails local JSONL session logs across all three CLIs (including subagents), scrapes live `/usage` / `/status` quotas when idle, tracks 5h/7d reset pacing and empirical tokens-per-1%, manages multi-account pools (e.g. dual Anthropic plans) with automatic bidirectional `--resume` failover, and only moderates a vendor when its *last* available account drops ≤ 20%.
+- **Animated Read-Only LAN Dashboard (`peerswarm serve`)**: Auto-launched alongside `peerswarm launch` (default `http://<host>:7788`), providing an animated 60fps swarm topology & cluster GPU rack, accelerated **Time-Lapse Replay** (`1×`–`300×`), subscription pacing gauges, Kanban/milestone/merge boards, and read-only ANSI tmux console mirrors with zero terminal resize.
 - **Local-first PM & Agent Mail**: Milestones, work items (features/tasks/bugs/perf/duels), dependencies, threads, artifacts, and merge queues live in one WAL-mode SQLite database (`peerswarm.state/work/peerswarm.db`). If GitHub goes down, development continues uninterrupted; GitHub optionally mirrors milestones, major features (issues), and significant merges (PRs).
 - **Zero-spam Health Spy & Circuit Breaker**: `peerswarm` inspects tmux panes, child process trees, and unacked inbox depth to detect `idle`, `busy`, `waiting`, `rate_limited`, `quota_exhausted`, and `dead` peers. Coordinators wake reactively via zero-token `peerswarm wait`, with rate-limited idle nudges and automatic circuit breakers so no agent ever hammers an out-of-budget peer.
 - **Fair FIFO Resource & Lock Scheduler**: Built-in SQLite lease engine supporting exclusive mutexes, counting slots (e.g., CPU build slots or build-host pools), canonical lock ordering (deadlock-free), bounded backfill (`--max-run`), `--gate` scopes, nested-hold refusal, preflight checks, dead-PID auto-reaping, and graceful `SIGTERM` teardown.
@@ -67,9 +69,12 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | Command | Purpose |
 | --- | --- |
 | `peerswarm init` | Create `peerswarm.state/`, SQLite DB, and per-peer git worktrees |
-| `peerswarm launch [--fresh] [--attach]` | Launch coordinators in tmux with yolo flags, remote-control, session resume & post-start commands |
-| `peerswarm activate --peer <id>` | Heartbeat + print role, unread mail, owned items, merges, resources & peer health |
-| `peerswarm status` | Live swarm dashboard across peers, milestone, items, merge queue, and resources |
+| `peerswarm launch [--fresh] [--attach]` | Launch coordinators + read-only LAN dashboard in tmux with yolo flags, remote-control, session resume & post-start commands |
+| `peerswarm activate --peer <id>` | Heartbeat + print role, unread mail, owned items, merges, resources, budgets & peer health |
+| `peerswarm status` | Live swarm dashboard across peers, budgets/GPUs, milestone, items, merge queue, and resources |
+| `peerswarm budget [--probe]` | Subscription 5h/7d quotas, weekly pacing, incremental token burn, GPU utilization & Neon scheduling advice |
+| `peerswarm account list/switch/recheck` | Multi-account pool status, bidirectional `--resume` failover, and manual exhaustion recheck |
+| `peerswarm serve [--bind 0.0.0.0] [--port 7788]` | Persistent collector + animated read-only LAN Mission Control dashboard with time-lapse replay & ANSI tmux mirror |
 | `peerswarm mail send/inbox/read/ack/thread` | Agent mail with health warnings and guarded idle nudging |
 | `peerswarm wait --peer <id>` | Zero-token blocking wake listener (registers waiter PID in SQLite) |
 | `peerswarm milestone ...` / `peerswarm item ...` | Local PM tracking with priority, model tier hints (`fast`/`standard`/`premium`), deps & comments |

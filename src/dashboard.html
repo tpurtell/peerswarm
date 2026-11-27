@@ -1,0 +1,1638 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PeerSwarm Mission Control</title>
+<style>
+  :root {
+    --bg-0: #050811;
+    --bg-1: #0b1120;
+    --bg-2: #111a2e;
+    --bg-glass: rgba(15, 23, 42, 0.72);
+    --border: rgba(148, 163, 184, 0.16);
+    --border-bright: rgba(148, 163, 184, 0.34);
+    --text-0: #f8fafc;
+    --text-1: #cbd5e1;
+    --text-2: #64748b;
+    --google: #38bdf8;
+    --google-glow: rgba(56, 189, 248, 0.45);
+    --anthropic: #f59e0b;
+    --anthropic-glow: rgba(245, 158, 11, 0.45);
+    --openai: #10b981;
+    --openai-glow: rgba(16, 185, 129, 0.45);
+    --violet: #a78bfa;
+    --rose: #f43f5e;
+    --cyan: #22d3ee;
+    --mono: ui-monospace, 'JetBrains Mono', 'Fira Code', Menlo, monospace;
+    --sans: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100vh;
+    background: radial-gradient(ellipse 80% 50% at 50% -10%, rgba(56,189,248,0.14), transparent 70%),
+                radial-gradient(ellipse 60% 45% at 15% 85%, rgba(245,158,11,0.08), transparent 70%),
+                radial-gradient(ellipse 60% 45% at 85% 85%, rgba(16,185,129,0.09), transparent 70%),
+                var(--bg-0);
+    color: var(--text-0);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Header Ribbon */
+  header {
+    position: sticky; top: 0; z-index: 30;
+    backdrop-filter: blur(18px);
+    background: rgba(5, 8, 17, 0.82);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 20px;
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: 0.02em;
+  }
+  .brand-orb {
+    width: 12px; height: 12px; border-radius: 50%;
+    background: radial-gradient(circle at 35% 35%, #e0f2fe, var(--google));
+    box-shadow: 0 0 14px var(--google);
+    animation: pulse 2.2s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.25); opacity: 0.7; } }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; letter-spacing: 0.03em;
+    background: rgba(148,163,184,0.1); border: 1px solid var(--border); color: var(--text-1);
+    font-family: var(--mono);
+  }
+  .pill.live { background: rgba(16,185,129,0.15); border-color: rgba(16,185,129,0.45); color: #6ee7b7; }
+  .pill.replay { background: rgba(167,139,250,0.18); border-color: rgba(167,139,250,0.55); color: #ddd6fe; }
+  .pill.warn { background: rgba(245,158,11,0.16); border-color: rgba(245,158,11,0.45); color: #fcd34d; }
+  .pill.danger { background: rgba(244,63,94,0.18); border-color: rgba(244,63,94,0.5); color: #fda4af; }
+  .pill.ok { background: rgba(56,189,248,0.14); border-color: rgba(56,189,248,0.4); color: #7dd3fc; }
+  .spacer { flex: 1; }
+  .hdr-stats { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+  main { max-width: 1680px; margin: 0 auto; padding: 16px 20px 48px; display: flex; flex-direction: column; gap: 16px; }
+
+  /* Card System */
+  .card {
+    background: var(--bg-glass);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    backdrop-filter: blur(14px);
+    overflow: hidden;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.35);
+  }
+  .card-hdr {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 11px 16px; border-bottom: 1px solid var(--border);
+    background: rgba(15, 23, 42, 0.55);
+  }
+  .card-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-1); display: flex; align-items: center; gap: 8px; }
+  .card-body { padding: 14px 16px; }
+
+  /* Hero Topology + Replay Bar */
+  .hero-wrap { position: relative; }
+  #swarmCanvas {
+    display: block; width: 100%; height: 410px;
+    background: radial-gradient(circle at 50% 42%, rgba(30, 58, 138, 0.22), rgba(5, 8, 17, 0.94) 72%);
+  }
+  .canvas-overlay-top {
+    position: absolute; top: 12px; left: 16px; right: 16px;
+    display: flex; align-items: center; justify-content: space-between; pointer-events: none;
+  }
+  .canvas-overlay-top > * { pointer-events: auto; }
+  .canvas-ticker {
+    position: absolute; bottom: 10px; left: 16px; right: 16px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    pointer-events: none; font-family: var(--mono); font-size: 11px; color: var(--text-1);
+  }
+  .ticker-pill {
+    background: rgba(5, 8, 17, 0.78); border: 1px solid var(--border);
+    padding: 5px 10px; border-radius: 8px; max-width: 72%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  /* Replay Bar */
+  .replay-bar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 10px 16px; background: rgba(7, 11, 22, 0.9); border-top: 1px solid var(--border);
+  }
+  .btn {
+    appearance: none; border: 1px solid var(--border); background: rgba(30, 41, 59, 0.7);
+    color: var(--text-0); font-family: var(--mono); font-size: 11px; font-weight: 600;
+    padding: 5px 11px; border-radius: 8px; cursor: pointer; transition: all 0.15s;
+  }
+  .btn:hover { border-color: var(--border-bright); background: rgba(51, 65, 85, 0.8); }
+  .btn.active { background: rgba(56, 189, 248, 0.22); border-color: var(--google); color: #bae6fd; box-shadow: 0 0 12px rgba(56,189,248,0.22); }
+  .btn.replay-active { background: rgba(167, 139, 250, 0.24); border-color: var(--violet); color: #ede9fe; box-shadow: 0 0 12px rgba(167,139,250,0.28); }
+  .scrubber-wrap { flex: 1; min-width: 220px; position: relative; display: flex; flex-direction: column; gap: 3px; }
+  #replayTimelineCanvas { width: 100%; height: 22px; display: block; border-radius: 6px; cursor: pointer; background: rgba(15,23,42,0.85); border: 1px solid var(--border); }
+  .replay-clock { font-family: var(--mono); font-size: 11px; color: var(--text-1); min-width: 155px; text-align: right; }
+
+  /* Advisor Strip */
+  .advisor-banner {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 10px 16px; border-radius: 12px;
+    background: linear-gradient(90deg, rgba(56,189,248,0.12), rgba(167,139,250,0.09), rgba(16,185,129,0.08));
+    border: 1px solid rgba(56,189,248,0.28);
+    font-size: 12.5px;
+  }
+  .advisor-list { display: flex; flex-wrap: wrap; gap: 8px; flex: 1; }
+  .advisor-chip {
+    background: rgba(5, 8, 17, 0.55); border: 1px solid var(--border);
+    border-radius: 8px; padding: 5px 10px; font-size: 12px; color: var(--text-0);
+  }
+
+  /* Budget Deck */
+  .budget-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+  .vendor-card {
+    background: var(--bg-glass); border: 1px solid var(--border); border-radius: 14px;
+    padding: 14px 16px; position: relative; overflow: hidden;
+  }
+  .vendor-card::before {
+    content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px;
+    background: var(--accent, var(--google));
+  }
+  .vendor-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .vendor-name { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .vendor-meta { font-family: var(--mono); font-size: 11px; color: var(--text-2); }
+  .account-row {
+    background: rgba(5, 8, 17, 0.52); border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px 11px; margin-top: 8px;
+  }
+  .account-row.active-acc { border-color: rgba(255,255,255,0.24); box-shadow: inset 0 0 0 1px rgba(255,255,255,0.05); }
+  .acc-top { display: flex; align-items: center; justify-content: space-between; font-size: 12px; margin-bottom: 6px; }
+  .acc-id { font-family: var(--mono); font-weight: 700; display: flex; align-items: center; gap: 6px; }
+  .meter-label { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 11px; color: var(--text-1); margin: 4px 0 3px; }
+  .meter-track {
+    position: relative; height: 9px; border-radius: 999px;
+    background: rgba(148,163,184,0.14); overflow: visible;
+  }
+  .meter-fill {
+    height: 100%; border-radius: 999px; transition: width 0.5s ease;
+  }
+  .pace-marker {
+    position: absolute; top: -3px; bottom: -3px; width: 2px;
+    background: #ffffff; box-shadow: 0 0 6px #fff; border-radius: 2px;
+  }
+  .tok-row {
+    display: flex; gap: 12px; flex-wrap: wrap; margin-top: 7px;
+    font-family: var(--mono); font-size: 11px; color: var(--text-2);
+  }
+  .tok-row b { color: var(--text-1); }
+
+  /* Tabs */
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+  .tab-btn {
+    appearance: none; background: rgba(15,23,42,0.65); border: 1px solid var(--border);
+    color: var(--text-1); font-size: 12.5px; font-weight: 600; padding: 8px 15px; border-radius: 10px;
+    cursor: pointer; transition: all 0.15s;
+  }
+  .tab-btn:hover { color: var(--text-0); border-color: var(--border-bright); }
+  .tab-btn.active {
+    background: linear-gradient(135deg, rgba(56,189,248,0.22), rgba(167,139,250,0.2));
+    border-color: var(--google); color: #fff;
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  /* Board & Releases */
+  .board-layout { display: grid; grid-template-columns: 1.55fr 1fr; gap: 16px; }
+  @media (max-width: 1100px) { .board-layout { grid-template-columns: 1fr; } }
+  .kanban { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .col { background: rgba(5, 8, 17, 0.5); border: 1px solid var(--border); border-radius: 12px; padding: 10px; min-height: 180px; }
+  .col-hdr { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-2); margin-bottom: 8px; display: flex; justify-content: space-between; }
+  .item-card {
+    background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border);
+    border-radius: 9px; padding: 9px 10px; margin-bottom: 8px; font-size: 12px;
+    transition: transform 0.12s, border-color 0.12s;
+  }
+  .item-card:hover { transform: translateY(-1px); border-color: var(--border-bright); }
+  .item-title { font-weight: 600; color: var(--text-0); margin: 3px 0 6px; line-height: 1.35; }
+  .badges { display: flex; gap: 5px; flex-wrap: wrap; font-family: var(--mono); font-size: 10px; }
+  .tag { padding: 2px 6px; border-radius: 5px; background: rgba(148,163,184,0.14); color: var(--text-1); }
+  .tag.p0 { background: rgba(244,63,94,0.22); color: #fda4af; }
+  .tag.p1 { background: rgba(245,158,11,0.22); color: #fcd34d; }
+  .tag.feature { background: rgba(56,189,248,0.2); color: #7dd3fc; }
+  .tag.bug { background: rgba(244,63,94,0.2); color: #fda4af; }
+  .tag.perf { background: rgba(16,185,129,0.2); color: #6ee7b7; }
+  .tag.premium { background: rgba(167,139,250,0.22); color: #ddd6fe; }
+
+  /* Milestone bar */
+  .ms-bar { display: flex; height: 10px; border-radius: 999px; overflow: hidden; background: rgba(148,163,184,0.12); margin: 8px 0 6px; }
+  .ms-done { background: var(--openai); }
+  .ms-rev { background: var(--violet); }
+  .ms-wip { background: var(--google); }
+  .ms-blk { background: var(--rose); }
+
+  /* Live ANSI Consoles */
+  .consoles-toolbar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  .consoles-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 14px; }
+  .consoles-grid.single { grid-template-columns: 1fr; }
+  .term-card {
+    background: #04070f; border: 1px solid var(--border); border-radius: 12px; overflow: hidden;
+    display: flex; flex-direction: column;
+  }
+  .term-hdr {
+    display: flex; align-items: center; justify-content: space-between; padding: 8px 12px;
+    background: rgba(15,23,42,0.9); border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 11.5px;
+  }
+  .term-body {
+    margin: 0; padding: 10px 12px; height: 470px; overflow: auto;
+    font-family: var(--mono); font-size: 11.5px; line-height: 1.35;
+    white-space: pre; color: #e2e8f0; background: #03060d;
+  }
+
+  /* Mail & Events */
+  .split-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 16px; }
+  @media (max-width: 1050px) { .split-2 { grid-template-columns: 1fr; } }
+  .feed-list { max-height: 540px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+  .mail-row {
+    background: rgba(5,8,17,0.58); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+  }
+  .mail-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--text-2); }
+  .mail-subj { font-weight: 600; font-size: 13px; margin: 4px 0; color: var(--text-0); }
+  .mail-body { font-size: 12px; color: var(--text-1); white-space: pre-wrap; max-height: 120px; overflow-y: auto; }
+
+  /* Charts */
+  .chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 14px; }
+  .chart-canvas { width: 100%; height: 260px; display: block; }
+
+  /* Artifact Modal */
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(2,6,18,0.82); backdrop-filter: blur(8px);
+    display: none; align-items: center; justify-content: center; z-index: 60; padding: 24px;
+  }
+  .modal-bg.open { display: flex; }
+  .modal-box {
+    width: min(920px, 95vw); max-height: 85vh; display: flex; flex-direction: column;
+    background: var(--bg-1); border: 1px solid var(--border-bright); border-radius: 14px; overflow: hidden;
+  }
+  .modal-pre { margin: 0; padding: 14px 16px; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.45; color: var(--text-1); white-space: pre-wrap; }
+
+  .empty { color: var(--text-2); font-size: 12px; font-style: italic; padding: 12px 4px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-orb" id="connOrb"></span>
+    <span id="projectName">PeerSwarm</span>
+    <span class="pill ok" id="masterBadge">master: -</span>
+    <span class="pill" id="milestoneBadge">milestone: -</span>
+  </div>
+  <div class="spacer"></div>
+  <div class="hdr-stats">
+    <span class="pill" id="gpuPill">GPU: -</span>
+    <span class="pill" id="wipPill">WIP: 0 · Merges: 0</span>
+    <span class="pill" id="burnPill">24h Burn: 0</span>
+    <span class="pill live" id="modePill">● LIVE</span>
+    <span class="pill" id="roPill">READ-ONLY LAN</span>
+  </div>
+</header>
+
+<main>
+  <!-- HERO: Animated Swarm Topology + Time-Lapse Replay -->
+  <section class="card hero-wrap">
+    <div class="canvas-overlay-top">
+      <div style="display:flex;gap:8px;align-items:center;">
+        <span class="pill ok" id="canvasSubtitle">Swarm Constellation & Cluster Rack</span>
+        <span class="pill" id="packetCounter">Packets: 0</span>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn active" id="btnLiveMode" onclick="setMode('live')">● LIVE</button>
+        <button class="btn" id="btnReplayMode" onclick="setMode('replay')">▶ TIME-LAPSE REPLAY</button>
+      </div>
+    </div>
+    <canvas id="swarmCanvas"></canvas>
+    <div class="canvas-ticker">
+      <div class="ticker-pill" id="liveTicker">Connecting to PeerSwarm telemetry stream...</div>
+      <div class="ticker-pill" id="clockBadge">-</div>
+    </div>
+    <div class="replay-bar" id="replayControls">
+      <button class="btn" id="btnPlayPause" onclick="toggleReplayPlay()">▶ Play</button>
+      <div style="display:flex;gap:4px;">
+        <button class="btn" data-range="0.25" onclick="loadReplay(0.25)">15m</button>
+        <button class="btn" data-range="1" onclick="loadReplay(1)">1h</button>
+        <button class="btn active" data-range="6" onclick="loadReplay(6)">6h</button>
+        <button class="btn" data-range="24" onclick="loadReplay(24)">24h</button>
+        <button class="btn" data-range="168" onclick="loadReplay(168)">7d</button>
+      </div>
+      <div style="display:flex;gap:4px;">
+        <button class="btn" data-speed="1" onclick="setReplaySpeed(1)">1×</button>
+        <button class="btn" data-speed="10" onclick="setReplaySpeed(10)">10×</button>
+        <button class="btn active" data-speed="60" onclick="setReplaySpeed(60)">60×</button>
+        <button class="btn" data-speed="300" onclick="setReplaySpeed(300)">300×</button>
+      </div>
+      <div class="scrubber-wrap">
+        <canvas id="replayTimelineCanvas"></canvas>
+      </div>
+      <div class="replay-clock" id="replayClock">Live stream</div>
+    </div>
+  </section>
+
+  <!-- Neon Scheduling Advisor Banner -->
+  <section class="advisor-banner" id="advisorBanner">
+    <span class="pill ok">NEON ADVISOR</span>
+    <div class="advisor-list" id="advisorList">
+      <span class="advisor-chip">Loading budget pacing, GPU feed, and merge pressure...</span>
+    </div>
+  </section>
+
+  <!-- Subscription Budget & Multi-Account Telemetry -->
+  <section class="budget-grid" id="budgetGrid"></section>
+
+  <!-- Tab Navigation -->
+  <nav class="tabs">
+    <button class="tab-btn active" onclick="switchTab('board', this)">Project Board & Releases</button>
+    <button class="tab-btn" onclick="switchTab('consoles', this)">Live Tmux Consoles (Read-Only)</button>
+    <button class="tab-btn" onclick="switchTab('comms', this)">Mail, Events & Artifacts</button>
+    <button class="tab-btn" onclick="switchTab('analytics', this)">Token Burn & GPU Analytics</button>
+  </nav>
+
+  <!-- TAB 1: Board & Releases -->
+  <section class="tab-panel active" id="tab-board">
+    <div class="board-layout">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">Work Items & Bugs</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button class="btn active" data-kind="all" onclick="setItemFilter('all', this)">All</button>
+            <button class="btn" data-kind="feature" onclick="setItemFilter('feature', this)">Features</button>
+            <button class="btn" data-kind="bug" onclick="setItemFilter('bug', this)">Bugs</button>
+            <button class="btn" data-kind="perf" onclick="setItemFilter('perf', this)">Perf/Duel</button>
+            <button class="btn" data-kind="task" onclick="setItemFilter('task', this)">Tasks</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="kanban" id="kanbanBoard"></div>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Releases & Milestones</div>
+            <span class="pill" id="msCountPill">0</span>
+          </div>
+          <div class="card-body" id="milestonesBox"></div>
+        </div>
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Merge Queue & Rebase Pressure</div>
+            <span class="pill" id="rebaseRiskPill">risk: low</span>
+          </div>
+          <div class="card-body" id="mergesBox"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: Live Read-Only Tmux Consoles -->
+  <section class="tab-panel" id="tab-consoles">
+    <div class="consoles-toolbar">
+      <span class="pill ok">tmux capture-pane -e -p · Read-Only · Zero Terminal Resize</span>
+      <button class="btn active" id="btnAllPanes" onclick="setFocusedPane(null)">All 3 Panes</button>
+      <span id="paneFocusButtons" style="display:flex;gap:6px;"></span>
+      <div class="spacer"></div>
+      <button class="btn" id="btnFreezePanes" onclick="toggleFreezePanes()">⏸ Freeze Screen</button>
+    </div>
+    <div class="consoles-grid" id="consolesGrid"></div>
+  </section>
+
+  <!-- TAB 3: Mail, Events & Artifacts -->
+  <section class="tab-panel" id="tab-comms">
+    <div class="split-2">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">Inter-Coordinator Mail</div>
+          <span class="pill" id="mailCountPill">0</span>
+        </div>
+        <div class="card-body">
+          <div class="feed-list" id="mailFeed"></div>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Swarm Event Stream</div>
+            <span class="pill" id="eventCountPill">0</span>
+          </div>
+          <div class="card-body">
+            <div class="feed-list" style="max-height:290px;" id="eventFeed"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Dated Artifacts (work/data)</div>
+            <span class="pill" id="artifactCountPill">0</span>
+          </div>
+          <div class="card-body">
+            <div class="feed-list" style="max-height:210px;" id="artifactList"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: Token Burn & GPU Analytics -->
+  <section class="tab-panel" id="tab-analytics">
+    <div class="chart-grid">
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">Token Burn Over Last 12h (Per Vendor)</div>
+          <span class="pill" id="tokChartPill">incremental JSONL</span>
+        </div>
+        <div class="card-body">
+          <canvas class="chart-canvas" id="tokenChart"></canvas>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-hdr">
+          <div class="card-title">GPU Utilization & VRAM Timeline</div>
+          <span class="pill" id="gpuChartPill">nvidia-smi</span>
+        </div>
+        <div class="card-body">
+          <canvas class="chart-canvas" id="gpuChart"></canvas>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- Read-Only Artifact Modal -->
+<div class="modal-bg" id="artifactModal" onclick="if(event.target===this) closeModal()">
+  <div class="modal-box">
+    <div class="card-hdr">
+      <div class="card-title" id="modalTitle">Artifact</div>
+      <button class="btn" onclick="closeModal()">✕ Close</button>
+    </div>
+    <pre class="modal-pre" id="modalContent"></pre>
+  </div>
+</div>
+
+<script>
+const VENDOR_COLORS = {
+  google: '#38bdf8', agy: '#38bdf8',
+  anthropic: '#f59e0b', claude: '#f59e0b',
+  openai: '#10b981', codex: '#10b981',
+  default: '#a78bfa'
+};
+function peerColor(id, vendor) {
+  return VENDOR_COLORS[vendor] || VENDOR_COLORS[id] || VENDOR_COLORS.default;
+}
+function fmtTok(n) {
+  if (!n) return '0';
+  if (n >= 1e9) return (n/1e9).toFixed(2) + 'B';
+  if (n >= 1e6) return (n/1e6).toFixed(1) + 'M';
+  if (n >= 1e3) return (n/1e3).toFixed(1) + 'K';
+  return String(n);
+}
+function fmtRelReset(iso) {
+  if (!iso) return '-';
+  const diff = (new Date(iso).getTime() - Date.now()) / 1000;
+  if (isNaN(diff)) return '-';
+  if (diff <= 0) return 'resetting';
+  const d = Math.floor(diff / 86400);
+  const h = Math.floor((diff % 86400) / 3600);
+  const m = Math.floor((diff % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+function fmtAgo(iso) {
+  if (!iso) return '-';
+  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s/60)}m ago`;
+  if (s < 86400) return `${Math.floor(s/3600)}h ago`;
+  return `${Math.floor(s/86400)}d ago`;
+}
+function escHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// ---------- State ----------
+let SNAP = null;
+let PANES = {};
+let ITEM_FILTER = 'all';
+let FOCUSED_PANE = null;
+let PANES_FROZEN = false;
+let SEEN_MAIL_IDS = new Set();
+let SEEN_EVENT_IDS = new Set();
+
+// Live animation entities
+const PACKETS = [];
+const RIPPLES = [];
+const SPARKS = [];
+let TOTAL_PACKETS_SEEN = 0;
+
+// Replay state
+let MODE = 'live'; // 'live' | 'replay'
+let REPLAY = {
+  hours: 6, speed: 60, playing: false,
+  startMs: 0, endMs: 0, cursorMs: 0,
+  frames: [], lastFrameIdx: 0,
+  virtualGpus: {}, virtualLocks: {}, virtualBurns: {}, virtualUsage: {},
+  lastTickWall: performance.now(),
+};
+
+// ---------- Tabs & UI Controls ----------
+function switchTab(id, btn) {
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  btn.classList.add('active');
+  if (id === 'analytics') renderAnalyticsCharts();
+  if (id === 'consoles') renderConsoles();
+}
+function setItemFilter(kind, btn) {
+  ITEM_FILTER = kind;
+  btn.parentElement.querySelectorAll('.btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderBoard();
+}
+function setFocusedPane(peerId) {
+  FOCUSED_PANE = peerId;
+  document.getElementById('btnAllPanes').classList.toggle('active', peerId === null);
+  document.querySelectorAll('#paneFocusButtons .btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.peer === peerId);
+  });
+  renderConsoles();
+}
+function toggleFreezePanes() {
+  PANES_FROZEN = !PANES_FROZEN;
+  const b = document.getElementById('btnFreezePanes');
+  b.textContent = PANES_FROZEN ? '▶ Resume Screen' : '⏸ Freeze Screen';
+  b.classList.toggle('active', PANES_FROZEN);
+  if (!PANES_FROZEN) renderConsoles();
+}
+
+// ---------- Replay Controls ----------
+function setMode(mode) {
+  MODE = mode;
+  document.getElementById('btnLiveMode').classList.toggle('active', mode === 'live');
+  document.getElementById('btnReplayMode').classList.toggle('replay-active', mode === 'replay');
+  const pill = document.getElementById('modePill');
+  if (mode === 'replay') {
+    pill.textContent = '▶ REPLAY';
+    pill.className = 'pill replay';
+    loadReplay(REPLAY.hours, true);
+  } else {
+    REPLAY.playing = false;
+    pill.textContent = '● LIVE';
+    pill.className = 'pill live';
+    document.getElementById('replayClock').textContent = 'Live stream';
+    document.getElementById('btnPlayPause').textContent = '▶ Play';
+  }
+}
+async function loadReplay(hours, autoPlay = false) {
+  REPLAY.hours = hours;
+  document.querySelectorAll('[data-range]').forEach(b => b.classList.toggle('active', parseFloat(b.dataset.range) === hours));
+  try {
+    const res = await fetch(`/api/replay?hours=${hours}`);
+    const data = await res.json();
+    REPLAY.frames = data.frames || [];
+    REPLAY.startMs = new Date(data.start_ts).getTime();
+    REPLAY.endMs = new Date(data.end_ts).getTime();
+    REPLAY.cursorMs = REPLAY.startMs;
+    REPLAY.lastFrameIdx = 0;
+    REPLAY.virtualGpus = {};
+    REPLAY.virtualLocks = {};
+    REPLAY.virtualBurns = {};
+    REPLAY.virtualUsage = {};
+    REPLAY.lastTickWall = performance.now();
+    if (MODE !== 'replay') {
+      MODE = 'replay';
+      document.getElementById('btnLiveMode').classList.remove('active');
+      document.getElementById('btnReplayMode').classList.add('replay-active');
+      const pill = document.getElementById('modePill');
+      pill.textContent = '▶ REPLAY';
+      pill.className = 'pill replay';
+    }
+    REPLAY.playing = autoPlay || true;
+    document.getElementById('btnPlayPause').textContent = REPLAY.playing ? '⏸ Pause' : '▶ Play';
+    drawReplayTimeline();
+  } catch (e) {
+    console.error('replay fetch failed', e);
+  }
+}
+function toggleReplayPlay() {
+  if (MODE !== 'replay') { loadReplay(REPLAY.hours, true); return; }
+  REPLAY.playing = !REPLAY.playing;
+  if (REPLAY.cursorMs >= REPLAY.endMs) {
+    REPLAY.cursorMs = REPLAY.startMs;
+    REPLAY.lastFrameIdx = 0;
+    REPLAY.virtualLocks = {};
+  }
+  REPLAY.lastTickWall = performance.now();
+  document.getElementById('btnPlayPause').textContent = REPLAY.playing ? '⏸ Pause' : '▶ Play';
+}
+function setReplaySpeed(spd) {
+  REPLAY.speed = spd;
+  document.querySelectorAll('[data-speed]').forEach(b => b.classList.toggle('active', parseFloat(b.dataset.speed) === spd));
+}
+
+// Scrubber click/drag
+(function setupScrubber() {
+  const c = document.getElementById('replayTimelineCanvas');
+  let dragging = false;
+  function seek(ev) {
+    if (MODE !== 'replay' || REPLAY.endMs <= REPLAY.startMs) return;
+    const rect = c.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    REPLAY.cursorMs = REPLAY.startMs + ratio * (REPLAY.endMs - REPLAY.startMs);
+    REPLAY.lastFrameIdx = 0;
+    REPLAY.virtualLocks = {};
+    REPLAY.virtualGpus = {};
+    // Fast-forward state silently to cursorMs
+    while (REPLAY.lastFrameIdx < REPLAY.frames.length) {
+      const f = REPLAY.frames[REPLAY.lastFrameIdx];
+      if (new Date(f.ts).getTime() > REPLAY.cursorMs) break;
+      applyReplayFrame(f, false);
+      REPLAY.lastFrameIdx++;
+    }
+    drawReplayTimeline();
+  }
+  c.addEventListener('mousedown', e => { dragging = true; seek(e); });
+  window.addEventListener('mousemove', e => { if (dragging) seek(e); });
+  window.addEventListener('mouseup', () => { dragging = false; });
+})();
+
+function drawReplayTimeline() {
+  const c = document.getElementById('replayTimelineCanvas');
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth || 300, h = c.clientHeight || 22;
+  if (c.width !== Math.round(w*dpr) || c.height !== Math.round(h*dpr)) {
+    c.width = Math.round(w*dpr); c.height = Math.round(h*dpr);
+  }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  if (REPLAY.endMs <= REPLAY.startMs) {
+    ctx.fillStyle = 'rgba(148,163,184,0.22)';
+    ctx.font = '10px monospace';
+    ctx.fillText('Click TIME-LAPSE REPLAY to scrub swarm history', 10, 14);
+    return;
+  }
+  const span = REPLAY.endMs - REPLAY.startMs;
+  const catColors = { mail: '#38bdf8', event: '#a78bfa', token: '#10b981', gpu: '#f59e0b', resource: '#22d3ee', usage: '#f43f5e' };
+  for (const f of REPLAY.frames) {
+    const t = new Date(f.ts).getTime();
+    const x = ((t - REPLAY.startMs) / span) * w;
+    ctx.fillStyle = catColors[f.category] || '#94a3b8';
+    ctx.globalAlpha = f.category === 'gpu' ? 0.25 : 0.78;
+    const bh = f.category === 'mail' ? h - 4 : (f.category === 'token' ? 10 : 14);
+    ctx.fillRect(x, h - bh - 2, 2, bh);
+  }
+  ctx.globalAlpha = 1;
+  const px = Math.max(0, Math.min(w, ((REPLAY.cursorMs - REPLAY.startMs) / span) * w));
+  ctx.fillStyle = 'rgba(167,139,250,0.18)';
+  ctx.fillRect(0, 0, px, h);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(px - 1, 0, 2.5, h);
+}
+
+function applyReplayFrame(f, animate) {
+  if (f.category === 'gpu' && f.meta) {
+    REPLAY.virtualGpus[f.meta.gpu_index] = f.meta;
+  } else if (f.category === 'resource' && f.meta && f.meta.resources) {
+    for (const r of f.meta.resources) {
+      if (f.kind === 'grant') REPLAY.virtualLocks[r] = f.actor;
+      else delete REPLAY.virtualLocks[r];
+    }
+  } else if (f.category === 'token') {
+    REPLAY.virtualBurns[f.actor] = (REPLAY.virtualBurns[f.actor] || 0) + (f.value || 0);
+  }
+  if (!animate) return;
+  if (f.category === 'mail') {
+    const color = f.kind === 'alert' ? '#f43f5e' : f.kind === 'assign' ? '#38bdf8' : f.kind === 'decision' ? '#10b981' : '#f59e0b';
+    spawnPacket(f.actor, f.target || 'master', color, `${f.kind}: ${f.label.slice(0, 28)}`);
+    setTicker(`✉ ${f.actor} → ${f.target}: ${f.label}`);
+  } else if (f.category === 'token') {
+    spawnSpark(f.actor, peerColor(f.actor), f.kind === 'subagent_burn' ? 7 : 4);
+  } else if (f.category === 'event') {
+    spawnRipple(f.actor, f.kind.includes('switch') ? '#f59e0b' : '#a78bfa');
+    setTicker(`⚡ [${f.kind}] ${f.label}`);
+  } else if (f.category === 'resource') {
+    spawnPacket(f.actor, 'rack:' + (f.target || '').split(',')[0], f.kind === 'grant' ? '#22d3ee' : '#64748b', f.label.slice(0, 24));
+    setTicker(`🔒 ${f.actor} ${f.label}`);
+  }
+}
+
+function setTicker(text) {
+  document.getElementById('liveTicker').textContent = text;
+}
+
+// ---------- Topology Canvas Engine ----------
+const NODE_POS = {};
+function computeLayout(w, h) {
+  const peers = (SNAP && SNAP.peers) ? SNAP.peers : [];
+  const masterId = SNAP ? SNAP.master : 'agy';
+  const ordered = [
+    ...peers.filter(p => p.id === masterId),
+    ...peers.filter(p => p.id !== masterId)
+  ];
+  const cyTop = h * 0.23;
+  const cyMid = h * 0.56;
+  if (ordered.length === 1) {
+    NODE_POS[ordered[0].id] = { x: w * 0.5, y: h * 0.36 };
+  } else if (ordered.length === 2) {
+    NODE_POS[ordered[0].id] = { x: w * 0.34, y: h * 0.36 };
+    NODE_POS[ordered[1].id] = { x: w * 0.66, y: h * 0.36 };
+  } else {
+    NODE_POS[ordered[0].id] = { x: w * 0.50, y: cyTop };
+    const others = ordered.slice(1);
+    const span = Math.min(w * 0.64, 720);
+    others.forEach((p, i) => {
+      const frac = others.length === 1 ? 0.5 : i / (others.length - 1);
+      NODE_POS[p.id] = { x: (w - span)/2 + frac * span, y: cyMid };
+    });
+  }
+  // Hardware rack positions along bottom
+  const resList = (SNAP && SNAP.resources && SNAP.resources.resources) ? SNAP.resources.resources : [];
+  const rackY = h * 0.85;
+  const rackSpan = Math.min(w - 90, 1180);
+  const startX = (w - rackSpan) / 2;
+  resList.forEach((r, idx) => {
+    const x = resList.length <= 1 ? w * 0.5 : startX + (idx / (resList.length - 1)) * rackSpan;
+    NODE_POS['rack:' + r.name] = { x, y: rackY };
+  });
+}
+
+function resolvePos(id) {
+  if (!id) return null;
+  if (NODE_POS[id]) return NODE_POS[id];
+  if (id === 'master' && SNAP && NODE_POS[SNAP.master]) return NODE_POS[SNAP.master];
+  if (id === 'all' && SNAP && NODE_POS[SNAP.master]) return NODE_POS[SNAP.master];
+  return null;
+}
+
+function spawnPacket(fromId, toId, color, label) {
+  if (toId === 'all' && SNAP && SNAP.peers) {
+    SNAP.peers.filter(p => p.id !== fromId).forEach(p => spawnPacket(fromId, p.id, color, label));
+    return;
+  }
+  const a = resolvePos(fromId), b = resolvePos(toId);
+  if (!a || !b) return;
+  PACKETS.push({ fromId, toId, color, label, t: 0, speed: 0.014 + Math.random()*0.005 });
+  TOTAL_PACKETS_SEEN++;
+  document.getElementById('packetCounter').textContent = `Packets: ${TOTAL_PACKETS_SEEN}`;
+}
+function spawnRipple(nodeId, color) {
+  const p = resolvePos(nodeId);
+  if (!p) return;
+  RIPPLES.push({ x: p.x, y: p.y, r: 24, maxR: 78, color, alpha: 0.9 });
+}
+function spawnSpark(nodeId, color, count = 4) {
+  const p = resolvePos(nodeId);
+  if (!p) return;
+  for (let i = 0; i < count; i++) {
+    const ang = Math.random() * Math.PI * 2;
+    const spd = 0.7 + Math.random() * 1.9;
+    SPARKS.push({ x: p.x, y: p.y, vx: Math.cos(ang)*spd, vy: Math.sin(ang)*spd, life: 1, color });
+  }
+}
+
+// Background ambient stars
+const STARS = Array.from({ length: 65 }, () => ({
+  x: Math.random(), y: Math.random(), r: 0.6 + Math.random() * 1.3, ph: Math.random() * 6.28
+}));
+
+function animLoop(nowMs) {
+  const canvas = document.getElementById('swarmCanvas');
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 900, h = canvas.clientHeight || 410;
+  if (canvas.width !== Math.round(w*dpr) || canvas.height !== Math.round(h*dpr)) {
+    canvas.width = Math.round(w*dpr); canvas.height = Math.round(h*dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  // Advance replay playhead
+  if (MODE === 'replay' && REPLAY.playing && REPLAY.endMs > REPLAY.startMs) {
+    const dtWall = Math.min(100, nowMs - REPLAY.lastTickWall);
+    REPLAY.lastTickWall = nowMs;
+    REPLAY.cursorMs += dtWall * REPLAY.speed;
+    while (REPLAY.lastFrameIdx < REPLAY.frames.length) {
+      const f = REPLAY.frames[REPLAY.lastFrameIdx];
+      if (new Date(f.ts).getTime() > REPLAY.cursorMs) break;
+      applyReplayFrame(f, true);
+      REPLAY.lastFrameIdx++;
+    }
+    if (REPLAY.cursorMs >= REPLAY.endMs) {
+      REPLAY.cursorMs = REPLAY.endMs;
+      REPLAY.playing = false;
+      document.getElementById('btnPlayPause').textContent = '↻ Replay';
+    }
+    document.getElementById('replayClock').textContent =
+      new Date(REPLAY.cursorMs).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}) +
+      ` (${REPLAY.speed}×)`;
+    drawReplayTimeline();
+  } else {
+    REPLAY.lastTickWall = nowMs;
+  }
+
+  // Subtle grid & starfield
+  const tSec = nowMs / 1000;
+  ctx.strokeStyle = 'rgba(148,163,184,0.04)';
+  ctx.lineWidth = 1;
+  for (let gx = 40; gx < w; gx += 60) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke(); }
+  for (let gy = 40; gy < h; gy += 60) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke(); }
+  for (const s of STARS) {
+    ctx.fillStyle = `rgba(186,230,253,${0.12 + 0.14*Math.sin(tSec*1.3 + s.ph)})`;
+    ctx.beginPath(); ctx.arc(s.x*w, s.y*h, s.r, 0, Math.PI*2); ctx.fill();
+  }
+
+  if (!SNAP) { requestAnimationFrame(animLoop); return; }
+  computeLayout(w, h);
+  const peers = SNAP.peers || [];
+  const budgetByPeer = {};
+  (SNAP.budget?.peers || []).forEach(b => budgetByPeer[b.peer_id] = b);
+
+  // 1. Inter-coordinator curved links
+  for (let i = 0; i < peers.length; i++) {
+    for (let j = i + 1; j < peers.length; j++) {
+      const a = NODE_POS[peers[i].id], b = NODE_POS[peers[j].id];
+      if (!a || !b) continue;
+      const mx = (a.x + b.x)/2, my = (a.y + b.y)/2 - 22;
+      const grad = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
+      grad.addColorStop(0, peerColor(peers[i].id, peers[i].vendor) + '55');
+      grad.addColorStop(1, peerColor(peers[j].id, peers[j].vendor) + '55');
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([5, 5]);
+      ctx.lineDashOffset = -tSec * 14;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.quadraticCurveTo(mx, my, b.x, b.y); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+
+  // 2. Resource lock tethers (from peer to hardware rack chips)
+  const resList = SNAP.resources?.resources || [];
+  for (const r of resList) {
+    const rp = NODE_POS['rack:' + r.name];
+    if (!rp) continue;
+    let holderPeer = null;
+    if (MODE === 'replay') {
+      holderPeer = REPLAY.virtualLocks[r.name] || null;
+    } else if (r.holders && r.holders.length > 0) {
+      holderPeer = r.holders[0].owner;
+    }
+    const matchedPeer = peers.find(p => holderPeer && holderPeer.toLowerCase().includes(p.id));
+    if (matchedPeer && NODE_POS[matchedPeer.id]) {
+      const pp = NODE_POS[matchedPeer.id];
+      const col = peerColor(matchedPeer.id, matchedPeer.vendor);
+      ctx.strokeStyle = col + '99';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(pp.x, pp.y + 30);
+      ctx.bezierCurveTo(pp.x, (pp.y + rp.y)/2, rp.x, (pp.y + rp.y)/2, rp.x, rp.y - 18);
+      ctx.stroke();
+      // Traveling pulse dot along tether
+      const pt = (tSec * 0.7) % 1;
+      const bx = (1-pt)*pp.x + pt*rp.x;
+      const by = (1-pt)*(pp.y+30) + pt*(rp.y-18);
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(bx, by, 3.2, 0, Math.PI*2); ctx.fill();
+    }
+  }
+
+  // 3. Draw Hardware Rack & Live GPUs
+  const gpus = MODE === 'replay'
+    ? Object.values(REPLAY.virtualGpus)
+    : (SNAP.budget?.cluster?.gpus || []);
+  const gpuMap = {};
+  gpus.forEach(g => gpuMap['gpu' + g.gpu_index] = g);
+
+  for (const r of resList) {
+    const rp = NODE_POS['rack:' + r.name];
+    if (!rp) continue;
+    const isReplayHeld = MODE === 'replay' && !!REPLAY.virtualLocks[r.name];
+    const held = MODE === 'replay' ? (isReplayHeld ? 1 : 0) : r.held_slots;
+    const busy = held > 0;
+    const gpu = gpuMap[r.name];
+    const chipW = gpu ? 98 : 76, chipH = gpu ? 42 : 32;
+    const x = rp.x - chipW/2, y = rp.y - chipH/2;
+
+    ctx.fillStyle = busy ? 'rgba(34,211,238,0.16)' : 'rgba(15,23,42,0.86)';
+    ctx.strokeStyle = busy ? '#22d3ee' : (gpu && gpu.util_pct > 25 ? '#10b981' : 'rgba(148,163,184,0.28)');
+    ctx.lineWidth = busy ? 1.8 : 1;
+    roundRect(ctx, x, y, chipW, chipH, 8);
+    ctx.fill(); ctx.stroke();
+
+    ctx.fillStyle = '#e2e8f0';
+    ctx.font = '700 10.5px monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(r.name, rp.x, y + 13);
+
+    if (gpu) {
+      const util = Math.round(gpu.util_pct || 0);
+      const barW = chipW - 14;
+      ctx.fillStyle = 'rgba(148,163,184,0.18)';
+      ctx.fillRect(x + 7, y + 19, barW, 5);
+      ctx.fillStyle = util > 75 ? '#10b981' : util > 20 ? '#38bdf8' : '#64748b';
+      ctx.fillRect(x + 7, y + 19, barW * Math.min(1, util/100), 5);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '10px monospace';
+      ctx.fillText(`${util}% · ${Math.round((gpu.mem_used_mb||0)/1024)}G · ${Math.round(gpu.temp_c||0)}°`, rp.x, y + 36);
+    } else {
+      ctx.fillStyle = busy ? '#67e8f9' : '#64748b';
+      ctx.font = '10px monospace';
+      const qStr = r.queued?.length ? ` +${r.queued.length}q` : '';
+      ctx.fillText(`${held}/${r.capacity}${qStr}`, rp.x, y + 26);
+    }
+  }
+
+  // 4. Draw Coordinator Nodes + Orbiting Subagent Satellites
+  for (const p of peers) {
+    const pos = NODE_POS[p.id];
+    if (!pos) continue;
+    const col = peerColor(p.id, p.vendor);
+    const b = budgetByPeer[p.id];
+    const isMaster = p.role === 'master';
+    const radius = isMaster ? 34 : 29;
+    const status = p.status || 'dead';
+    const alive = p.pane_alive;
+
+    // Outer status glow / pulse ring
+    if (status === 'busy') {
+      const pr = radius + 8 + 7 * Math.sin(tSec * 4.2);
+      ctx.strokeStyle = col + '77';
+      ctx.lineWidth = 2.4;
+      ctx.beginPath(); ctx.arc(pos.x, pos.y, pr, 0, Math.PI*2); ctx.stroke();
+    } else if (status === 'waiting') {
+      ctx.strokeStyle = '#22d3ee55';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.arc(pos.x, pos.y, radius + 9, tSec, tSec + Math.PI*1.6); ctx.stroke();
+      ctx.setLineDash([]);
+    } else if (p.breaker_state === 'open') {
+      ctx.strokeStyle = '#f43f5e88';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath(); ctx.arc(pos.x, pos.y, radius + 10, 0, Math.PI*2); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // Master crown ring
+    if (isMaster) {
+      ctx.strokeStyle = '#38bdf866';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(pos.x, pos.y, radius + 15, tSec*0.5, tSec*0.5 + Math.PI*1.3); ctx.stroke();
+    }
+
+    // Orbiting subagent satellites (based on child_count or subagent token burn)
+    const satCount = Math.min(6, Math.max(0, p.child_count > 1 ? p.child_count - 1 : 0));
+    for (let s = 0; s < satCount; s++) {
+      const ang = tSec * (1.1 + s*0.18) + (s * Math.PI * 2 / Math.max(1, satCount));
+      const or = radius + 24 + (s % 2) * 8;
+      const sx = pos.x + Math.cos(ang) * or;
+      const sy = pos.y + Math.sin(ang) * (or * 0.68);
+      ctx.strokeStyle = '#a78bfa44';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(pos.x, pos.y); ctx.lineTo(sx, sy); ctx.stroke();
+      ctx.fillStyle = '#c4b5fd';
+      ctx.shadowColor = '#a78bfa'; ctx.shadowBlur = 8;
+      ctx.beginPath(); ctx.arc(sx, sy, 4.2, 0, Math.PI*2); ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+
+    // Core orb
+    const g = ctx.createRadialGradient(pos.x - 8, pos.y - 8, 4, pos.x, pos.y, radius);
+    g.addColorStop(0, alive ? col + '66' : 'rgba(51,65,85,0.5)');
+    g.addColorStop(1, 'rgba(9, 14, 28, 0.96)');
+    ctx.fillStyle = g;
+    ctx.strokeStyle = alive ? col : '#475569';
+    ctx.lineWidth = isMaster ? 2.8 : 2.2;
+    ctx.shadowColor = alive ? col : 'transparent';
+    ctx.shadowBlur = alive ? 18 : 0;
+    ctx.beginPath(); ctx.arc(pos.x, pos.y, radius, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Quota arc around node rim
+    const remPct = b?.aggregate_remaining_pct;
+    if (remPct != null) {
+      ctx.strokeStyle = remPct <= 10 ? '#f43f5e' : remPct <= 20 ? '#f59e0b' : col;
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, radius + 4, -Math.PI/2, -Math.PI/2 + (Math.PI*2 * Math.max(0, Math.min(100, remPct))/100));
+      ctx.stroke();
+    }
+
+    // Labels
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = '700 13px sans-serif';
+    ctx.fillText(p.id.toUpperCase(), pos.x, pos.y - 1);
+    ctx.fillStyle = alive ? col : '#94a3b8';
+    ctx.font = '600 9.5px monospace';
+    ctx.fillText(status.toUpperCase(), pos.x, pos.y + 13);
+
+    // Sub-badge: model + account + inbox
+    const accTag = b && b.accounts && b.accounts.length > 1 ? ` · ${b.active_account_id}` : '';
+    const remTag = remPct != null ? ` · ${remPct.toFixed(0)}%` : '';
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '11px monospace';
+    ctx.fillText(`${p.model}${accTag}${remTag}`, pos.x, pos.y + radius + 21);
+    if (p.unacked_count > 0) {
+      ctx.fillStyle = '#f43f5e';
+      ctx.beginPath(); ctx.arc(pos.x + radius - 2, pos.y - radius + 4, 10, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.font = '700 10px monospace';
+      ctx.fillText(String(p.unacked_count), pos.x + radius - 2, pos.y - radius + 8);
+    }
+  }
+
+  // 5. Ripples & Sparks
+  for (let i = RIPPLES.length - 1; i >= 0; i--) {
+    const r = RIPPLES[i];
+    r.r += 1.8; r.alpha *= 0.94;
+    if (r.r > r.maxR || r.alpha < 0.03) { RIPPLES.splice(i, 1); continue; }
+    ctx.strokeStyle = r.color; ctx.globalAlpha = r.alpha; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, Math.PI*2); ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  for (let i = SPARKS.length - 1; i >= 0; i--) {
+    const s = SPARKS[i];
+    s.x += s.vx; s.y += s.vy; s.life -= 0.025;
+    if (s.life <= 0) { SPARKS.splice(i, 1); continue; }
+    ctx.fillStyle = s.color; ctx.globalAlpha = s.life;
+    ctx.beginPath(); ctx.arc(s.x, s.y, 2.5, 0, Math.PI*2); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // 6. Flying Animated Packets
+  for (let i = PACKETS.length - 1; i >= 0; i--) {
+    const pk = PACKETS[i];
+    pk.t += pk.speed;
+    const a = resolvePos(pk.fromId), b = resolvePos(pk.toId);
+    if (!a || !b || pk.t >= 1) {
+      if (b) spawnRipple(pk.toId, pk.color);
+      PACKETS.splice(i, 1);
+      continue;
+    }
+    const mx = (a.x + b.x)/2, my = (a.y + b.y)/2 - 36;
+    const u = 1 - pk.t;
+    const px = u*u*a.x + 2*u*pk.t*mx + pk.t*pk.t*b.x;
+    const py = u*u*a.y + 2*u*pk.t*my + pk.t*pk.t*b.y;
+
+    // Glowing comet head
+    ctx.fillStyle = pk.color;
+    ctx.shadowColor = pk.color; ctx.shadowBlur = 14;
+    ctx.beginPath(); ctx.arc(px, py, 5.2, 0, Math.PI*2); ctx.fill();
+    ctx.shadowBlur = 0;
+
+    if (pk.label) {
+      ctx.font = '600 10px monospace';
+      const tw = ctx.measureText(pk.label).width + 10;
+      ctx.fillStyle = 'rgba(5,8,17,0.85)';
+      ctx.strokeStyle = pk.color + 'aa';
+      ctx.lineWidth = 1;
+      roundRect(ctx, px - tw/2, py - 24, tw, 16, 5);
+      ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#f8fafc';
+      ctx.textAlign = 'center';
+      ctx.fillText(pk.label, px, py - 13);
+    }
+  }
+
+  requestAnimationFrame(animLoop);
+}
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x+r, y); ctx.lineTo(x+w-r, y); ctx.quadraticCurveTo(x+w, y, x+w, y+r);
+  ctx.lineTo(x+w, y+h-r); ctx.quadraticCurveTo(x+w, y+h, x+w-r, y+h);
+  ctx.lineTo(x+r, y+h); ctx.quadraticCurveTo(x, y+h, x, y+h-r);
+  ctx.lineTo(x, y+r); ctx.quadraticCurveTo(x, y, x+r, y); ctx.closePath();
+}
+
+// ---------- Data Rendering ----------
+function applySnapshot(snap) {
+  const firstLoad = !SNAP;
+  SNAP = snap;
+
+  // Fire live animated packets for newly arrived mail/events
+  if (MODE === 'live') {
+    for (const m of (snap.mail || []).slice(0, 15).reverse()) {
+      if (!SEEN_MAIL_IDS.has(m.id)) {
+        SEEN_MAIL_IDS.add(m.id);
+        if (!firstLoad) {
+          const col = m.kind === 'alert' ? '#f43f5e' : m.kind === 'assign' ? '#38bdf8' : '#f59e0b';
+          spawnPacket(m.from_peer, m.to_peer, col, `${m.kind}: ${m.subject.slice(0,26)}`);
+          setTicker(`✉ ${m.from_peer} → ${m.to_peer}: ${m.subject}`);
+        }
+      }
+    }
+    for (const ev of (snap.events || []).slice(0, 15).reverse()) {
+      if (!SEEN_EVENT_IDS.has(ev.id)) {
+        SEEN_EVENT_IDS.add(ev.id);
+        if (!firstLoad && ev.kind !== 'mail.send') {
+          spawnRipple(ev.actor, ev.kind.includes('switch') ? '#f59e0b' : '#a78bfa');
+          setTicker(`⚡ [${ev.kind}] ${ev.summary}`);
+        }
+      }
+    }
+    if (firstLoad && snap.events && snap.events.length > 0) {
+      setTicker(`Latest: [${snap.events[0].kind}] ${snap.events[0].summary}`);
+    }
+  }
+
+  // Header stats
+  document.getElementById('projectName').textContent = `PeerSwarm · ${snap.project}`;
+  document.getElementById('masterBadge').textContent = `master: ${snap.master}`;
+  const activeMs = (snap.milestones || []).find(m => m.is_active);
+  document.getElementById('milestoneBadge').textContent = activeMs ? `milestone: ${activeMs.title}` : 'milestone: none';
+
+  const cl = snap.budget?.cluster || {};
+  const gpuPill = document.getElementById('gpuPill');
+  if (cl.gpu_avg_util_pct != null) {
+    gpuPill.textContent = `GPU: ${cl.gpu_avg_util_pct.toFixed(0)}% (${cl.gpus?.length || 0}×)`;
+    gpuPill.className = 'pill ' + (cl.gpu_avg_util_pct >= 60 ? 'live' : cl.gpu_avg_util_pct >= 20 ? 'ok' : 'warn');
+  } else {
+    gpuPill.textContent = `HW Locks: ${cl.busy_hw_resources || 0}/${cl.total_hw_resources || 0}`;
+  }
+  const wipPill = document.getElementById('wipPill');
+  wipPill.textContent = `WIP: ${cl.active_wip_items || 0} · Merges: ${cl.pending_merges || 0}`;
+  wipPill.className = 'pill ' + (cl.rebase_risk === 'high' ? 'danger' : cl.rebase_risk === 'elevated' ? 'warn' : '');
+
+  const tot24 = (snap.budget?.peers || []).reduce((s, p) => s + (p.tokens_24h || 0), 0);
+  document.getElementById('burnPill').textContent = `24h Burn: ${fmtTok(tot24)} tok`;
+  document.getElementById('clockBadge').textContent = `${snap.hostname} · ${new Date(snap.server_time).toLocaleTimeString()}`;
+
+  renderAdvisor();
+  renderBudgetDeck();
+  renderBoard();
+  renderMilestones();
+  renderMerges();
+  renderComms();
+  updatePaneButtons();
+  if (document.getElementById('tab-analytics').classList.contains('active')) renderAnalyticsCharts();
+}
+
+function renderAdvisor() {
+  const recs = SNAP?.budget?.recommendations || [];
+  document.getElementById('advisorList').innerHTML = recs.map(r => `<span class="advisor-chip">${escHtml(r)}</span>`).join('');
+}
+
+function renderBudgetDeck() {
+  const peers = SNAP?.budget?.peers || [];
+  const el = document.getElementById('budgetGrid');
+  el.innerHTML = peers.map(p => {
+    const col = peerColor(p.peer_id, p.vendor);
+    const statusCls = p.routing_status === 'EXHAUSTED' ? 'danger'
+      : (p.routing_status === 'CONSERVE' || p.routing_status === 'MODERATE') ? 'warn'
+      : p.routing_status === 'FAILOVER_READY' ? 'replay' : 'live';
+    const accRows = (p.accounts || []).map(a => {
+      const wPct = a.weekly_remaining_pct;
+      const fPct = a.five_hour_remaining_pct;
+      const ideal = a.ideal_weekly_remaining_pct;
+      const wBarColor = wPct == null ? '#475569' : wPct <= 10 ? '#f43f5e' : wPct <= 20 ? '#f59e0b' : col;
+      const paceText = a.pace_delta_pct != null
+        ? (a.pace_delta_pct >= 0 ? `+${a.pace_delta_pct.toFixed(1)}% ahead` : `${a.pace_delta_pct.toFixed(1)}% behind`)
+        : '';
+      return `
+        <div class="account-row ${a.is_active ? 'active-acc' : ''}">
+          <div class="acc-top">
+            <div class="acc-id">
+              <span style="color:${a.is_active ? col : '#64748b'}">${a.is_active ? '●' : '○'}</span>
+              <span>${escHtml(a.account_id)}</span>
+              ${a.plan_usd > 0 ? `<span class="tag">$${a.plan_usd}/mo</span>` : ''}
+              ${a.exhausted ? `<span class="tag p0">EXHAUSTED</span>` : ''}
+            </div>
+            <span class="vendor-meta">${a.source ? escHtml(a.source) : 'unchecked'} · ${fmtAgo(a.last_checked_at)}</span>
+          </div>
+          <div class="meter-label">
+            <span>Weekly ${wPct != null ? `<b>${wPct.toFixed(1)}%</b> left` : '—'} ${paceText ? `(${paceText})` : ''}</span>
+            <span>resets ${fmtRelReset(a.weekly_resets_at)}</span>
+          </div>
+          <div class="meter-track">
+            <div class="meter-fill" style="width:${wPct != null ? Math.max(0,Math.min(100,wPct)) : 0}%;background:${wBarColor};"></div>
+            ${ideal != null ? `<div class="pace-marker" style="left:${ideal}%;" title="Ideal linear weekly pace (${ideal.toFixed(0)}%)"></div>` : ''}
+          </div>
+          ${fPct != null ? `
+            <div class="meter-label" style="margin-top:6px;">
+              <span>5-Hour <b>${fPct.toFixed(1)}%</b> left</span>
+              <span>resets ${fmtRelReset(a.five_hour_resets_at)}</span>
+            </div>
+            <div class="meter-track" style="height:6px;">
+              <div class="meter-fill" style="width:${Math.max(0,Math.min(100,fPct))}%;background:#22d3ee;"></div>
+            </div>
+          ` : ''}
+          <div class="tok-row">
+            <span>1h: <b>${fmtTok(a.tokens_1h)}</b></span>
+            <span>24h: <b>${fmtTok(a.tokens_24h)}</b></span>
+            <span>7d: <b>${fmtTok(a.tokens_7d)}</b></span>
+            ${a.empirical_tokens_per_pct ? `<span><b>${fmtTok(a.empirical_tokens_per_pct)}</b>/1%</span>` : ''}
+            ${a.est_hours_left ? `<span>~<b>${a.est_hours_left}h</b> left</span>` : ''}
+            ${a.credits_balance != null ? `<span>credits: <b>${Math.round(a.credits_balance).toLocaleString()}</b></span>` : ''}
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    return `
+      <div class="vendor-card" style="--accent:${col};">
+        <div class="vendor-head">
+          <div>
+            <div class="vendor-name">
+              <span style="color:${col};">${escHtml(p.peer_id.toUpperCase())}</span>
+              <span class="vendor-meta">${escHtml(p.vendor)} · ${escHtml(p.model)}</span>
+            </div>
+            <div class="vendor-meta" style="margin-top:2px;">${escHtml(p.routing_reason)}</div>
+          </div>
+          <div style="text-align:right;">
+            <span class="pill ${statusCls}">${escHtml(p.routing_status)}</span>
+            ${p.total_plan_usd > 0 ? `<div class="vendor-meta" style="margin-top:4px;">$${p.total_plan_usd}/mo</div>` : ''}
+          </div>
+        </div>
+        ${accRows}
+      </div>
+    `;
+  }).join('');
+}
+
+function renderBoard() {
+  const all = SNAP?.items || [];
+  const filtered = all.filter(it => {
+    if (ITEM_FILTER === 'all') return true;
+    if (ITEM_FILTER === 'perf') return it.kind === 'perf' || it.kind === 'duel';
+    return it.kind === ITEM_FILTER;
+  });
+  const cols = [
+    { key: 'open', title: 'Open', match: s => s === 'open' },
+    { key: 'in_progress', title: 'In Progress', match: s => s === 'in_progress' },
+    { key: 'review', title: 'Review / Blocked', match: s => s === 'review' || s === 'blocked' },
+    { key: 'done', title: 'Done', match: s => s === 'done' },
+  ];
+  const ghRepo = SNAP?.github_repo;
+  document.getElementById('kanbanBoard').innerHTML = cols.map(c => {
+    const list = filtered.filter(it => c.match(it.status)).slice(0, 30);
+    const cards = list.length ? list.map(it => {
+      const ghIssue = it.gh_issue_number && ghRepo
+        ? `<a href="https://github.com/${escHtml(ghRepo)}/issues/${it.gh_issue_number}" target="_blank" class="tag" style="color:#7dd3fc;text-decoration:none;">#${it.gh_issue_number}</a>` : '';
+      const ghPr = it.gh_pr_number && ghRepo
+        ? `<a href="https://github.com/${escHtml(ghRepo)}/pull/${it.gh_pr_number}" target="_blank" class="tag" style="color:#6ee7b7;text-decoration:none;">PR #${it.gh_pr_number}</a>` : '';
+      return `
+        <div class="item-card">
+          <div class="badges">
+            <span class="tag">#${it.id}</span>
+            <span class="tag ${escHtml(it.priority)}">${escHtml(it.priority)}</span>
+            <span class="tag ${escHtml(it.kind)}">${escHtml(it.kind)}</span>
+            ${it.tier === 'premium' ? `<span class="tag premium">premium</span>` : ''}
+            ${ghIssue}${ghPr}
+          </div>
+          <div class="item-title">${escHtml(it.title)}</div>
+          <div class="badges">
+            ${it.owner_peer ? `<span class="tag" style="color:${peerColor(it.owner_peer)};">@${escHtml(it.owner_peer)}</span>` : '<span class="tag">unassigned</span>'}
+            ${it.branch ? `<span class="tag">${escHtml(it.branch)}</span>` : ''}
+            ${it.status === 'blocked' ? `<span class="tag p0">BLOCKED</span>` : ''}
+          </div>
+        </div>
+      `;
+    }).join('') : '<div class="empty">None</div>';
+    return `<div class="col"><div class="col-hdr"><span>${c.title}</span><span>${list.length}</span></div>${cards}</div>`;
+  }).join('');
+}
+
+function renderMilestones() {
+  const list = SNAP?.milestones || [];
+  document.getElementById('msCountPill').textContent = String(list.length);
+  if (!list.length) {
+    document.getElementById('milestonesBox').innerHTML = '<div class="empty">No milestones yet. Create one with `peerswarm milestone create`.</div>';
+    return;
+  }
+  document.getElementById('milestonesBox').innerHTML = list.map(m => {
+    const tot = Math.max(1, m.open_count + m.in_progress_count + m.review_count + m.blocked_count + m.done_count);
+    const pct = Math.round((m.done_count / tot) * 100);
+    return `
+      <div class="account-row ${m.is_active ? 'active-acc' : ''}">
+        <div class="acc-top">
+          <strong>${m.is_active ? '★ ' : ''}${escHtml(m.title)}</strong>
+          <span class="pill ${m.is_active ? 'ok' : ''}">${pct}% done (${m.done_count}/${tot})</span>
+        </div>
+        <div class="ms-bar">
+          <div class="ms-done" style="width:${m.done_count/tot*100}%"></div>
+          <div class="ms-rev" style="width:${m.review_count/tot*100}%"></div>
+          <div class="ms-wip" style="width:${m.in_progress_count/tot*100}%"></div>
+          <div class="ms-blk" style="width:${m.blocked_count/tot*100}%"></div>
+        </div>
+        <div class="tok-row">
+          <span>open: <b>${m.open_count}</b></span>
+          <span>wip: <b>${m.in_progress_count}</b></span>
+          <span>review: <b>${m.review_count}</b></span>
+          <span>blocked: <b>${m.blocked_count}</b></span>
+          <span>done: <b>${m.done_count}</b></span>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderMerges() {
+  const merges = (SNAP?.merges || []).slice(0, 20);
+  const cl = SNAP?.budget?.cluster || {};
+  const rp = document.getElementById('rebaseRiskPill');
+  rp.textContent = `rebase risk: ${cl.rebase_risk || 'low'}`;
+  rp.className = 'pill ' + (cl.rebase_risk === 'high' ? 'danger' : cl.rebase_risk === 'elevated' ? 'warn' : 'live');
+  if (!merges.length) {
+    document.getElementById('mergesBox').innerHTML = '<div class="empty">Merge queue empty.</div>';
+    return;
+  }
+  document.getElementById('mergesBox').innerHTML = merges.map(mg => {
+    const stCls = mg.status === 'merged' ? 'live' : mg.status === 'rejected' ? 'danger' : mg.status === 'testing' ? 'ok' : 'warn';
+    return `
+      <div class="account-row">
+        <div class="acc-top">
+          <span class="acc-id">#${mg.id} ${escHtml(mg.branch)} → ${escHtml(mg.base_branch)}</span>
+          <span class="pill ${stCls}">${escHtml(mg.status)}</span>
+        </div>
+        <div class="vendor-meta">by ${escHtml(mg.submitted_by)} · ${fmtAgo(mg.updated_at)} ${mg.summary ? '· ' + escHtml(mg.summary) : ''}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderComms() {
+  const mails = SNAP?.mail || [];
+  document.getElementById('mailCountPill').textContent = String(mails.length);
+  document.getElementById('mailFeed').innerHTML = mails.length ? mails.map(m => `
+    <div class="mail-row">
+      <div class="mail-top">
+        <span><b style="color:${peerColor(m.from_peer)}">${escHtml(m.from_peer)}</b> → <b style="color:${peerColor(m.to_peer)}">${escHtml(m.to_peer)}</b> · <span class="tag">${escHtml(m.kind)}</span> ${m.tier_hint ? `<span class="tag premium">${escHtml(m.tier_hint)}</span>` : ''}</span>
+        <span>${m.acked_at ? '✓ acked' : '● unread'} · ${fmtAgo(m.created_at)}</span>
+      </div>
+      <div class="mail-subj">${escHtml(m.subject)}</div>
+      ${m.body ? `<div class="mail-body">${escHtml(m.body)}</div>` : ''}
+    </div>
+  `).join('') : '<div class="empty">No inter-agent mail yet.</div>';
+
+  const evs = SNAP?.events || [];
+  document.getElementById('eventCountPill').textContent = String(evs.length);
+  document.getElementById('eventFeed').innerHTML = evs.length ? evs.map(e => `
+    <div class="mail-row" style="padding:7px 10px;">
+      <div class="mail-top">
+        <span><span class="tag">${escHtml(e.kind)}</span> <b style="color:${peerColor(e.actor)}">${escHtml(e.actor)}</b></span>
+        <span>${fmtAgo(e.created_at)}</span>
+      </div>
+      <div style="font-size:12px;margin-top:3px;color:var(--text-1);">${escHtml(e.summary)}</div>
+    </div>
+  `).join('') : '<div class="empty">No events recorded yet.</div>';
+
+  const arts = SNAP?.artifacts || [];
+  document.getElementById('artifactCountPill').textContent = String(arts.length);
+  document.getElementById('artifactList').innerHTML = arts.length ? arts.map(a => `
+    <div class="mail-row" style="padding:7px 10px;cursor:pointer;" onclick="openArtifact('${escHtml(a.rel_path)}')">
+      <div class="mail-top">
+        <span><span class="tag">${escHtml(a.kind)}</span> <b>${escHtml(a.rel_path)}</b></span>
+        <span>${fmtTok(a.size_bytes)}B · ${fmtAgo(a.created_at)}</span>
+      </div>
+      ${a.description ? `<div style="font-size:11.5px;color:var(--text-2);margin-top:2px;">${escHtml(a.description)}</div>` : ''}
+    </div>
+  `).join('') : '<div class="empty">No artifacts recorded yet.</div>';
+}
+
+async function openArtifact(relPath) {
+  document.getElementById('modalTitle').textContent = relPath;
+  document.getElementById('modalContent').textContent = 'Loading...';
+  document.getElementById('artifactModal').classList.add('open');
+  try {
+    const r = await fetch('/api/artifact?path=' + encodeURIComponent(relPath));
+    const d = await r.json();
+    document.getElementById('modalContent').textContent = d.content ?? d.error ?? 'Empty';
+  } catch (e) {
+    document.getElementById('modalContent').textContent = String(e);
+  }
+}
+function closeModal() { document.getElementById('artifactModal').classList.remove('open'); }
+
+// ---------- ANSI to HTML Renderer (16 / 256 / TrueColor, Read-Only) ----------
+const ANSI_16 = [
+  '#0f172a','#ef4444','#10b981','#f59e0b','#3b82f6','#a855f7','#06b6d4','#cbd5e1',
+  '#475569','#f87171','#34d399','#fbbf24','#60a5fa','#c084fc','#22d3ee','#f8fafc'
+];
+function ansi256(n) {
+  if (n < 16) return ANSI_16[n];
+  if (n >= 232) { const v = 8 + (n - 232) * 10; return `rgb(${v},${v},${v})`; }
+  const i = n - 16, r = Math.floor(i/36)*51, g = Math.floor((i%36)/6)*51, b = (i%6)*51;
+  return `rgb(${r},${g},${b})`;
+}
+function ansiToHtml(raw) {
+  let out = '', fg = null, bg = null, bold = false, dim = false;
+  const re = /\x1b\[([0-9;]*)m/g;
+  let last = 0, m;
+  function wrap(txt) {
+    if (!txt) return '';
+    const safe = escHtml(txt);
+    if (!fg && !bg && !bold && !dim) return safe;
+    const st = [];
+    if (fg) st.push('color:' + fg);
+    if (bg) st.push('background:' + bg);
+    if (bold) st.push('font-weight:700');
+    if (dim) st.push('opacity:0.62');
+    return `<span style="${st.join(';')}">${safe}</span>`;
+  }
+  const clean = (raw || '').replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-9;?]*[A-LN-Za-z]/g, '');
+  while ((m = re.exec(clean)) !== null) {
+    out += wrap(clean.slice(last, m.index));
+    last = re.lastIndex;
+    const codes = (m[1] || '0').split(';').map(x => parseInt(x || '0', 10));
+    for (let i = 0; i < codes.length; i++) {
+      const c = codes[i];
+      if (c === 0) { fg = bg = null; bold = dim = false; }
+      else if (c === 1) bold = true;
+      else if (c === 2) dim = true;
+      else if (c === 22) { bold = false; dim = false; }
+      else if (c >= 30 && c <= 37) fg = ANSI_16[c - 30];
+      else if (c === 39) fg = null;
+      else if (c >= 40 && c <= 47) bg = ANSI_16[c - 40];
+      else if (c === 49) bg = null;
+      else if (c >= 90 && c <= 97) fg = ANSI_16[c - 90 + 8];
+      else if (c >= 100 && c <= 107) bg = ANSI_16[c - 100 + 8];
+      else if (c === 38 && codes[i+1] === 5 && i+2 < codes.length) { fg = ansi256(codes[i+2]); i += 2; }
+      else if (c === 48 && codes[i+1] === 5 && i+2 < codes.length) { bg = ansi256(codes[i+2]); i += 2; }
+      else if (c === 38 && codes[i+1] === 2 && i+4 < codes.length) { fg = `rgb(${codes[i+2]},${codes[i+3]},${codes[i+4]})`; i += 4; }
+      else if (c === 48 && codes[i+1] === 2 && i+4 < codes.length) { bg = `rgb(${codes[i+2]},${codes[i+3]},${codes[i+4]})`; i += 4; }
+    }
+  }
+  out += wrap(clean.slice(last));
+  return out;
+}
+
+function updatePaneButtons() {
+  const peers = SNAP?.peers || [];
+  const box = document.getElementById('paneFocusButtons');
+  if (box.childElementCount !== peers.length) {
+    box.innerHTML = peers.map(p =>
+      `<button class="btn" data-peer="${escHtml(p.id)}" onclick="setFocusedPane('${escHtml(p.id)}')">${escHtml(p.id.toUpperCase())}</button>`
+    ).join('');
+  }
+}
+
+function renderConsoles() {
+  if (PANES_FROZEN) return;
+  const grid = document.getElementById('consolesGrid');
+  const peers = (SNAP?.peers || []).filter(p => !FOCUSED_PANE || p.id === FOCUSED_PANE);
+  grid.className = 'consoles-grid' + (FOCUSED_PANE ? ' single' : '');
+  grid.innerHTML = peers.map(p => {
+    const snap = PANES[p.id];
+    const col = peerColor(p.id, p.vendor);
+    const html = snap ? ansiToHtml(snap.ansi_content) : '<span style="color:#64748b;">(pane not running or awaiting capture)</span>';
+    const meta = snap ? `${snap.width}×${snap.height} · ${fmtAgo(snap.updated_at)}` : 'offline';
+    return `
+      <div class="term-card">
+        <div class="term-hdr">
+          <span><b style="color:${col};">${escHtml(p.id.toUpperCase())}</b> · ${escHtml(p.tmux_target)} · <span class="tag">${escHtml(p.status)}</span></span>
+          <span style="color:#64748b;">${meta}</span>
+        </div>
+        <pre class="term-body" id="term-${escHtml(p.id)}">${html}</pre>
+      </div>
+    `;
+  }).join('');
+  peers.forEach(p => {
+    const el = document.getElementById('term-' + p.id);
+    if (el) el.scrollTop = el.scrollHeight;
+  });
+}
+
+// ---------- Analytics Charts ----------
+function renderAnalyticsCharts() {
+  drawTokenChart();
+  drawGpuChart();
+}
+function drawTokenChart() {
+  const c = document.getElementById('tokenChart');
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth || 500, h = c.clientHeight || 260;
+  c.width = Math.round(w*dpr); c.height = Math.round(h*dpr);
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const series = SNAP?.token_series || [];
+  if (!series.length) {
+    ctx.fillStyle = '#64748b'; ctx.font = '12px monospace';
+    ctx.fillText('Token deltas will chart here as coordinators run turns.', 20, h/2);
+    return;
+  }
+  const buckets = [...new Set(series.map(s => s.bucket))].sort();
+  const peers = [...new Set(series.map(s => s.peer_id))];
+  const map = {};
+  let maxVal = 1;
+  for (const s of series) {
+    map[s.bucket + '|' + s.peer_id] = s.total_tokens;
+    if (s.total_tokens > maxVal) maxVal = s.total_tokens;
+  }
+  const pad = { l: 52, r: 16, t: 24, b: 28 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+
+  // Grid lines
+  ctx.strokeStyle = 'rgba(148,163,184,0.12)'; ctx.fillStyle = '#64748b'; ctx.font = '10px monospace';
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.t + ph * (1 - i/4);
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+    ctx.fillText(fmtTok(Math.round(maxVal * i/4)), 4, y + 3);
+  }
+  for (const pid of peers) {
+    const col = peerColor(pid);
+    ctx.strokeStyle = col; ctx.lineWidth = 2.2; ctx.beginPath();
+    buckets.forEach((bk, idx) => {
+      const x = pad.l + (buckets.length <= 1 ? pw/2 : (idx/(buckets.length-1))*pw);
+      const val = map[bk + '|' + pid] || 0;
+      const y = pad.t + ph * (1 - val/maxVal);
+      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+  // Legend
+  let lx = pad.l;
+  peers.forEach(pid => {
+    ctx.fillStyle = peerColor(pid); ctx.fillRect(lx, 6, 10, 8);
+    ctx.fillStyle = '#cbd5e1'; ctx.fillText(pid, lx + 14, 14);
+    lx += 75;
+  });
+}
+
+function drawGpuChart() {
+  const c = document.getElementById('gpuChart');
+  const dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth || 500, h = c.clientHeight || 260;
+  c.width = Math.round(w*dpr); c.height = Math.round(h*dpr);
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const series = SNAP?.gpu_series || [];
+  if (!series.length) {
+    ctx.fillStyle = '#64748b'; ctx.font = '12px monospace';
+    ctx.fillText('No GPU telemetry samples yet (nvidia-smi).', 20, h/2);
+    return;
+  }
+  const byGpu = {};
+  for (const g of series) { (byGpu[g.gpu_index] ||= []).push(g); }
+  const pad = { l: 42, r: 16, t: 24, b: 24 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+
+  ctx.strokeStyle = 'rgba(148,163,184,0.12)'; ctx.fillStyle = '#64748b'; ctx.font = '10px monospace';
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.t + ph * (1 - i/4);
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+    ctx.fillText(`${i*25}%`, 4, y + 3);
+  }
+  const palette = ['#38bdf8', '#10b981', '#f59e0b', '#a78bfa'];
+  let lx = pad.l;
+  Object.keys(byGpu).sort().forEach((idx, ci) => {
+    const pts = byGpu[idx];
+    const col = palette[ci % palette.length];
+    ctx.strokeStyle = col; ctx.lineWidth = 2.2; ctx.beginPath();
+    pts.forEach((pt, i) => {
+      const x = pad.l + (pts.length <= 1 ? pw/2 : (i/(pts.length-1))*pw);
+      const y = pad.t + ph * (1 - Math.min(100, pt.util_pct)/100);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.fillStyle = col; ctx.fillRect(lx, 6, 10, 8);
+    ctx.fillStyle = '#cbd5e1'; ctx.fillText(`GPU ${idx}`, lx + 14, 14);
+    lx += 72;
+  });
+}
+
+// ---------- Initial Load & SSE Live Stream ----------
+async function bootstrap() {
+  try {
+    const [sRes, pRes] = await Promise.all([fetch('/api/snapshot'), fetch('/api/panes')]);
+    applySnapshot(await sRes.json());
+    const pData = await pRes.json();
+    PANES = pData.panes || {};
+    renderConsoles();
+  } catch (e) {
+    console.error('initial load failed', e);
+  }
+
+  function connectSse() {
+    const es = new EventSource('/api/stream');
+    es.addEventListener('snapshot', e => {
+      try { applySnapshot(JSON.parse(e.data)); } catch {}
+    });
+    es.addEventListener('panes', e => {
+      try {
+        const d = JSON.parse(e.data);
+        PANES = d.panes || {};
+        if (document.getElementById('tab-consoles').classList.contains('active')) renderConsoles();
+      } catch {}
+    });
+    es.onerror = () => {
+      es.close();
+      setTimeout(connectSse, 3000);
+    };
+  }
+  connectSse();
+  requestAnimationFrame(animLoop);
+}
+bootstrap();
+</script>
+</body>
+</html>

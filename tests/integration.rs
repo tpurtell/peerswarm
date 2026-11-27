@@ -862,7 +862,7 @@ yolo = true
     state::init_workspace(&ws, true).unwrap();
     let conn = open_workspace_db(&ws).unwrap();
 
-    let plans = tmux::launch_peers(&ws, &conn, None, true, false, false).unwrap();
+    let plans = tmux::launch_peers(&ws, &conn, None, true, false, false, true).unwrap();
     assert_eq!(plans.len(), 2);
     thread::sleep(Duration::from_millis(700));
 
@@ -894,4 +894,336 @@ yolo = true
     assert!(screen.contains("GOT:hello-nudge"), "screen was:\n{screen}");
 
     tmux::stop_peers(&ws, &conn, None, true).unwrap();
+}
+
+#[test]
+fn test_usage_parsers_real_cli_outputs_and_screen_classifiers() {
+    use chrono::{TimeZone, Utc};
+    use peerswarm::usage;
+
+    let now = Utc.with_ymd_and_hms(2026, 11, 27, 12, 30, 0).unwrap();
+
+    // 1. Exact captured Google Antigravity `agy /usage` output
+    let agy_raw = r#"
+└ Models & Quota
+
+  Account: tpurtell@gmail.com
+
+GEMINI MODELS
+  Models within this group: Gemini 4 Neon, Gemini 4 Carbon
+
+  Weekly Limit Remaining
+    [█████████████████████████████████████░░░░░░░░░░░░░] 74.37%
+    Refreshes in 5d 18h 30m
+
+  Five Hour Limit Remaining
+    [██████████████████████████████████████████████░░░░] 92.43%
+    Refreshes in 30m
+
+CLAUDE AND GPT MODELS
+  Weekly Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+"#;
+    let agy = usage::parse_agy_usage(agy_raw, now).expect("agy parsed");
+    assert!((agy.weekly_remaining_pct.unwrap() - 74.37).abs() < 0.01);
+    assert!((agy.five_hour_remaining_pct.unwrap() - 92.43).abs() < 0.01);
+    assert!((agy.secondary_pool_remaining_pct.unwrap() - 100.0).abs() < 0.01);
+    assert_eq!(agy.account_label.as_deref(), Some("tpurtell@gmail.com"));
+    assert_eq!(agy.five_hour_resets_at.as_deref(), Some("2026-11-27T13:00:00Z"));
+    assert_eq!(agy.weekly_resets_at.as_deref(), Some("2026-12-03T07:00:00Z"));
+
+    // 2. Exact captured Anthropic `claude /usage` output (41% used -> 59% remaining)
+    let claude_raw = r#"
+   Settings  Status   Config   Usage   Stats
+
+   Current week (all models)
+   ████████████████████▌                              41% used
+   Resets Nov 28, 10am (Asia/Taipei)
+
+   Current week (Fable)
+                                                      0% used
+   Resets Nov 28, 10am (Asia/Taipei)
+"#;
+    let cl = usage::parse_claude_usage(claude_raw, now).expect("claude parsed");
+    assert!((cl.weekly_remaining_pct.unwrap() - 59.0).abs() < 0.01);
+    assert!((cl.secondary_pool_remaining_pct.unwrap() - 100.0).abs() < 0.01);
+    assert_eq!(cl.weekly_resets_at.as_deref(), Some("2026-11-28T02:00:00Z"));
+
+    // 3. Exact captured OpenAI `codex /status` output
+    let codex_raw = r#"
+  Account:             tpurtell@gmail.com (Pro 500)
+  Weekly limit:        [██████████████████░░] 88% left (resets 3:41 AM on 2 Dec)
+  Credits:             56777 credits
+"#;
+    let cx = usage::parse_codex_usage(codex_raw, now).expect("codex parsed");
+    assert!((cx.weekly_remaining_pct.unwrap() - 88.0).abs() < 0.01);
+    assert_eq!(cx.credits_balance, Some(56777.0));
+    assert!(cx.weekly_resets_at.is_some());
+
+    // 4. Codex bottom status bar passive scrape
+    let codex_bar = "› Ask Codex to do anything\n  GPT-6.2-Sol high · /tmp/x · Context 100% left · weekly 88% left · 0 out\n";
+    let cx_bar = usage::parse_status_bar_usage("codex", codex_bar, now).expect("codex bar");
+    assert!((cx_bar.weekly_remaining_pct.unwrap() - 88.0).abs() < 0.01);
+
+    // 5. Screen classifiers for real placeholder prompts & trust dialogs
+    assert_eq!(tmux::classify_screen("codex", codex_bar).0, "idle");
+    assert_eq!(
+        tmux::classify_screen("claude", "❯\u{a0}Try \"write a test for sparkinfer\"\n").0,
+        "idle"
+    );
+    assert_eq!(
+        tmux::classify_screen(
+            "claude",
+            "Quick safety check: Is this a project you created?\n ❯ No, exit\n   Yes, I trust this folder\n"
+        )
+        .0,
+        "asking"
+    );
+}
+
+#[test]
+fn test_multi_account_moderation_and_bidirectional_failover() {
+    use chrono::{Duration as ChronoDuration, Utc};
+    use peerswarm::{accounts, usage};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let cfg = r#"
+[project]
+name = "accttest"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[budget]
+moderate_below_pct = 20.0
+conserve_below_pct = 8.0
+failover_below_pct = 3.0
+auto_failover = true
+failover_cooldown_secs = 1800
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+plan_usd = 200
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[[peers.claude.accounts]]
+id = "tpurtell"
+plan_usd = 200
+
+[[peers.claude.accounts]]
+id = "vimoin"
+plan_usd = 200
+env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
+"#;
+    std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    let future_reset = (Utc::now() + ChronoDuration::days(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let past_reset = (Utc::now() - ChronoDuration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    // Scenario A: tpurtell at 15% while vimoin is unchecked standby -> FULL (no premature throttling!)
+    usage::set_account_quota(&conn, "claude", "tpurtell", Some(15.0), None, Some(future_reset.clone())).unwrap();
+    let rep_a = usage::compute_budget_report(&ws, &conn).unwrap();
+    let cl_a = rep_a.peers.iter().find(|p| p.peer_id == "claude").unwrap();
+    assert_eq!(cl_a.routing_status, "FULL");
+    assert_eq!(cl_a.standby_accounts_ready, 1);
+
+    // Scenario B: tpurtell drops to 2% -> FAILOVER_READY, candidate is vimoin
+    usage::set_account_quota(&conn, "claude", "tpurtell", Some(2.0), None, Some(future_reset.clone())).unwrap();
+    let rep_b = usage::compute_budget_report(&ws, &conn).unwrap();
+    let cl_b = rep_b.peers.iter().find(|p| p.peer_id == "claude").unwrap();
+    assert_eq!(cl_b.routing_status, "FAILOVER_READY");
+
+    let list_b = accounts::list_accounts(&conn, Some("claude")).unwrap();
+    let cand = accounts::pick_failover_candidate(&list_b, 3.0, 1800, Utc::now()).unwrap();
+    assert_eq!(cand.account_id, "vimoin");
+
+    // Switch to vimoin, mark tpurtell exhausted, put vimoin at 18% -> NOW MODERATE (last account <= 20%)!
+    let sw = accounts::switch_account(&ws, &conn, "claude", Some("vimoin"), "test failover", false, false).unwrap();
+    assert_eq!(sw.from_account, "tpurtell");
+    assert_eq!(sw.to_account, "vimoin");
+    usage::set_account_quota(&conn, "claude", "tpurtell", Some(0.0), None, Some(future_reset.clone())).unwrap();
+    usage::set_account_quota(&conn, "claude", "vimoin", Some(18.0), None, Some(future_reset.clone())).unwrap();
+
+    let rep_c = usage::compute_budget_report(&ws, &conn).unwrap();
+    let cl_c = rep_c.peers.iter().find(|p| p.peer_id == "claude").unwrap();
+    assert_eq!(cl_c.routing_status, "MODERATE");
+    assert!((cl_c.routing_weight - 0.5).abs() < 0.01);
+
+    // Scenario D: Both exhausted with future resets -> EXHAUSTED and no ping-pong failover candidate
+    usage::set_account_quota(&conn, "claude", "vimoin", Some(0.0), None, Some(future_reset.clone())).unwrap();
+    let list_d = accounts::list_accounts(&conn, Some("claude")).unwrap();
+    assert!(accounts::pick_failover_candidate(&list_d, 3.0, 1800, Utc::now()).is_none());
+    let rep_d = usage::compute_budget_report(&ws, &conn).unwrap();
+    assert_eq!(
+        rep_d.peers.iter().find(|p| p.peer_id == "claude").unwrap().routing_status,
+        "EXHAUSTED"
+    );
+
+    // Scenario E: tpurtell's Saturday reset arrives (past_reset) -> bidirectional switch back to tpurtell!
+    usage::set_account_quota(&conn, "claude", "tpurtell", Some(0.0), None, Some(past_reset)).unwrap();
+    let list_e = accounts::list_accounts(&conn, Some("claude")).unwrap();
+    let cand_back = accounts::pick_failover_candidate(&list_e, 3.0, 1800, Utc::now()).unwrap();
+    assert_eq!(cand_back.account_id, "tpurtell");
+
+    // Scenario F: Manual recheck clears exhaustion flags
+    let re = accounts::recheck_accounts(&ws, &conn, Some("claude"), false).unwrap();
+    assert_eq!(re.len(), 1);
+    let after_recheck = accounts::list_accounts(&conn, Some("claude")).unwrap();
+    assert!(after_recheck.iter().all(|a| !a.exhausted));
+}
+
+#[test]
+fn test_incremental_jsonl_token_tailers() {
+    use peerswarm::usage;
+    use std::io::Write;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Claude JSONL (streaming duplicate msg id + final stop_reason)
+    let cl_path = ws.work_dir.join("claude-test.jsonl");
+    let cl_line1 = r#"{"timestamp":"2026-11-27T11:00:00Z","message":{"id":"msg_1","model":"claude-opus-5-5","stop_reason":null,"usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":50,"output_tokens":5}}}"#;
+    let cl_line2 = r#"{"timestamp":"2026-11-27T11:00:01Z","message":{"id":"msg_1","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":50,"output_tokens":200,"output_tokens_details":{"thinking_tokens":80}}}}"#;
+    std::fs::write(&cl_path, format!("{cl_line1}\n{cl_line2}\n")).unwrap();
+    let (d1, t1) = usage::tail_claude_jsonl(&conn, "claude", "default", &cl_path, true).unwrap();
+    assert_eq!(d1, 1);
+    assert_eq!(t1, 1260);
+    // Re-running without new bytes must yield 0
+    let (d2, t2) = usage::tail_claude_jsonl(&conn, "claude", "default", &cl_path, true).unwrap();
+    assert_eq!((d2, t2), (0, 0));
+
+    // Codex JSONL with token_count + rate_limits
+    let cx_path = ws.work_dir.join("codex-test.jsonl");
+    let cx_line = r#"{"timestamp":"2026-11-27T11:05:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":50000},"last_token_usage":{"input_tokens":40000,"cached_input_tokens":38000,"cache_write_input_tokens":0,"output_tokens":500,"reasoning_output_tokens":100}},"rate_limits":{"primary":{"used_percent":12.0,"window_minutes":10080,"resets_at":1796154060},"credits":{"balance":"56777.0"}}}}"#;
+    std::fs::write(&cx_path, format!("{cx_line}\n")).unwrap();
+    let (cd, ct, crl) = usage::tail_codex_jsonl(&conn, "codex", "default", &cx_path).unwrap();
+    assert_eq!((cd, ct, crl), (1, 40500, 1));
+
+    // Agy transcript JSONL + incremental append
+    let agy_path = ws.work_dir.join("transcript.jsonl");
+    let agy_line1 = r#"{"step_index":1,"created_at":"2026-11-27T11:10:00Z","model":"gemini-4-neon-xhigh","input_tokens":10000,"cache_read_tokens":5000,"output_tokens":800}"#;
+    std::fs::write(&agy_path, format!("{agy_line1}\n")).unwrap();
+    let (ad1, at1) = usage::tail_agy_jsonl(&conn, "agy", "default", &agy_path, false).unwrap();
+    assert_eq!((ad1, at1), (1, 15800));
+    let mut f = std::fs::OpenOptions::new().append(true).open(&agy_path).unwrap();
+    writeln!(f, r#"{{"step_index":2,"created_at":"2026-11-27T11:11:00Z","model":"gemini-4-neon-xhigh","input_tokens":2000,"cache_read_tokens":0,"output_tokens":400}}"#).unwrap();
+    let (ad2, at2) = usage::tail_agy_jsonl(&conn, "agy", "default", &agy_path, false).unwrap();
+    assert_eq!((ad2, at2), (1, 2400));
+}
+
+#[test]
+fn test_dashboard_http_readonly_endpoints_and_security() {
+    use peerswarm::server;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let _ = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "agy",
+            to_target: "codex",
+            subject: "Dashboard test packet",
+            body: "Verify replay & snapshot",
+            kind: "assign",
+            priority: "high",
+            item_id: None,
+            tier_hint: Some("premium"),
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let (art, _art_path) = artifact::put_artifact(
+        &ws,
+        &conn,
+        "hello.md",
+        None,
+        Some("artifact body ok"),
+        "note",
+        None,
+        Some("agy"),
+        "test",
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let stop_bg = Arc::clone(&stop);
+    let ver_bg = Arc::clone(&ver);
+    let ws_bg = ws.clone();
+    let handle = thread::spawn(move || {
+        let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+    });
+
+    let http_req = |raw: &str| -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        buf
+    };
+
+    // 1. GET / serves Mission Control HTML
+    let root_resp = http_req("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(root_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(root_resp.contains("PeerSwarm Mission Control"));
+
+    // 2. GET /api/snapshot returns valid JSON with our mail & peers
+    let snap_resp = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(snap_resp.starts_with("HTTP/1.1 200 OK"));
+    let (_, snap_body) = snap_resp.split_once("\r\n\r\n").unwrap();
+    let snap_v: serde_json::Value = serde_json::from_str(snap_body).unwrap();
+    assert_eq!(snap_v["project"], "demo");
+    assert_eq!(snap_v["mail"][0]["subject"], "Dashboard test packet");
+
+    // 3. GET /api/replay returns chronological frames
+    let rep_resp = http_req("GET /api/replay?hours=6 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(rep_resp.starts_with("HTTP/1.1 200 OK"));
+    let (_, rep_body) = rep_resp.split_once("\r\n\r\n").unwrap();
+    let rep_v: serde_json::Value = serde_json::from_str(rep_body).unwrap();
+    assert!(rep_v["frames"].as_array().unwrap().iter().any(|f| f["category"] == "mail"));
+
+    // 4. GET /api/artifact returns valid file & blocks path traversal
+    let ok_art = http_req(&format!(
+        "GET /api/artifact?path={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        art.rel_path
+    ));
+    assert!(ok_art.starts_with("HTTP/1.1 200 OK"));
+    assert!(ok_art.contains("artifact body ok"));
+    let bad_art = http_req("GET /api/artifact?path=../../etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(bad_art.starts_with("HTTP/1.1 403 Forbidden"));
+
+    // 5. Mutating POST is strictly refused (405 Method Not Allowed)
+    let post_resp = http_req("POST /api/snapshot HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+    assert!(post_resp.starts_with("HTTP/1.1 405 Method Not Allowed"));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
 }

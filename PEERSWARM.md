@@ -6,7 +6,11 @@ Run `peerswarm --help` or `peerswarm <subcommand> --help` to discover every opti
 
 ## 1. Roles & Governance
 
-- **Master coordinator** (`project.master` in `peerswarm.toml`): breaks ties, owns the integration branch (`project.integration_branch`), coordinates overall cluster build/test scheduling, drains the merge queue, manages GitHub PR/milestone mirroring, and cuts releases (with operator approval).
+- **Master coordinator** (`project.master` in `peerswarm.toml`):
+  - Breaks ties, owns the integration branch (`project.integration_branch`), manages GitHub PR/milestone mirroring, and cuts releases (with operator approval).
+  - **Throughput & GPU Utilization Mandate**: actively keeps cluster GPUs/hardware and peer coordinators productively utilized (check `peerswarm budget` and `peerswarm resource status` instead of wasting LLM turns polling hardware).
+  - **WIP & Rebase Control**: drains the merge queue promptly and throttles spawning overlapping parallel branches whenever pending merges or rebase risk climb.
+  - **Dynamic Subscription Pacing**: routes work using `peerswarm budget` — balancing model fitness against each vendor's live 5h/7d remaining quota, weekly reset pacing, and multi-account headroom (never throttling a multi-account vendor until its *last* available account drops ≤ 20%).
 - **Peer coordinators**: own work items assigned to them or started by them. They may propose work, file issues/bugs/perf items, review peers' branches, and take direct operator requests from their own console.
 - **Autonomy + notification**: if the operator asks any coordinator to start a task directly, start it when safe and immediately inform the master via `peerswarm item create` + `peerswarm mail send --to master`.
 - **Collaborative evolution**: coordinators may propose improvements to shared rules, briefs, tooling, and process via `peerswarm mail send --kind proposal`. The master ratifies or breaks ties.
@@ -17,7 +21,7 @@ Coordinators keep their own context clean for planning, code review, synthesis, 
 - **Delegate bulk work to your vendor's native subagents** (implementation, test sweeps, benchmarks, profiling, multi-file audits).
 - **Small direct edits are allowed** when spawning a subagent would waste more tokens/time than doing it directly (e.g., tiny fixes, doc tweaks, status checks, reviews).
 - **Coordinators own their assigned items**: tracking tools record the coordinator as `owner`, regardless of how many native subagents it spawns.
-- **Honor tier hints (`--tier`)**: items and mail may include `fast`, `standard`, or `premium`. Map them to your `[peers.<id>.tiers]` config (e.g., `fast` = Hydrogen/Sonnet/structural, `standard` = Neon/Opus/Sol, `premium` = Carbon/Fable/Astra for deep design or hard kernels). Adjust based on local quota and task fit.
+- **Honor tier hints (`--tier`)**: items and mail may include `fast`, `standard`, or `premium`. Map them to your `[peers.<id>.tiers]` config (e.g., `fast` = Hydrogen/Sonnet/structural, `standard` = Neon High/Opus/Sol, `premium` = **Neon XHigh**/Fable/Astra for deep design, ML insights, or hard kernels). Adjust based on local quota and task fit.
 
 ## 3. Activation & Main Loop ("activate peerswarm")
 
@@ -111,14 +115,18 @@ peerswarm mail send --from agy --to codex --kind status --item 12 \
   --subject "Merged item #12" --body "Landed on dev at <sha>. Please remove your task worktree."
 ```
 
-## 5. Health, Out-of-Budget, and No-Spam Etiquette
+## 5. Health, Subscription Budgets, Multi-Account Failover & No-Spam Etiquette
 
-- Check `peerswarm peer health` before dispatching urgent work.
+- Inspect `peerswarm budget` and `peerswarm peer health` before dispatching large batches of work:
+  - `peerswarm budget` shows per-account 5h/7d remaining %, weekly linear pacing delta, incremental token burn (1h/24h/7d), empirical tokens-per-1%-quota, local GPU utilization, WIP/merge rebase risk, and routing advice (`FULL`, `FAILOVER_READY`, `MODERATE`, `CONSERVE`, `EXHAUSTED`).
+  - **Multi-account pools** (e.g., two Anthropic plans): PeerSwarm only enters `MODERATE` when the *last* available account in a vendor's pool drops ≤ 20% remaining. When the active account runs out, the background collector (`peerswarm serve`, launched automatically with the swarm) switches credentials bidirectionally and relaunches the pane with `--resume` to keep conversation context intact.
+  - **Operator override / manual reset**: after redeeming a quota reset or wanting an immediate check, run `peerswarm account recheck --peer <id> --auto-switch` or `peerswarm account switch <peer> [account]`.
 - If a peer is `quota_exhausted`, `dead`, or `breaker=OPEN`:
   - **Do NOT hammer it with repeated messages or `--force` nudges.**
   - Re-route critical work to healthy peers or inform the operator.
   - Messages remain durably queued in SQLite; once the peer recovers (or the operator resets its breaker with `peerswarm peer reset-breaker --peer <id>`), it drains its inbox cleanly.
 - If a peer is `rate_limited` (429/503 transient), back off briefly and avoid stacking new assignments onto it.
+- **Live Read-Only LAN Dashboard**: `peerswarm launch` starts `peerswarm serve` automatically (default `http://<host>:7788`), providing an animated swarm topology + time-lapse replay viewer, subscription pacing gauges, project/merge boards, and read-only ANSI tmux screen mirrors without resizing terminals.
 
 ## 6. Local-First PM vs GitHub Mirroring
 

@@ -13,6 +13,10 @@ pub struct Config {
     #[serde(default)]
     pub health: HealthConfig,
     #[serde(default)]
+    pub budget: BudgetConfig,
+    #[serde(default)]
+    pub dashboard: DashboardConfig,
+    #[serde(default)]
     pub github: GithubConfig,
     #[serde(default)]
     pub worktrees: WorktreeConfig,
@@ -121,6 +125,122 @@ fn default_max_unacked_age_secs() -> i64 {
     1800
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetConfig {
+    /// Enter MODERATE routing when a vendor's LAST available account drops to or below this % remaining
+    #[serde(default = "default_moderate_below_pct")]
+    pub moderate_below_pct: f64,
+    /// Enter CONSERVE routing when the last available account drops to or below this % remaining
+    #[serde(default = "default_conserve_below_pct")]
+    pub conserve_below_pct: f64,
+    /// Trigger automatic account failover (if another account is available) at or below this % remaining
+    #[serde(default = "default_failover_below_pct")]
+    pub failover_below_pct: f64,
+    /// Automatically switch accounts when a multi-account peer runs out (waiting for idle unless exhausted)
+    #[serde(default = "default_true")]
+    pub auto_failover: bool,
+    /// Cooldown seconds before trying to failover back to an account recently proven exhausted
+    #[serde(default = "default_failover_cooldown_secs")]
+    pub failover_cooldown_secs: u64,
+    /// Suggested WIP cap per peer before advisor warns of rebase/context sprawl
+    #[serde(default = "default_max_wip_per_peer")]
+    pub max_concurrent_wip_per_peer: usize,
+    /// Pending merge queue depth above which advisor recommends draining merges before starting new branches
+    #[serde(default = "default_max_pending_merges")]
+    pub max_pending_merges_before_throttle: usize,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            moderate_below_pct: default_moderate_below_pct(),
+            conserve_below_pct: default_conserve_below_pct(),
+            failover_below_pct: default_failover_below_pct(),
+            auto_failover: true,
+            failover_cooldown_secs: default_failover_cooldown_secs(),
+            max_concurrent_wip_per_peer: default_max_wip_per_peer(),
+            max_pending_merges_before_throttle: default_max_pending_merges(),
+        }
+    }
+}
+
+fn default_moderate_below_pct() -> f64 {
+    20.0
+}
+fn default_conserve_below_pct() -> f64 {
+    8.0
+}
+fn default_failover_below_pct() -> f64 {
+    3.0
+}
+fn default_failover_cooldown_secs() -> u64 {
+    1800
+}
+fn default_max_wip_per_peer() -> usize {
+    3
+}
+fn default_max_pending_merges() -> usize {
+    4
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardConfig {
+    /// Automatically start the collector + read-only LAN web dashboard when `peerswarm launch` runs
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Bind address (0.0.0.0 exposes read-only dashboard on LAN)
+    #[serde(default = "default_dashboard_bind")]
+    pub bind: String,
+    /// HTTP port
+    #[serde(default = "default_dashboard_port")]
+    pub port: u16,
+    /// Tmux window/session name for the background collector + dashboard
+    #[serde(default = "default_dashboard_window")]
+    pub window_name: String,
+    /// Fast collector loop interval in seconds (panes, tokens, health, auto-failover)
+    #[serde(default = "default_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    /// Idle-gated tmux `/usage` probe interval in seconds (default 1800 = 30m)
+    #[serde(default = "default_usage_probe_interval_secs")]
+    pub usage_probe_interval_secs: u64,
+    /// Local GPU `nvidia-smi` sampling interval in seconds
+    #[serde(default = "default_gpu_poll_interval_secs")]
+    pub gpu_poll_interval_secs: u64,
+}
+
+impl Default for DashboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind: default_dashboard_bind(),
+            port: default_dashboard_port(),
+            window_name: default_dashboard_window(),
+            poll_interval_secs: default_poll_interval_secs(),
+            usage_probe_interval_secs: default_usage_probe_interval_secs(),
+            gpu_poll_interval_secs: default_gpu_poll_interval_secs(),
+        }
+    }
+}
+
+fn default_dashboard_bind() -> String {
+    "0.0.0.0".to_string()
+}
+fn default_dashboard_port() -> u16 {
+    7788
+}
+fn default_dashboard_window() -> String {
+    "dashboard".to_string()
+}
+fn default_poll_interval_secs() -> u64 {
+    3
+}
+fn default_usage_probe_interval_secs() -> u64 {
+    1800
+}
+fn default_gpu_poll_interval_secs() -> u64 {
+    15
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GithubConfig {
     #[serde(default)]
@@ -199,6 +319,67 @@ pub struct PeerConfig {
     /// Subagent tier mapping hints (fast / standard / premium)
     #[serde(default)]
     pub tiers: TierModels,
+    /// Monthly subscription cost in USD (used when `accounts` is empty)
+    #[serde(default)]
+    pub plan_usd: Option<f64>,
+    /// Optional multi-account pool (e.g. multiple Claude subscriptions with distinct credential dirs)
+    #[serde(default)]
+    pub accounts: Vec<AccountConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountConfig {
+    /// Short identifier (e.g. "tpurtell", "vimoin")
+    pub id: String,
+    /// Monthly subscription cost in USD
+    #[serde(default)]
+    pub plan_usd: Option<f64>,
+    /// Environment variables exported when launching on this account (`~/` and `$HOME` expanded)
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Environment variables explicitly unset when launching on this account
+    #[serde(default)]
+    pub unset_env: Vec<String>,
+    /// Optional executable override for this account
+    pub executable: Option<String>,
+    /// Optional extra CLI args appended for this account
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+}
+
+impl PeerConfig {
+    /// Returns configured accounts or a single synthetic `"default"` account from `plan_usd`.
+    pub fn effective_accounts(&self) -> Vec<AccountConfig> {
+        if !self.accounts.is_empty() {
+            self.accounts.clone()
+        } else {
+            vec![AccountConfig {
+                id: "default".to_string(),
+                plan_usd: self.plan_usd,
+                env: BTreeMap::new(),
+                unset_env: Vec::new(),
+                executable: None,
+                extra_args: Vec::new(),
+            }]
+        }
+    }
+
+    pub fn find_account(&self, account_id: &str) -> Option<AccountConfig> {
+        self.effective_accounts()
+            .into_iter()
+            .find(|a| a.id == account_id)
+    }
+}
+
+pub fn expand_env_value(raw: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    if let Some(rest) = raw.strip_prefix("~/") {
+        format!("{home}/{rest}")
+    } else if raw == "~" {
+        home
+    } else {
+        raw.replace("$HOME", &home).replace("${HOME}", &home)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -390,6 +571,29 @@ impl Workspace {
 
     pub fn tmux_target_for(&self, peer_id: &str) -> String {
         let (sess, win) = self.tmux_session_for(peer_id);
+        match win {
+            Some(w) => format!("{sess}:{w}"),
+            None => sess,
+        }
+    }
+
+    pub fn dashboard_tmux_session(&self) -> (String, Option<String>) {
+        let base = self
+            .config
+            .tmux
+            .session_name
+            .clone()
+            .unwrap_or_else(|| format!("peerswarm-{}", sanitize_tmux_name(&self.config.project.name)));
+        let win = sanitize_tmux_name(&self.config.dashboard.window_name);
+        if self.config.tmux.layout == "sessions" {
+            (format!("{base}-{win}"), None)
+        } else {
+            (base, Some(win))
+        }
+    }
+
+    pub fn dashboard_tmux_target(&self) -> String {
+        let (sess, win) = self.dashboard_tmux_session();
         match win {
             Some(w) => format!("{sess}:{w}"),
             None => sess,
