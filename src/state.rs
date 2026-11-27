@@ -443,6 +443,7 @@ pub fn is_ancestor(repo_root: &Path, commit: &str, target: &str) -> bool {
 }
 
 pub fn resolve_base_ref(repo_root: &Path, branch: &str) -> String {
+    let head_has_config = ref_has_file(repo_root, "HEAD", "peerswarm.toml");
     for candidate in [
         format!("origin/{branch}"),
         branch.to_string(),
@@ -455,11 +456,28 @@ pub fn resolve_base_ref(repo_root: &Path, branch: &str) -> String {
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
-        if ok {
-            return candidate;
+        if !ok {
+            continue;
         }
+        if head_has_config
+            && candidate != "HEAD"
+            && !ref_has_file(repo_root, &candidate, "peerswarm.toml")
+        {
+            continue;
+        }
+        return candidate;
     }
     "HEAD".to_string()
+}
+
+fn ref_has_file(repo_root: &Path, git_ref: &str, path: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["cat-file", "-e", &format!("{git_ref}:{path}")])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 fn run_post_create_hook(worktree: &Path, hook: &str) -> Result<()> {
