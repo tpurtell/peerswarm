@@ -233,6 +233,7 @@
   .btn.ghost { border-color: transparent; background: transparent; color: var(--accent); }
   .btn.danger { color: var(--crit); }
   .btn[aria-pressed="true"] { background: var(--accent-bg); border-color: var(--accent-line); }
+  .btn:disabled { opacity: 0.55; cursor: default; }
   .field {
     width: 100%; min-width: 0; min-height: 44px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line2);
     background: var(--surf2); color: var(--tx); font-size: 16px; font-family: var(--sans);
@@ -732,15 +733,15 @@ const LS = {
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-function linkify(s) {
+function linkify(s, textFn = esc) { // textFn renders the text between links (it receives raw text and must escape it)
   const parts = String(s ?? '').split(/(https?:\/\/[^\s<>"'`]+)/g);
   return parts.map((part, idx) => {
-    if (idx % 2 === 0) return esc(part);
+    if (idx % 2 === 0) return textFn(part);
     let url = part, trail = '';
     while (url.length > 0 && /[.,;:!?\]}]/.test(url[url.length - 1])) { trail = url[url.length - 1] + trail; url = url.slice(0, -1); }
     while (url.endsWith(')') && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) { trail = ')' + trail; url = url.slice(0, -1); }
-    if (!/^https?:\/\/[^/\s]+/.test(url)) return esc(part);
-    return `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>${esc(trail)}`;
+    if (!/^https?:\/\/[^/\s]+/.test(url)) return textFn(part);
+    return `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>${textFn(trail)}`;
   }).join('');
 }
 function fmtTok(n) {
@@ -810,8 +811,8 @@ function ownerPeer(owner) { // lease owners are free-form strings; match the coo
   const p = (SNAP?.peers || []).find(p => o === p.id) || (SNAP?.peers || []).find(p => o.includes(p.id));
   return p ? p.id : null;
 }
-function pill(cls, text) { return `<span class="pill ${cls}">${esc(text)}</span>`; }
-function tag(text, cls = '') { return `<span class="tag ${cls}">${esc(text)}</span>`; }
+function pill(cls, text) { return `<span class="pill ${esc(cls)}">${esc(text)}</span>`; }
+function tag(text, cls = '') { return `<span class="tag ${esc(cls)}">${esc(text)}</span>`; }
 const CHEV = '<span class="xp-chev"><svg class="ic"><use href="#i-chev"/></svg></span>';
 
 // Expandable row. Open state lives in X so a live re-render keeps what you opened.
@@ -889,13 +890,15 @@ function setTab(tab, seg, opts = {}) {
   const hash = '#' + tab + (SEGS[tab] ? '/' + UI.seg[tab] : '');
   if (!opts.keepHash && location.hash !== hash) history.replaceState(SHEETS.length ? history.state : null, '', hash);
   renderTab();
+  digestTick();
   if (changed) window.scrollTo(0, opts.top ? 0 : (SCROLL[tab] || 0));
   mapVisibilityChanged();
 }
 function applyRoute() {
   const h = location.hash.replace(/^#/, '');
   const [a, rawB] = h.split('/');
-  const b = rawB ? decodeURIComponent(rawB) : '';
+  let b = '';
+  try { b = rawB ? decodeURIComponent(rawB) : ''; } catch { b = rawB || ''; }
   if (TABS.includes(a)) setTab(a, b, { keepHash: true });
   else if (a === 'peer' && b) { setTab(UI.tab, null, { keepHash: true }); openPeer(b); }
   else if (a === 'chat') { setTab(UI.tab, null, { keepHash: true }); openChat(b || null); }
@@ -930,7 +933,7 @@ function openSheet(id, hash) {
 function hideSheet(id) {
   const el = $(id); if (el) el.classList.remove('open');
   const i = SHEETS.indexOf(id); if (i >= 0) SHEETS.splice(i, 1);
-  if (id === 'peerSheet') PEER_OPEN = null;
+  if (id === 'peerSheet') { PEER_OPEN = null; sessStop(); }
   if (id === 'chatSheet') CHAT_PEER = null;
   if (!SHEETS.length) {
     document.body.classList.remove('locked');
@@ -976,18 +979,16 @@ function setInboxNotice(msg, isError) {
 
 // ---------- Derived data ----------
 function gpuKey(g) { return `${g.host || ''}:${g.gpu_index}`; }
-function gpuForResource(name) {
-  const gpus = SNAP?.budget?.cluster?.gpus || [];
+function isLocalGpu(g) { return !g.host || g.host === 'local' || g.host === SNAP?.hostname; }   // the dashboard host's own GPUs
+function gpuIn(list, name) { // which GPU a resource name refers to: gpuN is this host's GPU N, otherwise a host name
   const m = /^gpu(\d+)$/.exec(name);
-  if (m) {
-    const local = gpus.filter(g => g.host === SNAP.hostname);
-    return (local.length ? local : gpus.filter(g => !g.host)).find(g => g.gpu_index === Number(m[1])) || null;
-  }
-  return gpus.find(g => g.host === name) || null;
+  if (m) return list.filter(isLocalGpu).find(g => g.gpu_index === Number(m[1])) || null;
+  return list.find(g => g.host === name) || null;
 }
+function gpuForResource(name) { return gpuIn(SNAP?.budget?.cluster?.gpus || [], name); }
 function resourceForGpu(g) {
   const res = SNAP?.resources?.resources || [];
-  return res.find(r => r.name === g.host) || (g.host === SNAP.hostname || !g.host ? res.find(r => r.name === 'gpu' + g.gpu_index) : null) || null;
+  return res.find(r => r.name === g.host) || (isLocalGpu(g) ? res.find(r => r.name === 'gpu' + g.gpu_index) : null) || null;
 }
 function openReviewList() {
   // A review is superseded once a later round exists for the same branch, reviewer and kind.
@@ -1167,7 +1168,8 @@ function askCard(a) {
   const prioCls = a.priority === 'urgent' ? 'crit' : a.priority === 'high' ? 'warn' : 'info';
   const rec = (a.recommendation || '').toLowerCase();
   const opts = Array.isArray(a.options) ? a.options : [];
-  const sending = PENDING_SEND && PENDING_SEND.id === a.id;
+  const sendingText = DECIDING.has(a.id) ? DECIDING.get(a.id) : (PENDING_SEND && PENDING_SEND.id === a.id ? PENDING_SEND.answer : null);
+  const sending = sendingText != null;
   const bodyKey = 'askbody:' + a.id;
   const long = (a.body || '').length > 260;
   const bodyOpen = X.has(bodyKey);
@@ -1182,7 +1184,7 @@ function askCard(a) {
     ${a.body ? `<div class="ask-body ${long && !bodyOpen ? 'clamp' : ''}">${linkify(a.body)}</div>
       ${long ? `<button class="btn sm ghost" style="align-self:flex-start;padding:0" data-act="toggle-key" data-key="${bodyKey}">${bodyOpen ? 'Show less' : 'Show the full context'}</button>` : ''}` : ''}
     ${a.recommendation ? `<div class="ask-rec"><b>${esc(a.from_peer)} recommends</b>${linkify(a.recommendation)}</div>` : ''}
-    ${sending ? `<div class="ask-answer">Sending “${esc(PENDING_SEND.answer)}”…</div>` : `
+    ${sending ? `<div class="ask-answer">Sending “${esc(sendingText)}”…</div>` : `
     ${opts.length ? `<div class="ask-opts">${opts.map((o, i) => {
       const isRec = /\(recommended\)/i.test(o) || (rec && rec.includes(o.toLowerCase().replace(/\s*\(recommended\)\s*/i, '')));
       return `<button class="optbtn ${isRec ? 'rec' : ''}" data-act="ask-opt" data-id="${a.id}" data-i="${i}"><span>${esc(o.replace(/\s*\(recommended\)\s*/i, ''))}</span>${isRec ? '<span class="star">Recommended</span>' : ''}</button>`;
@@ -1194,7 +1196,7 @@ function askCard(a) {
     </div>
     <div class="meta">
       <button class="btn sm ghost" data-act="chat" data-id="${esc(a.from_peer)}">Discuss with ${esc(a.from_peer)}</button>
-      ${a.artifact_path ? `<button class="btn sm ghost" data-act="artifact" data-path="${esc(a.artifact_path)}">Open artifact</button>` : ''}
+      ${a.artifact_path ? `<button class="btn sm ghost" data-act="artifact" data-path="${esc(relArtifact(a.artifact_path) || a.artifact_path)}">Open artifact</button>` : ''}
       <span class="spacer"></span>
       <button class="btn sm ghost danger" data-act="ask-dismiss" data-id="${a.id}">Dismiss</button>
     </div>`}
@@ -1210,7 +1212,8 @@ function decisionRow(a) {
   const body = `<div class="t2">${esc(a.subject)}</div>
     ${a.body ? `<div class="raw">${linkify(a.body)}</div>` : ''}
     ${a.recommendation ? `<div class="ask-rec"><b>Recommendation</b>${linkify(a.recommendation)}</div>` : ''}
-    <div class="ask-answer ${a.status === 'dismissed' ? 'dismissed' : ''}"><b>${esc(a.status)}:</b> ${linkify(a.answer || '(no note)')} <span class="t3">· ${esc(a.answered_by || 'operator')} · ${agoWords(a.answered_at)}</span></div>`;
+    <div class="ask-answer ${a.status === 'dismissed' ? 'dismissed' : ''}"><b>${esc(a.status)}:</b> ${linkify(a.answer || '(no note)')} <span class="t3">· ${esc(a.answered_by || 'operator')} · ${agoWords(a.answered_at)}</span></div>
+    ${a.artifact_path || a.item_id ? `<div class="meta">${a.item_id ? `<span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${a.item_id}">item #${a.item_id}</span>` : ''}${a.artifact_path ? `<button class="btn sm ghost" data-act="artifact" data-path="${esc(relArtifact(a.artifact_path) || a.artifact_path)}">Open artifact</button>` : ''}</div>` : ''}`;
   return xp('ask:' + a.id, head, body);
 }
 function clientDigest() {
@@ -1244,7 +1247,12 @@ function serverDigest() {
   const navOf = (r) => !r ? {} : r.type === 'job' ? { tab: 'hw', seg: 'jobs' } : r.type === 'merge' ? { tab: 'work', seg: 'merges' } : r.type === 'review' ? { tab: 'work', seg: 'reviews' } : r.type === 'item' ? { tab: 'work', seg: 'board' } : {};
   return { since: d.since, counts, highlights: (d.highlights || []).map(h => ({ text: h.text, nav: navOf(h.ref) })), summary: d.summary, local: false };
 }
-let DIGEST_SHOWN_AT = 0;
+let DIGEST_SHOWN_AT = 0, HAS_DIGEST = false;
+function needsVisible() { return UI.tab === 'now' || window.matchMedia('(min-width: 1280px)').matches; }
+function digestTick() { // counts time only while the digest is actually on screen
+  if (HAS_DIGEST && needsVisible() && !document.hidden) { if (!DIGEST_SHOWN_AT) DIGEST_SHOWN_AT = Date.now(); }
+  else if (!document.hidden) DIGEST_SHOWN_AT = 0;
+}
 function renderNeeds() {
   if (!SNAP) return;
   const asks = SNAP.operator_asks || [];
@@ -1258,8 +1266,9 @@ function renderNeeds() {
   put('lockBar', !getOperatorToken() && open.length
     ? `<div class="lockbar"><svg class="ic"><use href="#i-lock"/></svg><span style="flex:1">This device is locked. Unlock it to answer.</span><button class="btn sm primary" data-act="settings">Unlock</button></div>` : '');
 
-  const dg = serverDigest() || clientDigest();
-  if (dg && !DIGEST_SHOWN_AT) DIGEST_SHOWN_AT = Date.now();
+  const dg = cap('digest') ? serverDigest() : clientDigest();
+  HAS_DIGEST = !!dg;
+  digestTick();
   put('digestBox', dg ? `<div class="ask" style="gap:8px">
       <div class="meta"><b style="color:var(--tx)">Since you last looked</b><span>${clock(dg.since)} · ${agoWords(dg.since)}</span><span class="spacer"></span><button class="btn sm ghost" style="padding:0 4px" data-act="digest-seen">Got it</button></div>
       ${dg.summary && dg.summary.summary ? `<div class="t1">${esc(dg.summary.short_title || '')}</div><div class="ai">${esc(dg.summary.summary)} ${aiTag(dg.summary)}</div>` : ''}
@@ -1423,7 +1432,7 @@ function mailRow(m) {
     <div class="meta"><span class="mono">#${m.id}</span>${m.priority && m.priority !== 'normal' ? tag(m.priority, m.priority === 'urgent' ? 'blocked' : 'p1') : ''}${m.tier_hint ? tag(m.tier_hint, 'viol') : ''}
       ${m.item_id ? `<span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${m.item_id}">item #${m.item_id}</span>` : ''}
       <span>${m.acked_at ? 'acked ' + agoWords(m.acked_at) : m.read_at ? 'read ' + agoWords(m.read_at) : 'unread'}</span>
-      ${m.artifact_path ? `<button class="btn sm ghost" data-act="artifact" data-path="${esc(m.artifact_path)}">Open artifact</button>` : ''}</div>`;
+      ${m.artifact_path ? `<button class="btn sm ghost" data-act="artifact" data-path="${esc(relArtifact(m.artifact_path) || m.artifact_path)}">Open artifact</button>` : ''}</div>`;
   return xp('mail:' + m.id, head, body);
 }
 function renderSwarm() {
@@ -1642,7 +1651,7 @@ function renderHw() {
   const cl = SNAP.budget?.cluster || {};
   if (seg === 'gpus') {
     const by = gpuSeriesBy();
-    const gpus = (cl.gpus || []).slice().sort((a, b) => (b.host === SNAP.hostname) - (a.host === SNAP.hostname) || String(a.host).localeCompare(String(b.host)) || a.gpu_index - b.gpu_index);
+    const gpus = (cl.gpus || []).slice().sort((a, b) => isLocalGpu(b) - isLocalGpu(a) || String(a.host).localeCompare(String(b.host)) || a.gpu_index - b.gpu_index);
     const multi = {}; gpus.forEach(g => multi[g.host] = (multi[g.host] || 0) + 1);
     put('gpuTiles', gpus.map(g => {
       const r = resourceForGpu(g);
@@ -1767,6 +1776,7 @@ function renderAll() {
 let PEER_MODE = 'overview';     // overview | session
 function openPeer(id, mode, opts = {}) {
   if (!SNAP || !peerOf(id)) { toast(`No coordinator named ${id}`, { error: true }); return; }
+  sessStop();   // switching coordinator or reopening: never leave the previous session stream open
   PEER_OPEN = id;
   if (mode) PEER_MODE = mode;
   openSheet('peerSheet', '#peer/' + encodeURIComponent(id));
@@ -1873,14 +1883,11 @@ function renderPeer() {
 const SESS = {};   // peer -> { events (oldest first), nextBefore, nextAfter, hasMore, loading, error, es, q, focusId }
 function mdLite(src) {
   const repo = SNAP?.github_repo;
-  const inline = (t) => esc(t).split(/(`[^`\n]+`)/g).map((part, i) => {
-    if (i % 2) return `<code>${part.slice(1, -1)}</code>`;
-    return part
+  const decorate = (raw) => esc(raw)
       .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
-      .replace(/(https?:\/\/[^\s<>"'`)\]]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>')
       .replace(/(^|[\s(])#(\d{4,6})\b/g, (m, pre, n) => repo ? `${pre}<a href="https://github.com/${esc(repo)}/issues/${n}" target="_blank" rel="noopener">#${n}</a>` : m)
       .replace(/(^|[\s(])((?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}:\d+(?:-\d+)?)/g, (m, pre, f) => `${pre}<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="${f}" title="Copy path">${f}</span>`);
-  }).join('');
+  const inline = (t) => String(t).split(/(`[^`\n]+`)/g).map((part, i) => (i % 2 ? `<code>${esc(part.slice(1, -1))}</code>` : linkify(part, decorate))).join('');
   return String(src || '').replace(/\s+$/, '').split(/```/).map((blk, i) => {
     if (i % 2) return `<pre class="md-code">${esc(blk.replace(/^[a-zA-Z0-9_+-]*\n/, '').replace(/\n$/, ''))}</pre>`;
     return blk.split('\n').map(l => {
@@ -2090,7 +2097,7 @@ async function runSearch(more) {
 function renderSearch() {
   put('searchScope', [['all', 'Everyone'], ...(SNAP?.peers || []).map(p => [p.id, p.id])].map(([k, l]) =>
     `<button class="chip" aria-pressed="${SEARCH.peer === k}" data-act="search-scope" data-peer="${esc(k)}">${k !== 'all' ? `<i style="width:9px;height:9px;border-radius:50%;background:${pvar(k)}"></i>` : ''}${esc(l)}</button>`).join(''));
-  const hl = (s) => esc(s).replace(/&lt;&lt;/g, '<mark>').replace(/&gt;&gt;/g, '</mark>');
+  const hl = (s) => esc(s).replace(/&lt;&lt;([\s\S]*?)&gt;&gt;/g, '<mark>$1</mark>');
   window._HITS = SEARCH.hits;
   put('searchResults',
     (SEARCH.note ? `<div class="t3" style="padding:0 2px">${esc(SEARCH.note)}</div>` : '') +
@@ -2114,15 +2121,25 @@ function chatThread(peer) {
     asks: peer === 'all' ? [] : (SNAP.operator_asks || []).filter(a => a.from_peer === peer), summary: null, partial: true, hasMore: false,
   };
 }
-async function loadChat(peer) {
+const CHAT_LOAD = {};      // peer -> { busy, retryAt }: one request at a time, and no refetch storm after an error
+async function loadChat(peer, force) {
   if (!cap('chat')) return;
+  const st = CHAT_LOAD[peer] = CHAT_LOAD[peer] || { busy: false, retryAt: 0 };
+  if (st.busy || (!force && Date.now() < st.retryAt)) return;
+  st.busy = true;
+  const want = SNAP.operator_chat?.threads?.[peer]?.last_message_id ?? null;
   try {
     const r = await fetch(`/api/operator/chat?peer=${encodeURIComponent(peer)}&limit=50`);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     CHAT[peer] = await r.json();
-    CHAT[peer]._last = SNAP.operator_chat?.threads?.[peer]?.last_message_id ?? null;
-    if (CHAT_PEER === peer) { renderChat(true); markChatRead(peer); }
-  } catch (e) { console.warn('chat load failed', e); }
+    CHAT[peer]._last = want;
+    st.retryAt = 0;
+  } catch (e) {
+    console.warn('chat load failed', e);
+    st.retryAt = Date.now() + 15000;
+  }
+  st.busy = false;
+  if (CHAT_PEER === peer && CHAT[peer]) { renderChat(true); markChatRead(peer); }
 }
 function markChatRead(peer) {
   if (!cap('read_marks') || !getOperatorToken() || document.hidden) return;
@@ -2138,7 +2155,7 @@ function openChat(peer) {
   openSheet('chatSheet', '#chat/' + encodeURIComponent(CHAT_PEER));
   HTML_CACHE.chatBody = null; HTML_CACHE.chatBar = null;
   renderChat(true);
-  loadChat(CHAT_PEER);
+  loadChat(CHAT_PEER, true);
 }
 function renderChat(toEnd) {
   const peer = CHAT_PEER; if (!peer || !SNAP) return;
@@ -2146,7 +2163,7 @@ function renderChat(toEnd) {
   const threads = SNAP.operator_chat?.threads || {};
   put('chatTabs', [...peers.map(p => [p.id, p.id.toUpperCase() + (p.role === 'master' ? ' ★' : ''), pvar(p.id)]), ['all', 'ALL', 'var(--tx3)']].map(([k, l, c]) =>
     `<button class="peertab" role="tab" aria-selected="${k === peer}" style="--pc:${c}" data-act="chat" data-id="${esc(k)}"><i></i>${esc(l)}${threads[k]?.unread ? `<span class="pill crit" style="height:20px;padding:0 6px">${threads[k].unread}</span>` : ''}</button>`).join(''));
-  if (cap('chat') && CHAT[peer] && threads[peer] && threads[peer].last_message_id !== CHAT[peer]._last) loadChat(peer);
+  if (cap('chat') && threads[peer] && (!CHAT[peer] || threads[peer].last_message_id !== CHAT[peer]._last)) loadChat(peer);
   const th = chatThread(peer);
   const rows = [...th.messages.map(m => ({ t: ms2(m.created_at), m })), ...th.asks.map(a => ({ t: ms2(a.created_at), a }))].sort((x, y) => x.t - y.t);
   let lastDay = '';
@@ -2184,11 +2201,15 @@ function renderChat(toEnd) {
       <button class="btn primary" data-act="chat-send" aria-label="Send"><svg class="ic"><use href="#i-send"/></svg></button></div>
     ${getOperatorToken() ? '' : `<div class="t3">This device is locked. <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings">Unlock to send</button></div>`}`);
 }
+let CHAT_SENDING = false;
 async function sendChat() {
-  const peer = CHAT_PEER; if (!peer) return;
+  const peer = CHAT_PEER; if (!peer || CHAT_SENDING) return;   // a second tap while one send is in flight does nothing
   const ta = $('composeBody');
   const body = (ta?.value || '').trim();
   if (!body) { toast('Type a message first.', { error: true }); return; }
+  CHAT_SENDING = true;
+  const btn = document.querySelector('#chatBar [data-act="chat-send"]');
+  if (btn) btn.disabled = true;
   const chat = cap('chat');
   const payload = chat
     ? { to: peer, kind: 'chat', priority: 'high', subject: '', body, thread_id: CHAT[peer]?.thread_id || ('op-' + peer), client_id: 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) }
@@ -2199,10 +2220,12 @@ async function sendChat() {
     toast(`Sent to ${(res.messages || []).map(m => m.to_peer).join(', ') || peer}${nudged.length ? ' · nudged' : ''}.`);
     saveDraft('chat:' + peer, ''); if (ta) ta.value = '';
     HTML_CACHE.chatBar = null;
-    if (chat) await loadChat(peer);
+    if (chat) await loadChat(peer, true);
     await refreshSnapshot();
-    renderChat(true);
   } catch (e) { console.warn(e); }
+  CHAT_SENDING = false;
+  if (btn) btn.disabled = false;
+  if (CHAT_PEER === peer) renderChat(true);
 }
 
 // ---------- Status sheet ----------
@@ -2241,7 +2264,12 @@ function openDetail(title, metaHtml, text) {
   $('modalContent').textContent = text;
   openSheet('artifactModal');
 }
-async function openArtifact(relPath) {
+async function openArtifact(path) {
+  const relPath = relArtifact(path);
+  if (!relPath) { // an absolute path outside work/data: the artifact endpoint will not serve it
+    openDetail(String(path || '').split('/').pop() || 'Artifact', `<div class="t3 mono">${esc(path)}</div>`, 'This file is outside the artifact store (work/data), so the dashboard cannot show it. The path is above.');
+    return;
+  }
   openDetail(relPath.split('/').pop(), `<div class="t3 mono">${esc(relPath)}</div>`, 'Loading…');
   try {
     const r = await fetch('/api/artifact?path=' + encodeURIComponent(relPath));
@@ -2624,11 +2652,7 @@ function animLoop(nowMs) {
   const resList = SNAP.resources?.resources || [];
   if (MAP.rack) {
     const gpuList = MODE === 'replay' ? Object.values(REPLAY.virtualGpus) : (SNAP.budget?.cluster?.gpus || []);
-    const gpuOf = (name) => {
-      const m = /^gpu(\d+)$/.exec(name);
-      if (m) { const local = gpuList.filter(g => g.host === SNAP.hostname); return (local.length ? local : gpuList.filter(g => !g.host)).find(g => g.gpu_index === Number(m[1])) || null; }
-      return gpuList.find(g => g.host === name) || null;
-    };
+    const gpuOf = (name) => gpuIn(gpuList, name);
     const chipW = MAP.chipW || 90;
     for (const r of resList) {
       const rp = NODE_POS['rack:' + r.name]; if (!rp) continue;
@@ -2933,14 +2957,14 @@ function drawGpuChart() {
   // Every GPU still has its own sparkline in the tiles above.
   const dark = getComputedStyle(document.documentElement).colorScheme.includes('dark') || cssVar('--bg') === '#080c16';
   const palette = dark ? ['#338ced', '#e76624', '#00a888'] : ['#257de0', '#f47230', '#00b894'];
-  const local = keys.filter(k => k.startsWith((SNAP.hostname || '') + ':')).sort().slice(0, 2);
+  const local = keys.filter(k => isLocalGpu(by[k][0])).sort().slice(0, 2);
   const rest = keys.filter(k => !local.includes(k));
   const all = (SNAP.gpu_series || []).map(x => ms2(x.created_at));
   const t0 = Math.min(...all), t1 = Math.max(...all), span = Math.max(1, t1 - t0);
   const pad = { l: 40, r: 12, t: 10, b: 24 };
   const { pw, ph } = chartFrame(g, pad, 100, v => `${Math.round(v)}%`, t0, t1);
   const xy = (t, v) => [pad.l + ((t - t0) / span) * pw, pad.t + ph * (1 - Math.min(100, v) / 100)];
-  const lines = local.map((k, i) => ({ name: `${k.split(':')[0]} #${k.split(':')[1]}`, color: palette[i], pts: by[k].map(p => xy(ms2(p.created_at), p.util_pct)) }));
+  const lines = local.map((k, i) => ({ name: `${k.split(':')[0] || 'gpu'} #${k.split(':')[1]}`, color: palette[i], pts: by[k].map(p => xy(ms2(p.created_at), p.util_pct)) }));
   if (rest.length) {
     const slots = {};
     for (const k of rest) for (const p of by[k]) { const s = Math.round(ms2(p.created_at) / 15000); (slots[s] ||= []).push(p.util_pct); }
@@ -3017,10 +3041,18 @@ async function operatorPost(path, payload, opts = {}) {
   }
   return data;
 }
+function fromSwCache(res) { return res.headers.get('X-PeerSwarm-Cached') === '1'; }
 async function refreshSnapshot() {
   try {
     const r = await fetch('/api/snapshot');
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    if (fromSwCache(r)) {
+      // The network failed and the service worker answered from its cache. What is in memory is at least
+      // as new, so keep it and let the stale banner speak; only use the cached copy when there is nothing.
+      CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
+      if (!SNAP) applySnapshot(await r.json(), { cached: true }); else renderConn();
+      return;
+    }
     applySnapshot(await r.json());
   } catch (e) { console.warn('snapshot refresh failed', e); }
 }
@@ -3046,7 +3078,11 @@ function cancelPending() {
   clearTimeout(PENDING_SEND.timer); PENDING_SEND = null;
   rerenderAsks(); toast('Not sent.');
 }
+const DECIDING = new Map();   // ask id -> answer text while its POST is in flight
 async function doDecision(kind, id, answer) {
+  if (DECIDING.has(id)) return;
+  DECIDING.set(id, kind === 'dismiss' ? 'Dismissed' : answer);
+  rerenderAsks();
   try {
     if (kind === 'dismiss') {
       await operatorPost('/api/operator/dismiss', { id, reason: 'dismissed from mobile inbox' });
@@ -3061,10 +3097,11 @@ async function doDecision(kind, id, answer) {
   } catch (e) {
     if (String(e.message) !== 'missing token') toast(`#${id} was not sent. ${e.message || ''}`, { error: true, action: 'Retry', sticky: true, onAction: () => doDecision(kind, id, answer) });
   }
+  DECIDING.delete(id);
   rerenderAsks();
 }
 function markDigestSeen() {
-  DIGEST_SHOWN_AT = 0;
+  DIGEST_SHOWN_AT = 0; HAS_DIGEST = false;
   if (cap('digest') && cap('read_marks') && SNAP.last_event_id != null && getOperatorToken()) {
     operatorPost('/api/operator/read', { scope: 'digest', up_to_event_id: SNAP.last_event_id }, { quiet: true }).then(refreshSnapshot).catch(() => {});
     if (SNAP.digest) { SNAP.digest.counts = {}; SNAP.digest.summary = null; SNAP.digest.highlights = []; }
@@ -3307,12 +3344,12 @@ function disconnectSse() { if (ES) { ES.close(); ES = null; } clearTimeout(ES_RE
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     flushPending();
-    if (DIGEST_SHOWN_AT && Date.now() - DIGEST_SHOWN_AT > 10000 && UI.tab === 'now') markDigestSeen();
+    if (HAS_DIGEST && DIGEST_SHOWN_AT && Date.now() - DIGEST_SHOWN_AT > 10000 && needsVisible()) markDigestSeen();
     disconnectSse(); sessStop();
   } else {
     connectSse(); refreshSnapshot(); mapVisibilityChanged();
     if (PEER_OPEN && PEER_MODE === 'session') sessTail(PEER_OPEN);
-    if (CHAT_PEER) loadChat(CHAT_PEER);
+    if (CHAT_PEER) loadChat(CHAT_PEER, true);
   }
 });
 window.addEventListener('pagehide', flushPending);
@@ -3366,11 +3403,16 @@ async function bootstrap() {
     caches.match('/api/snapshot').then(r => r && r.json()).then(s => { if (s && !live && !SNAP) applySnapshot(s, { cached: true }); }).catch(() => {});
   }
   try {
-    const [sRes, pRes] = await Promise.all([fetch('/api/snapshot'), fetch('/api/panes')]);
+    const [sRes, pRes] = await Promise.all([fetch('/api/snapshot'), fetch('/api/panes').catch(() => ({ ok: false }))]);
     if (!sRes.ok) throw new Error(`snapshot: HTTP ${sRes.status}`);
     const snap = await sRes.json();
-    live = true; CONN = 'live';
-    applySnapshot(snap);
+    if (fromSwCache(sRes)) {
+      CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
+      if (!SNAP) applySnapshot(snap, { cached: true }); else renderConn();
+    } else {
+      live = true; CONN = 'live';
+      applySnapshot(snap);
+    }
     if (pRes.ok) { PANES = (await pRes.json()).panes || {}; if (UI.tab === 'swarm') renderSwarm(); }
   } catch (e) {
     console.warn('initial load failed', e);
