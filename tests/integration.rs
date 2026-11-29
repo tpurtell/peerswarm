@@ -6458,6 +6458,60 @@ fn test_council_36_review_39_staging_cas_hostname_db_guard_tee_failure_and_sync_
     );
     assert_eq!(jobs::get_job(&conn, staging_id).unwrap().status, "stopped");
 
+    // 1b. Review #41 B2: Two-step `'staging' -> 'dispatching' -> ('running' | CancelRequested | 'failed')`:
+    //     collector MUST leave live `'dispatching'` jobs untouched until SSH acks!
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command,
+             log_path, exit_file, status, notify_master, started_at, last_checked_at,
+             exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested,
+             launcher_pid, launcher_pid_start_ticks, remote_units_dir)
+         VALUES ('dispatch-cas', 'peerswarm-dispatch-cas.service', 'maxq', 'agy', '.', '[]', 'true',
+                 'maxq:/tmp/d.log', 'maxq:/tmp/d.exit',
+                 'staging', 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z',
+                 'remote_direct', NULL, NULL, 0, 0, ?1, ?2, NULL)",
+        rusqlite::params![my_pid, my_ticks],
+    )
+    .unwrap();
+    let disp_id = conn.last_insert_rowid();
+    assert!(jobs::claim_remote_direct_dispatch(
+        &conn,
+        disp_id,
+        "maxq:/tmp/d.log",
+        "maxq:/tmp/d.exit",
+        "/tmp",
+    )
+    .unwrap());
+    assert_eq!(jobs::get_job(&conn, disp_id).unwrap().status, "dispatching");
+    assert_eq!(jobs::refresh_running_jobs(&ws, &conn, true).unwrap(), 0);
+    assert_eq!(jobs::get_job(&conn, disp_id).unwrap().status, "dispatching");
+    // Simulate concurrent cancel during `'dispatching'` -> `complete_remote_direct_dispatch` detects it!
+    conn.execute(
+        "UPDATE jobs SET cancel_requested = 1 WHERE id = ?1",
+        rusqlite::params![disp_id],
+    )
+    .unwrap();
+    assert_eq!(
+        jobs::complete_remote_direct_dispatch(&conn, disp_id).unwrap(),
+        jobs::RemoteDirectComplete::CancelRequested
+    );
+    assert_eq!(jobs::get_job(&conn, disp_id).unwrap().status, "dispatching");
+    // And clear cancel_requested -> clean ack promotes `'dispatching' -> 'running'`, and fail CAS is a no-op once `'running'`.
+    conn.execute(
+        "UPDATE jobs SET cancel_requested = 0 WHERE id = ?1",
+        rusqlite::params![disp_id],
+    )
+    .unwrap();
+    assert_eq!(
+        jobs::complete_remote_direct_dispatch(&conn, disp_id).unwrap(),
+        jobs::RemoteDirectComplete::Running
+    );
+    assert_eq!(jobs::get_job(&conn, disp_id).unwrap().status, "running");
+    assert!(!jobs::fail_remote_direct_dispatch(&conn, disp_id).unwrap());
+    // Mark terminal so it doesn't interfere with later steps
+    conn.execute("UPDATE jobs SET status = 'succeeded' WHERE id = ?1", rusqlite::params![disp_id])
+        .unwrap();
+
     // 2. I4: Raw `db::open_db` refuses on hostname-derived worker identity (`[swarm] coordinator_host`)
     //    even WITHOUT `host.toml`!
     let (_w_tmp, w_root) = setup_worker_capable_repo(Some("definitely-another-coordinator-host"));
@@ -6644,4 +6698,54 @@ fn test_council_36_review_39_staging_cas_hostname_db_guard_tee_failure_and_sync_
     );
     let timed_job = jobs::resolve_job(&lconn, "slow-bundle-timeout").unwrap();
     assert_eq!(timed_job.status, "failed");
+
+    // 4b. Review #41 I6: Local git snapshot inspection (`ls-tree` in `collect_recursive_gitlinks`)
+    //     also obeys the same `PEERSWARM_SYNC_TIMEOUT_SECS` deadline!
+    std::fs::write(
+        &slow_git,
+        format!(
+            "#!/usr/bin/env bash\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"ls-tree\" ]; then sleep 5; fi\ndone\nexec {} \"$@\"\n",
+            tmux::shell_quote(&real_git)
+        ),
+    )
+    .unwrap();
+    let t1 = std::time::Instant::now();
+    let slow_inspect = Command::new(&bin)
+        .env("PATH", &slow_path)
+        .env("PEERSWARM_REMOTE_REPO", &remote_git)
+        .env("PEERSWARM_SYNC_TIMEOUT_SECS", "1")
+        .args([
+            "--root",
+            local_git.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "slow-lstree-timeout",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--workdir",
+            local_git.to_str().unwrap(),
+            "--sync",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    let elapsed_inspect = t1.elapsed();
+    assert!(
+        !slow_inspect.status.success(),
+        "I6: slow local git ls-tree must fail when sync deadline expires"
+    );
+    assert!(
+        elapsed_inspect < std::time::Duration::from_secs(4),
+        "I6: local git ls-tree must be killed promptly at 1s deadline (took {:?})",
+        elapsed_inspect
+    );
+    let err_inspect = String::from_utf8_lossy(&slow_inspect.stderr);
+    assert!(
+        err_inspect.contains("timed out") || err_inspect.contains("deadline"),
+        "expected timeout error from slow ls-tree, got: {err_inspect}"
+    );
 }
