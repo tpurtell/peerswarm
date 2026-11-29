@@ -1,15 +1,23 @@
 use crate::config::{expand_env_value, Workspace};
 use crate::db::{self, append_swarm_log};
 use crate::models::now_iso;
+use crate::sessions;
 use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+const TAIL_READ_MAX_BYTES: i64 = 64 * 1024;
+const ARTIFACT_READ_MAX_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LlmSummary {
@@ -18,17 +26,56 @@ pub struct LlmSummary {
     pub source_hash: String,
     pub short_title: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bullets: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub stale: bool,
     pub model: String,
     pub updated_at: String,
+    pub generated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SummarizerHealth {
+    pub enabled: bool,
+    pub model: String,
+    pub calls_1h: i64,
+    pub backlog: i64,
+    pub last_error_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct PendingSummaryJob {
-    entity_type: String,
-    entity_id: String,
-    source_hash: String,
-    system_prompt: String,
-    user_prompt: String,
+pub struct ParsedLlmSummary {
+    pub short_title: String,
+    pub summary: String,
+    pub bullets: Vec<String>,
+    pub tags: Vec<String>,
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingSummaryJob {
+    pub priority: u8,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub source_hash: String,
+    pub source_label: String,
+    pub system_prompt: String,
+    pub user_prompt: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum SummaryLookupOutcome {
+    Ready(LlmSummary),
+    Pending { kind: String, id: String },
+    Disabled { kind: String, id: String },
+    NotFound(String),
+    BadRequest(String),
 }
 
 pub fn content_hash(input: &str) -> String {
@@ -82,16 +129,101 @@ pub fn upsert_summary(
     summary: &str,
     model: &str,
 ) -> Result<()> {
-    let clean_title = clean_field(short_title, 56);
-    let clean_summary = clean_field(summary, 220);
+    upsert_summary_v2(
+        conn,
+        entity_type,
+        entity_id,
+        source_hash,
+        short_title,
+        summary,
+        None,
+        None,
+        false,
+        model,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_summary_v2(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    source_hash: &str,
+    short_title: &str,
+    summary: &str,
+    next: Option<&str>,
+    source: Option<&str>,
+    stale: bool,
+    model: &str,
+) -> Result<()> {
+    upsert_summary_full(
+        conn,
+        entity_type,
+        entity_id,
+        source_hash,
+        short_title,
+        summary,
+        &[],
+        &[],
+        next,
+        source,
+        stale,
+        model,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_summary_full(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    source_hash: &str,
+    short_title: &str,
+    summary: &str,
+    bullets: &[String],
+    tags: &[String],
+    next: Option<&str>,
+    source: Option<&str>,
+    stale: bool,
+    model: &str,
+) -> Result<()> {
+    let clean_title = clean_field(short_title, 64);
+    let clean_summary = clean_field(summary, 240);
+    let clean_bullets: Vec<String> = bullets
+        .iter()
+        .map(|b| clean_field(b, 160))
+        .filter(|b| !b.is_empty())
+        .take(5)
+        .collect();
+    let bullets_json = if clean_bullets.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&clean_bullets)?)
+    };
+    let clean_tags = normalize_tags(tags);
+    let tags_json = if clean_tags.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&clean_tags)?)
+    };
+    let clean_next = next.map(|s| clean_field(s, 100)).filter(|s| !s.is_empty());
+    let clean_source = source
+        .map(|s| clean_field(s, 60))
+        .filter(|s| !s.is_empty());
+    let now = now_iso();
     conn.execute(
         "INSERT INTO llm_summaries
-            (entity_type, entity_id, source_hash, short_title, summary, model, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            (entity_type, entity_id, source_hash, short_title, summary, bullets_json, tags_json, next, source, stale, model, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(entity_type, entity_id) DO UPDATE SET
            source_hash = excluded.source_hash,
            short_title = excluded.short_title,
            summary = excluded.summary,
+           bullets_json = excluded.bullets_json,
+           tags_json = excluded.tags_json,
+           next = excluded.next,
+           source = excluded.source,
+           stale = excluded.stale,
            model = excluded.model,
            updated_at = excluded.updated_at",
         params![
@@ -100,11 +232,105 @@ pub fn upsert_summary(
             source_hash,
             clean_title,
             clean_summary,
+            bullets_json,
+            tags_json,
+            clean_next,
+            clean_source,
+            if stale { 1 } else { 0 },
             model,
-            now_iso()
+            now
         ],
     )?;
+    let _ = conn.execute(
+        "DELETE FROM summary_requests WHERE entity_type = ?1 AND entity_id = ?2",
+        params![entity_type, entity_id],
+    );
     Ok(())
+}
+
+fn normalize_tags(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in raw {
+        let cleaned: String = t
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else if c.is_whitespace() {
+                    '-'
+                } else {
+                    '\0'
+                }
+            })
+            .filter(|&c| c != '\0')
+            .take(32)
+            .collect();
+        let trimmed = cleaned.trim_matches('-').to_string();
+        if !trimmed.is_empty() && !out.contains(&trimmed) {
+            out.push(trimmed);
+            if out.len() >= 5 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn enqueue_summary_request(conn: &Connection, entity_type: &str, entity_id: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO summary_requests (entity_type, entity_id, priority, requested_at)
+         VALUES (?1, ?2, 0, ?3)
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+           priority = 0,
+           requested_at = excluded.requested_at",
+        params![entity_type, entity_id, now_iso()],
+    )?;
+    Ok(())
+}
+
+pub fn mark_summary_stale(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    stale: bool,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE llm_summaries SET stale = ?1 WHERE entity_type = ?2 AND entity_id = ?3",
+        params![if stale { 1 } else { 0 }, entity_type, entity_id],
+    )?;
+    Ok(())
+}
+
+fn map_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LlmSummary> {
+    let bullets_raw: Option<String> = r.get(5)?;
+    let bullets: Vec<String> = bullets_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let tags_raw: Option<String> = r.get(6)?;
+    let tags: Vec<String> = tags_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let stale_i: i64 = r.get(9)?;
+    let updated_at: String = r.get(11)?;
+    Ok(LlmSummary {
+        entity_type: r.get(0)?,
+        entity_id: r.get(1)?,
+        source_hash: r.get(2)?,
+        short_title: r.get(3)?,
+        summary: r.get(4)?,
+        bullets,
+        tags,
+        next: r.get(7)?,
+        source: r.get(8)?,
+        stale: stale_i != 0,
+        model: r.get(10)?,
+        generated_at: updated_at.clone(),
+        updated_at,
+    })
 }
 
 pub fn get_summary(
@@ -113,20 +339,11 @@ pub fn get_summary(
     entity_id: &str,
 ) -> Result<Option<LlmSummary>> {
     conn.query_row(
-        "SELECT entity_type, entity_id, source_hash, short_title, summary, model, updated_at
+        "SELECT entity_type, entity_id, source_hash, short_title, summary,
+                bullets_json, tags_json, next, source, COALESCE(stale, 0), model, updated_at
          FROM llm_summaries WHERE entity_type = ?1 AND entity_id = ?2",
         params![entity_type, entity_id],
-        |r| {
-            Ok(LlmSummary {
-                entity_type: r.get(0)?,
-                entity_id: r.get(1)?,
-                source_hash: r.get(2)?,
-                short_title: r.get(3)?,
-                summary: r.get(4)?,
-                model: r.get(5)?,
-                updated_at: r.get(6)?,
-            })
-        },
+        map_summary_row,
     )
     .optional()
     .map_err(Into::into)
@@ -135,20 +352,11 @@ pub fn get_summary(
 /// Load all cached summaries grouped by `entity_type -> entity_id` for O(1) dashboard & CLI lookup.
 pub fn load_summary_map(conn: &Connection) -> Result<BTreeMap<String, BTreeMap<String, LlmSummary>>> {
     let mut stmt = conn.prepare(
-        "SELECT entity_type, entity_id, source_hash, short_title, summary, model, updated_at
+        "SELECT entity_type, entity_id, source_hash, short_title, summary,
+                bullets_json, tags_json, next, source, COALESCE(stale, 0), model, updated_at
          FROM llm_summaries",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(LlmSummary {
-            entity_type: r.get(0)?,
-            entity_id: r.get(1)?,
-            source_hash: r.get(2)?,
-            short_title: r.get(3)?,
-            summary: r.get(4)?,
-            model: r.get(5)?,
-            updated_at: r.get(6)?,
-        })
-    })?;
+    let rows = stmt.query_map([], map_summary_row)?;
     let mut map: BTreeMap<String, BTreeMap<String, LlmSummary>> = BTreeMap::new();
     for r in rows {
         let s = r?;
@@ -157,6 +365,57 @@ pub fn load_summary_map(conn: &Connection) -> Result<BTreeMap<String, BTreeMap<S
             .insert(s.entity_id.clone(), s);
     }
     Ok(map)
+}
+
+pub fn record_summarizer_call(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    ok: bool,
+) -> Result<()> {
+    let now = now_iso();
+    conn.execute(
+        "INSERT INTO summarizer_calls (entity_type, entity_id, ok, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![entity_type, entity_id, if ok { 1 } else { 0 }, now],
+    )?;
+    if !ok {
+        let _ = db::set_meta(conn, "summarizer_last_error_at", &now);
+    }
+    let cutoff = (Utc::now() - ChronoDuration::hours(24))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let _ = conn.execute(
+        "DELETE FROM summarizer_calls WHERE created_at < ?1",
+        params![cutoff],
+    );
+    Ok(())
+}
+
+pub fn calls_in_last_secs(conn: &Connection, secs: i64) -> i64 {
+    let since = (Utc::now() - ChronoDuration::seconds(secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.query_row(
+        "SELECT COUNT(*) FROM summarizer_calls WHERE created_at >= ?1",
+        params![since],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+pub fn summarizer_health(ws: &Workspace, conn: &Connection) -> SummarizerHealth {
+    let enabled = resolve_api_key(ws).is_some();
+    let calls_1h = calls_in_last_secs(conn, 3600);
+    let backlog = db::get_meta(conn, "summarizer_backlog")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let last_error_at = db::get_meta(conn, "summarizer_last_error_at").filter(|s| !s.is_empty());
+    SummarizerHealth {
+        enabled,
+        model: ws.config.summarizer.model.clone(),
+        calls_1h,
+        backlog,
+        last_error_at,
+    }
 }
 
 fn clean_field(raw: &str, max_chars: usize) -> String {
@@ -183,6 +442,12 @@ fn truncate_input(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn age_secs(iso_ts: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(iso_ts)
+        .ok()
+        .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds().max(0))
+}
+
 /// Call DeepSeek / OpenAI-compatible chat completions endpoint with thinking disabled + JSON mode.
 pub fn call_fast_llm(
     api_base: &str,
@@ -190,7 +455,7 @@ pub fn call_fast_llm(
     api_key: &str,
     system_prompt: &str,
     user_prompt: &str,
-) -> Result<(String, String)> {
+) -> Result<ParsedLlmSummary> {
     let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
     let mut payload = serde_json::json!({
         "model": model,
@@ -199,7 +464,7 @@ pub fn call_fast_llm(
             { "role": "user", "content": user_prompt }
         ],
         "response_format": { "type": "json_object" },
-        "max_tokens": 180,
+        "max_tokens": 360,
         "temperature": 0.1
     });
     if api_base.contains("deepseek.com") || model.contains("deepseek") {
@@ -217,13 +482,31 @@ pub fn call_fast_llm(
         .set("Authorization", &format!("Bearer {api_key}"))
         .set("Content-Type", "application/json")
         .send_string(&payload.to_string())
-        .with_context(|| format!("LLM summarizer request failed ({url})"))?;
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "LLM summarizer request failed ({url}): {}",
+                sanitize_err(&e.to_string(), api_key)
+            )
+        })?;
 
     let body = resp.into_string()?;
-    parse_llm_json_response(&body)
+    parse_llm_json_response_v2(&body)
+}
+
+fn sanitize_err(err: &str, api_key: &str) -> String {
+    if api_key.is_empty() {
+        err.to_string()
+    } else {
+        err.replace(api_key, "[REDACTED]")
+    }
 }
 
 pub fn parse_llm_json_response(raw_http_body: &str) -> Result<(String, String)> {
+    let parsed = parse_llm_json_response_v2(raw_http_body)?;
+    Ok((parsed.short_title, parsed.summary))
+}
+
+pub fn parse_llm_json_response_v2(raw_http_body: &str) -> Result<ParsedLlmSummary> {
     let outer: serde_json::Value =
         serde_json::from_str(raw_http_body).context("invalid LLM HTTP JSON")?;
     let content = outer
@@ -258,85 +541,383 @@ pub fn parse_llm_json_response(raw_http_body: &str) -> Result<(String, String)> 
         .and_then(|x| x.as_str())
         .map(str::trim)
         .unwrap_or("");
-    Ok((short_title.to_string(), summary.to_string()))
+    let bullets: Vec<String> = parsed
+        .get("bullets")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(5)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let raw_tags: Vec<String> = parsed
+        .get("tags")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let tags = normalize_tags(&raw_tags);
+    let next = parsed
+        .get("next")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(ParsedLlmSummary {
+        short_title: short_title.to_string(),
+        summary: summary.to_string(),
+        bullets,
+        tags,
+        next,
+    })
 }
 
 const SYS_ENTITY_PROMPT: &str = r#"You condense developer swarm telemetry into crisp UI labels for a mobile dashboard.
-Return ONLY valid JSON: {"short_title":"...","summary":"..."}
+Return ONLY valid JSON: {"short_title":"...","summary":"...","tags":["..."],"next":"..."}
 Rules:
 - short_title: 2-6 plain words (<= 44 chars), scannable, preserves key codes like F1/E2/M0/#2942 if central, drops prompt boilerplate like "You are a...".
-- summary: 1 crisp plain-English sentence (<= 140 chars) describing the concrete goal, progress, or verdict. No markdown fences or filler."#;
+- summary: 1 crisp plain-English sentence (<= 160 chars) describing what it is, where it stands, or the verdict. No markdown fences or filler.
+- tags: 3 to 5 short lowercase topical keywords (e.g. ["kv-cache","mla","hy4","smem"]).
+- next: optional short next step (<= 90 chars) when there is a concrete next action; omit or empty string if done/none."#;
+
+const SYS_REVIEW_PROMPT: &str = r#"You distill a code/design review report into a plain-English mobile summary card.
+Return ONLY valid JSON: {"short_title":"...","summary":"...","bullets":["...","...","..."],"tags":["..."],"next":"..."}
+Rules:
+- short_title: 3-6 words (<= 48 chars), e.g. "Changes requested: 3 security blockers".
+- summary: 1 crisp plain-English sentence (<= 180 chars) stating the verdict and core risk/outcome.
+- bullets: 3 to 5 concise plain-English bullets (<= 130 chars each) distilling the key [BLOCKER], [IMPORTANT], and notable [NIT] findings so an operator can grasp the review without reading raw diffs.
+- tags: 3 to 5 short lowercase topical keywords (e.g. ["auth","cors","fts5","redaction"]).
+- next: 1 short concrete next action (<= 90 chars)."#;
+
+const SYS_ARTIFACT_PROMPT: &str = r#"You distill an engineering report, RFC, benchmark note, or brief into a plain-English mobile summary card.
+Return ONLY valid JSON: {"short_title":"...","summary":"...","bullets":["...","...","..."],"tags":["..."],"next":"..."}
+Rules:
+- short_title: 3-6 words (<= 48 chars) naming the document's main topic/outcome.
+- summary: 1 crisp plain-English sentence (<= 180 chars) giving the bottom line.
+- bullets: 3 to 5 concise plain-English bullets (<= 130 chars each) capturing the key findings, numbers, decisions, or risks.
+- tags: 3 to 5 short lowercase topical keywords (e.g. ["kv-cache","mla","hy4","smem"]).
+- next: optional short next step (<= 90 chars) if an action is implied; omit if informational."#;
 
 const SYS_PULSE_PROMPT: &str = r#"You write a live executive Mission Control pulse for a multi-agent engineering cluster.
-Return ONLY valid JSON: {"short_title":"...","summary":"..."}
+Return ONLY valid JSON: {"short_title":"...","summary":"...","next":"..."}
 Rules:
 - short_title: 3-6 words headline (<= 44 chars), e.g. "F1 Gate & ERNIE RFC Active" or "GPUs Saturated on M0/BF16".
-- summary: 1-2 crisp sentences (<= 200 chars) summarizing what the coordinators, active jobs, and GPUs are accomplishing right now in plain English."#;
+- summary: 1-2 crisp sentences (<= 200 chars) summarizing what the coordinators, active jobs, and GPUs are accomplishing right now in plain English.
+- next: optional concise next milestone or blocker (<= 90 chars)."#;
 
-fn collect_pending_jobs(
+const SYS_DIGEST_PROMPT: &str = r#"You write a concise "since you last looked" operator digest for a multi-agent engineering swarm.
+Return ONLY valid JSON: {"short_title":"...","summary":"..."}
+Rules:
+- short_title: 3-6 words headline (<= 48 chars), e.g. "F1 landed; duel round 1 running".
+- summary: 1-2 crisp sentences (<= 210 chars) highlighting landings, failures, and whether any decision awaits the operator."#;
+
+/// Bounded tail reader using `SeekFrom::End` (`I1`): never reads multi-GB logs into memory!
+fn read_tail_lines(path: &Path, max_lines: usize, max_chars: usize) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let start_pos = if len > TAIL_READ_MAX_BYTES as u64 {
+        len - TAIL_READ_MAX_BYTES as u64
+    } else {
+        0
+    };
+    f.seek(SeekFrom::Start(start_pos)).ok()?;
+    let mut buf = Vec::with_capacity((len - start_pos).min(TAIL_READ_MAX_BYTES as u64) as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let raw = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if start_pos > 0 && lines.len() > 1 {
+        lines.remove(0); // drop potentially split first line
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let start = lines.len().saturating_sub(max_lines);
+    let joined = lines[start..].join("\n");
+    Some(truncate_input(&joined, max_chars))
+}
+
+fn read_bounded_head(path: &Path, max_bytes: usize, max_chars: usize) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let raw = String::from_utf8_lossy(&buf);
+    Some(truncate_input(&raw, max_chars))
+}
+
+fn read_report_head(ws: &Workspace, rel_or_abs: &str, max_chars: usize) -> Option<String> {
+    let p = Path::new(rel_or_abs);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else if rel_or_abs.starts_with("data/") {
+        ws.work_dir.join(rel_or_abs)
+    } else {
+        ws.data_dir.join(rel_or_abs)
+    };
+    read_bounded_head(&candidate, ARTIFACT_READ_MAX_BYTES, max_chars)
+}
+
+/// Safely resolve an artifact path strictly under `ws.data_dir` (blocks `..`, leading `/`, and symlinks outside `data_dir`).
+pub fn resolve_safe_artifact_path(ws: &Workspace, rel: &str) -> Option<PathBuf> {
+    let clean = rel.trim();
+    if clean.is_empty() || clean.contains("..") || clean.starts_with('/') {
+        return None;
+    }
+    let candidate = if clean.starts_with("data/") {
+        ws.work_dir.join(clean)
+    } else {
+        ws.data_dir.join(clean)
+    };
+    let base = ws.data_dir.canonicalize().ok()?;
+    let resolved = candidate.canonicalize().ok()?;
+    if resolved.starts_with(&base) && resolved.is_file() {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
+fn build_artifact_job(ws: &Workspace, rel: &str) -> Option<PendingSummaryJob> {
+    let resolved = resolve_safe_artifact_path(ws, rel)?;
+    let raw = read_bounded_head(&resolved, ARTIFACT_READ_MAX_BYTES, 4_000)?;
+    let redacted = sessions::redact_secrets_for_workspace(ws, &raw);
+    let h = content_hash(&format!("artifact|{rel}|{redacted}"));
+    Some(PendingSummaryJob {
+        priority: 0,
+        entity_type: "artifact".into(),
+        entity_id: rel.to_string(),
+        source_hash: h,
+        source_label: "artifact document".into(),
+        system_prompt: SYS_ARTIFACT_PROMPT.into(),
+        user_prompt: format!(
+            "Summarize this engineering artifact for a mobile card:\nPath: {rel}\nContent:\n{redacted}"
+        ),
+    })
+}
+
+/// Handle `GET /api/summary?kind=<kind>&id=<id>` (Batch 1 lazy artifact & rich review summaries).
+pub fn lookup_or_request_summary(
+    ws: &Workspace,
     conn: &Connection,
-    existing: &BTreeMap<String, BTreeMap<String, LlmSummary>>,
-    limit: usize,
-    include_pulse: bool,
-) -> Result<Vec<PendingSummaryJob>> {
-    let mut jobs = Vec::new();
-    let is_fresh = |et: &str, eid: &str, h: &str| -> bool {
-        existing
-            .get(et)
-            .and_then(|m| m.get(eid))
-            .map(|s| s.source_hash == h)
-            .unwrap_or(false)
+    kind: &str,
+    id: &str,
+) -> Result<SummaryLookupOutcome> {
+    let kind_clean = kind.trim();
+    let id_clean = id.trim();
+    if id_clean.is_empty() {
+        return Ok(SummaryLookupOutcome::BadRequest("missing ?id= parameter".into()));
+    }
+    if !matches!(
+        kind_clean,
+        "item" | "peer" | "job" | "review" | "thread" | "artifact"
+    ) {
+        return Ok(SummaryLookupOutcome::BadRequest(format!(
+            "unsupported summary kind '{kind_clean}' (expected item|peer|job|review|thread|artifact)"
+        )));
+    }
+
+    // Validate that the requested entity actually exists (return 404 on unknown or out-of-tree paths!)
+    let current_hash: Option<String> = match kind_clean {
+        "artifact" => {
+            let Some(job) = build_artifact_job(ws, id_clean) else {
+                return Ok(SummaryLookupOutcome::NotFound(format!(
+                    "artifact '{id_clean}' not found"
+                )));
+            };
+            Some(job.source_hash)
+        }
+        "peer" => {
+            if !ws.config.peers.contains_key(id_clean) {
+                return Ok(SummaryLookupOutcome::NotFound(format!(
+                    "peer '{id_clean}' not found"
+                )));
+            }
+            None
+        }
+        "item" => {
+            let Ok(iid) = id_clean.parse::<i64>() else {
+                return Ok(SummaryLookupOutcome::BadRequest("invalid integer item id".into()));
+            };
+            let exists: i64 = conn
+                .query_row("SELECT COUNT(*) FROM items WHERE id = ?1", params![iid], |r| r.get(0))
+                .unwrap_or(0);
+            if exists == 0 {
+                return Ok(SummaryLookupOutcome::NotFound(format!("item #{iid} not found")));
+            }
+            None
+        }
+        "job" => {
+            let Ok(jid) = id_clean.parse::<i64>() else {
+                return Ok(SummaryLookupOutcome::BadRequest("invalid integer job id".into()));
+            };
+            let exists: i64 = conn
+                .query_row("SELECT COUNT(*) FROM jobs WHERE id = ?1", params![jid], |r| r.get(0))
+                .unwrap_or(0);
+            if exists == 0 {
+                return Ok(SummaryLookupOutcome::NotFound(format!("job #{jid} not found")));
+            }
+            None
+        }
+        "review" => {
+            let Ok(rid) = id_clean.parse::<i64>() else {
+                return Ok(SummaryLookupOutcome::BadRequest("invalid integer review id".into()));
+            };
+            let exists: i64 = conn
+                .query_row("SELECT COUNT(*) FROM reviews WHERE id = ?1", params![rid], |r| r.get(0))
+                .unwrap_or(0);
+            if exists == 0 {
+                return Ok(SummaryLookupOutcome::NotFound(format!("review #{rid} not found")));
+            }
+            None
+        }
+        "thread" => {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE thread_id = ?1",
+                    params![id_clean],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if exists == 0 {
+                return Ok(SummaryLookupOutcome::NotFound(format!(
+                    "thread '{id_clean}' not found"
+                )));
+            }
+            None
+        }
+        _ => unreachable!(),
     };
 
-    // 1. Subagents (running first, then newest completed — fixes raw prompt snippets & slug names)
+    if let Some(existing) = get_summary(conn, kind_clean, id_clean)? {
+        let hash_matches = current_hash
+            .as_deref()
+            .map(|h| existing.source_hash == h)
+            .unwrap_or(!existing.stale);
+        if hash_matches {
+            return Ok(SummaryLookupOutcome::Ready(existing));
+        }
+        let _ = mark_summary_stale(conn, kind_clean, id_clean, true);
+    }
+
+    if resolve_api_key(ws).is_some() {
+        enqueue_summary_request(conn, kind_clean, id_clean)?;
+        Ok(SummaryLookupOutcome::Pending {
+            kind: kind_clean.to_string(),
+            id: id_clean.to_string(),
+        })
+    } else {
+        Ok(SummaryLookupOutcome::Disabled {
+            kind: kind_clean.to_string(),
+            id: id_clean.to_string(),
+        })
+    }
+}
+
+/// Collect ALL pending summarization jobs across all entity types, ordered by priority:
+///   0: explicit on-demand `summary_requests` (artifacts/reviews), open asks & failed/stopped jobs
+///   1: peers
+///   2: reviews, merges, enriched items, subagents, running/succeeded jobs, chat, threads, mail, pulse, digest
+/// ALL inputs are redacted with `sessions::redact_secrets_for_workspace` (`I1`) before hashing or sending!
+pub fn collect_all_pending_jobs(
+    ws: &Workspace,
+    conn: &Connection,
+    existing: &BTreeMap<String, BTreeMap<String, LlmSummary>>,
+    include_pulse: bool,
+) -> Result<Vec<PendingSummaryJob>> {
+    let literals = sessions::collect_known_secret_literals(ws);
+    let redact = |s: &str| sessions::redact_secrets_with_literals(s, &literals);
+
+    let mut jobs = Vec::new();
+    let get_existing = |et: &str, eid: &str| -> Option<&LlmSummary> {
+        existing.get(et).and_then(|m| m.get(eid))
+    };
+
+    let mut maybe_enqueue = |priority: u8,
+                             et: &str,
+                             eid: String,
+                             h: String,
+                             source_label: String,
+                             system_prompt: &str,
+                             user_prompt: String,
+                             min_interval_secs: Option<i64>| {
+        if let Some(prev) = get_existing(et, &eid) {
+            if prev.source_hash == h {
+                if prev.stale {
+                    let _ = mark_summary_stale(conn, et, &eid, false);
+                }
+                return;
+            }
+            if !prev.stale {
+                let _ = mark_summary_stale(conn, et, &eid, true);
+            }
+            if let Some(min_s) = min_interval_secs {
+                if let Some(age) = age_secs(&prev.updated_at) {
+                    if age < min_s {
+                        return;
+                    }
+                }
+            }
+        }
+        jobs.push(PendingSummaryJob {
+            priority,
+            entity_type: et.to_string(),
+            entity_id: eid,
+            source_hash: h,
+            source_label,
+            system_prompt: system_prompt.to_string(),
+            user_prompt,
+        });
+    };
+
+    // --- Priority 0a: On-demand lazy summary_requests (e.g. `artifact` from GET /api/summary) ---
     {
         let mut stmt = conn.prepare(
-            "SELECT id, peer_id, role, name, brief, status
-             FROM subagents
-             ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, last_seen_at DESC
-             LIMIT 25",
+            "SELECT entity_type, entity_id FROM summary_requests ORDER BY priority ASC, requested_at ASC LIMIT 20",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?;
-        for r in rows.flatten() {
-            if jobs.len() >= limit {
-                break;
-            }
-            let (id, peer, role, name, brief, status) = r;
-            let src = format!(
-                "subagent|{}|{}|{}|{}|{}",
-                peer,
-                status,
-                name,
-                role,
-                truncate_input(&brief, 1100)
-            );
-            let h = content_hash(&src);
-            if !is_fresh("subagent", &id, &h) {
-                jobs.push(PendingSummaryJob {
-                    entity_type: "subagent".into(),
-                    entity_id: id,
-                    source_hash: h,
-                    system_prompt: SYS_ENTITY_PROMPT.into(),
-                    user_prompt: format!(
-                        "Condense this subagent for a small orbiting satellite badge & card:\nPeer: {peer} | Role: {role} | Status: {status}\nRaw name: {name}\nBrief/Update:\n{}",
-                        truncate_input(&brief, 1100)
-                    ),
-                });
+        let reqs: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .flatten()
+            .collect();
+        for (et, eid) in reqs {
+            if et == "artifact" {
+                if let Some(job) = build_artifact_job(ws, &eid) {
+                    maybe_enqueue(
+                        0,
+                        "artifact",
+                        job.entity_id,
+                        job.source_hash,
+                        job.source_label,
+                        &job.system_prompt,
+                        job.user_prompt,
+                        None,
+                    );
+                } else {
+                    let _ = conn.execute(
+                        "DELETE FROM summary_requests WHERE entity_type = 'artifact' AND entity_id = ?1",
+                        params![eid],
+                    );
+                }
             }
         }
     }
 
-    // 2. Open Operator Asks
-    if jobs.len() < limit {
+    // --- Priority 0b: Operator Asks (open first) ---
+    {
         let mut stmt = conn.prepare(
             "SELECT id, from_peer, priority, subject, body, COALESCE(recommendation, ''), status
              FROM operator_asks
@@ -355,32 +936,323 @@ fn collect_pending_jobs(
             ))
         })?;
         for r in rows.flatten() {
-            if jobs.len() >= limit {
-                break;
-            }
             let (id, from, prio, subj, body, rec, status) = r;
             let eid = id.to_string();
-            let src = format!("ask|{from}|{status}|{subj}|{}|{rec}", truncate_input(&body, 700));
+            let red_subj = redact(&subj);
+            let red_body = redact(&truncate_input(&body, 700));
+            let red_rec = redact(&rec);
+            let src = format!("ask|{from}|{status}|{red_subj}|{red_body}|{red_rec}");
             let h = content_hash(&src);
-            if !is_fresh("ask", &eid, &h) {
-                jobs.push(PendingSummaryJob {
-                    entity_type: "ask".into(),
-                    entity_id: eid,
-                    source_hash: h,
-                    system_prompt: SYS_ENTITY_PROMPT.into(),
-                    user_prompt: format!(
-                        "Condense this operator decision request:\nFrom: {from} | Priority: {prio}\nSubject: {subj}\nRecommendation: {rec}\nDetails: {}",
-                        truncate_input(&body, 700)
-                    ),
-                });
-            }
+            let q_prio = if status == "open" { 0 } else { 2 };
+            maybe_enqueue(
+                q_prio,
+                "ask",
+                eid,
+                h,
+                "operator ask".into(),
+                SYS_ENTITY_PROMPT,
+                format!(
+                    "Condense this operator decision request:\nFrom: {from} | Priority: {prio} | Status: {status}\nSubject: {red_subj}\nRecommendation: {red_rec}\nDetails: {red_body}"
+                ),
+                None,
+            );
         }
     }
 
-    // 3. Open & in-progress Work Items
-    if jobs.len() < limit {
+    // --- Priority 0c & 2: Jobs (failed/stopped -> P0; running >10m -> P2 every 5m; succeeded -> P3) ---
+    {
         let mut stmt = conn.prepare(
-            "SELECT id, kind, priority, status, title, body
+            "SELECT id, name, command, status, exit_code, log_path, started_at, COALESCE(peer_id, '')
+             FROM jobs
+             ORDER BY CASE status WHEN 'failed' THEN 0 WHEN 'stopped' THEN 1 WHEN 'running' THEN 2 ELSE 3 END, id DESC
+             LIMIT 25",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        })?;
+        for r in rows.flatten() {
+            let (id, name, cmd, status, exit_code, log_path, started_at, peer_id) = r;
+            let eid = id.to_string();
+            let (q_prio, min_interval) = match status.as_str() {
+                "failed" | "stopped" => (0u8, None),
+                "running" => {
+                    if age_secs(&started_at).unwrap_or(0) < 600 {
+                        continue;
+                    }
+                    (2u8, Some(300))
+                }
+                "succeeded" => (3u8, None),
+                _ => continue,
+            };
+            let log_tail = if !log_path.is_empty() {
+                read_tail_lines(Path::new(&log_path), 60, 2000).map(|s| redact(&s))
+            } else {
+                None
+            };
+            let source_label = if log_tail.is_some() {
+                if exit_code.is_some() {
+                    "log tail, 60 lines + exit code".to_string()
+                } else {
+                    "log tail, 60 lines".to_string()
+                }
+            } else {
+                "job command + status".to_string()
+            };
+            let red_cmd = redact(&truncate_input(&cmd, 300));
+            let tail_str = log_tail.unwrap_or_default();
+            let src = format!("job|{name}|{status}|{:?}|{red_cmd}|{tail_str}", exit_code);
+            let h = content_hash(&src);
+            maybe_enqueue(
+                q_prio,
+                "job",
+                eid,
+                h,
+                source_label,
+                SYS_ENTITY_PROMPT,
+                format!(
+                    "Summarize this durable job:\nJob #{id} '{name}' | Peer: {peer_id} | Status: {status} | Exit: {:?}\nCommand: {red_cmd}\nLog tail:\n{tail_str}",
+                    exit_code
+                ),
+                min_interval,
+            );
+        }
+    }
+
+    // --- Priority 1: Peers (pane tail + last 5 mails + active item + running subagents & jobs; >= 120s) ---
+    for peer_id in ws.config.peers.keys() {
+        let pane_plain: String = conn
+            .query_row(
+                "SELECT plain_content FROM pane_snapshots WHERE peer_id = ?1",
+                params![peer_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let pane_tail: String = {
+            let lines: Vec<&str> = pane_plain
+                .lines()
+                .map(str::trim_end)
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            let start = lines.len().saturating_sub(60);
+            redact(&truncate_input(&lines[start..].join("\n"), 1800))
+        };
+        let active_item_title: String = conn
+            .query_row(
+                "SELECT i.title FROM peers p JOIN items i ON p.active_item_id = i.id WHERE p.id = ?1",
+                params![peer_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let mut recent_mails = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT from_peer, to_peer, kind, subject FROM messages
+             WHERE from_peer = ?1 OR to_peer = ?1 ORDER BY id DESC LIMIT 5",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![peer_id], |r| {
+                Ok(format!(
+                    "{}->{}: [{}] {}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    redact(&r.get::<_, String>(3)?)
+                ))
+            }) {
+                recent_mails.extend(rows.flatten());
+            }
+        }
+        let mut running_subs = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT name, role FROM subagents WHERE peer_id = ?1 AND status = 'running' LIMIT 8",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![peer_id], |r| {
+                Ok(format!("{} ({})", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                running_subs.extend(rows.flatten());
+            }
+        }
+        let mut running_jobs = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT name, host FROM jobs WHERE peer_id = ?1 AND status = 'running' LIMIT 8",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![peer_id], |r| {
+                Ok(format!("{}@{}", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                running_jobs.extend(rows.flatten());
+            }
+        }
+        if pane_tail.is_empty()
+            && recent_mails.is_empty()
+            && active_item_title.is_empty()
+            && running_subs.is_empty()
+            && running_jobs.is_empty()
+        {
+            continue;
+        }
+        let src = format!(
+            "peer|{peer_id}|item:{active_item_title}|subs:{}|jobs:{}|mail:{}|pane:{}",
+            running_subs.join(","),
+            running_jobs.join(","),
+            recent_mails.join(";"),
+            pane_tail
+        );
+        let h = content_hash(&src);
+        maybe_enqueue(
+            1,
+            "peer",
+            peer_id.clone(),
+            h,
+            "pane tail, 60 lines + active work".into(),
+            SYS_ENTITY_PROMPT,
+            format!(
+                "Summarize what coordinator '{peer_id}' is doing right now:\nActive item: {active_item_title}\nRunning subagents: {}\nRunning jobs: {}\nRecent mail:\n{}\nPane tail:\n{}",
+                running_subs.join(", "),
+                running_jobs.join(", "),
+                recent_mails.join("\n"),
+                pane_tail
+            ),
+            Some(120),
+        );
+    }
+
+    // --- Priority 2: Reviews (rich prompt with 3-5 bullets + redacted report excerpt) ---
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, status, round, blockers_count, important_count, nits_count,
+                    summary, COALESCE(report_path, ''), author_peer, reviewer_peer
+             FROM reviews
+             ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END, id DESC
+             LIMIT 20",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, String>(10)?,
+            ))
+        })?;
+        for r in rows.flatten() {
+            let (id, kind, status, round, b, i_cnt, n, summary, report_path, author, reviewer) = r;
+            let report_head = if !report_path.is_empty() {
+                read_report_head(ws, &report_path, 3000)
+                    .map(|s| redact(&s))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let red_summary = redact(&truncate_input(&summary, 500));
+            let src = format!(
+                "review|{id}|{kind}|{status}|r{round}|B{b}I{i_cnt}N{n}|{red_summary}|{report_head}"
+            );
+            let h = content_hash(&src);
+            let source_label = if !report_head.is_empty() {
+                "review verdict + report".into()
+            } else {
+                "review status + counts".into()
+            };
+            let is_requested: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM summary_requests WHERE entity_type = 'review' AND entity_id = ?1",
+                    params![id.to_string()],
+                    |rr| rr.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
+            maybe_enqueue(
+                if is_requested { 0 } else { 2 },
+                "review",
+                id.to_string(),
+                h,
+                source_label,
+                SYS_REVIEW_PROMPT,
+                format!(
+                    "Summarize review #{id} ({kind}, {author} -> {reviewer}):\nStatus: {status} | Round: {round} | B={b} I={i_cnt} N={n}\nSummary: {red_summary}\nReport excerpt:\n{report_head}"
+                ),
+                None,
+            );
+        }
+    }
+
+    // --- Priority 2: Merges ---
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, branch, status, submitted_by, COALESCE(claimed_by, ''), summary, COALESCE(note, '')
+             FROM merges
+             ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 WHEN 'claimed' THEN 2 ELSE 3 END, id DESC
+             LIMIT 20",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        for r in rows.flatten() {
+            let (id, branch, status, submitted_by, claimed_by, summary, note) = r;
+            let mut verdicts = Vec::new();
+            if let Ok(mut rv_stmt) = conn.prepare(
+                "SELECT reviewer_peer, status, blockers_count, important_count FROM reviews WHERE merge_id = ?1 ORDER BY id DESC LIMIT 4",
+            ) {
+                if let Ok(rv_rows) = rv_stmt.query_map(params![id], |rr| {
+                    Ok(format!(
+                        "{}:{} (B={} I={})",
+                        rr.get::<_, String>(0)?,
+                        rr.get::<_, String>(1)?,
+                        rr.get::<_, i64>(2)?,
+                        rr.get::<_, i64>(3)?
+                    ))
+                }) {
+                    verdicts.extend(rv_rows.flatten());
+                }
+            }
+            let red_sum = redact(&truncate_input(&summary, 400));
+            let red_note = redact(&truncate_input(&note, 300));
+            let src = format!(
+                "merge|{id}|{branch}|{status}|{red_sum}|{red_note}|{}",
+                verdicts.join(",")
+            );
+            let h = content_hash(&src);
+            maybe_enqueue(
+                2,
+                "merge",
+                id.to_string(),
+                h,
+                "merge status + reviews".into(),
+                SYS_ENTITY_PROMPT,
+                format!(
+                    "Summarize merge #{id} ({branch}):\nStatus: {status} | By: {submitted_by} | Claimed: {claimed_by}\nLinked reviews: {}\nSummary: {red_sum}\nNote: {red_note}",
+                    verdicts.join(", ")
+                ),
+                None,
+            );
+        }
+    }
+
+    // --- Priority 2: Enriched Work Items ---
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, priority, status, COALESCE(owner_peer, ''), title, body
              FROM items
              WHERE status != 'done'
              ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'review' THEN 1 WHEN 'blocked' THEN 2 ELSE 3 END, id DESC
@@ -394,33 +1266,210 @@ fn collect_pending_jobs(
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })?;
         for r in rows.flatten() {
-            if jobs.len() >= limit {
-                break;
-            }
-            let (id, kind, prio, status, title, body) = r;
+            let (id, kind, prio, status, owner, title, body) = r;
             let eid = id.to_string();
-            let src = format!("item|{kind}|{title}|{}", truncate_input(&body, 700));
-            let h = content_hash(&src);
-            if !is_fresh("item", &eid, &h) {
-                jobs.push(PendingSummaryJob {
-                    entity_type: "item".into(),
-                    entity_id: eid,
-                    source_hash: h,
-                    system_prompt: SYS_ENTITY_PROMPT.into(),
-                    user_prompt: format!(
-                        "Condense this work item for a compact mobile Kanban card:\nItem #{id} [{kind}|{prio}|{status}]\nTitle: {title}\nBody: {}",
-                        truncate_input(&body, 700)
-                    ),
-                });
+            let mut blockers = Vec::new();
+            if let Ok(mut b_stmt) = conn.prepare(
+                "SELECT d.blocker_id, i.status, i.title FROM item_deps d JOIN items i ON d.blocker_id = i.id WHERE d.blocked_id = ?1",
+            ) {
+                if let Ok(b_rows) = b_stmt.query_map(params![id], |br| {
+                    Ok(format!(
+                        "#{} ({}) {}",
+                        br.get::<_, i64>(0)?,
+                        br.get::<_, String>(1)?,
+                        br.get::<_, String>(2)?
+                    ))
+                }) {
+                    blockers.extend(b_rows.flatten());
+                }
             }
+            let merge_st: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM merges WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                    params![id],
+                    |rr| rr.get(0),
+                )
+                .ok();
+            let review_st: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM reviews WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                    params![id],
+                    |rr| rr.get(0),
+                )
+                .ok();
+            let red_title = redact(&title);
+            let red_body = redact(&truncate_input(&body, 700));
+            let src = format!(
+                "item|{kind}|{status}|{owner}|{red_title}|{red_body}|m:{:?}|r:{:?}|b:{}",
+                merge_st,
+                review_st,
+                blockers.join(",")
+            );
+            let h = content_hash(&src);
+            maybe_enqueue(
+                2,
+                "item",
+                eid,
+                h,
+                "item + status + blockers".into(),
+                SYS_ENTITY_PROMPT,
+                format!(
+                    "Condense this work item for a compact mobile card (what it is, where it stands, and next step):\nItem #{id} [{kind}|{prio}|{status}] Owner: {owner}\nMerge: {:?} | Review: {:?}\nBlockers: {}\nTitle: {red_title}\nBody: {red_body}",
+                    merge_st,
+                    review_st,
+                    blockers.join("; ")
+                ),
+                None,
+            );
         }
     }
 
-    // 4. Recent Mail Messages
-    if jobs.len() < limit {
+    // --- Priority 2: Subagents ---
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, peer_id, role, name, brief, status
+             FROM subagents
+             ORDER BY CASE status WHEN 'running' THEN 0 ELSE 1 END, last_seen_at DESC
+             LIMIT 25",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        for r in rows.flatten() {
+            let (id, peer, role, name, brief, status) = r;
+            let red_brief = redact(&truncate_input(&brief, 1100));
+            let src = format!("subagent|{peer}|{status}|{name}|{role}|{red_brief}");
+            let h = content_hash(&src);
+            maybe_enqueue(
+                2,
+                "subagent",
+                id,
+                h,
+                "subagent brief".into(),
+                SYS_ENTITY_PROMPT,
+                format!(
+                    "Condense this subagent for a small orbiting satellite badge & card:\nPeer: {peer} | Role: {role} | Status: {status}\nRaw name: {name}\nBrief/Update:\n{red_brief}"
+                ),
+                None,
+            );
+        }
+    }
+
+    // --- Priority 2: Operator Chat Threads (> 8 messages; refresh every >= 4 new messages) ---
+    for peer_id in ws.config.peers.keys() {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages
+                 WHERE (from_peer = 'operator' AND to_peer = ?1)
+                    OR (from_peer = ?1 AND to_peer = 'operator')",
+                params![peer_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if count <= 8 {
+            continue;
+        }
+        let bucket = (count - 9) / 4;
+        let mut msgs = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT from_peer, subject, body FROM messages
+             WHERE (from_peer = 'operator' AND to_peer = ?1)
+                OR (from_peer = ?1 AND to_peer = 'operator')
+             ORDER BY id DESC LIMIT 16",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![peer_id], |r| {
+                let from: String = r.get(0)?;
+                let subj: String = r.get(1)?;
+                let body: String = r.get(2)?;
+                let snippet = if body.trim().is_empty() {
+                    redact(&truncate_input(&subj, 200))
+                } else {
+                    redact(&truncate_input(&body, 260))
+                };
+                Ok(format!("{from}: {snippet}"))
+            }) {
+                msgs.extend(rows.flatten());
+            }
+        }
+        msgs.reverse();
+        let src = format!("chat|{peer_id}|bucket:{bucket}");
+        let h = content_hash(&src);
+        maybe_enqueue(
+            2,
+            "chat",
+            peer_id.clone(),
+            h,
+            format!("chat thread, {count} messages"),
+            SYS_ENTITY_PROMPT,
+            format!(
+                "Summarize the operator<->{peer_id} chat thread ({count} messages total, latest shown):\n{}",
+                msgs.join("\n")
+            ),
+            None,
+        );
+    }
+
+    // --- Priority 2: Mail Threads (>= 3 messages) ---
+    {
+        let mut stmt = conn.prepare(
+            "SELECT thread_id, COUNT(*) AS cnt, MAX(id) AS last_id
+             FROM messages
+             GROUP BY thread_id
+             HAVING cnt >= 3
+             ORDER BY last_id DESC
+             LIMIT 12",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for r in rows.flatten() {
+            let (thread_id, cnt) = r;
+            let mut parts = Vec::new();
+            if let Ok(mut m_stmt) = conn.prepare(
+                "SELECT from_peer, to_peer, subject, body FROM messages
+                 WHERE thread_id = ?1 ORDER BY id ASC LIMIT 12",
+            ) {
+                if let Ok(m_rows) = m_stmt.query_map(params![thread_id], |mr| {
+                    Ok(format!(
+                        "{}->{} ({}): {}",
+                        mr.get::<_, String>(0)?,
+                        mr.get::<_, String>(1)?,
+                        redact(&mr.get::<_, String>(2)?),
+                        redact(&truncate_input(&mr.get::<_, String>(3)?, 400))
+                    ))
+                }) {
+                    parts.extend(m_rows.flatten());
+                }
+            }
+            let src = format!("thread|{thread_id}|cnt:{cnt}");
+            let h = content_hash(&src);
+            maybe_enqueue(
+                2,
+                "thread",
+                thread_id,
+                h,
+                format!("thread, {cnt} messages"),
+                SYS_ENTITY_PROMPT,
+                format!(
+                    "Summarize this mail thread ({cnt} messages):\n{}",
+                    truncate_input(&parts.join("\n"), 2200)
+                ),
+                None,
+            );
+        }
+    }
+
+    // --- Priority 3: Recent Individual Mail Messages ---
+    {
         let mut stmt = conn.prepare(
             "SELECT id, from_peer, to_peer, kind, subject, body
              FROM messages
@@ -438,48 +1487,129 @@ fn collect_pending_jobs(
             ))
         })?;
         for r in rows.flatten() {
-            if jobs.len() >= limit {
-                break;
-            }
             let (id, from, to, kind, subj, body) = r;
             let eid = id.to_string();
-            let src = format!("mail|{from}|{to}|{kind}|{subj}|{}", truncate_input(&body, 600));
+            let red_subj = redact(&subj);
+            let red_body = redact(&truncate_input(&body, 600));
+            let src = format!("mail|{from}|{to}|{kind}|{red_subj}|{red_body}");
             let h = content_hash(&src);
-            if !is_fresh("mail", &eid, &h) {
-                jobs.push(PendingSummaryJob {
-                    entity_type: "mail".into(),
-                    entity_id: eid,
-                    source_hash: h,
-                    system_prompt: SYS_ENTITY_PROMPT.into(),
-                    user_prompt: format!(
-                        "Condense this peer mail for a live ticker & comms feed:\n{from} -> {to} [{kind}]\nSubject: {subj}\nBody: {}",
-                        truncate_input(&body, 600)
-                    ),
-                });
-            }
+            maybe_enqueue(
+                3,
+                "mail",
+                eid,
+                h,
+                "mail message".into(),
+                SYS_ENTITY_PROMPT,
+                format!(
+                    "Condense this peer mail for a live ticker & comms feed:\n{from} -> {to} [{kind}]\nSubject: {red_subj}\nBody: {red_body}"
+                ),
+                None,
+            );
         }
     }
 
-    // 5. Executive Live Swarm Pulse (synthesized from live active items, jobs, subagents, events)
-    if include_pulse && jobs.len() < limit {
-        if let Ok(pulse_prompt) = build_pulse_context(conn) {
+    // --- Priority 2: Digest summary ---
+    if let Ok(Some((digest_hash, digest_prompt))) = build_digest_context(conn, &redact) {
+        maybe_enqueue(
+            2,
+            "digest",
+            "current".into(),
+            digest_hash,
+            "events since last read".into(),
+            SYS_DIGEST_PROMPT,
+            digest_prompt,
+            Some(300),
+        );
+    }
+
+    // --- Priority 2: Executive Live Swarm Pulse ---
+    if include_pulse {
+        if let Ok(pulse_prompt) = build_pulse_context(conn, &redact) {
             let h = content_hash(&pulse_prompt);
-            if !is_fresh("pulse", "live", &h) {
-                jobs.push(PendingSummaryJob {
-                    entity_type: "pulse".into(),
-                    entity_id: "live".into(),
-                    source_hash: h,
-                    system_prompt: SYS_PULSE_PROMPT.into(),
-                    user_prompt: pulse_prompt,
-                });
-            }
+            maybe_enqueue(
+                2,
+                "pulse",
+                "live".into(),
+                h,
+                "active items, jobs, events".into(),
+                SYS_PULSE_PROMPT,
+                pulse_prompt,
+                None,
+            );
         }
     }
 
+    jobs.sort_by_key(|j| j.priority);
     Ok(jobs)
 }
 
-fn build_pulse_context(conn: &Connection) -> Result<String> {
+fn build_digest_context<F: Fn(&str) -> String>(
+    conn: &Connection,
+    redact: &F,
+) -> Result<Option<(String, String)>> {
+    let watermark: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT watermark, updated_at FROM operator_read_marks WHERE scope = 'digest' AND peer = ''",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let mut events = Vec::new();
+    let mut last_ev_id = 0i64;
+    if let Some((wm, _at)) = watermark {
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, actor, summary FROM events WHERE id > ?1 ORDER BY id DESC LIMIT 40",
+        )?;
+        let rows = stmt.query_map(params![wm], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for r in rows.flatten() {
+            last_ev_id = last_ev_id.max(r.0);
+            events.push(format!("#{} [{}|{}] {}", r.0, r.1, r.2, redact(&r.3)));
+        }
+    } else {
+        let since = (Utc::now() - ChronoDuration::hours(6))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, actor, summary FROM events WHERE created_at >= ?1 ORDER BY id DESC LIMIT 40",
+        )?;
+        let rows = stmt.query_map(params![since], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for r in rows.flatten() {
+            last_ev_id = last_ev_id.max(r.0);
+            events.push(format!("#{} [{}|{}] {}", r.0, r.1, r.2, redact(&r.3)));
+        }
+    }
+    if events.is_empty() {
+        return Ok(None);
+    }
+    let open_asks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM operator_asks WHERE status = 'open'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let prompt = format!(
+        "Events since operator last checked (open_asks={open_asks}, newest_event_id={last_ev_id}):\n{}",
+        truncate_input(&events.join("\n"), 2200)
+    );
+    let h = content_hash(&format!("digest|{last_ev_id}|{open_asks}|{}", events.len()));
+    Ok(Some((h, prompt)))
+}
+
+fn build_pulse_context<F: Fn(&str) -> String>(conn: &Connection, redact: &F) -> Result<String> {
     let mut lines = Vec::new();
     {
         let mut stmt = conn.prepare(
@@ -493,7 +1623,7 @@ fn build_pulse_context(conn: &Connection) -> Result<String> {
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?
+                    redact(&r.get::<_, String>(3)?)
                 ))
             })?
             .flatten()
@@ -537,7 +1667,7 @@ fn build_pulse_context(conn: &Connection) -> Result<String> {
                     "[{}|{}] {}",
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?
+                    redact(&r.get::<_, String>(2)?)
                 ))
             })?
             .flatten()
@@ -558,13 +1688,21 @@ pub fn run_summarizer_pass(
     };
     let cfg = &ws.config.summarizer;
     let existing = load_summary_map(conn)?;
-    let pending = collect_pending_jobs(conn, &existing, cfg.batch_per_tick.max(1), include_pulse)?;
-    if pending.is_empty() {
+    let all_pending = collect_all_pending_jobs(ws, conn, &existing, include_pulse)?;
+    let total_pending = all_pending.len();
+    let _ = db::set_meta(conn, "summarizer_backlog", &total_pending.to_string());
+    if all_pending.is_empty() {
         return Ok(0);
     }
 
+    let max_per_min = cfg.max_calls_per_min.max(1) as i64;
+    let batch_cap = cfg.batch_per_tick.max(1);
     let mut saved = 0usize;
-    for job in pending {
+
+    for job in all_pending.into_iter().take(batch_cap) {
+        if calls_in_last_secs(conn, 60) >= max_per_min {
+            break;
+        }
         match call_fast_llm(
             &cfg.api_base,
             &cfg.model,
@@ -572,14 +1710,20 @@ pub fn run_summarizer_pass(
             &job.system_prompt,
             &job.user_prompt,
         ) {
-            Ok((short_title, summary)) => {
-                if upsert_summary(
+            Ok(parsed) => {
+                let _ = record_summarizer_call(conn, &job.entity_type, &job.entity_id, true);
+                if upsert_summary_full(
                     conn,
                     &job.entity_type,
                     &job.entity_id,
                     &job.source_hash,
-                    &short_title,
-                    &summary,
+                    &parsed.short_title,
+                    &parsed.summary,
+                    &parsed.bullets,
+                    &parsed.tags,
+                    parsed.next.as_deref(),
+                    Some(&job.source_label),
+                    false,
                     &cfg.model,
                 )
                 .is_ok()
@@ -588,25 +1732,28 @@ pub fn run_summarizer_pass(
                 }
             }
             Err(err) => {
+                let _ = record_summarizer_call(conn, &job.entity_type, &job.entity_id, false);
                 append_swarm_log(
                     ws,
                     "WARN",
                     "summarizer",
                     &format!(
                         "LLM summary failed for {}:{}: {}",
-                        job.entity_type, job.entity_id, err
+                        job.entity_type,
+                        job.entity_id,
+                        sanitize_err(&err.to_string(), &api_key)
                     ),
                 );
-                // Back off the rest of this tick on API/network error
                 break;
             }
         }
     }
+    let remaining = total_pending.saturating_sub(saved);
+    let _ = db::set_meta(conn, "summarizer_backlog", &remaining.to_string());
     Ok(saved)
 }
 
-/// Spawn the detached background summarizer thread alongside `peerswarm serve` so HTTP/SSE
-/// and the 3s telemetry collector never block on DeepSeek API latency.
+/// Spawn the detached background summarizer thread alongside `peerswarm serve`.
 pub fn spawn_summarizer_thread(
     ws: Workspace,
     stop: Arc<AtomicBool>,
@@ -621,10 +1768,11 @@ pub fn spawn_summarizer_thread(
         "INFO",
         "summarizer",
         &format!(
-            "Background LLM summarizer enabled (model={} api_base={} batch={})",
+            "Background LLM summarizer enabled (model={} api_base={} batch={} max_calls_per_min={})",
             ws.config.summarizer.model,
             ws.config.summarizer.api_base,
-            ws.config.summarizer.batch_per_tick
+            ws.config.summarizer.batch_per_tick,
+            ws.config.summarizer.max_calls_per_min
         ),
     );
     thread::spawn(move || {

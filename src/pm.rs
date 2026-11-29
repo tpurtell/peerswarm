@@ -356,7 +356,11 @@ pub fn update_item(conn: &Connection, id: i64, upd: UpdateItemInput<'_>) -> Resu
         "item.update",
         if upd.actor.is_empty() { "operator" } else { upd.actor },
         &format!("Updated item #{id}"),
-        None,
+        Some(&serde_json::json!({
+            "item_id": id,
+            "status": upd.status,
+            "owner_peer": upd.owner_peer,
+        })),
     )?;
     get_item(conn, id)
 }

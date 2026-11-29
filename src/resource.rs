@@ -57,6 +57,10 @@ pub struct HolderSummary {
     pub is_gate: bool,
     pub pid: i64,
     pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<i64>,
     pub command: String,
     pub granted_at: Option<String>,
     pub release_by_epoch: Option<f64>,
@@ -71,6 +75,10 @@ pub struct QueueSummary {
     pub exclusive: bool,
     pub pid: i64,
     pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<i64>,
     pub max_run_secs: Option<i64>,
     pub created_at: String,
 }
@@ -179,6 +187,73 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
     let active_tickets = load_active_tickets(conn)?;
     let allocs = load_allocations(conn)?;
 
+    // Build lookup maps from jobs (ticket_seq -> (job_id, peer_id), job_id -> peer_id)
+    // so holders[] and queued[] expose derived owner_peer and job_id (§5.2).
+    let mut job_by_ticket: HashMap<i64, (i64, Option<String>)> = HashMap::new();
+    let mut job_peer_by_id: HashMap<i64, Option<String>> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, peer_id, ticket_seq FROM jobs WHERE status IN ('running', 'queued') OR ticket_seq IS NOT NULL ORDER BY id DESC LIMIT 200",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        }) {
+            for (jid, peer_id, tseq) in rows.flatten() {
+                job_peer_by_id.insert(jid, peer_id.clone());
+                if let Some(seq) = tseq {
+                    job_by_ticket.entry(seq).or_insert((jid, peer_id));
+                }
+            }
+        }
+    }
+    let configured_peers: Vec<String> = ws.config.peers.keys().cloned().collect();
+    let derive_owner = |t: &ResourceTicket| -> (Option<String>, Option<i64>) {
+        let mut job_id = t.fenced_job_id;
+        let mut owner_peer: Option<String> = None;
+        if let Some((jid, pid_opt)) = job_by_ticket.get(&t.seq) {
+            if job_id.is_none() {
+                job_id = Some(*jid);
+            }
+            if owner_peer.is_none() {
+                owner_peer = pid_opt.clone();
+            }
+        }
+        if let Some(jid) = job_id {
+            if owner_peer.is_none() {
+                if let Some(p) = job_peer_by_id.get(&jid).and_then(|o| o.clone()) {
+                    owner_peer = Some(p);
+                }
+            }
+        }
+        if owner_peer.is_none() {
+            let lower = t.owner.trim().to_ascii_lowercase();
+            // Exact match first, then separator-delimited token match
+            for p in &configured_peers {
+                let pl = p.to_ascii_lowercase();
+                if lower == pl {
+                    owner_peer = Some(p.clone());
+                    break;
+                }
+            }
+            if owner_peer.is_none() {
+                for p in &configured_peers {
+                    let pl = p.to_ascii_lowercase();
+                    let matched = lower
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|tok| tok == pl);
+                    if matched {
+                        owner_peer = Some(p.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        (owner_peer, job_id)
+    };
+
     let mut names: Vec<String> = ws.config.resources.order.clone();
     for k in ws.config.resources.definitions.keys() {
         if !names.contains(k) {
@@ -212,6 +287,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
             if !t.resources.contains(&name) {
                 continue;
             }
+            let (owner_peer, job_id) = derive_owner(t);
             if t.state == "held" {
                 let slots: Vec<i64> = allocs
                     .get(&t.seq)
@@ -226,6 +302,8 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                     is_gate: t.is_gate,
                     pid: t.pid,
                     owner: t.owner.clone(),
+                    owner_peer,
+                    job_id,
                     command: t.command.clone(),
                     granted_at: t.granted_at.clone(),
                     release_by_epoch: t.release_by_epoch,
@@ -238,6 +316,8 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                     exclusive: t.exclusive,
                     pid: t.pid,
                     owner: t.owner.clone(),
+                    owner_peer,
+                    job_id,
                     max_run_secs: t.max_run_secs,
                     created_at: t.created_at.clone(),
                 });

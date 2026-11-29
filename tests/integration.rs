@@ -149,12 +149,120 @@ fn test_init_discovery_from_nested_peer_worktree() {
     assert!(ws.caches_dir.is_dir());
     assert!(ws.data_dir.is_dir());
 
-    // Discovering from INSIDE agy's worktree MUST resolve back to the root repo & shared DB!
+    // Implicit CWD discovery from INSIDE agy's worktree MUST resolve back to the root repo & shared DB!
     let agy_wt = ws.peer_main_worktree("agy");
     assert!(agy_wt.join("peerswarm.toml").is_file());
-    let ws_from_wt = Workspace::discover(Some(&agy_wt)).unwrap();
+    let ws_from_wt = Workspace::discover_from_dir(&agy_wt).unwrap();
     assert_eq!(ws_from_wt.repo_root, root.canonicalize().unwrap());
     assert_eq!(ws_from_wt.db_path, ws.db_path);
+}
+
+#[test]
+fn test_explicit_root_and_env_override_enclosing_peerswarm_state_and_idempotent_v6_migration() {
+    let (_tmp, outer_root) = setup_temp_repo();
+    let outer_ws = Workspace::discover(Some(&outer_root)).unwrap();
+    state::init_workspace(&outer_ws, true).unwrap();
+    let outer_conn = open_workspace_db(&outer_ws).unwrap();
+
+    // Seed sentinel data in outer DB
+    pm::create_item(
+        &outer_conn,
+        pm::CreateItemInput {
+            title: "LIVE-OUTER-SENTINEL",
+            body: "must never be touched by nested scratch --root",
+            kind: "task",
+            priority: "p1",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("agy"),
+            created_by: "agy",
+            branch: None,
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+
+    // 1. Create a nested scratch root inside outer's `peerswarm.state/work/scratch/test-root`
+    let nested_root = outer_ws.work_dir.join("scratch").join("test-root");
+    std::fs::create_dir_all(&nested_root).unwrap();
+    let nested_toml = std::fs::read_to_string(outer_root.join("peerswarm.toml"))
+        .unwrap()
+        .replace("name = \"demo\"", "name = \"scratch-nested\"");
+    std::fs::write(nested_root.join("peerswarm.toml"), nested_toml).unwrap();
+
+    // Explicit --root MUST resolve strictly to nested_root (never walk up to outer!)
+    let nested_ws = Workspace::discover(Some(&nested_root)).unwrap();
+    assert_eq!(nested_ws.repo_root, nested_root.canonicalize().unwrap());
+    assert_eq!(nested_ws.config.project.name, "scratch-nested");
+    assert_ne!(nested_ws.db_path, outer_ws.db_path);
+
+    // Explicit PEERSWARM_ROOT env MUST also resolve strictly to nested_root!
+    std::env::set_var("PEERSWARM_ROOT", &nested_root);
+    let env_ws = Workspace::discover(None).unwrap();
+    std::env::remove_var("PEERSWARM_ROOT");
+    assert_eq!(env_ws.repo_root, nested_root.canonicalize().unwrap());
+    assert_eq!(env_ws.db_path, nested_ws.db_path);
+
+    // Initializing nested_ws creates its own DB and leaves outer DB completely untouched!
+    state::init_workspace(&nested_ws, true).unwrap();
+    assert!(nested_ws.db_path.is_file());
+    let nested_conn = open_workspace_db(&nested_ws).unwrap();
+    let nested_items = pm::list_items(&nested_conn, &pm::ItemFilter::default()).unwrap();
+    assert!(nested_items.is_empty(), "nested scratch DB must be independent of outer DB");
+    let outer_items = pm::list_items(&outer_conn, &pm::ItemFilter::default()).unwrap();
+    assert_eq!(outer_items.len(), 1);
+    assert_eq!(outer_items[0].title, "LIVE-OUTER-SENTINEL");
+
+    // 2. Idempotent SQLite migration: downgrade schema_meta.version to '6' while v8 tables,
+    //    llm_summaries columns, messages columns, and idx_messages_client_id ALREADY exist!
+    {
+        nested_conn
+            .execute(
+                "INSERT INTO llm_summaries (entity_type, entity_id, source_hash, short_title, summary, bullets_json, tags_json, next, source, stale, model, updated_at)
+                 VALUES ('item', '1', 'h1', 'Keep me', 'Existing summary', '[\"b1\"]', '[\"t1\"]', 'next', 'src', 0, 'deepseek-v4-flash', '2026-11-29T12:00:00Z')",
+                [],
+            )
+            .unwrap();
+        nested_conn
+            .execute(
+                "INSERT INTO operator_read_marks (scope, peer, watermark, updated_at)
+                 VALUES ('digest', '', 42, '2026-11-29T12:00:00Z')",
+                [],
+            )
+            .unwrap();
+        nested_conn
+            .execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '6')",
+                [],
+            )
+            .unwrap();
+        nested_conn.execute_batch("PRAGMA user_version = 6;").unwrap();
+    }
+    drop(nested_conn);
+
+    // Re-opening via open_db MUST migrate cleanly with zero duplicate-column/index errors & preserve all rows!
+    let reopened = peerswarm::db::open_db(&nested_ws.db_path).unwrap();
+    let ver = peerswarm::db::get_meta(&reopened, "version").unwrap();
+    assert_eq!(ver, peerswarm::db::SCHEMA_VERSION);
+    let kept_title: String = reopened
+        .query_row(
+            "SELECT short_title FROM llm_summaries WHERE entity_type = 'item' AND entity_id = '1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept_title, "Keep me");
+    let kept_wm: i64 = reopened
+        .query_row(
+            "SELECT watermark FROM operator_read_marks WHERE scope = 'digest'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept_wm, 42);
 }
 
 #[test]
@@ -1555,14 +1663,23 @@ fn test_dashboard_http_readonly_endpoints_and_security() {
     let rep_v: serde_json::Value = serde_json::from_str(rep_body).unwrap();
     assert!(rep_v["frames"].as_array().unwrap().iter().any(|f| f["category"] == "mail"));
 
-    // 4. GET /api/artifact returns valid file & blocks path traversal
-    let ok_art = http_req(&format!(
+    // 4. GET /api/artifact requires operator auth, returns valid file & blocks path traversal
+    let unauth_art = http_req(&format!(
         "GET /api/artifact?path={} HTTP/1.1\r\nHost: localhost\r\n\r\n",
         art.rel_path
     ));
+    assert!(unauth_art.starts_with("HTTP/1.1 401 Unauthorized"));
+    let keys_art = peerswarm::push::ensure_operator_keys(&ws).unwrap();
+    let ok_art = http_req(&format!(
+        "GET /api/artifact?path={} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        art.rel_path, keys_art.operator_token
+    ));
     assert!(ok_art.starts_with("HTTP/1.1 200 OK"));
     assert!(ok_art.contains("artifact body ok"));
-    let bad_art = http_req("GET /api/artifact?path=../../etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let bad_art = http_req(&format!(
+        "GET /api/artifact?path=../../etc/passwd HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys_art.operator_token
+    ));
     assert!(bad_art.starts_with("HTTP/1.1 403 Forbidden"));
 
     // 5. Mutating POST is strictly refused (405 Method Not Allowed)
@@ -4783,4 +4900,2037 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
     let tne_done = jobs::get_job(&conn, tne_id).unwrap();
     assert_eq!(tne_done.status, "failed");
     assert_eq!(tne_done.exit_code, Some(1));
+}
+
+#[test]
+fn test_dashboard_v2_summaries_health_and_priority_queue() {
+    use peerswarm::{db, merge, operator, pm, review, server, summarizer};
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Seed entities across all new summaries.v2 types: open ask, failed job, peer pane,
+    // review with report, merge, enriched item with blocker, thread (>=3 msgs), chat (>8 msgs).
+    let blocker_item = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Publish placement inputs",
+            body: "Needed before duel re-run",
+            kind: "task",
+            priority: "p1",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("agy"),
+            created_by: "agy",
+            branch: None,
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    let main_item = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Re-run K2 duel",
+            body: "Waiting on placement inputs",
+            kind: "perf",
+            priority: "p1",
+            tier: "premium",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("claude"),
+            created_by: "agy",
+            branch: Some("work/claude/k2"),
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    pm::add_dep(&conn, blocker_item.id, main_item.id).unwrap();
+
+    let _ask = operator::create_ask(
+        &ws,
+        &conn,
+        operator::CreateAskInput {
+            from_peer: "claude",
+            subject: "Approve K2 panel run?",
+            body: "All tests pass; ready to spend 1h on kakapo.",
+            recommendation: Some("Proceed"),
+            options: vec!["Proceed".into(), "Hold".into()],
+            item_id: Some(main_item.id),
+            gh_issue_number: None,
+            priority: "high",
+            artifact_path: None,
+            mirror_github: false,
+            send_push: false,
+        },
+    )
+    .unwrap();
+
+    let job_log = ws.data_dir.join("failed-gate.log");
+    std::fs::create_dir_all(&ws.data_dir).unwrap();
+    std::fs::write(&job_log, "line1\nERROR: missing placement-inputs fixture\nexit 1\n").unwrap();
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command,
+                           log_path, exit_file, status, exit_code, notify_master, started_at)
+         VALUES ('k2-gate', 'peerswarm-demo-k2-gate.service', 'kakapo', 'claude', ?1, '.', '[]',
+                 'cargo test --workspace', ?2, 'data/k2.exit', 'failed', 1, 0, '2026-11-29T10:00:00Z')",
+        rusqlite::params![main_item.id, job_log.display().to_string()],
+    )
+    .unwrap();
+    let failed_job_id = conn.last_insert_rowid();
+
+    conn.execute(
+        "INSERT INTO pane_snapshots (peer_id, ansi_content, plain_content, width, height, content_hash, updated_at)
+         VALUES ('claude', 'Running cargo test', 'Running cargo test\nAnalyzing K2 failures', 120, 40, 'h1', ?1)",
+        rusqlite::params![peerswarm::models::now_iso()],
+    )
+    .unwrap();
+
+    let m = merge::enqueue_merge_with_review(
+        &conn,
+        Some(main_item.id),
+        "work/claude/k2",
+        "dev",
+        Some("deadbeef"),
+        "claude",
+        "standard",
+        Some("codex"),
+        "K2 fix ready",
+        None,
+    )
+    .unwrap();
+    let report_path = ws.data_dir.join("rev-report.md");
+    std::fs::write(&report_path, "# Review\n[IMPORTANT] Check overflow on high pids.").unwrap();
+    let rev_res = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            merge_id: Some(m.id),
+            item_id: Some(main_item.id),
+            author_peer: "claude",
+            reviewer_spec: "codex",
+            requested_tier: "standard",
+            branch: Some("work/claude/k2"),
+            head_sha: Some("deadbeef"),
+            artifact_path: Some("rev-report.md"),
+            summary: "Audit K2 patch",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let rev = &rev_res.reviews[0];
+    conn.execute(
+        "UPDATE reviews SET report_path = ?1 WHERE id = ?2",
+        rusqlite::params![report_path.display().to_string(), rev.id],
+    )
+    .unwrap();
+
+    // Seed 9 operator<->claude messages so `chat` summary (>8 msgs) and `thread` (>=3 msgs) trigger
+    for idx in 0..9 {
+        let (from, to) = if idx % 2 == 0 {
+            ("operator", "claude")
+        } else {
+            ("claude", "operator")
+        };
+        mail::send_mail(
+            &ws,
+            &conn,
+            mail::SendMailInput {
+                from_peer: from,
+                to_target: to,
+                kind: "chat",
+                priority: "high",
+                subject: "K2 chat",
+                body: &format!("chat turn {idx}"),
+                item_id: Some(main_item.id),
+                tier_hint: None,
+                thread_id: Some("op-claude"),
+                artifact_path: None,
+                allow_nudge: false,
+            },
+        )
+        .unwrap();
+    }
+
+    // 1. Collect pending jobs and verify priority order (P0 asks/failed jobs -> P1 peers -> P2 rest)
+    let existing = summarizer::load_summary_map(&conn).unwrap();
+    let pending = summarizer::collect_all_pending_jobs(&ws, &conn, &existing, true).unwrap();
+    assert!(!pending.is_empty());
+    let first_p0 = pending.iter().position(|j| j.entity_type == "ask" || j.entity_type == "job").unwrap();
+    let peer_pos = pending.iter().position(|j| j.entity_type == "peer" && j.entity_id == "claude").unwrap();
+    let item_pos = pending.iter().position(|j| j.entity_type == "item" && j.entity_id == main_item.id.to_string()).unwrap();
+    assert!(first_p0 < peer_pos, "asks & failed jobs must precede peers");
+    assert!(peer_pos < item_pos, "peers must precede items/rest");
+    assert!(pending.iter().any(|j| j.entity_type == "job" && j.entity_id == failed_job_id.to_string() && j.user_prompt.contains("missing placement-inputs")));
+    assert!(pending.iter().any(|j| j.entity_type == "review" && j.entity_id == rev.id.to_string() && j.user_prompt.contains("Check overflow")));
+    assert!(pending.iter().any(|j| j.entity_type == "merge" && j.entity_id == m.id.to_string()));
+    assert!(pending.iter().any(|j| j.entity_type == "item" && j.entity_id == main_item.id.to_string() && j.user_prompt.contains("Publish placement inputs")));
+    assert!(pending.iter().any(|j| j.entity_type == "chat" && j.entity_id == "claude"));
+    assert!(pending.iter().any(|j| j.entity_type == "thread" && j.entity_id == "op-claude"));
+
+    // 2. Verify summaries.v2 fields (`next`, `source`, `stale`), parser v2, and peer 120s interval + stale marking
+    let parsed = summarizer::parse_llm_json_response_v2(
+        r#"{"choices":[{"message":{"content":"{\"short_title\":\"Gate failed: 1 error\",\"summary\":\"Missing placement-inputs fixture on kakapo.\",\"next\":\"Re-run after agy publishes placement inputs.\"}"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.next.as_deref(), Some("Re-run after agy publishes placement inputs."));
+
+    summarizer::upsert_summary_v2(
+        &conn,
+        "peer",
+        "claude",
+        "oldhash",
+        "Claude running K2",
+        "Investigating failed gate on kakapo.",
+        Some("Wait for placement inputs"),
+        Some("pane tail, 60 lines + active work"),
+        false,
+        "deepseek-v4-flash",
+    )
+    .unwrap();
+    // Re-collecting immediately after a fresh peer summary (<120s) with changed hash must mark it stale=true and skip enqueueing!
+    let existing2 = summarizer::load_summary_map(&conn).unwrap();
+    let pending2 = summarizer::collect_all_pending_jobs(&ws, &conn, &existing2, false).unwrap();
+    assert!(
+        !pending2.iter().any(|j| j.entity_type == "peer" && j.entity_id == "claude"),
+        "peer summary updated <120s ago must be interval-gated"
+    );
+    let claude_sum = summarizer::get_summary(&conn, "peer", "claude").unwrap().unwrap();
+    assert!(claude_sum.stale, "changed peer summary waiting on 120s interval must be marked stale=true");
+    assert_eq!(claude_sum.next.as_deref(), Some("Wait for placement inputs"));
+    assert_eq!(claude_sum.source.as_deref(), Some("pane tail, 60 lines + active work"));
+
+    // 3. Verify summarizer health & capabilities on snapshot JSON
+    summarizer::record_summarizer_call(&conn, "job", &failed_job_id.to_string(), true).unwrap();
+    summarizer::record_summarizer_call(&conn, "ask", "1", false).unwrap();
+    db::set_meta(&conn, "summarizer_backlog", "5").unwrap();
+
+    let snap_str = server::build_snapshot_json(&ws).unwrap();
+    let snap: serde_json::Value = serde_json::from_str(&snap_str).unwrap();
+    let caps: Vec<&str> = snap["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for expected in [
+        "summaries.v2",
+        "digest",
+        "read_marks",
+        "chat",
+        "push.deeplink",
+        "session",
+        "search",
+        "stream.slim",
+    ] {
+        assert!(caps.contains(&expected), "missing capability {expected} in {caps:?}");
+    }
+    assert_eq!(snap["summarizer"]["model"], "deepseek-v4-flash");
+    assert_eq!(snap["summarizer"]["calls_1h"], 2);
+    assert_eq!(snap["summarizer"]["backlog"], 5);
+    assert!(snap["summarizer"]["last_error_at"].is_string());
+    assert_eq!(snap["summaries"]["peer"]["claude"]["stale"], true);
+    assert_eq!(snap["summaries"]["peer"]["claude"]["next"], "Wait for placement inputs");
+}
+
+#[test]
+fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks() {
+    use peerswarm::{db, merge, operator, pm, push, review, server, summarizer};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Seed events for digest counts & highlights
+    let it = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "F1 KV foundation",
+            body: "Core layout",
+            kind: "feature",
+            priority: "p1",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("claude"),
+            created_by: "agy",
+            branch: Some("work/claude/f1"),
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    let m = merge::enqueue_merge_with_review(
+        &conn,
+        Some(it.id),
+        "work/claude/f1",
+        "dev",
+        Some("20a3b9a"),
+        "claude",
+        "standard",
+        Some("codex"),
+        "F1 KV foundation",
+        None,
+    )
+    .unwrap();
+    let rv_res = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            merge_id: Some(m.id),
+            item_id: Some(it.id),
+            author_peer: "claude",
+            reviewer_spec: "codex",
+            requested_tier: "standard",
+            branch: Some("work/claude/f1"),
+            head_sha: Some("20a3b9a"),
+            artifact_path: None,
+            summary: "Review F1",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let rv = &rv_res.reviews[0];
+    review::submit_review(
+        &ws,
+        &conn,
+        review::SubmitReviewInput {
+            id: rv.id,
+            actor: "codex",
+            verdict: "approved",
+            actual_tier: Some("standard"),
+            blockers_count: 0,
+            important_count: 0,
+            nits_count: 1,
+            summary: "Looks clean",
+            report_path: None,
+            send_mail: false,
+        },
+    )
+    .unwrap();
+    merge::set_merge_status(&conn, m.id, "merged", "agy", Some("Landed"), Some("20a3b9a"), None).unwrap();
+    pm::update_item(
+        &conn,
+        it.id,
+        pm::UpdateItemInput {
+            status: Some("done"),
+            actor: "agy",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ask = operator::create_ask(
+        &ws,
+        &conn,
+        operator::CreateAskInput {
+            from_peer: "claude",
+            subject: "Cut v8.1 release?",
+            body: "All gates green.",
+            recommendation: Some("Cut v8.1"),
+            options: vec!["Cut".into(), "Wait".into()],
+            item_id: Some(it.id),
+            gh_issue_number: None,
+            priority: "high",
+            artifact_path: None,
+            mirror_github: false,
+            send_push: false,
+        },
+    )
+    .unwrap();
+    db::log_event(
+        &conn,
+        "job.failed",
+        "claude",
+        "Job #99 'duel-k2' failed (exit=1)",
+        Some(&serde_json::json!({"job_id": 99, "exit_code": 1})),
+    )
+    .unwrap();
+    summarizer::upsert_summary_v2(
+        &conn,
+        "digest",
+        "current",
+        "dhash",
+        "F1 landed; 1 ask waiting",
+        "F1 merged cleanly; cut v8.1 ask awaits operator.",
+        None,
+        Some("events since last read"),
+        false,
+        "deepseek-v4-flash",
+    )
+    .unwrap();
+
+    // Verify push.deeplink payloads (§4)
+    let ask_push = push::build_ask_push_payload("claude", "Cut v8.1 release?", Some("Cut v8.1"), ask.id);
+    assert_eq!(ask_push["title"], "claude needs a decision");
+    assert_eq!(ask_push["url"], format!("/#ask/{}", ask.id));
+    assert_eq!(ask_push["tag"], format!("peerswarm-ask-{}", ask.id));
+    assert_eq!(ask_push["ask_id"], ask.id);
+
+    let chat_push = push::build_chat_push_payload("claude", "Yes. maxq has windows a00-a20.");
+    assert_eq!(chat_push["title"], "claude replied");
+    assert_eq!(chat_push["url"], "/#chat/claude");
+    assert_eq!(chat_push["tag"], "peerswarm-chat-claude");
+    assert!(chat_push.get("ask_id").is_none());
+
+    // Start test HTTP server
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_req = |raw: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let (h, b) = buf.split_once("\r\n\r\n").unwrap_or((&buf, ""));
+        (h.to_string(), b.to_string())
+    };
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // 1. Check initial digest (6h default window)
+    let (hdr, body) = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(hdr.starts_with("HTTP/1.1 200 OK"));
+    let snap: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let last_ev = snap["last_event_id"].as_i64().unwrap();
+    assert!(last_ev > 0);
+    assert_eq!(snap["digest"]["counts"]["asks_opened"], 1);
+    assert_eq!(snap["digest"]["counts"]["merges_landed"], 1);
+    assert_eq!(snap["digest"]["counts"]["reviews_approved"], 1);
+    assert_eq!(snap["digest"]["counts"]["jobs_failed"], 1);
+    assert_eq!(snap["digest"]["counts"]["items_done"], 1);
+    assert_eq!(snap["digest"]["summary"]["short_title"], "F1 landed; 1 ask waiting");
+    let highlights = snap["digest"]["highlights"].as_array().unwrap();
+    assert!(!highlights.is_empty() && highlights.len() <= 6);
+    assert_eq!(highlights[0]["kind"], "ask", "asks must rank highest in digest highlights");
+
+    // 2. Unauthenticated POST /api/operator/read must fail with 401
+    let read_body = format!(r#"{{"scope":"digest","up_to_event_id":{last_ev}}}"#);
+    let (unauth_h, _) = http_req(&format!(
+        "POST /api/operator/read HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        read_body.len(),
+        read_body
+    ));
+    assert!(unauth_h.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // 3. Authenticated POST /api/operator/read advances watermark & bumps version
+    let ver_before = ver.load(Ordering::Relaxed);
+    let (ok_h, ok_b) = http_req(&format!(
+        "POST /api/operator/read HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        keys.operator_token,
+        read_body.len(),
+        read_body
+    ));
+    assert!(ok_h.starts_with("HTTP/1.1 200 OK"));
+    let read_v: serde_json::Value = serde_json::from_str(&ok_b).unwrap();
+    assert_eq!(read_v["ok"], true);
+    assert_eq!(read_v["watermark"], last_ev);
+    assert!(ver.load(Ordering::Relaxed) > ver_before);
+
+    // Lower value must be ignored monotonically (ok: true, returns higher watermark)
+    let lower_body = r#"{"scope":"digest","up_to_event_id":1}"#;
+    let (low_h, low_b) = http_req(&format!(
+        "POST /api/operator/read HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        keys.operator_token,
+        lower_body.len(),
+        lower_body
+    ));
+    assert!(low_h.starts_with("HTTP/1.1 200 OK"));
+    let low_v: serde_json::Value = serde_json::from_str(&low_b).unwrap();
+    assert_eq!(low_v["watermark"], last_ev);
+
+    // Digest after reading up to last_ev has zero counts
+    let (_, snap_after_read) = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let snap2: serde_json::Value = serde_json::from_str(&snap_after_read).unwrap();
+    assert_eq!(snap2["operator_read"]["digest"]["event_id"], last_ev);
+    assert_eq!(snap2["digest"]["counts"]["asks_opened"], 0);
+    assert_eq!(snap2["digest"]["counts"]["jobs_failed"], 0);
+
+    // 4. Operator Chat send + client_id idempotency + default thread `op-claude` + reply_to
+    let chat_send_body = r#"{"to":"claude","kind":"chat","priority":"high","subject":"","body":"Is the full panel split across maxq and kakapo?","client_id":"c-idemp-1"}"#;
+    let (s1_h, s1_b) = http_req(&format!(
+        "POST /api/operator/send HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        keys.operator_token,
+        chat_send_body.len(),
+        chat_send_body
+    ));
+    assert!(s1_h.starts_with("HTTP/1.1 200 OK"), "send1: {s1_h} {s1_b}");
+    let s1_v: serde_json::Value = serde_json::from_str(&s1_b).unwrap();
+    let msg1_id = s1_v["messages"][0]["id"].as_i64().unwrap();
+    assert_eq!(s1_v["messages"][0]["thread_id"], "op-claude");
+
+    // Retrying with the exact same client_id MUST return the exact same message id without duplicating!
+    let (s2_h, s2_b) = http_req(&format!(
+        "POST /api/operator/send HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        keys.operator_token,
+        chat_send_body.len(),
+        chat_send_body
+    ));
+    assert!(s2_h.starts_with("HTTP/1.1 200 OK"));
+    let s2_v: serde_json::Value = serde_json::from_str(&s2_b).unwrap();
+    assert_eq!(s2_v["messages"][0]["id"].as_i64().unwrap(), msg1_id);
+    let chat_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE client_id = 'c-idemp-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(chat_cnt, 1, "idempotent client_id must not insert duplicate rows");
+
+    // 5. `peerswarm wait` wakes immediately on unread operator chat mail and puts it first!
+    let wake = mail::wait_for_events(&ws, &conn, "claude", 2, 50, false).unwrap();
+    assert!(wake.woken);
+    assert_eq!(wake.unread_messages[0].id, msg1_id);
+    assert_eq!(wake.unread_messages[0].kind, "chat");
+
+    // Snapshot shows awaiting_reply = true before peer answers
+    let (_, snap3_b) = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let snap3: serde_json::Value = serde_json::from_str(&snap3_b).unwrap();
+    assert_eq!(snap3["operator_chat"]["threads"]["claude"]["awaiting_reply"], true);
+    assert_eq!(snap3["operator_chat"]["threads"]["claude"]["unread"], 0);
+
+    // 6. Peer replies via `mail::send_mail` (`--to operator --kind chat` without `--thread`):
+    //    defaults to `op-claude`, does NOT create a duplicate OperatorAsk, increments unread!
+    let asks_before = operator::list_asks(&conn, None, 40).unwrap().len();
+    let reply_res = mail::send_mail_ext(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "claude",
+            to_target: "operator",
+            kind: "chat",
+            priority: "normal",
+            subject: "Re: panel",
+            body: "Yes. maxq has windows a00-a20, kakapo has the rest.",
+            item_id: Some(it.id),
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+        Some(msg1_id),
+        None,
+    )
+    .unwrap();
+    let msg2_id = reply_res.messages[0].id;
+    assert_eq!(reply_res.messages[0].thread_id, "op-claude");
+    assert_eq!(reply_res.messages[0].reply_to, Some(msg1_id));
+    assert_eq!(
+        operator::list_asks(&conn, None, 40).unwrap().len(),
+        asks_before,
+        "kind=chat reply to operator must not create a duplicate OperatorAsk"
+    );
+
+    // GET /api/operator/chat?peer=claude requires operator auth, returns oldest-first messages + asks + unread=1
+    let (ch_unauth_h, _) = http_req("GET /api/operator/chat?peer=claude&limit=50 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(ch_unauth_h.starts_with("HTTP/1.1 401 Unauthorized"));
+    let (ch_h, ch_b) = http_req(&format!(
+        "GET /api/operator/chat?peer=claude&limit=50 HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    assert!(ch_h.starts_with("HTTP/1.1 200 OK"));
+    let ch_v: serde_json::Value = serde_json::from_str(&ch_b).unwrap();
+    assert_eq!(ch_v["peer"], "claude");
+    assert_eq!(ch_v["thread_id"], "op-claude");
+    assert_eq!(ch_v["unread"], 1);
+    assert_eq!(ch_v["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(ch_v["messages"][0]["id"], msg1_id);
+    assert_eq!(ch_v["messages"][0]["from"], "operator");
+    assert_eq!(ch_v["messages"][1]["id"], msg2_id);
+    assert_eq!(ch_v["messages"][1]["from"], "claude");
+    assert_eq!(ch_v["messages"][1]["reply_to"], msg1_id);
+    assert!(ch_v["messages"][1]["read_at"].is_null());
+    assert!(!ch_v["asks"].as_array().unwrap().is_empty());
+
+    // Mark chat read via POST /api/operator/read -> unread drops to 0 and read_at is set
+    let mark_chat_body = format!(r#"{{"scope":"chat","peer":"claude","up_to_message_id":{msg2_id}}}"#);
+    let (mc_h, _) = http_req(&format!(
+        "POST /api/operator/read HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        keys.operator_token,
+        mark_chat_body.len(),
+        mark_chat_body
+    ));
+    assert!(mc_h.starts_with("HTTP/1.1 200 OK"));
+    let (_, ch2_b) = http_req(&format!(
+        "GET /api/operator/chat?peer=claude HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    let ch2_v: serde_json::Value = serde_json::from_str(&ch2_b).unwrap();
+    assert_eq!(ch2_v["unread"], 0);
+    assert_eq!(ch2_v["read_up_to"], msg2_id);
+    assert!(ch2_v["messages"][1]["read_at"].is_string());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
+    use flate2::read::GzDecoder;
+    use peerswarm::{pm, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Seed long fields (>300 chars) across item, mail, subagent, and job
+    let long_body = "X".repeat(600);
+    let it = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Long body item",
+            body: &long_body,
+            kind: "task",
+            priority: "p2",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("claude"),
+            created_by: "agy",
+            branch: None,
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    let sent = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "agy",
+            to_target: "claude",
+            kind: "assign",
+            priority: "normal",
+            subject: "Long mail",
+            body: &long_body,
+            item_id: Some(it.id),
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let mail_id = sent.messages[0].id;
+    let now = peerswarm::models::now_iso();
+    conn.execute(
+        "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at, total_tokens)
+         VALUES ('claude:sub-long', 'claude', 'sess1', 'auditor', 'research', 'claude-opus-5-5', ?1, 'running', ?2, ?2, 1234)",
+        rusqlite::params![long_body, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, notify_master, started_at)
+         VALUES ('long-job', 'peerswarm-demo-long-job.service', 'local', 'claude', '.', '[\"gpu0\"]', ?1, 'data/l.log', 'data/l.exit', 'running', 0, ?2)",
+        rusqlite::params![long_body, now],
+    )
+    .unwrap();
+    let job_id = conn.last_insert_rowid();
+
+    // Seed a live resource ticket owned by our current PID linked to that job & peer
+    let (my_pid, my_ticks) = peerswarm::proc_util::current_pid_and_ticks();
+    conn.execute(
+        "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, fenced_job_id, created_at, granted_at)
+         VALUES ('[\"gpu0\"]', 1, 0, 'held', ?1, ?2, 'claude-job', 'run', ?3, ?4, ?4)",
+        rusqlite::params![my_pid, my_ticks, job_id, now],
+    )
+    .unwrap();
+    let ticket_seq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'gpu0', 0)",
+        rusqlite::params![ticket_seq],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE jobs SET ticket_seq = ?1 WHERE id = ?2",
+        rusqlite::params![ticket_seq, job_id],
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_raw = |raw: &str| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let sep = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdr = String::from_utf8_lossy(&buf[..sep]).to_string();
+        (hdr, buf[sep + 4..].to_vec())
+    };
+
+    let keys = peerswarm::push::ensure_operator_keys(&ws).unwrap();
+
+    // 1. GET /api/peer?id=claude (requires operator auth)
+    let (p_h, p_b) = http_raw(&format!(
+        "GET /api/peer?id=claude HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    assert!(p_h.starts_with("HTTP/1.1 200 OK"));
+    let p_v: serde_json::Value = serde_json::from_slice(&p_b).unwrap();
+    assert_eq!(p_v["peer"], "claude");
+    assert_eq!(p_v["mail"][0]["id"], mail_id);
+    assert_eq!(p_v["subagents"][0]["id"], "claude:sub-long");
+    assert_eq!(p_v["jobs"][0]["id"], job_id);
+
+    // 2. Resource holders[] carries owner_peer & job_id
+    let (_, full_b) = http_raw("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let full_v: serde_json::Value = serde_json::from_slice(&full_b).unwrap();
+    let gpu0 = full_v["resources"]["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "gpu0")
+        .unwrap();
+    assert_eq!(gpu0["holders"][0]["owner_peer"], "claude");
+    assert_eq!(gpu0["holders"][0]["job_id"], job_id);
+
+    // 3. GET /api/snapshot?slim=1 truncates long fields & omits gpu_series/token_series
+    let (_, slim_b) = http_raw("GET /api/snapshot?slim=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let slim_v: serde_json::Value = serde_json::from_slice(&slim_b).unwrap();
+    assert!(slim_v.get("gpu_series").is_none());
+    assert!(slim_v.get("token_series").is_none());
+    assert_eq!(slim_v["items"][0]["body"].as_str().unwrap().len(), 300);
+    assert_eq!(slim_v["items"][0]["body_truncated"], true);
+    assert_eq!(slim_v["mail"][0]["body"].as_str().unwrap().len(), 300);
+    assert_eq!(slim_v["mail"][0]["body_truncated"], true);
+    assert_eq!(slim_v["subagents"][0]["brief"].as_str().unwrap().len(), 300);
+    assert_eq!(slim_v["subagents"][0]["brief_truncated"], true);
+    assert_eq!(slim_v["jobs"][0]["command"].as_str().unwrap().len(), 300);
+    assert_eq!(slim_v["jobs"][0]["command_truncated"], true);
+
+    // ?slim=1&series=1 retains gpu_series & token_series
+    let (_, slim_ser_b) = http_raw("GET /api/snapshot?slim=1&series=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let slim_ser_v: serde_json::Value = serde_json::from_slice(&slim_ser_b).unwrap();
+    assert!(slim_ser_v.get("gpu_series").is_some());
+    assert!(slim_ser_v.get("token_series").is_some());
+
+    // 4. On-demand full-row getters: /api/mail, /api/subagent, /api/item
+    let (_, m_b) = http_raw(&format!(
+        "GET /api/mail?id={mail_id} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    let m_v: serde_json::Value = serde_json::from_slice(&m_b).unwrap();
+    assert_eq!(m_v["body"].as_str().unwrap().len(), 600);
+
+    let (_, sub_b) = http_raw(&format!(
+        "GET /api/subagent?id=claude:sub-long HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    let sub_v: serde_json::Value = serde_json::from_slice(&sub_b).unwrap();
+    assert_eq!(sub_v["brief"].as_str().unwrap().len(), 600);
+
+    let (_, it_b) = http_raw(&format!("GET /api/item?id={} HTTP/1.1\r\nHost: localhost\r\n\r\n", it.id));
+    let it_v: serde_json::Value = serde_json::from_slice(&it_b).unwrap();
+    assert_eq!(it_v["body"].as_str().unwrap().len(), 600);
+
+    // 5. Accept-Encoding: gzip compresses /api/snapshot cleanly
+    let (gz_h, gz_b) = http_raw(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+    );
+    assert!(gz_h.starts_with("HTTP/1.1 200 OK"));
+    assert!(gz_h.to_ascii_lowercase().contains("content-encoding: gzip"), "headers:\n{gz_h}");
+    let mut dec = GzDecoder::new(&gz_b[..]);
+    let mut gunzipped = String::new();
+    dec.read_to_string(&mut gunzipped).unwrap();
+    let gz_v: serde_json::Value = serde_json::from_str(&gunzipped).unwrap();
+    assert_eq!(gz_v["project"], "demo");
+    assert!(gz_b.len() < gunzipped.len(), "gzip payload should be smaller than uncompressed JSON");
+
+    // 6. GET /api/stream?slim=1 streams slim snapshot over SSE
+    {
+        use std::io::{BufRead, BufReader};
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"GET /api/stream?slim=1 HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut rdr = BufReader::new(s);
+        let mut snap_data = String::new();
+        let mut l = String::new();
+        for _ in 0..15 {
+            l.clear();
+            if rdr.read_line(&mut l).unwrap_or(0) == 0 {
+                break;
+            }
+            if let Some(d) = l.strip_prefix("data: ") {
+                snap_data = d.trim().to_string();
+                break;
+            }
+        }
+        let sse_snap: serde_json::Value = serde_json::from_str(&snap_data).unwrap();
+        assert!(sse_snap.get("gpu_series").is_none());
+        assert_eq!(sse_snap["items"][0]["body_truncated"], true);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_dashboard_v2_session_reader_cross_session_sse_fts5_search_and_redaction() {
+    use peerswarm::{push, server, sessions};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let _state_conn = open_workspace_db(&ws).unwrap();
+    let mut conn = sessions::open_sessions_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // Build two Claude sessions (older + newer) to exercise cross-session boundary notices,
+    // secret redaction, truncation, image->notice conversion, tool_call/tool_result pairing, and search!
+    let long_assistant_text = format!(
+        "Start of long analysis on placement-inputs. {} End of analysis.",
+        "detail ".repeat(700)
+    );
+    assert!(long_assistant_text.len() > 4500);
+
+    let fake_sk = ["sk-", "proj-AbCdEf1234567890XYZ987654"].concat();
+    let fake_ghp = ["gh", "p_0123456789abcdefghijKLMNOPQRST"].concat();
+    let sess1_path = ws.work_dir.join("claude-sess-old.jsonl");
+    let sess1_lines = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({
+            "type": "user",
+            "timestamp": "2026-11-29T10:00:00Z",
+            "message": {"role": "user", "content": format!(
+                "Check env DEEPSEEK_API_KEY=ds_super_secret_123456 and {} and {} and token {}",
+                fake_sk, fake_ghp, keys.operator_token
+            )}
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-11-29T10:00:05Z",
+            "message": {
+                "model": "claude-opus-5-5",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Secret reasoning about placement-inputs hidden in thinking"},
+                    {"type": "text", "text": long_assistant_text}
+                ]
+            }
+        }),
+        serde_json::json!({
+            "type": "user",
+            "timestamp": "2026-11-29T10:00:08Z",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg=="}}
+                ]
+            }
+        }),
+    );
+    std::fs::write(&sess1_path, sess1_lines).unwrap();
+
+    let sess2_path = ws.work_dir.join("claude-sess-new.jsonl");
+    let sess2_lines = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-11-29T11:00:00Z",
+            "message": {
+                "model": "claude-opus-5-5",
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_01", "name": "Bash", "input": {"command": "cargo test --workspace placement-inputs"}}
+                ]
+            }
+        }),
+        serde_json::json!({
+            "type": "user",
+            "timestamp": "2026-11-29T11:00:03Z",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01", "content": format!("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef1234567890\n{}Exit code: 0", "ok ".repeat(200))}
+                ]
+            }
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-11-29T11:00:10Z",
+            "message": {
+                "model": "claude-opus-5-5",
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Published placement-inputs to kakapo and verified placement-inputs hash."}
+                ]
+            }
+        }),
+    );
+    std::fs::write(&sess2_path, sess2_lines).unwrap();
+
+    // Also index one Codex rollout and one Antigravity transcript to prove all 3 CLIs normalize cleanly
+    let codex_path = ws.work_dir.join("rollout-2026-11-29-codex1.jsonl");
+    let codex_lines = format!(
+        "{}\n{}\n",
+        serde_json::json!({"timestamp":"2026-11-29T11:05:00Z","type":"turn_context","payload":{"model":"gpt-6.2-sol"}}),
+        serde_json::json!({"timestamp":"2026-11-29T11:05:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Codex checked placement-inputs symlink on maxq."}]}}),
+    );
+    std::fs::write(&codex_path, codex_lines).unwrap();
+
+    let agy_path = ws.work_dir.join("agy-transcript.jsonl");
+    let agy_lines = format!(
+        "{}\n{}\n",
+        serde_json::json!({"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-11-29T11:06:00Z","content":"Run placement-inputs publish"}),
+        serde_json::json!({"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-29T11:06:05Z","model":"gemini-4-neon-high","content":"Publishing placement-inputs now.","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"./scripts/publish.sh\""}}]}),
+    );
+    std::fs::write(&agy_path, agy_lines).unwrap();
+
+    let n1 = sessions::index_session_file(&mut conn, "claude", "claude", "sess-old", "main", &sess1_path, Some(&keys.operator_token)).unwrap();
+    let n2 = sessions::index_session_file(&mut conn, "claude", "claude", "sess-new", "main", &sess2_path, Some(&keys.operator_token)).unwrap();
+    let n3 = sessions::index_session_file(&mut conn, "codex", "codex", "codex-1", "main", &codex_path, Some(&keys.operator_token)).unwrap();
+    let n4 = sessions::index_session_file(&mut conn, "agy", "agy", "agy-1", "main", &agy_path, Some(&keys.operator_token)).unwrap();
+    assert_eq!(n1, 4);
+    assert_eq!(n2, 3);
+    assert_eq!(n3, 1);
+    assert_eq!(n4, 3);
+    // Incremental re-index with no new bytes must insert 0
+    assert_eq!(
+        sessions::index_session_file(&mut conn, "claude", "claude", "sess-new", "main", &sess2_path, Some(&keys.operator_token)).unwrap(),
+        0
+    );
+
+    // Verify ZERO secrets made it into SQLite session_events or session_events_fts!
+    let leaked_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_events
+             WHERE full_text LIKE '%ds_super_secret%'
+                OR full_text LIKE ?2
+                OR full_text LIKE ?3
+                OR full_text LIKE '%eyJhbGci%'
+                OR full_text LIKE ?1",
+            rusqlite::params![
+                format!("%{}%", keys.operator_token),
+                format!("%{}%", &fake_sk[..14]),
+                format!("%{}%", &fake_ghp[..10]),
+            ],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leaked_count, 0, "secrets MUST be redacted before storing/indexing in SQLite!");
+
+    // Start HTTP server
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_get = |path: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+                keys.operator_token
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let (h, b) = buf.split_once("\r\n\r\n").unwrap_or((&buf, ""));
+        (h.to_string(), b.to_string())
+    };
+
+    // 1. GET /api/session/claude returns newest-first events + cross-session boundary notice!
+    let (h_all, b_all) = http_get("/api/session/claude?limit=20");
+    assert!(h_all.starts_with("HTTP/1.1 200 OK"));
+    let page_all: serde_json::Value = serde_json::from_str(&b_all).unwrap();
+    assert_eq!(page_all["peer"], "claude");
+    assert_eq!(page_all["sessions"].as_array().unwrap().len(), 2);
+    let evs = page_all["events"].as_array().unwrap();
+    // 7 real events + 1 cross-session boundary notice = 8
+    assert_eq!(evs.len(), 8, "expected 7 events + 1 boundary notice, got {evs:?}");
+    assert!(
+        evs.iter().any(|e| e["kind"] == "notice" && e["text"].as_str().unwrap_or("").contains("Session boundary")),
+        "expected cross-session boundary notice"
+    );
+    // Image block became notice event
+    assert!(evs.iter().any(|e| e["kind"] == "notice" && e["text"].as_str().unwrap_or("").contains("image payload")));
+    // Tool call key arg extracted & tool_result truncated at 400 chars with exit_code=0
+    let tc = evs.iter().find(|e| e["kind"] == "tool_call").unwrap();
+    assert_eq!(tc["tool"]["name"], "Bash");
+    assert_eq!(tc["text"], "cargo test --workspace placement-inputs");
+    let tr = evs.iter().find(|e| e["kind"] == "tool_result").unwrap();
+    assert_eq!(tr["tool"]["call_id"], "toolu_01");
+    assert_eq!(tr["tool"]["exit_code"], 0);
+    assert_eq!(tr["truncated"], true);
+    assert!(tr["text"].as_str().unwrap().chars().count() <= 400);
+
+    // 2. Paging via ?before=<cursor> and ?around=<event_id>
+    let (_, b_p1) = http_get("/api/session/claude?limit=3");
+    let p1: serde_json::Value = serde_json::from_str(&b_p1).unwrap();
+    assert_eq!(p1["has_more"], true);
+    let cursor = p1["next_before"].as_str().unwrap();
+    let (_, b_p2) = http_get(&format!("/api/session/claude?limit=3&before={cursor}"));
+    let p2: serde_json::Value = serde_json::from_str(&b_p2).unwrap();
+    assert!(!p2["events"].as_array().unwrap().is_empty());
+    assert_ne!(p2["events"][0]["id"], p1["events"][0]["id"]);
+
+    let long_ev = evs
+        .iter()
+        .find(|e| e["kind"] == "text" && e["truncated"] == true)
+        .expect("long assistant text event");
+    let long_ev_id = long_ev["id"].as_str().unwrap();
+    let (_, b_around) = http_get(&format!("/api/session/claude?around={long_ev_id}&limit=5"));
+    let around_v: serde_json::Value = serde_json::from_str(&b_around).unwrap();
+    assert!(around_v["events"].as_array().unwrap().iter().any(|e| e["id"] == long_ev_id));
+    assert!(around_v["next_after"].is_string());
+
+    // 3. Single full event endpoint returns uncut redacted text (>4000 chars)
+    let (ev_h, ev_b) = http_get(&format!("/api/session/claude/event?id={long_ev_id}"));
+    assert!(ev_h.starts_with("HTTP/1.1 200 OK"));
+    let ev_full: serde_json::Value = serde_json::from_str(&ev_b).unwrap();
+    assert_eq!(ev_full["truncated"], false);
+    assert!(ev_full["text"].as_str().unwrap().len() > 4500);
+    assert!(ev_full["text"].as_str().unwrap().ends_with("End of analysis."));
+
+    // 4. FTS5 search with <<>> snippets, thinking exclusion by default, kinds filter, & regex
+    let (sr_h, sr_b) = http_get("/api/search?q=placement-inputs&peer=all&limit=10");
+    assert!(sr_h.starts_with("HTTP/1.1 200 OK"));
+    let sr_v: serde_json::Value = serde_json::from_str(&sr_b).unwrap();
+    assert_eq!(sr_v["q"], "placement-inputs");
+    let hits = sr_v["hits"].as_array().unwrap();
+    assert!(hits.len() >= 4, "expected hits across claude/codex/agy, got {hits:?}");
+    assert!(
+        hits.iter().all(|h| h["event"]["kind"] != "thinking"),
+        "default search must exclude thinking events"
+    );
+    assert!(hits[0]["snippet"].as_str().unwrap().contains("<<placement-inputs>>"));
+    assert!(sr_v["indexed_through"].is_string());
+
+    // Explicit kinds=thinking finds the thinking hit
+    let (_, sr_th_b) = http_get("/api/search?q=placement-inputs&peer=claude&kinds=thinking");
+    let sr_th: serde_json::Value = serde_json::from_str(&sr_th_b).unwrap();
+    assert_eq!(sr_th["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(sr_th["hits"][0]["event"]["kind"], "thinking");
+
+    // Regex search works
+    let (_, sr_re_b) = http_get("/api/search?q=symlink%20on%20maxq&regex=1");
+    let sr_re: serde_json::Value = serde_json::from_str(&sr_re_b).unwrap();
+    assert_eq!(sr_re["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(sr_re["hits"][0]["event"]["peer"], "codex");
+
+    // 5. SSE live tail: GET /api/session/claude/stream?after=<cursor> streams newer events oldest-first
+    let after_id = tc["id"].as_str().unwrap();
+    let mut sse_stream = TcpStream::connect(addr).unwrap();
+    sse_stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    sse_stream
+        .write_all(
+            format!(
+                "GET /api/session/claude/stream?after={after_id} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+                keys.operator_token
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut reader = BufReader::new(sse_stream);
+    let mut sse_lines = Vec::new();
+    let mut line = String::new();
+    while sse_lines.len() < 20 {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                sse_lines.push(line.clone());
+                if sse_lines.iter().filter(|l| l.starts_with("data: ")).count() >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+    let joined_sse = sse_lines.join("");
+    assert!(joined_sse.contains("Content-Type: text/event-stream"), "sse:\n{joined_sse}");
+    assert!(joined_sse.contains("event: session"), "sse:\n{joined_sse}");
+    assert!(joined_sse.contains("tool_result"), "first newer event should be tool_result (oldest-first), sse:\n{joined_sse}");
+    assert!(joined_sse.contains("Published placement-inputs"), "second newer event should be final assistant text, sse:\n{joined_sse}");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_r2_security_cors_host_allowlist_origin_cookie_auth_and_logout() {
+    use peerswarm::{artifact, push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let (art, _) = artifact::put_artifact(
+        &ws,
+        &conn,
+        "sec-test.md",
+        None,
+        Some("secret report"),
+        "note",
+        None,
+        Some("agy"),
+        "test",
+    )
+    .unwrap();
+    let sent = mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "agy",
+            to_target: "claude",
+            kind: "status",
+            priority: "normal",
+            subject: "auth check",
+            body: "body",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let mail_id = sent.messages[0].id;
+
+    // Pin a synthetic MagicDNS host via PEERSWARM_ALLOWED_HOSTS (never wildcard *.ts.net!)
+    std::env::set_var("PEERSWARM_ALLOWED_HOSTS", "raptor.tailtest.ts.net");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_req = |raw: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let (h, b) = buf.split_once("\r\n\r\n").unwrap_or((&buf, ""));
+        (h.to_string(), b.to_string())
+    };
+
+    // 1. No Access-Control-Allow-Origin: * on any response (B1)
+    let (snap_h, _) = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(snap_h.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        !snap_h.to_ascii_lowercase().contains("access-control-allow-origin"),
+        "wildcard ACAO must be removed! headers:\n{snap_h}"
+    );
+
+    // 2. Foreign Origin -> 403 Forbidden
+    let (bad_origin_h, _) = http_req(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n\r\n",
+    );
+    assert!(
+        bad_origin_h.starts_with("HTTP/1.1 403 Forbidden"),
+        "foreign Origin must be rejected: {bad_origin_h}"
+    );
+
+    // 3. Foreign *.ts.net Host (`evil.ts.net`) -> 403 Forbidden (exact allow-list, NOT wildcard *.ts.net!)
+    let (evil_ts_h, _) = http_req(
+        "GET /api/snapshot HTTP/1.1\r\nHost: evil.ts.net:7788\r\n\r\n",
+    );
+    assert!(
+        evil_ts_h.starts_with("HTTP/1.1 403 Forbidden"),
+        "foreign evil.ts.net Host must be rejected: {evil_ts_h}"
+    );
+
+    // 4. All sensitive GET endpoints reject unauthenticated requests with 401
+    for sensitive in [
+        "/api/session/claude".to_string(),
+        "/api/search?q=test".to_string(),
+        "/api/operator/chat?peer=claude".to_string(),
+        format!("/api/mail?id={mail_id}"),
+        "/api/subagent?id=missing".to_string(),
+        "/api/peer?id=claude".to_string(),
+        "/api/summary?kind=peer&id=claude".to_string(),
+        format!("/api/artifact?path={}", art.rel_path),
+    ] {
+        let (h, _) = http_req(&format!("GET {sensitive} HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        assert!(
+            h.starts_with("HTTP/1.1 401 Unauthorized"),
+            "endpoint {sensitive} must require auth, got: {h}"
+        );
+    }
+
+    // 5. POST /api/operator/session with pinned MagicDNS Host sets Secure; HttpOnly; SameSite=Strict cookie
+    let (sess_h, sess_b) = http_req(&format!(
+        "POST /api/operator/session HTTP/1.1\r\nHost: raptor.tailtest.ts.net:7788\r\nX-Operator-Token: {}\r\nContent-Length: 0\r\n\r\n",
+        keys.operator_token
+    ));
+    assert!(sess_h.starts_with("HTTP/1.1 200 OK"), "session login failed: {sess_h} {sess_b}");
+    let set_cookie_line = sess_h
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .expect("expected Set-Cookie header");
+    assert!(
+        set_cookie_line.contains("Secure; HttpOnly; SameSite=Strict"),
+        "expected Secure; HttpOnly; SameSite=Strict on pinned .ts.net host, got: {set_cookie_line}"
+    );
+    let cookie_pair = set_cookie_line
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(cookie_pair.starts_with("peerswarm_session="));
+
+    // 6. Cookie grants access to sensitive GETs
+    for sensitive in [
+        "/api/session/claude".to_string(),
+        "/api/search?q=test".to_string(),
+        "/api/operator/chat?peer=claude".to_string(),
+        format!("/api/mail?id={mail_id}"),
+        "/api/peer?id=claude".to_string(),
+        "/api/summary?kind=peer&id=claude".to_string(),
+        format!("/api/artifact?path={}", art.rel_path),
+    ] {
+        let (h, _) = http_req(&format!(
+            "GET {sensitive} HTTP/1.1\r\nHost: raptor.tailtest.ts.net:7788\r\nCookie: {cookie_pair}\r\n\r\n"
+        ));
+        assert!(
+            h.starts_with("HTTP/1.1 200 OK") || h.starts_with("HTTP/1.1 202 Accepted"),
+            "cookie auth failed for {sensitive}: {h}"
+        );
+    }
+
+    // 7. DELETE /api/operator/session clears cookie
+    let (del_h, _) = http_req(
+        "DELETE /api/operator/session HTTP/1.1\r\nHost: raptor.tailtest.ts.net:7788\r\n\r\n",
+    );
+    assert!(del_h.starts_with("HTTP/1.1 200 OK"));
+    assert!(del_h.contains("Max-Age=0"), "logout must expire cookie: {del_h}");
+
+    std::env::remove_var("PEERSWARM_ALLOWED_HOSTS");
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_r2_sessions_db_large_file_bounded_concurrent_writer_truncation_inode_cursor_and_rowid_sse() {
+    use peerswarm::{db, push, server, sessions};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let _state_conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // 1. Verify separate `sessions.db` exists independently of `peerswarm.db` (`I2`)
+    let mut sconn = sessions::open_sessions_db(&ws).unwrap();
+    assert!(sessions::sessions_db_path(&ws).is_file());
+
+    // 2. Large file (>18 MiB unseen -> tail-seek) + concurrent `peerswarm.db` writer proves ZERO lock contention (`B3`, `I2`)!
+    let big_path = ws.work_dir.join("big-claude-session.jsonl");
+    {
+        let mut f = std::fs::File::create(&big_path).unwrap();
+        let pad = "x".repeat(1600);
+        for i in 0..11_500usize {
+            writeln!(
+                f,
+                r#"{{"type":"assistant","timestamp":"2026-11-29T10:00:{:02}Z","message":{{"model":"claude-opus-5-5","role":"assistant","content":[{{"type":"text","text":"event-{i:06} {pad}"}}]}}}}"#,
+                i % 60
+            )
+            .unwrap();
+        }
+        // Partial trailing line (no '\n') — must NOT be indexed!
+        write!(
+            f,
+            r#"{{"type":"assistant","timestamp":"2026-11-29T11:59:59Z","message":{{"role":"assistant","content":[{{"type":"text","text":"partial-in-flight"#
+        )
+        .unwrap();
+    }
+    let big_len = std::fs::metadata(&big_path).unwrap().len();
+    assert!(big_len > sessions::HUGE_FILE_TAIL_THRESHOLD);
+
+    let writer_stop = Arc::new(AtomicBool::new(false));
+    let writer_stop_bg = Arc::clone(&writer_stop);
+    let ws_writer = ws.clone();
+    let writer_handle = thread::spawn(move || -> (usize, Duration) {
+        let conn = open_workspace_db(&ws_writer).unwrap();
+        let mut writes = 0usize;
+        let mut max_write_dur = Duration::ZERO;
+        while !writer_stop_bg.load(Ordering::Relaxed) && writes < 50 {
+            let t0 = Instant::now();
+            db::log_event(&conn, "test.tick", "agy", &format!("tick {writes}"), None).unwrap();
+            let d = t0.elapsed();
+            if d > max_write_dur {
+                max_write_dur = d;
+            }
+            writes += 1;
+            thread::sleep(Duration::from_millis(2));
+        }
+        (writes, max_write_dur)
+    });
+
+    let t_idx = Instant::now();
+    let indexed = sessions::index_session_file_bounded(
+        &mut sconn,
+        "claude",
+        "claude",
+        "big-sess",
+        "main",
+        &big_path,
+        &[],
+        sessions::DEFAULT_PASS_BYTE_CAP,
+        false,
+    )
+    .unwrap();
+    let idx_elapsed = t_idx.elapsed();
+    writer_stop.store(true, Ordering::Relaxed);
+    let (writes, max_write_dur) = writer_handle.join().unwrap();
+
+    assert!(
+        indexed > 100 && indexed < 4000,
+        "tail-seek + 4 MiB cap should index only the tail window, got {indexed}"
+    );
+    assert!(writes >= 5, "concurrent peerswarm.db writer should keep writing smoothly");
+    assert!(
+        max_write_dur < Duration::from_secs(1),
+        "peerswarm.db writes must never stall during sessions.db indexing (max={max_write_dur:?})"
+    );
+    assert!(
+        idx_elapsed < Duration::from_secs(5),
+        "bounded tail indexing should be fast, took {idx_elapsed:?}"
+    );
+    let partial_cnt: i64 = sconn
+        .query_row(
+            "SELECT COUNT(*) FROM session_events WHERE text LIKE '%partial-in-flight%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(partial_cnt, 0, "incomplete trailing line must not be indexed");
+
+    // Tail-seeded >16 MiB file must advertise `older_history_truncated: true` on both
+    // the page response AND the synthetic oldest notice event!
+    let big_page = sessions::query_session_page(&sconn, "claude", None, None, 40, None).unwrap();
+    assert!(
+        big_page.older_history_truncated,
+        "tail-seeded >16 MiB file should set older_history_truncated=true on SessionPageResponse"
+    );
+    let notice_cnt: i64 = sconn
+        .query_row(
+            "SELECT COUNT(*) FROM session_events WHERE peer_id = 'claude' AND kind = 'notice' AND text LIKE 'Older history not indexed%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(notice_cnt, 1, "exactly one older-history truncation notice should be inserted");
+    let notice_ev = sessions::get_session_event_full(&sconn, "claude", "claude:big-sess:tail-truncated")
+        .unwrap()
+        .expect("tail-truncated notice event must exist");
+    assert!(notice_ev.older_history_truncated);
+    assert_eq!(notice_ev.kind, "notice");
+    assert!(notice_ev.text.starts_with("Older history not indexed"));
+
+    // 3. Truncated file & replaced (inode-changed) file detection (`I5`)
+    let rot_path = ws.work_dir.join("rotate-session.jsonl");
+    std::fs::write(
+        &rot_path,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-11-29T12:00:00Z","message":{"role":"user","content":"old-line-one"}}"#, "\n",
+            r#"{"type":"user","timestamp":"2026-11-29T12:00:01Z","message":{"role":"user","content":"old-line-two"}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        sessions::index_session_file(&mut sconn, "codex", "claude", "rot", "main", &rot_path, None).unwrap(),
+        2
+    );
+    std::fs::write(
+        &rot_path,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-11-29T12:05:00Z","message":{"role":"user","content":"trunc-fresh"}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        sessions::index_session_file(&mut sconn, "codex", "claude", "rot", "main", &rot_path, None).unwrap(),
+        1
+    );
+    let old_gone: i64 = sconn
+        .query_row(
+            "SELECT COUNT(*) FROM session_events WHERE peer_id = 'codex' AND text LIKE '%old-line%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_gone, 0, "stale rows from truncated file must be removed");
+
+    let rot_tmp = ws.work_dir.join("rotate-session.jsonl.new");
+    std::fs::write(
+        &rot_tmp,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-11-29T12:10:00Z","message":{"role":"user","content":"replaced-inode-event-alpha-1234567890"}}"#, "\n",
+            r#"{"type":"user","timestamp":"2026-11-29T12:10:01Z","message":{"role":"user","content":"replaced-inode-event-beta-1234567890"}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    std::fs::rename(&rot_tmp, &rot_path).unwrap();
+    assert_eq!(
+        sessions::index_session_file(&mut sconn, "codex", "claude", "rot", "main", &rot_path, None).unwrap(),
+        2
+    );
+    let trunc_gone: i64 = sconn
+        .query_row(
+            "SELECT COUNT(*) FROM session_events WHERE peer_id = 'codex' AND text = 'trunc-fresh'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(trunc_gone, 0, "stale rows from inode-replaced file must be removed");
+
+    // 4. Unknown `before` cursor -> 400 (`I6`) & `rowid`-based SSE tail delivers late older-ts event (`I4`)!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_get = |path: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+                keys.operator_token
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let (h, b) = buf.split_once("\r\n\r\n").unwrap_or((&buf, ""));
+        (h.to_string(), b.to_string())
+    };
+
+    let (bad_cur_h, _) = http_get("/api/session/codex?before=nonexistent-cursor");
+    assert!(bad_cur_h.starts_with("HTTP/1.1 400 Bad Request"), "got: {bad_cur_h}");
+    let (bad_srch_cur_h, _) = http_get("/api/search?q=replaced&before=nonexistent-cursor");
+    assert!(bad_srch_cur_h.starts_with("HTTP/1.1 400 Bad Request"), "got: {bad_srch_cur_h}");
+
+    let (_, head_body) = http_get("/api/session/codex?limit=5");
+    let head_v: serde_json::Value = serde_json::from_str(&head_body).unwrap();
+    let prev_head_id = head_v["head"].as_str().unwrap().to_string();
+
+    let late_path = ws.work_dir.join("late-older-ts.jsonl");
+    std::fs::write(
+        &late_path,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-11-29T12:00:00Z","message":{"role":"user","content":"late-indexed-older-timestamp-event"}}"#, "\n",
+        ),
+    )
+    .unwrap();
+    sessions::index_session_file(&mut sconn, "codex", "claude", "late-sess", "main", &late_path, None).unwrap();
+
+    let mut sse_stream = TcpStream::connect(addr).unwrap();
+    sse_stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    sse_stream
+        .write_all(
+            format!(
+                "GET /api/session/codex/stream?after={prev_head_id} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+                keys.operator_token
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut reader = BufReader::new(sse_stream);
+    let mut collected = String::new();
+    let mut line = String::new();
+    for _ in 0..10 {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        collected.push_str(&line);
+        if collected.contains("late-indexed-older-timestamp-event") {
+            break;
+        }
+    }
+    assert!(
+        collected.contains("late-indexed-older-timestamp-event"),
+        "rowid-keyed SSE tail must deliver late-indexed events with older timestamps:\n{collected}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_r2_concurrent_send_dedupe_conflict_and_watermark_bounds() {
+    use peerswarm::{push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    // 1. 6 concurrent retries with identical client_id + body -> ONLY 1 message sent (`I7`)
+    let barrier = Arc::new(Barrier::new(6));
+    let mut threads = Vec::new();
+    for _ in 0..6 {
+        let bar = Arc::clone(&barrier);
+        let tok = keys.operator_token.clone();
+        threads.push(thread::spawn(move || -> (String, serde_json::Value) {
+            let body = r#"{"to":"claude","kind":"chat","priority":"high","subject":"","body":"Concurrent dedupe test","client_id":"race-cid-1"}"#;
+            bar.wait();
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(
+                format!(
+                    "POST /api/operator/send HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {tok}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut buf = String::new();
+            s.read_to_string(&mut buf).unwrap();
+            let (h, b) = buf.split_once("\r\n\r\n").unwrap();
+            (h.to_string(), serde_json::from_str(b).unwrap())
+        }));
+    }
+    let mut ids = Vec::new();
+    for th in threads {
+        let (h, v) = th.join().unwrap();
+        assert!(h.starts_with("HTTP/1.1 200 OK"), "concurrent send failed: {h} {v}");
+        ids.push(v["messages"][0]["id"].as_i64().unwrap());
+    }
+    assert!(ids.iter().all(|&id| id == ids[0]), "all retries must get same msg id: {ids:?}");
+    let row_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE client_id = 'race-cid-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(row_cnt, 1, "atomic insert-first dedupe must insert exactly 1 message");
+
+    // 2. Reusing same client_id with a DIFFERENT body -> 409 Conflict (`I7`)
+    let http_post = |path: &str, body: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{body}",
+                keys.operator_token,
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let (h, b) = buf.split_once("\r\n\r\n").unwrap_or((&buf, ""));
+        (h.to_string(), b.to_string())
+    };
+    let (conf_h, _) = http_post(
+        "/api/operator/send",
+        r#"{"to":"claude","kind":"chat","priority":"high","subject":"","body":"DIFFERENT BODY!","client_id":"race-cid-1"}"#,
+    );
+    assert!(
+        conf_h.starts_with("HTTP/1.1 409 Conflict"),
+        "reused client_id with different body must return 409, got: {conf_h}"
+    );
+
+    // 3. Watermark bounds (`N1`)
+    let max_ev_id: i64 = conn
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
+        .unwrap();
+    let (wm_h, wm_b) = http_post(
+        "/api/operator/read",
+        r#"{"scope":"digest","up_to_event_id":999999999}"#,
+    );
+    assert!(wm_h.starts_with("HTTP/1.1 200 OK"));
+    let wm_v: serde_json::Value = serde_json::from_str(&wm_b).unwrap();
+    assert_eq!(wm_v["watermark"].as_i64().unwrap(), max_ev_id);
+
+    let (bad_peer_h, _) = http_post(
+        "/api/operator/read",
+        r#"{"scope":"chat","peer":"ghost-peer","up_to_message_id":10}"#,
+    );
+    assert!(bad_peer_h.starts_with("HTTP/1.1 400 Bad Request"));
+
+    mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "claude",
+            to_target: "operator",
+            kind: "chat",
+            priority: "normal",
+            subject: "reply",
+            body: "done",
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    let (all_h, _) = http_post(
+        "/api/operator/read",
+        r#"{"scope":"chat","peer":"all","up_to_message_id":999999}"#,
+    );
+    assert!(all_h.starts_with("HTTP/1.1 200 OK"));
+    let ov = peerswarm::operator::load_operator_chat_overview(&ws, &conn).unwrap();
+    assert_eq!(ov.unread_total, 0, "marking chat 'all' read must clear unread_total");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_r2_summarizer_redaction_lazy_artifact_review_bullets_and_tags() {
+    use peerswarm::{artifact, push, review, server, summarizer};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let mut ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    let mock_ds_key = ["sk-", "mock-deepseek-secret-999999999999"].concat();
+    let mock_hf_tok = ["h", "f_AbCdEfGhIjKlMnOpQrStUvWxYz"].concat();
+    let key_file = ws.work_dir.join("mock_deepseek.key");
+    std::fs::write(&key_file, format!("{mock_ds_key}\n")).unwrap();
+    ws.config.summarizer.enabled = true;
+    ws.config.summarizer.api_key_file = Some(key_file.display().to_string());
+
+    let art_body = format!(
+        "# KV Cache RFC\nDo not leak {mock_hf_tok} or postgres://db:pw123@host/db or {mock_ds_key}.\nUse FP8 scales on SM120."
+    );
+    let (art, _) = artifact::put_artifact(
+        &ws,
+        &conn,
+        "kv-rfc.md",
+        None,
+        Some(&art_body),
+        "brief",
+        None,
+        Some("claude"),
+        "KV cache RFC",
+    )
+    .unwrap();
+    let rev_res = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "design",
+            merge_id: None,
+            item_id: None,
+            author_peer: "claude",
+            reviewer_spec: "codex",
+            requested_tier: "standard",
+            branch: None,
+            head_sha: None,
+            artifact_path: Some(&art.rel_path),
+            summary: "Audit KV RFC with GH_TOKEN=abc12",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let rev_id = rev_res.reviews[0].id;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_get = |path: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+                keys.operator_token
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).unwrap();
+        let (h, b) = buf.split_once("\r\n\r\n").unwrap_or((&buf, ""));
+        (h.to_string(), b.to_string())
+    };
+
+    let (trav_h, _) = http_get("/api/summary?kind=artifact&id=../../etc/passwd");
+    assert!(trav_h.starts_with("HTTP/1.1 404 Not Found"), "traversal must return 404: {trav_h}");
+    let (miss_h, _) = http_get("/api/summary?kind=artifact&id=does-not-exist.md");
+    assert!(miss_h.starts_with("HTTP/1.1 404 Not Found"));
+
+    let (pend_h, pend_b) = http_get(&format!("/api/summary?kind=artifact&id={}", art.rel_path));
+    assert!(pend_h.starts_with("HTTP/1.1 202 Accepted"), "expected 202: {pend_h} {pend_b}");
+    let pend_v: serde_json::Value = serde_json::from_str(&pend_b).unwrap();
+    assert_eq!(pend_v["pending"], true);
+    assert_eq!(pend_v["kind"], "artifact");
+
+    let existing = summarizer::load_summary_map(&conn).unwrap();
+    let jobs = summarizer::collect_all_pending_jobs(&ws, &conn, &existing, false).unwrap();
+    let art_job = jobs
+        .iter()
+        .find(|j| j.entity_type == "artifact" && j.entity_id == art.rel_path)
+        .expect("lazy artifact request must be queued in summarizer");
+    assert_eq!(art_job.priority, 0);
+    assert!(!art_job.user_prompt.contains(&mock_hf_tok[..12]), "artifact prompt must be redacted");
+    assert!(!art_job.user_prompt.contains("pw123"), "artifact URL password must be redacted");
+    assert!(!art_job.user_prompt.contains(&mock_ds_key[..16]), "API key literal must be redacted");
+
+    let rev_job = jobs
+        .iter()
+        .find(|j| j.entity_type == "review" && j.entity_id == rev_id.to_string())
+        .expect("review job queued");
+    assert!(!rev_job.user_prompt.contains("abc12"), "review short secret must be redacted");
+
+    let parsed = summarizer::parse_llm_json_response_v2(
+        r#"{"choices":[{"message":{"content":"{\"short_title\":\"KV Cache FP8 RFC\",\"summary\":\"Proposes FP8 KV scales on SM120 with zero precision loss.\",\"bullets\":[\"Uses per-block FP8 scales\",\"Reduces KV footprint by 50%\",\"Keeps exact prefix-cache restores\"],\"tags\":[\"KV-Cache\",\"MLA\",\"SM120\"],\"next\":\"Approve RFC for implementation\"}"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.bullets.len(), 3);
+    assert_eq!(parsed.tags, vec!["kv-cache", "mla", "sm120"]);
+
+    summarizer::upsert_summary_full(
+        &conn,
+        "artifact",
+        &art.rel_path,
+        &art_job.source_hash,
+        &parsed.short_title,
+        &parsed.summary,
+        &parsed.bullets,
+        &parsed.tags,
+        parsed.next.as_deref(),
+        Some("artifact document"),
+        false,
+        "deepseek-v4-flash",
+    )
+    .unwrap();
+
+    let (ready_h, ready_b) = http_get(&format!("/api/summary?kind=artifact&id={}", art.rel_path));
+    assert!(ready_h.starts_with("HTTP/1.1 200 OK"), "cached artifact summary: {ready_h} {ready_b}");
+    let ready_v: serde_json::Value = serde_json::from_str(&ready_b).unwrap();
+    assert_eq!(ready_v["kind"], "artifact");
+    assert_eq!(ready_v["short_title"], "KV Cache FP8 RFC");
+    assert_eq!(ready_v["bullets"].as_array().unwrap().len(), 3);
+    assert_eq!(ready_v["tags"], serde_json::json!(["kv-cache", "mla", "sm120"]));
+    assert!(ready_v["generated_at"].is_string());
+
+    let (rp_h, _) = http_get(&format!("/api/summary?kind=review&id={rev_id}"));
+    assert!(rp_h.starts_with("HTTP/1.1 202 Accepted"));
+    summarizer::upsert_summary_full(
+        &conn,
+        "review",
+        &rev_id.to_string(),
+        &rev_job.source_hash,
+        "Review #1: 0 blockers",
+        "Design RFC looks solid.",
+        &["Verified FP8 scale invariants".into(), "No lock contention".into(), "Ready to merge".into()],
+        &["review".into(), "kv-cache".into()],
+        Some("Land on dev"),
+        Some("review verdict + report"),
+        false,
+        "deepseek-v4-flash",
+    )
+    .unwrap();
+    let (rr_h, rr_b) = http_get(&format!("/api/summary?kind=review&id={rev_id}"));
+    assert!(rr_h.starts_with("HTTP/1.1 200 OK"));
+    let rr_v: serde_json::Value = serde_json::from_str(&rr_b).unwrap();
+    assert_eq!(rr_v["bullets"].as_array().unwrap().len(), 3);
+    assert_eq!(rr_v["tags"], serde_json::json!(["review", "kv-cache"]));
+
+    let parsed_no_tags = summarizer::parse_llm_json_response_v2(
+        r#"{"choices":[{"message":{"content":"{\"short_title\":\"No tags\",\"summary\":\"Plain summary.\"}"}}]}"#,
+    )
+    .unwrap();
+    assert!(parsed_no_tags.tags.is_empty());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+
+#[test]
+fn test_r2_followups_missing_host_400_and_redacted_job_log_panes_snapshot() {
+    use peerswarm::{push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // Build synthetic fixtures via runtime concatenation so static secret scanners never false-positive
+    let gl_log = ["glp", "at-AbCdEf1234567890_xyz"].concat();
+    let sk_live = ["sk_", "live_51AbCdEfGhIjKlMnOpQrSt"].concat();
+    let npm_cmd = ["np", "m_AbCdEfGhIjKlMnOpQrStUvWx"].concat();
+    let gl_pane = ["glp", "at-PaneAnsiSecret12345"].concat();
+    let npm_pane = ["np", "m_PanePlainSecret12345678"].concat();
+    let rk_mail = ["rk_", "test_9876543210AbCdEf"].concat();
+    let openssh_mail = ["b3BlbnNzaC1rZXkt", "djEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMw"].concat();
+
+    // Seed a job with a secret in command & a log file containing multiple I1 secrets + a legitimate git SHA
+    let log_path = ws.data_dir.join("test-job-redaction.log");
+    std::fs::create_dir_all(&ws.data_dir).unwrap();
+    std::fs::write(
+        &log_path,
+        format!(
+            "running git show 663e23543ab92d6a3fc1a9856e2926f01092b203\n\
+             {gl_log} {sk_live}\n\
+             Cookie: peerswarm_session=leakedcookie12345; foo=bar\n\
+             Ocp-Apim-Subscription-Key: 0123456789abcdef0123456789abcdef\n\
+             op token leaked: {}\n",
+            keys.operator_token
+        ),
+    )
+    .unwrap();
+    let job_cmd = format!(
+        "curl -H \"X-Api-Key: fedcba9876543210fedcba9876543210\" --token {npm_cmd}"
+    );
+    conn.execute(
+        "INSERT INTO jobs (name, peer_id, unit_name, host, workdir, command, log_path, exit_file, status, started_at, finished_at)
+         VALUES ('red-job', 'claude', 'peerswarm-red-job.service', 'local', '/tmp',
+                 ?1, ?2, '/tmp/red-job.exit', 'succeeded', '2026-11-29T12:00:00Z', '2026-11-29T12:00:01Z')",
+        rusqlite::params![job_cmd, log_path.to_string_lossy().to_string()],
+    )
+    .unwrap();
+    let job_id = conn.last_insert_rowid();
+
+    // Seed a pane snapshot containing real ANSI escape codes + secrets in both ansi_content and plain_content
+    let pane_ansi = format!("\x1b[32m{gl_pane}\x1b[0m sig=AbCdEf0123456789%2B%2F%3Dxyz");
+    let pane_plain = format!("plain {npm_pane} commit 663e23543ab92d6a3fc1a9856e2926f01092b203");
+    conn.execute(
+        "INSERT INTO pane_snapshots (peer_id, ansi_content, plain_content, width, height, content_hash, updated_at)
+         VALUES ('claude', ?1, ?2, 120, 40, 'h1', '2026-11-29T12:00:00Z')",
+        rusqlite::params![pane_ansi, pane_plain],
+    )
+    .unwrap();
+
+    // Seed mail body & subagent brief containing secrets + git SHA
+    let mail_body = format!(
+        "Saw stripe key {rk_mail} and bare {openssh_mail} on commit 663e23543ab92d6a3fc1a9856e2926f01092b203"
+    );
+    mail::send_mail(
+        &ws,
+        &conn,
+        mail::SendMailInput {
+            from_peer: "claude",
+            to_target: "agy",
+            kind: "status",
+            priority: "normal",
+            subject: "Status check",
+            body: &mail_body,
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: false,
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO subagents (id, peer_id, parent_session_id, name, role, model, brief, status, started_at, last_seen_at)
+         VALUES ('claude:sub-sec', 'claude', 'sess-1', 'auditor', 'Auditor', 'opus',
+                 'Audit with secret AbCdEfGh1234567890IjKlMnOpQrStUv on sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+                 'running', '2026-11-29T12:00:00Z', '2026-11-29T12:00:01Z')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_req = |raw: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let (h, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        (h.to_string(), b.to_string())
+    };
+
+    // 1. Missing Host header on HTTP/1.1 -> 400 Bad Request
+    let (no_host_h, _) = http_req("GET /api/snapshot HTTP/1.1\r\n\r\n");
+    assert!(
+        no_host_h.starts_with("HTTP/1.1 400 Bad Request"),
+        "HTTP/1.1 without Host must return 400, got: {no_host_h}"
+    );
+
+    // 2. /api/job-log redacts secrets while keeping git commit SHA
+    let (jl_h, jl_b) = http_req(&format!(
+        "GET /api/job-log?id={job_id}&lines=50 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    ));
+    assert!(jl_h.starts_with("HTTP/1.1 200 OK"), "job-log failed: {jl_h}");
+    for leaked in [
+        gl_log.as_str(),
+        sk_live.as_str(),
+        "leakedcookie12345",
+        "0123456789abcdef0123456789abcdef",
+        keys.operator_token.as_str(),
+    ] {
+        assert!(!jl_b.contains(leaked), "/api/job-log leaked '{leaked}': {jl_b}");
+    }
+    assert!(jl_b.contains("663e23543ab92d6a3fc1a9856e2926f01092b203"));
+
+    // 3. /api/panes redacts ansi_content and plain_content while keeping git commit SHA
+    let (pn_h, pn_b) = http_req("GET /api/panes HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(pn_h.starts_with("HTTP/1.1 200 OK"), "panes failed: {pn_h}");
+    for leaked in [
+        gl_pane.as_str(),
+        "AbCdEf0123456789%2B%2F%3Dxyz",
+        npm_pane.as_str(),
+    ] {
+        assert!(!pn_b.contains(leaked), "/api/panes leaked '{leaked}': {pn_b}");
+    }
+    assert!(pn_b.contains("663e23543ab92d6a3fc1a9856e2926f01092b203"));
+
+    // 4. /api/snapshot redacts mail[].body, subagents[].brief, and jobs[].command
+    let (sn_h, sn_b) = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(sn_h.starts_with("HTTP/1.1 200 OK"), "snapshot failed: {sn_h}");
+    for leaked in [
+        rk_mail.as_str(),
+        &openssh_mail[..19],
+        "AbCdEfGh1234567890IjKlMnOpQrStUv",
+        "fedcba9876543210fedcba9876543210",
+        npm_cmd.as_str(),
+    ] {
+        assert!(!sn_b.contains(leaked), "/api/snapshot leaked '{leaked}': {sn_b}");
+    }
+    assert!(sn_b.contains("663e23543ab92d6a3fc1a9856e2926f01092b203"));
+    assert!(sn_b.contains("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
 }

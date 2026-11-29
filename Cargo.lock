@@ -851,6 +851,7 @@ dependencies = [
  "base64",
  "chrono",
  "clap",
+ "flate2",
  "hkdf",
  "libc",
  "p256",

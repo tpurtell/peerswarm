@@ -209,7 +209,13 @@ pub fn set_merge_status(
         "merge.status",
         actor,
         &format!("Set merge #{id} ({}) -> {status}", existing.branch),
-        None,
+        Some(&serde_json::json!({
+            "merge_id": id,
+            "item_id": existing.item_id,
+            "branch": existing.branch,
+            "status": status,
+            "head_sha": head_sha,
+        })),
     )?;
     get_merge(conn, id)
 }

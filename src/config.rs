@@ -320,6 +320,9 @@ pub struct SummarizerConfig {
     /// Minimum seconds between regenerating the live Swarm Pulse executive digest (default 90)
     #[serde(default = "default_summarizer_pulse_secs")]
     pub pulse_interval_secs: u64,
+    /// Global maximum LLM summarizer API calls per minute (default 20)
+    #[serde(default = "default_summarizer_max_calls_per_min")]
+    pub max_calls_per_min: usize,
 }
 
 impl Default for SummarizerConfig {
@@ -332,6 +335,7 @@ impl Default for SummarizerConfig {
             api_key_file: None,
             batch_per_tick: default_summarizer_batch(),
             pulse_interval_secs: default_summarizer_pulse_secs(),
+            max_calls_per_min: default_summarizer_max_calls_per_min(),
         }
     }
 }
@@ -350,6 +354,9 @@ fn default_summarizer_batch() -> usize {
 }
 fn default_summarizer_pulse_secs() -> u64 {
     90
+}
+fn default_summarizer_max_calls_per_min() -> usize {
+    20
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -625,21 +632,44 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// Discover workspace by checking explicit override, `PEERSWARM_ROOT`, or walking upward
-    /// from CWD (resolving git common dir so worktrees inside `peerswarm.state/peers/...`
+    /// Discover workspace by checking explicit override (`--root`), `PEERSWARM_ROOT`, or walking
+    /// upward from CWD (resolving git common dir so worktrees inside `peerswarm.state/peers/...`
     /// automatically share the main checkout's `peerswarm.toml` and `peerswarm.state/`!).
+    ///
+    /// Explicit `--root` or `PEERSWARM_ROOT` ALWAYS wins when that directory contains
+    /// `peerswarm.toml` — it NEVER walks up to an enclosing parent repo's `peerswarm.state/`!
     pub fn discover(explicit_root: Option<&Path>) -> Result<Self> {
-        let start = if let Some(p) = explicit_root {
-            p.to_path_buf()
-        } else if let Ok(env_root) = std::env::var("PEERSWARM_ROOT") {
-            PathBuf::from(env_root)
+        let explicit = if let Some(p) = explicit_root {
+            Some(p.to_path_buf())
         } else {
-            std::env::current_dir().context("cannot determine current directory")?
+            std::env::var("PEERSWARM_ROOT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
         };
 
-        let start = start.canonicalize().unwrap_or(start);
-        // Walk up looking for peerswarm.toml; if we are inside a peerswarm.state/ worktree,
-        // keep walking above peerswarm.state to find the owning repo root!
+        if let Some(exp) = explicit {
+            let exp = exp.canonicalize().unwrap_or(exp);
+            if exp.join(CONFIG_FILENAME).is_file() {
+                return Self::load_from_root(exp);
+            }
+            bail!(
+                "explicit --root / PEERSWARM_ROOT '{}' does not contain {}",
+                exp.display(),
+                CONFIG_FILENAME
+            );
+        }
+
+        let cwd = std::env::current_dir().context("cannot determine current directory")?;
+        Self::discover_from_dir(&cwd)
+    }
+
+    /// Implicit CWD-style workspace discovery starting at `start`: walks up to find
+    /// `peerswarm.toml`, and if `start` is inside an enclosing repo's `peerswarm.state/peers/`
+    /// peer worktree, binds to that outer repo root and shared DB.
+    pub fn discover_from_dir(start: &Path) -> Result<Self> {
+        let start = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
         let mut candidates: Vec<PathBuf> = Vec::new();
         let mut cur = start.as_path();
         loop {
@@ -653,13 +683,13 @@ impl Workspace {
             }
         }
 
-        // Prefer the outermost candidate whose state_dir contains `start` (so peer worktrees
-        // inside `<root>/peerswarm.state/peers/<vendor>/...` ALWAYS bind to `<root>`'s DB!).
+        // Only walk above a local peerswarm.toml when `start` is inside an enclosing repo's
+        // `peerswarm.state/peers/` worktree (never hijack standalone scratch dirs under `work/`).
         let repo_root = if let Some(outer) = candidates.iter().rev().find(|root| {
             if let Ok(text) = std::fs::read_to_string(root.join(CONFIG_FILENAME)) {
                 if let Ok(cfg) = toml::from_str::<Config>(&text) {
-                    let sd = resolve_state_dir(root, &cfg.project.state_dir);
-                    return start.starts_with(&sd);
+                    let peers_dir = resolve_state_dir(root, &cfg.project.state_dir).join("peers");
+                    return start.starts_with(&peers_dir);
                 }
             }
             false

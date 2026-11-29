@@ -12,11 +12,14 @@ use crate::pm;
 use crate::push;
 use crate::resource;
 use crate::review;
+use crate::sessions;
 use crate::summarizer;
 use crate::tmux;
 use crate::usage;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
@@ -247,6 +250,8 @@ pub fn collect_once(
 
     // 4. Incremental JSONL token + subagent tailing (<5ms) + Codex JSONL rate limits
     let _ = usage::sync_token_usage(ws, conn);
+    // 4b. Incremental bounded session-log indexing into separate `sessions.db` (zero peerswarm.db lock!)
+    let _ = sessions::index_all_sessions(ws, Some(conn), Some(Duration::from_millis(400)));
 
     // 5. Fleet GPU sampling (external gpu-powerd-webui DB if configured, else local nvidia-smi) + idle alert
     if sample_gpus {
@@ -394,10 +399,15 @@ fn handle_connection(
     if reader.read_line(&mut req_line)? == 0 {
         return Ok(());
     }
-    // Parse request headers (Content-Length, X-Operator-Token, User-Agent)
+    // Parse request headers (Content-Length, X-Operator-Token, Cookie, Host, Origin, X-Forwarded-Proto, User-Agent, Accept-Encoding)
     let mut content_length: usize = 0;
     let mut operator_token_hdr = String::new();
+    let mut cookie_hdr = String::new();
+    let mut host_hdr = String::new();
+    let mut origin_hdr = String::new();
+    let mut forwarded_proto_hdr = String::new();
     let mut user_agent_hdr = String::new();
+    let mut accept_gzip = false;
     let mut hdr = String::new();
     loop {
         hdr.clear();
@@ -415,8 +425,28 @@ fn handle_connection(
                 "x-operator-token" => {
                     operator_token_hdr = vt.to_string();
                 }
+                "cookie" => {
+                    if !cookie_hdr.is_empty() {
+                        cookie_hdr.push_str("; ");
+                    }
+                    cookie_hdr.push_str(vt);
+                }
+                "host" => {
+                    host_hdr = vt.to_string();
+                }
+                "origin" => {
+                    origin_hdr = vt.to_string();
+                }
+                "x-forwarded-proto" => {
+                    forwarded_proto_hdr = vt.to_ascii_lowercase();
+                }
                 "user-agent" => {
                     user_agent_hdr = vt.to_string();
+                }
+                "accept-encoding" => {
+                    if vt.to_ascii_lowercase().contains("gzip") {
+                        accept_gzip = true;
+                    }
                 }
                 _ => {}
             }
@@ -429,20 +459,84 @@ fn handle_connection(
     }
     let method = parts[0];
     let raw_target = parts[1];
+    let http_ver = parts.get(2).copied().unwrap_or("");
+
+    // RFC 9112 §3.2: HTTP/1.1 requests MUST include a non-empty Host header (Nit)
+    if http_ver.eq_ignore_ascii_case("HTTP/1.1") && host_hdr.trim().is_empty() {
+        return write_json_error(
+            &mut stream,
+            400,
+            "missing required Host header for HTTP/1.1",
+        );
+    }
+
+    // B1 + mail #319: Enforce exact local Host allow-list (never wildcard *.ts.net) and Origin check!
+    let req_host = extract_hostname(&host_hdr);
+    if !host_hdr.is_empty() && !is_allowed_host(&req_host) {
+        return write_json_error(
+            &mut stream,
+            403,
+            &format!("forbidden Host header '{host_hdr}'"),
+        );
+    }
+    if !origin_hdr.is_empty() {
+        let Some(origin_host) = extract_origin_hostname(&origin_hdr) else {
+            return write_json_error(&mut stream, 403, "forbidden malformed Origin header");
+        };
+        if !is_allowed_host(&origin_host)
+            || (!req_host.is_empty() && !hosts_equivalent(&origin_host, &req_host))
+        {
+            return write_json_error(
+                &mut stream,
+                403,
+                "cross-origin request forbidden",
+            );
+        }
+    }
 
     let (path, query) = raw_target
         .split_once('?')
         .map(|(p, q)| (p, Some(q)))
         .unwrap_or((raw_target, None));
 
-    // Scoped POST endpoints for authenticated Operator Inbox replies & Web Push subscriptions.
+    let secure_cookie = forwarded_proto_hdr == "https"
+        || is_pinned_ts_net_host(&req_host)
+        || is_loopback_host(&req_host);
+
+    // Operator session logout via DELETE /api/operator/session
+    if method == "DELETE" && path == "/api/operator/session" {
+        let cookie_val = build_clear_session_cookie(secure_cookie);
+        return write_response_with_cookie(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            br#"{"ok":true}"#,
+            &cookie_val,
+        );
+    }
+
+    // Scoped POST endpoints for authenticated Operator session login/logout, Inbox replies, read marks, chat & Web Push.
     // All other endpoints remain strictly read-only (405 Method Not Allowed on POST/PUT/DELETE).
     if method == "POST" {
+        if path == "/api/operator/logout" {
+            let cookie_val = build_clear_session_cookie(secure_cookie);
+            return write_response_with_cookie(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                br#"{"ok":true}"#,
+                &cookie_val,
+            );
+        }
         let is_operator_post = matches!(
             path,
-            "/api/operator/reply"
+            "/api/operator/session"
+                | "/api/operator/reply"
                 | "/api/operator/dismiss"
                 | "/api/operator/send"
+                | "/api/operator/read"
                 | "/api/push/subscribe"
                 | "/api/push/unsubscribe"
                 | "/api/push/test"
@@ -466,7 +560,27 @@ fn handle_connection(
         let Ok(keys) = push::ensure_operator_keys(&ws) else {
             return write_json_error(&mut stream, 500, "failed loading operator keys");
         };
-        if operator_token_hdr.is_empty() || operator_token_hdr != keys.operator_token {
+        if path == "/api/operator/session" {
+            if operator_token_hdr.is_empty()
+                || !ct_eq(operator_token_hdr.as_bytes(), keys.operator_token.as_bytes())
+            {
+                return write_json_error(
+                    &mut stream,
+                    401,
+                    "invalid or missing X-Operator-Token (run `peerswarm ask token` on host)",
+                );
+            }
+            let cookie_val = build_session_cookie(&keys.operator_token, secure_cookie);
+            return write_response_with_cookie(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                br#"{"ok":true}"#,
+                &cookie_val,
+            );
+        }
+        if !is_operator_authorized(&operator_token_hdr, &cookie_hdr, &keys) {
             return write_json_error(
                 &mut stream,
                 401,
@@ -480,6 +594,7 @@ fn handle_connection(
             path,
             &body_buf,
             &user_agent_hdr,
+            accept_gzip,
         );
     }
 
@@ -493,16 +608,45 @@ fn handle_connection(
         );
     }
 
-    match path {
-        "/" | "/index.html" => {
-            write_response(
+    // B1: Require operator auth (X-Operator-Token header OR HttpOnly peerswarm_session cookie) on ALL sensitive GETs!
+    let requires_auth_get = path.starts_with("/api/session/")
+        || matches!(
+            path,
+            "/api/search"
+                | "/api/operator/chat"
+                | "/api/mail"
+                | "/api/subagent"
+                | "/api/peer"
+                | "/api/summary"
+                | "/api/artifact"
+        );
+    if requires_auth_get {
+        let Ok(keys) = push::ensure_operator_keys(&ws) else {
+            return write_json_error(&mut stream, 500, "failed loading operator keys");
+        };
+        if !is_operator_authorized(&operator_token_hdr, &cookie_hdr, &keys) {
+            return write_json_error(
                 &mut stream,
-                200,
-                "OK",
-                "text/html; charset=utf-8",
-                DASHBOARD_HTML.as_bytes(),
-            )
+                401,
+                "operator authentication required (provide X-Operator-Token or session cookie via POST /api/operator/session)",
+            );
         }
+    }
+
+    // Dynamic session reader routes: /api/session/<peer>, /api/session/<peer>/event, /api/session/<peer>/stream
+    if let Some(rest) = path.strip_prefix("/api/session/") {
+        return handle_session_route(&mut stream, &ws, &stop, rest, query, accept_gzip);
+    }
+
+    match path {
+        "/" | "/index.html" => write_response_maybe_gzip(
+            &mut stream,
+            200,
+            "OK",
+            "text/html; charset=utf-8",
+            DASHBOARD_HTML.as_bytes(),
+            accept_gzip,
+        ),
         "/manifest.webmanifest" => {
             let manifest = serde_json::json!({
                 "name": format!("PeerSwarm · {}", ws.config.project.name),
@@ -519,38 +663,313 @@ fn handle_connection(
                 ]
             })
             .to_string();
-            write_response(
+            write_response_maybe_gzip(
                 &mut stream,
                 200,
                 "OK",
                 "application/manifest+json; charset=utf-8",
                 manifest.as_bytes(),
+                accept_gzip,
             )
         }
-        "/sw.js" => write_response(
+        "/sw.js" => write_response_maybe_gzip(
             &mut stream,
             200,
             "OK",
             "application/javascript; charset=utf-8",
             SW_JS.as_bytes(),
+            accept_gzip,
         ),
         "/icon-180.png" => write_response(&mut stream, 200, "OK", "image/png", ICON_180_PNG),
         "/icon-192.png" => write_response(&mut stream, 200, "OK", "image/png", ICON_192_PNG),
         "/icon-512.png" => write_response(&mut stream, 200, "OK", "image/png", ICON_512_PNG),
         "/api/operator/asks" => match build_operator_asks_json(&ws) {
-            Ok(body) => write_response(&mut stream, 200, "OK", "application/json", body.as_bytes()),
+            Ok(body) => write_response_maybe_gzip(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                body.as_bytes(),
+                accept_gzip,
+            ),
             Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
         },
-        "/api/snapshot" => match build_snapshot_json(&ws) {
-            Ok(body) => write_response(&mut stream, 200, "OK", "application/json", body.as_bytes()),
-            Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
-        },
+        "/api/operator/chat" => {
+            let peer = parse_query_param(query, "peer")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "all".to_string());
+            if peer != "all" && !ws.config.peers.contains_key(&peer) {
+                return write_json_error(&mut stream, 404, &format!("unknown peer '{peer}'"));
+            }
+            let limit = parse_query_param(query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50)
+                .clamp(1, 200);
+            let before = parse_query_param(query, "before").and_then(|v| v.parse::<i64>().ok());
+            match db::open_workspace_db(&ws)
+                .and_then(|conn| operator::load_chat_history(&ws, &conn, &peer, limit, before))
+                .and_then(|resp| Ok(serde_json::to_string(&resp)?))
+            {
+                Ok(body) => write_response_maybe_gzip(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                    accept_gzip,
+                ),
+                Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
+            }
+        }
+        "/api/peer" => {
+            let Some(peer) = parse_query_param(query, "id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                return write_json_error(&mut stream, 400, "missing ?id= parameter");
+            };
+            if !ws.config.peers.contains_key(&peer) {
+                return write_json_error(&mut stream, 404, &format!("unknown peer '{peer}'"));
+            }
+            match build_peer_detail_json(&ws, &peer) {
+                Ok(body) => write_response_maybe_gzip(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                    accept_gzip,
+                ),
+                Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
+            }
+        }
+        "/api/mail" => {
+            let Some(id) = parse_query_param(query, "id").and_then(|v| v.parse::<i64>().ok()) else {
+                return write_json_error(&mut stream, 400, "missing or invalid integer ?id= parameter");
+            };
+            match db::open_workspace_db(&ws).and_then(|conn| mail::get_message(&conn, id)) {
+                Ok(mut msg) => {
+                    msg.body = sessions::redact_secrets_for_workspace(&ws, &msg.body);
+                    let body = serde_json::to_string(&msg)?;
+                    write_response_maybe_gzip(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                    )
+                }
+                Err(e) => write_json_error(&mut stream, 404, &e.to_string()),
+            }
+        }
+        "/api/subagent" => {
+            let Some(id) = parse_query_param(query, "id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            else {
+                return write_json_error(&mut stream, 400, "missing ?id= parameter");
+            };
+            match db::open_workspace_db(&ws).and_then(|conn| usage::get_subagent(&conn, &id)) {
+                Ok(mut sub) => {
+                    sub.brief = sessions::redact_secrets_for_workspace(&ws, &sub.brief);
+                    let body = serde_json::to_string(&sub)?;
+                    write_response_maybe_gzip(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                    )
+                }
+                Err(e) => write_json_error(&mut stream, 404, &e.to_string()),
+            }
+        }
+        "/api/item" => {
+            let Some(id) = parse_query_param(query, "id").and_then(|v| v.parse::<i64>().ok()) else {
+                return write_json_error(&mut stream, 400, "missing or invalid integer ?id= parameter");
+            };
+            match db::open_workspace_db(&ws).and_then(|conn| pm::get_item(&conn, id)) {
+                Ok(it) => {
+                    let body = serde_json::to_string(&it)?;
+                    write_response_maybe_gzip(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                    )
+                }
+                Err(e) => write_json_error(&mut stream, 404, &e.to_string()),
+            }
+        }
+        "/api/summary" => {
+            let Some(kind) = parse_query_param(query, "kind").filter(|s| !s.trim().is_empty()) else {
+                return write_json_error(&mut stream, 400, "missing ?kind= parameter");
+            };
+            let Some(id) = parse_query_param(query, "id").filter(|s| !s.trim().is_empty()) else {
+                return write_json_error(&mut stream, 400, "missing ?id= parameter");
+            };
+            match db::open_workspace_db(&ws)
+                .and_then(|conn| summarizer::lookup_or_request_summary(&ws, &conn, &kind, &id))
+            {
+                Ok(summarizer::SummaryLookupOutcome::Ready(s)) => {
+                    let body = serde_json::json!({
+                        "kind": s.entity_type,
+                        "id": s.entity_id,
+                        "short_title": s.short_title,
+                        "summary": s.summary,
+                        "bullets": s.bullets,
+                        "tags": s.tags,
+                        "next": s.next,
+                        "source": s.source,
+                        "model": s.model,
+                        "generated_at": s.generated_at,
+                        "updated_at": s.updated_at,
+                        "source_hash": s.source_hash,
+                        "stale": s.stale,
+                    })
+                    .to_string();
+                    write_response_maybe_gzip(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                    )
+                }
+                Ok(summarizer::SummaryLookupOutcome::Pending { kind, id }) => {
+                    let body = serde_json::json!({
+                        "pending": true,
+                        "kind": kind,
+                        "id": id,
+                    })
+                    .to_string();
+                    write_response_maybe_gzip(
+                        &mut stream,
+                        202,
+                        "Accepted",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                    )
+                }
+                Ok(summarizer::SummaryLookupOutcome::Disabled { kind, id }) => {
+                    let body = serde_json::json!({
+                        "pending": false,
+                        "kind": kind,
+                        "id": id,
+                        "summary": null,
+                    })
+                    .to_string();
+                    write_response_maybe_gzip(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                    )
+                }
+                Ok(summarizer::SummaryLookupOutcome::NotFound(msg)) => {
+                    write_json_error(&mut stream, 404, &msg)
+                }
+                Ok(summarizer::SummaryLookupOutcome::BadRequest(msg)) => {
+                    write_json_error(&mut stream, 400, &msg)
+                }
+                Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
+            }
+        }
+        "/api/search" => {
+            let Some(q) = parse_query_param(query, "q").filter(|s| !s.trim().is_empty()) else {
+                return write_json_error(&mut stream, 400, "missing ?q= parameter");
+            };
+            let peer = parse_query_param(query, "peer");
+            let before = parse_query_param(query, "before");
+            let limit = parse_query_param(query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(30)
+                .clamp(1, 100);
+            let kinds: Option<Vec<String>> = parse_query_param(query, "kinds").map(|csv| {
+                csv.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            });
+            let use_regex = parse_bool_param(query, "regex");
+            match sessions::open_sessions_db(&ws).and_then(|sconn| {
+                let resp = sessions::search_sessions(
+                    &sconn,
+                    &q,
+                    peer.as_deref(),
+                    before.as_deref(),
+                    limit,
+                    kinds.as_deref(),
+                    use_regex,
+                )?;
+                Ok(serde_json::to_string(&resp)?)
+            }) {
+                Ok(body) => write_response_maybe_gzip(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                    accept_gzip,
+                ),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let status = if msg.starts_with(sessions::INVALID_CURSOR_PREFIX)
+                        || msg.contains("invalid regex")
+                        || msg.contains("cannot be empty")
+                    {
+                        400
+                    } else {
+                        500
+                    };
+                    write_json_error(&mut stream, status, msg.trim_start_matches(sessions::INVALID_CURSOR_PREFIX))
+                }
+            }
+        }
+        "/api/snapshot" => {
+            let slim = parse_bool_param(query, "slim");
+            let include_series = !slim || parse_bool_param(query, "series");
+            match build_snapshot_json_opts(&ws, slim, include_series) {
+                Ok(body) => write_response_maybe_gzip(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                    accept_gzip,
+                ),
+                Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
+            }
+        }
         "/api/panes" => match build_panes_json(&ws) {
-            Ok(body) => write_response(&mut stream, 200, "OK", "application/json", body.as_bytes()),
+            Ok(body) => write_response_maybe_gzip(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                body.as_bytes(),
+                accept_gzip,
+            ),
             Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
         },
         "/api/budget" => match build_budget_json(&ws) {
-            Ok(body) => write_response(&mut stream, 200, "OK", "application/json", body.as_bytes()),
+            Ok(body) => write_response_maybe_gzip(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                body.as_bytes(),
+                accept_gzip,
+            ),
             Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
         },
         "/api/replay" => {
@@ -559,9 +978,14 @@ fn handle_connection(
                 .unwrap_or(6.0)
                 .clamp(0.25, 168.0);
             match build_replay_json(&ws, hours) {
-                Ok(body) => {
-                    write_response(&mut stream, 200, "OK", "application/json", body.as_bytes())
-                }
+                Ok(body) => write_response_maybe_gzip(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                    accept_gzip,
+                ),
                 Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
             }
         }
@@ -569,7 +993,7 @@ fn handle_connection(
             let Some(rel) = parse_query_param(query, "path") else {
                 return write_json_error(&mut stream, 400, "missing ?path= parameter");
             };
-            serve_artifact(&mut stream, &ws, &rel)
+            serve_artifact(&mut stream, &ws, &rel, accept_gzip)
         }
         "/api/job-log" => {
             let Some(id_s) = parse_query_param(query, "id") else {
@@ -579,11 +1003,207 @@ fn handle_connection(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(200)
                 .clamp(10, 2000);
-            serve_job_log(&mut stream, &ws, &id_s, lines)
+            serve_job_log(&mut stream, &ws, &id_s, lines, accept_gzip)
         }
-        "/api/stream" => handle_sse_stream(&mut stream, &ws, &stop, &version),
+        "/api/stream" => {
+            let slim = parse_bool_param(query, "slim");
+            let include_series = !slim || parse_bool_param(query, "series");
+            handle_sse_stream(&mut stream, &ws, &stop, &version, slim, include_series)
+        }
         _ => write_response(&mut stream, 404, "Not Found", "text/plain", b"Not Found"),
     }
+}
+
+fn handle_session_route(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    stop: &Arc<AtomicBool>,
+    rest: &str,
+    query: Option<&str>,
+    accept_gzip: bool,
+) -> Result<()> {
+    let trimmed = rest.trim_matches('/');
+    let mut segs = trimmed.split('/');
+    let peer = segs.next().unwrap_or("");
+    let sub = segs.next();
+    if peer.is_empty() || segs.next().is_some() {
+        return write_json_error(stream, 404, "unknown session endpoint");
+    }
+    if !ws.config.peers.contains_key(peer) {
+        return write_json_error(stream, 404, &format!("unknown peer '{peer}'"));
+    }
+
+    match sub {
+        None => {
+            let before = parse_query_param(query, "before");
+            let around = parse_query_param(query, "around");
+            let agent = parse_query_param(query, "agent");
+            let limit = parse_query_param(query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(40)
+                .clamp(1, 200);
+            let home = sessions::resolve_session_home();
+            let state_conn = db::open_workspace_db(ws).ok();
+            match sessions::open_sessions_db(ws).and_then(|mut sconn| {
+                // Fast bounded non-blocking tail catch-up (<=512 KiB, <=50ms) so head is fresh without stalling
+                let _ = sessions::index_peer_sessions(
+                    ws,
+                    state_conn.as_ref(),
+                    &mut sconn,
+                    peer,
+                    &home,
+                    Some(Duration::from_millis(50)),
+                    sessions::HTTP_PASS_BYTE_CAP,
+                );
+                let page = sessions::query_session_page(
+                    &sconn,
+                    peer,
+                    before.as_deref(),
+                    around.as_deref(),
+                    limit,
+                    agent.as_deref(),
+                )?;
+                Ok(serde_json::to_string(&page)?)
+            }) {
+                Ok(body) => write_response_maybe_gzip(
+                    stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                    accept_gzip,
+                ),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let status = if msg.starts_with(sessions::INVALID_CURSOR_PREFIX) {
+                        400
+                    } else if msg.contains("not found") {
+                        404
+                    } else {
+                        500
+                    };
+                    write_json_error(
+                        stream,
+                        status,
+                        msg.trim_start_matches(sessions::INVALID_CURSOR_PREFIX),
+                    )
+                }
+            }
+        }
+        Some("event") => {
+            let Some(event_id) = parse_query_param(query, "id").filter(|s| !s.trim().is_empty()) else {
+                return write_json_error(stream, 400, "missing ?id= parameter");
+            };
+            match sessions::open_sessions_db(ws)
+                .and_then(|sconn| sessions::get_session_event_full(&sconn, peer, &event_id))
+            {
+                Ok(Some(ev)) => {
+                    let body = serde_json::to_string(&ev)?;
+                    write_response_maybe_gzip(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                    )
+                }
+                Ok(None) => write_json_error(stream, 404, &format!("session event '{event_id}' not found")),
+                Err(e) => write_json_error(stream, 500, &e.to_string()),
+            }
+        }
+        Some("stream") => {
+            let after = parse_query_param(query, "after");
+            handle_session_sse_stream(stream, ws, stop, peer, after.as_deref())
+        }
+        Some(_) => write_json_error(stream, 404, "unknown session endpoint"),
+    }
+}
+
+fn handle_session_sse_stream(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    stop: &Arc<AtomicBool>,
+    peer: &str,
+    after: Option<&str>,
+) -> Result<()> {
+    let home = sessions::resolve_session_home();
+    let mut last_rowid = {
+        let state_conn = db::open_workspace_db(ws).ok();
+        let mut sconn = sessions::open_sessions_db(ws)?;
+        let _ = sessions::index_peer_sessions(
+            ws,
+            state_conn.as_ref(),
+            &mut sconn,
+            peer,
+            &home,
+            Some(Duration::from_millis(50)),
+            sessions::HTTP_PASS_BYTE_CAP,
+        );
+        match sessions::resolve_stream_start_rowid(&sconn, peer, after) {
+            Ok(rid) => rid,
+            Err(e) => {
+                let msg = e.to_string();
+                let status = if msg.starts_with(sessions::INVALID_CURSOR_PREFIX) {
+                    400
+                } else {
+                    500
+                };
+                return write_json_error(
+                    stream,
+                    status,
+                    msg.trim_start_matches(sessions::INVALID_CURSOR_PREFIX),
+                );
+            }
+        }
+    };
+
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let headers = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n",
+        "Cache-Control: no-cache\r\n",
+        "Connection: keep-alive\r\n\r\n"
+    );
+    stream.write_all(headers.as_bytes())?;
+    stream.flush()?;
+
+    let mut ticks = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        let mut emitted = false;
+        if let Ok(mut sconn) = sessions::open_sessions_db(ws) {
+            let state_conn = db::open_workspace_db(ws).ok();
+            let _ = sessions::index_peer_sessions(
+                ws,
+                state_conn.as_ref(),
+                &mut sconn,
+                peer,
+                &home,
+                Some(Duration::from_millis(50)),
+                sessions::HTTP_PASS_BYTE_CAP,
+            );
+            if let Ok(events) = sessions::query_events_after_rowid(&sconn, peer, last_rowid, 100) {
+                for (rowid, ev) in events {
+                    last_rowid = rowid;
+                    if let Ok(json) = serde_json::to_string(&ev) {
+                        let frame = format!("event: session\ndata: {json}\n\n");
+                        if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                            return Ok(());
+                        }
+                        emitted = true;
+                    }
+                }
+            }
+        }
+        if !emitted && ticks % 6 == 0 {
+            if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                break;
+            }
+        }
+        ticks += 1;
+        thread::sleep(Duration::from_millis(700));
+    }
+    Ok(())
 }
 
 fn handle_sse_stream(
@@ -591,27 +1211,99 @@ fn handle_sse_stream(
     ws: &Workspace,
     stop: &Arc<AtomicBool>,
     version: &Arc<AtomicU64>,
+    slim: bool,
+    include_series: bool,
 ) -> Result<()> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let headers = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: text/event-stream\r\n",
         "Cache-Control: no-cache\r\n",
-        "Connection: keep-alive\r\n",
-        "Access-Control-Allow-Origin: *\r\n\r\n"
+        "Connection: keep-alive\r\n\r\n"
     );
     stream.write_all(headers.as_bytes())?;
     stream.flush()?;
 
     let mut last_ver = 0u64;
     let mut last_pane_hash = String::new();
+    let mut last_chat_msg_id: i64 = db::open_workspace_db(ws)
+        .ok()
+        .and_then(|c| {
+            c.query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM messages WHERE from_peer = 'operator' OR to_peer = 'operator'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+        })
+        .unwrap_or(0);
     let mut ticks = 0u64;
 
     while !stop.load(Ordering::Relaxed) {
+        let mut chat_changed = false;
+        if let Ok(conn) = db::open_workspace_db(ws) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
+                        item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
+                        delivered_at, reply_to
+                 FROM messages
+                 WHERE (from_peer = 'operator' OR to_peer = 'operator') AND id > ?1
+                 ORDER BY id ASC LIMIT 20",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![last_chat_msg_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, Option<String>>(14)?,
+                        r.get::<_, Option<i64>>(15)?,
+                    ))
+                }) {
+                    for r in rows.flatten() {
+                        let (id, from, to, kind, priority, subject, body, item_id, artifact_path, created_at, read_at, delivered_at, reply_to) = r;
+                        last_chat_msg_id = last_chat_msg_id.max(id);
+                        chat_changed = true;
+                        let peer = if from == "operator" { to.clone() } else { from.clone() };
+                        let chat_ev = serde_json::json!({
+                            "peer": peer,
+                            "message": {
+                                "id": id,
+                                "from": from,
+                                "to": to,
+                                "kind": kind,
+                                "priority": priority,
+                                "subject": subject,
+                                "body": body,
+                                "created_at": created_at,
+                                "delivered_at": delivered_at,
+                                "read_at": read_at,
+                                "item_id": item_id,
+                                "ask_id": null,
+                                "artifact_path": artifact_path,
+                                "reply_to": reply_to,
+                            }
+                        });
+                        let frame = format!("event: chat\ndata: {}\n\n", chat_ev);
+                        if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
         let cur_ver = version.load(Ordering::Relaxed);
-        if cur_ver != last_ver || ticks == 0 {
+        if cur_ver != last_ver || chat_changed || ticks == 0 {
             last_ver = cur_ver;
-            if let Ok(snap) = build_snapshot_json(ws) {
+            if let Ok(snap) = build_snapshot_json_opts(ws, slim, include_series) {
                 let frame = format!("event: snapshot\ndata: {snap}\n\n");
                 if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                     break;
@@ -638,7 +1330,12 @@ fn handle_sse_stream(
     Ok(())
 }
 
-fn serve_artifact(stream: &mut TcpStream, ws: &Workspace, rel_raw: &str) -> Result<()> {
+fn serve_artifact(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    rel_raw: &str,
+    accept_gzip: bool,
+) -> Result<()> {
     let rel = url_decode(rel_raw);
     if rel.contains("..") || rel.starts_with('/') {
         return write_json_error(stream, 403, "path outside artifacts directory forbidden");
@@ -668,17 +1365,31 @@ fn serve_artifact(stream: &mut TcpStream, ws: &Workspace, rel_raw: &str) -> Resu
         "content": preview,
     })
     .to_string();
-    write_response(stream, 200, "OK", "application/json", payload.as_bytes())
+    write_response_maybe_gzip(
+        stream,
+        200,
+        "OK",
+        "application/json",
+        payload.as_bytes(),
+        accept_gzip,
+    )
 }
 
-fn serve_job_log(stream: &mut TcpStream, ws: &Workspace, id_s: &str, lines: usize) -> Result<()> {
+fn serve_job_log(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    id_s: &str,
+    lines: usize,
+    accept_gzip: bool,
+) -> Result<()> {
     let conn = db::open_workspace_db(ws)?;
     let job = match jobs::resolve_job(&conn, id_s) {
         Ok(j) => j,
         Err(e) => return write_json_error(stream, 404, &e.to_string()),
     };
-    let content = jobs::read_job_logs(ws, &conn, &job.id.to_string(), lines)
+    let raw_content = jobs::read_job_logs(ws, &conn, &job.id.to_string(), lines)
         .unwrap_or_else(|e| format!("(failed reading log: {e})"));
+    let content = sessions::redact_secrets_for_workspace(ws, &raw_content);
     let payload = serde_json::json!({
         "id": job.id,
         "name": job.name,
@@ -690,10 +1401,105 @@ fn serve_job_log(stream: &mut TcpStream, ws: &Workspace, id_s: &str, lines: usiz
         "content": content,
     })
     .to_string();
-    write_response(stream, 200, "OK", "application/json", payload.as_bytes())
+    write_response_maybe_gzip(
+        stream,
+        200,
+        "OK",
+        "application/json",
+        payload.as_bytes(),
+        accept_gzip,
+    )
+}
+
+fn build_peer_detail_json(ws: &Workspace, peer_id: &str) -> Result<String> {
+    let conn = db::open_workspace_db(ws)?;
+    let literals = sessions::collect_known_secret_literals(ws);
+    let mut peer_mail = mail::list_all_mail(&conn, Some(peer_id), None, 30)?;
+    for m in &mut peer_mail {
+        m.body = sessions::redact_secrets_with_literals(&m.body, &literals);
+    }
+    let mut peer_subagents = usage::list_peer_subagents(&conn, peer_id, 20)?;
+    for s in &mut peer_subagents {
+        s.brief = sessions::redact_secrets_with_literals(&s.brief, &literals);
+    }
+    let all_peer_jobs = jobs::list_jobs_raw(&conn, true, Some(peer_id), None)?;
+    let mut peer_jobs = Vec::new();
+    let mut finished_added = 0usize;
+    for mut j in all_peer_jobs {
+        j.command = sessions::redact_secrets_with_literals(&j.command, &literals);
+        if j.status == "running" || j.status == "queued" {
+            peer_jobs.push(j);
+        } else if finished_added < 20 {
+            peer_jobs.push(j);
+            finished_added += 1;
+        }
+    }
+    Ok(serde_json::to_string(&serde_json::json!({
+        "peer": peer_id,
+        "mail": peer_mail,
+        "subagents": peer_subagents,
+        "jobs": peer_jobs,
+    }))?)
+}
+
+fn slim_truncate_field(obj: &mut serde_json::Map<String, serde_json::Value>, field: &str, max_chars: usize) {
+    let should_cut = obj
+        .get(field)
+        .and_then(|v| v.as_str())
+        .map(|s| s.chars().count() > max_chars)
+        .unwrap_or(false);
+    if should_cut {
+        if let Some(s) = obj.get(field).and_then(|v| v.as_str()) {
+            let cut: String = s.chars().take(max_chars).collect();
+            obj.insert(field.to_string(), serde_json::Value::String(cut));
+            obj.insert(format!("{field}_truncated"), serde_json::Value::Bool(true));
+        }
+    }
+}
+
+fn apply_slim_transform(payload: &mut serde_json::Value, include_series: bool) {
+    let Some(root) = payload.as_object_mut() else {
+        return;
+    };
+    if let Some(subs) = root.get_mut("subagents").and_then(|v| v.as_array_mut()) {
+        for s in subs {
+            if let Some(obj) = s.as_object_mut() {
+                slim_truncate_field(obj, "brief", 300);
+            }
+        }
+    }
+    if let Some(mails) = root.get_mut("mail").and_then(|v| v.as_array_mut()) {
+        for m in mails {
+            if let Some(obj) = m.as_object_mut() {
+                slim_truncate_field(obj, "body", 300);
+            }
+        }
+    }
+    if let Some(items) = root.get_mut("items").and_then(|v| v.as_array_mut()) {
+        for it in items {
+            if let Some(obj) = it.as_object_mut() {
+                slim_truncate_field(obj, "body", 300);
+            }
+        }
+    }
+    if let Some(jobs_arr) = root.get_mut("jobs").and_then(|v| v.as_array_mut()) {
+        for j in jobs_arr {
+            if let Some(obj) = j.as_object_mut() {
+                slim_truncate_field(obj, "command", 300);
+            }
+        }
+    }
+    if !include_series {
+        root.remove("gpu_series");
+        root.remove("token_series");
+    }
 }
 
 pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
+    build_snapshot_json_opts(ws, false, true)
+}
+
+pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool) -> Result<String> {
     let mut conn = db::open_workspace_db(ws)?;
     let peers = cached_peer_health(ws, &conn)?;
     let budget = usage::compute_budget_report(ws, &conn)?;
@@ -716,13 +1522,31 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
         },
     )?;
     let resources = resource::resource_status(ws, &mut conn)?;
-    let recent_mail = mail::list_all_mail(&conn, None, None, 80)?;
+    let secret_literals = sessions::collect_known_secret_literals(ws);
+    let mut recent_mail = mail::list_all_mail(&conn, None, None, 80)?;
+    for m in &mut recent_mail {
+        m.body = sessions::redact_secrets_with_literals(&m.body, &secret_literals);
+    }
     let artifacts = artifact::list_artifacts(&conn, None, 40)?;
     let events = db::recent_events(&conn, 100)?;
-    let all_jobs = jobs::list_jobs_raw(&conn, true, None, None)?;
-    let all_subagents = usage::list_subagents(&conn, None, 80)?;
-    let token_series = load_token_series(&conn, 12)?;
-    let gpu_series = load_gpu_series(&conn, 120)?;
+    let mut all_jobs = jobs::list_jobs_raw(&conn, true, None, None)?;
+    for j in &mut all_jobs {
+        j.command = sessions::redact_secrets_with_literals(&j.command, &secret_literals);
+    }
+    let mut all_subagents = usage::list_subagents(&conn, None, 80)?;
+    for s in &mut all_subagents {
+        s.brief = sessions::redact_secrets_with_literals(&s.brief, &secret_literals);
+    }
+    let token_series = if include_series {
+        load_token_series(&conn, 12)?
+    } else {
+        Vec::new()
+    };
+    let gpu_series = if include_series {
+        load_gpu_series(&conn, 120)?
+    } else {
+        Vec::new()
+    };
     let host_telemetry = usage::read_external_host_telemetry(ws);
 
     let mut tier_map: BTreeMap<String, &crate::config::TierModels> = BTreeMap::new();
@@ -737,8 +1561,25 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
         .unwrap_or_default();
     let push_subscription_count = push::list_subscriptions(&conn).map(|v| v.len()).unwrap_or(0);
     let summaries = summarizer::load_summary_map(&conn).unwrap_or_default();
+    let summarizer_health = summarizer::summarizer_health(ws, &conn);
+    let last_event_id: i64 = conn
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
+        .unwrap_or(0);
+    let operator_read = operator::load_operator_read_state(&conn)?;
+    let digest = operator::compute_digest(&conn)?;
+    let operator_chat = operator::load_operator_chat_overview(ws, &conn)?;
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
+        "capabilities": [
+            "summaries.v2",
+            "digest",
+            "read_marks",
+            "chat",
+            "push.deeplink",
+            "session",
+            "search",
+            "stream.slim"
+        ],
         "server_time": now_iso(),
         "hostname": hostname_string(),
         "project": ws.config.project.name,
@@ -759,6 +1600,10 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
         "mail": recent_mail,
         "artifacts": artifacts,
         "events": events,
+        "last_event_id": last_event_id,
+        "operator_read": operator_read,
+        "digest": digest,
+        "operator_chat": operator_chat,
         "token_series": token_series,
         "gpu_series": gpu_series,
         "host_telemetry": host_telemetry,
@@ -767,7 +1612,11 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
         "vapid_public_key": vapid_public_key,
         "push_subscription_count": push_subscription_count,
         "summaries": summaries,
+        "summarizer": summarizer_health,
     });
+    if slim {
+        apply_slim_transform(&mut payload, include_series);
+    }
     Ok(serde_json::to_string(&payload)?)
 }
 
@@ -793,6 +1642,7 @@ fn handle_operator_post(
     path: &str,
     body_buf: &[u8],
     user_agent: &str,
+    accept_gzip: bool,
 ) -> Result<()> {
     let v: serde_json::Value = if body_buf.is_empty() {
         serde_json::json!({})
@@ -802,12 +1652,85 @@ fn handle_operator_post(
             Err(e) => return write_json_error(stream, 400, &format!("invalid JSON body: {e}")),
         }
     };
-    let conn = match db::open_workspace_db(ws) {
+    let mut conn = match db::open_workspace_db(ws) {
         Ok(c) => c,
         Err(e) => return write_json_error(stream, 500, &e.to_string()),
     };
 
     match path {
+        "/api/operator/read" => {
+            let Some(scope) = v.get("scope").and_then(|x| x.as_str()).map(str::trim) else {
+                return write_json_error(stream, 400, "missing string field 'scope' ('digest' or 'chat')");
+            };
+            match scope {
+                "digest" => {
+                    let Some(up_to) = v.get("up_to_event_id").and_then(|x| x.as_i64()) else {
+                        return write_json_error(stream, 400, "missing integer field 'up_to_event_id'");
+                    };
+                    match operator::advance_read_mark(ws, &conn, "digest", "", up_to) {
+                        Ok((watermark, at, moved)) => {
+                            if moved {
+                                version.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let body = serde_json::json!({
+                                "ok": true,
+                                "scope": "digest",
+                                "watermark": watermark,
+                                "at": at,
+                            })
+                            .to_string();
+                            write_response_maybe_gzip(
+                                stream,
+                                200,
+                                "OK",
+                                "application/json",
+                                body.as_bytes(),
+                                accept_gzip,
+                            )
+                        }
+                        Err(e) => write_json_error(stream, 400, &e.to_string()),
+                    }
+                }
+                "chat" => {
+                    let Some(peer) = v
+                        .get("peer")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return write_json_error(stream, 400, "missing string field 'peer'");
+                    };
+                    let Some(up_to) = v.get("up_to_message_id").and_then(|x| x.as_i64()) else {
+                        return write_json_error(stream, 400, "missing integer field 'up_to_message_id'");
+                    };
+                    match operator::advance_read_mark(ws, &conn, "chat", peer, up_to) {
+                        Ok((watermark, at, moved)) => {
+                            if moved {
+                                version.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let body = serde_json::json!({
+                                "ok": true,
+                                "scope": "chat",
+                                "peer": peer,
+                                "watermark": watermark,
+                                "at": at,
+                            })
+                            .to_string();
+                            write_response_maybe_gzip(
+                                stream,
+                                200,
+                                "OK",
+                                "application/json",
+                                body.as_bytes(),
+                                accept_gzip,
+                            )
+                        }
+                        Err(e) => write_json_error(stream, 400, &e.to_string()),
+                    }
+                }
+                _ => write_json_error(stream, 400, "invalid 'scope' (expected 'digest' or 'chat')"),
+            }
+        }
         "/api/operator/reply" => {
             let Some(id) = v.get("id").and_then(|x| x.as_i64()) else {
                 return write_json_error(stream, 400, "missing integer field 'id'");
@@ -820,7 +1743,14 @@ fn handle_operator_post(
                 Ok(res) => {
                     version.fetch_add(1, Ordering::Relaxed);
                     let body = serde_json::to_string(&res)?;
-                    write_response(stream, 200, "OK", "application/json", body.as_bytes())
+                    write_response_maybe_gzip(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                    )
                 }
                 Err(e) => write_json_error(stream, 400, &e.to_string()),
             }
@@ -834,12 +1764,24 @@ fn handle_operator_post(
                 Ok(ask) => {
                     version.fetch_add(1, Ordering::Relaxed);
                     let body = serde_json::to_string(&ask)?;
-                    write_response(stream, 200, "OK", "application/json", body.as_bytes())
+                    write_response_maybe_gzip(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                    )
                 }
                 Err(e) => write_json_error(stream, 400, &e.to_string()),
             }
         }
         "/api/operator/send" => {
+            let client_id = v
+                .get("client_id")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let to = v
                 .get("to")
                 .and_then(|x| x.as_str())
@@ -868,7 +1810,42 @@ fn handle_operator_post(
             let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("request");
             let priority = v.get("priority").and_then(|x| x.as_str()).unwrap_or("high");
             let item_id = v.get("item_id").and_then(|x| x.as_i64());
-            match mail::send_mail(
+            let thread_id = v
+                .get("thread_id")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let reply_to = v.get("reply_to").and_then(|x| x.as_i64());
+
+            // I7: Atomic insert-first `client_id` claim inside BEGIN IMMEDIATE with payload hash check
+            if let Some(cid) = client_id {
+                let req_hash = summarizer::content_hash(&format!(
+                    "{to}|{kind}|{priority}|{subject}|{body_txt}|{thread_id:?}|{reply_to:?}"
+                ));
+                match operator::claim_send_dedupe(&mut conn, cid, &req_hash) {
+                    Ok(operator::SendDedupeClaim::Acquired) => {}
+                    Ok(operator::SendDedupeClaim::Cached(cached)) => {
+                        return write_response_maybe_gzip(
+                            stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            cached.as_bytes(),
+                            accept_gzip,
+                        );
+                    }
+                    Ok(operator::SendDedupeClaim::Conflict) => {
+                        return write_json_error(
+                            stream,
+                            409,
+                            "client_id already used with a different request payload",
+                        );
+                    }
+                    Err(e) => return write_json_error(stream, 500, &e.to_string()),
+                }
+            }
+
+            match mail::send_mail_ext(
                 ws,
                 &conn,
                 mail::SendMailInput {
@@ -880,17 +1857,34 @@ fn handle_operator_post(
                     body: body_txt,
                     item_id,
                     tier_hint: None,
-                    thread_id: None,
+                    thread_id,
                     artifact_path: None,
                     allow_nudge: true,
                 },
+                reply_to,
+                client_id,
             ) {
                 Ok(res) => {
                     version.fetch_add(1, Ordering::Relaxed);
                     let body = serde_json::to_string(&res)?;
-                    write_response(stream, 200, "OK", "application/json", body.as_bytes())
+                    if let Some(cid) = client_id {
+                        let _ = operator::complete_send_dedupe(&conn, cid, &body);
+                    }
+                    write_response_maybe_gzip(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                    )
                 }
-                Err(e) => write_json_error(stream, 400, &e.to_string()),
+                Err(e) => {
+                    if let Some(cid) = client_id {
+                        operator::abort_send_dedupe(&conn, cid);
+                    }
+                    write_json_error(stream, 400, &e.to_string())
+                }
             }
         }
         "/api/push/subscribe" => {
@@ -964,9 +1958,12 @@ pub fn build_panes_json(ws: &Workspace) -> Result<String> {
             updated_at: r.get(6)?,
         })
     })?;
+    let literals = sessions::collect_known_secret_literals(ws);
     let mut panes = BTreeMap::new();
     for r in rows {
-        let p = r?;
+        let mut p = r?;
+        p.ansi_content = sessions::redact_secrets_with_literals(&p.ansi_content, &literals);
+        p.plain_content = sessions::redact_secrets_with_literals(&p.plain_content, &literals);
         panes.insert(p.peer_id.clone(), p);
     }
     Ok(serde_json::to_string(&serde_json::json!({
@@ -1435,13 +2432,269 @@ fn write_response(
     body: &[u8],
 ) -> Result<()> {
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()?;
     Ok(())
+}
+
+fn write_response_with_cookie(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    set_cookie: &str,
+) -> Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nSet-Cookie: {set_cookie}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn write_response_maybe_gzip(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    accept_gzip: bool,
+) -> Result<()> {
+    if accept_gzip && body.len() >= 512 {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        if enc.write_all(body).is_ok() {
+            if let Ok(compressed) = enc.finish() {
+                if compressed.len() < body.len() {
+                    let header = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        compressed.len()
+                    );
+                    stream.write_all(header.as_bytes())?;
+                    stream.write_all(&compressed)?;
+                    stream.flush()?;
+                    return Ok(());
+                }
+            }
+        }
+    }
+    write_response(stream, status, reason, content_type, body)
+}
+
+// ---------------------------------------------------------------------------
+// Security Helpers: Constant-Time Auth (`N2`), Session Cookie (`B1`),
+// Exact MagicDNS Host Allow-List & Origin Validation (`B1`, `mail #319`)
+// ---------------------------------------------------------------------------
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn derive_session_cookie_value(operator_token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"peerswarm-session-v1:");
+    h.update(operator_token.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn build_session_cookie(operator_token: &str, secure: bool) -> String {
+    let val = derive_session_cookie_value(operator_token);
+    if secure {
+        format!("peerswarm_session={val}; Secure; HttpOnly; SameSite=Strict; Path=/")
+    } else {
+        format!("peerswarm_session={val}; HttpOnly; SameSite=Strict; Path=/")
+    }
+}
+
+fn build_clear_session_cookie(secure: bool) -> String {
+    if secure {
+        "peerswarm_session=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string()
+    } else {
+        "peerswarm_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string()
+    }
+}
+
+fn parse_session_cookie<'a>(cookie_hdr: &'a str) -> Option<&'a str> {
+    for part in cookie_hdr.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == "peerswarm_session" {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_operator_authorized(
+    operator_token_hdr: &str,
+    cookie_hdr: &str,
+    keys: &push::OperatorKeys,
+) -> bool {
+    if !operator_token_hdr.is_empty()
+        && ct_eq(operator_token_hdr.as_bytes(), keys.operator_token.as_bytes())
+    {
+        return true;
+    }
+    if let Some(cookie_val) = parse_session_cookie(cookie_hdr) {
+        let expected = derive_session_cookie_value(&keys.operator_token);
+        if ct_eq(cookie_val.as_bytes(), expected.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect this host's exact Tailscale MagicDNS name once at startup via `tailscale status --json`
+/// (`Self.DNSName`, trimmed of trailing `.`). Never uses a wildcard `*.ts.net` rule!
+fn detected_magicdns_name() -> Option<&'static str> {
+    static MAGIC_DNS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MAGIC_DNS
+        .get_or_init(|| {
+            let out = std::process::Command::new("tailscale")
+                .args(["status", "--json"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+            let dns = v
+                .get("Self")
+                .and_then(|s| s.get("DNSName"))
+                .and_then(|x| x.as_str())?
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if dns.is_empty() {
+                None
+            } else {
+                Some(dns)
+            }
+        })
+        .as_deref()
+}
+
+fn extract_hostname(host_header: &str) -> String {
+    let trimmed = host_header.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_ascii_lowercase();
+        }
+    }
+    trimmed
+        .split_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(trimmed)
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn extract_origin_hostname(origin: &str) -> Option<String> {
+    let rest = origin
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| origin.trim().strip_prefix("http://"))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains(' ') {
+        return None;
+    }
+    let h = extract_hostname(authority);
+    if h.is_empty() {
+        None
+    } else {
+        Some(h)
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn is_local_lan_ipv4(host: &str) -> bool {
+    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let o = ip.octets();
+    ip.is_loopback()
+        || o[0] == 10
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 100 && (64..=127).contains(&o[1])) // Tailscale CGNAT 100.64.0.0/10
+}
+
+fn env_allowed_hosts() -> Vec<String> {
+    std::env::var("PEERSWARM_ALLOWED_HOSTS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| extract_hostname(s))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_pinned_ts_net_host(host: &str) -> bool {
+    if !host.ends_with(".ts.net") {
+        return false;
+    }
+    if detected_magicdns_name() == Some(host) {
+        return true;
+    }
+    env_allowed_hosts().iter().any(|h| h == host)
+}
+
+fn is_allowed_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if is_loopback_host(host) || is_local_lan_ipv4(host) {
+        return true;
+    }
+    let local_name = hostname_string().to_ascii_lowercase();
+    if host == local_name || host == format!("{local_name}.local") {
+        return true;
+    }
+    if detected_magicdns_name() == Some(host) {
+        return true;
+    }
+    if env_allowed_hosts().iter().any(|h| h == host) {
+        return true;
+    }
+    false
+}
+
+fn hosts_equivalent(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    is_loopback_host(a) && is_loopback_host(b)
+}
+
+fn parse_bool_param(query: Option<&str>, key: &str) -> bool {
+    parse_query_param(query, key)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
 }
 
 fn write_json_error(stream: &mut TcpStream, status: u16, msg: &str) -> Result<()> {
@@ -1452,6 +2705,7 @@ fn write_json_error(stream: &mut TcpStream, status: u16, msg: &str) -> Result<()
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
         _ => "Internal Server Error",
     };

@@ -17,6 +17,7 @@ pub mod resource;
 pub mod review;
 pub mod schedule;
 pub mod server;
+pub mod sessions;
 pub mod state;
 pub mod summarizer;
 pub mod tmux;

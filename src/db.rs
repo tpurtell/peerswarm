@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "6";
+pub const SCHEMA_VERSION: &str = "8";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -394,12 +394,51 @@ CREATE TABLE IF NOT EXISTS llm_summaries (
     source_hash TEXT NOT NULL,
     short_title TEXT NOT NULL,
     summary TEXT NOT NULL,
+    bullets_json TEXT,
+    tags_json TEXT,
+    next TEXT,
+    source TEXT,
+    stale INTEGER NOT NULL DEFAULT 0,
     model TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (entity_type, entity_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_llm_summaries_type ON llm_summaries(entity_type, updated_at);
+
+CREATE TABLE IF NOT EXISTS summary_requests (
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    requested_at TEXT NOT NULL,
+    PRIMARY KEY (entity_type, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS summarizer_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    ok INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_summarizer_calls_time ON summarizer_calls(created_at);
+
+CREATE TABLE IF NOT EXISTS operator_read_marks (
+    scope TEXT NOT NULL,
+    peer TEXT NOT NULL DEFAULT '',
+    watermark INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (scope, peer)
+);
+
+CREATE TABLE IF NOT EXISTS operator_send_dedupe (
+    client_id TEXT PRIMARY KEY,
+    request_hash TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'done',
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 "#;
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
@@ -408,7 +447,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
         .query_map([], |r| r.get::<_, String>(1))?
         .filter_map(|r| r.ok())
         .collect();
-    if !existing.iter().any(|c| c == column) {
+    if !existing.iter().any(|c| c.eq_ignore_ascii_case(column)) {
         conn.execute(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"),
             [],
@@ -449,6 +488,19 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "jobs", "launcher_pid", "INTEGER")?;
     ensure_column(&conn, "jobs", "launcher_pid_start_ticks", "INTEGER")?;
     ensure_column(&conn, "jobs", "pid_start_ticks", "INTEGER")?;
+    ensure_column(&conn, "llm_summaries", "bullets_json", "TEXT")?;
+    ensure_column(&conn, "llm_summaries", "tags_json", "TEXT")?;
+    ensure_column(&conn, "llm_summaries", "next", "TEXT")?;
+    ensure_column(&conn, "llm_summaries", "source", "TEXT")?;
+    ensure_column(&conn, "llm_summaries", "stale", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "operator_send_dedupe", "request_hash", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(&conn, "operator_send_dedupe", "status", "TEXT NOT NULL DEFAULT 'done'")?;
+    ensure_column(&conn, "messages", "delivered_at", "TEXT")?;
+    ensure_column(&conn, "messages", "reply_to", "INTEGER")?;
+    ensure_column(&conn, "messages", "client_id", "TEXT")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;",
+    )?;
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
         params![SCHEMA_VERSION],

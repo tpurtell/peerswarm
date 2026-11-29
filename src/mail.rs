@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 pub const VALID_MAIL_KINDS: &[&str] = &[
     "request", "assign", "status", "proposal", "review", "decision", "blocker", "alert", "reply",
+    "chat",
 ];
 pub const VALID_MAIL_PRIORITIES: &[&str] = &["low", "normal", "high", "urgent"];
 
@@ -37,6 +38,16 @@ pub struct SendMailResult {
 }
 
 pub fn send_mail(ws: &Workspace, conn: &Connection, input: SendMailInput<'_>) -> Result<SendMailResult> {
+    send_mail_ext(ws, conn, input, None, None)
+}
+
+pub fn send_mail_ext(
+    ws: &Workspace,
+    conn: &Connection,
+    input: SendMailInput<'_>,
+    reply_to: Option<i64>,
+    client_id: Option<&str>,
+) -> Result<SendMailResult> {
     if !VALID_MAIL_KINDS.contains(&input.kind) {
         bail!(
             "invalid mail kind '{}' (expected one of: {})",
@@ -79,17 +90,38 @@ pub fn send_mail(ws: &Workspace, conn: &Connection, input: SendMailInput<'_>) ->
 
     let thread_id = input
         .thread_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("thr-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+        .unwrap_or_else(|| {
+            if input.kind == "chat" {
+                if input.from_peer == "operator" {
+                    if input.to_target == "all" {
+                        "op-all".to_string()
+                    } else {
+                        format!("op-{}", recipients[0])
+                    }
+                } else if input.to_target == "operator" {
+                    format!("op-{}", input.from_peer)
+                } else {
+                    format!("thr-{}", &uuid::Uuid::new_v4().to_string()[..8])
+                }
+            } else {
+                format!("thr-{}", &uuid::Uuid::new_v4().to_string()[..8])
+            }
+        });
     let now = now_iso();
+    let clean_client_id = client_id.map(str::trim).filter(|s| !s.is_empty());
 
     let mut messages = Vec::new();
     let mut warnings = Vec::new();
     let mut nudges = Vec::new();
 
     for recipient in &recipients {
+        let mut peer_waiter_alive = false;
         if ws.config.peers.contains_key(recipient) {
             if let Ok(health) = probe_peer_health(ws, conn, recipient) {
+                peer_waiter_alive = health.waiter_alive;
                 if health.status == "quota_exhausted" {
                     warnings.push(format!(
                         "WARNING: recipient '{}' appears QUOTA/AUTH EXHAUSTED ({}). Message queued in SQLite; avoid hammering or route work to another peer.",
@@ -111,11 +143,17 @@ pub fn send_mail(ws: &Workspace, conn: &Connection, input: SendMailInput<'_>) ->
             }
         }
 
+        let initial_delivered_at = if peer_waiter_alive {
+            Some(now.as_str())
+        } else {
+            None
+        };
+
         conn.execute(
             "INSERT INTO messages (
                 thread_id, from_peer, to_peer, kind, priority, subject, body,
-                item_id, tier_hint, artifact_path, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                item_id, tier_hint, artifact_path, created_at, delivered_at, reply_to, client_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 thread_id,
                 input.from_peer,
@@ -127,46 +165,84 @@ pub fn send_mail(ws: &Workspace, conn: &Connection, input: SendMailInput<'_>) ->
                 input.item_id,
                 input.tier_hint,
                 input.artifact_path,
-                now
+                now,
+                initial_delivered_at,
+                reply_to,
+                clean_client_id
             ],
         )?;
         let id = conn.last_insert_rowid();
-        messages.push(get_message(conn, id)?);
 
         if input.allow_nudge
             && ws.config.health.auto_nudge_on_mail
             && ws.config.peers.contains_key(recipient)
         {
-            if let Ok(outcome) = maybe_nudge_peer(ws, conn, recipient, None, false) {
+            let chat_prompt = if input.kind == "chat" && input.from_peer == "operator" {
+                Some(format!(
+                    "Operator sent a chat message (msg #{id}, thread {thread_id}). Run `peerswarm mail inbox --peer {recipient} --unread` and reply promptly in the same thread via `peerswarm mail send --from {recipient} --to operator --thread {thread_id} --kind chat`."
+                ))
+            } else {
+                None
+            };
+            if let Ok(outcome) = maybe_nudge_peer(ws, conn, recipient, chat_prompt.as_deref(), false) {
+                if outcome.nudged {
+                    let _ = conn.execute(
+                        "UPDATE messages SET delivered_at = COALESCE(delivered_at, ?1) WHERE id = ?2",
+                        params![now_iso(), id],
+                    );
+                }
                 nudges.push(outcome);
             }
         }
 
-        // Sending mail directly to `operator` automatically surfaces it in the unified
-        // Operator Inbox, mirrors it onto any linked ticket, and dispatches Web Push.
+        messages.push(get_message(conn, id)?);
+
+        // Sending mail directly to `operator`:
+        // - `kind == "chat"` routes cleanly into the operator chat thread and fires a deep-linked
+        //   chat Web Push without creating a duplicate OperatorAsk decision card (§3.3, §4).
+        // - Other kinds keep existing Operator Inbox Ask + ticket mirroring + Web Push behavior.
         if recipient == "operator" && input.from_peer != "operator" {
-            let ask_priority = match input.priority {
-                "urgent" => "urgent",
-                "high" => "high",
-                _ => "normal",
-            };
-            let _ = crate::operator::create_ask(
-                ws,
-                conn,
-                crate::operator::CreateAskInput {
-                    from_peer: input.from_peer,
-                    subject: input.subject,
-                    body: input.body,
-                    recommendation: None,
-                    options: Vec::new(),
-                    item_id: input.item_id,
-                    gh_issue_number: None,
-                    priority: ask_priority,
-                    artifact_path: input.artifact_path,
-                    mirror_github: true,
-                    send_push: input.allow_nudge,
-                },
-            );
+            if input.kind == "chat" {
+                if input.allow_nudge {
+                    let preview = if input.body.trim().is_empty() {
+                        input.subject
+                    } else {
+                        input.body
+                    };
+                    let payload = crate::push::build_chat_push_payload(input.from_peer, preview);
+                    crate::push::notify_async(
+                        ws,
+                        payload["title"].as_str().unwrap_or("Peer replied").to_string(),
+                        payload["body"].as_str().unwrap_or("").to_string(),
+                        payload["url"].as_str().unwrap_or("/#chat").to_string(),
+                        payload["tag"].as_str().unwrap_or("peerswarm-chat").to_string(),
+                        None,
+                    );
+                }
+            } else {
+                let ask_priority = match input.priority {
+                    "urgent" => "urgent",
+                    "high" => "high",
+                    _ => "normal",
+                };
+                let _ = crate::operator::create_ask(
+                    ws,
+                    conn,
+                    crate::operator::CreateAskInput {
+                        from_peer: input.from_peer,
+                        subject: input.subject,
+                        body: input.body,
+                        recommendation: None,
+                        options: Vec::new(),
+                        item_id: input.item_id,
+                        gh_issue_number: None,
+                        priority: ask_priority,
+                        artifact_path: input.artifact_path,
+                        mirror_github: true,
+                        send_push: input.allow_nudge,
+                    },
+                );
+            }
         }
     }
 
@@ -178,7 +254,13 @@ pub fn send_mail(ws: &Workspace, conn: &Connection, input: SendMailInput<'_>) ->
             "[{}] {} -> {}: {}",
             input.kind, input.from_peer, input.to_target, input.subject
         ),
-        None,
+        Some(&serde_json::json!({
+            "kind": input.kind,
+            "from": input.from_peer,
+            "to": input.to_target,
+            "thread_id": thread_id,
+            "message_ids": messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        })),
     )?;
 
     Ok(SendMailResult {
@@ -191,7 +273,8 @@ pub fn send_mail(ws: &Workspace, conn: &Connection, input: SendMailInput<'_>) ->
 pub fn get_message(conn: &Connection, id: i64) -> Result<MailMessage> {
     conn.query_row(
         "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
-                item_id, tier_hint, artifact_path, created_at, read_at, acked_at
+                item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
+                delivered_at, reply_to, client_id
          FROM messages WHERE id = ?1",
         params![id],
         map_message,
@@ -208,15 +291,21 @@ pub fn inbox(
 ) -> Result<Vec<MailMessage>> {
     let sql = if unread_only {
         "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
-                item_id, tier_hint, artifact_path, created_at, read_at, acked_at
+                item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
+                delivered_at, reply_to, client_id
          FROM messages WHERE to_peer = ?1 AND acked_at IS NULL
          ORDER BY
-           CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
+           CASE WHEN kind = 'chat' AND from_peer = 'operator' THEN -1
+                WHEN priority = 'urgent' THEN 0
+                WHEN priority = 'high' THEN 1
+                WHEN priority = 'normal' THEN 2
+                ELSE 3 END ASC,
            id ASC
          LIMIT ?2"
     } else {
         "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
-                item_id, tier_hint, artifact_path, created_at, read_at, acked_at
+                item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
+                delivered_at, reply_to, client_id
          FROM messages WHERE to_peer = ?1
          ORDER BY id DESC LIMIT ?2"
     };
@@ -278,7 +367,8 @@ pub fn ack_messages(conn: &Connection, ids: &[i64], peer: Option<&str>) -> Resul
 pub fn list_thread(conn: &Connection, thread_id: &str) -> Result<Vec<MailMessage>> {
     let mut stmt = conn.prepare(
         "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
-                item_id, tier_hint, artifact_path, created_at, read_at, acked_at
+                item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
+                delivered_at, reply_to, client_id
          FROM messages WHERE thread_id = ?1 ORDER BY id ASC",
     )?;
     let mut out = Vec::new();
@@ -311,7 +401,8 @@ pub fn list_all_mail(
     };
     let sql = format!(
         "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
-                item_id, tier_hint, artifact_path, created_at, read_at, acked_at
+                item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
+                delivered_at, reply_to, client_id
          FROM messages {where_sql} ORDER BY id DESC LIMIT ?{}",
         values.len() + 1
     );
@@ -391,6 +482,14 @@ pub fn wait_for_events(
 
     loop {
         let unread = inbox(conn, peer_id, true, 50)?;
+        let unread_operator_chat: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages
+                 WHERE to_peer = ?1 AND from_peer = 'operator' AND kind = 'chat' AND acked_at IS NULL",
+                params![peer_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         let pending_merges: i64 = conn.query_row(
             "SELECT COUNT(*) FROM merges WHERE status = 'pending'",
             [],
@@ -413,6 +512,7 @@ pub fn wait_for_events(
         )?;
 
         if !unread.is_empty()
+            || unread_operator_chat > 0
             || pending_reviews > 0
             || (wake_on_merges && (pending_merges > 0 || approved_merges > 0))
         {
@@ -468,5 +568,8 @@ fn map_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessage> {
         created_at: r.get(11)?,
         read_at: r.get(12)?,
         acked_at: r.get(13)?,
+        delivered_at: r.get(14)?,
+        reply_to: r.get(15)?,
+        client_id: r.get(16)?,
     })
 }

@@ -876,7 +876,89 @@ fn encode_claude_project_dir(p: &Path) -> String {
         .collect()
 }
 
-fn discover_claude_jsonl_files(
+/// Coordinator-scoped Claude JSONL discovery (`I4`): strictly limits session reader discovery to
+/// the coordinator's own worktree/state directory (`peerswarm.state/peers/<peer_id>`) or an
+/// explicitly pinned `session_id`, preventing personal interactive repo-root sessions from
+/// leaking into the coordinator's transcript stream.
+pub(crate) fn discover_claude_coordinator_jsonl_files(
+    home: &Path,
+    ws: &Workspace,
+    peer_id: &str,
+    session_id: Option<&str>,
+) -> Vec<(PathBuf, bool)> {
+    let projects_dir = home.join(".claude").join("projects");
+    if !projects_dir.is_dir() {
+        return Vec::new();
+    }
+    let peer_prefix = encode_claude_project_dir(&ws.peers_dir.join(peer_id));
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(7 * 86400))
+        .unwrap_or(std::time::UNIX_EPOCH);
+
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(&projects_dir) else {
+        return out;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let dir_matches_peer =
+            name == peer_prefix || name.starts_with(&format!("{peer_prefix}-"));
+        if !dir_matches_peer && session_id.is_none() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for f in files.flatten() {
+            let p = f.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let is_pinned = session_id
+                    .map(|sid| p.file_stem().and_then(|s| s.to_str()) == Some(sid))
+                    .unwrap_or(false);
+                if !dir_matches_peer && !is_pinned {
+                    continue;
+                }
+                let mtime_ok = f
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .map(|t| t >= cutoff)
+                    .unwrap_or(false);
+                if mtime_ok || is_pinned {
+                    out.push((p, false));
+                }
+            } else if dir_matches_peer && p.is_dir() {
+                let sub = p.join("subagents");
+                if sub.is_dir() {
+                    if let Ok(srd) = std::fs::read_dir(&sub) {
+                        for sf in srd.flatten() {
+                            let sp = sf.path();
+                            if sp.is_file()
+                                && sp.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                            {
+                                let mtime_ok = sf
+                                    .metadata()
+                                    .and_then(|m| m.modified())
+                                    .map(|t| t >= cutoff)
+                                    .unwrap_or(false);
+                                if mtime_ok {
+                                    out.push((sp, true));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+pub(crate) fn discover_claude_jsonl_files(
     home: &Path,
     ws: &Workspace,
     peer_id: &str,
@@ -950,7 +1032,7 @@ fn discover_claude_jsonl_files(
     out
 }
 
-fn discover_codex_jsonl_files(
+pub(crate) fn discover_codex_jsonl_files(
     home: &Path,
     repo_str: &str,
     session_id: Option<&str>,
@@ -1008,7 +1090,7 @@ fn codex_file_matches_repo(path: &Path, repo_str: &str) -> bool {
     false
 }
 
-fn discover_agy_jsonl_files(
+pub(crate) fn discover_agy_jsonl_files(
     home: &Path,
     repo_str: &str,
     session_id: Option<&str>,
@@ -1449,7 +1531,7 @@ fn codex_thread_uuid_from_stem(stem: &str) -> Option<&str> {
     }
 }
 
-fn codex_rollout_is_child(path: &Path) -> bool {
+pub(crate) fn codex_rollout_is_child(path: &Path) -> bool {
     let Ok(f) = File::open(path) else {
         return false;
     };
@@ -3414,6 +3496,94 @@ pub fn list_subagents(
     Ok(out)
 }
 
+pub fn get_subagent(conn: &Connection, id: &str) -> Result<SubagentRecord> {
+    conn.query_row(
+        "SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
+                status, started_at, last_seen_at, ended_at, total_tokens, source_path
+         FROM subagents WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(SubagentRecord {
+                id: r.get(0)?,
+                peer_id: r.get(1)?,
+                parent_session_id: r.get(2)?,
+                name: r.get(3)?,
+                role: r.get(4)?,
+                model: r.get(5)?,
+                brief: r.get(6)?,
+                worktree_path: r.get(7)?,
+                status: r.get(8)?,
+                started_at: r.get(9)?,
+                last_seen_at: r.get(10)?,
+                ended_at: r.get(11)?,
+                total_tokens: r.get(12)?,
+                source_path: r.get(13)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| anyhow::anyhow!("subagent '{id}' not found"))
+}
+
+/// Return all running subagents for a peer plus the last `finished_limit` non-running subagents (§5.1).
+pub fn list_peer_subagents(
+    conn: &Connection,
+    peer_id: &str,
+    finished_limit: i64,
+) -> Result<Vec<SubagentRecord>> {
+    let stale_cutoff = (Utc::now() - ChronoDuration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let _ = conn.execute(
+        "UPDATE subagents SET status = 'completed', ended_at = COALESCE(ended_at, last_seen_at)
+         WHERE status = 'running' AND last_seen_at < ?1",
+        params![stale_cutoff],
+    );
+
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SubagentRecord> {
+        Ok(SubagentRecord {
+            id: r.get(0)?,
+            peer_id: r.get(1)?,
+            parent_session_id: r.get(2)?,
+            name: r.get(3)?,
+            role: r.get(4)?,
+            model: r.get(5)?,
+            brief: r.get(6)?,
+            worktree_path: r.get(7)?,
+            status: r.get(8)?,
+            started_at: r.get(9)?,
+            last_seen_at: r.get(10)?,
+            ended_at: r.get(11)?,
+            total_tokens: r.get(12)?,
+            source_path: r.get(13)?,
+        })
+    };
+
+    let mut out = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
+                    status, started_at, last_seen_at, ended_at, total_tokens, source_path
+             FROM subagents WHERE peer_id = ?1 AND status = 'running'
+             ORDER BY last_seen_at DESC",
+        )?;
+        for r in stmt.query_map(params![peer_id], map_row)? {
+            out.push(r?);
+        }
+    }
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, peer_id, parent_session_id, name, role, model, brief, worktree_path,
+                    status, started_at, last_seen_at, ended_at, total_tokens, source_path
+             FROM subagents WHERE peer_id = ?1 AND status != 'running'
+             ORDER BY last_seen_at DESC LIMIT ?2",
+        )?;
+        for r in stmt.query_map(params![peer_id, finished_limit.max(1)], map_row)? {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
 fn truncate_brief(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
@@ -3432,4 +3602,88 @@ fn first_line_title(s: &str, max_chars: usize) -> String {
         .find(|l| !l.is_empty())
         .unwrap_or("subagent");
     line.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_discover_claude_coordinator_jsonl_excludes_repo_root() {
+        let tmp = std::env::temp_dir().join(format!(
+            "peerswarm-usage-i4-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo_root = tmp.join("cuteafd");
+        let state_dir = repo_root.join("peerswarm.state");
+        let peers_dir = state_dir.join("peers");
+        let fake_home = tmp.join("home");
+        let projects = fake_home.join(".claude").join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+
+        let ws = Workspace {
+            repo_root: repo_root.clone(),
+            config_path: repo_root.join("peerswarm.toml"),
+            config: toml::from_str("[project]\nname = \"test\"\nmaster = \"agy\"\n").unwrap(),
+            state_dir: state_dir.clone(),
+            work_dir: state_dir.join("work"),
+            db_path: state_dir.join("work").join("peerswarm.db"),
+            caches_dir: state_dir.join("caches"),
+            data_dir: state_dir.join("work").join("data"),
+            peers_dir: peers_dir.clone(),
+            sessions_path: state_dir.join("work").join("sessions.json"),
+            swarm_log_path: state_dir.join("work").join("swarm.log"),
+        };
+
+        // 1. Personal interactive session at repo root (MUST be excluded)
+        let repo_enc = encode_claude_project_dir(&repo_root);
+        let repo_proj = projects.join(&repo_enc);
+        std::fs::create_dir_all(&repo_proj).unwrap();
+        let personal_file = repo_proj.join("personal-interactive.jsonl");
+        std::fs::write(&personal_file, "{}\n").unwrap();
+
+        // 2. Sibling peer claude2 (MUST be excluded)
+        let sib_enc = encode_claude_project_dir(&peers_dir.join("claude2").join("main"));
+        let sib_proj = projects.join(&sib_enc);
+        std::fs::create_dir_all(&sib_proj).unwrap();
+        std::fs::write(sib_proj.join("sibling.jsonl"), "{}\n").unwrap();
+
+        // 3. Coordinator claude/main + subagent (MUST be included)
+        let coord_enc = encode_claude_project_dir(&peers_dir.join("claude").join("main"));
+        let coord_proj = projects.join(&coord_enc);
+        let sub_dir = coord_proj.join("sess-1").join("subagents");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let coord_file = coord_proj.join("sess-1.jsonl");
+        let sub_file = sub_dir.join("agent-a.jsonl");
+        std::fs::write(&coord_file, "{}\n").unwrap();
+        std::fs::write(&sub_file, "{}\n").unwrap();
+
+        let found = discover_claude_coordinator_jsonl_files(&fake_home, &ws, "claude", None);
+        let paths: Vec<PathBuf> = found.iter().map(|(p, _)| p.clone()).collect();
+        assert!(paths.contains(&coord_file), "coordinator jsonl must be included");
+        assert!(paths.contains(&sub_file), "coordinator subagent jsonl must be included");
+        assert!(
+            !paths.contains(&personal_file),
+            "repo-root personal session must be excluded (I4)"
+        );
+        assert!(
+            !paths.iter().any(|p| p.ends_with("sibling.jsonl")),
+            "sibling peer session must be excluded"
+        );
+
+        // 4. Explicitly pinned session_id is included even outside peer dir
+        let found_pinned = discover_claude_coordinator_jsonl_files(
+            &fake_home,
+            &ws,
+            "claude",
+            Some("personal-interactive"),
+        );
+        assert!(
+            found_pinned.iter().any(|(p, _)| p == &personal_file),
+            "explicitly pinned session_id should be included"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

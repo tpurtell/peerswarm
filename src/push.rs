@@ -321,6 +321,49 @@ pub fn build_vapid_auth_header(endpoint: &str, keys: &OperatorKeys) -> Result<St
     Ok(format!("vapid t={signing_input}.{sig_b64}, k={}", keys.vapid_public_key))
 }
 
+/// Build deep-link Web Push JSON payload for an Operator Inbox ask (§4).
+pub fn build_ask_push_payload(
+    from_peer: &str,
+    subject: &str,
+    recommendation: Option<&str>,
+    ask_id: i64,
+) -> serde_json::Value {
+    let title = format!("{from_peer} needs a decision");
+    let mut body = subject.trim().to_string();
+    if let Some(rec) = recommendation.map(str::trim).filter(|s| !s.is_empty()) {
+        body.push_str(&format!(" — Rec: {rec}"));
+    }
+    serde_json::json!({
+        "title": title,
+        "body": body,
+        "url": format!("/#ask/{ask_id}"),
+        "tag": format!("peerswarm-ask-{ask_id}"),
+        "ask_id": ask_id,
+    })
+}
+
+/// Build deep-link Web Push JSON payload for an operator chat reply (§4).
+pub fn build_chat_push_payload(from_peer: &str, preview: &str) -> serde_json::Value {
+    let clean: String = preview
+        .replace('\r', " ")
+        .replace('\n', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let body = if clean.chars().count() > 140 {
+        let cut: String = clean.chars().take(139).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        clean
+    };
+    serde_json::json!({
+        "title": format!("{from_peer} replied"),
+        "body": body,
+        "url": format!("/#chat/{from_peer}"),
+        "tag": format!("peerswarm-chat-{from_peer}"),
+    })
+}
+
 /// Deliver a Web Push JSON notification synchronously to all registered subscriptions.
 pub fn send_push_to_all(
     ws: &Workspace,
@@ -341,14 +384,16 @@ pub fn send_push_to_all(
         });
     }
     let keys = ensure_operator_keys(ws)?;
-    let payload_json = serde_json::json!({
+    let mut payload_val = serde_json::json!({
         "title": title,
         "body": body,
         "url": url,
         "tag": tag,
-        "ask_id": ask_id,
-    })
-    .to_string();
+    });
+    if let Some(aid) = ask_id {
+        payload_val["ask_id"] = serde_json::json!(aid);
+    }
+    let payload_json = payload_val.to_string();
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
