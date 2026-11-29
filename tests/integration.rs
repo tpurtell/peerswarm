@@ -8827,7 +8827,136 @@ fn test_link_artifacts_url_validation_snapshot_and_author_summary() {
         assert_eq!(req_cnt, 0, "GET /api/summary on link artifact must NEVER enqueue summary_requests");
     }
 
+    // 5. [Review #43 N3] Author-provided link artifact fields are redacted before serving
+    let fake_tok = format!("{}{}", ["gh", "p_"].concat(), "ABCDEF1234567890abcdef1234567890abcd");
+    let red_rel = {
+        let mut conn = open_workspace_db(&ws).unwrap();
+        let r = artifact::link_artifact(
+            &mut conn,
+            "https://claude.ai/artifact/secret-check",
+            &format!("Report with {fake_tok}"),
+            &format!("Summary leaking {fake_tok} here"),
+            Some(&serde_json::json!([format!("Bullet leaking {fake_tok}")]).to_string()),
+            Some("security"),
+            "link",
+            None,
+            Some("claude"),
+        )
+        .unwrap();
+        r.rel_path
+    };
+    let (_, snap_r_b) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    let snap_r_str = String::from_utf8_lossy(&snap_r_b);
+    assert!(
+        !snap_r_str.contains(&fake_tok),
+        "N3: raw secret in link artifact must NEVER appear in /api/snapshot"
+    );
+    let (_, sum_r_b) = http_raw(&format!(
+        "GET /api/summary?kind=artifact&id={red_rel} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    let sum_r_str = String::from_utf8_lossy(&sum_r_b);
+    assert!(
+        !sum_r_str.contains(&fake_tok),
+        "N3: raw secret in link artifact must NEVER appear in /api/summary"
+    );
+    assert!(sum_r_str.contains("[REDACTED:"), "expected redaction marker in /api/summary: {sum_r_str}");
+
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
     std::env::remove_var("PEERSWARM_TEST_LINK_SUM_KEY");
+}
+
+#[test]
+fn test_budget_notices_credits_drain_to_zero_fires_exhausted() {
+    use chrono::{Duration as ChronoDuration, Utc};
+    use peerswarm::usage;
+    use rusqlite::params;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let future_reset = (Utc::now() + ChronoDuration::days(3))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let set_codex = |weekly: f64, five_h: f64, credits: f64, exhausted: bool| {
+        conn.execute(
+            "UPDATE accounts
+             SET weekly_remaining_pct = ?1,
+                 five_hour_remaining_pct = ?2,
+                 credits_balance = ?3,
+                 exhausted = ?4,
+                 weekly_resets_at = ?5,
+                 last_checked_at = ?6
+             WHERE peer_id = 'codex' AND account_id = 'default'",
+            params![
+                weekly,
+                five_h,
+                credits,
+                if exhausted { 1 } else { 0 },
+                future_reset,
+                peerswarm::models::now_iso(),
+            ],
+        )
+        .unwrap();
+    };
+
+    // 1. Baseline healthy (20% weekly, 100.0 paid credits) -> 0 notices
+    set_codex(20.0, 50.0, 100.0, false);
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+    let rep1 = usage::compute_budget_report(&ws, &conn).unwrap();
+    let acc1 = &rep1.peers.iter().find(|p| p.peer_id == "codex").unwrap().accounts[0];
+    assert!(!acc1.consuming_credits);
+    assert_ne!(acc1.budget_state, "consuming_credits");
+    assert_ne!(acc1.budget_state, "exhausted");
+
+    // 2. Weekly hits 0% while paid credits are still positive (100.0) -> consuming_credits + credits_started
+    set_codex(0.0, 50.0, 100.0, false);
+    let n2 = usage::evaluate_budget_notices(&ws, &conn).unwrap();
+    assert!(
+        n2.iter().any(|n| n.transition == "credits_started" && n.severity == "warn"),
+        "expected credits_started when weekly hits 0% with positive credits, got: {n2:?}"
+    );
+    assert!(
+        !n2.iter().any(|n| n.transition == "exhausted"),
+        "must NOT emit exhausted while paid credits remain positive"
+    );
+    let rep2 = usage::compute_budget_report(&ws, &conn).unwrap();
+    let acc2 = &rep2.peers.iter().find(|p| p.peer_id == "codex").unwrap().accounts[0];
+    assert!(acc2.consuming_credits);
+    assert_eq!(acc2.budget_state, "consuming_credits");
+
+    // 3. Credits continue dropping (100.0 -> 25.0) -> still consuming_credits, 0 new notices
+    set_codex(0.0, 50.0, 25.0, false);
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+    let rep3 = usage::compute_budget_report(&ws, &conn).unwrap();
+    let acc3 = &rep3.peers.iter().find(|p| p.peer_id == "codex").unwrap().accounts[0];
+    assert!(acc3.consuming_credits);
+    assert_eq!(acc3.budget_state, "consuming_credits");
+
+    // 4. Paid credits drain to 0.0 while weekly is still 0% -> MUST exit consuming_credits,
+    //    report budget_state == "exhausted", AND fire critical `exhausted` notice (Review #43 I2)!
+    set_codex(0.0, 0.0, 0.0, false);
+    let n4 = usage::evaluate_budget_notices(&ws, &conn).unwrap();
+    let exh = n4
+        .iter()
+        .find(|n| n.transition == "exhausted")
+        .expect("Review #43 I2: draining credits to 0 at 0% weekly MUST fire exhausted notice");
+    assert_eq!(exh.severity, "crit");
+    assert_eq!(exh.old_state, "consuming_credits");
+    assert_eq!(exh.new_state, "exhausted");
+
+    let rep4 = usage::compute_budget_report(&ws, &conn).unwrap();
+    let acc4 = &rep4.peers.iter().find(|p| p.peer_id == "codex").unwrap().accounts[0];
+    assert!(!acc4.consuming_credits, "consuming_credits must be false at 0 credits");
+    assert_eq!(acc4.budget_state, "exhausted");
+
+    // 5. Subsequent poll at 0% / 0 credits does NOT duplicate the exhausted notice
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
 }

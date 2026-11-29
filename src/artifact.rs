@@ -255,16 +255,17 @@ pub fn link_artifact(
     )?;
     tx.commit()?;
 
+    let safe_title = crate::sessions::redact_secrets_with_literals(&clean_title, &[]);
     log_event(
         conn,
         "artifact.link",
         peer_id.unwrap_or("operator"),
-        &format!("Linked artifact #{} '{}' ({})", id, clean_title, valid_url),
+        &format!("Linked artifact #{} '{}' ({})", id, safe_title, valid_url),
         Some(&serde_json::json!({
             "artifact_id": id,
             "path": rel_path,
             "url": valid_url,
-            "title": clean_title,
+            "title": safe_title,
             "item_id": item_id,
         })),
     )?;

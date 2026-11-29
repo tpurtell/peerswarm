@@ -397,24 +397,34 @@ pub fn get_summary(
     .map_err(Into::into)
 }
 
-/// Build an immediate `LlmSummary` from a first-class link/author-summarized artifact (§9.3).
+/// Build an immediate `LlmSummary` from a first-class link/author-summarized artifact (§9.3),
+/// redacting secret patterns and known workspace secret literals before serving (Review #43 N3).
 /// Never hits DeepSeek or `summary_requests`.
-pub fn author_summary_from_artifact(a: &crate::models::ArtifactRecord) -> LlmSummary {
-    let short_title = a
+pub fn author_summary_from_artifact_redacted(
+    a: &crate::models::ArtifactRecord,
+    secret_literals: &[String],
+) -> LlmSummary {
+    let raw_title = a
         .title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&a.rel_path)
-        .to_string();
-    let summary = a
+        .unwrap_or(&a.rel_path);
+    let raw_summary = a
         .author_summary
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&a.description)
-        .to_string();
-    let bullets = a.bullets.clone().unwrap_or_default();
+        .unwrap_or(&a.description);
+    let short_title = sessions::redact_secrets_with_literals(raw_title, secret_literals);
+    let summary = sessions::redact_secrets_with_literals(raw_summary, secret_literals);
+    let bullets: Vec<String> = a
+        .bullets
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| sessions::redact_secrets_with_literals(&b, secret_literals))
+        .collect();
     let tags = a.tags.clone().unwrap_or_default();
     let src_hash = content_hash(&format!(
         "author|{}|{}|{}|{:?}|{:?}",
@@ -442,8 +452,29 @@ pub fn author_summary_from_artifact(a: &crate::models::ArtifactRecord) -> LlmSum
     }
 }
 
+pub fn author_summary_from_artifact(a: &crate::models::ArtifactRecord) -> LlmSummary {
+    author_summary_from_artifact_redacted(a, &[])
+}
+
 /// Load all cached summaries grouped by `entity_type -> entity_id` for O(1) dashboard & CLI lookup.
 pub fn load_summary_map(conn: &Connection) -> Result<BTreeMap<String, BTreeMap<String, LlmSummary>>> {
+    load_summary_map_with_literals(conn, &[])
+}
+
+/// Load all cached summaries, redacting author-provided link artifact fields against known
+/// workspace secret literals as well as regex secret patterns (Review #43 N3).
+pub fn load_summary_map_for_workspace(
+    ws: &Workspace,
+    conn: &Connection,
+) -> Result<BTreeMap<String, BTreeMap<String, LlmSummary>>> {
+    let literals = sessions::collect_known_secret_literals(ws);
+    load_summary_map_with_literals(conn, &literals)
+}
+
+fn load_summary_map_with_literals(
+    conn: &Connection,
+    secret_literals: &[String],
+) -> Result<BTreeMap<String, BTreeMap<String, LlmSummary>>> {
     let mut stmt = conn.prepare(
         "SELECT entity_type, entity_id, source_hash, short_title, summary,
                 verdict, bullets_json, tags_json, next, source, COALESCE(stale, 0), model, updated_at
@@ -457,13 +488,14 @@ pub fn load_summary_map(conn: &Connection) -> Result<BTreeMap<String, BTreeMap<S
             .or_default()
             .insert(s.entity_id.clone(), s);
     }
-    // Also surface author-provided summaries for link artifacts (§9.3) without LLM calls.
+    // Also surface redacted author-provided summaries for link artifacts (§9.3) without LLM calls.
     if let Ok(artifacts) = crate::artifact::list_artifacts(conn, None, 200) {
         for a in artifacts {
             if a.url.is_some() || a.author_summary.is_some() {
-                map.entry("artifact".to_string())
-                    .or_default()
-                    .insert(a.rel_path.clone(), author_summary_from_artifact(&a));
+                map.entry("artifact".to_string()).or_default().insert(
+                    a.rel_path.clone(),
+                    author_summary_from_artifact_redacted(&a, secret_literals),
+                );
             }
         }
     }
@@ -850,10 +882,13 @@ pub fn lookup_or_request_summary(
     let current_hash: Option<String> = match kind_clean {
         "artifact" => {
             // §9.3: First-class link artifacts carry author-provided summaries; return immediately
-            // with source="author" / model="author" and NEVER enqueue a summary_requests row.
+            // with source="author" / model="author" (redacted, Review #43 N3) and NEVER enqueue summary_requests.
             if let Ok(Some(art)) = crate::artifact::get_artifact_by_rel_path(conn, id_clean) {
                 if art.url.is_some() || art.author_summary.is_some() {
-                    return Ok(SummaryLookupOutcome::Ready(author_summary_from_artifact(&art)));
+                    let literals = sessions::collect_known_secret_literals(ws);
+                    return Ok(SummaryLookupOutcome::Ready(
+                        author_summary_from_artifact_redacted(&art, &literals),
+                    ));
                 }
             }
             let Some(job) = build_artifact_job(ws, id_clean) else {

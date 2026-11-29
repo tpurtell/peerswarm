@@ -2046,8 +2046,28 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     for m in &mut recent_mail {
         m.body = sessions::redact_secrets_with_literals(&m.body, &secret_literals);
     }
-    let artifacts = artifact::list_artifacts(&conn, None, 40)?;
-    let events = db::recent_events(&conn, 100)?;
+    let mut artifacts = artifact::list_artifacts(&conn, None, 40)?;
+    for a in &mut artifacts {
+        a.description = sessions::redact_secrets_with_literals(&a.description, &secret_literals);
+        if let Some(ref mut t) = a.title {
+            *t = sessions::redact_secrets_with_literals(t, &secret_literals);
+        }
+        if let Some(ref mut s) = a.author_summary {
+            *s = sessions::redact_secrets_with_literals(s, &secret_literals);
+        }
+        if let Some(ref mut bullets) = a.bullets {
+            for b in bullets.iter_mut() {
+                *b = sessions::redact_secrets_with_literals(b, &secret_literals);
+            }
+        }
+    }
+    let mut events = db::recent_events(&conn, 100)?;
+    for ev in &mut events {
+        ev.summary = sessions::redact_secrets_with_literals(&ev.summary, &secret_literals);
+        if let Some(ref mut d) = ev.details_json {
+            *d = sessions::redact_secrets_with_literals(d, &secret_literals);
+        }
+    }
     let mut all_jobs = jobs::list_jobs_raw(&conn, true, None, None)?;
     for j in &mut all_jobs {
         j.command = sessions::redact_secrets_with_literals(&j.command, &secret_literals);
@@ -2080,7 +2100,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         .map(|k| k.vapid_public_key)
         .unwrap_or_default();
     let push_subscription_count = push::list_subscriptions(&conn).map(|v| v.len()).unwrap_or(0);
-    let summaries = summarizer::load_summary_map(&conn).unwrap_or_default();
+    let summaries = summarizer::load_summary_map_for_workspace(ws, &conn).unwrap_or_default();
     let summarizer_health = summarizer::summarizer_health(ws, &conn);
     let last_event_id: i64 = conn
         .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))

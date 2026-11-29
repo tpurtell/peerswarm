@@ -3347,21 +3347,22 @@ pub(crate) fn estimate_tokens_per_pct(
     if rows.len() < 2 {
         return Ok(None);
     }
-    // Walk backward from newest until a weekly reset jump (`newer > older + 5.0`).
+    // Walk backward from newest until a weekly reset jump (`newer > older + 5.0`),
+    // anchoring token summation at the peak snapshot timestamp (Review #43 N1).
     let latest_pct = rows[0].0;
     let latest_ts = rows[0].1.clone();
     let mut peak_older_pct = latest_pct;
-    let mut earliest_ts = rows[0].1.clone();
+    let mut peak_ts = rows[0].1.clone();
     for pair in rows.windows(2) {
         let newer = pair[0].0;
         let older = pair[1].0;
         if newer > older + 5.0 {
             break; // weekly reset boundary
         }
-        if older > peak_older_pct {
+        if older >= peak_older_pct {
             peak_older_pct = older;
+            peak_ts = pair[1].1.clone();
         }
-        earliest_ts = pair[1].1.clone();
     }
     let net_pct_drop = peak_older_pct - latest_pct;
     if net_pct_drop < 1.0 {
@@ -3371,7 +3372,7 @@ pub(crate) fn estimate_tokens_per_pct(
         "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0)
          FROM token_deltas
          WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3 AND created_at <= ?4",
-        params![peer_id, account_id, earliest_ts, latest_ts],
+        params![peer_id, account_id, peak_ts, latest_ts],
         |r| r.get(0),
     )?;
     if toks <= 0 {
@@ -3754,9 +3755,13 @@ fn is_account_consuming_credits(
     weekly_remaining_pct: Option<f64>,
     credits_balance: Option<f64>,
 ) -> bool {
-    if weekly_remaining_pct.map(|r| r <= 0.0).unwrap_or(false)
-        && credits_balance.map(|c| c > 0.0).unwrap_or(false)
-    {
+    // Review #43 I2: once paid credits drain to <= 0.0 (or are absent), the account is NO LONGER
+    // consuming credits — it transitions to `exhausted` when subscription quota is 0%.
+    let has_usable_credits = credits_balance.map(|c| c > 0.0).unwrap_or(false);
+    if !has_usable_credits {
+        return false;
+    }
+    if weekly_remaining_pct.map(|r| r <= 0.0).unwrap_or(false) {
         return true;
     }
     load_budget_notice_state(conn, peer_id, account_id)
@@ -3810,8 +3815,7 @@ fn fmt_credits_comma(v: f64) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_and_notify_budget_notice(
-    ws: &Workspace,
+fn insert_budget_notice_tx(
     conn: &Connection,
     severity: &str,
     peer_id: &str,
@@ -3857,23 +3861,6 @@ fn insert_and_notify_budget_notice(
         Some(&details),
     );
 
-    let has_subs: bool = conn
-        .query_row("SELECT COUNT(*) FROM push_subscriptions", [], |r| {
-            r.get::<_, i64>(0)
-        })
-        .unwrap_or(0)
-        > 0;
-    if has_subs {
-        crate::push::notify_async(
-            ws,
-            title.to_string(),
-            body.to_string(),
-            url.clone(),
-            format!("peerswarm-budget-{peer_id}-{transition}"),
-            None,
-        );
-    }
-
     Ok(OperatorNoticeRecord {
         id,
         kind: "budget_notice".to_string(),
@@ -3891,6 +3878,25 @@ fn insert_and_notify_budget_notice(
         created_at,
         read_at: None,
     })
+}
+
+fn notify_budget_notice_async(ws: &Workspace, conn: &Connection, rec: &OperatorNoticeRecord) {
+    let has_subs: bool = conn
+        .query_row("SELECT COUNT(*) FROM push_subscriptions", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        > 0;
+    if has_subs {
+        crate::push::notify_async(
+            ws,
+            rec.title.clone(),
+            rec.body.clone(),
+            rec.url.clone(),
+            format!("peerswarm-budget-{}-{}", rec.peer_id, rec.transition),
+            None,
+        );
+    }
 }
 
 /// Emit a `failover` or `failover_return` operator notice when automatic failover switches accounts (§9.2).
@@ -3933,38 +3939,54 @@ pub fn emit_failover_notice(
         "reason": sw.reason,
     });
 
-    // Update peer-level failover tracker so collector pass won't emit a duplicate
-    let mut peer_st = load_budget_notice_state(conn, &sw.peer_id, "__peer__")?.unwrap_or(
-        BudgetNoticeStateRow {
-            initialized: true,
-            credits_active: false,
-            credits_last_drop_at: None,
-            credits_last_seen_balance: None,
-            throttled_active: false,
-            exhausted_active: false,
-            last_active_account: Some(sw.to_account.clone()),
-            primary_account: Some(primary_acc.clone()),
-        },
-    );
-    peer_st.initialized = true;
-    peer_st.last_active_account = Some(sw.to_account.clone());
-    peer_st.primary_account = Some(primary_acc);
-    save_budget_notice_state(conn, &sw.peer_id, "__peer__", &peer_st)?;
+    // Review #43 N2: Commit peer state + notice row atomically inside one SQLite savepoint,
+    // and dispatch Web Push only after commit.
+    conn.execute_batch("SAVEPOINT failover_notice")?;
+    let tx_res = (|| -> Result<OperatorNoticeRecord> {
+        let mut peer_st = load_budget_notice_state(conn, &sw.peer_id, "__peer__")?.unwrap_or(
+            BudgetNoticeStateRow {
+                initialized: true,
+                credits_active: false,
+                credits_last_drop_at: None,
+                credits_last_seen_balance: None,
+                throttled_active: false,
+                exhausted_active: false,
+                last_active_account: Some(sw.to_account.clone()),
+                primary_account: Some(primary_acc.clone()),
+            },
+        );
+        peer_st.initialized = true;
+        peer_st.last_active_account = Some(sw.to_account.clone());
+        peer_st.primary_account = Some(primary_acc);
+        save_budget_notice_state(conn, &sw.peer_id, "__peer__", &peer_st)?;
 
-    let rec = insert_and_notify_budget_notice(
-        ws,
-        conn,
-        "info",
-        &sw.peer_id,
-        vendor,
-        &sw.to_account,
-        transition,
-        &sw.from_account,
-        &sw.to_account,
-        &title,
-        &body,
-        details,
-    )?;
+        insert_budget_notice_tx(
+            conn,
+            "info",
+            &sw.peer_id,
+            vendor,
+            &sw.to_account,
+            transition,
+            &sw.from_account,
+            &sw.to_account,
+            &title,
+            &body,
+            details,
+        )
+    })();
+    let rec = match tx_res {
+        Ok(r) => {
+            conn.execute_batch("RELEASE SAVEPOINT failover_notice")?;
+            r
+        }
+        Err(e) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT failover_notice; RELEASE SAVEPOINT failover_notice;",
+            );
+            return Err(e);
+        }
+    };
+    notify_budget_notice_async(ws, conn, &rec);
     Ok(Some(rec))
 }
 
@@ -4069,181 +4091,203 @@ pub fn evaluate_budget_notices(
                 "healthy"
             };
 
-            // 1. `credits_started` transition + hysteresis
-            let credits_dropped = match (st.credits_last_seen_balance, acc.credits_balance) {
-                (Some(prev), Some(cur)) => (prev - cur) >= CREDITS_DROP_THRESHOLD,
-                _ => false,
-            };
-            if !st.credits_active {
-                if credits_dropped || sub_zero_with_credits {
-                    st.credits_active = true;
-                    st.credits_last_drop_at = Some(now_str.clone());
-                    let prev_bal = st.credits_last_seen_balance;
-                    if acc.credits_balance.is_some() {
+            // Review #43 N2: Wrap notice INSERT(s) + state persistence in one atomic SQLite savepoint
+            // per account; dispatch Web Push only after commit.
+            conn.execute_batch("SAVEPOINT acct_budget_notice")?;
+            let acct_res = (|| -> Result<Vec<OperatorNoticeRecord>> {
+                let mut acct_emitted = Vec::new();
+
+                // 1. `credits_started` transition + hysteresis
+                let has_usable_credits = acc.credits_balance.map(|c| c > 0.0).unwrap_or(false);
+                let credits_dropped = match (st.credits_last_seen_balance, acc.credits_balance) {
+                    (Some(prev), Some(cur)) => (prev - cur) >= CREDITS_DROP_THRESHOLD,
+                    _ => false,
+                };
+                if !st.credits_active {
+                    if (credits_dropped && has_usable_credits) || sub_zero_with_credits {
+                        st.credits_active = true;
+                        st.credits_last_drop_at = Some(now_str.clone());
+                        let prev_bal = st.credits_last_seen_balance;
+                        if acc.credits_balance.is_some() {
+                            st.credits_last_seen_balance = acc.credits_balance;
+                        }
+                        let title = format!("{peer_title} started consuming paid credits");
+                        let body = if sub_zero_with_credits {
+                            format!(
+                                "Weekly subscription quota hit 0%; drawing from {} credits balance.",
+                                fmt_credits_comma(acc.credits_balance.unwrap_or(0.0))
+                            )
+                        } else {
+                            format!(
+                                "Credits balance dropped from {} to {} ({:.1} consumed).",
+                                fmt_credits_comma(prev_bal.unwrap_or(0.0)),
+                                fmt_credits_comma(acc.credits_balance.unwrap_or(0.0)),
+                                prev_bal.unwrap_or(0.0) - acc.credits_balance.unwrap_or(0.0)
+                            )
+                        };
+                        let details = serde_json::json!({
+                            "weekly_remaining_pct": acc.weekly_remaining_pct,
+                            "credits_balance": acc.credits_balance,
+                            "prev_credits_balance": prev_bal,
+                        });
+                        let rec = insert_budget_notice_tx(
+                            conn,
+                            "warn",
+                            &peer.peer_id,
+                            &peer.vendor,
+                            &acc.account_id,
+                            "credits_started",
+                            prev_budget_state,
+                            "consuming_credits",
+                            &title,
+                            &body,
+                            details,
+                        )?;
+                        acct_emitted.push(rec);
+                    } else if let Some(cur) = acc.credits_balance {
+                        // Maintain high-water mark against minor <0.5 noise while tracking top-ups
+                        match st.credits_last_seen_balance {
+                            None => st.credits_last_seen_balance = Some(cur),
+                            Some(prev) if cur > prev => st.credits_last_seen_balance = Some(cur),
+                            _ => {}
+                        }
+                    }
+                } else {
+                    // Currently consuming credits: refresh drop timestamp if still dropping
+                    if credits_dropped {
+                        st.credits_last_drop_at = Some(now_str.clone());
                         st.credits_last_seen_balance = acc.credits_balance;
+                    } else if let Some(cur) = acc.credits_balance {
+                        if st.credits_last_seen_balance.map(|p| cur > p).unwrap_or(true) {
+                            st.credits_last_seen_balance = Some(cur);
+                        }
                     }
-                    let title = format!("{peer_title} started consuming paid credits");
-                    let body = if sub_zero_with_credits {
-                        format!(
-                            "Weekly subscription quota hit 0%; drawing from {} credits balance.",
-                            fmt_credits_comma(acc.credits_balance.unwrap_or(0.0))
-                        )
-                    } else {
-                        format!(
-                            "Credits balance dropped from {} to {} ({:.1} consumed).",
-                            fmt_credits_comma(prev_bal.unwrap_or(0.0)),
-                            fmt_credits_comma(acc.credits_balance.unwrap_or(0.0)),
-                            prev_bal.unwrap_or(0.0) - acc.credits_balance.unwrap_or(0.0)
-                        )
-                    };
-                    let details = serde_json::json!({
-                        "weekly_remaining_pct": acc.weekly_remaining_pct,
-                        "credits_balance": acc.credits_balance,
-                        "prev_credits_balance": prev_bal,
-                    });
-                    let rec = insert_and_notify_budget_notice(
-                        ws,
-                        conn,
-                        "warn",
-                        &peer.peer_id,
-                        &peer.vendor,
-                        &acc.account_id,
-                        "credits_started",
-                        prev_budget_state,
-                        "consuming_credits",
-                        &title,
-                        &body,
-                        details,
-                    )?;
-                    emitted.push(rec);
-                } else if let Some(cur) = acc.credits_balance {
-                    // Maintain high-water mark against minor <0.5 noise while tracking top-ups
-                    match st.credits_last_seen_balance {
-                        None => st.credits_last_seen_balance = Some(cur),
-                        Some(prev) if cur > prev => st.credits_last_seen_balance = Some(cur),
-                        _ => {}
-                    }
-                }
-            } else {
-                // Currently consuming credits: refresh drop timestamp if still dropping
-                if credits_dropped {
-                    st.credits_last_drop_at = Some(now_str.clone());
-                    st.credits_last_seen_balance = acc.credits_balance;
-                } else if let Some(cur) = acc.credits_balance {
-                    if st.credits_last_seen_balance.map(|p| cur > p).unwrap_or(true) {
-                        st.credits_last_seen_balance = Some(cur);
-                    }
-                }
-                // Re-arm ONLY after weekly_remaining_pct >= 5.0% AND credits unchanged >= 30 min
-                let weekly_recovered = acc
-                    .weekly_remaining_pct
-                    .map(|r| r >= CREDITS_REARM_WEEKLY_PCT)
-                    .unwrap_or(false);
-                let unchanged_30m = st
-                    .credits_last_drop_at
-                    .as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds() >= CREDITS_REARM_UNCHANGED_SECS)
-                    .unwrap_or(true);
-                if weekly_recovered && unchanged_30m && !credits_dropped {
-                    st.credits_active = false;
-                }
-            }
-
-            // 2. `throttled` transition + hysteresis (>25% re-arm)
-            if !st.throttled_active {
-                if is_throttled_now {
-                    st.throttled_active = true;
-                    let title = format!(
-                        "{peer_title} entered {} throttling",
-                        peer.routing_status
-                    );
-                    let body = format!(
-                        "Account '{}' is at {} remaining with no standby account available ({}).",
-                        acc.account_id,
-                        fmt_opt_pct(eff_rem),
-                        peer.routing_reason
-                    );
-                    let details = serde_json::json!({
-                        "routing_status": peer.routing_status,
-                        "effective_remaining_pct": eff_rem,
-                        "weekly_remaining_pct": acc.weekly_remaining_pct,
-                        "five_hour_remaining_pct": acc.five_hour_remaining_pct,
-                    });
-                    let rec = insert_and_notify_budget_notice(
-                        ws,
-                        conn,
-                        "warn",
-                        &peer.peer_id,
-                        &peer.vendor,
-                        &acc.account_id,
-                        "throttled",
-                        prev_budget_state,
-                        "throttled",
-                        &title,
-                        &body,
-                        details,
-                    )?;
-                    emitted.push(rec);
-                }
-            } else {
-                // Re-arm ONLY when remaining > 25.0% (or weekly reset pushed weekly > 25.0%)
-                let recovered = eff_rem.map(|r| r > THROTTLED_REARM_PCT).unwrap_or(false)
-                    || (acc
+                    // Review #43 I2: if paid credits drain to <= 0.0 (no usable credits left),
+                    // exit consuming_credits immediately so `exhausted` fires below!
+                    let weekly_recovered = acc
                         .weekly_remaining_pct
-                        .map(|r| r > THROTTLED_REARM_PCT)
-                        .unwrap_or(false)
-                        && !is_throttled_now);
-                if recovered {
-                    st.throttled_active = false;
+                        .map(|r| r >= CREDITS_REARM_WEEKLY_PCT)
+                        .unwrap_or(false);
+                    let unchanged_30m = st
+                        .credits_last_drop_at
+                        .as_deref()
+                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                        .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds() >= CREDITS_REARM_UNCHANGED_SECS)
+                        .unwrap_or(true);
+                    if !has_usable_credits || (weekly_recovered && unchanged_30m && !credits_dropped) {
+                        st.credits_active = false;
+                    }
                 }
-            }
 
-            // 3. `exhausted` transition + hysteresis (!exhausted && remaining > 5.0% re-arm)
-            let is_exhausted_now = !st.credits_active && !sub_zero_with_credits && is_exhausted_raw;
-            if !st.exhausted_active {
-                if is_exhausted_now {
-                    st.exhausted_active = true;
-                    let title = format!("{peer_title} account '{}' exhausted", acc.account_id);
-                    let body = format!(
-                        "Account '{}' has no remaining subscription quota (weekly {}, 5h {}).",
-                        acc.account_id,
-                        fmt_opt_pct(acc.weekly_remaining_pct),
-                        fmt_opt_pct(acc.five_hour_remaining_pct)
+                // 2. `throttled` transition + hysteresis (>25% re-arm)
+                if !st.throttled_active {
+                    if is_throttled_now {
+                        st.throttled_active = true;
+                        let title = format!(
+                            "{peer_title} entered {} throttling",
+                            peer.routing_status
+                        );
+                        let body = format!(
+                            "Account '{}' is at {} remaining with no standby account available ({}).",
+                            acc.account_id,
+                            fmt_opt_pct(eff_rem),
+                            peer.routing_reason
+                        );
+                        let details = serde_json::json!({
+                            "routing_status": peer.routing_status,
+                            "effective_remaining_pct": eff_rem,
+                            "weekly_remaining_pct": acc.weekly_remaining_pct,
+                            "five_hour_remaining_pct": acc.five_hour_remaining_pct,
+                        });
+                        let rec = insert_budget_notice_tx(
+                            conn,
+                            "warn",
+                            &peer.peer_id,
+                            &peer.vendor,
+                            &acc.account_id,
+                            "throttled",
+                            prev_budget_state,
+                            "throttled",
+                            &title,
+                            &body,
+                            details,
+                        )?;
+                        acct_emitted.push(rec);
+                    }
+                } else {
+                    // Re-arm ONLY when remaining > 25.0% (or weekly reset pushed weekly > 25.0%)
+                    let recovered = eff_rem.map(|r| r > THROTTLED_REARM_PCT).unwrap_or(false)
+                        || (acc
+                            .weekly_remaining_pct
+                            .map(|r| r > THROTTLED_REARM_PCT)
+                            .unwrap_or(false)
+                            && !is_throttled_now);
+                    if recovered {
+                        st.throttled_active = false;
+                    }
+                }
+
+                // 3. `exhausted` transition + hysteresis (!exhausted && remaining > 5.0% re-arm)
+                let is_exhausted_now = !st.credits_active && !sub_zero_with_credits && is_exhausted_raw;
+                if !st.exhausted_active {
+                    if is_exhausted_now {
+                        st.exhausted_active = true;
+                        let title = format!("{peer_title} account '{}' exhausted", acc.account_id);
+                        let body = format!(
+                            "Account '{}' has no remaining subscription quota or paid credits (weekly {}, 5h {}).",
+                            acc.account_id,
+                            fmt_opt_pct(acc.weekly_remaining_pct),
+                            fmt_opt_pct(acc.five_hour_remaining_pct)
+                        );
+                        let details = serde_json::json!({
+                            "weekly_remaining_pct": acc.weekly_remaining_pct,
+                            "five_hour_remaining_pct": acc.five_hour_remaining_pct,
+                            "credits_balance": acc.credits_balance,
+                            "peer_status": peer_status,
+                        });
+                        let rec = insert_budget_notice_tx(
+                            conn,
+                            "crit",
+                            &peer.peer_id,
+                            &peer.vendor,
+                            &acc.account_id,
+                            "exhausted",
+                            prev_budget_state,
+                            "exhausted",
+                            &title,
+                            &body,
+                            details,
+                        )?;
+                        acct_emitted.push(rec);
+                    }
+                } else {
+                    let recovered = !is_exhausted_raw
+                        && eff_rem.map(|r| r > EXHAUSTED_REARM_PCT).unwrap_or(false);
+                    if recovered {
+                        st.exhausted_active = false;
+                    }
+                }
+
+                st.last_active_account = Some(peer.active_account_id.clone());
+                st.primary_account = Some(primary_acc.clone());
+                save_budget_notice_state(conn, &peer.peer_id, &acc.account_id, &st)?;
+                Ok(acct_emitted)
+            })();
+            match acct_res {
+                Ok(recs) => {
+                    conn.execute_batch("RELEASE SAVEPOINT acct_budget_notice")?;
+                    for rec in recs {
+                        notify_budget_notice_async(ws, conn, &rec);
+                        emitted.push(rec);
+                    }
+                }
+                Err(e) => {
+                    let _ = conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT acct_budget_notice; RELEASE SAVEPOINT acct_budget_notice;",
                     );
-                    let details = serde_json::json!({
-                        "weekly_remaining_pct": acc.weekly_remaining_pct,
-                        "five_hour_remaining_pct": acc.five_hour_remaining_pct,
-                        "credits_balance": acc.credits_balance,
-                        "peer_status": peer_status,
-                    });
-                    let rec = insert_and_notify_budget_notice(
-                        ws,
-                        conn,
-                        "crit",
-                        &peer.peer_id,
-                        &peer.vendor,
-                        &acc.account_id,
-                        "exhausted",
-                        prev_budget_state,
-                        "exhausted",
-                        &title,
-                        &body,
-                        details,
-                    )?;
-                    emitted.push(rec);
-                }
-            } else {
-                let recovered = !is_exhausted_raw
-                    && eff_rem.map(|r| r > EXHAUSTED_REARM_PCT).unwrap_or(false);
-                if recovered {
-                    st.exhausted_active = false;
+                    return Err(e);
                 }
             }
-
-            st.last_active_account = Some(peer.active_account_id.clone());
-            st.primary_account = Some(primary_acc.clone());
-            save_budget_notice_state(conn, &peer.peer_id, &acc.account_id, &st)?;
         }
     }
 
