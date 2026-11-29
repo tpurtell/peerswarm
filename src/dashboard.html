@@ -277,6 +277,10 @@
   .btn.primary { background: #0369a1; border-color: #0369a1; color: #fff; }
   .btn.primary:hover { background: #075985; }
   a.btn { text-decoration: none; }
+  .openlink { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line2); background: var(--surf2); color: var(--tx);
+    font-size: 13.5px; font-weight: 650; text-decoration: none; white-space: nowrap; max-width: 100%; min-width: 0; flex: none; }
+  .openlink:hover { background: var(--surf3); }
+  .openlink small { font-size: 12.5px; font-weight: 500; color: var(--tx3); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   .btn.sm { min-height: 36px; padding: 0 12px; font-size: 13.5px; border-radius: 10px; }
   .btn.ghost { border-color: transparent; background: transparent; color: var(--accent); }
   .btn.danger { color: var(--crit); }
@@ -527,7 +531,8 @@
   .bub-w { font-size: 12px; font-weight: 700; color: var(--tx3); margin-bottom: 2px; } .bub.me .bub-w { color: #bae6fd; }
   .bub-t { white-space: pre-wrap; }
   .bub-m { font-size: 11.5px; margin-top: 3px; opacity: 0.85; text-align: right; }
-  #chatBody { padding-bottom: 12px; gap: 8px; }
+  #chatBody { padding-bottom: 12px; overflow-anchor: none; }
+  #chatInner { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
   .chatbar { flex: none; padding: 8px 12px calc(10px + var(--sab)); background: var(--surf); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 
   /* ---------- Wider screens: same information architecture, more columns ---------- */
@@ -769,7 +774,7 @@
   <div class="sheet full" role="dialog" aria-modal="true" aria-labelledby="chatSheetTitle">
     <div class="sheet-h"><h2 id="chatSheetTitle">Messages</h2><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
     <div class="peertabs" id="chatTabs" role="tablist"></div>
-    <div class="sheet-b" id="chatBody"></div>
+    <div class="sheet-b" id="chatBody"><div id="chatInner"></div></div>
     <div class="chatbar" id="chatBar"></div>
   </div>
 </div>
@@ -1173,9 +1178,11 @@ function isLinkArtifact(a) { return !!a && (isLinkPath(a.path || a.rel_path) || 
 function artifactByPath(path) { const rel = relArtifact(path) || String(path || ''); return (SNAP?.artifacts || []).find(x => x.rel_path === rel || x.path === rel || 'data/' + x.rel_path === rel) || null; }
 function safeUrl(u) { try { const x = new URL(String(u || '')); return x.protocol === 'https:' || x.protocol === 'http:' ? x.href : ''; } catch { return ''; } }
 function urlHost(u) { try { return new URL(u).host; } catch { return ''; } }
-function openLink(url, label) { // a real link, so the phone can hand it to the app that owns the address
+function openLink(url, label, big) { // a real link, so the phone can hand it to the app that owns the address. In a list it is chip-sized; the sheet's is the sheet's main action
   const u = safeUrl(url);
-  return u ? `<a class="btn primary" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(label || 'Open')}<span style="font-weight:500;opacity:.85">${esc(urlHost(u))} ↗</span></a>` : '';
+  if (!u) return '';
+  return big ? `<a class="btn primary" style="align-self:flex-start" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(label || 'Open')} ↗<span style="font-weight:500;opacity:.85">${esc(urlHost(u))}</span></a>`
+    : `<a class="openlink" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(label || 'Open')} ↗<small>${esc(urlHost(u))}</small></a>`;
 }
 function linkTags(a) { const tags = Array.isArray(a.tags) ? a.tags.filter(t => typeof t === 'string' && t.trim()).slice(0, 6) : []; return tags.map(t => `<span class="tagchip" role="button" tabindex="0" data-act="tag" data-q="${esc(t)}" title="Search for ${esc(t)}">${esc(t)}</span>`).join(''); }
 function linkArtifactRow(a) {
@@ -1199,7 +1206,7 @@ function linkArtifactDoc(a, path) { // the sheet for a link: what its author say
       ${linkTags(a) || a.item_id ? `<div class="meta">${a.item_id ? chip('item', a.item_id) : ''}${linkTags(a)}</div>` : ''}
     </div>
     <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
-      ${u ? `<div class="acts">${openLink(u, 'Open')}</div><div class="t3 mono" style="overflow-wrap:anywhere" data-copy="${esc(u)}">${esc(u)}</div>`
+      ${u ? `${openLink(u, 'Open', true)}<div class="t3 mono" style="overflow-wrap:anywhere" data-copy="${esc(u)}">${esc(u)}</div>`
           : `<div class="t2">This artifact has no http or https address, so there is nothing to open.</div>${a.url ? `<div class="t3 mono" style="overflow-wrap:anywhere">${esc(a.url)}</div>` : ''}`}
     </div>`;
   return { title: (a && a.title) || 'Link', path: null, kind: 'log', html, text: '', meta: '', linkPath: path };
@@ -2358,7 +2365,7 @@ function retryState(j) {
   r.latest = j.latest_job_id ?? next;
   r.latestStatus = j.latest_job_status || jobById(r.latest)?.status || null;
   r.outcome = r.latestStatus === 'succeeded' ? 'resolved' : (r.latestStatus === 'failed' || r.latestStatus === 'stopped') ? 'failing' : 'retrying';
-  for (let c = j, n = 0; c && c.superseded_by_job_id != null && n < 50; c = jobById(c.superseded_by_job_id), n++) if (c.retry_link_source === 'inferred') { r.inferred = true; break; }
+  for (let c = j, seen = new Set(); c && c.superseded_by_job_id != null && !seen.has(c.id); c = jobById(c.superseded_by_job_id)) { seen.add(c.id); if (c.retry_link_source === 'inferred') { r.inferred = true; break; } }
   return r;
 }
 const RETRY_ST = { resolved: ['neu', 'retried'], retrying: ['run', 'retrying'], failing: ['bad', 'retried, still failing'] };
@@ -2370,11 +2377,11 @@ function jobPill(j) { // the status pill of a job, which a retry changes
   return `<span class="pill ${ST_PILL[cls]}${rs.inferred ? ' hollow' : ''}" title="${rs.inferred ? 'The server inferred this retry from the name, coordinator, folder and timing. Nobody recorded it.' : 'Recorded as a retry.'}">${esc(word)}</span>`;
 }
 function jobChain(j) { // every attempt, oldest first: [{ id, job (null when the snapshot does not hold it), link: how it leads to the next one, gap }]
-  const chain = [{ id: j.id, job: j }];
-  for (let c = j, n = 0; c && c.retried_from_job_id != null && n < 50; n++) { const id = c.retried_from_job_id; c = jobById(id); chain.unshift({ id, job: c }); }
+  const chain = [{ id: j.id, job: j }], seen = new Set([String(j.id)]);   // a job is listed once, so bad data cannot loop
+  for (let c = j; c && c.retried_from_job_id != null && !seen.has(String(c.retried_from_job_id));) { const id = c.retried_from_job_id; seen.add(String(id)); c = jobById(id); chain.unshift({ id, job: c }); }
   let last = j;
-  for (let n = 0; last && last.superseded_by_job_id != null && n < 50; n++) { const id = last.superseded_by_job_id; last = jobById(id); chain.push({ id, job: last }); }
-  if (j.latest_job_id != null && String(chain[chain.length - 1].id) !== String(j.latest_job_id)) chain.push({ id: j.latest_job_id, job: jobById(j.latest_job_id), gap: true });   // attempts in between are not in the snapshot
+  while (last && last.superseded_by_job_id != null && !seen.has(String(last.superseded_by_job_id))) { const id = last.superseded_by_job_id; seen.add(String(id)); last = jobById(id); chain.push({ id, job: last }); }
+  if (j.latest_job_id != null && !seen.has(String(j.latest_job_id))) chain.push({ id: j.latest_job_id, job: jobById(j.latest_job_id), gap: true });   // attempts in between are not in the snapshot
   chain.forEach((x, i) => { x.link = i === chain.length - 1 ? null : (x.job ? (x.job.retry_link_source || 'explicit') : 'unknown'); });
   return chain;
 }
@@ -2461,11 +2468,11 @@ function renderHw() {
     put('leasesList', (SNAP.resources?.resources || []).map(leaseRow).join('') || '<div class="empty">No resources configured.</div>');
   } else if (seg === 'jobs') {
     const jobs = SNAP.jobs || [];
+    const rc = cap('job.retry_chain'), c = rc ? retryCounts(jobs) : null;
+    if (UI.jobFilter === 'retried' && !rc) UI.jobFilter = 'failed';   // before the filter is read below
     const f = UI.jobFilter;
     const n = (s) => jobs.filter(j => j.status === s).length;
-    const rc = cap('job.retry_chain'), c = rc ? retryCounts(jobs) : null;
     const isRetried = (j) => !!retryState(j)?.retried, isUnresolved = (j) => (rc ? !!retryState(j)?.unresolved : j.status === 'failed');
-    if (UI.jobFilter === 'retried' && !rc) UI.jobFilter = 'failed';
     put('jobsSummary', !rc ? '' : `<div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:4px">
         <div class="meta" style="font-size:15.5px;color:var(--tx);font-weight:700">${c.unresolved.length ? `${pill('crit', String(c.unresolved.length))}unresolved failure${c.unresolved.length === 1 ? '' : 's'}` : `${pill('good', '0')}unresolved failures`}</div>
         <div class="t2">${c.unresolved.length ? 'Failed, and no later attempt has passed or is running.' : 'Every failed job here was retried, or none failed.'}${c.chains ? ' ' + retriedText(c).replace(' other ', ' ') : ''}</div></div>`);
@@ -3094,9 +3101,28 @@ function openChat(peer) {
   CHAT_PEER = (peer && (peer === 'all' || peerOf(peer))) ? peer : (CHAT_PEER || SNAP.master || (SNAP.peers[0] && SNAP.peers[0].id));
   if (prev && prev !== CHAT_PEER && holdsFocus($('chatBar'))) document.activeElement.blur();   // the draft is saved per peer; the box must redraw
   openSheet('chatSheet', '#chat/' + encodeURIComponent(CHAT_PEER));
-  HTML_CACHE.chatBody = null; HTML_CACHE.chatBar = null;
+  HTML_CACHE.chatInner = null; HTML_CACHE.chatBar = null;
+  chatPin(true);            // a thread opens at its newest message and stays there until the reader scrolls away
   renderChat('open');
   loadChat(CHAT_PEER, true);
+}
+// A thread is pinned to its newest message the way a stream follows: a state, on when the thread opens or a message is
+// sent, off when the reader scrolls away, on again at the end. While it is on, anything that changes the layout after the
+// first scroll (the full thread arriving, the composer appearing, the keyboard, a font or a code block settling) ends
+// with the newest message still in view. The first open after a cold start used to stop a quarter of the way down: the
+// page scrolled to the end of the few messages it had, the composer then took space, and the full thread arrived to find
+// the view "not at the end" and left it there.
+function chatKey() { return 'chat:' + (CHAT_PEER || ''); }
+function chatPin(on) {
+  const cb = $('chatBody'), st = streamState(chatKey());
+  cb.dataset.stream = chatKey();                     // the shared scroll handler keeps st.follow in step with the reader
+  if (on != null) { st.follow = on; st.unseen = 0; }
+  if (st.follow) { scrollToEnd(cb); st.top = cb.scrollTop; }
+  return st;
+}
+if (window.ResizeObserver) { // the thread's own height, and the space it is given
+  const ro = new ResizeObserver(() => { if (CHAT_PEER && SHEETS.includes('chatSheet') && streamState(chatKey()).follow) { const cb = $('chatBody'); if (endGap(cb) > 1) { scrollToEnd(cb); streamState(chatKey()).top = cb.scrollTop; } } });
+  ro.observe($('chatBody')); ro.observe($('chatInner'));
 }
 function renderChat(toEnd) {
   const peer = CHAT_PEER; if (!peer || !SNAP) return;
@@ -3130,11 +3156,11 @@ function renderChat(toEnd) {
   const pe = peerOf(peer);
   const top = (th.summary && th.summary.summary ? `<div class="card" style="padding:10px 12px"><div class="ai">${fmtRefs(th.summary.summary)} ${aiTag(th.summary)}</div></div>` : '') +
     (th.partial ? `<div class="banner" style="border-radius:12px;border:1px solid var(--line);font-weight:500">Two-way chat arrives with the next server update. This shows the recent messages between you and ${esc(peer === 'all' ? 'everyone' : peer)} that the page has, and your message still goes out now as operator mail with a nudge.</div>` : '');
-  const cb = $('chatBody'), wasAtEnd = endGap(cb) < 60, wasTop = cb.scrollTop;
-  const changed = put('chatBody', top + (html || `<div class="empty" style="text-align:center">No messages with ${esc(peer === 'all' ? 'everyone' : peer)} yet.</div>`) +
+  const cb = $('chatBody'), wasTop = cb.scrollTop;
+  const changed = put('chatInner', top + (html || `<div class="empty" style="text-align:center">No messages with ${esc(peer === 'all' ? 'everyone' : peer)} yet.</div>`) +
     (awaiting && pe ? `<div class="ev-notice">Waiting for ${esc(peer)} · ${esc(String(pe.status).replace(/_/g, ' '))}</div>` : ''));
-  if (toEnd === 'open' || ((changed || toEnd) && wasAtEnd)) cb.scrollTop = cb.scrollHeight;   // opening or sending goes to the end; an update while reading back does not
-  else if (changed) cb.scrollTop = wasTop;
+  const pin = chatPin(toEnd === 'open' ? true : null);   // opening or sending pins; otherwise the state decides, not where the view happens to be
+  if (!pin.follow && changed) setScroll(cb, wasTop);     // reading back: an update does not move the view
   const bar = $('chatBar');
   const dk = 'chat:' + peer;
   if (!typingIn(bar)) put('chatBar', `
@@ -3144,6 +3170,7 @@ function renderChat(toEnd) {
       <textarea class="field" id="composeBody" rows="1" data-draft="${esc(dk)}" placeholder="Message ${esc(peer === 'all' ? 'all coordinators' : peer)}…">${esc(DRAFTS[dk] || '')}</textarea>
       <button class="btn primary" data-act="chat-send" aria-label="Send"><svg class="ic"><use href="#i-send"/></svg></button></div>
     ${isUnlocked() ? '' : `<div class="t3">This device is locked. <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings">Unlock to send</button></div>`}`);
+  chatPin(null);   // the composer above may have changed the space the thread has
 }
 let CHAT_SENDING = false;
 async function sendChat() {
