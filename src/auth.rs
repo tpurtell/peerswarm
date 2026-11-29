@@ -270,27 +270,16 @@ impl ClientRateBucket {
     }
 }
 
-/// Per-browser login challenge & options-rate queue keyed by HttpOnly `login_cid` cookie
-/// (`Review #56 I2`): isolates clients even when every tailnet browser shares `127.0.0.1`
-/// behind `tailscale serve`.
+/// Per-browser login challenge & options-rate queue keyed by server-HMAC-signed HttpOnly
+/// `login_cid` cookie (`Review #56 I2 + #59 I1`): isolates clients even when every tailnet
+/// browser shares `127.0.0.1` behind `tailscale serve`.
+#[derive(Default)]
 struct LoginCidQueue {
     challenges: VecDeque<PendingChallenge>,
-    /// True once a client presents this `login_cid` back via `Cookie` (returning browser).
-    presented_cookie: bool,
     options_hits: VecDeque<Instant>,
-    last_seen: Instant,
 }
 
 impl LoginCidQueue {
-    fn new(now: Instant, presented_cookie: bool) -> Self {
-        Self {
-            challenges: VecDeque::new(),
-            presented_cookie,
-            options_hits: VecDeque::new(),
-            last_seen: now,
-        }
-    }
-
     fn prune(&mut self, now: Instant) {
         let ch_ttl = Duration::from_secs(CHALLENGE_TTL_SECS);
         while self
@@ -1423,9 +1412,9 @@ fn require_public_origin(ws: &Workspace) -> std::result::Result<PublicOriginInfo
     })
 }
 
-/// Reclaim expired entries from `login_cid_queues`. If still at `MAX_LOGIN_CID_QUEUES`,
-/// reclaim at most one idle entry that has ZERO live pending challenges (`challenges.is_empty()`).
-/// NEVER evicts any queue containing a live in-flight challenge (Review #59 I1).
+/// Reclaim fully idle entries from `login_cid_queues` (zero live pending challenges AND zero
+/// active rate-limit timestamps after pruning). NEVER evicts any entry with a live in-flight
+/// challenge or active rate-limit history (Review #59 I1 + Review #72 I1).
 /// Returns `true` if capacity is available for inserting a new `login_cid`, `false` if full.
 fn ensure_login_cid_capacity(queues: &mut HashMap<String, LoginCidQueue>, now: Instant) -> bool {
     if queues.len() >= 256 {
@@ -1434,20 +1423,7 @@ fn ensure_login_cid_capacity(queues: &mut HashMap<String, LoginCidQueue>, now: I
             !q.is_empty_and_idle()
         });
     }
-    if queues.len() < MAX_LOGIN_CID_QUEUES {
-        return true;
-    }
-    // Only reclaim an entry with zero live pending challenges (rate-limit history only).
-    if let Some(empty_k) = queues
-        .iter()
-        .filter(|(_, q)| q.challenges.is_empty())
-        .min_by_key(|(_, q)| q.last_seen)
-        .map(|(k, _)| k.clone())
-    {
-        queues.remove(&empty_k);
-        return true;
-    }
-    false
+    queues.len() < MAX_LOGIN_CID_QUEUES
 }
 
 fn issue_register_challenge(
@@ -1499,8 +1475,6 @@ fn consume_challenge(
         ChallengePurpose::Login => {
             let cid = login_cid?;
             let q = st.login_cid_queues.get_mut(cid)?;
-            q.presented_cookie = true;
-            q.last_seen = Instant::now();
             let pos = q.challenges.iter().position(|c| c.id == challenge_id)?;
             q.challenges.remove(pos)
         }
@@ -2098,9 +2072,9 @@ pub fn passkey_login_options(
 
     let cid: String = with_runtime_state(ws, |st| {
         let now = Instant::now();
-        let (target_cid, presented_cookie) = match existing_cid {
-            Some(c) => (c.to_string(), true),
-            None => (random_b64url(16), false),
+        let target_cid = match existing_cid {
+            Some(c) => c.to_string(),
+            None => random_b64url(16),
         };
         if !st.login_cid_queues.contains_key(&target_cid)
             && !ensure_login_cid_capacity(&mut st.login_cid_queues, now)
@@ -2113,11 +2087,7 @@ pub fn passkey_login_options(
         let q = st
             .login_cid_queues
             .entry(target_cid.clone())
-            .or_insert_with(|| LoginCidQueue::new(now, presented_cookie));
-        if presented_cookie {
-            q.presented_cookie = true;
-        }
-        q.last_seen = now;
+            .or_default();
         q.prune(now);
         // Rate limit: 20/min strictly per verified `login_cid` cookie (NO per-IP cap!).
         if q.options_hits.len() >= LOGIN_OPTIONS_MAX {
@@ -3116,7 +3086,7 @@ mod tests {
             let now = Instant::now();
             for i in 1..MAX_LOGIN_CID_QUEUES {
                 let cid = format!("live_fill_cid_{i:06}");
-                let mut q = LoginCidQueue::new(now, false);
+                let mut q = LoginCidQueue::default();
                 q.options_hits.push_back(now);
                 q.challenges.push_back(PendingChallenge {
                     id: format!("ch_fill_{i}"),
@@ -3143,7 +3113,8 @@ mod tests {
             consume_challenge(&ws, &op_ch_id, ChallengePurpose::Login, Some(&op_cid)).unwrap();
         assert_eq!(consumed.id, op_ch_id);
 
-        // 5. Once one entry expires, a new cookieless login/options is accepted again after pruning
+        // 5. Once one entry expires (both challenge AND rate-limit window), a new cookieless
+        //    login/options is accepted again after pruning
         with_runtime_state(&ws, |st| {
             if let Some(q) = st.login_cid_queues.get_mut("live_fill_cid_000001") {
                 let expired = Instant::now() - Duration::from_secs(CHALLENGE_TTL_SECS + 10);
@@ -3152,6 +3123,118 @@ mod tests {
             }
         });
         assert!(passkey_login_options(&ws, &conn, &ctx, "").is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_login_cid_map_full_preserves_rate_limit_only_entries_until_window_expires() {
+        let tmp = std::env::temp_dir().join(format!(
+            "peerswarm_auth_rl_cap_{}_{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        std::fs::create_dir_all(tmp.join("peerswarm.state/work")).unwrap();
+        let cfg_str = "[project]\nname = \"test\"\nmaster = \"agy\"\n\n[dashboard]\npublic_origin = \"https://raptor.tailc49225.ts.net:7788\"\n";
+        let ws = Workspace {
+            repo_root: tmp.clone(),
+            config_path: tmp.join("peerswarm.toml"),
+            config: toml::from_str(cfg_str).unwrap(),
+            host_role: crate::config::HostRole::Coordinator,
+            canonical_host_name: None,
+            coordinator_host: None,
+            state_dir: tmp.join("peerswarm.state"),
+            work_dir: tmp.join("peerswarm.state/work"),
+            db_path: tmp.join("peerswarm.state/work/peerswarm.db"),
+            caches_dir: tmp.join("peerswarm.state/caches"),
+            data_dir: tmp.join("peerswarm.state/work/data"),
+            peers_dir: tmp.join("peerswarm.state/peers"),
+            sessions_path: tmp.join("peerswarm.state/work/sessions.json"),
+            swarm_log_path: tmp.join("peerswarm.state/work/swarm.log"),
+        };
+        let conn = crate::db::open_db(&ws.db_path).unwrap();
+        conn.execute(
+            "INSERT INTO operator_passkeys (id, label, credential_id, public_key_spki, public_key_sec1, sign_count, created_at)
+             VALUES ('pk_rlcap1', 'Phone', 'cred-rlcap', 'spki', 'sec1', 0, '2026-11-29T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let ctx = RequestOriginContext {
+            cookie_mode: CookieMode::PublicHttps,
+            host: "raptor.tailc49225.ts.net:7788".into(),
+            origin: "https://raptor.tailc49225.ts.net:7788".into(),
+            peer_ip: "127.0.0.1".into(),
+            user_agent: "Safari".into(),
+            device_label: "iPhone · Safari".into(),
+            tailscale_login: None,
+            tailscale_name: None,
+        };
+
+        // 1. Exhaust a browser's 20/min login/options quota, then clear its pending challenges
+        //    so it has ZERO pending challenges but ACTIVE rate-limit history (Review #72 I1).
+        let (_, rl_sc) = passkey_login_options(&ws, &conn, &ctx, "").unwrap();
+        let rl_cookie = rl_sc.unwrap().split(';').next().unwrap().to_string();
+        let rl_cid = extract_login_cid_cookie(&ws, &rl_cookie, CookieMode::PublicHttps)
+            .unwrap()
+            .to_string();
+        for _ in 1..LOGIN_OPTIONS_MAX {
+            assert!(passkey_login_options(&ws, &conn, &ctx, &rl_cookie).is_ok());
+        }
+        assert_eq!(
+            passkey_login_options(&ws, &conn, &ctx, &rl_cookie)
+                .unwrap_err()
+                .status,
+            429
+        );
+        with_runtime_state(&ws, |st| {
+            let q = st.login_cid_queues.get_mut(&rl_cid).unwrap();
+            q.challenges.clear();
+            assert!(q.challenges.is_empty());
+            assert_eq!(q.options_hits.len(), LOGIN_OPTIONS_MAX);
+
+            // Fill remaining MAX_LOGIN_CID_QUEUES - 1 slots with live challenges
+            let now = Instant::now();
+            for i in 1..MAX_LOGIN_CID_QUEUES {
+                let cid = format!("rl_fill_cid_{i:06}");
+                let mut fq = LoginCidQueue::default();
+                fq.options_hits.push_back(now);
+                fq.challenges.push_back(PendingChallenge {
+                    id: format!("ch_rl_fill_{i}"),
+                    challenge_b64: "abc".into(),
+                    purpose: ChallengePurpose::Login,
+                    created_at: now,
+                    label: None,
+                });
+                st.login_cid_queues.insert(cid, fq);
+            }
+            assert_eq!(st.login_cid_queues.len(), MAX_LOGIN_CID_QUEUES);
+        });
+
+        // 2. Map is full; the rate-limit-only entry MUST NOT be reclaimed -> new request gets 503!
+        let err = passkey_login_options(&ws, &conn, &ctx, "").unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, "challenge_capacity_reached");
+        assert!(err.retry_after_secs.is_some());
+
+        // And the rate-limited browser's 429 history MUST still be intact!
+        assert_eq!(
+            passkey_login_options(&ws, &conn, &ctx, &rl_cookie)
+                .unwrap_err()
+                .status,
+            429
+        );
+
+        // 3. Once the rate-limit-only entry's 60s window expires, it IS pruned & reclaimed -> 200 OK!
+        with_runtime_state(&ws, |st| {
+            let expired = Instant::now() - Duration::from_secs(LOGIN_OPTIONS_WINDOW_SECS + 5);
+            let q = st.login_cid_queues.get_mut(&rl_cid).unwrap();
+            for ts in &mut q.options_hits {
+                *ts = expired;
+            }
+        });
+        assert!(passkey_login_options(&ws, &conn, &ctx, "").is_ok());
+        let rl_pruned = with_runtime_state(&ws, |st| !st.login_cid_queues.contains_key(&rl_cid));
+        assert!(rl_pruned, "expired rate-limit-only entry should have been reclaimed");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
