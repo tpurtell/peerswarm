@@ -1277,8 +1277,14 @@ function applySnapshot(snap) {
     gpuPill.textContent = `HW Locks: ${cl.busy_hw_resources || 0}/${cl.total_hw_resources || 0}`;
   }
   const wipPill = document.getElementById('wipPill');
-  wipPill.textContent = `WIP: ${cl.active_wip_items || 0} · Merges: ${cl.pending_merges || 0}`;
-  wipPill.className = 'pill ' + (cl.rebase_risk === 'high' ? 'danger' : cl.rebase_risk === 'elevated' ? 'warn' : '');
+  const hwQ = cl.queued_hw_tickets || 0;
+  wipPill.textContent = `WIP: ${cl.active_wip_items || 0} · Merges: ${cl.pending_merges || 0}` + (hwQ > 0 ? ` · HW Q: ${hwQ}` : '');
+  const pressure = (cl.hw_queue_pressure === 'high' || cl.rebase_risk === 'high')
+    ? 'danger'
+    : (cl.hw_queue_pressure === 'elevated' || cl.rebase_risk === 'elevated')
+      ? 'warn'
+      : '';
+  wipPill.className = 'pill ' + pressure;
 
   const tot24 = (snap.budget?.peers || []).reduce((s, p) => s + (p.tokens_24h || 0), 0);
   document.getElementById('burnPill').textContent = `24h Burn: ${fmtTok(tot24)} tok`;

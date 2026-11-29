@@ -32,6 +32,7 @@ pub struct ScheduleAdvice {
     pub tier: String,
     pub title: Option<String>,
     pub recommended_peer: Option<String>,
+    pub hw_queue_warning: Option<String>,
     pub merge_queue_warning: Option<String>,
     pub gpu_advisory: Option<String>,
     pub candidates: Vec<ScheduleCandidate>,
@@ -316,6 +317,22 @@ pub fn recommend_peer_with_excludes(
         .find(|c| c.eligible)
         .map(|c| c.peer_id.clone());
 
+    let hw_queue_warning = if budget.cluster.hw_queue_pressure == "high" {
+        Some(format!(
+            "HIGH hardware/gate queue backlog: {} waiter(s) queued (oldest {}m). Avoid spawning more GPU/gate-bound tasks until the queue drains.",
+            budget.cluster.queued_hw_tickets,
+            budget.cluster.oldest_queued_hw_mins.unwrap_or(0)
+        ))
+    } else if budget.cluster.hw_queue_pressure == "elevated" {
+        Some(format!(
+            "Elevated hardware/gate queue backlog: {} waiter(s) queued (oldest {}m).",
+            budget.cluster.queued_hw_tickets,
+            budget.cluster.oldest_queued_hw_mins.unwrap_or(0)
+        ))
+    } else {
+        None
+    };
+
     let merge_queue_warning = if budget.cluster.rebase_risk == "high" {
         Some(format!(
             "HIGH rebase risk: {} merges pending (oldest {}m). Drain merges before starting overlapping branches.",
@@ -331,7 +348,9 @@ pub fn recommend_peer_with_excludes(
         None
     };
 
-    let gpu_advisory = if budget.cluster.gpu_feed_status == "underutilized" {
+    let gpu_advisory = if budget.cluster.gpu_feed_status == "underutilized"
+        && budget.cluster.queued_hw_tickets == 0
+    {
         Some(format!(
             "GPUs underutilized ({:.0}% avg) — prioritize GPU-bound benchmarks/duels/goldens.",
             budget
@@ -349,6 +368,7 @@ pub fn recommend_peer_with_excludes(
         tier: tier.to_string(),
         title: title.map(str::to_string),
         recommended_peer,
+        hw_queue_warning,
         merge_queue_warning,
         gpu_advisory,
         candidates,

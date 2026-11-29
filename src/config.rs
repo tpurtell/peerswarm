@@ -190,12 +190,15 @@ pub struct BudgetConfig {
     /// Cooldown seconds before trying to failover back to an account recently proven exhausted
     #[serde(default = "default_failover_cooldown_secs")]
     pub failover_cooldown_secs: u64,
-    /// Suggested WIP cap per peer before advisor warns of rebase/context sprawl
+    /// Suggested WIP target per coordinator peer when budgets and hardware queues are clear
     #[serde(default = "default_max_wip_per_peer")]
     pub max_concurrent_wip_per_peer: usize,
-    /// Pending merge queue depth above which advisor recommends draining merges before starting new branches
+    /// Pending merge queue depth above which advisor recommends draining merges before starting overlapping branches
     #[serde(default = "default_max_pending_merges")]
     pub max_pending_merges_before_throttle: usize,
+    /// Queued hardware/gate resource ticket depth above which advisor warns to pause spawning GPU/gate-bound tasks
+    #[serde(default = "default_max_queued_hw")]
+    pub max_queued_hw_before_throttle: usize,
 }
 
 impl Default for BudgetConfig {
@@ -208,6 +211,7 @@ impl Default for BudgetConfig {
             failover_cooldown_secs: default_failover_cooldown_secs(),
             max_concurrent_wip_per_peer: default_max_wip_per_peer(),
             max_pending_merges_before_throttle: default_max_pending_merges(),
+            max_queued_hw_before_throttle: default_max_queued_hw(),
         }
     }
 }
@@ -225,9 +229,12 @@ fn default_failover_cooldown_secs() -> u64 {
     1800
 }
 fn default_max_wip_per_peer() -> usize {
-    3
+    6
 }
 fn default_max_pending_merges() -> usize {
+    6
+}
+fn default_max_queued_hw() -> usize {
     4
 }
 

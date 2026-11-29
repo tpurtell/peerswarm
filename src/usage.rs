@@ -89,6 +89,9 @@ pub struct ClusterUtilization {
     pub rebase_risk: String,
     pub busy_hw_resources: usize,
     pub total_hw_resources: usize,
+    pub queued_hw_tickets: usize,
+    pub oldest_queued_hw_mins: Option<i64>,
+    pub hw_queue_pressure: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -730,11 +733,17 @@ pub fn probe_peer_usage(
 
     // Only drive `/usage` / `/status` when peer is idle, quota_exhausted, or `waiting`
     // (background `peerswarm wait` running while TUI prompt itself is idle), unless forced.
-    // Never stomp on a busy or trust-prompt pane.
+    // Never stomp on a busy, trust-prompt, or Codex read-only subagent view pane.
+    if peer_cfg.cli == "codex" && !force && tmux::is_codex_subagent_view(&initial_screen) {
+        return Ok(None);
+    }
     let screen_idle = tmux::classify_screen(&peer_cfg.cli, &initial_screen).0 == "idle";
     let safe_to_probe = matches!(health.status.as_str(), "idle" | "quota_exhausted")
         || (health.status == "waiting" && screen_idle);
     if !force && !safe_to_probe {
+        return Ok(None);
+    }
+    if peer_cfg.cli == "codex" && force && !tmux::ensure_codex_main_view(&health.tmux_target) {
         return Ok(None);
     }
 
@@ -2541,12 +2550,32 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             |r| r.get(0),
         )
         .unwrap_or(0);
+    let (queued_hw_tickets, oldest_queued_hw_ts): (i64, Option<String>) = conn
+        .query_row(
+            "SELECT COUNT(*), MIN(created_at) FROM resource_tickets WHERE state = 'queued'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, None));
+    let oldest_queued_hw_mins = oldest_queued_hw_ts
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| (now - dt.with_timezone(&Utc)).num_minutes().max(0));
+    let hw_queue_pressure = if queued_hw_tickets as usize >= budget_cfg.max_queued_hw_before_throttle
+        || oldest_queued_hw_mins.unwrap_or(0) >= 45
+    {
+        "high".to_string()
+    } else if queued_hw_tickets >= 2 || oldest_queued_hw_mins.unwrap_or(0) >= 20 {
+        "elevated".to_string()
+    } else {
+        "low".to_string()
+    };
 
     let rebase_risk = if pending_merges as usize >= budget_cfg.max_pending_merges_before_throttle
         || oldest_pending_merge_mins.unwrap_or(0) >= 180
     {
         "high".to_string()
-    } else if pending_merges >= 2
+    } else if pending_merges >= 3
         || wip_by_peer
             .values()
             .any(|&c| c > budget_cfg.max_concurrent_wip_per_peer)
@@ -2556,6 +2585,13 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
         "low".to_string()
     };
 
+    if hw_queue_pressure == "high" {
+        recommendations.push(format!(
+            "Hardware/gate queue backlog HIGH: {} waiter(s) queued (oldest {}m) — avoid spawning more GPU/gate-bound tasks until the queue drains",
+            queued_hw_tickets,
+            oldest_queued_hw_mins.unwrap_or(0)
+        ));
+    }
     if rebase_risk == "high" {
         recommendations.push(format!(
             "Rebase risk HIGH: {} merges pending (oldest {}m) — prioritize landing/rebasing merges before opening more overlapping branches",
@@ -2563,7 +2599,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             oldest_pending_merge_mins.unwrap_or(0)
         ));
     }
-    if gpu_feed_status == "underutilized" {
+    if gpu_feed_status == "underutilized" && queued_hw_tickets == 0 {
         recommendations.push(format!(
             "Local GPUs underutilized ({:.0}% avg) — schedule GPU-bound benchmarks, duels, or evaluations to keep hardware fed",
             gpu_1h_avg_util_pct.or(gpu_avg_util_pct).unwrap_or(0.0)
@@ -2571,7 +2607,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
     }
     if recommendations.is_empty() {
         recommendations.push(
-            "All vendors healthy and merge queue clear — keep full parallel throughput across peers"
+            "All vendors healthy and queues clear — keep full parallel throughput across peers"
                 .to_string(),
         );
     }
@@ -2592,6 +2628,9 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             rebase_risk,
             busy_hw_resources: busy_hw_resources as usize,
             total_hw_resources,
+            queued_hw_tickets: queued_hw_tickets as usize,
+            oldest_queued_hw_mins,
+            hw_queue_pressure,
         },
         recommendations,
     })

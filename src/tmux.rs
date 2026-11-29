@@ -1331,6 +1331,59 @@ pub fn send_tmux_key(target: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Detect whether a Codex TUI pane is currently focused inside a child sub-agent view
+/// where direct input is disabled (`This sub-agent is controlled by its parent. Direct input is disabled.`).
+pub fn is_codex_subagent_view(raw_screen: &str) -> bool {
+    let cleaned = strip_ansi(raw_screen);
+    let lines: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(20)..].join("\n");
+    tail.contains("This sub-agent is controlled by its parent")
+        || tail.contains("Direct input is disabled")
+}
+
+/// If a Codex pane is currently viewing a read-only child sub-agent, step back to `Main`
+/// via Alt+arrow agent-switching keys before sending a prompt/nudge.
+/// Returns `true` if the pane is now on an interactive prompt (not a disabled sub-agent view).
+pub fn ensure_codex_main_view(target: &str) -> bool {
+    let Ok(mut screen) = capture_pane(target, 35) else {
+        return false;
+    };
+    if !is_codex_subagent_view(&screen) {
+        return true;
+    }
+
+    // Try Codex's agent-navigation keys (`M-Left`, `M-Up`, `M-Down`). Only keep stepping with a
+    // key that actually changes the screen, stopping as soon as direct input is re-enabled.
+    let keys = ["M-Left", "M-Up", "M-Down"];
+    let mut key_idx = 0usize;
+    for _ in 0..12 {
+        if key_idx >= keys.len() {
+            break;
+        }
+        let key = keys[key_idx];
+        if send_tmux_key(target, key).is_err() {
+            key_idx += 1;
+            continue;
+        }
+        thread::sleep(Duration::from_millis(180));
+        let Ok(next) = capture_pane(target, 35) else {
+            return false;
+        };
+        if !is_codex_subagent_view(&next) {
+            return true;
+        }
+        if next == screen {
+            key_idx += 1;
+        }
+        screen = next;
+    }
+    false
+}
+
 pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
     // Use literal `-l` so special characters aren't interpreted as tmux key names, then Enter.
     // Scale settle delay with text length so Ratatui/Ink TUIs (especially Codex on long prompts)
@@ -1487,6 +1540,16 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
 
     if prompt_at.is_some() {
         return ("idle", None);
+    }
+
+    // Codex viewing a finished child sub-agent has direct input disabled (no `›` prompt shown),
+    // but the coordinator pane itself is not starting/busy — classify as idle with diagnostic so
+    // `maybe_nudge_peer` can switch back to Main before delivering mail.
+    if cli == "codex" && is_codex_subagent_view(&cleaned) {
+        return (
+            "idle",
+            Some("viewing subagent (direct input disabled)".to_string()),
+        );
     }
 
     ("starting", Some("no prompt or busy indicator matched".to_string()))
@@ -1766,6 +1829,14 @@ pub fn maybe_nudge_peer(
 
     if !health.pane_alive {
         bail!("cannot nudge {}: tmux target {} is not running", peer_id, health.tmux_target);
+    }
+
+    if health.cli == "codex" && !ensure_codex_main_view(&health.tmux_target) {
+        return Ok(NudgeOutcome {
+            peer_id: peer_id.to_string(),
+            nudged: false,
+            reason: "codex pane is viewing a subagent (direct input disabled) and could not switch back to Main".to_string(),
+        });
     }
 
     let text = message

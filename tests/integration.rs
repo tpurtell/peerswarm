@@ -2057,4 +2057,43 @@ fn test_external_gpu_db_idle_alert_swarm_log_and_fork_worktree() {
 "#;
     let (cls, diag) = tmux::classify_screen("codex", codex_status_screen);
     assert_eq!(cls, "idle", "healthy Codex /status must be idle, got {cls} ({diag:?})");
+
+    // 4. Regression: Codex child subagent view ("Direct input is disabled") must be detected and
+    // classified as idle (with diagnostic) rather than starting, so nudges switch back to Main.
+    let codex_subagent_screen = r#"
+• Completed analysis of merged-wave kernel.
+
+■ This sub-agent is controlled by its parent. Direct input is disabled.
+
+  GPT-6.2-Sol high · ~/Developer/cuteafd · /root/regression_audit [explorer]
+"#;
+    assert!(tmux::is_codex_subagent_view(codex_subagent_screen));
+    assert!(!tmux::is_codex_subagent_view(codex_status_screen));
+    let (s_cls, s_diag) = tmux::classify_screen("codex", codex_subagent_screen);
+    assert_eq!(s_cls, "idle");
+    assert!(s_diag.unwrap_or_default().contains("subagent"));
+
+    // 5. Hardware/gate queue backlog advisory surfaces in `budget` and `schedule`
+    let now_s = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for i in 0..4 {
+        conn.execute(
+            "INSERT INTO resource_tickets (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, created_at)
+             VALUES (?1, 0, 0, 'queued', ?2, 1, 'codex', 'bench', ?3)",
+            rusqlite::params![r#"["gpu0"]"#, 900000 + i, now_s],
+        )
+        .unwrap();
+    }
+    let adv = peerswarm::schedule::recommend_peer(&ws, &conn, "perf", "standard", Some("bench"), true).unwrap();
+    assert!(
+        adv.hw_queue_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("HIGH hardware/gate queue backlog"),
+        "expected HIGH hw_queue_warning, got {:?}",
+        adv.hw_queue_warning
+    );
+    assert!(
+        adv.gpu_advisory.is_none(),
+        "should not warn GPUs underutilized when waiters are already queued"
+    );
 }

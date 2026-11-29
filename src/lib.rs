@@ -2212,6 +2212,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                     "Recommended peer: {}",
                     advice.recommended_peer.as_deref().unwrap_or("(NONE ELIGIBLE)")
                 );
+                if let Some(hw) = &advice.hw_queue_warning {
+                    println!("HWQUEUE: {hw}");
+                }
                 if let Some(w) = &advice.merge_queue_warning {
                     println!("WARNING: {w}");
                 }
@@ -2454,7 +2457,7 @@ fn print_budget_brief(rep: &usage::BudgetReport) {
     }
     let cl = &rep.cluster;
     println!(
-        "  Cluster: GPUs={} ({}) | WIP={} | pending_merges={} (rebase_risk={}) | hw_locks={}/{}",
+        "  Cluster: GPUs={} ({}) | WIP={} | pending_merges={} (rebase_risk={}) | hw_locks={}/{} (queued={})",
         cl.gpu_avg_util_pct
             .map(|u| format!("{u:.0}%"))
             .unwrap_or_else(|| "-".to_string()),
@@ -2463,7 +2466,8 @@ fn print_budget_brief(rep: &usage::BudgetReport) {
         cl.pending_merges,
         cl.rebase_risk,
         cl.busy_hw_resources,
-        cl.total_hw_resources
+        cl.total_hw_resources,
+        cl.queued_hw_tickets
     );
     for rec in &rep.recommendations {
         println!("  -> {rec}");
@@ -2520,14 +2524,16 @@ fn print_budget_full(rep: &usage::BudgetReport) {
         );
     }
     println!(
-        "  WIP items: {} {:?} | Pending merges: {} (oldest={}m, rebase_risk={}) | HW locks: {}/{}",
+        "  WIP items: {} {:?} | Pending merges: {} (oldest={}m, rebase_risk={}) | HW locks: {}/{} (queued={}, pressure={})",
         cl.active_wip_items,
         cl.active_wip_by_peer,
         cl.pending_merges,
         cl.oldest_pending_merge_mins.unwrap_or(0),
         cl.rebase_risk,
         cl.busy_hw_resources,
-        cl.total_hw_resources
+        cl.total_hw_resources,
+        cl.queued_hw_tickets,
+        cl.hw_queue_pressure
     );
     println!("\nScheduling Advice (for Master Coordinator):");
     for r in &rep.recommendations {

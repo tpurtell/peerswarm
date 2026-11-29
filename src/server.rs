@@ -204,6 +204,30 @@ pub fn collect_once(
                 }
             }
         }
+        // Catch-up nudge: if a peer was busy or in a subagent view when mail arrived, and has
+        // since returned to idle with unread mail and no active `peerswarm wait`, wake it cleanly.
+        if ws.config.health.auto_nudge_on_mail
+            && health.pane_alive
+            && health.status == "idle"
+            && !health.waiter_alive
+            && health.breaker_state != "open"
+            && health.unacked_count > 0
+            && health.oldest_unacked_age_secs.unwrap_or(0) >= 15
+        {
+            if let Ok(outcome) = tmux::maybe_nudge_peer(ws, conn, peer_id, None, false) {
+                if outcome.nudged {
+                    db::append_swarm_log(
+                        ws,
+                        "INFO",
+                        "nudge",
+                        &format!(
+                            "Auto-nudged idle peer '{}' ({} unread message(s))",
+                            peer_id, health.unacked_count
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     // 4. Incremental JSONL token + subagent tailing (<5ms) + Codex JSONL rate limits
