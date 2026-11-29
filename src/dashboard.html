@@ -533,6 +533,35 @@
   .bub-m { font-size: 11.5px; margin-top: 3px; opacity: 0.85; text-align: right; }
   #chatBody { padding-bottom: 12px; overflow-anchor: none; }
   #chatInner { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  /* Attachments in chat (contract 9.7) */
+  .atttray { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 12px 0; background: var(--surf); border-top: 1px solid var(--line); }
+  .atttray:empty { display: none; }
+  .atttray + .chatbar { border-top: 0; }
+  .attp { position: relative; display: flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; flex: 0 1 auto; padding: 6px 4px 6px 6px; border-radius: 12px; background: var(--surf2); border: 1px solid var(--line2); overflow: hidden; }
+  .attp.error { border-color: var(--crit); }
+  .attp img, .attp .atti { width: 40px; height: 40px; border-radius: 8px; flex: none; object-fit: cover; }
+  .atti { display: inline-flex; align-items: center; justify-content: center; background: var(--mute-bg); color: var(--tx2); font: 700 11px var(--mono); letter-spacing: .02em; text-transform: uppercase; }
+  .attn { display: flex; flex-direction: column; min-width: 0; max-width: 190px; font-size: 13px; line-height: 1.25; }
+  .attn b { font-weight: 650; color: var(--tx); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .attn small { color: var(--tx3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .attp.error .attn small { color: var(--crit); white-space: normal; }
+  .attp .bar { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--accent); transition: width .15s linear; }
+  .attp .iconbtn { width: 36px; height: 36px; color: var(--tx2); }
+  .atts { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; min-width: 0; }
+  .attimgs { display: grid; gap: 4px; grid-template-columns: 1fr; max-width: 280px; }
+  .attimgs.many { grid-template-columns: 1fr 1fr; max-width: 320px; }
+  .attimg { display: block; padding: 0; border-radius: 10px; overflow: hidden; background: var(--mute-bg); min-width: 0; width: 100%; }
+  .attimgs.many .attimg { aspect-ratio: 1 !important; }
+  .attimg img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .attfile { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-width: 0; padding: 6px 10px 6px 6px; border-radius: 10px; background: var(--surf2); border: 1px solid var(--line2); color: var(--tx); text-decoration: none; cursor: pointer; align-self: flex-start; }
+  .attfile .atti { width: 34px; height: 34px; }
+  .bub.me .attfile { background: var(--surf); }
+  .imgview { position: relative; width: 100%; height: 100dvh; display: flex; flex-direction: column; background: #000; }
+  .imgbar { display: flex; align-items: center; gap: 10px; padding: calc(8px + var(--sat)) 8px 8px 14px; color: #f1f5f9; background: rgba(0,0,0,0.6); }
+  .imgbar h2 { flex: 1; min-width: 0; font-size: 15px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; }
+  .imgbar .iconbtn { color: #f1f5f9; }
+  .imgstage { flex: 1; min-height: 0; overflow: hidden; touch-action: none; display: flex; align-items: center; justify-content: center; cursor: zoom-in; }
+  .imgstage img { max-width: 100%; max-height: 100%; transform-origin: center; will-change: transform; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   .chatbar { flex: none; padding: 8px 12px calc(10px + var(--sab)); background: var(--surf); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 
   /* ---------- Wider screens: same information architecture, more columns ---------- */
@@ -604,6 +633,7 @@
     <symbol id="i-run" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-bang" viewBox="0 0 24 24"><path d="M12 4v10M12 19.5v.5"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5.5l3.5 2"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24"><path d="M20 11.5l-8.1 8.1a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4l7.6-7.6"/></symbol>
     <symbol id="i-follow" viewBox="0 0 24 24"><path d="M12 4v11M6.5 10l5.5 5.5L17.5 10M5.5 20h13"/></symbol>
   </defs>
 </svg>
@@ -770,12 +800,22 @@
 </div>
 
 <!-- Chat with a coordinator -->
+<!-- Full-screen image viewer (chat attachments) -->
+<div class="sheet-bg" id="imgSheet" data-sheet="img" style="background:#000;padding:0;align-items:stretch;z-index:70">
+  <div class="imgview" role="dialog" aria-modal="true" aria-labelledby="imgTitle">
+    <div class="sheet-h imgbar"><h2 id="imgTitle">Image</h2><a class="openlink" id="imgOpen" target="_blank" rel="noopener noreferrer">Full size ↗</a><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
+    <div class="imgstage" id="imgStage"><img id="imgFull" alt="" draggable="false"></div>
+  </div>
+</div>
+
 <div class="sheet-bg side" id="chatSheet" data-sheet="chat">
   <div class="sheet full" role="dialog" aria-modal="true" aria-labelledby="chatSheetTitle">
     <div class="sheet-h"><h2 id="chatSheetTitle">Messages</h2><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
     <div class="peertabs" id="chatTabs" role="tablist"></div>
     <div class="sheet-b" id="chatBody"><div id="chatInner"></div></div>
+    <div class="atttray" id="chatTray" aria-live="polite"></div>
     <div class="chatbar" id="chatBar"></div>
+    <input type="file" id="chatFile" hidden multiple accept="image/*,text/*,application/pdf,application/zip,application/json,.txt,.md,.log,.json,.jsonl,.csv,.tsv,.yaml,.yml,.toml,.diff,.patch,.py,.rs,.sh,.js,.ts,.jsx,.tsx,.html,.htm,.css,.xml,.sql,.c,.h,.cpp,.cu,.cuh,.proto,.ini,.cfg,.conf,.pdf,.zip,.tgz,.gz">
   </div>
 </div>
 
@@ -2108,6 +2148,7 @@ function mailRow(m) {
     ${smDetail('mail:' + m.id, n, raw, 'Original message')}
     <div class="meta"><span class="tag mono" data-copy="mail #${m.id}">mail #${m.id}</span>${m.priority && m.priority !== 'normal' ? tag(m.priority, m.priority === 'urgent' ? 'blocked' : 'p1') : ''}${m.tier_hint ? tag(m.tier_hint, 'viol') : ''}
       <span>${m.acked_at ? 'acked ' + agoWords(m.acked_at) : m.read_at ? 'read ' + agoWords(m.read_at) : 'unread'}</span></div>
+    ${attStrip(m.attachments)}
     ${m.item_id || inThread > 1 || m.artifact_path ? `<div class="meta">${m.item_id ? chip('item', m.item_id) : ''}${inThread > 1 ? chip('thread', m.thread_id) : ''}${m.artifact_path ? chip('artifact', m.artifact_path) : ''}</div>` : ''}`;
   return xp('mail:' + m.id, head, body, '', m.body_truncated ? `mail:${m.id}` : '');
 }
@@ -3063,7 +3104,7 @@ function chatThread(peer) {
     ? (m.from_peer === 'operator' && m.to_peer === 'all')
     : ((m.from_peer === 'operator' && (m.to_peer === peer || m.to_peer === 'all')) || (m.from_peer === peer && m.to_peer === 'operator')));
   return {
-    messages: mails.map(m => ({ id: m.id, from: m.from_peer, to: m.to_peer, kind: m.kind, subject: m.subject, body: m.body, created_at: m.created_at, read_at: m.read_at || m.acked_at, item_id: m.item_id })).sort((a, b) => ms2(a.created_at) - ms2(b.created_at)),
+    messages: mails.map(m => ({ attachments: m.attachments, id: m.id, from: m.from_peer, to: m.to_peer, kind: m.kind, subject: m.subject, body: m.body, created_at: m.created_at, read_at: m.read_at || m.acked_at, item_id: m.item_id })).sort((a, b) => ms2(a.created_at) - ms2(b.created_at)),
     asks: peer === 'all' ? [] : (SNAP.operator_asks || []).filter(a => a.from_peer === peer), summary: null, partial: true, hasMore: false,
   };
 }
@@ -3144,11 +3185,12 @@ function renderChat(toEnd) {
     }
     const m = r.m, me = m.from === 'operator';
     const state = me ? (m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent') : '';
-    const body = m.body || m.subject || '';
-    const showSubj = m.subject && m.body && !m.body.startsWith(m.subject.slice(0, 40)) && !/^re:/i.test(m.subject);
+    const body = attBody(m);
+    const hasAtt = Array.isArray(m.attachments) && m.attachments.length > 0;
+    const showSubj = m.subject && m.body && !m.body.startsWith(m.subject.slice(0, 40)) && !/^re:/i.test(m.subject) && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(m.subject));
     return sep + `<div class="bub ${me ? 'me' : 'them'}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
       ${!me ? `<div class="bub-w">${esc(m.from)}${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}</div>` : (m.to === 'all' && peer !== 'all' ? '<div class="bub-w">to everyone</div>' : '')}
-      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}<div class="bub-t">${fmtRefs(body)}</div>
+      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? `<div class="bub-t">${fmtRefs(body)}</div>` : ''}${attStrip(m.attachments)}
       ${m.item_id ? `<div class="meta">${chip('item', m.item_id)}</div>` : ''}
       <div class="bub-m">${clock(m.created_at)}${state ? ' · ' + state : ''}</div></div>`;
   }).join('');
@@ -3167,17 +3209,226 @@ function renderChat(toEnd) {
     <div class="chips" id="quickChips">${['Approved, go ahead.', 'Hold for now.', 'Explain more, please.', 'Status?'].map(t => `<button class="chip" data-act="chat-quick" data-text="${esc(t)}">${esc(t.replace(/[.,?]$/, '').replace(', please', ''))}</button>`).join('')}
       ${cap('chat') ? '' : `<span style="flex:1 0 8px"></span><label class="sr" for="composePriority">Priority</label><select class="chip" id="composePriority" style="appearance:auto"><option value="high">high</option><option value="normal">normal</option><option value="urgent">urgent</option></select>`}</div>
     <div class="ask-reply"><label class="sr" for="composeBody">Message to ${esc(peer)}</label>
+      ${cap('chat.attachments') ? `<button class="btn" data-act="chat-attach" aria-label="Attach a photo or a file" title="Attach a photo or a file" style="padding:0 12px"><svg class="ic"><use href="#i-clip"/></svg></button>` : ''}
       <textarea class="field" id="composeBody" rows="1" data-draft="${esc(dk)}" placeholder="Message ${esc(peer === 'all' ? 'all coordinators' : peer)}…">${esc(DRAFTS[dk] || '')}</textarea>
       <button class="btn primary" data-act="chat-send" aria-label="Send"><svg class="ic"><use href="#i-send"/></svg></button></div>
     ${isUnlocked() ? '' : `<div class="t3">This device is locked. <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings">Unlock to send</button></div>`}`);
-  chatPin(null);   // the composer above may have changed the space the thread has
+  renderTray();
+  chatPin(null);   // the composer and the tray above may have changed the space the thread has
 }
+// ---------- Attachments in chat (contract 9.7, "chat.attachments") ----------
+// Photos and files go up as raw bytes, one request each, so the progress shown is the real one. The server re-encodes
+// images (which drops their EXIF and location), keeps text as text, and stores PDFs and archives untouched. In the thread
+// an image is a thumbnail that opens full screen, a text file opens in the document viewer (as text, never as a page),
+// and a PDF or an archive downloads. Addresses are built here from the attachment's id, never taken from the data.
+const ATT = {};                  // chat peer -> [{ key, name, size, type, status: converting | uploading | done | error, pct, att, err, preview, file, xhr }]
+const ATT_SEEN = {};             // id -> attachment, for the viewer and the document sheet
+const ATT_MAX = 25 * 1024 * 1024;   // the server's cap (25 MiB)
+let ATT_SEQ = 0, ATT_LIMIT = ATT_MAX;
+const ATT_COUNT = 4;
+function fmtBytes(n) { n = Number(n) || 0; return n >= 1048576 ? (n / 1048576).toFixed(n >= 10485760 ? 0 : 1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' KB' : n + ' B'; }
+function attList(peer = CHAT_PEER) { return ATT[peer] || (ATT[peer] = []); }
+function attBusy(peer = CHAT_PEER) { return attList(peer).some(a => a.status === 'uploading' || a.status === 'converting'); }
+function attUrl(a, w) { return `/api/operator/attachments/${encodeURIComponent(a.id)}${w ? '?w=' + w : ''}`; }
+function attThumbW() { return (window.devicePixelRatio || 1) >= 2 ? 640 : 320; }   // the server has two sizes; a retina phone gets the larger
+function attExt(name) { return ((/\.([a-z0-9]{1,6})$/i.exec(String(name || '')) || [])[1] || '').toLowerCase(); }
+function attBadge(a) { return `<span class="atti" aria-hidden="true">${esc(attExt(a.name) || (a.category === 'archive' ? 'zip' : a.category === 'pdf' ? 'pdf' : 'file')).slice(0, 4)}</span>`; }
+function attKind(name) { // how the document viewer shows a text attachment. Markup (html, xml) is shown as plain text, never drawn.
+  const e = attExt(name);
+  return e === 'md' ? 'md' : e === 'json' ? 'json' : /^(rs|py|js|ts|jsx|tsx|sh|toml|ya?ml|c|h|cpp|cu|cuh|sql|diff|patch|css|proto)$/.test(e) ? 'code' : 'log';
+}
+const ATT_MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', heic: 'image/heic', heif: 'image/heif', svg: 'image/svg+xml', pdf: 'application/pdf', zip: 'application/zip',
+  gz: 'application/gzip', tgz: 'application/gzip', json: 'application/json', md: 'text/markdown', csv: 'text/csv', html: 'text/html', htm: 'text/html' };
+function attMime(file, name) { return file.type || ATT_MIME[attExt(name)] || (attExt(name) ? 'text/plain' : 'application/octet-stream'); }
+function attErrorText(status, data, e, retryAfter) {
+  if (status === 413 || data.code === 'payload_too_large') return `Too large. The limit is ${fmtBytes(ATT_MAX)}.`;
+  if (status === 415) return `${attExt(e.name) ? '.' + attExt(e.name) + ' files' : 'This kind of file'} cannot be attached. Images, text, PDF and zip can.`;
+  if (status === 429) return `Too many uploads at once. Try again in ${Number(retryAfter) > 0 ? Math.ceil(Number(retryAfter)) + ' s' : 'a minute'}.`;
+  if (status === 400 && data.code === 'invalid_image') return 'This image could not be read.';
+  if (status === 400) return 'The contents do not match the kind of file its name says.';
+  if (status === 401 || status === 403) return 'This device is locked. Unlock, then attach again.';
+  if (!status) return 'No connection. The file was not sent.';
+  return data.error || `The server refused it (HTTP ${status}).`;
+}
+async function heicToJpeg(file) { // the server does not take HEIC. A phone that can show the photo can redraw it as a JPEG.
+  let src = null;
+  try { src = await createImageBitmap(file); } catch {}
+  if (!src) src = await new Promise((res) => { const im = new Image(), u = URL.createObjectURL(file); im.onload = () => { URL.revokeObjectURL(u); res(im); }; im.onerror = () => { URL.revokeObjectURL(u); res(null); }; im.src = u; });
+  if (!src) throw new Error('This HEIC photo could not be converted on this device. Share it as a JPEG instead.');
+  const w0 = src.width || src.naturalWidth, h0 = src.height || src.naturalHeight, k = Math.min(1, 4096 / Math.max(w0, h0));
+  const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w0 * k)); c.height = Math.max(1, Math.round(h0 * k));
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.9));
+  if (!blob) throw new Error('This HEIC photo could not be converted on this device. Share it as a JPEG instead.');
+  return blob;
+}
+function uploadBlob(e, blob, type, retried) {
+  return new Promise((resolve, reject) => {
+    const xhr = e.xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/operator/attachments'); xhr.withCredentials = true;
+    xhr.setRequestHeader('Content-Type', type || 'application/octet-stream');
+    xhr.setRequestHeader('X-Filename', encodeURIComponent(e.name));
+    xhr.setRequestHeader('X-PeerSwarm-Session', '1');
+    if (getOperatorToken()) xhr.setRequestHeader('X-Operator-Token', getOperatorToken());
+    xhr.upload.onprogress = (ev) => { if (ev.lengthComputable) { e.pct = Math.min(99, Math.round(ev.loaded / ev.total * 100)); scheduleTray(); } };
+    xhr.onerror = () => reject(new Error(attErrorText(0, {}, e)));
+    xhr.onabort = () => reject(new Error('aborted'));
+    xhr.onload = async () => {
+      let data = {}; try { data = JSON.parse(xhr.responseText); } catch {}
+      if (xhr.status === 401 && !retried && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) { uploadBlob(e, blob, type, true).then(resolve, reject); return; }
+      if ((xhr.status === 201 || xhr.status === 200) && data.id != null) resolve(data);
+      else reject(new Error(attErrorText(xhr.status, data, e, xhr.getResponseHeader('Retry-After'))));
+    };
+    xhr.send(blob);
+  });
+}
+async function startUpload(e) {
+  try {
+    let blob = e.file, type = attMime(e.file, e.name);
+    if (/hei[cf]/i.test(type) || /\.hei[cf]$/i.test(e.name)) {
+      e.status = 'converting'; renderTray();
+      blob = await heicToJpeg(e.file); type = 'image/jpeg';
+      e.name = e.name.replace(/\.hei[cf]$/i, '') + '.jpg'; e.size = blob.size;
+    }
+    if (blob.size > ATT_LIMIT) throw new Error(`${fmtBytes(blob.size)} is over the ${fmtBytes(ATT_MAX)} limit.`);   // said here, before a long upload the server would refuse
+    e.status = 'uploading'; e.pct = 0; renderTray();
+    e.att = await uploadBlob(e, blob, type);
+    e.status = 'done'; e.pct = 100; e.file = null;
+  } catch (err) {
+    if (err.message === 'aborted') return;
+    e.status = 'error'; e.err = err.message || 'The upload failed.';
+  }
+  e.xhr = null;
+  renderTray();
+}
+function addAttachments(files) {
+  if (!cap('chat.attachments') || !CHAT_PEER) return;
+  if (!isUnlocked()) { openSettings('Unlock this device to attach.', true); return; }
+  const list = attList();
+  for (const file of Array.from(files || [])) {
+    if (list.length >= ATT_COUNT) { toast(`Up to ${ATT_COUNT} attachments in one message.`, { error: true }); break; }
+    const name = file.name || `pasted-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}.png`;
+    const e = { key: ++ATT_SEQ, name, size: file.size, type: file.type || '', status: 'uploading', pct: 0, att: null, err: '', preview: '', file, xhr: null };
+    if (/^image\/(png|jpe?g|webp|gif)$/.test(e.type)) { try { e.preview = URL.createObjectURL(file); } catch {} }
+    list.push(e);
+    startUpload(e);
+  }
+  renderTray();
+}
+function removeAttachment(key) {
+  const list = attList(), i = list.findIndex(a => String(a.key) === String(key)); if (i < 0) return;
+  const e = list[i];
+  if (e.xhr) { try { e.xhr.abort(); } catch {} }
+  if (e.preview) { try { URL.revokeObjectURL(e.preview); } catch {} }
+  list.splice(i, 1);
+  renderTray();
+}
+let TRAY_RAF = 0;
+function scheduleTray() { if (!TRAY_RAF) TRAY_RAF = requestAnimationFrame(() => { TRAY_RAF = 0; renderTray(); }); }
+function renderTray() {
+  const tray = $('chatTray'); if (!tray) return;
+  const list = cap('chat.attachments') && CHAT_PEER ? attList() : [];
+  put('chatTray', list.map(e => {
+    const state = e.status === 'converting' ? 'Converting to JPEG…' : e.status === 'uploading' ? `Uploading ${e.pct}%` : e.status === 'error' ? e.err : fmtBytes(e.att?.bytes ?? e.size);
+    return `<div class="attp ${e.status}" data-key="${e.key}">${e.preview ? `<img src="${esc(e.preview)}" alt="">` : attBadge(e)}
+      <span class="attn"><b>${esc(e.name)}</b><small${e.status === 'error' ? ' role="alert"' : ''}>${esc(state)}</small></span>
+      <button class="iconbtn" data-act="att-remove" data-key="${e.key}" aria-label="Remove ${esc(e.name)}"><svg class="ic"><use href="#i-x"/></svg></button>
+      ${e.status === 'uploading' ? `<i class="bar" style="width:${e.pct}%"></i>` : ''}</div>`;
+  }).join(''));
+  const send = document.querySelector('#chatBar [data-act="chat-send"]');
+  if (send && !CHAT_SENDING) { send.disabled = attBusy(); send.title = attBusy() ? 'Wait for the upload to finish' : ''; }
+}
+function attStrip(list) { // the attachments of one message: image thumbnails, then file chips
+  const atts = (Array.isArray(list) ? list : []).filter(a => a && a.id != null && /^[\w-]{1,40}$/.test(String(a.id))).slice(0, 8);
+  if (!atts.length) return '';
+  atts.forEach(a => { ATT_SEEN[a.id] = a; });
+  const imgs = atts.filter(a => a.category === 'image'), files = atts.filter(a => a.category !== 'image'), w = attThumbW();
+  return `<div class="atts">${imgs.length ? `<div class="attimgs${imgs.length > 1 ? ' many' : ''}">${imgs.map(a => {
+      const r = a.width > 0 && a.height > 0 ? Math.max(0.6, Math.min(2.2, a.width / a.height)) : 1.5;   // the space is kept before the image loads
+      return `<button class="attimg" data-act="att-view" data-id="${esc(a.id)}" aria-label="Open the image ${esc(a.name || '')}" style="aspect-ratio:${r.toFixed(3)}"><img loading="lazy" decoding="async" alt="${esc(a.name || 'image')}" src="${esc(attUrl(a, w))}"></button>`;
+    }).join('')}</div>` : ''}${files.map(a => {
+      const inner = `${attBadge(a)}<span class="attn"><b>${esc(a.name || 'file')}</b><small>${fmtBytes(a.bytes)} · ${a.category === 'text' ? 'opens here' : 'downloads'}</small></span>`;
+      return a.category === 'text'
+        ? `<span class="attfile" role="button" tabindex="0" data-act="att-open" data-id="${esc(a.id)}">${inner}</span>`
+        : `<a class="attfile" href="${esc(attUrl(a))}" download="${esc(a.name || 'file')}">${inner}</a>`;
+    }).join('')}</div>`;
+}
+function attBody(m) { // the server adds "Attachment: <path> (…)" lines for the coordinator; the thread shows the attachments themselves
+  const body = m.body || m.subject || '';
+  return Array.isArray(m.attachments) && m.attachments.length ? body.split('\n').filter(l => !/^Attachment: \S.*\(.*\)\s*$/.test(l)).join('\n').replace(/\s+$/, '') : body;
+}
+async function openAttText(id) {
+  const a = ATT_SEEN[id]; if (!a) return;
+  openDoc({ title: a.name || 'File', path: a.name || null, kind: 'log', loading: true, sumState: 'none',
+    meta: `<div class="meta">${tag(attExt(a.name) || 'text')}<span>${fmtBytes(a.bytes)}</span><a class="openlink" href="${esc(attUrl(a))}" download="${esc(a.name || 'file')}">Download</a></div>` });
+  const doc = DOC;
+  try {
+    const r = await api(attUrl(a) + '?inline=1');
+    if (!r.ok) throw new Error(r.status === 401 ? 'This device is locked. Unlock to read this.' : `HTTP ${r.status}`);
+    const text = await r.text();
+    if (DOC !== doc) return;
+    const cut = text.length > 1500000;
+    doc.text = cut ? text.slice(0, 1500000) : text; doc.kind = attKind(a.name);
+    if (cut) doc.meta += '<div class="t3">Showing the first 1.5 MB. Download it for the rest.</div>';
+  } catch (e) { if (DOC !== doc) return; doc.kind = 'log'; doc.text = String(e.message || e); }
+  doc.loading = false;
+  renderDoc(true);
+}
+// The image viewer: pinch or wheel to zoom, drag to move, double tap to zoom in and out.
+const ZOOM = { s: 1, x: 0, y: 0, pts: new Map(), d0: 0, s0: 1, tapAt: 0 };
+function zoomApply() {
+  const st = $('imgStage'), mx = Math.max(0, (ZOOM.s - 1) * st.clientWidth / 2), my = Math.max(0, (ZOOM.s - 1) * st.clientHeight / 2);
+  ZOOM.x = Math.max(-mx, Math.min(mx, ZOOM.x)); ZOOM.y = Math.max(-my, Math.min(my, ZOOM.y));
+  $('imgFull').style.transform = `translate(${ZOOM.x}px, ${ZOOM.y}px) scale(${ZOOM.s})`;
+  st.style.cursor = ZOOM.s > 1 ? 'grab' : 'zoom-in';
+}
+function zoomSet(s) { ZOOM.s = Math.max(1, Math.min(6, s)); if (ZOOM.s === 1) { ZOOM.x = 0; ZOOM.y = 0; } zoomApply(); }
+function openImage(id) {
+  const a = ATT_SEEN[id]; if (!a) return;
+  const img = $('imgFull');
+  $('imgTitle').textContent = a.name || 'Image'; $('imgOpen').href = attUrl(a);
+  img.alt = a.name || 'image'; img.src = attUrl(a, attThumbW());   // the thumbnail is already here; the full image replaces it when it has loaded
+  const full = new Image(); full.onload = () => { if ($('imgOpen').getAttribute('href') === attUrl(a)) img.src = full.src; }; full.src = attUrl(a);
+  ZOOM.pts.clear(); zoomSet(1);
+  openSheet('imgSheet');
+}
+(function () {
+  const st = $('imgStage');
+  const dist = () => { const [a, b] = [...ZOOM.pts.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+  st.addEventListener('pointerdown', (e) => {
+    try { st.setPointerCapture(e.pointerId); } catch {}
+    ZOOM.pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (ZOOM.pts.size === 2) { ZOOM.d0 = dist(); ZOOM.s0 = ZOOM.s; }
+    else if (ZOOM.pts.size === 1) { const now = Date.now(); if (now - ZOOM.tapAt < 320) { zoomSet(ZOOM.s > 1 ? 1 : 2.5); ZOOM.tapAt = 0; } else ZOOM.tapAt = now; }
+  });
+  st.addEventListener('pointermove', (e) => {
+    const p = ZOOM.pts.get(e.pointerId); if (!p) return;
+    const dx = e.clientX - p.x, dy = e.clientY - p.y; p.x = e.clientX; p.y = e.clientY;
+    if (ZOOM.pts.size === 2 && ZOOM.d0 > 0) zoomSet(ZOOM.s0 * dist() / ZOOM.d0);
+    else if (ZOOM.pts.size === 1 && ZOOM.s > 1) { ZOOM.x += dx; ZOOM.y += dy; zoomApply(); if (Math.abs(dx) + Math.abs(dy) > 3) ZOOM.tapAt = 0; }
+  });
+  const up = (e) => { ZOOM.pts.delete(e.pointerId); if (ZOOM.pts.size < 2) ZOOM.d0 = 0; if (ZOOM.s < 1.03) zoomSet(1); };
+  st.addEventListener('pointerup', up); st.addEventListener('pointercancel', up);
+  st.addEventListener('wheel', (e) => { e.preventDefault(); zoomSet(ZOOM.s * Math.exp(-e.deltaY / 300)); }, { passive: false });
+  $('chatFile').addEventListener('change', (e) => { addAttachments(e.target.files); e.target.value = ''; });
+  document.addEventListener('paste', (e) => { // an image or a file pasted into the composer is attached
+    if (!cap('chat.attachments') || !e.target || e.target.id !== 'composeBody') return;
+    const files = e.clipboardData && e.clipboardData.files;
+    if (files && files.length) { e.preventDefault(); addAttachments(files); }
+  });
+  const sheet = $('chatSheet');
+  sheet.addEventListener('dragover', (e) => { if (cap('chat.attachments') && e.dataTransfer && [...e.dataTransfer.types].includes('Files')) e.preventDefault(); });
+  sheet.addEventListener('drop', (e) => { if (!cap('chat.attachments') || !e.dataTransfer || !e.dataTransfer.files.length) return; e.preventDefault(); addAttachments(e.dataTransfer.files); });
+})();
 let CHAT_SENDING = false;
 async function sendChat() {
   const peer = CHAT_PEER; if (!peer || CHAT_SENDING) return;   // a second tap while one send is in flight does nothing
   const ta = $('composeBody');
   const body = (ta?.value || '').trim();
-  if (!body) { toast('Type a message first.', { error: true }); return; }
+  const atts = cap('chat.attachments') ? attList(peer) : [];
+  if (attBusy(peer)) { toast('Wait for the upload to finish.'); return; }
+  const ready = atts.filter(a => a.status === 'done' && a.att);
+  if (!body && !ready.length) { toast(atts.length ? 'Remove the attachment that failed, or type a message.' : 'Type a message first.', { error: true }); return; }
   CHAT_SENDING = true;
   const btn = document.querySelector('#chatBar [data-act="chat-send"]');
   if (btn) btn.disabled = true;
@@ -3185,11 +3436,14 @@ async function sendChat() {
   const payload = chat
     ? { to: peer, kind: 'chat', priority: 'high', subject: '', body, thread_id: CHAT[peer]?.thread_id || ('op-' + peer), client_id: 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) }
     : { to: peer, kind: 'request', priority: $('composePriority')?.value || 'high', subject: '', body };
+  if (ready.length) payload.attachments = ready.map(a => a.att.id);
   try {
     const res = await operatorPost('/api/operator/send', payload);
     const nudged = (res.nudges || []).filter(n => n.nudged).map(n => n.peer_id);
     toast(`Sent to ${(res.messages || []).map(m => m.to_peer).join(', ') || peer}${nudged.length ? ' · nudged' : ''}.`);
     saveDraft('chat:' + peer, ''); if (ta) ta.value = '';
+    ready.forEach(a => { if (a.preview) { try { URL.revokeObjectURL(a.preview); } catch {} } });
+    ATT[peer] = atts.filter(a => !ready.includes(a));      // one that failed stays, with its reason
     HTML_CACHE.chatBar = null;
     if (chat) await loadChat(peer, true);
     await refreshSnapshot();
@@ -4928,6 +5182,10 @@ const ACT = {
   chat(d) { openChat(d.id || null); },
   'chat-quick'(d) { const ta = $('composeBody'); if (!ta) return; ta.value = (ta.value ? ta.value.replace(/\s*$/, ' ') : '') + d.text; saveDraft(ta.dataset.draft, ta.value); ta.focus(); },
   'chat-send'() { sendChat(); },
+  'chat-attach'() { if (!isUnlocked()) { openSettings('Unlock this device to attach.', true); return; } $('chatFile').click(); },
+  'att-remove'(d) { removeAttachment(d.key); },
+  'att-view'(d) { openImage(d.id); },
+  'att-open'(d) { openAttText(d.id); },
   settings() { openSettings(); },
   status() { renderStatus(); openSheet('statusSheet'); },
   'close-sheet'(d, el) { const bg = el.closest('.sheet-bg'); closeSheet(bg ? bg.id : undefined); },
