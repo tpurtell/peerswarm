@@ -74,47 +74,107 @@ fn random_user_handle_b64() -> String {
 }
 
 fn write_operator_keys(path: &std::path::Path, keys: &OperatorKeys) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let parent = path
+        .parent()
+        .context("operator_keys.json path missing parent directory")?;
+    std::fs::create_dir_all(parent)?;
     let body = serde_json::to_string_pretty(keys)?;
-    std::fs::write(path, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+
+    // Atomic temp-file write with 0600 creation perms, fsync, and rename (Review #38 I3).
+    // Never truncate operator_keys.json in place.
+    let mut rnd = [0u8; 8];
+    OsRng.fill_bytes(&mut rnd);
+    let suffix: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("operator_keys.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{suffix}", std::process::id()));
+
+    let write_res = (|| -> Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed creating temp key file {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        f.write_all(body.as_bytes())
+            .with_context(|| format!("failed writing temp key file {}", tmp_path.display()))?;
+        f.sync_all()
+            .with_context(|| format!("failed syncing temp key file {}", tmp_path.display()))?;
+        drop(f);
+        std::fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "failed atomically renaming {} -> {}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    Ok(())
+    write_res
 }
 
 /// Load or lazily generate VAPID P-256 keys + operator reply token + WebAuthn user handle (`0600` permissions).
+/// Fails closed if an existing `operator_keys.json` cannot be read or parsed (never silently regenerates, Review #38 I3).
 pub fn ensure_operator_keys(ws: &Workspace) -> Result<OperatorKeys> {
     let path = operator_keys_path(ws);
-    if path.is_file() {
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed reading {}", path.display()))?;
-        if let Ok(mut keys) = serde_json::from_str::<OperatorKeys>(&raw) {
-            if !keys.vapid_public_key.is_empty()
-                && !keys.vapid_private_pem.is_empty()
-                && !keys.operator_token.is_empty()
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            let mut keys: OperatorKeys = serde_json::from_str(&raw).with_context(|| {
+                format!(
+                    "refusing to regenerate corrupted {}; fix or remove it manually",
+                    path.display()
+                )
+            })?;
+            if keys.vapid_public_key.is_empty()
+                || keys.vapid_private_pem.is_empty()
+                || keys.operator_token.is_empty()
             {
-                let mut changed = false;
-                if keys.vapid_subject.ends_with(".local")
-                    || keys.vapid_subject.ends_with(".localhost")
-                    || keys.vapid_subject.ends_with(".invalid")
-                {
-                    keys.vapid_subject = default_vapid_subject();
-                    changed = true;
-                }
-                if keys.webauthn_user_handle.trim().is_empty() {
-                    keys.webauthn_user_handle = random_user_handle_b64();
-                    changed = true;
-                }
-                if changed {
-                    let _ = write_operator_keys(&path, &keys);
-                }
-                return Ok(keys);
+                bail!(
+                    "refusing to regenerate incomplete {} (missing required key fields)",
+                    path.display()
+                );
             }
+            let mut changed = false;
+            if keys.vapid_subject.ends_with(".local")
+                || keys.vapid_subject.ends_with(".localhost")
+                || keys.vapid_subject.ends_with(".invalid")
+            {
+                keys.vapid_subject = default_vapid_subject();
+                changed = true;
+            }
+            if keys.webauthn_user_handle.trim().is_empty() {
+                keys.webauthn_user_handle = random_user_handle_b64();
+                changed = true;
+            }
+            if changed {
+                write_operator_keys(&path, &keys)?;
+            }
+            return Ok(keys);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // File genuinely does not exist yet -> generate fresh keys once.
+        }
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!(
+                "failed reading existing {} (refusing to regenerate)",
+                path.display()
+            )));
         }
     }
 

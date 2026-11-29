@@ -7726,3 +7726,569 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_cbor() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use p256::ecdsa::signature::Signer;
+    use p256::ecdsa::{Signature, SigningKey};
+    use p256::pkcs8::EncodePublicKey;
+    use peerswarm::{auth, push, server};
+    use rand::rngs::OsRng;
+    use rusqlite::params;
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let cfg = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    let with_pub = format!(
+        "{cfg}\n[dashboard]\npublic_origin = \"https://raptor.tailc49225.ts.net:7788\"\n"
+    );
+    std::fs::write(root.join("peerswarm.toml"), with_pub).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // --- [I3] Corrupted existing operator_keys.json MUST fail closed without regenerating ---
+    let keys_path = push::operator_keys_path(&ws);
+    let saved_keys_raw = std::fs::read_to_string(&keys_path).unwrap();
+    std::fs::write(&keys_path, "{ truncated json").unwrap();
+    assert!(
+        push::ensure_operator_keys(&ws).is_err(),
+        "I3: corrupted operator_keys.json must fail closed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&keys_path).unwrap(),
+        "{ truncated json",
+        "I3: corrupted operator_keys.json must NOT be overwritten/regenerated"
+    );
+    std::fs::write(&keys_path, &saved_keys_raw).unwrap();
+
+    // Seed a dummy push sink & subscription so I4 security pushes trigger end-to-end
+    let push_sink = TcpListener::bind("127.0.0.1:0").unwrap();
+    let push_addr = push_sink.local_addr().unwrap();
+    let push_stop = Arc::new(AtomicBool::new(false));
+    let push_stop_bg = Arc::clone(&push_stop);
+    let _push_sink_handle = thread::spawn(move || {
+        let _ = push_sink.set_nonblocking(true);
+        while !push_stop_bg.load(Ordering::Relaxed) {
+            if let Ok((mut s, _)) = push_sink.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+            } else {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        let p256_sk = SigningKey::random(&mut OsRng);
+        let p256dh = URL_SAFE_NO_PAD.encode(p256_sk.verifying_key().to_encoded_point(false).as_bytes());
+        let auth_sec = URL_SAFE_NO_PAD.encode([7u8; 16]);
+        conn.execute(
+            "INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_agent, created_at)
+             VALUES (?1, ?2, ?3, 'test-sink', ?4)",
+            params![
+                format!("http://127.0.0.1:{}/push", push_addr.port()),
+                p256dh,
+                auth_sec,
+                peerswarm::models::now_iso()
+            ],
+        )
+        .unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_raw = |raw: &str| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
+        let h = String::from_utf8_lossy(&buf[..split]).to_string();
+        let b = if split + 4 <= buf.len() { buf[split + 4..].to_vec() } else { Vec::new() };
+        (h, b)
+    };
+    let pub_host = "raptor.tailc49225.ts.net:7788";
+    let pub_origin = "https://raptor.tailc49225.ts.net:7788";
+    let rp_id = "raptor.tailc49225.ts.net";
+    let rp_hash = Sha256::digest(rp_id.as_bytes());
+
+    let build_cose = |sk: &SigningKey| -> Vec<u8> {
+        let pt = sk.verifying_key().to_encoded_point(false);
+        let mut cose = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+        cose.extend_from_slice(&pt.x().unwrap()[..]);
+        cose.extend_from_slice(&[0x22, 0x58, 0x20]);
+        cose.extend_from_slice(&pt.y().unwrap()[..]);
+        cose
+    };
+
+    let build_reg_auth_data = |cred_id: &[u8], sign_count: u32, sk: &SigningKey| -> Vec<u8> {
+        let mut ad = Vec::new();
+        ad.extend_from_slice(&rp_hash);
+        ad.push(0x01 | 0x04 | 0x40); // UP | UV | AT
+        ad.extend_from_slice(&sign_count.to_be_bytes());
+        ad.extend_from_slice(&[0u8; 16]); // AAGUID
+        ad.extend_from_slice(&(cred_id.len() as u16).to_be_bytes());
+        ad.extend_from_slice(cred_id);
+        ad.extend_from_slice(&build_cose(sk));
+        ad
+    };
+
+    let build_login_verify_body = |challenge_id: &str,
+                                   challenge_b64: &str,
+                                   cred_id_b64: &str,
+                                   sign_count: u32,
+                                   sk: &SigningKey|
+     -> String {
+        let cdj = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": challenge_b64,
+            "origin": pub_origin,
+            "crossOrigin": false
+        })
+        .to_string();
+        let mut ad = Vec::new();
+        ad.extend_from_slice(&rp_hash);
+        ad.push(0x01 | 0x04); // UP | UV
+        ad.extend_from_slice(&sign_count.to_be_bytes());
+        let cdj_hash = Sha256::digest(cdj.as_bytes());
+        let mut msg = Vec::with_capacity(ad.len() + 32);
+        msg.extend_from_slice(&ad);
+        msg.extend_from_slice(&cdj_hash);
+        let sig: Signature = sk.sign(&msg);
+        serde_json::json!({
+            "challenge_id": challenge_id,
+            "credential": {
+                "id": cred_id_b64,
+                "response": {
+                    "clientDataJSON": URL_SAFE_NO_PAD.encode(cdj.as_bytes()),
+                    "authenticatorData": URL_SAFE_NO_PAD.encode(&ad),
+                    "signature": URL_SAFE_NO_PAD.encode(sig.to_der().as_bytes()),
+                    "userHandle": keys.webauthn_user_handle,
+                }
+            }
+        })
+        .to_string()
+    };
+
+    // --- [I4] Push on EVERY token-based session start (even identical User-Agent & label!) ---
+    let push_before = auth::security_push_queued_count(&ws);
+    let ua_iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1";
+    let tok_body = r#"{"label":"TJ iPhone"}"#;
+    let (s1_h, _) = http_raw(&format!(
+        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: {ua_iphone}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{tok_body}",
+        keys.operator_token,
+        tok_body.len()
+    ));
+    assert!(s1_h.starts_with("HTTP/1.1 200 OK"), "{s1_h}");
+    assert_eq!(auth::security_push_queued_count(&ws), push_before + 1);
+
+    // Second token sign-in with the EXACT SAME UA & label MUST still queue a security push!
+    let (s2_h, _) = http_raw(&format!(
+        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: {ua_iphone}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{tok_body}",
+        keys.operator_token,
+        tok_body.len()
+    ));
+    assert!(s2_h.starts_with("HTTP/1.1 200 OK"), "{s2_h}");
+    assert_eq!(
+        auth::security_push_queued_count(&ws),
+        push_before + 2,
+        "I4: second token sign-in with identical UA must still push"
+    );
+
+    // --- [N1] Crafted 2^64 CBOR attestationObject returns 400 without panicking ---
+    let (_, ro_b) = http_raw(&format!(
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        keys.operator_token
+    ));
+    let ro_v: serde_json::Value = serde_json::from_slice(&ro_b).unwrap();
+    let crafted_cbor = [0x5bu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+    let cdj_n1 = serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": ro_v["public_key"]["challenge"],
+        "origin": pub_origin,
+        "crossOrigin": false
+    })
+    .to_string();
+    let n1_body = serde_json::json!({
+        "challenge_id": ro_v["challenge_id"],
+        "credential": {
+            "id": "cred-n1",
+            "response": {
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(cdj_n1.as_bytes()),
+                "attestationObject": URL_SAFE_NO_PAD.encode(crafted_cbor),
+            }
+        }
+    })
+    .to_string();
+    let (n1_h, _) = http_raw(&format!(
+        "POST /api/auth/passkey/register/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{n1_body}",
+        keys.operator_token,
+        n1_body.len()
+    ));
+    assert!(
+        n1_h.starts_with("HTTP/1.1 400 Bad Request"),
+        "N1: crafted CBOR must return 400 without panicking, got: {n1_h}"
+    );
+
+    // --- [N5] Register with mismatched client SPKI vs attested COSE key MUST fail (401) ---
+    let sk_real = SigningKey::random(&mut OsRng);
+    let sk_other = SigningKey::random(&mut OsRng);
+    let cred_id_raw = b"cred-r38-main-key";
+    let cred_id_b64 = URL_SAFE_NO_PAD.encode(cred_id_raw);
+    let (_, ro_n5_b) = http_raw(&format!(
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        keys.operator_token
+    ));
+    let ro_n5_v: serde_json::Value = serde_json::from_slice(&ro_n5_b).unwrap();
+    let cdj_n5 = serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": ro_n5_v["public_key"]["challenge"],
+        "origin": pub_origin,
+        "crossOrigin": false
+    })
+    .to_string();
+    let wrong_spki_b64 = URL_SAFE_NO_PAD.encode(
+        sk_other
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes(),
+    );
+    let n5_body = serde_json::json!({
+        "challenge_id": ro_n5_v["challenge_id"],
+        "credential": {
+            "id": cred_id_b64,
+            "response": {
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(cdj_n5.as_bytes()),
+                "authenticatorData": URL_SAFE_NO_PAD.encode(build_reg_auth_data(cred_id_raw, 5, &sk_real)),
+                "publicKey": wrong_spki_b64,
+            }
+        }
+    })
+    .to_string();
+    let (n5_h, _) = http_raw(&format!(
+        "POST /api/auth/passkey/register/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{n5_body}",
+        keys.operator_token,
+        n5_body.len()
+    ));
+    assert!(
+        n5_h.starts_with("HTTP/1.1 401 Unauthorized"),
+        "N5: mismatched SPKI must be rejected, got: {n5_h}"
+    );
+
+    // --- [N3] Register challenge survives a flood of 18 open login/options requests ---
+    let (_, ro_ok_b) = http_raw(&format!(
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        keys.operator_token
+    ));
+    let ro_ok_v: serde_json::Value = serde_json::from_slice(&ro_ok_b).unwrap();
+
+    // Register a first passkey cleanly with initial sign_count = 5 (for N4 + I1 tests)
+    let cdj_ok = serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": ro_ok_v["public_key"]["challenge"],
+        "origin": pub_origin,
+        "crossOrigin": false
+    })
+    .to_string();
+    let reg_ok_body = serde_json::json!({
+        "challenge_id": ro_ok_v["challenge_id"],
+        "label": "R38 Key",
+        "credential": {
+            "id": cred_id_b64,
+            "response": {
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(cdj_ok.as_bytes()),
+                "authenticatorData": URL_SAFE_NO_PAD.encode(build_reg_auth_data(cred_id_raw, 5, &sk_real)),
+            }
+        }
+    })
+    .to_string();
+    let (reg_ok_h, _) = http_raw(&format!(
+        "POST /api/auth/passkey/register/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{reg_ok_body}",
+        keys.operator_token,
+        reg_ok_body.len()
+    ));
+    assert!(reg_ok_h.starts_with("HTTP/1.1 201 Created"), "{reg_ok_h}");
+
+    // Now test N3: issue a pending register challenge, flood 18 login/options from another client,
+    // and confirm the register challenge is NOT evicted (returns 401 verification_failed on bad payload, NOT 410!)
+    let (_, ro_n3_b) = http_raw(&format!(
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        keys.operator_token
+    ));
+    let ro_n3_v: serde_json::Value = serde_json::from_slice(&ro_n3_b).unwrap();
+    for _ in 0..18 {
+        let (lh, _) = http_raw(&format!(
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: flood@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        assert!(lh.starts_with("HTTP/1.1 200 OK"), "{lh}");
+    }
+    let cdj_n3_bad = serde_json::json!({
+        "type": "webauthn.create",
+        "challenge": "wrong-challenge-proves-not-410",
+        "origin": pub_origin
+    })
+    .to_string();
+    let n3_verify = serde_json::json!({
+        "challenge_id": ro_n3_v["challenge_id"],
+        "credential": {
+            "id": "x",
+            "response": { "clientDataJSON": URL_SAFE_NO_PAD.encode(cdj_n3_bad.as_bytes()) }
+        }
+    })
+    .to_string();
+    let (n3_h, _) = http_raw(&format!(
+        "POST /api/auth/passkey/register/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{n3_verify}",
+        keys.operator_token,
+        n3_verify.len()
+    ));
+    assert!(
+        n3_h.starts_with("HTTP/1.1 401 Unauthorized"),
+        "N3: register challenge must not be evicted by login flood (expected 401, not 410): {n3_h}"
+    );
+
+    // --- [N4] Counter drop 5 -> 0 MUST be rejected (401); 5 -> 6 succeeds (200) ---
+    let (_, lo_n4_b) = http_raw(&format!(
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    let lo_n4_v: serde_json::Value = serde_json::from_slice(&lo_n4_b).unwrap();
+    let zero_ctr_body = build_login_verify_body(
+        lo_n4_v["challenge_id"].as_str().unwrap(),
+        lo_n4_v["public_key"]["challenge"].as_str().unwrap(),
+        &cred_id_b64,
+        0, // dropped from 5 to 0!
+        &sk_real,
+    );
+    let (n4_zero_h, _) = http_raw(&format!(
+        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: {}\r\n\r\n{zero_ctr_body}",
+        zero_ctr_body.len()
+    ));
+    assert!(
+        n4_zero_h.starts_with("HTTP/1.1 401 Unauthorized"),
+        "N4: counter 5 -> 0 must be rejected: {n4_zero_h}"
+    );
+
+    // --- [I1] Per-client rate limiting: attacker@tailnet locks itself out, tj@tailnet logs in cleanly! ---
+    for attempt in 1..=5 {
+        let (_, opt_b) = http_raw(&format!(
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        let opt_v: serde_json::Value = serde_json::from_slice(&opt_b).unwrap();
+        let bad_body = build_login_verify_body(
+            opt_v["challenge_id"].as_str().unwrap(),
+            opt_v["public_key"]["challenge"].as_str().unwrap(),
+            &cred_id_b64,
+            6,
+            &sk_other, // wrong signing key!
+        );
+        let (h, _) = http_raw(&format!(
+            "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker@tailnet\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            bad_body.len()
+        ));
+        if attempt < 5 {
+            assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "attacker attempt {attempt}: {h}");
+        } else {
+            assert!(h.starts_with("HTTP/1.1 429 Too Many Requests"), "attacker 5th fail must lock: {h}");
+        }
+    }
+
+    // Attacker also locks itself out on token exchange (10 failures)
+    for attempt in 1..=10 {
+        let (h, _) = http_raw(&format!(
+            "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker@tailnet\r\nX-Operator-Token: bad-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        if attempt < 10 {
+            assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "{h}");
+        } else {
+            assert!(h.starts_with("HTTP/1.1 429 Too Many Requests"), "{h}");
+        }
+    }
+
+    // Meanwhile tj@tailnet is COMPLETELY UNAFFECTED for both passkey login (counter 6) and token session!
+    let push_before_pk_login = auth::security_push_queued_count(&ws);
+    let (tj_opt_h, tj_opt_b) = http_raw(&format!(
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    assert!(tj_opt_h.starts_with("HTTP/1.1 200 OK"), "I1: tj login/options must succeed: {tj_opt_h}");
+    let tj_opt_v: serde_json::Value = serde_json::from_slice(&tj_opt_b).unwrap();
+    let ok_login_body = build_login_verify_body(
+        tj_opt_v["challenge_id"].as_str().unwrap(),
+        tj_opt_v["public_key"]["challenge"].as_str().unwrap(),
+        &cred_id_b64,
+        6,
+        &sk_real,
+    );
+    let (tj_ver_h, _) = http_raw(&format!(
+        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: {}\r\n\r\n{ok_login_body}",
+        ok_login_body.len()
+    ));
+    assert!(
+        tj_ver_h.starts_with("HTTP/1.1 200 OK"),
+        "I1/N4: tj passkey login with counter 6 must succeed despite attacker lockout: {tj_ver_h}"
+    );
+    assert_eq!(
+        auth::security_push_queued_count(&ws),
+        push_before_pk_login,
+        "I4: already-registered passkey login stays quiet"
+    );
+    let tj_cookie = tj_ver_h
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let (tj_tok_h, _) = http_raw(&format!(
+        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        keys.operator_token
+    ));
+    assert!(
+        tj_tok_h.starts_with("HTTP/1.1 200 OK"),
+        "I1: tj token session must succeed despite attacker lockout: {tj_tok_h}"
+    );
+
+    // --- [I2] Revoking a session immediately closes its open SSE stream ---
+    let mut sse_stream = TcpStream::connect(addr).unwrap();
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    sse_stream
+        .write_all(
+            format!(
+                "GET /api/stream HTTP/1.1\r\nHost: {pub_host}\r\nCookie: {tj_cookie}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut sse_reader = BufReader::new(sse_stream);
+    let mut got_snapshot = false;
+    for _ in 0..40 {
+        let mut line = String::new();
+        let n = sse_reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "SSE stream closed prematurely before initial snapshot");
+        if line.starts_with("event: snapshot") {
+            got_snapshot = true;
+            break;
+        }
+    }
+    assert!(got_snapshot, "expected initial SSE snapshot frame");
+
+    // Revoke TJ's session via logout
+    let (lo_h, _) = http_raw(&format!(
+        "POST /api/auth/logout HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tj_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    assert!(lo_h.starts_with("HTTP/1.1 200 OK"), "{lo_h}");
+    ver.fetch_add(1, Ordering::Relaxed);
+
+    // Drain any already-buffered initial frame lines and verify stream hits clean EOF (n == 0)!
+    let mut reached_eof = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        match sse_reader.read_line(&mut line) {
+            Ok(0) => {
+                reached_eof = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        reached_eof,
+        "I2: revoking a session must promptly close its open /api/stream SSE connection"
+    );
+
+    // --- [N2] Out-of-band token rotation revokes ONLY stale sessions, preserving post-rotation sessions ---
+    let (old_s_h, _) = http_raw(&format!(
+        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: n2@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        keys.operator_token
+    ));
+    assert!(old_s_h.starts_with("HTTP/1.1 200 OK"));
+    let old_s_cookie = old_s_h
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Rotate token out-of-band in operator_keys.json WITHOUT calling revoke_all_sessions
+    let mut rotated_keys = keys.clone();
+    rotated_keys.operator_token = "00112233445566778899aabb".to_string();
+    std::fs::write(&keys_path, serde_json::to_string_pretty(&rotated_keys).unwrap()).unwrap();
+
+    // Mint a fresh session under the NEW token
+    let (new_s_h, _) = http_raw(&format!(
+        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: n2@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        rotated_keys.operator_token
+    ));
+    assert!(new_s_h.starts_with("HTTP/1.1 200 OK"));
+    let new_s_cookie = new_s_h
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Presenting the stale pre-rotation cookie triggers lazy revocation (401)
+    let (stale_h, _) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\nCookie: {old_s_cookie}\r\n\r\n"
+    ));
+    assert!(stale_h.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // Post-rotation session MUST STILL BE VALID (200 OK)!
+    let (fresh_h, _) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\nCookie: {new_s_cookie}\r\n\r\n"
+    ));
+    assert!(
+        fresh_h.starts_with("HTTP/1.1 200 OK"),
+        "N2: out-of-band token rotation check must preserve post-rotation sessions: {fresh_h}"
+    );
+
+    push_stop.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

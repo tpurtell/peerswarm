@@ -35,6 +35,8 @@ const LOGIN_VERIFY_MAX_FAILURES: usize = 5; // 5 failures in 5m -> 5m lock (§8.
 const TOKEN_SESSION_WINDOW_SECS: u64 = 300;
 const TOKEN_SESSION_MAX_FAILURES: usize = 10; // 10 wrong tokens in 5m -> 5m lock (§8.7)
 const DENIED_EVENT_THROTTLE_SECS: u64 = 60; // Max 1 auth.session.denied / min / reason (§8.8)
+const MAX_RATE_BUCKETS: usize = 512; // Cap per-client rate-limit map size (Review #38 I1)
+const RATE_BUCKET_STALE_SECS: u64 = 600; // Prune idle unlocked client buckets after 10m
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CookieMode {
@@ -51,10 +53,30 @@ pub struct RequestOriginContext {
     pub cookie_mode: CookieMode,
     pub host: String,
     pub origin: String,
+    pub peer_ip: String,
     pub user_agent: String,
     pub device_label: String,
     pub tailscale_login: Option<String>,
     pub tailscale_name: Option<String>,
+}
+
+impl RequestOriginContext {
+    /// Per-client rate-limit bucket key combining socket peer IP and Tailscale identity when present
+    /// (Review #38 I1: prevents one tailnet device or local process from locking out the operator).
+    pub fn client_rate_key(&self) -> String {
+        let ip = if self.peer_ip.trim().is_empty() {
+            "unknown"
+        } else {
+            self.peer_ip.trim()
+        };
+        if let Some(ref ts) = self.tailscale_login {
+            let clean = ts.trim().to_ascii_lowercase();
+            if !clean.is_empty() {
+                return format!("{ip}|ts:{clean}");
+            }
+        }
+        ip.to_string()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +169,8 @@ pub struct OperatorPasskeyRecord {
 pub struct CallerAuth {
     pub token_valid: Option<bool>,
     pub session: Option<OperatorSessionRecord>,
+    /// SHA-256 hex digest of the validated session cookie (used to drop open SSE streams on revoke, Review #38 I2).
+    pub session_token_hash: Option<String>,
     pub renew_set_cookie: Option<String>,
 }
 
@@ -209,15 +233,73 @@ struct PendingChallenge {
     label: Option<String>,
 }
 
-#[derive(Default)]
-struct AuthRuntimeState {
-    challenges: VecDeque<PendingChallenge>,
+struct ClientRateBucket {
     login_options_hits: VecDeque<Instant>,
     login_verify_failures: VecDeque<Instant>,
     login_locked_until: Option<Instant>,
     token_session_failures: VecDeque<Instant>,
     token_locked_until: Option<Instant>,
+    last_seen: Instant,
+}
+
+impl ClientRateBucket {
+    fn new(now: Instant) -> Self {
+        Self {
+            login_options_hits: VecDeque::new(),
+            login_verify_failures: VecDeque::new(),
+            login_locked_until: None,
+            token_session_failures: VecDeque::new(),
+            token_locked_until: None,
+            last_seen: now,
+        }
+    }
+
+    fn is_idle_and_stale(&self, now: Instant) -> bool {
+        let locked = self.login_locked_until.map(|u| u > now).unwrap_or(false)
+            || self.token_locked_until.map(|u| u > now).unwrap_or(false);
+        !locked && now.duration_since(self.last_seen) >= Duration::from_secs(RATE_BUCKET_STALE_SECS)
+    }
+}
+
+#[derive(Default)]
+struct AuthRuntimeState {
+    /// Separate bounded challenge queues for register vs login so open login traffic can never
+    /// evict a pending registration challenge (Review #38 N3).
+    register_challenges: VecDeque<PendingChallenge>,
+    login_challenges: VecDeque<PendingChallenge>,
+    /// Per-client rate-limit buckets keyed by `peer_ip` (+ `Tailscale-User-Login` when present) (Review #38 I1).
+    client_rates: HashMap<String, ClientRateBucket>,
     denied_event_last: HashMap<String, Instant>,
+    /// Monotonic counter of queued security push notifications (for diagnostics & deterministic tests).
+    security_push_queued: u64,
+}
+
+impl AuthRuntimeState {
+    fn client_bucket_mut(&mut self, key: &str, now: Instant) -> &mut ClientRateBucket {
+        if self.client_rates.len() >= 128 && !self.client_rates.contains_key(key) {
+            self.client_rates.retain(|_, b| !b.is_idle_and_stale(now));
+            if self.client_rates.len() >= MAX_RATE_BUCKETS {
+                if let Some(oldest_key) = self
+                    .client_rates
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_seen)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.client_rates.remove(&oldest_key);
+                }
+            }
+        }
+        let b = self
+            .client_rates
+            .entry(key.to_string())
+            .or_insert_with(|| ClientRateBucket::new(now));
+        b.last_seen = now;
+        b
+    }
+}
+
+pub fn security_push_queued_count(ws: &Workspace) -> u64 {
+    with_runtime_state(ws, |st| st.security_push_queued)
 }
 
 fn runtime_states() -> &'static Mutex<HashMap<PathBuf, AuthRuntimeState>> {
@@ -389,8 +471,10 @@ fn host_matches_public_origin(host_port: &str, hostname: &str, pub_origin: &Publ
 }
 
 /// Validate `Host`, `Origin`, and `Sec-Fetch-Site` before routing (§8.4).
+#[allow(clippy::too_many_arguments)]
 pub fn validate_request_origin(
     ws: &Workspace,
+    peer_ip: &str,
     host_hdr: &str,
     origin_hdr: &str,
     sec_fetch_site_hdr: &str,
@@ -533,6 +617,7 @@ pub fn validate_request_origin(
         cookie_mode,
         host: req_host_port,
         origin: origin_clean,
+        peer_ip: peer_ip.trim().to_string(),
         user_agent: user_agent_hdr.trim().to_string(),
         device_label,
         tailscale_login: ts_login,
@@ -685,6 +770,9 @@ fn maybe_push_security_alert(ws: &Workspace, conn: &Connection, title: &str, bod
         .unwrap_or(0)
         > 0;
     if has_subs {
+        with_runtime_state(ws, |st| {
+            st.security_push_queued = st.security_push_queued.saturating_add(1);
+        });
         push::notify_async(
             ws,
             title.to_string(),
@@ -694,17 +782,6 @@ fn maybe_push_security_alert(ws: &Workspace, conn: &Connection, title: &str, bod
             None,
         );
     }
-}
-
-fn is_new_device(conn: &Connection, user_agent: &str, device_label: &str) -> bool {
-    let seen: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM operator_sessions WHERE user_agent = ?1 OR (device_label != '' AND device_label = ?2)",
-            params![user_agent, device_label],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    seen == 0
 }
 
 fn mint_session(
@@ -721,7 +798,6 @@ fn mint_session(
     let op_token_hash = sha256_hex(keys.operator_token.as_bytes());
     let id = format!("s_{}", random_hex(4));
     let now = now_iso();
-    let new_dev = is_new_device(conn, &ctx.user_agent, &ctx.device_label);
 
     conn.execute(
         "INSERT INTO operator_sessions (
@@ -746,13 +822,20 @@ fn mint_session(
         ],
     )?;
 
-    if new_dev {
+    // Review #38 I4: Push on EVERY token-based session start (regardless of UA/label match),
+    // while keeping passkey logins quiet for already-registered credentials (register/remove push explicitly).
+    if via == "token" {
+        let ts_suffix = ctx
+            .tailscale_login
+            .as_deref()
+            .map(|l| format!(" ({l})"))
+            .unwrap_or_default();
         maybe_push_security_alert(
             ws,
             conn,
-            "PeerSwarm: New device signed in",
-            &format!("{} signed in via {}.", ctx.device_label, via),
-            "peerswarm-auth-new-device",
+            "PeerSwarm: Token sign-in",
+            &format!("{} signed in with operator token{ts_suffix}.", ctx.device_label),
+            &format!("peerswarm-auth-token-{}", id),
         );
     }
 
@@ -809,6 +892,59 @@ fn load_active_session_by_hash(
     .map_err(Into::into)
 }
 
+/// Fast check for active long-lived SSE streams (`Review #38 I2`): returns true only while the
+/// session row remains unrevoked AND still bound to the current operator token hash.
+pub fn is_session_hash_active(conn: &Connection, keys: &OperatorKeys, token_hash: &str) -> bool {
+    let cur_op_hash = sha256_hex(keys.operator_token.as_bytes());
+    let row: Option<String> = conn
+        .query_row(
+            "SELECT COALESCE(op_token_hash, '') FROM operator_sessions WHERE token_hash = ?1 AND revoked_at IS NULL",
+            params![token_hash],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    match row {
+        Some(stored_op_hash) => {
+            stored_op_hash.is_empty() || ct_eq(stored_op_hash.as_bytes(), cur_op_hash.as_bytes())
+        }
+        None => false,
+    }
+}
+
+fn revoke_stale_sessions_for_token(
+    conn: &Connection,
+    current_op_hash: &str,
+    reason: &str,
+    ctx: Option<&RequestOriginContext>,
+) -> Result<usize> {
+    let now = now_iso();
+    // Review #38 N2: revoke ONLY sessions bound to an older/missing operator token hash,
+    // preserving sessions created after an out-of-band rotation.
+    let changed = conn.execute(
+        "UPDATE operator_sessions
+         SET revoked_at = ?1
+         WHERE revoked_at IS NULL
+           AND (op_token_hash IS NULL OR op_token_hash = '' OR op_token_hash != ?2)",
+        params![now, current_op_hash],
+    )?;
+    if changed > 0 {
+        let mut extra = serde_json::Map::new();
+        extra.insert("reason".into(), serde_json::Value::String(reason.to_string()));
+        extra.insert("sessions_revoked".into(), serde_json::Value::Number(changed.into()));
+        let _ = record_event(
+            conn,
+            "auth.logout",
+            Some("operator"),
+            None,
+            &format!("Revoked {changed} stale operator session(s) ({reason})"),
+            Some(&audit_details(ctx, extra)),
+        );
+    }
+    Ok(changed)
+}
+
 /// Inspect credentials (`X-Operator-Token` and/or session cookie), enforcing constant-time checks,
 /// operator-token rotation revocation, and sliding >1-day cookie renewal (§8.3, §8.5).
 pub fn authenticate_request(
@@ -828,6 +964,7 @@ pub fn authenticate_request(
     };
 
     let mut session = None;
+    let mut session_token_hash = None;
     let mut renew_set_cookie = None;
     if let Some(raw_cookie) = extract_session_cookie(cookie_hdr, ctx.cookie_mode) {
         let computed_hash = sha256_hex(raw_cookie.as_bytes());
@@ -839,8 +976,13 @@ pub fn authenticate_request(
                 if !stored_op_hash.is_empty()
                     && !ct_eq(stored_op_hash.as_bytes(), cur_op_hash.as_bytes())
                 {
-                    // Operator token was rotated (even out-of-band): revoke all stale sessions!
-                    let _ = revoke_all_sessions(conn, "token rotated", Some(ctx));
+                    // Operator token was rotated (even out-of-band): revoke ONLY stale sessions (N2)!
+                    let _ = revoke_stale_sessions_for_token(
+                        conn,
+                        &cur_op_hash,
+                        "token rotated",
+                        Some(ctx),
+                    );
                 } else {
                     let now_dt = Utc::now();
                     let now_str = now_iso();
@@ -874,6 +1016,7 @@ pub fn authenticate_request(
                         rec.last_used_at = now_str;
                     }
                     session = Some(rec);
+                    session_token_hash = Some(computed_hash);
                 }
             }
         }
@@ -882,6 +1025,7 @@ pub fn authenticate_request(
     Ok(CallerAuth {
         token_valid,
         session,
+        session_token_hash,
         renew_set_cookie,
     })
 }
@@ -952,14 +1096,16 @@ pub fn start_token_session(
     operator_token_hdr: &str,
     body: &serde_json::Value,
 ) -> std::result::Result<(serde_json::Value, String), AuthError> {
-    // 1. Check 10-wrong-tokens-in-5-min lock (scoped to POST /api/operator/session only!)
+    // 1. Check per-client 10-wrong-tokens-in-5-min lock (scoped to POST /api/operator/session only, Review #38 I1!)
+    let client_key = ctx.client_rate_key();
     let locked_secs = with_runtime_state(ws, |st| {
         let now = Instant::now();
-        if let Some(until) = st.token_locked_until {
+        let b = st.client_bucket_mut(&client_key, now);
+        if let Some(until) = b.token_locked_until {
             if until > now {
                 return Some((until - now).as_secs().max(1));
             }
-            st.token_locked_until = None;
+            b.token_locked_until = None;
         }
         None
     });
@@ -985,17 +1131,18 @@ pub fn start_token_session(
         let tripped = with_runtime_state(ws, |st| {
             let now = Instant::now();
             let cutoff = now - Duration::from_secs(TOKEN_SESSION_WINDOW_SECS);
-            while st
+            let b = st.client_bucket_mut(&client_key, now);
+            while b
                 .token_session_failures
                 .front()
                 .map(|&t| t < cutoff)
                 .unwrap_or(false)
             {
-                st.token_session_failures.pop_front();
+                b.token_session_failures.pop_front();
             }
-            st.token_session_failures.push_back(now);
-            if st.token_session_failures.len() >= TOKEN_SESSION_MAX_FAILURES {
-                st.token_locked_until = Some(now + Duration::from_secs(TOKEN_SESSION_WINDOW_SECS));
+            b.token_session_failures.push_back(now);
+            if b.token_session_failures.len() >= TOKEN_SESSION_MAX_FAILURES {
+                b.token_locked_until = Some(now + Duration::from_secs(TOKEN_SESSION_WINDOW_SECS));
                 true
             } else {
                 false
@@ -1023,10 +1170,12 @@ pub fn start_token_session(
         ));
     }
 
-    // Clear failure streak on valid token
+    // Clear this client's failure streak on valid token
     with_runtime_state(ws, |st| {
-        st.token_session_failures.clear();
-        st.token_locked_until = None;
+        let now = Instant::now();
+        let b = st.client_bucket_mut(&client_key, now);
+        b.token_session_failures.clear();
+        b.token_locked_until = None;
     });
 
     let label = sanitize_label(body.get("label").and_then(|v| v.as_str()), &ctx.user_agent);
@@ -1091,19 +1240,23 @@ fn issue_challenge(
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     with_runtime_state(ws, |st| {
         let now = Instant::now();
+        // Separate challenge stores for register vs login (Review #38 N3).
+        let queue = match purpose {
+            ChallengePurpose::Register => &mut st.register_challenges,
+            ChallengePurpose::Login => &mut st.login_challenges,
+        };
         // Prune expired first
-        while st
-            .challenges
+        while queue
             .front()
             .map(|c| now.duration_since(c.created_at) >= Duration::from_secs(CHALLENGE_TTL_SECS))
             .unwrap_or(false)
         {
-            st.challenges.pop_front();
+            queue.pop_front();
         }
-        while st.challenges.len() >= MAX_CHALLENGES {
-            st.challenges.pop_front();
+        while queue.len() >= MAX_CHALLENGES {
+            queue.pop_front();
         }
-        st.challenges.push_back(PendingChallenge {
+        queue.push_back(PendingChallenge {
             id: challenge_id.clone(),
             challenge_b64: challenge_b64.clone(),
             purpose,
@@ -1121,8 +1274,12 @@ fn consume_challenge(
     expected_purpose: ChallengePurpose,
 ) -> std::result::Result<PendingChallenge, AuthError> {
     let found = with_runtime_state(ws, |st| {
-        let pos = st.challenges.iter().position(|c| c.id == challenge_id)?;
-        st.challenges.remove(pos)
+        let queue = match expected_purpose {
+            ChallengePurpose::Register => &mut st.register_challenges,
+            ChallengePurpose::Login => &mut st.login_challenges,
+        };
+        let pos = queue.iter().position(|c| c.id == challenge_id)?;
+        queue.remove(pos)
     });
     let Some(ch) = found else {
         return Err(AuthError::new(
@@ -1232,33 +1389,37 @@ fn cbor_read_arg(data: &[u8], pos: &mut usize, ai: u8) -> Result<u64> {
     if ai < 24 {
         Ok(ai as u64)
     } else if ai == 24 {
-        if *pos + 1 > data.len() {
+        let end = pos.checked_add(1).context("cbor offset overflow")?;
+        if end > data.len() {
             bail!("cbor truncated u8");
         }
         let v = data[*pos] as u64;
-        *pos += 1;
+        *pos = end;
         Ok(v)
     } else if ai == 25 {
-        if *pos + 2 > data.len() {
+        let end = pos.checked_add(2).context("cbor offset overflow")?;
+        if end > data.len() {
             bail!("cbor truncated u16");
         }
         let v = u16::from_be_bytes([data[*pos], data[*pos + 1]]) as u64;
-        *pos += 2;
+        *pos = end;
         Ok(v)
     } else if ai == 26 {
-        if *pos + 4 > data.len() {
+        let end = pos.checked_add(4).context("cbor offset overflow")?;
+        if end > data.len() {
             bail!("cbor truncated u32");
         }
         let v = u32::from_be_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]) as u64;
-        *pos += 4;
+        *pos = end;
         Ok(v)
     } else if ai == 27 {
-        if *pos + 8 > data.len() {
+        let end = pos.checked_add(8).context("cbor offset overflow")?;
+        if end > data.len() {
             bail!("cbor truncated u64");
         }
         let mut b = [0u8; 8];
-        b.copy_from_slice(&data[*pos..*pos + 8]);
-        *pos += 8;
+        b.copy_from_slice(&data[*pos..end]);
+        *pos = end;
         Ok(u64::from_be_bytes(b))
     } else {
         bail!("unsupported cbor additional info {ai}");
@@ -1270,7 +1431,7 @@ fn cbor_parse(data: &[u8], pos: &mut usize, depth: usize) -> Result<CborVal> {
         bail!("cbor invalid or too deep");
     }
     let head = data[*pos];
-    *pos += 1;
+    *pos = pos.checked_add(1).context("cbor offset overflow")?;
     let major = head >> 5;
     let ai = head & 0x1f;
     match major {
@@ -1280,38 +1441,54 @@ fn cbor_parse(data: &[u8], pos: &mut usize, depth: usize) -> Result<CborVal> {
         }
         1 => {
             let v = cbor_read_arg(data, pos, ai)?;
-            let neg = -1i64 - i64::try_from(v).context("cbor nint overflow")?;
+            let iv = i64::try_from(v).context("cbor nint overflow")?;
+            let neg = (-1i64).checked_sub(iv).context("cbor nint underflow")?;
             Ok(CborVal::Int(neg))
         }
         2 => {
-            let len = cbor_read_arg(data, pos, ai)? as usize;
-            if *pos + len > data.len() {
+            // Checked arithmetic so crafted 2^64 bstr lengths return Err instead of panicking (Review #38 N1).
+            let raw_len = cbor_read_arg(data, pos, ai)?;
+            let len = usize::try_from(raw_len).context("cbor bstr length overflow")?;
+            let end = pos.checked_add(len).context("cbor bstr length overflow")?;
+            if end > data.len() {
                 bail!("cbor bstr truncated");
             }
-            let out = data[*pos..*pos + len].to_vec();
-            *pos += len;
+            let out = data[*pos..end].to_vec();
+            *pos = end;
             Ok(CborVal::Bytes(out))
         }
         3 => {
-            let len = cbor_read_arg(data, pos, ai)? as usize;
-            if *pos + len > data.len() {
+            let raw_len = cbor_read_arg(data, pos, ai)?;
+            let len = usize::try_from(raw_len).context("cbor tstr length overflow")?;
+            let end = pos.checked_add(len).context("cbor tstr length overflow")?;
+            if end > data.len() {
                 bail!("cbor tstr truncated");
             }
-            let s = std::str::from_utf8(&data[*pos..*pos + len])
+            let s = std::str::from_utf8(&data[*pos..end])
                 .context("cbor tstr utf8")?
                 .to_string();
-            *pos += len;
+            *pos = end;
             Ok(CborVal::Text(s))
         }
         4 => {
-            let len = cbor_read_arg(data, pos, ai)? as usize;
+            let raw_len = cbor_read_arg(data, pos, ai)?;
+            let len = usize::try_from(raw_len).context("cbor array length overflow")?;
+            let remaining = data.len().saturating_sub(*pos);
+            if len > remaining {
+                bail!("cbor array truncated");
+            }
             for _ in 0..len {
                 let _ = cbor_parse(data, pos, depth + 1)?;
             }
             Ok(CborVal::Other)
         }
         5 => {
-            let len = cbor_read_arg(data, pos, ai)? as usize;
+            let raw_len = cbor_read_arg(data, pos, ai)?;
+            let len = usize::try_from(raw_len).context("cbor map length overflow")?;
+            let remaining = data.len().saturating_sub(*pos);
+            if len > remaining / 2 {
+                bail!("cbor map truncated");
+            }
             let mut pairs = Vec::with_capacity(len.min(64));
             for _ in 0..len {
                 let k = cbor_parse(data, pos, depth + 1)?;
@@ -1383,13 +1560,6 @@ fn parse_cose_es256_key(cose_bytes: &[u8]) -> Result<PublicKey> {
     sec1.extend_from_slice(&x);
     sec1.extend_from_slice(&y);
     PublicKey::from_sec1_bytes(&sec1).context("invalid P-256 point in COSE key")
-}
-
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// `POST /api/auth/passkey/register/verify` (authorized, §8.6–§8.7).
@@ -1522,35 +1692,25 @@ pub fn passkey_register_verify(
         }
     }
 
-    // 4. Extract & verify P-256 ES256 public key (SPKI verified against attested X/Y, or COSE fallback)
-    let pub_key = if let Some(spki_b64) = resp.get("publicKey").and_then(|v| v.as_str()) {
+    // 4. Construct P-256 ES256 public key directly from parsed attested COSE key (x, y) (Review #38 N5).
+    // If client also supplies convenience `response.publicKey` SPKI, cross-check exact point equality.
+    let pub_key = parse_cose_es256_key(attested_key_slice).map_err(|_| {
+        AuthError::new(401, "verification_failed", "Passkey verification failed.")
+    })?;
+    if let Some(spki_b64) = resp.get("publicKey").and_then(|v| v.as_str()) {
         let spki_bytes = decode_b64url(spki_b64)
             .map_err(|_| AuthError::new(400, "bad_request", "invalid response.publicKey"))?;
-        let pk = PublicKey::from_public_key_der(&spki_bytes).map_err(|_| {
+        let client_pk = PublicKey::from_public_key_der(&spki_bytes).map_err(|_| {
             AuthError::new(401, "verification_failed", "Passkey verification failed.")
         })?;
-        let pt = pk.to_encoded_point(false);
-        let x = pt.x().ok_or_else(|| {
-            AuthError::new(401, "verification_failed", "Passkey verification failed.")
-        })?;
-        let y = pt.y().ok_or_else(|| {
-            AuthError::new(401, "verification_failed", "Passkey verification failed.")
-        })?;
-        if !contains_subslice(attested_key_slice, &x[..])
-            || !contains_subslice(attested_key_slice, &y[..])
-        {
+        if client_pk.to_encoded_point(false).as_bytes() != pub_key.to_encoded_point(false).as_bytes() {
             return Err(AuthError::new(
                 401,
                 "verification_failed",
                 "Passkey verification failed.",
             ));
         }
-        pk
-    } else {
-        parse_cose_es256_key(attested_key_slice).map_err(|_| {
-            AuthError::new(401, "verification_failed", "Passkey verification failed.")
-        })?
-    };
+    }
 
     let sec1_b64 = URL_SAFE_NO_PAD.encode(pub_key.to_encoded_point(false).as_bytes());
     let spki_b64 = pub_key
@@ -1673,32 +1833,35 @@ pub fn passkey_register_verify(
     Ok((payload, set_cookie))
 }
 
-/// `POST /api/auth/passkey/login/options` (open, rate-limited 20/min, §8.6–§8.7).
+/// `POST /api/auth/passkey/login/options` (open, rate-limited 20/min per client, §8.6–§8.7, Review #38 I1).
 pub fn passkey_login_options(
     ws: &Workspace,
     conn: &Connection,
+    ctx: &RequestOriginContext,
 ) -> std::result::Result<serde_json::Value, AuthError> {
     let po = require_public_origin(ws)?;
 
-    // Rate limit: 20/min
+    // Rate limit: 20/min per client (peer_ip + Tailscale-User-Login when present)
+    let client_key = ctx.client_rate_key();
     let rate_limited_secs = with_runtime_state(ws, |st| {
         let now = Instant::now();
         let cutoff = now - Duration::from_secs(LOGIN_OPTIONS_WINDOW_SECS);
-        while st
+        let b = st.client_bucket_mut(&client_key, now);
+        while b
             .login_options_hits
             .front()
             .map(|&t| t < cutoff)
             .unwrap_or(false)
         {
-            st.login_options_hits.pop_front();
+            b.login_options_hits.pop_front();
         }
-        if st.login_options_hits.len() >= LOGIN_OPTIONS_MAX {
-            let oldest = st.login_options_hits.front().copied().unwrap_or(now);
+        if b.login_options_hits.len() >= LOGIN_OPTIONS_MAX {
+            let oldest = b.login_options_hits.front().copied().unwrap_or(now);
             let wait = Duration::from_secs(LOGIN_OPTIONS_WINDOW_SECS)
                 .saturating_sub(now.duration_since(oldest));
             return Some(wait.as_secs().max(1));
         }
-        st.login_options_hits.push_back(now);
+        b.login_options_hits.push_back(now);
         None
     });
     if let Some(secs) = rate_limited_secs {
@@ -1755,21 +1918,23 @@ fn record_passkey_login_failure(
         Some(&audit_details(Some(ctx), extra)),
     );
 
+    let client_key = ctx.client_rate_key();
     let tripped = with_runtime_state(ws, |st| {
         let now = Instant::now();
         let cutoff = now - Duration::from_secs(LOGIN_VERIFY_WINDOW_SECS);
-        while st
+        let b = st.client_bucket_mut(&client_key, now);
+        while b
             .login_verify_failures
             .front()
             .map(|&t| t < cutoff)
             .unwrap_or(false)
         {
-            st.login_verify_failures.pop_front();
+            b.login_verify_failures.pop_front();
         }
-        st.login_verify_failures.push_back(now);
-        if st.login_verify_failures.len() >= LOGIN_VERIFY_MAX_FAILURES {
-            st.login_locked_until = Some(now + Duration::from_secs(LOGIN_VERIFY_WINDOW_SECS));
-            Some(st.login_verify_failures.len())
+        b.login_verify_failures.push_back(now);
+        if b.login_verify_failures.len() >= LOGIN_VERIFY_MAX_FAILURES {
+            b.login_locked_until = Some(now + Duration::from_secs(LOGIN_VERIFY_WINDOW_SECS));
+            Some(b.login_verify_failures.len())
         } else {
             None
         }
@@ -1795,7 +1960,7 @@ fn record_passkey_login_failure(
     AuthError::new(401, "verification_failed", "Passkey verification failed.")
 }
 
-/// `POST /api/auth/passkey/login/verify` (open, 5 failures in 5m -> 5m lock, §8.6–§8.7).
+/// `POST /api/auth/passkey/login/verify` (open, 5 failures in 5m -> 5m per-client lock, §8.6–§8.7, Review #38 I1).
 pub fn passkey_login_verify(
     ws: &Workspace,
     conn: &Connection,
@@ -1805,14 +1970,16 @@ pub fn passkey_login_verify(
 ) -> std::result::Result<(serde_json::Value, String), AuthError> {
     let po = require_public_origin(ws)?;
 
-    // Check 5/5m lock first
+    // Check per-client 5/5m lock first
+    let client_key = ctx.client_rate_key();
     let locked_secs = with_runtime_state(ws, |st| {
         let now = Instant::now();
-        if let Some(until) = st.login_locked_until {
+        let b = st.client_bucket_mut(&client_key, now);
+        if let Some(until) = b.login_locked_until {
             if until > now {
                 return Some((until - now).as_secs().max(1));
             }
-            st.login_locked_until = None;
+            b.login_locked_until = None;
         }
         None
     });
@@ -1942,15 +2109,19 @@ pub fn passkey_login_verify(
         return Err(record_passkey_login_failure(ws, conn, ctx, "signature"));
     }
 
-    // 6. Sign counter check (§8.6): synced passkeys report 0 forever; reject non-increasing >0 counters
-    if stored_sign_count > 0 && new_sign_count > 0 && new_sign_count <= stored_sign_count {
+    // 6. Sign counter check (§8.6, Review #38 N4):
+    // Accept 0 ONLY when both stored and new are 0 (synced passkeys). Once stored > 0, require
+    // strictly increasing counters (rejecting e.g. 5 -> 5, 5 -> 4, and 5 -> 0!).
+    if stored_sign_count > 0 && new_sign_count <= stored_sign_count {
         return Err(record_passkey_login_failure(ws, conn, ctx, "counter"));
     }
 
-    // Clear login failure streak on verified login
+    // Clear this client's login failure streak on verified login
     with_runtime_state(ws, |st| {
-        st.login_verify_failures.clear();
-        st.login_locked_until = None;
+        let now = Instant::now();
+        let b = st.client_bucket_mut(&client_key, now);
+        b.login_verify_failures.clear();
+        b.login_locked_until = None;
     });
 
     let now = now_iso();
@@ -2358,5 +2529,32 @@ mod tests {
         let parsed_sig = Signature::from_der(der.as_bytes()).unwrap();
         let parsed_vk = VerifyingKey::from_sec1_bytes(parsed.to_encoded_point(false).as_bytes()).unwrap();
         assert!(parsed_vk.verify(msg, &parsed_sig).is_ok());
+    }
+
+    #[test]
+    fn test_cbor_overflow_returns_err_without_panicking() {
+        // Crafted 2^64-1 byte string length (0x5b ffffffffffffffff) must return Err, never panic (Review #38 N1)
+        let crafted_bstr = [0x5bu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+        let mut pos = 0usize;
+        assert!(cbor_parse(&crafted_bstr, &mut pos, 0).is_err());
+        assert!(extract_auth_data_from_attestation(&crafted_bstr).is_err());
+        assert!(parse_cose_es256_key(&crafted_bstr).is_err());
+
+        // Crafted 2^64-1 text string, array, map, and nint overflow
+        let crafted_tstr = [0x7bu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let mut pos2 = 0usize;
+        assert!(cbor_parse(&crafted_tstr, &mut pos2, 0).is_err());
+
+        let crafted_arr = [0x9bu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let mut pos3 = 0usize;
+        assert!(cbor_parse(&crafted_arr, &mut pos3, 0).is_err());
+
+        let crafted_map = [0xbbu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let mut pos4 = 0usize;
+        assert!(cbor_parse(&crafted_map, &mut pos4, 0).is_err());
+
+        let crafted_nint = [0x3bu8, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let mut pos5 = 0usize;
+        assert!(cbor_parse(&crafted_nint, &mut pos5, 0).is_err());
     }
 }

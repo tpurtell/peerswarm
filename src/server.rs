@@ -486,9 +486,15 @@ fn handle_connection(
         );
     }
 
+    let peer_ip = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+
     // §8.4: Enforce Host, Origin, and Sec-Fetch-Site checks before routing (403 foreign_origin)
     let origin_ctx = match auth::validate_request_origin(
         &ws,
+        &peer_ip,
         &host_hdr,
         &origin_hdr,
         &sec_fetch_site_hdr,
@@ -726,7 +732,7 @@ fn handle_connection(
                 );
             }
             "/api/auth/passkey/login/options" => {
-                return match auth::passkey_login_options(&ws, &conn) {
+                return match auth::passkey_login_options(&ws, &conn, &origin_ctx) {
                     Ok(resp) => {
                         let body = resp.to_string();
                         write_response_with_opt_cookie(
@@ -996,6 +1002,11 @@ fn handle_connection(
         );
     }
 
+    let sse_session_hash = if caller.token_valid == Some(true) {
+        None
+    } else {
+        caller.session_token_hash.clone()
+    };
     drop(conn);
 
     // Dynamic session reader routes: /api/session/<peer>, /api/session/<peer>/event, /api/session/<peer>/stream
@@ -1008,6 +1019,7 @@ fn handle_connection(
             query,
             accept_gzip,
             renew_cookie.as_deref(),
+            sse_session_hash.as_deref(),
         );
     }
 
@@ -1382,12 +1394,14 @@ fn handle_connection(
                 slim,
                 include_series,
                 renew_cookie.as_deref(),
+                sse_session_hash.as_deref(),
             )
         }
         _ => write_response(&mut stream, 404, "Not Found", "text/plain", b"Not Found"),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_session_route(
     stream: &mut TcpStream,
     ws: &Workspace,
@@ -1396,6 +1410,7 @@ fn handle_session_route(
     query: Option<&str>,
     accept_gzip: bool,
     renew_cookie: Option<&str>,
+    session_hash: Option<&str>,
 ) -> Result<()> {
     let trimmed = rest.trim_matches('/');
     let mut segs = trimmed.split('/');
@@ -1489,12 +1504,36 @@ fn handle_session_route(
         }
         Some("stream") => {
             let after = parse_query_param(query, "after");
-            handle_session_sse_stream(stream, ws, stop, peer, after.as_deref(), renew_cookie)
+            handle_session_sse_stream(
+                stream,
+                ws,
+                stop,
+                peer,
+                after.as_deref(),
+                renew_cookie,
+                session_hash,
+            )
         }
         Some(_) => write_json_error(stream, 404, "unknown session endpoint"),
     }
 }
 
+/// Review #38 I2: Re-check session cookie validity for open SSE streams (fail closed if revoked,
+/// rotated, or unreadable). Streams authenticated via `X-Operator-Token` pass `None`.
+fn sse_session_still_active(ws: &Workspace, session_hash: Option<&str>) -> bool {
+    let Some(sh) = session_hash else {
+        return true;
+    };
+    let Ok(keys) = push::ensure_operator_keys(ws) else {
+        return false;
+    };
+    let Ok(conn) = db::open_workspace_db(ws) else {
+        return false;
+    };
+    auth::is_session_hash_active(&conn, &keys, sh)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_session_sse_stream(
     stream: &mut TcpStream,
     ws: &Workspace,
@@ -1502,6 +1541,7 @@ fn handle_session_sse_stream(
     peer: &str,
     after: Option<&str>,
     renew_cookie: Option<&str>,
+    session_hash: Option<&str>,
 ) -> Result<()> {
     let home = sessions::resolve_session_home();
     let mut last_rowid = {
@@ -1546,6 +1586,9 @@ fn handle_session_sse_stream(
 
     let mut ticks = 0u64;
     while !stop.load(Ordering::Relaxed) {
+        if !sse_session_still_active(ws, session_hash) {
+            break;
+        }
         let mut emitted = false;
         if let Ok(mut sconn) = sessions::open_sessions_db(ws) {
             let state_conn = db::open_workspace_db(ws).ok();
@@ -1560,6 +1603,9 @@ fn handle_session_sse_stream(
             );
             if let Ok(events) = sessions::query_events_after_rowid(&sconn, peer, last_rowid, 100) {
                 for (rowid, ev) in events {
+                    if !sse_session_still_active(ws, session_hash) {
+                        return Ok(());
+                    }
                     last_rowid = rowid;
                     if let Ok(json) = serde_json::to_string(&ev) {
                         let frame = format!("event: session\ndata: {json}\n\n");
@@ -1572,6 +1618,9 @@ fn handle_session_sse_stream(
             }
         }
         if !emitted && ticks % 6 == 0 {
+            if !sse_session_still_active(ws, session_hash) {
+                break;
+            }
             if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
                 break;
             }
@@ -1582,6 +1631,7 @@ fn handle_session_sse_stream(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_sse_stream(
     stream: &mut TcpStream,
     ws: &Workspace,
@@ -1590,6 +1640,7 @@ fn handle_sse_stream(
     slim: bool,
     include_series: bool,
     renew_cookie: Option<&str>,
+    session_hash: Option<&str>,
 ) -> Result<()> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let cookie_line = renew_cookie
@@ -1617,6 +1668,9 @@ fn handle_sse_stream(
     let mut ticks = 0u64;
 
     while !stop.load(Ordering::Relaxed) {
+        if !sse_session_still_active(ws, session_hash) {
+            break;
+        }
         let mut chat_changed = false;
         if let Ok(conn) = db::open_workspace_db(ws) {
             if let Ok(mut stmt) = conn.prepare(
@@ -1645,6 +1699,9 @@ fn handle_sse_stream(
                     ))
                 }) {
                     for r in rows.flatten() {
+                        if !sse_session_still_active(ws, session_hash) {
+                            return Ok(());
+                        }
                         let (id, from, to, kind, priority, subject, body, item_id, artifact_path, created_at, read_at, delivered_at, reply_to) = r;
                         last_chat_msg_id = last_chat_msg_id.max(id);
                         chat_changed = true;
@@ -1679,6 +1736,9 @@ fn handle_sse_stream(
 
         let cur_ver = version.load(Ordering::Relaxed);
         if cur_ver != last_ver || chat_changed || ticks == 0 {
+            if !sse_session_still_active(ws, session_hash) {
+                break;
+            }
             last_ver = cur_ver;
             if let Ok(snap) = build_snapshot_json_opts(ws, slim, include_series) {
                 let frame = format!("event: snapshot\ndata: {snap}\n\n");
@@ -1689,6 +1749,9 @@ fn handle_sse_stream(
             if let Ok(panes) = build_panes_json(ws) {
                 let h = hash_str(&panes);
                 if h != last_pane_hash {
+                    if !sse_session_still_active(ws, session_hash) {
+                        break;
+                    }
                     last_pane_hash = h;
                     let frame = format!("event: panes\ndata: {panes}\n\n");
                     if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
@@ -1697,6 +1760,9 @@ fn handle_sse_stream(
                 }
             }
         } else if ticks % 5 == 0 {
+            if !sse_session_still_active(ws, session_hash) {
+                break;
+            }
             if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
                 break;
             }
