@@ -364,7 +364,14 @@ pub fn launch_peers(
         let peer = &ws.config.peers[&plan.peer_id];
         let active_acc = peer.find_account(&plan.account_id);
         let (sess_name, win_name) = ws.tmux_session_for(&plan.peer_id);
-        let shell_cmd = render_shell_command(ws, &plan.peer_id, peer, active_acc.as_ref(), &plan.argv);
+        let shell_cmd = render_shell_command(
+            ws,
+            &plan.peer_id,
+            peer,
+            active_acc.as_ref(),
+            &plan.worktree,
+            &plan.argv,
+        );
 
         let session_exists = tmux_cmd(&["has-session", "-t", &sess_name])
             .map(|o| o.status.success())
@@ -723,7 +730,14 @@ pub fn restart_peers(
         let active_acc_id = crate::accounts::active_account_id(conn, &peer_id)?;
         let active_acc = peer_cfg.find_account(&active_acc_id);
         let plan = build_launch_plan(ws, &peer_id, peer_cfg, active_acc.as_ref(), &mut sessions, fresh);
-        let shell_cmd = render_shell_command(ws, &peer_id, peer_cfg, active_acc.as_ref(), &plan.argv);
+        let shell_cmd = render_shell_command(
+            ws,
+            &peer_id,
+            peer_cfg,
+            active_acc.as_ref(),
+            &plan.worktree,
+            &plan.argv,
+        );
 
         spawn_or_respawn_peer(ws, &plan, &shell_cmd)?;
 
@@ -967,7 +981,14 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
         let active_acc_id = crate::accounts::active_account_id(conn, peer_id)?;
         let active_acc = peer_cfg.find_account(&active_acc_id);
         let plan = build_launch_plan(ws, peer_id, peer_cfg, active_acc.as_ref(), &mut sessions, false);
-        let shell_cmd = render_shell_command(ws, peer_id, peer_cfg, active_acc.as_ref(), &plan.argv);
+        let shell_cmd = render_shell_command(
+            ws,
+            peer_id,
+            peer_cfg,
+            active_acc.as_ref(),
+            &plan.worktree,
+            &plan.argv,
+        );
 
         if spawn_or_respawn_peer(ws, &plan, &shell_cmd).is_err() {
             continue;
@@ -1078,7 +1099,14 @@ pub fn relaunch_peer_with_active_account(
     let active_acc_id = crate::accounts::active_account_id(conn, peer_id)?;
     let active_acc = peer.find_account(&active_acc_id);
     let plan = build_launch_plan(ws, peer_id, peer, active_acc.as_ref(), &mut sessions, false);
-    let shell_cmd = render_shell_command(ws, peer_id, peer, active_acc.as_ref(), &plan.argv);
+    let shell_cmd = render_shell_command(
+        ws,
+        peer_id,
+        peer,
+        active_acc.as_ref(),
+        &plan.worktree,
+        &plan.argv,
+    );
 
     let out = tmux_cmd(&[
         "respawn-pane",
@@ -1978,6 +2006,7 @@ fn render_shell_command(
     peer_id: &str,
     peer: &PeerConfig,
     account: Option<&AccountConfig>,
+    worktree: &str,
     argv: &[String],
 ) -> String {
     let mut parts = Vec::new();
@@ -2029,7 +2058,12 @@ fn render_shell_command(
         .map(|a| shell_quote(a))
         .collect::<Vec<_>>()
         .join(" ");
-    parts.push(format!("exec {cmd_str}"));
+    let trimmed_wt = worktree.trim();
+    if trimmed_wt.is_empty() {
+        parts.push(format!("exec {cmd_str}"));
+    } else {
+        parts.push(format!("cd {} && exec {cmd_str}", shell_quote(trimmed_wt)));
+    }
     let inner = parts.join("; ");
     format!("bash -lc {}", shell_quote(&inner))
 }

@@ -2602,7 +2602,29 @@ pub fn read_external_host_telemetry(ws: &Workspace) -> Vec<ExternalHostTelemetry
         }
     }
 
+    for entry in map.values_mut() {
+        let primary = ws
+            .config
+            .telemetry
+            .primary_disk_paths
+            .get(&entry.host)
+            .map(String::as_str);
+        sort_host_disks(&mut entry.disks, primary);
+    }
+
     map.into_values().collect()
+}
+
+pub(crate) fn sort_host_disks(disks: &mut [ExternalHostDisk], primary_path: Option<&str>) {
+    let want = primary_path.map(str::trim).filter(|s| !s.is_empty());
+    disks.sort_by(|a, b| {
+        let a_pri = want.map(|w| a.path == w).unwrap_or(false);
+        let b_pri = want.map(|w| b.path == w).unwrap_or(false);
+        b_pri
+            .cmp(&a_pri)
+            .then_with(|| b.total_gib.total_cmp(&a.total_gib))
+            .then_with(|| a.path.cmp(&b.path))
+    });
 }
 
 /// Zero-token GPU-idle watchdog: alerts `master` once per cooldown window when primary compute
@@ -4503,5 +4525,70 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_primary_disk_paths_and_largest_total_sorting() {
+        // 1. Configured primary path wins even if another mount has larger total_gib
+        let mut raptor_disks = vec![
+            ExternalHostDisk {
+                path: "/".into(),
+                available_gib: 500.0,
+                total_gib: 1000.0,
+            },
+            ExternalHostDisk {
+                path: "/mnt/fast8t".into(),
+                available_gib: 3200.0,
+                total_gib: 7400.0,
+            },
+            ExternalHostDisk {
+                path: "/mnt/huge".into(),
+                available_gib: 9000.0,
+                total_gib: 16000.0,
+            },
+        ];
+        sort_host_disks(&mut raptor_disks, Some("/mnt/fast8t"));
+        assert_eq!(raptor_disks[0].path, "/mnt/fast8t");
+        assert_eq!(raptor_disks[1].path, "/mnt/huge");
+        assert_eq!(raptor_disks[2].path, "/");
+
+        // 2. Configured maxq -> /data wins over WSL stub /
+        let mut maxq_disks = vec![
+            ExternalHostDisk {
+                path: "/".into(),
+                available_gib: 30.0,
+                total_gib: 62.0,
+            },
+            ExternalHostDisk {
+                path: "/data".into(),
+                available_gib: 1800.0,
+                total_gib: 3800.0,
+            },
+        ];
+        sort_host_disks(&mut maxq_disks, Some("/data"));
+        assert_eq!(maxq_disks[0].path, "/data");
+
+        // 3. Unconfigured fallback: largest total_gib beats smaller root stub; ties break by path asc
+        let mut fallback_disks = vec![
+            ExternalHostDisk {
+                path: "/".into(),
+                available_gib: 30.0,
+                total_gib: 62.0,
+            },
+            ExternalHostDisk {
+                path: "/zdata".into(),
+                available_gib: 1000.0,
+                total_gib: 3800.0,
+            },
+            ExternalHostDisk {
+                path: "/adata".into(),
+                available_gib: 1200.0,
+                total_gib: 3800.0,
+            },
+        ];
+        sort_host_disks(&mut fallback_disks, None);
+        assert_eq!(fallback_disks[0].path, "/adata");
+        assert_eq!(fallback_disks[1].path, "/zdata");
+        assert_eq!(fallback_disks[2].path, "/");
     }
 }

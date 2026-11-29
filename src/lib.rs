@@ -231,6 +231,10 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
             ws.ensure_coordinator("ask")?;
             unreachable!()
         }
+        Commands::Auth { .. } => {
+            ws.ensure_coordinator("auth")?;
+            unreachable!()
+        }
         Commands::Gc { .. } => {
             ws.ensure_coordinator("gc")?;
             unreachable!()

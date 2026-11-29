@@ -449,6 +449,10 @@ pub struct TelemetryConfig {
     /// Optional host-ID alias map for external telemetry rows (e.g. { local = "raptor", oliver = "maxq" }).
     #[serde(default)]
     pub host_aliases: BTreeMap<String, String>,
+    /// Optional per-host preferred primary mount path for dashboard disk display
+    /// (e.g. { raptor = "/mnt/fast8t", maxq = "/data" }). Fallback orders by largest total_gib descending.
+    #[serde(default)]
+    pub primary_disk_paths: BTreeMap<String, String>,
     /// Primary compute hosts evaluated for GPU utilization & idle alerting (empty = all sampled hosts).
     #[serde(default)]
     pub alert_hosts: Vec<String>,
@@ -469,6 +473,7 @@ impl Default for TelemetryConfig {
         Self {
             external_gpu_db: None,
             host_aliases: BTreeMap::new(),
+            primary_disk_paths: BTreeMap::new(),
             alert_hosts: Vec::new(),
             idle_alert_mins: 0,
             idle_util_threshold_pct: default_idle_util_threshold_pct(),
