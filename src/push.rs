@@ -1,0 +1,448 @@
+use crate::config::Workspace;
+use crate::db::append_swarm_log;
+use crate::models::now_iso;
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes128Gcm, Nonce};
+use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use hkdf::Hkdf;
+use p256::ecdh::EphemeralSecret;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
+use p256::PublicKey;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatorKeys {
+    /// Base64url-encoded 65-byte uncompressed P-256 public key for PushManager.subscribe(applicationServerKey)
+    pub vapid_public_key: String,
+    /// PKCS#8 PEM-encoded P-256 private key for VAPID ES256 JWT signing
+    pub vapid_private_pem: String,
+    /// Bearer token (`X-Operator-Token`) required to authorize operator inbox replies & push subscriptions
+    pub operator_token: String,
+    /// VAPID subject claim (`mailto:...` or `https://...`)
+    #[serde(default = "default_vapid_subject")]
+    pub vapid_subject: String,
+}
+
+fn default_vapid_subject() -> String {
+    "mailto:operator@peerswarm.local".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushSubscription {
+    pub id: i64,
+    pub endpoint: String,
+    pub p256dh: String,
+    pub auth: String,
+    pub user_agent: String,
+    pub created_at: String,
+    pub last_sent_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PushDeliverySummary {
+    pub attempted: usize,
+    pub delivered: usize,
+    pub expired_removed: usize,
+    pub failed: usize,
+}
+
+pub fn operator_keys_path(ws: &Workspace) -> PathBuf {
+    ws.work_dir.join("operator_keys.json")
+}
+
+/// Load or lazily generate VAPID P-256 keys + operator reply token (`0600` permissions).
+pub fn ensure_operator_keys(ws: &Workspace) -> Result<OperatorKeys> {
+    let path = operator_keys_path(ws);
+    if path.is_file() {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed reading {}", path.display()))?;
+        if let Ok(keys) = serde_json::from_str::<OperatorKeys>(&raw) {
+            if !keys.vapid_public_key.is_empty()
+                && !keys.vapid_private_pem.is_empty()
+                && !keys.operator_token.is_empty()
+            {
+                return Ok(keys);
+            }
+        }
+    }
+
+    let signing = SigningKey::random(&mut OsRng);
+    let pub_bytes = signing
+        .verifying_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec();
+    let vapid_public_key = URL_SAFE_NO_PAD.encode(&pub_bytes);
+    let vapid_private_pem = signing
+        .to_pkcs8_pem(LineEnding::LF)
+        .context("failed encoding VAPID private key")?
+        .to_string();
+
+    let mut tok_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut tok_bytes);
+    let operator_token: String = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();
+
+    let keys = OperatorKeys {
+        vapid_public_key,
+        vapid_private_pem,
+        operator_token,
+        vapid_subject: default_vapid_subject(),
+    };
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string_pretty(&keys)?;
+    std::fs::write(&path, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(keys)
+}
+
+pub fn save_subscription(
+    conn: &Connection,
+    endpoint: &str,
+    p256dh: &str,
+    auth: &str,
+    user_agent: &str,
+) -> Result<PushSubscription> {
+    let ep = endpoint.trim();
+    if !ep.starts_with("https://") {
+        bail!("push subscription endpoint must use https://");
+    }
+    let p256_bytes = URL_SAFE_NO_PAD
+        .decode(p256dh.trim().trim_end_matches('='))
+        .context("invalid base64url p256dh key")?;
+    if p256_bytes.len() != 65 {
+        bail!("invalid p256dh key length (expected 65 uncompressed bytes, got {})", p256_bytes.len());
+    }
+    let auth_bytes = URL_SAFE_NO_PAD
+        .decode(auth.trim().trim_end_matches('='))
+        .context("invalid base64url auth secret")?;
+    if auth_bytes.len() != 16 {
+        bail!("invalid auth secret length (expected 16 bytes, got {})", auth_bytes.len());
+    }
+
+    let now = now_iso();
+    conn.execute(
+        "INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_agent, created_at, last_error)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+         ON CONFLICT(endpoint) DO UPDATE SET
+           p256dh = excluded.p256dh,
+           auth = excluded.auth,
+           user_agent = excluded.user_agent,
+           last_error = NULL",
+        params![
+            ep,
+            p256dh.trim().trim_end_matches('='),
+            auth.trim().trim_end_matches('='),
+            user_agent.trim(),
+            now
+        ],
+    )?;
+
+    conn.query_row(
+        "SELECT id, endpoint, p256dh, auth, user_agent, created_at, last_sent_at, last_error
+         FROM push_subscriptions WHERE endpoint = ?1",
+        params![ep],
+        |r| {
+            Ok(PushSubscription {
+                id: r.get(0)?,
+                endpoint: r.get(1)?,
+                p256dh: r.get(2)?,
+                auth: r.get(3)?,
+                user_agent: r.get(4)?,
+                created_at: r.get(5)?,
+                last_sent_at: r.get(6)?,
+                last_error: r.get(7)?,
+            })
+        },
+    )
+    .context("failed loading saved push subscription")
+}
+
+pub fn remove_subscription(conn: &Connection, endpoint: &str) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM push_subscriptions WHERE endpoint = ?1",
+        params![endpoint.trim()],
+    )?)
+}
+
+pub fn list_subscriptions(conn: &Connection) -> Result<Vec<PushSubscription>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, endpoint, p256dh, auth, user_agent, created_at, last_sent_at, last_error
+         FROM push_subscriptions ORDER BY id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(PushSubscription {
+            id: r.get(0)?,
+            endpoint: r.get(1)?,
+            p256dh: r.get(2)?,
+            auth: r.get(3)?,
+            user_agent: r.get(4)?,
+            created_at: r.get(5)?,
+            last_sent_at: r.get(6)?,
+            last_error: r.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// RFC 8291 (`aes128gcm`) + RFC 8188 single-record payload encryption compatible with
+/// Apple iOS Safari APNs Web Push (`web.push.apple.com`), FCM, and Mozilla Push.
+pub fn encrypt_web_push_payload(
+    ua_p256dh_b64: &str,
+    auth_secret_b64: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let ua_pub_bytes = URL_SAFE_NO_PAD
+        .decode(ua_p256dh_b64.trim().trim_end_matches('='))
+        .context("decode ua p256dh")?;
+    let ua_pub = PublicKey::from_sec1_bytes(&ua_pub_bytes).context("parse ua P-256 public key")?;
+    let auth_secret = URL_SAFE_NO_PAD
+        .decode(auth_secret_b64.trim().trim_end_matches('='))
+        .context("decode auth secret")?;
+    if auth_secret.len() != 16 {
+        bail!("auth secret must be 16 bytes");
+    }
+
+    let as_secret = EphemeralSecret::random(&mut OsRng);
+    let as_pub_bytes = as_secret
+        .public_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec();
+    let shared = as_secret.diffie_hellman(&ua_pub);
+
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+
+    // Step 1: IKM = HKDF-Expand(HKDF-Extract(auth_secret, ecdh_secret), "WebPush: info\0" || ua_pub || as_pub, 32)
+    let hk_ikm = Hkdf::<Sha256>::new(Some(&auth_secret), shared.raw_secret_bytes());
+    let mut key_info = Vec::with_capacity(14 + ua_pub_bytes.len() + as_pub_bytes.len());
+    key_info.extend_from_slice(b"WebPush: info\0");
+    key_info.extend_from_slice(&ua_pub_bytes);
+    key_info.extend_from_slice(&as_pub_bytes);
+    let mut ikm = [0u8; 32];
+    hk_ikm
+        .expand(&key_info, &mut ikm)
+        .map_err(|_| anyhow::anyhow!("HKDF expand IKM failed"))?;
+
+    // Step 2: CEK (16B) and Nonce (12B) from HKDF(salt, ikm)
+    let hk_rec = Hkdf::<Sha256>::new(Some(&salt), &ikm);
+    let mut cek = [0u8; 16];
+    hk_rec
+        .expand(b"Content-Encoding: aes128gcm\0", &mut cek)
+        .map_err(|_| anyhow::anyhow!("HKDF expand CEK failed"))?;
+    let mut nonce_bytes = [0u8; 12];
+    hk_rec
+        .expand(b"Content-Encoding: nonce\0", &mut nonce_bytes)
+        .map_err(|_| anyhow::anyhow!("HKDF expand nonce failed"))?;
+
+    // Step 3: Record plaintext = payload || 0x02 (RFC 8188 final record delimiter)
+    let mut record = Vec::with_capacity(plaintext.len() + 1);
+    record.extend_from_slice(plaintext);
+    record.push(0x02);
+
+    let cipher = Aes128Gcm::new_from_slice(&cek).context("init AES-128-GCM")?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), record.as_ref())
+        .map_err(|_| anyhow::anyhow!("AES-128-GCM encryption failed"))?;
+
+    // Step 4: RFC 8188 header: salt(16) || rs(4 BE=4096) || idlen(1=65) || as_pub(65) || ciphertext
+    let mut body = Vec::with_capacity(16 + 4 + 1 + as_pub_bytes.len() + ciphertext.len());
+    body.extend_from_slice(&salt);
+    body.extend_from_slice(&4096u32.to_be_bytes());
+    body.push(as_pub_bytes.len() as u8);
+    body.extend_from_slice(&as_pub_bytes);
+    body.extend_from_slice(&ciphertext);
+    Ok(body)
+}
+
+/// Extract origin (`https://host[:port]`) for VAPID `aud` claim.
+pub fn endpoint_audience(endpoint: &str) -> Result<String> {
+    let after_scheme = endpoint
+        .strip_prefix("https://")
+        .ok_or_else(|| anyhow::anyhow!("endpoint must start with https://"))?;
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        bail!("invalid push endpoint authority");
+    }
+    Ok(format!("https://{authority}"))
+}
+
+/// Build RFC 8292 VAPID `Authorization` header (`vapid t=<es256_jwt>, k=<pub>`).
+pub fn build_vapid_auth_header(endpoint: &str, keys: &OperatorKeys) -> Result<String> {
+    let aud = endpoint_audience(endpoint)?;
+    let exp = chrono::Utc::now().timestamp() + 12 * 3600;
+    let header_b64 = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"ES256"}"#);
+    let claims = serde_json::json!({
+        "aud": aud,
+        "exp": exp,
+        "sub": keys.vapid_subject,
+    });
+    let claims_b64 = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
+    let signing_input = format!("{header_b64}.{claims_b64}");
+
+    let signing = SigningKey::from_pkcs8_pem(&keys.vapid_private_pem)
+        .context("failed loading VAPID private key PEM")?;
+    let sig: Signature = signing.sign(signing_input.as_bytes());
+    // IEEE P1363 raw 64-byte (r || s) signature required by RFC 7515 ES256
+    let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+
+    Ok(format!("vapid t={signing_input}.{sig_b64}, k={}", keys.vapid_public_key))
+}
+
+/// Deliver a Web Push JSON notification synchronously to all registered subscriptions.
+pub fn send_push_to_all(
+    ws: &Workspace,
+    conn: &Connection,
+    title: &str,
+    body: &str,
+    url: &str,
+    tag: &str,
+    ask_id: Option<i64>,
+) -> Result<PushDeliverySummary> {
+    let subs = list_subscriptions(conn)?;
+    if subs.is_empty() {
+        return Ok(PushDeliverySummary {
+            attempted: 0,
+            delivered: 0,
+            expired_removed: 0,
+            failed: 0,
+        });
+    }
+    let keys = ensure_operator_keys(ws)?;
+    let payload_json = serde_json::json!({
+        "title": title,
+        "body": body,
+        "url": url,
+        "tag": tag,
+        "ask_id": ask_id,
+    })
+    .to_string();
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(10))
+        .timeout_write(Duration::from_secs(10))
+        .build();
+
+    let mut summary = PushDeliverySummary {
+        attempted: subs.len(),
+        delivered: 0,
+        expired_removed: 0,
+        failed: 0,
+    };
+
+    for sub in subs {
+        let encrypted = match encrypt_web_push_payload(&sub.p256dh, &sub.auth, payload_json.as_bytes()) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = conn.execute(
+                    "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
+                    params![format!("encrypt error: {e}"), sub.id],
+                );
+                summary.failed += 1;
+                continue;
+            }
+        };
+        let auth_hdr = match build_vapid_auth_header(&sub.endpoint, &keys) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = conn.execute(
+                    "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
+                    params![format!("vapid error: {e}"), sub.id],
+                );
+                summary.failed += 1;
+                continue;
+            }
+        };
+
+        let resp = agent
+            .post(&sub.endpoint)
+            .set("Authorization", &auth_hdr)
+            .set("TTL", "86400")
+            .set("Urgency", "high")
+            .set("Content-Encoding", "aes128gcm")
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(&encrypted);
+
+        match resp {
+            Ok(r) if (200..300).contains(&r.status()) => {
+                let _ = conn.execute(
+                    "UPDATE push_subscriptions SET last_sent_at = ?1, last_error = NULL WHERE id = ?2",
+                    params![now_iso(), sub.id],
+                );
+                summary.delivered += 1;
+            }
+            Ok(r) => {
+                let msg = format!("HTTP {}", r.status());
+                let _ = conn.execute(
+                    "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
+                    params![msg, sub.id],
+                );
+                summary.failed += 1;
+            }
+            Err(ureq::Error::Status(code, _)) if code == 404 || code == 410 => {
+                let _ = conn.execute("DELETE FROM push_subscriptions WHERE id = ?1", params![sub.id]);
+                summary.expired_removed += 1;
+            }
+            Err(e) => {
+                let msg = format!("{e}");
+                let _ = conn.execute(
+                    "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
+                    params![msg, sub.id],
+                );
+                summary.failed += 1;
+            }
+        }
+    }
+
+    append_swarm_log(
+        ws,
+        "INFO",
+        "push",
+        &format!(
+            "Web Push '{}': delivered={}/{} expired={} failed={}",
+            title, summary.delivered, summary.attempted, summary.expired_removed, summary.failed
+        ),
+    );
+    Ok(summary)
+}
+
+/// Fire-and-forget async Web Push delivery on a detached thread so CLI calls never stall.
+pub fn notify_async(
+    ws: &Workspace,
+    title: String,
+    body: String,
+    url: String,
+    tag: String,
+    ask_id: Option<i64>,
+) {
+    let ws_c = ws.clone();
+    std::thread::spawn(move || {
+        if let Ok(conn) = crate::db::open_workspace_db(&ws_c) {
+            let _ = send_push_to_all(&ws_c, &conn, &title, &body, &url, &tag, ask_id);
+        }
+    });
+}

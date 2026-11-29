@@ -1569,6 +1569,104 @@ fn test_dashboard_http_readonly_endpoints_and_security() {
     let post_resp = http_req("POST /api/snapshot HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
     assert!(post_resp.starts_with("HTTP/1.1 405 Method Not Allowed"));
 
+    // 6. PWA manifest, service worker, PNG icons & Operator Inbox authenticated POST flow
+    let man_resp = http_req("GET /manifest.webmanifest HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(man_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(man_resp.contains("\"display\":\"standalone\""));
+    let sw_resp = http_req("GET /sw.js HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(sw_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(sw_resp.contains("showNotification"));
+
+    // Create a linked PM item and an Operator Ask -> verify ticket mirroring & auth guard
+    let linked_it = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Close GH #2941?",
+            body: "Paired A/B done",
+            kind: "bug",
+            priority: "p1",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("agy"),
+            created_by: "agy",
+            branch: None,
+            labels: "",
+            gh_issue_number: Some(2941),
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    let ask = peerswarm::operator::create_ask(
+        &ws,
+        &conn,
+        peerswarm::operator::CreateAskInput {
+            from_peer: "codex",
+            subject: "Close GH #2941?",
+            body: "Paired A/B disproved regression.",
+            recommendation: Some("Close #2941"),
+            options: vec!["Close #2941 (Recommended)".into(), "Keep open".into()],
+            item_id: Some(linked_it.id),
+            gh_issue_number: None,
+            priority: "high",
+            artifact_path: None,
+            mirror_github: false,
+            send_push: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(ask.gh_issue_number, Some(2941));
+    let comments = pm::list_comments(&conn, linked_it.id).unwrap();
+    assert!(
+        comments.iter().any(|c| c.body.contains("[Operator Ask #1]")),
+        "expected ask mirrored onto item_comments"
+    );
+
+    // Unauthenticated POST to /api/operator/reply must be rejected with 401
+    let reply_body = format!(r#"{{"id":{},"answer":"Close #2941"}}"#, ask.id);
+    let unauth_resp = http_req(&format!(
+        "POST /api/operator/reply HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        reply_body.len(),
+        reply_body
+    ));
+    assert!(unauth_resp.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // Authenticated POST succeeds, marks answered, mirrors decision to ticket, and mails requester + master
+    let keys = peerswarm::push::ensure_operator_keys(&ws).unwrap();
+    let ok_reply = http_req(&format!(
+        "POST /api/operator/reply HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        keys.operator_token,
+        reply_body.len(),
+        reply_body
+    ));
+    assert!(ok_reply.starts_with("HTTP/1.1 200 OK"), "reply resp: {ok_reply}");
+    let updated_ask = peerswarm::operator::get_ask(&conn, ask.id).unwrap();
+    assert_eq!(updated_ask.status, "answered");
+    assert_eq!(updated_ask.answer.as_deref(), Some("Close #2941"));
+    let comments2 = pm::list_comments(&conn, linked_it.id).unwrap();
+    assert!(comments2.iter().any(|c| c.body.contains("[Operator Decision #1]")));
+    let agy_inbox = mail::inbox(&conn, "agy", true, 10).unwrap();
+    assert!(agy_inbox.iter().any(|m| m.kind == "decision" && m.subject.contains("Close GH #2941?")));
+
+    // 7. RFC 8291 Web Push encryption + VAPID JWT generation smoke check
+    let vapid_hdr = peerswarm::push::build_vapid_auth_header(
+        "https://web.push.apple.com/QBS123456",
+        &keys,
+    )
+    .unwrap();
+    assert!(vapid_hdr.starts_with("vapid t="));
+    assert!(vapid_hdr.contains(&format!(", k={}", keys.vapid_public_key)));
+    // Encrypt against our own VAPID pubkey as a valid P-256 point + 16-byte auth secret
+    let auth_b64 = "AAAAAAAAAAAAAAAAAAAAAA"; // 16 zero bytes in base64url
+    let ct = peerswarm::push::encrypt_web_push_payload(
+        &keys.vapid_public_key,
+        auth_b64,
+        br#"{"title":"hi","body":"test"}"#,
+    )
+    .unwrap();
+    assert!(ct.len() > 86 + 16, "RFC 8188 header (86B) + ciphertext + 16B GCM tag");
+    assert_eq!(ct[20], 65, "RFC 8188 keyid length must be 65 bytes (uncompressed P-256)");
+
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }

@@ -2,7 +2,13 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#070b16" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="PeerSwarm" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<link rel="apple-touch-icon" sizes="180x180" href="/icon-180.png" />
 <title>PeerSwarm Mission Control</title>
 <style>
   :root {
@@ -273,6 +279,84 @@
   }
   .modal-pre { margin: 0; padding: 14px 16px; overflow: auto; font-family: var(--mono); font-size: 12px; line-height: 1.45; color: var(--text-1); white-space: pre-wrap; }
 
+  /* Operator Inbox Top Button & Mobile Drawer */
+  .inbox-btn {
+    appearance: none; display: inline-flex; align-items: center; gap: 7px;
+    padding: 6px 12px; border-radius: 999px; cursor: pointer;
+    font-family: var(--mono); font-size: 12px; font-weight: 700;
+    background: rgba(30, 41, 59, 0.85); border: 1px solid var(--border-bright); color: var(--text-0);
+    transition: all 0.18s; min-height: 34px;
+  }
+  .inbox-btn:hover { background: rgba(51, 65, 85, 0.9); }
+  .inbox-btn.has-unread {
+    background: rgba(244, 63, 94, 0.22); border-color: rgba(244, 63, 94, 0.72); color: #ffe4e6;
+    box-shadow: 0 0 18px rgba(244, 63, 94, 0.35);
+    animation: inboxPulse 2s ease-in-out infinite;
+  }
+  @keyframes inboxPulse {
+    0%, 100% { box-shadow: 0 0 12px rgba(244, 63, 94, 0.3); }
+    50% { box-shadow: 0 0 24px rgba(244, 63, 94, 0.65); }
+  }
+  .inbox-badge {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
+    background: rgba(148, 163, 184, 0.25); color: var(--text-0); font-size: 11px; font-weight: 800;
+  }
+  .inbox-btn.has-unread .inbox-badge { background: var(--rose); color: #fff; }
+  .inbox-modal-box {
+    width: min(760px, 96vw); max-height: 90vh; display: flex; flex-direction: column;
+    background: var(--bg-1); border: 1px solid var(--border-bright); border-radius: 16px; overflow: hidden;
+  }
+  .inbox-scroll { padding: 14px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; -webkit-overflow-scrolling: touch; }
+  .inbox-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 10px 14px; background: rgba(15, 23, 42, 0.8); border-bottom: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .inbox-input {
+    flex: 1; min-width: 150px; background: rgba(5, 8, 17, 0.9); color: var(--text-0);
+    border: 1px solid var(--border-bright); border-radius: 8px; padding: 7px 10px;
+    font-family: var(--mono); font-size: 12px;
+  }
+  .ask-card {
+    background: rgba(15, 23, 42, 0.72); border: 1px solid var(--border); border-radius: 12px;
+    padding: 13px 14px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .ask-card.open { border-color: rgba(244, 63, 94, 0.45); }
+  .ask-card.answered { opacity: 0.78; }
+  .ask-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .ask-subj { font-size: 14px; font-weight: 700; color: var(--text-0); line-height: 1.35; }
+  .ask-body { font-size: 12.5px; color: var(--text-1); white-space: pre-wrap; line-height: 1.45; }
+  .ask-rec {
+    padding: 8px 10px; border-radius: 8px; font-size: 12px; color: #bae6fd;
+    background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .ask-opts { display: flex; gap: 8px; flex-wrap: wrap; }
+  .ask-opt-btn {
+    appearance: none; border: 1px solid rgba(56, 189, 248, 0.45); background: rgba(56, 189, 248, 0.16);
+    color: #e0f2fe; font-family: var(--sans); font-size: 13px; font-weight: 600;
+    padding: 9px 14px; border-radius: 10px; cursor: pointer; min-height: 40px;
+  }
+  .ask-opt-btn:hover { background: rgba(56, 189, 248, 0.28); }
+  .ask-reply-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+  .ask-textarea {
+    flex: 1; min-width: 200px; min-height: 42px; resize: vertical;
+    background: rgba(5, 8, 17, 0.9); color: var(--text-0);
+    border: 1px solid var(--border-bright); border-radius: 10px; padding: 8px 10px;
+    font-family: var(--sans); font-size: 13px;
+  }
+  .ask-answer-box {
+    padding: 8px 10px; border-radius: 8px; font-size: 12px; color: #6ee7b7;
+    background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.35);
+  }
+  @media (max-width: 720px) {
+    header { padding: 10px 12px; gap: 8px; }
+    main { padding: 10px 10px 40px; }
+    .modal-bg { padding: 8px; align-items: flex-end; }
+    .inbox-modal-box { width: 100%; max-height: 92vh; border-radius: 16px 16px 8px 8px; }
+    .hdr-stats { width: 100%; justify-content: flex-start; gap: 6px; }
+  }
+
   .empty { color: var(--text-2); font-size: 12px; font-style: italic; padding: 12px 4px; }
 </style>
 </head>
@@ -281,6 +365,9 @@
   <div class="brand">
     <span class="brand-orb" id="connOrb"></span>
     <span id="projectName">PeerSwarm</span>
+    <button class="inbox-btn" id="inboxTopBtn" onclick="openOperatorInbox()" title="Open Operator Decision Inbox">
+      📬 Inbox <span class="inbox-badge" id="inboxBadge">0</span>
+    </button>
     <span class="pill ok" id="masterBadge">master: -</span>
     <span class="pill" id="milestoneBadge">milestone: -</span>
   </div>
@@ -290,7 +377,7 @@
     <span class="pill" id="wipPill">WIP: 0 · Merges: 0</span>
     <span class="pill" id="burnPill">24h Burn: 0</span>
     <span class="pill live" id="modePill">● LIVE</span>
-    <span class="pill" id="roPill">READ-ONLY LAN</span>
+    <span class="pill" id="roPill">TAILNET PWA</span>
   </div>
 </header>
 
@@ -505,6 +592,30 @@
       <button class="btn" onclick="closeModal()">✕ Close</button>
     </div>
     <pre class="modal-pre" id="modalContent"></pre>
+  </div>
+</div>
+
+<!-- Operator Decision Inbox Modal (Mobile-first + Web Push) -->
+<div class="modal-bg" id="operatorInboxModal" onclick="if(event.target===this) closeOperatorInbox()">
+  <div class="inbox-modal-box">
+    <div class="card-hdr">
+      <div class="card-title">📬 Operator Decision Inbox <span class="pill" id="inboxCountPill">0 open</span></div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button class="btn" id="btnPushToggle" onclick="togglePushNotifications()">🔔 Enable Push</button>
+        <button class="btn" id="btnPushTest" onclick="sendTestPush()" style="display:none;">Test</button>
+        <button class="btn" onclick="closeOperatorInbox()">✕ Close</button>
+      </div>
+    </div>
+    <div class="inbox-bar" id="operatorAuthBar">
+      <span id="authStatusLabel" style="color:var(--text-1);font-family:var(--mono);">🔒 Locked</span>
+      <input class="inbox-input" id="operatorTokenInput" type="password" placeholder="Paste operator token (`peerswarm ask token`)" />
+      <button class="btn active" onclick="saveOperatorToken()">Unlock</button>
+      <button class="btn" id="btnClearToken" onclick="clearOperatorToken()" style="display:none;">Lock</button>
+    </div>
+    <div id="inboxNotice" style="display:none;padding:8px 14px;font-size:12px;font-family:var(--mono);background:rgba(56,189,248,0.12);border-bottom:1px solid var(--border);color:#bae6fd;"></div>
+    <div class="inbox-scroll" id="operatorInboxList">
+      <div class="empty">No operator decisions pending.</div>
+    </div>
   </div>
 </div>
 
@@ -1301,6 +1412,7 @@ function applySnapshot(snap) {
   renderMerges();
   renderReviews();
   renderComms();
+  renderOperatorInboxBadge();
   updatePaneButtons();
   if (document.getElementById('tab-analytics').classList.contains('active')) renderAnalyticsCharts();
 }
@@ -1846,14 +1958,319 @@ function drawGpuChart() {
   });
 }
 
+// ---------- Operator Inbox, Web Push & PWA ----------
+let SW_REG = null;
+let LAST_INBOX_KEY = '';
+
+function getOperatorToken() {
+  return localStorage.getItem('peerswarm_op_token') || '';
+}
+function setInboxNotice(msg, isError) {
+  const el = document.getElementById('inboxNotice');
+  if (!msg) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  el.style.background = isError ? 'rgba(244,63,94,0.16)' : 'rgba(56,189,248,0.12)';
+  el.style.color = isError ? '#fda4af' : '#bae6fd';
+  el.textContent = msg;
+}
+function updateAuthBar() {
+  const tok = getOperatorToken();
+  const lbl = document.getElementById('authStatusLabel');
+  const inp = document.getElementById('operatorTokenInput');
+  const clr = document.getElementById('btnClearToken');
+  if (tok) {
+    lbl.textContent = '🔓 Unlocked';
+    lbl.style.color = '#6ee7b7';
+    inp.style.display = 'none';
+    inp.nextElementSibling.style.display = 'none';
+    clr.style.display = 'inline-flex';
+  } else {
+    lbl.textContent = '🔒 Locked';
+    lbl.style.color = '#fcd34d';
+    inp.style.display = '';
+    inp.nextElementSibling.style.display = '';
+    clr.style.display = 'none';
+  }
+}
+function saveOperatorToken() {
+  const inp = document.getElementById('operatorTokenInput');
+  const val = (inp.value || '').trim();
+  if (!val) { setInboxNotice('Paste the token from `peerswarm ask token`.', true); return; }
+  localStorage.setItem('peerswarm_op_token', val);
+  inp.value = '';
+  updateAuthBar();
+  setInboxNotice('Operator token saved on this device.', false);
+}
+function clearOperatorToken() {
+  localStorage.removeItem('peerswarm_op_token');
+  updateAuthBar();
+  setInboxNotice('Operator token cleared from this device.', false);
+}
+function openOperatorInbox() {
+  updateAuthBar();
+  setInboxNotice('');
+  LAST_INBOX_KEY = '';
+  renderOperatorInbox();
+  refreshPushButton();
+  document.getElementById('operatorInboxModal').classList.add('open');
+}
+function closeOperatorInbox() {
+  document.getElementById('operatorInboxModal').classList.remove('open');
+}
+
+function renderOperatorInboxBadge() {
+  const asks = SNAP?.operator_asks || [];
+  const openCnt = asks.filter(a => a.status === 'open').length;
+  const btn = document.getElementById('inboxTopBtn');
+  const badge = document.getElementById('inboxBadge');
+  badge.textContent = String(openCnt);
+  btn.classList.toggle('has-unread', openCnt > 0);
+  document.title = openCnt > 0 ? `(${openCnt}) PeerSwarm · ${SNAP?.project || ''}` : `PeerSwarm · ${SNAP?.project || 'Mission Control'}`;
+  if ('setAppBadge' in navigator) {
+    try { openCnt > 0 ? navigator.setAppBadge(openCnt) : navigator.clearAppBadge(); } catch {}
+  }
+  if (document.getElementById('operatorInboxModal').classList.contains('open')) {
+    renderOperatorInbox();
+  }
+}
+
+function renderOperatorInbox() {
+  const asks = SNAP?.operator_asks || [];
+  const openAsks = asks.filter(a => a.status === 'open');
+  const closedAsks = asks.filter(a => a.status !== 'open').slice(0, 15);
+  const pill = document.getElementById('inboxCountPill');
+  pill.textContent = `${openAsks.length} open`;
+  pill.className = 'pill ' + (openAsks.length > 0 ? 'danger' : 'live');
+
+  // Avoid clobbering active typing in a reply textarea during 3s SSE ticks
+  const key = JSON.stringify(asks.map(a => [a.id, a.status, a.updated_at]));
+  const modal = document.getElementById('operatorInboxModal');
+  if (key === LAST_INBOX_KEY) return;
+  if (modal.contains(document.activeElement) && document.activeElement?.tagName === 'TEXTAREA') return;
+  LAST_INBOX_KEY = key;
+
+  const ghRepo = SNAP?.github_repo || '';
+  const box = document.getElementById('operatorInboxList');
+  if (!asks.length) {
+    box.innerHTML = '<div class="empty">No operator decisions yet. Coordinators escalate human decisions via `peerswarm ask create`.</div>';
+    return;
+  }
+
+  const renderCard = (a) => {
+    const isOpen = a.status === 'open';
+    const prioCls = a.priority === 'urgent' ? 'danger' : a.priority === 'high' ? 'warn' : 'ok';
+    const itemTag = a.item_id ? `<span class="tag">item #${a.item_id}</span>` : '';
+    const ghLink = (a.gh_issue_number && ghRepo)
+      ? `<a class="tag" style="color:#7dd3fc;text-decoration:none;border-color:rgba(56,189,248,0.4);" target="_blank" rel="noopener" href="https://github.com/${escHtml(ghRepo)}/issues/${a.gh_issue_number}">GH #${a.gh_issue_number} ↗</a>`
+      : '';
+    const artBtn = a.artifact_path
+      ? `<button class="btn" style="padding:2px 8px;font-size:10px;" onclick='openArtifact(${JSON.stringify(a.artifact_path)})'>📄 Artifact</button>`
+      : '';
+    const recHtml = a.recommendation
+      ? `<div class="ask-rec"><b>Recommendation:</b> ${escHtml(a.recommendation)}</div>`
+      : '';
+    const optsHtml = (isOpen && Array.isArray(a.options) && a.options.length)
+      ? `<div class="ask-opts">${a.options.map(opt => `<button class="ask-opt-btn" onclick='submitAskReply(${a.id}, ${JSON.stringify(opt)})'>${escHtml(opt)}</button>`).join('')}</div>`
+      : '';
+    const replyHtml = isOpen
+      ? `<div class="ask-reply-row">
+           <textarea class="ask-textarea" id="askReply_${a.id}" placeholder="Type decision or notes..."></textarea>
+           <div style="display:flex;flex-direction:column;gap:6px;">
+             <button class="btn active" style="min-height:38px;" onclick="submitAskReply(${a.id})">Send</button>
+             <button class="btn" onclick="dismissAsk(${a.id})">Dismiss</button>
+           </div>
+         </div>`
+      : `<div class="ask-answer-box"><b>${escHtml(a.status.toUpperCase())}:</b> ${escHtml(a.answer || '(no note)')} <span style="opacity:0.7;">· ${escHtml(a.answered_by || 'operator')} · ${fmtAgo(a.answered_at)}</span></div>`;
+
+    return `
+      <div class="ask-card ${isOpen ? 'open' : 'answered'}">
+        <div class="ask-hdr">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="pill ${prioCls}">#${a.id} ${escHtml(a.priority)}</span>
+            <b style="color:${peerColor(a.from_peer)};font-size:12px;">${escHtml(a.from_peer)}</b>
+            ${itemTag}${ghLink}${artBtn}
+          </div>
+          <span style="font-size:11px;color:var(--text-2);font-family:var(--mono);">${fmtAgo(a.created_at)}</span>
+        </div>
+        <div class="ask-subj">${escHtml(a.subject)}</div>
+        ${a.body ? `<div class="ask-body">${escHtml(a.body)}</div>` : ''}
+        ${recHtml}
+        ${optsHtml}
+        ${replyHtml}
+      </div>
+    `;
+  };
+
+  let html = '';
+  if (openAsks.length) {
+    html += openAsks.map(renderCard).join('');
+  } else {
+    html += '<div class="empty">All caught up — no open decisions waiting on you.</div>';
+  }
+  if (closedAsks.length) {
+    html += `<div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;color:var(--text-2);margin-top:6px;">Recent Decisions (${closedAsks.length})</div>`;
+    html += closedAsks.map(renderCard).join('');
+  }
+  box.innerHTML = html;
+}
+
+async function operatorPost(path, payload) {
+  const tok = getOperatorToken();
+  if (!tok) {
+    setInboxNotice('Unlock first with your operator token (`peerswarm ask token` on raptor).', true);
+    document.getElementById('operatorTokenInput')?.focus();
+    throw new Error('missing token');
+  }
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Operator-Token': tok },
+    body: JSON.stringify(payload || {}),
+  });
+  const txt = await res.text();
+  let data = {};
+  try { data = JSON.parse(txt); } catch { data = { error: txt }; }
+  if (!res.ok) {
+    setInboxNotice(data.error || `HTTP ${res.status}`, true);
+    if (res.status === 401) clearOperatorToken();
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+async function submitAskReply(id, presetAnswer) {
+  const ta = document.getElementById(`askReply_${id}`);
+  const answer = (presetAnswer ?? ta?.value ?? '').trim();
+  if (!answer) { setInboxNotice('Enter a decision or tap one of the quick options.', true); return; }
+  try {
+    setInboxNotice(`Sending decision for #${id}...`, false);
+    const res = await operatorPost('/api/operator/reply', { id, answer, by: 'operator-pwa' });
+    setInboxNotice(`Decision #${id} recorded & delivered to: ${(res.notified_peers || []).join(', ')}`, false);
+    const sRes = await fetch('/api/snapshot');
+    applySnapshot(await sRes.json());
+    LAST_INBOX_KEY = '';
+    renderOperatorInbox();
+  } catch (e) { console.error(e); }
+}
+
+async function dismissAsk(id) {
+  try {
+    await operatorPost('/api/operator/dismiss', { id, reason: 'dismissed from mobile inbox' });
+    setInboxNotice(`Dismissed #${id}.`, false);
+    const sRes = await fetch('/api/snapshot');
+    applySnapshot(await sRes.json());
+    LAST_INBOX_KEY = '';
+    renderOperatorInbox();
+  } catch (e) { console.error(e); }
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - base64String.length % 4) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; ++i) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+async function refreshPushButton() {
+  const btn = document.getElementById('btnPushToggle');
+  const testBtn = document.getElementById('btnPushTest');
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+    const standalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+    btn.textContent = (isIos && !standalone) ? '📲 Add to Home Screen' : '🔕 Push N/A';
+    testBtn.style.display = 'none';
+    return;
+  }
+  try {
+    if (!SW_REG) SW_REG = await navigator.serviceWorker.ready;
+    const sub = await SW_REG.pushManager.getSubscription();
+    if (sub) {
+      btn.textContent = '🔔 Push Active ✓';
+      btn.classList.add('active');
+      testBtn.style.display = 'inline-flex';
+    } else {
+      btn.textContent = '🔔 Enable Push';
+      btn.classList.remove('active');
+      testBtn.style.display = 'none';
+    }
+  } catch {
+    btn.textContent = '🔔 Enable Push';
+  }
+}
+
+async function togglePushNotifications() {
+  if (!window.isSecureContext) {
+    setInboxNotice('Web Push requires HTTPS — open https://raptor.tailc49225.ts.net:7788 on your Tailnet.', true);
+    return;
+  }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    setInboxNotice('On iPhone: tap Share → "Add to Home Screen", then open the PeerSwarm app icon and tap Enable Push.', true);
+    return;
+  }
+  try {
+    if (!SW_REG) SW_REG = await navigator.serviceWorker.register('/sw.js');
+    await navigator.serviceWorker.ready;
+    const existing = await SW_REG.pushManager.getSubscription();
+    if (existing) {
+      await operatorPost('/api/push/unsubscribe', { endpoint: existing.endpoint });
+      await existing.unsubscribe();
+      setInboxNotice('Push notifications disabled on this device.', false);
+      await refreshPushButton();
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') {
+      setInboxNotice('Notification permission denied. Enable notifications for PeerSwarm in iOS Settings.', true);
+      return;
+    }
+    const vapid = SNAP?.vapid_public_key;
+    if (!vapid) { setInboxNotice('Missing VAPID public key from server.', true); return; }
+    const sub = await SW_REG.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(vapid),
+    });
+    const raw = sub.toJSON();
+    await operatorPost('/api/push/subscribe', raw);
+    setInboxNotice('Push notifications enabled! Tap Test to verify on this device.', false);
+    await refreshPushButton();
+  } catch (e) {
+    setInboxNotice(`Push setup error: ${e.message || e}`, true);
+  }
+}
+
+async function sendTestPush() {
+  try {
+    const res = await operatorPost('/api/push/test', { message: 'PeerSwarm iPhone push is live!' });
+    setInboxNotice(`Test push delivered: ${res.delivered}/${res.attempted} device(s).`, res.delivered === 0);
+  } catch (e) { console.error(e); }
+}
+
 // ---------- Initial Load & SSE Live Stream ----------
 async function bootstrap() {
+  // Support one-tap ?token=<tok> onboarding URL (saved to localStorage and stripped from address bar)
+  const params = new URLSearchParams(window.location.search);
+  const urlTok = params.get('token');
+  if (urlTok) {
+    localStorage.setItem('peerswarm_op_token', urlTok.trim());
+    params.delete('token');
+    const clean = params.toString();
+    window.history.replaceState({}, '', window.location.pathname + (clean ? '?' + clean : ''));
+  }
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('/sw.js').then(r => { SW_REG = r; }).catch(() => {});
+    navigator.serviceWorker.addEventListener('message', (ev) => {
+      if (ev.data && ev.data.type === 'open-inbox') openOperatorInbox();
+    });
+  }
+
   try {
     const [sRes, pRes] = await Promise.all([fetch('/api/snapshot'), fetch('/api/panes')]);
     applySnapshot(await sRes.json());
     const pData = await pRes.json();
     PANES = pData.panes || {};
     renderConsoles();
+    if (params.has('inbox')) openOperatorInbox();
   } catch (e) {
     console.error('initial load failed', e);
   }

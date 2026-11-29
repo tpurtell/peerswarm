@@ -267,6 +267,12 @@ pub enum Commands {
         no_gh_watch: bool,
     },
 
+    /// Unified Operator Inbox: file human decisions (mirrors to ticket/GitHub + iOS Web Push) or reply
+    Ask {
+        #[command(subcommand)]
+        cmd: AskCmd,
+    },
+
     /// Safe garbage collection of Rust target dirs, merged worktrees, and stale builds (dry-run by default)
     Gc {
         /// Actually delete matched items (omit for dry-run preview)
@@ -284,6 +290,83 @@ pub enum Commands {
         /// Also scan/clean configured remote hosts over SSH
         #[arg(long)]
         remotes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AskCmd {
+    /// File an operator decision request (surfaces in Dashboard Inbox, mirrors to ticket/GH, sends Web Push)
+    Create {
+        /// Requesting peer ID (defaults to $PEERSWARM_PEER)
+        #[arg(long)]
+        from: Option<String>,
+        /// Short decision title
+        #[arg(long)]
+        subject: String,
+        /// Full context, evidence, and trade-offs
+        #[arg(long)]
+        body: Option<String>,
+        /// Read body from file
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        /// Your concise recommended choice
+        #[arg(long)]
+        recommendation: Option<String>,
+        /// Pipe-separated quick-reply choices for mobile buttons (e.g. "Close #2941 (Recommended)|Keep open")
+        #[arg(long, value_delimiter = '|')]
+        options: Vec<String>,
+        /// Linked local PM item ID (mirrors the ask & answer onto the ticket and its GH issue)
+        #[arg(long)]
+        item: Option<i64>,
+        /// Explicit GitHub issue number to comment on (auto-derived from --item when linked)
+        #[arg(long)]
+        gh_issue: Option<i64>,
+        /// Priority: normal|high|urgent
+        #[arg(long, default_value = "high")]
+        priority: String,
+        /// Optional supporting artifact path
+        #[arg(long)]
+        artifact: Option<String>,
+        /// Skip commenting on GitHub issue
+        #[arg(long)]
+        no_gh: bool,
+        /// Skip firing Web Push notification
+        #[arg(long)]
+        no_push: bool,
+    },
+    /// List operator inbox asks
+    List {
+        /// Filter by status: open|answered|dismissed (default: all, open first)
+        #[arg(long)]
+        status: Option<String>,
+        /// Max rows to show
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Show full details of an operator ask
+    Show { id: i64 },
+    /// Answer an operator ask (notifies requesting peer + master and records decision on ticket)
+    Reply {
+        id: i64,
+        /// Decision / answer text
+        #[arg(long)]
+        answer: String,
+        /// Actor name (defaults to 'operator')
+        #[arg(long, default_value = "operator")]
+        by: String,
+    },
+    /// Dismiss an operator ask without taking action
+    Dismiss {
+        id: i64,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Print the Operator Inbox auth token & VAPID public key (for unlocking mobile PWA replies/push)
+    Token,
+    /// Send a test Web Push notification to all subscribed devices
+    TestPush {
+        #[arg(long, default_value = "PeerSwarm test notification from raptor!")]
+        message: String,
     },
 }
 

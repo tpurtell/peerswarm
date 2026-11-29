@@ -141,6 +141,33 @@ pub fn send_mail(ws: &Workspace, conn: &Connection, input: SendMailInput<'_>) ->
                 nudges.push(outcome);
             }
         }
+
+        // Sending mail directly to `operator` automatically surfaces it in the unified
+        // Operator Inbox, mirrors it onto any linked ticket, and dispatches Web Push.
+        if recipient == "operator" && input.from_peer != "operator" {
+            let ask_priority = match input.priority {
+                "urgent" => "urgent",
+                "high" => "high",
+                _ => "normal",
+            };
+            let _ = crate::operator::create_ask(
+                ws,
+                conn,
+                crate::operator::CreateAskInput {
+                    from_peer: input.from_peer,
+                    subject: input.subject,
+                    body: input.body,
+                    recommendation: None,
+                    options: Vec::new(),
+                    item_id: input.item_id,
+                    gh_issue_number: None,
+                    priority: ask_priority,
+                    artifact_path: input.artifact_path,
+                    mirror_github: true,
+                    send_push: input.allow_nudge,
+                },
+            );
+        }
     }
 
     log_event(

@@ -77,6 +77,48 @@ pub fn tmux_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Ensure Codex's managed remote-control daemon is started BEFORE launching the Codex TUI
+/// so remote mobile/desktop clients can connect instead of racing an unmanaged `app-server`.
+pub fn ensure_codex_remote_control_started(ws: &Workspace, peer: &PeerConfig) {
+    let exe = peer.executable.as_deref().unwrap_or("codex");
+    match Command::new(exe)
+        .args(["remote-control", "start", "--json"])
+        .output()
+    {
+        Ok(o) if o.status.success() => {
+            crate::db::append_swarm_log(
+                ws,
+                "INFO",
+                "codex-rc",
+                "Ensured codex remote-control daemon is running before launch",
+            );
+        }
+        Ok(o) => {
+            let msg = String::from_utf8_lossy(&o.stderr);
+            let out = String::from_utf8_lossy(&o.stdout);
+            crate::db::append_swarm_log(
+                ws,
+                "WARN",
+                "codex-rc",
+                &format!(
+                    "codex remote-control start returned {}: {} {}",
+                    o.status,
+                    msg.trim(),
+                    out.trim()
+                ),
+            );
+        }
+        Err(e) => {
+            crate::db::append_swarm_log(
+                ws,
+                "WARN",
+                "codex-rc",
+                &format!("could not run `{exe} remote-control start`: {e}"),
+            );
+        }
+    }
+}
+
 pub fn build_launch_plan(
     ws: &Workspace,
     peer_id: &str,
@@ -305,6 +347,17 @@ pub fn launch_peers(
 
     if dry_run {
         return Ok(plans);
+    }
+
+    // If any Codex peer requests remote_control, start Codex's managed remote-control daemon
+    // FIRST so the TUI attaches to the remote-control-enabled app-server instead of spawning
+    // an unmanaged local-only app-server.
+    for plan in &plans {
+        let peer = &ws.config.peers[&plan.peer_id];
+        if peer.cli == "codex" && peer.remote_control {
+            ensure_codex_remote_control_started(ws, peer);
+            break;
+        }
     }
 
     for plan in &plans {

@@ -9,8 +9,10 @@ pub mod jobs;
 pub mod mail;
 pub mod merge;
 pub mod models;
+pub mod operator;
 pub mod pm;
 pub mod proc_util;
+pub mod push;
 pub mod resource;
 pub mod review;
 pub mod schedule;
@@ -2404,6 +2406,198 @@ pub fn run(cli: Cli) -> Result<i32> {
                     let rec = jobs::mark_job_finished(&ws, &conn, job_id, exit_code)?;
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&rec)?);
+                    }
+                    Ok(0)
+                }
+            }
+        }
+
+        Commands::Ask { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                AskCmd::Create {
+                    from,
+                    subject,
+                    body,
+                    body_file,
+                    recommendation,
+                    options,
+                    item,
+                    gh_issue,
+                    priority,
+                    artifact,
+                    no_gh,
+                    no_push,
+                } => {
+                    let from_peer = resolve_peer_arg(from)?;
+                    let body_txt = read_text_arg(body, body_file.as_deref())?.unwrap_or_default();
+                    let ask = operator::create_ask(
+                        &ws,
+                        &conn,
+                        operator::CreateAskInput {
+                            from_peer: &from_peer,
+                            subject: &subject,
+                            body: &body_txt,
+                            recommendation: recommendation.as_deref(),
+                            options,
+                            item_id: item,
+                            gh_issue_number: gh_issue,
+                            priority: &priority,
+                            artifact_path: artifact.as_deref(),
+                            mirror_github: !no_gh,
+                            send_push: !no_push,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&ask)?);
+                    } else {
+                        println!(
+                            "Filed Operator Ask #{} [{}|{}] from {}: {}",
+                            ask.id, ask.status, ask.priority, ask.from_peer, ask.subject
+                        );
+                        if let Some(rec) = &ask.recommendation {
+                            println!("  Recommendation: {rec}");
+                        }
+                        if let Some(iid) = ask.item_id {
+                            println!(
+                                "  Mirrored to Item #{iid}{}",
+                                ask.gh_issue_number
+                                    .map(|g| format!(" (+ GitHub #{g})"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                    Ok(0)
+                }
+                AskCmd::List { status, limit } => {
+                    let asks = operator::list_asks(&conn, status.as_deref(), limit)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&asks)?);
+                    } else if asks.is_empty() {
+                        println!("Operator inbox is empty.");
+                    } else {
+                        println!("Operator Inbox ({}):", asks.len());
+                        for a in &asks {
+                            let item_s = a
+                                .item_id
+                                .map(|i| format!(" item=#{i}"))
+                                .unwrap_or_default();
+                            let gh_s = a
+                                .gh_issue_number
+                                .map(|g| format!(" gh=#{g}"))
+                                .unwrap_or_default();
+                            println!(
+                                "  #{} [{}|{}] from={}{}{} — {}",
+                                a.id, a.status, a.priority, a.from_peer, item_s, gh_s, a.subject
+                            );
+                            if let Some(rec) = &a.recommendation {
+                                println!("      rec: {rec}");
+                            }
+                            if let Some(ans) = &a.answer {
+                                println!("      answer: {ans}");
+                            }
+                        }
+                    }
+                    Ok(0)
+                }
+                AskCmd::Show { id } => {
+                    let ask = operator::get_ask(&conn, id)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&ask)?);
+                    } else {
+                        println!(
+                            "Operator Ask #{} [{}|{}] from {}",
+                            ask.id, ask.status, ask.priority, ask.from_peer
+                        );
+                        println!("Subject: {}", ask.subject);
+                        if let Some(iid) = ask.item_id {
+                            println!("Item: #{iid}");
+                        }
+                        if let Some(gh) = ask.gh_issue_number {
+                            println!("GitHub Issue: #{gh}");
+                        }
+                        if let Some(rec) = &ask.recommendation {
+                            println!("Recommendation: {rec}");
+                        }
+                        if !ask.options.is_empty() {
+                            println!("Options: {}", ask.options.join(" | "));
+                        }
+                        if let Some(art) = &ask.artifact_path {
+                            println!("Artifact: {art}");
+                        }
+                        if !ask.body.is_empty() {
+                            println!("\n{}", ask.body);
+                        }
+                        if let Some(ans) = &ask.answer {
+                            println!(
+                                "\nAnswer ({}): {}",
+                                ask.answered_by.as_deref().unwrap_or("operator"),
+                                ans
+                            );
+                        }
+                    }
+                    Ok(0)
+                }
+                AskCmd::Reply { id, answer, by } => {
+                    let res = operator::reply_ask(&ws, &conn, id, &answer, &by)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "Answered Operator Ask #{} -> notified [{}]",
+                            res.ask.id,
+                            res.notified_peers.join(", ")
+                        );
+                    }
+                    Ok(0)
+                }
+                AskCmd::Dismiss { id, reason } => {
+                    let ask = operator::dismiss_ask(&conn, id, reason.as_deref(), "operator")?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&ask)?);
+                    } else {
+                        println!("Dismissed Operator Ask #{}", ask.id);
+                    }
+                    Ok(0)
+                }
+                AskCmd::Token => {
+                    let keys = push::ensure_operator_keys(&ws)?;
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "operator_token": keys.operator_token,
+                                "vapid_public_key": keys.vapid_public_key,
+                                "keys_file": push::operator_keys_path(&ws).display().to_string(),
+                            }))?
+                        );
+                    } else {
+                        println!("Operator Inbox Token: {}", keys.operator_token);
+                        println!("VAPID Public Key:     {}", keys.vapid_public_key);
+                        println!(
+                            "Keys file (0600):     {}",
+                            push::operator_keys_path(&ws).display()
+                        );
+                    }
+                    Ok(0)
+                }
+                AskCmd::TestPush { message } => {
+                    let rep = push::send_push_to_all(
+                        &ws,
+                        &conn,
+                        "PeerSwarm Test Push",
+                        &message,
+                        "/?inbox=1",
+                        "peerswarm-test",
+                        None,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    } else {
+                        println!(
+                            "Test push sent: delivered={}/{} expired={} failed={}",
+                            rep.delivered, rep.attempted, rep.expired_removed, rep.failed
+                        );
                     }
                     Ok(0)
                 }

@@ -10,15 +10,22 @@ name = "peerswarm"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow = "1"
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 clap = { version = "4", features = ["derive", "wrap_help"] }
+hkdf = "0.12"
 libc = "0.2"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+rand = "0.8"
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 toml = "0.9"
+ureq = { version = "2", features = ["tls"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "4";
+pub const SCHEMA_VERSION: &str = "5";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -346,6 +346,38 @@ CREATE TABLE IF NOT EXISTS subagents (
 );
 
 CREATE INDEX IF NOT EXISTS idx_subagents_peer_time ON subagents(peer_id, last_seen_at);
+
+CREATE TABLE IF NOT EXISTS operator_asks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_peer TEXT NOT NULL,
+    item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,
+    gh_issue_number INTEGER,
+    priority TEXT NOT NULL DEFAULT 'high',
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    recommendation TEXT,
+    options_json TEXT NOT NULL DEFAULT '[]',
+    artifact_path TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    answer TEXT,
+    answered_by TEXT,
+    answered_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_operator_asks_status ON operator_asks(status, id);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    last_sent_at TEXT,
+    last_error TEXT
+);
 "#;
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {

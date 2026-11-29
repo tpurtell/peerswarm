@@ -7,7 +7,9 @@ use crate::jobs;
 use crate::mail;
 use crate::merge;
 use crate::models::{now_iso, GpuSnapshotRecord, PaneSnapshotRecord};
+use crate::operator;
 use crate::pm;
+use crate::push;
 use crate::resource;
 use crate::review;
 use crate::tmux;
@@ -19,7 +21,7 @@ use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -27,6 +29,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const SW_JS: &str = include_str!("sw.js");
+const ICON_180_PNG: &[u8] = include_bytes!("../assets/icon-180.png");
+const ICON_192_PNG: &[u8] = include_bytes!("../assets/icon-192.png");
+const ICON_512_PNG: &[u8] = include_bytes!("../assets/icon-512.png");
 
 #[derive(Debug, Clone)]
 pub struct ServeOptions {
@@ -379,13 +385,32 @@ fn handle_connection(
     if reader.read_line(&mut req_line)? == 0 {
         return Ok(());
     }
-    // Drain request headers
+    // Parse request headers (Content-Length, X-Operator-Token, User-Agent)
+    let mut content_length: usize = 0;
+    let mut operator_token_hdr = String::new();
+    let mut user_agent_hdr = String::new();
     let mut hdr = String::new();
     loop {
         hdr.clear();
         let n = reader.read_line(&mut hdr)?;
         if n == 0 || hdr == "\r\n" || hdr == "\n" {
             break;
+        }
+        if let Some((k, v)) = hdr.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim();
+            match kl.as_str() {
+                "content-length" => {
+                    content_length = vt.parse::<usize>().unwrap_or(0);
+                }
+                "x-operator-token" => {
+                    operator_token_hdr = vt.to_string();
+                }
+                "user-agent" => {
+                    user_agent_hdr = vt.to_string();
+                }
+                _ => {}
+            }
         }
     }
 
@@ -396,7 +421,58 @@ fn handle_connection(
     let method = parts[0];
     let raw_target = parts[1];
 
-    // Strictly read-only: refuse all mutating methods
+    let (path, query) = raw_target
+        .split_once('?')
+        .map(|(p, q)| (p, Some(q)))
+        .unwrap_or((raw_target, None));
+
+    // Scoped POST endpoints for authenticated Operator Inbox replies & Web Push subscriptions.
+    // All other endpoints remain strictly read-only (405 Method Not Allowed on POST/PUT/DELETE).
+    if method == "POST" {
+        let is_operator_post = matches!(
+            path,
+            "/api/operator/reply"
+                | "/api/operator/dismiss"
+                | "/api/push/subscribe"
+                | "/api/push/unsubscribe"
+                | "/api/push/test"
+        );
+        if !is_operator_post {
+            return write_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                "application/json",
+                br#"{"error":"read-only dashboard: only GET/HEAD allowed on this endpoint"}"#,
+            );
+        }
+        if content_length > 64 * 1024 {
+            return write_json_error(&mut stream, 413, "request body too large (max 64 KiB)");
+        }
+        let mut body_buf = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body_buf)?;
+        }
+        let Ok(keys) = push::ensure_operator_keys(&ws) else {
+            return write_json_error(&mut stream, 500, "failed loading operator keys");
+        };
+        if operator_token_hdr.is_empty() || operator_token_hdr != keys.operator_token {
+            return write_json_error(
+                &mut stream,
+                401,
+                "invalid or missing X-Operator-Token (run `peerswarm ask token` on host)",
+            );
+        }
+        return handle_operator_post(
+            &mut stream,
+            &ws,
+            &version,
+            path,
+            &body_buf,
+            &user_agent_hdr,
+        );
+    }
+
     if method != "GET" && method != "HEAD" {
         return write_response(
             &mut stream,
@@ -406,11 +482,6 @@ fn handle_connection(
             br#"{"error":"read-only dashboard: only GET/HEAD allowed"}"#,
         );
     }
-
-    let (path, query) = raw_target
-        .split_once('?')
-        .map(|(p, q)| (p, Some(q)))
-        .unwrap_or((raw_target, None));
 
     match path {
         "/" | "/index.html" => {
@@ -422,6 +493,44 @@ fn handle_connection(
                 DASHBOARD_HTML.as_bytes(),
             )
         }
+        "/manifest.webmanifest" => {
+            let manifest = serde_json::json!({
+                "name": format!("PeerSwarm · {}", ws.config.project.name),
+                "short_name": "PeerSwarm",
+                "description": "Multi-vendor AI swarm Mission Control & Operator Inbox",
+                "start_url": "/",
+                "scope": "/",
+                "display": "standalone",
+                "background_color": "#070b16",
+                "theme_color": "#070b16",
+                "icons": [
+                    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+                    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+                ]
+            })
+            .to_string();
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/manifest+json; charset=utf-8",
+                manifest.as_bytes(),
+            )
+        }
+        "/sw.js" => write_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/javascript; charset=utf-8",
+            SW_JS.as_bytes(),
+        ),
+        "/icon-180.png" => write_response(&mut stream, 200, "OK", "image/png", ICON_180_PNG),
+        "/icon-192.png" => write_response(&mut stream, 200, "OK", "image/png", ICON_192_PNG),
+        "/icon-512.png" => write_response(&mut stream, 200, "OK", "image/png", ICON_512_PNG),
+        "/api/operator/asks" => match build_operator_asks_json(&ws) {
+            Ok(body) => write_response(&mut stream, 200, "OK", "application/json", body.as_bytes()),
+            Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
+        },
         "/api/snapshot" => match build_snapshot_json(&ws) {
             Ok(body) => write_response(&mut stream, 200, "OK", "application/json", body.as_bytes()),
             Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
@@ -611,6 +720,13 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
         tier_map.insert(id.clone(), &p.tiers);
     }
 
+    let operator_asks = operator::list_asks(&conn, None, 40).unwrap_or_default();
+    let open_operator_asks = operator_asks.iter().filter(|a| a.status == "open").count();
+    let vapid_public_key = push::ensure_operator_keys(ws)
+        .map(|k| k.vapid_public_key)
+        .unwrap_or_default();
+    let push_subscription_count = push::list_subscriptions(&conn).map(|v| v.len()).unwrap_or(0);
+
     let payload = serde_json::json!({
         "server_time": now_iso(),
         "hostname": hostname_string(),
@@ -635,8 +751,134 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
         "token_series": token_series,
         "gpu_series": gpu_series,
         "host_telemetry": host_telemetry,
+        "operator_asks": operator_asks,
+        "open_operator_asks": open_operator_asks,
+        "vapid_public_key": vapid_public_key,
+        "push_subscription_count": push_subscription_count,
     });
     Ok(serde_json::to_string(&payload)?)
+}
+
+fn build_operator_asks_json(ws: &Workspace) -> Result<String> {
+    let conn = db::open_workspace_db(ws)?;
+    let asks = operator::list_asks(&conn, None, 60)?;
+    let open_count = asks.iter().filter(|a| a.status == "open").count();
+    let keys = push::ensure_operator_keys(ws)?;
+    let subs = push::list_subscriptions(&conn).unwrap_or_default();
+    Ok(serde_json::to_string(&serde_json::json!({
+        "open_count": open_count,
+        "asks": asks,
+        "vapid_public_key": keys.vapid_public_key,
+        "push_subscription_count": subs.len(),
+        "github_repo": ws.config.github.repo,
+    }))?)
+}
+
+fn handle_operator_post(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    version: &Arc<AtomicU64>,
+    path: &str,
+    body_buf: &[u8],
+    user_agent: &str,
+) -> Result<()> {
+    let v: serde_json::Value = if body_buf.is_empty() {
+        serde_json::json!({})
+    } else {
+        match serde_json::from_slice(body_buf) {
+            Ok(val) => val,
+            Err(e) => return write_json_error(stream, 400, &format!("invalid JSON body: {e}")),
+        }
+    };
+    let conn = match db::open_workspace_db(ws) {
+        Ok(c) => c,
+        Err(e) => return write_json_error(stream, 500, &e.to_string()),
+    };
+
+    match path {
+        "/api/operator/reply" => {
+            let Some(id) = v.get("id").and_then(|x| x.as_i64()) else {
+                return write_json_error(stream, 400, "missing integer field 'id'");
+            };
+            let Some(answer) = v.get("answer").and_then(|x| x.as_str()) else {
+                return write_json_error(stream, 400, "missing string field 'answer'");
+            };
+            let by = v.get("by").and_then(|x| x.as_str()).unwrap_or("operator-web");
+            match operator::reply_ask(ws, &conn, id, answer, by) {
+                Ok(res) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_string(&res)?;
+                    write_response(stream, 200, "OK", "application/json", body.as_bytes())
+                }
+                Err(e) => write_json_error(stream, 400, &e.to_string()),
+            }
+        }
+        "/api/operator/dismiss" => {
+            let Some(id) = v.get("id").and_then(|x| x.as_i64()) else {
+                return write_json_error(stream, 400, "missing integer field 'id'");
+            };
+            let reason = v.get("reason").and_then(|x| x.as_str());
+            match operator::dismiss_ask(&conn, id, reason, "operator-web") {
+                Ok(ask) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_string(&ask)?;
+                    write_response(stream, 200, "OK", "application/json", body.as_bytes())
+                }
+                Err(e) => write_json_error(stream, 400, &e.to_string()),
+            }
+        }
+        "/api/push/subscribe" => {
+            let Some(endpoint) = v.get("endpoint").and_then(|x| x.as_str()) else {
+                return write_json_error(stream, 400, "missing 'endpoint'");
+            };
+            let keys_obj = v.get("keys").unwrap_or(&v);
+            let Some(p256dh) = keys_obj.get("p256dh").and_then(|x| x.as_str()) else {
+                return write_json_error(stream, 400, "missing 'keys.p256dh'");
+            };
+            let Some(auth) = keys_obj.get("auth").and_then(|x| x.as_str()) else {
+                return write_json_error(stream, 400, "missing 'keys.auth'");
+            };
+            match push::save_subscription(&conn, endpoint, p256dh, auth, user_agent) {
+                Ok(sub) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_string(&sub)?;
+                    write_response(stream, 200, "OK", "application/json", body.as_bytes())
+                }
+                Err(e) => write_json_error(stream, 400, &e.to_string()),
+            }
+        }
+        "/api/push/unsubscribe" => {
+            let Some(endpoint) = v.get("endpoint").and_then(|x| x.as_str()) else {
+                return write_json_error(stream, 400, "missing 'endpoint'");
+            };
+            let removed = push::remove_subscription(&conn, endpoint).unwrap_or(0);
+            version.fetch_add(1, Ordering::Relaxed);
+            let body = serde_json::json!({"removed": removed}).to_string();
+            write_response(stream, 200, "OK", "application/json", body.as_bytes())
+        }
+        "/api/push/test" => {
+            let msg = v
+                .get("message")
+                .and_then(|x| x.as_str())
+                .unwrap_or("PeerSwarm push test from Mission Control!");
+            match push::send_push_to_all(
+                ws,
+                &conn,
+                "PeerSwarm Test Push",
+                msg,
+                "/?inbox=1",
+                "peerswarm-test",
+                None,
+            ) {
+                Ok(rep) => {
+                    let body = serde_json::to_string(&rep)?;
+                    write_response(stream, 200, "OK", "application/json", body.as_bytes())
+                }
+                Err(e) => write_json_error(stream, 500, &e.to_string()),
+            }
+        }
+        _ => write_json_error(stream, 404, "unknown operator endpoint"),
+    }
 }
 
 pub fn build_panes_json(ws: &Workspace) -> Result<String> {
@@ -1140,9 +1382,11 @@ fn write_json_error(stream: &mut TcpStream, status: u16, msg: &str) -> Result<()
     let body = serde_json::json!({ "error": msg }).to_string();
     let reason = match status {
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
         _ => "Internal Server Error",
     };
     write_response(stream, status, reason, "application/json", body.as_bytes())
