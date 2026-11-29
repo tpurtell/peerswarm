@@ -1842,7 +1842,7 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
 
         Commands::Artifact { cmd } => {
-            let conn = db::open_workspace_db(&ws)?;
+            let mut conn = db::open_workspace_db(&ws)?;
             match cmd {
                 ArtifactCmd::Put {
                     name,
@@ -1869,6 +1869,41 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("{}", serde_json::json!({"artifact": rec, "path": full_path}));
                     } else {
                         println!("{}", full_path.display());
+                    }
+                }
+                ArtifactCmd::Link {
+                    url,
+                    title,
+                    summary,
+                    bullets,
+                    tags,
+                    kind,
+                    item,
+                    peer,
+                } => {
+                    let p = peer.or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()));
+                    let rec = artifact::link_artifact(
+                        &mut conn,
+                        &url,
+                        &title,
+                        &summary,
+                        bullets.as_deref(),
+                        tags.as_deref(),
+                        &kind,
+                        item,
+                        p.as_deref(),
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::json!({"artifact": rec}));
+                    } else {
+                        println!(
+                            "#{} [{}] {} -> {} ({})",
+                            rec.id,
+                            rec.kind,
+                            rec.rel_path,
+                            rec.url.as_deref().unwrap_or(""),
+                            rec.title.as_deref().unwrap_or("")
+                        );
                     }
                 }
                 ArtifactCmd::Path { name } => {

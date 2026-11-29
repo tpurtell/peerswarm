@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "9";
+pub const SCHEMA_VERSION: &str = "10";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -499,6 +499,11 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "messages", "delivered_at", "TEXT")?;
     ensure_column(&conn, "messages", "reply_to", "INTEGER")?;
     ensure_column(&conn, "messages", "client_id", "TEXT")?;
+    ensure_column(&conn, "artifacts", "external_url", "TEXT")?;
+    ensure_column(&conn, "artifacts", "title", "TEXT")?;
+    ensure_column(&conn, "artifacts", "author_summary", "TEXT")?;
+    ensure_column(&conn, "artifacts", "author_bullets_json", "TEXT")?;
+    ensure_column(&conn, "artifacts", "author_tags_json", "TEXT")?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;
          CREATE TABLE IF NOT EXISTS operator_sessions (
@@ -534,6 +539,39 @@ pub fn open_db(path: &Path) -> Result<Connection> {
              created_at TEXT NOT NULL,
              last_used_at TEXT,
              last_used_from TEXT
+         );
+         CREATE TABLE IF NOT EXISTS operator_notices (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             kind TEXT NOT NULL,
+             severity TEXT NOT NULL,
+             peer_id TEXT NOT NULL,
+             vendor TEXT NOT NULL DEFAULT '',
+             account TEXT NOT NULL DEFAULT 'default',
+             transition TEXT NOT NULL,
+             old_state TEXT NOT NULL DEFAULT '',
+             new_state TEXT NOT NULL DEFAULT '',
+             title TEXT NOT NULL,
+             body TEXT NOT NULL,
+             url TEXT NOT NULL DEFAULT '',
+             details_json TEXT,
+             created_at TEXT NOT NULL,
+             read_at TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_operator_notices_created
+             ON operator_notices(id DESC);
+         CREATE TABLE IF NOT EXISTS budget_notice_state (
+             peer_id TEXT NOT NULL,
+             account_id TEXT NOT NULL,
+             initialized INTEGER NOT NULL DEFAULT 0,
+             credits_active INTEGER NOT NULL DEFAULT 0,
+             credits_last_drop_at TEXT,
+             credits_last_seen_balance REAL,
+             throttled_active INTEGER NOT NULL DEFAULT 0,
+             exhausted_active INTEGER NOT NULL DEFAULT 0,
+             last_active_account TEXT,
+             primary_account TEXT,
+             updated_at TEXT NOT NULL,
+             PRIMARY KEY (peer_id, account_id)
          );",
     )?;
     conn.execute(

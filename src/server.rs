@@ -306,6 +306,18 @@ pub fn collect_once(
             }
         }
     }
+
+    // 8. Hysteresis-guarded budget transition notices (§9.2)
+    if let Ok(notices) = usage::evaluate_budget_notices(ws, conn) {
+        for n in notices {
+            db::append_swarm_log(
+                ws,
+                "INFO",
+                "budget-notice",
+                &format!("Emitted {} notice #{}: {}", n.transition, n.id, n.title),
+            );
+        }
+    }
 }
 
 fn collector_loop(
@@ -2063,6 +2075,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
 
     let operator_asks = operator::list_asks(&conn, None, 40).unwrap_or_default();
     let open_operator_asks = operator_asks.iter().filter(|a| a.status == "open").count();
+    let operator_notices = usage::list_operator_notices(&conn, 30).unwrap_or_default();
     let vapid_public_key = push::ensure_operator_keys(ws)
         .map(|k| k.vapid_public_key)
         .unwrap_or_default();
@@ -2081,6 +2094,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "summaries.bullets",
         "summaries.artifact",
         "artifact.raw",
+        "artifact.link",
         "digest",
         "read_marks",
         "chat",
@@ -2088,6 +2102,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "session",
         "search",
         "auth.session",
+        "budget.notices",
         "stream.slim",
     ];
     if ws.config.dashboard.parsed_public_origin().is_some() {
@@ -2125,6 +2140,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "host_telemetry": host_telemetry,
         "operator_asks": operator_asks,
         "open_operator_asks": open_operator_asks,
+        "operator_notices": operator_notices,
         "vapid_public_key": vapid_public_key,
         "push_subscription_count": push_subscription_count,
         "summaries": summaries,
@@ -2179,7 +2195,11 @@ fn handle_operator_post(
     match path {
         "/api/operator/read" => {
             let Some(scope) = v.get("scope").and_then(|x| x.as_str()).map(str::trim) else {
-                return write_json_error(stream, 400, "missing string field 'scope' ('digest' or 'chat')");
+                return write_json_error(
+                    stream,
+                    400,
+                    "missing string field 'scope' ('digest', 'chat', 'notices', or 'notice')",
+                );
             };
             match scope {
                 "digest" => {
@@ -2247,7 +2267,69 @@ fn handle_operator_post(
                         Err(e) => write_json_error(stream, 400, &e.to_string()),
                     }
                 }
-                _ => write_json_error(stream, 400, "invalid 'scope' (expected 'digest' or 'chat')"),
+                "notices" => {
+                    let Some(up_to) = v.get("up_to_id").and_then(|x| x.as_i64()) else {
+                        return write_json_error(stream, 400, "missing integer field 'up_to_id'");
+                    };
+                    match usage::mark_notices_read_up_to(&conn, up_to) {
+                        Ok((marked, at)) => {
+                            if marked > 0 {
+                                version.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let body = serde_json::json!({
+                                "ok": true,
+                                "scope": "notices",
+                                "up_to_id": up_to,
+                                "marked": marked,
+                                "at": at,
+                            })
+                            .to_string();
+                            write_response_maybe_gzip(
+                                stream,
+                                200,
+                                "OK",
+                                "application/json",
+                                body.as_bytes(),
+                                accept_gzip,
+                            )
+                        }
+                        Err(e) => write_json_error(stream, 400, &e.to_string()),
+                    }
+                }
+                "notice" => {
+                    let Some(notice_id) = v.get("notice_id").and_then(|x| x.as_i64()) else {
+                        return write_json_error(stream, 400, "missing integer field 'notice_id'");
+                    };
+                    match usage::mark_notice_read(&conn, notice_id) {
+                        Ok((marked, at)) => {
+                            if marked > 0 {
+                                version.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let body = serde_json::json!({
+                                "ok": true,
+                                "scope": "notice",
+                                "notice_id": notice_id,
+                                "marked": marked,
+                                "at": at,
+                            })
+                            .to_string();
+                            write_response_maybe_gzip(
+                                stream,
+                                200,
+                                "OK",
+                                "application/json",
+                                body.as_bytes(),
+                                accept_gzip,
+                            )
+                        }
+                        Err(e) => write_json_error(stream, 400, &e.to_string()),
+                    }
+                }
+                _ => write_json_error(
+                    stream,
+                    400,
+                    "invalid 'scope' (expected 'digest', 'chat', 'notices', or 'notice')",
+                ),
             }
         }
         "/api/operator/reply" => {

@@ -8351,3 +8351,483 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn test_budget_notices_hysteresis_transitions_and_read_dismissal() {
+    use chrono::{Duration as ChronoDuration, Utc};
+    use peerswarm::{accounts, push, server, usage};
+    use rusqlite::params;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let cfg = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    let extended = format!(
+        "{cfg}\n[[peers.claude.accounts]]\nid = \"tpurtell\"\nplan_usd = 200\n\n[[peers.claude.accounts]]\nid = \"vimoin\"\nplan_usd = 200\n"
+    );
+    std::fs::write(root.join("peerswarm.toml"), extended).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let future_reset = (Utc::now() + ChronoDuration::days(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let set_acct = |peer: &str,
+                    acc: &str,
+                    weekly: Option<f64>,
+                    five_h: Option<f64>,
+                    credits: Option<f64>,
+                    exhausted: bool| {
+        conn.execute(
+            "UPDATE accounts
+             SET weekly_remaining_pct = ?1,
+                 five_hour_remaining_pct = ?2,
+                 credits_balance = ?3,
+                 exhausted = ?4,
+                 weekly_resets_at = ?5,
+                 last_checked_at = ?6
+             WHERE peer_id = ?7 AND account_id = ?8",
+            params![
+                weekly,
+                five_h,
+                credits,
+                if exhausted { 1 } else { 0 },
+                future_reset,
+                peerswarm::models::now_iso(),
+                peer,
+                acc
+            ],
+        )
+        .unwrap();
+    };
+
+    // 1. Baseline observation: NEVER emits notices even if starting with credits or low quota
+    set_acct("codex", "default", Some(100.0), Some(100.0), Some(500.0), false);
+    set_acct("claude", "tpurtell", Some(80.0), Some(80.0), None, false);
+    set_acct("claude", "vimoin", Some(90.0), Some(90.0), None, false);
+    let n0 = usage::evaluate_budget_notices(&ws, &conn).unwrap();
+    assert!(n0.is_empty(), "baseline observation must emit 0 notices, got: {n0:?}");
+
+    let rep0 = usage::compute_budget_report(&ws, &conn).unwrap();
+    let codex0 = &rep0.peers.iter().find(|p| p.peer_id == "codex").unwrap().accounts[0];
+    assert!(!codex0.consuming_credits);
+    assert_eq!(codex0.budget_state, "healthy");
+
+    // 2. Credit jitter (< 0.5) must NOT trigger credits_started
+    set_acct("codex", "default", Some(95.0), Some(95.0), Some(499.8), false);
+    let n_jitter = usage::evaluate_budget_notices(&ws, &conn).unwrap();
+    assert!(n_jitter.is_empty(), "0.2 credit jitter must not fire: {n_jitter:?}");
+
+    // 3. Real credit drop (>= 0.5): fires `credits_started` (warn) ONCE
+    set_acct("codex", "default", Some(90.0), Some(90.0), Some(494.0), false);
+    let n_cred1 = usage::evaluate_budget_notices(&ws, &conn).unwrap();
+    assert_eq!(n_cred1.len(), 1);
+    assert_eq!(n_cred1[0].transition, "credits_started");
+    assert_eq!(n_cred1[0].severity, "warn");
+    assert_eq!(n_cred1[0].peer_id, "codex");
+    assert_eq!(n_cred1[0].new_state, "consuming_credits");
+    assert_eq!(n_cred1[0].url, "/#budget/codex");
+
+    // Budget view now reports consuming_credits = true and budget_state = "consuming_credits"
+    let rep_cred = usage::compute_budget_report(&ws, &conn).unwrap();
+    let codex_cred = &rep_cred.peers.iter().find(|p| p.peer_id == "codex").unwrap().accounts[0];
+    assert!(codex_cred.consuming_credits);
+    assert_eq!(codex_cred.budget_state, "consuming_credits");
+
+    // Continued credit drop does NOT re-fire while already active
+    set_acct("codex", "default", Some(85.0), Some(85.0), Some(489.0), false);
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+
+    // Re-arm credits_started after weekly >= 5% AND credits unchanged for >= 30m
+    let thirty_one_mins_ago = (Utc::now() - ChronoDuration::minutes(31))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute(
+        "UPDATE budget_notice_state SET credits_last_drop_at = ?1 WHERE peer_id = 'codex' AND account_id = 'default'",
+        params![thirty_one_mins_ago],
+    )
+    .unwrap();
+    assert!(
+        usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty(),
+        "re-arming credits_started must be silent"
+    );
+
+    // 4. `throttled` (warn): <= 20% with no standby fires once; 19% <-> 21% bounce does NOT re-fire; > 25% re-arms
+    set_acct("codex", "default", Some(19.0), Some(50.0), Some(489.0), false);
+    let n_thr1 = usage::evaluate_budget_notices(&ws, &conn).unwrap();
+    assert_eq!(n_thr1.len(), 1);
+    assert_eq!(n_thr1[0].transition, "throttled");
+    assert_eq!(n_thr1[0].severity, "warn");
+    assert_eq!(n_thr1[0].new_state, "throttled");
+
+    let rep_thr = usage::compute_budget_report(&ws, &conn).unwrap();
+    let codex_thr = &rep_thr.peers.iter().find(|p| p.peer_id == "codex").unwrap().accounts[0];
+    assert_eq!(codex_thr.budget_state, "throttled");
+
+    // Bounce 21% -> 19% stays suppressed (hysteresis re-arm threshold is > 25%)
+    set_acct("codex", "default", Some(21.0), Some(50.0), Some(489.0), false);
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+    set_acct("codex", "default", Some(19.0), Some(50.0), Some(489.0), false);
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+
+    // Recover > 25% -> re-arms silently; drop back to 18% -> fires again
+    set_acct("codex", "default", Some(28.0), Some(50.0), Some(489.0), false);
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+    set_acct("codex", "default", Some(18.0), Some(50.0), Some(489.0), false);
+    let n_thr2 = usage::evaluate_budget_notices(&ws, &conn).unwrap();
+    assert_eq!(n_thr2.len(), 1);
+    assert_eq!(n_thr2[0].transition, "throttled");
+
+    // Meanwhile claude/tpurtell at 15% with healthy standby vimoin (90%) must NOT emit throttled
+    set_acct("claude", "tpurtell", Some(15.0), Some(50.0), None, false);
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+
+    // 5. `exhausted` (crit) + hysteresis (> 5% re-arm)
+    set_acct("codex", "default", Some(0.0), Some(0.0), None, true);
+    let n_exh1 = usage::evaluate_budget_notices(&ws, &conn).unwrap();
+    assert_eq!(n_exh1.len(), 1);
+    assert_eq!(n_exh1[0].transition, "exhausted");
+    assert_eq!(n_exh1[0].severity, "crit");
+    assert_eq!(n_exh1[0].new_state, "exhausted");
+
+    let rep_exh = usage::compute_budget_report(&ws, &conn).unwrap();
+    let codex_exh = &rep_exh.peers.iter().find(|p| p.peer_id == "codex").unwrap().accounts[0];
+    assert_eq!(codex_exh.budget_state, "exhausted");
+
+    // 3% -> 0% does NOT re-fire (below 5% re-arm bar)
+    set_acct("codex", "default", Some(3.0), Some(3.0), None, false);
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+    set_acct("codex", "default", Some(0.0), Some(0.0), None, true);
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+
+    // 10% -> re-arms silently; 0% -> fires again
+    set_acct("codex", "default", Some(10.0), Some(10.0), None, false);
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+    set_acct("codex", "default", Some(0.0), Some(0.0), None, true);
+    let n_exh2 = usage::evaluate_budget_notices(&ws, &conn).unwrap();
+    assert_eq!(n_exh2.len(), 1);
+    assert_eq!(n_exh2[0].transition, "exhausted");
+
+    // 6. `failover` (info) and `failover_return` (info)
+    let sw_out = accounts::AccountSwitchOutcome {
+        peer_id: "claude".into(),
+        from_account: "tpurtell".into(),
+        to_account: "vimoin".into(),
+        relaunched: false,
+        probed: false,
+        reason: "auto_failover: quota_exhausted".into(),
+    };
+    let n_fo = usage::emit_failover_notice(&ws, &conn, &sw_out)
+        .unwrap()
+        .expect("failover notice expected");
+    assert_eq!(n_fo.transition, "failover");
+    assert_eq!(n_fo.severity, "info");
+    assert_eq!(n_fo.old_state, "tpurtell");
+    assert_eq!(n_fo.new_state, "vimoin");
+
+    let sw_back = accounts::AccountSwitchOutcome {
+        peer_id: "claude".into(),
+        from_account: "vimoin".into(),
+        to_account: "tpurtell".into(),
+        relaunched: false,
+        probed: false,
+        reason: "auto_failover: primary_recovered".into(),
+    };
+    let n_ret = usage::emit_failover_notice(&ws, &conn, &sw_back)
+        .unwrap()
+        .expect("failover_return notice expected");
+    assert_eq!(n_ret.transition, "failover_return");
+    assert_eq!(n_ret.severity, "info");
+    assert_eq!(n_ret.old_state, "vimoin");
+    assert_eq!(n_ret.new_state, "tpurtell");
+    drop(conn);
+
+    // 7. HTTP Snapshot exposes `budget.notices`, `operator_notices`, and POST /api/operator/read marks read
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_raw = |raw: &str| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
+        let h = String::from_utf8_lossy(&buf[..split]).to_string();
+        let b = if split + 4 <= buf.len() { buf[split + 4..].to_vec() } else { Vec::new() };
+        (h, b)
+    };
+
+    let (snap_h, snap_b) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    assert!(snap_h.starts_with("HTTP/1.1 200 OK"), "{snap_h}");
+    let snap_v: serde_json::Value = serde_json::from_slice(&snap_b).unwrap();
+    let caps: Vec<&str> = snap_v["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(caps.contains(&"budget.notices"), "missing budget.notices cap: {caps:?}");
+    assert!(caps.contains(&"artifact.link"), "missing artifact.link cap: {caps:?}");
+
+    let notices = snap_v["operator_notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 7, "expected 7 notices (1 cred + 2 thr + 2 exh + 1 fo + 1 ret)");
+    assert_eq!(notices[0]["transition"], "failover_return", "newest first");
+    assert!(notices[0]["read_at"].is_null());
+    let newest_id = notices[0]["id"].as_i64().unwrap();
+
+    // Mark single notice read (`scope: "notice"`)
+    let one_body = serde_json::json!({"scope": "notice", "notice_id": newest_id}).to_string();
+    let (r1_h, r1_b) = http_raw(&format!(
+        "POST /api/operator/read HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        addr.port(),
+        addr.port(),
+        keys.operator_token,
+        one_body.len(),
+        one_body
+    ));
+    assert!(r1_h.starts_with("HTTP/1.1 200 OK"), "{r1_h}");
+    let r1_v: serde_json::Value = serde_json::from_slice(&r1_b).unwrap();
+    assert_eq!(r1_v["marked"], 1);
+
+    // Mark all remaining notices read (`scope: "notices"`)
+    let all_body = serde_json::json!({"scope": "notices", "up_to_id": newest_id}).to_string();
+    let (r2_h, r2_b) = http_raw(&format!(
+        "POST /api/operator/read HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        addr.port(),
+        addr.port(),
+        keys.operator_token,
+        all_body.len(),
+        all_body
+    ));
+    assert!(r2_h.starts_with("HTTP/1.1 200 OK"), "{r2_h}");
+    let r2_v: serde_json::Value = serde_json::from_slice(&r2_b).unwrap();
+    assert_eq!(r2_v["marked"], 6);
+
+    // Verify all notices now have non-null read_at in /api/snapshot
+    let (_, snap2_b) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    let snap2_v: serde_json::Value = serde_json::from_slice(&snap2_b).unwrap();
+    for n in snap2_v["operator_notices"].as_array().unwrap() {
+        assert!(n["read_at"].is_string(), "expected read_at set on {n}");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_link_artifacts_url_validation_snapshot_and_author_summary() {
+    use peerswarm::{push, server, summarizer};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let cfg = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    // Enable summarizer pointing to an env var we populate so any accidental LLM enqueue would be caught!
+    let with_sum = format!(
+        "{cfg}\n[summarizer]\nenabled = true\napi_key_env = \"PEERSWARM_TEST_LINK_SUM_KEY\"\n"
+    );
+    std::fs::write(root.join("peerswarm.toml"), with_sum).unwrap();
+    std::env::set_var("PEERSWARM_TEST_LINK_SUM_KEY", "dummy-local-key-value");
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // 1. Reject unsafe / malformed URLs (fail closed)
+    for bad in [
+        "javascript:alert(1)",
+        "JAVASCRIPT:void(0)",
+        "data:text/html,<h1>xss</h1>",
+        "ftp://example.com/file",
+        "https://claude.ai/artifact/with space",
+        "https://",
+        "",
+    ] {
+        assert!(
+            artifact::link_artifact(
+                &mut conn,
+                bad,
+                "Bad",
+                "Bad summary",
+                None,
+                None,
+                "link",
+                None,
+                Some("claude"),
+            )
+            .is_err(),
+            "URL '{bad}' must be rejected"
+        );
+    }
+
+    // 2. Store a valid external link artifact with author summary, bullets, and tags
+    let rec = artifact::link_artifact(
+        &mut conn,
+        "https://claude.ai/artifact/abc123",
+        "Interactive KV Cache Visualizer",
+        "Visualizes HY4 MLA paged KV layout and SMEM pressure across batch sizes.",
+        Some(r#"["Shows 2 MiB donor heap page lifecycle","Compares FP8 vs BF16 KV footprint","Highlights SM120 vs SM121 bandwidth roof"]"#),
+        Some("kv-cache, MLA, hy4"),
+        "viz",
+        None,
+        Some("claude"),
+    )
+    .unwrap();
+    let expected_rel = format!("link:{}", rec.id);
+    assert_eq!(rec.rel_path, expected_rel);
+    assert_eq!(rec.path.as_deref(), Some(expected_rel.as_str()));
+    assert_eq!(rec.size_bytes, 0);
+    assert_eq!(rec.url.as_deref(), Some("https://claude.ai/artifact/abc123"));
+    assert_eq!(rec.title.as_deref(), Some("Interactive KV Cache Visualizer"));
+    assert_eq!(rec.bullets.as_ref().unwrap().len(), 3);
+    assert_eq!(
+        rec.tags.as_ref().unwrap(),
+        &vec!["kv-cache".to_string(), "mla".to_string(), "hy4".to_string()]
+    );
+
+    // Confirm event logged
+    let ev_cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'artifact.link'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ev_cnt, 1);
+
+    // 3. Even if a stray summary_requests row existed for link:<id>, collector skips & cleans it without LLM job
+    summarizer::enqueue_summary_request(&conn, "artifact", &expected_rel).unwrap();
+    let existing = summarizer::load_summary_map(&conn).unwrap();
+    assert!(
+        existing
+            .get("artifact")
+            .and_then(|m| m.get(&expected_rel))
+            .is_some(),
+        "load_summary_map must surface author summary for link artifact"
+    );
+    let pending = summarizer::collect_all_pending_jobs(&ws, &conn, &existing, false).unwrap();
+    assert!(
+        !pending
+            .iter()
+            .any(|j| j.entity_type == "artifact" && j.entity_id == expected_rel),
+        "link artifact must NEVER produce an LLM summarizer job"
+    );
+    let req_cnt_after_collect: i64 = conn
+        .query_row("SELECT COUNT(*) FROM summary_requests", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(req_cnt_after_collect, 0);
+    drop(conn);
+
+    // 4. Verify HTTP /api/snapshot and GET /api/summary?kind=artifact&id=link:<id>
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_raw = |raw: &str| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
+        let h = String::from_utf8_lossy(&buf[..split]).to_string();
+        let b = if split + 4 <= buf.len() { buf[split + 4..].to_vec() } else { Vec::new() };
+        (h, b)
+    };
+
+    let (snap_h, snap_b) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    assert!(snap_h.starts_with("HTTP/1.1 200 OK"), "{snap_h}");
+    let snap_v: serde_json::Value = serde_json::from_slice(&snap_b).unwrap();
+    let arts = snap_v["artifacts"].as_array().unwrap();
+    let a0 = arts
+        .iter()
+        .find(|a| a["rel_path"] == expected_rel.as_str())
+        .expect("link artifact must appear in snapshot.artifacts[]");
+    assert_eq!(a0["path"], expected_rel);
+    assert_eq!(a0["url"], "https://claude.ai/artifact/abc123");
+    assert_eq!(a0["title"], "Interactive KV Cache Visualizer");
+    assert_eq!(
+        a0["author_summary"],
+        "Visualizes HY4 MLA paged KV layout and SMEM pressure across batch sizes."
+    );
+    assert_eq!(a0["bullets"].as_array().unwrap().len(), 3);
+    assert_eq!(a0["tags"].as_array().unwrap().len(), 3);
+
+    // Also surfaced directly under snapshot.summaries.artifact["link:<id>"]
+    let snap_sum = &snap_v["summaries"]["artifact"][&expected_rel];
+    assert_eq!(snap_sum["source"], "author");
+    assert_eq!(snap_sum["model"], "author");
+    assert_eq!(snap_sum["short_title"], "Interactive KV Cache Visualizer");
+
+    // GET /api/summary?kind=artifact&id=link:<id> returns 200 immediately with source="author"
+    let (sum_h, sum_b) = http_raw(&format!(
+        "GET /api/summary?kind=artifact&id={expected_rel} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    assert!(sum_h.starts_with("HTTP/1.1 200 OK"), "{sum_h}");
+    let sum_v: serde_json::Value = serde_json::from_slice(&sum_b).unwrap();
+    assert_eq!(sum_v["kind"], "artifact");
+    assert_eq!(sum_v["id"], expected_rel);
+    assert_eq!(sum_v["source"], "author");
+    assert_eq!(sum_v["model"], "author");
+    assert_eq!(sum_v["short_title"], "Interactive KV Cache Visualizer");
+    assert_eq!(
+        sum_v["summary"],
+        "Visualizes HY4 MLA paged KV layout and SMEM pressure across batch sizes."
+    );
+    assert_eq!(sum_v["bullets"].as_array().unwrap().len(), 3);
+    assert_eq!(sum_v["tags"].as_array().unwrap().len(), 3);
+    assert_eq!(sum_v["stale"], false);
+
+    // Confirm ZERO summary_requests rows were enqueued
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        let req_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM summary_requests", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(req_cnt, 0, "GET /api/summary on link artifact must NEVER enqueue summary_requests");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    std::env::remove_var("PEERSWARM_TEST_LINK_SUM_KEY");
+}

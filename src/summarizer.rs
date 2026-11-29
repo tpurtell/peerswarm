@@ -397,6 +397,51 @@ pub fn get_summary(
     .map_err(Into::into)
 }
 
+/// Build an immediate `LlmSummary` from a first-class link/author-summarized artifact (§9.3).
+/// Never hits DeepSeek or `summary_requests`.
+pub fn author_summary_from_artifact(a: &crate::models::ArtifactRecord) -> LlmSummary {
+    let short_title = a
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&a.rel_path)
+        .to_string();
+    let summary = a
+        .author_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&a.description)
+        .to_string();
+    let bullets = a.bullets.clone().unwrap_or_default();
+    let tags = a.tags.clone().unwrap_or_default();
+    let src_hash = content_hash(&format!(
+        "author|{}|{}|{}|{:?}|{:?}",
+        a.url.as_deref().unwrap_or(""),
+        short_title,
+        summary,
+        bullets,
+        tags
+    ));
+    LlmSummary {
+        entity_type: "artifact".to_string(),
+        entity_id: a.rel_path.clone(),
+        source_hash: src_hash,
+        short_title,
+        summary,
+        verdict: None,
+        bullets,
+        tags,
+        next: None,
+        source: Some("author".to_string()),
+        stale: false,
+        model: "author".to_string(),
+        updated_at: a.created_at.clone(),
+        generated_at: a.created_at.clone(),
+    }
+}
+
 /// Load all cached summaries grouped by `entity_type -> entity_id` for O(1) dashboard & CLI lookup.
 pub fn load_summary_map(conn: &Connection) -> Result<BTreeMap<String, BTreeMap<String, LlmSummary>>> {
     let mut stmt = conn.prepare(
@@ -411,6 +456,16 @@ pub fn load_summary_map(conn: &Connection) -> Result<BTreeMap<String, BTreeMap<S
         map.entry(s.entity_type.clone())
             .or_default()
             .insert(s.entity_id.clone(), s);
+    }
+    // Also surface author-provided summaries for link artifacts (§9.3) without LLM calls.
+    if let Ok(artifacts) = crate::artifact::list_artifacts(conn, None, 200) {
+        for a in artifacts {
+            if a.url.is_some() || a.author_summary.is_some() {
+                map.entry("artifact".to_string())
+                    .or_default()
+                    .insert(a.rel_path.clone(), author_summary_from_artifact(&a));
+            }
+        }
     }
     Ok(map)
 }
@@ -794,6 +849,13 @@ pub fn lookup_or_request_summary(
     // Validate that the requested entity actually exists (return 404 on unknown or out-of-tree paths!)
     let current_hash: Option<String> = match kind_clean {
         "artifact" => {
+            // §9.3: First-class link artifacts carry author-provided summaries; return immediately
+            // with source="author" / model="author" and NEVER enqueue a summary_requests row.
+            if let Ok(Some(art)) = crate::artifact::get_artifact_by_rel_path(conn, id_clean) {
+                if art.url.is_some() || art.author_summary.is_some() {
+                    return Ok(SummaryLookupOutcome::Ready(author_summary_from_artifact(&art)));
+                }
+            }
             let Some(job) = build_artifact_job(ws, id_clean) else {
                 return Ok(SummaryLookupOutcome::NotFound(format!(
                     "artifact '{id_clean}' not found"
@@ -955,6 +1017,16 @@ pub fn collect_all_pending_jobs(
             .collect();
         for (et, eid) in reqs {
             if et == "artifact" {
+                // Never run DeepSeek on link/author-summarized artifacts (§9.3).
+                if let Ok(Some(art)) = crate::artifact::get_artifact_by_rel_path(conn, &eid) {
+                    if art.url.is_some() || art.author_summary.is_some() {
+                        let _ = conn.execute(
+                            "DELETE FROM summary_requests WHERE entity_type = 'artifact' AND entity_id = ?1",
+                            params![eid],
+                        );
+                        continue;
+                    }
+                }
                 if let Some(job) = build_artifact_job(ws, &eid) {
                     maybe_enqueue(
                         0,

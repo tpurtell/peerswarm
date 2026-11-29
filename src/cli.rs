@@ -1086,6 +1086,31 @@ pub enum ArtifactCmd {
         #[arg(long, default_value = "")]
         description: String,
     },
+    /// Register a first-class external URL link artifact with author-provided summary (no LLM call)
+    Link {
+        /// External URL (must start strictly with https:// or http://)
+        #[arg(long)]
+        url: String,
+        /// Short human-readable title
+        #[arg(long)]
+        title: String,
+        /// 1-2 sentence author summary
+        #[arg(long)]
+        summary: String,
+        /// Optional JSON array of 3-5 key bullet strings
+        #[arg(long)]
+        bullets: Option<String>,
+        /// Optional comma-separated lowercase topic tags
+        #[arg(long)]
+        tags: Option<String>,
+        /// Artifact kind (default: link)
+        #[arg(long, default_value = "link")]
+        kind: String,
+        #[arg(long)]
+        item: Option<i64>,
+        #[arg(long)]
+        peer: Option<String>,
+    },
     /// Allocate and print a dated artifact path under peerswarm.state/work/data/YYYY/MM/DD/
     Path {
         #[arg(long)]

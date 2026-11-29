@@ -45,6 +45,8 @@ pub struct AccountBudgetView {
     pub pace_delta_pct: Option<f64>,
     pub secondary_pool_remaining_pct: Option<f64>,
     pub credits_balance: Option<f64>,
+    pub consuming_credits: bool,
+    pub budget_state: String,
     pub exhausted: bool,
     pub exhausted_at: Option<String>,
     pub last_checked_at: Option<String>,
@@ -55,6 +57,25 @@ pub struct AccountBudgetView {
     pub subagent_tokens_24h: i64,
     pub empirical_tokens_per_pct: Option<f64>,
     pub est_hours_left: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OperatorNoticeRecord {
+    pub id: i64,
+    pub kind: String,
+    pub severity: String,
+    pub peer_id: String,
+    pub vendor: String,
+    pub account: String,
+    pub transition: String,
+    pub old_state: String,
+    pub new_state: String,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub details: serde_json::Value,
+    pub created_at: String,
+    pub read_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2854,6 +2875,14 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
                 _ => None,
             };
 
+            let consuming_credits = is_account_consuming_credits(
+                conn,
+                peer_id,
+                &acc.account_id,
+                acc.weekly_remaining_pct,
+                acc.credits_balance,
+            );
+            let is_exh = acc.exhausted && !account_past_reset(acc, now);
             acc_views.push(AccountBudgetView {
                 peer_id: peer_id.clone(),
                 account_id: acc.account_id.clone(),
@@ -2867,7 +2896,9 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
                 pace_delta_pct: pace_delta,
                 secondary_pool_remaining_pct: acc.secondary_pool_remaining_pct,
                 credits_balance: acc.credits_balance,
-                exhausted: acc.exhausted && !account_past_reset(acc, now),
+                consuming_credits,
+                budget_state: "healthy".to_string(),
+                exhausted: is_exh,
                 exhausted_at: acc.exhausted_at.clone(),
                 last_checked_at: acc.last_checked_at.clone(),
                 source: acc.source.clone(),
@@ -2993,6 +3024,18 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
         } else {
             None
         };
+
+        // Finalize per-account `budget_state` now that peer `routing_status` is known (§9.1)
+        for av in &mut acc_views {
+            av.budget_state = compute_account_budget_state(
+                av.consuming_credits,
+                av.exhausted,
+                av.weekly_remaining_pct,
+                av.credits_balance,
+                av.is_active && matches!(routing_status.as_str(), "MODERATE" | "CONSERVE"),
+            )
+            .to_string();
+        }
 
         if matches!(routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED") {
             recommendations.push(format!(
@@ -3276,41 +3319,52 @@ fn sum_tokens(
     Ok(val)
 }
 
-/// Empirically estimate tokens consumed per 1% of weekly quota from historical snapshot pairs.
-fn estimate_tokens_per_pct(
+/// Empirically estimate tokens consumed per 1% of weekly quota across the full current weekly
+/// cycle (up to 7 days back to the last weekly reset jump), using monotonic net drop
+/// `peak_older_pct - latest_pct` so ±1% `status_bar` vs `jsonl` rounding jitter never inflates
+/// or zeroes the rate (§9.1).
+pub(crate) fn estimate_tokens_per_pct(
     conn: &Connection,
     peer_id: &str,
     account_id: &str,
 ) -> Result<Option<f64>> {
+    let since_7d = (Utc::now() - ChronoDuration::days(7))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut stmt = conn.prepare(
         "SELECT weekly_remaining_pct, created_at
          FROM usage_snapshots
-         WHERE peer_id = ?1 AND account_id = ?2 AND weekly_remaining_pct IS NOT NULL
-         ORDER BY id DESC LIMIT 40",
+         WHERE peer_id = ?1 AND account_id = ?2
+           AND weekly_remaining_pct IS NOT NULL
+           AND created_at >= ?3
+         ORDER BY id DESC",
     )?;
     let rows: Vec<(f64, String)> = stmt
-        .query_map(params![peer_id, account_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![peer_id, account_id, since_7d], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .filter_map(|r| r.ok())
         .collect();
     if rows.len() < 2 {
         return Ok(None);
     }
-    // Walk backward until we hit a weekly reset jump (remaining increased significantly)
-    let mut total_pct_drop = 0.0;
-    let mut earliest_ts = rows[0].1.clone();
+    // Walk backward from newest until a weekly reset jump (`newer > older + 5.0`).
+    let latest_pct = rows[0].0;
     let latest_ts = rows[0].1.clone();
+    let mut peak_older_pct = latest_pct;
+    let mut earliest_ts = rows[0].1.clone();
     for pair in rows.windows(2) {
         let newer = pair[0].0;
         let older = pair[1].0;
         if newer > older + 5.0 {
             break; // weekly reset boundary
         }
-        if older > newer {
-            total_pct_drop += older - newer;
+        if older > peak_older_pct {
+            peak_older_pct = older;
         }
         earliest_ts = pair[1].1.clone();
     }
-    if total_pct_drop < 1.0 {
+    let net_pct_drop = peak_older_pct - latest_pct;
+    if net_pct_drop < 1.0 {
         return Ok(None);
     }
     let toks: i64 = conn.query_row(
@@ -3323,7 +3377,7 @@ fn estimate_tokens_per_pct(
     if toks <= 0 {
         return Ok(None);
     }
-    Ok(Some((toks as f64 / total_pct_drop).round()))
+    Ok(Some((toks as f64 / net_pct_drop).round()))
 }
 
 pub fn fmt_opt_pct(v: Option<f64>) -> String {
@@ -3604,9 +3658,726 @@ fn first_line_title(s: &str, max_chars: usize) -> String {
     line.chars().take(max_chars).collect()
 }
 
+// ---------------------------------------------------------------------------
+// Budget Notices & Hysteresis-Guarded Transition Evaluator (§9)
+// ---------------------------------------------------------------------------
+
+const CREDITS_DROP_THRESHOLD: f64 = 0.5;
+const CREDITS_REARM_WEEKLY_PCT: f64 = 5.0;
+const CREDITS_REARM_UNCHANGED_SECS: i64 = 1800; // 30 min
+const THROTTLED_REARM_PCT: f64 = 25.0;
+const EXHAUSTED_REARM_PCT: f64 = 5.0;
+
+#[derive(Debug, Clone)]
+struct BudgetNoticeStateRow {
+    initialized: bool,
+    credits_active: bool,
+    credits_last_drop_at: Option<String>,
+    credits_last_seen_balance: Option<f64>,
+    throttled_active: bool,
+    exhausted_active: bool,
+    last_active_account: Option<String>,
+    primary_account: Option<String>,
+}
+
+fn load_budget_notice_state(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> Result<Option<BudgetNoticeStateRow>> {
+    conn.query_row(
+        "SELECT initialized, credits_active, credits_last_drop_at, credits_last_seen_balance,
+                throttled_active, exhausted_active, last_active_account, primary_account
+         FROM budget_notice_state
+         WHERE peer_id = ?1 AND account_id = ?2",
+        params![peer_id, account_id],
+        |r| {
+            Ok(BudgetNoticeStateRow {
+                initialized: r.get::<_, i64>(0)? != 0,
+                credits_active: r.get::<_, i64>(1)? != 0,
+                credits_last_drop_at: r.get(2)?,
+                credits_last_seen_balance: r.get(3)?,
+                throttled_active: r.get::<_, i64>(4)? != 0,
+                exhausted_active: r.get::<_, i64>(5)? != 0,
+                last_active_account: r.get(6)?,
+                primary_account: r.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn save_budget_notice_state(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    st: &BudgetNoticeStateRow,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO budget_notice_state (
+            peer_id, account_id, initialized, credits_active, credits_last_drop_at,
+            credits_last_seen_balance, throttled_active, exhausted_active,
+            last_active_account, primary_account, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(peer_id, account_id) DO UPDATE SET
+           initialized = excluded.initialized,
+           credits_active = excluded.credits_active,
+           credits_last_drop_at = excluded.credits_last_drop_at,
+           credits_last_seen_balance = excluded.credits_last_seen_balance,
+           throttled_active = excluded.throttled_active,
+           exhausted_active = excluded.exhausted_active,
+           last_active_account = excluded.last_active_account,
+           primary_account = excluded.primary_account,
+           updated_at = excluded.updated_at",
+        params![
+            peer_id,
+            account_id,
+            if st.initialized { 1 } else { 0 },
+            if st.credits_active { 1 } else { 0 },
+            st.credits_last_drop_at,
+            st.credits_last_seen_balance,
+            if st.throttled_active { 1 } else { 0 },
+            if st.exhausted_active { 1 } else { 0 },
+            st.last_active_account,
+            st.primary_account,
+            now_iso(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn is_account_consuming_credits(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    weekly_remaining_pct: Option<f64>,
+    credits_balance: Option<f64>,
+) -> bool {
+    if weekly_remaining_pct.map(|r| r <= 0.0).unwrap_or(false)
+        && credits_balance.map(|c| c > 0.0).unwrap_or(false)
+    {
+        return true;
+    }
+    load_budget_notice_state(conn, peer_id, account_id)
+        .ok()
+        .flatten()
+        .map(|st| st.credits_active)
+        .unwrap_or(false)
+}
+
+fn compute_account_budget_state(
+    consuming_credits: bool,
+    exhausted: bool,
+    weekly_remaining_pct: Option<f64>,
+    credits_balance: Option<f64>,
+    is_throttled: bool,
+) -> &'static str {
+    if consuming_credits {
+        "consuming_credits"
+    } else if exhausted
+        || (weekly_remaining_pct.map(|r| r <= 0.0).unwrap_or(false)
+            && credits_balance.unwrap_or(0.0) <= 0.0)
+    {
+        "exhausted"
+    } else if is_throttled {
+        "throttled"
+    } else {
+        "healthy"
+    }
+}
+
+fn title_case_peer(peer_id: &str) -> String {
+    let mut chars = peer_id.chars();
+    match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn fmt_credits_comma(v: f64) -> String {
+    let rounded = v.round() as i64;
+    let s = rounded.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 4);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 && b != b'-' {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_and_notify_budget_notice(
+    ws: &Workspace,
+    conn: &Connection,
+    severity: &str,
+    peer_id: &str,
+    vendor: &str,
+    account: &str,
+    transition: &str,
+    old_state: &str,
+    new_state: &str,
+    title: &str,
+    body: &str,
+    details: serde_json::Value,
+) -> Result<OperatorNoticeRecord> {
+    let url = format!("/#budget/{peer_id}");
+    let created_at = now_iso();
+    let details_str = details.to_string();
+    conn.execute(
+        "INSERT INTO operator_notices (
+            kind, severity, peer_id, vendor, account, transition,
+            old_state, new_state, title, body, url, details_json, created_at, read_at
+         ) VALUES ('budget_notice', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)",
+        params![
+            severity,
+            peer_id,
+            vendor,
+            account,
+            transition,
+            old_state,
+            new_state,
+            title,
+            body,
+            url,
+            details_str,
+            created_at,
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+
+    let _ = crate::db::log_event(
+        conn,
+        &format!("budget.notice.{transition}"),
+        "system",
+        title,
+        Some(&details),
+    );
+
+    let has_subs: bool = conn
+        .query_row("SELECT COUNT(*) FROM push_subscriptions", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        > 0;
+    if has_subs {
+        crate::push::notify_async(
+            ws,
+            title.to_string(),
+            body.to_string(),
+            url.clone(),
+            format!("peerswarm-budget-{peer_id}-{transition}"),
+            None,
+        );
+    }
+
+    Ok(OperatorNoticeRecord {
+        id,
+        kind: "budget_notice".to_string(),
+        severity: severity.to_string(),
+        peer_id: peer_id.to_string(),
+        vendor: vendor.to_string(),
+        account: account.to_string(),
+        transition: transition.to_string(),
+        old_state: old_state.to_string(),
+        new_state: new_state.to_string(),
+        title: title.to_string(),
+        body: body.to_string(),
+        url,
+        details,
+        created_at,
+        read_at: None,
+    })
+}
+
+/// Emit a `failover` or `failover_return` operator notice when automatic failover switches accounts (§9.2).
+pub fn emit_failover_notice(
+    ws: &Workspace,
+    conn: &Connection,
+    sw: &crate::accounts::AccountSwitchOutcome,
+) -> Result<Option<OperatorNoticeRecord>> {
+    if sw.from_account == sw.to_account {
+        return Ok(None);
+    }
+    let peer_cfg = ws.config.peers.get(&sw.peer_id);
+    let vendor = peer_cfg
+        .map(|p| p.vendor.as_str())
+        .unwrap_or("");
+    let primary_acc = peer_cfg
+        .and_then(|p| p.effective_accounts().first().map(|a| a.id.clone()))
+        .unwrap_or_else(|| "default".to_string());
+
+    let is_return = sw.to_account == primary_acc;
+    let transition = if is_return {
+        "failover_return"
+    } else {
+        "failover"
+    };
+    let peer_title = title_case_peer(&sw.peer_id);
+    let title = if is_return {
+        format!("{peer_title} returned to primary account '{}'", sw.to_account)
+    } else {
+        format!("{peer_title} failed over to '{}'", sw.to_account)
+    };
+    let body = format!(
+        "Switched {} from '{}' to '{}': {}",
+        peer_title, sw.from_account, sw.to_account, sw.reason
+    );
+    let details = serde_json::json!({
+        "from_account": sw.from_account,
+        "to_account": sw.to_account,
+        "primary_account": primary_acc,
+        "reason": sw.reason,
+    });
+
+    // Update peer-level failover tracker so collector pass won't emit a duplicate
+    let mut peer_st = load_budget_notice_state(conn, &sw.peer_id, "__peer__")?.unwrap_or(
+        BudgetNoticeStateRow {
+            initialized: true,
+            credits_active: false,
+            credits_last_drop_at: None,
+            credits_last_seen_balance: None,
+            throttled_active: false,
+            exhausted_active: false,
+            last_active_account: Some(sw.to_account.clone()),
+            primary_account: Some(primary_acc.clone()),
+        },
+    );
+    peer_st.initialized = true;
+    peer_st.last_active_account = Some(sw.to_account.clone());
+    peer_st.primary_account = Some(primary_acc);
+    save_budget_notice_state(conn, &sw.peer_id, "__peer__", &peer_st)?;
+
+    let rec = insert_and_notify_budget_notice(
+        ws,
+        conn,
+        "info",
+        &sw.peer_id,
+        vendor,
+        &sw.to_account,
+        transition,
+        &sw.from_account,
+        &sw.to_account,
+        &title,
+        &body,
+        details,
+    )?;
+    Ok(Some(rec))
+}
+
+/// Evaluate all budget/account state transitions with hysteresis and emit de-duplicated
+/// `operator_notices` (never firing on the first-ever baseline observation, §9.2).
+pub fn evaluate_budget_notices(
+    ws: &Workspace,
+    conn: &Connection,
+) -> Result<Vec<OperatorNoticeRecord>> {
+    let report = compute_budget_report(ws, conn)?;
+    let now = Utc::now();
+    let now_str = now_iso();
+    let mut emitted = Vec::new();
+
+    for peer in &report.peers {
+        let peer_cfg = ws.config.peers.get(&peer.peer_id);
+        let primary_acc = peer_cfg
+            .and_then(|p| p.effective_accounts().first().map(|a| a.id.clone()))
+            .unwrap_or_else(|| "default".to_string());
+        let peer_title = title_case_peer(&peer.peer_id);
+
+        // Fetch peer's live status from `peers` table (for rate_limited / quota_exhausted signals)
+        let peer_status: String = conn
+            .query_row(
+                "SELECT status FROM peers WHERE id = ?1",
+                params![peer.peer_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let peer_status_exhausted = matches!(
+            peer_status.as_str(),
+            "rate_limited" | "quota_exhausted"
+        );
+
+        // Track peer-level active account for baseline seeding
+        let mut peer_st = load_budget_notice_state(conn, &peer.peer_id, "__peer__")?.unwrap_or(
+            BudgetNoticeStateRow {
+                initialized: false,
+                credits_active: false,
+                credits_last_drop_at: None,
+                credits_last_seen_balance: None,
+                throttled_active: false,
+                exhausted_active: false,
+                last_active_account: Some(peer.active_account_id.clone()),
+                primary_account: Some(primary_acc.clone()),
+            },
+        );
+        if !peer_st.initialized {
+            peer_st.initialized = true;
+            peer_st.last_active_account = Some(peer.active_account_id.clone());
+            peer_st.primary_account = Some(primary_acc.clone());
+            save_budget_notice_state(conn, &peer.peer_id, "__peer__", &peer_st)?;
+        }
+
+        for acc in &peer.accounts {
+            let eff_rem = match (acc.weekly_remaining_pct, acc.five_hour_remaining_pct) {
+                (Some(w), Some(h)) => Some(w.min(h)),
+                (Some(w), None) => Some(w),
+                (None, Some(h)) => Some(h),
+                (None, None) => None,
+            };
+            let sub_zero_with_credits = acc
+                .weekly_remaining_pct
+                .map(|r| r <= 0.0)
+                .unwrap_or(false)
+                && acc.credits_balance.map(|c| c > 0.0).unwrap_or(false);
+            let is_throttled_now = acc.is_active
+                && matches!(peer.routing_status.as_str(), "MODERATE" | "CONSERVE");
+            let is_exhausted_raw = acc.exhausted
+                || (acc.is_active && peer_status_exhausted)
+                || eff_rem.map(|r| r <= 0.0).unwrap_or(false);
+
+            let Some(mut st) = load_budget_notice_state(conn, &peer.peer_id, &acc.account_id)? else {
+                // First-ever baseline observation: seed state silently, emit ZERO notices!
+                let init_credits = sub_zero_with_credits;
+                let init_exhausted = !init_credits && is_exhausted_raw;
+                let baseline = BudgetNoticeStateRow {
+                    initialized: true,
+                    credits_active: init_credits,
+                    credits_last_drop_at: if init_credits {
+                        Some(now_str.clone())
+                    } else {
+                        None
+                    },
+                    credits_last_seen_balance: acc.credits_balance,
+                    throttled_active: is_throttled_now,
+                    exhausted_active: init_exhausted,
+                    last_active_account: Some(peer.active_account_id.clone()),
+                    primary_account: Some(primary_acc.clone()),
+                };
+                save_budget_notice_state(conn, &peer.peer_id, &acc.account_id, &baseline)?;
+                continue;
+            };
+
+            let prev_budget_state = if st.credits_active {
+                "consuming_credits"
+            } else if st.exhausted_active {
+                "exhausted"
+            } else if st.throttled_active {
+                "throttled"
+            } else {
+                "healthy"
+            };
+
+            // 1. `credits_started` transition + hysteresis
+            let credits_dropped = match (st.credits_last_seen_balance, acc.credits_balance) {
+                (Some(prev), Some(cur)) => (prev - cur) >= CREDITS_DROP_THRESHOLD,
+                _ => false,
+            };
+            if !st.credits_active {
+                if credits_dropped || sub_zero_with_credits {
+                    st.credits_active = true;
+                    st.credits_last_drop_at = Some(now_str.clone());
+                    let prev_bal = st.credits_last_seen_balance;
+                    if acc.credits_balance.is_some() {
+                        st.credits_last_seen_balance = acc.credits_balance;
+                    }
+                    let title = format!("{peer_title} started consuming paid credits");
+                    let body = if sub_zero_with_credits {
+                        format!(
+                            "Weekly subscription quota hit 0%; drawing from {} credits balance.",
+                            fmt_credits_comma(acc.credits_balance.unwrap_or(0.0))
+                        )
+                    } else {
+                        format!(
+                            "Credits balance dropped from {} to {} ({:.1} consumed).",
+                            fmt_credits_comma(prev_bal.unwrap_or(0.0)),
+                            fmt_credits_comma(acc.credits_balance.unwrap_or(0.0)),
+                            prev_bal.unwrap_or(0.0) - acc.credits_balance.unwrap_or(0.0)
+                        )
+                    };
+                    let details = serde_json::json!({
+                        "weekly_remaining_pct": acc.weekly_remaining_pct,
+                        "credits_balance": acc.credits_balance,
+                        "prev_credits_balance": prev_bal,
+                    });
+                    let rec = insert_and_notify_budget_notice(
+                        ws,
+                        conn,
+                        "warn",
+                        &peer.peer_id,
+                        &peer.vendor,
+                        &acc.account_id,
+                        "credits_started",
+                        prev_budget_state,
+                        "consuming_credits",
+                        &title,
+                        &body,
+                        details,
+                    )?;
+                    emitted.push(rec);
+                } else if let Some(cur) = acc.credits_balance {
+                    // Maintain high-water mark against minor <0.5 noise while tracking top-ups
+                    match st.credits_last_seen_balance {
+                        None => st.credits_last_seen_balance = Some(cur),
+                        Some(prev) if cur > prev => st.credits_last_seen_balance = Some(cur),
+                        _ => {}
+                    }
+                }
+            } else {
+                // Currently consuming credits: refresh drop timestamp if still dropping
+                if credits_dropped {
+                    st.credits_last_drop_at = Some(now_str.clone());
+                    st.credits_last_seen_balance = acc.credits_balance;
+                } else if let Some(cur) = acc.credits_balance {
+                    if st.credits_last_seen_balance.map(|p| cur > p).unwrap_or(true) {
+                        st.credits_last_seen_balance = Some(cur);
+                    }
+                }
+                // Re-arm ONLY after weekly_remaining_pct >= 5.0% AND credits unchanged >= 30 min
+                let weekly_recovered = acc
+                    .weekly_remaining_pct
+                    .map(|r| r >= CREDITS_REARM_WEEKLY_PCT)
+                    .unwrap_or(false);
+                let unchanged_30m = st
+                    .credits_last_drop_at
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds() >= CREDITS_REARM_UNCHANGED_SECS)
+                    .unwrap_or(true);
+                if weekly_recovered && unchanged_30m && !credits_dropped {
+                    st.credits_active = false;
+                }
+            }
+
+            // 2. `throttled` transition + hysteresis (>25% re-arm)
+            if !st.throttled_active {
+                if is_throttled_now {
+                    st.throttled_active = true;
+                    let title = format!(
+                        "{peer_title} entered {} throttling",
+                        peer.routing_status
+                    );
+                    let body = format!(
+                        "Account '{}' is at {} remaining with no standby account available ({}).",
+                        acc.account_id,
+                        fmt_opt_pct(eff_rem),
+                        peer.routing_reason
+                    );
+                    let details = serde_json::json!({
+                        "routing_status": peer.routing_status,
+                        "effective_remaining_pct": eff_rem,
+                        "weekly_remaining_pct": acc.weekly_remaining_pct,
+                        "five_hour_remaining_pct": acc.five_hour_remaining_pct,
+                    });
+                    let rec = insert_and_notify_budget_notice(
+                        ws,
+                        conn,
+                        "warn",
+                        &peer.peer_id,
+                        &peer.vendor,
+                        &acc.account_id,
+                        "throttled",
+                        prev_budget_state,
+                        "throttled",
+                        &title,
+                        &body,
+                        details,
+                    )?;
+                    emitted.push(rec);
+                }
+            } else {
+                // Re-arm ONLY when remaining > 25.0% (or weekly reset pushed weekly > 25.0%)
+                let recovered = eff_rem.map(|r| r > THROTTLED_REARM_PCT).unwrap_or(false)
+                    || (acc
+                        .weekly_remaining_pct
+                        .map(|r| r > THROTTLED_REARM_PCT)
+                        .unwrap_or(false)
+                        && !is_throttled_now);
+                if recovered {
+                    st.throttled_active = false;
+                }
+            }
+
+            // 3. `exhausted` transition + hysteresis (!exhausted && remaining > 5.0% re-arm)
+            let is_exhausted_now = !st.credits_active && !sub_zero_with_credits && is_exhausted_raw;
+            if !st.exhausted_active {
+                if is_exhausted_now {
+                    st.exhausted_active = true;
+                    let title = format!("{peer_title} account '{}' exhausted", acc.account_id);
+                    let body = format!(
+                        "Account '{}' has no remaining subscription quota (weekly {}, 5h {}).",
+                        acc.account_id,
+                        fmt_opt_pct(acc.weekly_remaining_pct),
+                        fmt_opt_pct(acc.five_hour_remaining_pct)
+                    );
+                    let details = serde_json::json!({
+                        "weekly_remaining_pct": acc.weekly_remaining_pct,
+                        "five_hour_remaining_pct": acc.five_hour_remaining_pct,
+                        "credits_balance": acc.credits_balance,
+                        "peer_status": peer_status,
+                    });
+                    let rec = insert_and_notify_budget_notice(
+                        ws,
+                        conn,
+                        "crit",
+                        &peer.peer_id,
+                        &peer.vendor,
+                        &acc.account_id,
+                        "exhausted",
+                        prev_budget_state,
+                        "exhausted",
+                        &title,
+                        &body,
+                        details,
+                    )?;
+                    emitted.push(rec);
+                }
+            } else {
+                let recovered = !is_exhausted_raw
+                    && eff_rem.map(|r| r > EXHAUSTED_REARM_PCT).unwrap_or(false);
+                if recovered {
+                    st.exhausted_active = false;
+                }
+            }
+
+            st.last_active_account = Some(peer.active_account_id.clone());
+            st.primary_account = Some(primary_acc.clone());
+            save_budget_notice_state(conn, &peer.peer_id, &acc.account_id, &st)?;
+        }
+    }
+
+    Ok(emitted)
+}
+
+pub fn list_operator_notices(conn: &Connection, limit: i64) -> Result<Vec<OperatorNoticeRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, severity, peer_id, vendor, account, transition,
+                old_state, new_state, title, body, url, details_json, created_at, read_at
+         FROM operator_notices
+         ORDER BY id DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit.max(1)], |r| {
+        let details_raw: Option<String> = r.get(12)?;
+        let details: serde_json::Value = details_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        Ok(OperatorNoticeRecord {
+            id: r.get(0)?,
+            kind: r.get(1)?,
+            severity: r.get(2)?,
+            peer_id: r.get(3)?,
+            vendor: r.get(4)?,
+            account: r.get(5)?,
+            transition: r.get(6)?,
+            old_state: r.get(7)?,
+            new_state: r.get(8)?,
+            title: r.get(9)?,
+            body: r.get(10)?,
+            url: r.get(11)?,
+            details,
+            created_at: r.get(13)?,
+            read_at: r.get(14)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn mark_notices_read_up_to(conn: &Connection, up_to_id: i64) -> Result<(usize, String)> {
+    let at = now_iso();
+    let changed = conn.execute(
+        "UPDATE operator_notices SET read_at = ?1 WHERE id <= ?2 AND read_at IS NULL",
+        params![at, up_to_id],
+    )?;
+    Ok((changed, at))
+}
+
+pub fn mark_notice_read(conn: &Connection, notice_id: i64) -> Result<(usize, String)> {
+    let at = now_iso();
+    let changed = conn.execute(
+        "UPDATE operator_notices SET read_at = ?1 WHERE id = ?2 AND read_at IS NULL",
+        params![at, notice_id],
+    )?;
+    Ok((changed, at))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_estimate_tokens_per_pct_full_weekly_cycle_jitter_and_reset() {
+        let tmp = std::env::temp_dir().join(format!(
+            "peerswarm-usage-tpp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let conn = crate::db::open_db(&tmp.join("test.db")).unwrap();
+
+        let now = Utc::now();
+        let ts = |mins_ago: i64| -> String {
+            (now - ChronoDuration::minutes(mins_ago))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+
+        // Prior week cycle (before weekly reset jump): 12% -> 10%
+        conn.execute(
+            "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, source, created_at)
+             VALUES ('codex', 'default', 12.0, 'jsonl', ?1),
+                    ('codex', 'default', 10.0, 'jsonl', ?2)",
+            params![ts(4000), ts(3900)],
+        )
+        .unwrap();
+
+        // Weekly reset jump to 80.0%, then 50 snapshots (> LIMIT 40!) with ±1% jitter down to 77.0%
+        // Net drop MUST be exactly 80.0 - 77.0 = 3.0% (NOT inflated by jitter and NOT cut off at 40!)
+        conn.execute(
+            "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, source, created_at)
+             VALUES ('codex', 'default', 80.0, 'jsonl', ?1)",
+            params![ts(3000)],
+        )
+        .unwrap();
+        for i in 1..=50 {
+            let pct = if i < 20 {
+                if i % 2 == 0 { 79.0 } else { 80.0 } // ±1% jitter around 79/80
+            } else if i < 40 {
+                if i % 2 == 0 { 78.0 } else { 79.0 } // ±1% jitter around 78/79
+            } else {
+                if i % 2 == 0 { 77.0 } else { 78.0 } // ends at 77.0 on i=50
+            };
+            conn.execute(
+                "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, source, created_at)
+                 VALUES ('codex', 'default', ?1, 'status_bar', ?2)",
+                params![pct, ts(3000 - i * 20)],
+            )
+            .unwrap();
+        }
+
+        // Insert 300M tokens during the current cycle (and 999M before the reset, which MUST be excluded!)
+        conn.execute(
+            "INSERT INTO token_deltas (peer_id, account_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
+             VALUES ('codex', 'default', 999000000, 0, 0, 0, ?1),
+                    ('codex', 'default', 300000000, 0, 0, 0, ?2)",
+            params![ts(3950), ts(2500)],
+        )
+        .unwrap();
+
+        let tpp = estimate_tokens_per_pct(&conn, "codex", "default").unwrap();
+        assert_eq!(
+            tpp,
+            Some(100_000_000.0),
+            "300M tokens / (80.0 - 77.0 = 3.0%) must equal 100M tokens/1%"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn test_discover_claude_coordinator_jsonl_excludes_repo_root() {

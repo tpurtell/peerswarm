@@ -451,6 +451,7 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                 true,
                 true,
             )?;
+            let _ = crate::usage::emit_failover_notice(ws, conn, &sw);
             switches.push(sw);
         }
     }
