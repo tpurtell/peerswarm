@@ -331,6 +331,19 @@
   .term-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 12px; background: #0b1120; color: #cbd5e1; font-size: 13px; }
   .term-b { margin: 0; padding: 10px 12px; max-height: 62vh; overflow: auto; font-family: var(--mono); font-size: 11.5px; line-height: 1.38; white-space: pre; color: #e2e8f0; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
   .term-b.reader { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; line-height: 1.45; }
+  /* Streams (consoles, the terminal tail, the session reader): the page places the reader itself, so the browser's
+     own scroll anchoring is off; each line is its own element, so new output is appended and nothing above it moves. */
+  .term-b, #peerBody { overflow-anchor: none; }
+  .termwrap { position: relative; min-width: 0; }
+  .followdock { position: sticky; bottom: calc(var(--tab-h) + var(--sab) + 10px); height: 0; display: flex; justify-content: flex-end; pointer-events: none; z-index: 5; }
+  .followdock.insheet { bottom: calc(10px + var(--sab)); }
+  .followbtn { pointer-events: auto; position: relative; flex: none; width: 44px; height: 44px; margin: -54px 10px 0 0; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+    background: var(--surf2); color: var(--accent); box-shadow: inset 0 0 0 2px var(--accent), 0 4px 14px rgba(0,0,0,0.45); }
+  .followbtn.on { background: #0369a1; color: #fff; box-shadow: inset 0 0 0 2px #0369a1, 0 4px 14px rgba(0,0,0,0.45); }
+  .followbtn .ic { width: 22px; height: 22px; stroke-width: 2.2; }
+  .followbtn .fb-n { position: absolute; top: -6px; right: -6px; min-width: 22px; height: 22px; padding: 0 6px; border-radius: 999px; background: var(--crit-solid); color: #fff; font-size: 12px; font-weight: 750;
+    display: inline-flex; align-items: center; justify-content: center; font-variant-numeric: tabular-nums; box-shadow: 0 0 0 2px var(--bg); }
+  .followbtn .fb-n[hidden] { display: none; }
 
   /* ---------- Sheets ---------- */
   .sheet-bg { position: fixed; inset: 0; z-index: 60; background: rgba(2,6,18,0.62); display: none; align-items: flex-end; justify-content: center; }
@@ -463,7 +476,6 @@
   .ev.focus { outline: 2px solid var(--warn); outline-offset: 2px; }
   mark { background: #fde047; color: #111827; border-radius: 3px; padding: 0 1px; }
   .fileref { font-family: var(--mono); font-size: 0.88em; color: var(--accent); text-decoration: underline dotted; cursor: pointer; }
-  .jump { position: sticky; bottom: 8px; align-self: flex-end; box-shadow: var(--shadow); z-index: 4; }
   .bub { max-width: 86%; padding: 9px 12px; border-radius: 16px; font-size: 15.5px; line-height: 1.4; overflow-wrap: anywhere; min-width: 0; flex: none; }
   .bub.me { align-self: flex-end; background: #0369a1; color: #fff; border-bottom-right-radius: 5px; }
   .bub.me a { color: #e0f2fe; }
@@ -540,6 +552,7 @@
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12l16-7-6 16-3-6.5z"/></symbol>
+    <symbol id="i-follow" viewBox="0 0 24 24"><path d="M12 4v11M6.5 10l5.5 5.5L17.5 10M5.5 20h13"/></symbol>
   </defs>
 </svg>
 
@@ -698,6 +711,7 @@
         <input class="field" id="sessSearch" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Search this session…" />
         <button class="btn" data-act="sess-search">Search</button></div>
       <div class="cols" id="sessView"></div>
+      <div class="followdock insheet"><button class="followbtn" id="sessFollow" data-act="follow" data-key=""><svg class="ic"><use href="#i-follow"/></svg><span class="fb-n" hidden></span></button></div>
     </div></div>
   </div>
 </div>
@@ -990,6 +1004,7 @@ function setTab(tab, seg, opts = {}) {
   const hash = '#' + tab + (SEGS[tab] ? '/' + UI.seg[tab] : '');
   if (!opts.keepHash && location.hash !== hash) history.replaceState(SHEETS.length ? history.state : null, '', hash);
   renderTab();
+  restoreStreams();
   digestTick();
   if (changed) window.scrollTo(0, opts.top ? 0 : (SCROLL[tab] || 0));
   mapVisibilityChanged();
@@ -1523,7 +1538,117 @@ function readerText(plain) {
   for (const l of lines) { if (!l.trim()) { if (++blank > 1) continue; } else blank = 0; out.push(l.replace(/^ {2,}/, m => ' '.repeat(Math.min(m.length, 4)))); }
   return out.join('\n');
 }
-const PANE_SIG = {};
+// ---------- Streams: output that keeps arriving (consoles, the terminal tail, the session reader) ----------
+// Two rules. New output is added in place: the scrolling element is never rebuilt, lines that did not change are not
+// touched, and whatever the reader is looking at stays exactly where it is. Following is a state, not a guess from the
+// scroll position: it is on when a stream opens at its head, a scroll or drag by the reader turns it off, and the
+// button (or scrolling back to the very end) turns it on again.
+const STREAMS = {};   // key -> { lines (html, one per line, history included), cap (lines in the latest capture), follow, unseen, top }
+function streamState(key) { return STREAMS[key] || (STREAMS[key] = { lines: [], cap: 0, follow: true, unseen: 0, top: 0 }); }
+function setScroll(sc, top) { // a scroll the page makes itself; the scroll handler tells these from the reader's own
+  sc.scrollTop = top; sc._prog = sc.scrollTop; sc._progAt = performance.now();
+}
+function scrollToEnd(sc) { setScroll(sc, sc.scrollHeight); }
+function endGap(sc) { return sc.scrollHeight - sc.scrollTop - sc.clientHeight; }
+function readerMoved(st, sc) { // the reader has left the end, but the scroll event that says so has not been handled yet
+  if (!st.follow || endGap(sc) <= 2) return false;
+  const busy = st.touching || performance.now() - (st.userAt || 0) < 250;
+  return busy || (Math.abs(sc.scrollTop - st.top) > 2 && sc.scrollTop !== 0);   // 0 is also what a box that was hidden comes back with
+}
+function keepPlace(sc, root, fn) { // change what is inside root without moving what the reader is looking at
+  const top = sc.getBoundingClientRect().top;
+  let a = null, off = 0;
+  for (const c of root.children) { const r = c.getBoundingClientRect(); if (r.bottom > top + 1) { a = c; off = r.top - top; break; } }
+  const id = a && a.dataset.ev;
+  fn();
+  if (a && !a.isConnected) a = id ? root.querySelector(`[data-ev="${CSS.escape(id)}"]`) : null;   // a row that was redrawn keeps its id
+  if (a) setScroll(sc, sc.scrollTop + (a.getBoundingClientRect().top - top) - off);
+}
+function streamShift(O, N) { // by how many lines the capture scrolled: N[i] lines up with O[k + i]
+  let best = 0, bestScore = -1;
+  for (let k = 0; k < O.length; k++) {
+    const n = Math.min(O.length - k, N.length); let score = 0;
+    for (let i = 0; i < n; i++) if (O[k + i] === N[i] && N[i].trim()) score++;
+    // An in-place redraw (k = 0) is the default; a scroll has to explain at least half of what overlaps.
+    if (score > bestScore && (k === 0 || score >= Math.max(3, n * 0.5))) { best = k; bestScore = score; }
+  }
+  return best;
+}
+const STREAM_HISTORY = 2000;   // lines kept after they scroll out of the capture, so reading back does not lose them
+function streamRender(key, el, sc, N) { // el holds one element per line; sc is the element that scrolls (el itself, or the sheet)
+  const st = streamState(key);
+  sc.dataset.stream = key;
+  const ln = (html) => `<div class="ln">${html || '\n'}</div>`;
+  const fresh = el._skey !== key || el.childElementCount !== st.lines.length;
+  if (fresh) { el._skey = key; el.innerHTML = st.lines.map(ln).join(''); }
+  else if (sc === el && !st.follow && el.scrollTop === 0 && st.top > 0) setScroll(el, st.top);   // it was hidden meanwhile: put the reader back first
+  if (!fresh && readerMoved(st, sc)) st.follow = false;
+  const apply = () => {
+    const base = st.lines.length - st.cap, O = st.lines.slice(base);
+    const keep = base + streamShift(O, N);                 // everything before this stays as history
+    for (let i = 0; i < N.length; i++) {
+      const c = el.children[keep + i];
+      if (!c) el.insertAdjacentHTML('beforeend', ln(N[i]));
+      else if (st.lines[keep + i] !== N[i]) c.innerHTML = N[i] || '\n';
+    }
+    while (el.childElementCount > keep + N.length) el.lastElementChild.remove();
+    const added = Math.max(0, keep + N.length - st.lines.length);
+    st.lines = st.lines.slice(0, keep).concat(N); st.cap = N.length;
+    const over = st.lines.length - STREAM_HISTORY;
+    if (over > 0) { st.lines.splice(0, over); for (let i = 0; i < over; i++) el.firstElementChild.remove(); }
+    return added;
+  };
+  if (st.follow) { apply(); scrollToEnd(sc); }
+  else if (fresh) { apply(); if (sc === el) setScroll(sc, st.top); }
+  else { let added = 0; keepPlace(sc, el, () => { added = apply(); }); st.unseen += added; }
+  st.top = sc.scrollTop;
+  paintFollow(key);
+}
+function restoreStreams() { // a box that was hidden (another tab, another view of the sheet) comes back with its scroll position lost
+  document.querySelectorAll('.term-b[data-stream]').forEach(el => {
+    if (!el.offsetParent) return;
+    const st = streamState(el.dataset.stream);
+    if (st.follow) { if (endGap(el) > 2) scrollToEnd(el); }
+    else if (Math.abs(el.scrollTop - st.top) > 1) setScroll(el, st.top);
+  });
+}
+function followBtn(key, cls = '') {
+  return `<div class="followdock ${cls}"><button class="followbtn" data-act="follow" data-key="${esc(key)}"><svg class="ic"><use href="#i-follow"/></svg><span class="fb-n" hidden></span></button></div>`;
+}
+function paintFollow(key) {
+  const st = streamState(key);
+  document.querySelectorAll('.followbtn').forEach(b => {
+    if (b.dataset.key !== key) return;
+    b.classList.toggle('on', st.follow);
+    b.setAttribute('aria-pressed', String(st.follow));
+    b.setAttribute('aria-label', st.follow ? 'Following new output. Tap to stop following.'
+      : `Not following${st.unseen ? `, ${st.unseen} new line${st.unseen === 1 ? '' : 's'}` : ''}. Tap to jump to the latest and follow.`);
+    b.title = st.follow ? 'Following new output' : 'Jump to the latest and follow';
+    const n = b.querySelector('.fb-n');
+    n.hidden = st.follow || !st.unseen; n.textContent = st.unseen > 99 ? '99+' : String(st.unseen);
+  });
+}
+function streamScroller(key) { for (const e of document.querySelectorAll('[data-stream]')) if (e.dataset.stream === key) return e; return null; }
+// Scroll events do not bubble; capture them all here. One that lands where the page itself just scrolled to is ours.
+document.addEventListener('scroll', (e) => {
+  const sc = e.target, key = sc && sc.dataset ? sc.dataset.stream : '';
+  if (!key) return;
+  if (performance.now() - (sc._progAt || 0) < 300 && Math.abs(sc.scrollTop - sc._prog) <= 1) return;
+  const st = streamState(key), gap = endGap(sc);
+  st.top = sc.scrollTop;
+  if (gap <= 2 && !st.follow && !st.past) { st.follow = true; st.unseen = 0; paintFollow(key); }
+  else if (gap > 2 && st.follow) { st.follow = false; paintFollow(key); }
+}, { capture: true, passive: true });
+// A finger on a stream, or a wheel over it: never pull the view to the end while the reader is moving it.
+(function () {
+  const stOf = (e) => { const sc = e.target instanceof Element ? e.target.closest('[data-stream]') : null; return sc ? streamState(sc.dataset.stream) : null; };
+  document.addEventListener('touchstart', (e) => { const st = stOf(e); if (st) st.touching = true; }, { passive: true });
+  const up = (e) => { const st = stOf(e); if (st) { st.touching = false; st.userAt = performance.now(); } };
+  document.addEventListener('touchend', up, { passive: true });
+  document.addEventListener('touchcancel', up, { passive: true });
+  document.addEventListener('wheel', (e) => { const st = stOf(e); if (st) st.userAt = performance.now(); }, { passive: true });
+})();
+
 function renderConsoles(force) {
   if (!SNAP) return;
   const peers = SNAP.peers || [];
@@ -1540,21 +1665,25 @@ function renderConsoles(force) {
   if (PANES_FROZEN && !force) return;
   const shown = peers.filter(p => !focus || p.id === focus);
   const grid = $('consolesGrid');
-  grid.className = 'terms' + (shown.length > 1 ? ' multi' : '');
-  const sig = shown.map(p => `${p.id}:${PANES[p.id]?.content_hash || '-'}:${UI.paneMode}:${p.status}`).join('|');
-  if (PANE_SIG.grid === sig && !force) return;
-  PANE_SIG.grid = sig;
-  const stick = {};
-  shown.forEach(p => { const el = $('term-' + p.id); stick[p.id] = !el || (el.scrollHeight - el.scrollTop - el.clientHeight < 40); });
-  grid.innerHTML = shown.map(p => {
-    const s = PANES[p.id];
-    const body = !s ? '<span style="color:#9aa8bc">(pane not running, or waiting for the first capture)</span>'
-      : UI.paneMode === 'reader' ? esc(readerText(s.plain_content)) : ansiToHtml(s.ansi_content);
-    return `<div class="term" style="margin-bottom:12px"><div class="term-h"><span><b style="color:${peerHex(p.id, p.vendor)}">${esc(p.id.toUpperCase())}</b> · ${esc(String(p.status).replace(/_/g, ' '))}</span>
-      <span>${s ? `${s.width}×${s.height} · ${agoWords(s.updated_at)}` : 'offline'}</span></div>
-      <pre class="term-b ${UI.paneMode === 'reader' ? 'reader' : ''}" id="term-${esc(p.id)}" tabindex="0" aria-label="${esc(p.id)} console, read only">${body}</pre></div>`;
-  }).join('');
-  shown.forEach(p => { const el = $('term-' + p.id); if (el && stick[p.id]) el.scrollTop = el.scrollHeight; });
+  const mode = UI.paneMode === 'reader' ? 'reader' : 'raw';
+  const shape = shown.map(p => p.id).join('|') + ':' + mode;
+  if (grid.dataset.shape !== shape) { // the frames are built only when the set of consoles or the mode changes; output then streams into them
+    grid.dataset.shape = shape;
+    grid.className = 'terms' + (shown.length > 1 ? ' multi' : '');
+    grid.innerHTML = shown.map(p => `<div class="termwrap" style="margin-bottom:12px"><div class="term">
+      <div class="term-h"><span><b style="color:${peerHex(p.id, p.vendor)}">${esc(p.id.toUpperCase())}</b> · <span id="termst-${esc(p.id)}"></span></span><span id="termat-${esc(p.id)}"></span></div>
+      <pre class="term-b ${mode === 'reader' ? 'reader' : ''}" id="term-${esc(p.id)}" tabindex="0" aria-label="${esc(p.id)} console, read only"></pre></div>${followBtn(`term:${p.id}:${mode}`)}</div>`).join('');
+  }
+  shown.forEach(p => {
+    const s = PANES[p.id], el = $('term-' + p.id), key = `term:${p.id}:${mode}`;
+    $('termst-' + p.id).textContent = String(p.status).replace(/_/g, ' ');
+    $('termat-' + p.id).textContent = s ? `${s.width}×${s.height} · ${agoWords(s.updated_at)}` : 'offline';
+    const sig = s ? s.content_hash : '-';
+    if (el._sig === sig) return;
+    el._sig = sig;
+    streamRender(key, el, el, !s ? ['<span style="color:#9aa8bc">(pane not running, or waiting for the first capture)</span>']
+      : mode === 'reader' ? readerText(s.plain_content).split('\n').map(esc) : ansiLines(s.ansi_content));
+  });
 }
 function subRow(s) {
   const sm = getSummary('subagent', s.id);
@@ -2046,7 +2175,10 @@ function renderPeer() {
   put('peerHead', h);
   const sess = PEER_MODE === 'session';
   $('peerHead').hidden = sess; $('peerOverview').hidden = sess; $('peerSession').hidden = !sess;
-  if (sess) return;
+  const sk = sess ? sessKey(id) : '';
+  if (sk) $('peerBody').dataset.stream = sk; else delete $('peerBody').dataset.stream;   // in the session reader the sheet itself is the stream
+  $('sessFollow').dataset.key = sk;
+  if (sess) { paintFollow(sk); return; }
 
   let o = '';
   o += sec('items', 'Working on', d.items.length, d.items.map(i => itemRow(i, true)).join('') || '<div class="empty">No item in progress.</div>');
@@ -2066,9 +2198,9 @@ function renderPeer() {
   const mails = [...d.mailIn, ...d.mailOut].sort((x, y) => ms2(y.created_at) - ms2(x.created_at)).slice(0, 10);
   o += sec('mail', 'Mail, in and out', (p.unacked_count ? p.unacked_count + ' unread · ' : '') + (d.mailIn.length + d.mailOut.length), mails.map(mailRow).join('') || '<div class="empty">No recent mail.</div>');
   o += sec('budget', 'Account and budget', b ? pct(rem) + ' left' : '', b ? budgetRow(b, true).replace('class="xp ', 'class="xp open ') : '<div class="empty">No budget data.</div>');
-  const tail = paneTail(id, 40);
-  o += sec('pane', 'Latest output', PANES[id] ? agoWords(PANES[id].updated_at) : '', tail != null
-    ? `<pre class="term-b reader" style="max-height:44vh;background:#03060d;border-radius:0" tabindex="0">${esc(tail)}</pre><div style="padding:8px 14px"><button class="btn sm" data-act="peer-mode" data-mode="session">Open the session</button></div>`
+  const tail = paneTail(id, 40);   // the text itself is streamed into the box below, so new output never rebuilds this view
+  o += sec('pane', 'Latest output', '', tail != null
+    ? `<div class="termwrap"><pre class="term-b reader" id="peekTail" style="max-height:44vh;background:#03060d;border-radius:0" tabindex="0" aria-label="${esc(id)} latest output, read only"></pre>${followBtn('peek:' + id, 'insheet')}</div><div style="padding:8px 14px"><button class="btn sm" data-act="peer-mode" data-mode="session">Open the session</button></div>`
     : '<div class="empty">No pane capture yet.</div>');
   o += `<section class="card"><div class="card-b" style="padding-top:12px"><dl class="kvs">
       <dt>CLI</dt><dd>${esc(p.cli)} · ${esc(p.vendor)}</dd><dt>tmux</dt><dd class="mono" style="font-size:13px">${esc(p.tmux_target)}</dd>
@@ -2078,6 +2210,11 @@ function renderPeer() {
       <dt>Breaker</dt><dd>${esc(p.breaker_state || 'closed')}${p.breaker_reason ? ' · ' + esc(p.breaker_reason) : ''}</dd></dl></div></section>`;
   const body = $('peerOverview');
   if (!typingIn(body)) put('peerOverview', o);
+  const peek = $('peekTail');
+  if (peek && tail != null) {
+    const sig = id + ':' + (PANES[id]?.content_hash || '-');
+    if (peek._sig !== sig) { peek._sig = sig; streamRender('peek:' + id, peek, peek, tail.split('\n').map(esc)); }
+  }
 }
 // Swipe left or right in the coordinator view to move between coordinators.
 (function () {
@@ -2163,6 +2300,7 @@ function evRow(e, results, st) {
     ${long || e.truncated ? `<div class="meta">${long ? `<button class="btn sm ghost" style="padding:0" data-act="toggle-key" data-key="${esc(key)}" data-sess="1">${open ? 'Show less' : 'Show more'}</button>` : ''}${e.truncated ? `<button class="btn sm ghost" style="padding:0" data-act="ev-full" data-peer="${esc(st.peer)}" data-id="${esc(e.id)}">Load all (${fmtTok(e.bytes)}B)</button>` : ''}</div>` : ''}
   </div>`;
 }
+function sessKey(peer) { return (cap('session') ? 'sess:' : 'tail:') + peer; }
 function renderSession() {
   const id = PEER_OPEN; if (!id || PEER_MODE !== 'session') return;
   const box = $('sessView');      // the search box above it is static markup and is never rebuilt
@@ -2173,20 +2311,21 @@ function renderSession() {
     inp.placeholder = `Search ${id}'s session…`;
     if (document.activeElement !== inp) inp.value = s.q || '';
   }
-  if (!cap('session')) {
-    const sig = `${id}:${PANES[id]?.content_hash || '-'}`;
-    if (box.dataset.sig === sig) return;                       // the terminal has not changed: nothing to do
-    const b = $('peerBody');
-    const samePeer = (box.dataset.sig || '').split(':')[0] === id;
-    const atEnd = !samePeer || (b.scrollHeight - b.scrollTop - b.clientHeight < 60), top = b.scrollTop;
-    box.dataset.sig = sig;
+  if (!cap('session')) { // no session history from this server yet: the live terminal tail, streamed in place
+    const key = sessKey(id);
+    if (box.dataset.shape !== key) {
+      box.dataset.shape = key;
+      box.innerHTML = `<div class="banner" style="border-radius:12px;border:1px solid var(--line)">The full session history arrives with the next server update. Until then this is the live terminal tail.</div>
+        <pre class="term-b reader" id="sessTailPre" style="max-height:none;overflow:visible;border-radius:14px;background:#03060d" tabindex="0" aria-label="${esc(id)} terminal tail, read only"></pre>`;
+    }
+    const pre = $('sessTailPre'), sig = PANES[id]?.content_hash || '-';
+    if (pre._sig === sig) return;                              // the terminal has not changed: nothing to do
+    pre._sig = sig;
     const tail = paneTail(id, 120);
-    box.innerHTML = `<div class="banner" style="border-radius:12px;border:1px solid var(--line)">The full session history arrives with the next server update. Until then this is the live terminal tail.</div>
-      <pre class="term-b reader" style="max-height:none;border-radius:14px;background:#03060d" tabindex="0">${esc(tail ?? '(no pane capture yet)')}</pre>`;
-    b.scrollTop = atEnd ? b.scrollHeight : top;                // follow the tail only if you were at it
+    streamRender(key, pre, $('peerBody'), tail == null ? ['(no pane capture yet)'] : tail.split('\n').map(esc));
     return;
   }
-  box.dataset.sig = '';
+  box.dataset.shape = '';
   const evs = s.events || [];
   const results = {}; const calls = new Set();
   for (const e of evs) { if (e.kind === 'tool_result' && e.tool?.call_id) results[e.tool.call_id] = e; if (e.kind === 'tool_call' && e.tool?.call_id) calls.add(e.tool.call_id); }
@@ -2196,9 +2335,28 @@ function renderSession() {
     (s.hasMore ? `<div class="ev-notice" id="sessOlder">${s.loading ? 'Loading earlier…' : 'Scroll up for earlier'}</div>` : (evs.length ? '<div class="ev-notice">Start of the recorded session</div>' : '')) +
     `<div class="evs" id="sessList">${evs.map(e => evRow(e, results, st)).join('')}</div>` +
     (!evs.length && !s.loading && !s.error ? '<div class="empty">No session events yet.</div>' : '') +
-    (s.nextAfter ? `<button class="btn" data-act="sess-latest" data-id="${esc(id)}">Jump to latest</button>` : '') +
-    `<button class="btn jump" id="sessJump" data-act="sess-latest" data-id="${esc(id)}" hidden>↓ Latest</button>`;
+    (s.nextAfter ? `<button class="btn" data-act="sess-latest" data-id="${esc(id)}">Jump to latest</button>` : '');
+  s.lastModel = st.lastModel;
   if (s.q) markText($('sessList'), s.q);
+}
+// One new event from the live stream: add its row (or complete the tool call it answers) without rebuilding the list.
+function sessAppend(peer, e) {
+  const s = SESS[peer], list = $('sessList');
+  if (!list || !list.childElementCount) { renderSession(); return; }
+  const results = {}; const calls = new Set();
+  for (const x of s.events) { if (x.kind === 'tool_result' && x.tool?.call_id) results[x.tool.call_id] = x; if (x.kind === 'tool_call' && x.tool?.call_id) calls.add(x.tool.call_id); }
+  const st = { peer, lastModel: s.lastModel ?? null, focusId: s.focusId, calls };
+  if (e.kind === 'tool_result' && e.tool && calls.has(e.tool.call_id)) { // it belongs inside the row of its call
+    const call = s.events.find(x => x.kind === 'tool_call' && x.tool?.call_id === e.tool.call_id);
+    const row = call && [...list.children].find(c => c.dataset.ev === String(call.id));
+    if (row) row.outerHTML = evRow(call, results, st);
+    return;
+  }
+  const html = evRow(e, results, st);
+  if (!html) return;
+  list.insertAdjacentHTML('beforeend', html);
+  s.lastModel = st.lastModel;
+  if (s.q) markText(list.lastElementChild, s.q);
 }
 async function sessFetch(peer, params) {
   const qs = new URLSearchParams(params).toString();
@@ -2210,7 +2368,7 @@ async function sessFetch(peer, params) {
 async function sessOpen(peer, opts = {}) {
   const s = SESS[peer] = SESS[peer] || { events: [] };
   s.q = opts.q || s.q || '';
-  if (!cap('session')) { renderSession(); return; }
+  if (!cap('session')) { const st = streamState(sessKey(peer)); st.follow = true; st.unseen = 0; renderSession(); return; }   // opens at the head
   const fresh = opts.around || !s.events.length || s.nextAfter;
   if (fresh) {
     s.loading = true; s.error = null; s.focusId = opts.around || null;
@@ -2226,8 +2384,19 @@ async function sessOpen(peer, opts = {}) {
   if (PEER_OPEN !== peer || PEER_MODE !== 'session') return;
   renderSession();
   const b = $('peerBody');
-  const f = s.focusId && b.querySelector(`[data-ev="${CSS.escape(s.focusId)}"]`);
-  if (f) f.scrollIntoView({ block: 'center' }); else b.scrollTop = b.scrollHeight;
+  let f = s.focusId && b.querySelector(`[data-ev="${CSS.escape(s.focusId)}"]`);
+  if (s.focusId && !f) { // a tool result is drawn inside the row of its call
+    const hit = s.events.find(x => x.id === s.focusId);
+    const call = hit && hit.tool?.call_id && s.events.find(x => x.kind === 'tool_call' && x.tool?.call_id === hit.tool.call_id);
+    f = call ? b.querySelector(`[data-ev="${CSS.escape(call.id)}"]`) : null;
+    if (f) f.classList.add('focus');
+  }
+  // Opened at the head: follow. Opened at a search hit or a link to a past line: stay there.
+  const st = streamState(sessKey(peer));
+  st.past = !!s.nextAfter; st.follow = !s.focusId && !s.nextAfter; st.unseen = 0;
+  if (f) { f.scrollIntoView({ block: 'center' }); setScroll(b, b.scrollTop); } else scrollToEnd(b);
+  st.top = b.scrollTop;
+  paintFollow(sessKey(peer));
   sessTail(peer);
 }
 async function sessOlder(peer) {
@@ -2242,7 +2411,7 @@ async function sessOlder(peer) {
   s.loading = false;
   if (PEER_OPEN !== peer || PEER_MODE !== 'session') return;
   renderSession();
-  b.scrollTop = prevTop + (b.scrollHeight - prevH);
+  setScroll(b, prevTop + (b.scrollHeight - prevH));
 }
 let SESS_RETRY = 0;
 function sessStop() { clearTimeout(SESS_RETRY); SESS_RETRY = 0; for (const k in SESS) { if (SESS[k].es) { SESS[k].es.close(); SESS[k].es = null; } } }
@@ -2256,13 +2425,19 @@ function sessTail(peer) { // live tail only while the reader is open, at the hea
     let e; try { e = JSON.parse(m.data); } catch { return; }
     if (s.events.some(x => x.id === e.id)) return;
     s.events.push(e);
-    if (s.events.length > 800) { s.events.splice(0, s.events.length - 800); s.hasMore = true; s.nextBefore = s.events[0].id; }
+    const dropped = s.events.length > 800 ? s.events.length - 800 : 0;
+    if (dropped) { s.events.splice(0, dropped); s.hasMore = true; s.nextBefore = s.events[0].id; }
     if (PEER_OPEN !== peer || PEER_MODE !== 'session') return;
-    const b = $('peerBody');
-    const atHead = b.scrollHeight - b.scrollTop - b.clientHeight < 120;
-    const top = b.scrollTop;
-    renderSession();
-    if (atHead) b.scrollTop = b.scrollHeight; else { b.scrollTop = top; const j = $('sessJump'); if (j) j.hidden = false; }
+    const b = $('peerBody'), st = streamState(sessKey(peer)), list = $('sessList');
+    if (readerMoved(st, b)) st.follow = false;
+    const change = () => {
+      sessAppend(peer, e);
+      if (dropped && $('sessList')) { const ids = new Set(s.events.map(x => String(x.id))); const l = $('sessList'); while (l.firstElementChild && !ids.has(l.firstElementChild.dataset.ev)) l.firstElementChild.remove(); }
+    };
+    if (st.follow || !list) { change(); scrollToEnd(b); }
+    else { keepPlace(b, list, change); if (e.kind !== 'tool_result') st.unseen++; }   // not following: what is on screen does not move
+    st.top = b.scrollTop;
+    paintFollow(sessKey(peer));
   });
   es.onerror = () => {
     es.close(); if (s.es === es) s.es = null;
@@ -2283,8 +2458,6 @@ function onPeerScroll() {
   if (!PEER_OPEN || PEER_MODE !== 'session' || !cap('session')) return;
   const b = $('peerBody');
   if (b.scrollTop < 240) sessOlder(PEER_OPEN);
-  const j = $('sessJump');
-  if (j) j.hidden = (b.scrollHeight - b.scrollTop - b.clientHeight) < 400;
 }
 
 // ---------- Search (server index when available; otherwise a filter over what the page already holds) ----------
@@ -2400,7 +2573,7 @@ function openChat(peer) {
   if (prev && prev !== CHAT_PEER && holdsFocus($('chatBar'))) document.activeElement.blur();   // the draft is saved per peer; the box must redraw
   openSheet('chatSheet', '#chat/' + encodeURIComponent(CHAT_PEER));
   HTML_CACHE.chatBody = null; HTML_CACHE.chatBar = null;
-  renderChat(true);
+  renderChat('open');
   loadChat(CHAT_PEER, true);
 }
 function renderChat(toEnd) {
@@ -2434,9 +2607,11 @@ function renderChat(toEnd) {
   const pe = peerOf(peer);
   const top = (th.summary && th.summary.summary ? `<div class="card" style="padding:10px 12px"><div class="ai">${esc(th.summary.summary)} ${aiTag(th.summary)}</div></div>` : '') +
     (th.partial ? `<div class="banner" style="border-radius:12px;border:1px solid var(--line);font-weight:500">Two-way chat arrives with the next server update. This shows the recent messages between you and ${esc(peer === 'all' ? 'everyone' : peer)} that the page has, and your message still goes out now as operator mail with a nudge.</div>` : '');
+  const cb = $('chatBody'), wasAtEnd = endGap(cb) < 60, wasTop = cb.scrollTop;
   const changed = put('chatBody', top + (html || `<div class="empty" style="text-align:center">No messages with ${esc(peer === 'all' ? 'everyone' : peer)} yet.</div>`) +
     (awaiting && pe ? `<div class="ev-notice">Waiting for ${esc(peer)} · ${esc(String(pe.status).replace(/_/g, ' '))}</div>` : ''));
-  if (changed || toEnd) { const b = $('chatBody'); b.scrollTop = b.scrollHeight; }
+  if (toEnd === 'open' || ((changed || toEnd) && wasAtEnd)) cb.scrollTop = cb.scrollHeight;   // opening or sending goes to the end; an update while reading back does not
+  else if (changed) cb.scrollTop = wasTop;
   const bar = $('chatBar');
   const dk = 'chat:' + peer;
   if (!typingIn(bar)) put('chatBar', `
@@ -2471,7 +2646,7 @@ async function sendChat() {
   } catch (e) { console.warn(e); }
   CHAT_SENDING = false;
   if (btn) btn.disabled = false;
-  if (CHAT_PEER === peer) renderChat(true);
+  if (CHAT_PEER === peer) renderChat('open');
 }
 
 // ---------- Status sheet ----------
@@ -3424,11 +3599,12 @@ function ansi256(n) {
   const i = n - 16, r = Math.floor(i / 36) * 51, g = Math.floor((i % 36) / 6) * 51, b = (i % 6) * 51;
   return `rgb(${r},${g},${b})`;
 }
-function ansiToHtml(raw) {
-  let out = '', fg = null, bg = null, bold = false, dim = false;
+function ansiToHtml(raw) { return ansiLines(raw).join('\n'); }
+function ansiLines(raw) { // one html string per line; colour state carries across lines, elements never do
+  const lines = ['']; let fg = null, bg = null, bold = false, dim = false;
   const re = /\x1b\[([0-9;]*)m/g;
   let last = 0, m;
-  function wrap(txt) {
+  function piece(txt) {
     if (!txt) return '';
     const safe = esc(txt);
     if (!fg && !bg && !bold && !dim) return safe;
@@ -3439,9 +3615,10 @@ function ansiToHtml(raw) {
     if (dim) st.push('opacity:0.7');
     return `<span style="${st.join(';')}">${safe}</span>`;
   }
+  function add(txt) { txt.split('\n').forEach((t, i) => { if (i) lines.push(''); lines[lines.length - 1] += piece(t); }); }
   const clean = (raw || '').replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-9;?]*[A-LN-Za-z]/g, '');
   while ((m = re.exec(clean)) !== null) {
-    out += wrap(clean.slice(last, m.index));
+    add(clean.slice(last, m.index));
     last = re.lastIndex;
     const codes = (m[1] || '0').split(';').map(x => parseInt(x || '0', 10));
     for (let i = 0; i < codes.length; i++) {
@@ -3462,8 +3639,8 @@ function ansiToHtml(raw) {
       else if (c === 48 && codes[i + 1] === 2 && i + 4 < codes.length) { bg = `rgb(${codes[i + 2]},${codes[i + 3]},${codes[i + 4]})`; i += 4; }
     }
   }
-  out += wrap(clean.slice(last));
-  return out;
+  add(clean.slice(last));
+  return lines;
 }
 
 // ---------- Charts (theme-aware: inks and grid come from the page tokens) ----------
@@ -4142,9 +4319,17 @@ const ACT = {
     persistOpen();
     if (open && box.dataset.full) loadOpenFull();
   },
-  'toggle-key'(d) { if (X.has(d.key)) X.delete(d.key); else X.add(d.key); if (d.sess) { const b = $('peerBody'), t = b.scrollTop; renderSession(); b.scrollTop = t; } else rerenderAsks(); },
+  'toggle-key'(d) { if (X.has(d.key)) X.delete(d.key); else X.add(d.key); if (d.sess) { const b = $('peerBody'), t = b.scrollTop; renderSession(); setScroll(b, t); } else rerenderAsks(); },
+  follow(d) { // the follow button: off while pinned to the end, otherwise jump to the latest and follow
+    const key = d.key, st = streamState(key), sc = streamScroller(key); if (!sc) return;
+    const peer = /^sess:/.test(key) ? key.slice(5) : '';
+    if (peer && SESS[peer] && SESS[peer].nextAfter) { ACT['sess-latest']({ id: peer }); return; }   // reading a past window: load the head, which follows
+    if (st.follow && endGap(sc) <= 2) st.follow = false;
+    else { st.follow = true; st.unseen = 0; scrollToEnd(sc); st.top = sc.scrollTop; }
+    paintFollow(key);
+  },
   peer(d) { if ($('chatSheet').classList.contains('open') && SHEETS[SHEETS.length - 1] === 'chatSheet') hideSheet('chatSheet'); openPeer(d.id); },
-  'peer-mode'(d) { PEER_MODE = d.mode; renderPeer(); if (d.mode === 'session') sessOpen(PEER_OPEN); else { sessStop(); $('peerBody').scrollTop = 0; } },
+  'peer-mode'(d) { PEER_MODE = d.mode; renderPeer(); if (d.mode === 'session') sessOpen(PEER_OPEN); else { sessStop(); $('peerBody').scrollTop = 0; restoreStreams(); } },
   'peer-console'(d) { UI.pane = d.id; saveUI(); go('swarm', 'consoles'); },
   chat(d) { openChat(d.id || null); },
   'chat-quick'(d) { const ta = $('composeBody'); if (!ta) return; ta.value = (ta.value ? ta.value.replace(/\s*$/, ' ') : '') + d.text; saveDraft(ta.dataset.draft, ta.value); ta.focus(); },
@@ -4207,7 +4392,7 @@ const ACT = {
   'search-scope'(d) { SEARCH.peer = d.peer; runSearch(false); },
   'search-more'() { runSearch(true); },
   'sess-search'() { openSearch($('sessSearch')?.value || '', PEER_OPEN); },
-  'sess-latest'(d) { const s = SESS[d.id]; if (s && s.nextAfter) { s.events = []; s.nextAfter = null; s.focusId = null; s.q = ''; sessOpen(d.id); } else { const b = $('peerBody'); b.scrollTop = b.scrollHeight; } },
+  'sess-latest'(d) { const s = SESS[d.id]; if (s && s.nextAfter) { s.events = []; s.nextAfter = null; s.focusId = null; s.q = ''; sessOpen(d.id); } else { const st = streamState(sessKey(d.id)); st.follow = true; st.unseen = 0; scrollToEnd($('peerBody')); paintFollow(sessKey(d.id)); } },
   async 'ev-full'(d) {
     try {
       const r = await api(`/api/session/${encodeURIComponent(d.peer)}/event?id=${encodeURIComponent(d.id)}`);
