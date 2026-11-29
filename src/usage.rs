@@ -1115,6 +1115,11 @@ pub fn tail_claude_jsonl(
         return Ok((0, 0));
     }
 
+    let file_ts = meta
+        .modified()
+        .ok()
+        .map(|m| DateTime::<Utc>::from(m).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(now_iso);
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
     let mut reader = BufReader::new(file);
@@ -1153,7 +1158,7 @@ pub fn tail_claude_jsonl(
             .get("timestamp")
             .and_then(|x| x.as_str())
             .map(str::to_string)
-            .unwrap_or_else(now_iso);
+            .unwrap_or_else(|| file_ts.clone());
 
         // Extract subagent metadata & launch briefs from Claude subagent files or parent `Agent` calls
         if is_subagent {
@@ -1357,6 +1362,11 @@ pub fn tail_codex_jsonl(
         return Ok((0, 0, 0));
     }
 
+    let file_ts = meta
+        .modified()
+        .ok()
+        .map(|m| DateTime::<Utc>::from(m).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(now_iso);
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
     let mut reader = BufReader::new(file);
@@ -1404,7 +1414,7 @@ pub fn tail_codex_jsonl(
                 .get("timestamp")
                 .and_then(|x| x.as_str())
                 .map(str::to_string)
-                .unwrap_or_else(now_iso);
+                .unwrap_or_else(|| file_ts.clone());
             let call_id = payload
                 .get("call_id")
                 .or_else(|| payload.get("id"))
@@ -1483,7 +1493,7 @@ pub fn tail_codex_jsonl(
                             .get("timestamp")
                             .and_then(|x| x.as_str())
                             .map(str::to_string)
-                            .unwrap_or_else(now_iso);
+                            .unwrap_or_else(|| file_ts.clone());
                         conn.execute(
                             "INSERT INTO token_deltas
                                 (peer_id, account_id, model, session_id, is_subagent,
@@ -1574,6 +1584,11 @@ pub fn tail_agy_jsonl(
         return Ok((0, 0));
     }
 
+    let file_ts = meta
+        .modified()
+        .ok()
+        .map(|m| DateTime::<Utc>::from(m).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(now_iso);
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
     let mut reader = BufReader::new(file);
@@ -1614,7 +1629,7 @@ pub fn tail_agy_jsonl(
             .get("created_at")
             .and_then(|x| x.as_str())
             .map(str::to_string)
-            .unwrap_or_else(now_iso);
+            .unwrap_or_else(|| file_ts.clone());
 
         // Extract Agy `invoke_subagent` calls (Role, TypeName, Model, Prompt brief!)
         if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
@@ -2719,7 +2734,14 @@ pub fn upsert_subagent(
     add_tokens: i64,
     source_path: Option<&str>,
 ) -> Result<()> {
-    let ended_at = if status == "completed" {
+    let stale_cutoff = (Utc::now() - ChronoDuration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let effective_status = if status == "running" && ts < stale_cutoff.as_str() {
+        "completed"
+    } else {
+        status
+    };
+    let ended_at = if effective_status == "completed" {
         Some(ts)
     } else {
         None
@@ -2748,7 +2770,7 @@ pub fn upsert_subagent(
             model,
             brief.unwrap_or(""),
             worktree_path,
-            status,
+            effective_status,
             ts,
             ended_at,
             add_tokens,

@@ -474,9 +474,12 @@ pub fn launch_peers(
                 continue;
             }
             let _ = wait_until_pane_ready(&plan.tmux_target, &plan.cli, ready_timeout);
-            for cmd in &plan.post_start_commands {
+            for (idx, cmd) in plan.post_start_commands.iter().enumerate() {
                 let _ = send_tmux_line(&plan.tmux_target, cmd);
-                thread::sleep(Duration::from_millis(900));
+                if idx + 1 < plan.post_start_commands.len() {
+                    thread::sleep(Duration::from_millis(1200));
+                    let _ = wait_until_pane_ready(&plan.tmux_target, &plan.cli, 12);
+                }
             }
         }
     }
@@ -698,7 +701,8 @@ pub fn restart_peers(
             let ready = wait_until_pane_ready(&plan.tmux_target, &plan.cli, ready_timeout);
             for cmd in &peer_cfg.post_start_commands {
                 let _ = send_tmux_line(&plan.tmux_target, cmd);
-                thread::sleep(Duration::from_millis(800));
+                thread::sleep(Duration::from_millis(1200));
+                let _ = wait_until_pane_ready(&plan.tmux_target, &plan.cli, 12);
             }
             let prompt = build_kickoff_prompt(
                 conn,
@@ -1329,6 +1333,8 @@ pub fn send_tmux_key(target: &str, key: &str) -> Result<()> {
 
 pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
     // Use literal `-l` so special characters aren't interpreted as tmux key names, then Enter.
+    // Scale settle delay with text length so Ratatui/Ink TUIs (especially Codex on long prompts)
+    // finish flushing the pasted buffer before Enter arrives instead of swallowing Enter.
     let single_line = text.replace('\r', "").replace('\n', " ");
     let out = tmux_cmd(&["send-keys", "-t", target, "-l", &single_line])?;
     if !out.status.success() {
@@ -1338,7 +1344,8 @@ pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    thread::sleep(Duration::from_millis(80));
+    let settle_ms = (250 + single_line.len() as u64).min(900);
+    thread::sleep(Duration::from_millis(settle_ms));
     let out2 = tmux_cmd(&["send-keys", "-t", target, "Enter"])?;
     if !out2.status.success() {
         bail!(
@@ -1346,6 +1353,23 @@ pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
             target,
             String::from_utf8_lossy(&out2.stderr).trim()
         );
+    }
+    // Verify submission: if a non-trivial prompt is still visibly sitting unsubmitted at the
+    // prompt marker after 350ms, send one retry Enter (prevents stuck prompts on bursty TUIs).
+    let trimmed = single_line.trim();
+    if trimmed.len() >= 8 {
+        let probe: String = trimmed.chars().take(24).collect();
+        thread::sleep(Duration::from_millis(350));
+        if let Ok(screen) = capture_pane(target, 14) {
+            let still_unsubmitted = screen.lines().rev().take(12).any(|line| {
+                let t = line.trim_start();
+                (t.starts_with('›') || t.starts_with('❯') || t.starts_with("> "))
+                    && t.contains(&probe)
+            });
+            if still_unsubmitted {
+                let _ = tmux_cmd(&["send-keys", "-t", target, "Enter"]);
+            }
+        }
     }
     Ok(())
 }
@@ -1407,9 +1431,16 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
             .unwrap()
     });
     let prompt_scan_start = lines.len().saturating_sub(12);
-    let prompt_at = (prompt_scan_start..lines.len())
+    let mut prompt_at = (prompt_scan_start..lines.len())
         .rev()
         .find(|&i| prompt_re.is_match(lines[i]));
+    // Codex renders its prompt (`› ...`) directly above its status bar (`Context N% left`);
+    // even if draft/unsent text sits on the prompt line, treat it as an active prompt (not "starting").
+    if prompt_at.is_none() && cli == "codex" && bottom4.contains("Context ") && bottom4.contains("% left") {
+        prompt_at = (prompt_scan_start..lines.len())
+            .rev()
+            .find(|&i| lines[i].trim_start().starts_with('›'));
+    }
 
     static SPINNER_RE: OnceLock<Regex> = OnceLock::new();
     let spinner_re = SPINNER_RE.get_or_init(|| Regex::new(r"^\s*[⠁-⣿]").unwrap());
