@@ -946,6 +946,7 @@ fn discover_claude_jsonl_files(
             }
         }
     }
+    out.sort();
     out
 }
 
@@ -982,6 +983,7 @@ fn discover_codex_jsonl_files(
             }
         }
     }
+    out.sort();
     out
 }
 
@@ -1048,6 +1050,7 @@ fn discover_agy_jsonl_files(
             out.push((transcript, is_subagent));
         }
     }
+    out.sort();
     out
 }
 
@@ -1421,6 +1424,31 @@ pub fn tail_claude_jsonl(
     Ok((deltas, total_new))
 }
 
+fn is_opaque_encrypted_blob(s: &str) -> bool {
+    let t = s.trim();
+    t.starts_with("gAAAAA") && t.len() >= 64 && !t.chars().any(char::is_whitespace)
+}
+
+fn codex_thread_uuid_from_stem(stem: &str) -> Option<&str> {
+    if stem.len() < 36 {
+        return None;
+    }
+    let tail = &stem[stem.len() - 36..];
+    let bytes = tail.as_bytes();
+    if bytes[8] != b'-' || bytes[13] != b'-' || bytes[18] != b'-' || bytes[23] != b'-' {
+        return None;
+    }
+    if bytes
+        .iter()
+        .enumerate()
+        .all(|(i, &b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+    {
+        Some(tail)
+    } else {
+        None
+    }
+}
+
 pub fn tail_codex_jsonl(
     conn: &Connection,
     peer_id: &str,
@@ -1450,6 +1478,19 @@ pub fn tail_codex_jsonl(
         .unwrap_or("")
         .to_string();
 
+    // If this rollout file belongs to a Codex child subagent (`codex:<agent_thread_id>`),
+    // attribute its tokens and plaintext worker updates directly to that subagent row.
+    let child_sub: Option<(String, String)> = codex_thread_uuid_from_stem(&session_id).and_then(|uuid| {
+        let sub_id = format!("codex:{uuid}");
+        conn.query_row(
+            "SELECT started_at FROM subagents WHERE id = ?1",
+            params![sub_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .map(|started_at| (sub_id, started_at))
+    });
+
     let mut deltas = 0usize;
     let mut total_new = 0i64;
     let mut rl_updated = 0usize;
@@ -1466,7 +1507,14 @@ pub fn tail_codex_jsonl(
             break;
         }
         offset += n as u64;
-        if !line.contains("\"token_count\"") && !line.contains("\"spawn_agent\"") {
+        let maybe_child_msg = child_sub.is_some()
+            && line.contains("\"assistant\"")
+            && line.contains("\"message\"");
+        if !line.contains("\"token_count\"")
+            && !line.contains("\"spawn_agent\"")
+            && !line.contains("\"SubAgentActivity\"")
+            && !maybe_child_msg
+        {
             continue;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
@@ -1475,7 +1523,143 @@ pub fn tail_codex_jsonl(
         let Some(payload) = v.get("payload") else {
             continue;
         };
-        // Capture Codex subagent spawns (`spawn_agent` tool calls)
+
+        // 1. Capture Codex SubAgentActivity lifecycle events (started/interacted/completed/failed).
+        // These carry plaintext `agent_path`, `model`, `reasoning_effort`, and `agent_thread_id`,
+        // allowing clean deduplication with `spawn_agent` and accurate completion tracking.
+        if payload.get("type").and_then(|x| x.as_str()) == Some("item_completed")
+            && payload
+                .get("item")
+                .and_then(|i| i.get("type"))
+                .and_then(|x| x.as_str())
+                == Some("SubAgentActivity")
+        {
+            if let Some(item) = payload.get("item") {
+                let ts = v
+                    .get("timestamp")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| file_ts.clone());
+                let kind = item.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+                let call_id = item.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                let thread_id = item
+                    .get("agent_thread_id")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let agent_path = item
+                    .get("agent_path")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let clean_name = agent_path
+                    .trim_start_matches("/root/")
+                    .trim_start_matches('/')
+                    .to_string();
+                let model_base = item.get("model").and_then(|x| x.as_str()).unwrap_or("");
+                let effort = item
+                    .get("reasoning_effort")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let model_label = if !model_base.is_empty() && !effort.is_empty() {
+                    format!("{model_base} ({effort})")
+                } else if !model_base.is_empty() {
+                    model_base.to_string()
+                } else {
+                    "codex".to_string()
+                };
+
+                if !thread_id.is_empty() {
+                    let canonical_id = format!("codex:{thread_id}");
+                    match kind {
+                        "started" => {
+                            let temp_id = format!("codex:{call_id}");
+                            let (prev_role, prev_brief): (Option<String>, Option<String>) = if !call_id.is_empty() {
+                                let res = conn
+                                    .query_row(
+                                        "SELECT role, brief FROM subagents WHERE id = ?1",
+                                        params![temp_id],
+                                        |r| Ok((r.get::<_, String>(0).ok(), r.get::<_, String>(1).ok())),
+                                    )
+                                    .unwrap_or((None, None));
+                                let _ = conn.execute("DELETE FROM subagents WHERE id = ?1", params![temp_id]);
+                                res
+                            } else {
+                                (None, None)
+                            };
+                            let role = prev_role.as_deref().filter(|s| !s.is_empty()).unwrap_or("worker");
+                            let fallback_brief = format!(
+                                "Codex subagent {} (prompt encrypted server-side by OpenAI API)",
+                                if agent_path.is_empty() { &clean_name } else { agent_path }
+                            );
+                            let brief = prev_brief
+                                .filter(|b| !b.trim().is_empty() && !is_opaque_encrypted_blob(b))
+                                .unwrap_or(fallback_brief);
+                            let name = if clean_name.is_empty() {
+                                format!("codex-{role}")
+                            } else {
+                                clean_name
+                            };
+                            let _ = upsert_subagent(
+                                conn,
+                                &canonical_id,
+                                peer_id,
+                                &session_id,
+                                &name,
+                                role,
+                                &model_label,
+                                Some(&brief),
+                                None,
+                                "running",
+                                &ts,
+                                0,
+                                Some(&path.display().to_string()),
+                            );
+                        }
+                        "completed" | "failed" => {
+                            let updated = conn
+                                .execute(
+                                    "UPDATE subagents
+                                     SET status = ?1,
+                                         last_seen_at = CASE WHEN ?2 > last_seen_at THEN ?2 ELSE last_seen_at END,
+                                         ended_at = COALESCE(ended_at, ?2)
+                                     WHERE id = ?3",
+                                    params![kind, ts, canonical_id],
+                                )
+                                .unwrap_or(0);
+                            if updated == 0 && !clean_name.is_empty() {
+                                let _ = upsert_subagent(
+                                    conn,
+                                    &canonical_id,
+                                    peer_id,
+                                    &session_id,
+                                    &clean_name,
+                                    "worker",
+                                    &model_label,
+                                    None,
+                                    None,
+                                    kind,
+                                    &ts,
+                                    0,
+                                    Some(&path.display().to_string()),
+                                );
+                            }
+                        }
+                        "interacted" => {
+                            let _ = conn.execute(
+                                "UPDATE subagents
+                                 SET last_seen_at = CASE WHEN ?1 > last_seen_at THEN ?1 ELSE last_seen_at END
+                                 WHERE id = ?2",
+                                params![ts, canonical_id],
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
+
+        // 2. Capture Codex subagent spawns (`spawn_agent` tool calls) — never store OpenAI
+        // server-encrypted Fernet `gAAAAA...` blobs as subagent names or briefs.
         if payload.get("name").and_then(|x| x.as_str()) == Some("spawn_agent")
             || payload
                 .get("type")
@@ -1505,19 +1689,28 @@ pub fn tail_codex_jsonl(
                 .or_else(|| args_v.get("role"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("worker");
-            let prompt = args_v
+            let raw_prompt = args_v
                 .get("message")
                 .or_else(|| args_v.get("prompt"))
                 .or_else(|| args_v.get("task"))
-                .and_then(|x| x.as_str())
+                .and_then(|x| x.as_str());
+            let plain_prompt = raw_prompt
+                .filter(|s| !s.trim().is_empty() && !is_opaque_encrypted_blob(s))
                 .map(|s| truncate_brief(s, 16384));
             let name = args_v
-                .get("nickname")
+                .get("task_name")
+                .or_else(|| args_v.get("nickname"))
                 .or_else(|| args_v.get("name"))
                 .and_then(|x| x.as_str())
-                .map(str::to_string)
-                .or_else(|| prompt.as_deref().map(|b| first_line_title(b, 56)))
+                .map(|s| s.trim_start_matches("/root/").trim_start_matches('/').to_string())
+                .filter(|s| !s.is_empty() && !is_opaque_encrypted_blob(s))
+                .or_else(|| plain_prompt.as_deref().map(|b| first_line_title(b, 56)))
                 .unwrap_or_else(|| format!("codex-{role}"));
+            let brief = plain_prompt.or_else(|| {
+                raw_prompt
+                    .filter(|s| is_opaque_encrypted_blob(s))
+                    .map(|_| format!("Codex subagent /root/{name} (prompt encrypted server-side by OpenAI API)"))
+            });
             let _ = upsert_subagent(
                 conn,
                 &format!("codex:{call_id}"),
@@ -1526,7 +1719,7 @@ pub fn tail_codex_jsonl(
                 &name,
                 role,
                 args_v.get("model").and_then(|x| x.as_str()).unwrap_or("codex"),
-                prompt.as_deref(),
+                brief.as_deref(),
                 None,
                 "running",
                 &ts,
@@ -1535,6 +1728,44 @@ pub fn tail_codex_jsonl(
             );
             continue;
         }
+
+        // 3. For child subagent rollouts, capture plaintext worker updates/verdicts into `brief`
+        // (only for messages emitted after the child started, skipping forked parent history).
+        if let Some((ref sub_id, ref started_at)) = child_sub {
+            if payload.get("type").and_then(|x| x.as_str()) == Some("message")
+                && payload.get("role").and_then(|x| x.as_str()) == Some("assistant")
+            {
+                let ts = v
+                    .get("timestamp")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| file_ts.clone());
+                if ts.as_str() >= started_at.as_str() {
+                    if let Some(arr) = payload.get("content").and_then(|c| c.as_array()) {
+                        let txt: String = arr
+                            .iter()
+                            .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let trimmed = txt.trim();
+                        if !trimmed.is_empty() && !is_opaque_encrypted_blob(trimmed) {
+                            let summary = truncate_brief(&format!("[worker] {trimmed}"), 4096);
+                            let _ = conn.execute(
+                                "UPDATE subagents
+                                 SET brief = CASE
+                                       WHEN brief = '' OR brief LIKE 'Codex subagent %' OR brief LIKE '[worker] %'
+                                       THEN ?1 ELSE brief END,
+                                     last_seen_at = CASE WHEN ?2 > last_seen_at THEN ?2 ELSE last_seen_at END
+                                 WHERE id = ?3",
+                                params![summary, ts, sub_id],
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
         if payload.get("type").and_then(|x| x.as_str()) != Some("token_count") {
             continue;
         }
@@ -1544,6 +1775,22 @@ pub fn tail_codex_jsonl(
                 .and_then(|t| t.get("total_tokens"))
                 .and_then(|x| x.as_i64())
                 .unwrap_or(0);
+            if let Some((ref sub_id, _)) = child_sub {
+                if cum_total > 0 {
+                    let ts = v
+                        .get("timestamp")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| file_ts.clone());
+                    let _ = conn.execute(
+                        "UPDATE subagents
+                         SET total_tokens = CASE WHEN ?1 > total_tokens THEN ?1 ELSE total_tokens END,
+                             last_seen_at = CASE WHEN ?2 > last_seen_at THEN ?2 ELSE last_seen_at END
+                         WHERE id = ?3",
+                        params![cum_total, ts, sub_id],
+                    );
+                }
+            }
             if cum_total > last_total {
                 if let Some(last_u) = info.get("last_token_usage") {
                     let inp_all = last_u.get("input_tokens").and_then(|x| x.as_i64()).unwrap_or(0);
@@ -1568,12 +1815,13 @@ pub fn tail_codex_jsonl(
                             .and_then(|x| x.as_str())
                             .map(str::to_string)
                             .unwrap_or_else(|| file_ts.clone());
+                        let is_sub_i = if child_sub.is_some() { 1 } else { 0 };
                         conn.execute(
                             "INSERT INTO token_deltas
                                 (peer_id, account_id, model, session_id, is_subagent,
                                  input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
-                             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, ?10)",
-                            params![peer_id, account_id, "codex", session_id, inp, cr, cw, out, think, ts],
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                            params![peer_id, account_id, "codex", session_id, is_sub_i, inp, cr, cw, out, think, ts],
                         )?;
                         deltas += 1;
                         total_new += sum;
@@ -2828,7 +3076,7 @@ pub fn upsert_subagent(
     } else {
         status
     };
-    let ended_at = if effective_status == "completed" {
+    let ended_at = if matches!(effective_status, "completed" | "failed") {
         Some(ts)
     } else {
         None

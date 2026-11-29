@@ -1151,6 +1151,94 @@ fn test_subagent_brief_extraction_across_three_vendors() {
     assert!(subs.iter().any(|s| s.peer_id == "claude" && s.brief.contains("CUDA graph prewarm")));
     assert!(subs.iter().any(|s| s.peer_id == "agy" && s.name == "Kernel Auditor" && s.brief.contains("NVFP4 W4A4")));
     assert!(subs.iter().any(|s| s.peer_id == "codex" && s.name == "rust-gate" && s.brief.contains("cpu-gate")));
+
+    // 4. Codex v0.172+ server-encrypted spawn_agent (`gAAAAA...` Fernet blob) + SubAgentActivity
+    // must use plaintext `task_name` / `agent_path`, strip ciphertext from DB, link child rollout
+    // tokens + worker updates, and mark completed cleanly.
+    let cx_enc_parent = ws.work_dir.join("rollout-2026-11-29T14-21-34-01a225f7-4f37-7800-bc3b-97916eb4c348.jsonl");
+    let fernet = "gAAAAABrC9DYFR_ACH6PqPYanvlTrG-YEsck-MIobh8xeuNpKI2k1vTt8YmTStt4erYrEyW1ljY_TutJvkjNC968XzbaeEiVXViBnM3BovoQBCYouceXhN2cRtx4SpZa";
+    let parent_lines = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({
+            "timestamp": "2026-11-29T07:14:32.401Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": "spawn_agent",
+                "call_id": "call_enc_1",
+                "arguments": serde_json::json!({"task_name": "f4_mimo_qwen", "message": fernet}).to_string()
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-11-29T07:14:32.467Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "SubAgentActivity",
+                    "id": "call_enc_1",
+                    "kind": "started",
+                    "model": "gpt-6.2-sol",
+                    "reasoning_effort": "high",
+                    "agent_thread_id": "01a22627-cd5b-7aa1-b2b2-e8c4a7f35d6b",
+                    "agent_path": "/root/f4_mimo_qwen"
+                }
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-11-29T07:18:00.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "item_completed",
+                "item": {
+                    "type": "SubAgentActivity",
+                    "id": "subagent-completed-1",
+                    "kind": "completed",
+                    "agent_thread_id": "01a22627-cd5b-7aa1-b2b2-e8c4a7f35d6b",
+                    "agent_path": "/root/f4_mimo_qwen"
+                }
+            }
+        }),
+    );
+    std::fs::write(&cx_enc_parent, parent_lines).unwrap();
+    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_enc_parent).unwrap();
+
+    let cx_enc_child = ws.work_dir.join("rollout-2026-11-29T15-14-32-01a22627-cd5b-7aa1-b2b2-e8c4a7f35d6b.jsonl");
+    let child_lines = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "timestamp": "2026-11-29T07:15:10.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Split fused QKV writers across MiMo and Qwen cleanly; unit tests pass."}]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-11-29T07:15:12.000Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {"total_tokens": 250000},
+                    "last_token_usage": {"input_tokens": 240000, "cached_input_tokens": 200000, "cache_write_input_tokens": 0, "output_tokens": 10000}
+                }
+            }
+        }),
+    );
+    std::fs::write(&cx_enc_child, child_lines).unwrap();
+    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_enc_child).unwrap();
+
+    let subs2 = usage::list_subagents(&conn, Some("codex"), 20).unwrap();
+    let f4 = subs2.iter().find(|s| s.id == "codex:01a22627-cd5b-7aa1-b2b2-e8c4a7f35d6b").expect("canonical codex subagent");
+    assert!(!subs2.iter().any(|s| s.id == "codex:call_enc_1"), "temp call_id row must be deduplicated");
+    assert_eq!(f4.name, "f4_mimo_qwen");
+    assert_eq!(f4.model, "gpt-6.2-sol (high)");
+    assert_eq!(f4.status, "completed");
+    assert_eq!(f4.total_tokens, 250000);
+    assert!(!f4.brief.contains("gAAAAA"), "ciphertext must never leak into brief: {}", f4.brief);
+    assert!(f4.brief.contains("Split fused QKV writers"), "worker plaintext summary expected: {}", f4.brief);
 }
 
 #[test]
