@@ -993,14 +993,15 @@ fn stop_container_best_effort(container: &str, ssh_host: Option<&str>) {
                 "ConnectTimeout=5",
                 host,
                 "docker",
-                "rm",
-                "-f",
+                "stop",
+                "-t",
+                "10",
                 container,
             ])
             .output();
     } else {
         let _ = Command::new("docker")
-            .args(["rm", "-f", container])
+            .args(["stop", "-t", "10", container])
             .output();
     }
 }
