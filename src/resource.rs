@@ -5,7 +5,7 @@ use crate::proc_util::{
     ancestor_pids, current_pid_and_ticks, is_process_alive, set_nice, signal_process_group,
 };
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::process::CommandExt;
@@ -60,6 +60,8 @@ pub struct HolderSummary {
     pub command: String,
     pub granted_at: Option<String>,
     pub release_by_epoch: Option<f64>,
+    #[serde(default)]
+    pub fenced_job_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -136,17 +138,29 @@ pub fn reap_dead_tickets(conn: &mut Connection) -> Result<usize> {
 }
 
 fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
-    let live_rows: Vec<(i64, i64, i64)> = {
+    let live_rows: Vec<(i64, i64, i64, String, Option<i64>)> = {
         let mut stmt = tx.prepare(
-            "SELECT seq, pid, pid_start_ticks FROM resource_tickets WHERE state IN ('queued', 'held')",
+            "SELECT seq, pid, pid_start_ticks, state, fenced_job_id FROM resource_tickets WHERE state IN ('queued', 'held')",
         )?;
-        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let now = now_iso();
     let mut reaped = 0usize;
-    for (seq, pid, ticks) in live_rows {
+    for (seq, pid, ticks, state, fenced_job_id) in live_rows {
         if !is_process_alive(pid, ticks) {
+            if state == "held" && fenced_job_id.is_some() {
+                // Durably fenced remote ticket: NEVER reap allocations solely because the local
+                // supervisor PID died. Clear `release_by_epoch` so bounded backfill never assumes
+                // a release deadline while remote termination is unconfirmed.
+                tx.execute(
+                    "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1 AND release_by_epoch IS NOT NULL",
+                    params![seq],
+                )?;
+                continue;
+            }
             tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
             tx.execute(
                 "UPDATE resource_tickets SET state = 'released', released_at = ?1 WHERE seq = ?2",
@@ -214,6 +228,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                     command: t.command.clone(),
                     granted_at: t.granted_at.clone(),
                     release_by_epoch: t.release_by_epoch,
+                    fenced_job_id: t.fenced_job_id,
                 });
             } else if t.state == "queued" {
                 queued.push(QueueSummary {
@@ -739,12 +754,64 @@ fn compute_blocking_deadlines(
 
 pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let fenced: Option<i64> = tx
+        .query_row(
+            "SELECT fenced_job_id FROM resource_tickets WHERE seq = ?1",
+            params![seq],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if fenced.is_some() {
+        // Durably fenced remote ticket: local process exit MUST NOT release the allocation.
+        // Clear any bounded release deadline so backfill cannot assume a bogus completion time.
+        tx.execute(
+            "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
+            params![seq],
+        )?;
+        tx.commit()?;
+        return Ok(());
+    }
     tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
     tx.execute(
         "UPDATE resource_tickets SET state = 'released', released_at = ?1 WHERE seq = ?2 AND state != 'released'",
         params![now_iso(), seq],
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Unfence and release a coordinator ticket inside an active SQLite write transaction.
+/// Callers MUST invoke this ONLY after remote lifecycle termination is authoritatively confirmed.
+pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) -> Result<()> {
+    let fenced: Option<i64> = conn
+        .query_row(
+            "SELECT fenced_job_id FROM resource_tickets WHERE seq = ?1",
+            params![seq],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(owner_job) = fenced {
+        if owner_job != job_id {
+            bail!(
+                "refusing to unfence ticket #{seq}: fenced to job #{owner_job}, not job #{job_id}"
+            );
+        }
+    }
+    conn.execute(
+        "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
+        params![seq],
+    )?;
+    conn.execute(
+        "UPDATE resource_tickets
+            SET fenced_job_id = NULL,
+                state = 'released',
+                released_at = COALESCE(released_at, ?1),
+                release_by_epoch = NULL
+          WHERE seq = ?2 AND state != 'released'",
+        params![now_iso(), seq],
+    )?;
     Ok(())
 }
 
@@ -1008,19 +1075,26 @@ fn stop_container_best_effort(container: &str, ssh_host: Option<&str>) {
 
 pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row: Option<(String, i64, i64)> = tx
+    let row: Option<(String, i64, i64, Option<i64>)> = tx
         .query_row(
-            "SELECT state, pid, pid_start_ticks FROM resource_tickets WHERE seq = ?1",
+            "SELECT state, pid, pid_start_ticks, fenced_job_id FROM resource_tickets WHERE seq = ?1",
             params![seq],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .ok();
-    let Some((state, pid, ticks)) = row else {
+    let Some((state, pid, ticks, fenced_job_id)) = row else {
         bail!("resource ticket #{seq} not found");
     };
     if state == "released" {
         tx.commit()?;
         return Ok(());
+    }
+    if let Some(job_id) = fenced_job_id {
+        if !force {
+            bail!(
+                "ticket #{seq} is durably fenced to remote job #{job_id}; stop/reconcile the job or pass --force"
+            );
+        }
     }
     if is_process_alive(pid, ticks) && !force {
         bail!(
@@ -1029,7 +1103,7 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
     }
     tx.execute("DELETE FROM resource_allocations WHERE ticket_seq = ?1", params![seq])?;
     tx.execute(
-        "UPDATE resource_tickets SET state = 'released', released_at = ?1 WHERE seq = ?2",
+        "UPDATE resource_tickets SET fenced_job_id = NULL, state = 'released', released_at = ?1, release_by_epoch = NULL WHERE seq = ?2",
         params![now_iso(), seq],
     )?;
     log_event(
@@ -1063,7 +1137,8 @@ fn load_active_tickets(conn: &Connection) -> Result<Vec<ResourceTicket>> {
     let mut stmt = conn.prepare(
         "SELECT seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
                 owner, command, max_run_secs, stop_grace_secs, release_by_epoch,
-                backfilled_ahead_of, enclosing_gate_seq, created_at, granted_at, released_at
+                backfilled_ahead_of, enclosing_gate_seq, fenced_job_id,
+                created_at, granted_at, released_at
          FROM resource_tickets WHERE state IN ('queued', 'held') ORDER BY seq ASC",
     )?;
     let mut out = Vec::new();
@@ -1080,7 +1155,8 @@ fn load_tickets_by_state_in_tx(
     let mut stmt = tx.prepare(
         "SELECT seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
                 owner, command, max_run_secs, stop_grace_secs, release_by_epoch,
-                backfilled_ahead_of, enclosing_gate_seq, created_at, granted_at, released_at
+                backfilled_ahead_of, enclosing_gate_seq, fenced_job_id,
+                created_at, granted_at, released_at
          FROM resource_tickets WHERE state = ?1 ORDER BY seq ASC",
     )?;
     let mut out = Vec::new();
@@ -1134,8 +1210,9 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceTicket> {
         release_by_epoch: r.get(11)?,
         backfilled_ahead_of: r.get(12)?,
         enclosing_gate_seq: r.get(13)?,
-        created_at: r.get(14)?,
-        granted_at: r.get(15)?,
-        released_at: r.get(16)?,
+        fenced_job_id: r.get(14)?,
+        created_at: r.get(15)?,
+        granted_at: r.get(16)?,
+        released_at: r.get(17)?,
     })
 }

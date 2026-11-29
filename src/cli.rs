@@ -1236,13 +1236,17 @@ pub enum JobCmd {
     #[command(name = "_remote-exec", hide = true)]
     RemoteExec {
         #[arg(long)]
+        job_id: i64,
+        #[arg(long)]
         host: String,
         #[arg(long)]
         unit: String,
         #[arg(long)]
         workdir: String,
         #[arg(long)]
-        exit_file: PathBuf,
+        expected_db: PathBuf,
+        #[arg(long)]
+        exclusive: bool,
         #[arg(long, default_value_t = 70)]
         stop_grace: u64,
         #[arg(last = true, required = true)]

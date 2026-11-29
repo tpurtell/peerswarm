@@ -2351,12 +2351,25 @@ held_slots() {{
 
 printf 'CALL host=%s cmd=%s\n' "$HOST" "$REMOTE_CMD" >> "$MOCK_DIR/ssh_calls.log"
 
+if [ -f "$MOCK_DIR/partitioned" ]; then
+    echo "ssh: connect to host $HOST: Connection timed out" >&2
+    exit 255
+fi
+
 if [[ "$REMOTE_CMD" == *"systemctl --user stop "* ]]; then
     SLOTS="$(held_slots)"
     printf 'STOP_CALLED host=%s held_slots=%s\n' "$HOST" "$SLOTS" >> "$MOCK_DIR/stop_events.log"
+    if [ -f "$MOCK_DIR/systemd_unavailable" ]; then
+        echo "Failed to connect to bus: No medium found" >&2
+        exit 1
+    fi
+    if [ -f "$MOCK_DIR/stop_fail_still_active" ]; then
+        echo "Failed to stop remote unit: simulated failure" >&2
+        exit 1
+    fi
     touch "$MOCK_DIR/remote_stop_requested"
     # Simulate brief graceful remote teardown before transitioning to inactive
-    sleep 0.2
+    sleep 0.15
     printf 'inactive\n' > "$MOCK_DIR/remote_state"
     SLOTS_AFTER="$(held_slots)"
     printf 'STOP_DONE host=%s held_slots=%s\n' "$HOST" "$SLOTS_AFTER" >> "$MOCK_DIR/stop_events.log"
@@ -2365,21 +2378,52 @@ fi
 
 if [[ "$REMOTE_CMD" == *"systemctl --user show "* ]]; then
     SLOTS="$(held_slots)"
+    if [ -f "$MOCK_DIR/systemd_unavailable" ]; then
+        printf 'SHOW_ERR host=%s held_slots=%s\n' "$HOST" "$SLOTS" >> "$MOCK_DIR/stop_events.log"
+        echo "Failed to connect to bus: No medium found" >&2
+        exit 1
+    fi
+    if [ -f "$MOCK_DIR/systemd_empty_stdout" ]; then
+        printf 'SHOW_EMPTY host=%s held_slots=%s\n' "$HOST" "$SLOTS" >> "$MOCK_DIR/stop_events.log"
+        exit 0
+    fi
     STATE="inactive"
     if [ -f "$MOCK_DIR/remote_state" ]; then
         STATE="$(cat "$MOCK_DIR/remote_state")"
     fi
     printf 'SHOW_STATE host=%s held_slots=%s state=%s\n' "$HOST" "$SLOTS" "$STATE" >> "$MOCK_DIR/stop_events.log"
-    printf '%s\n' "$STATE"
+    if [ "$STATE" = "active" ]; then
+        printf 'LoadState=loaded\nActiveState=active\nSubState=running\n'
+    elif [ "$STATE" = "failed" ]; then
+        printf 'LoadState=loaded\nActiveState=failed\nSubState=failed\n'
+    else
+        printf 'LoadState=not-found\nActiveState=inactive\nSubState=dead\n'
+    fi
     exit 0
 fi
 
+if [[ "$REMOTE_CMD" == cat\ * ]]; then
+    if [ -f "$MOCK_DIR/remote_exit_code" ]; then
+        cat "$MOCK_DIR/remote_exit_code"
+        exit 0
+    fi
+    exit 1
+fi
+
 if [[ "$REMOTE_CMD" == *"systemd-run --user "* ]]; then
+    if [ -f "$MOCK_DIR/launch_fail_direct" ]; then
+        echo "Failed to start remote unit" >&2
+        exit 1
+    fi
     SLOTS="$(held_slots)"
     printf 'active\n' > "$MOCK_DIR/remote_state"
     printf 'LAUNCH host=%s held_slots=%s\n' "$HOST" "$SLOTS" >> "$MOCK_DIR/launch_events.log"
     echo "REMOTE_MOCK_STARTED host=$HOST held_slots=$SLOTS"
     touch "$MOCK_DIR/remote_running"
+    if [ -f "$MOCK_DIR/launch_exit_255" ]; then
+        echo "Connection to $HOST closed by remote host." >&2
+        exit 255
+    fi
     if [ -f "$MOCK_DIR/hold_remote" ]; then
         while [ ! -f "$MOCK_DIR/release_remote" ] && [ ! -f "$MOCK_DIR/remote_stop_requested" ]; do
             sleep 0.05
@@ -2394,7 +2438,12 @@ if [[ "$REMOTE_CMD" == *"systemd-run --user "* ]]; then
     if [ -f "$MOCK_DIR/exit_code" ]; then
         RC="$(cat "$MOCK_DIR/exit_code")"
     fi
-    printf 'inactive\n' > "$MOCK_DIR/remote_state"
+    printf '%s\n' "$RC" > "$MOCK_DIR/remote_exit_code"
+    if [ "$RC" = "0" ]; then
+        printf 'inactive\n' > "$MOCK_DIR/remote_state"
+    else
+        printf 'failed\n' > "$MOCK_DIR/remote_state"
+    fi
     echo "REMOTE_MOCK_EXIT code=$RC"
     exit "$RC"
 fi
@@ -2956,4 +3005,717 @@ fn test_remote_durable_job_max_run_timeout_stops_remote_before_releasing_lease()
         stop_log.contains("SHOW_STATE host=seed-a held_slots=2 state=inactive"),
         "remote stop verification must run while exclusive lease is still held on --max-run timeout:\n{stop_log}"
     );
+}
+
+#[test]
+fn test_remote_durable_job_network_partition_keeps_lease_fenced_until_confirmed_ended() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    // 1. Launch remote job where SSH disconnects (exit 255) right after remote start, then host partitions!
+    std::fs::write(mock_dir.join("launch_exit_255"), "1").unwrap();
+    let run_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-partition",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--max-run",
+            "60",
+            "--",
+            "sleep",
+            "60",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_out.status.success(), "job run failed: {}", String::from_utf8_lossy(&run_out.stderr));
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert_eq!(rec.exec_mode, "remote_supervised");
+
+    // As soon as launch runs, simulate persistent network partition
+    wait_for_file(&mock_dir.join("remote_running"), 10);
+    std::fs::write(mock_dir.join("partitioned"), "1").unwrap();
+
+    // Wait for supervisor to finish its bounded probes and transition to `reconciling`
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let cur = jobs::get_job(&conn, rec.id).unwrap();
+        if cur.remote_phase.as_deref() == Some("reconciling") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "expected job to enter reconciling phase, got: {:?}", cur);
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    // 2. Verify: job stays non-terminal, ticket stays FENCED with release_by_epoch=NULL, and reaper does NOT release it!
+    let reaped = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
+    assert_eq!(reaped, 0, "reaper must NOT reap durably fenced remote ticket");
+    let _ = jobs::refresh_running_jobs(&ws, &conn, false).unwrap();
+
+    let during_part = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(during_part.status, "running", "partitioned remote job must remain non-terminal: {:?}", during_part);
+    assert_eq!(during_part.remote_phase.as_deref(), Some("reconciling"));
+
+    let entry = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(entry.held_slots, 2, "fenced exclusive allocation must stay held across partition: {:?}", entry);
+    assert_eq!(entry.holders[0].fenced_job_id, Some(rec.id));
+    assert!(
+        entry.holders[0].release_by_epoch.is_none(),
+        "fenced reconciling ticket must clear release_by_epoch so backfill cannot assume a deadline: {:?}",
+        entry.holders[0]
+    );
+
+    // 3. A competing job requesting `seed-a` MUST be blocked while partitioned!
+    let blocked = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "seed-a",
+            "--wait",
+            "1",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(blocked.code(), Some(75), "competing job must stay blocked while remote job is fenced");
+
+    // 4. Heal partition while remote unit is still active -> reconciliation still keeps lease fenced!
+    std::fs::remove_file(mock_dir.join("partitioned")).unwrap();
+    let (still_running, timed_out) = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "wait",
+            &rec.id.to_string(),
+            "--timeout",
+            "1",
+        ])
+        .output()
+        .map(|o| (jobs::get_job(&conn, rec.id).unwrap(), o.status.code() == Some(124)))
+        .unwrap();
+    assert!(timed_out, "wait_job must respect strict timeout while remote unit is still active");
+    assert_eq!(still_running.status, "running");
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 2);
+
+    // 5. Remote unit finishes -> authoritative ConfirmedEnded unfences & releases the allocation!
+    std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
+    std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
+    let wait_ok = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "wait",
+            &rec.id.to_string(),
+            "--timeout",
+            "10",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        wait_ok.status.success(),
+        "reconciliation wait should succeed after remote ConfirmedEnded: stdout={} stderr={}",
+        String::from_utf8_lossy(&wait_ok.stdout),
+        String::from_utf8_lossy(&wait_ok.stderr)
+    );
+    let final_rec = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(final_rec.status, "succeeded");
+    assert_eq!(final_rec.exit_code, Some(0));
+    assert_eq!(final_rec.remote_phase.as_deref(), Some("terminal"));
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+
+    // Competing job can now acquire `seed-a`
+    let unblocked = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "seed-a",
+            "--wait",
+            "2",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert!(unblocked.success());
+}
+
+#[test]
+fn test_remote_durable_job_failed_stop_and_unavailable_systemd_keep_lease_fenced() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    // 1. Failed / timed-out remote stop: `job stop` MUST fail, keep job non-terminal & lease fenced!
+    std::fs::write(mock_dir.join("hold_remote"), "1").unwrap();
+    std::fs::write(mock_dir.join("stop_fail_still_active"), "1").unwrap();
+
+    let run_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_REMOTE_STOP_GRACE_SECS", "2")
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-stop-fail",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--",
+            "sleep",
+            "300",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_out.status.success());
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run_out.stdout).unwrap();
+    wait_for_file(&mock_dir.join("remote_running"), 10);
+
+    let stop_fail = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_REMOTE_STOP_GRACE_SECS", "2")
+        .args(["--root", root.to_str().unwrap(), "job", "stop", &rec.id.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        !stop_fail.status.success(),
+        "job stop MUST propagate failure when remote termination is not confirmed! stdout={}",
+        String::from_utf8_lossy(&stop_fail.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&stop_fail.stderr);
+    assert!(stderr.contains("remains fenced"), "expected fenced warning in stderr, got: {stderr}");
+
+    let still = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(still.status, "running", "unresolved stop must keep job non-terminal: {:?}", still);
+    assert_eq!(still.remote_phase.as_deref(), Some("reconciling"));
+    assert!(still.cancel_requested);
+
+    let _ = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
+    let fenced_entry = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(fenced_entry.held_slots, 2, "lease MUST stay fenced after failed stop: {:?}", fenced_entry);
+
+    // Clear failure -> retry `job stop` now confirms remote termination & unfences!
+    std::fs::remove_file(mock_dir.join("stop_fail_still_active")).unwrap();
+    let stop_ok = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_REMOTE_STOP_GRACE_SECS", "5")
+        .args(["--root", root.to_str().unwrap(), "--json", "job", "stop", &rec.id.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        stop_ok.status.success(),
+        "retry job stop should succeed: stderr={}",
+        String::from_utf8_lossy(&stop_ok.stderr)
+    );
+    let stopped: peerswarm::models::JobRecord = serde_json::from_slice(&stop_ok.stdout).unwrap();
+    assert_eq!(stopped.status, "stopped");
+    assert_eq!(stopped.remote_phase.as_deref(), Some("terminal"));
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+
+    // 2. Idempotent stop: stopping an already-completed job MUST NOT relabel it to `stopped`!
+    let _ = std::fs::remove_file(mock_dir.join("hold_remote"));
+    let _ = std::fs::remove_file(mock_dir.join("remote_stop_requested"));
+    let _ = std::fs::remove_file(mock_dir.join("remote_running"));
+    std::fs::write(mock_dir.join("exit_code"), "0").unwrap();
+
+    let ok_run = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-idemp-ok",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_run.status.success());
+    let ok_rec: peerswarm::models::JobRecord = serde_json::from_slice(&ok_run.stdout).unwrap();
+    let (ok_done, to) = jobs::wait_job(&ws, &conn, &ok_rec.id.to_string(), 15).unwrap();
+    assert!(!to);
+    assert_eq!(ok_done.status, "succeeded");
+    let after_idemp_stop = jobs::stop_job(&ws, &conn, &ok_rec.id.to_string()).unwrap();
+    assert_eq!(
+        after_idemp_stop.status, "succeeded",
+        "stop_job MUST preserve historical 'succeeded' status!"
+    );
+
+    // 3. Unavailable remote systemd manager (both non-zero exit AND empty stdout exit 0) -> Unknown, stays fenced!
+    for (idx, flag_file) in ["systemd_unavailable", "systemd_empty_stdout"].iter().enumerate() {
+        let _ = std::fs::remove_file(mock_dir.join("remote_running"));
+        let _ = std::fs::remove_file(mock_dir.join("remote_stop_requested"));
+        std::fs::write(mock_dir.join(flag_file), "1").unwrap();
+        let name = format!("remote-sysd-unavail-{idx}");
+
+        let u_out = Command::new(&bin)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "--json",
+                "job",
+                "run",
+                "--name",
+                &name,
+                "--peer",
+                "claude",
+                "--host",
+                "seed-a",
+                "--locks",
+                "seed-a",
+                "--exclusive",
+                "--",
+                "true",
+            ])
+            .output()
+            .unwrap();
+        assert!(u_out.status.success());
+        let u_rec: peerswarm::models::JobRecord = serde_json::from_slice(&u_out.stdout).unwrap();
+
+        let dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            let cur = jobs::get_job(&conn, u_rec.id).unwrap();
+            if cur.remote_phase.as_deref() == Some("reconciling") {
+                break;
+            }
+            assert!(Instant::now() < dl, "expected reconciling under {flag_file}, got: {:?}", cur);
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        // Must remain non-terminal & fenced even though systemctl exited 0 with empty stdout or exited 1!
+        let cur = jobs::get_job(&conn, u_rec.id).unwrap();
+        assert_eq!(cur.status, "running", "unavailable systemd ({flag_file}) must NOT confirm ended");
+        assert_eq!(
+            query_resource_entry(&ws, &mut conn, "seed-a").held_slots,
+            2,
+            "unavailable systemd ({flag_file}) must keep lease fenced"
+        );
+
+        // Restore systemd -> reconciliation now confirms ended and releases lease!
+        std::fs::remove_file(mock_dir.join(flag_file)).unwrap();
+        let wait_heal = Command::new(&bin)
+            .env("PATH", &mock_path)
+            .args(["--root", root.to_str().unwrap(), "job", "wait", &u_rec.id.to_string(), "--timeout", "10"])
+            .output()
+            .unwrap();
+        assert!(wait_heal.status.success());
+        assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+    }
+}
+
+#[test]
+fn test_remote_durable_job_supervisor_sigkill_preserves_fence_through_reap_and_reconciles() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    std::fs::write(mock_dir.join("hold_remote"), "1").unwrap();
+    let run_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-sigkill-sup",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--max-run",
+            "60",
+            "--",
+            "sleep",
+            "300",
+        ])
+        .output()
+        .unwrap();
+    assert!(run_out.status.success());
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run_out.stdout).unwrap();
+    wait_for_file(&mock_dir.join("remote_running"), 10);
+
+    let before = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(before.held_slots, 2);
+    assert_eq!(before.holders[0].fenced_job_id, Some(rec.id));
+    assert!(before.holders[0].release_by_epoch.is_some());
+
+    // Simulate sudden coordinator crash / SIGKILL of the local supervisor unit (isolated `peerswarm-demo-*` unit!)
+    let _ = Command::new("systemctl")
+        .args(["--user", "kill", "-s", "KILL", &rec.unit_name])
+        .status();
+    if let Some(pid) = rec.pid {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+    let holder_pid = before.holders[0].pid;
+    let dead_dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dead_dl && peerswarm::proc_util::is_process_alive(holder_pid, 0) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !peerswarm::proc_util::is_process_alive(holder_pid, 0),
+        "expected local resource holder PID {holder_pid} to be dead after SIGKILL"
+    );
+
+    // Run collector sequence: reap_dead_tickets() followed by refresh_running_jobs(..., false)
+    let reaped = peerswarm::resource::reap_dead_tickets(&mut conn).unwrap();
+    assert_eq!(reaped, 0, "fenced remote ticket MUST survive dead-PID reaping!");
+    let updated = jobs::refresh_running_jobs(&ws, &conn, false).unwrap();
+    assert_eq!(updated, 0, "dead local supervisor MUST NOT falsely complete fenced remote job!");
+
+    let after_kill_job = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(after_kill_job.status, "running");
+    assert_eq!(after_kill_job.remote_phase.as_deref(), Some("reconciling"));
+
+    let after_kill_res = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(after_kill_res.held_slots, 2, "fenced slots must remain reserved after supervisor SIGKILL");
+    assert!(
+        after_kill_res.holders[0].release_by_epoch.is_none(),
+        "dead-PID fenced ticket must clear release_by_epoch: {:?}",
+        after_kill_res.holders[0]
+    );
+
+    // Competing job is STILL blocked!
+    let blocked = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "seed-a", "--wait", "1", "--", "true"])
+        .status()
+        .unwrap();
+    assert_eq!(blocked.code(), Some(75));
+
+    // Remote unit finishes -> authoritative remote reconciliation unfences & marks succeeded!
+    std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
+    std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
+    let wait_done = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &rec.id.to_string(), "--timeout", "10"])
+        .output()
+        .unwrap();
+    assert!(wait_done.status.success());
+
+    let reconciled = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(reconciled.status, "succeeded");
+    assert_eq!(reconciled.exit_code, Some(0));
+    assert_eq!(reconciled.remote_phase.as_deref(), Some("terminal"));
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+}
+
+#[test]
+fn test_remote_exec_ticket_validation_concurrent_cancel_state_dir_legacy_and_local_lock_stop() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    // 1. Direct `_remote-exec` invocation without a valid held ancestor ticket MUST fail closed with zero SSH!
+    let bad_direct = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env_remove("PEERSWARM_RESOURCE_TICKET")
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "_remote-exec",
+            "--job-id",
+            "999",
+            "--host",
+            "seed-a",
+            "--unit",
+            "peerswarm-demo-forged",
+            "--workdir",
+            ".",
+            "--expected-db",
+            ws.db_path.to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_direct.status.success(), "_remote-exec must fail closed without valid held ticket");
+    assert!(!mock_dir.join("ssh_calls.log").exists(), "rejected _remote-exec must make zero SSH calls");
+
+    // 2. Deterministic concurrent grant-vs-cancel race: `cancel_requested=1` committed BEFORE `_remote-exec`
+    //    runs inside a real `resource exec` grant -> MUST abort with ZERO SSH calls and release ticket!
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command,
+             log_path, exit_file, status, notify_master, started_at, last_checked_at,
+             exec_mode, ticket_seq, remote_phase, cancel_requested)
+         VALUES ('race-cancel', 'peerswarm-demo-race-cancel.service', 'seed-a', 'claude', '.', '[\"seed-a\"]', 'true',
+                 'data/race.log', 'data/race.exit', 'running', 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z',
+                 'remote_supervised', NULL, 'queued', 1)",
+        [],
+    )
+    .unwrap();
+    let race_job_id = conn.last_insert_rowid();
+
+    let race_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--",
+            bin.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "_remote-exec",
+            "--job-id",
+            &race_job_id.to_string(),
+            "--host",
+            "seed-a",
+            "--unit",
+            "peerswarm-demo-race-cancel",
+            "--workdir",
+            ".",
+            "--expected-db",
+            ws.db_path.to_str().unwrap(),
+            "--exclusive",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(race_out.status.code(), Some(143));
+    assert!(
+        !mock_dir.join("ssh_calls.log").exists(),
+        "canceled-at-grant _remote-exec MUST make ZERO SSH calls!"
+    );
+    let race_rec = jobs::get_job(&conn, race_job_id).unwrap();
+    assert_eq!(race_rec.status, "stopped");
+    assert_eq!(race_rec.remote_phase.as_deref(), Some("terminal"));
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+
+    // 3. `PEERSWARM_STATE_DIR` override propagation + DB identity mismatch rejection!
+    let custom_state = root.join("alt-state");
+    let init_alt = Command::new(&bin)
+        .env("PEERSWARM_STATE_DIR", &custom_state)
+        .args(["--root", root.to_str().unwrap(), "init", "--skip-worktrees"])
+        .status()
+        .unwrap();
+    assert!(init_alt.success());
+
+    let alt_run = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_STATE_DIR", &custom_state)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-alt-state",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        alt_run.status.success(),
+        "job run with PEERSWARM_STATE_DIR failed: {}",
+        String::from_utf8_lossy(&alt_run.stderr)
+    );
+    let alt_rec: peerswarm::models::JobRecord = serde_json::from_slice(&alt_run.stdout).unwrap();
+    let alt_wait = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_STATE_DIR", &custom_state)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &alt_rec.id.to_string(), "--timeout", "15"])
+        .output()
+        .unwrap();
+    assert!(
+        alt_wait.status.success(),
+        "job wait with PEERSWARM_STATE_DIR failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&alt_wait.stdout),
+        String::from_utf8_lossy(&alt_wait.stderr)
+    );
+    // Default DB must NOT have this job; custom-state DB MUST have it as succeeded!
+    let alt_conn = peerswarm::db::open_db(&custom_state.join("work/peerswarm.db")).unwrap();
+    let alt_done = jobs::get_job(&alt_conn, alt_rec.id).unwrap();
+    assert_eq!(alt_done.status, "succeeded");
+    assert_eq!(alt_done.exit_code, Some(0));
+
+    // Mismatched --expected-db must fail closed
+    let bad_db = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "_remote-exec",
+            "--job-id",
+            "1",
+            "--host",
+            "seed-a",
+            "--unit",
+            "peerswarm-demo-mismatch",
+            "--workdir",
+            ".",
+            "--expected-db",
+            custom_state.join("work/peerswarm.db").to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_db.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_db.stderr).contains("coordinator DB identity mismatch"),
+        "expected DB mismatch error, got: {}",
+        String::from_utf8_lossy(&bad_db.stderr)
+    );
+
+    // 4. Unlocked `remote_direct` launch-error handling & legacy pre-R2 row classification
+    std::fs::write(mock_dir.join("launch_fail_direct"), "1").unwrap();
+    let direct_fail = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "direct-launch-fail",
+            "--host",
+            "seed-a",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!direct_fail.status.success());
+    let direct_rec = jobs::resolve_job(&conn, "direct-launch-fail").unwrap();
+    assert_eq!(direct_rec.exec_mode, "remote_direct");
+    assert_eq!(direct_rec.status, "failed");
+    assert_eq!(direct_rec.exit_code, Some(1));
+    assert!(direct_rec.log_path.starts_with("seed-a:/tmp/"));
+    assert!(direct_rec.exit_file.starts_with("seed-a:/tmp/"));
+    std::fs::remove_file(mock_dir.join("launch_fail_direct")).unwrap();
+
+    // Legacy pre-R2 row (`exec_mode = ''` with non-empty `locks_json`) MUST classify as `remote_direct`
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command,
+             log_path, exit_file, status, notify_master, started_at, last_checked_at, exec_mode)
+         VALUES ('legacy-remote', 'peerswarm-demo-legacy.service', 'seed-a', 'codex', '.', '[\"seed-a\"]', 'true',
+                 'seed-a:/tmp/legacy.log', 'seed-a:/tmp/legacy.exit', 'running', 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', '')",
+        [],
+    )
+    .unwrap();
+    let legacy_rec = jobs::resolve_job(&conn, "legacy-remote").unwrap();
+    assert_eq!(jobs::effective_exec_mode(&legacy_rec), "remote_direct");
+
+    // 5. Local locked-job cancellation regression (preserves lease release + local logs)
+    let local_started = root.join("local-locked-started");
+    let local_run = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "local-locked-stop",
+            "--peer",
+            "codex",
+            "--locks",
+            "build",
+            "--exclusive",
+            "--",
+            "bash",
+            "-lc",
+            &format!(
+                "echo LOCAL_LOCKED_STARTED; touch {}; sleep 300",
+                tmux::shell_quote(&local_started.display().to_string())
+            ),
+        ])
+        .output()
+        .unwrap();
+    assert!(local_run.status.success());
+    let local_rec: peerswarm::models::JobRecord = serde_json::from_slice(&local_run.stdout).unwrap();
+    assert_eq!(local_rec.exec_mode, "local");
+
+    wait_for_file(&local_started, 10);
+    assert_eq!(query_resource_entry(&ws, &mut conn, "build").held_slots, 2);
+
+    let local_stop = jobs::stop_job(&ws, &conn, &local_rec.id.to_string()).unwrap();
+    assert_eq!(local_stop.status, "stopped");
+    assert_eq!(query_resource_entry(&ws, &mut conn, "build").held_slots, 0);
+    let local_logs = jobs::read_job_logs(&ws, &conn, &local_rec.id.to_string(), 50).unwrap();
+    assert!(local_logs.contains("LOCAL_LOCKED_STARTED"), "local logs:\n{local_logs}");
 }

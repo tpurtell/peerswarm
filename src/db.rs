@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS resource_tickets (
     release_by_epoch REAL,
     backfilled_ahead_of INTEGER,
     enclosing_gate_seq INTEGER,
+    fenced_job_id INTEGER,
     created_at TEXT NOT NULL,
     granted_at TEXT,
     released_at TEXT
@@ -323,7 +324,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     notify_master INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     finished_at TEXT,
-    last_checked_at TEXT
+    last_checked_at TEXT,
+    exec_mode TEXT NOT NULL DEFAULT '',
+    ticket_seq INTEGER,
+    remote_phase TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
@@ -431,6 +436,11 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "peers", "last_restart_at", "TEXT")?;
     ensure_column(&conn, "merges", "review_tier", "TEXT NOT NULL DEFAULT 'standard'")?;
     ensure_column(&conn, "merges", "reviewer_peer", "TEXT")?;
+    ensure_column(&conn, "resource_tickets", "fenced_job_id", "INTEGER")?;
+    ensure_column(&conn, "jobs", "exec_mode", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(&conn, "jobs", "ticket_seq", "INTEGER")?;
+    ensure_column(&conn, "jobs", "remote_phase", "TEXT")?;
+    ensure_column(&conn, "jobs", "cancel_requested", "INTEGER NOT NULL DEFAULT 0")?;
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
         params![SCHEMA_VERSION],

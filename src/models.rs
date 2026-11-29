@@ -63,6 +63,14 @@ pub struct JobRecord {
     pub started_at: String,
     pub finished_at: Option<String>,
     pub last_checked_at: Option<String>,
+    #[serde(default)]
+    pub exec_mode: String,
+    #[serde(default)]
+    pub ticket_seq: Option<i64>,
+    #[serde(default)]
+    pub remote_phase: Option<String>,
+    #[serde(default)]
+    pub cancel_requested: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +297,8 @@ pub struct ResourceTicket {
     pub release_by_epoch: Option<f64>,
     pub backfilled_ahead_of: Option<i64>,
     pub enclosing_gate_seq: Option<i64>,
+    #[serde(default)]
+    pub fenced_job_id: Option<i64>,
     pub created_at: String,
     pub granted_at: Option<String>,
     pub released_at: Option<String>,

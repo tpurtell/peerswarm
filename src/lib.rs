@@ -2258,22 +2258,29 @@ pub fn run(cli: Cli) -> Result<i32> {
 
         Commands::Job { cmd } => {
             if let JobCmd::RemoteExec {
+                job_id,
                 host,
                 unit,
                 workdir,
-                exit_file,
+                expected_db,
+                exclusive,
                 stop_grace,
                 command,
             } = cmd
             {
-                return jobs::exec_remote_supervised(jobs::RemoteExecArgs {
-                    host,
-                    unit_base: unit,
-                    workdir,
-                    exit_file,
-                    stop_grace_secs: stop_grace,
-                    command,
-                });
+                return jobs::exec_remote_supervised(
+                    &ws,
+                    jobs::RemoteExecArgs {
+                        job_id,
+                        host,
+                        unit_base: unit,
+                        workdir,
+                        expected_db,
+                        exclusive,
+                        stop_grace_secs: stop_grace,
+                        command,
+                    },
+                );
             }
             let conn = db::open_workspace_db(&ws)?;
             match cmd {
