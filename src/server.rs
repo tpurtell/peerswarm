@@ -8,6 +8,7 @@ use crate::merge;
 use crate::models::{now_iso, GpuSnapshotRecord, PaneSnapshotRecord};
 use crate::pm;
 use crate::resource;
+use crate::review;
 use crate::tmux;
 use crate::usage;
 use anyhow::{Context, Result};
@@ -473,6 +474,14 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
     )?;
     let deps = load_all_deps(&conn)?;
     let merges = merge::list_merges(&conn, Some("all"))?;
+    let reviews = review::list_reviews(
+        &conn,
+        &review::ReviewFilter {
+            include_closed: true,
+            limit: 60,
+            ..Default::default()
+        },
+    )?;
     let resources = resource::resource_status(ws, &mut conn)?;
     let recent_mail = mail::list_all_mail(&conn, None, None, 80)?;
     let artifacts = artifact::list_artifacts(&conn, None, 40)?;
@@ -501,6 +510,7 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
         "items": items,
         "item_deps": deps,
         "merges": merges,
+        "reviews": reviews,
         "resources": resources,
         "jobs": all_jobs,
         "subagents": all_subagents,

@@ -232,9 +232,43 @@ pub struct MergeEntry {
     pub submitted_by: String,
     pub claimed_by: Option<String>,
     pub status: String,
+    #[serde(default = "default_review_tier")]
+    pub review_tier: String,
+    #[serde(default)]
+    pub reviewer_peer: Option<String>,
     pub summary: String,
     pub note: Option<String>,
     pub gh_pr_number: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_review_tier() -> String {
+    "standard".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewRecord {
+    pub id: i64,
+    pub kind: String,
+    pub merge_id: Option<i64>,
+    pub item_id: Option<i64>,
+    pub author_peer: String,
+    pub reviewer_peer: String,
+    pub requested_tier: String,
+    pub actual_tier: Option<String>,
+    pub branch: Option<String>,
+    pub head_sha: Option<String>,
+    pub artifact_path: Option<String>,
+    pub round: i64,
+    pub status: String,
+    pub blockers_count: i64,
+    pub important_count: i64,
+    pub nits_count: i64,
+    pub summary: String,
+    pub report_path: Option<String>,
+    pub waived_by: Option<String>,
+    pub waive_reason: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

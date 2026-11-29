@@ -154,6 +154,12 @@ pub enum Commands {
         cmd: MergeCmd,
     },
 
+    /// Cross-vendor code review & proactive pre-code design RFC workflow (request, claim, submit, waive, reroute, list)
+    Review {
+        #[command(subcommand)]
+        cmd: ReviewCmd,
+    },
+
     /// Fair FIFO SQLite resource & lock scheduler (exclusive + counting slots, backfill, preflight, teardown grace)
     Resource {
         #[command(subcommand)]
@@ -203,7 +209,7 @@ pub enum Commands {
 
     /// Auto-scheduling advisor: ranks eligible vendors for a new task (respects drain/pause, budgets, WIP & affinity)
     Schedule {
-        /// Work kind: feature|bug|perf|duel|task|infra|research
+        /// Work kind: feature|bug|perf|duel|task|infra|research|review|design
         #[arg(long, default_value = "task")]
         kind: String,
         /// Suggested model tier: fast|standard|premium
@@ -212,6 +218,9 @@ pub enum Commands {
         /// Optional task title (logged/echoed for context)
         #[arg(long)]
         title: Option<String>,
+        /// Comma-separated peer IDs to exclude (e.g. author peer when picking a cross-vendor reviewer)
+        #[arg(long, value_delimiter = ',')]
+        exclude: Vec<String>,
         /// Use cached DB peer state without live tmux probing
         #[arg(long)]
         no_probe: bool,
@@ -559,7 +568,7 @@ pub enum DepCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum MergeCmd {
-    /// Submit a verified branch to the merge queue
+    /// Submit a verified branch to the merge queue (Tier 0 `--review-tier fast` or Tier 1 `--review-tier standard --reviewer auto`)
     Enqueue {
         #[arg(long)]
         item: Option<i64>,
@@ -571,6 +580,21 @@ pub enum MergeCmd {
         sha: Option<String>,
         #[arg(long)]
         peer: Option<String>,
+        /// Review tier: fast (Tier 0 small/low-risk self-review) or standard (Tier 1 cross-vendor review)
+        #[arg(long, default_value = "standard")]
+        review_tier: String,
+        /// Optionally request a cross-vendor code review immediately: peer ID or "auto"
+        #[arg(long)]
+        reviewer: Option<String>,
+        /// Suggested model tier for the review subagent when --reviewer is set: fast|standard|premium
+        #[arg(long, default_value = "standard")]
+        reviewer_tier: String,
+        /// Optional report/brief artifact path attached to the review request
+        #[arg(long)]
+        artifact: Option<String>,
+        /// Suppress automatic review notification mail when --reviewer is set
+        #[arg(long)]
+        no_mail: bool,
         #[arg(long, default_value = "")]
         summary: String,
         #[arg(long)]
@@ -601,6 +625,157 @@ pub enum MergeCmd {
         sha: Option<String>,
         #[arg(long)]
         pr: Option<i64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReviewCmd {
+    /// Request a cross-vendor code review (`--kind code`) or proactive 1-page design RFC critique (`--kind design`)
+    Request {
+        /// Review kind: code (Tier 1 diff audit) or design (Tier 2 pre-code RFC)
+        #[arg(long, default_value = "code")]
+        kind: String,
+        /// Author peer ID (defaults to PEERSWARM_PEER)
+        #[arg(long)]
+        from: Option<String>,
+        /// Reviewer peer ID, "auto" (pick best cross-vendor peer), or "all" (for --kind design RFCs)
+        #[arg(long, default_value = "auto")]
+        to: String,
+        /// Suggested subagent tier (reviewer coordinator has discretion): fast|standard|premium
+        #[arg(long, default_value = "standard")]
+        tier: String,
+        /// Linked merge queue entry ID (auto-inherits branch/sha/item and syncs approval)
+        #[arg(long)]
+        merge: Option<i64>,
+        /// Linked local work item ID
+        #[arg(long)]
+        item: Option<i64>,
+        /// Branch being reviewed (inferred from --merge when linked)
+        #[arg(long)]
+        branch: Option<String>,
+        /// Commit SHA being reviewed (inferred from --merge when linked)
+        #[arg(long)]
+        sha: Option<String>,
+        /// Related RFC brief or report artifact path under peerswarm.state/work/data/...
+        #[arg(long)]
+        artifact: Option<String>,
+        /// Short review context/scope summary
+        #[arg(long, default_value = "")]
+        summary: String,
+        /// Do not send automatic peer mail notification
+        #[arg(long)]
+        no_mail: bool,
+        /// Pick reviewer from cached DB state without live tmux probing
+        #[arg(long)]
+        no_probe: bool,
+    },
+    /// Mark a pending review as in_progress (optional ack when launching the review subagent)
+    Claim {
+        id: i64,
+        #[arg(long)]
+        peer: Option<String>,
+    },
+    /// Submit review findings & verdict (`approved`, `changes_requested`, or `commented`)
+    Submit {
+        id: i64,
+        /// Reviewing peer ID (defaults to PEERSWARM_PEER)
+        #[arg(long)]
+        peer: Option<String>,
+        /// Verdict: approved|changes_requested|commented (aliases: approve, request_changes, comment)
+        #[arg(long)]
+        verdict: String,
+        /// Actual subagent tier the reviewer coordinator chose: fast|standard|premium
+        #[arg(long)]
+        actual_tier: Option<String>,
+        /// Count of [BLOCKER] findings (must be 0 to approve)
+        #[arg(long, default_value_t = 0)]
+        blockers: i64,
+        /// Count of [IMPORTANT] findings
+        #[arg(long, default_value_t = 0)]
+        important: i64,
+        /// Count of [NIT] findings (informational; never blocks)
+        #[arg(long, default_value_t = 0)]
+        nits: i64,
+        /// Concise review summary / key findings
+        #[arg(long, default_value = "")]
+        summary: String,
+        /// Optional detailed review report artifact path
+        #[arg(long)]
+        report: Option<String>,
+        /// Do not send automatic author/master notification mail
+        #[arg(long)]
+        no_mail: bool,
+    },
+    /// Master/operator waiver to override unresolved [IMPORTANT] findings (recorded in audit log)
+    Waive {
+        id: i64,
+        /// Acting peer (must be master or "operator"; defaults to PEERSWARM_PEER)
+        #[arg(long)]
+        by: Option<String>,
+        /// Concise rationale for overriding or waiving the review findings
+        #[arg(long)]
+        reason: String,
+        /// Third vendor peer that broke a tie (required if master is waiving findings on its own code, unless --operator-note)
+        #[arg(long)]
+        tiebreak_by: Option<String>,
+        /// Explicitly flag this override in a high-priority note to the operator
+        #[arg(long)]
+        operator_note: bool,
+        /// Explicitly permit waiving a review that still has [BLOCKER] findings
+        #[arg(long)]
+        allow_blocker_waive: bool,
+        /// Suppress waiver notification mail
+        #[arg(long)]
+        no_mail: bool,
+    },
+    /// Reroute a stalled/pending review to another healthy cross-vendor peer
+    Reroute {
+        id: i64,
+        /// Target reviewer peer ID or "auto" (excludes both author and current reviewer)
+        #[arg(long, default_value = "auto")]
+        to: String,
+        /// Actor initiating the reroute (defaults to PEERSWARM_PEER)
+        #[arg(long)]
+        actor: Option<String>,
+        /// Reason for rerouting (e.g. "reviewer quota exhausted")
+        #[arg(long)]
+        reason: Option<String>,
+        /// Use cached DB state without live tmux probing
+        #[arg(long)]
+        no_probe: bool,
+    },
+    /// Cancel an obsolete review request
+    Cancel {
+        id: i64,
+        #[arg(long)]
+        actor: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Show detailed status of a single review
+    Show {
+        id: i64,
+    },
+    /// List reviews (defaults to open/pending/in_progress/changes_requested)
+    List {
+        #[arg(long)]
+        reviewer: Option<String>,
+        #[arg(long)]
+        author: Option<String>,
+        /// code|design
+        #[arg(long)]
+        kind: Option<String>,
+        /// pending|in_progress|approved|changes_requested|commented|waived|cancelled|all
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        merge: Option<i64>,
+        #[arg(long)]
+        item: Option<i64>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 40)]
+        limit: i64,
     },
 }
 

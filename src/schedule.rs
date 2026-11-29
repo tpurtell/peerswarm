@@ -93,8 +93,24 @@ pub fn recommend_peer(
     title: Option<&str>,
     no_probe: bool,
 ) -> Result<ScheduleAdvice> {
+    recommend_peer_with_excludes(ws, conn, kind, tier, title, no_probe, &[])
+}
+
+pub fn recommend_peer_with_excludes(
+    ws: &Workspace,
+    conn: &Connection,
+    kind: &str,
+    tier: &str,
+    title: Option<&str>,
+    no_probe: bool,
+    exclude_peers: &[String],
+) -> Result<ScheduleAdvice> {
     let budget = usage::compute_budget_report(ws, conn)?;
     let max_wip = ws.config.budget.max_concurrent_wip_per_peer.max(1);
+    let excluded_vendors: Vec<String> = exclude_peers
+        .iter()
+        .filter_map(|p| ws.config.peers.get(p).map(|c| c.vendor.clone()))
+        .collect();
 
     let mut candidates = Vec::new();
     for (peer_id, peer_cfg) in &ws.config.peers {
@@ -143,6 +159,10 @@ pub fn recommend_peer(
         let mut reasons = Vec::new();
 
         // Hard exclusions
+        if exclude_peers.iter().any(|e| e == peer_id) {
+            eligible = false;
+            reasons.push("EXCLUDED (author/excluded peer)".to_string());
+        }
         if rec.schedule_state == "draining" {
             eligible = false;
             reasons.push(format!(
@@ -183,6 +203,12 @@ pub fn recommend_peer(
         if eligible {
             reasons.push(format!("budget={routing_status} (w={routing_weight:.2})"));
 
+            // Prefer true cross-vendor diversity when excluding an author peer
+            if excluded_vendors.iter().any(|v| v == &peer_cfg.vendor) {
+                score -= 25.0;
+                reasons.push("same vendor as excluded (-25)".to_string());
+            }
+
             // Weekly pacing bonus: prefer vendors that are under-burning relative to reset clock
             if let Some(b) = peer_budget {
                 if let Some(active_acc) = b.accounts.iter().find(|a| a.is_active) {
@@ -205,6 +231,22 @@ pub fn recommend_peer(
             score -= wip_penalty;
             reasons.push(format!("wip={wip}/{max_wip} (-{wip_penalty:.1})"));
 
+            // Pending review load penalty when choosing a reviewer
+            if matches!(kind, "review" | "design") {
+                let open_reviews: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM reviews WHERE reviewer_peer = ?1 AND status IN ('pending', 'in_progress')",
+                        params![peer_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if open_reviews > 0 {
+                    let rev_pen = (open_reviews as f64) * 10.0;
+                    score -= rev_pen;
+                    reasons.push(format!("open_reviews={open_reviews} (-{rev_pen:.0})"));
+                }
+            }
+
             // Idle/waiting availability bonus vs busy/rate_limited
             match health_status.as_str() {
                 "idle" | "waiting" => {
@@ -219,7 +261,9 @@ pub fn recommend_peer(
             }
 
             // Task-kind affinity (explicit config or sensible defaults)
-            let affinity_match = if !peer_cfg.affinity_kinds.is_empty() {
+            let affinity_match = if matches!(kind, "review") {
+                false
+            } else if !peer_cfg.affinity_kinds.is_empty() {
                 peer_cfg
                     .affinity_kinds
                     .iter()

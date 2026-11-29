@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "3";
+pub const SCHEMA_VERSION: &str = "4";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -116,12 +116,43 @@ CREATE TABLE IF NOT EXISTS merges (
     submitted_by TEXT NOT NULL,
     claimed_by TEXT,
     status TEXT NOT NULL DEFAULT 'pending',
+    review_tier TEXT NOT NULL DEFAULT 'standard',
+    reviewer_peer TEXT,
     summary TEXT NOT NULL DEFAULT '',
     note TEXT,
     gh_pr_number INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL DEFAULT 'code',
+    merge_id INTEGER REFERENCES merges(id) ON DELETE SET NULL,
+    item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,
+    author_peer TEXT NOT NULL,
+    reviewer_peer TEXT NOT NULL,
+    requested_tier TEXT NOT NULL DEFAULT 'standard',
+    actual_tier TEXT,
+    branch TEXT,
+    head_sha TEXT,
+    artifact_path TEXT,
+    round INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending',
+    blockers_count INTEGER NOT NULL DEFAULT 0,
+    important_count INTEGER NOT NULL DEFAULT 0,
+    nits_count INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    report_path TEXT,
+    waived_by TEXT,
+    waive_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reviews_reviewer_status ON reviews(reviewer_peer, status, id);
+CREATE INDEX IF NOT EXISTS idx_reviews_merge ON reviews(merge_id, id);
+CREATE INDEX IF NOT EXISTS idx_reviews_item ON reviews(item_id, id);
 
 CREATE TABLE IF NOT EXISTS resource_tickets (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -353,6 +384,8 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "peers", "schedule_note", "TEXT")?;
     ensure_column(&conn, "peers", "restart_count", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&conn, "peers", "last_restart_at", "TEXT")?;
+    ensure_column(&conn, "merges", "review_tier", "TEXT NOT NULL DEFAULT 'standard'")?;
+    ensure_column(&conn, "merges", "reviewer_peer", "TEXT")?;
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
         params![SCHEMA_VERSION],

@@ -387,6 +387,13 @@
           </div>
           <div class="card-body" id="mergesBox"></div>
         </div>
+        <div class="card">
+          <div class="card-hdr">
+            <div class="card-title">Cross-Vendor Reviews &amp; Design RFCs</div>
+            <span class="pill" id="reviewsCountPill">0 open</span>
+          </div>
+          <div class="card-body" id="reviewsBox"></div>
+        </div>
       </div>
     </div>
   </section>
@@ -1283,6 +1290,7 @@ function applySnapshot(snap) {
   renderJobsAndSubagents();
   renderMilestones();
   renderMerges();
+  renderReviews();
   renderComms();
   updatePaneButtons();
   if (document.getElementById('tab-analytics').classList.contains('active')) renderAnalyticsCharts();
@@ -1519,14 +1527,67 @@ function renderMerges() {
     return;
   }
   document.getElementById('mergesBox').innerHTML = merges.map(mg => {
-    const stCls = mg.status === 'merged' ? 'live' : mg.status === 'rejected' ? 'danger' : mg.status === 'testing' ? 'ok' : 'warn';
+    const stCls = mg.status === 'merged' ? 'live' : mg.status === 'approved' ? 'live' : mg.status === 'rejected' ? 'danger' : mg.status === 'testing' ? 'ok' : 'warn';
+    const tierTag = mg.review_tier === 'fast'
+      ? '<span class="tag">tier0:fast</span>'
+      : '<span class="tag premium">tier1:std</span>';
+    const revBit = mg.reviewer_peer ? ` · rev <b style="color:${peerColor(mg.reviewer_peer)}">${escHtml(mg.reviewer_peer)}</b>` : '';
     return `
       <div class="account-row">
         <div class="acc-top">
           <span class="acc-id">#${mg.id} ${escHtml(mg.branch)} → ${escHtml(mg.base_branch)}</span>
-          <span class="pill ${stCls}">${escHtml(mg.status)}</span>
+          <span style="display:flex;gap:5px;align-items:center;">${tierTag}<span class="pill ${stCls}">${escHtml(mg.status)}</span></span>
         </div>
-        <div class="vendor-meta">by ${escHtml(mg.submitted_by)} · ${fmtAgo(mg.updated_at)} ${mg.summary ? '· ' + escHtml(mg.summary) : ''}</div>
+        <div class="vendor-meta">by <b style="color:${peerColor(mg.submitted_by)}">${escHtml(mg.submitted_by)}</b>${revBit} · ${fmtAgo(mg.updated_at)} ${mg.summary ? '· ' + escHtml(mg.summary) : ''}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderReviews() {
+  const reviews = (SNAP?.reviews || []).slice(0, 25);
+  const openCnt = reviews.filter(r => ['pending', 'in_progress', 'changes_requested'].includes(r.status)).length;
+  const pill = document.getElementById('reviewsCountPill');
+  pill.textContent = `${openCnt} open / ${reviews.length}`;
+  pill.className = 'pill ' + (openCnt > 0 ? 'warn' : 'live');
+  const box = document.getElementById('reviewsBox');
+  if (!reviews.length) {
+    box.innerHTML = '<div class="empty">No cross-vendor code reviews or design RFCs yet.</div>';
+    return;
+  }
+  box.innerHTML = reviews.map(rv => {
+    const stCls = rv.status === 'approved' ? 'live'
+      : rv.status === 'waived' ? 'ok'
+      : rv.status === 'changes_requested' ? 'danger'
+      : rv.status === 'cancelled' ? ''
+      : 'warn';
+    const kindCls = rv.kind === 'design' ? 'premium' : '';
+    const tier = rv.actual_tier || rv.requested_tier || 'standard';
+    const findings = (rv.blockers_count || rv.important_count || rv.nits_count)
+      ? `<span class="tag" style="${rv.blockers_count ? 'color:#ff7b86;border-color:#ff7b8655;' : ''}">B:${rv.blockers_count}</span><span class="tag" style="${rv.important_count ? 'color:#f5c55a;border-color:#f5c55a55;' : ''}">I:${rv.important_count}</span><span class="tag">N:${rv.nits_count}</span>`
+      : '';
+    const art = rv.report_path || rv.artifact_path;
+    const artLink = art
+      ? ` · <a href="#" onclick="openArtifact('${escHtml(art)}');return false;" style="color:var(--accent);text-decoration:none;">artifact</a>`
+      : '';
+    const waiveLine = rv.waived_by
+      ? `<div class="vendor-meta" style="color:#f5c55a;">Waived by ${escHtml(rv.waived_by)}: ${escHtml(rv.waive_reason || '')}</div>`
+      : '';
+    return `
+      <div class="account-row">
+        <div class="acc-top">
+          <span class="acc-id">
+            #${rv.id} <span class="tag ${kindCls}">${escHtml(rv.kind.toUpperCase())}</span>
+            <b style="color:${peerColor(rv.author_peer)}">${escHtml(rv.author_peer)}</b> → <b style="color:${peerColor(rv.reviewer_peer)}">${escHtml(rv.reviewer_peer)}</b>
+            <span class="tag">R${rv.round}</span> <span class="tag">${escHtml(tier)}</span>
+          </span>
+          <span class="pill ${stCls}">${escHtml(rv.status)}</span>
+        </div>
+        <div class="vendor-meta">
+          ${rv.merge_id ? `merge #${rv.merge_id} · ` : ''}${rv.branch ? escHtml(rv.branch) + ' · ' : ''}${findings} ${fmtAgo(rv.updated_at)}${artLink}
+          ${rv.summary ? ' · ' + escHtml(rv.summary) : ''}
+        </div>
+        ${waiveLine}
       </div>
     `;
   }).join('');

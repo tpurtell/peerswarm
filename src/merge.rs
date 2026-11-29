@@ -4,6 +4,7 @@ use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub const VALID_MERGE_STATUSES: &[&str] = &["pending", "testing", "approved", "merged", "rejected"];
+pub const VALID_MERGE_REVIEW_TIERS: &[&str] = &["fast", "standard"];
 
 pub fn enqueue_merge(
     conn: &Connection,
@@ -15,13 +16,58 @@ pub fn enqueue_merge(
     summary: &str,
     gh_pr_number: Option<i64>,
 ) -> Result<MergeEntry> {
+    enqueue_merge_with_review(
+        conn,
+        item_id,
+        branch,
+        base_branch,
+        head_sha,
+        submitted_by,
+        "standard",
+        None,
+        summary,
+        gh_pr_number,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_merge_with_review(
+    conn: &Connection,
+    item_id: Option<i64>,
+    branch: &str,
+    base_branch: &str,
+    head_sha: Option<&str>,
+    submitted_by: &str,
+    review_tier: &str,
+    reviewer_peer: Option<&str>,
+    summary: &str,
+    gh_pr_number: Option<i64>,
+) -> Result<MergeEntry> {
+    if !VALID_MERGE_REVIEW_TIERS.contains(&review_tier) {
+        bail!(
+            "invalid review tier '{}' (expected one of: {})",
+            review_tier,
+            VALID_MERGE_REVIEW_TIERS.join(", ")
+        );
+    }
     let now = now_iso();
     conn.execute(
         "INSERT INTO merges (
             item_id, branch, base_branch, head_sha, submitted_by, status,
-            summary, gh_pr_number, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?8)",
-        params![item_id, branch, base_branch, head_sha, submitted_by, summary, gh_pr_number, now],
+            review_tier, reviewer_peer, summary, gh_pr_number, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?9, ?10, ?10)",
+        params![
+            item_id,
+            branch,
+            base_branch,
+            head_sha,
+            submitted_by,
+            review_tier,
+            reviewer_peer,
+            summary,
+            gh_pr_number,
+            now
+        ],
     )?;
     let id = conn.last_insert_rowid();
     if let Some(iid) = item_id {
@@ -34,7 +80,12 @@ pub fn enqueue_merge(
         conn,
         "merge.enqueue",
         submitted_by,
-        &format!("Enqueued merge #{id} for branch '{branch}' -> '{base_branch}'"),
+        &format!(
+            "Enqueued merge #{id} [{review_tier}{}] for branch '{branch}' -> '{base_branch}'",
+            reviewer_peer
+                .map(|r| format!(" rev={r}"))
+                .unwrap_or_default()
+        ),
         None,
     )?;
     get_merge(conn, id)
@@ -43,7 +94,7 @@ pub fn enqueue_merge(
 pub fn get_merge(conn: &Connection, id: i64) -> Result<MergeEntry> {
     conn.query_row(
         "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
-                status, summary, note, gh_pr_number, created_at, updated_at
+                status, review_tier, reviewer_peer, summary, note, gh_pr_number, created_at, updated_at
          FROM merges WHERE id = ?1",
         params![id],
         map_merge,
@@ -58,7 +109,7 @@ pub fn list_merges(conn: &Connection, status_filter: Option<&str>) -> Result<Vec
         Some("all") => {
             let mut stmt = conn.prepare(
                 "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
-                        status, summary, note, gh_pr_number, created_at, updated_at
+                        status, review_tier, reviewer_peer, summary, note, gh_pr_number, created_at, updated_at
                  FROM merges ORDER BY id DESC",
             )?;
             for r in stmt.query_map([], map_merge)? {
@@ -71,7 +122,7 @@ pub fn list_merges(conn: &Connection, status_filter: Option<&str>) -> Result<Vec
             }
             let mut stmt = conn.prepare(
                 "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
-                        status, summary, note, gh_pr_number, created_at, updated_at
+                        status, review_tier, reviewer_peer, summary, note, gh_pr_number, created_at, updated_at
                  FROM merges WHERE status = ?1 ORDER BY id ASC",
             )?;
             for r in stmt.query_map(params![s], map_merge)? {
@@ -81,7 +132,7 @@ pub fn list_merges(conn: &Connection, status_filter: Option<&str>) -> Result<Vec
         None => {
             let mut stmt = conn.prepare(
                 "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
-                        status, summary, note, gh_pr_number, created_at, updated_at
+                        status, review_tier, reviewer_peer, summary, note, gh_pr_number, created_at, updated_at
                  FROM merges WHERE status IN ('pending', 'testing', 'approved') ORDER BY id ASC",
             )?;
             for r in stmt.query_map([], map_merge)? {
@@ -173,10 +224,12 @@ fn map_merge(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeEntry> {
         submitted_by: r.get(5)?,
         claimed_by: r.get(6)?,
         status: r.get(7)?,
-        summary: r.get(8)?,
-        note: r.get(9)?,
-        gh_pr_number: r.get(10)?,
-        created_at: r.get(11)?,
-        updated_at: r.get(12)?,
+        review_tier: r.get(8)?,
+        reviewer_peer: r.get(9)?,
+        summary: r.get(10)?,
+        note: r.get(11)?,
+        gh_pr_number: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
     })
 }

@@ -12,6 +12,7 @@ pub mod models;
 pub mod pm;
 pub mod proc_util;
 pub mod resource;
+pub mod review;
 pub mod schedule;
 pub mod server;
 pub mod state;
@@ -91,6 +92,13 @@ pub fn run(cli: Cli) -> Result<i32> {
             )?;
             let all_open_items = pm::list_items(&conn, &pm::ItemFilter::default())?;
             let merges = merge::list_merges(&conn, None)?;
+            let my_reviews = review::list_reviews(
+                &conn,
+                &review::ReviewFilter {
+                    reviewer: Some(&peer_id),
+                    ..Default::default()
+                },
+            )?;
             let resources = resource::resource_status(&ws, &mut conn)?;
             let budget = usage::compute_budget_report(&ws, &conn)?;
             let running_jobs = jobs::list_jobs(&ws, &conn, false, None, None, false)?;
@@ -110,6 +118,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 tiers: &'a config::TierModels,
                 active_milestone: Option<models::Milestone>,
                 unread_mail: Vec<models::MailMessage>,
+                pending_reviews: Vec<models::ReviewRecord>,
                 my_items: Vec<models::WorkItem>,
                 open_items_count: usize,
                 pending_merges: Vec<models::MergeEntry>,
@@ -131,6 +140,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 tiers: &peer_cfg.tiers,
                 active_milestone: active_ms.clone(),
                 unread_mail: unread.clone(),
+                pending_reviews: my_reviews.clone(),
                 my_items: my_items.clone(),
                 open_items_count: all_open_items.len(),
                 pending_merges: merges.clone(),
@@ -187,6 +197,24 @@ pub fn run(cli: Cli) -> Result<i32> {
                         );
                     }
                 }
+                println!("\n-- Pending Reviews Assigned to {} ({}) --", peer_id, my_reviews.len());
+                if my_reviews.is_empty() {
+                    println!("  (none)");
+                } else {
+                    for rv in &my_reviews {
+                        println!(
+                            "  #{} [{}|{}|R{}|tier={}] from={} {}{}",
+                            rv.id,
+                            rv.kind,
+                            rv.status,
+                            rv.round,
+                            rv.requested_tier,
+                            rv.author_peer,
+                            rv.branch.as_deref().unwrap_or(rv.artifact_path.as_deref().unwrap_or("-")),
+                            rv.merge_id.map(|m| format!(" merge=#{m}")).unwrap_or_default()
+                        );
+                    }
+                }
                 println!("\n-- Assigned Open Items ({} / {} total open) --", my_items.len(), all_open_items.len());
                 if my_items.is_empty() {
                     println!("  (none assigned to {peer_id})");
@@ -204,9 +232,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                 } else {
                     for mg in &merges {
                         println!(
-                            "  #{} [{}] {} -> {} (by {}){}",
+                            "  #{} [{}|{}|rev={}] {} -> {} (by {}){}",
                             mg.id,
                             mg.status,
+                            mg.review_tier,
+                            mg.reviewer_peer.as_deref().unwrap_or("-"),
                             mg.branch,
                             mg.base_branch,
                             mg.submitted_by,
@@ -321,6 +351,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             let active_ms = pm::active_milestone(&conn)?;
             let open_items = pm::list_items(&conn, &pm::ItemFilter::default())?;
             let merges = merge::list_merges(&conn, None)?;
+            let open_reviews = review::list_reviews(&conn, &review::ReviewFilter::default())?;
             let res = resource::resource_status(&ws, &mut conn)?;
             let budget = usage::compute_budget_report(&ws, &conn)?;
             let events = db::recent_events(&conn, 10)?;
@@ -334,6 +365,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 budget: usage::BudgetReport,
                 open_items: Vec<models::WorkItem>,
                 merges: Vec<models::MergeEntry>,
+                open_reviews: Vec<models::ReviewRecord>,
                 resources: resource::ResourceStatusReport,
                 recent_events: Vec<models::EventRecord>,
             }
@@ -345,6 +377,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 budget,
                 open_items,
                 merges,
+                open_reviews,
                 resources: res,
                 recent_events: events,
             };
@@ -379,14 +412,35 @@ pub fn run(cli: Cli) -> Result<i32> {
                 println!("\nMerge Queue ({}):", report.merges.len());
                 for m in &report.merges {
                     println!(
-                        "  #{} [{}] {} -> {} (by {}, claimed={})",
+                        "  #{} [{}|{}|rev={}] {} -> {} (by {}, claimed={})",
                         m.id,
                         m.status,
+                        m.review_tier,
+                        m.reviewer_peer.as_deref().unwrap_or("-"),
                         m.branch,
                         m.base_branch,
                         m.submitted_by,
                         m.claimed_by.as_deref().unwrap_or("-")
                     );
+                }
+                if !report.open_reviews.is_empty() {
+                    println!("\nOpen Cross-Vendor Reviews ({}):", report.open_reviews.len());
+                    for rv in &report.open_reviews {
+                        println!(
+                            "  #{} [{}|{}|R{}|tier={}] {} -> {} B={} I={} N={} {}",
+                            rv.id,
+                            rv.kind,
+                            rv.status,
+                            rv.round,
+                            rv.requested_tier,
+                            rv.author_peer,
+                            rv.reviewer_peer,
+                            rv.blockers_count,
+                            rv.important_count,
+                            rv.nits_count,
+                            rv.branch.as_deref().unwrap_or(rv.artifact_path.as_deref().unwrap_or(""))
+                        );
+                    }
                 }
                 println!("\nResources (reaped {} dead):", report.resources.reaped);
                 print_resource_table(&report.resources);
@@ -800,10 +854,12 @@ pub fn run(cli: Cli) -> Result<i32> {
                 println!("{}", serde_json::to_string_pretty(&wake)?);
             } else if wake.woken {
                 println!(
-                    "Woke peer '{}': {} unread mail, {} pending merges, {} open assigned items",
+                    "Woke peer '{}': {} unread mail, {} pending reviews, {} pending / {} approved merges, {} open assigned items",
                     wake.peer,
                     wake.unread_messages.len(),
+                    wake.pending_reviews,
                     wake.pending_merges,
+                    wake.approved_merges,
                     wake.open_assigned_items
                 );
                 for m in &wake.unread_messages {
@@ -1131,6 +1187,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                     base,
                     sha,
                     peer,
+                    review_tier,
+                    reviewer,
+                    reviewer_tier,
+                    artifact,
+                    no_mail,
                     summary,
                     pr,
                 } => {
@@ -1138,20 +1199,63 @@ pub fn run(cli: Cli) -> Result<i32> {
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
                     let base_branch = base.unwrap_or_else(|| ws.config.project.integration_branch.clone());
-                    let m = merge::enqueue_merge(
+                    let mut m = merge::enqueue_merge_with_review(
                         &conn,
                         item,
                         &branch,
                         &base_branch,
                         sha.as_deref(),
                         &by,
+                        &review_tier,
+                        None,
                         &summary,
                         pr,
                     )?;
+                    let mut created_review: Option<models::ReviewRecord> = None;
+                    let mut warnings: Vec<String> = Vec::new();
+                    if let Some(rev_spec) = reviewer.as_deref() {
+                        let req = review::request_review(
+                            &ws,
+                            &conn,
+                            review::RequestReviewInput {
+                                kind: "code",
+                                author_peer: &by,
+                                reviewer_spec: rev_spec,
+                                requested_tier: &reviewer_tier,
+                                merge_id: Some(m.id),
+                                item_id: item,
+                                branch: Some(&branch),
+                                head_sha: sha.as_deref(),
+                                artifact_path: artifact.as_deref(),
+                                summary: &summary,
+                                send_mail: !no_mail,
+                                no_probe: false,
+                            },
+                        )?;
+                        warnings.extend(req.warnings);
+                        created_review = req.reviews.into_iter().next();
+                        m = merge::get_merge(&conn, m.id)?;
+                    }
                     if json_mode {
-                        println!("{}", serde_json::to_string_pretty(&m)?);
+                        if let Some(rv) = created_review {
+                            println!("{}", serde_json::json!({"merge": m, "review": rv, "warnings": warnings}));
+                        } else {
+                            println!("{}", serde_json::to_string_pretty(&m)?);
+                        }
                     } else {
-                        println!("Enqueued merge #{} ({} -> {})", m.id, m.branch, m.base_branch);
+                        println!(
+                            "Enqueued merge #{} [tier={}] ({} -> {})",
+                            m.id, m.review_tier, m.branch, m.base_branch
+                        );
+                        if let Some(rv) = created_review {
+                            println!(
+                                "  requested cross-vendor code review #{} -> {} (tier={}, R{})",
+                                rv.id, rv.reviewer_peer, rv.requested_tier, rv.round
+                            );
+                        }
+                        for w in &warnings {
+                            println!("  ! {w}");
+                        }
                     }
                 }
                 MergeCmd::List { status } => {
@@ -1163,9 +1267,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                     } else {
                         for m in &list {
                             println!(
-                                "#{} [{}] {} -> {} by={} claimed={} sha={} pr={:?} {}",
+                                "#{} [{}|{}|rev={}] {} -> {} by={} claimed={} sha={} pr={:?} {}",
                                 m.id,
                                 m.status,
+                                m.review_tier,
+                                m.reviewer_peer.as_deref().unwrap_or("-"),
                                 m.branch,
                                 m.base_branch,
                                 m.submitted_by,
@@ -1197,6 +1303,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                     let who = actor
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
+                    let pre = merge::get_merge(&conn, id)?;
+                    let unreviewed_std = status == "merged"
+                        && pre.review_tier == "standard"
+                        && pre.status != "approved"
+                        && !review::has_approved_or_waived_review(&conn, id)?;
                     let m = merge::set_merge_status(
                         &conn,
                         id,
@@ -1210,6 +1321,300 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("{}", serde_json::to_string_pretty(&m)?);
                     } else {
                         println!("Merge #{} ({}) -> {}", m.id, m.branch, m.status);
+                        if unreviewed_std {
+                            println!(
+                                "  NOTE: standard-tier merge #{} landed without an approved/waived cross-vendor review (use `--review-tier fast` for Tier 0 changes).",
+                                m.id
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(0)
+        }
+
+        Commands::Review { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                ReviewCmd::Request {
+                    kind,
+                    from,
+                    to,
+                    tier,
+                    merge,
+                    item,
+                    branch,
+                    sha,
+                    artifact,
+                    summary,
+                    no_mail,
+                    no_probe,
+                } => {
+                    let author = resolve_peer_arg(from)?;
+                    let res = review::request_review(
+                        &ws,
+                        &conn,
+                        review::RequestReviewInput {
+                            kind: &kind,
+                            author_peer: &author,
+                            reviewer_spec: &to,
+                            requested_tier: &tier,
+                            merge_id: merge,
+                            item_id: item,
+                            branch: branch.as_deref(),
+                            head_sha: sha.as_deref(),
+                            artifact_path: artifact.as_deref(),
+                            summary: &summary,
+                            send_mail: !no_mail,
+                            no_probe,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        for rv in &res.reviews {
+                            println!(
+                                "Requested {} review #{} (R{}, tier={}): {} -> {}{}",
+                                rv.kind,
+                                rv.id,
+                                rv.round,
+                                rv.requested_tier,
+                                rv.author_peer,
+                                rv.reviewer_peer,
+                                rv.merge_id
+                                    .map(|m| format!(" [merge #{m}]"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                        for w in &res.warnings {
+                            println!("  ! {w}");
+                        }
+                    }
+                }
+                ReviewCmd::Claim { id, peer } => {
+                    let actor = resolve_peer_arg(peer)?;
+                    let rv = review::claim_review(&conn, id, &actor)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rv)?);
+                    } else {
+                        println!("Review #{} marked in_progress by {actor}", rv.id);
+                    }
+                }
+                ReviewCmd::Submit {
+                    id,
+                    peer,
+                    verdict,
+                    actual_tier,
+                    blockers,
+                    important,
+                    nits,
+                    summary,
+                    report,
+                    no_mail,
+                } => {
+                    let actor = resolve_peer_arg(peer)?;
+                    let rv = review::submit_review(
+                        &ws,
+                        &conn,
+                        review::SubmitReviewInput {
+                            id,
+                            actor: &actor,
+                            verdict: &verdict,
+                            actual_tier: actual_tier.as_deref(),
+                            blockers_count: blockers,
+                            important_count: important,
+                            nits_count: nits,
+                            summary: &summary,
+                            report_path: report.as_deref(),
+                            send_mail: !no_mail,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rv)?);
+                    } else {
+                        println!(
+                            "Submitted {} review #{} -> {} (B={} I={} N={}{})",
+                            rv.kind,
+                            rv.id,
+                            rv.status,
+                            rv.blockers_count,
+                            rv.important_count,
+                            rv.nits_count,
+                            rv.actual_tier
+                                .as_deref()
+                                .map(|t| format!(", tier={t}"))
+                                .unwrap_or_default()
+                        );
+                    }
+                }
+                ReviewCmd::Waive {
+                    id,
+                    by,
+                    reason,
+                    tiebreak_by,
+                    operator_note,
+                    allow_blocker_waive,
+                    no_mail,
+                } => {
+                    let actor = by
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "operator".to_string());
+                    let rv = review::waive_review(
+                        &ws,
+                        &conn,
+                        review::WaiveReviewInput {
+                            id,
+                            actor: &actor,
+                            reason: &reason,
+                            tiebreak_by: tiebreak_by.as_deref(),
+                            operator_note,
+                            allow_blocker_waive,
+                            send_mail: !no_mail,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rv)?);
+                    } else {
+                        println!(
+                            "Waived review #{} by {}: {}",
+                            rv.id,
+                            rv.waived_by.as_deref().unwrap_or(&actor),
+                            rv.waive_reason.as_deref().unwrap_or("")
+                        );
+                    }
+                }
+                ReviewCmd::Reroute {
+                    id,
+                    to,
+                    actor,
+                    reason,
+                    no_probe,
+                } => {
+                    let who = actor
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| ws.config.project.master.clone());
+                    let rv = review::reroute_review(
+                        &ws,
+                        &conn,
+                        id,
+                        &to,
+                        &who,
+                        reason.as_deref(),
+                        no_probe,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rv)?);
+                    } else {
+                        println!("Rerouted review #{} -> reviewer {}", rv.id, rv.reviewer_peer);
+                    }
+                }
+                ReviewCmd::Cancel { id, actor, reason } => {
+                    let who = actor
+                        .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                        .unwrap_or_else(|| "operator".to_string());
+                    let rv = review::cancel_review(&conn, id, &who, reason.as_deref())?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rv)?);
+                    } else {
+                        println!("Cancelled review #{}", rv.id);
+                    }
+                }
+                ReviewCmd::Show { id } => {
+                    let rv = review::get_review(&conn, id)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&rv)?);
+                    } else {
+                        println!(
+                            "Review #{} [{}|{}|R{}] {} -> {}",
+                            rv.id, rv.kind, rv.status, rv.round, rv.author_peer, rv.reviewer_peer
+                        );
+                        println!(
+                            "  tier: requested={} actual={} | merge={:?} item={:?}",
+                            rv.requested_tier,
+                            rv.actual_tier.as_deref().unwrap_or("-"),
+                            rv.merge_id,
+                            rv.item_id
+                        );
+                        if let Some(b) = &rv.branch {
+                            println!(
+                                "  branch: {} (sha: {})",
+                                b,
+                                rv.head_sha.as_deref().unwrap_or("-")
+                            );
+                        }
+                        println!(
+                            "  findings: [BLOCKER]={} [IMPORTANT]={} [NIT]={}",
+                            rv.blockers_count, rv.important_count, rv.nits_count
+                        );
+                        if let Some(a) = &rv.artifact_path {
+                            println!("  artifact: {a}");
+                        }
+                        if let Some(r) = &rv.report_path {
+                            println!("  report:   {r}");
+                        }
+                        if !rv.summary.is_empty() {
+                            println!("  summary:  {}", rv.summary);
+                        }
+                        if let Some(wb) = &rv.waived_by {
+                            println!(
+                                "  waived:   by {} — {}",
+                                wb,
+                                rv.waive_reason.as_deref().unwrap_or("")
+                            );
+                        }
+                    }
+                }
+                ReviewCmd::List {
+                    reviewer,
+                    author,
+                    kind,
+                    status,
+                    merge,
+                    item,
+                    all,
+                    limit,
+                } => {
+                    let list = review::list_reviews(
+                        &conn,
+                        &review::ReviewFilter {
+                            reviewer: reviewer.as_deref(),
+                            author: author.as_deref(),
+                            kind: kind.as_deref(),
+                            status: status.as_deref(),
+                            merge_id: merge,
+                            item_id: item,
+                            include_closed: all,
+                            limit,
+                        },
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&list)?);
+                    } else if list.is_empty() {
+                        println!("No matching reviews.");
+                    } else {
+                        for rv in &list {
+                            println!(
+                                "#{} [{}|{}|R{}|tier={}] {} -> {} B={} I={} N={}{} {}",
+                                rv.id,
+                                rv.kind,
+                                rv.status,
+                                rv.round,
+                                rv.actual_tier
+                                    .as_deref()
+                                    .unwrap_or(&rv.requested_tier),
+                                rv.author_peer,
+                                rv.reviewer_peer,
+                                rv.blockers_count,
+                                rv.important_count,
+                                rv.nits_count,
+                                rv.merge_id
+                                    .map(|m| format!(" merge=#{m}"))
+                                    .unwrap_or_default(),
+                                rv.branch
+                                    .as_deref()
+                                    .unwrap_or(rv.artifact_path.as_deref().unwrap_or(&rv.summary))
+                            );
+                        }
                     }
                 }
             }
@@ -1750,11 +2155,20 @@ pub fn run(cli: Cli) -> Result<i32> {
             kind,
             tier,
             title,
+            exclude,
             no_probe,
         } => {
             let conn = db::open_workspace_db(&ws)?;
             let _ = usage::sync_token_usage(&ws, &conn);
-            let advice = schedule::recommend_peer(&ws, &conn, &kind, &tier, title.as_deref(), no_probe)?;
+            let advice = schedule::recommend_peer_with_excludes(
+                &ws,
+                &conn,
+                &kind,
+                &tier,
+                title.as_deref(),
+                no_probe,
+                &exclude,
+            )?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&advice)?);
             } else {

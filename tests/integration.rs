@@ -1484,3 +1484,415 @@ fn test_dashboard_http_readonly_endpoints_and_security() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn test_cross_vendor_code_review_merge_and_waiver_governance() {
+    use peerswarm::{review, schedule};
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Create item owned by codex
+    let it = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Optimize KV admission arena",
+            body: "Tighten arena math",
+            kind: "perf",
+            priority: "p1",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("codex"),
+            created_by: "agy",
+            branch: Some("work/codex/kv-arena"),
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+
+    // Schedule advisor with --exclude codex never recommends codex
+    let adv = schedule::recommend_peer_with_excludes(
+        &ws,
+        &conn,
+        "review",
+        "standard",
+        None,
+        true,
+        &["codex".to_string()],
+    )
+    .unwrap();
+    assert_ne!(adv.recommended_peer.as_deref(), Some("codex"));
+    assert!(adv.recommended_peer.is_some());
+
+    // Tier 0 fast-track merge enqueue works cleanly
+    let fast_mg = merge::enqueue_merge_with_review(
+        &conn,
+        None,
+        "work/codex/doc-typo",
+        "dev",
+        Some("1111111"),
+        "codex",
+        "fast",
+        None,
+        "Fix option doc typo",
+        None,
+    )
+    .unwrap();
+    assert_eq!(fast_mg.review_tier, "fast");
+    assert!(fast_mg.reviewer_peer.is_none());
+
+    // Tier 1 standard merge enqueue + auto-pick cross-vendor reviewer
+    let mg = merge::enqueue_merge_with_review(
+        &conn,
+        Some(it.id),
+        "work/codex/kv-arena",
+        "dev",
+        Some("2222222"),
+        "codex",
+        "standard",
+        None,
+        "Arena math verified",
+        None,
+    )
+    .unwrap();
+
+    // Same-peer self-review is refused
+    let self_err = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "codex",
+            requested_tier: "standard",
+            merge_id: Some(mg.id),
+            item_id: Some(it.id),
+            branch: None,
+            head_sha: None,
+            artifact_path: None,
+            summary: "Self check",
+            send_mail: false,
+            no_probe: true,
+        },
+    );
+    assert!(self_err.is_err());
+
+    // Request review from claude explicitly
+    let req1 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: Some(mg.id),
+            item_id: Some(it.id),
+            branch: None,
+            head_sha: None,
+            artifact_path: None,
+            summary: "Please audit arena bounds",
+            send_mail: true,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r1 = &req1.reviews[0];
+    assert_eq!(r1.round, 1);
+    assert_eq!(r1.reviewer_peer, "claude");
+    assert_eq!(r1.branch.as_deref(), Some("work/codex/kv-arena"));
+    assert_eq!(merge::get_merge(&conn, mg.id).unwrap().reviewer_peer.as_deref(), Some("claude"));
+
+    // Reviewer received high-priority review mail
+    let claude_inbox = mail::inbox(&conn, "claude", true, 10).unwrap();
+    assert!(claude_inbox.iter().any(|m| m.kind == "review" && m.priority == "high"));
+
+    // Cannot approve when blockers > 0
+    assert!(review::submit_review(
+        &ws,
+        &conn,
+        review::SubmitReviewInput {
+            id: r1.id,
+            actor: "claude",
+            verdict: "approve",
+            actual_tier: Some("standard"),
+            blockers_count: 1,
+            important_count: 1,
+            nits_count: 2,
+            summary: "Overflow on tail page",
+            report_path: None,
+            send_mail: false,
+        }
+    )
+    .is_err());
+
+    // Submit changes_requested
+    let r1_done = review::submit_review(
+        &ws,
+        &conn,
+        review::SubmitReviewInput {
+            id: r1.id,
+            actor: "claude",
+            verdict: "changes_requested",
+            actual_tier: Some("standard"),
+            blockers_count: 1,
+            important_count: 1,
+            nits_count: 2,
+            summary: "[BLOCKER] tail page overflow; [IMPORTANT] tighten lock scope",
+            report_path: None,
+            send_mail: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(r1_done.status, "changes_requested");
+    assert_eq!(r1_done.blockers_count, 1);
+
+    // Master cannot waive blockers without --allow-blocker-waive
+    assert!(review::waive_review(
+        &ws,
+        &conn,
+        review::WaiveReviewInput {
+            id: r1.id,
+            actor: "agy",
+            reason: "ship anyway",
+            tiebreak_by: None,
+            operator_note: false,
+            allow_blocker_waive: false,
+            send_mail: false,
+        }
+    )
+    .is_err());
+
+    // Round 2 after fixing blocker -> approve automatically promotes merge to `approved` & notifies master!
+    let req2 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: Some(mg.id),
+            item_id: Some(it.id),
+            branch: None,
+            head_sha: Some("3333333"),
+            artifact_path: None,
+            summary: "Fixed tail page overflow",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(req2.reviews[0].round, 2);
+
+    let r2_done = review::submit_review(
+        &ws,
+        &conn,
+        review::SubmitReviewInput {
+            id: req2.reviews[0].id,
+            actor: "claude",
+            verdict: "approved",
+            actual_tier: Some("fast"),
+            blockers_count: 0,
+            important_count: 0,
+            nits_count: 1,
+            summary: "Clean fix, 1 optional nit",
+            report_path: None,
+            send_mail: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(r2_done.status, "approved");
+    assert_eq!(r2_done.actual_tier.as_deref(), Some("fast"));
+    let mg_after = merge::get_merge(&conn, mg.id).unwrap();
+    assert_eq!(mg_after.status, "approved");
+    assert!(review::has_approved_or_waived_review(&conn, mg.id).unwrap());
+
+    // Master received ready-to-land notification mail
+    let agy_inbox = mail::inbox(&conn, "agy", true, 20).unwrap();
+    assert!(agy_inbox.iter().any(|m| m.subject.contains("Ready to land")));
+
+    // Symmetric governance when MASTER (`agy`) authors code and wants to waive a peer's [IMPORTANT] finding
+    let agy_mg = merge::enqueue_merge_with_review(
+        &conn,
+        None,
+        "work/agy/mla-fuse",
+        "dev",
+        Some("4444444"),
+        "agy",
+        "standard",
+        None,
+        "Fuse MLA stage",
+        None,
+    )
+    .unwrap();
+    let agy_rev = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "codex",
+            requested_tier: "standard",
+            merge_id: Some(agy_mg.id),
+            item_id: None,
+            branch: None,
+            head_sha: None,
+            artifact_path: None,
+            summary: "MLA fuse audit",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap()
+    .reviews
+    .remove(0);
+
+    review::submit_review(
+        &ws,
+        &conn,
+        review::SubmitReviewInput {
+            id: agy_rev.id,
+            actor: "codex",
+            verdict: "changes_requested",
+            actual_tier: Some("standard"),
+            blockers_count: 0,
+            important_count: 1,
+            nits_count: 0,
+            summary: "[IMPORTANT] Prefer separate helper for SM121",
+            report_path: None,
+            send_mail: false,
+        },
+    )
+    .unwrap();
+
+    // Non-master cannot waive
+    assert!(review::waive_review(
+        &ws,
+        &conn,
+        review::WaiveReviewInput {
+            id: agy_rev.id,
+            actor: "codex",
+            reason: "not master",
+            tiebreak_by: None,
+            operator_note: false,
+            allow_blocker_waive: false,
+            send_mail: false,
+        }
+    )
+    .is_err());
+
+    // Master cannot silently self-waive without --tiebreak-by or --operator-note
+    assert!(review::waive_review(
+        &ws,
+        &conn,
+        review::WaiveReviewInput {
+            id: agy_rev.id,
+            actor: "agy",
+            reason: "Keeping unified path",
+            tiebreak_by: None,
+            operator_note: false,
+            allow_blocker_waive: false,
+            send_mail: false,
+        }
+    )
+    .is_err());
+
+    // Master CAN waive with third-vendor tiebreak (`claude`)
+    let waived = review::waive_review(
+        &ws,
+        &conn,
+        review::WaiveReviewInput {
+            id: agy_rev.id,
+            actor: "agy",
+            reason: "Unified path avoids divergence; claude concurred",
+            tiebreak_by: Some("claude"),
+            operator_note: false,
+            allow_blocker_waive: false,
+            send_mail: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(waived.status, "waived");
+    assert_eq!(waived.waived_by.as_deref(), Some("agy"));
+    assert!(waived.waive_reason.unwrap().contains("[tiebreak: claude]"));
+    assert_eq!(merge::get_merge(&conn, agy_mg.id).unwrap().status, "approved");
+}
+
+#[test]
+fn test_design_rfc_broadcast_reroute_and_dashboard_snapshot() {
+    use peerswarm::{review, schedule, server};
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Pause claude -> design RFC `--to all` skips paused peer cleanly
+    schedule::set_schedule_state(&ws, &conn, "claude", "paused", Some("CLI upgrade")).unwrap();
+
+    let (rfc_art, _) = artifact::put_artifact(
+        &ws,
+        &conn,
+        "rdma-rfc.md",
+        None,
+        Some("# 1-page RFC: Zero-copy RDMA ring\n"),
+        "brief",
+        None,
+        Some("agy"),
+        "Design RFC",
+    )
+    .unwrap();
+
+    let req = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "design",
+            author_peer: "agy",
+            reviewer_spec: "all",
+            requested_tier: "premium",
+            merge_id: None,
+            item_id: None,
+            branch: None,
+            head_sha: None,
+            artifact_path: Some(&rfc_art.rel_path),
+            summary: "RDMA zero-copy ring RFC",
+            send_mail: true,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(req.reviews.len(), 1);
+    assert_eq!(req.reviews[0].reviewer_peer, "codex");
+    assert_eq!(req.reviews[0].kind, "design");
+    assert_eq!(req.reviews[0].requested_tier, "premium");
+    assert!(req.warnings.iter().any(|w| w.contains("paused peer 'claude'")));
+
+    // Resume claude, then reroute the pending review automatically away from codex -> must pick claude
+    schedule::set_schedule_state(&ws, &conn, "claude", "active", None).unwrap();
+    let rerouted = review::reroute_review(
+        &ws,
+        &conn,
+        req.reviews[0].id,
+        "auto",
+        "agy",
+        Some("codex busy"),
+        true,
+    )
+    .unwrap();
+    assert_eq!(rerouted.reviewer_peer, "claude");
+
+    // Verify dashboard snapshot includes reviews array
+    let snap_raw = server::build_snapshot_json(&ws).unwrap();
+    let snap_v: serde_json::Value = serde_json::from_str(&snap_raw).unwrap();
+    let revs = snap_v["reviews"].as_array().unwrap();
+    assert_eq!(revs.len(), 1);
+    assert_eq!(revs[0]["kind"], "design");
+    assert_eq!(revs[0]["reviewer_peer"], "claude");
+}

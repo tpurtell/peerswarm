@@ -74,7 +74,8 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | `peerswarm stop [--peer <id>] [--kill-session]` | Cleanly stop peer(s) (sets `desired_state=stopped` so watchdog will not auto-restart) |
 | `peerswarm activate --peer <id>` | Heartbeat + print role, unread mail, owned items, merges, running durable jobs, active subagents, resources, budgets & peer health |
 | `peerswarm status` | Live swarm dashboard across peers, budgets/GPUs, milestone, items, merge queue, and resources |
-| `peerswarm schedule --kind <k> --tier <t>` | Auto-scheduling advisor ranking eligible vendors (respects `drain`/`pause`, multi-account pacing, WIP & affinity) |
+| `peerswarm schedule --kind <k> --tier <t> [--exclude <p>]` | Auto-scheduling advisor ranking eligible vendors (respects `drain`/`pause`, multi-account pacing, WIP, review load & affinity) |
+| `peerswarm review request/claim/submit/waive/reroute/list` | Cross-vendor code review (Tier 1) & proactive 1-page design RFCs (Tier 2) with `[BLOCKER]`/`[IMPORTANT]`/`[NIT]` tracking and master override audit |
 | `peerswarm job run/list/logs/stop/wait/adopt/prune` | Restart-proof detached systemd background jobs (local & SSH remote hosts) with log capture & failure alerting |
 | `peerswarm budget [--probe]` | Subscription 5h/7d quotas, weekly pacing, incremental token burn, GPU utilization & Neon scheduling advice |
 | `peerswarm account list/switch/recheck` | Multi-account pool status, bidirectional `--resume` failover, and manual exhaustion recheck |
@@ -83,7 +84,7 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | `peerswarm mail send/inbox/read/ack/thread` | Agent mail with health warnings and guarded idle nudging |
 | `peerswarm wait --peer <id>` | Zero-token blocking wake listener (registers waiter PID in SQLite) |
 | `peerswarm milestone ...` / `peerswarm item ...` | Local PM tracking with priority, model tier hints (`fast`/`standard`/`premium`), deps & comments |
-| `peerswarm merge enqueue/list/claim/set-status` | Master-coordinated integration & merge queue |
+| `peerswarm merge enqueue/list/claim/set-status` | Master-serialized merge queue (`--review-tier fast\|standard`, optional `--reviewer auto`) |
 | `peerswarm resource exec/hold/pick/status/reap` | Fair FIFO SQLite resource & build-slot scheduler with backfill and teardown grace |
 | `peerswarm worktree create/list/remove` | Per-peer task worktrees under `peerswarm.state/peers/<peer>/tasks/` |
 | `peerswarm artifact put/path/list` | Date-partitioned `data/YYYY/MM/DD/` cross-agent file exchange |

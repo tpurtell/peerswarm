@@ -304,6 +304,8 @@ pub struct WaitWakePayload {
     pub unread_messages: Vec<MailMessage>,
     pub open_assigned_items: i64,
     pub pending_merges: i64,
+    pub approved_merges: i64,
+    pub pending_reviews: i64,
 }
 
 /// Zero-token reactive waiter: registers PID in SQLite so peers know this coordinator is
@@ -367,19 +369,34 @@ pub fn wait_for_events(
             [],
             |r| r.get(0),
         )?;
+        let approved_merges: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM merges WHERE status = 'approved'",
+            [],
+            |r| r.get(0),
+        )?;
+        let pending_reviews: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM reviews WHERE reviewer_peer = ?1 AND status = 'pending'",
+            params![peer_id],
+            |r| r.get(0),
+        )?;
         let open_assigned_items: i64 = conn.query_row(
             "SELECT COUNT(*) FROM items WHERE owner_peer = ?1 AND status IN ('open', 'in_progress')",
             params![peer_id],
             |r| r.get(0),
         )?;
 
-        if !unread.is_empty() || (wake_on_merges && pending_merges > 0) {
+        if !unread.is_empty()
+            || pending_reviews > 0
+            || (wake_on_merges && (pending_merges > 0 || approved_merges > 0))
+        {
             return Ok(WaitWakePayload {
                 woken: true,
                 peer: peer_id.to_string(),
                 unread_messages: unread,
                 open_assigned_items,
                 pending_merges,
+                approved_merges,
+                pending_reviews,
             });
         }
 
@@ -391,6 +408,8 @@ pub fn wait_for_events(
                     unread_messages: Vec::new(),
                     open_assigned_items,
                     pending_merges,
+                    approved_merges,
+                    pending_reviews,
                 });
             }
         }

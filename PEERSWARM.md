@@ -122,22 +122,25 @@ peerswarm worktree remove k8-fuse
 ### Submitting to the Merge Queue (Peer -> Master)
 
 ```bash
-# 1. Push your verified branch, record report artifact, enqueue merge
+# Tier 0 — Fast Track (small, reversible, low-risk: <= ~150 LOC outside critical paths):
+peerswarm merge enqueue --item 12 --branch work/codex/doc-fix --sha "$(git rev-parse HEAD)" \
+  --peer codex --review-tier fast --summary "Sync docs/options.md; tests green"
+
+# Tier 1 — Standard Cross-Vendor Review (default for features, > ~150 LOC, or any critical path):
+# `--reviewer auto` picks the best healthy cross-vendor peer, records the review, and sends high-priority mail!
 REPORT=$(peerswarm artifact put --name k8-fuse-report.md --kind report --item 12 --from-file report.md)
 peerswarm merge enqueue --item 12 --branch work/codex/k8-fuse --sha "$(git rev-parse HEAD)" \
-  --peer codex --summary "All gates green; C1 +8.2% on 2xRTX+6Sparks"
-
-# 2. Notify master
-peerswarm mail send --from codex --to master --kind review --item 12 --artifact "$REPORT" \
-  --subject "Merge ready: work/codex/k8-fuse (item #12)" \
-  --body "Gates passed. Report at $REPORT."
+  --peer codex --review-tier standard --reviewer auto --artifact "$REPORT" \
+  --summary "All gates green; C1 +8.2% on 2xRTX+6Sparks"
 ```
 
 ### Draining the Merge Queue (Master)
 
+Master (`project.master`) is the single serialized lander for `project.integration_branch` (preventing concurrent push races, lockfile clashes, and broken atomic release/placement flips). Once a Tier 1 merge is cross-vendor `approved` (or `waived`), master does **not** redo a full line-by-line review—just check rebase cleanliness, gates, and land (while always welcome to inspect code directly if anything looks off):
+
 ```bash
 peerswarm merge claim 4 --peer agy
-# Verify diff, run integration gate in a clean worktree, merge to integration branch
+# Rebase/verify clean integration gate, merge to integration branch
 # Optionally open/link a GitHub PR for human-browsable history:
 peerswarm gh pr-create --item 12 --branch work/codex/k8-fuse
 peerswarm merge set-status 4 --status merged --actor agy --sha "$(git rev-parse HEAD)"
@@ -145,7 +148,59 @@ peerswarm mail send --from agy --to codex --kind status --item 12 \
   --subject "Merged item #12" --body "Landed on dev at <sha>. Please remove your task worktree."
 ```
 
-## 5. Health, Subscription Budgets, Multi-Account Failover & No-Spam Etiquette
+## 5. Cross-Vendor Code Review, Design RFCs & Excellence
+
+Decouple **who reviews** from **who lands**: master serializes `dev`, while review is distributed across vendors to eliminate single-model blind spots and leverage each vendor's distinct strengths.
+
+### 3-Tier Review Ladder
+
+| Tier | Scope | Requirement |
+| --- | --- | --- |
+| **Tier 0: Fast Track** | Small, reversible, low-blast-radius changes (≤ ~150 LOC outside critical paths: docs/options sync, tests, benchmark cards, logging, obvious 1-file fix with regression test) | Self-review + green gates; `merge enqueue --review-tier fast`. Master spot-checks & lands (or master lands its own directly). |
+| **Tier 1: Standard Cross-Vendor** | Default for features, > ~150 LOC, multi-file refactors, or **any** size change touching critical paths (kernels, numerics/quantization, memory/KV admission, graphs, locks/RDMA, shared engine) | 1 reviewer from a **different** vendor (`merge enqueue --review-tier standard --reviewer auto`). **Applies symmetrically to master's own branches.** |
+| **Tier 2: Proactive Design RFC** | Optional anytime a coordinator wants a sharper design; recommended before coding new families, shared-engine changes, new quant/kernel designs, or distributed protocols | 1-page RFC (`peerswarm artifact put --kind brief`: Problem, Invariants, Design, Rejected alternatives, Verification/stop-bar) critiqued in a 1-shot pass by 1 peer or `--to all`. Non-blocking when voluntary. |
+
+### Delegation & Coordinator Discretion
+
+- **Keep raw diff audits off coordinator context**: the reviewing coordinator normally delegates the core diff/RFC audit to a **fresh read-only subagent**.
+- **Tier discretion**: `standard` is the default, but the reviewing coordinator has full discretion to choose `fast` (mechanical/straightforward diffs), `standard` (typical features/fixes), or `premium` (deep ML/numerics, tricky concurrency, or high-stakes RFCs), recording `--actual-tier`.
+- **Direct inspection encouraged**: when synthesizing review results, weighing an override/waiver, resolving a disagreement, or checking a merge before landing, coordinators are always welcome and encouraged to inspect code directly.
+
+### Severity Tags, Overrides & Anti-Stall Rules
+
+Every finding must carry one of three tags:
+- **`[BLOCKER]`** — Correctness, numerical/bitwise invariance, memory/lock safety bug, or broken invariant. Must be fixed or disproved with evidence/test (`peerswarm review submit` refuses `approved` while `--blockers > 0`).
+- **`[IMPORTANT]`** — Real architectural, perf, edge-case, or maintainability concern. Author adopts it, convinces the reviewer, or writes a concise rationale; **overriding an unresolved `[IMPORTANT]` finding requires explicit master sign-off** via `peerswarm review waive <id> --by master --reason "..."`.
+  - **Master-as-author safeguard**: if master authored the branch and wants to waive a peer's findings, `peerswarm review waive` requires either `--tiebreak-by <third_peer>` or `--operator-note` so overrides are never silent.
+- **`[NIT]`** — Optional style/naming polish. Author decides freely; never blocks approval.
+
+Guardrails:
+- **Review-first priority**: handle incoming Tier 1 reviews ahead of starting new feature work so the merge queue stays short and rebase risk stays low.
+- **2-round cap**: if unresolved after round R2, escalate immediately to master for a binding `decision`.
+- **Auto-reroute**: if an assigned reviewer is `draining`/`paused`/`quota_exhausted` or unresponsive, reroute with `peerswarm review reroute <id> --to auto`.
+
+```bash
+# Pick a cross-vendor reviewer manually (excludes author):
+peerswarm schedule --kind review --tier standard --exclude codex
+
+# Request a standalone code review or Tier 2 pre-code design RFC (`--to auto` or `--to all`):
+RFC=$(peerswarm artifact put --name rdma-rfc.md --kind brief --item 18 --from-file rfc.md)
+peerswarm review request --kind design --from agy --to all --tier premium \
+  --item 18 --artifact "$RFC" --summary "Zero-copy RDMA ring 1-page RFC"
+
+# Reviewer claims (optional), delegates audit to fresh read-only subagent, then submits verdict:
+peerswarm review claim 7 --peer claude
+peerswarm review submit 7 --peer claude --verdict approved --actual-tier standard \
+  --blockers 0 --important 0 --nits 2 --summary "Bounds & stream ordering look solid; 2 optional nits"
+
+# Master waives an unresolved [IMPORTANT] finding (add --tiebreak-by <peer> or --operator-note if master is author):
+peerswarm review waive 8 --by agy --reason "Deferring refactor to follow-up item #25 to keep patch surgical"
+
+# Reroute a stalled review to the other healthy vendor:
+peerswarm review reroute 9 --to auto --reason "reviewer paused for CLI upgrade"
+```
+
+## 6. Health, Subscription Budgets, Multi-Account Failover & No-Spam Etiquette
 
 - Inspect `peerswarm budget` and `peerswarm peer health` before dispatching large batches of work:
   - `peerswarm budget` shows per-account 5h/7d remaining %, weekly linear pacing delta, incremental token burn (1h/24h/7d), empirical tokens-per-1%-quota, local GPU utilization, WIP/merge rebase risk, and routing advice (`FULL`, `FAILOVER_READY`, `MODERATE`, `CONSERVE`, `EXHAUSTED`).
@@ -158,13 +213,13 @@ peerswarm mail send --from agy --to codex --kind status --item 12 \
 - If a peer is `rate_limited` (429/503 transient), back off briefly and avoid stacking new assignments onto it.
 - **Live Read-Only LAN Dashboard**: `peerswarm launch` starts `peerswarm serve` automatically (default `http://<host>:7788`), providing an animated swarm topology + time-lapse replay viewer, subscription pacing gauges, project/merge boards, and read-only ANSI tmux screen mirrors without resizing terminals.
 
-## 6. Local-First PM vs GitHub Mirroring
+## 7. Local-First PM vs GitHub Mirroring
 
 - **SQLite is the source of truth** for day-to-day coordination, sub-tasks, perf notes, reviews, and status.
 - **GitHub is a clean human-browsable trace**: replicate active milestones, major `feature` items -> GitHub issues, and significant landed branches -> GitHub PRs via `peerswarm gh sync --best-effort` and `peerswarm gh pr-create`.
 - If GitHub is slow, rate-limited, or offline, **keep working locally** without blocking.
 
-## 7. Disk & Cache Hygiene
+## 8. Disk & Cache Hygiene
 
 All build caches, task worktrees, and artifacts belong inside `peerswarm.state/`:
 
