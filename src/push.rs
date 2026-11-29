@@ -35,7 +35,9 @@ pub struct OperatorKeys {
 }
 
 fn default_vapid_subject() -> String {
-    "mailto:operator@peerswarm.local".to_string()
+    // Apple APNs Web Push (`web.push.apple.com`) strictly rejects `.local`/`.localhost`/`.invalid`
+    // in the VAPID `sub` claim with HTTP 403; use a valid HTTPS origin or public domain mailto.
+    "https://github.com/tpurtell/peerswarm".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,11 +70,18 @@ pub fn ensure_operator_keys(ws: &Workspace) -> Result<OperatorKeys> {
     if path.is_file() {
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("failed reading {}", path.display()))?;
-        if let Ok(keys) = serde_json::from_str::<OperatorKeys>(&raw) {
+        if let Ok(mut keys) = serde_json::from_str::<OperatorKeys>(&raw) {
             if !keys.vapid_public_key.is_empty()
                 && !keys.vapid_private_pem.is_empty()
                 && !keys.operator_token.is_empty()
             {
+                if keys.vapid_subject.ends_with(".local")
+                    || keys.vapid_subject.ends_with(".localhost")
+                    || keys.vapid_subject.ends_with(".invalid")
+                {
+                    keys.vapid_subject = default_vapid_subject();
+                    let _ = std::fs::write(&path, serde_json::to_string_pretty(&keys)?);
+                }
                 return Ok(keys);
             }
         }
@@ -406,6 +415,15 @@ pub fn send_push_to_all(
             Err(ureq::Error::Status(code, _)) if code == 404 || code == 410 => {
                 let _ = conn.execute("DELETE FROM push_subscriptions WHERE id = ?1", params![sub.id]);
                 summary.expired_removed += 1;
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let detail = resp.into_string().unwrap_or_default();
+                let msg = format!("HTTP {code}: {}", detail.trim());
+                let _ = conn.execute(
+                    "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
+                    params![msg, sub.id],
+                );
+                summary.failed += 1;
             }
             Err(e) => {
                 let msg = format!("{e}");
