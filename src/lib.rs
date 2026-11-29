@@ -453,6 +453,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             fresh,
             dry_run,
             attach,
+            follow,
             auto_activate: _,
             no_activate,
             no_dashboard,
@@ -505,7 +506,25 @@ pub fn run(cli: Cli) -> Result<i32> {
                     );
                 }
             }
-            if attach && !dry_run {
+            if !dry_run {
+                db::append_swarm_log(
+                    &ws,
+                    "INFO",
+                    "launch",
+                    &format!(
+                        "Launched {} peer(s): {}",
+                        plans.len(),
+                        plans
+                            .iter()
+                            .map(|p| format!("{}({})", p.peer_id, p.tmux_target))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
+            }
+            if follow && !dry_run {
+                tmux::stream_swarm_logs(&ws, 80, true)?;
+            } else if attach && !dry_run {
                 tmux::attach_peer(&ws, peer.as_deref())?;
             }
             Ok(0)
@@ -563,6 +582,11 @@ pub fn run(cli: Cli) -> Result<i32> {
 
         Commands::Attach { peer } => {
             tmux::attach_peer(&ws, peer.as_deref())?;
+            Ok(0)
+        }
+
+        Commands::Logs { follow, lines } => {
+            tmux::stream_swarm_logs(&ws, lines, follow)?;
             Ok(0)
         }
 
@@ -1748,10 +1772,11 @@ pub fn run(cli: Cli) -> Result<i32> {
                     base,
                     branch,
                     item,
+                    repo,
                     no_hook,
                 } => {
                     let p = resolve_peer_arg(peer)?;
-                    let rec = state::create_task_worktree(
+                    let rec = state::create_task_worktree_for_repo(
                         &ws,
                         &conn,
                         &p,
@@ -1760,6 +1785,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                         branch.as_deref(),
                         item,
                         !no_hook,
+                        repo.as_deref(),
                     )?;
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&rec)?);
@@ -2044,7 +2070,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             let conn = db::open_workspace_db(&ws)?;
             if probe || force_probe {
                 let _ = usage::sync_token_usage(&ws, &conn);
-                let _ = usage::sample_local_gpus(&conn);
+                let _ = usage::sample_gpus(&ws, &conn);
                 for peer_id in ws.config.peers.keys() {
                     let _ = usage::probe_peer_usage(&ws, &conn, peer_id, force_probe);
                 }
@@ -2387,6 +2413,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             no_usage_probe,
             no_auto_failover,
             no_watchdog,
+            no_gh_watch,
         } => {
             let opts = server::ServeOptions {
                 bind: bind.unwrap_or_else(|| ws.config.dashboard.bind.clone()),
@@ -2394,6 +2421,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 enable_usage_probe: !no_usage_probe,
                 enable_auto_failover: !no_auto_failover && ws.config.budget.auto_failover,
                 enable_watchdog: !no_watchdog && ws.config.watchdog.auto_restart,
+                enable_gh_watch: !no_gh_watch,
             };
             server::run_server(ws, opts)?;
             Ok(0)

@@ -1,11 +1,12 @@
 use crate::config::Workspace;
-use crate::db::log_event;
+use crate::db::{append_swarm_log, delete_meta, get_meta, log_event, set_meta};
+use crate::mail::{self, SendMailInput};
 use crate::models::{now_iso, AccountRecord, GpuSnapshotRecord, SubagentRecord};
 use crate::tmux;
 use anyhow::{bail, Result};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use regex::Regex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -1721,6 +1722,352 @@ pub fn tail_agy_jsonl(
 }
 
 /// Sample local GPUs via `nvidia-smi` and record snapshots in SQLite.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalHostDisk {
+    pub path: String,
+    pub available_gib: f64,
+    pub total_gib: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalHostTelemetry {
+    pub host: String,
+    pub cpu_pct: Option<f64>,
+    pub ram_available_gib: Option<f64>,
+    pub ram_total_gib: Option<f64>,
+    pub disks: Vec<ExternalHostDisk>,
+    pub updated_ts_ms: i64,
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn alias_host(ws: &Workspace, raw_host: &str) -> String {
+    ws.config
+        .telemetry
+        .host_aliases
+        .get(raw_host)
+        .cloned()
+        .unwrap_or_else(|| raw_host.to_string())
+}
+
+/// Sample fleet GPU telemetry from an external read-only SQLite DB (e.g. gpu-powerd-webui /
+/// nvidiatempgraph) when configured and readable, falling back transparently to local `nvidia-smi`.
+pub fn sample_gpus(ws: &Workspace, conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
+    if let Some(db_str) = ws.config.telemetry.external_gpu_db.as_deref() {
+        let path = expand_tilde(db_str);
+        if path.is_file() {
+            match sample_external_gpu_db(ws, conn, &path) {
+                Ok(recs) if !recs.is_empty() => return Ok(recs),
+                Ok(_) => {}
+                Err(err) => {
+                    append_swarm_log(
+                        ws,
+                        "WARN",
+                        "telemetry",
+                        &format!(
+                            "external GPU DB {} read failed ({err}); falling back to local nvidia-smi",
+                            path.display()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    sample_local_gpus(conn)
+}
+
+pub fn sample_external_gpu_db(
+    ws: &Workspace,
+    conn: &Connection,
+    ext_path: &Path,
+) -> Result<Vec<GpuSnapshotRecord>> {
+    let ext = Connection::open_with_flags(
+        ext_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    ext.busy_timeout(Duration::from_secs(2))?;
+
+    let cutoff_ms = Utc::now().timestamp_millis() - 180_000;
+    let mut stmt = ext.prepare(
+        "SELECT s.host, s.gpu, COALESCE(s.name, ''), COALESCE(s.util, 0.0),
+                COALESCE(s.mem_used, 0.0), COALESCE(s.mem_total, 0.0),
+                COALESCE(s.temp, 0.0), COALESCE(s.power, 0.0)
+         FROM samples s
+         INNER JOIN (
+             SELECT host, gpu, MAX(ts) AS max_ts
+             FROM samples
+             WHERE ts >= ?1
+             GROUP BY host, gpu
+         ) latest ON s.host = latest.host AND s.gpu = latest.gpu AND s.ts = latest.max_ts
+         ORDER BY s.host, s.gpu",
+    )?;
+
+    let now = now_iso();
+    let mut records = Vec::new();
+    let rows = stmt.query_map(params![cutoff_ms], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, f64>(3)?,
+            r.get::<_, f64>(4)?,
+            r.get::<_, f64>(5)?,
+            r.get::<_, f64>(6)?,
+            r.get::<_, f64>(7)?,
+        ))
+    })?;
+
+    for row in rows {
+        let (raw_host, gpu_idx, name, util, mem_used_gib, mem_total_gib, temp, power) = row?;
+        let host = alias_host(ws, &raw_host);
+        let mem_used_mb = (mem_used_gib * 1024.0).round() as i64;
+        let mem_total_mb = (mem_total_gib * 1024.0).round() as i64;
+        conn.execute(
+            "INSERT INTO gpu_snapshots (host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![host, gpu_idx, name, util, mem_used_mb, mem_total_mb, temp, power, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        records.push(GpuSnapshotRecord {
+            id,
+            host,
+            gpu_index: gpu_idx,
+            name,
+            util_pct: util,
+            mem_used_mb,
+            mem_total_mb,
+            temp_c: temp,
+            power_w: power,
+            created_at: now.clone(),
+        });
+    }
+
+    let cutoff = (Utc::now() - ChronoDuration::days(7))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let _ = conn.execute(
+        "DELETE FROM gpu_snapshots WHERE created_at < ?1",
+        params![cutoff],
+    );
+    Ok(records)
+}
+
+/// Read latest CPU, RAM, and disk metrics per host directly from `external_gpu_db` (read-only).
+pub fn read_external_host_telemetry(ws: &Workspace) -> Vec<ExternalHostTelemetry> {
+    let Some(db_str) = ws.config.telemetry.external_gpu_db.as_deref() else {
+        return Vec::new();
+    };
+    let path = expand_tilde(db_str);
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let Ok(ext) = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let _ = ext.busy_timeout(Duration::from_secs(2));
+    let cutoff_ms = Utc::now().timestamp_millis() - 180_000;
+    let mut map: BTreeMap<String, ExternalHostTelemetry> = BTreeMap::new();
+
+    if let Ok(mut stmt) = ext.prepare(
+        "SELECT h.host, h.cpu_percent, h.ram_available, h.ram_total, h.ts
+         FROM host_samples h
+         INNER JOIN (
+             SELECT host, MAX(ts) AS max_ts FROM host_samples WHERE ts >= ?1 GROUP BY host
+         ) latest ON h.host = latest.host AND h.ts = latest.max_ts",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![cutoff_ms], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<f64>>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+                r.get::<_, Option<f64>>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        }) {
+            for r in rows.flatten() {
+                let host = alias_host(ws, &r.0);
+                map.insert(
+                    host.clone(),
+                    ExternalHostTelemetry {
+                        host,
+                        cpu_pct: r.1,
+                        ram_available_gib: r.2,
+                        ram_total_gib: r.3,
+                        disks: Vec::new(),
+                        updated_ts_ms: r.4,
+                    },
+                );
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = ext.prepare(
+        "SELECT d.host, d.path, COALESCE(d.available, 0.0), COALESCE(d.total, 0.0), d.ts
+         FROM disk_samples d
+         INNER JOIN (
+             SELECT host, path, MAX(ts) AS max_ts FROM disk_samples WHERE ts >= ?1 GROUP BY host, path
+         ) latest ON d.host = latest.host AND d.path = latest.path AND d.ts = latest.max_ts",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![cutoff_ms], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        }) {
+            for r in rows.flatten() {
+                let host = alias_host(ws, &r.0);
+                let entry = map.entry(host.clone()).or_insert_with(|| ExternalHostTelemetry {
+                    host,
+                    cpu_pct: None,
+                    ram_available_gib: None,
+                    ram_total_gib: None,
+                    disks: Vec::new(),
+                    updated_ts_ms: r.4,
+                });
+                entry.disks.push(ExternalHostDisk {
+                    path: r.1,
+                    available_gib: (r.2 * 10.0).round() / 10.0,
+                    total_gib: (r.3 * 10.0).round() / 10.0,
+                });
+            }
+        }
+    }
+
+    map.into_values().collect()
+}
+
+/// Zero-token GPU-idle watchdog: alerts `master` once per cooldown window when primary compute
+/// GPUs sit below `idle_util_threshold_pct` with no held hardware locks or running durable jobs
+/// for >= `idle_alert_mins` while open work items exist.
+pub fn evaluate_gpu_idle_alert(ws: &Workspace, conn: &Connection) -> Result<bool> {
+    let cfg = &ws.config.telemetry;
+    if cfg.idle_alert_mins == 0 {
+        return Ok(false);
+    }
+
+    // Open work items? If none exist, cluster is legitimately idle.
+    let open_items: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM items WHERE status IN ('open', 'in_progress', 'review')",
+        [],
+        |r| r.get(0),
+    )?;
+    if open_items == 0 {
+        let _ = delete_meta(conn, "gpu_idle_since");
+        return Ok(false);
+    }
+
+    // Any active non-CPU hardware lock or running durable job?
+    let held_hw: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT resource) FROM resource_allocations
+         WHERE resource NOT IN ('build', 'cpu-gate')",
+        [],
+        |r| r.get(0),
+    )?;
+    let running_jobs: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM jobs WHERE status = 'running'",
+        [],
+        |r| r.get(0),
+    )?;
+    if held_hw > 0 || running_jobs > 0 {
+        let _ = delete_meta(conn, "gpu_idle_since");
+        return Ok(false);
+    }
+
+    let gpus = latest_gpus(conn)?;
+    let tracked: Vec<&GpuSnapshotRecord> = if cfg.alert_hosts.is_empty() {
+        gpus.iter().collect()
+    } else {
+        gpus.iter()
+            .filter(|g| cfg.alert_hosts.iter().any(|h| h == &g.host))
+            .collect()
+    };
+    if tracked.is_empty() {
+        return Ok(false);
+    }
+    let max_util = tracked
+        .iter()
+        .map(|g| g.util_pct)
+        .fold(0.0_f64, f64::max);
+    if max_util >= cfg.idle_util_threshold_pct {
+        let _ = delete_meta(conn, "gpu_idle_since");
+        return Ok(false);
+    }
+
+    let now = Utc::now();
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let since_dt = match get_meta(conn, "gpu_idle_since")
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+    {
+        Some(dt) => dt,
+        None => {
+            set_meta(conn, "gpu_idle_since", &now_s)?;
+            return Ok(false);
+        }
+    };
+
+    let idle_mins = (now - since_dt).num_minutes();
+    if idle_mins < cfg.idle_alert_mins as i64 {
+        return Ok(false);
+    }
+
+    // Respect cooldown between alerts
+    if let Some(last_dt) = get_meta(conn, "gpu_idle_last_alert")
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+    {
+        if (now - last_dt).num_minutes() < cfg.idle_alert_cooldown_mins as i64 {
+            return Ok(false);
+        }
+    }
+
+    let host_summary: Vec<String> = tracked
+        .iter()
+        .map(|g| format!("{}:gpu{}={:.0}%", g.host, g.gpu_index, g.util_pct))
+        .collect();
+    let msg = format!(
+        "Primary GPUs ({}) have been idle (<{:.0}% util, 0 hardware locks, 0 running durable jobs) for {}m while {} open work item(s) exist. Check `peerswarm item list`, `peerswarm resource status`, and `peerswarm peer health` to keep hardware fed.",
+        host_summary.join(", "),
+        cfg.idle_util_threshold_pct,
+        idle_mins,
+        open_items
+    );
+
+    let _ = mail::send_mail(
+        ws,
+        conn,
+        SendMailInput {
+            from_peer: "operator",
+            to_target: "master",
+            kind: "alert",
+            priority: "high",
+            subject: &format!("GPU idle alert: {}m idle ({} open items)", idle_mins, open_items),
+            body: &msg,
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: true,
+        },
+    );
+    set_meta(conn, "gpu_idle_last_alert", &now_s)?;
+    let _ = log_event(conn, "telemetry.gpu_idle_alert", "operator", &msg, None);
+    append_swarm_log(ws, "WARN", "gpu-idle", &msg);
+    Ok(true)
+}
+
 pub fn sample_local_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
     let out = match Command::new("nvidia-smi")
         .args([
@@ -2041,23 +2388,53 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
         });
     }
 
-    // Cluster & throughput metrics
+    // Cluster & throughput metrics (scope average to primary alert_hosts when configured
+    // so idle build seeds do not dilute primary RTX compute utilization).
     let gpus = latest_gpus(conn)?;
-    let gpu_avg_util_pct = if !gpus.is_empty() {
-        let avg = gpus.iter().map(|g| g.util_pct).sum::<f64>() / gpus.len() as f64;
+    let primary_hosts = &ws.config.telemetry.alert_hosts;
+    let primary_gpus: Vec<&GpuSnapshotRecord> = if !primary_hosts.is_empty()
+        && gpus.iter().any(|g| primary_hosts.iter().any(|h| h == &g.host))
+    {
+        gpus.iter()
+            .filter(|g| primary_hosts.iter().any(|h| h == &g.host))
+            .collect()
+    } else {
+        gpus.iter().collect()
+    };
+    let gpu_avg_util_pct = if !primary_gpus.is_empty() {
+        let avg = primary_gpus.iter().map(|g| g.util_pct).sum::<f64>() / primary_gpus.len() as f64;
         Some((avg * 10.0).round() / 10.0)
     } else {
         None
     };
-    let gpu_1h_avg_util_pct: Option<f64> = conn
-        .query_row(
+    let gpu_1h_avg_util_pct: Option<f64> = if !primary_hosts.is_empty()
+        && gpus.iter().any(|g| primary_hosts.iter().any(|h| h == &g.host))
+    {
+        let placeholders: String = (0..primary_hosts.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT AVG(util_pct) FROM gpu_snapshots WHERE created_at >= ?1 AND host IN ({placeholders})"
+        );
+        let mut vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Text(t_1h.clone())];
+        for h in primary_hosts {
+            vals.push(rusqlite::types::Value::Text(h.clone()));
+        }
+        conn.query_row(&sql, rusqlite::params_from_iter(vals.iter()), |r| r.get(0))
+            .ok()
+            .flatten()
+            .map(|v: f64| (v * 10.0).round() / 10.0)
+    } else {
+        conn.query_row(
             "SELECT AVG(util_pct) FROM gpu_snapshots WHERE created_at >= ?1",
             params![t_1h],
             |r| r.get(0),
         )
         .ok()
         .flatten()
-        .map(|v: f64| (v * 10.0).round() / 10.0);
+        .map(|v: f64| (v * 10.0).round() / 10.0)
+    };
 
     let gpu_feed_status = match gpu_1h_avg_util_pct.or(gpu_avg_util_pct) {
         Some(u) if u >= 70.0 => "saturated".to_string(),

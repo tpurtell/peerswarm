@@ -1190,17 +1190,77 @@ pub fn stop_peers(
 pub fn attach_peer(ws: &Workspace, peer_id: Option<&str>) -> Result<()> {
     let target_peer = peer_id.unwrap_or(&ws.config.project.master);
     let (sess, win) = ws.tmux_session_for(target_peer);
-    if let Some(w) = win {
+    if let Some(w) = &win {
         let _ = tmux_cmd(&["select-window", "-t", &format!("{sess}:{w}")]);
     }
+    let inside_tmux = std::env::var("TMUX")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let (subcmd, target) = if inside_tmux {
+        let t = win
+            .as_ref()
+            .map(|w| format!("{sess}:{w}"))
+            .unwrap_or_else(|| sess.clone());
+        ("switch-client", t)
+    } else {
+        ("attach-session", sess.clone())
+    };
     let status = Command::new("tmux")
-        .args(["attach-session", "-t", &sess])
+        .args([subcmd, "-t", &target])
         .status()
-        .context("failed running tmux attach-session")?;
+        .with_context(|| format!("failed running tmux {subcmd}"))?;
     if !status.success() {
-        bail!("tmux attach-session -t {} failed (is the swarm launched?)", sess);
+        bail!(
+            "tmux {subcmd} -t {} failed (is the swarm launched?)",
+            target
+        );
     }
     Ok(())
+}
+
+/// Stream `peerswarm.state/work/swarm.log` cleanly in the foreground (used by `peerswarm logs`
+/// and `peerswarm launch --follow` so the launcher acts as a dedicated non-TUI logging console).
+pub fn stream_swarm_logs(ws: &Workspace, lines: usize, follow: bool) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    for line in crate::db::read_swarm_log_tail(ws, lines) {
+        println!("{line}");
+    }
+    let _ = std::io::stdout().flush();
+    if !follow {
+        return Ok(());
+    }
+
+    println!(
+        "--- Following {} (Ctrl-C to detach console; swarm keeps running in background) ---",
+        ws.swarm_log_path.display()
+    );
+    let _ = std::io::stdout().flush();
+
+    let mut offset: u64 = std::fs::metadata(&ws.swarm_log_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    loop {
+        if let Ok(meta) = std::fs::metadata(&ws.swarm_log_path) {
+            let len = meta.len();
+            if len < offset {
+                offset = 0; // rotated
+            }
+            if len > offset {
+                if let Ok(mut f) = std::fs::File::open(&ws.swarm_log_path) {
+                    if f.seek(SeekFrom::Start(offset)).is_ok() {
+                        let mut chunk = String::new();
+                        if f.read_to_string(&mut chunk).is_ok() {
+                            offset += chunk.len() as u64;
+                            print!("{chunk}");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
 }
 
 pub fn pane_info(target: &str) -> Option<(bool, i64)> {

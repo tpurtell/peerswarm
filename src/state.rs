@@ -113,6 +113,7 @@ pub fn init_workspace(ws: &Workspace, skip_worktrees: bool) -> Result<InitReport
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn create_task_worktree(
     ws: &Workspace,
     conn: &Connection,
@@ -122,6 +123,31 @@ pub fn create_task_worktree(
     branch_override: Option<&str>,
     item_id: Option<i64>,
     run_hook: bool,
+) -> Result<WorktreeRecord> {
+    create_task_worktree_for_repo(
+        ws,
+        conn,
+        peer_id,
+        task_slug,
+        base,
+        branch_override,
+        item_id,
+        run_hook,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_task_worktree_for_repo(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    task_slug: &str,
+    base: Option<&str>,
+    branch_override: Option<&str>,
+    item_id: Option<i64>,
+    run_hook: bool,
+    repo_override: Option<&Path>,
 ) -> Result<WorktreeRecord> {
     if !ws.config.peers.contains_key(peer_id) {
         bail!("unknown peer '{}'", peer_id);
@@ -135,24 +161,47 @@ pub fn create_task_worktree(
         std::fs::create_dir_all(parent)?;
     }
 
+    let source_repo = match repo_override {
+        Some(p) => {
+            let expanded = if let Some(rest) = p.to_str().and_then(|s| s.strip_prefix("~/")) {
+                std::env::var("HOME")
+                    .map(|h| PathBuf::from(h).join(rest))
+                    .unwrap_or_else(|_| p.to_path_buf())
+            } else {
+                p.to_path_buf()
+            };
+            let canon = expanded.canonicalize().unwrap_or(expanded);
+            if !canon.exists() {
+                bail!("external --repo path does not exist: {}", canon.display());
+            }
+            canon
+        }
+        None => ws.repo_root.clone(),
+    };
+    let is_external_repo = repo_override.is_some() && source_repo != ws.repo_root;
+
     let branch = branch_override
         .map(str::to_string)
         .unwrap_or_else(|| format!("work/{peer_id}/{task_slug}"));
-    let base_ref = base
-        .map(str::to_string)
-        .unwrap_or_else(|| resolve_base_ref(&ws.repo_root, &ws.config.project.integration_branch));
+    let base_ref = base.map(str::to_string).unwrap_or_else(|| {
+        if is_external_repo {
+            "HEAD".to_string()
+        } else {
+            resolve_base_ref(&source_repo, &ws.config.project.integration_branch)
+        }
+    });
 
     // Check if branch already exists locally; if so check it out, else create -b
     let branch_exists = Command::new("git")
         .arg("-C")
-        .arg(&ws.repo_root)
+        .arg(&source_repo)
         .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
 
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(&ws.repo_root).args(["worktree", "add"]);
+    cmd.arg("-C").arg(&source_repo).args(["worktree", "add"]);
     if branch_exists {
         cmd.arg(&wt_path).arg(&branch);
     } else {
@@ -166,7 +215,7 @@ pub fn create_task_worktree(
         );
     }
 
-    if run_hook {
+    if run_hook && !is_external_repo {
         if let Some(hook) = &ws.config.worktrees.post_create_hook {
             run_post_create_hook(&wt_path, hook)?;
         }
@@ -249,8 +298,10 @@ pub fn list_worktrees(ws: &Workspace, conn: &Connection, peer_filter: Option<&st
         .map(|p| p.canonicalize().unwrap_or(p))
         .collect();
     let mut pid_map = pids_using_paths(&existing_paths);
+    let mut seen_paths: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for g in git_wts {
+        seen_paths.insert(g.path.clone());
         let db_rec = db_map.get(&g.path);
         let inferred_peer = db_rec
             .map(|r| r.peer_id.clone())
@@ -274,6 +325,43 @@ pub fn list_worktrees(ws: &Workspace, conn: &Connection, peer_filter: Option<&st
             item_id: db_rec.and_then(|r| r.item_id),
             dirty,
             merged_into_base,
+            active_pids,
+        });
+    }
+    // Also surface DB-tracked external-repo worktrees (e.g. fork worktrees created via `--repo`)
+    for (p_str, rec) in &db_map {
+        if seen_paths.contains(p_str) {
+            continue;
+        }
+        if let Some(pf) = peer_filter {
+            if rec.peer_id != pf {
+                continue;
+            }
+        }
+        let path_buf = PathBuf::from(p_str);
+        if !path_buf.exists() {
+            continue;
+        }
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(&path_buf)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let dirty = is_worktree_dirty(&path_buf);
+        let active_pids = pids_using_path(&path_buf);
+        out.push(WorktreeStatus {
+            path: p_str.clone(),
+            head,
+            branch: Some(rec.branch.clone()),
+            peer_id: Some(rec.peer_id.clone()),
+            task_slug: Some(rec.task_slug.clone()),
+            item_id: rec.item_id,
+            dirty,
+            merged_into_base: false,
             active_pids,
         });
     }
@@ -304,8 +392,10 @@ pub fn remove_worktree(
             resolved.display()
         );
     }
+    // Detect owning git repo (supports external fork worktrees created with `--repo`)
+    let owner_repo = owning_repo_for_worktree(&resolved).unwrap_or_else(|| ws.repo_root.clone());
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(&ws.repo_root).args(["worktree", "remove"]);
+    cmd.arg("-C").arg(&owner_repo).args(["worktree", "remove"]);
     if force {
         cmd.arg("--force");
     } else {
@@ -332,6 +422,26 @@ pub fn remove_worktree(
         None,
     )?;
     Ok(path_str)
+}
+
+fn owning_repo_for_worktree(wt: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(wt)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let common = if Path::new(&raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        wt.join(raw)
+    };
+    let canon = common.canonicalize().unwrap_or(common);
+    canon.parent().map(Path::to_path_buf)
 }
 
 fn resolve_worktree_target(ws: &Workspace, conn: &Connection, target: &str) -> Result<PathBuf> {

@@ -19,6 +19,8 @@ pub struct Config {
     #[serde(default)]
     pub dashboard: DashboardConfig,
     #[serde(default)]
+    pub telemetry: TelemetryConfig,
+    #[serde(default)]
     pub github: GithubConfig,
     #[serde(default)]
     pub worktrees: WorktreeConfig,
@@ -287,6 +289,50 @@ fn default_gpu_poll_interval_secs() -> u64 {
     15
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelemetryConfig {
+    /// Optional path to an external read-only GPU/host SQLite telemetry DB (e.g. gpu-powerd-webui / nvidiatempgraph).
+    /// When set and readable, PeerSwarm reads fleet GPU/host metrics from it instead of spawning nvidia-smi.
+    pub external_gpu_db: Option<String>,
+    /// Optional host-ID alias map for external telemetry rows (e.g. { local = "raptor", oliver = "maxq" }).
+    #[serde(default)]
+    pub host_aliases: BTreeMap<String, String>,
+    /// Primary compute hosts evaluated for GPU utilization & idle alerting (empty = all sampled hosts).
+    #[serde(default)]
+    pub alert_hosts: Vec<String>,
+    /// Send a rate-limited alert mail to master when alert_hosts stay idle for >= this many minutes
+    /// with 0 held hardware locks while open items exist (0 = disabled).
+    #[serde(default)]
+    pub idle_alert_mins: u64,
+    /// GPU utilization % below which a GPU counts as idle (default 10.0).
+    #[serde(default = "default_idle_util_threshold_pct")]
+    pub idle_util_threshold_pct: f64,
+    /// Minimum minutes between consecutive GPU-idle alert mails to master (default 60).
+    #[serde(default = "default_idle_alert_cooldown_mins")]
+    pub idle_alert_cooldown_mins: u64,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            external_gpu_db: None,
+            host_aliases: BTreeMap::new(),
+            alert_hosts: Vec::new(),
+            idle_alert_mins: 0,
+            idle_util_threshold_pct: default_idle_util_threshold_pct(),
+            idle_alert_cooldown_mins: default_idle_alert_cooldown_mins(),
+        }
+    }
+}
+
+fn default_idle_util_threshold_pct() -> f64 {
+    10.0
+}
+
+fn default_idle_alert_cooldown_mins() -> u64 {
+    60
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GithubConfig {
     #[serde(default)]
@@ -297,6 +343,20 @@ pub struct GithubConfig {
     pub issue_kinds: Vec<String>,
     #[serde(default = "default_true")]
     pub pr_on_merge: bool,
+    /// Optional list of "owner/repo" repositories monitored by `peerswarm serve` (pure `gh api`, zero LLM cost).
+    /// New external issues/PRs/comments trigger a single digest mail to master.
+    #[serde(default)]
+    pub watch_repos: Vec<String>,
+    /// Polling interval in seconds for `watch_repos` (default 1800 = 30m).
+    #[serde(default = "default_gh_watch_interval_secs")]
+    pub watch_interval_secs: u64,
+    /// GitHub logins to ignore in `watch_repos` alerts (e.g. your own operator/bot logins).
+    #[serde(default)]
+    pub watch_ignore_authors: Vec<String>,
+}
+
+fn default_gh_watch_interval_secs() -> u64 {
+    1800
 }
 
 fn default_gh_issue_kinds() -> Vec<String> {
@@ -498,6 +558,7 @@ pub struct Workspace {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub sessions_path: PathBuf,
+    pub swarm_log_path: PathBuf,
 }
 
 impl Workspace {
@@ -591,6 +652,7 @@ impl Workspace {
         let data_dir = work_dir.join("data");
         let db_path = work_dir.join("peerswarm.db");
         let sessions_path = work_dir.join("sessions.json");
+        let swarm_log_path = work_dir.join("swarm.log");
 
         Ok(Self {
             repo_root,
@@ -603,6 +665,7 @@ impl Workspace {
             data_dir,
             db_path,
             sessions_path,
+            swarm_log_path,
         })
     }
 

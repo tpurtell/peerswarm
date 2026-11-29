@@ -69,7 +69,9 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | Command | Purpose |
 | --- | --- |
 | `peerswarm init` | Create `peerswarm.state/`, SQLite DB, and per-peer git worktrees |
-| `peerswarm launch [--fresh] [--no-activate] [--attach]` | Launch coordinators + watchdog/LAN dashboard in tmux and auto-kickoff `"activate peerswarm"` once each CLI is ready |
+| `peerswarm launch [--follow] [--fresh] [--no-activate]` | Launch coordinators + watchdog/LAN dashboard detached in tmux; `--follow` stays in foreground as a dedicated logging console (`swarm.log`) without taking over any vendor UI |
+| `peerswarm logs [--follow] [-n 120]` | View or tail the unified swarm console log (`peerswarm.state/work/swarm.log`) |
+| `peerswarm attach [--peer <id>]` | Attach (or `switch-client` if already inside tmux) to a vendor coordinator's console |
 | `peerswarm restart [--peer <id>] [--kill] [--reason ...]` | Cleanly restart one peer or the swarm (e.g. after CLI updates), resuming sessions & prompting subagent/job recovery |
 | `peerswarm stop [--peer <id>] [--kill-session]` | Cleanly stop peer(s) (sets `desired_state=stopped` so watchdog will not auto-restart) |
 | `peerswarm activate --peer <id>` | Heartbeat + print role, unread mail, owned items, merges, running durable jobs, active subagents, resources, budgets & peer health |
@@ -86,7 +88,7 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | `peerswarm milestone ...` / `peerswarm item ...` | Local PM tracking with priority, model tier hints (`fast`/`standard`/`premium`), deps & comments |
 | `peerswarm merge enqueue/list/claim/set-status` | Master-serialized merge queue (`--review-tier fast\|standard`, optional `--reviewer auto`) |
 | `peerswarm resource exec/hold/pick/status/reap` | Fair FIFO SQLite resource & build-slot scheduler with backfill and teardown grace |
-| `peerswarm worktree create/list/remove` | Per-peer task worktrees under `peerswarm.state/peers/<peer>/tasks/` |
+| `peerswarm worktree create [--repo <fork>] / list / remove` | Per-peer task & external-fork worktrees under `peerswarm.state/peers/<peer>/tasks/` |
 | `peerswarm artifact put/path/list` | Date-partitioned `data/YYYY/MM/DD/` cross-agent file exchange |
 | `peerswarm peer health/capture/nudge/reset-breaker` | Tmux pane + process-tree spy and circuit-breaker control |
 | `peerswarm gh status/sync/import/pr-create` | Optional GitHub mirror (graceful offline operation) |

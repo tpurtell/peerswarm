@@ -467,6 +467,62 @@ pub fn sync_configured_peers(conn: &Connection, ws: &Workspace) -> Result<()> {
     Ok(())
 }
 
+pub fn get_meta(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM schema_meta WHERE key = ?1",
+        params![key],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+}
+
+pub fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?1, ?2)",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+pub fn delete_meta(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM schema_meta WHERE key = ?1", params![key])?;
+    Ok(())
+}
+
+/// Append a single timestamped structured line to `peerswarm.state/work/swarm.log`,
+/// rotating cleanly at 20 MiB so the logging console and external debuggers stay bounded.
+pub fn append_swarm_log(ws: &Workspace, level: &str, component: &str, msg: &str) {
+    use std::io::Write;
+    let path = &ws.swarm_log_path;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= 20 * 1024 * 1024 {
+            let rotated = path.with_extension("log.1");
+            let _ = std::fs::rename(path, rotated);
+        }
+    }
+    let clean = msg.replace('\n', " | ");
+    let line = format!("{} [{:<5}] [{}] {}\n", now_iso(), level, component, clean);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+pub fn read_swarm_log_tail(ws: &Workspace, max_lines: usize) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(&ws.swarm_log_path) else {
+        return Vec::new();
+    };
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(max_lines);
+    all[start..].iter().map(|s| (*s).to_string()).collect()
+}
+
 pub fn log_event(
     conn: &Connection,
     kind: &str,

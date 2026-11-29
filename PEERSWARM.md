@@ -110,6 +110,8 @@ Never edit another peer's worktree or the main repo checkout directly when doing
 # Create an isolated task worktree inside peerswarm.state/peers/<peer>/tasks/<slug>
 peerswarm item claim 12 --peer codex
 peerswarm worktree create --peer codex --task k8-fuse --item 12
+# External fork repos (e.g. kernel/quantizer submodules) also isolate inside peerswarm.state/:
+peerswarm worktree create --peer codex --task k8-fuse-fork --repo ~/Developer/sparkinfer-glmrt
 
 # Run builds/hardware jobs through the fair SQLite resource scheduler
 peerswarm resource exec --locks build --nice 19 -- cargo test --workspace

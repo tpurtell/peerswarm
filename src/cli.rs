@@ -55,9 +55,12 @@ pub enum Commands {
         /// Print launch commands without creating tmux sessions
         #[arg(long)]
         dry_run: bool,
-        /// Attach terminal after launching
+        /// Attach terminal after launching (not recommended for logging console; see `--follow`)
         #[arg(long)]
         attach: bool,
+        /// Stay attached in foreground as a dedicated swarm logging console (tails peerswarm.state/work/swarm.log without taking over any vendor UI)
+        #[arg(long)]
+        follow: bool,
         /// Send an automatic "activate peerswarm" kickoff prompt after startup (default: true; kept for compatibility)
         #[arg(long)]
         auto_activate: bool,
@@ -106,6 +109,16 @@ pub enum Commands {
         /// Peer window/session to focus
         #[arg(long)]
         peer: Option<String>,
+    },
+
+    /// View or follow the unified swarm console log (peerswarm.state/work/swarm.log)
+    Logs {
+        /// Follow new log lines continuously (Ctrl-C to exit)
+        #[arg(long, short = 'f')]
+        follow: bool,
+        /// Number of recent lines to display initially
+        #[arg(long, short = 'n', default_value_t = 120)]
+        lines: usize,
     },
 
     /// Inspect and control peer coordinators (health spy, tmux capture, guarded nudge, breaker)
@@ -249,6 +262,9 @@ pub enum Commands {
         /// Disable watchdog auto-restart of unexpectedly exited peers
         #[arg(long)]
         no_watchdog: bool,
+        /// Disable periodic zero-LLM external GitHub repo watching (`[github].watch_repos`)
+        #[arg(long)]
+        no_gh_watch: bool,
     },
 
     /// Safe garbage collection of Rust target dirs, merged worktrees, and stale builds (dry-run by default)
@@ -903,6 +919,9 @@ pub enum WorktreeCmd {
         branch: Option<String>,
         #[arg(long)]
         item: Option<i64>,
+        /// Optional external git repo path (e.g. ~/Developer/sparkinfer-glmrt) to isolate fork worktrees inside peerswarm.state/
+        #[arg(long)]
+        repo: Option<PathBuf>,
         /// Skip configured post_create_hook (e.g. submodule init)
         #[arg(long)]
         no_hook: bool,

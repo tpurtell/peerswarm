@@ -2,6 +2,7 @@ use crate::accounts;
 use crate::artifact;
 use crate::config::Workspace;
 use crate::db;
+use crate::github;
 use crate::jobs;
 use crate::mail;
 use crate::merge;
@@ -34,6 +35,7 @@ pub struct ServeOptions {
     pub enable_usage_probe: bool,
     pub enable_auto_failover: bool,
     pub enable_watchdog: bool,
+    pub enable_gh_watch: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,17 +94,19 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
     });
 
     let host = hostname_string();
-    eprintln!(
-        "PeerSwarm Mission Control (read-only) listening on http://{local_addr} (LAN: http://{host}:{})",
-        local_addr.port()
-    );
-    eprintln!(
-        "  project={} master={} usage_probe={} auto_failover={}",
+    let start_msg = format!(
+        "PeerSwarm Mission Control (read-only) listening on http://{local_addr} (LAN: http://{host}:{}) | project={} master={} usage_probe={} auto_failover={} watchdog={} gh_watch={} ext_gpu_db={}",
+        local_addr.port(),
         ws.config.project.name,
         ws.config.project.master,
         opts.enable_usage_probe,
-        opts.enable_auto_failover
+        opts.enable_auto_failover,
+        opts.enable_watchdog,
+        opts.enable_gh_watch && !ws.config.github.watch_repos.is_empty(),
+        ws.config.telemetry.external_gpu_db.as_deref().unwrap_or("nvidia-smi")
     );
+    eprintln!("{start_msg}");
+    db::append_swarm_log(&ws, "INFO", "serve", &start_msg);
 
     serve_listener(listener, ws, stop, version)
 }
@@ -156,7 +160,21 @@ pub fn collect_once(
 
     // 2. Watchdog auto-recovery for unexpectedly exited peers (skips intentionally stopped peers)
     if run_watchdog {
-        let _ = tmux::check_and_recover_crashed_peers(ws, conn);
+        match tmux::check_and_recover_crashed_peers(ws, conn) {
+            Ok(restarted) => {
+                for p in restarted {
+                    db::append_swarm_log(
+                        ws,
+                        "WARN",
+                        "watchdog",
+                        &format!("Auto-restarted unexpectedly exited peer '{p}'"),
+                    );
+                }
+            }
+            Err(err) => {
+                db::append_swarm_log(ws, "ERROR", "watchdog", &format!("recovery check failed: {err}"));
+            }
+        }
     }
 
     // 3. Probe peer health + capture live ANSI panes + passive status-bar scrape
@@ -191,21 +209,57 @@ pub fn collect_once(
     // 4. Incremental JSONL token + subagent tailing (<5ms) + Codex JSONL rate limits
     let _ = usage::sync_token_usage(ws, conn);
 
-    // 5. Local GPU sampling
+    // 5. Fleet GPU sampling (external gpu-powerd-webui DB if configured, else local nvidia-smi) + idle alert
     if sample_gpus {
-        let _ = usage::sample_local_gpus(conn);
+        let _ = usage::sample_gpus(ws, conn);
+        let _ = usage::evaluate_gpu_idle_alert(ws, conn);
     }
 
     // 6. Idle-gated `/usage` probe
     if probe_usage {
         for peer_id in ws.config.peers.keys() {
-            let _ = usage::probe_peer_usage(ws, conn, peer_id, false);
+            match usage::probe_peer_usage(ws, conn, peer_id, false) {
+                Ok(Some(snap)) => {
+                    db::append_swarm_log(
+                        ws,
+                        "INFO",
+                        "usage-probe",
+                        &format!(
+                            "Probed {peer_id}: weekly={} 5h={} source={}",
+                            usage::fmt_opt_pct(snap.weekly_remaining_pct),
+                            usage::fmt_opt_pct(snap.five_hour_remaining_pct),
+                            snap.source
+                        ),
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    db::append_swarm_log(ws, "WARN", "usage-probe", &format!("Probe failed for {peer_id}: {err}"));
+                }
+            }
         }
     }
 
     // 7. Automatic bidirectional multi-account failover
     if run_failover {
-        let _ = accounts::evaluate_auto_failover(ws, conn);
+        match accounts::evaluate_auto_failover(ws, conn) {
+            Ok(events) => {
+                for ev in events {
+                    db::append_swarm_log(
+                        ws,
+                        "WARN",
+                        "failover",
+                        &format!(
+                            "Switched {} account {} -> {} ({})",
+                            ev.peer_id, ev.from_account, ev.to_account, ev.reason
+                        ),
+                    );
+                }
+            }
+            Err(err) => {
+                db::append_swarm_log(ws, "ERROR", "failover", &format!("auto-failover failed: {err}"));
+            }
+        }
     }
 }
 
@@ -218,14 +272,26 @@ fn collector_loop(
     let poll_every = Duration::from_secs(ws.config.dashboard.poll_interval_secs.max(1));
     let gpu_every = Duration::from_secs(ws.config.dashboard.gpu_poll_interval_secs.max(5));
     let usage_every = Duration::from_secs(ws.config.dashboard.usage_probe_interval_secs.max(60));
+    let gh_watch_every = Duration::from_secs(ws.config.github.watch_interval_secs.max(60));
 
     let mut last_gpu = Instant::now() - gpu_every;
     let mut last_usage = Instant::now() - usage_every + Duration::from_secs(20);
+    let mut last_gh_watch = Instant::now() - gh_watch_every;
+    let mut last_mirrored_event_id: i64 = db::open_workspace_db(&ws)
+        .ok()
+        .and_then(|c| {
+            c.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
+                .ok()
+        })
+        .unwrap_or(0);
     let mut first_pass = true;
 
     while !stop.load(Ordering::Relaxed) {
         let do_gpu = first_pass || last_gpu.elapsed() >= gpu_every;
         let do_usage = opts.enable_usage_probe && last_usage.elapsed() >= usage_every;
+        let do_gh_watch = opts.enable_gh_watch
+            && !ws.config.github.watch_repos.is_empty()
+            && (first_pass || last_gh_watch.elapsed() >= gh_watch_every);
 
         if let Ok(mut conn) = db::open_workspace_db(&ws) {
             collect_once(
@@ -236,6 +302,30 @@ fn collector_loop(
                 opts.enable_auto_failover,
                 opts.enable_watchdog,
             );
+            if do_gh_watch {
+                if let Err(err) = github::poll_watched_repos(&ws, &conn) {
+                    db::append_swarm_log(&ws, "WARN", "gh-watch", &format!("poll failed: {err}"));
+                }
+                last_gh_watch = Instant::now();
+            }
+            // Mirror newly recorded SQLite events into swarm.log for unified log tailing
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, kind, actor, summary FROM events WHERE id > ?1 ORDER BY id ASC LIMIT 100",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![last_mirrored_event_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                }) {
+                    for r in rows.flatten() {
+                        last_mirrored_event_id = r.0;
+                        db::append_swarm_log(&ws, "EVENT", &r.1, &format!("[{}] {}", r.2, r.3));
+                    }
+                }
+            }
             if do_gpu {
                 last_gpu = Instant::now();
             }
@@ -490,6 +580,7 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
     let all_subagents = usage::list_subagents(&conn, None, 80)?;
     let token_series = load_token_series(&conn, 12)?;
     let gpu_series = load_gpu_series(&conn, 120)?;
+    let host_telemetry = usage::read_external_host_telemetry(ws);
 
     let mut tier_map: BTreeMap<String, &crate::config::TierModels> = BTreeMap::new();
     for (id, p) in &ws.config.peers {
@@ -519,6 +610,7 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
         "events": events,
         "token_series": token_series,
         "gpu_series": gpu_series,
+        "host_telemetry": host_telemetry,
     });
     Ok(serde_json::to_string(&payload)?)
 }

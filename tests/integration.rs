@@ -1896,3 +1896,144 @@ fn test_design_rfc_broadcast_reroute_and_dashboard_snapshot() {
     assert_eq!(revs[0]["kind"], "design");
     assert_eq!(revs[0]["reviewer_peer"], "claude");
 }
+
+#[test]
+fn test_external_gpu_db_idle_alert_swarm_log_and_fork_worktree() {
+    use peerswarm::{db, server, usage};
+
+    let (tmp, root) = setup_temp_repo();
+
+    // 1. Create a mock gpu-powerd-webui (nvidiatempgraph) SQLite DB
+    let ext_db = tmp.path().join("gpu_monitor.db");
+    {
+        let ext = rusqlite::Connection::open(&ext_db).unwrap();
+        ext.execute_batch(
+            "CREATE TABLE samples (
+                ts INTEGER NOT NULL, host TEXT NOT NULL, gpu INTEGER NOT NULL,
+                name TEXT, temp REAL, util REAL, mem_used REAL, mem_total REAL,
+                power REAL, mem_unified INTEGER NOT NULL DEFAULT 0, power_limit REAL,
+                PRIMARY KEY (ts, host, gpu)
+            );
+            CREATE TABLE host_samples (
+                ts INTEGER NOT NULL, host TEXT NOT NULL, cpu_percent REAL,
+                ram_available REAL, ram_total REAL, PRIMARY KEY (ts, host)
+            );
+            CREATE TABLE disk_samples (
+                ts INTEGER NOT NULL, host TEXT NOT NULL, path TEXT NOT NULL,
+                available REAL, total REAL, PRIMARY KEY (ts, host, path)
+            );",
+        )
+        .unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        ext.execute(
+            "INSERT INTO samples VALUES (?1, 'local', 0, 'RTX PRO 6000', 40.0, 2.0, 1.5, 96.0, 25.0, 0, 600.0)",
+            rusqlite::params![now_ms],
+        )
+        .unwrap();
+        ext.execute(
+            "INSERT INTO samples VALUES (?1, 'oliver', 0, 'RTX PRO 6000 Max-Q', 45.0, 80.0, 40.0, 96.0, 220.0, 0, 300.0)",
+            rusqlite::params![now_ms],
+        )
+        .unwrap();
+        ext.execute(
+            "INSERT INTO host_samples VALUES (?1, 'local', 12.5, 180.0, 256.0)",
+            rusqlite::params![now_ms],
+        )
+        .unwrap();
+        ext.execute(
+            "INSERT INTO disk_samples VALUES (?1, 'local', '/', 1200.0, 7300.0)",
+            rusqlite::params![now_ms],
+        )
+        .unwrap();
+    }
+
+    // Append [telemetry] config pointing at mock external DB
+    let mut cfg = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg.push_str(&format!(
+        "\n[telemetry]\nexternal_gpu_db = {:?}\nhost_aliases = {{ local = \"raptor\", oliver = \"maxq\" }}\nalert_hosts = [\"raptor\"]\nidle_alert_mins = 20\nidle_util_threshold_pct = 10.0\nidle_alert_cooldown_mins = 60\n",
+        ext_db.display().to_string()
+    ));
+    std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Sample fleet GPUs read-only from external DB
+    let recs = usage::sample_gpus(&ws, &conn).unwrap();
+    assert_eq!(recs.len(), 2);
+    assert!(recs.iter().any(|r| r.host == "raptor" && r.mem_total_mb == 98304));
+    assert!(recs.iter().any(|r| r.host == "maxq" && (r.util_pct - 80.0).abs() < 0.1));
+
+    // Budget GPU avg should reflect alert_hosts ("raptor" = 2.0%), NOT diluted by maxq (80.0%)
+    let rep = usage::compute_budget_report(&ws, &conn).unwrap();
+    assert_eq!(rep.cluster.gpu_avg_util_pct, Some(2.0));
+
+    // Snapshot includes host_telemetry (CPU/RAM/disk) from external DB
+    let snap_raw = server::build_snapshot_json(&ws).unwrap();
+    let snap_v: serde_json::Value = serde_json::from_str(&snap_raw).unwrap();
+    let ht = snap_v["host_telemetry"].as_array().unwrap();
+    assert_eq!(ht.len(), 1);
+    assert_eq!(ht[0]["host"], "raptor");
+    assert_eq!(ht[0]["disks"][0]["path"], "/");
+
+    // Open an item, backdate gpu_idle_since to 30m ago -> idle alert mails master once & logs to swarm.log
+    pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Run ERNIE card benchmark",
+            body: "",
+            kind: "perf",
+            priority: "p1",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("codex"),
+            created_by: "agy",
+            branch: None,
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    assert!(!usage::evaluate_gpu_idle_alert(&ws, &conn).unwrap()); // seeds gpu_idle_since
+    let old_ts = (chrono::Utc::now() - chrono::Duration::minutes(35))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    db::set_meta(&conn, "gpu_idle_since", &old_ts).unwrap();
+    assert!(usage::evaluate_gpu_idle_alert(&ws, &conn).unwrap());
+    // Second call respects cooldown
+    assert!(!usage::evaluate_gpu_idle_alert(&ws, &conn).unwrap());
+    let agy_mail = mail::inbox(&conn, "agy", true, 10).unwrap();
+    assert!(agy_mail.iter().any(|m| m.subject.contains("GPU idle alert")));
+    let log_tail = db::read_swarm_log_tail(&ws, 20);
+    assert!(log_tail.iter().any(|l| l.contains("[gpu-idle]")));
+
+    // 2. External fork repo worktree inside peerswarm.state/peers/codex/tasks/
+    let fork_dir = tmp.path().join("sparkinfer-fork");
+    std::fs::create_dir_all(&fork_dir).unwrap();
+    assert!(Command::new("git").args(["init", "-b", "master"]).current_dir(&fork_dir).status().unwrap().success());
+    assert!(Command::new("git").args(["config", "user.email", "t@t"]).current_dir(&fork_dir).status().unwrap().success());
+    assert!(Command::new("git").args(["config", "user.name", "t"]).current_dir(&fork_dir).status().unwrap().success());
+    std::fs::write(fork_dir.join("kernel.py"), "x = 1\n").unwrap();
+    assert!(Command::new("git").args(["add", "."]).current_dir(&fork_dir).status().unwrap().success());
+    assert!(Command::new("git").args(["commit", "-m", "init"]).current_dir(&fork_dir).status().unwrap().success());
+
+    let wt = state::create_task_worktree_for_repo(
+        &ws,
+        &conn,
+        "codex",
+        "ernie-kernel",
+        None,
+        None,
+        None,
+        false,
+        Some(&fork_dir),
+    )
+    .unwrap();
+    assert!(Path::new(&wt.path).join("kernel.py").is_file());
+    let listed = state::list_worktrees(&ws, &conn, Some("codex")).unwrap();
+    assert!(listed.iter().any(|w| w.task_slug.as_deref() == Some("ernie-kernel")));
+    state::remove_worktree(&ws, &conn, "ernie-kernel", false).unwrap();
+    assert!(!Path::new(&wt.path).exists());
+}
