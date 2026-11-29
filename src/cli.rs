@@ -925,9 +925,12 @@ pub struct ResourceExecArgs {
     /// Maximum seconds to wait in queue (exit 75 on timeout)
     #[arg(long, default_value_t = 7200)]
     pub wait: u64,
-    /// Enforce hard wall-time bound in seconds (enables bounded backfill; exit 124 on overrun)
+    /// Enforce hard wall-time bound in seconds (enables bounded backfill unless --no-backfill; exit 124 on overrun)
     #[arg(long)]
     pub max_run: Option<u64>,
+    /// Disallow bounded backfill and do not advertise a finite release_by_epoch (used for fenced remote leases)
+    #[arg(long)]
+    pub no_backfill: bool,
     /// Seconds to wait after forwarding SIGTERM before SIGKILL (default 80s for systemd 90s)
     #[arg(long, default_value_t = 80)]
     pub stop_grace: u64,

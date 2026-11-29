@@ -164,9 +164,11 @@ pub fn collect_once(
     run_failover: bool,
     run_watchdog: bool,
 ) {
-    // 1. Reap dead resource leases & refresh local durable systemd jobs
+    // 1. Reap dead resource leases, refresh local durable jobs, and automatically reconcile any
+    //    orphaned fenced remote jobs within a strict 5s tick budget.
     let _ = resource::reap_dead_tickets(conn);
     let _ = jobs::refresh_running_jobs(ws, conn, false);
+    let _ = jobs::reconcile_fenced_remote_jobs(ws, conn, Duration::from_secs(5));
 
     // 2. Watchdog auto-recovery for unexpectedly exited peers (skips intentionally stopped peers)
     if run_watchdog {

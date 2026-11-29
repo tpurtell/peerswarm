@@ -1687,6 +1687,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             exclusive: a.exclusive,
                             wait_secs: a.wait,
                             max_run_secs: a.max_run,
+                            no_backfill: a.no_backfill,
                             stop_grace_secs: a.stop_grace,
                             is_gate: a.gate,
                             preflight: a.preflight.as_deref(),

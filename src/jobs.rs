@@ -3,11 +3,11 @@ use crate::config::{sanitize_tmux_name, Workspace};
 use crate::db::{self, log_event};
 use crate::mail;
 use crate::models::{now_iso, JobRecord};
-use crate::proc_util::{ancestor_pids, is_process_alive, signal_process_group};
+use crate::proc_util::{ancestor_pids, current_pid_and_ticks, is_process_alive, signal_process_group};
 use crate::resource;
 use crate::tmux::shell_quote;
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 const JOB_SELECT_COLS: &str = "id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command,
                 brief_path, log_path, exit_file, status, exit_code, pid, notify_master,
-                started_at, finished_at, last_checked_at, exec_mode, ticket_seq, remote_phase, cancel_requested";
+                started_at, finished_at, last_checked_at, exec_mode, ticket_seq, remote_phase,
+                cancel_requested, terminate_requested, launcher_pid, launcher_pid_start_ticks";
 
 static REMOTE_RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -112,6 +113,13 @@ enum LocalUnitState {
     Failed { code: Option<i64> },
     Inactive { code: Option<i64> },
     NotFound,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalSupervisorState {
+    Alive,
+    Ended,
     Unknown,
 }
 
@@ -315,13 +323,16 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
     let locks_json = serde_json::to_string(&canonical_locks)?;
     let started_at = now_iso();
 
-    // Insert job record with exact exec_mode, paths, and initial phase before launching.
+    let (launcher_pid, launcher_ticks) = current_pid_and_ticks();
+
+    // Insert job record with exact exec_mode, paths, launcher identity, and initial phase before launching.
     conn.execute(
         "INSERT INTO jobs
             (name, unit_name, host, peer_id, item_id, workdir, locks_json, command,
              brief_path, log_path, exit_file, status, notify_master, started_at, last_checked_at,
-             exec_mode, ticket_seq, remote_phase, cancel_requested)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', ?12, ?13, ?13, ?14, NULL, ?15, 0)",
+             exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested,
+             launcher_pid, launcher_pid_start_ticks)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', ?12, ?13, ?13, ?14, NULL, ?15, 0, 0, ?16, ?17)",
         params![
             slug,
             unit_name,
@@ -338,6 +349,8 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             started_at,
             exec_mode,
             initial_remote_phase,
+            launcher_pid,
+            launcher_ticks,
         ],
     )?;
     let job_id = conn.last_insert_rowid();
@@ -402,6 +415,11 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             if let Some(mr) = args.max_run {
                 r_args.push("--max-run".to_string());
                 r_args.push(mr.to_string());
+            }
+            if is_remote_supervised {
+                // Fenced remote leases may extend past local timeouts during network/stop recovery;
+                // never backfill ahead of older queued tickets or advertise a finite release_by_epoch.
+                r_args.push("--no-backfill".to_string());
             }
             if let Some(ref peer) = args.peer_id {
                 r_args.push("--owner".to_string());
@@ -837,9 +855,14 @@ fn mark_remote_reconciling(conn: &Connection, job_id: i64, ticket_seq: Option<i6
                 params![seq],
             );
         }
+        // Preserve `'dispatching'` until dispatch resolution is observed (`StillActive` or
+        // quiescent `ConfirmedEnded`) so repeated refreshes never bypass the quiescence double-check.
         let _ = conn.execute(
             "UPDATE jobs
-                SET remote_phase = CASE WHEN remote_phase = 'terminal' THEN 'terminal' ELSE 'reconciling' END,
+                SET remote_phase = CASE
+                        WHEN remote_phase IN ('terminal', 'dispatching') THEN remote_phase
+                        ELSE 'reconciling'
+                    END,
                     last_checked_at = ?1
               WHERE id = ?2",
             params![now, job_id],
@@ -848,39 +871,77 @@ fn mark_remote_reconciling(conn: &Connection, job_id: i64, ticket_seq: Option<i6
     }
 }
 
-/// Atomically unfence & release the coordinator ticket and mark `remote_phase = 'terminal'`.
+fn check_max_run_elapsed(conn: &Connection, ticket_seq: i64) -> bool {
+    let row: Option<(Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT max_run_secs, granted_at FROM resource_tickets WHERE seq = ?1",
+            params![ticket_seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((Some(max_secs), Some(granted_s))) = row else {
+        return false;
+    };
+    let Ok(granted_dt) = DateTime::parse_from_rfc3339(&granted_s) else {
+        return false;
+    };
+    let elapsed_ms = Utc::now()
+        .signed_duration_since(granted_dt.with_timezone(&Utc))
+        .num_milliseconds();
+    elapsed_ms >= (max_secs.saturating_mul(1000)).saturating_sub(300)
+}
+
+/// Atomically unfence & release the coordinator ticket AND publish the terminal job outcome
+/// (`status`, `exit_code`, `finished_at`, `remote_phase = 'terminal'`) in ONE `BEGIN IMMEDIATE`
+/// transaction so no concurrent refresh can ever observe `remote_phase='terminal'` with
+/// `status='running'` or infer a bogus exit code.
 /// MUST ONLY be invoked after `RemoteUnitCheck::ConfirmedEnded` (or if `ssh` failed to spawn
 /// before any remote dispatch occurred).
-fn unfence_and_mark_remote_terminal(
+fn finalize_fenced_remote_job_atomic(
+    ws: &Workspace,
     conn: &Connection,
     job_id: i64,
-    ticket_seq: i64,
-    terminal_status_and_code: Option<(&str, i64)>,
+    ticket_seq: Option<i64>,
+    status: &str,
+    exit_code: i64,
 ) -> Result<()> {
-    let tx = ImmediateTx::begin(conn)?;
-    resource::unfence_and_release_ticket_raw(conn, ticket_seq, job_id)?;
-    let now = now_iso();
-    if let Some((status, code)) = terminal_status_and_code {
-        conn.execute(
-            "UPDATE jobs
-                SET status = CASE WHEN status = 'running' THEN ?1 ELSE status END,
-                    exit_code = COALESCE(exit_code, ?2),
-                    remote_phase = 'terminal',
-                    finished_at = COALESCE(finished_at, ?3),
-                    last_checked_at = ?3
-              WHERE id = ?4",
-            params![status, code, now, job_id],
-        )?;
-    } else {
-        conn.execute(
-            "UPDATE jobs
-                SET remote_phase = 'terminal',
-                    last_checked_at = ?1
-              WHERE id = ?2",
-            params![now, job_id],
-        )?;
+    let (rec_before, transitioned) = {
+        let tx = ImmediateTx::begin(conn)?;
+        if let Some(seq) = ticket_seq {
+            resource::unfence_and_release_ticket_raw(conn, seq, job_id)?;
+        }
+        let cur = get_job(conn, job_id)?;
+        let now = now_iso();
+        let transitioned = cur.status == "running";
+        if transitioned {
+            conn.execute(
+                "UPDATE jobs
+                    SET status = ?1,
+                        exit_code = ?2,
+                        remote_phase = 'terminal',
+                        finished_at = COALESCE(finished_at, ?3),
+                        last_checked_at = ?3
+                  WHERE id = ?4",
+                params![status, exit_code, now, job_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE jobs
+                    SET remote_phase = 'terminal',
+                        exit_code = COALESCE(exit_code, ?1),
+                        last_checked_at = ?2
+                  WHERE id = ?3",
+                params![exit_code, now, job_id],
+            )?;
+        }
+        tx.commit()?;
+        (cur, transitioned)
+    };
+    if transitioned {
+        emit_job_terminal_notifications(ws, conn, &rec_before, status, exit_code)?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -888,8 +949,8 @@ fn unfence_and_mark_remote_terminal(
 /// grant) for remote durable jobs with `--locks`.
 ///
 /// Invariant: Once remote dispatch becomes possible, the coordinator allocation remains durably
-/// fenced in SQLite until the remote lifecycle is authoritatively confirmed ended (`ConfirmedEnded`),
-/// independently of local process lifetime.
+/// fenced in SQLite until both dispatch resolution and authoritative remote lifecycle termination
+/// (`ConfirmedEnded`) are established, independently of local process lifetime.
 pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i32> {
     if args.command.is_empty() {
         bail!("remote job command cannot be empty");
@@ -968,7 +1029,14 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
         Ok(c) => c,
         Err(err) => {
             // Local `ssh` binary failed to spawn: zero remote dispatch occurred -> safe to unfence & fail.
-            let _ = unfence_and_mark_remote_terminal(&conn, args.job_id, ticket_seq, Some(("failed", 1)));
+            let _ = finalize_fenced_remote_job_atomic(
+                ws,
+                &conn,
+                args.job_id,
+                Some(ticket_seq),
+                "failed",
+                1,
+            );
             return Err(err).with_context(|| format!("failed spawning ssh for {}", args.host));
         }
     };
@@ -982,6 +1050,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
         let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
             return handle_remote_signal_stop(
+                ws,
                 &conn,
                 args.job_id,
                 ticket_seq,
@@ -1010,6 +1079,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
             let post_sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
             if post_sig != 0 {
                 return handle_remote_signal_stop(
+                    ws,
                     &conn,
                     args.job_id,
                     ticket_seq,
@@ -1036,6 +1106,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                         }
                     };
                     return handle_remote_signal_stop(
+                        ws,
                         &conn,
                         args.job_id,
                         ticket_seq,
@@ -1054,6 +1125,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                         args.host
                     );
                     return resolve_remote_after_ssh_exit(
+                        ws,
                         &conn,
                         args.job_id,
                         ticket_seq,
@@ -1067,6 +1139,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                 Some(code) => {
                     // Always require an authoritative ConfirmedEnded observation before unfencing!
                     return resolve_remote_after_ssh_exit(
+                        ws,
                         &conn,
                         args.job_id,
                         ticket_seq,
@@ -1084,8 +1157,20 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     }
 }
 
+fn persist_terminate_intent(conn: &Connection, job_id: i64) {
+    let _ = conn.execute(
+        "UPDATE jobs
+            SET terminate_requested = 1,
+                remote_phase = CASE WHEN remote_phase = 'terminal' THEN 'terminal' ELSE 'stopping' END,
+                last_checked_at = ?1
+          WHERE id = ?2",
+        params![now_iso(), job_id],
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_remote_signal_stop(
+    ws: &Workspace,
     conn: &Connection,
     job_id: i64,
     ticket_seq: i64,
@@ -1096,12 +1181,11 @@ fn handle_remote_signal_stop(
     stop_grace: Duration,
 ) -> Result<i32> {
     eprintln!(
-        "[peerswarm-remote] received signal {sig}; resolving launch ssh and stopping remote unit {unit_name} on {host} before unfencing ticket #{ticket_seq}"
+        "[peerswarm-remote] received signal {sig}; persisting termination intent, resolving launch ssh, and stopping remote unit {unit_name} on {host} before unfencing ticket #{ticket_seq}"
     );
-    let _ = conn.execute(
-        "UPDATE jobs SET remote_phase = 'stopping', last_checked_at = ?1 WHERE id = ?2 AND remote_phase != 'terminal'",
-        params![now_iso(), job_id],
-    );
+    // Persist timeout/signal termination intent durably BEFORE cleanup so supervisor loss never
+    // leaves a timed-out remote workload running past its limit during later reconciliation.
+    persist_terminate_intent(conn, job_id);
 
     // Close launch-vs-stop race: terminate and reap the in-flight launch SSH child BEFORE
     // issuing remote stop / accepting a terminal absence observation!
@@ -1109,10 +1193,10 @@ fn handle_remote_signal_stop(
         terminate_child_pgid(child, pgid, Duration::from_secs(3));
     }
 
-    match stop_and_verify_remote_unit(host, unit_name, stop_grace) {
+    match stop_and_verify_remote_unit_quiescent(host, unit_name, stop_grace, true) {
         RemoteUnitCheck::ConfirmedEnded { active_state } => {
             eprintln!(
-                "[peerswarm-remote] confirmed remote unit {unit_name} on {host} ended ({active_state}); unfencing ticket #{ticket_seq}"
+                "[peerswarm-remote] confirmed remote unit {unit_name} on {host} ended ({active_state}); atomically finalizing and unfencing ticket #{ticket_seq}"
             );
             let cancel_req: bool = conn
                 .query_row(
@@ -1122,8 +1206,14 @@ fn handle_remote_signal_stop(
                 )
                 .map(|v| v != 0)
                 .unwrap_or(false);
-            let term = cancel_req.then_some(("stopped", (128 + sig) as i64));
-            unfence_and_mark_remote_terminal(conn, job_id, ticket_seq, term)?;
+            let (status, exit_code) = if cancel_req {
+                ("stopped", (128 + sig) as i64)
+            } else if check_max_run_elapsed(conn, ticket_seq) {
+                ("failed", resource::EXIT_MAX_RUN_OVERRAN as i64)
+            } else {
+                ("failed", (128 + sig) as i64)
+            };
+            finalize_fenced_remote_job_atomic(ws, conn, job_id, Some(ticket_seq), status, exit_code)?;
             Ok(128 + sig)
         }
         other => {
@@ -1138,6 +1228,7 @@ fn handle_remote_signal_stop(
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_remote_after_ssh_exit(
+    ws: &Workspace,
     conn: &Connection,
     job_id: i64,
     ticket_seq: i64,
@@ -1156,23 +1247,38 @@ fn resolve_remote_after_ssh_exit(
                 None => read_remote_exit_code(host, remote_exit, Instant::now() + Duration::from_secs(8))
                     .unwrap_or(if active_state == "failed" { 1 } else { 255 }),
             };
-            unfence_and_mark_remote_terminal(conn, job_id, ticket_seq, None)?;
+            let cancel_req: bool = conn
+                .query_row(
+                    "SELECT cancel_requested FROM jobs WHERE id = ?1",
+                    params![job_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            let status = if cancel_req {
+                "stopped"
+            } else if final_code == 0 {
+                "succeeded"
+            } else {
+                "failed"
+            };
+            finalize_fenced_remote_job_atomic(
+                ws,
+                conn,
+                job_id,
+                Some(ticket_seq),
+                status,
+                final_code as i64,
+            )?;
             Ok(final_code)
         }
         RemoteUnitCheck::StillActive { .. } => {
             // Remote unit is still running despite SSH exiting! Keep holding & polling until ended.
             let (check, exit_opt) =
-                wait_remote_unit_until_ended(host, unit_name, remote_exit, stop_grace);
+                wait_remote_unit_until_ended(conn, job_id, host, unit_name, remote_exit, stop_grace);
             match check {
                 RemoteUnitCheck::ConfirmedEnded { active_state } => {
                     let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
-                    let final_code = if sig != 0 {
-                        128 + sig
-                    } else {
-                        exit_opt
-                            .or(observed_ssh_code)
-                            .unwrap_or(if active_state == "failed" { 1 } else { 255 })
-                    };
                     let cancel_req: bool = conn
                         .query_row(
                             "SELECT cancel_requested FROM jobs WHERE id = ?1",
@@ -1181,8 +1287,35 @@ fn resolve_remote_after_ssh_exit(
                         )
                         .map(|v| v != 0)
                         .unwrap_or(false);
-                    let term = (sig != 0 && cancel_req).then_some(("stopped", final_code as i64));
-                    unfence_and_mark_remote_terminal(conn, job_id, ticket_seq, term)?;
+                    let (status, final_code) = if sig != 0 {
+                        if cancel_req {
+                            ("stopped", 128 + sig)
+                        } else if check_max_run_elapsed(conn, ticket_seq) {
+                            ("failed", resource::EXIT_MAX_RUN_OVERRAN)
+                        } else {
+                            ("failed", 128 + sig)
+                        }
+                    } else {
+                        let c = exit_opt
+                            .or(observed_ssh_code)
+                            .unwrap_or(if active_state == "failed" { 1 } else { 255 });
+                        let st = if cancel_req {
+                            "stopped"
+                        } else if c == 0 {
+                            "succeeded"
+                        } else {
+                            "failed"
+                        };
+                        (st, c)
+                    };
+                    finalize_fenced_remote_job_atomic(
+                        ws,
+                        conn,
+                        job_id,
+                        Some(ticket_seq),
+                        status,
+                        final_code as i64,
+                    )?;
                     Ok(final_code)
                 }
                 other => {
@@ -1197,16 +1330,51 @@ fn resolve_remote_after_ssh_exit(
         RemoteUnitCheck::Unknown { reason } => {
             if observed_ssh_code.is_none() {
                 // Initial disconnect probe failed -> retry boundedly in case of brief transient blip
-                let (check, exit_opt) =
-                    wait_remote_unit_until_ended(host, unit_name, remote_exit, stop_grace);
+                let (check, exit_opt) = wait_remote_unit_until_ended(
+                    conn,
+                    job_id,
+                    host,
+                    unit_name,
+                    remote_exit,
+                    stop_grace,
+                );
                 if let RemoteUnitCheck::ConfirmedEnded { active_state } = check {
                     let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
-                    let final_code = if sig != 0 {
-                        128 + sig
+                    let cancel_req: bool = conn
+                        .query_row(
+                            "SELECT cancel_requested FROM jobs WHERE id = ?1",
+                            params![job_id],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .map(|v| v != 0)
+                        .unwrap_or(false);
+                    let (status, final_code) = if sig != 0 {
+                        if cancel_req {
+                            ("stopped", 128 + sig)
+                        } else if check_max_run_elapsed(conn, ticket_seq) {
+                            ("failed", resource::EXIT_MAX_RUN_OVERRAN)
+                        } else {
+                            ("failed", 128 + sig)
+                        }
                     } else {
-                        exit_opt.unwrap_or(if active_state == "failed" { 1 } else { 255 })
+                        let c = exit_opt.unwrap_or(if active_state == "failed" { 1 } else { 255 });
+                        let st = if cancel_req {
+                            "stopped"
+                        } else if c == 0 {
+                            "succeeded"
+                        } else {
+                            "failed"
+                        };
+                        (st, c)
                     };
-                    unfence_and_mark_remote_terminal(conn, job_id, ticket_seq, None)?;
+                    finalize_fenced_remote_job_atomic(
+                        ws,
+                        conn,
+                        job_id,
+                        Some(ticket_seq),
+                        status,
+                        final_code as i64,
+                    )?;
                     return Ok(final_code);
                 }
             }
@@ -1387,12 +1555,32 @@ fn configured_remote_stop_grace_secs() -> u64 {
         .unwrap_or(70)
 }
 
+fn configured_dispatch_quiescence_ms() -> u64 {
+    std::env::var("PEERSWARM_DISPATCH_QUIESCENCE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(500)
+}
+
 /// Issue `systemctl --user stop <unit_name>` on `<host>` (without suppressing errors) and verify
 /// via authoritative `systemctl --user show` that the remote unit has ended.
 pub fn stop_and_verify_remote_unit(
     host: &str,
     unit_name: &str,
     timeout: Duration,
+) -> RemoteUnitCheck {
+    stop_and_verify_remote_unit_quiescent(host, unit_name, timeout, false)
+}
+
+/// Issue `systemctl --user stop -- <unit_name>` and verify `ConfirmedEnded`.
+/// When `double_check_quiescence` is true (used whenever remote launch may have been in flight),
+/// requires a second authoritative `ConfirmedEnded` observation after a quiescence settle delay
+/// so a late-arriving `sshd` launch cannot race past a single premature `not-found` observation.
+fn stop_and_verify_remote_unit_quiescent(
+    host: &str,
+    unit_name: &str,
+    timeout: Duration,
+    double_check_quiescence: bool,
 ) -> RemoteUnitCheck {
     let deadline = Instant::now() + timeout;
     let stop_cmd = format!("systemctl --user stop -- {}", shell_quote(unit_name));
@@ -1413,11 +1601,43 @@ pub fn stop_and_verify_remote_unit(
             .unwrap_or_else(|| "verification deadline expired".to_string()),
     };
     let mut consecutive_unknown = 0usize;
+    let quiescence_dur = Duration::from_millis(configured_dispatch_quiescence_ms());
 
     while Instant::now() < deadline {
         let check = query_remote_unit_authoritative(host, unit_name, deadline);
         match &check {
-            RemoteUnitCheck::ConfirmedEnded { .. } => return check,
+            RemoteUnitCheck::ConfirmedEnded { .. } => {
+                if !double_check_quiescence {
+                    return check;
+                }
+                // Quiescence double-check: wait settle window and confirm unit did not start late
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !quiescence_dur.is_zero() {
+                    if remaining <= quiescence_dur {
+                        return RemoteUnitCheck::Unknown {
+                            reason: "insufficient remaining budget for dispatch quiescence re-verification".to_string(),
+                        };
+                    }
+                    thread::sleep(quiescence_dur);
+                }
+                let recheck = query_remote_unit_authoritative(host, unit_name, deadline);
+                match &recheck {
+                    RemoteUnitCheck::ConfirmedEnded { .. } => return recheck,
+                    RemoteUnitCheck::StillActive { .. } => {
+                        // A late in-flight launch started the unit; stop it and continue verifying!
+                        consecutive_unknown = 0;
+                        let _ = run_ssh_bounded(host, &stop_cmd, deadline);
+                        last_check = recheck;
+                    }
+                    RemoteUnitCheck::Unknown { .. } => {
+                        consecutive_unknown += 1;
+                        last_check = recheck;
+                        if consecutive_unknown >= 4 {
+                            return last_check;
+                        }
+                    }
+                }
+            }
             RemoteUnitCheck::StillActive { active_state } => {
                 consecutive_unknown = 0;
                 if matches!(active_state.as_str(), "active" | "activating") {
@@ -1445,6 +1665,8 @@ pub fn stop_and_verify_remote_unit(
 /// Poll remote unit state until authoritatively confirmed ended, honoring local signals cleanly.
 /// If host remains unreachable after bounded probes, returns `Unknown` (caller MUST keep ticket fenced!).
 fn wait_remote_unit_until_ended(
+    conn: &Connection,
+    job_id: i64,
     host: &str,
     unit_name: &str,
     remote_exit: &str,
@@ -1455,7 +1677,8 @@ fn wait_remote_unit_until_ended(
     loop {
         let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
-            let check = stop_and_verify_remote_unit(host, unit_name, stop_grace);
+            persist_terminate_intent(conn, job_id);
+            let check = stop_and_verify_remote_unit_quiescent(host, unit_name, stop_grace, true);
             return (check, None);
         }
 
@@ -1480,7 +1703,8 @@ fn wait_remote_unit_until_ended(
         for _ in 0..5 {
             let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
             if sig != 0 {
-                let check = stop_and_verify_remote_unit(host, unit_name, stop_grace);
+                persist_terminate_intent(conn, job_id);
+                let check = stop_and_verify_remote_unit_quiescent(host, unit_name, stop_grace, true);
                 return (check, None);
             }
             thread::sleep(Duration::from_millis(100));
@@ -1710,6 +1934,8 @@ pub fn mark_job_finished(
 }
 
 /// Reconcile a fenced `remote_supervised` job against its remote host.
+/// Precondition: local supervisor MUST be authoritatively confirmed `LocalSupervisorState::Ended`
+/// (re-verified defensively here so no caller can ever release a fence while dispatch is live).
 /// Returns `Ok(true)` if the job transitioned to a terminal state (unfenced & released),
 /// `Ok(false)` if remote termination could not be confirmed (remains fenced & non-terminal).
 fn reconcile_fenced_remote_job(
@@ -1718,12 +1944,49 @@ fn reconcile_fenced_remote_job(
     job: &JobRecord,
     deadline: Instant,
 ) -> Result<bool> {
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    // Defensive quiescence precondition: NEVER probe/release a fence while local supervisor is
+    // alive or its state is unknown!
+    if check_local_supervisor_state(job, Some(deadline)) != LocalSupervisorState::Ended {
+        return Ok(false);
+    }
+
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Ok(false);
     }
-    let check = if job.cancel_requested {
-        stop_and_verify_remote_unit(&job.host, &job.unit_name, remaining)
+
+    let needs_stop = job.cancel_requested || job.terminate_requested;
+    let was_dispatching = job.remote_phase.as_deref() == Some("dispatching");
+
+    let check = if needs_stop {
+        stop_and_verify_remote_unit_quiescent(&job.host, &job.unit_name, remaining, true)
+    } else if was_dispatching {
+        // Supervisor died during `dispatching` before SSH confirmed launch resolution:
+        // verify quiescence across a settle window so an in-flight `sshd` handshake cannot start
+        // the unit after a single premature `not-found` observation!
+        let first = query_remote_unit_authoritative(&job.host, &job.unit_name, deadline);
+        match first {
+            RemoteUnitCheck::ConfirmedEnded { .. } => {
+                let quiescence_dur = Duration::from_millis(configured_dispatch_quiescence_ms());
+                let rem2 = deadline.saturating_duration_since(Instant::now());
+                if !quiescence_dur.is_zero() {
+                    if rem2 <= quiescence_dur {
+                        RemoteUnitCheck::Unknown {
+                            reason: "insufficient remaining budget for dispatching quiescence check".to_string(),
+                        }
+                    } else {
+                        thread::sleep(quiescence_dur);
+                        query_remote_unit_authoritative(&job.host, &job.unit_name, deadline)
+                    }
+                } else {
+                    query_remote_unit_authoritative(&job.host, &job.unit_name, deadline)
+                }
+            }
+            other => other,
+        }
     } else {
         query_remote_unit_authoritative(&job.host, &job.unit_name, deadline)
     };
@@ -1732,13 +1995,22 @@ fn reconcile_fenced_remote_job(
         RemoteUnitCheck::ConfirmedEnded { active_state } => {
             let unit_base = job.unit_name.trim_end_matches(".service");
             let remote_exit = format!("/tmp/{unit_base}.exit");
-            let remote_code = read_remote_exit_code(
-                &job.host,
-                &remote_exit,
-                Instant::now() + Duration::from_secs(5).min(deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(1))),
-            );
+            // Strict overall deadline: never extend past `deadline`!
+            let exit_dl = deadline.min(Instant::now() + Duration::from_secs(5));
+            let remote_code = read_remote_exit_code(&job.host, &remote_exit, exit_dl);
             let (status, exit_code): (&str, i64) = if job.cancel_requested {
                 ("stopped", remote_code.unwrap_or(143) as i64)
+            } else if job.terminate_requested {
+                let code = if job
+                    .ticket_seq
+                    .map(|seq| check_max_run_elapsed(conn, seq))
+                    .unwrap_or(false)
+                {
+                    resource::EXIT_MAX_RUN_OVERRAN as i64
+                } else {
+                    remote_code.unwrap_or(143) as i64
+                };
+                ("failed", code)
             } else if let Some(code) = remote_code {
                 (if code == 0 { "succeeded" } else { "failed" }, code as i64)
             } else {
@@ -1746,60 +2018,114 @@ fn reconcile_fenced_remote_job(
                 ("failed", if active_state == "failed" { 1 } else { 137 })
             };
 
-            let tx = ImmediateTx::begin(conn)?;
-            let cur = get_job(conn, job.id)?;
-            if let Some(seq) = cur.ticket_seq {
-                resource::unfence_and_release_ticket_raw(conn, seq, cur.id)?;
-            }
-            let now = now_iso();
-            let transitioned = cur.status == "running";
-            if transitioned {
-                conn.execute(
-                    "UPDATE jobs
-                        SET status = ?1,
-                            exit_code = ?2,
-                            remote_phase = 'terminal',
-                            finished_at = COALESCE(finished_at, ?3),
-                            last_checked_at = ?3
-                      WHERE id = ?4",
-                    params![status, exit_code, now, cur.id],
-                )?;
-            } else {
-                conn.execute(
-                    "UPDATE jobs SET remote_phase = 'terminal', last_checked_at = ?1 WHERE id = ?2",
-                    params![now, cur.id],
-                )?;
-            }
-            tx.commit()?;
-
-            if transitioned {
-                emit_job_terminal_notifications(ws, conn, &cur, status, exit_code)?;
-            }
+            finalize_fenced_remote_job_atomic(
+                ws,
+                conn,
+                job.id,
+                job.ticket_seq,
+                status,
+                exit_code,
+            )?;
             Ok(true)
         }
-        RemoteUnitCheck::StillActive { .. } | RemoteUnitCheck::Unknown { .. } => {
+        RemoteUnitCheck::StillActive { .. } => {
+            // Remote unit is confirmed running (dispatch succeeded); safe to move to `reconciling`.
+            if let Ok(tx) = ImmediateTx::begin(conn) {
+                if let Some(seq) = job.ticket_seq {
+                    let _ = conn.execute(
+                        "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
+                        params![seq],
+                    );
+                }
+                let _ = conn.execute(
+                    "UPDATE jobs
+                        SET remote_phase = CASE WHEN remote_phase = 'terminal' THEN 'terminal' ELSE 'reconciling' END,
+                            last_checked_at = ?1
+                      WHERE id = ?2",
+                    params![now_iso(), job.id],
+                );
+                let _ = tx.commit();
+            }
+            Ok(false)
+        }
+        RemoteUnitCheck::Unknown { .. } => {
             mark_remote_reconciling(conn, job.id, job.ticket_seq);
             Ok(false)
         }
     }
 }
 
-fn is_local_supervisor_alive(job: &JobRecord) -> Option<bool> {
+/// Automatically reconcile orphaned/reconciling fenced `remote_supervised` jobs whose local
+/// supervisor has authoritatively ended, strictly bounded by `budget` for periodic collectors.
+pub fn reconcile_fenced_remote_jobs(
+    ws: &Workspace,
+    conn: &Connection,
+    budget: Duration,
+) -> Result<usize> {
+    let deadline = Instant::now() + budget;
+    let running = list_jobs_raw(conn, false, None, None)?;
+    let mut reconciled = 0usize;
+    for job in running {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if effective_exec_mode(&job) != "remote_supervised" {
+            continue;
+        }
+        if !matches!(
+            job.remote_phase.as_deref(),
+            Some("dispatching") | Some("running") | Some("stopping") | Some("reconciling")
+        ) {
+            continue;
+        }
+        if check_local_supervisor_state(&job, Some(deadline)) != LocalSupervisorState::Ended {
+            continue;
+        }
+        mark_remote_reconciling(conn, job.id, job.ticket_seq);
+        let refreshed = get_job(conn, job.id)?;
+        if refreshed.status != "running" {
+            continue;
+        }
+        if reconcile_fenced_remote_job(ws, conn, &refreshed, deadline)? {
+            reconciled += 1;
+        }
+    }
+    Ok(reconciled)
+}
+
+fn check_local_supervisor_state(
+    job: &JobRecord,
+    deadline: Option<Instant>,
+) -> LocalSupervisorState {
     if systemd_user_available() {
-        match query_local_systemd_state(&job.unit_name) {
-            LocalUnitState::Active { .. } => Some(true),
-            LocalUnitState::Failed { .. } | LocalUnitState::Inactive { .. } | LocalUnitState::NotFound => Some(false),
-            LocalUnitState::Unknown => None,
+        match query_local_systemd_state(&job.unit_name, deadline) {
+            LocalUnitState::Active { .. } => LocalSupervisorState::Alive,
+            LocalUnitState::Failed { .. }
+            | LocalUnitState::Inactive { .. }
+            | LocalUnitState::NotFound => {
+                if let Some(pid) = job.pid {
+                    if is_process_alive(pid, 0) {
+                        return LocalSupervisorState::Alive;
+                    }
+                }
+                LocalSupervisorState::Ended
+            }
+            LocalUnitState::Unknown => LocalSupervisorState::Unknown,
         }
     } else if let Some(pid) = job.pid {
-        Some(is_process_alive(pid, 0))
+        if is_process_alive(pid, 0) {
+            LocalSupervisorState::Alive
+        } else {
+            LocalSupervisorState::Ended
+        }
     } else {
-        None
+        LocalSupervisorState::Unknown
     }
 }
 
-/// Refresh a single durable job's live status, respecting an optional overall deadline for remote
-/// SSH probes. Returns `Ok(true)` if the job transitioned to a terminal state.
+/// Refresh a single durable job's live status, respecting an optional overall deadline for both
+/// local systemd queries and remote SSH probes. Returns `Ok(true)` if the job transitioned to a
+/// terminal state.
 pub fn refresh_single_job(
     ws: &Workspace,
     conn: &Connection,
@@ -1807,6 +2133,11 @@ pub fn refresh_single_job(
     probe_remotes: bool,
     deadline: Option<Instant>,
 ) -> Result<bool> {
+    if let Some(dl) = deadline {
+        if Instant::now() >= dl {
+            return Ok(false);
+        }
+    }
     let job = get_job(conn, job_id)?;
     if job.status != "running" {
         return Ok(false);
@@ -1825,7 +2156,7 @@ pub fn refresh_single_job(
             }
             // 2. Check systemd user unit state (authoritative — never treat query failure as exit 0)
             if systemd_user_available() {
-                match query_local_systemd_state(&job.unit_name) {
+                match query_local_systemd_state(&job.unit_name, deadline) {
                     LocalUnitState::Active { pid } => {
                         let _ = conn.execute(
                             "UPDATE jobs SET pid = COALESCE(?1, pid), last_checked_at = ?2 WHERE id = ?3",
@@ -1854,6 +2185,13 @@ pub fn refresh_single_job(
                             let _ = mark_job_finished(ws, conn, job.id, 0);
                             return Ok(true);
                         }
+                        // Recover from launcher crash before `systemd-run` recorded PID
+                        if let Some(lpid) = job.launcher_pid {
+                            if !is_process_alive(lpid, job.launcher_pid_start_ticks.unwrap_or(0)) {
+                                let _ = mark_job_finished(ws, conn, job.id, 1);
+                                return Ok(true);
+                            }
+                        }
                     }
                     LocalUnitState::Unknown => {
                         // Query error -> do NOT infer completion!
@@ -1872,24 +2210,51 @@ pub fn refresh_single_job(
                     let _ = mark_job_finished(ws, conn, job.id, 0);
                     return Ok(true);
                 }
+            } else if let Some(lpid) = job.launcher_pid {
+                if !is_process_alive(lpid, job.launcher_pid_start_ticks.unwrap_or(0)) {
+                    let _ = mark_job_finished(ws, conn, job.id, 1);
+                    return Ok(true);
+                }
             }
             Ok(false)
         }
         "remote_supervised" => {
             match job.remote_phase.as_deref() {
                 Some("starting") => {
-                    // Still inside `run_job` launch window — never reap prematurely!
+                    // Recover deterministically if the launching CLI process crashed before advancing
+                    // `starting` -> `queued`. While launcher is alive, never reap prematurely.
+                    if let Some(lpid) = job.launcher_pid {
+                        if !is_process_alive(lpid, job.launcher_pid_start_ticks.unwrap_or(0)) {
+                            match check_local_supervisor_state(&job, deadline) {
+                                LocalSupervisorState::Alive => {
+                                    let _ = conn.execute(
+                                        "UPDATE jobs SET remote_phase = 'queued', last_checked_at = ?1 WHERE id = ?2 AND remote_phase = 'starting'",
+                                        params![now, job.id],
+                                    );
+                                }
+                                LocalSupervisorState::Ended => {
+                                    let after = mark_job_finished(ws, conn, job.id, 1)?;
+                                    return Ok(after.status != "running");
+                                }
+                                LocalSupervisorState::Unknown => {}
+                            }
+                        }
+                    }
                     Ok(false)
                 }
                 Some("terminal") => {
-                    // Remote end already confirmed & unfenced; read exit code and finalize
-                    let code = resolve_local_exit_path(ws, &job)
-                        .and_then(|p| std::fs::read_to_string(p).ok())
-                        .and_then(|raw| raw.trim().parse::<i64>().ok())
-                        .or(job.exit_code)
-                        .unwrap_or(if job.cancel_requested { 143 } else { 1 });
-                    let _ = mark_job_finished(ws, conn, job.id, code);
-                    Ok(true)
+                    // Remote end already confirmed & unfenced (atomic publication normally already
+                    // set `status != 'running'`). Only fallback if an older/interrupted row had
+                    // `remote_phase='terminal'` with `status='running'`.
+                    if let Some(code) = job.exit_code.or_else(|| {
+                        resolve_local_exit_path(ws, &job)
+                            .and_then(|p| std::fs::read_to_string(p).ok())
+                            .and_then(|raw| raw.trim().parse::<i64>().ok())
+                    }) {
+                        let _ = mark_job_finished(ws, conn, job.id, code);
+                        return Ok(true);
+                    }
+                    Ok(false)
                 }
                 Some("queued") => {
                     // Remote dispatch has NOT occurred yet. Check local exit file first.
@@ -1901,15 +2266,15 @@ pub fn refresh_single_job(
                             }
                         }
                     }
-                    match is_local_supervisor_alive(&job) {
-                        Some(true) | None => {
+                    match check_local_supervisor_state(&job, deadline) {
+                        LocalSupervisorState::Alive | LocalSupervisorState::Unknown => {
                             let _ = conn.execute(
                                 "UPDATE jobs SET last_checked_at = ?1 WHERE id = ?2",
                                 params![now, job.id],
                             );
                             Ok(false)
                         }
-                        Some(false) => {
+                        LocalSupervisorState::Ended => {
                             // Supervisor died while still queued; re-read inside tx to avoid racing dispatch.
                             let code = resolve_local_exit_path(ws, &job)
                                 .and_then(|p| std::fs::read_to_string(p).ok())
@@ -1923,33 +2288,36 @@ pub fn refresh_single_job(
                 _ => {
                     // Phase is `dispatching` | `running` | `stopping` | `reconciling`:
                     // Remote dispatch has occurred and ticket is durably fenced!
-                    let alive = is_local_supervisor_alive(&job);
-                    if alive == Some(true)
-                        && matches!(
-                            job.remote_phase.as_deref(),
-                            Some("dispatching") | Some("running")
-                        )
-                    {
-                        let _ = conn.execute(
-                            "UPDATE jobs SET last_checked_at = ?1 WHERE id = ?2",
-                            params![now, job.id],
-                        );
-                        return Ok(false);
-                    }
-                    // Supervisor is gone (or job is already `reconciling`/`stopping`):
-                    // NEVER infer success from dead local supervisor!
-                    if alive == Some(false) {
-                        mark_remote_reconciling(conn, job.id, job.ticket_seq);
-                    }
-                    if probe_remotes {
-                        let dl = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(12));
-                        let refreshed = get_job(conn, job.id)?;
-                        if refreshed.status != "running" {
-                            return Ok(false);
+                    // NEVER reconcile while local supervisor is Alive or Unknown!
+                    match check_local_supervisor_state(&job, deadline) {
+                        LocalSupervisorState::Alive => {
+                            let _ = conn.execute(
+                                "UPDATE jobs SET last_checked_at = ?1 WHERE id = ?2",
+                                params![now, job.id],
+                            );
+                            Ok(false)
                         }
-                        return reconcile_fenced_remote_job(ws, conn, &refreshed, dl);
+                        LocalSupervisorState::Unknown => {
+                            // Cannot verify local supervisor has ended -> keep fence held!
+                            Ok(false)
+                        }
+                        LocalSupervisorState::Ended => {
+                            // Authoritatively confirmed local supervisor ended: mark reconciling
+                            // (never infer success from dead supervisor!), and probe remote only
+                            // when `probe_remotes` is true.
+                            mark_remote_reconciling(conn, job.id, job.ticket_seq);
+                            if probe_remotes {
+                                let dl = deadline
+                                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(12));
+                                let refreshed = get_job(conn, job.id)?;
+                                if refreshed.status != "running" {
+                                    return Ok(false);
+                                }
+                                return reconcile_fenced_remote_job(ws, conn, &refreshed, dl);
+                            }
+                            Ok(false)
+                        }
                     }
-                    Ok(false)
                 }
             }
         }
@@ -1962,13 +2330,10 @@ pub fn refresh_single_job(
             match query_remote_unit_authoritative(&job.host, &job.unit_name, dl) {
                 RemoteUnitCheck::ConfirmedEnded { active_state } => {
                     let remote_exit = job.exit_file.split_once(':').map(|(_, p)| p).unwrap_or("");
-                    let code = read_remote_exit_code(
-                        &job.host,
-                        remote_exit,
-                        Instant::now() + Duration::from_secs(5).min(dl.saturating_duration_since(Instant::now()).max(Duration::from_secs(1))),
-                    )
-                    .map(|c| c as i64)
-                    .unwrap_or(if active_state == "failed" { 1 } else { 0 });
+                    let exit_dl = dl.min(Instant::now() + Duration::from_secs(5));
+                    let code = read_remote_exit_code(&job.host, remote_exit, exit_dl)
+                        .map(|c| c as i64)
+                        .unwrap_or(if active_state == "failed" { 1 } else { 0 });
                     let _ = mark_job_finished(ws, conn, job.id, code);
                     Ok(true)
                 }
@@ -2119,18 +2484,68 @@ pub fn read_job_logs(ws: &Workspace, conn: &Connection, target: &str, lines: usi
     }
 }
 
-fn stop_local_supervisor_unit(job: &JobRecord) -> Result<()> {
+fn run_local_cmd_bounded(
+    program: &str,
+    args: &[&str],
+    deadline: Option<Instant>,
+) -> Option<std::process::Output> {
+    if let Some(dl) = deadline {
+        if Instant::now() >= dl {
+            return None;
+        }
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
+    let pgid = child.id() as i32;
+    let Some(dl) = deadline else {
+        return child.wait_with_output().ok();
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= dl {
+            signal_process_group(pgid, libc::SIGTERM);
+            thread::sleep(Duration::from_millis(50));
+            signal_process_group(pgid, libc::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn stop_local_supervisor_unit(job: &JobRecord, deadline: Instant) -> Result<()> {
     if systemd_user_available() {
-        let out = Command::new("systemctl")
-            .args(["--user", "stop", &job.unit_name])
-            .output()
-            .context("failed invoking systemctl --user stop")?;
+        let Some(out) = run_local_cmd_bounded(
+            "systemctl",
+            &["--user", "stop", &job.unit_name],
+            Some(deadline),
+        ) else {
+            bail!(
+                "systemctl --user stop {} timed out or failed to spawn",
+                job.unit_name
+            );
+        };
         if !out.status.success() {
-            // Check whether unit is actually still active vs already collected/not-found
-            match query_local_systemd_state(&job.unit_name) {
+            // Check whether unit is actually already ended vs failed to stop
+            match query_local_systemd_state(&job.unit_name, Some(deadline)) {
                 LocalUnitState::NotFound
                 | LocalUnitState::Inactive { .. }
-                | LocalUnitState::Failed { .. } => return Ok(()),
+                | LocalUnitState::Failed { .. } => {}
                 _ => {
                     bail!(
                         "systemctl --user stop {} failed: {}",
@@ -2140,19 +2555,26 @@ fn stop_local_supervisor_unit(job: &JobRecord) -> Result<()> {
                 }
             }
         }
+        // Verify local supervisor is authoritatively Ended (quiescent) before returning!
+        let verify_dl = deadline.max(Instant::now() + Duration::from_secs(2));
+        if check_local_supervisor_state(job, Some(verify_dl)) != LocalSupervisorState::Ended {
+            bail!(
+                "local supervisor {} did not reach confirmed Ended state",
+                job.unit_name
+            );
+        }
         Ok(())
     } else if let Some(pid) = job.pid {
         signal_process_group(pid as i32, libc::SIGTERM);
         unsafe {
             libc::kill(pid as i32, libc::SIGTERM);
         }
-        let deadline = Instant::now() + Duration::from_secs(90);
         while Instant::now() < deadline && is_process_alive(pid, 0) {
             thread::sleep(Duration::from_millis(100));
         }
         if is_process_alive(pid, 0) {
             bail!(
-                "local supervisor PID {pid} for {} did not exit within 90s",
+                "local supervisor PID {pid} for {} did not exit before deadline",
                 job.unit_name
             );
         }
@@ -2171,8 +2593,9 @@ enum StopPlan {
 
 /// Gracefully stop a durable job via `systemctl --user stop` (honoring 90s teardown grace; never `kill -9`).
 /// Idempotent: preserves historical terminal statuses (`succeeded`, `failed`, `stopped`).
-/// For fenced remote jobs, propagates an error and keeps the lease fenced if remote termination
-/// cannot be authoritatively confirmed.
+/// For fenced remote jobs, verifies BOTH local supervisor termination (dispatch quiescence) AND
+/// authoritative remote termination before allowing lease release; propagates an error and keeps
+/// the lease fenced if either cannot be confirmed.
 pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRecord> {
     let plan = {
         let tx = ImmediateTx::begin(conn)?;
@@ -2192,6 +2615,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                     conn.execute(
                         "UPDATE jobs
                             SET cancel_requested = 1,
+                                terminate_requested = 1,
                                 remote_phase = 'terminal',
                                 status = 'stopped',
                                 finished_at = COALESCE(finished_at, ?1),
@@ -2201,10 +2625,12 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                     )?;
                     StopPlan::StopQueuedRemote { job }
                 } else {
-                    // Remote dispatch already happened -> keep status='running' until remote stop is confirmed!
+                    // Remote dispatch already happened -> keep status='running' until BOTH local
+                    // supervisor quiescence AND remote stop are authoritatively confirmed!
                     conn.execute(
                         "UPDATE jobs
                             SET cancel_requested = 1,
+                                terminate_requested = 1,
                                 remote_phase = 'stopping',
                                 last_checked_at = ?1
                           WHERE id = ?2",
@@ -2215,14 +2641,14 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
             }
             "local" => {
                 conn.execute(
-                    "UPDATE jobs SET cancel_requested = 1, last_checked_at = ?1 WHERE id = ?2",
+                    "UPDATE jobs SET cancel_requested = 1, terminate_requested = 1, last_checked_at = ?1 WHERE id = ?2",
                     params![now, job.id],
                 )?;
                 StopPlan::StopLocal { job }
             }
             _ => {
                 conn.execute(
-                    "UPDATE jobs SET cancel_requested = 1, last_checked_at = ?1 WHERE id = ?2",
+                    "UPDATE jobs SET cancel_requested = 1, terminate_requested = 1, last_checked_at = ?1 WHERE id = ?2",
                     params![now, job.id],
                 )?;
                 StopPlan::StopDirectRemote { job }
@@ -2233,10 +2659,11 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
     };
 
     let remote_stop_grace = Duration::from_secs(configured_remote_stop_grace_secs());
+    let local_stop_deadline = Instant::now() + Duration::from_secs(95);
     match plan {
         StopPlan::StopQueuedRemote { job } => {
             // Stop local supervisor (releases queued resource ticket cleanly; zero SSH calls).
-            let _ = stop_local_supervisor_unit(&job);
+            let _ = stop_local_supervisor_unit(&job, local_stop_deadline);
             log_event(
                 conn,
                 "job.stop",
@@ -2250,10 +2677,18 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
             get_job(conn, job.id)
         }
         StopPlan::StopDispatchedRemote { job } => {
-            // First stop local supervisor (triggers `_remote-exec` signal handler -> remote stop + unfence).
-            let _ = stop_local_supervisor_unit(&job);
+            // 1. Stop and confirm local supervisor has authoritatively Ended BEFORE any remote
+            //    reconciliation (establishes dispatch quiescence; never discard stop errors!).
+            if let Err(err) = stop_local_supervisor_unit(&job, local_stop_deadline) {
+                mark_remote_reconciling(conn, job.id, job.ticket_seq);
+                bail!(
+                    "failed to confirm local supervisor stop for remote job #{} ({}): {err}; coordinator resource lease remains fenced for reconciliation",
+                    job.id,
+                    job.unit_name
+                );
+            }
 
-            // Check whether supervisor already confirmed remote termination & unfenced the ticket.
+            // 2. Check whether supervisor already confirmed remote termination & unfenced the ticket.
             let cur = get_job(conn, job.id)?;
             if cur.status != "running" && cur.remote_phase.as_deref() == Some("terminal") {
                 log_event(
@@ -2269,8 +2704,9 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                 return Ok(cur);
             }
 
-            // Supervisor exited without confirming remote termination (or had died earlier via SIGKILL):
-            // explicitly reconcile & stop on remote host before allowing ticket release.
+            // 3. Supervisor ended without confirming remote termination (or died earlier via SIGKILL):
+            //    explicitly reconcile & stop on remote host (with quiescence double-check) before
+            //    allowing ticket release.
             let reconciled = reconcile_fenced_remote_job(
                 ws,
                 conn,
@@ -2299,7 +2735,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
             Ok(after)
         }
         StopPlan::StopLocal { job } => {
-            stop_local_supervisor_unit(&job)?;
+            stop_local_supervisor_unit(&job, local_stop_deadline)?;
             let now = now_iso();
             conn.execute(
                 "UPDATE jobs
@@ -2453,10 +2889,11 @@ pub fn prune_failed_units(host: Option<&str>, prefix_filter: Option<&str>) -> Re
 }
 
 fn query_local_systemd_pid(unit_name: &str) -> Option<i64> {
-    let out = Command::new("systemctl")
-        .args(["--user", "show", "-p", "MainPID", "--value", "--", unit_name])
-        .output()
-        .ok()?;
+    let out = run_local_cmd_bounded(
+        "systemctl",
+        &["--user", "show", "-p", "MainPID", "--value", "--", unit_name],
+        Some(Instant::now() + Duration::from_secs(5)),
+    )?;
     if !out.status.success() {
         return None;
     }
@@ -2464,9 +2901,11 @@ fn query_local_systemd_pid(unit_name: &str) -> Option<i64> {
     (pid > 0).then_some(pid)
 }
 
-fn query_local_systemd_state(unit_name: &str) -> LocalUnitState {
-    let Ok(out) = Command::new("systemctl")
-        .args([
+fn query_local_systemd_state(unit_name: &str, deadline: Option<Instant>) -> LocalUnitState {
+    let effective_dl = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+    let Some(out) = run_local_cmd_bounded(
+        "systemctl",
+        &[
             "--user",
             "show",
             "-p",
@@ -2479,9 +2918,9 @@ fn query_local_systemd_state(unit_name: &str) -> LocalUnitState {
             "ExecMainStatus",
             "--",
             unit_name,
-        ])
-        .output()
-    else {
+        ],
+        Some(effective_dl),
+    ) else {
         return LocalUnitState::Unknown;
     };
     if !out.status.success() {
@@ -2535,6 +2974,9 @@ fn map_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         ticket_seq: r.get(20)?,
         remote_phase: r.get(21)?,
         cancel_requested: r.get::<_, Option<i64>>(22)?.unwrap_or(0) != 0,
+        terminate_requested: r.get::<_, Option<i64>>(23)?.unwrap_or(0) != 0,
+        launcher_pid: r.get(24)?,
+        launcher_pid_start_ticks: r.get(25)?,
     })
 }
 

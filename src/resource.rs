@@ -102,6 +102,7 @@ pub struct ExecOptions<'a> {
     pub exclusive: bool,
     pub wait_secs: u64,
     pub max_run_secs: Option<u64>,
+    pub no_backfill: bool,
     pub stop_grace_secs: u64,
     pub is_gate: bool,
     pub preflight: Option<&'a str>,
@@ -428,6 +429,7 @@ fn check_nesting_in_tx(
 }
 
 /// Acquire resources via fair FIFO SQLite queue with optional bounded backfill.
+#[allow(clippy::too_many_arguments)]
 pub fn acquire_ticket(
     ws: &Workspace,
     conn: &mut Connection,
@@ -436,6 +438,7 @@ pub fn acquire_ticket(
     is_gate: bool,
     wait_secs: u64,
     max_run_secs: Option<u64>,
+    no_backfill: bool,
     stop_grace_secs: u64,
     owner: &str,
     command_label: &str,
@@ -504,6 +507,7 @@ pub fn acquire_ticket(
             exclusive,
             is_gate,
             max_run_secs,
+            no_backfill,
             stop_grace_secs,
             &gate_ancestors,
             enclosing_gate_seq,
@@ -533,6 +537,7 @@ fn try_grant_ticket(
     exclusive: bool,
     is_gate: bool,
     max_run_secs: Option<u64>,
+    no_backfill: bool,
     stop_grace_secs: u64,
     gate_ancestors: &HashSet<i64>,
     enclosing_gate_seq: Option<i64>,
@@ -543,7 +548,11 @@ fn try_grant_ticket(
     // Inside an enclosing gate, the gate already holds our turn on the declared resources!
     if enclosing_gate_seq.is_some() {
         let granted_at = now_iso();
-        let release_by = max_run_secs.map(|m| now_epoch() + m as f64 + stop_grace_secs as f64 + 5.0);
+        let release_by = if no_backfill {
+            None
+        } else {
+            max_run_secs.map(|m| now_epoch() + m as f64 + stop_grace_secs as f64 + 5.0)
+        };
         tx.execute(
             "UPDATE resource_tickets SET state = 'held', granted_at = ?1, release_by_epoch = ?2 WHERE seq = ?3",
             params![granted_at, release_by, seq],
@@ -610,7 +619,11 @@ fn try_grant_ticket(
 
     let now_ep = now_epoch();
     let hard_margin = stop_grace_secs as f64 + 5.0;
-    let release_by = max_run_secs.map(|m| now_ep + m as f64 + hard_margin);
+    let release_by = if no_backfill {
+        None
+    } else {
+        max_run_secs.map(|m| now_ep + m as f64 + hard_margin)
+    };
     let mut backfilled_ahead_of: Option<i64> = None;
 
     if !older_overlapping.is_empty() {
@@ -842,6 +855,7 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
         opts.is_gate,
         opts.wait_secs,
         opts.max_run_secs,
+        opts.no_backfill,
         opts.stop_grace_secs,
         opts.owner,
         &cmd_label,
@@ -996,6 +1010,7 @@ pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) 
         opts.is_gate,
         opts.wait_secs,
         opts.max_run_secs,
+        false,
         opts.stop_grace_secs,
         opts.owner,
         "peerswarm resource hold",

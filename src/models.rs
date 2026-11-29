@@ -71,6 +71,12 @@ pub struct JobRecord {
     pub remote_phase: Option<String>,
     #[serde(default)]
     pub cancel_requested: bool,
+    #[serde(default)]
+    pub terminate_requested: bool,
+    #[serde(default)]
+    pub launcher_pid: Option<i64>,
+    #[serde(default)]
+    pub launcher_pid_start_ticks: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

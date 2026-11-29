@@ -328,7 +328,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     exec_mode TEXT NOT NULL DEFAULT '',
     ticket_seq INTEGER,
     remote_phase TEXT,
-    cancel_requested INTEGER NOT NULL DEFAULT 0
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    terminate_requested INTEGER NOT NULL DEFAULT 0,
+    launcher_pid INTEGER,
+    launcher_pid_start_ticks INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
@@ -441,6 +444,9 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "jobs", "ticket_seq", "INTEGER")?;
     ensure_column(&conn, "jobs", "remote_phase", "TEXT")?;
     ensure_column(&conn, "jobs", "cancel_requested", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "jobs", "terminate_requested", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(&conn, "jobs", "launcher_pid", "INTEGER")?;
+    ensure_column(&conn, "jobs", "launcher_pid_start_ticks", "INTEGER")?;
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
         params![SCHEMA_VERSION],
