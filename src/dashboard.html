@@ -233,7 +233,8 @@
   .ref .rk, .ref .pd { flex: none; }
   .ref .ri { font-family: var(--mono); font-weight: 700; flex: none; }   /* an id is never cut short; a name after it, or a branch, is */
   .ref.ref-mono .ri { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-  .ref .rn { font-weight: 500; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .ref .rn { font-weight: 500; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; min-width: 0; line-height: 1.5; }   /* room for descenders inside the clipped box */
+  .ref.ref-mono .ri { line-height: 1.5; }
   .ref .rs { flex: none; display: inline-flex; align-items: center; gap: 3px; padding-left: 6px; margin-left: 1px; border-left: 1px solid var(--line2); border-left-color: color-mix(in srgb, currentColor 40%, transparent); font-weight: 650; }
   .ref .rs .ic { width: 11px; height: 11px; stroke-width: 3.2; flex: none; }
   .ref.good { background: var(--good-bg); color: var(--good); }
@@ -241,6 +242,11 @@
   .ref.bad { background: var(--crit-bg); color: var(--crit); }
   .ref.wait { background: var(--warn-bg); color: var(--warn); }
   .ref.miss { background: transparent; outline: 1px dashed var(--line2); outline-offset: -1px; }
+  /* A link the server inferred, not one that was recorded: the same colours, hollow and dashed. */
+  .ref.hollow, .pill.hollow { background: transparent; outline: 1.5px dashed currentColor; outline-offset: -1.5px; }
+  .ref.cur { box-shadow: 0 0 0 2px var(--tx2); }
+  .chain { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+  .chain .arr { color: var(--tx3); font-size: 13px; font-weight: 700; flex: none; }
   .ref:hover { filter: brightness(1.08); }
   /* Inside running text a chip is one unbreakable piece that shrinks with an ellipsis; it never splits across lines. */
   .ref.inl { display: inline-block; height: auto; padding: 0 6px; border-radius: 6px; font-size: 0.86em; line-height: 1.5; vertical-align: middle; overflow: hidden; text-overflow: ellipsis; margin: 1px 0; }
@@ -726,6 +732,7 @@
       </div>
       <div class="seg" data-seg="leases"><div class="card"><div class="list" id="leasesList"></div></div></div>
       <div class="seg" data-seg="jobs">
+        <div id="jobsSummary"></div>
         <div class="chips" id="jobFilters"></div>
         <div class="card"><div class="list" id="jobsFeed"></div></div>
       </div>
@@ -1006,6 +1013,8 @@ function refInfo(type, id) {
   } else if (type === 'job') {
     const j = by(SNAP?.jobs); if (!j) return out;
     out.found = true; out.peer = j.peer_id || ''; out.title = getSummary('job', j.id)?.short_title || j.name; state('job', j.status);
+    const rs = retryState(j);
+    if (rs && rs.retried) { [out.cls, out.word] = retryWord(rs); if (rs.outcome === 'failing') out.word = (rs.inferred ? 'maybe ' : '') + 'retried, failing'; out.hollow = rs.inferred; }
   } else if (type === 'mail') {
     const m = by(SNAP?.mail); if (!m) return out;
     out.found = true; out.peer = peerOf(m.from_peer) ? m.from_peer : ''; out.title = `${m.from_peer} to ${m.to_peer}: ${m.subject}`;
@@ -1038,7 +1047,7 @@ function chip(type, id, o = {}) { // o: inline (inside running text), word:false
   const state = icon || word ? `<span class="rs${word ? '' : ' bare'}">${icon}${esc(word)}</span>` : '';
   const say = `${kind || type} ${o.label || r.label}${r.word ? ', ' + r.word : ''}${r.found ? '' : ', not in the current snapshot'}`;
   const act = o.copy ? `data-act="copy" data-text="${esc(r.copy)}"` : `data-act="ref" data-type="${type}" data-id="${esc(id)}"`;
-  return `<span class="ref ${r.found ? r.cls : 'neu miss'}${o.inline ? ' inl' : ''}${type === 'branch' || type === 'artifact' ? ' ref-mono' : ''}" role="button" tabindex="0" ${act} data-copy="${esc(r.copy)}" title="${esc(o.copy ? 'Copy ' + r.copy : r.found ? r.title : 'Not in the current snapshot. Tap to look it up.')}" aria-label="${esc(say)}">${
+  return `<span class="ref ${r.found ? r.cls : 'neu miss'}${o.hollow || r.hollow ? ' hollow' : ''}${o.cur ? ' cur' : ''}${o.inline ? ' inl' : ''}${type === 'branch' || type === 'artifact' ? ' ref-mono' : ''}" role="button" tabindex="0" ${act} data-copy="${esc(r.copy)}" title="${esc(o.copy ? 'Copy ' + r.copy : r.found ? r.title : 'Not in the current snapshot. Tap to look it up.')}" aria-label="${esc(say)}">${
     r.peer ? `<i class="pd" style="--pc:${pvar(r.peer)}"></i>` : ''}${kind ? `<span class="rk">${kind}</span>` : ''}<span class="ri">${esc(o.label || r.label)}</span>${o.name ? `<span class="rn">· ${esc(o.name)}</span>` : ''}${state}</span>`;
 }
 function chips(type, ids, o) { return ids.map(id => chip(type, id, o)).join(''); }
@@ -1567,7 +1576,12 @@ function computeAlerts() {
   if (cl.gpu_feed_status === 'underutilized' && !(cl.queued_hw_tickets > 0)) {
     add('info', `GPUs are underused (${pct(cl.gpu_avg_util_pct)} now)`, 'Nothing is queued for them.', { act: 'go', tab: 'hw', seg: 'gpus' });
   }
-  const failed = (SNAP.jobs || []).filter(j => j.status === 'failed' && (Date.now() - (ms(j.finished_at) || 0)) < 2 * 3600e3);
+  if (cap('job.retry_chain')) { // a failure that was retried is not counted; one that was not stays for a day, not two hours
+    const c = retryCounts(SNAP.jobs || [], Date.now() - 24 * 3600e3), u = c.unresolved;
+    if (u.length) add('warn', `${u.length} failed job${u.length > 1 ? 's' : ''} not resolved`, [u.length > 4 ? `The latest four of ${u.length}.` : '', retriedText(c)].filter(Boolean).join(' '),
+      { act: 'go', tab: 'hw', seg: 'jobs', filter: 'failed' }, u.slice(0, 4).map(j => ['job', j.id, { name: j.name }]));
+  }
+  const failed = cap('job.retry_chain') ? [] : (SNAP.jobs || []).filter(j => j.status === 'failed' && (Date.now() - (ms(j.finished_at) || 0)) < 2 * 3600e3);
   if (failed.length) {
     add('warn', `${failed.length} job${failed.length > 1 ? 's' : ''} failed in the last 2 h`, failed.length > 4 ? `The latest four of ${failed.length}.` : '', { act: 'go', tab: 'hw', seg: 'jobs', filter: 'failed' }, failed.slice(0, 4).map(j => ['job', j.id, { name: j.name }]));
   }
@@ -2322,12 +2336,74 @@ function jobRow(j, noPeer) {
   const locks = jobLocks(j);
   return `<div class="xp-h" role="button" tabindex="0" data-act="job" data-id="${j.id}">
     <div class="xp-main">
-      <div class="meta nowrap">${stPill('job', j.status, j.exit_code != null && j.status !== 'succeeded' ? ` (${j.exit_code})` : '')}<span class="tag mono" data-copy="job #${j.id}">#${j.id}</span>${j.host && j.host !== 'local' ? tag('@' + j.host, 'info mono') : ''}${j.peer_id && !noPeer ? pn(j.peer_id) : ''}
+      <div class="meta nowrap">${jobPill(j)}<span class="tag mono" data-copy="job #${j.id}">#${j.id}</span>${j.host && j.host !== 'local' ? tag('@' + j.host, 'info mono') : ''}${j.peer_id && !noPeer ? pn(j.peer_id) : ''}
         <span class="spacer"></span><span class="num">${fmtDuration(j.started_at, j.finished_at)}</span></div>
       <div class="t1 clamp1" style="font-size:15.5px">${esc(n?.title || j.name)}</div>
       ${n?.line ? `<div class="t2 clamp2">${esc(n.line)} ${aiMark(n)}</div>` : `<div class="t3 mono clamp1">${esc(n ? j.name : j.command)}</div>`}
+      ${retryLine(j)}
       ${locks.length || j.item_id ? `<div class="meta">${j.item_id ? chip('item', j.item_id, { word: false }) : ''}${locks.map(leaseTag).join('')}</div>` : ''}
     </div>${CHEV}</div>`;
+}
+// ---------- Retries (contract 9.6, "job.retry_chain") ----------
+// A failed job that was run again is not a failure to act on, so it stops looking like one: it reads "retried" and
+// points at the latest attempt. What stays red is a failure nobody retried and a retry that failed too (the latest
+// attempt is never hidden). A link the server only inferred is drawn hollow and says "maybe".
+function jobById(id) { return (SNAP?.jobs || []).find(x => String(x.id) === String(id)) || null; }
+function retryState(j) {
+  if (!j || !cap('job.retry_chain')) return null;
+  const next = j.superseded_by_job_id ?? null, down = j.status === 'failed' || j.status === 'stopped';
+  const r = { retried: down && next != null, from: j.retried_from_job_id ?? null, next, latest: null, latestStatus: null, outcome: null, inferred: false,
+    unresolved: j.status === 'failed' && next == null };          // nobody retried it, or it is the retry that failed
+  if (!r.retried) return r;
+  r.latest = j.latest_job_id ?? next;
+  r.latestStatus = j.latest_job_status || jobById(r.latest)?.status || null;
+  r.outcome = r.latestStatus === 'succeeded' ? 'resolved' : (r.latestStatus === 'failed' || r.latestStatus === 'stopped') ? 'failing' : 'retrying';
+  for (let c = j, n = 0; c && c.superseded_by_job_id != null && n < 50; c = jobById(c.superseded_by_job_id), n++) if (c.retry_link_source === 'inferred') { r.inferred = true; break; }
+  return r;
+}
+const RETRY_ST = { resolved: ['neu', 'retried'], retrying: ['run', 'retrying'], failing: ['bad', 'retried, still failing'] };
+function retryWord(rs) { const [cls, word] = RETRY_ST[rs.outcome]; return [cls, rs.inferred ? 'maybe ' + word.replace('still failing', 'failing') : word]; }
+function jobPill(j) { // the status pill of a job, which a retry changes
+  const rs = retryState(j);
+  if (!rs || !rs.retried) return stPill('job', j.status, j.exit_code != null && j.status !== 'succeeded' ? ` (${j.exit_code})` : '');
+  const [cls, word] = retryWord(rs);
+  return `<span class="pill ${ST_PILL[cls]}${rs.inferred ? ' hollow' : ''}" title="${rs.inferred ? 'The server inferred this retry from the name, coordinator, folder and timing. Nobody recorded it.' : 'Recorded as a retry.'}">${esc(word)}</span>`;
+}
+function jobChain(j) { // every attempt, oldest first: [{ id, job (null when the snapshot does not hold it), link: how it leads to the next one, gap }]
+  const chain = [{ id: j.id, job: j }];
+  for (let c = j, n = 0; c && c.retried_from_job_id != null && n < 50; n++) { const id = c.retried_from_job_id; c = jobById(id); chain.unshift({ id, job: c }); }
+  let last = j;
+  for (let n = 0; last && last.superseded_by_job_id != null && n < 50; n++) { const id = last.superseded_by_job_id; last = jobById(id); chain.push({ id, job: last }); }
+  if (j.latest_job_id != null && String(chain[chain.length - 1].id) !== String(j.latest_job_id)) chain.push({ id: j.latest_job_id, job: jobById(j.latest_job_id), gap: true });   // attempts in between are not in the snapshot
+  chain.forEach((x, i) => { x.link = i === chain.length - 1 ? null : (x.job ? (x.job.retry_link_source || 'explicit') : 'unknown'); });
+  return chain;
+}
+function jobChainHtml(j) {
+  const chain = jobChain(j);
+  if (chain.length < 2) return '';
+  return `<div class="chain">${chain.map((x, i) => `${x.gap ? '<span class="arr">…</span>' : ''}${chip('job', x.id, { kind: i === 0, cur: String(x.id) === String(j.id), hollow: i > 0 && chain[i - 1].link === 'inferred' })}${
+    x.link ? `<span class="arr" title="${x.link === 'inferred' ? 'inferred by the server' : 'recorded'}">${x.link === 'inferred' ? '⇢ maybe' : '→'}</span>` : ''}`).join('')}</div>`;
+}
+function retryLine(j) { // under a job's name: where its retries led, or that there were none
+  const rs = retryState(j); if (!rs) return '';
+  if (rs.retried) {
+    const n = jobChain(j).length;
+    return `<div class="meta deps"><span class="dl">→</span>${chip('job', rs.latest, { hollow: rs.inferred })}${n > 2 ? `<span>${n} attempts</span>` : ''}</div>`;
+  }
+  const of = rs.from != null ? `<span class="dl">retry of</span>${chip('job', rs.from, { kind: false, word: false })}` : '';   // the earlier attempt: its id is enough here
+  if (rs.unresolved) return `<div class="meta deps">${of}${tag(rs.from != null ? 'not retried again' : 'not retried', 'blocked')}</div>`;
+  return of ? `<div class="meta deps">${of}</div>` : '';
+}
+function retryCounts(jobs, sinceMs) { // unresolved failures, and failures that were retried, counted once per chain by where the chain ended
+  const recent = (j) => !sinceMs || (ms(j.finished_at) || ms(j.started_at) || 0) > sinceMs;
+  const unresolved = [], ends = { resolved: new Set(), retrying: new Set(), failing: new Set() };
+  for (const j of jobs) { const rs = retryState(j); if (!rs || !recent(j)) continue; if (rs.unresolved) unresolved.push(j); else if (rs.retried) ends[rs.outcome].add(String(rs.latest)); }
+  return { unresolved, resolved: ends.resolved.size, retrying: ends.retrying.size, failing: ends.failing.size, chains: ends.resolved.size + ends.retrying.size + ends.failing.size };
+}
+function retriedText(c) { // "5 failures were retried: 3 passed, 1 is running, 1 failed again"
+  if (!c.chains) return '';
+  const parts = [c.resolved ? `${c.resolved} passed` : '', c.retrying ? `${c.retrying} still running` : '', c.failing ? `${c.failing} failed again` : ''].filter(Boolean);
+  return `${c.chains} other failure${c.chains === 1 ? ' was' : 's were'} retried: ${parts.join(', ')}.`;
 }
 function jobLocks(j) { try { const l = JSON.parse(j.locks_json || '[]'); return Array.isArray(l) ? l : []; } catch { return []; } }
 function leaseTag(name) { return `<span class="tag mono" role="button" tabindex="0" data-act="lease" data-name="${esc(name)}" title="Open this lease">${esc(name)}</span>`; }
@@ -2387,9 +2463,17 @@ function renderHw() {
     const jobs = SNAP.jobs || [];
     const f = UI.jobFilter;
     const n = (s) => jobs.filter(j => j.status === s).length;
-    put('jobFilters', [['running', 'Running', n('running')], ['failed', 'Failed', n('failed')], ['done', 'Finished', n('succeeded') + n('stopped')], ['all', 'All', jobs.length]]
+    const rc = cap('job.retry_chain'), c = rc ? retryCounts(jobs) : null;
+    const isRetried = (j) => !!retryState(j)?.retried, isUnresolved = (j) => (rc ? !!retryState(j)?.unresolved : j.status === 'failed');
+    if (UI.jobFilter === 'retried' && !rc) UI.jobFilter = 'failed';
+    put('jobsSummary', !rc ? '' : `<div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:4px">
+        <div class="meta" style="font-size:15.5px;color:var(--tx);font-weight:700">${c.unresolved.length ? `${pill('crit', String(c.unresolved.length))}unresolved failure${c.unresolved.length === 1 ? '' : 's'}` : `${pill('good', '0')}unresolved failures`}</div>
+        <div class="t2">${c.unresolved.length ? 'Failed, and no later attempt has passed or is running.' : 'Every failed job here was retried, or none failed.'}${c.chains ? ' ' + retriedText(c).replace(' other ', ' ') : ''}</div></div>`);
+    put('jobFilters', (rc
+      ? [['running', 'Running', n('running')], ['failed', 'Unresolved', c.unresolved.length], ['retried', 'Retried', jobs.filter(isRetried).length], ['done', 'Finished', jobs.filter(j => (j.status === 'succeeded' || j.status === 'stopped') && !isRetried(j)).length], ['all', 'All', jobs.length]]
+      : [['running', 'Running', n('running')], ['failed', 'Failed', n('failed')], ['done', 'Finished', n('succeeded') + n('stopped')], ['all', 'All', jobs.length]])
       .map(([k, l, c]) => `<button class="chip" aria-pressed="${f === k}" data-act="job-filter" data-f="${k}">${l}<span class="ct">${c}</span></button>`).join(''));
-    const list = jobs.filter(j => f === 'all' ? true : f === 'done' ? (j.status === 'succeeded' || j.status === 'stopped') : j.status === f);
+    const list = jobs.filter(j => f === 'all' ? true : f === 'failed' ? isUnresolved(j) : f === 'retried' ? isRetried(j) : f === 'done' ? ((j.status === 'succeeded' || j.status === 'stopped') && !isRetried(j)) : j.status === f);
     put('jobsFeed', (list.slice(0, JOB_LIMIT).map(j => jobRow(j)).join('') + (list.length > JOB_LIMIT ? `<button class="btn ghost" data-act="more-jobs">Show ${Math.min(40, list.length - JOB_LIMIT)} more</button>` : ''))
       || `<div class="empty">${f === 'running' ? 'No durable jobs are running.' : 'No jobs match.'}</div>`);
   } else if (seg === 'hosts') {
@@ -3481,7 +3565,8 @@ async function openArtifact(path) {
 }
 async function openJobLog(jobId) {
   const j = Object.assign({ id: jobId, name: '' }, (SNAP.jobs || []).find(x => String(x.id) === String(jobId)) || {});
-  const meta = () => `<dl class="kvs"><dt>Status</dt><dd class="meta" style="font-size:14px;color:var(--tx)">${j.status ? stPill('job', j.status) : '–'}${j.exit_code != null ? `<span>exit ${j.exit_code}</span>` : ''}<span>${fmtDuration(j.started_at, j.finished_at)}</span></dd>
+  const meta = () => `<dl class="kvs"><dt>Status</dt><dd class="meta" style="font-size:14px;color:var(--tx)">${j.status ? jobPill(j) : '–'}${retryState(j)?.retried ? `<span>this attempt ${esc(j.status)}</span>` : ''}${j.exit_code != null ? `<span>exit ${j.exit_code}</span>` : ''}<span>${fmtDuration(j.started_at, j.finished_at)}</span></dd>
+    ${jobChainHtml(j) ? `<dt>Attempts</dt><dd>${jobChainHtml(j)}${jobChain(j).some(x => x.link === 'inferred') ? '<div class="t3" style="margin-top:4px">A dashed link is one the server inferred from the name, coordinator, folder and timing. Nobody recorded it.</div>' : ''}</dd>` : ''}
     ${j.item_id ? `<dt>Item</dt><dd>${refLines('item', [{ id: j.item_id }], (x) => { const it = (SNAP.items || []).find(y => y.id === x.id); return it ? (getSummary('item', it.id)?.short_title || it.title) : ''; })}</dd>` : ''}
     ${jobLocks(j).length ? `<dt>Holds</dt><dd class="meta">${jobLocks(j).map(leaseTag).join('')}</dd>` : ''}
     <dt>Host</dt><dd>${esc(j.host || '–')}${j.peer_id ? ' · ' + pn(j.peer_id) : ''}</dd>
@@ -3499,9 +3584,9 @@ async function openJobLog(jobId) {
   } catch (e) { if (DOC !== doc) return; doc.text = String(e); }
   doc.loading = false;
   renderDoc(true);
-  if (j.command_truncated) { // the slim stream cut the command: fetch the whole row
+  if (j.command_truncated || (!jobById(jobId) && cap('job.retry_chain'))) { // the slim stream cut the command, or the snapshot no longer lists this job: fetch the whole row (it carries the retry links)
     const full = await loadFull('job', jobId);
-    if (full && DOC === doc && full.command) { j.command = full.command; j.command_truncated = false; doc.meta = meta(); renderDoc(); }
+    if (full && DOC === doc && (full.command || full.id != null)) { Object.assign(j, full, { command_truncated: false }); doc.meta = meta(); renderDoc(); }
   }
 }
 async function openSubagentBrief(id) {
