@@ -12,6 +12,7 @@ use crate::pm;
 use crate::push;
 use crate::resource;
 use crate::review;
+use crate::summarizer;
 use crate::tmux;
 use crate::usage;
 use anyhow::{Context, Result};
@@ -98,6 +99,9 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
     let _collector = thread::spawn(move || {
         collector_loop(collector_ws, collector_opts, collector_stop, collector_ver);
     });
+
+    // Spawn non-blocking fast-LLM summarizer thread (DeepSeek / OpenAI-compatible) if configured
+    summarizer::spawn_summarizer_thread(ws.clone(), Arc::clone(&stop), Arc::clone(&version));
 
     let host = hostname_string();
     let start_msg = format!(
@@ -727,6 +731,7 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
         .map(|k| k.vapid_public_key)
         .unwrap_or_default();
     let push_subscription_count = push::list_subscriptions(&conn).map(|v| v.len()).unwrap_or(0);
+    let summaries = summarizer::load_summary_map(&conn).unwrap_or_default();
 
     let payload = serde_json::json!({
         "server_time": now_iso(),
@@ -756,6 +761,7 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
         "open_operator_asks": open_operator_asks,
         "vapid_public_key": vapid_public_key,
         "push_subscription_count": push_subscription_count,
+        "summaries": summaries,
     });
     Ok(serde_json::to_string(&payload)?)
 }

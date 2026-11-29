@@ -18,6 +18,7 @@ pub mod review;
 pub mod schedule;
 pub mod server;
 pub mod state;
+pub mod summarizer;
 pub mod tmux;
 pub mod usage;
 
@@ -394,6 +395,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                 if let Some(m) = &report.active_milestone {
                     println!("Milestone: #{} '{}' ({})", m.id, m.title, m.status);
                 }
+                if let Ok(Some(pulse)) = summarizer::get_summary(&conn, "pulse", "live") {
+                    println!("Swarm Pulse: {} — {}", pulse.short_title, pulse.summary);
+                }
                 println!("\nPeers:");
                 print_peer_table(&report.peers);
                 println!("\nBudgets & Cluster:");
@@ -684,11 +688,17 @@ pub fn run(cli: Cli) -> Result<i32> {
                 PeerCmd::Subagents { peer, limit } => {
                     let _ = usage::sync_token_usage(&ws, &conn);
                     let list = usage::list_subagents(&conn, peer.as_deref(), limit)?;
+                    let sum_map = summarizer::load_summary_map(&conn).unwrap_or_default();
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&list)?);
                     } else {
                         println!("Tracked Subagents ({}):", list.len());
                         for s in &list {
+                            let sm = sum_map.get("subagent").and_then(|m| m.get(&s.id));
+                            let label = sm
+                                .map(|x| x.short_title.as_str())
+                                .filter(|x| !x.is_empty())
+                                .unwrap_or(s.name.as_str());
                             println!(
                                 "  [{}] {:<8} {:<16} model={:<20} tokens={:<8} {} (started={})",
                                 s.status,
@@ -696,9 +706,12 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 s.role,
                                 s.model,
                                 usage::fmt_tokens(s.total_tokens),
-                                s.name,
+                                label,
                                 s.started_at
                             );
+                            if let Some(x) = sm.filter(|x| !x.summary.is_empty()) {
+                                println!("      ↳ {}", x.summary);
+                            }
                         }
                     }
                 }

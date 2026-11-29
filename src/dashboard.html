@@ -685,6 +685,9 @@ function fmtAgo(iso) {
 function escHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+function getSummary(type, id) {
+  return SNAP?.summaries?.[type]?.[String(id)] || null;
+}
 
 // ---------- State ----------
 let SNAP = null;
@@ -1250,8 +1253,10 @@ function animLoop(nowMs) {
       ctx.shadowBlur = 0;
       if (subObj) {
         SAT_HITS.push({ x: sx, y: sy, r: 6.5, sub: subObj });
-        const lbl = (subObj.name || subObj.role || 'sub').slice(0, 14);
-        ctx.fillStyle = 'rgba(15,23,42,0.85)';
+        const sm = getSummary('subagent', subObj.id);
+        const rawLbl = (sm && sm.short_title) || subObj.name || subObj.role || 'sub';
+        const lbl = rawLbl.length > 22 ? rawLbl.slice(0, 21) + '…' : rawLbl;
+        ctx.fillStyle = 'rgba(15,23,42,0.88)';
         ctx.font = '600 9px monospace';
         const tw = ctx.measureText(lbl).width + 8;
         roundRect(ctx, sx - tw/2, sy - 18, tw, 12, 4);
@@ -1383,8 +1388,10 @@ function applySnapshot(snap) {
         SEEN_MAIL_IDS.add(m.id);
         if (!firstLoad) {
           const col = m.kind === 'alert' ? '#f43f5e' : m.kind === 'assign' ? '#38bdf8' : '#f59e0b';
-          spawnPacket(m.from_peer, m.to_peer, col, `${m.kind}: ${m.subject.slice(0,26)}`);
-          setTicker(`✉ ${m.from_peer} → ${m.to_peer}: ${m.subject}`);
+          const sm = getSummary('mail', m.id);
+          const lbl = (sm && sm.short_title) ? sm.short_title : m.subject;
+          spawnPacket(m.from_peer, m.to_peer, col, `${m.kind}: ${lbl.slice(0,26)}`);
+          setTicker(`✉ ${m.from_peer} → ${m.to_peer}: ${lbl}`);
         }
       }
     }
@@ -1476,7 +1483,11 @@ function renderJobsAndSubagents() {
   window._SUBS_BY_IDX = subs;
   document.getElementById('subagentsFeed').innerHTML = subs.length ? subs.map((s, idx) => {
     const stCls = s.status === 'running' ? 'replay' : 'ok';
-    const preview = (s.brief || '').replace(/\s+/g, ' ').slice(0, 140);
+    const sm = getSummary('subagent', s.id);
+    const title = (sm && sm.short_title) ? sm.short_title : (s.name || s.id);
+    const preview = (sm && sm.summary)
+      ? sm.summary
+      : (s.brief || '').replace(/\s+/g, ' ').slice(0, 140) + (s.brief && s.brief.length > 140 ? '…' : '');
     return `
       <div class="mail-row" style="cursor:pointer;" onclick="openSubagentBrief(window._SUBS_BY_IDX[${idx}])">
         <div class="mail-top">
@@ -1488,8 +1499,8 @@ function renderJobsAndSubagents() {
           </span>
           <span>${fmtDuration(s.started_at, s.ended_at)} · ${fmtTok(s.total_tokens)} tok · brief ↗</span>
         </div>
-        <div class="mail-subj" style="font-size:12.5px;">${escHtml(s.name || s.id)}</div>
-        ${preview ? `<div class="vendor-meta">${escHtml(preview)}${s.brief && s.brief.length > 140 ? '…' : ''}</div>` : ''}
+        <div class="mail-subj" style="font-size:12.5px;">${escHtml(title)}</div>
+        ${preview ? `<div class="vendor-meta">${escHtml(preview)}</div>` : ''}
       </div>
     `;
   }).join('') : '<div class="empty">Subagents and their launch briefs appear here automatically from JSONL tailing.</div>';
@@ -1497,7 +1508,13 @@ function renderJobsAndSubagents() {
 
 function renderAdvisor() {
   const recs = SNAP?.budget?.recommendations || [];
-  document.getElementById('advisorList').innerHTML = recs.map(r => `<span class="advisor-chip">${escHtml(r)}</span>`).join('');
+  const pulse = getSummary('pulse', 'live');
+  const chips = [];
+  if (pulse && (pulse.short_title || pulse.summary)) {
+    chips.push(`<span class="advisor-chip" style="border-color:rgba(167,139,250,0.45);background:rgba(167,139,250,0.12);color:#ede9fe;"><b>⚡ ${escHtml(pulse.short_title)}:</b> ${escHtml(pulse.summary)}</span>`);
+  }
+  recs.forEach(r => chips.push(`<span class="advisor-chip">${escHtml(r)}</span>`));
+  document.getElementById('advisorList').innerHTML = chips.join('');
 }
 
 function renderBudgetDeck() {
@@ -1607,8 +1624,12 @@ function renderBoard() {
         ? `<a href="https://github.com/${escHtml(ghRepo)}/issues/${it.gh_issue_number}" target="_blank" class="tag" style="color:#7dd3fc;text-decoration:none;">#${it.gh_issue_number}</a>` : '';
       const ghPr = it.gh_pr_number && ghRepo
         ? `<a href="https://github.com/${escHtml(ghRepo)}/pull/${it.gh_pr_number}" target="_blank" class="tag" style="color:#6ee7b7;text-decoration:none;">PR #${it.gh_pr_number}</a>` : '';
+      const sm = getSummary('item', it.id);
+      const displayTitle = (sm && sm.short_title) ? sm.short_title : it.title;
+      const summaryBit = (sm && sm.summary)
+        ? `<div class="vendor-meta" style="margin-bottom:6px;line-height:1.35;">${escHtml(sm.summary)}</div>` : '';
       return `
-        <div class="item-card">
+        <div class="item-card" title="${escHtml(it.title)}">
           <div class="badges">
             <span class="tag">#${it.id}</span>
             <span class="tag ${escHtml(it.priority)}">${escHtml(it.priority)}</span>
@@ -1616,7 +1637,8 @@ function renderBoard() {
             ${it.tier === 'premium' ? `<span class="tag premium">premium</span>` : ''}
             ${ghIssue}${ghPr}
           </div>
-          <div class="item-title">${escHtml(it.title)}</div>
+          <div class="item-title">${escHtml(displayTitle)}</div>
+          ${summaryBit}
           <div class="badges">
             ${it.owner_peer ? `<span class="tag" style="color:${peerColor(it.owner_peer)};">@${escHtml(it.owner_peer)}</span>` : '<span class="tag">unassigned</span>'}
             ${it.branch ? `<span class="tag">${escHtml(it.branch)}</span>` : ''}
@@ -1743,16 +1765,23 @@ function renderReviews() {
 function renderComms() {
   const mails = SNAP?.mail || [];
   document.getElementById('mailCountPill').textContent = String(mails.length);
-  document.getElementById('mailFeed').innerHTML = mails.length ? mails.map(m => `
+  document.getElementById('mailFeed').innerHTML = mails.length ? mails.map(m => {
+    const sm = getSummary('mail', m.id);
+    const subj = (sm && sm.short_title) ? sm.short_title : m.subject;
+    const tldr = (sm && sm.summary)
+      ? `<div style="font-size:11.5px;color:#bae6fd;margin:2px 0 4px;">✦ ${escHtml(sm.summary)}</div>` : '';
+    return `
     <div class="mail-row">
       <div class="mail-top">
         <span><b style="color:${peerColor(m.from_peer)}">${escHtml(m.from_peer)}</b> → <b style="color:${peerColor(m.to_peer)}">${escHtml(m.to_peer)}</b> · <span class="tag">${escHtml(m.kind)}</span> ${m.tier_hint ? `<span class="tag premium">${escHtml(m.tier_hint)}</span>` : ''}</span>
         <span>${m.acked_at ? '✓ acked' : '● unread'} · ${fmtAgo(m.created_at)}</span>
       </div>
-      <div class="mail-subj">${escHtml(m.subject)}</div>
+      <div class="mail-subj" title="${escHtml(m.subject)}">${escHtml(subj)}</div>
+      ${tldr}
       ${m.body ? `<div class="mail-body">${escHtml(m.body)}</div>` : ''}
     </div>
-  `).join('') : '<div class="empty">No inter-agent mail yet.</div>';
+  `;
+  }).join('') : '<div class="empty">No inter-agent mail yet.</div>';
 
   const evs = SNAP?.events || [];
   document.getElementById('eventCountPill').textContent = String(evs.length);

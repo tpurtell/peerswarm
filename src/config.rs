@@ -21,6 +21,8 @@ pub struct Config {
     #[serde(default)]
     pub telemetry: TelemetryConfig,
     #[serde(default)]
+    pub summarizer: SummarizerConfig,
+    #[serde(default)]
     pub github: GithubConfig,
     #[serde(default)]
     pub worktrees: WorktreeConfig,
@@ -294,6 +296,60 @@ fn default_usage_probe_interval_secs() -> u64 {
 }
 fn default_gpu_poll_interval_secs() -> u64 {
     15
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummarizerConfig {
+    /// Enable background fast-LLM summarization (DeepSeek / OpenAI-compatible API) for crisp UI/log titles & summaries
+    #[serde(default)]
+    pub enabled: bool,
+    /// OpenAI-compatible API base URL (default: https://api.deepseek.com)
+    #[serde(default = "default_summarizer_api_base")]
+    pub api_base: String,
+    /// Fast model ID (default: deepseek-v4-flash)
+    #[serde(default = "default_summarizer_model")]
+    pub model: String,
+    /// Environment variable holding API key (checked first)
+    #[serde(default = "default_summarizer_key_env")]
+    pub api_key_env: String,
+    /// Optional 0600 secret file holding the API key (e.g. ~/.config/cuteafd/secrets/deepseek.key)
+    pub api_key_file: Option<String>,
+    /// Max entities summarized per background sweep (default 4)
+    #[serde(default = "default_summarizer_batch")]
+    pub batch_per_tick: usize,
+    /// Minimum seconds between regenerating the live Swarm Pulse executive digest (default 90)
+    #[serde(default = "default_summarizer_pulse_secs")]
+    pub pulse_interval_secs: u64,
+}
+
+impl Default for SummarizerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_base: default_summarizer_api_base(),
+            model: default_summarizer_model(),
+            api_key_env: default_summarizer_key_env(),
+            api_key_file: None,
+            batch_per_tick: default_summarizer_batch(),
+            pulse_interval_secs: default_summarizer_pulse_secs(),
+        }
+    }
+}
+
+fn default_summarizer_api_base() -> String {
+    "https://api.deepseek.com".to_string()
+}
+fn default_summarizer_model() -> String {
+    "deepseek-v4-flash".to_string()
+}
+fn default_summarizer_key_env() -> String {
+    "DEEPSEEK_API_KEY".to_string()
+}
+fn default_summarizer_batch() -> usize {
+    4
+}
+fn default_summarizer_pulse_secs() -> u64 {
+    90
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

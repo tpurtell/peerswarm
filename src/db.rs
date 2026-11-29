@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "5";
+pub const SCHEMA_VERSION: &str = "6";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -378,6 +378,19 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
     last_sent_at TEXT,
     last_error TEXT
 );
+
+CREATE TABLE IF NOT EXISTS llm_summaries (
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    short_title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (entity_type, entity_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_llm_summaries_type ON llm_summaries(entity_type, updated_at);
 "#;
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {

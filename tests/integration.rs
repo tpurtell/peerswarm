@@ -1679,6 +1679,28 @@ fn test_dashboard_http_readonly_endpoints_and_security() {
     assert!(ct.len() > 86 + 16, "RFC 8188 header (86B) + ciphertext + 16B GCM tag");
     assert_eq!(ct[20], 65, "RFC 8188 keyid length must be 65 bytes (uncompressed P-256)");
 
+    // 8. LLM summary cache + JSON parser + snapshot integration
+    let (st, sm) = peerswarm::summarizer::parse_llm_json_response(
+        r#"{"choices":[{"message":{"content":"{\"short_title\":\"ERNIE 5.5 RFC Review\",\"summary\":\"Auditing HCA and 3-stage dSpark layout invariants.\"}"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(st, "ERNIE 5.5 RFC Review");
+    assert!(sm.contains("3-stage dSpark"));
+    peerswarm::summarizer::upsert_summary(
+        &conn,
+        "pulse",
+        "live",
+        "abc12345",
+        &st,
+        &sm,
+        "deepseek-v4-flash",
+    )
+    .unwrap();
+    let snap2_resp = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (_, snap2_body) = snap2_resp.split_once("\r\n\r\n").unwrap();
+    let snap2_v: serde_json::Value = serde_json::from_str(snap2_body).unwrap();
+    assert_eq!(snap2_v["summaries"]["pulse"]["live"]["short_title"], "ERNIE 5.5 RFC Review");
+
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
