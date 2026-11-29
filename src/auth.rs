@@ -104,6 +104,15 @@ impl AuthError {
         }
     }
 
+    pub fn service_unavailable(retry_after_secs: u64, message: impl Into<String>) -> Self {
+        Self {
+            status: 503,
+            code: "challenge_capacity_reached",
+            message: message.into(),
+            retry_after_secs: Some(retry_after_secs.max(1)),
+        }
+    }
+
     pub fn to_json_string(&self) -> String {
         if let Some(secs) = self.retry_after_secs {
             serde_json::json!({
@@ -312,9 +321,11 @@ impl LoginCidQueue {
 struct AuthRuntimeState {
     /// Separate bounded challenge queues for register vs per-browser `login_cid` cookie so open
     /// login traffic (even from shared `127.0.0.1` behind `tailscale serve`) can NEVER evict or
-    /// `429` a pending registration or another browser's login challenge (Review #38 N3 + #56 I2).
+    /// `429` a pending registration or another browser's login challenge (Review #38 N3 + #56 I2 + #59 I1).
     register_challenges: VecDeque<PendingChallenge>,
     login_cid_queues: HashMap<String, LoginCidQueue>,
+    /// Per-process 256-bit HMAC key used to sign/verify `login_cid` cookies (Review #59 I1).
+    login_cid_hmac_key: Option<[u8; 32]>,
     /// Bounded per-client rate-limit buckets (`Review #43 I1`: locked buckets are NEVER evicted).
     client_rates: HashMap<String, ClientRateBucket>,
     denied_event_last: HashMap<String, Instant>,
@@ -323,6 +334,13 @@ struct AuthRuntimeState {
 }
 
 impl AuthRuntimeState {
+    fn login_cid_key(&mut self) -> [u8; 32] {
+        *self.login_cid_hmac_key.get_or_insert_with(|| {
+            let mut key = [0u8; 32];
+            OsRng.fill_bytes(&mut key);
+            key
+        })
+    }
     /// Look up or insert a rate-limit bucket without EVER evicting an actively locked bucket
     /// (`Review #43 I1`). If all `MAX_RATE_BUCKETS` entries are actively locked, returns `None`
     /// so sprayed keys cannot evict existing locks.
@@ -456,6 +474,35 @@ pub fn extract_session_cookie<'a>(cookie_hdr: &'a str, mode: CookieMode) -> Opti
     None
 }
 
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let hashed = sha256_bytes(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK];
+    let mut opad = [0x5cu8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let outer_hash = outer.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_hash);
+    out
+}
+
 fn is_valid_login_cid(val: &str) -> bool {
     (16..=64).contains(&val.len())
         && val
@@ -463,30 +510,57 @@ fn is_valid_login_cid(val: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub fn format_login_cid_set_cookie(mode: CookieMode, cid: &str) -> Option<String> {
+fn sign_login_cid(key: &[u8; 32], raw_cid: &str) -> String {
+    let mac = hmac_sha256(key, raw_cid.as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(&mac[..16]); // 128-bit truncated HMAC-SHA256 (22 chars)
+    format!("{raw_cid}.{sig_b64}")
+}
+
+fn verify_signed_login_cid<'a>(key: &[u8; 32], cookie_val: &'a str) -> Option<&'a str> {
+    let (raw_cid, sig_b64) = cookie_val.split_once('.')?;
+    if !is_valid_login_cid(raw_cid) || sig_b64.len() != 22 {
+        return None;
+    }
+    let mac = hmac_sha256(key, raw_cid.as_bytes());
+    let expected = URL_SAFE_NO_PAD.encode(&mac[..16]);
+    if ct_eq(sig_b64.as_bytes(), expected.as_bytes()) {
+        Some(raw_cid)
+    } else {
+        None
+    }
+}
+
+pub fn format_login_cid_set_cookie(ws: &Workspace, mode: CookieMode, raw_cid: &str) -> Option<String> {
+    let key = with_runtime_state(ws, |st| st.login_cid_key());
+    let signed = sign_login_cid(&key, raw_cid);
     match mode {
         CookieMode::PublicHttps => Some(format!(
-            "{HOST_LOGIN_CID_COOKIE}={cid}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={LOGIN_CID_MAX_AGE_SECS}"
+            "{HOST_LOGIN_CID_COOKIE}={signed}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={LOGIN_CID_MAX_AGE_SECS}"
         )),
         CookieMode::LocalHttp => Some(format!(
-            "{LOCAL_LOGIN_CID_COOKIE}={cid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={LOGIN_CID_MAX_AGE_SECS}"
+            "{LOCAL_LOGIN_CID_COOKIE}={signed}; Path=/; HttpOnly; SameSite=Strict; Max-Age={LOGIN_CID_MAX_AGE_SECS}"
         )),
         CookieMode::InsecureLan => None,
     }
 }
 
-pub fn extract_login_cid_cookie<'a>(cookie_hdr: &'a str, mode: CookieMode) -> Option<&'a str> {
+pub fn extract_login_cid_cookie<'a>(
+    ws: &Workspace,
+    cookie_hdr: &'a str,
+    mode: CookieMode,
+) -> Option<&'a str> {
     let want = match mode {
         CookieMode::PublicHttps => HOST_LOGIN_CID_COOKIE,
         CookieMode::LocalHttp => LOCAL_LOGIN_CID_COOKIE,
         CookieMode::InsecureLan => return None,
     };
+    let key = with_runtime_state(ws, |st| st.login_cid_key());
     for part in cookie_hdr.split(';') {
         if let Some((k, v)) = part.trim().split_once('=') {
             if k.trim() == want {
                 let val = v.trim();
-                if is_valid_login_cid(val) {
-                    return Some(val);
+                if let Some(raw_cid) = verify_signed_login_cid(&key, val) {
+                    return Some(raw_cid);
                 }
             }
         }
@@ -1349,39 +1423,36 @@ fn require_public_origin(ws: &Workspace) -> std::result::Result<PublicOriginInfo
     })
 }
 
-fn prune_login_cid_queues(queues: &mut HashMap<String, LoginCidQueue>, now: Instant) {
-    queues.retain(|_, q| {
-        q.prune(now);
-        !q.is_empty_and_idle()
-    });
-    if queues.len() >= MAX_LOGIN_CID_QUEUES {
-        // Evict in strict priority order so active returning-browser challenges are protected:
-        // 1. Oldest queue with no pending challenges (rate-limit history only)
-        // 2. Oldest unreturned (cookieless one-shot) queue
-        // 3. Oldest overall queue
-        let victim = queues
-            .iter()
-            .filter(|(_, q)| q.challenges.is_empty())
-            .min_by_key(|(_, q)| q.last_seen)
-            .or_else(|| {
-                queues
-                    .iter()
-                    .filter(|(_, q)| !q.presented_cookie)
-                    .min_by_key(|(_, q)| q.last_seen)
-            })
-            .or_else(|| queues.iter().min_by_key(|(_, q)| q.last_seen))
-            .map(|(k, _)| k.clone());
-        if let Some(k) = victim {
-            queues.remove(&k);
-        }
+/// Reclaim expired entries from `login_cid_queues`. If still at `MAX_LOGIN_CID_QUEUES`,
+/// reclaim at most one idle entry that has ZERO live pending challenges (`challenges.is_empty()`).
+/// NEVER evicts any queue containing a live in-flight challenge (Review #59 I1).
+/// Returns `true` if capacity is available for inserting a new `login_cid`, `false` if full.
+fn ensure_login_cid_capacity(queues: &mut HashMap<String, LoginCidQueue>, now: Instant) -> bool {
+    if queues.len() >= 256 {
+        queues.retain(|_, q| {
+            q.prune(now);
+            !q.is_empty_and_idle()
+        });
     }
+    if queues.len() < MAX_LOGIN_CID_QUEUES {
+        return true;
+    }
+    // Only reclaim an entry with zero live pending challenges (rate-limit history only).
+    if let Some(empty_k) = queues
+        .iter()
+        .filter(|(_, q)| q.challenges.is_empty())
+        .min_by_key(|(_, q)| q.last_seen)
+        .map(|(k, _)| k.clone())
+    {
+        queues.remove(&empty_k);
+        return true;
+    }
+    false
 }
 
-fn issue_challenge(
+fn issue_register_challenge(
     ws: &Workspace,
-    purpose: ChallengePurpose,
     label: Option<String>,
-    login_cid: Option<(&str, bool)>,
 ) -> (String, String, String) {
     let challenge_id = format!("ch_{}", random_hex(4));
     let challenge_b64 = random_b64url(32); // 43 chars base64url
@@ -1390,33 +1461,7 @@ fn issue_challenge(
     with_runtime_state(ws, |st| {
         let now = Instant::now();
         let ttl = Duration::from_secs(CHALLENGE_TTL_SECS);
-        let queue = match purpose {
-            ChallengePurpose::Register => &mut st.register_challenges,
-            ChallengePurpose::Login => {
-                // Partition login challenges per HttpOnly `login_cid` cookie (Review #56 I2) so
-                // concurrent clients sharing `127.0.0.1` behind `tailscale serve` can never evict
-                // or hijack each other's pending login challenges.
-                let (cid, presented_cookie) = login_cid.unwrap_or(("unknown", false));
-                if st.login_cid_queues.len() >= 256 && !st.login_cid_queues.contains_key(cid) {
-                    prune_login_cid_queues(&mut st.login_cid_queues, now);
-                }
-                let entry = st
-                    .login_cid_queues
-                    .entry(cid.to_string())
-                    .or_insert_with(|| LoginCidQueue::new(now, presented_cookie));
-                if presented_cookie {
-                    entry.presented_cookie = true;
-                }
-                entry.last_seen = now;
-                if !presented_cookie {
-                    // Record the minting request in this new cid's 20/min window.
-                    entry.prune(now);
-                    entry.options_hits.push_back(now);
-                }
-                &mut entry.challenges
-            }
-        };
-        // Prune expired first
+        let queue = &mut st.register_challenges;
         while queue
             .front()
             .map(|c| now.duration_since(c.created_at) >= ttl)
@@ -1430,7 +1475,7 @@ fn issue_challenge(
         queue.push_back(PendingChallenge {
             id: challenge_id.clone(),
             challenge_b64: challenge_b64.clone(),
-            purpose,
+            purpose: ChallengePurpose::Register,
             created_at: now,
             label,
         });
@@ -1493,8 +1538,7 @@ pub fn passkey_register_options(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let (challenge_id, challenge_b64, expires_at) =
-        issue_challenge(ws, ChallengePurpose::Register, label_opt, None);
+    let (challenge_id, challenge_b64, expires_at) = issue_register_challenge(ws, label_opt);
 
     let exclude: Vec<serde_json::Value> = {
         let mut stmt = conn
@@ -2012,8 +2056,8 @@ pub fn passkey_register_verify(
     Ok((payload, set_cookie))
 }
 
-/// `POST /api/auth/passkey/login/options` (open, strictly 20/min per per-browser HttpOnly
-/// `login_cid` cookie, with challenges partitioned & bound per `login_cid`, §8.6–§8.7, Review #56 I2).
+/// `POST /api/auth/passkey/login/options` (open, strictly 20/min per server-HMAC-signed HttpOnly
+/// `login_cid` cookie, with non-evicting challenge capacity ceiling, §8.6–§8.7, Review #56 I2 + #59 I1).
 /// Returns `(response_json, opt_set_cookie_header)`.
 pub fn passkey_login_options(
     ws: &Workspace,
@@ -2030,39 +2074,6 @@ pub fn passkey_login_options(
         ));
     }
 
-    // Rate limit: 20/min strictly per existing `login_cid` cookie (NO per-IP cap so local/tailscale-serve
-    // peers sharing `127.0.0.1` can NEVER 429 or evict the operator's browser!).
-    let existing_cid = extract_login_cid_cookie(cookie_hdr, ctx.cookie_mode);
-    if let Some(cid) = existing_cid {
-        let rate_limited_secs = with_runtime_state(ws, |st| {
-            let now = Instant::now();
-            if st.login_cid_queues.len() >= 256 && !st.login_cid_queues.contains_key(cid) {
-                prune_login_cid_queues(&mut st.login_cid_queues, now);
-            }
-            let q = st
-                .login_cid_queues
-                .entry(cid.to_string())
-                .or_insert_with(|| LoginCidQueue::new(now, true));
-            q.presented_cookie = true;
-            q.last_seen = now;
-            q.prune(now);
-            if q.options_hits.len() >= LOGIN_OPTIONS_MAX {
-                let oldest = q.options_hits.front().copied().unwrap_or(now);
-                let wait = Duration::from_secs(LOGIN_OPTIONS_WINDOW_SECS)
-                    .saturating_sub(now.duration_since(oldest));
-                return Some(wait.as_secs().max(1));
-            }
-            q.options_hits.push_back(now);
-            None
-        });
-        if let Some(secs) = rate_limited_secs {
-            return Err(AuthError::rate_limited(
-                secs,
-                "Too many passkey login attempts; wait a moment.",
-            ));
-        }
-    }
-
     let any_registered: bool = conn
         .query_row("SELECT COUNT(*) FROM operator_passkeys", [], |r| {
             r.get::<_, i64>(0)
@@ -2077,17 +2088,62 @@ pub fn passkey_login_options(
         ));
     }
 
-    let (cid, presented_cookie) = match existing_cid {
-        Some(c) => (c.to_string(), true),
-        None => (random_b64url(16), false),
-    };
-    let (challenge_id, challenge_b64, expires_at) = issue_challenge(
-        ws,
-        ChallengePurpose::Login,
-        None,
-        Some((&cid, presented_cookie)),
-    );
-    let set_cookie = format_login_cid_set_cookie(ctx.cookie_mode, &cid);
+    // Verify server-side HMAC on any client-supplied `login_cid` cookie; forged/unsigned values
+    // are rejected (treated as None) so clients can never inject arbitrary map keys (Review #59 I1).
+    let existing_cid = extract_login_cid_cookie(ws, cookie_hdr, ctx.cookie_mode);
+    let challenge_id = format!("ch_{}", random_hex(4));
+    let challenge_b64 = random_b64url(32); // 43 chars base64url
+    let expires_at = (Utc::now() + ChronoDuration::seconds(CHALLENGE_TTL_SECS as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let cid: String = with_runtime_state(ws, |st| {
+        let now = Instant::now();
+        let (target_cid, presented_cookie) = match existing_cid {
+            Some(c) => (c.to_string(), true),
+            None => (random_b64url(16), false),
+        };
+        if !st.login_cid_queues.contains_key(&target_cid)
+            && !ensure_login_cid_capacity(&mut st.login_cid_queues, now)
+        {
+            return Err(AuthError::service_unavailable(
+                5,
+                "Too many pending passkey logins; try again shortly.",
+            ));
+        }
+        let q = st
+            .login_cid_queues
+            .entry(target_cid.clone())
+            .or_insert_with(|| LoginCidQueue::new(now, presented_cookie));
+        if presented_cookie {
+            q.presented_cookie = true;
+        }
+        q.last_seen = now;
+        q.prune(now);
+        // Rate limit: 20/min strictly per verified `login_cid` cookie (NO per-IP cap!).
+        if q.options_hits.len() >= LOGIN_OPTIONS_MAX {
+            let oldest = q.options_hits.front().copied().unwrap_or(now);
+            let wait = Duration::from_secs(LOGIN_OPTIONS_WINDOW_SECS)
+                .saturating_sub(now.duration_since(oldest));
+            return Err(AuthError::rate_limited(
+                wait.as_secs().max(1),
+                "Too many passkey login attempts; wait a moment.",
+            ));
+        }
+        q.options_hits.push_back(now);
+        while q.challenges.len() >= MAX_CHALLENGES {
+            q.challenges.pop_front();
+        }
+        q.challenges.push_back(PendingChallenge {
+            id: challenge_id.clone(),
+            challenge_b64: challenge_b64.clone(),
+            purpose: ChallengePurpose::Login,
+            created_at: now,
+            label: None,
+        });
+        Ok(target_cid)
+    })?;
+
+    let set_cookie = format_login_cid_set_cookie(ws, ctx.cookie_mode, &cid);
 
     let payload = serde_json::json!({
         "challenge_id": challenge_id,
@@ -2197,7 +2253,7 @@ pub fn passkey_login_verify(
 ) -> std::result::Result<(serde_json::Value, String), AuthError> {
     let po = require_public_origin(ws)?;
     let peer_key = ctx.peer_rate_key();
-    let login_cid = extract_login_cid_cookie(cookie_hdr, ctx.cookie_mode);
+    let login_cid = extract_login_cid_cookie(ws, cookie_hdr, ctx.cookie_mode);
 
     let challenge_id = body
         .get("challenge_id")
@@ -2866,7 +2922,7 @@ mod tests {
         assert!(op_set_cookie.contains("SameSite=Strict"));
         assert!(op_set_cookie.contains("Secure"));
         let op_cookie_hdr = op_set_cookie.split(';').next().unwrap().to_string();
-        let op_cid = extract_login_cid_cookie(&op_cookie_hdr, CookieMode::PublicHttps)
+        let op_cid = extract_login_cid_cookie(&ws, &op_cookie_hdr, CookieMode::PublicHttps)
             .unwrap()
             .to_string();
 
@@ -2878,7 +2934,7 @@ mod tests {
         // Attacker also reuses its own login_cid cookie until hitting 429 at request #21
         let (_, att_sc) = passkey_login_options(&ws, &conn, &shared_ctx, "").unwrap();
         let att_cookie_hdr = att_sc.unwrap().split(';').next().unwrap().to_string();
-        let att_cid = extract_login_cid_cookie(&att_cookie_hdr, CookieMode::PublicHttps)
+        let att_cid = extract_login_cid_cookie(&ws, &att_cookie_hdr, CookieMode::PublicHttps)
             .unwrap()
             .to_string();
         for _ in 0..19 {
@@ -2908,6 +2964,194 @@ mod tests {
         let ok_ch = consume_challenge(&ws, &op_ch_id, ChallengePurpose::Login, Some(&op_cid))
             .unwrap();
         assert_eq!(ok_ch.id, op_ch_id);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_login_cid_hmac_rejects_forged_and_unsigned_cookies() {
+        let tmp = std::env::temp_dir().join(format!(
+            "peerswarm_auth_hmac_{}_{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        std::fs::create_dir_all(tmp.join("peerswarm.state/work")).unwrap();
+        let cfg_str = "[project]\nname = \"test\"\nmaster = \"agy\"\n\n[dashboard]\npublic_origin = \"https://raptor.tailc49225.ts.net:7788\"\n";
+        let ws = Workspace {
+            repo_root: tmp.clone(),
+            config_path: tmp.join("peerswarm.toml"),
+            config: toml::from_str(cfg_str).unwrap(),
+            host_role: crate::config::HostRole::Coordinator,
+            canonical_host_name: None,
+            coordinator_host: None,
+            state_dir: tmp.join("peerswarm.state"),
+            work_dir: tmp.join("peerswarm.state/work"),
+            db_path: tmp.join("peerswarm.state/work/peerswarm.db"),
+            caches_dir: tmp.join("peerswarm.state/caches"),
+            data_dir: tmp.join("peerswarm.state/work/data"),
+            peers_dir: tmp.join("peerswarm.state/peers"),
+            sessions_path: tmp.join("peerswarm.state/work/sessions.json"),
+            swarm_log_path: tmp.join("peerswarm.state/work/swarm.log"),
+        };
+        let conn = crate::db::open_db(&ws.db_path).unwrap();
+        conn.execute(
+            "INSERT INTO operator_passkeys (id, label, credential_id, public_key_spki, public_key_sec1, sign_count, created_at)
+             VALUES ('pk_hmac1', 'Phone', 'cred-hmac', 'spki', 'sec1', 0, '2026-11-29T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let ctx = RequestOriginContext {
+            cookie_mode: CookieMode::PublicHttps,
+            host: "raptor.tailc49225.ts.net:7788".into(),
+            origin: "https://raptor.tailc49225.ts.net:7788".into(),
+            peer_ip: "127.0.0.1".into(),
+            user_agent: "Safari".into(),
+            device_label: "iPhone · Safari".into(),
+            tailscale_login: None,
+            tailscale_name: None,
+        };
+
+        // Validly issued cookie verifies cleanly and has `<raw>.<sig>` HMAC format
+        let (_, sc) = passkey_login_options(&ws, &conn, &ctx, "").unwrap();
+        let valid_pair = sc.unwrap().split(';').next().unwrap().to_string();
+        let valid_val = valid_pair.split_once('=').unwrap().1;
+        let (raw_cid, sig) = valid_val.split_once('.').expect("cookie must be HMAC signed");
+        assert_eq!(
+            extract_login_cid_cookie(&ws, &valid_pair, CookieMode::PublicHttps),
+            Some(raw_cid)
+        );
+
+        // Unsigned arbitrary client value -> rejected
+        let unsigned_hdr = format!("{HOST_LOGIN_CID_COOKIE}=client_chosen_arbitrary_cid_12345");
+        assert_eq!(
+            extract_login_cid_cookie(&ws, &unsigned_hdr, CookieMode::PublicHttps),
+            None
+        );
+
+        // Tampered signature (1 flipped char) -> rejected
+        let bad_last = if sig.ends_with('A') { 'B' } else { 'A' };
+        let tampered_sig = format!("{}{bad_last}", &sig[..sig.len() - 1]);
+        let tampered_hdr = format!("{HOST_LOGIN_CID_COOKIE}={raw_cid}.{tampered_sig}");
+        assert_eq!(
+            extract_login_cid_cookie(&ws, &tampered_hdr, CookieMode::PublicHttps),
+            None
+        );
+
+        // Forged payload with valid signature from another cid -> rejected
+        let forged_payload = format!("{HOST_LOGIN_CID_COOKIE}=forged_attacker_cid_0123.{sig}");
+        assert_eq!(
+            extract_login_cid_cookie(&ws, &forged_payload, CookieMode::PublicHttps),
+            None
+        );
+
+        // Sending a forged cookie to login/options must NEVER insert the client-chosen key into
+        // login_cid_queues; it mints a fresh server-signed login_cid instead.
+        let (_, fresh_sc) = passkey_login_options(&ws, &conn, &ctx, &unsigned_hdr).unwrap();
+        let fresh_pair = fresh_sc.unwrap().split(';').next().unwrap().to_string();
+        let fresh_cid = extract_login_cid_cookie(&ws, &fresh_pair, CookieMode::PublicHttps)
+            .expect("freshly minted cookie must verify");
+        assert_ne!(fresh_cid, "client_chosen_arbitrary_cid_12345");
+        let has_forged_key = with_runtime_state(&ws, |st| {
+            st.login_cid_queues
+                .contains_key("client_chosen_arbitrary_cid_12345")
+        });
+        assert!(!has_forged_key);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_login_cid_map_full_refuses_503_without_evicting_live_challenges() {
+        let tmp = std::env::temp_dir().join(format!(
+            "peerswarm_auth_cap_{}_{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        std::fs::create_dir_all(tmp.join("peerswarm.state/work")).unwrap();
+        let cfg_str = "[project]\nname = \"test\"\nmaster = \"agy\"\n\n[dashboard]\npublic_origin = \"https://raptor.tailc49225.ts.net:7788\"\n";
+        let ws = Workspace {
+            repo_root: tmp.clone(),
+            config_path: tmp.join("peerswarm.toml"),
+            config: toml::from_str(cfg_str).unwrap(),
+            host_role: crate::config::HostRole::Coordinator,
+            canonical_host_name: None,
+            coordinator_host: None,
+            state_dir: tmp.join("peerswarm.state"),
+            work_dir: tmp.join("peerswarm.state/work"),
+            db_path: tmp.join("peerswarm.state/work/peerswarm.db"),
+            caches_dir: tmp.join("peerswarm.state/caches"),
+            data_dir: tmp.join("peerswarm.state/work/data"),
+            peers_dir: tmp.join("peerswarm.state/peers"),
+            sessions_path: tmp.join("peerswarm.state/work/sessions.json"),
+            swarm_log_path: tmp.join("peerswarm.state/work/swarm.log"),
+        };
+        let conn = crate::db::open_db(&ws.db_path).unwrap();
+        conn.execute(
+            "INSERT INTO operator_passkeys (id, label, credential_id, public_key_spki, public_key_sec1, sign_count, created_at)
+             VALUES ('pk_cap1', 'Phone', 'cred-cap', 'spki', 'sec1', 0, '2026-11-29T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let ctx = RequestOriginContext {
+            cookie_mode: CookieMode::PublicHttps,
+            host: "raptor.tailc49225.ts.net:7788".into(),
+            origin: "https://raptor.tailc49225.ts.net:7788".into(),
+            peer_ip: "127.0.0.1".into(),
+            user_agent: "Safari".into(),
+            device_label: "iPhone · Safari".into(),
+            tailscale_login: None,
+            tailscale_name: None,
+        };
+
+        // 1. Operator mints a live challenge FIRST
+        let (op_opt, op_sc) = passkey_login_options(&ws, &conn, &ctx, "").unwrap();
+        let op_ch_id = op_opt["challenge_id"].as_str().unwrap().to_string();
+        let op_cookie = op_sc.unwrap().split(';').next().unwrap().to_string();
+        let op_cid = extract_login_cid_cookie(&ws, &op_cookie, CookieMode::PublicHttps)
+            .unwrap()
+            .to_string();
+
+        // 2. Fill remaining MAX_LOGIN_CID_QUEUES - 1 slots with live non-expired challenges
+        with_runtime_state(&ws, |st| {
+            let now = Instant::now();
+            for i in 1..MAX_LOGIN_CID_QUEUES {
+                let cid = format!("live_fill_cid_{i:06}");
+                let mut q = LoginCidQueue::new(now, false);
+                q.options_hits.push_back(now);
+                q.challenges.push_back(PendingChallenge {
+                    id: format!("ch_fill_{i}"),
+                    challenge_b64: "abc".into(),
+                    purpose: ChallengePurpose::Login,
+                    created_at: now,
+                    label: None,
+                });
+                st.login_cid_queues.insert(cid, q);
+            }
+            assert_eq!(st.login_cid_queues.len(), MAX_LOGIN_CID_QUEUES);
+        });
+
+        // 3. New cookieless login/options MUST be refused with 503 Service Unavailable (NOT evicting!)
+        let err = passkey_login_options(&ws, &conn, &ctx, "").unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, "challenge_capacity_reached");
+        assert!(err.retry_after_secs.is_some());
+
+        // 4. Existing operator browser with its verified cookie STILL succeeds AND its original
+        //    live challenge was NEVER evicted!
+        assert!(passkey_login_options(&ws, &conn, &ctx, &op_cookie).is_ok());
+        let consumed =
+            consume_challenge(&ws, &op_ch_id, ChallengePurpose::Login, Some(&op_cid)).unwrap();
+        assert_eq!(consumed.id, op_ch_id);
+
+        // 5. Once one entry expires, a new cookieless login/options is accepted again after pruning
+        with_runtime_state(&ws, |st| {
+            if let Some(q) = st.login_cid_queues.get_mut("live_fill_cid_000001") {
+                let expired = Instant::now() - Duration::from_secs(CHALLENGE_TTL_SECS + 10);
+                q.challenges.front_mut().unwrap().created_at = expired;
+                q.options_hits.front_mut().unwrap().clone_from(&expired);
+            }
+        });
+        assert!(passkey_login_options(&ws, &conn, &ctx, "").is_ok());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

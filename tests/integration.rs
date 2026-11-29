@@ -11191,6 +11191,10 @@ fn test_lease_holder_attribution_and_peer_health_evidence_dismissal() {
         .filter_map(|v| v.as_str())
         .collect();
     assert!(caps.contains(&"lease.holder"), "missing lease.holder cap: {caps:?}");
+    assert!(
+        caps.contains(&"peer.health_dismiss"),
+        "missing peer.health_dismiss cap: {caps:?}"
+    );
 
     // Verify gpu0 holder attribution (§9.4)
     let res_arr = snap_v["resources"]["resources"].as_array().unwrap();
@@ -11228,15 +11232,16 @@ fn test_lease_holder_attribution_and_peer_health_evidence_dismissal() {
     let hash1 = claude_p["status_evidence_hash"].as_str().unwrap().to_string();
     assert_eq!(hash1.len(), 64);
 
-    // Dismiss strictly for (claude, rate_limited, hash1)
+    // Dismiss strictly for (claude, rate_limited, hash1) with explicit undo: false
     let dis_body = serde_json::json!({
         "scope": "peer_health",
         "peer": "claude",
         "status": "rate_limited",
         "evidence_hash": hash1,
+        "undo": false,
     })
     .to_string();
-    let (d_h, _) = http_raw(&format!(
+    let (d_h, d_b) = http_raw(&format!(
         "POST /api/operator/read HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{dis_body}",
         addr.port(),
         addr.port(),
@@ -11244,6 +11249,8 @@ fn test_lease_holder_attribution_and_peer_health_evidence_dismissal() {
         dis_body.len()
     ));
     assert!(d_h.starts_with("HTTP/1.1 200 OK"), "{d_h}");
+    let d_v: serde_json::Value = serde_json::from_slice(&d_b).unwrap();
+    assert_eq!(d_v["undo"], false);
 
     // Snapshot now shows status_dismissed == true while status & breaker_state stay truthful!
     let (_, snap2_b) = http_raw(&format!(
@@ -11261,6 +11268,73 @@ fn test_lease_holder_attribution_and_peer_health_evidence_dismissal() {
     assert_eq!(claude_p2["status"], "rate_limited");
     assert_eq!(claude_p2["breaker_state"], "open");
     assert_eq!(claude_p2["status_dismissed"], true);
+
+    // Undo dismissal (undo: true) MUST clear status_dismissed_* columns and re-surface the alert!
+    let undo_body = serde_json::json!({
+        "scope": "peer_health",
+        "peer": "claude",
+        "undo": true,
+    })
+    .to_string();
+    let (u_h, u_b) = http_raw(&format!(
+        "POST /api/operator/read HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{undo_body}",
+        addr.port(),
+        addr.port(),
+        keys.operator_token,
+        undo_body.len()
+    ));
+    assert!(u_h.starts_with("HTTP/1.1 200 OK"), "{u_h}");
+    let u_v: serde_json::Value = serde_json::from_slice(&u_b).unwrap();
+    assert_eq!(u_v["ok"], true);
+    assert_eq!(u_v["undo"], true);
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        let rec = peerswarm::tmux::get_peer_record(&conn, "claude").unwrap();
+        assert_eq!(rec.status_dismissed_status, None);
+        assert_eq!(rec.status_dismissed_hash, None);
+        assert_eq!(rec.status_dismissed_at, None);
+    }
+    let (_, snap_undo_b) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    let snap_undo_v: serde_json::Value = serde_json::from_slice(&snap_undo_b).unwrap();
+    let claude_undo = snap_undo_v["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "claude")
+        .unwrap();
+    assert_eq!(claude_undo["status"], "rate_limited");
+    assert_eq!(claude_undo["breaker_state"], "open");
+    assert_eq!(claude_undo["status_dismissed"], false);
+
+    // Non-boolean undo must be rejected with 400
+    let bad_undo = serde_json::json!({
+        "scope": "peer_health",
+        "peer": "claude",
+        "undo": "yes",
+    })
+    .to_string();
+    let (bu_h, _) = http_raw(&format!(
+        "POST /api/operator/read HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{bad_undo}",
+        addr.port(),
+        addr.port(),
+        keys.operator_token,
+        bad_undo.len()
+    ));
+    assert!(bu_h.starts_with("HTTP/1.1 400 Bad Request"), "{bu_h}");
+
+    // Re-dismiss before checking new-error resurfacing
+    let (d2_h, _) = http_raw(&format!(
+        "POST /api/operator/read HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{dis_body}",
+        addr.port(),
+        addr.port(),
+        keys.operator_token,
+        dis_body.len()
+    ));
+    assert!(d2_h.starts_with("HTTP/1.1 200 OK"), "{d2_h}");
 
     // A NEW/different error line MUST resurface immediately (status_dismissed == false)!
     {

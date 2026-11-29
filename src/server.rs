@@ -2131,6 +2131,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "auth.session",
         "budget.notices",
         "lease.holder",
+        "peer.health_dismiss",
         "stream.slim",
     ];
     if ws.config.dashboard.parsed_public_origin().is_some() {
@@ -2365,48 +2366,81 @@ fn handle_operator_post(
                     if !ws.config.peers.contains_key(peer) {
                         return write_json_error(stream, 404, &format!("unknown peer '{peer}'"));
                     }
-                    let Some(status) = v
-                        .get("status")
-                        .and_then(|x| x.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    else {
-                        return write_json_error(stream, 400, "missing string field 'status'");
-                    };
-                    let Some(evidence_hash) = v
-                        .get("evidence_hash")
-                        .and_then(|x| x.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    else {
-                        return write_json_error(
-                            stream,
-                            400,
-                            "missing string field 'evidence_hash'",
-                        );
-                    };
-                    match tmux::dismiss_peer_health(&conn, peer, status, evidence_hash) {
-                        Ok(at) => {
-                            version.fetch_add(1, Ordering::Relaxed);
-                            let body = serde_json::json!({
-                                "ok": true,
-                                "scope": "peer_health",
-                                "peer": peer,
-                                "status": status,
-                                "evidence_hash": evidence_hash,
-                                "at": at,
-                            })
-                            .to_string();
-                            write_response_maybe_gzip(
-                                stream,
-                                200,
-                                "OK",
-                                "application/json",
-                                body.as_bytes(),
-                                accept_gzip,
-                            )
+                    let undo = match v.get("undo") {
+                        None | Some(serde_json::Value::Null) => false,
+                        Some(serde_json::Value::Bool(b)) => *b,
+                        Some(_) => {
+                            return write_json_error(stream, 400, "field 'undo' must be a boolean");
                         }
-                        Err(e) => write_json_error(stream, 400, &e.to_string()),
+                    };
+                    if undo {
+                        match tmux::clear_peer_health_dismissal(&conn, peer) {
+                            Ok(at) => {
+                                version.fetch_add(1, Ordering::Relaxed);
+                                let body = serde_json::json!({
+                                    "ok": true,
+                                    "scope": "peer_health",
+                                    "peer": peer,
+                                    "undo": true,
+                                    "at": at,
+                                })
+                                .to_string();
+                                write_response_maybe_gzip(
+                                    stream,
+                                    200,
+                                    "OK",
+                                    "application/json",
+                                    body.as_bytes(),
+                                    accept_gzip,
+                                )
+                            }
+                            Err(e) => write_json_error(stream, 400, &e.to_string()),
+                        }
+                    } else {
+                        let Some(status) = v
+                            .get("status")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return write_json_error(stream, 400, "missing string field 'status'");
+                        };
+                        let Some(evidence_hash) = v
+                            .get("evidence_hash")
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return write_json_error(
+                                stream,
+                                400,
+                                "missing string field 'evidence_hash'",
+                            );
+                        };
+                        match tmux::dismiss_peer_health(&conn, peer, status, evidence_hash) {
+                            Ok(at) => {
+                                version.fetch_add(1, Ordering::Relaxed);
+                                let body = serde_json::json!({
+                                    "ok": true,
+                                    "scope": "peer_health",
+                                    "peer": peer,
+                                    "status": status,
+                                    "evidence_hash": evidence_hash,
+                                    "undo": false,
+                                    "at": at,
+                                })
+                                .to_string();
+                                write_response_maybe_gzip(
+                                    stream,
+                                    200,
+                                    "OK",
+                                    "application/json",
+                                    body.as_bytes(),
+                                    accept_gzip,
+                                )
+                            }
+                            Err(e) => write_json_error(stream, 400, &e.to_string()),
+                        }
                     }
                 }
                 _ => write_json_error(
@@ -3261,6 +3295,7 @@ fn status_reason(status: u16) -> &'static str {
         410 => "Gone",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }

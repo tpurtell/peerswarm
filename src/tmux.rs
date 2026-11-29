@@ -1593,6 +1593,22 @@ pub fn dismiss_peer_health(
     Ok(at)
 }
 
+pub fn clear_peer_health_dismissal(conn: &Connection, peer_id: &str) -> Result<String> {
+    let at = now_iso();
+    let changed = conn.execute(
+        "UPDATE peers
+         SET status_dismissed_status = NULL,
+             status_dismissed_hash = NULL,
+             status_dismissed_at = NULL
+         WHERE id = ?1",
+        params![peer_id],
+    )?;
+    if changed == 0 {
+        bail!("unknown peer '{peer_id}'");
+    }
+    Ok(at)
+}
+
 /// Classify raw sanitized TUI screen output for agy / claude / codex.
 /// Incorporates TUI quirks observed in production (e.g. Antigravity mode redraws,
 /// braille spinners, background command rows, quota vs transient 429/503 distinctions).
