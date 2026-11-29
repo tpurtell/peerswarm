@@ -2257,6 +2257,24 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
 
         Commands::Job { cmd } => {
+            if let JobCmd::RemoteExec {
+                host,
+                unit,
+                workdir,
+                exit_file,
+                stop_grace,
+                command,
+            } = cmd
+            {
+                return jobs::exec_remote_supervised(jobs::RemoteExecArgs {
+                    host,
+                    unit_base: unit,
+                    workdir,
+                    exit_file,
+                    stop_grace_secs: stop_grace,
+                    command,
+                });
+            }
             let conn = db::open_workspace_db(&ws)?;
             match cmd {
                 JobCmd::Run {
@@ -2422,6 +2440,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     }
                     Ok(0)
                 }
+                JobCmd::RemoteExec { .. } => unreachable!(),
             }
         }
 

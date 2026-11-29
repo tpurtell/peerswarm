@@ -2317,3 +2317,643 @@ fn test_external_gpu_db_idle_alert_swarm_log_and_fork_worktree() {
         "should not warn GPUs underutilized when waiters are already queued"
     );
 }
+
+fn setup_mock_ssh(root: &Path, bin: &Path, resource_name: &str) -> (PathBuf, String) {
+    let mock_dir = root.join("mock-ssh");
+    let mock_bin = mock_dir.join("bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let ssh_path = mock_bin.join("ssh");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -uo pipefail
+MOCK_DIR={mock_dir}
+PS_BIN={ps_bin}
+PS_ROOT={ps_root}
+RES_NAME={res_name}
+
+# Parse ssh flags (-n, -o opt) to locate HOST and REMOTE_CMD
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -n|-T|-t|-q|-v|-f|-N) shift ;;
+        -o|-p|-i|-l|-F|-W|-J) shift 2 ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+HOST="${{1:-}}"
+shift || true
+REMOTE_CMD="$*"
+
+held_slots() {{
+    "$PS_BIN" --root "$PS_ROOT" --json resource status 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); rs=[r['held_slots'] for r in d['resources'] if r['name']=='$RES_NAME']; print(rs[0] if rs else -1)" 2>/dev/null || echo -1
+}}
+
+printf 'CALL host=%s cmd=%s\n' "$HOST" "$REMOTE_CMD" >> "$MOCK_DIR/ssh_calls.log"
+
+if [[ "$REMOTE_CMD" == *"systemctl --user stop "* ]]; then
+    SLOTS="$(held_slots)"
+    printf 'STOP_CALLED host=%s held_slots=%s\n' "$HOST" "$SLOTS" >> "$MOCK_DIR/stop_events.log"
+    touch "$MOCK_DIR/remote_stop_requested"
+    # Simulate brief graceful remote teardown before transitioning to inactive
+    sleep 0.2
+    printf 'inactive\n' > "$MOCK_DIR/remote_state"
+    SLOTS_AFTER="$(held_slots)"
+    printf 'STOP_DONE host=%s held_slots=%s\n' "$HOST" "$SLOTS_AFTER" >> "$MOCK_DIR/stop_events.log"
+    exit 0
+fi
+
+if [[ "$REMOTE_CMD" == *"systemctl --user show "* ]]; then
+    SLOTS="$(held_slots)"
+    STATE="inactive"
+    if [ -f "$MOCK_DIR/remote_state" ]; then
+        STATE="$(cat "$MOCK_DIR/remote_state")"
+    fi
+    printf 'SHOW_STATE host=%s held_slots=%s state=%s\n' "$HOST" "$SLOTS" "$STATE" >> "$MOCK_DIR/stop_events.log"
+    printf '%s\n' "$STATE"
+    exit 0
+fi
+
+if [[ "$REMOTE_CMD" == *"systemd-run --user "* ]]; then
+    SLOTS="$(held_slots)"
+    printf 'active\n' > "$MOCK_DIR/remote_state"
+    printf 'LAUNCH host=%s held_slots=%s\n' "$HOST" "$SLOTS" >> "$MOCK_DIR/launch_events.log"
+    echo "REMOTE_MOCK_STARTED host=$HOST held_slots=$SLOTS"
+    touch "$MOCK_DIR/remote_running"
+    if [ -f "$MOCK_DIR/hold_remote" ]; then
+        while [ ! -f "$MOCK_DIR/release_remote" ] && [ ! -f "$MOCK_DIR/remote_stop_requested" ]; do
+            sleep 0.05
+        done
+    fi
+    if [ -f "$MOCK_DIR/remote_stop_requested" ]; then
+        printf 'inactive\n' > "$MOCK_DIR/remote_state"
+        echo "REMOTE_MOCK_STOPPED host=$HOST"
+        exit 143
+    fi
+    RC=0
+    if [ -f "$MOCK_DIR/exit_code" ]; then
+        RC="$(cat "$MOCK_DIR/exit_code")"
+    fi
+    printf 'inactive\n' > "$MOCK_DIR/remote_state"
+    echo "REMOTE_MOCK_EXIT code=$RC"
+    exit "$RC"
+fi
+
+echo "UNEXPECTED_MOCK_SSH: $REMOTE_CMD" >&2
+exit 1
+"#,
+        mock_dir = tmux::shell_quote(&mock_dir.display().to_string()),
+        ps_bin = tmux::shell_quote(&bin.display().to_string()),
+        ps_root = tmux::shell_quote(&root.display().to_string()),
+        res_name = tmux::shell_quote(resource_name),
+    );
+    std::fs::write(&ssh_path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ssh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    let path_env = format!("{}:{orig_path}", mock_bin.display());
+    (mock_dir, path_env)
+}
+
+fn query_resource_entry(
+    ws: &Workspace,
+    conn: &mut rusqlite::Connection,
+    name: &str,
+) -> peerswarm::resource::ResourceStatusEntry {
+    let report = peerswarm::resource::resource_status(ws, conn).unwrap();
+    report
+        .resources
+        .into_iter()
+        .find(|r| r.name == name)
+        .unwrap_or_else(|| panic!("resource '{name}' not found in status report"))
+}
+
+#[test]
+fn test_remote_durable_job_exclusive_validation_fails_closed() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+
+    // 1. Library API: --exclusive without --locks fails closed cleanly (remote and local)
+    let err_remote = jobs::run_job(
+        &ws,
+        &conn,
+        jobs::RunJobArgs {
+            name: "bad-excl-remote".into(),
+            peer_id: Some("claude".into()),
+            host: Some("seed-a".into()),
+            item_id: None,
+            workdir: None,
+            locks: vec![],
+            exclusive: true,
+            max_run: None,
+            brief_path: None,
+            notify_master: false,
+            command: vec!["true".into()],
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_remote.to_string().contains("--exclusive requires at least one lock"),
+        "unexpected error: {err_remote:#}"
+    );
+
+    let err_blank = jobs::run_job(
+        &ws,
+        &conn,
+        jobs::RunJobArgs {
+            name: "bad-excl-blank".into(),
+            peer_id: Some("claude".into()),
+            host: Some("seed-a".into()),
+            item_id: None,
+            workdir: None,
+            locks: vec!["  ".into()],
+            exclusive: true,
+            max_run: None,
+            brief_path: None,
+            notify_master: false,
+            command: vec!["true".into()],
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_blank.to_string().contains("--exclusive requires at least one lock"),
+        "unexpected error: {err_blank:#}"
+    );
+
+    // 2. CLI: `peerswarm job run --host seed-a --exclusive -- true` exits non-zero without inserting a job
+    let cli_out = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "cli-bad-excl",
+            "--host",
+            "seed-a",
+            "--exclusive",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_out.status.success(), "expected CLI failure when --exclusive lacks --locks");
+    let stderr = String::from_utf8_lossy(&cli_out.stderr);
+    assert!(
+        stderr.contains("--exclusive requires at least one lock"),
+        "unexpected stderr: {stderr}"
+    );
+    let listed = jobs::list_jobs_raw(&conn, true, None, None).unwrap();
+    assert!(listed.is_empty(), "failed-closed job must not insert DB rows: {listed:?}");
+}
+
+#[test]
+fn test_remote_durable_job_acquires_exclusive_lease_blocks_ssh_and_handles_failure() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    // 1. Hold 1 of 2 counting slots on `seed-a` (capacity=2)
+    let holder_ready = root.join("seed-a-holder.json");
+    let mut holder = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "hold",
+            "--locks",
+            "seed-a",
+            "--owner",
+            "agy",
+            "--ready-file",
+            holder_ready.to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+    wait_for_file(&holder_ready, 10);
+
+    // Configure mock SSH to pause inside remote execution until we release it
+    std::fs::write(mock_dir.join("hold_remote"), "1").unwrap();
+    std::fs::write(mock_dir.join("exit_code"), "0").unwrap();
+
+    // 2. Launch an exclusive remote durable job on `seed-a` (with a remote-only workdir!)
+    let run_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-excl-ok",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--workdir",
+            "/nonexistent/remote-only/path",
+            "--",
+            "bash",
+            "-lc",
+            "echo REMOTE_OK",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "job run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run_out.stdout).unwrap();
+    assert_eq!(rec.host, "seed-a");
+    assert!(!rec.log_path.starts_with("seed-a:"), "locked remote job must stream to local log: {}", rec.log_path);
+
+    // 3. Wait until the remote job's exclusive ticket is visibly queued behind `agy`
+    let q_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let entry = query_resource_entry(&ws, &mut conn, "seed-a");
+        if entry.queued.iter().any(|q| q.exclusive && q.owner == "claude") {
+            break;
+        }
+        assert!(
+            Instant::now() < q_deadline,
+            "timed out waiting for exclusive remote job ticket to enqueue: {:?}",
+            entry
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    // Wait while `agy` still holds `seed-a` and prove ZERO SSH calls have been attempted!
+    thread::sleep(Duration::from_millis(750));
+    assert!(
+        !mock_dir.join("ssh_calls.log").exists(),
+        "queued remote job MUST NOT invoke SSH before lease grant! log:\n{}",
+        std::fs::read_to_string(mock_dir.join("ssh_calls.log")).unwrap_or_default()
+    );
+
+    // 4. Release `agy`'s hold -> remote job should now acquire the exclusive lease and invoke SSH
+    let _ = holder.kill();
+    let _ = holder.wait();
+
+    wait_for_file(&mock_dir.join("remote_running"), 10);
+
+    // While the remote job is running, the exclusive lease (all 2 slots of seed-a) MUST stay held
+    let during = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(during.held_slots, 2, "expected exclusive hold of all 2 slots during remote run: {:?}", during);
+    assert_eq!(during.holders.len(), 1);
+    assert!(during.holders[0].exclusive);
+    assert_eq!(during.holders[0].owner, "claude");
+
+    // Re-check after a short dwell to confirm lease is not prematurely released
+    thread::sleep(Duration::from_millis(400));
+    let still_held = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(still_held.held_slots, 2, "lease must remain held for full remote duration: {:?}", still_held);
+
+    // Live logs must be readable locally without SSH
+    let live_logs = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+    assert!(
+        live_logs.contains("REMOTE_MOCK_STARTED host=seed-a held_slots=2"),
+        "expected streamed remote start log, got:\n{live_logs}"
+    );
+
+    // 5. Let the remote job exit 0 -> verify completion and lease release
+    std::fs::write(mock_dir.join("release_remote"), "1").unwrap();
+    let (done, timed_out) = jobs::wait_job(&ws, &conn, &rec.id.to_string(), 20).unwrap();
+    assert!(!timed_out, "timed out waiting for remote job completion");
+    assert_eq!(done.status, "succeeded");
+    assert_eq!(done.exit_code, Some(0));
+
+    let after_ok = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(after_ok.held_slots, 0, "lease must be released after remote exit: {:?}", after_ok);
+    assert!(after_ok.queued.is_empty());
+
+    let final_logs = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 50).unwrap();
+    assert!(final_logs.contains("REMOTE_MOCK_EXIT code=0"), "final logs:\n{final_logs}");
+
+    // 6. Failure path: remote non-zero exit releases lease cleanly, records exit code, and alerts peer
+    let _ = std::fs::remove_file(mock_dir.join("hold_remote"));
+    let _ = std::fs::remove_file(mock_dir.join("release_remote"));
+    let _ = std::fs::remove_file(mock_dir.join("remote_running"));
+    std::fs::write(mock_dir.join("exit_code"), "17").unwrap();
+
+    let fail_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-excl-fail",
+            "--peer",
+            "codex",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--notify-master",
+            "--",
+            "false",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fail_out.status.success(),
+        "job run (fail test) launch failed: {}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    let fail_rec: peerswarm::models::JobRecord = serde_json::from_slice(&fail_out.stdout).unwrap();
+    let (done_fail, timed_out_f) = jobs::wait_job(&ws, &conn, &fail_rec.id.to_string(), 20).unwrap();
+    assert!(!timed_out_f);
+    assert_eq!(done_fail.status, "failed");
+    assert_eq!(done_fail.exit_code, Some(17));
+
+    let after_fail = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(after_fail.held_slots, 0, "lease must be released after remote failure: {:?}", after_fail);
+    assert!(after_fail.queued.is_empty());
+
+    let codex_inbox = mail::inbox(&conn, "codex", true, 10).unwrap();
+    assert!(
+        codex_inbox.iter().any(|m| m.kind == "alert" && m.subject.contains("remote-excl-fail")),
+        "expected failure alert mail to codex, got: {:?}",
+        codex_inbox
+    );
+    let master_inbox = mail::inbox(&conn, "agy", true, 10).unwrap();
+    assert!(
+        master_inbox.iter().any(|m| m.kind == "alert" && m.subject.contains("remote-excl-fail")),
+        "expected failure alert mail to master, got: {:?}",
+        master_inbox
+    );
+}
+
+#[test]
+fn test_remote_durable_job_stop_cleans_remote_before_releasing_lease_and_queued_stop_skips_ssh() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    // 1. Running remote job cancellation: `peerswarm job stop` MUST invoke remote unit stop and
+    //    verify remote termination BEFORE releasing the coordinator lease!
+    std::fs::write(mock_dir.join("hold_remote"), "1").unwrap();
+    let run_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-stop-running",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--",
+            "sleep",
+            "300",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "job run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run_out.stdout).unwrap();
+    wait_for_file(&mock_dir.join("remote_running"), 10);
+
+    let before_stop = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(before_stop.held_slots, 2, "expected exclusive hold before stop: {:?}", before_stop);
+
+    // Stop via CLI (with mock PATH so any SSH calls use mock ssh)
+    let stop_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "stop",
+            &rec.id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        stop_out.status.success(),
+        "job stop failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&stop_out.stdout),
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let stopped_rec: peerswarm::models::JobRecord = serde_json::from_slice(&stop_out.stdout).unwrap();
+    assert_eq!(stopped_rec.status, "stopped");
+
+    // Lease MUST now be released cleanly
+    let after_stop = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(after_stop.held_slots, 0, "lease must be released after stop: {:?}", after_stop);
+    assert!(after_stop.queued.is_empty());
+
+    // Prove remote stop AND termination verification executed WHILE the exclusive lease (2 slots) was STILL held!
+    let stop_log = std::fs::read_to_string(mock_dir.join("stop_events.log"))
+        .expect("stop_events.log must exist after stopping running remote job");
+    assert!(
+        stop_log.contains("STOP_CALLED host=seed-a held_slots=2"),
+        "remote `systemctl --user stop` MUST run while coordinator lease is still held! log:\n{stop_log}"
+    );
+    assert!(
+        stop_log.contains("STOP_DONE host=seed-a held_slots=2"),
+        "coordinator lease MUST remain held until remote stop returns! log:\n{stop_log}"
+    );
+    assert!(
+        stop_log.contains("SHOW_STATE host=seed-a held_slots=2 state=inactive"),
+        "remote exit verification MUST run while coordinator lease is still held! log:\n{stop_log}"
+    );
+
+    // Intentional stop must NOT send a spurious failure alert mail
+    let claude_inbox = mail::inbox(&conn, "claude", true, 10).unwrap();
+    assert!(
+        !claude_inbox.iter().any(|m| m.subject.contains("remote-stop-running")),
+        "intentional stop must not emit failure alert mail: {:?}",
+        claude_inbox
+    );
+
+    // 2. Stopping a QUEUED remote job cancels its ticket with ZERO SSH calls
+    let _ = std::fs::remove_file(mock_dir.join("ssh_calls.log"));
+    let _ = std::fs::remove_file(mock_dir.join("stop_events.log"));
+    let _ = std::fs::remove_file(mock_dir.join("remote_stop_requested"));
+    let _ = std::fs::remove_file(mock_dir.join("remote_running"));
+
+    let holder_ready = root.join("seed-a-holder2.json");
+    let mut holder = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "hold",
+            "--locks",
+            "seed-a",
+            "--owner",
+            "agy",
+            "--ready-file",
+            holder_ready.to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+    wait_for_file(&holder_ready, 10);
+
+    let q_run_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-stop-queued",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--",
+            "sleep",
+            "300",
+        ])
+        .output()
+        .unwrap();
+    assert!(q_run_out.status.success());
+    let q_rec: peerswarm::models::JobRecord = serde_json::from_slice(&q_run_out.stdout).unwrap();
+
+    let q_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let entry = query_resource_entry(&ws, &mut conn, "seed-a");
+        if entry.queued.iter().any(|q| q.exclusive && q.owner == "claude") {
+            break;
+        }
+        assert!(Instant::now() < q_deadline, "timed out waiting for queued ticket: {:?}", entry);
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    let q_stop_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "stop",
+            &q_rec.id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(q_stop_out.status.success());
+    let q_stopped = jobs::get_job(&conn, q_rec.id).unwrap();
+    assert_eq!(q_stopped.status, "stopped");
+
+    let after_q_stop = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert!(after_q_stop.queued.is_empty(), "queued ticket must be removed on stop: {:?}", after_q_stop);
+    assert_eq!(after_q_stop.held_slots, 1, "original holder must stay intact: {:?}", after_q_stop);
+    assert!(
+        !mock_dir.join("ssh_calls.log").exists(),
+        "stopping a queued remote job must make ZERO SSH calls! log:\n{}",
+        std::fs::read_to_string(mock_dir.join("ssh_calls.log")).unwrap_or_default()
+    );
+
+    let _ = holder.kill();
+    let _ = holder.wait();
+}
+
+#[test]
+fn test_remote_durable_job_max_run_timeout_stops_remote_before_releasing_lease() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    std::fs::write(mock_dir.join("hold_remote"), "1").unwrap();
+    let run_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-maxrun-to",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--max-run",
+            "1",
+            "--",
+            "sleep",
+            "300",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "job run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run_out.stdout).unwrap();
+    let (done, timed_out) = jobs::wait_job(&ws, &conn, &rec.id.to_string(), 20).unwrap();
+    assert!(!timed_out, "timed out waiting for --max-run timeout");
+    assert_eq!(done.status, "failed");
+    assert_eq!(done.exit_code, Some(124));
+
+    let after = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(after.held_slots, 0, "lease must be released after --max-run timeout: {:?}", after);
+    assert!(after.queued.is_empty());
+
+    let stop_log = std::fs::read_to_string(mock_dir.join("stop_events.log"))
+        .expect("stop_events.log must exist after --max-run timeout");
+    assert!(
+        stop_log.contains("STOP_CALLED host=seed-a held_slots=2"),
+        "remote stop must run while exclusive lease is still held on --max-run timeout:\n{stop_log}"
+    );
+    assert!(
+        stop_log.contains("SHOW_STATE host=seed-a held_slots=2 state=inactive"),
+        "remote stop verification must run while exclusive lease is still held on --max-run timeout:\n{stop_log}"
+    );
+}

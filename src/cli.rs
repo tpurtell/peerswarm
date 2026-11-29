@@ -1232,4 +1232,20 @@ pub enum JobCmd {
         #[arg(long)]
         exit_code: i64,
     },
+    /// Internal remote execution supervisor run inside `peerswarm resource exec` for locked remote jobs
+    #[command(name = "_remote-exec", hide = true)]
+    RemoteExec {
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        unit: String,
+        #[arg(long)]
+        workdir: String,
+        #[arg(long)]
+        exit_file: PathBuf,
+        #[arg(long, default_value_t = 70)]
+        stop_grace: u64,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
 }
