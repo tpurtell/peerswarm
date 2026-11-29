@@ -577,6 +577,7 @@
       <div id="lockBar"></div>
       <div id="digestBox"></div>
       <div id="operatorInboxList"></div>
+      <div class="list" id="noticeList"></div>
       <div class="list" id="alertList"></div>
     </section>
     <section class="card" id="decisionsCard" hidden><div id="decisionsBox"></div></section>
@@ -998,7 +999,8 @@ function applyRoute() {
   const [a, rawB] = h.split('/');
   let b = '';
   try { b = rawB ? decodeURIComponent(rawB) : ''; } catch { b = rawB || ''; }
-  if (TABS.includes(a)) setTab(a, b, { keepHash: true });
+  if (a === 'budget' && b) focusBudget(b);
+  else if (TABS.includes(a)) setTab(a, b, { keepHash: true });
   else if (a === 'peer' && b) { setTab(UI.tab, null, { keepHash: true }); openPeer(b); }
   else if (a === 'chat') { setTab(UI.tab, null, { keepHash: true }); openChat(b || null); }
   else if (a === 'ask') { setTab('now', null, { keepHash: true }); focusAsk(b); }
@@ -1230,6 +1232,7 @@ function renderChrome() {
   const openAsks = (SNAP.operator_asks || []).filter(a => a.status === 'open').length;
   const counts = {};
   for (const a of ALERTS) { const t = a.nav.tab; if (!t) continue; (counts[t] ||= { n: 0, sev: 'info' }).n++; if (a.sev === 'crit') counts[t].sev = 'crit'; else if (a.sev === 'warn' && counts[t].sev !== 'crit') counts[t].sev = 'warn'; }
+  for (const n of budgetNotices()) if (n.sev !== 'info') { (counts.budget ||= { n: 0, sev: 'info' }).n++; counts.budget.sev = n.sev === 'crit' || counts.budget.sev === 'crit' ? 'crit' : 'warn'; }
   for (const t of TABS) {
     const b = $('badge-' + t); if (!b) continue;
     let n = 0, cls = '';
@@ -1347,6 +1350,43 @@ function serverDigest() {
   const navOf = (r) => !r ? {} : r.type === 'job' ? { tab: 'hw', seg: 'jobs' } : r.type === 'merge' ? { tab: 'work', seg: 'merges' } : r.type === 'review' ? { tab: 'work', seg: 'reviews' } : r.type === 'item' ? { tab: 'work', seg: 'board' } : {};
   return { since: d.since, counts, highlights: (d.highlights || []).map(h => ({ text: h.text, nav: navOf(h.ref) })), summary: d.summary, local: false };
 }
+// Operator notices (contract §9.2): informational entries, never decision asks. Today they are budget transitions:
+// credits starting, throttling, exhaustion, failover to a backup account and back. The server sends them as
+// `operator_notices` once it has them; until then there are none and nothing is drawn.
+const BN_SEEN = new Set(LS.get('ps_bn_seen', []));
+function budgetNotices() {
+  const raw = Array.isArray(SNAP?.operator_notices) ? SNAP.operator_notices : [];
+  const titles = {
+    credits_started: (n) => `${n.peer} started using credits`,
+    throttled: (n) => `${n.peer} is being throttled`,
+    exhausted: (n) => `${n.peer} is out of budget`,
+    failover: (n) => `${n.peer} switched to ${n.to || 'its backup account'}`,
+    failover_return: (n) => `${n.peer} is back on ${n.to || 'its main account'}`,
+  };
+  return raw.map(x => {
+    const n = { id: x.id, kind: String(x.transition || x.kind || ''), peer: x.peer_id || '', account: x.account || '', from: x.old_state || '', to: x.new_state || '',
+      body: x.body || '', at: x.created_at, read: !!x.read_at, url: typeof x.url === 'string' && x.url.startsWith('/#') ? x.url.slice(1) : '' };
+    n.sev = ['info', 'warn', 'crit'].includes(x.severity) ? x.severity : n.kind === 'exhausted' ? 'crit' : /throttl|credits/.test(n.kind) ? 'warn' : 'info';
+    n.title = x.title || (titles[n.kind] ? titles[n.kind](n) : `${n.peer || 'Swarm'}: ${n.kind.replace(/_/g, ' ')}`);
+    return n;
+  }).filter(n => n.id != null && !n.read && !BN_SEEN.has(String(n.id))).sort((a, b) => ms2(b.at) - ms2(a.at)).slice(0, 6);
+}
+function dismissBudgetNotice(id) {
+  BN_SEEN.add(String(id)); LS.set('ps_bn_seen', [...BN_SEEN].slice(-200));
+  if (cap('budget.notices') && isUnlocked() && /^\d+$/.test(String(id))) operatorPost('/api/operator/read', { scope: 'notice', notice_id: Number(id) }, { quiet: true }).catch(() => {});
+  HTML_CACHE.noticeList = null; renderNeeds(); renderChrome();
+}
+function openNotice(id) { // a notice's own link when it has one (/#budget/codex), else the Budget tab for its coordinator
+  const n = budgetNotices().find(x => String(x.id) === String(id));
+  if (n && n.url) { closeAllSheets(); history.replaceState(null, '', n.url); applyRoute(); }
+  else focusBudget(n ? n.peer : '');
+}
+function focusBudget(peer) { // #budget/<peer>: the Budget tab with that vendor's row open
+  closeAllSheets();
+  if (peer && peerOf(peer)) X.add('budget:' + peer);
+  setTab('budget', null, { top: true });
+  if (peer) requestAnimationFrame(() => { const el = $('budget-' + peer); if (el) el.scrollIntoView({ block: 'start', behavior: 'smooth' }); });
+}
 let DIGEST_SHOWN_AT = 0, HAS_DIGEST = false;
 function needsVisible() { return UI.tab === 'now' || window.matchMedia('(min-width: 1280px)').matches; }
 function digestTick() { // counts time only while the digest is actually on screen
@@ -1380,13 +1420,23 @@ function renderNeeds() {
   const html = open.map(askCard).join('');
   if (!typingIn(box)) put('operatorInboxList', html); else box.dataset.dirty = '1';
 
+  const notices = budgetNotices();
+  put('noticeList', notices.map(n => `
+    <div class="alert ${n.sev}" style="align-items:center">
+      <span class="sev" aria-hidden="true">${n.sev === 'info' ? 'i' : '!'}</span>
+      <span class="xp-main" role="button" tabindex="0" data-act="notice-open" data-id="${esc(n.id)}" style="cursor:pointer">
+        <span class="t1" style="font-size:15.5px">${esc(n.title)}</span>
+        ${n.body ? `<span class="t2">${esc(n.body)}</span>` : ''}
+        <span class="t3">Budget · ${agoWords(n.at)} · tap for the detail</span></span>
+      <button class="btn sm ghost" data-act="notice-seen" data-id="${esc(n.id)}" aria-label="Dismiss this notice">Got it</button>
+    </div>`).join(''));
   const alerts = ALERTS.map((a, i) => `
     <button class="alert ${a.sev}" data-act="alert" data-i="${i}">
       <span class="sev" aria-hidden="true">${a.sev === 'info' ? 'i' : '!'}</span>
       <span class="xp-main"><span class="t1" style="font-size:15.5px">${esc(a.text)}</span>${a.sub ? `<span class="t2 clamp2">${esc(a.sub)}</span>` : ''}</span>
       ${CHEV}
     </button>`).join('');
-  put('alertList', alerts || (open.length ? '' : `<div class="allclear">Nothing needs you right now.</div>`));
+  put('alertList', alerts || (open.length || notices.length ? '' : `<div class="allclear">Nothing needs you right now.</div>`));
 
   $('decisionsCard').hidden = !closed.length;
   put('decisionsBox', closed.length ? grpInline('decisions', 'Recent decisions', closed.length, closed.map(decisionRow).join('')) : '');
@@ -1803,6 +1853,43 @@ function renderHw() {
 }
 
 // ---------- BUDGET ----------
+// Every account shows a rate. The server sends tokens-per-1% and hours left once it has watched the weekly
+// number move; until then (Codex, whose number comes from its status bar) those are null. Then the rate is
+// worked out here from what is known: how much of the week's allowance is gone and how far into the week we are.
+function accountRate(a) {
+  const w = a.weekly_remaining_pct, resets = ms(a.weekly_resets_at);
+  const r = { hours: a.est_hours_left || null, perPct: a.empirical_tokens_per_pct || null, pctPerHour: null, derived: false, untilReset: null, outlasts: false };
+  if (resets != null) r.untilReset = Math.max(0, (resets - Date.now()) / 3600e3);
+  if (w != null && r.untilReset != null) {
+    const elapsed = 168 - r.untilReset, used = 100 - w;      // hours into the 7-day window, and percent used in it
+    if (elapsed >= 1 && used >= 0) {
+      r.pctPerHour = used / elapsed;
+      if (!r.hours && r.pctPerHour > 0) { r.hours = w / r.pctPerHour; r.derived = true; }
+      if (!r.hours && r.pctPerHour === 0) { r.hours = Infinity; r.derived = true; }
+    }
+  }
+  if (r.hours != null && r.untilReset != null) r.outlasts = r.hours > r.untilReset;
+  return r;
+}
+function hoursLeftText(r) { // short form for the compact row
+  if (r.hours == null) return '';
+  if (r.outlasts) return 'lasts past the reset';
+  return `~${r.hours < 10 ? r.hours.toFixed(1) : Math.round(r.hours)} h left`;
+}
+function creditsText(a) { return a.credits_balance != null ? `${Math.round(a.credits_balance).toLocaleString()} credits` : ''; }
+// What the budget is doing right now, as one pill: from the server when it says (budget notices), else from fields it already sends.
+function budgetState(p) {
+  const act = (p.accounts || []).find(a => a.is_active) || (p.accounts || [])[0] || {};
+  const primary = (p.accounts || [])[0];
+  const named = { consuming_credits: ['using credits', 'warn'], throttled: ['throttling', 'warn'], exhausted: ['exhausted', 'crit'] };   // "healthy" falls through
+  const s = String(act.budget_state || p.budget_state || '').toLowerCase();   // contract §9.1: on the account
+  if (named[s]) return named[s];
+  if (p.routing_status === 'EXHAUSTED' || act.exhausted) return ['exhausted', 'crit'];
+  if (act.consuming_credits || (act.weekly_remaining_pct != null && act.weekly_remaining_pct <= 0 && act.credits_balance > 0)) return ['using credits', 'warn'];
+  if (p.routing_status === 'CONSERVE' || p.routing_status === 'MODERATE') return ['throttling', 'warn'];
+  if (primary && act.account_id && primary.account_id !== act.account_id) return ['on backup account', 'viol'];   // not a server state: the active account is not the first configured one
+  return null;
+}
 function accountDetail(a, col) {
   if (!a.last_checked_at && a.weekly_remaining_pct == null) {
     return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span>○</span><b>${esc(a.account_id)}</b>${a.plan_usd > 0 ? `<span>$${a.plan_usd}/mo</span>` : ''}<span>· standby, not probed yet</span></div>`;
@@ -1816,10 +1903,17 @@ function accountDetail(a, col) {
     ${f != null ? `<div class="meta nowrap"><span>5-hour</span><b class="num" style="color:var(--tx)">${pct(f, 1)} left</b><span class="spacer"></span><span>resets in ${fmtUntil(a.five_hour_resets_at)}</span></div>${meter(f, 'var(--tx3)', null, true)}` : ''}
     <dl class="kvs" style="font-size:13.5px">
       <dt>Burn</dt><dd class="num">${fmtTok(a.tokens_1h)} / 1 h · ${fmtTok(a.tokens_24h)} / 24 h · ${fmtTok(a.tokens_7d)} / 7 d</dd>
-      ${a.empirical_tokens_per_pct ? `<dt>Rate</dt><dd class="num">${fmtTok(a.empirical_tokens_per_pct)} tokens per 1%${a.est_hours_left ? ` · about ${a.est_hours_left} h left` : ''}</dd>` : ''}
-      ${a.credits_balance != null ? `<dt>Credits</dt><dd class="num">${Math.round(a.credits_balance).toLocaleString()}</dd>` : ''}
+      <dt>Rate</dt><dd class="num" style="display:flex;gap:10px;align-items:baseline"><span style="flex:1;min-width:0">${rateText(a)}</span>${a.credits_balance != null ? `<span style="flex:none;white-space:nowrap;color:var(--tx2)">${creditsText(a)}</span>` : ''}</dd>
       <dt>Probe</dt><dd>${esc(a.source || 'unchecked')} · ${agoWords(a.last_checked_at)}</dd>
     </dl></div>`;
+}
+function rateText(a) { // the long form, for the expanded account
+  const r = accountRate(a);
+  const left = r.hours == null ? '' : r.hours === Infinity ? 'nothing used yet this week'
+    : `about ${r.hours < 10 ? r.hours.toFixed(1) : Math.round(r.hours)} h left${r.outlasts ? ', past the reset' : ''}`;
+  if (r.perPct) return `${fmtTok(r.perPct)} tokens per 1%${left ? ' · ' + left : ''}`;
+  if (r.pctPerHour != null) return `${r.pctPerHour.toFixed(2)}% per hour (this week's average)${left ? ' · ' + left : ''}`;
+  return 'no rate yet: waiting for the first usage reading';
 }
 function budgetRow(p, inSheet) {
   const col = pvar(p.peer_id);
@@ -1828,22 +1922,24 @@ function budgetRow(p, inSheet) {
   const w = act.weekly_remaining_pct ?? p.aggregate_remaining_pct;
   const stCls = p.routing_status === 'EXHAUSTED' ? 'crit' : (p.routing_status === 'CONSERVE' || p.routing_status === 'MODERATE') ? 'warn' : p.routing_status === 'FAILOVER_READY' ? 'viol' : 'good';
   const pace = act.pace_delta_pct;
+  const state = budgetState(p);
   const bits = [];
   if (pace != null) bits.push(`<span style="color:${pace < -5 ? 'var(--warn)' : 'inherit'}">${Math.abs(pace).toFixed(1)} pts ${pace >= 0 ? 'ahead of' : 'behind'} pace</span>`);
-  if (act.est_hours_left) bits.push(`~${Math.round(act.est_hours_left)} h left`);
+  const hl = hoursLeftText(accountRate(act));
+  if (hl) bits.push(hl);
   if (act.weekly_resets_at) bits.push(`resets ${fmtUntil(act.weekly_resets_at)}`);
   if (h && h.restart_count > 0) bits.push(`<span title="Restarts and failovers">↻${h.restart_count}</span>`);
   if (p.standby_accounts_ready > 0) bits.push(`${p.standby_accounts_ready} standby`);
   const head = `<div class="xp-main">
-      <div class="meta nowrap"><span class="pn" style="--pc:${col};font-size:16px;letter-spacing:.03em"><i></i>${esc(p.peer_id.toUpperCase())}</span><span class="clamp1" style="min-width:0">${esc(p.model)}</span><span class="spacer"></span>${pill(stCls, String(p.routing_status).replace('_', ' ').toLowerCase())}</div>
+      <div class="meta nowrap"><span class="pn" style="--pc:${col};font-size:16px;letter-spacing:.03em"><i></i>${esc(p.peer_id.toUpperCase())}</span><span class="clamp1" style="min-width:0">${esc(p.model)}</span><span class="spacer"></span>${state ? pill(state[1], state[0]) : pill(stCls, String(p.routing_status).replace('_', ' ').toLowerCase())}</div>
       <div class="meta nowrap"><span style="flex:1;min-width:0">${meter(w, quotaColor(w, col), act.ideal_weekly_remaining_pct)}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${pct(w)} left</b></div>
-      <div class="t3 dots">${bits.join(' · ') || 'awaiting the first usage probe'}</div>
+      <div class="meta nowrap" style="align-items:flex-start"><span class="t3 dots" style="flex:1">${bits.join(' · ') || 'awaiting the first usage probe'}</span>${act.credits_balance != null ? `<span class="t3 num" style="flex:none;white-space:nowrap;color:var(--tx2)">${creditsText(act)}</span>` : ''}</div>
     </div>`;
-  const body = `<div class="t2">${esc(p.routing_reason || '')}</div>
+  const body = `<div class="t2">${state ? `<b>${esc(state[0][0].toUpperCase() + state[0].slice(1))}.</b> ` : ''}${esc(p.routing_reason || '')} <span class="t3">Routing: ${esc(String(p.routing_status).replace('_', ' ').toLowerCase())}.</span></div>
     ${(p.accounts || []).map(a => accountDetail(a, col)).join('')}
     <div class="meta"><span>${esc(p.vendor)}</span>${p.total_plan_usd > 0 ? `<span>· $${p.total_plan_usd}/mo total</span>` : ''}<span>· ${fmtTok(p.tokens_24h)} in 24 h</span>
       ${inSheet ? '' : `<span class="spacer"></span><button class="btn sm ghost" data-act="peer" data-id="${esc(p.peer_id)}">Open ${esc(p.peer_id)}</button>`}</div>`;
-  return xp('budget:' + p.peer_id, head, body);
+  return inSheet ? xp('budget:' + p.peer_id, head, body) : `<div id="budget-${esc(p.peer_id)}">${xp('budget:' + p.peer_id, head, body)}</div>`;
 }
 function renderBudget() {
   if (!SNAP) return;
@@ -1851,12 +1947,12 @@ function renderBudget() {
   const tot24 = peers.reduce((s, p) => s + (p.tokens_24h || 0), 0);
   const act = peers.map(p => ({ p, a: (p.accounts || []).find(a => a.is_active) })).filter(x => x.a);
   const tight = act.filter(x => x.a.weekly_remaining_pct != null).sort((x, y) => x.a.weekly_remaining_pct - y.a.weekly_remaining_pct)[0];
-  const runway = act.filter(x => x.a.est_hours_left).sort((x, y) => x.a.est_hours_left - y.a.est_hours_left)[0];
+  const runway = act.map(x => Object.assign({ r: accountRate(x.a) }, x)).filter(x => x.r.hours != null && isFinite(x.r.hours)).sort((x, y) => x.r.hours - y.r.hours)[0];
   const behind = act.filter(x => x.a.pace_delta_pct != null).sort((x, y) => x.a.pace_delta_pct - y.a.pace_delta_pct)[0];
   const tile = (k, v, s, cls = '') => `<div class="tile ${cls}"><span class="k">${k}</span><span class="v">${v}</span><span class="s">${s}</span></div>`;
   put('budgetTiles',
     tile('Tightest', tight ? pct(tight.a.weekly_remaining_pct) : '–', tight ? `${esc(tight.p.peer_id)} weekly left` : 'no probe yet', tight && tight.a.weekly_remaining_pct <= 10 ? 'crit' : tight && tight.a.weekly_remaining_pct <= 20 ? 'warn' : '') +
-    tile('Shortest runway', runway ? `~${Math.round(runway.a.est_hours_left)} h` : '–', runway ? `${esc(runway.p.peer_id)} at this burn` : '') +
+    tile('Shortest runway', runway ? `~${Math.round(runway.r.hours)} h` : '–', runway ? `${esc(runway.p.peer_id)} at ${runway.r.derived ? "this week's average" : 'this burn'}${runway.r.outlasts ? ', past its reset' : ''}` : '', runway && !runway.r.outlasts && runway.r.hours < 24 ? 'warn' : '') +
     (behind && behind.a.pace_delta_pct < 0
       ? tile('Furthest behind', `${Math.abs(behind.a.pace_delta_pct).toFixed(1)} pts`, `${esc(behind.p.peer_id)}, burning faster than an even week`, behind.a.pace_delta_pct < -10 ? 'warn' : '')
       : tile('Pace', 'On track', 'nobody is burning faster than an even week', 'good')) +
@@ -3760,6 +3856,7 @@ async function passkeyRemove(id) {
 }
 async function unlocked() { // called after a token is saved or a passkey login succeeds
   AUTH.locked = false; AUTH.lockAll = false; AUTH.forbidden = null;
+  FULL_TRIED.clear();   // a truncated row opened while locked was refused; let it fetch now
   renderLock(); updateAuthBar();
   HTML_CACHE.lockBar = HTML_CACHE.chatBar = null;
   await refreshSnapshot();
@@ -4066,6 +4163,8 @@ const ACT = {
   ask(d) { closeAllSheets(); const a = (SNAP.operator_asks || []).find(x => String(x.id) === String(d.id)); if (a && a.status !== 'open') { X.add('decisions'); X.add('ask:' + a.id); HTML_CACHE.decisionsBox = null; } focusAsk(a && a.status === 'open' ? d.id : null); renderNeeds(); },
   alert(d) { const a = ALERTS[Number(d.i)]; if (!a) return; if (a.nav.act === 'peer') openPeer(a.nav.id); else ACT.go(a.nav); },
   'digest-seen'() { markDigestSeen(); },
+  'notice-seen'(d) { dismissBudgetNotice(d.id); },
+  'notice-open'(d) { openNotice(d.id); },
   item(d) { showItem(d.id); },
   lease(d) { showLease(d.name); },
   job(d) { openJobLog(d.id); },
