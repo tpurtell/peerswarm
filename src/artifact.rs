@@ -512,8 +512,92 @@ pub fn sanitize_upload_filename(raw: Option<&str>) -> Option<String> {
     }
 }
 
-/// Strictly ASCII-safe filename for `Content-Disposition: attachment; filename="..."`.
-pub fn ascii_safe_disposition_filename(name: &str, fallback_ext: &str) -> String {
+fn strip_known_ext(name: &str) -> &str {
+    let low = name.to_ascii_lowercase();
+    if low.ends_with(".tar.gz") && name.len() > ".tar.gz".len() {
+        return &name[..name.len() - ".tar.gz".len()];
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        if !stem.is_empty() && !ext.is_empty() {
+            return stem;
+        }
+    }
+    name
+}
+
+fn replace_or_append_ext(name: &str, new_ext: &str) -> String {
+    let stem = strip_known_ext(name).trim_end_matches('.');
+    let suffix = format!(".{new_ext}");
+    let max_stem_chars = 128usize.saturating_sub(suffix.chars().count()).max(1);
+    let truncated_stem: String = stem.chars().take(max_stem_chars).collect();
+    if truncated_stem.is_empty() {
+        format!("attachment{suffix}")
+    } else {
+        format!("{truncated_stem}{suffix}")
+    }
+}
+
+/// Normalize the displayed/stored filename so its extension matches the validated stored
+/// category and MIME type (e.g., `photo.webp` re-encoded to JPEG becomes `photo.jpg`;
+/// `anim.gif` re-encoded to PNG becomes `anim.png`; extensionless names receive `.safe_ext`).
+pub fn normalize_attachment_filename(
+    clean_name: Option<String>,
+    category: &str,
+    safe_ext: &str,
+    sha256: &str,
+) -> String {
+    let Some(name) = clean_name else {
+        let prefix: String = sha256.chars().take(12).collect();
+        return format!("{prefix}.{safe_ext}");
+    };
+    let ext = extract_lower_extension(&name);
+    match category {
+        "image" => {
+            let compatible = match safe_ext {
+                "png" => ext.as_deref() == Some("png"),
+                "jpg" => matches!(ext.as_deref(), Some("jpg" | "jpeg")),
+                _ => ext.as_deref() == Some(safe_ext),
+            };
+            if compatible {
+                name
+            } else {
+                replace_or_append_ext(&name, safe_ext)
+            }
+        }
+        "pdf" => {
+            if ext.as_deref() == Some("pdf") {
+                name
+            } else {
+                replace_or_append_ext(&name, "pdf")
+            }
+        }
+        "archive" => {
+            let compatible = match safe_ext {
+                "zip" => ext.as_deref() == Some("zip"),
+                "tar.gz" => matches!(ext.as_deref(), Some("tar.gz" | "tgz")),
+                "gz" => ext.as_deref() == Some("gz"),
+                _ => ext.as_deref() == Some(safe_ext),
+            };
+            if compatible {
+                name
+            } else {
+                replace_or_append_ext(&name, safe_ext)
+            }
+        }
+        "text" => {
+            if ext.is_some() {
+                name
+            } else {
+                replace_or_append_ext(&name, safe_ext)
+            }
+        }
+        _ => name,
+    }
+}
+
+/// Strictly ASCII-safe filename for `Content-Disposition` headers, with extension normalized
+/// to match the validated served category/MIME type.
+pub fn ascii_safe_disposition_filename(name: &str, category: &str, fallback_ext: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {
@@ -529,10 +613,9 @@ pub fn ascii_safe_disposition_filename(name: &str, fallback_ext: &str) -> String
         .take(96)
         .collect();
     if cleaned.is_empty() {
-        format!("attachment.{fallback_ext}")
-    } else {
-        cleaned
+        return format!("attachment.{fallback_ext}");
     }
+    normalize_attachment_filename(Some(cleaned), category, fallback_ext, "attachment00")
 }
 
 fn extract_lower_extension(filename: &str) -> Option<String> {
@@ -673,14 +756,51 @@ pub fn upload_operator_attachment(
         ArchiveGzip(String),      // "tar.gz" or "gz"
     }
 
+    let check_ext_compat = |allowed: &[&str], label: &str| -> std::result::Result<(), UploadError> {
+        if let Some(ref ext) = ext_opt {
+            if !allowed.contains(&ext.as_str()) {
+                return Err(UploadError::new(
+                    415,
+                    "unsupported_media_type",
+                    format!("file extension '.{ext}' is incompatible with {label}"),
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
+    const ALLOWED_PDF_EXTS: &[&str] = &["pdf"];
+    const ALLOWED_ZIP_EXTS: &[&str] = &["zip"];
+    const ALLOWED_GZIP_EXTS: &[&str] = &["tar.gz", "tgz", "gz"];
+
     let plan = match ct_base.as_str() {
-        "image/png" => UploadPlan::Image(ImageFormat::Png, true),
-        "image/jpeg" => UploadPlan::Image(ImageFormat::Jpeg, false),
-        "image/webp" => UploadPlan::Image(ImageFormat::WebP, false),
-        "image/gif" => UploadPlan::Image(ImageFormat::Gif, true),
-        "application/pdf" => UploadPlan::Pdf,
-        "application/zip" | "application/x-zip-compressed" => UploadPlan::ArchiveZip,
+        "image/png" => {
+            check_ext_compat(ALLOWED_IMAGE_EXTS, "image/png")?;
+            UploadPlan::Image(ImageFormat::Png, true)
+        }
+        "image/jpeg" => {
+            check_ext_compat(ALLOWED_IMAGE_EXTS, "image/jpeg")?;
+            UploadPlan::Image(ImageFormat::Jpeg, false)
+        }
+        "image/webp" => {
+            check_ext_compat(ALLOWED_IMAGE_EXTS, "image/webp")?;
+            UploadPlan::Image(ImageFormat::WebP, false)
+        }
+        "image/gif" => {
+            check_ext_compat(ALLOWED_IMAGE_EXTS, "image/gif")?;
+            UploadPlan::Image(ImageFormat::Gif, true)
+        }
+        "application/pdf" => {
+            check_ext_compat(ALLOWED_PDF_EXTS, "application/pdf")?;
+            UploadPlan::Pdf
+        }
+        "application/zip" | "application/x-zip-compressed" => {
+            check_ext_compat(ALLOWED_ZIP_EXTS, "application/zip")?;
+            UploadPlan::ArchiveZip
+        }
         "application/gzip" | "application/x-gzip" => {
+            check_ext_compat(ALLOWED_GZIP_EXTS, "application/gzip")?;
             let safe_ext = match ext_opt.as_deref() {
                 Some("tar.gz" | "tgz") => "tar.gz".to_string(),
                 _ => "gz".to_string(),
@@ -867,7 +987,7 @@ pub fn upload_operator_attachment(
     };
 
     let sha256 = crate::auth::sha256_hex(&stored_bytes);
-    let display_name = clean_name.unwrap_or_else(|| format!("{}.{safe_ext}", &sha256[..12]));
+    let display_name = normalize_attachment_filename(clean_name, category, &safe_ext, &sha256);
     let stored_len = stored_bytes.len() as u64;
 
     let upload_dir = today_dir(ws)
@@ -891,22 +1011,13 @@ pub fn upload_operator_attachment(
     };
     let created_at = now_iso();
 
+    // Register content-addressed file once in `artifacts` (immutable first-write; never overwrite
+    // existing metadata on content dedup so artifact summaries remain stable).
     conn.execute(
-        "INSERT INTO artifacts (
+        "INSERT OR IGNORE INTO artifacts (
             rel_path, kind, item_id, peer_id, description, size_bytes, created_at,
             category, original_name, mime, width, height, bytes, sha256
-         ) VALUES (?1, ?2, NULL, 'operator', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-         ON CONFLICT(rel_path) DO UPDATE SET
-            kind = excluded.kind,
-            description = excluded.description,
-            size_bytes = excluded.size_bytes,
-            category = excluded.category,
-            original_name = excluded.original_name,
-            mime = excluded.mime,
-            width = excluded.width,
-            height = excluded.height,
-            bytes = excluded.bytes,
-            sha256 = excluded.sha256",
+         ) VALUES (?1, ?2, NULL, 'operator', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             rel_path,
             kind,
@@ -924,13 +1035,28 @@ pub fn upload_operator_attachment(
     )
     .map_err(|e| UploadError::new(500, "db_error", e.to_string()))?;
 
-    let id: i64 = conn
-        .query_row(
-            "SELECT id FROM artifacts WHERE rel_path = ?1",
-            params![rel_path],
-            |r| r.get(0),
-        )
-        .map_err(|e| UploadError::new(500, "db_error", e.to_string()))?;
+    // Always insert a fresh immutable logical attachment row in `chat_attachments` so
+    // uploading identical bytes under two different filenames produces two distinct immutable
+    // attachment IDs whose names never overwrite each other (Review #85 I1).
+    conn.execute(
+        "INSERT INTO chat_attachments (
+            rel_path, category, original_name, mime, width, height, bytes, sha256, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            rel_path,
+            category,
+            display_name,
+            served_mime,
+            width.map(|v| v as i64),
+            height.map(|v| v as i64),
+            stored_len as i64,
+            sha256,
+            created_at,
+        ],
+    )
+    .map_err(|e| UploadError::new(500, "db_error", e.to_string()))?;
+
+    let id = conn.last_insert_rowid();
 
     let _ = log_event(
         conn,
@@ -1012,15 +1138,44 @@ pub fn attachment_view_from_artifact(art: &ArtifactRecord) -> Option<ChatAttachm
     })
 }
 
-/// Fetch an uploaded operator attachment by ID (only returns rows with a valid attachment category).
-pub fn get_operator_attachment(conn: &Connection, id: i64) -> Result<Option<(ArtifactRecord, ChatAttachmentView)>> {
-    let Some(art) = get_artifact_by_id(conn, id)? else {
-        return Ok(None);
-    };
-    let Some(view) = attachment_view_from_artifact(&art) else {
-        return Ok(None);
-    };
-    Ok(Some((art, view)))
+/// Fetch an uploaded operator attachment by its immutable `chat_attachments.id`.
+pub fn get_operator_attachment(conn: &Connection, id: i64) -> Result<Option<ChatAttachmentView>> {
+    conn.query_row(
+        "SELECT id, rel_path, category, original_name, mime, width, height, bytes, sha256
+         FROM chat_attachments
+         WHERE id = ?1",
+        params![id],
+        |r| {
+            let id: i64 = r.get(0)?;
+            let rel_path: String = r.get(1)?;
+            let category: String = r.get(2)?;
+            let original_name: String = r.get(3)?;
+            let mime: String = r.get(4)?;
+            let width = r.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u32);
+            let height = r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32);
+            let bytes = r.get::<_, i64>(7)?.max(0) as u64;
+            let sha256: String = r.get(8)?;
+            Ok(ChatAttachmentView {
+                id,
+                category: category.clone(),
+                name: original_name,
+                mime,
+                bytes,
+                width,
+                height,
+                path: rel_path,
+                url: format!("/api/operator/attachments/{id}"),
+                thumb_url: if category == "image" {
+                    Some(format!("/api/operator/attachments/{id}?w=320"))
+                } else {
+                    None
+                },
+                sha256,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 /// Validate a chat send's `attachments: [id, ...]` list: max 4 unique positive IDs, every ID
@@ -1044,10 +1199,10 @@ pub fn resolve_attachments_for_send(
         if !seen.insert(id) {
             return Err(format!("duplicate attachment id {id}"));
         }
-        let Some((art, view)) = get_operator_attachment(conn, id).map_err(|e| e.to_string())? else {
+        let Some(view) = get_operator_attachment(conn, id).map_err(|e| e.to_string())? else {
             return Err(format!("unknown or non-attachment artifact id {id}"));
         };
-        let Some(abs_path) = crate::summarizer::resolve_safe_artifact_path(ws, &art.rel_path) else {
+        let Some(abs_path) = crate::summarizer::resolve_safe_artifact_path(ws, &view.path) else {
             return Err(format!("attachment #{id} file missing on disk"));
         };
         out.push((view, abs_path));
@@ -1063,7 +1218,7 @@ pub fn parse_attachment_ids_json(raw: Option<&str>) -> Vec<i64> {
 pub fn load_attachments_by_ids(conn: &Connection, ids: &[i64]) -> Vec<ChatAttachmentView> {
     let mut out = Vec::new();
     for &id in ids {
-        if let Ok(Some((_, view))) = get_operator_attachment(conn, id) {
+        if let Ok(Some(view)) = get_operator_attachment(conn, id) {
             out.push(view);
         }
     }
@@ -1356,8 +1511,16 @@ mod tests {
         webp_img
             .write_to(&mut Cursor::new(&mut webp_buf), ImageFormat::WebP)
             .unwrap();
-        let att_webp = upload_operator_attachment(&ws, &conn, &webp_buf, "image/webp", None).unwrap();
+        let att_webp = upload_operator_attachment(
+            &ws,
+            &conn,
+            &webp_buf,
+            "image/webp",
+            Some("photo.webp"),
+        )
+        .unwrap();
         assert_eq!(att_webp.mime, "image/jpeg");
+        assert_eq!(att_webp.name, "photo.jpg");
         assert_eq!(att_webp.width, Some(64));
 
         let mut gif_buf = Vec::new();
@@ -1366,6 +1529,7 @@ mod tests {
             .unwrap();
         let att_gif = upload_operator_attachment(&ws, &conn, &gif_buf, "image/gif", Some("anim.gif")).unwrap();
         assert_eq!(att_gif.mime, "image/png");
+        assert_eq!(att_gif.name, "anim.png");
         assert_eq!(att_gif.width, Some(64));
 
         // 4. Oversized dimension (5000x100) -> proportionally downscaled to 4096x82
@@ -1373,5 +1537,146 @@ mod tests {
         let att_big = upload_operator_attachment(&ws, &conn, &big_png, "image/png", Some("wide.png")).unwrap();
         assert_eq!(att_big.width, Some(4096));
         assert_eq!(att_big.height, Some(82));
+    }
+
+    #[test]
+    fn test_upload_dedup_is_immutable_and_enforces_mime_ext_pairing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir_all(root.join("peerswarm.state/work")).unwrap();
+        let cfg = "[project]\nname = \"test\"\nmaster = \"agy\"\n";
+        let ws = Workspace {
+            repo_root: root.clone(),
+            config_path: root.join("peerswarm.toml"),
+            config: toml::from_str(cfg).unwrap(),
+            host_role: crate::config::HostRole::Coordinator,
+            canonical_host_name: None,
+            coordinator_host: None,
+            state_dir: root.join("peerswarm.state"),
+            work_dir: root.join("peerswarm.state/work"),
+            db_path: root.join("peerswarm.state/work/peerswarm.db"),
+            caches_dir: root.join("peerswarm.state/caches"),
+            data_dir: root.join("peerswarm.state/work/data"),
+            peers_dir: root.join("peerswarm.state/peers"),
+            sessions_path: root.join("peerswarm.state/work/sessions.json"),
+            swarm_log_path: root.join("peerswarm.state/work/swarm.log"),
+        };
+        let conn = crate::db::open_db(&ws.db_path).unwrap();
+
+        // 1. Immutable metadata on content dedup (Review #85 I1)
+        let png_bytes = make_png_with_text_chunk(64, 64, "dedup-test");
+        let first = upload_operator_attachment(
+            &ws,
+            &conn,
+            &png_bytes,
+            "image/png",
+            Some("before-fix.png"),
+        )
+        .unwrap();
+        let second = upload_operator_attachment(
+            &ws,
+            &conn,
+            &png_bytes,
+            "image/png",
+            Some("after-fix.png"),
+        )
+        .unwrap();
+        assert_ne!(first.id, second.id, "deduped uploads must get distinct immutable IDs");
+        assert_eq!(first.sha256, second.sha256);
+        assert_eq!(first.path, second.path, "disk bytes remain content-addressed");
+        assert_eq!(first.name, "before-fix.png");
+        assert_eq!(second.name, "after-fix.png");
+        assert_eq!(
+            get_operator_attachment(&conn, first.id).unwrap().unwrap().name,
+            "before-fix.png",
+            "earlier upload's display name must never be overwritten"
+        );
+        assert_eq!(
+            get_operator_attachment(&conn, second.id).unwrap().unwrap().name,
+            "after-fix.png"
+        );
+
+        // 2. Consistent extension/MIME pairing across all categories (Review #85 I2)
+        let pdf_bytes = b"%PDF-1.4\n%%EOF\n";
+        let zip_bytes = b"PK\x03\x04\x14\x00dummyzip";
+        let gz_bytes = b"\x1f\x8b\x08\x00dummygz";
+        let txt_bytes = b"hello world\n";
+
+        // Matching pairs succeed (and normalize extensionless / converted names cleanly)
+        assert_eq!(
+            upload_operator_attachment(&ws, &conn, &png_bytes, "image/png", Some("screenshot"))
+                .unwrap()
+                .name,
+            "screenshot.png"
+        );
+        assert_eq!(
+            upload_operator_attachment(&ws, &conn, pdf_bytes, "application/pdf", Some("spec.pdf"))
+                .unwrap()
+                .name,
+            "spec.pdf"
+        );
+        assert_eq!(
+            upload_operator_attachment(&ws, &conn, zip_bytes, "application/zip", Some("logs.zip"))
+                .unwrap()
+                .name,
+            "logs.zip"
+        );
+        assert_eq!(
+            upload_operator_attachment(
+                &ws,
+                &conn,
+                gz_bytes,
+                "application/gzip",
+                Some("bundle.tar.gz")
+            )
+            .unwrap()
+            .name,
+            "bundle.tar.gz"
+        );
+        assert_eq!(
+            upload_operator_attachment(&ws, &conn, txt_bytes, "text/plain", Some("notes.log"))
+                .unwrap()
+                .name,
+            "notes.log"
+        );
+
+        // Cross-category / disallowed extension mismatches MUST fail with 415
+        for (bytes, ct, fname) in [
+            (png_bytes.as_slice(), "image/png", "foo.exe"),
+            (png_bytes.as_slice(), "image/png", "foo.svg"),
+            (png_bytes.as_slice(), "image/png", "foo.pdf"),
+            (png_bytes.as_slice(), "image/png", "foo.txt"),
+            (pdf_bytes.as_slice(), "application/pdf", "foo.png"),
+            (pdf_bytes.as_slice(), "application/pdf", "foo.exe"),
+            (zip_bytes.as_slice(), "application/zip", "foo.txt"),
+            (zip_bytes.as_slice(), "application/zip", "foo.tar.gz"),
+            (gz_bytes.as_slice(), "application/gzip", "foo.zip"),
+            (gz_bytes.as_slice(), "application/gzip", "foo.exe"),
+            (txt_bytes.as_slice(), "text/plain", "foo.png"),
+            (txt_bytes.as_slice(), "text/plain", "foo.pdf"),
+            (txt_bytes.as_slice(), "text/plain", "foo.exe"),
+        ] {
+            let err = upload_operator_attachment(&ws, &conn, bytes, ct, Some(fname))
+                .expect_err(&format!("expected 415 for {ct} + {fname}"));
+            assert_eq!(
+                err.status, 415,
+                "expected 415 for {ct} + {fname}, got {}: {}",
+                err.status, err.message
+            );
+        }
+
+        // Disposition filename normalization
+        assert_eq!(
+            ascii_safe_disposition_filename("photo.webp", "image", "jpg"),
+            "photo.jpg"
+        );
+        assert_eq!(
+            ascii_safe_disposition_filename("anim.gif", "image", "png"),
+            "anim.png"
+        );
+        assert_eq!(
+            ascii_safe_disposition_filename("my report", "pdf", "pdf"),
+            "my_report.pdf"
+        );
     }
 }

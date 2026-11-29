@@ -197,6 +197,21 @@ CREATE TABLE IF NOT EXISTS artifacts (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS chat_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rel_path TEXT NOT NULL,
+    category TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_attachments_sha256 ON chat_attachments(sha256);
+
 CREATE TABLE IF NOT EXISTS worktrees (
     path TEXT PRIMARY KEY,
     peer_id TEXT NOT NULL,
@@ -528,6 +543,19 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         "CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_jobs_retried_from ON jobs(retried_from_job_id) WHERE retried_from_job_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_artifacts_sha256 ON artifacts(sha256) WHERE sha256 IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS chat_attachments (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             rel_path TEXT NOT NULL,
+             category TEXT NOT NULL,
+             original_name TEXT NOT NULL,
+             mime TEXT NOT NULL,
+             width INTEGER,
+             height INTEGER,
+             bytes INTEGER NOT NULL,
+             sha256 TEXT NOT NULL,
+             created_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_chat_attachments_sha256 ON chat_attachments(sha256);
          CREATE TABLE IF NOT EXISTS operator_sessions (
              id TEXT PRIMARY KEY,
              token_hash TEXT NOT NULL UNIQUE,

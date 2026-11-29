@@ -12207,6 +12207,7 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
     let keys = push::ensure_operator_keys(&ws).unwrap();
 
     // Pre-create a regular non-attachment markdown artifact to verify chat send rejects it (400)
+    // before any chat_attachments exist (proving artifacts.id is never conflated with chat_attachments.id)
     let regular_art_id = {
         let conn = open_workspace_db(&ws).unwrap();
         let (art, _) = artifact::put_artifact(
@@ -12278,6 +12279,22 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
         .collect();
     assert!(caps.contains(&"chat.attachments"), "missing chat.attachments: {caps:?}");
 
+    // Before any chat attachment is uploaded, referencing a regular note artifact ID MUST fail (400)
+    {
+        let p = serde_json::json!({ "to": "claude", "body": "x", "attachments": [regular_art_id] }).to_string();
+        let (bh, _) = http_bytes(
+            &format!(
+                "POST /api/operator/send HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+                addr.port(),
+                addr.port(),
+                keys.operator_token,
+                p.len()
+            ),
+            p.as_bytes(),
+        );
+        assert!(bh.starts_with("HTTP/1.1 400 Bad Request"), "regular artifact id must fail: {bh}");
+    }
+
     // 2. Upload an 800x400 PNG screenshot -> 201 Created with exact unified shape
     let img_buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
         ImageBuffer::from_pixel(800, 400, Rgba([30, 140, 210, 255]));
@@ -12311,6 +12328,26 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
     );
     assert_eq!(att_img["sha256"].as_str().unwrap().len(), 64);
 
+    // 2b. Re-uploading identical bytes with a different X-Filename produces a fresh immutable ID
+    //     sharing content-addressed bytes without mutating the first upload's name (Review #85 I1)
+    let (up_img2_h, up_img2_b) = http_bytes(
+        &format!(
+            "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Type: image/png\r\nX-Filename: second-copy.png\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            png_bytes.len()
+        ),
+        &png_bytes,
+    );
+    assert!(up_img2_h.starts_with("HTTP/1.1 201 Created"), "{up_img2_h}");
+    let att_img2: serde_json::Value = serde_json::from_slice(&up_img2_b).unwrap();
+    let img2_id = att_img2["id"].as_i64().unwrap();
+    assert_ne!(img2_id, img_id);
+    assert_eq!(att_img2["sha256"], att_img["sha256"]);
+    assert_eq!(att_img2["path"], att_img["path"]);
+    assert_eq!(att_img2["name"], "second-copy.png");
+
     // 3. Unauthenticated GET /api/operator/attachments/<id> & ?w=320 -> 401 Unauthorized!
     let (unauth_h, _) = http_bytes(
         &format!(
@@ -12340,11 +12377,21 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
     );
     assert!(get_img_h.starts_with("HTTP/1.1 200 OK"), "{get_img_h}");
     assert!(get_img_h.contains("Content-Type: image/png"));
-    assert!(get_img_h.contains("Content-Disposition: inline"));
+    assert!(get_img_h.contains("Content-Disposition: inline; filename=\"my_shot.png\""));
     assert!(get_img_h.contains("X-Content-Type-Options: nosniff"));
     assert!(get_img_h.contains("Cache-Control: private, no-store"));
     assert!(get_img_h.contains("Content-Security-Policy: default-src 'none'; sandbox"));
     assert_eq!(image::load_from_memory(&get_img_b).unwrap().width(), 800);
+
+    let (get_img2_h, _) = http_bytes(
+        &format!(
+            "GET /api/operator/attachments/{img2_id} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(get_img2_h.contains("Content-Disposition: inline; filename=\"second-copy.png\""));
 
     let (get_th_h, get_th_b) = http_bytes(
         &format!(
@@ -12497,6 +12544,8 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
         ("image/heic", "pic.heic", b"fakeheic".as_slice()),
         ("image/svg+xml", "xss.svg", b"<svg/>".as_slice()),
         ("text/plain", "evil.exe", b"MZhello".as_slice()),
+        ("image/png", "spoof.pdf", png_bytes.as_slice()),
+        ("application/pdf", "spoof.png", pdf_bytes.as_slice()),
     ] {
         let (h, _) = http_bytes(
             &format!(
@@ -12525,7 +12574,24 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
     );
     assert!(big_h.starts_with("HTTP/1.1 413 Payload Too Large"), "{big_h}");
 
-    // 7. Chat send with attachments + empty body -> delivers Attachment: <abs_path> line + hydrates snapshot!
+    // 7. Chat send with attachments + empty body -> delivers Attachment: <abs_path> line,
+    //    emits hydrated attachments in live chat SSE event, and hydrates snapshot!
+    let mut sse_stream = TcpStream::connect(addr).unwrap();
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    sse_stream
+        .write_all(
+            format!(
+                "GET /api/stream?slim=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+                addr.port(),
+                keys.operator_token
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(200));
+
     let chat_empty_body = serde_json::json!({
         "to": "claude",
         "body": "",
@@ -12558,6 +12624,43 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
     assert_eq!(msg1["attachments"][0]["id"], img_id);
     assert_eq!(msg1["attachments"][0]["name"], "my shot.png");
 
+    // Verify SSE `event: chat` frame carries hydrated `attachments[]` (Review #85 N1)
+    {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(sse_stream);
+        let mut line = String::new();
+        let mut in_chat_event = false;
+        let mut found_sse_att = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            let t = line.trim();
+            if t == "event: chat" {
+                in_chat_event = true;
+            } else if in_chat_event && t.starts_with("data: ") {
+                let ev: serde_json::Value = serde_json::from_str(&t[6..]).unwrap();
+                if ev["message"]["id"].as_i64() == Some(msg1_id) {
+                    assert_eq!(ev["message"]["attachments"][0]["id"], img_id);
+                    assert_eq!(ev["message"]["attachments"][0]["name"], "my shot.png");
+                    assert_eq!(
+                        ev["message"]["attachments"][0]["thumb_url"],
+                        format!("/api/operator/attachments/{img_id}?w=320")
+                    );
+                    found_sse_att = true;
+                    break;
+                }
+                in_chat_event = false;
+            } else if t.is_empty() {
+                in_chat_event = false;
+            }
+        }
+        assert!(found_sse_att, "expected chat SSE event with hydrated attachments for msg #{msg1_id}");
+    }
+
     // Coordinator mail inbox receives the exact Attachment: line + attachments[]
     {
         let conn = open_workspace_db(&ws).unwrap();
@@ -12588,12 +12691,11 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
     );
     assert!(send2_h.starts_with("HTTP/1.1 200 OK"), "{send2_h}");
 
-    // Reject >4 attachments, duplicates, unknown ID, and non-attachment artifact ID (400)
+    // Reject >4 attachments, duplicates, and unknown ID (400)
     for bad_atts in [
-        serde_json::json!([img_id, html_id, pdf_id, img_id, html_id]),
+        serde_json::json!([img_id, img2_id, html_id, pdf_id, 999999]),
         serde_json::json!([img_id, img_id]),
         serde_json::json!([999999]),
-        serde_json::json!([regular_art_id]),
     ] {
         let p = serde_json::json!({ "to": "claude", "body": "x", "attachments": bad_atts }).to_string();
         let (bh, _) = http_bytes(

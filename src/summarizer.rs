@@ -766,8 +766,91 @@ Rules:
 - short_title: 3-6 words headline (<= 48 chars), e.g. "F1 landed; duel round 1 running".
 - summary: 1-2 crisp sentences (<= 210 chars) highlighting landings, failures, and whether any decision awaits the operator."#;
 
-/// Bounded tail reader using `SeekFrom::End` (`I1`): never reads multi-GB logs into memory!
-fn read_tail_lines(path: &Path, max_lines: usize, max_chars: usize) -> Option<String> {
+fn path_has_operator_uploads_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(seg) => {
+            seg.to_string_lossy().eq_ignore_ascii_case("operator-uploads")
+        }
+        _ => false,
+    })
+}
+
+fn is_binary_upload_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "pdf" | "zip" | "gz" | "tgz"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Canonical exclusion check: returns `true` if `path` (raw or after resolving symlinks)
+/// lives inside any `operator-uploads` directory (Review #85 I4 / §9.7).
+pub fn is_operator_upload_path(ws: &Workspace, path: &Path) -> bool {
+    if path_has_operator_uploads_component(path) {
+        return true;
+    }
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else if path.starts_with("data") {
+        ws.work_dir.join(path)
+    } else {
+        ws.data_dir.join(path)
+    };
+    if path_has_operator_uploads_component(&resolved) {
+        return true;
+    }
+    if let Ok(canon) = resolved.canonicalize() {
+        if path_has_operator_uploads_component(&canon) {
+            return true;
+        }
+    }
+    if let Ok(canon) = path.canonicalize() {
+        if path_has_operator_uploads_component(&canon) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip `Attachment:` delivery lines and redact any inline `operator-uploads/...` path strings
+/// from text before sending to external LLMs (DeepSeek) (Review #85 I4 / §9.7).
+pub fn sanitize_upload_paths_for_prompt(text: &str) -> String {
+    let mut out_lines = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Attachment:") {
+            continue;
+        }
+        if line.to_ascii_lowercase().contains("operator-uploads") {
+            let sanitized_line = line
+                .split_whitespace()
+                .map(|tok| {
+                    if tok.to_ascii_lowercase().contains("operator-uploads") {
+                        "[operator-upload-redacted]"
+                    } else {
+                        tok
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            out_lines.push(sanitized_line);
+        } else {
+            out_lines.push(line.to_string());
+        }
+    }
+    out_lines.join("\n")
+}
+
+/// Bounded tail reader using `SeekFrom::End` (`I1`): never reads multi-GB logs into memory
+/// and never reads files inside `operator-uploads/` (§9.7).
+fn read_tail_lines(ws: &Workspace, path: &Path, max_lines: usize, max_chars: usize) -> Option<String> {
+    if is_operator_upload_path(ws, path) || is_binary_upload_ext(path) {
+        return None;
+    }
     let mut f = File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     if len == 0 {
@@ -798,7 +881,10 @@ fn read_tail_lines(path: &Path, max_lines: usize, max_chars: usize) -> Option<St
     Some(truncate_input(&joined, max_chars))
 }
 
-fn read_bounded_head(path: &Path, max_bytes: usize, max_chars: usize) -> Option<String> {
+fn read_bounded_head(ws: &Workspace, path: &Path, max_bytes: usize, max_chars: usize) -> Option<String> {
+    if is_operator_upload_path(ws, path) || is_binary_upload_ext(path) {
+        return None;
+    }
     let mut f = File::open(path).ok()?;
     let mut buf = vec![0u8; max_bytes];
     let n = f.read(&mut buf).ok()?;
@@ -809,6 +895,9 @@ fn read_bounded_head(path: &Path, max_bytes: usize, max_chars: usize) -> Option<
 
 fn read_report_head(ws: &Workspace, rel_or_abs: &str, max_chars: usize) -> Option<String> {
     let p = Path::new(rel_or_abs);
+    if is_operator_upload_path(ws, p) || is_binary_upload_ext(p) {
+        return None;
+    }
     let candidate = if p.is_absolute() {
         p.to_path_buf()
     } else if rel_or_abs.starts_with("data/") {
@@ -816,7 +905,10 @@ fn read_report_head(ws: &Workspace, rel_or_abs: &str, max_chars: usize) -> Optio
     } else {
         ws.data_dir.join(rel_or_abs)
     };
-    read_bounded_head(&candidate, ARTIFACT_READ_MAX_BYTES, max_chars)
+    if is_operator_upload_path(ws, &candidate) || is_binary_upload_ext(&candidate) {
+        return None;
+    }
+    read_bounded_head(ws, &candidate, ARTIFACT_READ_MAX_BYTES, max_chars)
 }
 
 /// Safely resolve an artifact path strictly under `ws.data_dir` (blocks `..`, leading `/`, and symlinks outside `data_dir`).
@@ -905,24 +997,17 @@ fn local_summary_for_upload_artifact(art: &crate::models::ArtifactRecord) -> Llm
 }
 
 fn build_artifact_job(ws: &Workspace, rel: &str) -> Option<PendingSummaryJob> {
-    // §9.7: Never send operator upload bytes or binary files to DeepSeek!
-    let low = rel.to_ascii_lowercase();
-    if low.contains("operator-uploads/")
-        || low.ends_with(".png")
-        || low.ends_with(".jpg")
-        || low.ends_with(".jpeg")
-        || low.ends_with(".webp")
-        || low.ends_with(".gif")
-        || low.ends_with(".pdf")
-        || low.ends_with(".zip")
-        || low.ends_with(".gz")
-        || low.ends_with(".tgz")
-    {
+    // §9.7: Never send operator upload bytes, symlinks into operator-uploads/, or binary files to DeepSeek!
+    let rel_path = Path::new(rel);
+    if is_operator_upload_path(ws, rel_path) || is_binary_upload_ext(rel_path) {
         return None;
     }
     let resolved = resolve_safe_artifact_path(ws, rel)?;
-    let raw = read_bounded_head(&resolved, ARTIFACT_READ_MAX_BYTES, 4_000)?;
-    let redacted = sessions::redact_secrets_for_workspace(ws, &raw);
+    if is_operator_upload_path(ws, &resolved) || is_binary_upload_ext(&resolved) {
+        return None;
+    }
+    let raw = read_bounded_head(ws, &resolved, ARTIFACT_READ_MAX_BYTES, 4_000)?;
+    let redacted = sanitize_upload_paths_for_prompt(&sessions::redact_secrets_for_workspace(ws, &raw));
     let h = content_hash(&format!("artifact|{rel}|{redacted}"));
     Some(PendingSummaryJob {
         priority: 0,
@@ -1082,7 +1167,9 @@ pub fn collect_all_pending_jobs(
     include_pulse: bool,
 ) -> Result<Vec<PendingSummaryJob>> {
     let literals = sessions::collect_known_secret_literals(ws);
-    let redact = |s: &str| sessions::redact_secrets_with_literals(s, &literals);
+    let redact = |s: &str| {
+        sanitize_upload_paths_for_prompt(&sessions::redact_secrets_with_literals(s, &literals))
+    };
 
     let mut jobs = Vec::new();
     let get_existing = |et: &str, eid: &str| -> Option<&LlmSummary> {
@@ -1122,7 +1209,7 @@ pub fn collect_all_pending_jobs(
             source_hash: h,
             source_label,
             system_prompt: system_prompt.to_string(),
-            user_prompt,
+            user_prompt: sanitize_upload_paths_for_prompt(&user_prompt),
         });
     };
 
@@ -1249,7 +1336,7 @@ pub fn collect_all_pending_jobs(
                 _ => continue,
             };
             let log_tail = if !log_path.is_empty() {
-                read_tail_lines(Path::new(&log_path), 60, 2000).map(|s| redact(&s))
+                read_tail_lines(ws, Path::new(&log_path), 60, 2000).map(|s| redact(&s))
             } else {
                 None
             };
@@ -2079,4 +2166,98 @@ pub fn spawn_summarizer_thread(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_workspace() -> (tempfile::TempDir, Workspace, Connection) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir_all(root.join("peerswarm.state/work/data")).unwrap();
+        let cfg = "[project]\nname = \"test\"\nmaster = \"agy\"\n";
+        let ws = Workspace {
+            repo_root: root.clone(),
+            config_path: root.join("peerswarm.toml"),
+            config: toml::from_str(cfg).unwrap(),
+            host_role: crate::config::HostRole::Coordinator,
+            canonical_host_name: None,
+            coordinator_host: None,
+            state_dir: root.join("peerswarm.state"),
+            work_dir: root.join("peerswarm.state/work"),
+            db_path: root.join("peerswarm.state/work/peerswarm.db"),
+            caches_dir: root.join("peerswarm.state/caches"),
+            data_dir: root.join("peerswarm.state/work/data"),
+            peers_dir: root.join("peerswarm.state/peers"),
+            sessions_path: root.join("peerswarm.state/work/sessions.json"),
+            swarm_log_path: root.join("peerswarm.state/work/swarm.log"),
+        };
+        let conn = db::open_db(&ws.db_path).unwrap();
+        (tmp, ws, conn)
+    }
+
+    #[test]
+    fn test_operator_uploads_excluded_from_review_reports_symlinks_and_prompts() {
+        let (_tmp, ws, conn) = temp_workspace();
+        let upload_dir = ws.data_dir.join("2026/11/30/operator-uploads");
+        std::fs::create_dir_all(&upload_dir).unwrap();
+        let secret_upload = upload_dir.join("deadbeef.txt");
+        let secret_marker = "TOP_SECRET_OPERATOR_UPLOAD_CONTENT_8842";
+        std::fs::write(&secret_upload, format!("private upload: {secret_marker}\n")).unwrap();
+
+        // Also create a symlink outside operator-uploads pointing INTO operator-uploads
+        let link_path = ws.data_dir.join("2026/11/30/sneaky-review-report.md");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret_upload, &link_path).unwrap();
+
+        assert!(is_operator_upload_path(&ws, &secret_upload));
+        assert!(is_operator_upload_path(
+            &ws,
+            Path::new("data/2026/11/30/operator-uploads/deadbeef.txt")
+        ));
+        #[cfg(unix)]
+        assert!(is_operator_upload_path(&ws, &link_path));
+
+        // Direct report & artifact readers must refuse operator-uploads (direct + symlink)
+        assert!(read_report_head(&ws, "data/2026/11/30/operator-uploads/deadbeef.txt", 1000).is_none());
+        assert!(read_report_head(&ws, secret_upload.to_str().unwrap(), 1000).is_none());
+        #[cfg(unix)]
+        {
+            assert!(read_report_head(&ws, "data/2026/11/30/sneaky-review-report.md", 1000).is_none());
+            assert!(build_artifact_job(&ws, "data/2026/11/30/sneaky-review-report.md").is_none());
+        }
+
+        // Insert a review whose report_path points into operator-uploads AND summary embeds the path
+        let now = crate::models::now_iso();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, status, summary, report_path, created_at, updated_at)
+             VALUES ('code', 'agy', 'codex', 'changes_requested',
+                     'See /tmp/work/data/2026/11/30/operator-uploads/deadbeef.txt for screenshot',
+                     ?1, ?2, ?2)",
+            params![secret_upload.to_str().unwrap(), now],
+        )
+        .unwrap();
+
+        let existing = BTreeMap::new();
+        let pending = collect_all_pending_jobs(&ws, &conn, &existing, false).unwrap();
+        let rv_job = pending
+            .iter()
+            .find(|j| j.entity_type == "review")
+            .expect("review job should still exist for review metadata");
+        assert!(
+            !rv_job.user_prompt.contains(secret_marker),
+            "operator upload file contents MUST NEVER leak into review summarizer prompt: {}",
+            rv_job.user_prompt
+        );
+        assert!(
+            !rv_job.user_prompt.contains("operator-uploads/"),
+            "operator upload path MUST be sanitized in external prompts: {}",
+            rv_job.user_prompt
+        );
+        assert_eq!(
+            rv_job.source_label, "review status + counts",
+            "excluded report must not be labeled as report excerpt"
+        );
+    }
 }

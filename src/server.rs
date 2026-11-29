@@ -1815,63 +1815,87 @@ fn handle_sse_stream(
         }
         let mut chat_changed = false;
         if let Ok(conn) = db::open_workspace_db(ws) {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
-                        item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
-                        delivered_at, reply_to
-                 FROM messages
-                 WHERE (from_peer = 'operator' OR to_peer = 'operator') AND id > ?1
-                 ORDER BY id ASC LIMIT 20",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![last_chat_msg_id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, String>(7)?,
-                        r.get::<_, Option<i64>>(8)?,
-                        r.get::<_, Option<String>>(10)?,
-                        r.get::<_, String>(11)?,
-                        r.get::<_, Option<String>>(12)?,
-                        r.get::<_, Option<String>>(14)?,
-                        r.get::<_, Option<i64>>(15)?,
-                    ))
-                }) {
-                    for r in rows.flatten() {
-                        if !sse_session_still_active(ws, sse_auth) {
-                            return Ok(());
-                        }
-                        let (id, from, to, kind, priority, subject, body, item_id, artifact_path, created_at, read_at, delivered_at, reply_to) = r;
-                        last_chat_msg_id = last_chat_msg_id.max(id);
-                        chat_changed = true;
-                        let peer = if from == "operator" { to.clone() } else { from.clone() };
-                        let chat_ev = serde_json::json!({
-                            "peer": peer,
-                            "message": {
-                                "id": id,
-                                "from": from,
-                                "to": to,
-                                "kind": kind,
-                                "priority": priority,
-                                "subject": subject,
-                                "body": body,
-                                "created_at": created_at,
-                                "delivered_at": delivered_at,
-                                "read_at": read_at,
-                                "item_id": item_id,
-                                "ask_id": null,
-                                "artifact_path": artifact_path,
-                                "reply_to": reply_to,
-                            }
-                        });
-                        let frame = format!("event: chat\ndata: {}\n\n", chat_ev);
-                        if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                            return Ok(());
-                        }
+            let batch = conn
+                .prepare(
+                    "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
+                            item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
+                            delivered_at, reply_to, attachments_json
+                     FROM messages
+                     WHERE (from_peer = 'operator' OR to_peer = 'operator') AND id > ?1
+                     ORDER BY id ASC LIMIT 20",
+                )
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map(params![last_chat_msg_id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, Option<i64>>(8)?,
+                            r.get::<_, Option<String>>(10)?,
+                            r.get::<_, String>(11)?,
+                            r.get::<_, Option<String>>(12)?,
+                            r.get::<_, Option<String>>(14)?,
+                            r.get::<_, Option<i64>>(15)?,
+                            r.get::<_, Option<String>>(16)?,
+                        ))
+                    })
+                    .ok()
+                    .map(|rows| rows.flatten().collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            for r in batch {
+                if !sse_session_still_active(ws, sse_auth) {
+                    return Ok(());
+                }
+                let (
+                    id,
+                    from,
+                    to,
+                    kind,
+                    priority,
+                    subject,
+                    body,
+                    item_id,
+                    artifact_path,
+                    created_at,
+                    read_at,
+                    delivered_at,
+                    reply_to,
+                    attachments_json,
+                ) = r;
+                last_chat_msg_id = last_chat_msg_id.max(id);
+                chat_changed = true;
+                let peer = if from == "operator" { to.clone() } else { from.clone() };
+                let att_ids = artifact::parse_attachment_ids_json(attachments_json.as_deref());
+                let attachments = artifact::load_attachments_by_ids(&conn, &att_ids);
+                let chat_ev = serde_json::json!({
+                    "peer": peer,
+                    "message": {
+                        "id": id,
+                        "from": from,
+                        "to": to,
+                        "kind": kind,
+                        "priority": priority,
+                        "subject": subject,
+                        "body": body,
+                        "created_at": created_at,
+                        "delivered_at": delivered_at,
+                        "read_at": read_at,
+                        "item_id": item_id,
+                        "ask_id": null,
+                        "artifact_path": artifact_path,
+                        "reply_to": reply_to,
+                        "attachments": attachments,
                     }
+                });
+                let frame = format!("event: chat\ndata: {}\n\n", chat_ev);
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    return Ok(());
                 }
             }
         }
@@ -3486,11 +3510,67 @@ fn write_upload_error(stream: &mut TcpStream, err: &artifact::UploadError) -> Re
     Ok(())
 }
 
+const MAX_CHUNK_SIZE_LINE_BYTES: usize = 256;
+const MAX_CHUNK_TRAILERS_BYTES: usize = 8 * 1024;
+
+/// Read a single strict CRLF-terminated line bounded to at most `max_line_bytes` (including `\r\n`).
+/// Fails closed with `400 Bad Request` on premature EOF, missing `\r\n`, or oversize line.
+fn read_bounded_crlf_line<R: BufRead>(
+    reader: &mut R,
+    max_line_bytes: usize,
+) -> std::result::Result<Vec<u8>, artifact::UploadError> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf().map_err(|e| {
+            artifact::UploadError::new(400, "bad_request", format!("truncated chunked framing: {e}"))
+        })?;
+        if buf.is_empty() {
+            return Err(artifact::UploadError::new(
+                400,
+                "bad_request",
+                "unexpected EOF in chunked framing",
+            ));
+        }
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if out.len().saturating_add(take) > max_line_bytes {
+                return Err(artifact::UploadError::new(
+                    400,
+                    "bad_request",
+                    "chunked framing line exceeds maximum length",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            if out.len() < 2 || out[out.len() - 2] != b'\r' {
+                return Err(artifact::UploadError::new(
+                    400,
+                    "bad_request",
+                    "chunked framing line missing CRLF terminator",
+                ));
+            }
+            out.truncate(out.len() - 2);
+            return Ok(out);
+        }
+        let avail = buf.len();
+        if out.len().saturating_add(avail) > max_line_bytes {
+            return Err(artifact::UploadError::new(
+                400,
+                "bad_request",
+                "chunked framing line exceeds maximum length",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(avail);
+    }
+}
+
 /// Stream-read a binary upload body strictly capped at `max_bytes` (supports both `Content-Length`
 /// and `Transfer-Encoding: chunked`) so oversized bodies fail fast with `413 Payload Too Large`
-/// without ever buffering more than `max_bytes` (§9.7).
-fn read_bounded_upload_body(
-    reader: &mut BufReader<TcpStream>,
+/// without ever buffering more than `max_bytes`, and malformed chunked framing fails closed with
+/// `400 Bad Request` (§9.7, Review #85 I3).
+fn read_bounded_upload_body_from_reader<R: BufRead>(
+    reader: &mut R,
     content_length_opt: Option<usize>,
     content_length_invalid: bool,
     transfer_encoding: &str,
@@ -3503,29 +3583,90 @@ fn read_bounded_upload_body(
             "invalid Content-Length header",
         ));
     }
-    if transfer_encoding.contains("chunked") {
+    let te_trim = transfer_encoding.trim();
+    if !te_trim.is_empty() {
+        let is_chunked = te_trim
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            == ["chunked"];
+        if !is_chunked {
+            return Err(artifact::UploadError::new(
+                400,
+                "bad_request",
+                "unsupported Transfer-Encoding header",
+            ));
+        }
+        if content_length_opt.is_some() {
+            return Err(artifact::UploadError::new(
+                400,
+                "bad_request",
+                "ambiguous request with both Transfer-Encoding and Content-Length",
+            ));
+        }
+
         let mut out = Vec::new();
-        let mut line = String::new();
         loop {
-            line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| {
-                artifact::UploadError::new(400, "bad_request", format!("truncated chunked body: {e}"))
-            })?;
-            if n == 0 {
+            let line = read_bounded_crlf_line(reader, MAX_CHUNK_SIZE_LINE_BYTES)?;
+            if line.iter().any(|&b| b == b'\r' || b == 0) {
                 return Err(artifact::UploadError::new(
                     400,
                     "bad_request",
-                    "unexpected EOF in chunked upload",
+                    "invalid control byte in chunk size header",
                 ));
             }
-            let size_hex = line.split(';').next().unwrap_or("").trim();
-            let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
-                artifact::UploadError::new(400, "bad_request", "invalid chunk size header")
+            let line_str = std::str::from_utf8(&line).map_err(|_| {
+                artifact::UploadError::new(400, "bad_request", "non-UTF-8 chunk size header")
             })?;
-            if chunk_len == 0 {
-                break;
+            let size_hex = match line_str.split_once(';') {
+                Some((before, _ext)) => before.trim_end_matches([' ', '\t']),
+                None => line_str,
+            };
+            if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(artifact::UploadError::new(
+                    400,
+                    "bad_request",
+                    "invalid chunk size header",
+                ));
             }
-            if out.len().saturating_add(chunk_len) > max_bytes {
+            let chunk_len = match usize::from_str_radix(size_hex, 16) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Err(artifact::UploadError::new(
+                        413,
+                        "payload_too_large",
+                        "attachment exceeds 25 MiB limit",
+                    ));
+                }
+            };
+            if chunk_len == 0 {
+                // Consume bounded CRLF-terminated trailer section ending in an empty CRLF line.
+                let mut trailer_bytes = 0usize;
+                loop {
+                    let remaining_budget = MAX_CHUNK_TRAILERS_BYTES.saturating_sub(trailer_bytes);
+                    if remaining_budget < 2 {
+                        return Err(artifact::UploadError::new(
+                            400,
+                            "bad_request",
+                            "chunked trailer section exceeds maximum size",
+                        ));
+                    }
+                    let tline = read_bounded_crlf_line(reader, remaining_budget)?;
+                    trailer_bytes = trailer_bytes.saturating_add(tline.len() + 2);
+                    if tline.is_empty() {
+                        return Ok(out);
+                    }
+                    if tline.iter().any(|&b| b == b'\r' || b == 0) || !tline.contains(&b':') {
+                        return Err(artifact::UploadError::new(
+                            400,
+                            "bad_request",
+                            "malformed chunked trailer header",
+                        ));
+                    }
+                }
+            }
+            if chunk_len > max_bytes || out.len().saturating_add(chunk_len) > max_bytes {
                 return Err(artifact::UploadError::new(
                     413,
                     "payload_too_large",
@@ -3546,11 +3687,22 @@ fn read_bounded_upload_body(
                 out.extend_from_slice(&tmp[..want]);
                 rem -= want;
             }
-            // Consume trailing CRLF after chunk data
-            line.clear();
-            let _ = reader.read_line(&mut line);
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).map_err(|e| {
+                artifact::UploadError::new(
+                    400,
+                    "bad_request",
+                    format!("truncated chunk payload terminator: {e}"),
+                )
+            })?;
+            if crlf != *b"\r\n" {
+                return Err(artifact::UploadError::new(
+                    400,
+                    "bad_request",
+                    "missing CRLF terminator after chunk payload",
+                ));
+            }
         }
-        return Ok(out);
     }
 
     let Some(cl) = content_length_opt else {
@@ -3581,6 +3733,22 @@ fn read_bounded_upload_body(
     Ok(out)
 }
 
+fn read_bounded_upload_body(
+    reader: &mut BufReader<TcpStream>,
+    content_length_opt: Option<usize>,
+    content_length_invalid: bool,
+    transfer_encoding: &str,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, artifact::UploadError> {
+    read_bounded_upload_body_from_reader(
+        reader,
+        content_length_opt,
+        content_length_invalid,
+        transfer_encoding,
+        max_bytes,
+    )
+}
+
 fn handle_get_operator_attachment(
     stream: &mut TcpStream,
     ws: &Workspace,
@@ -3599,10 +3767,10 @@ fn handle_get_operator_attachment(
         return write_json_error(stream, 404, "attachment not found");
     }
     let conn = db::open_workspace_db(ws)?;
-    let Some((art, view)) = artifact::get_operator_attachment(&conn, id)? else {
+    let Some(view) = artifact::get_operator_attachment(&conn, id)? else {
         return write_json_error(stream, 404, "attachment not found");
     };
-    let Some(abs_path) = summarizer::resolve_safe_artifact_path(ws, &art.rel_path) else {
+    let Some(abs_path) = summarizer::resolve_safe_artifact_path(ws, &view.path) else {
         return write_json_error(stream, 404, "attachment file not found");
     };
 
@@ -3615,12 +3783,16 @@ fn handle_get_operator_attachment(
                         .unwrap_or_else(|_| std::fs::read(&abs_path).unwrap_or_default()),
                     None => std::fs::read(&abs_path)?,
                 };
-                let ct = if view.mime == "image/jpeg" {
-                    "image/jpeg"
+                let (ct, ext) = if view.mime == "image/jpeg" {
+                    ("image/jpeg", "jpg")
                 } else {
-                    "image/png"
+                    ("image/png", "png")
                 };
-                (bytes, ct.to_string(), "inline".to_string())
+                let disp = format!(
+                    "inline; filename=\"{}\"",
+                    artifact::ascii_safe_disposition_filename(&view.name, "image", ext)
+                );
+                (bytes, ct.to_string(), disp)
             }
             "text" => {
                 let bytes = std::fs::read(&abs_path)?;
@@ -3630,7 +3802,7 @@ fn handle_get_operator_attachment(
                 } else {
                     format!(
                         "attachment; filename=\"{}\"",
-                        artifact::ascii_safe_disposition_filename(&view.name, "txt")
+                        artifact::ascii_safe_disposition_filename(&view.name, "text", "txt")
                     )
                 };
                 // ALWAYS text/plain; charset=utf-8 — never text/html or application/javascript!
@@ -3640,19 +3812,23 @@ fn handle_get_operator_attachment(
                 let bytes = std::fs::read(&abs_path)?;
                 let disp = format!(
                     "attachment; filename=\"{}\"",
-                    artifact::ascii_safe_disposition_filename(&view.name, "pdf")
+                    artifact::ascii_safe_disposition_filename(&view.name, "pdf", "pdf")
                 );
                 (bytes, "application/pdf".to_string(), disp)
             }
             _ => {
                 let bytes = std::fs::read(&abs_path)?;
-                let ext = std::path::Path::new(&art.rel_path)
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("bin");
+                let ext = if view.path.to_ascii_lowercase().ends_with(".tar.gz") {
+                    "tar.gz"
+                } else {
+                    std::path::Path::new(&view.path)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("bin")
+                };
                 let disp = format!(
                     "attachment; filename=\"{}\"",
-                    artifact::ascii_safe_disposition_filename(&view.name, ext)
+                    artifact::ascii_safe_disposition_filename(&view.name, "archive", ext)
                 );
                 (bytes, "application/octet-stream".to_string(), disp)
             }
@@ -3749,4 +3925,70 @@ fn hostname_string() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "localhost".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn read_chunked(raw: &[u8], max_bytes: usize) -> std::result::Result<Vec<u8>, artifact::UploadError> {
+        let mut reader = BufReader::new(Cursor::new(raw));
+        read_bounded_upload_body_from_reader(&mut reader, None, false, "chunked", max_bytes)
+    }
+
+    #[test]
+    fn test_chunked_upload_parser_strict_framing_and_bounds() {
+        // 1. Valid multi-chunk with extension and valid trailer
+        let ok = read_chunked(
+            b"4;ext=val\r\nRust\r\n5\r\nRocks\r\n0\r\nX-Trailer: ok\r\n\r\n",
+            64,
+        )
+        .unwrap();
+        assert_eq!(ok, b"RustRocks");
+
+        // 2. Malformed chunk sizes (non-hex, leading space, sign, empty) -> 400
+        for bad in [
+            b"xyz\r\n0\r\n\r\n".as_slice(),
+            b" 4\r\ntest\r\n0\r\n\r\n".as_slice(),
+            b"+4\r\ntest\r\n0\r\n\r\n".as_slice(),
+            b"\r\n0\r\n\r\n".as_slice(),
+        ] {
+            let err = read_chunked(bad, 64).unwrap_err();
+            assert_eq!(err.status, 400, "expected 400 for malformed chunk size");
+        }
+
+        // 3. Oversize chunk size line (>256 bytes) -> 400
+        let mut long_line = vec![b'0'; 300];
+        long_line.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(read_chunked(&long_line, 64).unwrap_err().status, 400);
+
+        // 4. Missing CRLF after chunk header (bare LF) -> 400
+        assert_eq!(read_chunked(b"4\ntest\r\n0\r\n\r\n", 64).unwrap_err().status, 400);
+
+        // 5. Missing CRLF after chunk payload -> 400
+        assert_eq!(read_chunked(b"4\r\ntestXX0\r\n\r\n", 64).unwrap_err().status, 400);
+        assert_eq!(read_chunked(b"4\r\ntest\n0\r\n\r\n", 64).unwrap_err().status, 400);
+
+        // 6. Premature EOF (mid-payload, missing terminator, missing final CRLF) -> 400
+        assert_eq!(read_chunked(b"4\r\nte", 64).unwrap_err().status, 400);
+        assert_eq!(read_chunked(b"4\r\ntest\r\n", 64).unwrap_err().status, 400);
+        assert_eq!(read_chunked(b"4\r\ntest\r\n0\r\n", 64).unwrap_err().status, 400);
+
+        // 7. Oversize trailer section (>8 KiB) -> 400
+        let mut big_trailer = b"0\r\n".to_vec();
+        for _ in 0..200 {
+            big_trailer.extend_from_slice(b"X-Pad: 01234567890123456789012345678901234567890123456789\r\n");
+        }
+        big_trailer.extend_from_slice(b"\r\n");
+        assert_eq!(read_chunked(&big_trailer, 64).unwrap_err().status, 400);
+
+        // 8. Cumulative decoded payload overflow -> 413 Payload Too Large
+        assert_eq!(
+            read_chunked(b"5\r\nhello\r\n6\r\nworld!\r\n0\r\n\r\n", 10)
+                .unwrap_err()
+                .status,
+            413
+        );
+    }
 }
