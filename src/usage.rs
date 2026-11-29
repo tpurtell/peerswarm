@@ -1151,6 +1151,8 @@ pub fn tail_claude_jsonl(
         if !line.contains("\"usage\"")
             && !line.contains("\"Agent\"")
             && !line.contains("\"agentId\"")
+            && !line.contains("\"toolUseResult\"")
+            && !line.contains("\"tool_result\"")
             && !is_subagent
         {
             continue;
@@ -1260,6 +1262,65 @@ pub fn tail_claude_jsonl(
                             0,
                             Some(&path.display().to_string()),
                         );
+                    }
+                } else if item.get("type").and_then(|x| x.as_str()) == Some("tool_result") {
+                    if let Some(tid) = item.get("tool_use_id").and_then(|x| x.as_str()) {
+                        let temp_id = format!("claude:{tid}");
+                        let tur = v.get("toolUseResult");
+                        let tur_status = tur
+                            .and_then(|r| r.get("status"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("");
+                        if let Some(real_aid) = tur
+                            .and_then(|r| r.get("agentId"))
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            // Merge temporary `claude:toolu_...` row into canonical `claude:<agentId>`
+                            let canon_id = format!("claude:{real_aid}");
+                            let desc = tur
+                                .and_then(|r| r.get("description"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            let model = tur
+                                .and_then(|r| r.get("resolvedModel"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            let prompt = tur
+                                .and_then(|r| r.get("prompt"))
+                                .and_then(|x| x.as_str())
+                                .map(|s| truncate_brief(s, 16384));
+                            let st = if tur_status == "async_launched" {
+                                "running"
+                            } else {
+                                "completed"
+                            };
+                            let _ = upsert_subagent(
+                                conn,
+                                &canon_id,
+                                peer_id,
+                                &session_id,
+                                desc,
+                                "",
+                                model,
+                                prompt.as_deref(),
+                                None,
+                                st,
+                                &ts,
+                                0,
+                                Some(&path.display().to_string()),
+                            );
+                            let _ = conn.execute(
+                                "DELETE FROM subagents WHERE id = ?1",
+                                params![temp_id],
+                            );
+                        } else if tur_status != "async_launched" {
+                            // Synchronous Agent tool_result arrived: mark completed immediately
+                            let _ = conn.execute(
+                                "UPDATE subagents SET status = 'completed', ended_at = COALESCE(ended_at, ?1), last_seen_at = MAX(last_seen_at, ?1) WHERE id = ?2",
+                                params![ts, temp_id],
+                            );
+                        }
                     }
                 }
             }
@@ -2744,7 +2805,7 @@ pub fn upsert_subagent(
            model = CASE WHEN excluded.model != '' THEN excluded.model ELSE subagents.model END,
            brief = CASE WHEN excluded.brief != '' AND subagents.brief = '' THEN excluded.brief ELSE subagents.brief END,
            worktree_path = COALESCE(excluded.worktree_path, subagents.worktree_path),
-           status = excluded.status,
+           status = CASE WHEN subagents.status = 'completed' AND excluded.last_seen_at <= subagents.last_seen_at THEN 'completed' ELSE excluded.status END,
            last_seen_at = CASE WHEN excluded.last_seen_at > subagents.last_seen_at THEN excluded.last_seen_at ELSE subagents.last_seen_at END,
            ended_at = COALESCE(excluded.ended_at, subagents.ended_at),
            total_tokens = subagents.total_tokens + excluded.total_tokens",
