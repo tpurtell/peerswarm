@@ -80,8 +80,8 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname === '/' || url.pathname === '/index.html') {
     event.respondWith(shellResponse(event)); // the app page only; a navigation to any other path goes to the network
-  } else if (url.pathname === '/api/snapshot' && !url.search) {
-    event.respondWith(snapshotResponse(req));
+  } else if (url.pathname === '/api/snapshot' && (!url.search || url.search === '?slim=1')) {
+    event.respondWith(snapshotResponse(req)); // kept under one key whichever shape the page asked for
   } else if (url.pathname === '/manifest.webmanifest' || /^\/icon-\d+\.png$/.test(url.pathname)) {
     event.respondWith(staticResponse(event));
   }

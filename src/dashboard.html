@@ -379,6 +379,47 @@
   .cols { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .board { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 
+  /* ---------- Summary-first rows and the document viewer ---------- */
+  .sm-b { margin: 0; padding: 0 0 0 20px; display: flex; flex-direction: column; gap: 6px; font-size: 15px; line-height: 1.42; color: var(--tx); }
+  .sm-b li { overflow-wrap: anywhere; }
+  .tagchip { display: inline-flex; align-items: center; height: 26px; padding: 0 10px; border-radius: 999px; font-size: 12.5px; font-weight: 600; color: var(--tx2); box-shadow: inset 0 0 0 1px var(--line2); cursor: pointer; white-space: nowrap; }
+  .tagchip:hover { background: var(--mute-bg); }
+  .rawx { border: 1px solid var(--line); border-radius: 12px; background: var(--surf2); }
+  .rawx > .xp-h { padding: 8px 12px; min-height: 44px; align-items: center; border-radius: 12px; }
+  .rawx > .xp-b { padding: 0 12px 12px; }
+  .rawtext { font-size: 15px; line-height: 1.5; color: var(--tx); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; overflow-y: auto; }
+  .rawtext code, .doc code, .sm-b code, .ai code { font-family: var(--mono); font-size: 0.88em; background: var(--mute-bg); padding: 1px 5px; border-radius: 5px; }
+  .threadsum { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; background: var(--viol-bg); }
+  .sumcard { border-color: var(--viol); }
+  .sumcard > .xp-b { gap: 8px; }
+  .doc { font-size: 15.5px; line-height: 1.52; color: var(--tx); overflow-wrap: anywhere; min-width: 0; }
+  .doc > :first-child { margin-top: 0; }
+  .doc p { margin: 0 0 10px; }
+  .doc h2, .doc h3, .doc h4, .doc h5, .doc h6 { margin: 18px 0 8px; line-height: 1.25; font-weight: 750; }
+  .doc .md-h1 { font-size: 21px; } .doc .md-h2 { font-size: 18.5px; padding-top: 10px; border-top: 1px solid var(--line); }
+  .doc .md-h3 { font-size: 16.5px; } .doc .md-h4, .doc .md-h5, .doc .md-h6 { font-size: 15.5px; color: var(--tx2); }
+  .doc .md-l { margin: 0 0 10px; padding-left: 22px; display: flex; flex-direction: column; gap: 4px; }
+  .doc .md-l .md-l { margin: 4px 0 0; }
+  .doc li.md-task { list-style: none; margin-left: -20px; }
+  .doc li.md-task input { width: 16px; height: 16px; margin: 0 4px 0 0; vertical-align: -2px; accent-color: var(--accent); }
+  .doc .md-q { margin: 0 0 10px; padding: 6px 12px; border-left: 3px solid var(--line2); color: var(--tx2); background: var(--surf2); border-radius: 0 8px 8px 0; }
+  .doc .md-q > :last-child { margin-bottom: 0; }
+  .doc .md-hr { border: 0; border-top: 1px solid var(--line2); margin: 16px 0; }
+  .doc .md-hr + .md-h2 { border-top: 0; padding-top: 0; margin-top: 0; }
+  code.fileref { text-decoration: underline dotted; cursor: pointer; }
+  .doc .md-tablebox { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px; max-width: 100%; }
+  .doc table { border-collapse: collapse; font-size: 14px; line-height: 1.4; width: max-content; min-width: 100%; }
+  .doc th, .doc td { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; max-width: min(360px, 64vw); overflow-wrap: anywhere; }
+  .doc th { background: var(--surf2); font-weight: 700; white-space: nowrap; } .doc tr:last-child td { border-bottom: 0; }
+  .md-code.doc { white-space: pre; overflow-x: auto; overflow-wrap: normal; max-height: 60vh; margin: 0 0 12px; -webkit-overflow-scrolling: touch; }
+  .t-c { color: #8b9bb4; font-style: italic; } .t-s { color: #a5d6a7; } .t-n { color: #f8b26a; } .t-k { color: #9ecbff; } .t-add { color: #86efac; } .t-del { color: #fda4af; }
+  .sheet-pre.nowrap { white-space: pre; overflow-x: auto; overflow-wrap: normal; }
+  .jroot { font-family: var(--mono); font-size: 13px; line-height: 1.5; overflow-x: auto; }
+  .jt { padding-left: 14px; } .jroot > .jt { padding-left: 0; }
+  .jt > summary { cursor: pointer; min-height: 28px; display: list-item; }
+  .jl { padding-left: 14px; overflow-wrap: anywhere; }
+  .jk { color: var(--accent); } .js { color: var(--good); } .jnum { color: var(--warn); } .jb { color: var(--viol); } .jn { color: var(--tx3); }
+
   /* ---------- Session reader, search, chat ---------- */
   .sessbar { display: flex; gap: 8px; position: sticky; top: -12px; z-index: 3; background: var(--bg); padding: 8px 0; margin: -8px 0 -4px; }
   .evs { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -668,7 +709,7 @@
 <div class="sheet-bg top2" id="artifactModal" data-sheet="detail">
   <div class="sheet full" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="sheet-h"><h2 id="modalTitle">Detail</h2><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
-    <div class="sheet-b"><div id="modalMeta"></div><pre class="sheet-pre" id="modalContent"></pre></div>
+    <div class="sheet-b"><div class="cols" id="modalMeta"></div><div class="chips" id="modalTools"></div><div class="doc" id="modalView" hidden></div><pre class="sheet-pre" id="modalContent"></pre></div>
   </div>
 </div>
 
@@ -695,8 +736,23 @@
             <input class="field" id="operatorTokenInput" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Operator token" />
             <button class="btn primary" id="btnUnlock" data-act="unlock">Unlock</button>
           </div>
+          <button class="btn primary" id="btnPasskeyLogin" data-act="passkey-login" hidden>Unlock with your passkey</button>
           <div class="t2" id="authHow" hidden></div>
+          <button class="btn" id="btnDropToken" data-act="drop-token" hidden>Remove the stored token from this device</button>
           <button class="btn danger" id="btnClearToken" data-act="lock" hidden>Lock this device</button>
+        </div>
+      </section>
+      <section class="card" id="passkeyCard" hidden>
+        <div class="card-h"><div class="card-t">Passkeys</div></div>
+        <div class="card-b" style="display:flex;flex-direction:column;gap:10px">
+          <div class="t2">A passkey lets this device unlock with Face ID, Touch ID or its passcode. Nothing secret is kept in the page.</div>
+          <div class="t2" id="passkeyWhy" style="color:var(--warn)" hidden></div>
+          <div class="cols" id="passkeyList"></div>
+          <div id="passkeyAdd" style="display:flex;flex-direction:column;gap:8px" hidden>
+            <label class="t3" for="passkeyLabel">Name for this device (optional)</label>
+            <input class="field" id="passkeyLabel" type="text" maxlength="40" autocomplete="off" placeholder="TJ's iPhone" />
+            <button class="btn primary" data-act="passkey-add">Add a passkey for this device</button>
+          </div>
         </div>
       </section>
       <section class="card">
@@ -746,7 +802,7 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 function linkify(s, textFn = esc) { // textFn renders the text between links (it receives raw text and must escape it)
-  const parts = String(s ?? '').split(/(https?:\/\/[^\s<>"'`]+)/g);
+  const parts = String(s ?? '').split(/(https?:\/\/[^\s<>"'`\u0000]+)/g);   // \u0000 delimits held fragments in mdInline
   return parts.map((part, idx) => {
     if (idx % 2 === 0) return textFn(part);
     let url = part, trail = '';
@@ -795,15 +851,11 @@ function clock(iso) { const t = ms(iso); return t == null ? '' : new Date(t).toL
 function pct(v, d = 0) { return v == null ? '–' : `${Number(v).toFixed(d)}%`; }
 function cap(name) { return Array.isArray(SNAP?.capabilities) && SNAP.capabilities.includes(name); }
 function getSummary(type, id) { return SNAP?.summaries?.[type]?.[String(id)] || null; }
-function aiTag(sm) {
-  if (!sm) return '';
-  return `<span class="ai-tag" title="Summary by ${esc(sm.model || 'the summarizer')}">✦ AI · ${ago(sm.updated_at)}${sm.stale ? ' · updating' : ''}</span>`;
-}
+function aiTag(sm) { return aiMark(smNorm(sm)); }
 function aiSource(sm) {
-  if (!sm) return '';
-  return `<div class="t3">${aiTag(sm)} &nbsp;${esc(sm.model || '')}${sm.source ? ' · from ' + esc(sm.source) : ''}. The original text is below.</div>`;
+  const n = smNorm(sm);
+  return n ? `<div class="t3">${aiMark(n)} ${esc(n.model)}${n.source ? ' · from ' + esc(n.source) : ''}</div>` : '';
 }
-
 const PEER_HEX = { google: '#38bdf8', agy: '#38bdf8', anthropic: '#f59e0b', claude: '#f59e0b', openai: '#10b981', codex: '#10b981', default: '#a78bfa' };
 function peerOf(id) { return (SNAP?.peers || []).find(p => p.id === id) || null; }
 function peerHex(id, vendor) { vendor = vendor || peerOf(id)?.vendor; return PEER_HEX[vendor] || PEER_HEX[id] || PEER_HEX.default; }
@@ -829,9 +881,9 @@ const CHEV = '<span class="xp-chev"><svg class="ic"><use href="#i-chev"/></svg><
 
 // Expandable row. Open state lives in X so a live re-render keeps what you opened.
 const X = new Set(LS.get('ps_open', ['grp:status:in_progress', 'grp:status:review', 'sec:items', 'sec:lanes', 'sec:jobs', 'sec:pane']));
-function xp(key, head, body, cls = '') {
+function xp(key, head, body, cls = '', needFull = '') { // needFull: "kind:id" of a row whose text the slim stream cut
   const open = X.has(key);
-  return `<div class="xp ${cls}${open ? ' open' : ''}" data-xk="${esc(key)}"><div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp">${head}${CHEV}</div><div class="xp-b">${body}</div></div>`;
+  return `<div class="xp ${cls}${open ? ' open' : ''}" data-xk="${esc(key)}"${needFull ? ` data-full="${esc(needFull)}"` : ''}><div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp">${head}${CHEV}</div><div class="xp-b">${body}</div></div>`;
 }
 function grp(key, title, count, inner, cls = '') {
   const open = X.has(key);
@@ -1447,21 +1499,25 @@ function subRow(s) {
     </div>${CHEV}</div>`;
 }
 function mailRow(m) {
-  const sm = getSummary('mail', m.id);
+  const full = FULL['mail:' + m.id];
+  if (full) m = Object.assign({}, m, { body: full.body ?? m.body, body_truncated: false });
+  const n = smNorm(getSummary('mail', m.id));
+  const tn = m.thread_id ? smNorm(getSummary('thread', m.thread_id)) : null;
   const unread = !m.acked_at && !m.read_at;
   const head = `<div class="xp-main">
       <div class="meta nowrap">${unread ? '<i title="Unread" style="width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none"></i>' : ''}${pn(m.from_peer)}<span>→</span>${pn(m.to_peer)} ${tag(m.kind, m.kind === 'alert' ? 'blocked' : m.kind === 'decision' ? 'info' : '')}
         <span class="spacer"></span><span>${ago(m.created_at)}</span></div>
-      <div class="t1 clamp2">${esc(sm?.short_title || m.subject)}</div>
-      ${sm?.summary ? `<div class="t2 clamp2">${esc(sm.summary)}</div>` : (m.body ? `<div class="t2 clamp2">${esc(m.body.slice(0, 200))}</div>` : '')}
+      <div class="t1 clamp2">${esc(n?.title || m.subject)}</div>
+      ${n?.line ? `<div class="t2 clamp2">${esc(n.line)} ${aiMark(n)}</div>` : (m.body ? `<div class="t2 clamp2">${esc(m.body.slice(0, 200))}</div>` : '')}
     </div>`;
-  const body = `${sm ? aiSource(sm) : ''}<div class="t1" style="font-size:15px">${esc(m.subject)}</div>
-    ${m.body ? `<div class="raw">${linkify(m.body)}</div>` : ''}
+  const raw = `<div class="t1" style="font-size:15px">${esc(m.subject)}</div>${m.body ? fmtRaw(m.body) : ''}${m.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
+  const body = `${tn && tn.line ? `<div class="threadsum"><div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">The thread so far</div><div class="ai">${fmtRefs(tn.line)} ${aiMark(tn)}</div>${tn.bullets.length ? `<ul class="sm-b">${tn.bullets.map(b => `<li>${fmtRefs(b)}</li>`).join('')}</ul>` : ''}</div>` : ''}
+    ${smDetail('mail:' + m.id, n, raw, 'Original message')}
     <div class="meta"><span class="mono">#${m.id}</span>${m.priority && m.priority !== 'normal' ? tag(m.priority, m.priority === 'urgent' ? 'blocked' : 'p1') : ''}${m.tier_hint ? tag(m.tier_hint, 'viol') : ''}
       ${m.item_id ? `<span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${m.item_id}">item #${m.item_id}</span>` : ''}
       <span>${m.acked_at ? 'acked ' + agoWords(m.acked_at) : m.read_at ? 'read ' + agoWords(m.read_at) : 'unread'}</span>
       ${m.artifact_path ? `<button class="btn sm ghost" data-act="artifact" data-path="${esc(relArtifact(m.artifact_path) || m.artifact_path)}">Open artifact</button>` : ''}</div>`;
-  return xp('mail:' + m.id, head, body);
+  return xp('mail:' + m.id, head, body, '', m.body_truncated ? `mail:${m.id}` : '');
 }
 function renderSwarm() {
   if (!SNAP) return;
@@ -1506,22 +1562,23 @@ function milestoneRow(m, link) {
   return `<div class="xp-h" style="cursor:default">${head}</div>`;
 }
 function itemRow(it, noOwner) {
+  const full = FULL['item:' + it.id];
+  if (full) it = Object.assign({}, it, { body: full.body ?? it.body, body_truncated: false });
   const ghRepo = SNAP.github_repo;
-  const sm = getSummary('item', it.id);
+  const n = smNorm(getSummary('item', it.id));
   const waitOn = blockedBy(it.id);
   const head = `<div class="xp-main">
       <div class="meta"><span class="tag mono">#${it.id}</span>${tag(it.priority, it.priority)}${tag(it.kind)}
         ${it.status === 'blocked' ? tag('blocked', 'blocked') : ''}${noOwner && it.status !== 'in_progress' ? tag(it.status.replace('_', ' ')) : ''}
         <span class="spacer"></span>${noOwner ? '' : it.owner_peer ? pn(it.owner_peer) : (['done', 'cancelled'].includes(it.status) ? '' : tag('unassigned', 'unassigned'))}</div>
-      <div class="t1 clamp2">${esc(sm?.short_title || it.title)}</div>
+      <div class="t1 clamp2">${esc(n?.title || it.title)}</div>
       ${waitOn.length ? `<div class="t3" style="color:var(--crit);font-weight:650">Waits on ${waitOn.map(b => '#' + b.id + ' (' + esc(b.status.replace('_', ' ')) + ')').join(', ')}</div>` : ''}
-      ${sm?.summary ? `<div class="t2 clamp2">${esc(sm.summary)}${sm.next ? ' <b>Next:</b> ' + esc(sm.next) : ''}</div>` : ''}
+      ${n?.line ? `<div class="t2 clamp2">${esc(n.line)}${n.next ? ' <b>Next:</b> ' + esc(n.next) : ''} ${aiMark(n)}</div>` : ''}
     </div>`;
   const blocks = blocksOf(it.id), allBlockers = blockersOf(it.id);
   const dep = (b) => `<span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${b.id}">#${b.id} ${esc(b.status.replace('_', ' '))}</span>`;
-  const body = `${sm ? aiSource(sm) : ''}
-    <div class="t1" style="font-size:15px">${esc(it.title)}</div>
-    ${it.body ? `<div class="raw">${linkify(it.body)}</div>` : ''}
+  const raw = `<div class="t1" style="font-size:15px">${esc(it.title)}</div>${it.body ? fmtRaw(it.body) : ''}${it.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
+  const body = `${smDetail('item:' + it.id, n ? Object.assign({}, n, { next: '' }) : null, raw, 'Original description')}
     <dl class="kvs">
       <dt>Status</dt><dd>${esc(it.status.replace('_', ' '))} · updated ${agoWords(it.updated_at)}</dd>
       ${it.tier && it.tier !== 'standard' ? `<dt>Tier</dt><dd>${esc(it.tier)}</dd>` : ''}
@@ -1535,7 +1592,7 @@ function itemRow(it, noOwner) {
       ${it.gh_issue_number && ghRepo ? `<a class="tag mono" target="_blank" rel="noopener" href="https://github.com/${esc(ghRepo)}/issues/${it.gh_issue_number}">GH #${it.gh_issue_number}</a>` : ''}
       ${it.gh_pr_number && ghRepo ? `<a class="tag mono" target="_blank" rel="noopener" href="https://github.com/${esc(ghRepo)}/pull/${it.gh_pr_number}">PR #${it.gh_pr_number}</a>` : ''}
     </div>`;
-  return `<div id="item-${it.id}">${xp('item:' + it.id, head, body)}</div>`;
+  return `<div id="item-${it.id}">${xp('item:' + it.id, head, body, '', it.body_truncated ? `item:${it.id}` : '')}</div>`;
 }
 function mergeRow(mg) {
   const ghRepo = SNAP.github_repo;
@@ -1557,23 +1614,28 @@ function mergeRow(mg) {
   return xp('merge:' + mg.id, head, body);
 }
 function reviewRow(rv) {
-  const stCls = rv.status === 'approved' ? 'good' : rv.status === 'waived' ? 'info' : rv.status === 'changes_requested' ? 'crit' : rv.status === 'cancelled' ? '' : 'warn';
-  const sm = getSummary('review', rv.id);
+  const n = smNorm(getSummary('review', rv.id));
+  const verdict = (n && n.verdict) || rv.status;
+  const stCls = verdict === 'approved' ? 'good' : verdict === 'waived' ? 'info' : verdict === 'changes_requested' ? 'crit' : verdict === 'cancelled' ? '' : 'warn';
   const art = relArtifact(rv.report_path || rv.artifact_path);
+  // Level 1: verdict, the one or two things that matter, what happens next.
+  const own = String(rv.summary || '').replace(/\[(BLOCKER|IMPORTANT|NIT)\]\s*/g, '');
+  const line = n?.line || (/^[\s\S]*?[.;](?=\s|$)/.exec(own) || [own])[0];
   const head = `<div class="xp-main">
-      <div class="meta nowrap"><span class="tag mono">#${rv.id}</span>${pill(stCls, rv.status.replace('_', ' '))}${tag(rv.kind, rv.kind === 'design' ? 'viol' : '')}<span class="tag mono">R${rv.round}</span>
-        ${rv.blockers_count ? tag(rv.blockers_count + ' blocker' + (rv.blockers_count > 1 ? 's' : ''), 'blocked') : ''}${rv.important_count ? tag(rv.important_count + ' important', 'p1') : ''}
-        <span class="spacer"></span><span>${ago(rv.updated_at)}</span></div>
-      <div class="meta nowrap" style="font-size:15px;color:var(--tx)">${pn(rv.author_peer)}<span class="t3">reviewed by</span>${pn(rv.reviewer_peer)}</div>
-      ${(sm?.summary || rv.summary) ? `<div class="t2 clamp2">${esc(sm?.summary || rv.summary)}</div>` : ''}
+      <div class="meta nowrap">${pill(stCls, verdict.replace('_', ' '))}<span class="tag mono">#${rv.id}</span>${rv.kind === 'design' ? tag('design', 'viol') : ''}<span class="tag mono">R${rv.round}</span>
+        <span class="spacer"></span><span style="flex:none">${ago(rv.updated_at)}</span></div>
+      <div class="meta nowrap" style="font-size:15px;color:var(--tx)">${pn(rv.author_peer)}<span class="t3">reviewed by</span>${pn(rv.reviewer_peer)}
+        ${rv.blockers_count ? tag(rv.blockers_count + ' blocker' + (rv.blockers_count > 1 ? 's' : ''), 'p0') : ''}${rv.important_count ? tag(rv.important_count + ' important', 'p1') : ''}${rv.nits_count ? tag(rv.nits_count + ' nit' + (rv.nits_count > 1 ? 's' : '')) : ''}</div>
+      ${line ? `<div class="t2 clamp2">${esc(line)}${n?.next ? ' <b>Next:</b> ' + esc(n.next) : ''} ${n ? aiMark(n) : ''}</div>` : ''}
     </div>`;
-  const body = `${sm ? aiSource(sm) : ''}${rv.summary ? `<div class="raw">${linkify(rv.summary)}</div>` : ''}
+  const raw = `${rv.summary ? fmtRaw(rv.summary) : '<div class="t3">No reviewer note.</div>'}`;
+  const body = `${smDetail('review:' + rv.id, n ? Object.assign({}, n, { next: '' }) : null, raw, 'Reviewer\'s own text')}
     <dl class="kvs">${rv.branch ? `<dt>Branch</dt><dd class="mono" style="font-size:13px">${esc(rv.branch)}</dd>` : ''}
       <dt>Findings</dt><dd>${rv.blockers_count} blockers · ${rv.important_count} important · ${rv.nits_count} nits</dd>
       <dt>Tier</dt><dd>${esc(rv.actual_tier || rv.requested_tier || 'standard')}</dd>
       ${rv.waived_by ? `<dt>Waived by</dt><dd>${esc(rv.waived_by)}: ${esc(rv.waive_reason || '')}</dd>` : ''}</dl>
     <div class="meta">${rv.merge_id ? tag('merge #' + rv.merge_id, 'mono') : ''}${rv.item_id ? `<span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${rv.item_id}">item #${rv.item_id}</span>` : ''}
-      ${art ? `<button class="btn sm" data-act="artifact" data-path="${esc(art)}">Open the report</button>` : ''}</div>`;
+      ${art ? `<button class="btn sm" data-act="artifact" data-path="${esc(art)}">Read the report</button>` : ''}</div>`;
   return xp('review:' + rv.id, head, body);
 }
 function renderWork() {
@@ -1639,7 +1701,7 @@ function sparkline(vals, color) {
 }
 function gpuSeriesBy() {
   const by = {};
-  for (const g of (SNAP.gpu_series || [])) (by[gpuKey(g)] ||= []).push(g);
+  for (const g of series('gpu_series')) (by[gpuKey(g)] ||= []).push(g);
   for (const k in by) by[k].sort((a, b) => ms2(a.created_at) - ms2(b.created_at));
   return by;
 }
@@ -1661,14 +1723,14 @@ function leaseRow(r) {
 }
 function jobRow(j, noPeer) {
   const stCls = j.status === 'running' ? 'good' : j.status === 'succeeded' ? 'info' : j.status === 'failed' ? 'crit' : 'warn';
-  const sm = getSummary('job', j.id);
+  const n = smNorm(getSummary('job', j.id));
   let locks = []; try { locks = JSON.parse(j.locks_json || '[]'); } catch {}
   return `<div class="xp-h" role="button" tabindex="0" data-act="job" data-id="${j.id}">
     <div class="xp-main">
       <div class="meta nowrap">${pill(stCls, j.status + (j.exit_code != null && j.status !== 'succeeded' ? ` (${j.exit_code})` : ''))}<span class="tag mono">#${j.id}</span>${j.host && j.host !== 'local' ? tag('@' + j.host, 'info mono') : ''}${j.peer_id && !noPeer ? pn(j.peer_id) : ''}
         <span class="spacer"></span><span class="num">${fmtDuration(j.started_at, j.finished_at)}</span></div>
-      <div class="t1 clamp1" style="font-size:15.5px">${esc(sm?.short_title || j.name)}</div>
-      ${sm?.summary ? `<div class="t2 clamp2">${esc(sm.summary)} ${aiTag(sm)}</div>` : `<div class="t3 mono clamp1">${esc(sm ? j.name : j.command)}</div>`}
+      <div class="t1 clamp1" style="font-size:15.5px">${esc(n?.title || j.name)}</div>
+      ${n?.line ? `<div class="t2 clamp2">${esc(n.line)} ${aiMark(n)}</div>` : `<div class="t3 mono clamp1">${esc(n ? j.name : j.command)}</div>`}
       ${locks.length ? `<div class="meta">${locks.map(l => tag(l, 'mono')).join('')}</div>` : ''}
     </div>${CHEV}</div>`;
 }
@@ -1790,6 +1852,7 @@ function renderTab() {
   else if (UI.tab === 'work') renderWork();
   else if (UI.tab === 'hw') renderHw();
   else if (UI.tab === 'budget') renderBudget();
+  if (UI.tab === 'budget' || (UI.tab === 'hw' && UI.seg.hw === 'gpus')) loadSeries();
 }
 function renderAll() {
   renderChrome();
@@ -2295,58 +2358,367 @@ function renderStatus() {
     </dl></div></div>`);
 }
 
-// ---------- Detail sheet: artifacts, job logs, subagent briefs, full session events ----------
-function openDetail(title, metaHtml, text) {
-  $('modalTitle').textContent = title;
-  $('modalMeta').innerHTML = metaHtml || '';
-  $('modalContent').textContent = text;
+// ---------- Summary-first: one shape for every piece of dense text ----------
+// Level 1 is one plain line with the "AI · age" marker (in the row). Level 2 is the bullets, next step and tags
+// (on expanding the row). Level 3 is the original text, one more tap away. With no summary the original shows directly.
+function smNorm(sm) { // rows in snapshot.summaries and rows from GET /api/summary spell three fields differently
+  if (!sm) return null;
+  const bullets = Array.isArray(sm.bullets) ? sm.bullets.filter(b => typeof b === 'string' && b.trim()).slice(0, 6) : [];
+  const tags = Array.isArray(sm.tags) ? sm.tags.filter(t => typeof t === 'string' && t.trim()).slice(0, 6) : [];
+  return { title: sm.short_title || '', line: sm.summary || '', bullets, tags, next: sm.next || '', verdict: sm.verdict || '',
+    model: sm.model || '', at: sm.updated_at || sm.generated_at || null, stale: !!sm.stale, source: sm.source || '' };
+}
+function aiMark(n) { // the one marker that says "this line is an AI summary, the original is a tap away"
+  if (!n) return '';
+  return `<span class="ai-tag" title="Summary by ${esc(n.model || 'the summarizer')}">✦ AI · ${ago(n.at)}${n.stale ? ' · updating' : ''}</span>`;
+}
+function tagChips(n) {
+  if (!n || !n.tags.length) return '';
+  return `<div class="meta">${n.tags.map(t => `<span class="tagchip" role="button" tabindex="0" data-act="tag" data-q="${esc(t)}" title="Search for ${esc(t)}">${esc(t)}</span>`).join('')}</div>`;
+}
+function rawBox(key, label, rawHtml, open) { // level 3
+  const isOpen = open || X.has('raw:' + key);
+  return `<div class="xp rawx${isOpen ? ' open' : ''}" data-xk="raw:${esc(key)}"><div class="xp-h" role="button" tabindex="0" aria-expanded="${isOpen}" data-act="xp"><span class="xp-main"><span class="t3" style="font-weight:700">${esc(label)}</span></span>${CHEV}</div><div class="xp-b">${rawHtml}</div></div>`;
+}
+function smDetail(key, n, rawHtml, rawLabel) { // levels 2 and 3, for the body of an expanded row
+  if (!n || (!n.bullets.length && !n.line)) return rawHtml || '';
+  return `${n.bullets.length ? `<ul class="sm-b">${n.bullets.map(b => `<li>${fmtRefs(b)}</li>`).join('')}</ul>` : ''}
+    ${n.next ? `<div class="t2"><b>Next:</b> ${fmtRefs(n.next)}</div>` : ''}
+    ${tagChips(n)}
+    <div class="t3">${aiMark(n)} ${esc(n.model)}${n.source ? ' · from ' + esc(n.source) : ''}</div>
+    ${rawHtml ? rawBox(key, rawLabel || 'Original text', rawHtml, false) : ''}`;
+}
+// Plain text with the things worth tapping: links, file:line, artifact paths, finding tags, `code`.
+function fmtDecor(raw) {
+  return esc(raw)
+    .replace(/`([^`\n]+)`/g, (m, c) => /^\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]$/.test(c) ? findingChip(c.slice(1, -1)) : `<code>${c}</code>`)
+    .replace(/\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]/g, (m, k) => findingChip(k))
+    .replace(/(^|[\s(])((?:\/[\w.@+-]+)+\/work\/(data\/[\w.@+\/-]+\.[a-z0-9]{1,6}))(?![\w\/])/g, (m, pre, full, rel) => `${pre}<span class="fileref" role="button" tabindex="0" data-act="artifact" data-path="${rel}" title="Open">${rel.split('/').pop()}</span>`)
+    .replace(/(^|[\s(])((?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}:\d+(?:[-,]\d+)*)/g, (m, pre, f) => `${pre}<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="${f}" title="Copy path">${f}</span>`)
+    .replace(/(^|[\s(])#(\d{4,6})\b/g, (m, pre, n) => SNAP?.github_repo ? `${pre}<a href="https://github.com/${esc(SNAP.github_repo)}/issues/${n}" target="_blank" rel="noopener noreferrer">#${n}</a>` : m);
+}
+function findingChip(kind) {
+  const cls = kind === 'BLOCKER' || kind === 'MAJOR' ? 'p0' : kind === 'IMPORTANT' ? 'p1' : '';
+  return `<span class="tag ${cls}" style="height:20px;font-size:11.5px">${kind.toLowerCase()}</span>`;
+}
+function fmtRefs(text) { return linkify(text, fmtDecor); }
+function fmtRaw(text) { return `<div class="rawtext">${fmtRefs(text)}</div>`; }   // proportional, wraps, keeps line breaks
+
+// ---------- A small, safe markdown renderer ----------
+// Documents are untrusted text. Everything is escaped; there is no raw HTML passthrough; links are http(s) or
+// artifacts in the store, never another scheme. Supported: headings, paragraphs, bold/italic/strike, code spans,
+// fenced code with light tinting, nested and task lists, GitHub tables, blockquotes, rules, links.
+const MD_LIST = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+function mdIndent(l) { return /^\s*/.exec(l)[0].replace(/\t/g, '    ').length; }
+function mdStartsBlock(l, next) {
+  return /^\s{0,3}(#{1,6}\s|>|(`{3,}|~{3,}))/.test(l) || MD_LIST.test(l) || /^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(l)
+    || (l.includes('|') && next !== undefined && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(next) && next.includes('-'));
+}
+function mdCells(line) {
+  let t = line.trim();
+  if (t.startsWith('|')) t = t.slice(1);
+  if (t.endsWith('|') && !t.endsWith('\\|')) t = t.slice(0, -1);
+  const cells = []; let cur = '', code = false;
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i];
+    if (ch === '\\' && t[i + 1] === '|') { cur += '|'; i++; continue; }
+    if (ch === '`') code = !code;
+    if (ch === '|' && !code) { cells.push(cur.trim()); cur = ''; } else cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+function mdSafeHref(url) { return /^https?:\/\/[^\s/]+/i.test(url) ? url : null; }
+function mdArtifactPath(url, base) { // a relative link to another file in the artifact store
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith('//') || url.startsWith('#')) return null;
+  const abs = relArtifact(url);
+  if (url.startsWith('/')) return abs && abs.startsWith('data/') ? abs : null;
+  if (!base) return null;
+  const parts = base.split('/').slice(0, -1);
+  for (const seg of url.split(/[?#]/)[0].split('/')) { if (seg === '..') parts.pop(); else if (seg && seg !== '.') parts.push(seg); }
+  const p = parts.join('/');
+  return p.startsWith('data/') && /\.[a-z0-9]{1,6}$/i.test(p) ? p : null;
+}
+function mdEmph(raw) {
+  return fmtDecor(raw)
+    .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
+    .replace(/(^|[^\w_])__([^_\n]+)__(?![\w])/g, '$1<b>$2</b>')
+    .replace(/(^|[^\w*\\])\*([^*\s][^*\n]*?)\*(?![\w*])/g, '$1<i>$2</i>')
+    .replace(/(^|[^\w_\\])_([^_\s][^_\n]*?)_(?![\w_])/g, '$1<i>$2</i>')
+    .replace(/~~([^~\n]+)~~/g, '<s>$1</s>');
+}
+function mdInline(raw, base) {
+  // Code spans and [links](…) are lifted out first and put back last, so emphasis can span them
+  // ("**Leaked `EventSource` on close**") and nothing inside them is re-interpreted.
+  const held = [];
+  const hold = (html) => { held.push(html); return `\u0000${held.length - 1}\u0000`; };
+  let t = String(raw).replace(/`([^`\n]+)`/g, (m, c) => {
+    if (/^\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]$/.test(c)) return hold(findingChip(c.slice(1, -1)));
+    if (/^(?:[\w.@-]+\/)+[\w.@-]+\.[a-z]{1,5}(?::\d+(?:[-,]\s?\d+)*)?$/.test(c)) return hold(`<code class="fileref" role="button" tabindex="0" data-act="copy" data-text="${esc(c)}" title="Copy path">${esc(c)}</code>`);
+    return hold(`<code>${esc(c)}</code>`);
+  });
+  t = t.replace(/(!?)\[([^\]\n]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g, (m, bang, text, url) => {
+    const label = text ? mdEmph(text) : esc(url);
+    const href = mdSafeHref(url), art = href ? null : mdArtifactPath(url, base);
+    return hold(href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${bang ? 'image: ' : ''}${label}</a>`
+      : art ? `<span class="fileref" role="button" tabindex="0" data-act="artifact" data-path="${esc(art)}">${label}</span>`
+      : label);                                    // any other scheme (javascript:, data:, …) is shown as plain text
+  });
+  return linkify(t, mdEmph).replace(/\u0000(\d+)\u0000/g, (m, k) => held[Number(k)] ?? '');
+}
+const TINT_LANGS = new Set(['rust', 'rs', 'python', 'py', 'js', 'javascript', 'ts', 'typescript', 'sh', 'bash', 'shell', 'zsh', 'console', 'json', 'toml', 'yaml', 'yml', 'c', 'cpp', 'c++', 'go', 'java', 'sql', 'diff']);
+function mdTint(code, lang) { // light tinting only: comments, strings, numbers, a few keywords
+  if (code.length > 40000 || !TINT_LANGS.has(lang)) return esc(code);
+  if (lang === 'diff') return code.split('\n').map(l => l.startsWith('+') ? `<span class="t-add">${esc(l)}</span>` : l.startsWith('-') ? `<span class="t-del">${esc(l)}</span>` : l.startsWith('@@') ? `<span class="t-c">${esc(l)}</span>` : esc(l)).join('\n');
+  const hash = /^(python|py|sh|bash|shell|zsh|console|toml|yaml|yml)$/.test(lang);
+  const chars = /^(rust|rs|c|cpp|c\+\+|go|java)$/.test(lang);   // there a single quote is a char or a lifetime, not a string
+  const re = new RegExp([
+    hash ? '#[^\\n]*' : '\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/',
+    '"(?:\\\\.|[^"\\\\\\n])*"' + (chars ? '' : "|'(?:\\\\.|[^'\\\\\\n])*'"),
+    '\\b\\d[\\d_.]*(?:[eE][+-]?\\d+)?\\b',
+    '\\b(?:fn|let|mut|pub|struct|enum|impl|trait|use|mod|match|if|else|for|while|loop|return|async|await|const|static|def|class|import|from|as|in|not|and|or|None|True|False|true|false|null|function|var|new|try|catch|except|finally|raise|throw|type|interface|export|default|switch|case|break|continue|self|Self|echo|then|fi|do|done|elif|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE|TABLE)\\b',
+  ].map(p => '(' + p + ')').join('|'), 'g');
+  let out = '', last = 0, m;
+  while ((m = re.exec(code))) {
+    if (m[0] === '') { re.lastIndex++; continue; }
+    out += esc(code.slice(last, m.index)) + `<span class="${m[1] ? 't-c' : m[2] ? 't-s' : m[3] ? 't-n' : 't-k'}">${esc(m[0])}</span>`;
+    last = re.lastIndex;
+  }
+  return out + esc(code.slice(last));
+}
+function mdList(lines, i, base) {
+  const first = MD_LIST.exec(lines[i]);
+  const indent = mdIndent(lines[i]), ordered = /\d/.test(first[2]);
+  let html = ordered ? `<ol class="md-l" start="${parseInt(first[2], 10) || 1}">` : '<ul class="md-l">';
+  while (i < lines.length) {
+    if (!lines[i].trim()) { // a blank line between items of the same list does not end it
+      let j = i; while (j < lines.length && !lines[j].trim()) j++;
+      const nm = j < lines.length ? MD_LIST.exec(lines[j]) : null;
+      if (nm && mdIndent(lines[j]) === indent && /\d/.test(nm[2]) === ordered) { i = j; continue; }
+      break;
+    }
+    const m = MD_LIST.exec(lines[i]);
+    if (!m || mdIndent(lines[i]) !== indent || /\d/.test(m[2]) !== ordered) break;
+    const body = [m[3]]; let nested = ''; i++;
+    while (i < lines.length) {
+      const l = lines[i];
+      if (!l.trim()) {
+        const nx = lines[i + 1];
+        if (nx !== undefined && nx.trim() && mdIndent(nx) > indent) { i++; continue; }
+        break;
+      }
+      const mm = MD_LIST.exec(l);
+      if (mm && mdIndent(l) > indent + 1) { const r = mdList(lines, i, base); nested += r[0]; i = r[1]; continue; }
+      if (mm) break;
+      if (mdIndent(l) > indent || !mdStartsBlock(l, lines[i + 1])) { body.push(l.trim()); i++; continue; }
+      break;
+    }
+    const task = /^\[( |x|X)\]\s+/.exec(body[0]);
+    if (task) body[0] = body[0].slice(task[0].length);
+    html += `<li${task ? ' class="md-task"' : ''}>${task ? `<input type="checkbox" disabled ${task[1] !== ' ' ? 'checked' : ''} aria-label="${task[1] !== ' ' ? 'done' : 'not done'}"> ` : ''}${body.map(b => mdInline(b, base)).join('<br>')}${nested}</li>`;
+  }
+  return [html + (ordered ? '</ol>' : '</ul>'), i];
+}
+function mdDoc(src, base, depth = 0) {
+  const lines = String(src ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const out = []; let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    let m = /^\s{0,3}(`{3,}|~{3,})\s*([\w+#.-]*)[^\n]*$/.exec(line);
+    if (m) {
+      const close = new RegExp('^\\s{0,3}\\' + m[1][0] + '{' + m[1].length + ',}\\s*$'), buf = []; i++;
+      while (i < lines.length && !close.test(lines[i])) buf.push(lines[i++]);
+      i++;
+      out.push(`<pre class="md-code doc"><code>${mdTint(buf.join('\n'), (m[2] || '').toLowerCase())}</code></pre>`);
+      continue;
+    }
+    if (!line.trim()) { i++; continue; }
+    m = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+    if (m) { const lv = m[1].length; out.push(`<h${Math.min(6, lv + 1)} class="md-h${lv}">${mdInline(m[2], base)}</h${Math.min(6, lv + 1)}>`); i++; continue; }
+    if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push('<hr class="md-hr">'); i++; continue; }
+    if (line.includes('|') && lines[i + 1] !== undefined && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes('-')) {
+      const head = mdCells(line);
+      const align = mdCells(lines[i + 1]).map(c => (c.startsWith(':') && c.endsWith(':')) ? 'center' : c.endsWith(':') ? 'right' : '');
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) rows.push(mdCells(lines[i++]));
+      const al = (k) => align[k] ? ` style="text-align:${align[k]}"` : '';
+      out.push(`<div class="md-tablebox" tabindex="0" role="region" aria-label="Table, scrolls sideways"><table><thead><tr>${head.map((c, k) => `<th${al(k)}>${mdInline(c, base)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${head.map((_, k) => `<td${al(k)}>${mdInline(r[k] ?? '', base)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
+      continue;
+    }
+    if (/^\s{0,3}>/.test(line)) {
+      const buf = [];
+      while (i < lines.length && /^\s{0,3}>/.test(lines[i])) buf.push(lines[i++].replace(/^\s{0,3}>\s?/, ''));
+      out.push(`<blockquote class="md-q">${depth < 4 ? mdDoc(buf.join('\n'), base, depth + 1) : esc(buf.join('\n'))}</blockquote>`);
+      continue;
+    }
+    if (MD_LIST.test(line)) { const r = mdList(lines, i, base); out.push(r[0]); i = r[1]; continue; }
+    const buf = [line]; i++;
+    while (i < lines.length && lines[i].trim() && !mdStartsBlock(lines[i], lines[i + 1])) buf.push(lines[i++]);
+    out.push(`<p>${buf.map(l => mdInline(l.trim(), base)).join('<br>')}</p>`);
+  }
+  return out.join('');
+}
+function jsonTree(v, key, depth, budget) { // collapsible, read-only
+  const k = key != null ? `<span class="jk">${esc(key)}</span>: ` : '';
+  if (v === null || typeof v !== 'object') {
+    const cls = v === null ? 'jn' : typeof v === 'string' ? 'js' : typeof v === 'number' ? 'jnum' : 'jb';
+    const s = typeof v === 'string' ? JSON.stringify(v.length > 2000 ? v.slice(0, 2000) + '…' : v) : String(v);
+    return `<div class="jl">${k}<span class="${cls}">${typeof v === 'string' ? linkify(s) : esc(s)}</span></div>`;
+  }
+  const arr = Array.isArray(v), keys = arr ? v.map((_, i) => i) : Object.keys(v);
+  if (!keys.length) return `<div class="jl">${k}${arr ? '[]' : '{}'}</div>`;
+  if (--budget.n < 0) return `<div class="jl">${k}<span class="jn">… (too large to expand; use Raw)</span></div>`;
+  return `<details class="jt"${depth < 2 ? ' open' : ''}><summary>${k}<span class="jn">${arr ? `[ ${keys.length} ]` : `{ ${keys.length} }`}</span></summary>${keys.map(kk => jsonTree(v[kk], arr ? null : kk, depth + 1, budget)).join('')}</details>`;
+}
+
+// ---------- Document sheet: artifacts, job logs, subagent briefs, full session events ----------
+let DOC = null;
+function docKind(path, text) {
+  const ext = (/\.([a-z0-9]+)$/i.exec(path || '') || [])[1]?.toLowerCase() || '';
+  if (/^(md|markdown|mdx)$/.test(ext)) return 'md';
+  if (ext === 'json') return 'json';
+  if (/^(png|jpe?g|gif|webp)$/.test(ext)) return 'image';
+  if (/^(log|txt|out|err|exit|jsonl|csv|tsv)$/.test(ext)) return 'log';
+  if (/^(rs|py|js|ts|sh|toml|ya?ml|c|cpp|h|go|java|sql|diff|patch)$/.test(ext)) return 'code';
+  return /^\s*#{1,3}\s|\n#{1,3}\s|\n[-*] /.test(String(text || '').slice(0, 4000)) ? 'md' : 'log';
+}
+function openDoc(d) {
+  DOC = Object.assign({ title: 'Detail', path: null, kind: 'log', text: '', mode: 'rendered', wrap: true, meta: '', sum: null, sumState: 'none', loading: false, tail: false }, d);
   openSheet('artifactModal');
+  renderDoc(true);
+}
+function openDetail(title, metaHtml, text) { openDoc({ title, meta: metaHtml || '', text: text || '', kind: 'log' }); }
+function renderDoc(reset) {
+  const d = DOC; if (!d) return;
+  $('modalTitle').textContent = d.title;
+  const n = smNorm(d.sum);
+  const sumKey = 'docsum:' + (d.path || d.title);
+  let top = '';
+  if (n && (n.line || n.bullets.length)) {
+    const open = X.has(sumKey);
+    top = `<div class="card xp sumcard${open ? ' open' : ''}" data-xk="${esc(sumKey)}">
+      <div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp"><div class="xp-main">
+        ${n.title ? `<div class="t1">${esc(n.title)}</div>` : ''}<div class="ai">${fmtRefs(n.line)} ${aiMark(n)}</div></div>${CHEV}</div>
+      <div class="xp-b">${smDetail(sumKey, n, '', '')}</div></div>`;
+  } else if (d.sumState === 'pending') {
+    top = `<div class="t3" style="padding:0 2px"><span class="ai-tag">✦ AI</span> Summary is being written…</div>`;
+  }
+  $('modalMeta').innerHTML = top + (d.meta || '');
+  const canRender = d.kind === 'md' || d.kind === 'json' || d.kind === 'image';
+  const raw = d.mode === 'raw' || !canRender;
+  $('modalTools').innerHTML = d.loading ? '' :
+    (canRender ? `<button class="chip" aria-pressed="${!raw}" data-act="doc-mode" data-mode="rendered">${d.kind === 'json' ? 'Tree' : d.kind === 'image' ? 'Image' : 'Formatted'}</button><button class="chip" aria-pressed="${raw}" data-act="doc-mode" data-mode="raw">Raw</button>` : '') +
+    (raw && d.kind !== 'image' ? `<button class="chip" aria-pressed="${d.wrap}" data-act="doc-wrap">Wrap lines</button>` : '') +
+    (d.text ? `<button class="chip" data-act="doc-copy">Copy</button>` : '');
+  const view = $('modalView'), pre = $('modalContent');
+  pre.textContent = d.text;                                  // always holds the exact text; shown in Raw
+  pre.classList.toggle('nowrap', !d.wrap);
+  if (d.loading) { view.hidden = false; pre.hidden = true; view.innerHTML = '<div class="empty">Loading…</div>'; return; }
+  if (raw) {
+    view.hidden = true; pre.hidden = false;
+    if (d.kind === 'log' && d.text.includes('\x1b[')) pre.innerHTML = ansiToHtml(d.text);
+    else if (d.kind === 'code') pre.innerHTML = mdTint(d.text, (/\.([a-z0-9]+)$/i.exec(d.path || '') || [])[1] || '');
+  } else {
+    view.hidden = false; pre.hidden = true;
+    if (d.kind === 'md') view.innerHTML = mdDoc(d.text, d.path);
+    else if (d.kind === 'json') {
+      let parsed, ok = true;
+      try { parsed = JSON.parse(d.text); } catch { ok = false; }
+      if (ok && d.text.length < 600000) view.innerHTML = `<div class="jroot">${jsonTree(parsed, null, 0, { n: 4000 })}</div>`;
+      else { view.hidden = true; pre.hidden = false; }
+    } else if (d.kind === 'image') {
+      view.innerHTML = cap('artifact.raw') && d.path
+        ? `<img alt="${esc(d.title)}" style="max-width:100%;height:auto;border-radius:10px" src="/api/artifact?path=${encodeURIComponent(d.path)}&raw=1">`
+        : `<div class="empty">This is an image. The server does not serve image bytes yet, so it cannot be shown here.</div>`;
+    }
+  }
+  if (reset) { const b = pre.parentElement; b.scrollTop = d.tail ? b.scrollHeight : 0; }
+}
+async function loadSummary(kind, id) { // GET /api/summary: 200 row, 202 pending (poll once), 404 none
+  if (!cap('summaries.artifact') && !cap('summaries.bullets')) return { state: 'none' };
+  const url = `/api/summary?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`;
+  try {
+    let r = await api(url);
+    if (r.status === 202) { await new Promise(res => setTimeout(res, 3000)); r = await api(url); }
+    if (r.status === 200) return { state: 'ready', row: await r.json() };
+    return { state: r.status === 202 ? 'pending' : 'none' };
+  } catch { return { state: 'none' }; }
 }
 async function openArtifact(path) {
   const relPath = relArtifact(path);
   if (!relPath) { // an absolute path outside work/data: the artifact endpoint will not serve it
-    openDetail(String(path || '').split('/').pop() || 'Artifact', `<div class="t3 mono">${esc(path)}</div>`, 'This file is outside the artifact store (work/data), so the dashboard cannot show it. The path is above.');
+    openDoc({ title: String(path || '').split('/').pop() || 'Artifact', meta: `<div class="t3 mono">${esc(path)}</div>`, text: 'This file is outside the artifact store (work/data), so the dashboard cannot show it. The path is above.', kind: 'log' });
     return;
   }
-  openDetail(relPath.split('/').pop(), `<div class="t3 mono">${esc(relPath)}</div>`, 'Loading…');
+  const a = (SNAP?.artifacts || []).find(x => x.rel_path === relPath || 'data/' + x.rel_path === relPath);
+  const meta = `<div class="t3 mono" style="overflow-wrap:anywhere">${esc(relPath)}</div>${a ? `<div class="meta">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}<span>${fmtTok(a.size_bytes)}B · ${agoWords(a.created_at)}</span></div>` : ''}`;
+  const kind = docKind(relPath, '');
+  openDoc({ title: relPath.split('/').pop(), path: relPath, kind, meta, loading: kind !== 'image', sumState: 'pending' });
+  const doc = DOC;
+  loadSummary('artifact', relPath).then(s => { if (DOC === doc) { doc.sum = s.row || null; doc.sumState = s.state; renderDoc(); } });
+  if (kind === 'image') { doc.sumState = 'none'; return; }
   try {
     const r = await api('/api/artifact?path=' + encodeURIComponent(relPath));
     const d = await r.json();
-    $('modalContent').textContent = d.content ?? d.error ?? 'Empty';
-    if (d.truncated) $('modalMeta').innerHTML += `<div class="t3">Showing the first 512 KB of ${fmtTok(d.size_bytes)}B.</div>`;
-  } catch (e) { $('modalContent').textContent = String(e); }
+    if (DOC !== doc) return;
+    doc.loading = false;
+    doc.text = d.content ?? d.error ?? 'Empty';
+    if (d.error) doc.kind = 'log'; else doc.kind = docKind(relPath, doc.text);
+    if (d.truncated) doc.meta += `<div class="t3">Showing the first 512 KB of ${fmtTok(d.size_bytes)}B.</div>`;
+  } catch (e) { if (DOC !== doc) return; doc.loading = false; doc.kind = 'log'; doc.text = String(e); }
+  renderDoc(true);
 }
 async function openJobLog(jobId) {
-  const j = (SNAP.jobs || []).find(x => String(x.id) === String(jobId)) || { id: jobId, name: '' };
-  const sm = getSummary('job', j.id);
-  const meta = () => `${sm ? `<div class="card" style="padding:10px 12px"><div class="t1">${esc(sm.short_title)}</div><div class="ai">${esc(sm.summary)}${sm.next ? ' <b>Next:</b> ' + esc(sm.next) : ''}</div>${aiSource(sm)}</div>` : ''}
-    <dl class="kvs"><dt>Status</dt><dd>${esc(j.status || '–')}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''} · ${fmtDuration(j.started_at, j.finished_at)}</dd>
+  const j = Object.assign({ id: jobId, name: '' }, (SNAP.jobs || []).find(x => String(x.id) === String(jobId)) || {});
+  const meta = () => `<dl class="kvs"><dt>Status</dt><dd>${esc(j.status || '–')}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''} · ${fmtDuration(j.started_at, j.finished_at)}</dd>
     <dt>Host</dt><dd>${esc(j.host || '–')}${j.peer_id ? ' · ' + pn(j.peer_id) : ''}</dd>
     <dt>Unit</dt><dd class="mono" style="font-size:12.5px">${esc(j.unit_name || '–')}</dd>
-    <dt>Command</dt><dd class="mono" style="font-size:12.5px">${esc(j.command || '–')}</dd>
+    <dt>Command</dt><dd class="mono" style="font-size:12.5px">${esc(j.command || '–')}${j.command_truncated ? '…' : ''}</dd>
     <dt>Log</dt><dd class="mono" style="font-size:12.5px">${esc(j.log_path || '–')}</dd></dl>`;
-  openDetail(`Job #${jobId} · ${j.name}`, meta(), 'Loading the log…');
+  openDoc({ title: `Job #${jobId} · ${j.name}`, kind: 'log', meta: meta(), loading: true, sum: getSummary('job', j.id), tail: true });
+  const doc = DOC;
   try {
     const r = await api(`/api/job-log?id=${encodeURIComponent(jobId)}&lines=250`);
     const d = await r.json();
+    if (DOC !== doc) return;
     Object.assign(j, { unit_name: d.unit_name ?? j.unit_name, host: d.host ?? j.host, status: d.status ?? j.status, exit_code: d.exit_code ?? j.exit_code, log_path: d.log_path ?? j.log_path });
-    $('modalMeta').innerHTML = meta();
-    $('modalContent').textContent = d.content || d.error || '(empty log)';
-    const b = $('modalContent').parentElement; b.scrollTop = b.scrollHeight;
-  } catch (e) { $('modalContent').textContent = String(e); }
+    doc.meta = meta(); doc.text = d.content || d.error || '(empty log)';
+  } catch (e) { if (DOC !== doc) return; doc.text = String(e); }
+  doc.loading = false;
+  renderDoc(true);
+  if (j.command_truncated) { // the slim stream cut the command: fetch the whole row
+    const full = await loadFull('job', jobId);
+    if (full && DOC === doc && full.command) { j.command = full.command; j.command_truncated = false; doc.meta = meta(); renderDoc(); }
+  }
 }
-function openSubagentBrief(id) {
+async function openSubagentBrief(id) {
   const s = (SNAP.subagents || []).find(x => x.id === id); if (!s) return;
   const sm = getSummary('subagent', s.id);
-  openDetail(sm?.short_title || s.name || s.role || 'Subagent',
-    `${sm ? `<div class="card" style="padding:10px 12px"><div class="ai">${esc(sm.summary)}</div>${aiSource(sm)}</div>` : ''}
-     <dl class="kvs"><dt>Coordinator</dt><dd>${pn(s.peer_id)} · ${esc(s.role || 'subagent')}</dd>
+  openDoc({ title: sm?.short_title || s.name || s.role || 'Subagent', kind: 'md', sum: sm,
+    meta: `<dl class="kvs"><dt>Coordinator</dt><dd>${pn(s.peer_id)} · ${esc(s.role || 'subagent')}</dd>
      <dt>Model</dt><dd>${esc(String(s.model || '–').replace(/"/g, ''))}</dd>
      <dt>Status</dt><dd>${esc(s.status)} · ${fmtDuration(s.started_at, s.ended_at)} · ${fmtTok(s.total_tokens)} tokens</dd>
      <dt>Started</dt><dd>${new Date(s.started_at).toLocaleString()} · last seen ${agoWords(s.last_seen_at)}</dd>
      ${s.name ? `<dt>Name</dt><dd>${esc(s.name)}</dd>` : ''}
      ${s.worktree_path ? `<dt>Worktree</dt><dd class="mono" style="font-size:12.5px">${esc(s.worktree_path)}</dd>` : ''}</dl>`,
-    s.brief || '(No launch brief was captured for this subagent.)');
+    text: s.brief || '(No launch brief was captured for this subagent.)' });
+  if (s.brief_truncated) { // the slim stream cut the brief: fetch the whole row
+    const doc = DOC;
+    const full = await loadFull('subagent', s.id);
+    if (full && DOC === doc && full.brief) { doc.text = full.brief; renderDoc(); }
+  }
+}
+// Full rows for fields the slim stream truncated (contract §6).
+const FULL = {};
+async function loadFull(kind, id) {
+  const key = kind + ':' + id;
+  if (FULL[key]) return FULL[key];
+  try {
+    const r = await api(`/api/${kind}?id=${encodeURIComponent(id)}`);
+    if (!r.ok) return null;
+    return (FULL[key] = await r.json());
+  } catch { return null; }
 }
 function showItem(id) {
   const it = (SNAP.items || []).find(i => String(i.id) === String(id)); if (!it) return;
@@ -2972,12 +3344,12 @@ function drawLine(g, pts, color) {
 }
 function drawTokenChart() {
   const g = chartSetup('tokenChart'); if (!g) return;
-  const series = SNAP?.token_series || [];
-  if (!series.length) { g.ctx.fillStyle = g.ink; g.ctx.font = `14px ${SANS}`; g.ctx.fillText('Token use will chart here as coordinators run turns.', 8, g.h / 2); put('tokenLegend', ''); return; }
-  const buckets = [...new Set(series.map(s => s.bucket))].sort();
-  const peers = (SNAP.peers || []).map(p => p.id).filter(id => series.some(s => s.peer_id === id));
+  const tseries = series('token_series');
+  if (!tseries.length) { g.ctx.fillStyle = g.ink; g.ctx.font = `14px ${SANS}`; g.ctx.fillText('Token use will chart here as coordinators run turns.', 8, g.h / 2); put('tokenLegend', ''); return; }
+  const buckets = [...new Set(tseries.map(s => s.bucket))].sort();
+  const peers = (SNAP.peers || []).map(p => p.id).filter(id => tseries.some(s => s.peer_id === id));
   const map = {}; let maxVal = 1;
-  for (const s of series) { map[s.bucket + '|' + s.peer_id] = s.total_tokens; if (s.total_tokens > maxVal) maxVal = s.total_tokens; }
+  for (const s of tseries) { map[s.bucket + '|' + s.peer_id] = s.total_tokens; if (s.total_tokens > maxVal) maxVal = s.total_tokens; }
   const pad = { l: 46, r: 12, t: 10, b: 24 };
   const { pw, ph } = chartFrame(g, pad, maxVal, v => fmtTok(Math.round(v)), buckets[0], buckets[buckets.length - 1]);
   for (const pid of peers) {
@@ -2997,7 +3369,7 @@ function drawGpuChart() {
   const palette = dark ? ['#338ced', '#e76624', '#00a888'] : ['#257de0', '#f47230', '#00b894'];
   const local = keys.filter(k => isLocalGpu(by[k][0])).sort().slice(0, 2);
   const rest = keys.filter(k => !local.includes(k));
-  const all = (SNAP.gpu_series || []).map(x => ms2(x.created_at));
+  const all = series('gpu_series').map(x => ms2(x.created_at));
   const t0 = Math.min(...all), t1 = Math.max(...all), span = Math.max(1, t1 - t0);
   const pad = { l: 40, r: 12, t: 10, b: 24 };
   const { pw, ph } = chartFrame(g, pad, 100, v => `${Math.round(v)}%`, t0, t1);
@@ -3116,6 +3488,7 @@ function renderLock() {
   if (AUTH.locked && !SNAP) put('statusStrip', '<span class="kv warn"><b>Locked</b></span>');
   if (!AUTH.locked && !AUTH.forbidden) { if (!el.hidden) { el.hidden = true; el.innerHTML = ''; } updateAuthBar(); return; }
   el.hidden = false;
+  prefetchLogin();
   el.innerHTML = AUTH.forbidden && !AUTH.locked
     ? `<div class="needs-h"><h2>Wrong address</h2></div><div class="card-b t2">${esc(AUTH.forbidden)}</div>`
     : `<div class="needs-h"><svg class="ic"><use href="#i-lock"/></svg><h2>This device is locked</h2></div>
@@ -3126,8 +3499,179 @@ function renderLock() {
        </div>`;
   updateAuthBar();
 }
-function passkeyUsable() { return false; }   // replaced below once the passkey code is loaded
-function passkeyVerb() { return 'Unlock with a passkey'; }
+// ---------- Passkeys (WebAuthn): unlock with Face ID instead of fetching the token over SSH ----------
+function b64uToBuf(str) {
+  const b = atob(String(str).replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - String(str).length % 4) % 4));
+  const u = new Uint8Array(b.length);
+  for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+  return u.buffer;
+}
+function bufToB64u(buf) {
+  const u = new Uint8Array(buf); let bin = '';
+  for (let i = 0; i < u.length; i++) bin += String.fromCharCode(u[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function webauthnOk() { return !!(window.isSecureContext && window.PublicKeyCredential && navigator.credentials && navigator.credentials.create); }
+function passkeyWhyNot() { // null when passkeys can be used from this page
+  if (AUTH.legacy !== false || !AUTH.passkeys.enabled) return 'The server does not offer passkeys.';
+  if (AUTH.passkeys.origin && AUTH.passkeys.origin !== location.origin) return `Passkeys are tied to ${AUTH.passkeys.origin}. Open the dashboard there to use one.`;
+  if (!webauthnOk()) return 'This browser has no passkey support here (it needs HTTPS).';
+  return null;
+}
+function passkeyUsable() { return passkeyWhyNot() === null; }
+function passkeyVerb() {
+  const ua = navigator.userAgent;
+  return /iPhone|iPad|iPod/.test(ua) ? 'Unlock with Face ID' : /Macintosh/.test(ua) ? 'Unlock with Touch ID' : 'Unlock with your passkey';
+}
+function creationOptions(pk) { // PublicKeyCredentialCreationOptionsJSON -> what navigator.credentials.create() takes
+  return Object.assign({}, pk, {
+    challenge: b64uToBuf(pk.challenge),
+    user: Object.assign({}, pk.user, { id: b64uToBuf(pk.user.id) }),
+    excludeCredentials: (pk.excludeCredentials || []).map(c => Object.assign({}, c, { id: b64uToBuf(c.id) })),
+  });
+}
+function requestOptions(pk) {
+  return Object.assign({}, pk, { challenge: b64uToBuf(pk.challenge), allowCredentials: (pk.allowCredentials || []).map(c => Object.assign({}, c, { id: b64uToBuf(c.id) })) });
+}
+function credentialJSON(cred) { // base64url everywhere; includes the convenience fields the server may use instead of parsing CBOR
+  const r = cred.response;
+  const out = { id: cred.id, rawId: bufToB64u(cred.rawId), type: cred.type, authenticatorAttachment: cred.authenticatorAttachment || null,
+    clientExtensionResults: cred.getClientExtensionResults ? cred.getClientExtensionResults() : {}, response: { clientDataJSON: bufToB64u(r.clientDataJSON) } };
+  if (r.attestationObject) {
+    out.response.attestationObject = bufToB64u(r.attestationObject);
+    if (r.getAuthenticatorData) out.response.authenticatorData = bufToB64u(r.getAuthenticatorData());
+    const key = r.getPublicKey ? r.getPublicKey() : null;
+    if (key) out.response.publicKey = bufToB64u(key);
+    if (r.getPublicKeyAlgorithm) out.response.publicKeyAlgorithm = r.getPublicKeyAlgorithm();
+    out.response.transports = r.getTransports ? r.getTransports() : [];
+  } else {
+    out.response.authenticatorData = bufToB64u(r.authenticatorData);
+    out.response.signature = bufToB64u(r.signature);
+    if (r.userHandle && r.userHandle.byteLength) out.response.userHandle = bufToB64u(r.userHandle);
+  }
+  return out;
+}
+async function authCall(method, path, body) { // the passkey endpoints: returns { status, data } and never throws on an HTTP error
+  const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
+  if (getOperatorToken()) headers['X-Operator-Token'] = getOperatorToken();
+  const r = await fetch(path, { method, credentials: 'same-origin', headers, body: method === 'GET' ? undefined : JSON.stringify(body || {}) });
+  let data = {}; try { data = await r.json(); } catch {}
+  return { status: r.status, data };
+}
+// Safari wants navigator.credentials.* to run right on the tap, so the challenge is fetched ahead of time and kept fresh.
+const PK = { login: null, loginAt: 0, reg: null, regAt: 0, list: null, busy: false, armed: null };
+async function prefetchLogin() {
+  if (!passkeyUsable() || !AUTH.passkeys.any || Date.now() - PK.loginAt < 90000) return;
+  PK.loginAt = Date.now();
+  try { const r = await authCall('POST', '/api/auth/passkey/login/options', {}); PK.login = r.status === 200 ? r.data : null; if (r.status === 404) AUTH.passkeys.any = false; } catch { PK.login = null; }
+}
+async function prefetchRegister() {
+  if (!passkeyUsable() || !isUnlocked() || Date.now() - PK.regAt < 90000) return;
+  PK.regAt = Date.now();
+  try { const r = await authCall('POST', '/api/auth/passkey/register/options', {}); PK.reg = r.status === 200 ? r.data : null; } catch { PK.reg = null; }
+}
+function passkeyError(e) {
+  const name = e && e.name;
+  return name === 'NotAllowedError' ? 'Cancelled, or it timed out. Nothing changed.'
+    : name === 'InvalidStateError' ? 'This device already has a passkey for the dashboard.'
+    : name === 'SecurityError' ? 'The browser refused: this address does not match the one the passkeys are tied to.'
+    : `Passkey error: ${e && e.message ? e.message : e}`;
+}
+async function passkeyLogin() {
+  if (PK.busy) return;
+  const why = passkeyWhyNot();
+  if (why) { toast(why, { error: true, ms: 7000 }); return; }
+  PK.busy = true;
+  try {
+    let opts = PK.login && Date.now() - PK.loginAt < 100000 ? PK.login : null;
+    PK.login = null; PK.loginAt = 0;
+    if (!opts) {
+      const r = await authCall('POST', '/api/auth/passkey/login/options', {});
+      if (r.status === 404) { AUTH.passkeys.any = false; renderLock(); toast('No passkey is registered yet. Use the token, then add one in Settings.', { error: true, ms: 7000 }); return; }
+      if (r.status === 429) { toast(`Too many attempts. Try again in ${fmtSecs(r.data.retry_after_secs || 300)}, or use the token.`, { error: true, ms: 8000 }); return; }
+      if (r.status !== 200) { toast(r.data.error || 'The server could not start a passkey login.', { error: true }); return; }
+      opts = r.data;
+    }
+    const cred = await navigator.credentials.get({ publicKey: requestOptions(opts.public_key) });
+    const v = await authCall('POST', '/api/auth/passkey/login/verify', { challenge_id: opts.challenge_id, credential: credentialJSON(cred) });
+    if (v.status === 200) {
+      AUTH.legacy = false;
+      applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}) });
+      toast(`Unlocked${AUTH.label ? ' as ' + AUTH.label : ''}.`);
+      closeAllSheets();
+      await unlocked();
+    } else if (v.status === 429) toast(`Too many attempts. Try again in ${fmtSecs(v.data.retry_after_secs || 300)}, or use the token.`, { error: true, ms: 8000 });
+    else if (v.status === 410) toast('That took too long. Try again.', { error: true });
+    else toast('That passkey was not accepted. Try again, or use the token.', { error: true, ms: 7000 });
+  } catch (e) { toast(passkeyError(e), { error: true, ms: 7000 }); }
+  finally { PK.busy = false; prefetchLogin(); }
+}
+async function passkeyRegister() {
+  if (PK.busy) return;
+  const why = passkeyWhyNot();
+  if (why) { setInboxNotice(why, true); return; }
+  if (!isUnlocked()) { setInboxNotice('Unlock with the token first; a passkey can only be added from a signed-in device.', true); return; }
+  PK.busy = true;
+  const label = ($('passkeyLabel').value || '').trim().slice(0, 40);
+  try {
+    let opts = PK.reg && Date.now() - PK.regAt < 100000 ? PK.reg : null;
+    PK.reg = null; PK.regAt = 0;
+    if (!opts) {
+      const r = await authCall('POST', '/api/auth/passkey/register/options', { label });
+      if (r.status !== 200) { setInboxNotice(r.data.error || `The server refused (HTTP ${r.status}).`, true); return; }
+      opts = r.data;
+    }
+    const cred = await navigator.credentials.create({ publicKey: creationOptions(opts.public_key) });
+    const v = await authCall('POST', '/api/auth/passkey/register/verify', { challenge_id: opts.challenge_id, label, credential: credentialJSON(cred) });
+    if (v.status === 201 || v.status === 200) {
+      applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}), passkeys: Object.assign({}, { enabled: true, origin: AUTH.passkeys.origin, rp_id: AUTH.passkeys.rpId }, { any_registered: true }) });
+      $('passkeyLabel').value = '';
+      setInboxNotice(`Passkey added${v.data.passkey && v.data.passkey.label ? ': ' + v.data.passkey.label : ''}. Next time this device is locked, unlock with it.`, false);
+    } else if (v.status === 409) setInboxNotice('This device already has a passkey for the dashboard.', true);
+    else if (v.status === 410) setInboxNotice('That took too long. Try again.', true);
+    else setInboxNotice(v.data.error || 'The server did not accept that passkey.', true);
+  } catch (e) { setInboxNotice(passkeyError(e), true); }
+  finally { PK.busy = false; updateAuthBar(); loadPasskeys(); prefetchRegister(); }
+}
+async function loadPasskeys() {
+  if (AUTH.legacy !== false || !AUTH.passkeys.enabled || !isUnlocked()) { PK.list = null; renderPasskeys(); return; }
+  try { const r = await authCall('GET', '/api/auth/passkeys'); PK.list = r.status === 200 ? r.data : null; } catch { PK.list = null; }
+  renderPasskeys();
+}
+function renderPasskeys() {
+  const card = $('passkeyCard'); if (!card) return;
+  const show = AUTH.legacy === false && AUTH.passkeys.enabled;
+  card.hidden = !show;
+  if (!show) return;
+  const why = passkeyWhyNot();
+  $('passkeyWhy').hidden = !why; $('passkeyWhy').textContent = why || '';
+  const list = PK.list;
+  const pks = list ? (list.passkeys || []) : [];
+  $('passkeyAdd').hidden = !!why || !isUnlocked() || pks.some(k => k.this_device);   // one passkey per device is enough
+  const others = list ? (list.sessions || []).filter(x => !x.current) : [];
+  put('passkeyList', !isUnlocked() ? '<div class="t2">Unlock to manage passkeys.</div>' : !list ? '' :
+    (pks.length ? `<div class="list" style="border:1px solid var(--line);border-radius:12px;overflow:hidden">${pks.map(k => `
+      <div class="xp-h" style="cursor:default;align-items:center"><div class="xp-main">
+        <div class="meta"><b class="t1" style="font-size:15.5px">${esc(k.label || 'Passkey')}</b>${k.this_device ? tag('this device', 'info') : ''}${k.backed_up ? tag('synced') : ''}</div>
+        <div class="t3">Added ${agoWords(k.created_at)}${k.last_used_at ? ` · last used ${agoWords(k.last_used_at)}${k.last_used_from ? ' from ' + esc(k.last_used_from) : ''}` : ' · not used yet'}</div></div>
+        <button class="btn sm danger" data-act="passkey-remove" data-id="${esc(k.id)}">${PK.armed === k.id ? 'Tap again to remove' : 'Remove'}</button></div>`).join('')}</div>`
+      : '<div class="t2">No passkey yet. Add one and this device can unlock with Face ID after its storage is cleared.</div>') +
+    (others.length ? `<div class="t3" style="margin-top:4px">Signed in elsewhere</div><div class="list" style="border:1px solid var(--line);border-radius:12px;overflow:hidden">${others.map(x => `
+      <div class="xp-h" style="cursor:default;align-items:center"><div class="xp-main"><div class="t2">${esc(x.user_agent || 'Unknown device')} · ${x.via === 'passkey' ? 'passkey' : 'token'}</div><div class="t3">last active ${agoWords(x.last_used_at)}</div></div>
+        <button class="btn sm" data-act="session-revoke" data-id="${esc(x.id)}">Sign out</button></div>`).join('')}</div>
+      <button class="btn danger" data-act="logout-all">Sign out everywhere</button>` : ''));
+  $('btnDropToken').hidden = !(AUTH.session && AUTH.via === 'passkey' && getOperatorToken());
+}
+async function passkeyRemove(id) {
+  if (PK.armed !== id) { PK.armed = id; renderPasskeys(); setTimeout(() => { if (PK.armed === id) { PK.armed = null; renderPasskeys(); } }, 4000); return; }
+  PK.armed = null;
+  let r = await authCall('DELETE', '/api/auth/passkeys/' + encodeURIComponent(id));
+  if (r.status === 405) r = await authCall('POST', '/api/auth/passkeys/' + encodeURIComponent(id) + '/remove', {});
+  if (r.status !== 200) { setInboxNotice(r.data.error || `Could not remove it (HTTP ${r.status}).`, true); return; }
+  setInboxNotice(`Passkey removed${r.data.sessions_revoked ? `; ${r.data.sessions_revoked} session${r.data.sessions_revoked > 1 ? 's' : ''} signed out` : ''}.`, false);
+  if (r.data.logged_out && !getOperatorToken()) { await purgeLocalData(); location.reload(); return; }
+  await loadAuthStatus(); loadPasskeys();
+}
 async function unlocked() { // called after a token is saved or a passkey login succeeds
   AUTH.locked = false; AUTH.forbidden = null;
   renderLock(); updateAuthBar();
@@ -3146,6 +3690,9 @@ function updateAuthBar() {
   $('authHelp').hidden = open;
   $('btnClearToken').hidden = !open;
   $('btnLock').hidden = open;
+  const pl = $('btnPasskeyLogin');
+  if (pl) { pl.hidden = open || !(passkeyUsable() && AUTH.passkeys.any); pl.textContent = passkeyVerb(); }
+  renderPasskeys();
   const how = $('authHow');
   if (how) {
     how.hidden = !open;
@@ -3188,6 +3735,7 @@ function openSettings(msg, isError) {
   applyTheme();
   $('aboutLine').textContent = SNAP ? `${SNAP.project} on ${SNAP.hostname} · ${SNAP.push_subscription_count || 0} device(s) subscribed to push · data ${agoWords(SNAP.server_time)}` : '';
   openSheet('settingsSheet');
+  loadPasskeys(); prefetchRegister(); prefetchLogin();
   if (msg) setInboxNotice(msg, isError);
   if (!isUnlocked()) setTimeout(() => $('operatorTokenInput').focus({ preventScroll: true }), 50);
 }
@@ -3227,9 +3775,23 @@ async function operatorPost(path, payload, opts = {}) {
   return data;
 }
 function fromSwCache(res) { return res.headers.get('X-PeerSwarm-Cached') === '1'; }
+// The slim shape (contract §6): long text fields are cut to 300 chars and the chart series are left out.
+// A server from before §6 ignores the parameter and sends everything, which the page handles the same way.
+const SNAPSHOT_URL = '/api/snapshot?slim=1';
+const SERIES = { token_series: null, gpu_series: null, at: 0, busy: false };
+function series(name) { return (SNAP && SNAP[name]) || SERIES[name] || []; }
+async function loadSeries() { // charts need the series the slim stream leaves out; fetch them only while a chart is on screen
+  if (!SNAP || SNAP.token_series !== undefined || SERIES.busy || Date.now() - SERIES.at < 60000) return;
+  SERIES.busy = true;
+  try {
+    const r = await api('/api/snapshot?slim=1&series=1');
+    if (r.ok) { const d = await r.json(); SERIES.token_series = d.token_series || []; SERIES.gpu_series = d.gpu_series || []; SERIES.at = Date.now(); renderTab(); }
+  } catch {}
+  SERIES.busy = false;
+}
 async function refreshSnapshot() {
   try {
-    const r = await api('/api/snapshot');
+    const r = await api(SNAPSHOT_URL);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     if (fromSwCache(r)) {
       // The network failed and the service worker answered from its cache. What is in memory is at least
@@ -3372,6 +3934,10 @@ const ACT = {
     box.classList.toggle('open', open); el.setAttribute('aria-expanded', String(open));
     if (open) X.add(box.dataset.xk); else X.delete(box.dataset.xk);
     persistOpen();
+    if (open && box.dataset.full) {
+      const [kind, id] = box.dataset.full.split(':');
+      loadFull(kind, id).then(full => { if (full) { renderTab(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); } });
+    }
   },
   'toggle-key'(d) { if (X.has(d.key)) X.delete(d.key); else X.add(d.key); if (d.sess) { const b = $('peerBody'), t = b.scrollTop; renderSession(); b.scrollTop = t; } else rerenderAsks(); },
   peer(d) { if ($('chatSheet').classList.contains('open') && SHEETS[SHEETS.length - 1] === 'chatSheet') hideSheet('chatSheet'); openPeer(d.id); },
@@ -3407,10 +3973,20 @@ const ACT = {
   'item-kind'(d) { UI.itemKind = d.kind; saveUI(); renderWork(); },
   'item-group'() { UI.itemGroup = UI.itemGroup === 'owner' ? 'status' : 'owner'; saveUI(); ['agy', 'claude', 'codex', 'none', ...(SNAP.peers || []).map(p => p.id)].forEach(k => X.add('grp:owner:' + k)); renderWork(); },
   'more-jobs'() { JOB_LIMIT += 40; renderHw(); },
+  tag(d) { openSearch(d.q, 'all'); },
+  'doc-mode'(d) { if (DOC) { DOC.mode = d.mode; renderDoc(); } },
+  'doc-wrap'() { if (DOC) { DOC.wrap = !DOC.wrap; renderDoc(); } },
+  'doc-copy'() { if (DOC) (navigator.clipboard ? navigator.clipboard.writeText(DOC.text) : Promise.reject()).then(() => toast('Copied.'), () => toast('Copy is not available here.', { error: true })); },
   'more-subs'() { SUB_LIMIT += 40; renderSwarm(); },
   'more-mail'() { MAIL_LIMIT += 25; renderSwarm(); },
   'more-events'() { EVENT_LIMIT += 60; renderSwarm(); },
   unlock() { saveOperatorToken(); },
+  'passkey-login'() { passkeyLogin(); },
+  'passkey-add'() { passkeyRegister(); },
+  'passkey-remove'(d) { passkeyRemove(d.id); },
+  async 'session-revoke'(d) { const r = await authCall('POST', '/api/auth/sessions/' + encodeURIComponent(d.id) + '/revoke', {}); setInboxNotice(r.status === 200 ? 'That device is signed out.' : (r.data.error || 'Could not sign it out.'), r.status !== 200); loadPasskeys(); },
+  async 'logout-all'() { await authCall('POST', '/api/auth/logout', { all: true }); try { localStorage.removeItem('peerswarm_op_token'); } catch {} await purgeLocalData(); location.reload(); },
+  'drop-token'() { try { localStorage.removeItem('peerswarm_op_token'); } catch {} updateAuthBar(); setInboxNotice('Token removed. This device now unlocks with its passkey; the token is only needed again if the passkey stops working.', false); },
   lock() { clearOperatorToken(); },
   'push-toggle'() { togglePushNotifications(); },
   'push-test'() { sendTestPush(); },
@@ -3506,7 +4082,7 @@ let ES = null, ES_RETRY = 0;
 function connectSse() {
   if (ES || document.hidden || AUTH.locked) return;
   if (CONN !== 'live') CONN = SNAP ? 'reconnecting' : 'connecting';
-  const es = ES = new EventSource('/api/stream', { withCredentials: false });   // same-origin: the session cookie goes with it
+  const es = ES = new EventSource('/api/stream?slim=1', { withCredentials: false });   // same-origin: the session cookie goes with it
   es.addEventListener('snapshot', (e) => {
     CONN = 'live';
     let snap; try { snap = JSON.parse(e.data); } catch { return; }
@@ -3518,6 +4094,17 @@ function connectSse() {
     if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles') renderConsoles();
     if (PEER_OPEN && PEER_MODE === 'overview') renderPeer();
     else if (PEER_OPEN && PEER_MODE === 'session' && !cap('session')) renderSession();
+  });
+  es.addEventListener('chat', (e) => { // a coordinator replied (contract §3.4): show it at once in an open thread
+    let d; try { d = JSON.parse(e.data); } catch { return; }
+    const peer = d.peer, m = d.message;
+    if (!peer || !m) return;
+    const c = CHAT[peer];
+    if (c && Array.isArray(c.messages) && !c.messages.some(x => x.id === m.id)) {
+      c.messages.push(m); c._last = m.id;
+      if (CHAT_PEER === peer) { renderChat(true); markChatRead(peer); }
+    }
+    if (CHAT_PEER !== peer && m.from !== 'operator') toast(`${m.from}: ${String(m.body || m.subject || '').slice(0, 90)}`, { action: 'Open', ms: 6000, onAction: () => openChat(peer) });
   });
   es.onerror = () => {
     es.close(); if (ES === es) ES = null;
@@ -3600,7 +4187,7 @@ async function bootstrap() {
     caches.match('/api/snapshot').then(r => r && r.json()).then(s => { if (s && !live && !SNAP && !AUTH.locked) applySnapshot(s, { cached: true }); }).catch(() => {});
   }
   try {
-    const [sRes, pRes] = await Promise.all([api('/api/snapshot'), api('/api/panes').catch(() => ({ ok: false }))]);
+    const [sRes, pRes] = await Promise.all([api(SNAPSHOT_URL), api('/api/panes').catch(() => ({ ok: false }))]);
     if (!sRes.ok) throw new Error(`snapshot: HTTP ${sRes.status}`);
     const snap = await sRes.json();
     if (fromSwCache(sRes)) {
