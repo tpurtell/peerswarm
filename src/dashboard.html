@@ -224,6 +224,42 @@
   .tag.blocked { background: var(--crit-bg); color: var(--crit); }
   .tag.viol { background: var(--viol-bg); color: var(--viol); } .tag.info { background: var(--accent-bg); color: var(--accent); }
   a.tag { text-decoration: none; background: var(--accent-bg); color: var(--accent); }
+  /* ---------- Chips: every reference to something in the swarm. Colour is the state, the dot is the owner. ---------- */
+  .ref { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border-radius: 8px; font-size: 12.5px; font-weight: 600; line-height: 1; white-space: nowrap; flex: none; max-width: 100%; min-width: 0;
+    cursor: pointer; position: relative; background: var(--mute-bg); color: var(--tx2); font-variant-numeric: tabular-nums; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+  .ref::after { content: ''; position: absolute; inset: -7px -2px; }   /* a taller target than the chip itself */
+  .ref .pd { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--pc, var(--p-other)); box-shadow: 0 0 0 1.5px var(--surf); }
+  .ref .rk { font-weight: 500; }
+  .ref .rk, .ref .pd { flex: none; }
+  .ref .ri { font-family: var(--mono); font-weight: 700; flex: none; }   /* an id is never cut short; a name after it, or a branch, is */
+  .ref.ref-mono .ri { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .ref .rn { font-weight: 500; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .ref .rs { flex: none; display: inline-flex; align-items: center; gap: 3px; padding-left: 6px; margin-left: 1px; border-left: 1px solid var(--line2); border-left-color: color-mix(in srgb, currentColor 40%, transparent); font-weight: 650; }
+  .ref .rs .ic { width: 11px; height: 11px; stroke-width: 3.2; flex: none; }
+  .ref.good { background: var(--good-bg); color: var(--good); }
+  .ref.run { background: var(--accent-bg); color: var(--accent); }
+  .ref.bad { background: var(--crit-bg); color: var(--crit); }
+  .ref.wait { background: var(--warn-bg); color: var(--warn); }
+  .ref.miss { background: transparent; outline: 1px dashed var(--line2); outline-offset: -1px; }
+  .ref:hover { filter: brightness(1.08); }
+  /* Inside running text a chip is one unbreakable piece that shrinks with an ellipsis; it never splits across lines. */
+  .ref.inl { display: inline-block; height: auto; padding: 0 6px; border-radius: 6px; font-size: 0.86em; line-height: 1.5; vertical-align: middle; overflow: hidden; text-overflow: ellipsis; margin: 1px 0; }
+  .ref.inl::after { content: none; }
+  .ref.inl .pd { display: inline-block; margin-right: 4px; position: relative; top: -1px; }
+  .ref.inl .rk { margin-right: 3px; }
+  .ref.inl .ri, .ref.inl .rn { overflow: visible; }
+  .ref.inl .rs { display: inline; margin-left: 5px; padding-left: 5px; }
+  .ref.inl .rs .ic { vertical-align: -1px; margin-right: 2px; }
+  .ref .rs.bare { border-left: 0; padding-left: 0; margin-left: 0; }
+  .ref.inl .rs.bare { margin-left: 4px; } .ref.inl .rs.bare .ic { margin-right: 0; }
+  .bub.me .ref { background: var(--surf); }
+  .deps { align-items: center; row-gap: 6px; }
+  .deps .dl { font-size: 12.5px; font-weight: 700; color: var(--tx2); }
+  .reflist { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .reflist > div { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .reflist .rt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--tx2); font-size: 13.5px; }
+  .flash { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 10px; }
+  [data-copy] { -webkit-touch-callout: none; }
   .pn { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; color: var(--tx); font-size: inherit; white-space: nowrap; cursor: pointer; border-radius: 6px; }
   .pn i { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--pc, var(--p-other)); }
   .pn:hover { text-decoration: underline; }
@@ -552,6 +588,10 @@
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12l16-7-6 16-3-6.5z"/></symbol>
+    <symbol id="i-ok" viewBox="0 0 24 24"><path d="M4.5 12.5l5 5L19.5 7"/></symbol>
+    <symbol id="i-run" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-bang" viewBox="0 0 24 24"><path d="M12 4v10M12 19.5v.5"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5.5l3.5 2"/></symbol>
     <symbol id="i-follow" viewBox="0 0 24 24"><path d="M12 4v11M6.5 10l5.5 5.5L17.5 10M5.5 20h13"/></symbol>
   </defs>
 </svg>
@@ -836,7 +876,7 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 function linkify(s, textFn = esc) { // textFn renders the text between links (it receives raw text and must escape it)
-  const parts = String(s ?? '').split(/(https?:\/\/[^\s<>"'`\u0000\u0001]+)/g);   // \u0000 and \u0001 delimit held fragments in the markdown renderer
+  const parts = String(s ?? '').split(/(https?:\/\/[^\s<>"'`\u0000\u0001\u0002]+)/g);   // \u0000 and \u0001 delimit held fragments in the markdown renderer
   return parts.map((part, idx) => {
     if (idx % 2 === 0) return textFn(part);
     let url = part, trail = '';
@@ -901,13 +941,172 @@ function pvar(id) {
 function pn(id) {
   if (!id) return '<span class="t3">nobody</span>';
   if (!peerOf(id)) return `<b>${esc(id)}</b>`;
-  return `<span class="pn" role="button" tabindex="0" data-act="peer" data-id="${esc(id)}" style="--pc:${pvar(id)}"><i></i>${esc(id)}</span>`;
+  return `<span class="pn ref-peer" role="button" tabindex="0" data-act="ref" data-type="peer" data-id="${esc(id)}" data-copy="${esc(id)}" style="--pc:${pvar(id)}"><i></i>${esc(id)}</span>`;
 }
 function ownerPeer(owner) { // lease owners are free-form strings; match the coordinator by substring (as the server does today)
   if (!owner) return null;
   const o = String(owner).toLowerCase();
   const p = (SNAP?.peers || []).find(p => o === p.id) || (SNAP?.peers || []).find(p => o.includes(p.id));
   return p ? p.id : null;
+}
+// ---------- Chips: one component for every reference to something in the swarm ----------
+// A chip names the thing (kind and id), says its state with an icon and a word, and is coloured by that state only:
+//   good = done / approved / landed / succeeded      run = in progress / running / testing
+//   bad  = blocked / changes requested / failed      wait = waiting / queued / in review / needs you
+//   neu  = open, or anything without a state
+// The owner is a small dot, never the chip's colour. A tap opens the thing; a long press (or right-click, or "c" with the
+// chip focused) copies its id. A reference to something that is not in the snapshot is a dashed chip that looks it up on tap.
+// The same table colours the status pill of every row, so a state looks the same wherever it shows.
+const ST = {
+  item: { done: ['good', 'done'], in_progress: ['run', 'in progress'], review: ['wait', 'in review'], blocked: ['bad', 'blocked'], open: ['neu', 'open'], cancelled: ['neu', 'cancelled'] },
+  review: { approved: ['good', 'approved'], changes_requested: ['bad', 'changes requested'], pending: ['wait', 'pending'], in_progress: ['run', 'reviewing'], waived: ['neu', 'waived'], commented: ['neu', 'commented'], cancelled: ['neu', 'cancelled'] },
+  merge: { merged: ['good', 'landed'], approved: ['good', 'approved'], testing: ['run', 'testing'], pending: ['wait', 'pending'], queued: ['wait', 'queued'], rejected: ['bad', 'rejected'], cancelled: ['neu', 'cancelled'] },
+  ask: { open: ['wait', 'needs you'], answered: ['good', 'answered'], dismissed: ['neu', 'dismissed'] },
+  job: { running: ['run', 'running'], succeeded: ['good', 'succeeded'], failed: ['bad', 'failed'], stopped: ['neu', 'stopped'], queued: ['wait', 'queued'], pending: ['wait', 'queued'] },
+  sub: { running: ['run', 'running'], completed: ['good', 'completed'], failed: ['bad', 'failed'] },
+};
+function st(type, status) { return (ST[type] || {})[status] || ['neu', String(status || '').replace(/_/g, ' ')]; }
+const ST_PILL = { good: 'good', run: 'info', bad: 'crit', wait: 'warn', neu: '' };
+function stPill(type, status, extra = '') { const [cls, word] = st(type, status); return pill(ST_PILL[cls], word + extra); }
+const ST_ICON = { good: 'i-ok', run: 'i-run', bad: 'i-bang', wait: 'i-clock', miss: 'i-search' };
+function stIcon(cls) { return ST_ICON[cls] ? `<svg class="ic" aria-hidden="true"><use href="#${ST_ICON[cls]}"/></svg>` : ''; }
+function branchTarget(ref) { // what a branch (optionally branch@sha) stands for in the snapshot: its merge, else its review, else its item
+  const [br, sha] = String(ref).split('@');
+  const newest = (list) => list.slice().sort((a, b) => b.id - a.id)[0];
+  const at = (x) => sha && x.head_sha && (x.head_sha.startsWith(sha) || sha.startsWith(x.head_sha));
+  const merges = (SNAP?.merges || []).filter(m => m.branch === br), reviews = (SNAP?.reviews || []).filter(r => r.branch === br);
+  const hit = newest(merges.filter(at)) ? ['merge', newest(merges.filter(at)).id] : newest(reviews.filter(at)) ? ['review', newest(reviews.filter(at)).id]
+    : merges.length ? ['merge', newest(merges).id] : reviews.length ? ['review', newest(reviews).id] : null;
+  if (hit) return hit;
+  const it = (SNAP?.items || []).find(i => i.branch === br);
+  return it ? ['item', it.id] : null;
+}
+function refInfo(type, id) {
+  const sid = String(id);
+  const by = (list) => (list || []).find(x => String(x.id) === sid) || null;
+  const out = { found: false, cls: 'neu', word: '', peer: '', title: '', copy: `${type} #${sid}`, label: `#${sid}` };
+  const state = (t, status) => { [out.cls, out.word] = st(t, status); };
+  if (type === 'item') {
+    const it = by(SNAP?.items); if (!it) return out;
+    out.found = true; out.peer = it.owner_peer || ''; out.title = getSummary('item', it.id)?.short_title || it.title; state('item', it.status);
+  } else if (type === 'review') {
+    const r = by(SNAP?.reviews); if (!r) return out;
+    out.found = true; out.peer = r.author_peer || ''; out.title = `${r.author_peer}'s work, reviewed by ${r.reviewer_peer}, round ${r.round}`; state('review', r.status);
+  } else if (type === 'merge') {
+    const m = by(SNAP?.merges); if (!m) return out;
+    out.found = true; out.peer = m.submitted_by || ''; out.title = m.summary || m.branch; state('merge', m.status);
+  } else if (type === 'ask') {
+    const a = by(SNAP?.operator_asks); if (!a) return out;
+    out.found = true; out.peer = a.from_peer || ''; out.title = getSummary('ask', a.id)?.short_title || a.subject; state('ask', a.status);
+  } else if (type === 'job') {
+    const j = by(SNAP?.jobs); if (!j) return out;
+    out.found = true; out.peer = j.peer_id || ''; out.title = getSummary('job', j.id)?.short_title || j.name; state('job', j.status);
+  } else if (type === 'mail') {
+    const m = by(SNAP?.mail); if (!m) return out;
+    out.found = true; out.peer = peerOf(m.from_peer) ? m.from_peer : ''; out.title = `${m.from_peer} to ${m.to_peer}: ${m.subject}`;
+    if (!m.acked_at && !m.read_at) { out.cls = 'wait'; out.word = 'unread'; }
+  } else if (type === 'thread') {
+    const ms = (SNAP?.mail || []).filter(m => m.thread_id === sid);
+    out.copy = sid; out.label = ms.length ? `${ms.length} message${ms.length === 1 ? '' : 's'}` : sid.replace(/^thr-/, '');
+    if (ms.length) { out.found = true; out.title = getSummary('thread', sid)?.short_title || ms[ms.length - 1].subject; }
+  } else if (type === 'branch') {
+    const [br, sha] = sid.split('@');
+    out.copy = sid; out.label = br.replace(/^work\//, '') + (sha ? '@' + sha.slice(0, 8) : '');
+    const t = branchTarget(sid);
+    if (t) { const ti = refInfo(t[0], t[1]); out.found = true; out.cls = ti.cls; out.word = ti.word; out.peer = ti.peer; out.title = `${t[0]} #${t[1]}: ${ti.title}`; }
+    else { const pm = /^work\/([^/]+)\//.exec(br); if (pm && peerOf(pm[1])) out.peer = pm[1]; out.found = true; out.title = 'Nothing in the snapshot is on this branch. Tap to copy its name.'; }
+  } else if (type === 'artifact') {
+    const rel = relArtifact(sid) || sid, a = (SNAP?.artifacts || []).find(x => x.rel_path === rel || 'data/' + x.rel_path === rel);
+    out.copy = rel; out.label = rel.split('/').pop(); out.found = true; out.peer = a?.peer_id || ''; out.title = a?.description || rel;
+  }
+  return out;
+}
+const REF_KIND = { item: 'item', review: 'review', merge: 'merge', ask: 'ask', job: 'job', mail: 'mail', thread: 'thread' };
+function chip(type, id, o = {}) { // o: inline (inside running text), word:false (icon only), kind:false (no "item"), name (text after the id), copy (tap copies; for a row's own branch)
+  if (id == null || id === '') return '';
+  if (type === 'peer') return pn(id);
+  const r = refInfo(type, id);
+  const cls = r.found ? r.cls : 'miss';
+  const kind = o.kind === false ? '' : (REF_KIND[type] || '');
+  const icon = stIcon(cls), word = o.word === false || !r.found ? '' : r.word;
+  const state = icon || word ? `<span class="rs${word ? '' : ' bare'}">${icon}${esc(word)}</span>` : '';
+  const say = `${kind || type} ${o.label || r.label}${r.word ? ', ' + r.word : ''}${r.found ? '' : ', not in the current snapshot'}`;
+  const act = o.copy ? `data-act="copy" data-text="${esc(r.copy)}"` : `data-act="ref" data-type="${type}" data-id="${esc(id)}"`;
+  return `<span class="ref ${r.found ? r.cls : 'neu miss'}${o.inline ? ' inl' : ''}${type === 'branch' || type === 'artifact' ? ' ref-mono' : ''}" role="button" tabindex="0" ${act} data-copy="${esc(r.copy)}" title="${esc(o.copy ? 'Copy ' + r.copy : r.found ? r.title : 'Not in the current snapshot. Tap to look it up.')}" aria-label="${esc(say)}">${
+    r.peer ? `<i class="pd" style="--pc:${pvar(r.peer)}"></i>` : ''}${kind ? `<span class="rk">${kind}</span>` : ''}<span class="ri">${esc(o.label || r.label)}</span>${o.name ? `<span class="rn">· ${esc(o.name)}</span>` : ''}${state}</span>`;
+}
+function chips(type, ids, o) { return ids.map(id => chip(type, id, o)).join(''); }
+function refLines(type, rows, title) { // a chip with the thing's title beside it, one per line: for the lists inside an open row
+  return `<div class="reflist">${rows.map(x => `<div>${chip(type, x.id, { kind: false })}<span class="rt">${esc(title(x))}</span></div>`).join('')}</div>`;
+}
+function copyText(text) {
+  text = String(text);
+  const done = () => toast(`Copied ${text.length > 64 ? text.slice(0, 61) + '…' : text}`), fail = () => toast(`Copy is not available here: ${text}`, { ms: 7000 });
+  const legacy = () => { // plain http on the LAN has no clipboard API
+    try {
+      const ta = document.createElement('textarea'); ta.value = text; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+      document.body.appendChild(ta); ta.select(); const ok = document.execCommand('copy'); ta.remove(); if (ok) done(); else fail();
+    } catch { fail(); }
+  };
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, legacy); else legacy();
+}
+// Opening what a chip points at.
+const PIN = { item: null, merge: null };   // a row a chip opened is listed even when its list is cut short
+function withPinned(list, n, id) {
+  const out = list.slice(0, n);
+  if (id != null && !out.some(x => String(x.id) === String(id))) { const x = list.find(y => String(y.id) === String(id)); if (x) out.push(x); }
+  return out;
+}
+function showRow(tab, seg, key, groups = []) { // go to a row, open it, and show where it is
+  closeAllSheets();
+  groups.forEach(g => X.add(g)); X.add(key); persistOpen();
+  setTab(tab, seg);
+  requestAnimationFrame(() => {
+    const el = [...document.querySelectorAll('[data-xk]')].find(e => e.dataset.xk === key && e.offsetParent);
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1800);
+    if (el.dataset.full) loadOpenFull();
+  });
+}
+function openThread(tid) {
+  const ms = (SNAP?.mail || []).filter(m => m.thread_id === tid).sort((a, b) => ms2(a.created_at) - ms2(b.created_at));
+  if (!ms.length) { openSearch(tid, 'all'); return; }
+  const tn = smNorm(getSummary('thread', tid));
+  openDoc({ title: tn?.title || ms[ms.length - 1].subject || 'Thread', kind: 'log', text: ms.map(m => `${m.from_peer} -> ${m.to_peer}  ${m.created_at}\n${m.subject}\n\n${FULL['mail:' + m.id]?.body ?? m.body ?? ''}`).join('\n\n----\n\n'),
+    meta: `<div class="meta">${tag(ms.length + ' message' + (ms.length === 1 ? '' : 's'))}<span class="mono" data-copy="${esc(tid)}">${esc(tid)}</span></div>${tn && tn.line ? `<div class="ai">${fmtRefs(tn.line)} ${aiMark(tn)}</div>` : ''}`,
+    html: ms.map(m => `<div class="card" style="padding:10px 12px;display:flex;flex-direction:column;gap:6px">
+      <div class="meta">${pn(m.from_peer)}<span>→</span>${pn(m.to_peer)}${tag(m.kind)}<span class="spacer"></span><span>${clock(m.created_at)} · ${agoWords(m.created_at)}</span></div>
+      <div class="t1" style="font-size:15px">${fmtRefs(m.subject)}</div>${m.body ? fmtRaw(FULL['mail:' + m.id]?.body ?? m.body) : ''}
+      <div class="meta">${chip('mail', m.id)}${m.item_id ? chip('item', m.item_id) : ''}${m.artifact_path ? chip('artifact', m.artifact_path) : ''}</div></div>`).join('') });
+}
+async function lookupRef(type, id) { // a reference to something the snapshot does not hold
+  if ((type === 'item' || type === 'mail') && cap('stream.slim')) {
+    const row = await loadFull(type, id);
+    if (row && (row.title || row.subject || row.body)) {
+      openDoc({ title: `${type === 'item' ? 'Item' : 'Mail'} #${id}`, kind: 'md', text: `**${row.title || row.subject || ''}**\n\n${row.body || ''}`,
+        meta: `<div class="meta">${row.status ? stPill('item', row.status) : ''}${row.owner_peer ? pn(row.owner_peer) : ''}${row.from_peer ? pn(row.from_peer) + '<span>→</span>' + pn(row.to_peer) : ''}<span>${agoWords(row.updated_at || row.created_at)}</span></div>` });
+      return;
+    }
+  }
+  openSearch(`${type} #${id}`, 'all');
+  toast(`${type} #${id} is not in the current snapshot. Searching for it.`);
+}
+function openRef(type, id) {
+  if (type === 'peer') return ACT.peer({ id });
+  if (type === 'artifact') return openArtifact(id);
+  if (type === 'job') return openJobLog(id);            // the log endpoint knows jobs the snapshot no longer lists
+  if (type === 'thread') return openThread(id);
+  if (type === 'branch') { const t = branchTarget(id); if (t) return openRef(t[0], t[1]); return copyText(id); }
+  if (!refInfo(type, id).found) return lookupRef(type, id);
+  if (type === 'item') return showItem(id);
+  if (type === 'ask') return ACT.ask({ id });
+  if (type === 'mail') { UI.mailFilter = 'all'; MAIL_LIMIT = 200; saveUI(); return showRow('swarm', 'mail', 'mail:' + id); }
+  if (type === 'merge') { PIN.merge = id; return showRow('work', 'merges', 'merge:' + id); }
+  if (type === 'review') {
+    const rv = openReviewList(), r = rv.all.find(x => String(x.id) === String(id));
+    return showRow('work', 'reviews', 'review:' + id, rv.isOpen(r) ? [] : [rv.cur.has(r.id) ? 'rv-closed' : 'rv-old']);
+  }
 }
 function pill(cls, text) { return `<span class="pill ${esc(cls)}">${esc(text)}</span>`; }
 function tag(text, cls = '') { return `<span class="tag ${esc(cls)}">${esc(text)}</span>`; }
@@ -1163,7 +1362,7 @@ function peerActivity(id) { // one line on what a coordinator is doing: AI summa
   if (sm && (sm.summary || sm.short_title)) return { text: sm.summary || sm.short_title, title: sm.short_title, sm };
   const p = peerOf(id);
   const it = p && p.active_item_id ? (SNAP.items || []).find(i => i.id === p.active_item_id) : null;
-  if (it) { const ism = getSummary('item', it.id); return { text: `#${it.id} ${ism?.short_title || it.title}`, sm: null }; }
+  if (it) { const ism = getSummary('item', it.id), t = ism?.short_title || it.title; return { text: `#${it.id} ${t}`, html: `${chip('item', it.id, { inline: true, word: false })} ${esc(t)}`, sm: null }; }
   return { text: p ? (p.diagnostic || 'No active item') : '', sm: null };
 }
 function statusPill(p) {
@@ -1178,7 +1377,7 @@ function statusPill(p) {
 
 function computeAlerts() {
   const out = [];
-  const add = (sev, text, sub, nav) => out.push({ sev, text, sub, nav });
+  const add = (sev, text, sub, nav, refs) => out.push({ sev, text, sub, nav, refs });
   if (!SNAP) return out;
   const cl = SNAP.budget?.cluster || {};
   for (const p of (SNAP.peers || [])) {
@@ -1204,19 +1403,18 @@ function computeAlerts() {
   }
   const failed = (SNAP.jobs || []).filter(j => j.status === 'failed' && (Date.now() - (ms(j.finished_at) || 0)) < 2 * 3600e3);
   if (failed.length) {
-    const names = failed.slice(0, 3).map(j => getSummary('job', j.id)?.short_title || j.name).join(', ');
-    add('warn', `${failed.length} job${failed.length > 1 ? 's' : ''} failed in the last 2 h`, names + (failed.length > 3 ? ', …' : ''), { act: 'go', tab: 'hw', seg: 'jobs', filter: 'failed' });
+    add('warn', `${failed.length} job${failed.length > 1 ? 's' : ''} failed in the last 2 h`, failed.length > 4 ? `The latest four of ${failed.length}.` : '', { act: 'go', tab: 'hw', seg: 'jobs', filter: 'failed' }, failed.slice(0, 4).map(j => ['job', j.id, { name: j.name }]));
   }
   const rv = openReviewList();
   const blockers = rv.open.filter(r => r.status === 'changes_requested' && r.blockers_count > 0);
-  if (blockers.length) add('warn', `${blockers.length} review${blockers.length > 1 ? 's' : ''} with blockers`, blockers.slice(0, 3).map(r => `#${r.id} ${r.author_peer}`).join(', '), { act: 'go', tab: 'work', seg: 'reviews' });
+  if (blockers.length) add('warn', `${blockers.length} review${blockers.length > 1 ? 's' : ''} with blockers`, '', { act: 'go', tab: 'work', seg: 'reviews' }, blockers.slice(0, 4).map(r => ['review', r.id]));
   const pend = pendingMerges();
   if (cl.rebase_risk === 'high') add('warn', 'Rebase risk is high', `${pend.length} merge${pend.length === 1 ? '' : 's'} pending.`, { act: 'go', tab: 'work', seg: 'merges' });
-  else if (pend.length && (cl.oldest_pending_merge_mins || 0) > 60) add('info', `${pend.length} merge${pend.length > 1 ? 's' : ''} waiting`, `Oldest for ${fmtSecs(cl.oldest_pending_merge_mins * 60)}.`, { act: 'go', tab: 'work', seg: 'merges' });
+  else if (pend.length && (cl.oldest_pending_merge_mins || 0) > 60) add('info', `${pend.length} merge${pend.length > 1 ? 's' : ''} waiting`, `Oldest for ${fmtSecs(cl.oldest_pending_merge_mins * 60)}.`, { act: 'go', tab: 'work', seg: 'merges' }, pend.slice(0, 4).map(m => ['merge', m.id]));
   const blocked = (SNAP.items || []).filter(i => i.status === 'blocked');
-  if (blocked.length) add('warn', `${blocked.length} item${blocked.length > 1 ? 's' : ''} blocked`, blocked.slice(0, 3).map(i => `#${i.id}`).join(', '), { act: 'go', tab: 'work', seg: 'board' });
+  if (blocked.length) add('warn', `${blocked.length} item${blocked.length > 1 ? 's' : ''} blocked`, '', { act: 'go', tab: 'work', seg: 'board' }, blocked.slice(0, 4).map(i => ['item', i.id]));
   const p0free = (SNAP.items || []).filter(i => i.priority === 'p0' && !i.owner_peer && ['open', 'in_progress'].includes(i.status));
-  if (p0free.length) add('warn', `${p0free.length} p0 item${p0free.length > 1 ? 's' : ''} unassigned`, p0free.map(i => `#${i.id} ${i.title}`).join('; '), { act: 'go', tab: 'work', seg: 'board' });
+  if (p0free.length) add('warn', `${p0free.length} p0 item${p0free.length > 1 ? 's' : ''} unassigned`, p0free.length === 1 ? p0free[0].title : '', { act: 'go', tab: 'work', seg: 'board' }, p0free.slice(0, 4).map(i => ['item', i.id]));
   const order = { crit: 0, warn: 1, info: 2 };
   return out.sort((a, b) => order[a.sev] - order[b.sev]);
 }
@@ -1293,15 +1491,15 @@ function askCard(a) {
   const bodyOpen = X.has(bodyKey);
   return `
   <div class="ask open ${a.priority === 'urgent' ? 'urgent' : ''}" id="ask-${a.id}">
-    <div class="meta">${pill(prioCls, a.priority)} ${pn(a.from_peer)} <span class="tag mono">#${a.id}</span>
-      ${a.item_id ? `<span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${a.item_id}">item #${a.item_id}</span>` : ''}
+    <div class="meta">${pill(prioCls, a.priority)} ${pn(a.from_peer)} <span class="tag mono" data-copy="ask #${a.id}">#${a.id}</span>
+      ${a.item_id ? chip('item', a.item_id) : ''}
       ${a.gh_issue_number && ghRepo ? `<a class="tag mono" target="_blank" rel="noopener" href="https://github.com/${esc(ghRepo)}/issues/${a.gh_issue_number}">GH #${a.gh_issue_number}</a>` : ''}
       <span class="spacer"></span><span>${agoWords(a.created_at)}</span></div>
-    <div class="ask-subj">${esc(a.subject)}</div>
-    ${sm && sm.summary ? `<div class="ai">${esc(sm.summary)} ${aiTag(sm)}</div>` : ''}
-    ${a.body ? `<div class="ask-body ${long && !bodyOpen ? 'clamp' : ''}">${linkify(a.body)}</div>
+    <div class="ask-subj">${fmtRefs(a.subject, C1)}</div>
+    ${sm && sm.summary ? `<div class="ai">${fmtRefs(sm.summary)} ${aiTag(sm)}</div>` : ''}
+    ${a.body ? `<div class="ask-body ${long && !bodyOpen ? 'clamp' : ''}">${fmtRefs(a.body)}</div>
       ${long ? `<button class="btn sm ghost" style="align-self:flex-start;padding:0" data-act="toggle-key" data-key="${bodyKey}">${bodyOpen ? 'Show less' : 'Show the full context'}</button>` : ''}` : ''}
-    ${a.recommendation ? `<div class="ask-rec"><b>${esc(a.from_peer)} recommends</b>${linkify(a.recommendation)}</div>` : ''}
+    ${a.recommendation ? `<div class="ask-rec"><b>${esc(a.from_peer)} recommends</b>${fmtRefs(a.recommendation)}</div>` : ''}
     ${sending ? `<div class="ask-answer">Sending “${esc(sendingText)}”…</div>` : `
     ${opts.length ? `<div class="ask-opts">${opts.map((o, i) => {
       const isRec = /\(recommended\)/i.test(o) || (rec && rec.includes(o.toLowerCase().replace(/\s*\(recommended\)\s*/i, '')));
@@ -1314,7 +1512,7 @@ function askCard(a) {
     </div>
     <div class="meta">
       <button class="btn sm ghost" data-act="chat" data-id="${esc(a.from_peer)}">Discuss with ${esc(a.from_peer)}</button>
-      ${a.artifact_path ? `<button class="btn sm ghost" data-act="artifact" data-path="${esc(relArtifact(a.artifact_path) || a.artifact_path)}">Open artifact</button>` : ''}
+      ${a.artifact_path ? chip('artifact', a.artifact_path) : ''}
       <span class="spacer"></span>
       <button class="btn sm ghost danger" data-act="ask-dismiss" data-id="${a.id}">Dismiss</button>
     </div>`}
@@ -1323,15 +1521,15 @@ function askCard(a) {
 function decisionRow(a) {
   const sm = getSummary('ask', a.id);
   const head = `<div class="xp-main">
-      <div class="meta nowrap">${pill(a.status === 'answered' ? 'good' : '', a.status)} ${pn(a.from_peer)} <span class="mono">#${a.id}</span><span class="spacer"></span><span>${ago(a.answered_at || a.updated_at)}</span></div>
-      <div class="t1 clamp2">${esc(sm?.short_title || a.subject)}</div>
-      ${a.answer ? `<div class="t2 clamp1">→ ${esc(a.answer)}</div>` : ''}
+      <div class="meta nowrap">${stPill('ask', a.status)} ${pn(a.from_peer)} <span class="mono" data-copy="ask #${a.id}">#${a.id}</span><span class="spacer"></span><span>${ago(a.answered_at || a.updated_at)}</span></div>
+      <div class="t1 clamp2">${fmtRefs(sm?.short_title || a.subject, C1)}</div>
+      ${a.answer ? `<div class="t2 clamp1">→ ${fmtRefs(a.answer, C1)}</div>` : ''}
     </div>`;
-  const body = `<div class="t2">${esc(a.subject)}</div>
-    ${a.body ? `<div class="raw">${linkify(a.body)}</div>` : ''}
-    ${a.recommendation ? `<div class="ask-rec"><b>Recommendation</b>${linkify(a.recommendation)}</div>` : ''}
-    <div class="ask-answer ${a.status === 'dismissed' ? 'dismissed' : ''}"><b>${esc(a.status)}:</b> ${linkify(a.answer || '(no note)')} <span class="t3">· ${esc(a.answered_by || 'operator')} · ${agoWords(a.answered_at)}</span></div>
-    ${a.artifact_path || a.item_id ? `<div class="meta">${a.item_id ? `<span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${a.item_id}">item #${a.item_id}</span>` : ''}${a.artifact_path ? `<button class="btn sm ghost" data-act="artifact" data-path="${esc(relArtifact(a.artifact_path) || a.artifact_path)}">Open artifact</button>` : ''}</div>` : ''}`;
+  const body = `<div class="t2">${fmtRefs(a.subject)}</div>
+    ${a.body ? `<div class="raw">${fmtRefs(a.body)}</div>` : ''}
+    ${a.recommendation ? `<div class="ask-rec"><b>Recommendation</b>${fmtRefs(a.recommendation)}</div>` : ''}
+    <div class="ask-answer ${a.status === 'dismissed' ? 'dismissed' : ''}"><b>${esc(a.status)}:</b> ${fmtRefs(a.answer || '(no note)')} <span class="t3">· ${esc(a.answered_by || 'operator')} · ${agoWords(a.answered_at)}</span></div>
+    ${a.artifact_path || a.item_id ? `<div class="meta">${a.item_id ? chip('item', a.item_id) : ''}${a.artifact_path ? chip('artifact', a.artifact_path) : ''}</div>` : ''}`;
   return xp('ask:' + a.id, head, body);
 }
 function clientDigest() {
@@ -1351,8 +1549,8 @@ function clientDigest() {
     .filter(c => c[0] > 0).map(c => `${c[0]} ${c[0] === 1 ? c[1] : c[2]}`);
   if (!counts.length) return null;
   const hi = [];
-  merged.slice(0, 2).forEach(m => hi.push({ text: `Landed: ${m.summary || m.branch}`, nav: { tab: 'work', seg: 'merges' } }));
-  failed.slice(0, 2).forEach(j => hi.push({ text: `Failed: ${getSummary('job', j.id)?.short_title || j.name}`, nav: { tab: 'hw', seg: 'jobs', filter: 'failed' } }));
+  merged.slice(0, 2).forEach(m => hi.push({ text: `Landed: ${m.summary || m.branch}`, nav: { tab: 'work', seg: 'merges' }, ref: { type: 'merge', id: m.id } }));
+  failed.slice(0, 2).forEach(j => hi.push({ text: `Failed: ${getSummary('job', j.id)?.short_title || j.name}`, nav: { tab: 'hw', seg: 'jobs', filter: 'failed' }, ref: { type: 'job', id: j.id } }));
   return { since: new Date(seen).toISOString(), counts, highlights: hi, summary: null, local: true };
 }
 function serverDigest() {
@@ -1363,7 +1561,7 @@ function serverDigest() {
   const counts = Object.keys(labels).filter(k => (d.counts || {})[k] > 0).map(k => `${d.counts[k]} ${d.counts[k] === 1 ? labels[k][0] : labels[k][1]}`);
   if (!counts.length && !d.summary) return null;
   const navOf = (r) => !r ? {} : r.type === 'job' ? { tab: 'hw', seg: 'jobs' } : r.type === 'merge' ? { tab: 'work', seg: 'merges' } : r.type === 'review' ? { tab: 'work', seg: 'reviews' } : r.type === 'item' ? { tab: 'work', seg: 'board' } : {};
-  return { since: d.since, counts, highlights: (d.highlights || []).map(h => ({ text: h.text, nav: navOf(h.ref) })), summary: d.summary, local: false };
+  return { since: d.since, counts, highlights: (d.highlights || []).map(h => ({ text: h.text, nav: navOf(h.ref), ref: h.ref })), summary: d.summary, local: false };
 }
 // Operator notices (contract §9.2): informational entries, never decision asks. Today they are budget transitions:
 // credits starting, throttling, exhaustion, failover to a backup account and back. The server sends them as
@@ -1426,9 +1624,13 @@ function renderNeeds() {
   digestTick();
   put('digestBox', dg ? `<div class="ask" style="gap:8px">
       <div class="meta"><b style="color:var(--tx)">Since you last looked</b><span>${clock(dg.since)} · ${agoWords(dg.since)}</span><span class="spacer"></span><button class="btn sm ghost" style="padding:0 4px" data-act="digest-seen">Got it</button></div>
-      ${dg.summary && dg.summary.summary ? `<div class="t1">${esc(dg.summary.short_title || '')}</div><div class="ai">${esc(dg.summary.summary)} ${aiTag(dg.summary)}</div>` : ''}
+      ${dg.summary && dg.summary.summary ? `<div class="t1">${esc(dg.summary.short_title || '')}</div><div class="ai">${fmtRefs(dg.summary.summary)} ${aiTag(dg.summary)}</div>` : ''}
       <div class="t2">${esc(dg.counts.join(' · '))}</div>
-      ${dg.highlights.map(h => `<button class="t2" style="text-align:left;color:var(--accent);min-height:32px" data-act="go" data-tab="${h.nav.tab || 'now'}" data-seg="${h.nav.seg || ''}" data-filter="${h.nav.filter || ''}">${esc(h.text)} ›</button>`).join('')}
+      ${dg.highlights.map(h => h.ref && REF_KIND[h.ref.type] && h.ref.id != null
+        ? (fmtRefs(h.text).includes(`data-type="${h.ref.type}" data-id="${esc(h.ref.id)}"`)   // the text already names it: one chip, in place
+          ? `<div class="t2" style="min-height:32px">${fmtRefs(h.text)}</div>`
+          : `<div class="t2" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:32px"><span style="flex:1 1 170px;min-width:0">${fmtRefs(h.text, C1)}</span>${chip(h.ref.type, h.ref.id)}</div>`)
+        : `<button class="t2" style="text-align:left;color:var(--accent);min-height:32px" data-act="go" data-tab="${h.nav.tab || 'now'}" data-seg="${h.nav.seg || ''}" data-filter="${h.nav.filter || ''}">${esc(h.text)} ›</button>`).join('')}
     </div>` : '');
 
   const box = $('operatorInboxList');
@@ -1441,16 +1643,16 @@ function renderNeeds() {
       <span class="sev" aria-hidden="true">${n.sev === 'info' ? 'i' : '!'}</span>
       <span class="xp-main" role="button" tabindex="0" data-act="notice-open" data-id="${esc(n.id)}" style="cursor:pointer">
         <span class="t1" style="font-size:15.5px">${esc(n.title)}</span>
-        ${n.body ? `<span class="t2">${esc(n.body)}</span>` : ''}
+        ${n.body ? `<span class="t2">${fmtRefs(n.body, C1)}</span>` : ''}
         <span class="t3">Budget · ${agoWords(n.at)} · tap for the detail</span></span>
       <button class="btn sm ghost" data-act="notice-seen" data-id="${esc(n.id)}" aria-label="Dismiss this notice">Got it</button>
     </div>`).join(''));
   const alerts = ALERTS.map((a, i) => `
-    <button class="alert ${a.sev}" data-act="alert" data-i="${i}">
+    <div class="alert ${a.sev}" role="button" tabindex="0" data-act="alert" data-i="${i}" style="cursor:pointer">
       <span class="sev" aria-hidden="true">${a.sev === 'info' ? 'i' : '!'}</span>
-      <span class="xp-main"><span class="t1" style="font-size:15.5px">${esc(a.text)}</span>${a.sub ? `<span class="t2 clamp2">${esc(a.sub)}</span>` : ''}</span>
+      <span class="xp-main"><span class="t1" style="font-size:15.5px">${esc(a.text)}</span>${a.sub ? `<span class="t2 clamp2">${fmtRefs(a.sub, C1)}</span>` : ''}${a.refs && a.refs.length ? `<span class="meta" style="margin-top:3px">${a.refs.map(([t, id, o]) => chip(t, id, o)).join('')}</span>` : ''}</span>
       ${CHEV}
-    </button>`).join('');
+    </div>`).join('');
   put('alertList', alerts || (open.length || notices.length ? '' : `<div class="allclear">Nothing needs you right now.</div>`));
 
   $('decisionsCard').hidden = !closed.length;
@@ -1488,8 +1690,8 @@ function renderNow() {
   const act = (SNAP.milestones || []).find(m => m.is_active);
   let h = `<div class="card-h"><div class="card-t">Pulse</div><span class="spacer"></span>${aiTag(pulse)}</div>`;
   h += `<div class="card-b" style="display:flex;flex-direction:column;gap:8px">`;
-  if (pulse && (pulse.short_title || pulse.summary)) h += `<div class="t1">${esc(pulse.short_title)}</div><div class="ai">${esc(pulse.summary)}</div>`;
-  else h += `<div class="t2">${(SNAP.events || [])[0] ? esc(SNAP.events[0].summary) : 'Waiting for the first activity.'}</div>`;
+  if (pulse && (pulse.short_title || pulse.summary)) h += `<div class="t1">${esc(pulse.short_title)}</div><div class="ai">${fmtRefs(pulse.summary, C1)}</div>`;
+  else h += `<div class="t2">${(SNAP.events || [])[0] ? fmtRefs(SNAP.events[0].summary, C1) : 'Waiting for the first activity.'}</div>`;
   h += `</div>`;
   if (recs.length) h += `<div class="list" style="border-top:1px solid var(--line)">${recs.map(r => `<div class="alert info"><span class="sev" aria-hidden="true">i</span><span class="xp-main"><span class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">Advisor</span><span class="t2">${esc(r)}</span></span></div>`).join('')}</div>`;
   if (act) h += `<div class="list" style="border-top:1px solid var(--line)">${milestoneRow(act, true)}</div>`;
@@ -1527,7 +1729,7 @@ function peerRow(p) {
     <div class="xp-main">
       <div class="meta nowrap"><b class="t1" style="letter-spacing:.03em">${esc(p.id.toUpperCase())}</b>${p.role === 'master' ? tag('master', 'info') : ''}${statusPill(p)}
         <span class="spacer"></span>${rem != null ? `<span class="num" style="color:var(--tx2);font-weight:650">${pct(rem)} left</span>` : ''}</div>
-      <div class="t2 clamp2">${esc(a.text)} ${a.sm ? aiTag(a.sm) : ''}</div>
+      <div class="t2 clamp2">${a.html || fmtRefs(a.text, C1)} ${a.sm ? aiTag(a.sm) : ''}</div>
       <div class="t3 dots">${bits.join(' · ')}</div>
     </div>${CHEV}</div>`;
 }
@@ -1692,7 +1894,7 @@ function subRow(s) {
   const model = String(s.model || '').replace(/"/g, '');
   return `<div class="xp-h" role="button" tabindex="0" data-act="sub" data-id="${esc(s.id)}">
     <div class="xp-main">
-      <div class="meta nowrap">${pill(s.status === 'running' ? 'viol' : '', s.status)} ${pn(s.peer_id)} ${model && model !== 'inherit' ? tag(model, 'mono') : ''}<span class="spacer"></span><span class="num">${fmtDuration(s.started_at, s.ended_at)}${s.total_tokens ? ' · ' + fmtTok(s.total_tokens) : ''}</span></div>
+      <div class="meta nowrap">${stPill('sub', s.status)} ${pn(s.peer_id)} ${model && model !== 'inherit' ? tag(model, 'mono') : ''}<span class="spacer"></span><span class="num">${fmtDuration(s.started_at, s.ended_at)}${s.total_tokens ? ' · ' + fmtTok(s.total_tokens) : ''}</span></div>
       <div class="t1 clamp1">${esc(title)}</div>
       ${preview ? `<div class="t2 clamp2">${esc(preview)} ${sm ? aiTag(sm) : ''}</div>` : ''}
     </div>${CHEV}</div>`;
@@ -1706,16 +1908,16 @@ function mailRow(m) {
   const head = `<div class="xp-main">
       <div class="meta nowrap">${unread ? '<i title="Unread" style="width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none"></i>' : ''}${pn(m.from_peer)}<span>→</span>${pn(m.to_peer)} ${tag(m.kind, m.kind === 'alert' ? 'blocked' : m.kind === 'decision' ? 'info' : '')}
         <span class="spacer"></span><span>${ago(m.created_at)}</span></div>
-      <div class="t1 clamp2">${esc(n?.title || m.subject)}</div>
-      ${n?.line ? `<div class="t2 clamp2">${esc(n.line)} ${aiMark(n)}</div>` : (m.body ? `<div class="t2 clamp2">${esc(m.body.slice(0, 200))}</div>` : '')}
+      <div class="t1 clamp2">${fmtRefs(n?.title || m.subject, C1)}</div>
+      ${n?.line ? `<div class="t2 clamp2">${fmtRefs(n.line, C1)} ${aiMark(n)}</div>` : (m.body ? `<div class="t2 clamp2">${fmtRefs(m.body.slice(0, 200), C1)}</div>` : '')}
     </div>`;
-  const raw = `<div class="t1" style="font-size:15px">${esc(m.subject)}</div>${m.body ? fmtRaw(m.body) : ''}${m.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
+  const inThread = m.thread_id ? (SNAP.mail || []).filter(x => x.thread_id === m.thread_id).length : 0;
+  const raw = `<div class="t1" style="font-size:15px">${fmtRefs(m.subject)}</div>${m.body ? fmtRaw(m.body) : ''}${m.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
   const body = `${tn && tn.line ? `<div class="threadsum"><div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">The thread so far</div><div class="ai">${fmtRefs(tn.line)} ${aiMark(tn)}</div>${tn.bullets.length ? `<ul class="sm-b">${tn.bullets.map(b => `<li>${fmtRefs(b)}</li>`).join('')}</ul>` : ''}</div>` : ''}
     ${smDetail('mail:' + m.id, n, raw, 'Original message')}
-    <div class="meta"><span class="mono">#${m.id}</span>${m.priority && m.priority !== 'normal' ? tag(m.priority, m.priority === 'urgent' ? 'blocked' : 'p1') : ''}${m.tier_hint ? tag(m.tier_hint, 'viol') : ''}
-      ${m.item_id ? `<span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${m.item_id}">item #${m.item_id}</span>` : ''}
-      <span>${m.acked_at ? 'acked ' + agoWords(m.acked_at) : m.read_at ? 'read ' + agoWords(m.read_at) : 'unread'}</span>
-      ${m.artifact_path ? `<button class="btn sm ghost" data-act="artifact" data-path="${esc(relArtifact(m.artifact_path) || m.artifact_path)}">Open artifact</button>` : ''}</div>`;
+    <div class="meta"><span class="tag mono" data-copy="mail #${m.id}">mail #${m.id}</span>${m.priority && m.priority !== 'normal' ? tag(m.priority, m.priority === 'urgent' ? 'blocked' : 'p1') : ''}${m.tier_hint ? tag(m.tier_hint, 'viol') : ''}
+      <span>${m.acked_at ? 'acked ' + agoWords(m.acked_at) : m.read_at ? 'read ' + agoWords(m.read_at) : 'unread'}</span></div>
+    ${m.item_id || inThread > 1 || m.artifact_path ? `<div class="meta">${m.item_id ? chip('item', m.item_id) : ''}${inThread > 1 ? chip('thread', m.thread_id) : ''}${m.artifact_path ? chip('artifact', m.artifact_path) : ''}</div>` : ''}`;
   return xp('mail:' + m.id, head, body, '', m.body_truncated ? `mail:${m.id}` : '');
 }
 function renderSwarm() {
@@ -1742,9 +1944,19 @@ function renderSwarm() {
   } else if (seg === 'events') {
     const evs = SNAP.events || [];
     put('eventFeed', evs.slice(0, EVENT_LIMIT).map(e => xp('ev:' + e.id,
-      `<div class="xp-main"><div class="meta nowrap">${tag(e.kind, 'mono' + (/fail/.test(e.kind) ? ' blocked' : ''))} ${pn(e.actor)}<span class="spacer"></span><span>${ago(e.created_at)}</span></div><div class="t2 clamp2">${esc(e.summary)}</div></div>`,
-      `<div class="t3">${new Date(e.created_at).toLocaleString()}</div>${e.details_json ? `<div class="raw mono" style="font-size:12.5px">${esc(e.details_json)}</div>` : ''}`)).join('') + (evs.length > EVENT_LIMIT ? `<button class="btn ghost" data-act="more-events">Show ${evs.length - EVENT_LIMIT} more</button>` : '') || '<div class="empty">No events yet.</div>');
+      `<div class="xp-main"><div class="meta nowrap">${tag(e.kind, 'mono' + (/fail/.test(e.kind) ? ' blocked' : ''))} ${pn(e.actor)}<span class="spacer"></span><span>${ago(e.created_at)}</span></div><div class="t2 clamp2">${fmtRefs(e.summary, C1)}</div></div>`,
+      `<div class="t3">${new Date(e.created_at).toLocaleString()}</div>${eventRefs(e)}${e.details_json ? `<div class="raw mono" style="font-size:12.5px">${esc(e.details_json)}</div>` : ''}`)).join('') + (evs.length > EVENT_LIMIT ? `<button class="btn ghost" data-act="more-events">Show ${evs.length - EVENT_LIMIT} more</button>` : '') || '<div class="empty">No events yet.</div>');
   }
+}
+
+function eventRefs(e) { // what an event is about, from its recorded details
+  let d; try { d = JSON.parse(e.details_json || 'null'); } catch { d = null; }
+  if (!d || typeof d !== 'object') return '';
+  const out = [['job', d.job_id], ['review', d.review_id], ['merge', d.merge_id], ['item', d.item_id], ['ask', d.ask_id], ['mail', d.message_id ?? d.mail_id]]
+    .filter(x => x[1] != null && x[1] !== '').map(([t, id]) => chip(t, id));
+  if (typeof d.log_path === 'string' && relArtifact(d.log_path)) out.push(chip('artifact', d.log_path));
+  if (typeof d.branch === 'string' && /^work\//.test(d.branch)) out.push(chip('branch', d.branch));
+  return out.length ? `<div class="meta">${out.join('')}</div>` : '';
 }
 
 // ---------- WORK ----------
@@ -1767,25 +1979,36 @@ function itemRow(it, noOwner) {
   const n = smNorm(getSummary('item', it.id));
   const waitOn = blockedBy(it.id);
   const head = `<div class="xp-main">
-      <div class="meta"><span class="tag mono">#${it.id}</span>${tag(it.priority, it.priority)}${tag(it.kind)}
-        ${it.status === 'blocked' ? tag('blocked', 'blocked') : ''}${noOwner && it.status !== 'in_progress' ? tag(it.status.replace('_', ' ')) : ''}
+      <div class="meta"><span class="tag mono" data-copy="item #${it.id}">#${it.id}</span>${tag(it.priority, it.priority)}${tag(it.kind)}
+        ${it.status === 'blocked' || it.status === 'review' || (noOwner && it.status !== 'in_progress') ? stPill('item', it.status) : ''}
         <span class="spacer"></span>${noOwner ? '' : it.owner_peer ? pn(it.owner_peer) : (['done', 'cancelled'].includes(it.status) ? '' : tag('unassigned', 'unassigned'))}</div>
-      <div class="t1 clamp2">${esc(n?.title || it.title)}</div>
-      ${waitOn.length ? `<div class="t3" style="color:var(--crit);font-weight:650">Waits on ${waitOn.map(b => '#' + b.id + ' (' + esc(b.status.replace('_', ' ')) + ')').join(', ')}</div>` : ''}
-      ${n?.line ? `<div class="t2 clamp2">${esc(n.line)}${n.next ? ' <b>Next:</b> ' + esc(n.next) : ''} ${aiMark(n)}</div>` : ''}
+      <div class="t1 clamp2">${fmtRefs(n?.title || it.title, CI1)}</div>
+      ${waitOn.length ? `<div class="meta deps"><span class="dl" style="color:var(${it.status === 'blocked' ? '--crit' : '--warn'})">${it.status === 'blocked' ? 'Blocked by' : 'Waits on'}</span>${chips('item', waitOn.map(b => b.id), { kind: false })}</div>` : ''}
+      ${n?.line ? `<div class="t2 clamp2">${fmtRefs(n.line, CI1)}${n.next ? ' <b>Next:</b> ' + fmtRefs(n.next, CI1) : ''} ${aiMark(n)}</div>` : ''}
     </div>`;
   const blocks = blocksOf(it.id), allBlockers = blockersOf(it.id);
-  const dep = (b) => `<span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${b.id}">#${b.id} ${esc(b.status.replace('_', ' '))}</span>`;
-  const raw = `<div class="t1" style="font-size:15px">${esc(it.title)}</div>${it.body ? fmtRaw(it.body) : ''}${it.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
+  const ttl = (x) => getSummary('item', x.id)?.short_title || x.title;
+  const parent = it.parent_id ? (SNAP.items || []).find(x => x.id === it.parent_id) : null;
+  const kids = (SNAP.items || []).filter(x => x.parent_id === it.id);
+  const mine = (list) => (list || []).filter(x => x.item_id === it.id);
+  const rvs = mine(SNAP.reviews), mgs = mine(SNAP.merges), aks = mine(SNAP.operator_asks), arts = mine(SNAP.artifacts);
+  const jbs = mine(SNAP.jobs).sort((a, b) => b.id - a.id);
+  const raw = `<div class="t1" style="font-size:15px">${fmtRefs(it.title, CI)}</div>${it.body ? fmtRaw(it.body, CI) : ''}${it.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
   const body = `${smDetail('item:' + it.id, n ? Object.assign({}, n, { next: '' }) : null, raw, 'Original description')}
     <dl class="kvs">
       <dt>Status</dt><dd>${esc(it.status.replace('_', ' '))} · updated ${agoWords(it.updated_at)}</dd>
       ${it.tier && it.tier !== 'standard' ? `<dt>Tier</dt><dd>${esc(it.tier)}</dd>` : ''}
       ${it.milestone_title ? `<dt>Milestone</dt><dd>${esc(it.milestone_title)}</dd>` : ''}
-      ${it.branch ? `<dt>Branch</dt><dd class="mono" style="font-size:13px">${esc(it.branch)}</dd>` : ''}
-      ${allBlockers.length ? `<dt>Waits on</dt><dd class="meta">${allBlockers.map(dep).join('')}</dd>` : ''}
-      ${blocks.length ? `<dt>Blocks</dt><dd class="meta">${blocks.map(dep).join('')}</dd>` : ''}
-      ${it.parent_id ? `<dt>Parent</dt><dd><span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${it.parent_id}">#${it.parent_id}</span></dd>` : ''}
+      ${it.branch ? `<dt>Branch</dt><dd>${chip('branch', it.branch)}</dd>` : ''}
+      ${allBlockers.length ? `<dt>Waits on</dt><dd>${refLines('item', allBlockers, ttl)}</dd>` : ''}
+      ${blocks.length ? `<dt>Blocks</dt><dd>${refLines('item', blocks, ttl)}</dd>` : ''}
+      ${it.parent_id ? `<dt>Parent</dt><dd>${parent ? refLines('item', [parent], ttl) : chip('item', it.parent_id, { kind: false })}</dd>` : ''}
+      ${kids.length ? `<dt>Sub-items</dt><dd>${refLines('item', kids, ttl)}</dd>` : ''}
+      ${rvs.length ? `<dt>Reviews</dt><dd class="meta">${chips('review', rvs.map(x => x.id), { kind: false })}</dd>` : ''}
+      ${mgs.length ? `<dt>Merges</dt><dd class="meta">${chips('merge', mgs.map(x => x.id), { kind: false })}</dd>` : ''}
+      ${aks.length ? `<dt>Asks</dt><dd class="meta">${chips('ask', aks.map(x => x.id), { kind: false })}</dd>` : ''}
+      ${jbs.length ? `<dt>Jobs</dt><dd class="meta">${chips('job', jbs.slice(0, 6).map(x => x.id), { kind: false })}${jbs.length > 6 ? `<span>+${jbs.length - 6} earlier</span>` : ''}</dd>` : ''}
+      ${arts.length ? `<dt>Artifacts</dt><dd class="meta">${chips('artifact', arts.map(x => x.rel_path))}</dd>` : ''}
     </dl>
     <div class="meta">
       ${it.gh_issue_number && ghRepo ? `<a class="tag mono" target="_blank" rel="noopener" href="https://github.com/${esc(ghRepo)}/issues/${it.gh_issue_number}">GH #${it.gh_issue_number}</a>` : ''}
@@ -1795,45 +2018,47 @@ function itemRow(it, noOwner) {
 }
 function mergeRow(mg) {
   const ghRepo = SNAP.github_repo;
-  const stCls = mg.status === 'merged' || mg.status === 'approved' ? 'good' : mg.status === 'rejected' ? 'crit' : mg.status === 'testing' ? 'info' : 'warn';
   const sm = getSummary('merge', mg.id);
+  const rvs = (SNAP.reviews || []).filter(r => r.merge_id === mg.id || (r.branch && r.branch === mg.branch));
   const head = `<div class="xp-main">
-      <div class="meta nowrap"><span class="tag mono">#${mg.id}</span>${pill(stCls, mg.status)}${pn(mg.submitted_by)}<span class="spacer"></span><span>${ago(mg.updated_at)}</span></div>
-      <div class="t1 clamp2">${esc(sm?.short_title || mg.summary || mg.branch)}</div>
+      <div class="meta nowrap"><span class="tag mono" data-copy="merge #${mg.id}">#${mg.id}</span>${stPill('merge', mg.status)}${pn(mg.submitted_by)}<span class="spacer"></span><span>${ago(mg.updated_at)}</span></div>
+      <div class="t1 clamp2">${fmtRefs(sm?.short_title || mg.summary || mg.branch, C1)}</div>
       <div class="t3 mono clamp1">${esc(String(mg.branch).replace(/^work\//, ''))} → ${esc(mg.base_branch)}</div>
     </div>`;
-  const body = `${sm ? aiSource(sm) : ''}${mg.summary ? `<div class="t2">${esc(mg.summary)}</div>` : ''}${mg.note ? `<div class="raw">${linkify(mg.note)}</div>` : ''}
-    <dl class="kvs"><dt>Branch</dt><dd class="mono" style="font-size:13px">${esc(mg.branch)}</dd>
-      ${mg.head_sha ? `<dt>Head</dt><dd class="mono">${esc(mg.head_sha.slice(0, 10))}</dd>` : ''}
+  const body = `${sm ? aiSource(sm) : ''}${mg.summary ? `<div class="t2">${fmtRefs(mg.summary)}</div>` : ''}${mg.note ? `<div class="raw">${fmtRefs(mg.note)}</div>` : ''}
+    <dl class="kvs"><dt>Branch</dt><dd>${chip('branch', mg.branch + (mg.head_sha ? '@' + mg.head_sha : ''), { copy: true })}</dd>
+      ${rvs.length ? `<dt>Reviews</dt><dd class="meta">${chips('review', rvs.map(r => r.id), { kind: false })}</dd>` : ''}
       <dt>Review</dt><dd>${mg.review_tier === 'fast' ? 'tier 0, fast' : 'tier 1, standard'}${mg.reviewer_peer ? ' · reviewer ' + pn(mg.reviewer_peer) : ''}</dd>
       ${mg.claimed_by ? `<dt>Claimed by</dt><dd>${pn(mg.claimed_by)}</dd>` : ''}
       <dt>Queued</dt><dd>${agoWords(mg.created_at)}</dd></dl>
-    <div class="meta">${mg.item_id ? `<span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${mg.item_id}">item #${mg.item_id}</span>` : ''}
+    <div class="meta">${mg.item_id ? chip('item', mg.item_id) : ''}
       ${mg.gh_pr_number && ghRepo ? `<a class="tag mono" target="_blank" rel="noopener" href="https://github.com/${esc(ghRepo)}/pull/${mg.gh_pr_number}">PR #${mg.gh_pr_number}</a>` : ''}</div>`;
   return xp('merge:' + mg.id, head, body);
 }
 function reviewRow(rv) {
   const n = smNorm(getSummary('review', rv.id));
   const verdict = (n && n.verdict) || rv.status;
-  const stCls = verdict === 'approved' ? 'good' : verdict === 'waived' ? 'info' : verdict === 'changes_requested' ? 'crit' : verdict === 'cancelled' ? '' : 'warn';
   const art = relArtifact(rv.report_path || rv.artifact_path);
+  const bt = rv.branch ? branchTarget(rv.branch) : null, ownBranch = !bt || bt[0] === 'review';   // its branch chip opens the merge when there is one
+  const rounds = (SNAP.reviews || []).filter(r => r.id !== rv.id && r.kind === rv.kind && r.reviewer_peer === rv.reviewer_peer && (r.branch || r.merge_id || r.item_id) === (rv.branch || rv.merge_id || rv.item_id));
   // Level 1: verdict, the one or two things that matter, what happens next.
   const own = String(rv.summary || '').replace(/\[(BLOCKER|IMPORTANT|NIT)\]\s*/g, '');
   const line = n?.line || (/^[\s\S]*?[.;](?=\s|$)/.exec(own) || [own])[0];
   const head = `<div class="xp-main">
-      <div class="meta nowrap">${pill(stCls, verdict.replace('_', ' '))}<span class="tag mono">#${rv.id}</span>${rv.kind === 'design' ? tag('design', 'viol') : ''}<span class="tag mono">R${rv.round}</span>
+      <div class="meta nowrap">${stPill('review', verdict)}<span class="tag mono" data-copy="review #${rv.id}">#${rv.id}</span>${rv.kind === 'design' ? tag('design', 'viol') : ''}<span class="tag mono">R${rv.round}</span>
         <span class="spacer"></span><span style="flex:none">${ago(rv.updated_at)}</span></div>
-      <div class="meta nowrap" style="font-size:15px;color:var(--tx)">${pn(rv.author_peer)}<span class="t3">reviewed by</span>${pn(rv.reviewer_peer)}
+      <div class="meta nowrap" style="font-size:15px;color:var(--tx)">${pn(rv.author_peer)}<span class="t3" style="white-space:nowrap;flex:none">reviewed by</span>${pn(rv.reviewer_peer)}
         ${rv.blockers_count ? tag(rv.blockers_count + ' blocker' + (rv.blockers_count > 1 ? 's' : ''), 'p0') : ''}${rv.important_count ? tag(rv.important_count + ' important', 'p1') : ''}${rv.nits_count ? tag(rv.nits_count + ' nit' + (rv.nits_count > 1 ? 's' : '')) : ''}</div>
-      ${line ? `<div class="t2 clamp2">${esc(line)}${n?.next ? ' <b>Next:</b> ' + esc(n.next) : ''} ${n ? aiMark(n) : ''}</div>` : ''}
+      ${line ? `<div class="t2 clamp2">${fmtRefs(line, C1)}${n?.next ? ' <b>Next:</b> ' + fmtRefs(n.next, C1) : ''} ${n ? aiMark(n) : ''}</div>` : ''}
     </div>`;
   const raw = `${rv.summary ? fmtRaw(rv.summary) : '<div class="t3">No reviewer note.</div>'}`;
   const body = `${smDetail('review:' + rv.id, n ? Object.assign({}, n, { next: '' }) : null, raw, 'Reviewer\'s own text')}
-    <dl class="kvs">${rv.branch ? `<dt>Branch</dt><dd class="mono" style="font-size:13px">${esc(rv.branch)}</dd>` : ''}
+    <dl class="kvs">${rv.branch ? `<dt>Branch</dt><dd>${chip('branch', rv.branch + (ownBranch && rv.head_sha ? '@' + rv.head_sha : ''), { copy: ownBranch })}</dd>` : ''}
+      ${rounds.length ? `<dt>Other rounds</dt><dd class="meta">${chips('review', rounds.sort((a, b) => a.round - b.round || a.id - b.id).map(r => r.id), { kind: false })}</dd>` : ''}
       <dt>Findings</dt><dd>${rv.blockers_count} blockers · ${rv.important_count} important · ${rv.nits_count} nits</dd>
       <dt>Tier</dt><dd>${esc(rv.actual_tier || rv.requested_tier || 'standard')}</dd>
       ${rv.waived_by ? `<dt>Waived by</dt><dd>${esc(rv.waived_by)}: ${esc(rv.waive_reason || '')}</dd>` : ''}</dl>
-    <div class="meta">${rv.merge_id ? tag('merge #' + rv.merge_id, 'mono') : ''}${rv.item_id ? `<span class="tag mono" role="button" tabindex="0" data-act="item" data-id="${rv.item_id}">item #${rv.item_id}</span>` : ''}
+    <div class="meta">${rv.merge_id ? chip('merge', rv.merge_id) : ''}${rv.item_id ? chip('item', rv.item_id) : ''}
       ${art ? `<button class="btn sm" data-act="artifact" data-path="${esc(art)}">Read the report</button>` : ''}</div>`;
   return xp('review:' + rv.id, head, body);
 }
@@ -1866,10 +2091,10 @@ function renderWork() {
         { key: 'done', title: 'Done', items: list.filter(i => i.status === 'done' || i.status === 'cancelled') }];
     }
     put('kanbanBoard', groups.map(g => grp(`grp:${UI.itemGroup}:${g.key}`, g.title, g.items.length,
-      g.items.sort(sortFn).slice(0, 40).map(i => itemRow(i)).join('') || '<div class="empty">None</div>')).join(''));
+      withPinned(g.items.sort(sortFn), 40, PIN.item).map(i => itemRow(i)).join('') || '<div class="empty">None</div>')).join(''));
   } else if (seg === 'merges') {
     const cl = SNAP.budget?.cluster || {};
-    const merges = (SNAP.merges || []).slice(0, 30);
+    const merges = withPinned(SNAP.merges || [], 30, PIN.merge);
     const pend = pendingMerges();
     const risk = cl.rebase_risk || 'low';
     put('mergesBox', `<div class="card-h"><div class="card-t">Merge queue</div><span class="spacer"></span>${pill(risk === 'high' ? 'crit' : risk === 'elevated' ? 'warn' : 'good', 'rebase risk ' + risk)}</div>
@@ -1886,7 +2111,8 @@ function renderWork() {
   } else if (seg === 'artifacts') {
     put('artifactList', (SNAP.artifacts || []).map(a => `<div class="xp-h" role="button" tabindex="0" data-act="artifact" data-path="${esc(a.rel_path)}">
       <div class="xp-main"><div class="meta nowrap">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}<span class="spacer"></span><span class="num">${fmtTok(a.size_bytes)}B · ${ago(a.created_at)}</span></div>
-      <div class="t1 clamp2" style="font-size:15px">${esc(a.description || a.rel_path)}</div><div class="t3 mono clamp1">${esc(a.rel_path)}</div></div>${CHEV}</div>`).join('') || '<div class="empty">No artifacts recorded yet.</div>');
+      <div class="t1 clamp2" style="font-size:15px">${fmtRefs(a.description || a.rel_path, C1)}</div><div class="t3 mono clamp1" data-copy="${esc(a.rel_path)}">${esc(a.rel_path)}</div>
+      ${a.item_id ? `<div class="meta">${chip('item', a.item_id)}</div>` : ''}</div>${CHEV}</div>`).join('') || '<div class="empty">No artifacts recorded yet.</div>');
   }
 }
 function ms2(iso) { return ms(iso) || 0; }
@@ -1910,28 +2136,56 @@ function leaseRow(r) {
   const g = gpuForResource(r.name);
   const hold = (h) => { const id = ownerPeer(h.owner); return `${id ? pn(id) : `<b>${esc(h.owner)}</b>`} <span>${fmtDuration(h.granted_at)} in${h.release_by_epoch ? ` · ${fmtUntil(new Date(h.release_by_epoch * 1000).toISOString())} left` : ''}</span>`; };
   const head = `<div class="xp-main">
-      <div class="meta nowrap"><b class="t1 mono" style="font-size:15.5px">${esc(r.name)}</b>${pill(r.held_slots >= r.capacity ? 'info' : r.held_slots > 0 ? 'info' : 'good', r.held_slots > 0 ? `${r.held_slots}/${r.capacity} held` : 'free')}
+      <div class="meta nowrap"><b class="t1 mono" style="font-size:15.5px">${esc(r.name)}</b>${pill(r.held_slots > 0 ? 'info' : '', r.held_slots > 0 ? `${r.held_slots}/${r.capacity} held` : 'free')}
         ${queued.length ? tag(`${queued.length} waiting`, 'p1') : ''}<span class="spacer"></span>${g ? `<span class="num">${Math.round(g.util_pct || 0)}% GPU</span>` : ''}</div>
-      ${holders.length ? `<div class="meta" style="font-size:14.5px;color:var(--tx2)">${hold(holders[0])}${holders.length > 1 ? ` <span>+${holders.length - 1} more</span>` : ''}</div>` : `<div class="t3 clamp1">${esc(r.description || '')}</div>`}
+      ${holders.length ? `<div class="meta" style="font-size:14.5px;color:var(--tx2)">${hold(holders[0])}${holders.length > 1 ? ` <span>+${holders.length - 1} more</span>` : ''}</div>${holderHtml(holders[0], [r.name], true)}` : `<div class="t3 clamp1">${esc(r.description || '')}</div>`}
     </div>`;
+  const cmd = (h) => h.command ? `<div class="t3 mono" style="font-size:12px;max-height:56px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere" data-copy="${esc(h.command)}">${esc(h.command)}</div>` : '';
   const body = `<div class="t2">${esc(r.description || '')}</div>
-    ${holders.map(h => `<div><div class="meta" style="font-size:14.5px;color:var(--tx2)">Held by ${hold(h)}${h.exclusive ? tag('exclusive', 'p1') : ''}${h.is_gate ? tag('gate') : ''}</div><div class="raw mono" style="font-size:12.5px;max-height:120px">${esc(h.command || '')}</div></div>`).join('')}
+    ${holders.map(h => `<div style="display:flex;flex-direction:column;gap:6px"><div class="meta" style="font-size:14.5px;color:var(--tx2)">Held by ${hold(h)}${h.exclusive ? tag('exclusive', 'p1') : ''}${h.is_gate ? tag('gate') : ''}</div>${holderHtml(h, [r.name])}${cmd(h)}</div>`).join('')}
     ${queued.length ? `<div class="t3" style="font-weight:700;text-transform:uppercase;letter-spacing:.05em">Waiting</div>` + queued.map((q, i) => { const id = ownerPeer(q.owner);
-      return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span class="mono">${i + 1}.</span>${id ? pn(id) : `<b>${esc(q.owner)}</b>`}<span>waited ${fmtDuration(q.created_at)}</span>${q.max_run_secs ? `<span>· runs up to ${fmtSecs(q.max_run_secs)}</span>` : ''}${(q.resources || []).length > 1 ? `<span>· wants ${esc(q.resources.join(' + '))}</span>` : ''}</div>`; }).join('') : ''}`;
+      return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span class="mono">${i + 1}.</span>${id ? pn(id) : `<b>${esc(q.owner)}</b>`}<span>waited ${fmtDuration(q.created_at)}</span>${q.max_run_secs ? `<span>· runs up to ${fmtSecs(q.max_run_secs)}</span>` : ''}${(q.resources || []).length > 1 ? `<span>· wants ${esc(q.resources.join(' + '))}</span>` : ''}</div>${holderHtml(q, q.resources || [r.name])}`; }).join('') : ''}`;
   return `<div id="lease-${esc(r.name)}">${xp('lease:' + r.name, head, body)}</div>`;
 }
 function jobRow(j, noPeer) {
-  const stCls = j.status === 'running' ? 'good' : j.status === 'succeeded' ? 'info' : j.status === 'failed' ? 'crit' : 'warn';
   const n = smNorm(getSummary('job', j.id));
-  let locks = []; try { locks = JSON.parse(j.locks_json || '[]'); } catch {}
+  const locks = jobLocks(j);
   return `<div class="xp-h" role="button" tabindex="0" data-act="job" data-id="${j.id}">
     <div class="xp-main">
-      <div class="meta nowrap">${pill(stCls, j.status + (j.exit_code != null && j.status !== 'succeeded' ? ` (${j.exit_code})` : ''))}<span class="tag mono">#${j.id}</span>${j.host && j.host !== 'local' ? tag('@' + j.host, 'info mono') : ''}${j.peer_id && !noPeer ? pn(j.peer_id) : ''}
+      <div class="meta nowrap">${stPill('job', j.status, j.exit_code != null && j.status !== 'succeeded' ? ` (${j.exit_code})` : '')}<span class="tag mono" data-copy="job #${j.id}">#${j.id}</span>${j.host && j.host !== 'local' ? tag('@' + j.host, 'info mono') : ''}${j.peer_id && !noPeer ? pn(j.peer_id) : ''}
         <span class="spacer"></span><span class="num">${fmtDuration(j.started_at, j.finished_at)}</span></div>
       <div class="t1 clamp1" style="font-size:15.5px">${esc(n?.title || j.name)}</div>
       ${n?.line ? `<div class="t2 clamp2">${esc(n.line)} ${aiMark(n)}</div>` : `<div class="t3 mono clamp1">${esc(n ? j.name : j.command)}</div>`}
-      ${locks.length ? `<div class="meta">${locks.map(l => tag(l, 'mono')).join('')}</div>` : ''}
+      ${locks.length || j.item_id ? `<div class="meta">${j.item_id ? chip('item', j.item_id, { word: false }) : ''}${locks.map(leaseTag).join('')}</div>` : ''}
     </div>${CHEV}</div>`;
+}
+function jobLocks(j) { try { const l = JSON.parse(j.locks_json || '[]'); return Array.isArray(l) ? l : []; } catch { return []; } }
+function leaseTag(name) { return `<span class="tag mono" role="button" tabindex="0" data-act="lease" data-name="${esc(name)}" title="Open this lease">${esc(name)}</span>`; }
+// Who holds a lease (or waits for one). The server says so when it can ("lease.holder"); until then a lease is matched
+// to a job only when that is certain: the job the lease was fenced for, or the one running job of the same coordinator
+// that locks this resource.
+function leaseHolder(h, names) {
+  if (cap('lease.holder') && h.holder && typeof h.holder === 'object') return Object.assign({ kind: 'adhoc', source: 'recorded' }, h.holder);
+  const job = (id) => (SNAP.jobs || []).find(j => String(j.id) === String(id));
+  if (h.fenced_job_id != null) { const j = job(h.fenced_job_id); return { kind: 'job', job_id: h.fenced_job_id, job_name: j?.name || '', item_id: j?.item_id ?? null, peer: j?.peer_id || ownerPeer(h.owner), source: 'recorded' }; }
+  const peer = ownerPeer(h.owner);
+  const c = peer ? (SNAP.jobs || []).filter(j => ['running', 'queued', 'pending'].includes(j.status) && j.peer_id === peer && jobLocks(j).some(l => names.includes(l))) : [];
+  if (c.length === 1) return { kind: 'job', job_id: c[0].id, job_name: c[0].name, item_id: c[0].item_id ?? null, peer, source: 'matched' };
+  return { kind: 'unknown', peer, source: 'none' };
+}
+function holderHtml(h, names, brief) { // the task behind a lease: a job chip with its name, the item, the branch; the command is secondary text elsewhere
+  const hd = leaseHolder(h, names), out = [];
+  if (hd.job_id == null && hd.item_id == null && !hd.task && !hd.branch) hd.kind = 'unknown';   // the server looked and found nothing
+  if (hd.job_id != null) out.push(chip('job', hd.job_id, { name: hd.job_name || '', word: !brief }));
+  if (hd.kind === 'gate') out.push(tag('gate', 'p1'));
+  if (hd.kind === 'adhoc' && hd.job_id == null) out.push(tag('ad hoc'));
+  if (hd.item_id != null) out.push(chip('item', hd.item_id, { word: !brief }));
+  if (hd.branch && !brief) out.push(chip('branch', hd.branch + (hd.sha ? '@' + hd.sha : '')));
+  if (hd.task && (!brief || hd.job_id == null)) out.push(`<span class="clamp1" style="min-width:0;color:var(--tx2)">${esc(hd.task)}</span>`);
+  if (hd.kind === 'unknown') return `<div class="meta"><span>holder unknown${h.pid ? ' · pid ' + esc(h.pid) : ''}</span></div>`;
+  else if (hd.source === 'matched' && !brief) out.push(`<span title="No holder is recorded for this lease. This is the one running job of ${esc(hd.peer)} that locks it.">matched by its lock</span>`);
+  else if (hd.source === 'cgroup' && !brief) out.push('<span title="Found from the process that holds the lease.">found from its process</span>');
+  return `<div class="meta">${out.join('')}</div>`;
 }
 function renderHw() {
   if (!SNAP) return;
@@ -1945,6 +2199,7 @@ function renderHw() {
     put('gpuTiles', gpus.map(g => {
       const r = resourceForGpu(g);
       const holder = r && r.holders && r.holders.length ? ownerPeer(r.holders[0].owner) : null;
+      const hd = r && r.holders && r.holders.length ? leaseHolder(r.holders[0], [r.name]) : null;
       const util = Math.round(g.util_pct || 0);
       const q = r ? (r.queued || []).length : 0;
       return `<button class="gpu" style="${holder ? `--pc:${pvar(holder)}` : ''}" data-act="lease" data-name="${r ? esc(r.name) : ''}" aria-label="${esc(g.host)} GPU ${g.gpu_index}: ${util}% busy">
@@ -1952,6 +2207,7 @@ function renderHw() {
         ${sparkline((by[gpuKey(g)] || []).map(x => x.util_pct), 'var(--tx3)')}
         <div class="t3 num">${Math.round((g.mem_used_mb || 0) / 1024)}/${Math.round((g.mem_total_mb || 0) / 1024)} GB · ${Math.round(g.temp_c || 0)}° · ${Math.round(g.power_w || 0)} W</div>
         <div class="meta nowrap">${holder ? `<span class="pn" style="--pc:${pvar(holder)}"><i></i>${esc(holder)}</span>` : `<span>${r ? 'no lease' : esc(shortGpu(g.name))}</span>`}${q ? tag('+' + q + ' waiting', 'p1') : ''}</div>
+        ${hd && (hd.job_id != null || hd.task) ? `<div class="t3 clamp1" style="text-align:left">${hd.job_id != null ? `job #${esc(hd.job_id)} ${esc(hd.job_name || '')}` : esc(hd.task)}</div>` : ''}
       </button>`;
     }).join('') || '<div class="empty">No GPU telemetry yet.</div>');
     if (UI.tab === 'hw') drawGpuChart();
@@ -1987,17 +2243,17 @@ function renderHw() {
 // worked out here from what is known: how much of the week's allowance is gone and how far into the week we are.
 function accountRate(a) {
   const w = a.weekly_remaining_pct, resets = ms(a.weekly_resets_at);
-  const r = { hours: a.est_hours_left || null, perPct: a.empirical_tokens_per_pct || null, pctPerHour: null, derived: false, untilReset: null, outlasts: false };
+  const r = { hours: a.est_hours_left != null ? a.est_hours_left : null, perPct: a.empirical_tokens_per_pct || null, pctPerHour: null, derived: false, untilReset: null, outlasts: false };
   if (resets != null) r.untilReset = Math.max(0, (resets - Date.now()) / 3600e3);
   if (w != null && r.untilReset != null) {
     const elapsed = 168 - r.untilReset, used = 100 - w;      // hours into the 7-day window, and percent used in it
     if (elapsed >= 1 && used >= 0) {
       r.pctPerHour = used / elapsed;
-      if (!r.hours && r.pctPerHour > 0) { r.hours = w / r.pctPerHour; r.derived = true; }
-      if (!r.hours && r.pctPerHour === 0) { r.hours = Infinity; r.derived = true; }
+      if (r.hours == null && r.pctPerHour > 0) { r.hours = w / r.pctPerHour; r.derived = true; }
+      if (r.hours == null && r.pctPerHour === 0) { r.hours = Infinity; r.derived = true; }
     }
   }
-  if (r.hours != null && r.untilReset != null) r.outlasts = r.hours > r.untilReset;
+  if (r.hours != null && r.untilReset != null && r.untilReset > 0) r.outlasts = r.hours > r.untilReset;   // a reset time already in the past says nothing
   return r;
 }
 function hoursLeftText(r) { // short form for the compact row
@@ -2138,11 +2394,13 @@ function sec(key, title, count, inner) { // collapsible section inside the coord
 function leaseLine(h, waiting) {
   if (waiting) return `<div class="xp-h" role="button" tabindex="0" data-act="lease" data-name="${esc(h.names[0])}"><div class="xp-main">
       <div class="meta nowrap">${pill('warn', 'waiting')}<b class="mono" style="color:var(--tx)">${esc(h.names.join(' + '))}</b><span class="spacer"></span><span class="num">${fmtDuration(h.created_at)}</span></div>
+      ${holderHtml(h, h.names, true)}
       <div class="t3">Queued ${agoWords(h.created_at)}${h.max_run_secs ? ` · will run up to ${fmtSecs(h.max_run_secs)}` : ''}</div></div>${CHEV}</div>`;
   const left = h.release_by_epoch ? fmtUntil(new Date(h.release_by_epoch * 1000).toISOString()) : null;
   return `<div class="xp-h" role="button" tabindex="0" data-act="lease" data-name="${esc(h.names[0])}"><div class="xp-main">
       <div class="meta nowrap">${pill('info', 'holding')}<b class="mono clamp1" style="color:var(--tx);min-width:0">${esc(h.names.join(' + '))}</b><span class="spacer"></span><span class="num">${fmtDuration(h.granted_at)}${left ? ` · ${left} left` : ''}</span></div>
-      <div class="t3 mono clamp1">${esc(h.command || '')}</div></div>${CHEV}</div>`;
+      ${holderHtml(h, h.names, true)}
+      <div class="t3 mono clamp1" style="font-size:12px">${esc(h.command || '')}</div></div>${CHEV}</div>`;
 }
 function paneTail(id, lines) {
   const s = PANES[id];
@@ -2163,7 +2421,7 @@ function renderPeer() {
   const unread = SNAP.operator_chat?.threads?.[id]?.unread || 0;
   let h = `<section class="card hero" style="--pc:${col}">
     <div class="hero-top"><h3><i></i>${esc(id.toUpperCase())}</h3>${statusPill(p)}${p.role === 'master' ? tag('master', 'info') : ''}<span class="spacer"></span><span class="t3">heartbeat ${agoWords(p.last_heartbeat_at)}</span></div>
-    <div class="t2" style="font-size:15.5px">${a.title ? `<b style="color:var(--tx)">${esc(a.title)}.</b> ` : ''}${esc(a.text)} ${a.sm ? aiTag(a.sm) : ''}</div>
+    <div class="t2" style="font-size:15.5px">${a.title ? `<b style="color:var(--tx)">${esc(a.title)}.</b> ` : ''}${a.html || fmtRefs(a.text)} ${a.sm ? aiTag(a.sm) : ''}</div>
     <div class="meta nowrap"><span class="clamp1" style="min-width:0">${esc(p.model)}${b && b.accounts && b.accounts.length > 1 ? ' · ' + esc(b.active_account_id) : ''}</span><span style="flex:1;min-width:40px">${meter(rem, quotaColor(rem, col), act.ideal_weekly_remaining_pct, true)}</span><b class="num" style="color:var(--tx);flex:none">${pct(rem)} left</b></div>
     <div class="acts"><button class="btn primary" data-act="chat" data-id="${esc(id)}"><svg class="ic"><use href="#i-mail"/></svg>Message${unread ? ` (${unread})` : ''}</button>
       <button class="btn" data-act="peer-console" data-id="${esc(id)}">Console</button></div>
@@ -2237,11 +2495,11 @@ function renderPeer() {
 // ---------- Session reader (pages of normalized events from the server; falls back to the pane tail) ----------
 const SESS = {};   // peer -> { events (oldest first), nextBefore, nextAfter, hasMore, loading, error, es, q, focusId }
 function mdLite(src) {
-  const repo = SNAP?.github_repo;
-  const decorate = (raw) => esc(raw)
-      .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
-      .replace(/(^|[\s(])#(\d{4,6})\b/g, (m, pre, n) => repo ? `${pre}<a href="https://github.com/${esc(repo)}/issues/${n}" target="_blank" rel="noopener">#${n}</a>` : m)
-      .replace(/(^|[\s(])((?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}:\d+(?:-\d+)?)/g, (m, pre, f) => `${pre}<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="${f}" title="Copy path">${f}</span>`);
+  const decorate = (raw) => { // same references as everywhere else, plus bold
+    const held = [];
+    return fmtDecor(raw, (html) => { held.push(html); return `\u0001${held.length - 1}\u0001`; })
+      .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>').replace(/\u0001(\d+)\u0001/g, (m, k) => held[Number(k)] ?? '');
+  };
   const inline = (t) => String(t).split(/(`[^`\n]+`)/g).map((part, i) => (i % 2 ? `<code>${esc(part.slice(1, -1))}</code>` : linkify(part, decorate))).join('');
   return String(src || '').replace(/\s+$/, '').split(/```/).map((blk, i) => {
     if (i % 2) return `<pre class="md-code">${esc(blk.replace(/^[a-zA-Z0-9_+-]*\n/, '').replace(/\n$/, ''))}</pre>`;
@@ -2591,8 +2849,8 @@ function renderChat(toEnd) {
     const sep = day !== lastDay ? `<div class="ev-notice">${esc(lastDay = day)}</div>` : '';
     if (r.a) {
       const a = r.a;
-      return sep + `<div class="bub ask-b" role="button" tabindex="0" data-act="ask" data-id="${a.id}"><div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">Decision #${a.id} · ${esc(a.status)}</div>
-        <div class="t1" style="font-size:15.5px">${esc(a.subject)}</div>${a.answer ? `<div class="t2">→ ${esc(a.answer)}</div>` : (a.status === 'open' ? '<div class="t2" style="color:var(--accent)">Tap to answer ›</div>' : '')}<div class="bub-m">${clock(a.created_at)}</div></div>`;
+      return sep + `<div class="bub ask-b" role="button" tabindex="0" data-act="ask" data-id="${a.id}"><div class="meta"><span class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">Decision</span>${chip('ask', a.id)}</div>
+        <div class="t1" style="font-size:15.5px">${fmtRefs(a.subject, C1)}</div>${a.answer ? `<div class="t2">→ ${fmtRefs(a.answer, C1)}</div>` : (a.status === 'open' ? '<div class="t2" style="color:var(--accent)">Tap to answer ›</div>' : '')}<div class="bub-m">${clock(a.created_at)}</div></div>`;
     }
     const m = r.m, me = m.from === 'operator';
     const state = me ? (m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent') : '';
@@ -2600,12 +2858,13 @@ function renderChat(toEnd) {
     const showSubj = m.subject && m.body && !m.body.startsWith(m.subject.slice(0, 40)) && !/^re:/i.test(m.subject);
     return sep + `<div class="bub ${me ? 'me' : 'them'}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
       ${!me ? `<div class="bub-w">${esc(m.from)}${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}</div>` : (m.to === 'all' && peer !== 'all' ? '<div class="bub-w">to everyone</div>' : '')}
-      ${showSubj ? `<div style="font-weight:700">${esc(m.subject)}</div>` : ''}<div class="bub-t">${linkify(body)}</div>
+      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}<div class="bub-t">${fmtRefs(body)}</div>
+      ${m.item_id ? `<div class="meta">${chip('item', m.item_id)}</div>` : ''}
       <div class="bub-m">${clock(m.created_at)}${state ? ' · ' + state : ''}</div></div>`;
   }).join('');
   const awaiting = threads[peer]?.awaiting_reply;
   const pe = peerOf(peer);
-  const top = (th.summary && th.summary.summary ? `<div class="card" style="padding:10px 12px"><div class="ai">${esc(th.summary.summary)} ${aiTag(th.summary)}</div></div>` : '') +
+  const top = (th.summary && th.summary.summary ? `<div class="card" style="padding:10px 12px"><div class="ai">${fmtRefs(th.summary.summary)} ${aiTag(th.summary)}</div></div>` : '') +
     (th.partial ? `<div class="banner" style="border-radius:12px;border:1px solid var(--line);font-weight:500">Two-way chat arrives with the next server update. This shows the recent messages between you and ${esc(peer === 'all' ? 'everyone' : peer)} that the page has, and your message still goes out now as operator mail with a nudge.</div>` : '');
   const cb = $('chatBody'), wasAtEnd = endGap(cb) < 60, wasTop = cb.scrollTop;
   const changed = put('chatBody', top + (html || `<div class="empty" style="text-align:center">No messages with ${esc(peer === 'all' ? 'everyone' : peer)} yet.</div>`) +
@@ -2708,22 +2967,51 @@ function smDetail(key, n, rawHtml, rawLabel) { // levels 2 and 3, for the body o
     <div class="t3">${aiMark(n)} ${esc(n.model)}${n.source ? ' · from ' + esc(n.source) : ''}</div>
     ${rawHtml ? rawBox(key, rawLabel || 'Original text', rawHtml, false) : ''}`;
 }
-// Plain text with the things worth tapping: links, file:line, artifact paths, finding tags, `code`.
-// `hold` lets a caller lift each generated element out of the text (mdEmph does, so emphasis never rewrites an attribute).
-function fmtDecor(raw, hold = (html) => html) {
-  return esc(raw)
-    .replace(/`([^`\n]+)`/g, (m, c) => hold(/^\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]$/.test(c) ? findingChip(c.slice(1, -1)) : `<code>${c}</code>`))
-    .replace(/\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]/g, (m, k) => hold(findingChip(k)))
-    .replace(/(^|[\s(])((?:\/[\w.@+-]+)+\/work\/(data\/[\w.@+\/-]+\.[a-z0-9]{1,6}))(?![\w\/])/g, (m, pre, full, rel) => pre + hold(`<span class="fileref" role="button" tabindex="0" data-act="artifact" data-path="${rel}" title="Open">${rel.split('/').pop()}</span>`))
-    .replace(/(^|[\s(])((?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}:\d+(?:[-,]\d+)*)/g, (m, pre, f) => pre + hold(`<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="${f}" title="Copy path">${f}</span>`))
-    .replace(/(^|[\s(])#(\d{4,6})\b/g, (m, pre, n) => SNAP?.github_repo ? pre + hold(`<a href="https://github.com/${esc(SNAP.github_repo)}/issues/${n}" target="_blank" rel="noopener noreferrer">#${n}</a>`) : m);
+// Plain text with the things worth tapping. Every generated element is lifted out of the string while the rest is
+// processed (so no later pattern can match inside an attribute) and put back at the end. `hold` lets a caller keep them
+// out for longer (the markdown renderer does, until emphasis is done).
+// A reference becomes a chip only when its type is written: "review #38", "merge #10", "item #33", "ask #15", "job #238",
+// "mail #422", and what follows in a list ("jobs #94/#95"). A bare "#12" is an item only in text that belongs to an
+// item (ctx.item). ctx.compact draws the state as an icon only, for one-line previews.
+function fmtDecor(raw, hold, ctx = {}) {
+  const held = hold ? null : [];
+  const h = hold || ((html) => { held.push(html); return `\u0002${held.length - 1}\u0002`; });
+  const inl = { inline: true, word: !ctx.compact }, inlB = { inline: true, word: false };   // a branch name is long enough: its state is the icon
+  const code = (c) => { // `code` that is exactly a finding tag, an artifact, or a branch is that thing
+    if (/^\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]$/.test(c)) return findingChip(c.slice(1, -1));
+    const art = /^(?:(?:\/[\w.@+-]+)+\/work\/)?(data\/20\d\d\/[\w.@+\/-]+\.[a-z0-9]{1,6})$/.exec(c);
+    if (art) return chip('artifact', art[1], inl);
+    const known = /^[\w.@+-]+\.[a-z0-9]{1,6}$/.test(c) ? (SNAP?.artifacts || []).find(a => a.rel_path.split('/').pop() === c) : null;
+    if (known) return chip('artifact', known.rel_path, inl);
+    const br = /^(work\/([a-z0-9_-]+)\/[\w.\/-]*[\w-])(?:@([0-9a-f]{7,40}))?$/.exec(c);
+    if (br && peerOf(br[2])) return chip('branch', br[1] + (br[3] ? '@' + br[3] : ''), inlB);
+    return `<code>${c}</code>`;
+  };
+  const gh = (n, text) => SNAP?.github_repo ? h(`<a href="https://github.com/${esc(SNAP.github_repo)}/issues/${n}" target="_blank" rel="noopener noreferrer">${text}</a>`) : text;
+  let t = esc(raw)
+    .replace(/`([^`\n]+)`/g, (m, c) => h(code(c)))
+    .replace(/\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]/g, (m, k) => h(findingChip(k)))
+    .replace(/(^|[\s(])((?:\/[\w.@+-]+)+\/work\/(data\/[\w.@+\/-]+\.[a-z0-9]{1,6}))(?![\w\/])/g, (m, pre, full, rel) => pre + h(chip('artifact', rel, inl)))
+    .replace(/(^|[\s(])(data\/20\d\d\/[\w.@+\/-]+\.[a-z0-9]{1,6})(?![\w\/])/g, (m, pre, rel) => pre + h(chip('artifact', rel, inl)))
+    .replace(/(^|[\s(])((?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}:\d+(?:[-,]\d+)*)/g, (m, pre, f) => pre + h(`<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="${f}" title="Copy path">${f}</span>`))
+    .replace(/(^|[\s(\[]|&#39;|&quot;)(work\/([a-z0-9_-]+)\/[\w.\/-]*[\w-])(?:@([0-9a-f]{7,40})\b)?/g, (m, pre, br, peer, sha) => peerOf(peer) ? pre + h(chip('branch', br + (sha ? '@' + sha : ''), inlB)) : m)
+    .replace(/\b(?:GH|GitHub|PR|issue|pull request)(?:\s*:\s*|\s+)#(\d{1,6})\b/gi, (m, n) => gh(n, m))
+    .replace(/\bgh:#(\d{1,6})\b/g, (m, n) => gh(n, m))
+    .replace(/\b(item|review|merge|ask|job|mail)s?\s+#(\d{1,6})((?:(?:\s*(?:[\/,+]|&amp;)\s*|\s+and\s+)#\d{1,6})*)(?![\w-])/gi, (m, ty, n, rest) => {
+      ty = ty.toLowerCase();
+      return h(chip(ty, n, inl)) + rest.replace(/#(\d{1,6})/g, (mm, k) => h(chip(ty, k, inl)));
+    })
+    .replace(/(^|[\s(])#(\d{4,6})\b/g, (m, pre, n) => pre + gh(n, '#' + n));
+  if (ctx.item) t = t.replace(/(^|[\s(,\/])#(\d{1,3})\b/g, (m, pre, n) => (SNAP?.items || []).some(x => String(x.id) === n) ? pre + h(chip('item', n, inl)) : m);
+  return held ? t.replace(/\u0002(\d+)\u0002/g, (m, k) => held[Number(k)] ?? '') : t;
 }
 function findingChip(kind) {
   const cls = kind === 'BLOCKER' || kind === 'MAJOR' ? 'p0' : kind === 'IMPORTANT' ? 'p1' : '';
   return `<span class="tag ${cls}" style="height:20px;font-size:11.5px">${kind.toLowerCase()}</span>`;
 }
-function fmtRefs(text) { return linkify(text, fmtDecor); }
-function fmtRaw(text) { return `<div class="rawtext">${fmtRefs(text)}</div>`; }   // proportional, wraps, keeps line breaks
+function fmtRefs(text, ctx) { return linkify(text, (t) => fmtDecor(t, null, ctx)); }
+const C1 = { compact: true }, CI = { item: true }, CI1 = { item: true, compact: true };
+function fmtRaw(text, ctx) { return `<div class="rawtext">${fmtRefs(text, ctx)}</div>`; }   // proportional, wraps, keeps line breaks
 
 // ---------- A small, safe markdown renderer ----------
 // Documents are untrusted text. Everything is escaped; there is no raw HTML passthrough; links are http(s) or
@@ -2949,6 +3237,7 @@ function renderDoc(reset) {
   pre.textContent = d.text;                                  // always holds the exact text; shown in Raw
   pre.classList.toggle('nowrap', !d.wrap);
   if (d.loading) { view.hidden = false; pre.hidden = true; view.innerHTML = '<div class="empty">Loading…</div>'; return; }
+  if (d.html != null && d.mode !== 'raw') { view.hidden = false; pre.hidden = true; view.innerHTML = `<div class="cols">${d.html}</div>`; if (reset) pre.parentElement.scrollTop = 0; return; }
   if (raw) {
     view.hidden = true; pre.hidden = false;
     if (d.kind === 'log' && d.text.includes('\x1b[')) pre.innerHTML = ansiToHtml(d.text);
@@ -2988,7 +3277,7 @@ async function openArtifact(path) {
     return;
   }
   const a = (SNAP?.artifacts || []).find(x => x.rel_path === relPath || 'data/' + x.rel_path === relPath);
-  const meta = `<div class="t3 mono" style="overflow-wrap:anywhere">${esc(relPath)}</div>${a ? `<div class="meta">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}<span>${fmtTok(a.size_bytes)}B · ${agoWords(a.created_at)}</span></div>` : ''}`;
+  const meta = `<div class="t3 mono" style="overflow-wrap:anywhere" data-copy="${esc(relPath)}">${esc(relPath)}</div>${a ? `<div class="meta">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}${a.item_id ? chip('item', a.item_id) : ''}<span>${fmtTok(a.size_bytes)}B · ${agoWords(a.created_at)}</span></div>` : ''}`;
   const kind = docKind(relPath, '');
   openDoc({ title: relPath.split('/').pop(), path: relPath, kind, meta, loading: kind !== 'image', sumState: 'pending' });
   const doc = DOC;
@@ -3007,7 +3296,9 @@ async function openArtifact(path) {
 }
 async function openJobLog(jobId) {
   const j = Object.assign({ id: jobId, name: '' }, (SNAP.jobs || []).find(x => String(x.id) === String(jobId)) || {});
-  const meta = () => `<dl class="kvs"><dt>Status</dt><dd>${esc(j.status || '–')}${j.exit_code != null ? ` (exit ${j.exit_code})` : ''} · ${fmtDuration(j.started_at, j.finished_at)}</dd>
+  const meta = () => `<dl class="kvs"><dt>Status</dt><dd class="meta" style="font-size:14px;color:var(--tx)">${j.status ? stPill('job', j.status) : '–'}${j.exit_code != null ? `<span>exit ${j.exit_code}</span>` : ''}<span>${fmtDuration(j.started_at, j.finished_at)}</span></dd>
+    ${j.item_id ? `<dt>Item</dt><dd>${refLines('item', [{ id: j.item_id }], (x) => { const it = (SNAP.items || []).find(y => y.id === x.id); return it ? (getSummary('item', it.id)?.short_title || it.title) : ''; })}</dd>` : ''}
+    ${jobLocks(j).length ? `<dt>Holds</dt><dd class="meta">${jobLocks(j).map(leaseTag).join('')}</dd>` : ''}
     <dt>Host</dt><dd>${esc(j.host || '–')}${j.peer_id ? ' · ' + pn(j.peer_id) : ''}</dd>
     <dt>Unit</dt><dd class="mono" style="font-size:12.5px">${esc(j.unit_name || '–')}</dd>
     <dt>Command</dt><dd class="mono" style="font-size:12.5px">${esc(j.command || '–')}${j.command_truncated ? '…' : ''}</dd>
@@ -3018,7 +3309,7 @@ async function openJobLog(jobId) {
     const r = await api(`/api/job-log?id=${encodeURIComponent(jobId)}&lines=250`);
     const d = await r.json();
     if (DOC !== doc) return;
-    Object.assign(j, { unit_name: d.unit_name ?? j.unit_name, host: d.host ?? j.host, status: d.status ?? j.status, exit_code: d.exit_code ?? j.exit_code, log_path: d.log_path ?? j.log_path });
+    Object.assign(j, { item_id: d.item_id ?? j.item_id, unit_name: d.unit_name ?? j.unit_name, host: d.host ?? j.host, status: d.status ?? j.status, exit_code: d.exit_code ?? j.exit_code, log_path: d.log_path ?? j.log_path });
     doc.meta = meta(); doc.text = d.content || d.error || '(empty log)';
   } catch (e) { if (DOC !== doc) return; doc.text = String(e); }
   doc.loading = false;
@@ -3062,9 +3353,15 @@ function showItem(id) {
   history.replaceState(null, '', '#work/board');
   UI.itemKind = 'all'; UI.itemGroup = 'status';
   const g = it.status === 'in_progress' ? 'in_progress' : (it.status === 'review' || it.status === 'blocked') ? 'review' : it.status === 'open' ? 'open' : 'done';
-  X.add('grp:status:' + g); X.add('item:' + it.id);
+  X.add('grp:status:' + g); X.add('item:' + it.id); persistOpen();
+  PIN.item = it.id;
   setTab('work', 'board');
-  requestAnimationFrame(() => { const el = $('item-' + it.id); if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' }); });
+  requestAnimationFrame(() => {
+    const el = $('item-' + it.id); if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1800);
+    loadOpenFull();
+  });
 }
 function showLease(name) {
   if (!name) { setTab('hw', 'leases'); return; }
@@ -4350,6 +4647,7 @@ const ACT = {
   'digest-seen'() { markDigestSeen(); },
   'notice-seen'(d) { dismissBudgetNotice(d.id); },
   'notice-open'(d) { openNotice(d.id); },
+  ref(d) { openRef(d.type, d.id); },
   item(d) { showItem(d.id); },
   lease(d) { showLease(d.name); },
   job(d) { openJobLog(d.id); },
@@ -4387,7 +4685,7 @@ const ACT = {
   'push-test'() { sendTestPush(); },
   theme(d) { UI.theme = d.theme; saveUI(); applyTheme(); HTML_CACHE.gpuChartNote = null; requestAnimationFrame(() => { if (UI.tab === 'budget') drawTokenChart(); if (UI.tab === 'hw') drawGpuChart(); }); },
   'undo-pref'(d) { UI.undo = Number(d.undo); saveUI(); applyTheme(); },
-  copy(d) { (navigator.clipboard ? navigator.clipboard.writeText(d.text) : Promise.reject()).then(() => toast(`Copied ${d.text}`), () => toast(d.text)); },
+  copy(d) { copyText(d.text); },
   search() { openSearch(); },
   'search-scope'(d) { SEARCH.peer = d.peer; runSearch(false); },
   'search-more'() { runSearch(true); },
@@ -4429,6 +4727,30 @@ document.addEventListener('keydown', (ev) => {
   else if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey) && t.id === 'composeBody') sendChat();
   else if (ev.key === '/' && !SHEETS.length && !/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) { ev.preventDefault(); openSearch(); }
 });
+// Anything that carries data-copy (every chip, and the id of every row): a long press, a right-click, or "c" while it
+// has the focus copies the id. The tap that ends a long press does not also open the thing.
+(function () {
+  let timer = 0, sx = 0, sy = 0, fired = false;
+  const target = (e) => (e.target instanceof Element ? e.target.closest('[data-copy]') : null);
+  const cancel = () => { clearTimeout(timer); timer = 0; };
+  document.addEventListener('pointerdown', (e) => {
+    cancel(); fired = false;
+    const el = target(e); if (!el || e.button > 0) return;
+    sx = e.clientX; sy = e.clientY;
+    timer = setTimeout(() => { timer = 0; fired = true; copyText(el.dataset.copy); try { if (navigator.vibrate && navigator.userActivation && navigator.userActivation.isActive) navigator.vibrate(8); } catch {} }, 520);
+  }, { passive: true });
+  document.addEventListener('pointermove', (e) => { if (timer && Math.hypot(e.clientX - sx, e.clientY - sy) > 10) cancel(); }, { passive: true });
+  ['pointerup', 'pointercancel', 'scroll'].forEach(ev => document.addEventListener(ev, cancel, { capture: true, passive: true }));
+  document.addEventListener('click', (e) => { if (fired) { fired = false; e.stopPropagation(); e.preventDefault(); } }, true);
+  document.addEventListener('contextmenu', (e) => { const el = target(e); if (!el) return; e.preventDefault(); if (!fired) copyText(el.dataset.copy); });
+  document.addEventListener('keydown', (e) => {
+    if ((e.key !== 'c' && e.key !== 'C') || e.altKey) return;
+    const el = document.activeElement;
+    if (!el || !el.dataset || !el.dataset.copy || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
+    if ((e.ctrlKey || e.metaKey) && String(window.getSelection())) return;   // a real selection copies as usual
+    e.preventDefault(); copyText(el.dataset.copy);
+  });
+})();
 function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(180, ta.scrollHeight + 2) + 'px'; }
 let SEARCH_T = 0;
 document.addEventListener('input', (ev) => {
