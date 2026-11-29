@@ -270,6 +270,7 @@
   .btn:hover { background: var(--surf3); }
   .btn.primary { background: #0369a1; border-color: #0369a1; color: #fff; }
   .btn.primary:hover { background: #075985; }
+  a.btn { text-decoration: none; }
   .btn.sm { min-height: 36px; padding: 0 12px; font-size: 13.5px; border-radius: 10px; }
   .btn.ghost { border-color: transparent; background: transparent; color: var(--accent); }
   .btn.danger { color: var(--crit); }
@@ -1020,8 +1021,9 @@ function refInfo(type, id) {
     if (t) { const ti = refInfo(t[0], t[1]); out.found = true; out.cls = ti.cls; out.word = ti.word; out.peer = ti.peer; out.title = `${t[0]} #${t[1]}: ${ti.title}`; }
     else { const pm = /^work\/([^/]+)\//.exec(br); if (pm && peerOf(pm[1])) out.peer = pm[1]; out.found = true; out.title = 'Nothing in the snapshot is on this branch. Tap to copy its name.'; }
   } else if (type === 'artifact') {
-    const rel = relArtifact(sid) || sid, a = (SNAP?.artifacts || []).find(x => x.rel_path === rel || 'data/' + x.rel_path === rel);
+    const rel = relArtifact(sid) || sid, a = artifactByPath(sid);
     out.copy = rel; out.label = rel.split('/').pop(); out.found = true; out.peer = a?.peer_id || ''; out.title = a?.description || rel;
+    if (isLinkArtifact(a)) { out.label = a.title || rel; out.copy = safeUrl(a.url) || rel; }   // a link is known by its title, and its address is what is worth copying
   }
   return out;
 }
@@ -1153,6 +1155,46 @@ function meter(v, color, mark, thin) {
   return `<div class="meter${thin ? ' thin' : ''}" style="--mc:${color || 'var(--accent)'}"><i style="width:${w}%"></i>${mark != null ? `<u style="left:${Math.max(0, Math.min(100, mark))}%" title="Even pace"></u>` : ''}</div>`;
 }
 function quotaColor(v, base) { return v == null ? 'var(--tx3)' : v <= 10 ? 'var(--crit-solid)' : v <= 20 ? '#d97706' : base; }
+// ---------- Link artifacts (contract 9.3, "artifact.link") ----------
+// An artifact can be a page somewhere else (a claude.ai artifact, a dashboard): path "link:<id>" with a url, a title and a
+// summary its author wrote. It is drawn as a tile with an Open link, never fetched as a file, and never marked as an AI
+// summary. Only http and https addresses become links; anything else is shown as text.
+function isLinkPath(p) { return /^link:/.test(String(p || '')); }
+function isLinkArtifact(a) { return !!a && (isLinkPath(a.path || a.rel_path) || (typeof a.url === 'string' && !!a.url)); }
+function artifactByPath(path) { const rel = relArtifact(path) || String(path || ''); return (SNAP?.artifacts || []).find(x => x.rel_path === rel || x.path === rel || 'data/' + x.rel_path === rel) || null; }
+function safeUrl(u) { try { const x = new URL(String(u || '')); return x.protocol === 'https:' || x.protocol === 'http:' ? x.href : ''; } catch { return ''; } }
+function urlHost(u) { try { return new URL(u).host; } catch { return ''; } }
+function openLink(url, label) { // a real link, so the phone can hand it to the app that owns the address
+  const u = safeUrl(url);
+  return u ? `<a class="btn primary" href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(label || 'Open')}<span style="font-weight:500;opacity:.85">${esc(urlHost(u))} ↗</span></a>` : '';
+}
+function linkTags(a) { const tags = Array.isArray(a.tags) ? a.tags.filter(t => typeof t === 'string' && t.trim()).slice(0, 6) : []; return tags.map(t => `<span class="tagchip" role="button" tabindex="0" data-act="tag" data-q="${esc(t)}" title="Search for ${esc(t)}">${esc(t)}</span>`).join(''); }
+function linkArtifactRow(a) {
+  const path = a.path || a.rel_path, sum = a.author_summary || a.description || '';
+  return `<div class="xp-h" role="button" tabindex="0" data-act="artifact" data-path="${esc(path)}">
+      <div class="xp-main"><div class="meta nowrap">${tag(a.kind)}${tag('link', 'info')}${a.peer_id ? `<span>by</span>${pn(a.peer_id)}` : ''}<span class="spacer"></span><span class="num">${ago(a.created_at)}</span></div>
+      <div class="t1 clamp2">${esc(a.title || sum || path)}</div>
+      ${a.title && sum ? `<div class="t2 clamp2">${fmtRefs(sum, C1)}</div>` : ''}
+      ${linkTags(a) || a.item_id ? `<div class="meta">${a.item_id ? chip('item', a.item_id, { word: false }) : ''}${linkTags(a)}</div>` : ''}
+      <div class="meta">${openLink(a.url, 'Open') || '<span>No address that can be opened.</span>'}</div></div>${CHEV}</div>`;
+}
+function linkArtifactDoc(a, path) { // the sheet for a link: what its author says it is, and the way out
+  const sum = a ? (a.author_summary || a.description || '') : '', bullets = a && Array.isArray(a.bullets) ? a.bullets.filter(b => typeof b === 'string' && b.trim()).slice(0, 8) : [];
+  const u = a ? safeUrl(a.url) : '';
+  const html = !a ? `<div class="card" style="padding:14px"><div class="t2">This link (${esc(path)}) is not in the current snapshot, so its address is not known here.</div></div>` : `
+    <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+      <div class="meta">${tag(a.kind)}${tag('link', 'info')}${a.peer_id ? `<span>by</span>${pn(a.peer_id)}` : ''}<span>${agoWords(a.created_at)}</span></div>
+      ${sum ? `<div class="t2" style="font-size:15.5px;color:var(--tx)">${fmtRefs(sum)}</div>` : ''}
+      ${bullets.length ? `<ul class="sm-b">${bullets.map(b => `<li>${fmtRefs(b)}</li>`).join('')}</ul>` : ''}
+      ${sum || bullets.length ? `<div class="t3">Written by ${esc(a.peer_id || 'its author')}, not by the summarizer.</div>` : ''}
+      ${linkTags(a) || a.item_id ? `<div class="meta">${a.item_id ? chip('item', a.item_id) : ''}${linkTags(a)}</div>` : ''}
+    </div>
+    <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+      ${u ? `<div class="acts">${openLink(u, 'Open')}</div><div class="t3 mono" style="overflow-wrap:anywhere" data-copy="${esc(u)}">${esc(u)}</div>`
+          : `<div class="t2">This artifact has no http or https address, so there is nothing to open.</div>${a.url ? `<div class="t3 mono" style="overflow-wrap:anywhere">${esc(a.url)}</div>` : ''}`}
+    </div>`;
+  return { title: (a && a.title) || 'Link', path: null, kind: 'log', html, text: '', meta: '', linkPath: path };
+}
 function relArtifact(p) { // the artifact endpoint takes paths relative to work/; reviews store absolute report paths
   if (!p) return null;
   const i = p.indexOf('/work/data/');
@@ -2237,7 +2279,7 @@ function renderWork() {
       ${closedCur.length ? `<div style="border-top:1px solid var(--line)">${grpInline('rv-closed', 'Settled', closedCur.length, closedCur.map(reviewRow).join(''))}</div>` : ''}
       ${old.length ? `<div style="border-top:1px solid var(--line)">${grpInline('rv-old', 'Earlier rounds', old.length, old.map(reviewRow).join(''))}</div>` : ''}`);
   } else if (seg === 'artifacts') {
-    put('artifactList', (SNAP.artifacts || []).map(a => `<div class="xp-h" role="button" tabindex="0" data-act="artifact" data-path="${esc(a.rel_path)}">
+    put('artifactList', (SNAP.artifacts || []).map(a => isLinkArtifact(a) ? linkArtifactRow(a) : `<div class="xp-h" role="button" tabindex="0" data-act="artifact" data-path="${esc(a.rel_path)}">
       <div class="xp-main"><div class="meta nowrap">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}<span class="spacer"></span><span class="num">${fmtTok(a.size_bytes)}B · ${ago(a.created_at)}</span></div>
       <div class="t1 clamp2" style="font-size:15px">${fmtRefs(a.description || a.rel_path, C1)}</div><div class="t3 mono clamp1" data-copy="${esc(a.rel_path)}">${esc(a.rel_path)}</div>
       ${a.item_id ? `<div class="meta">${chip('item', a.item_id)}</div>` : ''}</div>${CHEV}</div>`).join('') || '<div class="empty">No artifacts recorded yet.</div>');
@@ -2501,6 +2543,7 @@ function renderAll() {
   if (PEER_OPEN) renderPeer();
   if (CHAT_PEER) renderChat();
   if (SHEETS.includes('statusSheet')) renderStatus();
+  if (DOC && DOC.linkPath && SHEETS.includes('artifactModal')) { const a = artifactByPath(DOC.linkPath), d = linkArtifactDoc(isLinkArtifact(a) ? a : null, DOC.linkPath); if (d.html !== DOC.html) { Object.assign(DOC, d); renderDoc(); } }
   if (DOC && DOC.statusPeer && SHEETS.includes('artifactModal')) { const d = statusDoc(DOC.statusPeer); if (d.html !== DOC.html) { Object.assign(DOC, d); renderDoc(); } }   // the evidence sheet follows the state
 }
 
@@ -3086,6 +3129,7 @@ function smNorm(sm) { // rows in snapshot.summaries and rows from GET /api/summa
 }
 function aiMark(n) { // the one marker that says "this line is an AI summary, the original is a tap away"
   if (!n) return '';
+  if (n.source === 'author' || n.model === 'author') return '<span class="t3">· written by its author</span>';
   return `<span class="ai-tag" title="Summary by ${esc(n.model || 'the summarizer')}">✦ AI · ${ago(n.at)}${n.stale ? ' · updating' : ''}</span>`;
 }
 function tagChips(n) {
@@ -3410,6 +3454,8 @@ async function loadSummary(kind, id) { // GET /api/summary: 200 row, 202 pending
   } catch { return { state: 'none' }; }
 }
 async function openArtifact(path) {
+  const known = artifactByPath(path);
+  if (isLinkPath(path) || isLinkArtifact(known)) { openDoc(linkArtifactDoc(isLinkArtifact(known) ? known : null, path)); return; }   // a link is never fetched as a file
   const relPath = relArtifact(path);
   if (!relPath) { // an absolute path outside work/data: the artifact endpoint will not serve it
     openDoc({ title: String(path || '').split('/').pop() || 'Artifact', meta: `<div class="t3 mono">${esc(path)}</div>`, text: 'This file is outside the artifact store (work/data), so the dashboard cannot show it. The path is above.', kind: 'log' });
