@@ -407,10 +407,29 @@
   .doc .md-hr { border: 0; border-top: 1px solid var(--line2); margin: 16px 0; }
   .doc .md-hr + .md-h2 { border-top: 0; padding-top: 0; margin-top: 0; }
   code.fileref { text-decoration: underline dotted; cursor: pointer; }
-  .doc .md-tablebox { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--line); border-radius: 10px; margin: 0 0 12px; max-width: 100%; }
+  .doc .md-tbl { margin: 0 0 12px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .doc .md-tablebox { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--line); border-radius: 10px; max-width: 100%;
+    /* edge shading that appears only where more table is hidden */
+    background: linear-gradient(to right, var(--bg) 40%, transparent) left / 36px 100% no-repeat local, linear-gradient(to left, var(--bg) 40%, transparent) right / 36px 100% no-repeat local,
+      linear-gradient(to right, var(--accent-line), transparent) left / 12px 100% no-repeat scroll, linear-gradient(to left, var(--accent-line), transparent) right / 12px 100% no-repeat scroll; }
+  .doc .md-tbl-hint, .doc .md-tbl-sw, .doc .md-cards { display: none; }
+  .doc .md-tablebox.ovf + .md-tbl-hint { display: block; }
+  .doc .md-tbl.fit table { width: 100%; }
+  .doc .md-tbl.fit th { white-space: normal; }
+  .doc .md-tbl.fit th, .doc .md-tbl.fit td { max-width: none; }
+  .doc .md-tablebox.stick th:first-child, .doc .md-tablebox.stick td:first-child { position: sticky; left: 0; z-index: 1; background: var(--surf2); box-shadow: 1px 0 0 var(--line); }
+  .doc .md-card { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--surf); min-width: 0; }
+  .doc .md-card-t { font-weight: 700; font-size: 15.5px; line-height: 1.35; margin-bottom: 6px; }
+  .doc .md-card dl { display: grid; grid-template-columns: minmax(84px, 36%) minmax(0, 1fr); gap: 5px 10px; margin: 0; font-size: 14.5px; line-height: 1.4; }
+  .doc .md-card dt { color: var(--tx3); } .doc .md-card dd { margin: 0; min-width: 0; }
+  @media (max-width: 699px) {
+    .doc .md-tbl.cards:not(.as-table) .md-cards { display: flex; flex-direction: column; gap: 8px; }
+    .doc .md-tbl.cards:not(.as-table) .md-tablebox, .doc .md-tbl.cards:not(.as-table) .md-tbl-hint { display: none; }
+    .doc .md-tbl.cards .md-tbl-sw { display: inline-flex; align-self: flex-start; padding: 0; order: -1; }
+  }
   .doc table { border-collapse: collapse; font-size: 14px; line-height: 1.4; width: max-content; min-width: 100%; }
   .doc th, .doc td { padding: 7px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; max-width: min(360px, 64vw); overflow-wrap: anywhere; }
-  .doc th { background: var(--surf2); font-weight: 700; white-space: nowrap; } .doc tr:last-child td { border-bottom: 0; }
+  .doc th { background: var(--mute-bg); font-weight: 700; white-space: nowrap; } .doc tr:last-child td { border-bottom: 0; }
   .md-code.doc { white-space: pre; overflow-x: auto; overflow-wrap: normal; max-height: 60vh; margin: 0 0 12px; -webkit-overflow-scrolling: touch; }
   .t-c { color: #8b9bb4; font-style: italic; } .t-s { color: #a5d6a7; } .t-n { color: #f8b26a; } .t-k { color: #9ecbff; } .t-add { color: #86efac; } .t-del { color: #fda4af; }
   .sheet-pre.nowrap { white-space: pre; overflow-x: auto; overflow-wrap: normal; }
@@ -738,7 +757,7 @@
           </div>
           <button class="btn primary" id="btnPasskeyLogin" data-act="passkey-login" hidden>Unlock with your passkey</button>
           <div class="t2" id="authHow" hidden></div>
-          <button class="btn" id="btnDropToken" data-act="drop-token" hidden>Remove the stored token from this device</button>
+          <button class="btn" id="btnDropToken" data-act="drop-token" hidden>Remove the stored token from this device</button><!-- only for a device that signed in with a synced passkey and still holds a pasted token -->
           <button class="btn danger" id="btnClearToken" data-act="lock" hidden>Lock this device</button>
         </div>
       </section>
@@ -802,7 +821,7 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 function linkify(s, textFn = esc) { // textFn renders the text between links (it receives raw text and must escape it)
-  const parts = String(s ?? '').split(/(https?:\/\/[^\s<>"'`\u0000]+)/g);   // \u0000 delimits held fragments in mdInline
+  const parts = String(s ?? '').split(/(https?:\/\/[^\s<>"'`\u0000\u0001]+)/g);   // \u0000 and \u0001 delimit held fragments in the markdown renderer
   return parts.map((part, idx) => {
     if (idx % 2 === 0) return textFn(part);
     let url = part, trail = '';
@@ -983,6 +1002,7 @@ function applyRoute() {
   else if (a === 'peer' && b) { setTab(UI.tab, null, { keepHash: true }); openPeer(b); }
   else if (a === 'chat') { setTab(UI.tab, null, { keepHash: true }); openChat(b || null); }
   else if (a === 'ask') { setTab('now', null, { keepHash: true }); focusAsk(b); }
+  else if (a === 'settings') { setTab(UI.tab, null, { keepHash: true }); openSettingsAt(b); }
   else setTab(UI.tab);
 }
 function focusAsk(id) {
@@ -1853,6 +1873,17 @@ function renderTab() {
   else if (UI.tab === 'hw') renderHw();
   else if (UI.tab === 'budget') renderBudget();
   if (UI.tab === 'budget' || (UI.tab === 'hw' && UI.seg.hw === 'gpus')) loadSeries();
+  loadOpenFull();
+}
+const FULL_TRIED = new Set();
+function loadOpenFull() { // an open row whose text the slim stream cut: fetch the rest, however the row got opened
+  document.querySelectorAll('.xp.open[data-full]').forEach(box => {
+    const key = box.dataset.full;
+    if (FULL_TRIED.has(key)) return;
+    FULL_TRIED.add(key);
+    const [kind, id] = key.split(':');
+    loadFull(kind, id).then(full => { if (full) { renderTab(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); } });
+  });
 }
 function renderAll() {
   renderChrome();
@@ -2076,6 +2107,7 @@ function renderSession() {
 async function sessFetch(peer, params) {
   const qs = new URLSearchParams(params).toString();
   const r = await api(`/api/session/${encodeURIComponent(peer)}${qs ? '?' + qs : ''}`);
+  if (r.status === 401) throw new Error('This device is locked. Unlock to read the session.');
   if (!r.ok) throw new Error(`session: HTTP ${r.status}`);
   return r.json();
 }
@@ -2116,11 +2148,12 @@ async function sessOlder(peer) {
   renderSession();
   b.scrollTop = prevTop + (b.scrollHeight - prevH);
 }
-function sessStop() { for (const k in SESS) { if (SESS[k].es) { SESS[k].es.close(); SESS[k].es = null; } } }
-function sessTail(peer) { // live tail only while the reader is open, at the head, and the app is in front
+let SESS_RETRY = 0;
+function sessStop() { clearTimeout(SESS_RETRY); SESS_RETRY = 0; for (const k in SESS) { if (SESS[k].es) { SESS[k].es.close(); SESS[k].es = null; } } }
+function sessTail(peer) { // live tail only while the reader is open, at the head, the app is in front, and we are signed in
   sessStop();
   const s = SESS[peer];
-  if (!s || !cap('session') || s.nextAfter || document.hidden || PEER_OPEN !== peer || PEER_MODE !== 'session') return;
+  if (!s || !cap('session') || AUTH.locked || s.nextAfter || document.hidden || PEER_OPEN !== peer || PEER_MODE !== 'session') return;
   const last = s.events[s.events.length - 1];
   const es = s.es = new EventSource(`/api/session/${encodeURIComponent(peer)}/stream${last ? '?after=' + encodeURIComponent(last.id) : ''}`, { withCredentials: false });
   es.addEventListener('session', (m) => {
@@ -2135,7 +2168,20 @@ function sessTail(peer) { // live tail only while the reader is open, at the hea
     renderSession();
     if (atHead) b.scrollTop = b.scrollHeight; else { b.scrollTop = top; const j = $('sessJump'); if (j) j.hidden = false; }
   });
-  es.onerror = () => { es.close(); if (s.es === es) s.es = null; setTimeout(() => { if (PEER_OPEN === peer && PEER_MODE === 'session' && !document.hidden) sessTail(peer); }, 4000); };
+  es.onerror = () => {
+    es.close(); if (s.es === es) s.es = null;
+    clearTimeout(SESS_RETRY);
+    SESS_RETRY = setTimeout(async () => {
+      SESS_RETRY = 0;
+      if (PEER_OPEN !== peer || PEER_MODE !== 'session' || document.hidden || AUTH.locked) return;
+      // An EventSource error has no status. Ask over fetch first: a 401 there mints a session from the token
+      // or locks the page, and either way the stream is not retried blindly.
+      let ok = false;
+      try { ok = (await api(`/api/session/${encodeURIComponent(peer)}?limit=1`)).ok; } catch {}
+      if (ok && !AUTH.locked && PEER_OPEN === peer && PEER_MODE === 'session') sessTail(peer);
+      else if (!AUTH.locked) SESS_RETRY = setTimeout(() => { SESS_RETRY = 0; sessTail(peer); }, 15000);   // offline or server trouble: back off
+    }, 4000);
+  };
 }
 function onPeerScroll() {
   if (!PEER_OPEN || PEER_MODE !== 'session' || !cap('session')) return;
@@ -2185,6 +2231,7 @@ async function runSearch(more) {
     const p = new URLSearchParams({ q, peer: SEARCH.peer, limit: '30' });
     if (more && SEARCH.next) p.set('before', SEARCH.next);
     const r = await api('/api/search?' + p.toString());
+    if (r.status === 401) throw new Error('This device is locked. Unlock to search the sessions.');
     if (!r.ok) throw new Error(`search: HTTP ${r.status}`);
     const d = await r.json();
     if (q !== SEARCH.q.trim()) return;
@@ -2252,7 +2299,9 @@ function markChatRead(peer) {
 }
 function openChat(peer) {
   if (!SNAP) return;
+  const prev = CHAT_PEER;
   CHAT_PEER = (peer && (peer === 'all' || peerOf(peer))) ? peer : (CHAT_PEER || SNAP.master || (SNAP.peers[0] && SNAP.peers[0].id));
+  if (prev && prev !== CHAT_PEER && holdsFocus($('chatBar'))) document.activeElement.blur();   // the draft is saved per peer; the box must redraw
   openSheet('chatSheet', '#chat/' + encodeURIComponent(CHAT_PEER));
   HTML_CACHE.chatBody = null; HTML_CACHE.chatBar = null;
   renderChat(true);
@@ -2389,13 +2438,14 @@ function smDetail(key, n, rawHtml, rawLabel) { // levels 2 and 3, for the body o
     ${rawHtml ? rawBox(key, rawLabel || 'Original text', rawHtml, false) : ''}`;
 }
 // Plain text with the things worth tapping: links, file:line, artifact paths, finding tags, `code`.
-function fmtDecor(raw) {
+// `hold` lets a caller lift each generated element out of the text (mdEmph does, so emphasis never rewrites an attribute).
+function fmtDecor(raw, hold = (html) => html) {
   return esc(raw)
-    .replace(/`([^`\n]+)`/g, (m, c) => /^\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]$/.test(c) ? findingChip(c.slice(1, -1)) : `<code>${c}</code>`)
-    .replace(/\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]/g, (m, k) => findingChip(k))
-    .replace(/(^|[\s(])((?:\/[\w.@+-]+)+\/work\/(data\/[\w.@+\/-]+\.[a-z0-9]{1,6}))(?![\w\/])/g, (m, pre, full, rel) => `${pre}<span class="fileref" role="button" tabindex="0" data-act="artifact" data-path="${rel}" title="Open">${rel.split('/').pop()}</span>`)
-    .replace(/(^|[\s(])((?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}:\d+(?:[-,]\d+)*)/g, (m, pre, f) => `${pre}<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="${f}" title="Copy path">${f}</span>`)
-    .replace(/(^|[\s(])#(\d{4,6})\b/g, (m, pre, n) => SNAP?.github_repo ? `${pre}<a href="https://github.com/${esc(SNAP.github_repo)}/issues/${n}" target="_blank" rel="noopener noreferrer">#${n}</a>` : m);
+    .replace(/`([^`\n]+)`/g, (m, c) => hold(/^\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]$/.test(c) ? findingChip(c.slice(1, -1)) : `<code>${c}</code>`))
+    .replace(/\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]/g, (m, k) => hold(findingChip(k)))
+    .replace(/(^|[\s(])((?:\/[\w.@+-]+)+\/work\/(data\/[\w.@+\/-]+\.[a-z0-9]{1,6}))(?![\w\/])/g, (m, pre, full, rel) => pre + hold(`<span class="fileref" role="button" tabindex="0" data-act="artifact" data-path="${rel}" title="Open">${rel.split('/').pop()}</span>`))
+    .replace(/(^|[\s(])((?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}:\d+(?:[-,]\d+)*)/g, (m, pre, f) => pre + hold(`<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="${f}" title="Copy path">${f}</span>`))
+    .replace(/(^|[\s(])#(\d{4,6})\b/g, (m, pre, n) => SNAP?.github_repo ? pre + hold(`<a href="https://github.com/${esc(SNAP.github_repo)}/issues/${n}" target="_blank" rel="noopener noreferrer">#${n}</a>`) : m);
 }
 function findingChip(kind) {
   const cls = kind === 'BLOCKER' || kind === 'MAJOR' ? 'p0' : kind === 'IMPORTANT' ? 'p1' : '';
@@ -2440,12 +2490,16 @@ function mdArtifactPath(url, base) { // a relative link to another file in the a
   return p.startsWith('data/') && /\.[a-z0-9]{1,6}$/i.test(p) ? p : null;
 }
 function mdEmph(raw) {
-  return fmtDecor(raw)
+  // References (file:line, artifact paths, issue links, chips) are held aside first, so "src/__init__.py:42"
+  // keeps its underscores in both the text and the data attribute.
+  const held = [];
+  const t = fmtDecor(raw, (html) => { held.push(html); return `\u0001${held.length - 1}\u0001`; })
     .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
     .replace(/(^|[^\w_])__([^_\n]+)__(?![\w])/g, '$1<b>$2</b>')
     .replace(/(^|[^\w*\\])\*([^*\s][^*\n]*?)\*(?![\w*])/g, '$1<i>$2</i>')
     .replace(/(^|[^\w_\\])_([^_\s][^_\n]*?)_(?![\w_])/g, '$1<i>$2</i>')
     .replace(/~~([^~\n]+)~~/g, '<s>$1</s>');
+  return t.replace(/\u0001(\d+)\u0001/g, (m, k) => held[Number(k)] ?? '');
 }
 function mdInline(raw, base) {
   // Code spans and [links](…) are lifted out first and put back last, so emphasis can span them
@@ -2543,7 +2597,16 @@ function mdDoc(src, base, depth = 0) {
       const rows = [];
       while (i < lines.length && lines[i].trim() && lines[i].includes('|')) rows.push(mdCells(lines[i++]));
       const al = (k) => align[k] ? ` style="text-align:${align[k]}"` : '';
-      out.push(`<div class="md-tablebox" tabindex="0" role="region" aria-label="Table, scrolls sideways"><table><thead><tr>${head.map((c, k) => `<th${al(k)}>${mdInline(c, base)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${head.map((_, k) => `<td${al(k)}>${mdInline(r[k] ?? '', base)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
+      // A table is one of three shapes. Up to 3 columns: fluid, cells wrap, no sideways scroll. More columns with
+      // short cells (numbers): scrolls sideways with the first column pinned. More columns with long text: on a phone
+      // each row becomes a card of "header: value" pairs, because a scrolled table would make every row as tall as
+      // its longest off-screen cell. The card form can be switched back to the table.
+      const longest = rows.reduce((mx, r) => Math.max(mx, ...r.map(c => c.length)), 0);
+      const firstLen = rows.reduce((mx, r) => Math.max(mx, (r[0] || '').length), head[0].length);
+      const shape = head.length <= 3 ? 'fit' : longest > 48 ? 'wide cards' : 'wide';
+      const table = `<div class="md-tablebox${firstLen <= 26 ? ' stick' : ''}" tabindex="0" role="region" aria-label="Table${shape === 'fit' ? '' : ', scrolls sideways'}"><table><thead><tr>${head.map((c, k) => `<th${al(k)}>${mdInline(c, base)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${head.map((_, k) => `<td${al(k)}>${mdInline(r[k] ?? '', base)}</td>`).join('')}</tr>`).join('')}</tbody></table></div><div class="t3 md-tbl-hint">Scroll sideways for ${head.length} columns →</div>`;
+      const cards = shape !== 'wide cards' ? '' : `<div class="md-cards">${rows.map(r => `<div class="md-card"><div class="md-card-t">${mdInline(r[0] ?? '', base)}</div><dl>${head.slice(1).map((h, k) => (r[k + 1] ?? '').trim() ? `<dt>${mdInline(h, base)}</dt><dd>${mdInline(r[k + 1], base)}</dd>` : '').join('')}</dl></div>`).join('')}</div><button class="btn sm ghost md-tbl-sw" data-act="tbl-mode">Show as a table</button>`;
+      out.push(`<div class="md-tbl ${shape}">${cards}${table}</div>`);
       continue;
     }
     if (/^\s{0,3}>/.test(line)) {
@@ -2618,7 +2681,7 @@ function renderDoc(reset) {
   if (raw) {
     view.hidden = true; pre.hidden = false;
     if (d.kind === 'log' && d.text.includes('\x1b[')) pre.innerHTML = ansiToHtml(d.text);
-    else if (d.kind === 'code') pre.innerHTML = mdTint(d.text, (/\.([a-z0-9]+)$/i.exec(d.path || '') || [])[1] || '');
+    else if (d.kind === 'code') pre.innerHTML = mdTint(d.text, ((/\.([a-z0-9]+)$/i.exec(d.path || '') || [])[1] || '').toLowerCase().replace(/^patch$/, 'diff'));
   } else {
     view.hidden = false; pre.hidden = true;
     if (d.kind === 'md') view.innerHTML = mdDoc(d.text, d.path);
@@ -2633,8 +2696,10 @@ function renderDoc(reset) {
         : `<div class="empty">This is an image. The server does not serve image bytes yet, so it cannot be shown here.</div>`;
     }
   }
+  markTableOverflow();
   if (reset) { const b = pre.parentElement; b.scrollTop = d.tail ? b.scrollHeight : 0; }
 }
+function markTableOverflow() { document.querySelectorAll('#modalView .md-tablebox').forEach(b => b.classList.toggle('ovf', b.scrollWidth > b.clientWidth + 2)); }
 async function loadSummary(kind, id) { // GET /api/summary: 200 row, 202 pending (poll once), 404 none
   if (!cap('summaries.artifact') && !cap('summaries.bullets')) return { state: 'none' };
   const url = `/api/summary?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`;
@@ -2660,10 +2725,10 @@ async function openArtifact(path) {
   if (kind === 'image') { doc.sumState = 'none'; return; }
   try {
     const r = await api('/api/artifact?path=' + encodeURIComponent(relPath));
-    const d = await r.json();
+    const d = await r.json().catch(() => ({}));
     if (DOC !== doc) return;
     doc.loading = false;
-    doc.text = d.content ?? d.error ?? 'Empty';
+    doc.text = r.status === 401 ? 'This device is locked. Unlock to read this.' : (d.content ?? d.error ?? 'Empty');
     if (d.error) doc.kind = 'log'; else doc.kind = docKind(relPath, doc.text);
     if (d.truncated) doc.meta += `<div class="t3">Showing the first 512 KB of ${fmtTok(d.size_bytes)}B.</div>`;
   } catch (e) { if (DOC !== doc) return; doc.loading = false; doc.kind = 'log'; doc.text = String(e); }
@@ -3392,7 +3457,9 @@ function drawGpuChart() {
 let SW_REG = null;
 function getOperatorToken() { try { return localStorage.getItem('peerswarm_op_token') || ''; } catch { return ''; } }
 const AUTH = {
-  legacy: null,        // true: the server has no session endpoint; false: it has; null: not asked yet
+  legacy: null,        // true: POST /api/operator/session answered 404/405 (a server from before sessions); false: it worked or refused the token; null: never tried
+  statusApi: null,     // whether GET /api/operator/session exists (it is optional; its absence says nothing about sessions)
+  lockAll: false,      // even the snapshot was refused: show nothing but the unlock card
   session: false,      // a session cookie is known to be active
   via: null,           // 'token' | 'passkey'
   label: null, passkeyId: null,
@@ -3409,15 +3476,15 @@ function applySessionInfo(d) {
   AUTH.via = se.active ? (se.via || AUTH.via || 'token') : null;
   AUTH.label = se.label || null; AUTH.passkeyId = se.passkey_id || null;
   if (d.passkeys) AUTH.passkeys = { enabled: !!d.passkeys.enabled, origin: d.passkeys.origin || null, rpId: d.passkeys.rp_id || null, any: !!d.passkeys.any_registered };
-  if (AUTH.session) { AUTH.locked = false; AUTH.forbidden = null; }
+  if (AUTH.session) { AUTH.locked = false; AUTH.lockAll = false; AUTH.forbidden = null; }
 }
 // Ask the server whether this browser already has a session (the cookie itself is invisible to script).
 async function loadAuthStatus() {
   try {
     const r = await fetch('/api/operator/session', { credentials: 'same-origin', headers: getOperatorToken() ? { 'X-Operator-Token': getOperatorToken() } : {} });
-    if (r.status === 404 || r.status === 405) { if (AUTH.legacy == null) AUTH.legacy = true; return; }
+    if (r.status === 404 || r.status === 405) { AUTH.statusApi = false; return; }   // optional endpoint: do not conclude anything about sessions
     if (!r.ok) return;
-    AUTH.legacy = false;
+    AUTH.statusApi = true;
     applySessionInfo(await r.json());
   } catch {}
   renderLock();
@@ -3435,10 +3502,10 @@ function ensureSession(force) {
         headers: { 'Content-Type': 'application/json', 'X-Operator-Token': tok, 'X-PeerSwarm-Session': '1' }, body: '{}',
       });
       if (r.status === 404 || r.status === 405) { AUTH.legacy = true; return false; }
+      AUTH.legacy = false;                       // the endpoint exists, whatever it answers next
       if (r.status === 401) { tokenRejected(); return false; }
       if (r.status === 403 || r.status === 409) { await noteForbidden(r); return false; }
       if (!r.ok) return false;
-      AUTH.legacy = false;
       const d = await r.json().catch(() => ({}));
       applySessionInfo({ session: Object.assign({ active: true, via: 'token' }, d.session || {}) });
       return true;
@@ -3454,6 +3521,8 @@ function tokenRejected() {
 }
 async function noteForbidden(res) {
   let d = {}; try { d = await res.json(); } catch {}
+  const aboutOrigin = ['foreign_origin', 'session_header_required', 'insecure_origin'].includes(d.code) || (!d.code && /\b(host|origin)\b/i.test(String(d.error || '')));
+  if (!aboutOrigin) return;   // e.g. an artifact path outside the store: not an address problem
   const where = AUTH.passkeys.origin || 'its HTTPS tailnet address';
   AUTH.forbidden = d.code === 'session_header_required' ? 'The server refused the request (missing session header). Reload the page.'
     : d.code === 'insecure_origin' ? `The server will not start a session over this address. Open the dashboard at ${where}.`
@@ -3464,22 +3533,33 @@ async function noteForbidden(res) {
 async function purgeLocalData() { // nothing readable may stay on a device that is no longer signed in
   if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
 }
-function authRequired() { // a read was refused for lack of a credential, and the stored token (if any) could not fix it
-  if (AUTH.locked) return;
-  AUTH.session = false; AUTH.locked = true;
-  disconnectSse(); sessStop();
-  // If the page was showing data (the session was revoked from elsewhere), drop it all: reload into the locked state.
-  if (SNAP) { purgeLocalData().then(() => location.reload()); return; }
-  purgeLocalData();
+// A read was refused for lack of a credential, and the stored token (if any) could not fix it.
+// `whole` is true when the refused read was the snapshot itself: then nothing may be shown at all.
+let LOCK_TOLD = 0;
+function authRequired(whole) {
+  const hadSession = AUTH.session;
+  AUTH.session = false;
+  sessStop();
+  if (whole) { AUTH.lockAll = true; disconnectSse(); }
+  // Only a device that WAS signed in holds data it may no longer show: wipe it by reloading into the locked state.
+  // A device that never had a session (a server that leaves the snapshot open) just gets the lock card: no reload, no loop.
+  if (SNAP && (hadSession || whole)) { purgeLocalData().then(() => location.reload()); return; }
+  if (!SNAP) purgeLocalData();
+  const first = !AUTH.locked;
+  AUTH.locked = true;
   renderLock();
+  if (SNAP && (first || Date.now() - LOCK_TOLD > 4000)) { // the card may be under an open sheet: say it where the tap happened
+    LOCK_TOLD = Date.now();
+    toast('This device is locked. Unlock to read this.', { error: true, ms: 7000, action: 'Unlock', onAction: () => openSettings() });
+  }
 }
 // Every read goes through here: cookies are sent explicitly, a 401 mints a session from the token and retries once.
 async function api(url, opts) {
   const o = Object.assign({ credentials: 'same-origin' }, opts || {});
   let r = await fetch(url, o);
   if (r.status === 401 && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) r = await fetch(url, o);
-  if (r.status === 401) authRequired();
-  else if (r.status === 403) noteForbidden(r.clone());
+  if (r.status === 401) authRequired(String(url).startsWith('/api/snapshot'));
+  else if (r.status === 403) noteForbidden(r.clone());   // decides for itself whether this 403 is about the origin
   return r;
 }
 function renderLock() {
@@ -3513,7 +3593,7 @@ function bufToB64u(buf) {
 }
 function webauthnOk() { return !!(window.isSecureContext && window.PublicKeyCredential && navigator.credentials && navigator.credentials.create); }
 function passkeyWhyNot() { // null when passkeys can be used from this page
-  if (AUTH.legacy !== false || !AUTH.passkeys.enabled) return 'The server does not offer passkeys.';
+  if (!AUTH.passkeys.enabled) return 'The server does not offer passkeys.';
   if (AUTH.passkeys.origin && AUTH.passkeys.origin !== location.origin) return `Passkeys are tied to ${AUTH.passkeys.origin}. Open the dashboard there to use one.`;
   if (!webauthnOk()) return 'This browser has no passkey support here (it needs HTTPS).';
   return null;
@@ -3593,9 +3673,9 @@ async function passkeyLogin() {
       opts = r.data;
     }
     const cred = await navigator.credentials.get({ publicKey: requestOptions(opts.public_key) });
+    if (!cred) { toast('No passkey was chosen. Nothing changed.', { error: true }); return; }
     const v = await authCall('POST', '/api/auth/passkey/login/verify', { challenge_id: opts.challenge_id, credential: credentialJSON(cred) });
     if (v.status === 200) {
-      AUTH.legacy = false;
       applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}) });
       toast(`Unlocked${AUTH.label ? ' as ' + AUTH.label : ''}.`);
       closeAllSheets();
@@ -3604,7 +3684,7 @@ async function passkeyLogin() {
     else if (v.status === 410) toast('That took too long. Try again.', { error: true });
     else toast('That passkey was not accepted. Try again, or use the token.', { error: true, ms: 7000 });
   } catch (e) { toast(passkeyError(e), { error: true, ms: 7000 }); }
-  finally { PK.busy = false; prefetchLogin(); }
+  finally { PK.busy = false; if (!AUTH.session) prefetchLogin(); }
 }
 async function passkeyRegister() {
   if (PK.busy) return;
@@ -3622,11 +3702,17 @@ async function passkeyRegister() {
       opts = r.data;
     }
     const cred = await navigator.credentials.create({ publicKey: creationOptions(opts.public_key) });
+    if (!cred) { setInboxNotice('No passkey was created. Nothing changed.', true); return; }
     const v = await authCall('POST', '/api/auth/passkey/register/verify', { challenge_id: opts.challenge_id, label, credential: credentialJSON(cred) });
     if (v.status === 201 || v.status === 200) {
       applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}), passkeys: Object.assign({}, { enabled: true, origin: AUTH.passkeys.origin, rp_id: AUTH.passkeys.rpId }, { any_registered: true }) });
       $('passkeyLabel').value = '';
-      setInboxNotice(`Passkey added${v.data.passkey && v.data.passkey.label ? ': ' + v.data.passkey.label : ''}. Next time this device is locked, unlock with it.`, false);
+      // Decided (contract 8.10, 2): once this device has a passkey it no longer keeps the token, the one
+      // long-lived secret a script could read. The session cookie carries on; the passkey gets it back if lost.
+      const hadToken = !!getOperatorToken();
+      try { localStorage.removeItem('peerswarm_op_token'); } catch {}
+      const how = /iPhone|iPad|iPod/.test(navigator.userAgent) ? 'Face ID' : /Macintosh/.test(navigator.userAgent) ? 'Touch ID' : 'The passkey';
+      setInboxNotice(`${how} is set up${hadToken ? '; the token was removed from this device' : ''}.`, false);
     } else if (v.status === 409) setInboxNotice('This device already has a passkey for the dashboard.', true);
     else if (v.status === 410) setInboxNotice('That took too long. Try again.', true);
     else setInboxNotice(v.data.error || 'The server did not accept that passkey.', true);
@@ -3634,13 +3720,13 @@ async function passkeyRegister() {
   finally { PK.busy = false; updateAuthBar(); loadPasskeys(); prefetchRegister(); }
 }
 async function loadPasskeys() {
-  if (AUTH.legacy !== false || !AUTH.passkeys.enabled || !isUnlocked()) { PK.list = null; renderPasskeys(); return; }
+  if (!AUTH.passkeys.enabled || !isUnlocked()) { PK.list = null; renderPasskeys(); return; }
   try { const r = await authCall('GET', '/api/auth/passkeys'); PK.list = r.status === 200 ? r.data : null; } catch { PK.list = null; }
   renderPasskeys();
 }
 function renderPasskeys() {
   const card = $('passkeyCard'); if (!card) return;
-  const show = AUTH.legacy === false && AUTH.passkeys.enabled;
+  const show = AUTH.passkeys.enabled;
   card.hidden = !show;
   if (!show) return;
   const why = passkeyWhyNot();
@@ -3673,7 +3759,7 @@ async function passkeyRemove(id) {
   await loadAuthStatus(); loadPasskeys();
 }
 async function unlocked() { // called after a token is saved or a passkey login succeeds
-  AUTH.locked = false; AUTH.forbidden = null;
+  AUTH.locked = false; AUTH.lockAll = false; AUTH.forbidden = null;
   renderLock(); updateAuthBar();
   HTML_CACHE.lockBar = HTML_CACHE.chatBar = null;
   await refreshSnapshot();
@@ -3713,12 +3799,31 @@ async function saveOperatorToken() {
   setInboxNotice(ok ? 'Unlocked. This device is signed in.' : 'Operator token saved on this device.', false);
   await unlocked();
 }
+// End the server session. The server that ships has POST /api/operator/logout and DELETE /api/operator/session;
+// the contract also names POST /api/auth/logout. Try each until one answers 2xx; 404/405 means "not this one".
+async function serverLogout(all) {
+  const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
+  if (all && getOperatorToken()) headers['X-Operator-Token'] = getOperatorToken();
+  const tries = [['POST', '/api/operator/logout'], ['DELETE', '/api/operator/session'], ['POST', '/api/auth/logout']];
+  for (const [method, path] of tries) {
+    try {
+      const r = await fetch(path, { method, credentials: 'same-origin', headers, body: method === 'POST' ? JSON.stringify({ all: !!all }) : undefined });
+      if (r.ok) return true;
+      if (r.status !== 404 && r.status !== 405) return false;   // it exists and refused: do not paper over that
+    } catch { return false; }
+  }
+  return null;   // no logout endpoint at all: a server from before sessions
+}
 async function clearOperatorToken() { // "Lock this device": forget the token, end the session, leave nothing readable behind
-  try { localStorage.removeItem('peerswarm_op_token'); } catch {}
   const hadSession = AUTH.session;
+  const out = AUTH.legacy === true ? null : await serverLogout(false);
+  if (out === false) { // the cookie is HttpOnly: only the server can clear it. Saying "locked" while it lives would be a lie.
+    setInboxNotice('Could not sign out: the server did not confirm. Check the connection and try again; this device is still signed in.', true);
+    return;
+  }
+  try { localStorage.removeItem('peerswarm_op_token'); } catch {}
   AUTH.session = false; AUTH.via = null;
-  if (AUTH.legacy === false) {
-    try { await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' }, body: '{"all":false}' }); } catch {}
+  if (out === true) {
     await purgeLocalData();
     location.reload();   // comes back locked, with nothing from the old session left in the page
     return;
@@ -3735,9 +3840,13 @@ function openSettings(msg, isError) {
   applyTheme();
   $('aboutLine').textContent = SNAP ? `${SNAP.project} on ${SNAP.hostname} · ${SNAP.push_subscription_count || 0} device(s) subscribed to push · data ${agoWords(SNAP.server_time)}` : '';
   openSheet('settingsSheet');
-  loadPasskeys(); prefetchRegister(); prefetchLogin();
+  (AUTH.legacy !== true && AUTH.statusApi !== false ? loadAuthStatus() : Promise.resolve()).then(() => { updateAuthBar(); loadPasskeys(); prefetchRegister(); prefetchLogin(); });
   if (msg) setInboxNotice(msg, isError);
   if (!isUnlocked()) setTimeout(() => $('operatorTokenInput').focus({ preventScroll: true }), 50);
+}
+function openSettingsAt(section) { // #settings/passkeys: where a "new sign-in" or "passkey added" push lands
+  openSettings();
+  if (section === 'passkeys') setTimeout(() => { const c = $('passkeyCard'); if (c && !c.hidden) c.scrollIntoView({ block: 'start' }); }, 250);
 }
 async function operatorPost(path, payload, opts = {}) {
   if (!isUnlocked()) {
@@ -3934,10 +4043,7 @@ const ACT = {
     box.classList.toggle('open', open); el.setAttribute('aria-expanded', String(open));
     if (open) X.add(box.dataset.xk); else X.delete(box.dataset.xk);
     persistOpen();
-    if (open && box.dataset.full) {
-      const [kind, id] = box.dataset.full.split(':');
-      loadFull(kind, id).then(full => { if (full) { renderTab(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); } });
-    }
+    if (open && box.dataset.full) loadOpenFull();
   },
   'toggle-key'(d) { if (X.has(d.key)) X.delete(d.key); else X.add(d.key); if (d.sess) { const b = $('peerBody'), t = b.scrollTop; renderSession(); b.scrollTop = t; } else rerenderAsks(); },
   peer(d) { if ($('chatSheet').classList.contains('open') && SHEETS[SHEETS.length - 1] === 'chatSheet') hideSheet('chatSheet'); openPeer(d.id); },
@@ -3975,6 +4081,7 @@ const ACT = {
   'more-jobs'() { JOB_LIMIT += 40; renderHw(); },
   tag(d) { openSearch(d.q, 'all'); },
   'doc-mode'(d) { if (DOC) { DOC.mode = d.mode; renderDoc(); } },
+  'tbl-mode'(d, el) { const t = el.closest('.md-tbl'); if (!t) return; const on = t.classList.toggle('as-table'); el.textContent = on ? 'Show as cards' : 'Show as a table'; markTableOverflow(); },
   'doc-wrap'() { if (DOC) { DOC.wrap = !DOC.wrap; renderDoc(); } },
   'doc-copy'() { if (DOC) (navigator.clipboard ? navigator.clipboard.writeText(DOC.text) : Promise.reject()).then(() => toast('Copied.'), () => toast('Copy is not available here.', { error: true })); },
   'more-subs'() { SUB_LIMIT += 40; renderSwarm(); },
@@ -3985,7 +4092,11 @@ const ACT = {
   'passkey-add'() { passkeyRegister(); },
   'passkey-remove'(d) { passkeyRemove(d.id); },
   async 'session-revoke'(d) { const r = await authCall('POST', '/api/auth/sessions/' + encodeURIComponent(d.id) + '/revoke', {}); setInboxNotice(r.status === 200 ? 'That device is signed out.' : (r.data.error || 'Could not sign it out.'), r.status !== 200); loadPasskeys(); },
-  async 'logout-all'() { await authCall('POST', '/api/auth/logout', { all: true }); try { localStorage.removeItem('peerswarm_op_token'); } catch {} await purgeLocalData(); location.reload(); },
+  async 'logout-all'() {
+    if (await serverLogout(true) !== true) { setInboxNotice('Could not sign out everywhere: the server did not confirm.', true); return; }
+    try { localStorage.removeItem('peerswarm_op_token'); } catch {}
+    await purgeLocalData(); location.reload();
+  },
   'drop-token'() { try { localStorage.removeItem('peerswarm_op_token'); } catch {} updateAuthBar(); setInboxNotice('Token removed. This device now unlocks with its passkey; the token is only needed again if the passkey stops working.', false); },
   lock() { clearOperatorToken(); },
   'push-toggle'() { togglePushNotifications(); },
@@ -4080,7 +4191,7 @@ function applySnapshot(snap, opts = {}) {
 
 let ES = null, ES_RETRY = 0;
 function connectSse() {
-  if (ES || document.hidden || AUTH.locked) return;
+  if (ES || document.hidden || AUTH.lockAll) return;
   if (CONN !== 'live') CONN = SNAP ? 'reconnecting' : 'connecting';
   const es = ES = new EventSource('/api/stream?slim=1', { withCredentials: false });   // same-origin: the session cookie goes with it
   es.addEventListener('snapshot', (e) => {
@@ -4114,7 +4225,7 @@ function connectSse() {
     ES_RETRY = setTimeout(async () => {
       // An EventSource error carries no status. If the stream was refused for lack of a session, a snapshot
       // read finds out (and mints one from the token, or shows the lock) before the stream is tried again.
-      if (AUTH.legacy === false && !document.hidden && Date.now() - AUTH.lastMint > 20000) { AUTH.lastMint = Date.now(); await refreshSnapshot(); }
+      if (AUTH.legacy !== true && !document.hidden && Date.now() - AUTH.lastMint > 20000) { AUTH.lastMint = Date.now(); await refreshSnapshot(); }
       connectSse();
     }, 3000);
   };
@@ -4144,6 +4255,7 @@ window.addEventListener('resize', () => {
     if (UI.tab === 'hw' && UI.seg.hw === 'gpus') drawGpuChart();
     if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles') renderConsoles(true);
     if (MODE === 'replay') drawReplayTimeline();
+    if (DOC) markTableOverflow();
   }, 150);
 });
 setInterval(() => { if (!document.hidden && SNAP) { renderConn(); renderAll(); } }, 30000);
@@ -4179,12 +4291,15 @@ async function bootstrap() {
 
   // Start (or find) the operator session before the first read, so a server that requires one never sees a bare request.
   if (getOperatorToken()) await ensureSession();
-  if (!AUTH.session && AUTH.legacy !== true) await loadAuthStatus();
+  if (AUTH.legacy !== true) { const st = loadAuthStatus(); if (!AUTH.session) await st; }   // also tells us whether passkeys are offered
 
   // Paint from the last snapshot the service worker kept, then replace it with live data.
   let live = false;
   if ('caches' in window) {
-    caches.match('/api/snapshot').then(r => r && r.json()).then(s => { if (s && !live && !SNAP && !AUTH.locked) applySnapshot(s, { cached: true }); }).catch(() => {});
+    // On a server with sessions, cached data is shown only to a browser that holds a credential; otherwise it is deleted.
+    const mayShowCache = AUTH.session || !!getOperatorToken() || (AUTH.legacy !== false && AUTH.statusApi !== true);
+    if (!mayShowCache) purgeLocalData();
+    else caches.match('/api/snapshot').then(r => r && r.json()).then(s => { if (s && !live && !SNAP && !AUTH.locked) applySnapshot(s, { cached: true }); }).catch(() => {});
   }
   try {
     const [sRes, pRes] = await Promise.all([api(SNAPSHOT_URL), api('/api/panes').catch(() => ({ ok: false }))]);

@@ -1,5 +1,5 @@
 // PeerSwarm service worker: Web Push, an offline app shell, and the last snapshot for instant paint.
-const SHELL_CACHE = 'peerswarm-shell-v3';
+const SHELL_CACHE = 'peerswarm-shell-v4';
 const DATA_CACHE = 'peerswarm-data-v1';
 const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon-180.png', '/icon-192.png'];
 
@@ -49,6 +49,8 @@ async function snapshotResponse(request) {
   try {
     const res = await fetch(request);
     if (res && res.ok) cache.put('/api/snapshot', res.clone());
+    // Signed out or refused: the copy kept for offline use belongs to a session that no longer exists.
+    else if (res && (res.status === 401 || res.status === 403)) await cache.delete('/api/snapshot');
     return res;
   } catch (err) {
     const cached = await cache.match('/api/snapshot');
