@@ -1,4 +1,4 @@
-use crate::config::Workspace;
+use crate::config::{local_hostname_short, short_hostname, Workspace};
 use crate::db::log_event;
 use crate::models::{now_epoch, now_iso, ResourceTicket};
 use crate::proc_util::{
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 pub const EXIT_WAIT_TIMEOUT: i32 = 75;
 pub const EXIT_NESTED_REFUSED: i32 = 77;
+pub const EXIT_WORKER_LEASE_REFUSED: i32 = EXIT_NESTED_REFUSED;
 pub const EXIT_PREFLIGHT_FAILED: i32 = 78;
 pub const EXIT_MAX_RUN_OVERRAN: i32 = 124;
 
@@ -1062,6 +1063,308 @@ pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) 
     }
 
     let _ = release_ticket(conn, grant.ticket_seq);
+    Ok(exit_code)
+}
+
+#[derive(Debug, Clone)]
+struct WorkerBorrowedLease {
+    ticket_seq: i64,
+    fence_id: String,
+    requested: Vec<String>,
+    worker_host: Option<String>,
+}
+
+fn parse_remote_fence_id(raw: &str) -> Option<(i64, i64)> {
+    let trimmed = raw.trim();
+    let (j, t) = trimmed.split_once(':')?;
+    if j != j.trim() || t != t.trim() || t.contains(':') {
+        return None;
+    }
+    let job_id = j.parse::<i64>().ok()?;
+    let ticket_seq = t.parse::<i64>().ok()?;
+    if job_id <= 0 || ticket_seq <= 0 {
+        return None;
+    }
+    Some((job_id, ticket_seq))
+}
+
+fn parse_locks_csv(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let clean = part.trim().trim_end_matches(".lock").to_string();
+        if !clean.is_empty() && !out.contains(&clean) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+fn resource_matches_host(ws: &Workspace, res_name: &str, host_short: &str) -> bool {
+    if short_hostname(res_name) == host_short {
+        return true;
+    }
+    if let Some(def) = ws.config.resources.definitions.get(res_name) {
+        if let Some(ref ssh) = def.ssh_host {
+            if short_hostname(ssh) == host_short {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_remote_host_resource(ws: &Workspace, res_name: &str) -> bool {
+    if ws
+        .config
+        .resources
+        .definitions
+        .get(res_name)
+        .and_then(|d| d.ssh_host.as_deref())
+        .is_some()
+    {
+        return true;
+    }
+    let res_short = short_hostname(res_name);
+    ws.config
+        .remote_hosts
+        .iter()
+        .any(|rh| short_hostname(&rh.host) == res_short)
+}
+
+fn is_worker_local_slot(res_name: &str) -> bool {
+    matches!(res_name, "build" | "cpu-gate")
+}
+
+/// Fail-closed validation for worker-mode lease borrowing (Council #36 Vote #1).
+/// Never opens or creates `peerswarm.db`.
+fn validate_worker_borrowed_lease(
+    ws: &Workspace,
+    requested_locks: &[String],
+) -> Result<std::result::Result<WorkerBorrowedLease, i32>> {
+    let canonical = ws.canonicalize_resources(requested_locks)?;
+    let coord = ws.coordinator_host_label();
+    let local_host = local_hostname_short();
+    let remote_host_env = std::env::var("PEERSWARM_REMOTE_HOST")
+        .ok()
+        .map(|s| short_hostname(&s))
+        .filter(|s| !s.is_empty());
+    let host_hint = remote_host_env
+        .as_deref()
+        .or(local_host.as_deref())
+        .unwrap_or("<host>");
+
+    let fence_raw = std::env::var("PEERSWARM_REMOTE_FENCE_ID").unwrap_or_default();
+    let Some((_job_id, ticket_seq)) = parse_remote_fence_id(&fence_raw) else {
+        eprintln!(
+            "peerswarm resource: worker mode refused lock {:?}: missing or invalid PEERSWARM_REMOTE_FENCE_ID (expected '<job_id>:<ticket_seq>'); launch this command via `peerswarm job run --host {} --locks {} -- <cmd>` from {}",
+            canonical, host_hint, host_hint, coord
+        );
+        return Ok(Err(EXIT_WORKER_LEASE_REFUSED));
+    };
+
+    let held_raw = std::env::var("PEERSWARM_LOCKS_HELD").unwrap_or_default();
+    let held_locks = parse_locks_csv(&held_raw);
+    if held_locks.is_empty() {
+        eprintln!(
+            "peerswarm resource: worker mode refused lock {:?}: missing PEERSWARM_LOCKS_HELD for fenced lease '{}'; launch this command via `peerswarm job run --host {} --locks {} -- <cmd>` from {}",
+            canonical,
+            fence_raw.trim(),
+            host_hint,
+            host_hint,
+            coord
+        );
+        return Ok(Err(EXIT_WORKER_LEASE_REFUSED));
+    }
+
+    let parent_holds_worker_host = if let Some(ref rh) = remote_host_env {
+        held_locks.iter().any(|h| resource_matches_host(ws, h, rh))
+    } else if let Some(ref lh) = local_host {
+        held_locks
+            .iter()
+            .any(|h| resource_matches_host(ws, h, lh) || is_remote_host_resource(ws, h))
+    } else {
+        held_locks.iter().any(|h| is_remote_host_resource(ws, h))
+    };
+
+    for req in &canonical {
+        let req_held_directly = held_locks.iter().any(|h| h == req);
+        let allowed = if is_worker_local_slot(req) {
+            // Worker-local CPU/gate slots (`build`, `cpu-gate`) borrow ONLY the parent's
+            // active fenced lease on this worker host (or an explicit grant of that slot).
+            parent_holds_worker_host || req_held_directly
+        } else if req_held_directly {
+            // Direct match on a held resource is allowed ONLY if it belongs to this worker host
+            // (never allow a worker to fabricate or borrow a foreign GPU/host lease).
+            if let Some(ref rh) = remote_host_env {
+                resource_matches_host(ws, req, rh)
+            } else if let Some(ref lh) = local_host {
+                resource_matches_host(ws, req, lh) || is_remote_host_resource(ws, req)
+            } else {
+                is_remote_host_resource(ws, req)
+            }
+        } else {
+            false
+        };
+
+        if !allowed {
+            eprintln!(
+                "peerswarm resource: worker mode refused lock '{}': not covered by parent fenced lease '{}' (PEERSWARM_LOCKS_HELD={}); workers may only borrow their own fenced host lease for worker-local resources (build, cpu-gate, or held host)",
+                req,
+                fence_raw.trim(),
+                held_locks.join(",")
+            );
+            return Ok(Err(EXIT_WORKER_LEASE_REFUSED));
+        }
+    }
+
+    Ok(Ok(WorkerBorrowedLease {
+        ticket_seq,
+        fence_id: fence_raw.trim().to_string(),
+        requested: canonical,
+        worker_host: remote_host_env.or(local_host),
+    }))
+}
+
+/// Worker-mode `resource exec`: validates forwarded fenced parent lease and executes CMD directly
+/// (respecting `--preflight`, `--nice`, `--max-run`, `--stop-grace`, and signal forwarding)
+/// with ZERO local `peerswarm.db` created or opened.
+pub fn exec_with_locks_worker(ws: &Workspace, opts: ExecOptions<'_>) -> Result<i32> {
+    if opts.command.is_empty() {
+        bail!("no command specified after `--`");
+    }
+    install_signal_handlers();
+
+    let lease = match validate_worker_borrowed_lease(ws, &opts.locks)? {
+        Ok(l) => l,
+        Err(code) => return Ok(code),
+    };
+
+    if let Some(pf) = opts.preflight {
+        if let Err(err) = run_preflight(pf, opts.preflight_timeout_secs) {
+            eprintln!("peerswarm resource: preflight failed in worker mode: {err}");
+            return Ok(EXIT_PREFLIGHT_FAILED);
+        }
+    }
+
+    let grant_instant = Instant::now();
+    let held_csv = merge_held_env("PEERSWARM_LOCKS_HELD", &lease.requested);
+
+    let mut cmd = Command::new(&opts.command[0]);
+    cmd.args(&opts.command[1..]);
+    cmd.env("PEERSWARM_HOST_ROLE", "worker");
+    cmd.env("PEERSWARM_LOCKS_HELD", &held_csv);
+    cmd.env("PEERSWARM_REMOTE_FENCE_ID", &lease.fence_id);
+    cmd.env("PEERSWARM_RESOURCE_TICKET", lease.ticket_seq.to_string());
+    if let Some(ref wh) = lease.worker_host {
+        cmd.env("PEERSWARM_REMOTE_HOST", wh);
+    }
+    if let Some(prefix) = &ws.config.resources.compat_env_prefix {
+        let compat_held = merge_held_env(&format!("{prefix}_LOCKS_HELD"), &lease.requested);
+        cmd.env(format!("{prefix}_LOCKS_HELD"), &compat_held);
+    }
+    let nice_val = opts.nice;
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::setpgid(0, 0);
+            if let Some(n) = nice_val {
+                set_nice(n);
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed spawning '{}'", opts.command[0]))?;
+
+    supervise_child(
+        &mut child,
+        opts.max_run_secs,
+        grant_instant,
+        opts.stop_grace_secs,
+    )
+}
+
+/// Worker-mode `resource hold`: validates forwarded fenced parent lease, writes `--ready-file`
+/// atomically if requested, and holds until signal / parent exit / `--max-run` with ZERO DB access.
+pub fn hold_locks_worker(ws: &Workspace, opts: HoldOptions<'_>) -> Result<i32> {
+    install_signal_handlers();
+
+    if opts.locks.is_empty() {
+        if let Some(pool) = opts.pool {
+            eprintln!(
+                "peerswarm resource: worker mode cannot pick from global pool '{}'; run coordinator pool selection on {}",
+                pool,
+                ws.coordinator_host_label()
+            );
+            return Ok(EXIT_WORKER_LEASE_REFUSED);
+        }
+        bail!("provide --locks");
+    }
+
+    let lease = match validate_worker_borrowed_lease(ws, &opts.locks)? {
+        Ok(l) => l,
+        Err(code) => return Ok(code),
+    };
+
+    let mut slots = BTreeMap::new();
+    for res in &lease.requested {
+        slots.insert(res.clone(), vec![0]);
+    }
+    let grant = GrantInfo {
+        ticket_seq: lease.ticket_seq,
+        host: lease
+            .worker_host
+            .clone()
+            .or_else(|| lease.requested.first().cloned()),
+        resources: lease.requested.clone(),
+        slots,
+        exclusive: opts.exclusive,
+        is_gate: opts.is_gate,
+        pid: std::process::id() as i64,
+        owner: opts.owner.to_string(),
+        backfilled_ahead_of: None,
+        release_by_epoch: opts
+            .max_run_secs
+            .map(|m| now_epoch() + m as f64 + opts.stop_grace_secs as f64 + 5.0),
+        granted_at: now_iso(),
+    };
+
+    if let Some(ready) = opts.ready_file {
+        if let Some(parent) = ready.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = ready.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(&grant)?)?;
+        std::fs::rename(&tmp, ready)?;
+    }
+
+    let grant_instant = Instant::now();
+    let initial_ppid = unsafe { libc::getppid() };
+    let mut exit_code = 0;
+
+    loop {
+        let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+        if sig != 0 {
+            exit_code = 128 + sig;
+            break;
+        }
+        if initial_ppid > 1 && unsafe { libc::getppid() } != initial_ppid {
+            break;
+        }
+        if let Some(max_s) = opts.max_run_secs {
+            if grant_instant.elapsed() >= Duration::from_secs(max_s) {
+                exit_code = EXIT_MAX_RUN_OVERRAN;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+
+    if let Some(container) = opts.container {
+        stop_container_best_effort(container, None);
+    }
+
     Ok(exit_code)
 }
 

@@ -1171,6 +1171,12 @@ pub enum JobCmd {
         /// Also send high-priority alert mail to master if this job fails
         #[arg(long)]
         notify_master: bool,
+        /// Sync exact local git HEAD + recursive submodules to a detached worktree on --host before running
+        #[arg(long)]
+        sync: bool,
+        /// Optional remote worktree slug under peerswarm.state/peers/<peer>/tasks/<slug> (requires --sync; defaults to sanitized --name)
+        #[arg(long)]
+        sync_slug: Option<String>,
         /// Command and arguments to run in the detached unit
         #[arg(last = true, required = true)]
         command: Vec<String>,

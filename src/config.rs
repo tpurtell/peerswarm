@@ -4,10 +4,39 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILENAME: &str = "peerswarm.toml";
+pub const HOST_CONFIG_FILENAME: &str = "host.toml";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostRole {
+    Coordinator,
+    Worker,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SwarmConfig {
+    /// Optional coordinator hostname (short name or FQDN). When configured in tracked
+    /// `peerswarm.toml`, any host whose short hostname does not match automatically runs
+    /// in host-local worker mode without creating a local `peerswarm.db`.
+    #[serde(default)]
+    pub coordinator_host: Option<String>,
+}
+
+/// Optional untracked host-local override stored at `<state_dir>/host.toml`.
+/// Never committed to git so remote checkouts stay git-clean.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostLocalConfig {
+    #[serde(default)]
+    pub host_role: Option<String>,
+    #[serde(default)]
+    pub coordinator_host: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub project: ProjectConfig,
+    #[serde(default)]
+    pub swarm: SwarmConfig,
     #[serde(default)]
     pub tmux: TmuxConfig,
     #[serde(default)]
@@ -44,6 +73,8 @@ pub struct ProjectConfig {
     #[serde(default = "default_state_dir")]
     pub state_dir: String,
     pub master: String,
+    #[serde(default)]
+    pub coordinator_host: Option<String>,
 }
 
 fn default_integration_branch() -> String {
@@ -607,6 +638,10 @@ pub struct RemoteHostConfig {
     /// Paths on the remote host to inspect/clean with `peerswarm disk --remotes` / `gc --remotes`
     #[serde(default)]
     pub watch_paths: Vec<String>,
+    /// Optional remote canonical git checkout path used by `peerswarm job run --host <h> --sync`
+    /// (defaults to `$HOME/Developer/<project.name>` on the remote host)
+    #[serde(default)]
+    pub remote_repo: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -614,6 +649,8 @@ pub struct Workspace {
     pub repo_root: PathBuf,
     pub config_path: PathBuf,
     pub config: Config,
+    pub host_role: HostRole,
+    pub coordinator_host: Option<String>,
     pub state_dir: PathBuf,
     pub peers_dir: PathBuf,
     pub caches_dir: PathBuf,
@@ -716,11 +753,14 @@ impl Workspace {
         let db_path = work_dir.join("peerswarm.db");
         let sessions_path = work_dir.join("sessions.json");
         let swarm_log_path = work_dir.join("swarm.log");
+        let (host_role, coordinator_host) = resolve_host_role(&config, &state_dir)?;
 
         Ok(Self {
             repo_root,
             config_path,
             config,
+            host_role,
+            coordinator_host,
             state_dir,
             peers_dir,
             caches_dir,
@@ -730,6 +770,28 @@ impl Workspace {
             sessions_path,
             swarm_log_path,
         })
+    }
+
+    pub fn is_worker(&self) -> bool {
+        self.host_role == HostRole::Worker
+    }
+
+    pub fn coordinator_host_label(&self) -> &str {
+        self.coordinator_host
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("the coordinator host")
+    }
+
+    pub fn ensure_coordinator(&self, action: &str) -> Result<()> {
+        if self.is_worker() {
+            bail!(
+                "this host is a PeerSwarm worker; run coordinator commands on {} (refused: {})",
+                self.coordinator_host_label(),
+                action
+            );
+        }
+        Ok(())
     }
 
     pub fn tmux_session_for(&self, peer_id: &str) -> (String, Option<String>) {
@@ -897,4 +959,111 @@ fn git_main_worktree_root(dir: &Path) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+pub fn short_hostname(raw: &str) -> String {
+    raw.trim()
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+pub fn local_hostname_short() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc == 0 {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let raw = String::from_utf8_lossy(&buf[..len]);
+        let short = short_hostname(&raw);
+        if !short.is_empty() {
+            return Some(short);
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let short = short_hostname(&raw);
+        if !short.is_empty() {
+            return Some(short);
+        }
+    }
+    if let Ok(raw) = std::env::var("HOSTNAME") {
+        let short = short_hostname(&raw);
+        if !short.is_empty() {
+            return Some(short);
+        }
+    }
+    None
+}
+
+fn parse_host_role(raw: &str, source: &str) -> Result<HostRole> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "coordinator" => Ok(HostRole::Coordinator),
+        "worker" => Ok(HostRole::Worker),
+        other => bail!(
+            "invalid host_role '{}' from {} (expected 'coordinator' or 'worker')",
+            other,
+            source
+        ),
+    }
+}
+
+/// Resolve host-local role without ever storing `host_role` in tracked `peerswarm.toml`:
+/// 1. `PEERSWARM_HOST_ROLE` env override (`worker` | `coordinator`)
+/// 2. Optional untracked `<state_dir>/host.toml` (`host_role = "worker" | "coordinator"`)
+/// 3. Optional `coordinator_host` (in `<state_dir>/host.toml`, `[swarm]`, or `[project]`)
+///    compared against local `gethostname()` short name (mismatch -> `Worker`)
+/// 4. Default: `Coordinator`
+fn resolve_host_role(config: &Config, state_dir: &Path) -> Result<(HostRole, Option<String>)> {
+    let host_toml_path = state_dir.join(HOST_CONFIG_FILENAME);
+    let host_local: Option<HostLocalConfig> = if host_toml_path.is_file() {
+        let raw = std::fs::read_to_string(&host_toml_path)
+            .with_context(|| format!("failed reading {}", host_toml_path.display()))?;
+        let parsed: HostLocalConfig = toml::from_str(&raw)
+            .with_context(|| format!("failed parsing {}", host_toml_path.display()))?;
+        Some(parsed)
+    } else {
+        None
+    };
+
+    let coordinator_host = host_local
+        .as_ref()
+        .and_then(|h| h.coordinator_host.as_deref())
+        .or(config.swarm.coordinator_host.as_deref())
+        .or(config.project.coordinator_host.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Ok(env_role) = std::env::var("PEERSWARM_HOST_ROLE") {
+        if !env_role.trim().is_empty() {
+            let role = parse_host_role(&env_role, "PEERSWARM_HOST_ROLE")?;
+            return Ok((role, coordinator_host));
+        }
+    }
+
+    if let Some(ref local_cfg) = host_local {
+        if let Some(ref role_str) = local_cfg.host_role {
+            if !role_str.trim().is_empty() {
+                let role = parse_host_role(role_str, &host_toml_path.display().to_string())?;
+                return Ok((role, coordinator_host));
+            }
+        }
+    }
+
+    if let Some(ref coord) = coordinator_host {
+        let expected = short_hostname(coord);
+        if !expected.is_empty() {
+            match local_hostname_short() {
+                Some(actual) if actual == expected => {
+                    return Ok((HostRole::Coordinator, coordinator_host));
+                }
+                _ => {
+                    return Ok((HostRole::Worker, coordinator_host));
+                }
+            }
+        }
+    }
+
+    Ok((HostRole::Coordinator, coordinator_host))
 }

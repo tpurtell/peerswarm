@@ -47,9 +47,205 @@ fn read_text_arg(inline: Option<String>, file: Option<&Path>) -> Result<Option<S
     Ok(inline)
 }
 
+fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32> {
+    match command {
+        Commands::Resource { cmd } => match cmd {
+            ResourceCmd::Exec(a) => {
+                let owner = a
+                    .owner
+                    .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                    .or_else(|| std::env::var("USER").ok())
+                    .unwrap_or_else(|| "unknown".to_string());
+                resource::exec_with_locks_worker(
+                    ws,
+                    resource::ExecOptions {
+                        locks: a.locks,
+                        exclusive: a.exclusive,
+                        wait_secs: a.wait,
+                        max_run_secs: a.max_run,
+                        no_backfill: a.no_backfill,
+                        stop_grace_secs: a.stop_grace,
+                        is_gate: a.gate,
+                        preflight: a.preflight.as_deref(),
+                        preflight_at_grant: a.preflight_at_grant,
+                        preflight_timeout_secs: a.preflight_timeout,
+                        owner: &owner,
+                        nice: a.nice,
+                        command: a.command,
+                    },
+                )
+            }
+            ResourceCmd::Hold(a) => {
+                if a.locks.is_empty() && a.pool.is_none() {
+                    bail!("provide --locks or --pool");
+                }
+                let owner = a
+                    .owner
+                    .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
+                    .or_else(|| std::env::var("USER").ok())
+                    .unwrap_or_else(|| "unknown".to_string());
+                resource::hold_locks_worker(
+                    ws,
+                    resource::HoldOptions {
+                        locks: a.locks,
+                        pool: a.pool.as_deref(),
+                        prefer: a.prefer.as_deref(),
+                        fallback: a.fallback,
+                        probe_ssh: a.probe_ssh,
+                        exclusive: a.exclusive,
+                        wait_secs: a.wait,
+                        max_run_secs: a.max_run,
+                        stop_grace_secs: a.stop_grace,
+                        is_gate: a.gate,
+                        ready_file: a.ready_file.as_deref(),
+                        container: a.container.as_deref(),
+                        owner: &owner,
+                    },
+                )
+            }
+            ResourceCmd::Canonical { locks } => {
+                let canon = ws.canonicalize_resources(&locks)?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&canon)?);
+                } else {
+                    println!("{}", canon.join(","));
+                }
+                Ok(0)
+            }
+            ResourceCmd::Status => {
+                ws.ensure_coordinator("resource status")?;
+                unreachable!()
+            }
+            ResourceCmd::Pick { .. } => {
+                ws.ensure_coordinator("resource pick")?;
+                unreachable!()
+            }
+            ResourceCmd::Reap => {
+                ws.ensure_coordinator("resource reap")?;
+                unreachable!()
+            }
+            ResourceCmd::Release { .. } => {
+                ws.ensure_coordinator("resource release")?;
+                unreachable!()
+            }
+        },
+        Commands::Init { .. } => {
+            ws.ensure_coordinator("init")?;
+            unreachable!()
+        }
+        Commands::Activate { .. } => {
+            ws.ensure_coordinator("activate")?;
+            unreachable!()
+        }
+        Commands::Status { .. } => {
+            ws.ensure_coordinator("status")?;
+            unreachable!()
+        }
+        Commands::Launch { .. } => {
+            ws.ensure_coordinator("launch")?;
+            unreachable!()
+        }
+        Commands::Restart { .. } => {
+            ws.ensure_coordinator("restart")?;
+            unreachable!()
+        }
+        Commands::Stop { .. } => {
+            ws.ensure_coordinator("stop")?;
+            unreachable!()
+        }
+        Commands::Attach { .. } => {
+            ws.ensure_coordinator("attach")?;
+            unreachable!()
+        }
+        Commands::Logs { .. } => {
+            ws.ensure_coordinator("logs")?;
+            unreachable!()
+        }
+        Commands::Peer { .. } => {
+            ws.ensure_coordinator("peer")?;
+            unreachable!()
+        }
+        Commands::Mail { .. } => {
+            ws.ensure_coordinator("mail")?;
+            unreachable!()
+        }
+        Commands::Wait { .. } => {
+            ws.ensure_coordinator("wait")?;
+            unreachable!()
+        }
+        Commands::Milestone { .. } => {
+            ws.ensure_coordinator("milestone")?;
+            unreachable!()
+        }
+        Commands::Item { .. } => {
+            ws.ensure_coordinator("item")?;
+            unreachable!()
+        }
+        Commands::Merge { .. } => {
+            ws.ensure_coordinator("merge")?;
+            unreachable!()
+        }
+        Commands::Review { .. } => {
+            ws.ensure_coordinator("review")?;
+            unreachable!()
+        }
+        Commands::Worktree { .. } => {
+            ws.ensure_coordinator("worktree")?;
+            unreachable!()
+        }
+        Commands::Artifact { .. } => {
+            ws.ensure_coordinator("artifact")?;
+            unreachable!()
+        }
+        Commands::Gh { .. } => {
+            ws.ensure_coordinator("gh")?;
+            unreachable!()
+        }
+        Commands::Disk { .. } => {
+            ws.ensure_coordinator("disk")?;
+            unreachable!()
+        }
+        Commands::Budget { .. } => {
+            ws.ensure_coordinator("budget")?;
+            unreachable!()
+        }
+        Commands::Account { .. } => {
+            ws.ensure_coordinator("account")?;
+            unreachable!()
+        }
+        Commands::Schedule { .. } => {
+            ws.ensure_coordinator("schedule")?;
+            unreachable!()
+        }
+        Commands::Job { .. } => {
+            ws.ensure_coordinator("job")?;
+            unreachable!()
+        }
+        Commands::Serve { .. } => {
+            ws.ensure_coordinator("serve")?;
+            unreachable!()
+        }
+        Commands::Ask { .. } => {
+            ws.ensure_coordinator("ask")?;
+            unreachable!()
+        }
+        Commands::Gc { .. } => {
+            ws.ensure_coordinator("gc")?;
+            unreachable!()
+        }
+    }
+}
+
 pub fn run(cli: Cli) -> Result<i32> {
     let ws = Workspace::discover(cli.root.as_deref())?;
     let json_mode = cli.json;
+
+    // Hard Council #36 Phase B invariant: a worker host MUST NEVER create or open a local
+    // `peerswarm.db`. Only worker-mode `resource exec`, `resource hold`, and pure `resource canonical`
+    // are permitted on a worker; every coordinator command fails closed immediately.
+    if ws.is_worker() {
+        return run_worker(&ws, json_mode, cli.command);
+    }
 
     match cli.command {
         Commands::Init { skip_worktrees } => {
@@ -1661,6 +1857,15 @@ pub fn run(cli: Cli) -> Result<i32> {
         }
 
         Commands::Resource { cmd } => {
+            if let ResourceCmd::Canonical { locks } = cmd {
+                let canon = ws.canonicalize_resources(&locks)?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&canon)?);
+                } else {
+                    println!("{}", canon.join(","));
+                }
+                return Ok(0);
+            }
             let mut conn = db::open_workspace_db(&ws)?;
             match cmd {
                 ResourceCmd::Status => {
@@ -1758,15 +1963,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     }
                     Ok(0)
                 }
-                ResourceCmd::Canonical { locks } => {
-                    let canon = ws.canonicalize_resources(&locks)?;
-                    if json_mode {
-                        println!("{}", serde_json::to_string_pretty(&canon)?);
-                    } else {
-                        println!("{}", canon.join(","));
-                    }
-                    Ok(0)
-                }
+                ResourceCmd::Canonical { .. } => unreachable!(),
                 ResourceCmd::Release { seq, force } => {
                     resource::manual_release(&mut conn, seq, force)?;
                     if json_mode {
@@ -2296,6 +2493,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                     max_run,
                     brief,
                     notify_master,
+                    sync,
+                    sync_slug,
                     command,
                 } => {
                     let peer_id = peer.or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()));
@@ -2313,6 +2512,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                             max_run,
                             brief_path: brief,
                             notify_master,
+                            sync,
+                            sync_slug,
                             command,
                         },
                     )?;
