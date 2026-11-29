@@ -395,9 +395,10 @@
   <section class="card hero-wrap">
     <div class="canvas-stage">
       <div class="canvas-overlay-top">
-        <div style="display:flex;gap:8px;align-items:center;">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <span class="pill ok" id="canvasSubtitle">Swarm Constellation & Cluster Rack</span>
           <span class="pill" id="packetCounter">Packets: 0</span>
+          <span class="pill" style="font-size:10px;gap:8px;"><span style="color:#ddd6fe;">● subagent</span> <span style="color:#34d399;">◆ local job</span> <span style="color:#22d3ee;">◆ remote job</span></span>
         </div>
         <div style="display:flex;gap:6px;">
           <button class="btn active" id="btnLiveMode" onclick="setMode('live')">● LIVE</button>
@@ -705,7 +706,7 @@ const SPARKS = [];
 let SAT_HITS = []; // clickable subagent satellite hit targets [{x,y,r,sub}]
 let TOTAL_PACKETS_SEEN = 0;
 
-// Canvas click handler -> tap any orbiting subagent satellite to open its Launch Brief!
+// Canvas click handler -> tap any orbiting subagent or durable job satellite!
 (function setupCanvasClick() {
   const canvas = document.getElementById('swarmCanvas');
   canvas.addEventListener('click', ev => {
@@ -714,7 +715,11 @@ let TOTAL_PACKETS_SEEN = 0;
     for (const hit of SAT_HITS) {
       const dx = mx - hit.x, dy = my - hit.y;
       if (dx*dx + dy*dy <= (hit.r + 7)*(hit.r + 7)) {
-        openSubagentBrief(hit.sub);
+        if (hit.job) {
+          openJobLog(hit.job.id, hit.job.name);
+        } else if (hit.sub) {
+          openSubagentBrief(hit.sub);
+        }
         return;
       }
     }
@@ -1186,10 +1191,12 @@ function animLoop(nowMs) {
     }
   }
 
-  // 4. Draw Coordinator Nodes + Clickable Orbiting Subagent Satellites
+  // 4. Draw Coordinator Nodes + Clickable Orbiting Subagent & Durable Job Satellites
   SAT_HITS = [];
   const subsByPeer = {};
   (SNAP.subagents || []).filter(s => s.status === 'running').forEach(s => { (subsByPeer[s.peer_id] ||= []).push(s); });
+  const jobsByPeer = {};
+  (SNAP.jobs || []).filter(j => j.status === 'running' && j.peer_id).forEach(j => { (jobsByPeer[j.peer_id] ||= []).push(j); });
   for (const p of peers) {
     const pos = NODE_POS[p.id];
     if (!pos) continue;
@@ -1265,6 +1272,53 @@ function animLoop(nowMs) {
         ctx.textAlign = 'center';
         ctx.fillText(lbl, sx, sy - 9);
       }
+    }
+
+    // Orbiting durable systemd job satellites (distinct emerald/cyan diamonds on an outer counter-rotating ring)
+    const peerJobs = (jobsByPeer[p.id] || []).slice(0, 8);
+    const jobCount = peerJobs.length;
+    for (let j = 0; j < jobCount; j++) {
+      const jobObj = peerJobs[j];
+      const isRemote = jobObj.host && jobObj.host !== 'local';
+      const jCol = isRemote ? '#22d3ee' : '#34d399';
+      const jGlow = isRemote ? '#06b6d4' : '#10b981';
+      const ang = -tSec * (0.42 + j * 0.06) + (j * Math.PI * 2 / Math.max(1, jobCount)) + 0.5;
+      const or = radius + (satCount > 0 ? 58 : 42) + (j % 2) * 14;
+      const jx = pos.x + Math.cos(ang) * or;
+      const jy = pos.y + Math.sin(ang) * (or * 0.68);
+      ctx.save();
+      ctx.strokeStyle = jCol + '55';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(pos.x, pos.y); ctx.lineTo(jx, jy); ctx.stroke();
+      ctx.restore();
+      // Glowing diamond marker
+      const dr = 6.0;
+      ctx.fillStyle = jCol;
+      ctx.shadowColor = jGlow; ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.moveTo(jx, jy - dr);
+      ctx.lineTo(jx + dr, jy);
+      ctx.lineTo(jx, jy + dr);
+      ctx.lineTo(jx - dr, jy);
+      ctx.closePath();
+      ctx.fill();
+      ctx.shadowBlur = 0;
+
+      SAT_HITS.push({ x: jx, y: jy, r: 8.5, job: jobObj });
+      const sm = getSummary('job', jobObj.id);
+      const baseTitle = (sm && sm.short_title) || jobObj.name || `job-${jobObj.id}`;
+      const prefix = isRemote ? `${jobObj.host}:` : '';
+      const rawLbl = `⚙ ${prefix}${baseTitle}`;
+      const lbl = rawLbl.length > 24 ? rawLbl.slice(0, 23) + '…' : rawLbl;
+      ctx.fillStyle = 'rgba(5, 18, 22, 0.9)';
+      ctx.font = '600 9px monospace';
+      const tw = ctx.measureText(lbl).width + 8;
+      roundRect(ctx, jx - tw/2, jy + 9, tw, 12, 4);
+      ctx.fill();
+      ctx.fillStyle = jCol;
+      ctx.textAlign = 'center';
+      ctx.fillText(lbl, jx, jy + 18);
     }
 
     // Core orb

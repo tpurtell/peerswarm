@@ -2000,6 +2000,61 @@ pub fn tail_agy_jsonl(
             .map(str::to_string)
             .unwrap_or_else(|| file_ts.clone());
 
+        // Capture Agy child conversationId from `Created the following subagent:` tool outputs
+        // and migrate the preceding `agy:<parent>:s<step>:<idx>` row to canonical `agy:<child_uuid>`
+        // so the child's own `transcript.jsonl` updates its tokens and live `last_seen_at`.
+        if let Some(content) = v.get("content").and_then(|x| x.as_str()) {
+            if content.contains("Created the following subagent:") && content.contains("conversationId") {
+                static AGY_CONV_RE: OnceLock<Regex> = OnceLock::new();
+                let re = AGY_CONV_RE.get_or_init(|| {
+                    Regex::new(r#""conversationId"\s*:\s*"([0-9a-fA-F-]{36})""#).unwrap()
+                });
+                if let Some(cap) = re.captures(content) {
+                    let child_uuid = cap[1].to_string();
+                    let canonical_id = format!("agy:{child_uuid}");
+                    let prefix = format!("agy:{session_id}:s%");
+                    let pending: Option<(String, String, String, String, String, String)> = conn
+                        .query_row(
+                            "SELECT id, name, role, model, brief, started_at
+                             FROM subagents
+                             WHERE peer_id = ?1 AND id LIKE ?2
+                             ORDER BY started_at DESC, id DESC LIMIT 1",
+                            params![peer_id, prefix],
+                            |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get(5)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .unwrap_or(None);
+                    if let Some((old_id, name, role, smodel, brief, started_at)) = pending {
+                        let _ = conn.execute("DELETE FROM subagents WHERE id = ?1", params![old_id]);
+                        let _ = upsert_subagent(
+                            conn,
+                            &canonical_id,
+                            peer_id,
+                            &session_id,
+                            name.trim_matches('"'),
+                            role.trim_matches('"'),
+                            smodel.trim_matches('"'),
+                            if brief.is_empty() { None } else { Some(brief.as_str()) },
+                            None,
+                            "running",
+                            &started_at,
+                            0,
+                            Some(&path.display().to_string()),
+                        );
+                    }
+                }
+            }
+        }
+
         // Extract Agy `invoke_subagent` calls (Role, TypeName, Model, Prompt brief!)
         if let Some(tcs) = v.get("tool_calls").and_then(|x| x.as_array()) {
             for (idx, tc) in tcs.iter().enumerate() {
@@ -2008,15 +2063,18 @@ pub fn tail_agy_jsonl(
                     let role = args
                         .get("Role")
                         .and_then(|x| x.as_str())
-                        .unwrap_or("Subagent");
+                        .unwrap_or("Subagent")
+                        .trim_matches('"');
                     let tname = args
                         .get("TypeName")
                         .and_then(|x| x.as_str())
-                        .unwrap_or("self");
+                        .unwrap_or("self")
+                        .trim_matches('"');
                     let smodel = args
                         .get("Model")
                         .and_then(|x| x.as_str())
-                        .unwrap_or("inherit");
+                        .unwrap_or("inherit")
+                        .trim_matches('"');
                     let prompt = args
                         .get("Prompt")
                         .and_then(|x| x.as_str())
@@ -2072,6 +2130,18 @@ pub fn tail_agy_jsonl(
                 ts,
             ],
         )?;
+        // Attribute child transcript tokens & live heartbeat back onto `agy:<child_uuid>`
+        if !session_id.is_empty() {
+            let child_key = format!("agy:{session_id}");
+            let _ = conn.execute(
+                "UPDATE subagents
+                 SET total_tokens = total_tokens + ?1,
+                     last_seen_at = CASE WHEN ?2 > last_seen_at THEN ?2 ELSE last_seen_at END,
+                     model = CASE WHEN model IN ('', 'inherit', '\"inherit\"') THEN ?3 ELSE model END
+                 WHERE id = ?4",
+                params![sum, ts, model, child_key],
+            );
+        }
         deltas += 1;
         total_new += sum;
     }
@@ -2086,6 +2156,123 @@ pub fn tail_agy_jsonl(
         last_total + total_new,
     )?;
     Ok((deltas, total_new))
+}
+
+/// Reconcile Antigravity's live tmux subagent footer (`● Agent(<type>: <Role>) · ...`)
+/// against SQLite `subagents` so long-running Agy subagents (e.g. waiting on GPU/build jobs
+/// for >10 min between LLM steps) stay `running` and finish cleanly the moment they leave the footer.
+pub fn sync_agy_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &str) -> Result<()> {
+    let lines: Vec<&str> = plain_pane.lines().collect();
+    let tail_start = lines.len().saturating_sub(35);
+    let tail = &lines[tail_start..];
+    let has_agy_footer = tail
+        .iter()
+        .any(|l| l.contains("? for shortcuts") || l.contains("subagent(s)") || l.contains("● Agent("));
+    if !has_agy_footer {
+        return Ok(());
+    }
+
+    static AGENT_LINE_RE: OnceLock<Regex> = OnceLock::new();
+    let re = AGENT_LINE_RE.get_or_init(|| {
+        Regex::new(r"●\s*Agent\(([^:()]+):\s*([^)]+)\)").unwrap()
+    });
+    static SUB_COUNT_RE: OnceLock<Regex> = OnceLock::new();
+    let cnt_re = SUB_COUNT_RE.get_or_init(|| Regex::new(r"(\d+)\s+subagent\(s\)").unwrap());
+
+    let mut active_roles: Vec<(String, String)> = Vec::new();
+    let mut footer_count: Option<usize> = None;
+    for l in tail {
+        if let Some(c) = re.captures(l) {
+            let t = c[1].trim().to_string();
+            let role = c[2].trim().to_string();
+            if !role.is_empty() && !active_roles.iter().any(|(_, r)| r.eq_ignore_ascii_case(&role)) {
+                active_roles.push((t, role));
+            }
+        }
+        if let Some(c) = cnt_re.captures(l) {
+            footer_count = c[1].parse::<usize>().ok();
+        }
+    }
+
+    let now = now_iso();
+    let mut matched_ids: Vec<String> = Vec::new();
+
+    for (agent_type, role_name) in &active_roles {
+        let lower_role = role_name.to_ascii_lowercase();
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM subagents
+                 WHERE peer_id = ?1
+                   AND LOWER(TRIM(name, '\"')) = ?2
+                 ORDER BY started_at DESC LIMIT 1",
+                params![peer_id, lower_role],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        if let Some(id) = existing_id {
+            let _ = conn.execute(
+                "UPDATE subagents
+                 SET status = 'running',
+                     last_seen_at = ?1,
+                     ended_at = NULL,
+                     name = TRIM(name, '\"'),
+                     role = CASE WHEN TRIM(role, '\"') = '' THEN ?2 ELSE TRIM(role, '\"') END
+                 WHERE id = ?3",
+                params![now, agent_type, id],
+            );
+            matched_ids.push(id);
+        } else {
+            let slug: String = lower_role
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            let id = format!("agy:pane:{}", slug.trim_matches('-'));
+            let _ = upsert_subagent(
+                conn,
+                &id,
+                peer_id,
+                "live-pane",
+                role_name,
+                agent_type,
+                "gemini-4-neon",
+                None,
+                None,
+                "running",
+                &now,
+                0,
+                None,
+            );
+            matched_ids.push(id);
+        }
+    }
+
+    // Only auto-complete unmatched `agy` subagents when the footer is expanded (or explicitly shows
+    // zero subagents). If the user collapsed the footer (`N subagent(s)` with 0 visible `● Agent(` lines),
+    // leave existing running rows untouched.
+    let collapsed = active_roles.is_empty() && footer_count.unwrap_or(0) > 0;
+    if !collapsed {
+        let grace_cutoff = (Utc::now() - ChronoDuration::seconds(45))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut stmt = conn.prepare(
+            "SELECT id, started_at FROM subagents WHERE peer_id = ?1 AND status = 'running'",
+        )?;
+        let running_rows: Vec<(String, String)> = stmt
+            .query_map(params![peer_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        for (id, started_at) in running_rows {
+            if !matched_ids.contains(&id) && started_at.as_str() < grace_cutoff.as_str() {
+                let _ = conn.execute(
+                    "UPDATE subagents SET status = 'completed', ended_at = COALESCE(ended_at, ?1) WHERE id = ?2",
+                    params![now, id],
+                );
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Sample local GPUs via `nvidia-smi` and record snapshots in SQLite.

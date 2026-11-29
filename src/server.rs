@@ -212,6 +212,9 @@ pub fn collect_once(
                         let _ = usage::record_usage_snapshot(conn, peer_id, &acc_id, &bar);
                     }
                 }
+                if peer_cfg.cli == "agy" {
+                    let _ = usage::sync_agy_pane_subagents(conn, peer_id, &plain);
+                }
             }
         }
         // Catch-up nudge: if a peer was busy or in a subagent view when mail arrived, and has
