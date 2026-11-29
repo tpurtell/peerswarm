@@ -1648,8 +1648,14 @@ fn test_dashboard_http_readonly_endpoints_and_security() {
     assert!(root_resp.starts_with("HTTP/1.1 200 OK"));
     assert!(root_resp.contains("PeerSwarm Mission Control"));
 
-    // 2. GET /api/snapshot returns valid JSON with our mail & peers
-    let snap_resp = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    // 2. GET /api/snapshot requires auth (§8.4 shape (a)) and returns valid JSON with our mail & peers
+    let unauth_snap = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(unauth_snap.starts_with("HTTP/1.1 401 Unauthorized"));
+    let keys_art = peerswarm::push::ensure_operator_keys(&ws).unwrap();
+    let snap_resp = http_req(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys_art.operator_token
+    ));
     assert!(snap_resp.starts_with("HTTP/1.1 200 OK"));
     let (_, snap_body) = snap_resp.split_once("\r\n\r\n").unwrap();
     let snap_v: serde_json::Value = serde_json::from_str(snap_body).unwrap();
@@ -1657,7 +1663,10 @@ fn test_dashboard_http_readonly_endpoints_and_security() {
     assert_eq!(snap_v["mail"][0]["subject"], "Dashboard test packet");
 
     // 3. GET /api/replay returns chronological frames
-    let rep_resp = http_req("GET /api/replay?hours=6 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let rep_resp = http_req(&format!(
+        "GET /api/replay?hours=6 HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys_art.operator_token
+    ));
     assert!(rep_resp.starts_with("HTTP/1.1 200 OK"));
     let (_, rep_body) = rep_resp.split_once("\r\n\r\n").unwrap();
     let rep_v: serde_json::Value = serde_json::from_str(rep_body).unwrap();
@@ -1669,7 +1678,6 @@ fn test_dashboard_http_readonly_endpoints_and_security() {
         art.rel_path
     ));
     assert!(unauth_art.starts_with("HTTP/1.1 401 Unauthorized"));
-    let keys_art = peerswarm::push::ensure_operator_keys(&ws).unwrap();
     let ok_art = http_req(&format!(
         "GET /api/artifact?path={} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
         art.rel_path, keys_art.operator_token
@@ -1813,7 +1821,10 @@ fn test_dashboard_http_readonly_endpoints_and_security() {
         "deepseek-v4-flash",
     )
     .unwrap();
-    let snap2_resp = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let snap2_resp = http_req(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys_art.operator_token
+    ));
     let (_, snap2_body) = snap2_resp.split_once("\r\n\r\n").unwrap();
     let snap2_v: serde_json::Value = serde_json::from_str(snap2_body).unwrap();
     assert_eq!(snap2_v["summaries"]["pulse"]["live"]["short_title"], "ERNIE 5.5 RFC Review");
@@ -5314,7 +5325,10 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
     let keys = push::ensure_operator_keys(&ws).unwrap();
 
     // 1. Check initial digest (6h default window)
-    let (hdr, body) = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (hdr, body) = http_req(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
     assert!(hdr.starts_with("HTTP/1.1 200 OK"));
     let snap: serde_json::Value = serde_json::from_str(&body).unwrap();
     let last_ev = snap["last_event_id"].as_i64().unwrap();
@@ -5365,7 +5379,10 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
     assert_eq!(low_v["watermark"], last_ev);
 
     // Digest after reading up to last_ev has zero counts
-    let (_, snap_after_read) = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (_, snap_after_read) = http_req(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
     let snap2: serde_json::Value = serde_json::from_str(&snap_after_read).unwrap();
     assert_eq!(snap2["operator_read"]["digest"]["event_id"], last_ev);
     assert_eq!(snap2["digest"]["counts"]["asks_opened"], 0);
@@ -5410,7 +5427,10 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
     assert_eq!(wake.unread_messages[0].kind, "chat");
 
     // Snapshot shows awaiting_reply = true before peer answers
-    let (_, snap3_b) = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (_, snap3_b) = http_req(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
     let snap3: serde_json::Value = serde_json::from_str(&snap3_b).unwrap();
     assert_eq!(snap3["operator_chat"]["threads"]["claude"]["awaiting_reply"], true);
     assert_eq!(snap3["operator_chat"]["threads"]["claude"]["unread"], 0);
@@ -5618,7 +5638,10 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
     assert_eq!(p_v["jobs"][0]["id"], job_id);
 
     // 2. Resource holders[] carries owner_peer & job_id
-    let (_, full_b) = http_raw("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (_, full_b) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
     let full_v: serde_json::Value = serde_json::from_slice(&full_b).unwrap();
     let gpu0 = full_v["resources"]["resources"]
         .as_array()
@@ -5630,7 +5653,10 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
     assert_eq!(gpu0["holders"][0]["job_id"], job_id);
 
     // 3. GET /api/snapshot?slim=1 truncates long fields & omits gpu_series/token_series
-    let (_, slim_b) = http_raw("GET /api/snapshot?slim=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (_, slim_b) = http_raw(&format!(
+        "GET /api/snapshot?slim=1 HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
     let slim_v: serde_json::Value = serde_json::from_slice(&slim_b).unwrap();
     assert!(slim_v.get("gpu_series").is_none());
     assert!(slim_v.get("token_series").is_none());
@@ -5644,12 +5670,15 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
     assert_eq!(slim_v["jobs"][0]["command_truncated"], true);
 
     // ?slim=1&series=1 retains gpu_series & token_series
-    let (_, slim_ser_b) = http_raw("GET /api/snapshot?slim=1&series=1 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (_, slim_ser_b) = http_raw(&format!(
+        "GET /api/snapshot?slim=1&series=1 HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
     let slim_ser_v: serde_json::Value = serde_json::from_slice(&slim_ser_b).unwrap();
     assert!(slim_ser_v.get("gpu_series").is_some());
     assert!(slim_ser_v.get("token_series").is_some());
 
-    // 4. On-demand full-row getters: /api/mail, /api/subagent, /api/item
+    // 4. On-demand full-row getters: /api/mail, /api/subagent, /api/item, /api/job
     let (_, m_b) = http_raw(&format!(
         "GET /api/mail?id={mail_id} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
         keys.operator_token
@@ -5664,14 +5693,25 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
     let sub_v: serde_json::Value = serde_json::from_slice(&sub_b).unwrap();
     assert_eq!(sub_v["brief"].as_str().unwrap().len(), 600);
 
-    let (_, it_b) = http_raw(&format!("GET /api/item?id={} HTTP/1.1\r\nHost: localhost\r\n\r\n", it.id));
+    let (_, it_b) = http_raw(&format!(
+        "GET /api/item?id={} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        it.id, keys.operator_token
+    ));
     let it_v: serde_json::Value = serde_json::from_slice(&it_b).unwrap();
     assert_eq!(it_v["body"].as_str().unwrap().len(), 600);
 
+    let (_, job_b) = http_raw(&format!(
+        "GET /api/job?id={job_id} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    let job_v: serde_json::Value = serde_json::from_slice(&job_b).unwrap();
+    assert_eq!(job_v["command"].as_str().unwrap().len(), 600);
+
     // 5. Accept-Encoding: gzip compresses /api/snapshot cleanly
-    let (gz_h, gz_b) = http_raw(
-        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
-    );
+    let (gz_h, gz_b) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+        keys.operator_token
+    ));
     assert!(gz_h.starts_with("HTTP/1.1 200 OK"));
     assert!(gz_h.to_ascii_lowercase().contains("content-encoding: gzip"), "headers:\n{gz_h}");
     let mut dec = GzDecoder::new(&gz_b[..]);
@@ -5681,12 +5721,19 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
     assert_eq!(gz_v["project"], "demo");
     assert!(gz_b.len() < gunzipped.len(), "gzip payload should be smaller than uncompressed JSON");
 
-    // 6. GET /api/stream?slim=1 streams slim snapshot over SSE
+    // 6. GET /api/stream?slim=1 streams slim snapshot over SSE (requires auth)
     {
         use std::io::{BufRead, BufReader};
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        s.write_all(b"GET /api/stream?slim=1 HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        s.write_all(
+            format!(
+                "GET /api/stream?slim=1 HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+                keys.operator_token
+            )
+            .as_bytes(),
+        )
+        .unwrap();
         let mut rdr = BufReader::new(s);
         let mut snap_data = String::new();
         let mut l = String::new();
@@ -6078,7 +6125,10 @@ fn test_r2_security_cors_host_allowlist_origin_cookie_auth_and_logout() {
     };
 
     // 1. No Access-Control-Allow-Origin: * on any response (B1)
-    let (snap_h, _) = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (snap_h, _) = http_req(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
     assert!(snap_h.starts_with("HTTP/1.1 200 OK"));
     assert!(
         !snap_h.to_ascii_lowercase().contains("access-control-allow-origin"),
@@ -6145,7 +6195,10 @@ fn test_r2_security_cors_host_allowlist_origin_cookie_auth_and_logout() {
         .unwrap()
         .trim()
         .to_string();
-    assert!(cookie_pair.starts_with("peerswarm_session="));
+    assert!(
+        cookie_pair.starts_with("__Host-peerswarm_session="),
+        "expected __Host-peerswarm_session on pinned .ts.net host, got: {cookie_pair}"
+    );
 
     // 6. Cookie grants access to sensitive GETs
     for sensitive in [
@@ -6890,7 +6943,8 @@ fn test_r2_followups_missing_host_400_and_redacted_job_log_panes_snapshot() {
 
     // 2. /api/job-log redacts secrets while keeping git commit SHA
     let (jl_h, jl_b) = http_req(&format!(
-        "GET /api/job-log?id={job_id}&lines=50 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        "GET /api/job-log?id={job_id}&lines=50 HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
     ));
     assert!(jl_h.starts_with("HTTP/1.1 200 OK"), "job-log failed: {jl_h}");
     for leaked in [
@@ -6905,7 +6959,10 @@ fn test_r2_followups_missing_host_400_and_redacted_job_log_panes_snapshot() {
     assert!(jl_b.contains("663e23543ab92d6a3fc1a9856e2926f01092b203"));
 
     // 3. /api/panes redacts ansi_content and plain_content while keeping git commit SHA
-    let (pn_h, pn_b) = http_req("GET /api/panes HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (pn_h, pn_b) = http_req(&format!(
+        "GET /api/panes HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
     assert!(pn_h.starts_with("HTTP/1.1 200 OK"), "panes failed: {pn_h}");
     for leaked in [
         gl_pane.as_str(),
@@ -6917,7 +6974,10 @@ fn test_r2_followups_missing_host_400_and_redacted_job_log_panes_snapshot() {
     assert!(pn_b.contains("663e23543ab92d6a3fc1a9856e2926f01092b203"));
 
     // 4. /api/snapshot redacts mail[].body, subagents[].brief, and jobs[].command
-    let (sn_h, sn_b) = http_req("GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let (sn_h, sn_b) = http_req(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
     assert!(sn_h.starts_with("HTTP/1.1 200 OK"), "snapshot failed: {sn_h}");
     for leaked in [
         rk_mail.as_str(),
@@ -6930,6 +6990,738 @@ fn test_r2_followups_missing_host_400_and_redacted_job_log_panes_snapshot() {
     }
     assert!(sn_b.contains("663e23543ab92d6a3fc1a9856e2926f01092b203"));
     assert!(sn_b.contains("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+
+#[test]
+fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use p256::ecdsa::signature::Signer;
+    use p256::ecdsa::{Signature, SigningKey};
+    use p256::pkcs8::EncodePublicKey;
+    use peerswarm::{auth, push, server};
+    use rand::rngs::OsRng;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (_tmp, root) = setup_temp_repo();
+    let mut ws = Workspace::discover(Some(&root)).unwrap();
+    // Configure public HTTPS origin per §8.2
+    ws.config.dashboard.public_origin = Some("https://raptor.tailc49225.ts.net:7788".into());
+    state::init_workspace(&ws, true).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    assert_eq!(keys.webauthn_user_handle.len(), 22, "16-byte base64url user handle");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_req = |raw: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let (h, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        (h.to_string(), b.to_string())
+    };
+    let extract_cookie = |hdrs: &str| -> String {
+        hdrs.lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .expect("expected Set-Cookie header")
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+
+    let pub_host = "raptor.tailc49225.ts.net:7788";
+    let pub_origin = "https://raptor.tailc49225.ts.net:7788";
+    let rp_id = "raptor.tailc49225.ts.net";
+    let rp_hash = auth::sha256_bytes(rp_id.as_bytes());
+
+    // 1. Unauthenticated /api/snapshot & /api/stream -> 401 auth_required; Sec-Fetch-Site: cross-site -> 403 foreign_origin
+    let (u_snap_h, u_snap_b) = http_req(&format!("GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\n\r\n"));
+    assert!(u_snap_h.starts_with("HTTP/1.1 401 Unauthorized"), "{u_snap_h}");
+    let u_snap_v: serde_json::Value = serde_json::from_str(&u_snap_b).unwrap();
+    assert_eq!(u_snap_v["code"], "auth_required");
+
+    let (u_sse_h, _) = http_req(&format!("GET /api/stream?slim=1 HTTP/1.1\r\nHost: {pub_host}\r\n\r\n"));
+    assert!(u_sse_h.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    let (sfs_h, sfs_b) = http_req(&format!(
+        "GET /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nSec-Fetch-Site: cross-site\r\n\r\n"
+    ));
+    assert!(sfs_h.starts_with("HTTP/1.1 403 Forbidden"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&sfs_b).unwrap()["code"], "foreign_origin");
+
+    // 2. Open GET /api/operator/session returns exact §8.7 status shape
+    let (st_h, st_b) = http_req(&format!(
+        "GET /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    assert!(st_h.starts_with("HTTP/1.1 200 OK"));
+    let st_v: serde_json::Value = serde_json::from_str(&st_b).unwrap();
+    assert_eq!(st_v["session"]["active"], false);
+    assert_eq!(st_v["passkeys"]["enabled"], true);
+    assert_eq!(st_v["passkeys"]["rp_id"], rp_id);
+    assert_eq!(st_v["passkeys"]["origin"], pub_origin);
+    assert_eq!(st_v["passkeys"]["any_registered"], false);
+    assert_eq!(st_v["token_valid"], true);
+
+    // 3. Capabilities include auth.session, auth.passkey, artifact.raw, summaries.bullets, summaries.artifact
+    let (snap_h, snap_b) = http_req(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    assert!(snap_h.starts_with("HTTP/1.1 200 OK"));
+    let snap_v: serde_json::Value = serde_json::from_str(&snap_b).unwrap();
+    let caps: Vec<&str> = snap_v["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for want in [
+        "summaries.v2",
+        "summaries.bullets",
+        "summaries.artifact",
+        "artifact.raw",
+        "auth.session",
+        "auth.passkey",
+        "stream.slim",
+    ] {
+        assert!(caps.contains(&want), "missing capability '{want}' in {caps:?}");
+    }
+
+    // 4. Plain LAN HTTP cookie mint refused with 409 insecure_origin; localhost gets non-__Host- cookie; public HTTPS gets __Host- cookie
+    let (lan_h, lan_b) = http_req(&format!(
+        "POST /api/operator/session HTTP/1.1\r\nHost: 192.168.1.50:7788\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        keys.operator_token
+    ));
+    assert!(lan_h.starts_with("HTTP/1.1 409 Conflict"), "LAN HTTP must return 409: {lan_h} {lan_b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&lan_b).unwrap()["code"], "insecure_origin");
+    assert!(!lan_h.to_ascii_lowercase().contains("set-cookie:"));
+
+    let (loc_h, _) = http_req(&format!(
+        "POST /api/operator/session HTTP/1.1\r\nHost: localhost:7788\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        keys.operator_token
+    ));
+    assert!(loc_h.starts_with("HTTP/1.1 200 OK"));
+    let loc_sc = loc_h.lines().find(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).unwrap();
+    assert!(loc_sc.contains("peerswarm_session=") && !loc_sc.contains("__Host-") && !loc_sc.contains("Secure"));
+
+    // Mint public HTTPS session with Tailscale identity headers
+    let tok_body = r#"{"label":"TJ's Mac"}"#;
+    let (tok_h, tok_b) = http_req(&format!(
+        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0 Safari/537.36\r\nTailscale-User-Login: tj@example.com\r\nTailscale-User-Name: TJ\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        keys.operator_token,
+        tok_body.len(),
+        tok_body
+    ));
+    assert!(tok_h.starts_with("HTTP/1.1 200 OK"), "{tok_h} {tok_b}");
+    let tok_sc_line = tok_h.lines().find(|l| l.to_ascii_lowercase().starts_with("set-cookie:")).unwrap();
+    assert!(tok_sc_line.contains("__Host-peerswarm_session="));
+    assert!(tok_sc_line.contains("Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000"));
+    let tok_cookie = extract_cookie(&tok_h);
+    assert_eq!(tok_cookie.split_once('=').unwrap().1.len(), 43, "32 random bytes base64url = 43 chars");
+
+    // 5. Cookie-only POST without X-PeerSwarm-Session: 1 -> 403 session_header_required
+    let (no_hdr_h, no_hdr_b) = http_req(&format!(
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    assert!(no_hdr_h.starts_with("HTTP/1.1 403 Forbidden"), "{no_hdr_h} {no_hdr_b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&no_hdr_b).unwrap()["code"], "session_header_required");
+
+    // Helper to construct real ES256 WebAuthn registration authenticatorData + SPKI
+    let sk = SigningKey::random(&mut OsRng);
+    let vk = sk.verifying_key();
+    let spki_der = vk.to_public_key_der().unwrap();
+    let spki_b64 = URL_SAFE_NO_PAD.encode(spki_der.as_bytes());
+    let pt = vk.to_encoded_point(false);
+    let mut cose_key = vec![0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+    cose_key.extend_from_slice(&pt.x().unwrap()[..]);
+    cose_key.extend_from_slice(&[0x22, 0x58, 0x20]);
+    cose_key.extend_from_slice(&pt.y().unwrap()[..]);
+    let raw_cred_id = b"cred-iphone-faceid-0001";
+    let cred_id_b64 = URL_SAFE_NO_PAD.encode(raw_cred_id);
+
+    let make_reg_auth_data = |rp_h: &[u8; 32], flags: u8, sign_cnt: u32| -> String {
+        let mut ad = Vec::new();
+        ad.extend_from_slice(rp_h);
+        ad.push(flags);
+        ad.extend_from_slice(&sign_cnt.to_be_bytes());
+        ad.extend_from_slice(&[0u8; 16]); // aaguid
+        ad.extend_from_slice(&(raw_cred_id.len() as u16).to_be_bytes());
+        ad.extend_from_slice(raw_cred_id);
+        ad.extend_from_slice(&cose_key);
+        URL_SAFE_NO_PAD.encode(&ad)
+    };
+
+    // 6. Registration negative check: missing UV flag fails with 401 AND consumes challenge (replay -> 410)
+    let reg_opt_body = r#"{"label":"TJ's iPhone"}"#;
+    let (ro1_h, ro1_b) = http_req(&format!(
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
+        reg_opt_body.len(),
+        reg_opt_body
+    ));
+    assert!(ro1_h.starts_with("HTTP/1.1 200 OK"), "{ro1_h} {ro1_b}");
+    let ro1_v: serde_json::Value = serde_json::from_str(&ro1_b).unwrap();
+    let ch1_id = ro1_v["challenge_id"].as_str().unwrap();
+    let ch1 = ro1_v["public_key"]["challenge"].as_str().unwrap();
+    let cdj1_b64 = URL_SAFE_NO_PAD.encode(
+        serde_json::json!({"type":"webauthn.create","challenge":ch1,"origin":pub_origin}).to_string(),
+    );
+    // flags = 0x41 (UP + AT, missing UV 0x04!)
+    let bad_reg_body = serde_json::json!({
+        "challenge_id": ch1_id,
+        "label": "TJ's iPhone",
+        "credential": {
+            "id": cred_id_b64,
+            "rawId": cred_id_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": cdj1_b64,
+                "authenticatorData": make_reg_auth_data(&rp_hash, 0x41, 5),
+                "publicKey": spki_b64,
+                "publicKeyAlgorithm": -7,
+                "transports": ["internal", "hybrid"]
+            }
+        }
+    })
+    .to_string();
+    let (rv_bad_h, rv_bad_b) = http_req(&format!(
+        "POST /api/auth/passkey/register/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
+        bad_reg_body.len(),
+        bad_reg_body
+    ));
+    assert!(rv_bad_h.starts_with("HTTP/1.1 401 Unauthorized"), "{rv_bad_h} {rv_bad_b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&rv_bad_b).unwrap()["code"], "verification_failed");
+
+    // Replaying consumed challenge -> 410 challenge_expired
+    let (rv_rep_h, rv_rep_b) = http_req(&format!(
+        "POST /api/auth/passkey/register/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
+        bad_reg_body.len(),
+        bad_reg_body
+    ));
+    assert!(rv_rep_h.starts_with("HTTP/1.1 410 Gone"), "{rv_rep_h} {rv_rep_b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&rv_rep_b).unwrap()["code"], "challenge_expired");
+
+    // 7. Real valid ES256 registration (UP|UV|BE|BS|AT = 0x5d, signCount=5) -> 201 + fresh Set-Cookie
+    let (ro2_h, ro2_b) = http_req(&format!(
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
+        reg_opt_body.len(),
+        reg_opt_body
+    ));
+    assert!(ro2_h.starts_with("HTTP/1.1 200 OK"));
+    let ro2_v: serde_json::Value = serde_json::from_str(&ro2_b).unwrap();
+    let ch2_id = ro2_v["challenge_id"].as_str().unwrap();
+    let ch2 = ro2_v["public_key"]["challenge"].as_str().unwrap();
+    let cdj2_b64 = URL_SAFE_NO_PAD.encode(
+        serde_json::json!({"type":"webauthn.create","challenge":ch2,"origin":pub_origin}).to_string(),
+    );
+    let ok_reg_body = serde_json::json!({
+        "challenge_id": ch2_id,
+        "label": "TJ's iPhone",
+        "credential": {
+            "id": cred_id_b64,
+            "rawId": cred_id_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": cdj2_b64,
+                "authenticatorData": make_reg_auth_data(&rp_hash, 0x5d, 5),
+                "publicKey": spki_b64,
+                "publicKeyAlgorithm": -7,
+                "transports": ["internal", "hybrid"]
+            }
+        }
+    })
+    .to_string();
+    let (rv_ok_h, rv_ok_b) = http_req(&format!(
+        "POST /api/auth/passkey/register/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
+        ok_reg_body.len(),
+        ok_reg_body
+    ));
+    assert!(rv_ok_h.starts_with("HTTP/1.1 201 Created"), "{rv_ok_h} {rv_ok_b}");
+    let rv_ok_v: serde_json::Value = serde_json::from_str(&rv_ok_b).unwrap();
+    let pk_id = rv_ok_v["passkey"]["id"].as_str().unwrap().to_string();
+    assert!(pk_id.starts_with("pk_"));
+    assert_eq!(rv_ok_v["passkey"]["backed_up"], true);
+    assert_eq!(rv_ok_v["session"]["via"], "passkey");
+
+    // Duplicate registration of same credential -> 409 already_registered
+    let (_, ro3_b) = http_req(&format!(
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    let ro3_v: serde_json::Value = serde_json::from_str(&ro3_b).unwrap();
+    assert_eq!(ro3_v["public_key"]["excludeCredentials"][0]["id"], cred_id_b64);
+    let ch3_id = ro3_v["challenge_id"].as_str().unwrap();
+    let ch3 = ro3_v["public_key"]["challenge"].as_str().unwrap();
+    let cdj3_b64 = URL_SAFE_NO_PAD.encode(
+        serde_json::json!({"type":"webauthn.create","challenge":ch3,"origin":pub_origin}).to_string(),
+    );
+    let dup_reg_body = serde_json::json!({
+        "challenge_id": ch3_id,
+        "credential": {
+            "id": cred_id_b64,
+            "rawId": cred_id_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": cdj3_b64,
+                "authenticatorData": make_reg_auth_data(&rp_hash, 0x5d, 5),
+                "publicKey": spki_b64,
+                "publicKeyAlgorithm": -7
+            }
+        }
+    })
+    .to_string();
+    let (dup_h, dup_b) = http_req(&format!(
+        "POST /api/auth/passkey/register/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
+        dup_reg_body.len(),
+        dup_reg_body
+    ));
+    assert!(dup_h.starts_with("HTTP/1.1 409 Conflict"), "{dup_h} {dup_b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&dup_b).unwrap()["code"], "already_registered");
+
+    // 8. Real ES256 passkey login (signCount=6 > 5) -> 200 OK + fresh cookie
+    let make_login_assertion = |challenge: &str, origin: &str, rp_h: &[u8; 32], flags: u8, sign_cnt: u32| -> serde_json::Value {
+        let cdj_bytes = serde_json::json!({"type":"webauthn.get","challenge":challenge,"origin":origin})
+            .to_string()
+            .into_bytes();
+        let mut ad = Vec::with_capacity(37);
+        ad.extend_from_slice(rp_h);
+        ad.push(flags);
+        ad.extend_from_slice(&sign_cnt.to_be_bytes());
+        let mut signed_msg = ad.clone();
+        signed_msg.extend_from_slice(&auth::sha256_bytes(&cdj_bytes));
+        let sig: Signature = sk.sign(&signed_msg);
+        serde_json::json!({
+            "id": cred_id_b64,
+            "rawId": cred_id_b64,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(&cdj_bytes),
+                "authenticatorData": URL_SAFE_NO_PAD.encode(&ad),
+                "signature": URL_SAFE_NO_PAD.encode(sig.to_der().as_bytes()),
+                "userHandle": keys.webauthn_user_handle
+            }
+        })
+    };
+
+    let (lo_h, lo_b) = http_req(&format!(
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    assert!(lo_h.starts_with("HTTP/1.1 200 OK"), "{lo_h} {lo_b}");
+    let lo_v: serde_json::Value = serde_json::from_str(&lo_b).unwrap();
+    assert_eq!(lo_v["public_key"]["allowCredentials"].as_array().unwrap().len(), 0);
+    let login_body = serde_json::json!({
+        "challenge_id": lo_v["challenge_id"],
+        "credential": make_login_assertion(lo_v["public_key"]["challenge"].as_str().unwrap(), pub_origin, &rp_hash, 0x05, 6)
+    })
+    .to_string();
+    let (lv_h, lv_b) = http_req(&format!(
+        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1\r\nContent-Length: {}\r\n\r\n{}",
+        login_body.len(),
+        login_body
+    ));
+    assert!(lv_h.starts_with("HTTP/1.1 200 OK"), "{lv_h} {lv_b}");
+    let pk_cookie = extract_cookie(&lv_h);
+    assert!(pk_cookie.starts_with("__Host-peerswarm_session="));
+
+    // 9. Sign-counter replay rejection (signCount=6 <= stored 6 -> 401 verification_failed)
+    let (_, lo2_b) = http_req(&format!(
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    let lo2_v: serde_json::Value = serde_json::from_str(&lo2_b).unwrap();
+    let replay_body = serde_json::json!({
+        "challenge_id": lo2_v["challenge_id"],
+        "credential": make_login_assertion(lo2_v["public_key"]["challenge"].as_str().unwrap(), pub_origin, &rp_hash, 0x05, 6)
+    })
+    .to_string();
+    let (rep_h, rep_b) = http_req(&format!(
+        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: {}\r\n\r\n{}",
+        replay_body.len(),
+        replay_body
+    ));
+    assert!(rep_h.starts_with("HTTP/1.1 401 Unauthorized"), "counter replay must fail: {rep_h} {rep_b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&rep_b).unwrap()["code"], "verification_failed");
+
+    // 10. Sliding cookie renewal (>1 day old renewed_at re-issues Set-Cookie)
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "UPDATE operator_sessions SET renewed_at = '2026-11-27T00:00:00Z' WHERE revoked_at IS NULL",
+            [],
+        )
+        .unwrap();
+    }
+    let (ren_h, _) = http_req(&format!(
+        "GET /api/auth/passkeys HTTP/1.1\r\nHost: {pub_host}\r\nCookie: {pk_cookie}\r\n\r\n"
+    ));
+    assert!(ren_h.starts_with("HTTP/1.1 200 OK"));
+    assert!(
+        ren_h.contains("Set-Cookie: __Host-peerswarm_session=") && ren_h.contains("Max-Age=34560000"),
+        "expected sliding renewal Set-Cookie, got:\n{ren_h}"
+    );
+
+    // 11. GET /api/auth/passkeys lists passkeys + active sessions (with current=true, never raw cookie)
+    let (lp_h, lp_b) = http_req(&format!(
+        "GET /api/auth/passkeys HTTP/1.1\r\nHost: {pub_host}\r\nCookie: {pk_cookie}\r\n\r\n"
+    ));
+    assert!(lp_h.starts_with("HTTP/1.1 200 OK"));
+    assert!(!lp_b.contains(pk_cookie.split_once('=').unwrap().1), "raw cookie MUST never appear in JSON");
+    let lp_v: serde_json::Value = serde_json::from_str(&lp_b).unwrap();
+    assert_eq!(lp_v["passkeys"][0]["id"], pk_id);
+    assert_eq!(lp_v["passkeys"][0]["this_device"], true);
+    let other_sid = lp_v["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["via"] == "token" && s["user_agent"] == "Mac · Chrome")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Revoke single other session -> 200, old token cookie immediately becomes 401
+    let (rev_h, rev_b) = http_req(&format!(
+        "POST /api/auth/sessions/{other_sid}/revoke HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {pk_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    assert!(rev_h.starts_with("HTTP/1.1 200 OK"), "{rev_h} {rev_b}");
+    let (dead_tok_h, _) = http_req(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\nCookie: {tok_cookie}\r\n\r\n"
+    ));
+    assert!(dead_tok_h.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // 12. DELETE /api/auth/passkeys/<id> deletes passkey, revokes its sessions, clears cookie
+    let (rm_h, rm_b) = http_req(&format!(
+        "DELETE /api/auth/passkeys/{pk_id} HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {pk_cookie}\r\nX-PeerSwarm-Session: 1\r\n\r\n"
+    ));
+    assert!(rm_h.starts_with("HTTP/1.1 200 OK"), "{rm_h} {rm_b}");
+    let rm_v: serde_json::Value = serde_json::from_str(&rm_b).unwrap();
+    assert_eq!(rm_v["removed"], pk_id);
+    assert_eq!(rm_v["logged_out"], true);
+    assert!(rm_v["sessions_revoked"].as_u64().unwrap() >= 1);
+    assert!(rm_h.contains("Max-Age=0"), "self passkey removal must clear cookie: {rm_h}");
+
+    // Old passkey cookie is now revoked (401)
+    let (dead_pk_h, _) = http_req(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\nCookie: {pk_cookie}\r\n\r\n"
+    ));
+    assert!(dead_pk_h.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // Verify audit events emitted cleanly in events table
+    let conn = open_workspace_db(&ws).unwrap();
+    let kinds: Vec<String> = conn
+        .prepare("SELECT DISTINCT kind FROM events WHERE kind LIKE 'auth.%'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .collect();
+    for expected in [
+        "auth.session.start",
+        "auth.passkey.register",
+        "auth.passkey.login",
+        "auth.passkey.login_failed",
+        "auth.passkey.remove",
+        "auth.logout",
+        "auth.session.denied",
+    ] {
+        assert!(kinds.contains(&expected.to_string()), "missing audit event '{expected}' in {kinds:?}");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use peerswarm::{auth, push, review, server, summarizer};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (_tmp, root) = setup_temp_repo();
+    let mut ws = Workspace::discover(Some(&root)).unwrap();
+    ws.config.dashboard.public_origin = Some("https://raptor.tailc49225.ts.net:7788".into());
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // Seed a dummy passkey so login/options returns 200 and login/verify can be rate-limit tested
+    conn.execute(
+        "INSERT INTO operator_passkeys (id, label, credential_id, public_key_spki, public_key_sec1, sign_count, transports_json, created_at)
+         VALUES ('pk_deadbeef', 'Dummy', 'dummy-cred-id', 'spki', 'sec1', 0, '[]', '2026-11-29T12:00:00Z')",
+        [],
+    )
+    .unwrap();
+
+    // Seed a PNG image artifact and an SVG artifact
+    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+    let png_rel = "2026/11/29/shot.png";
+    let png_abs = ws.data_dir.join(png_rel);
+    std::fs::create_dir_all(png_abs.parent().unwrap()).unwrap();
+    std::fs::write(&png_abs, png_bytes).unwrap();
+    let svg_rel = "2026/11/29/diagram.svg";
+    std::fs::write(ws.data_dir.join(svg_rel), "<svg><script>alert(1)</script></svg>").unwrap();
+
+    // Seed a review summary with explicit verdict (§1.1)
+    let rv = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            branch: Some("work/agy/dashboard-passkey-server"),
+            head_sha: None,
+            item_id: None,
+            merge_id: None,
+            artifact_path: None,
+            summary: "Looks clean",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let rev_id = rv.reviews[0].id;
+    summarizer::upsert_summary_full_v2(
+        &conn,
+        "review",
+        &rev_id.to_string(),
+        "h-verdict",
+        "Approved cleanly",
+        "All checks passed.",
+        Some("approved"),
+        &["ES256 verified".into(), "No leaks".into(), "Ready".into()],
+        &["passkey".into(), "auth".into()],
+        Some("Ship it"),
+        Some("review report"),
+        false,
+        "deepseek-v4-flash",
+    )
+    .unwrap();
+    drop(conn);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_raw = |raw: &str| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
+        let h = String::from_utf8_lossy(&buf[..split]).to_string();
+        let b = if split + 4 <= buf.len() { buf[split + 4..].to_vec() } else { Vec::new() };
+        (h, b)
+    };
+    let pub_host = "raptor.tailc49225.ts.net:7788";
+    let pub_origin = "https://raptor.tailc49225.ts.net:7788";
+
+    // 1. Raw image artifact serving (`artifact.raw`): PNG -> 200 image/png + nosniff; SVG raw=1 -> 400!
+    let (png_h, png_b) = http_raw(&format!(
+        "GET /api/artifact?path={png_rel}&raw=1 HTTP/1.1\r\nHost: {pub_host}\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    assert!(png_h.starts_with("HTTP/1.1 200 OK"), "{png_h}");
+    assert!(png_h.contains("Content-Type: image/png"));
+    assert!(png_h.contains("X-Content-Type-Options: nosniff"));
+    assert!(png_h.contains("Content-Disposition: inline"));
+    assert_eq!(png_b.as_slice(), png_bytes);
+
+    let (svg_raw_h, _) = http_raw(&format!(
+        "GET /api/artifact?path={svg_rel}&raw=1 HTTP/1.1\r\nHost: {pub_host}\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    assert!(svg_raw_h.starts_with("HTTP/1.1 400 Bad Request"), "SVG raw=1 must be rejected: {svg_raw_h}");
+
+    let (svg_txt_h, svg_txt_b) = http_raw(&format!(
+        "GET /api/artifact?path={svg_rel} HTTP/1.1\r\nHost: {pub_host}\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    assert!(svg_txt_h.starts_with("HTTP/1.1 200 OK"));
+    assert!(svg_txt_h.contains("Content-Type: application/json"));
+    assert!(String::from_utf8_lossy(&svg_txt_b).contains("<svg>"));
+
+    // 2. Review summary exposes `verdict`
+    let (sum_h, sum_b) = http_raw(&format!(
+        "GET /api/summary?kind=review&id={rev_id} HTTP/1.1\r\nHost: {pub_host}\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    assert!(sum_h.starts_with("HTTP/1.1 200 OK"));
+    let sum_v: serde_json::Value = serde_json::from_slice(&sum_b).unwrap();
+    assert_eq!(sum_v["verdict"], "approved");
+
+    // 3. Mint a valid session, then rotate operator token -> revokes all sessions while passkeys stay!
+    let (s_h, _) = http_raw(&format!(
+        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        keys.operator_token
+    ));
+    assert!(s_h.starts_with("HTTP/1.1 200 OK"));
+    let old_cookie = s_h
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let (new_keys, rev_n) = {
+        let conn = open_workspace_db(&ws).unwrap();
+        push::rotate_operator_token(&ws, &conn).unwrap()
+    };
+    assert_ne!(new_keys.operator_token, keys.operator_token);
+    assert_eq!(rev_n, 1);
+
+    // Old cookie & old token are now 401; new token is 200; passkey still exists!
+    let (old_ck_h, _) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\nCookie: {old_cookie}\r\n\r\n"
+    ));
+    assert!(old_ck_h.starts_with("HTTP/1.1 401 Unauthorized"));
+    let (old_tk_h, _) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\nX-Operator-Token: {}\r\n\r\n",
+        keys.operator_token
+    ));
+    assert!(old_tk_h.starts_with("HTTP/1.1 401 Unauthorized"));
+    let (new_tk_h, _) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\nX-Operator-Token: {}\r\n\r\n",
+        new_keys.operator_token
+    ));
+    assert!(new_tk_h.starts_with("HTTP/1.1 200 OK"));
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        assert_eq!(auth::list_passkeys_raw(&conn).unwrap().len(), 1, "passkeys must survive token rotation");
+    }
+
+    // 4. Rate limit: 5 failed login/verify -> 429 rate_limited + Retry-After + auth.passkey.locked
+    for attempt in 1..=5 {
+        let (_, opt_b) = http_raw(&format!(
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        let opt_v: serde_json::Value = serde_json::from_slice(&opt_b).unwrap();
+        let bad_cdj = URL_SAFE_NO_PAD.encode(
+            serde_json::json!({"type":"webauthn.get","challenge":opt_v["public_key"]["challenge"],"origin":"https://wrong.origin"}).to_string(),
+        );
+        let body = serde_json::json!({
+            "challenge_id": opt_v["challenge_id"],
+            "credential": {
+                "id": "dummy-cred-id",
+                "response": {
+                    "clientDataJSON": bad_cdj,
+                    "authenticatorData": URL_SAFE_NO_PAD.encode([0u8; 37]),
+                    "signature": URL_SAFE_NO_PAD.encode([0u8; 8])
+                }
+            }
+        })
+        .to_string();
+        let (h, b) = http_raw(&format!(
+            "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        ));
+        if attempt < 5 {
+            assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "attempt {attempt}: {h}");
+        } else {
+            assert!(h.starts_with("HTTP/1.1 429 Too Many Requests"), "5th failure must lock: {h}");
+            assert!(h.contains("Retry-After:"));
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&b).unwrap()["code"], "rate_limited");
+        }
+    }
+
+    // 5. Rate limit: 10 wrong tokens on POST /api/operator/session -> 429 (while GET with valid token still works!)
+    for attempt in 1..=10 {
+        let (h, b) = http_raw(&format!(
+            "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: wrong-tok-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        if attempt < 10 {
+            assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "tok attempt {attempt}: {h}");
+        } else {
+            assert!(h.starts_with("HTTP/1.1 429 Too Many Requests"), "10th wrong token must lock: {h}");
+            assert!(h.contains("Retry-After:"));
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&b).unwrap()["code"], "rate_limited");
+        }
+    }
+    let (cli_ok_h, _) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\nX-Operator-Token: {}\r\n\r\n",
+        new_keys.operator_token
+    ));
+    assert!(cli_ok_h.starts_with("HTTP/1.1 200 OK"), "CLI X-Operator-Token GETs must not be locked out");
+
+    // 6. Rate limit: 20/min on POST /api/auth/passkey/login/options (we already used 5 above -> 16 more hits 429)
+    let mut got_429 = false;
+    for _ in 0..17 {
+        let (h, b) = http_raw(&format!(
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+        ));
+        if h.starts_with("HTTP/1.1 429 Too Many Requests") {
+            assert!(h.contains("Retry-After:"));
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&b).unwrap()["code"], "rate_limited");
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "expected 429 after 20 login/options calls in 1 min");
+
+    // 7. POST /api/auth/logout is safe to repeat even unauthenticated
+    let (lo_unauth_h, lo_unauth_b) = http_raw(&format!(
+        "POST /api/auth/logout HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    assert!(lo_unauth_h.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&lo_unauth_b).unwrap()["sessions_revoked"], 0);
+
+    // 8. CLI escape hatch (`peerswarm auth passkeys remove pk_deadbeef` & `sessions --revoke-all`)
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        let (rm_v, _) = auth::remove_passkey(&ws, &conn, "pk_deadbeef", None, None).unwrap();
+        assert_eq!(rm_v["removed"], "pk_deadbeef");
+        assert!(auth::list_passkeys_raw(&conn).unwrap().is_empty());
+    }
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();

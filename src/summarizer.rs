@@ -26,6 +26,8 @@ pub struct LlmSummary {
     pub source_hash: String,
     pub short_title: String,
     pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bullets: Vec<String>,
     #[serde(default)]
@@ -53,6 +55,7 @@ pub struct SummarizerHealth {
 pub struct ParsedLlmSummary {
     pub short_title: String,
     pub summary: String,
+    pub verdict: Option<String>,
     pub bullets: Vec<String>,
     pub tags: Vec<String>,
     pub next: Option<String>,
@@ -187,8 +190,49 @@ pub fn upsert_summary_full(
     stale: bool,
     model: &str,
 ) -> Result<()> {
+    upsert_summary_full_v2(
+        conn,
+        entity_type,
+        entity_id,
+        source_hash,
+        short_title,
+        summary,
+        None,
+        bullets,
+        tags,
+        next,
+        source,
+        stale,
+        model,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_summary_full_v2(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    source_hash: &str,
+    short_title: &str,
+    summary: &str,
+    verdict: Option<&str>,
+    bullets: &[String],
+    tags: &[String],
+    next: Option<&str>,
+    source: Option<&str>,
+    stale: bool,
+    model: &str,
+) -> Result<()> {
     let clean_title = clean_field(short_title, 64);
     let clean_summary = clean_field(summary, 240);
+    let clean_verdict = verdict
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "approved" | "changes_requested" | "commented" | "waived" | "pending"
+            )
+        });
     let clean_bullets: Vec<String> = bullets
         .iter()
         .map(|b| clean_field(b, 160))
@@ -213,12 +257,13 @@ pub fn upsert_summary_full(
     let now = now_iso();
     conn.execute(
         "INSERT INTO llm_summaries
-            (entity_type, entity_id, source_hash, short_title, summary, bullets_json, tags_json, next, source, stale, model, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            (entity_type, entity_id, source_hash, short_title, summary, verdict, bullets_json, tags_json, next, source, stale, model, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(entity_type, entity_id) DO UPDATE SET
            source_hash = excluded.source_hash,
            short_title = excluded.short_title,
            summary = excluded.summary,
+           verdict = excluded.verdict,
            bullets_json = excluded.bullets_json,
            tags_json = excluded.tags_json,
            next = excluded.next,
@@ -232,6 +277,7 @@ pub fn upsert_summary_full(
             source_hash,
             clean_title,
             clean_summary,
+            clean_verdict,
             bullets_json,
             tags_json,
             clean_next,
@@ -304,30 +350,32 @@ pub fn mark_summary_stale(
 }
 
 fn map_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LlmSummary> {
-    let bullets_raw: Option<String> = r.get(5)?;
+    let verdict: Option<String> = r.get(5)?;
+    let bullets_raw: Option<String> = r.get(6)?;
     let bullets: Vec<String> = bullets_raw
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
-    let tags_raw: Option<String> = r.get(6)?;
+    let tags_raw: Option<String> = r.get(7)?;
     let tags: Vec<String> = tags_raw
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
-    let stale_i: i64 = r.get(9)?;
-    let updated_at: String = r.get(11)?;
+    let stale_i: i64 = r.get(10)?;
+    let updated_at: String = r.get(12)?;
     Ok(LlmSummary {
         entity_type: r.get(0)?,
         entity_id: r.get(1)?,
         source_hash: r.get(2)?,
         short_title: r.get(3)?,
         summary: r.get(4)?,
+        verdict,
         bullets,
         tags,
-        next: r.get(7)?,
-        source: r.get(8)?,
+        next: r.get(8)?,
+        source: r.get(9)?,
         stale: stale_i != 0,
-        model: r.get(10)?,
+        model: r.get(11)?,
         generated_at: updated_at.clone(),
         updated_at,
     })
@@ -340,7 +388,7 @@ pub fn get_summary(
 ) -> Result<Option<LlmSummary>> {
     conn.query_row(
         "SELECT entity_type, entity_id, source_hash, short_title, summary,
-                bullets_json, tags_json, next, source, COALESCE(stale, 0), model, updated_at
+                verdict, bullets_json, tags_json, next, source, COALESCE(stale, 0), model, updated_at
          FROM llm_summaries WHERE entity_type = ?1 AND entity_id = ?2",
         params![entity_type, entity_id],
         map_summary_row,
@@ -353,7 +401,7 @@ pub fn get_summary(
 pub fn load_summary_map(conn: &Connection) -> Result<BTreeMap<String, BTreeMap<String, LlmSummary>>> {
     let mut stmt = conn.prepare(
         "SELECT entity_type, entity_id, source_hash, short_title, summary,
-                bullets_json, tags_json, next, source, COALESCE(stale, 0), model, updated_at
+                verdict, bullets_json, tags_json, next, source, COALESCE(stale, 0), model, updated_at
          FROM llm_summaries",
     )?;
     let rows = stmt.query_map([], map_summary_row)?;
@@ -565,6 +613,16 @@ pub fn parse_llm_json_response_v2(raw_http_body: &str) -> Result<ParsedLlmSummar
         })
         .unwrap_or_default();
     let tags = normalize_tags(&raw_tags);
+    let verdict = parsed
+        .get("verdict")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            matches!(
+                s.as_str(),
+                "approved" | "changes_requested" | "commented" | "waived" | "pending"
+            )
+        });
     let next = parsed
         .get("next")
         .and_then(|x| x.as_str())
@@ -574,6 +632,7 @@ pub fn parse_llm_json_response_v2(raw_http_body: &str) -> Result<ParsedLlmSummar
     Ok(ParsedLlmSummary {
         short_title: short_title.to_string(),
         summary: summary.to_string(),
+        verdict,
         bullets,
         tags,
         next,
@@ -589,11 +648,12 @@ Rules:
 - next: optional short next step (<= 90 chars) when there is a concrete next action; omit or empty string if done/none."#;
 
 const SYS_REVIEW_PROMPT: &str = r#"You distill a code/design review report into a plain-English mobile summary card.
-Return ONLY valid JSON: {"short_title":"...","summary":"...","bullets":["...","...","..."],"tags":["..."],"next":"..."}
+Return ONLY valid JSON: {"short_title":"...","summary":"...","verdict":"approved|changes_requested|commented|waived|pending","bullets":["...","...","..."],"tags":["..."],"next":"..."}
 Rules:
 - short_title: 3-6 words (<= 48 chars), e.g. "Changes requested: 3 security blockers".
-- summary: 1 crisp plain-English sentence (<= 180 chars) stating the verdict and core risk/outcome.
-- bullets: 3 to 5 concise plain-English bullets (<= 130 chars each) distilling the key [BLOCKER], [IMPORTANT], and notable [NIT] findings so an operator can grasp the review without reading raw diffs.
+- summary: 1 crisp plain-English sentence (<= 180 chars) stating the verdict and core risk/outcome without [BLOCKER]/[IMPORTANT]/[NIT] tags.
+- verdict: one of "approved", "changes_requested", "commented", "waived", or "pending".
+- bullets: 3 to 5 concise plain-English bullets (<= 160 chars each) distilling the key findings so an operator can grasp the review without reading raw diffs.
 - tags: 3 to 5 short lowercase topical keywords (e.g. ["auth","cors","fts5","redaction"]).
 - next: 1 short concrete next action (<= 90 chars)."#;
 
@@ -1712,13 +1772,14 @@ pub fn run_summarizer_pass(
         ) {
             Ok(parsed) => {
                 let _ = record_summarizer_call(conn, &job.entity_type, &job.entity_id, true);
-                if upsert_summary_full(
+                if upsert_summary_full_v2(
                     conn,
                     &job.entity_type,
                     &job.entity_id,
                     &job.source_hash,
                     &parsed.short_title,
                     &parsed.summary,
+                    parsed.verdict.as_deref(),
                     &parsed.bullets,
                     &parsed.tags,
                     parsed.next.as_deref(),

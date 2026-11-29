@@ -32,6 +32,9 @@ pub struct OperatorKeys {
     /// VAPID subject claim (`mailto:...` or `https://...`)
     #[serde(default = "default_vapid_subject")]
     pub vapid_subject: String,
+    /// Fixed random 16-byte WebAuthn operator user handle (base64url no-pad, 22 chars)
+    #[serde(default)]
+    pub webauthn_user_handle: String,
 }
 
 fn default_vapid_subject() -> String {
@@ -64,7 +67,27 @@ pub fn operator_keys_path(ws: &Workspace) -> PathBuf {
     ws.work_dir.join("operator_keys.json")
 }
 
-/// Load or lazily generate VAPID P-256 keys + operator reply token (`0600` permissions).
+fn random_user_handle_b64() -> String {
+    let mut handle = [0u8; 16];
+    OsRng.fill_bytes(&mut handle);
+    URL_SAFE_NO_PAD.encode(handle)
+}
+
+fn write_operator_keys(path: &std::path::Path, keys: &OperatorKeys) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string_pretty(keys)?;
+    std::fs::write(path, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Load or lazily generate VAPID P-256 keys + operator reply token + WebAuthn user handle (`0600` permissions).
 pub fn ensure_operator_keys(ws: &Workspace) -> Result<OperatorKeys> {
     let path = operator_keys_path(ws);
     if path.is_file() {
@@ -75,12 +98,20 @@ pub fn ensure_operator_keys(ws: &Workspace) -> Result<OperatorKeys> {
                 && !keys.vapid_private_pem.is_empty()
                 && !keys.operator_token.is_empty()
             {
+                let mut changed = false;
                 if keys.vapid_subject.ends_with(".local")
                     || keys.vapid_subject.ends_with(".localhost")
                     || keys.vapid_subject.ends_with(".invalid")
                 {
                     keys.vapid_subject = default_vapid_subject();
-                    let _ = std::fs::write(&path, serde_json::to_string_pretty(&keys)?);
+                    changed = true;
+                }
+                if keys.webauthn_user_handle.trim().is_empty() {
+                    keys.webauthn_user_handle = random_user_handle_b64();
+                    changed = true;
+                }
+                if changed {
+                    let _ = write_operator_keys(&path, &keys);
                 }
                 return Ok(keys);
             }
@@ -108,19 +139,24 @@ pub fn ensure_operator_keys(ws: &Workspace) -> Result<OperatorKeys> {
         vapid_private_pem,
         operator_token,
         vapid_subject: default_vapid_subject(),
+        webauthn_user_handle: random_user_handle_b64(),
     };
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let body = serde_json::to_string_pretty(&keys)?;
-    std::fs::write(&path, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
+    write_operator_keys(&path, &keys)?;
     Ok(keys)
+}
+
+/// Rotate the operator token in `operator_keys.json` (preserving VAPID keys & passkey handle)
+/// and immediately revoke all active operator sessions (passkeys stay, per §8.5 / TJ Decision 6).
+pub fn rotate_operator_token(ws: &Workspace, conn: &Connection) -> Result<(OperatorKeys, usize)> {
+    let mut keys = ensure_operator_keys(ws)?;
+    let mut tok_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut tok_bytes);
+    keys.operator_token = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let path = operator_keys_path(ws);
+    write_operator_keys(&path, &keys)?;
+    let revoked = crate::auth::revoke_all_sessions(conn, "token rotated", None)?;
+    Ok((keys, revoked))
 }
 
 pub fn save_subscription(

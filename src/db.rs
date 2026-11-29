@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "8";
+pub const SCHEMA_VERSION: &str = "9";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -490,6 +490,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "jobs", "pid_start_ticks", "INTEGER")?;
     ensure_column(&conn, "llm_summaries", "bullets_json", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "tags_json", "TEXT")?;
+    ensure_column(&conn, "llm_summaries", "verdict", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "next", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "source", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "stale", "INTEGER NOT NULL DEFAULT 0")?;
@@ -499,7 +500,41 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "messages", "reply_to", "INTEGER")?;
     ensure_column(&conn, "messages", "client_id", "TEXT")?;
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;",
+        "CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS operator_sessions (
+             id TEXT PRIMARY KEY,
+             token_hash TEXT NOT NULL UNIQUE,
+             op_token_hash TEXT NOT NULL DEFAULT '',
+             via TEXT NOT NULL,
+             passkey_id TEXT,
+             label TEXT NOT NULL DEFAULT '',
+             created_at TEXT NOT NULL,
+             last_used_at TEXT NOT NULL,
+             renewed_at TEXT NOT NULL,
+             user_agent TEXT NOT NULL DEFAULT '',
+             device_label TEXT NOT NULL DEFAULT '',
+             tailscale_login TEXT,
+             tailscale_name TEXT,
+             revoked_at TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_operator_sessions_active
+             ON operator_sessions(revoked_at, last_used_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_operator_sessions_passkey
+             ON operator_sessions(passkey_id);
+         CREATE TABLE IF NOT EXISTS operator_passkeys (
+             id TEXT PRIMARY KEY,
+             label TEXT NOT NULL,
+             credential_id TEXT NOT NULL UNIQUE,
+             public_key_spki TEXT NOT NULL,
+             public_key_sec1 TEXT NOT NULL,
+             sign_count INTEGER NOT NULL DEFAULT 0,
+             transports_json TEXT NOT NULL DEFAULT '[]',
+             backup_eligible INTEGER NOT NULL DEFAULT 0,
+             backed_up INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL,
+             last_used_at TEXT,
+             last_used_from TEXT
+         );",
     )?;
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",

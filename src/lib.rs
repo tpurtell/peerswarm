@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod artifact;
+pub mod auth;
 pub mod cli;
 pub mod config;
 pub mod db;
@@ -2612,8 +2613,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                     }
                     Ok(0)
                 }
-                AskCmd::Token => {
-                    let keys = push::ensure_operator_keys(&ws)?;
+                AskCmd::Token { rotate } => {
+                    let (keys, revoked) = if rotate {
+                        let (k, n) = push::rotate_operator_token(&ws, &conn)?;
+                        (k, Some(n))
+                    } else {
+                        (push::ensure_operator_keys(&ws)?, None)
+                    };
                     if json_mode {
                         println!(
                             "{}",
@@ -2621,9 +2627,14 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 "operator_token": keys.operator_token,
                                 "vapid_public_key": keys.vapid_public_key,
                                 "keys_file": push::operator_keys_path(&ws).display().to_string(),
+                                "rotated": rotate,
+                                "sessions_revoked": revoked.unwrap_or(0),
                             }))?
                         );
                     } else {
+                        if let Some(n) = revoked {
+                            println!("Rotated Operator Token (revoked {n} active session(s); passkeys kept).");
+                        }
                         println!("Operator Inbox Token: {}", keys.operator_token);
                         println!("VAPID Public Key:     {}", keys.vapid_public_key);
                         println!(
@@ -2650,6 +2661,124 @@ pub fn run(cli: Cli) -> Result<i32> {
                             "Test push sent: delivered={}/{} expired={} failed={}",
                             rep.delivered, rep.attempted, rep.expired_removed, rep.failed
                         );
+                    }
+                    Ok(0)
+                }
+            }
+        }
+
+        Commands::Auth { cmd } => {
+            let conn = db::open_workspace_db(&ws)?;
+            match cmd {
+                AuthCmd::Sessions {
+                    list: _,
+                    revoke_all,
+                    revoke,
+                } => {
+                    if revoke_all {
+                        let n = auth::revoke_all_sessions(&conn, "CLI", None)?;
+                        if json_mode {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "ok": true,
+                                    "sessions_revoked": n
+                                }))?
+                            );
+                        } else {
+                            println!("Revoked {n} active operator session(s).");
+                        }
+                        Ok(0)
+                    } else if let Some(sid) = revoke {
+                        match auth::revoke_session_by_id(&conn, &sid, "CLI", None) {
+                            Ok(v) => {
+                                if json_mode {
+                                    println!("{}", serde_json::to_string_pretty(&v)?);
+                                } else {
+                                    println!("Revoked session {sid}.");
+                                }
+                                Ok(0)
+                            }
+                            Err(e) => bail!("{}", e.message),
+                        }
+                    } else {
+                        let sessions = auth::list_active_sessions_raw(&conn)?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&sessions)?);
+                        } else if sessions.is_empty() {
+                            println!("No active operator sessions.");
+                        } else {
+                            for s in sessions {
+                                println!(
+                                    "  {}  via={:<7}  passkey={:<11}  device={:<18}  last_used={}",
+                                    s.id,
+                                    s.via,
+                                    s.passkey_id.as_deref().unwrap_or("-"),
+                                    if s.device_label.is_empty() {
+                                        &s.user_agent
+                                    } else {
+                                        &s.device_label
+                                    },
+                                    s.last_used_at
+                                );
+                            }
+                        }
+                        Ok(0)
+                    }
+                }
+                AuthCmd::Passkeys { cmd: pcmd } => match pcmd {
+                    PasskeyCmd::List => {
+                        let pks = auth::list_passkeys_raw(&conn)?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&pks)?);
+                        } else if pks.is_empty() {
+                            println!("No passkeys registered.");
+                        } else {
+                            for pk in pks {
+                                println!(
+                                    "  {}  label={:<24}  synced={:<5}  created={}  last_used={}",
+                                    pk.id,
+                                    pk.label,
+                                    pk.backed_up,
+                                    pk.created_at,
+                                    pk.last_used_at.as_deref().unwrap_or("never")
+                                );
+                            }
+                        }
+                        Ok(0)
+                    }
+                    PasskeyCmd::Remove { id } => {
+                        match auth::remove_passkey(&ws, &conn, &id, None, None) {
+                            Ok((v, _)) => {
+                                if json_mode {
+                                    println!("{}", serde_json::to_string_pretty(&v)?);
+                                } else {
+                                    println!(
+                                        "Removed passkey {} (revoked {} session(s)).",
+                                        id,
+                                        v["sessions_revoked"].as_u64().unwrap_or(0)
+                                    );
+                                }
+                                Ok(0)
+                            }
+                            Err(e) => bail!("{}", e.message),
+                        }
+                    }
+                },
+                AuthCmd::RotateToken => {
+                    let (keys, n) = push::rotate_operator_token(&ws, &conn)?;
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "ok": true,
+                                "operator_token": keys.operator_token,
+                                "sessions_revoked": n,
+                            }))?
+                        );
+                    } else {
+                        println!("Rotated Operator Token (revoked {n} active session(s); passkeys kept).");
+                        println!("New Operator Token: {}", keys.operator_token);
                     }
                     Ok(0)
                 }

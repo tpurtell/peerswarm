@@ -245,6 +245,12 @@ pub enum Commands {
         cmd: JobCmd,
     },
 
+    /// Manage operator dashboard sessions, passkeys, and token rotation
+    Auth {
+        #[command(subcommand)]
+        cmd: AuthCmd,
+    },
+
     /// Run persistent telemetry collector + animated read-only LAN web dashboard (SSE)
     Serve {
         /// Bind address (defaults to [dashboard].bind, e.g. 0.0.0.0)
@@ -361,13 +367,48 @@ pub enum AskCmd {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Print the Operator Inbox auth token & VAPID public key (for unlocking mobile PWA replies/push)
-    Token,
+    /// Print (or rotate) the Operator Inbox auth token & VAPID public key (for unlocking mobile PWA replies/push)
+    Token {
+        /// Generate a fresh operator token and revoke all active dashboard sessions (passkeys stay)
+        #[arg(long)]
+        rotate: bool,
+    },
     /// Send a test Web Push notification to all subscribed devices
     TestPush {
         #[arg(long, default_value = "PeerSwarm test notification from raptor!")]
         message: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthCmd {
+    /// List or revoke active operator dashboard sessions
+    Sessions {
+        /// List active operator sessions (default when no revoke flag is given)
+        #[arg(long)]
+        list: bool,
+        /// Revoke all active operator sessions across all devices
+        #[arg(long)]
+        revoke_all: bool,
+        /// Revoke a single operator session by its short display ID (e.g. s_77c1)
+        #[arg(long)]
+        revoke: Option<String>,
+    },
+    /// List or remove registered operator WebAuthn passkeys
+    Passkeys {
+        #[command(subcommand)]
+        cmd: PasskeyCmd,
+    },
+    /// Rotate the operator token and immediately revoke all active dashboard sessions (passkeys stay)
+    RotateToken,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PasskeyCmd {
+    /// List registered operator passkeys
+    List,
+    /// Remove a passkey by ID (e.g. pk_3f9a12c0) and revoke all sessions it created
+    Remove { id: String },
 }
 
 #[derive(Debug, Subcommand)]

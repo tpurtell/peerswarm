@@ -263,6 +263,52 @@ pub struct DashboardConfig {
     /// Local GPU `nvidia-smi` sampling interval in seconds
     #[serde(default = "default_gpu_poll_interval_secs")]
     pub gpu_poll_interval_secs: u64,
+    /// Optional public HTTPS origin served via reverse proxy / Tailscale Serve
+    /// (e.g. "https://raptor.tailc49225.ts.net:7788"). RP ID for passkeys is derived as its host.
+    /// When unset, passkeys are disabled and cookies are only issued on local loopback origins.
+    #[serde(default)]
+    pub public_origin: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicOriginInfo {
+    /// Exact normalized HTTPS origin without trailing slash (e.g. "https://raptor.tailc49225.ts.net:7788")
+    pub origin: String,
+    /// Host (with optional :port, lowercase) as sent in HTTP Host header
+    pub host_port: String,
+    /// Hostname only (no port, lowercase) — used as WebAuthn RP ID
+    pub rp_id: String,
+}
+
+impl DashboardConfig {
+    /// Parse and validate `[dashboard] public_origin` (must be an `https://` origin).
+    pub fn parsed_public_origin(&self) -> Option<PublicOriginInfo> {
+        let raw = self.public_origin.as_deref()?.trim().trim_end_matches('/');
+        let rest = raw.strip_prefix("https://")?;
+        if rest.is_empty() || rest.contains('/') || rest.contains('@') || rest.contains(' ') {
+            return None;
+        }
+        let host_port = rest.to_ascii_lowercase();
+        let rp_id = if let Some(inner) = host_port.strip_prefix('[') {
+            inner.split_once(']')?.0.to_string()
+        } else {
+            host_port
+                .split_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(&host_port)
+                .trim_end_matches('.')
+                .to_string()
+        };
+        if rp_id.is_empty() {
+            return None;
+        }
+        let origin = format!("https://{host_port}");
+        Some(PublicOriginInfo {
+            origin,
+            host_port,
+            rp_id,
+        })
+    }
 }
 
 impl Default for DashboardConfig {
@@ -275,6 +321,7 @@ impl Default for DashboardConfig {
             poll_interval_secs: default_poll_interval_secs(),
             usage_probe_interval_secs: default_usage_probe_interval_secs(),
             gpu_poll_interval_secs: default_gpu_poll_interval_secs(),
+            public_origin: None,
         }
     }
 }

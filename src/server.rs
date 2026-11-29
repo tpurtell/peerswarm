@@ -1,5 +1,6 @@
 use crate::accounts;
 use crate::artifact;
+use crate::auth;
 use crate::config::Workspace;
 use crate::db;
 use crate::github;
@@ -399,14 +400,18 @@ fn handle_connection(
     if reader.read_line(&mut req_line)? == 0 {
         return Ok(());
     }
-    // Parse request headers (Content-Length, X-Operator-Token, Cookie, Host, Origin, X-Forwarded-Proto, User-Agent, Accept-Encoding)
+    // Parse request headers
     let mut content_length: usize = 0;
     let mut operator_token_hdr = String::new();
     let mut cookie_hdr = String::new();
     let mut host_hdr = String::new();
     let mut origin_hdr = String::new();
+    let mut sec_fetch_site_hdr = String::new();
+    let mut peerswarm_session_hdr = String::new();
     let mut forwarded_proto_hdr = String::new();
     let mut user_agent_hdr = String::new();
+    let mut tailscale_login_hdr = String::new();
+    let mut tailscale_name_hdr = String::new();
     let mut accept_gzip = false;
     let mut hdr = String::new();
     loop {
@@ -425,6 +430,9 @@ fn handle_connection(
                 "x-operator-token" => {
                     operator_token_hdr = vt.to_string();
                 }
+                "x-peerswarm-session" => {
+                    peerswarm_session_hdr = vt.to_string();
+                }
                 "cookie" => {
                     if !cookie_hdr.is_empty() {
                         cookie_hdr.push_str("; ");
@@ -437,11 +445,20 @@ fn handle_connection(
                 "origin" => {
                     origin_hdr = vt.to_string();
                 }
+                "sec-fetch-site" => {
+                    sec_fetch_site_hdr = vt.to_string();
+                }
                 "x-forwarded-proto" => {
                     forwarded_proto_hdr = vt.to_ascii_lowercase();
                 }
                 "user-agent" => {
                     user_agent_hdr = vt.to_string();
+                }
+                "tailscale-user-login" => {
+                    tailscale_login_hdr = vt.to_string();
+                }
+                "tailscale-user-name" => {
+                    tailscale_name_hdr = vt.to_string();
                 }
                 "accept-encoding" => {
                     if vt.to_ascii_lowercase().contains("gzip") {
@@ -461,87 +478,168 @@ fn handle_connection(
     let raw_target = parts[1];
     let http_ver = parts.get(2).copied().unwrap_or("");
 
-    // RFC 9112 §3.2: HTTP/1.1 requests MUST include a non-empty Host header (Nit)
+    // RFC 9112 §3.2: HTTP/1.1 requests MUST include a non-empty Host header
     if http_ver.eq_ignore_ascii_case("HTTP/1.1") && host_hdr.trim().is_empty() {
-        return write_json_error(
+        return write_auth_error(
             &mut stream,
-            400,
-            "missing required Host header for HTTP/1.1",
+            &auth::AuthError::new(400, "bad_request", "missing required Host header for HTTP/1.1"),
         );
     }
 
-    // B1 + mail #319: Enforce exact local Host allow-list (never wildcard *.ts.net) and Origin check!
-    let req_host = extract_hostname(&host_hdr);
-    if !host_hdr.is_empty() && !is_allowed_host(&req_host) {
-        return write_json_error(
-            &mut stream,
-            403,
-            &format!("forbidden Host header '{host_hdr}'"),
-        );
-    }
-    if !origin_hdr.is_empty() {
-        let Some(origin_host) = extract_origin_hostname(&origin_hdr) else {
-            return write_json_error(&mut stream, 403, "forbidden malformed Origin header");
-        };
-        if !is_allowed_host(&origin_host)
-            || (!req_host.is_empty() && !hosts_equivalent(&origin_host, &req_host))
-        {
-            return write_json_error(
-                &mut stream,
-                403,
-                "cross-origin request forbidden",
-            );
+    // §8.4: Enforce Host, Origin, and Sec-Fetch-Site checks before routing (403 foreign_origin)
+    let origin_ctx = match auth::validate_request_origin(
+        &ws,
+        &host_hdr,
+        &origin_hdr,
+        &sec_fetch_site_hdr,
+        &forwarded_proto_hdr,
+        &user_agent_hdr,
+        &tailscale_login_hdr,
+        &tailscale_name_hdr,
+    ) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            if let Ok(conn) = db::open_workspace_db(&ws) {
+                auth::record_denied_event_throttled(
+                    &ws,
+                    &conn,
+                    err.code,
+                    &auth::device_label_from_ua(&user_agent_hdr),
+                    &origin_hdr,
+                    Some(tailscale_login_hdr.as_str()).filter(|s| !s.is_empty()),
+                    Some(tailscale_name_hdr.as_str()).filter(|s| !s.is_empty()),
+                );
+            }
+            return write_auth_error(&mut stream, &err);
         }
-    }
+    };
 
     let (path, query) = raw_target
         .split_once('?')
         .map(|(p, q)| (p, Some(q)))
         .unwrap_or((raw_target, None));
 
-    let secure_cookie = forwarded_proto_hdr == "https"
-        || is_pinned_ts_net_host(&req_host)
-        || is_loopback_host(&req_host);
+    let has_session_header = peerswarm_session_hdr.trim() == "1";
 
-    // Operator session logout via DELETE /api/operator/session
-    if method == "DELETE" && path == "/api/operator/session" {
-        let cookie_val = build_clear_session_cookie(secure_cookie);
-        return write_response_with_cookie(
-            &mut stream,
-            200,
-            "OK",
-            "application/json",
-            br#"{"ok":true}"#,
-            &cookie_val,
-        );
+    // Fast path for public static PWA shell assets (no DB / auth required)
+    if (method == "GET" || method == "HEAD")
+        && matches!(
+            path,
+            "/" | "/index.html"
+                | "/manifest.webmanifest"
+                | "/sw.js"
+                | "/icon-180.png"
+                | "/icon-192.png"
+                | "/icon-512.png"
+                | "/apple-touch-icon.png"
+        )
+    {
+        return serve_static_asset(&mut stream, &ws, path, accept_gzip);
     }
 
-    // Scoped POST endpoints for authenticated Operator session login/logout, Inbox replies, read marks, chat & Web Push.
-    // All other endpoints remain strictly read-only (405 Method Not Allowed on POST/PUT/DELETE).
-    if method == "POST" {
-        if path == "/api/operator/logout" {
-            let cookie_val = build_clear_session_cookie(secure_cookie);
-            return write_response_with_cookie(
+    // Load operator keys + authenticate caller (session cookie and/or X-Operator-Token)
+    let Ok(keys) = push::ensure_operator_keys(&ws) else {
+        return write_json_error(&mut stream, 500, "failed loading operator keys");
+    };
+    let Ok(conn) = db::open_workspace_db(&ws) else {
+        return write_json_error(&mut stream, 500, "failed opening workspace database");
+    };
+    let Ok(caller) =
+        auth::authenticate_request(&conn, &keys, &origin_ctx, &operator_token_hdr, &cookie_hdr)
+    else {
+        return write_json_error(&mut stream, 500, "failed evaluating operator session");
+    };
+    let renew_cookie = caller.renew_set_cookie.clone();
+
+    // DELETE routes (§8.7)
+    if method == "DELETE" {
+        if path == "/api/operator/session" {
+            let (resp, clear_cookie) = auth::logout(&conn, &caller, &origin_ctx, false)?;
+            let body = resp.to_string();
+            return write_response_with_opt_cookie(
                 &mut stream,
                 200,
                 "OK",
                 "application/json",
-                br#"{"ok":true}"#,
-                &cookie_val,
+                body.as_bytes(),
+                accept_gzip,
+                clear_cookie.as_deref(),
             );
         }
-        let is_operator_post = matches!(
-            path,
-            "/api/operator/session"
-                | "/api/operator/reply"
-                | "/api/operator/dismiss"
-                | "/api/operator/send"
-                | "/api/operator/read"
-                | "/api/push/subscribe"
-                | "/api/push/unsubscribe"
-                | "/api/push/test"
+        if let Some(pk_id_raw) = path.strip_prefix("/api/auth/passkeys/") {
+            let pk_id = url_decode(pk_id_raw);
+            if pk_id.is_empty() || pk_id.contains('/') {
+                return write_auth_error(
+                    &mut stream,
+                    &auth::AuthError::new(404, "not_found", "unknown passkey id"),
+                );
+            }
+            if let Err(err) = caller.check_authorized_for_write(has_session_header) {
+                auth::record_denied_event_throttled(
+                    &ws,
+                    &conn,
+                    err.code,
+                    &origin_ctx.device_label,
+                    &origin_ctx.origin,
+                    origin_ctx.tailscale_login.as_deref(),
+                    origin_ctx.tailscale_name.as_deref(),
+                );
+                return write_auth_error(&mut stream, &err);
+            }
+            return match auth::remove_passkey(&ws, &conn, &pk_id, Some(&caller), Some(&origin_ctx)) {
+                Ok((resp, logged_out)) => {
+                    let body = resp.to_string();
+                    let cookie_to_set = if logged_out {
+                        auth::format_clear_cookie(origin_ctx.cookie_mode)
+                    } else {
+                        renew_cookie
+                    };
+                    write_response_with_opt_cookie(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        cookie_to_set.as_deref(),
+                    )
+                }
+                Err(err) => write_auth_error(&mut stream, &err),
+            };
+        }
+        return write_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "application/json",
+            br#"{"error":"read-only dashboard: method not allowed on this endpoint"}"#,
         );
-        if !is_operator_post {
+    }
+
+    // Scoped POST endpoints (§8.7 + Operator Inbox + Web Push)
+    if method == "POST" {
+        let is_passkey_remove = path.starts_with("/api/auth/passkeys/") && path.ends_with("/remove");
+        let is_session_revoke = path.starts_with("/api/auth/sessions/") && path.ends_with("/revoke");
+        let is_known_post = is_passkey_remove
+            || is_session_revoke
+            || matches!(
+                path,
+                "/api/operator/session"
+                    | "/api/operator/logout"
+                    | "/api/auth/logout"
+                    | "/api/auth/passkey/register/options"
+                    | "/api/auth/passkey/register/verify"
+                    | "/api/auth/passkey/login/options"
+                    | "/api/auth/passkey/login/verify"
+                    | "/api/operator/reply"
+                    | "/api/operator/dismiss"
+                    | "/api/operator/send"
+                    | "/api/operator/read"
+                    | "/api/push/subscribe"
+                    | "/api/push/unsubscribe"
+                    | "/api/push/test"
+            );
+        if !is_known_post {
             return write_response(
                 &mut stream,
                 405,
@@ -557,36 +655,273 @@ fn handle_connection(
         if content_length > 0 {
             reader.read_exact(&mut body_buf)?;
         }
-        let Ok(keys) = push::ensure_operator_keys(&ws) else {
-            return write_json_error(&mut stream, 500, "failed loading operator keys");
-        };
-        if path == "/api/operator/session" {
-            if operator_token_hdr.is_empty()
-                || !ct_eq(operator_token_hdr.as_bytes(), keys.operator_token.as_bytes())
-            {
-                return write_json_error(
+
+        // Open auth POSTs (do not require an existing session)
+        match path {
+            "/api/operator/session" => {
+                let body_v: serde_json::Value = if body_buf.is_empty() {
+                    serde_json::json!({})
+                } else {
+                    match serde_json::from_slice(&body_buf) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return write_auth_error(
+                                &mut stream,
+                                &auth::AuthError::new(400, "bad_request", format!("invalid JSON: {e}")),
+                            );
+                        }
+                    }
+                };
+                return match auth::start_token_session(
+                    &ws,
+                    &conn,
+                    &keys,
+                    &origin_ctx,
+                    &operator_token_hdr,
+                    &body_v,
+                ) {
+                    Ok((resp, set_cookie)) => {
+                        let body = resp.to_string();
+                        write_response_with_opt_cookie(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            body.as_bytes(),
+                            accept_gzip,
+                            Some(&set_cookie),
+                        )
+                    }
+                    Err(err) => write_auth_error(&mut stream, &err),
+                };
+            }
+            "/api/auth/logout" | "/api/operator/logout" => {
+                let body_v: serde_json::Value = if body_buf.is_empty() {
+                    serde_json::json!({})
+                } else {
+                    serde_json::from_slice(&body_buf).unwrap_or_else(|_| serde_json::json!({}))
+                };
+                let all = body_v.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+                // If caller asks for `all: true` via cookie without X-PeerSwarm-Session: 1, still guard CSRF!
+                if all && caller.session.is_some() && caller.token_valid != Some(true) && !has_session_header {
+                    return write_auth_error(
+                        &mut stream,
+                        &auth::AuthError::new(
+                            403,
+                            "session_header_required",
+                            "missing required X-PeerSwarm-Session: 1 header",
+                        ),
+                    );
+                }
+                let (resp, clear_cookie) = auth::logout(&conn, &caller, &origin_ctx, all)?;
+                let body = resp.to_string();
+                return write_response_with_opt_cookie(
                     &mut stream,
-                    401,
-                    "invalid or missing X-Operator-Token (run `peerswarm ask token` on host)",
+                    200,
+                    "OK",
+                    "application/json",
+                    body.as_bytes(),
+                    accept_gzip,
+                    clear_cookie.as_deref(),
                 );
             }
-            let cookie_val = build_session_cookie(&keys.operator_token, secure_cookie);
-            return write_response_with_cookie(
-                &mut stream,
-                200,
-                "OK",
-                "application/json",
-                br#"{"ok":true}"#,
-                &cookie_val,
-            );
+            "/api/auth/passkey/login/options" => {
+                return match auth::passkey_login_options(&ws, &conn) {
+                    Ok(resp) => {
+                        let body = resp.to_string();
+                        write_response_with_opt_cookie(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            body.as_bytes(),
+                            accept_gzip,
+                            None,
+                        )
+                    }
+                    Err(err) => write_auth_error(&mut stream, &err),
+                };
+            }
+            "/api/auth/passkey/login/verify" => {
+                let body_v: serde_json::Value = match serde_json::from_slice(&body_buf) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_auth_error(
+                            &mut stream,
+                            &auth::AuthError::new(400, "bad_request", format!("invalid JSON: {e}")),
+                        );
+                    }
+                };
+                return match auth::passkey_login_verify(&ws, &conn, &keys, &origin_ctx, &body_v) {
+                    Ok((resp, set_cookie)) => {
+                        let body = resp.to_string();
+                        let cookie_opt = if set_cookie.is_empty() {
+                            None
+                        } else {
+                            Some(set_cookie.as_str())
+                        };
+                        write_response_with_opt_cookie(
+                            &mut stream,
+                            200,
+                            "OK",
+                            "application/json",
+                            body.as_bytes(),
+                            accept_gzip,
+                            cookie_opt,
+                        )
+                    }
+                    Err(err) => write_auth_error(&mut stream, &err),
+                };
+            }
+            _ => {}
         }
-        if !is_operator_authorized(&operator_token_hdr, &cookie_hdr, &keys) {
-            return write_json_error(
-                &mut stream,
-                401,
-                "invalid or missing X-Operator-Token (run `peerswarm ask token` on host)",
+
+        // Every other POST requires either X-Operator-Token OR (valid session cookie + X-PeerSwarm-Session: 1) (§8.4)
+        if let Err(err) = caller.check_authorized_for_write(has_session_header) {
+            auth::record_denied_event_throttled(
+                &ws,
+                &conn,
+                err.code,
+                &origin_ctx.device_label,
+                &origin_ctx.origin,
+                origin_ctx.tailscale_login.as_deref(),
+                origin_ctx.tailscale_name.as_deref(),
             );
+            return write_auth_error(&mut stream, &err);
         }
+
+        // Authenticated auth-management POSTs (§8.7)
+        if path == "/api/auth/passkey/register/options" {
+            let body_v: serde_json::Value = if body_buf.is_empty() {
+                serde_json::json!({})
+            } else {
+                match serde_json::from_slice(&body_buf) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return write_auth_error(
+                            &mut stream,
+                            &auth::AuthError::new(400, "bad_request", format!("invalid JSON: {e}")),
+                        );
+                    }
+                }
+            };
+            return match auth::passkey_register_options(&ws, &conn, &keys, &body_v) {
+                Ok(resp) => {
+                    let body = resp.to_string();
+                    write_response_with_opt_cookie(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie.as_deref(),
+                    )
+                }
+                Err(err) => write_auth_error(&mut stream, &err),
+            };
+        }
+        if path == "/api/auth/passkey/register/verify" {
+            let body_v: serde_json::Value = match serde_json::from_slice(&body_buf) {
+                Ok(v) => v,
+                Err(e) => {
+                    return write_auth_error(
+                        &mut stream,
+                        &auth::AuthError::new(400, "bad_request", format!("invalid JSON: {e}")),
+                    );
+                }
+            };
+            return match auth::passkey_register_verify(
+                &ws,
+                &conn,
+                &keys,
+                &origin_ctx,
+                &caller,
+                &body_v,
+            ) {
+                Ok((resp, set_cookie)) => {
+                    let body = resp.to_string();
+                    let cookie_opt = if set_cookie.is_empty() {
+                        renew_cookie.as_deref()
+                    } else {
+                        Some(set_cookie.as_str())
+                    };
+                    write_response_with_opt_cookie(
+                        &mut stream,
+                        201,
+                        "Created",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        cookie_opt,
+                    )
+                }
+                Err(err) => write_auth_error(&mut stream, &err),
+            };
+        }
+        if is_passkey_remove {
+            let inner = path
+                .strip_prefix("/api/auth/passkeys/")
+                .and_then(|s| s.strip_suffix("/remove"))
+                .unwrap_or("");
+            let pk_id = url_decode(inner);
+            if pk_id.is_empty() || pk_id.contains('/') {
+                return write_auth_error(
+                    &mut stream,
+                    &auth::AuthError::new(404, "not_found", "unknown passkey id"),
+                );
+            }
+            return match auth::remove_passkey(&ws, &conn, &pk_id, Some(&caller), Some(&origin_ctx)) {
+                Ok((resp, logged_out)) => {
+                    let body = resp.to_string();
+                    let cookie_to_set = if logged_out {
+                        auth::format_clear_cookie(origin_ctx.cookie_mode)
+                    } else {
+                        renew_cookie
+                    };
+                    write_response_with_opt_cookie(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        cookie_to_set.as_deref(),
+                    )
+                }
+                Err(err) => write_auth_error(&mut stream, &err),
+            };
+        }
+        if is_session_revoke {
+            let inner = path
+                .strip_prefix("/api/auth/sessions/")
+                .and_then(|s| s.strip_suffix("/revoke"))
+                .unwrap_or("");
+            let sid = url_decode(inner);
+            if sid.is_empty() || sid.contains('/') {
+                return write_auth_error(
+                    &mut stream,
+                    &auth::AuthError::new(404, "not_found", "unknown session id"),
+                );
+            }
+            return match auth::revoke_session_by_id(&conn, &sid, "logout", Some(&origin_ctx)) {
+                Ok(resp) => {
+                    let body = resp.to_string();
+                    write_response_with_opt_cookie(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie.as_deref(),
+                    )
+                }
+                Err(err) => write_auth_error(&mut stream, &err),
+            };
+        }
+
+        drop(conn);
         return handle_operator_post(
             &mut stream,
             &ws,
@@ -595,6 +930,7 @@ fn handle_connection(
             &body_buf,
             &user_agent_hdr,
             accept_gzip,
+            renew_cookie.as_deref(),
         );
     }
 
@@ -608,89 +944,108 @@ fn handle_connection(
         );
     }
 
-    // B1: Require operator auth (X-Operator-Token header OR HttpOnly peerswarm_session cookie) on ALL sensitive GETs!
-    let requires_auth_get = path.starts_with("/api/session/")
-        || matches!(
-            path,
-            "/api/search"
-                | "/api/operator/chat"
-                | "/api/mail"
-                | "/api/subagent"
-                | "/api/peer"
-                | "/api/summary"
-                | "/api/artifact"
+    // Open session-status GET (§8.7: always 200, Cache-Control: no-store)
+    if path == "/api/operator/session" {
+        let resp = auth::build_session_status_json(&ws, &conn, &caller)?;
+        let body = resp.to_string();
+        return write_response_with_opt_cookie(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            body.as_bytes(),
+            accept_gzip,
+            renew_cookie.as_deref(),
         );
-    if requires_auth_get {
-        let Ok(keys) = push::ensure_operator_keys(&ws) else {
-            return write_json_error(&mut stream, 500, "failed loading operator keys");
-        };
-        if !is_operator_authorized(&operator_token_hdr, &cookie_hdr, &keys) {
-            return write_json_error(
+    }
+
+    // §8.4 (TJ Decision 3, shape (a)): ALL API GETs and SSE streams require a valid session cookie OR X-Operator-Token!
+    if path.starts_with("/api/") {
+        if !caller.is_authorized_for_read() {
+            auth::record_denied_event_throttled(
+                &ws,
+                &conn,
+                "auth_required",
+                &origin_ctx.device_label,
+                &origin_ctx.origin,
+                origin_ctx.tailscale_login.as_deref(),
+                origin_ctx.tailscale_name.as_deref(),
+            );
+            return write_auth_error(
                 &mut stream,
-                401,
-                "operator authentication required (provide X-Operator-Token or session cookie via POST /api/operator/session)",
+                &auth::AuthError::new(
+                    401,
+                    "auth_required",
+                    "operator authentication required (sign in with passkey, session cookie, or X-Operator-Token)",
+                ),
             );
         }
     }
 
+    if path == "/api/auth/passkeys" {
+        let resp = auth::build_passkeys_and_sessions_json(&conn, &caller)?;
+        let body = resp.to_string();
+        return write_response_with_opt_cookie(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            body.as_bytes(),
+            accept_gzip,
+            renew_cookie.as_deref(),
+        );
+    }
+
+    drop(conn);
+
     // Dynamic session reader routes: /api/session/<peer>, /api/session/<peer>/event, /api/session/<peer>/stream
     if let Some(rest) = path.strip_prefix("/api/session/") {
-        return handle_session_route(&mut stream, &ws, &stop, rest, query, accept_gzip);
+        return handle_session_route(
+            &mut stream,
+            &ws,
+            &stop,
+            rest,
+            query,
+            accept_gzip,
+            renew_cookie.as_deref(),
+        );
     }
 
     match path {
-        "/" | "/index.html" => write_response_maybe_gzip(
-            &mut stream,
-            200,
-            "OK",
-            "text/html; charset=utf-8",
-            DASHBOARD_HTML.as_bytes(),
-            accept_gzip,
-        ),
-        "/manifest.webmanifest" => {
-            let manifest = serde_json::json!({
-                "name": format!("PeerSwarm · {}", ws.config.project.name),
-                "short_name": "PeerSwarm",
-                "description": "Multi-vendor AI swarm Mission Control & Operator Inbox",
-                "start_url": "/",
-                "scope": "/",
-                "display": "standalone",
-                "background_color": "#070b16",
-                "theme_color": "#070b16",
-                "icons": [
-                    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
-                    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
-                ]
-            })
-            .to_string();
-            write_response_maybe_gzip(
-                &mut stream,
-                200,
-                "OK",
-                "application/manifest+json; charset=utf-8",
-                manifest.as_bytes(),
-                accept_gzip,
-            )
+        "/api/job" => {
+            let Some(id_s) = parse_query_param(query, "id").filter(|s| !s.trim().is_empty()) else {
+                return write_json_error(&mut stream, 400, "missing ?id= parameter");
+            };
+            match db::open_workspace_db(&ws).and_then(|c| jobs::resolve_job(&c, &id_s)) {
+                Ok(mut job) => {
+                    job.command = sessions::redact_secrets_for_workspace(&ws, &job.command);
+                    let body = serde_json::to_string(&job)?;
+                    write_response_with_opt_cookie(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie.as_deref(),
+                    )
+                }
+                Err(e) => write_json_error(&mut stream, 404, &e.to_string()),
+            }
         }
-        "/sw.js" => write_response_maybe_gzip(
-            &mut stream,
-            200,
-            "OK",
-            "application/javascript; charset=utf-8",
-            SW_JS.as_bytes(),
-            accept_gzip,
-        ),
-        "/icon-180.png" => write_response(&mut stream, 200, "OK", "image/png", ICON_180_PNG),
-        "/icon-192.png" => write_response(&mut stream, 200, "OK", "image/png", ICON_192_PNG),
-        "/icon-512.png" => write_response(&mut stream, 200, "OK", "image/png", ICON_512_PNG),
+        "/" | "/index.html" | "/manifest.webmanifest" | "/sw.js" | "/icon-180.png"
+        | "/icon-192.png" | "/icon-512.png" | "/apple-touch-icon.png" => {
+            serve_static_asset(&mut stream, &ws, path, accept_gzip)
+        }
         "/api/operator/asks" => match build_operator_asks_json(&ws) {
-            Ok(body) => write_response_maybe_gzip(
+            Ok(body) => write_response_with_opt_cookie(
                 &mut stream,
                 200,
                 "OK",
                 "application/json",
                 body.as_bytes(),
                 accept_gzip,
+                renew_cookie.as_deref(),
             ),
             Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
         },
@@ -817,7 +1172,7 @@ fn handle_connection(
                 .and_then(|conn| summarizer::lookup_or_request_summary(&ws, &conn, &kind, &id))
             {
                 Ok(summarizer::SummaryLookupOutcome::Ready(s)) => {
-                    let body = serde_json::json!({
+                    let mut obj = serde_json::json!({
                         "kind": s.entity_type,
                         "id": s.entity_id,
                         "short_title": s.short_title,
@@ -831,15 +1186,21 @@ fn handle_connection(
                         "updated_at": s.updated_at,
                         "source_hash": s.source_hash,
                         "stale": s.stale,
-                    })
-                    .to_string();
-                    write_response_maybe_gzip(
+                    });
+                    if let Some(v) = s.verdict {
+                        if let Some(m) = obj.as_object_mut() {
+                            m.insert("verdict".into(), serde_json::Value::String(v));
+                        }
+                    }
+                    let body = obj.to_string();
+                    write_response_with_opt_cookie(
                         &mut stream,
                         200,
                         "OK",
                         "application/json",
                         body.as_bytes(),
                         accept_gzip,
+                        renew_cookie.as_deref(),
                     )
                 }
                 Ok(summarizer::SummaryLookupOutcome::Pending { kind, id }) => {
@@ -939,36 +1300,39 @@ fn handle_connection(
             let slim = parse_bool_param(query, "slim");
             let include_series = !slim || parse_bool_param(query, "series");
             match build_snapshot_json_opts(&ws, slim, include_series) {
-                Ok(body) => write_response_maybe_gzip(
+                Ok(body) => write_response_with_opt_cookie(
                     &mut stream,
                     200,
                     "OK",
                     "application/json",
                     body.as_bytes(),
                     accept_gzip,
+                    renew_cookie.as_deref(),
                 ),
                 Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
             }
         }
         "/api/panes" => match build_panes_json(&ws) {
-            Ok(body) => write_response_maybe_gzip(
+            Ok(body) => write_response_with_opt_cookie(
                 &mut stream,
                 200,
                 "OK",
                 "application/json",
                 body.as_bytes(),
                 accept_gzip,
+                renew_cookie.as_deref(),
             ),
             Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
         },
         "/api/budget" => match build_budget_json(&ws) {
-            Ok(body) => write_response_maybe_gzip(
+            Ok(body) => write_response_with_opt_cookie(
                 &mut stream,
                 200,
                 "OK",
                 "application/json",
                 body.as_bytes(),
                 accept_gzip,
+                renew_cookie.as_deref(),
             ),
             Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
         },
@@ -978,13 +1342,14 @@ fn handle_connection(
                 .unwrap_or(6.0)
                 .clamp(0.25, 168.0);
             match build_replay_json(&ws, hours) {
-                Ok(body) => write_response_maybe_gzip(
+                Ok(body) => write_response_with_opt_cookie(
                     &mut stream,
                     200,
                     "OK",
                     "application/json",
                     body.as_bytes(),
                     accept_gzip,
+                    renew_cookie.as_deref(),
                 ),
                 Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
             }
@@ -993,7 +1358,8 @@ fn handle_connection(
             let Some(rel) = parse_query_param(query, "path") else {
                 return write_json_error(&mut stream, 400, "missing ?path= parameter");
             };
-            serve_artifact(&mut stream, &ws, &rel, accept_gzip)
+            let raw = parse_bool_param(query, "raw");
+            serve_artifact(&mut stream, &ws, &rel, raw, accept_gzip, renew_cookie.as_deref())
         }
         "/api/job-log" => {
             let Some(id_s) = parse_query_param(query, "id") else {
@@ -1003,12 +1369,20 @@ fn handle_connection(
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(200)
                 .clamp(10, 2000);
-            serve_job_log(&mut stream, &ws, &id_s, lines, accept_gzip)
+            serve_job_log(&mut stream, &ws, &id_s, lines, accept_gzip, renew_cookie.as_deref())
         }
         "/api/stream" => {
             let slim = parse_bool_param(query, "slim");
             let include_series = !slim || parse_bool_param(query, "series");
-            handle_sse_stream(&mut stream, &ws, &stop, &version, slim, include_series)
+            handle_sse_stream(
+                &mut stream,
+                &ws,
+                &stop,
+                &version,
+                slim,
+                include_series,
+                renew_cookie.as_deref(),
+            )
         }
         _ => write_response(&mut stream, 404, "Not Found", "text/plain", b"Not Found"),
     }
@@ -1021,6 +1395,7 @@ fn handle_session_route(
     rest: &str,
     query: Option<&str>,
     accept_gzip: bool,
+    renew_cookie: Option<&str>,
 ) -> Result<()> {
     let trimmed = rest.trim_matches('/');
     let mut segs = trimmed.split('/');
@@ -1114,7 +1489,7 @@ fn handle_session_route(
         }
         Some("stream") => {
             let after = parse_query_param(query, "after");
-            handle_session_sse_stream(stream, ws, stop, peer, after.as_deref())
+            handle_session_sse_stream(stream, ws, stop, peer, after.as_deref(), renew_cookie)
         }
         Some(_) => write_json_error(stream, 404, "unknown session endpoint"),
     }
@@ -1126,6 +1501,7 @@ fn handle_session_sse_stream(
     stop: &Arc<AtomicBool>,
     peer: &str,
     after: Option<&str>,
+    renew_cookie: Option<&str>,
 ) -> Result<()> {
     let home = sessions::resolve_session_home();
     let mut last_rowid = {
@@ -1159,11 +1535,11 @@ fn handle_session_sse_stream(
     };
 
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let headers = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/event-stream\r\n",
-        "Cache-Control: no-cache\r\n",
-        "Connection: keep-alive\r\n\r\n"
+    let cookie_line = renew_cookie
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .unwrap_or_default();
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{cookie_line}Connection: keep-alive\r\n\r\n"
     );
     stream.write_all(headers.as_bytes())?;
     stream.flush()?;
@@ -1213,13 +1589,14 @@ fn handle_sse_stream(
     version: &Arc<AtomicU64>,
     slim: bool,
     include_series: bool,
+    renew_cookie: Option<&str>,
 ) -> Result<()> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let headers = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/event-stream\r\n",
-        "Cache-Control: no-cache\r\n",
-        "Connection: keep-alive\r\n\r\n"
+    let cookie_line = renew_cookie
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .unwrap_or_default();
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{cookie_line}Connection: keep-alive\r\n\r\n"
     );
     stream.write_all(headers.as_bytes())?;
     stream.flush()?;
@@ -1334,7 +1711,9 @@ fn serve_artifact(
     stream: &mut TcpStream,
     ws: &Workspace,
     rel_raw: &str,
+    raw_mode: bool,
     accept_gzip: bool,
+    renew_cookie: Option<&str>,
 ) -> Result<()> {
     let rel = url_decode(rel_raw);
     if rel.contains("..") || rel.starts_with('/') {
@@ -1354,6 +1733,46 @@ fn serve_artifact(
     if !resolved.starts_with(&base) || !resolved.is_file() {
         return write_json_error(stream, 403, "path outside artifacts directory forbidden");
     }
+    if raw_mode {
+        // §1.2 (`artifact.raw`): ONLY safe raster images may be served raw; NEVER svg/html/scripts!
+        let ext = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let content_type = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => {
+                return write_auth_error(
+                    stream,
+                    &auth::AuthError::new(
+                        400,
+                        "bad_request",
+                        "only raster image artifacts (png, jpg, gif, webp) may be served with raw=1",
+                    ),
+                );
+            }
+        };
+        let meta = std::fs::metadata(&resolved)?;
+        if meta.len() > 16 * 1024 * 1024 {
+            return write_json_error(stream, 413, "image artifact exceeds 16 MiB raw limit");
+        }
+        let bytes = std::fs::read(&resolved)?;
+        let cookie_line = renew_cookie
+            .map(|c| format!("Set-Cookie: {c}\r\n"))
+            .unwrap_or_default();
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nContent-Disposition: inline\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n{cookie_line}Connection: close\r\n\r\n",
+            bytes.len()
+        );
+        stream.write_all(header.as_bytes())?;
+        stream.write_all(&bytes)?;
+        stream.flush()?;
+        return Ok(());
+    }
     let bytes = std::fs::read(&resolved)?;
     let max_bytes = 512 * 1024;
     let truncated = bytes.len() > max_bytes;
@@ -1365,13 +1784,14 @@ fn serve_artifact(
         "content": preview,
     })
     .to_string();
-    write_response_maybe_gzip(
+    write_response_with_opt_cookie(
         stream,
         200,
         "OK",
         "application/json",
         payload.as_bytes(),
         accept_gzip,
+        renew_cookie,
     )
 }
 
@@ -1381,6 +1801,7 @@ fn serve_job_log(
     id_s: &str,
     lines: usize,
     accept_gzip: bool,
+    renew_cookie: Option<&str>,
 ) -> Result<()> {
     let conn = db::open_workspace_db(ws)?;
     let job = match jobs::resolve_job(&conn, id_s) {
@@ -1401,13 +1822,14 @@ fn serve_job_log(
         "content": content,
     })
     .to_string();
-    write_response_maybe_gzip(
+    write_response_with_opt_cookie(
         stream,
         200,
         "OK",
         "application/json",
         payload.as_bytes(),
         accept_gzip,
+        renew_cookie,
     )
 }
 
@@ -1569,17 +1991,26 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     let digest = operator::compute_digest(&conn)?;
     let operator_chat = operator::load_operator_chat_overview(ws, &conn)?;
 
+    let mut capabilities = vec![
+        "summaries.v2",
+        "summaries.bullets",
+        "summaries.artifact",
+        "artifact.raw",
+        "digest",
+        "read_marks",
+        "chat",
+        "push.deeplink",
+        "session",
+        "search",
+        "auth.session",
+        "stream.slim",
+    ];
+    if ws.config.dashboard.parsed_public_origin().is_some() {
+        capabilities.push("auth.passkey");
+    }
+
     let mut payload = serde_json::json!({
-        "capabilities": [
-            "summaries.v2",
-            "digest",
-            "read_marks",
-            "chat",
-            "push.deeplink",
-            "session",
-            "search",
-            "stream.slim"
-        ],
+        "capabilities": capabilities,
         "server_time": now_iso(),
         "hostname": hostname_string(),
         "project": ws.config.project.name,
@@ -1635,6 +2066,7 @@ fn build_operator_asks_json(ws: &Workspace) -> Result<String> {
     }))?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_operator_post(
     stream: &mut TcpStream,
     ws: &Workspace,
@@ -1643,7 +2075,9 @@ fn handle_operator_post(
     body_buf: &[u8],
     user_agent: &str,
     accept_gzip: bool,
+    renew_cookie: Option<&str>,
 ) -> Result<()> {
+    let _ = renew_cookie;
     let v: serde_json::Value = if body_buf.is_empty() {
         serde_json::json!({})
     } else {
@@ -2441,16 +2875,94 @@ fn write_response(
     Ok(())
 }
 
-fn write_response_with_cookie(
+fn serve_static_asset(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    path: &str,
+    accept_gzip: bool,
+) -> Result<()> {
+    match path {
+        "/" | "/index.html" => write_response_maybe_gzip(
+            stream,
+            200,
+            "OK",
+            "text/html; charset=utf-8",
+            DASHBOARD_HTML.as_bytes(),
+            accept_gzip,
+        ),
+        "/manifest.webmanifest" => {
+            let manifest = serde_json::json!({
+                "name": format!("PeerSwarm · {}", ws.config.project.name),
+                "short_name": "PeerSwarm",
+                "description": "Multi-vendor AI swarm Mission Control & Operator Inbox",
+                "start_url": "/",
+                "scope": "/",
+                "display": "standalone",
+                "background_color": "#070b16",
+                "theme_color": "#070b16",
+                "icons": [
+                    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+                    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+                ]
+            })
+            .to_string();
+            write_response_maybe_gzip(
+                stream,
+                200,
+                "OK",
+                "application/manifest+json; charset=utf-8",
+                manifest.as_bytes(),
+                accept_gzip,
+            )
+        }
+        "/sw.js" => write_response_maybe_gzip(
+            stream,
+            200,
+            "OK",
+            "application/javascript; charset=utf-8",
+            SW_JS.as_bytes(),
+            accept_gzip,
+        ),
+        "/icon-180.png" | "/apple-touch-icon.png" => {
+            write_response(stream, 200, "OK", "image/png", ICON_180_PNG)
+        }
+        "/icon-192.png" => write_response(stream, 200, "OK", "image/png", ICON_192_PNG),
+        "/icon-512.png" => write_response(stream, 200, "OK", "image/png", ICON_512_PNG),
+        _ => write_response(stream, 404, "Not Found", "text/plain", b"Not Found"),
+    }
+}
+
+fn write_response_with_opt_cookie(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
     content_type: &str,
     body: &[u8],
-    set_cookie: &str,
+    accept_gzip: bool,
+    set_cookie: Option<&str>,
 ) -> Result<()> {
+    let cookie_line = set_cookie
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .unwrap_or_default();
+    if accept_gzip && body.len() >= 512 {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        if enc.write_all(body).is_ok() {
+            if let Ok(compressed) = enc.finish() {
+                if compressed.len() < body.len() {
+                    let header = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{cookie_line}Connection: close\r\n\r\n",
+                        compressed.len()
+                    );
+                    stream.write_all(header.as_bytes())?;
+                    stream.write_all(&compressed)?;
+                    stream.flush()?;
+                    return Ok(());
+                }
+            }
+        }
+    }
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nSet-Cookie: {set_cookie}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{cookie_line}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -2467,228 +2979,43 @@ fn write_response_maybe_gzip(
     body: &[u8],
     accept_gzip: bool,
 ) -> Result<()> {
-    if accept_gzip && body.len() >= 512 {
-        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
-        if enc.write_all(body).is_ok() {
-            if let Ok(compressed) = enc.finish() {
-                if compressed.len() < body.len() {
-                    let header = format!(
-                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Encoding: gzip\r\nVary: Accept-Encoding\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                        compressed.len()
-                    );
-                    stream.write_all(header.as_bytes())?;
-                    stream.write_all(&compressed)?;
-                    stream.flush()?;
-                    return Ok(());
-                }
-            }
-        }
-    }
-    write_response(stream, status, reason, content_type, body)
+    write_response_with_opt_cookie(stream, status, reason, content_type, body, accept_gzip, None)
 }
 
-// ---------------------------------------------------------------------------
-// Security Helpers: Constant-Time Auth (`N2`), Session Cookie (`B1`),
-// Exact MagicDNS Host Allow-List & Origin Validation (`B1`, `mail #319`)
-// ---------------------------------------------------------------------------
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
-}
-
-fn derive_session_cookie_value(operator_token: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"peerswarm-session-v1:");
-    h.update(operator_token.as_bytes());
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn build_session_cookie(operator_token: &str, secure: bool) -> String {
-    let val = derive_session_cookie_value(operator_token);
-    if secure {
-        format!("peerswarm_session={val}; Secure; HttpOnly; SameSite=Strict; Path=/")
-    } else {
-        format!("peerswarm_session={val}; HttpOnly; SameSite=Strict; Path=/")
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        429 => "Too Many Requests",
+        _ => "Internal Server Error",
     }
 }
 
-fn build_clear_session_cookie(secure: bool) -> String {
-    if secure {
-        "peerswarm_session=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string()
-    } else {
-        "peerswarm_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".to_string()
-    }
-}
-
-fn parse_session_cookie<'a>(cookie_hdr: &'a str) -> Option<&'a str> {
-    for part in cookie_hdr.split(';') {
-        if let Some((k, v)) = part.trim().split_once('=') {
-            if k.trim() == "peerswarm_session" {
-                let val = v.trim();
-                if !val.is_empty() {
-                    return Some(val);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn is_operator_authorized(
-    operator_token_hdr: &str,
-    cookie_hdr: &str,
-    keys: &push::OperatorKeys,
-) -> bool {
-    if !operator_token_hdr.is_empty()
-        && ct_eq(operator_token_hdr.as_bytes(), keys.operator_token.as_bytes())
-    {
-        return true;
-    }
-    if let Some(cookie_val) = parse_session_cookie(cookie_hdr) {
-        let expected = derive_session_cookie_value(&keys.operator_token);
-        if ct_eq(cookie_val.as_bytes(), expected.as_bytes()) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Detect this host's exact Tailscale MagicDNS name once at startup via `tailscale status --json`
-/// (`Self.DNSName`, trimmed of trailing `.`). Never uses a wildcard `*.ts.net` rule!
-fn detected_magicdns_name() -> Option<&'static str> {
-    static MAGIC_DNS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    MAGIC_DNS
-        .get_or_init(|| {
-            let out = std::process::Command::new("tailscale")
-                .args(["status", "--json"])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-            let dns = v
-                .get("Self")
-                .and_then(|s| s.get("DNSName"))
-                .and_then(|x| x.as_str())?
-                .trim()
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            if dns.is_empty() {
-                None
-            } else {
-                Some(dns)
-            }
-        })
-        .as_deref()
-}
-
-fn extract_hostname(host_header: &str) -> String {
-    let trimmed = host_header.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            return rest[..end].to_ascii_lowercase();
-        }
-    }
-    trimmed
-        .split_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(trimmed)
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
-}
-
-fn extract_origin_hostname(origin: &str) -> Option<String> {
-    let rest = origin
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| origin.trim().strip_prefix("http://"))?;
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.contains(' ') {
-        return None;
-    }
-    let h = extract_hostname(authority);
-    if h.is_empty() {
-        None
-    } else {
-        Some(h)
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
-}
-
-fn is_local_lan_ipv4(host: &str) -> bool {
-    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
-        return false;
-    };
-    let o = ip.octets();
-    ip.is_loopback()
-        || o[0] == 10
-        || (o[0] == 172 && (16..=31).contains(&o[1]))
-        || (o[0] == 192 && o[1] == 168)
-        || (o[0] == 100 && (64..=127).contains(&o[1])) // Tailscale CGNAT 100.64.0.0/10
-}
-
-fn env_allowed_hosts() -> Vec<String> {
-    std::env::var("PEERSWARM_ALLOWED_HOSTS")
-        .ok()
-        .map(|raw| {
-            raw.split(',')
-                .map(|s| extract_hostname(s))
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn is_pinned_ts_net_host(host: &str) -> bool {
-    if !host.ends_with(".ts.net") {
-        return false;
-    }
-    if detected_magicdns_name() == Some(host) {
-        return true;
-    }
-    env_allowed_hosts().iter().any(|h| h == host)
-}
-
-fn is_allowed_host(host: &str) -> bool {
-    if host.is_empty() {
-        return false;
-    }
-    if is_loopback_host(host) || is_local_lan_ipv4(host) {
-        return true;
-    }
-    let local_name = hostname_string().to_ascii_lowercase();
-    if host == local_name || host == format!("{local_name}.local") {
-        return true;
-    }
-    if detected_magicdns_name() == Some(host) {
-        return true;
-    }
-    if env_allowed_hosts().iter().any(|h| h == host) {
-        return true;
-    }
-    false
-}
-
-fn hosts_equivalent(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    is_loopback_host(a) && is_loopback_host(b)
+fn write_auth_error(stream: &mut TcpStream, err: &auth::AuthError) -> Result<()> {
+    let body = err.to_json_string();
+    let reason = status_reason(err.status);
+    let retry_line = err
+        .retry_after_secs
+        .map(|s| format!("Retry-After: {s}\r\n"))
+        .unwrap_or_default();
+    let header = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{retry_line}Connection: close\r\n\r\n",
+        err.status,
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()?;
+    Ok(())
 }
 
 fn parse_bool_param(query: Option<&str>, key: &str) -> bool {
@@ -2699,16 +3026,7 @@ fn parse_bool_param(query: Option<&str>, key: &str) -> bool {
 
 fn write_json_error(stream: &mut TcpStream, status: u16, msg: &str) -> Result<()> {
     let body = serde_json::json!({ "error": msg }).to_string();
-    let reason = match status {
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        _ => "Internal Server Error",
-    };
+    let reason = status_reason(status);
     write_response(stream, status, reason, "application/json", body.as_bytes())
 }
 
