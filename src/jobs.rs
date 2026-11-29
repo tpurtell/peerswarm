@@ -655,13 +655,20 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         //   (immune to KillMode=control-group SIGPIPE) and flushes deterministically on exit
         // - Quotes all diagnostic fields safely via printf
         // - Traps TERM/INT/HUP so `peerswarm resource exec` / `_remote-exec` completes cleanup
+        let item_export = args
+            .item_id
+            .map(|iid| format!("export PEERSWARM_ITEM_ID={iid}"))
+            .unwrap_or_default();
         let script = format!(
             r#"#!/usr/bin/env bash
 set -uo pipefail
 export PEERSWARM_ROOT={root}
 export PEERSWARM_STATE_DIR={state_dir}
 export PEERSWARM_CACHES={caches}
+export PEERSWARM_JOB_ID={job_id}
+export PEERSWARM_JOB_UNIT={unit_q}
 {peer_export}
+{item_export}
 mkdir -p {log_dir}
 exec > >(trap '' TERM INT HUP; exec tee -a {log_file}) 2>&1
 TEE_PID=$!
@@ -717,6 +724,7 @@ exit "$STATUS"
                 .as_deref()
                 .map(|p| format!("export PEERSWARM_PEER={}", shell_quote(p)))
                 .unwrap_or_default(),
+            item_export = item_export,
             log_dir = shell_quote(&today.display().to_string()),
             log_file = shell_quote(&log_full.display().to_string()),
             exit_file = shell_quote(&exit_full.display().to_string()),
@@ -770,24 +778,28 @@ exit "$STATUS"
         }
 
         let launched_pid: Option<i64> = if systemd_user_available() {
-            let out = match Command::new("systemd-run")
-                .args([
-                    "--user",
-                    "--unit",
-                    &unit_base,
-                    "--collect",
-                    "--expand-environment=no",
-                    "--property=KillMode=control-group",
-                    "--property=TimeoutStopSec=90s",
-                    &format!("--setenv=PATH={path_env}"),
-                    &format!("--setenv=HOME={home_env}"),
-                    &format!("--setenv=PEERSWARM_STATE_DIR={state_dir_env}"),
-                    &format!("--working-directory={local_workdir}"),
-                    "--description",
-                    &unit_desc,
-                    runner_full.to_str().unwrap_or(""),
-                ])
-                .output()
+            let mut srun_args: Vec<String> = vec![
+                "--user".into(),
+                "--unit".into(),
+                unit_base.clone(),
+                "--collect".into(),
+                "--expand-environment=no".into(),
+                "--property=KillMode=control-group".into(),
+                "--property=TimeoutStopSec=90s".into(),
+                format!("--setenv=PATH={path_env}"),
+                format!("--setenv=HOME={home_env}"),
+                format!("--setenv=PEERSWARM_STATE_DIR={state_dir_env}"),
+                format!("--setenv=PEERSWARM_JOB_ID={job_id}"),
+                format!("--setenv=PEERSWARM_JOB_UNIT={unit_name}"),
+            ];
+            if let Some(iid) = args.item_id {
+                srun_args.push(format!("--setenv=PEERSWARM_ITEM_ID={iid}"));
+            }
+            srun_args.push(format!("--working-directory={local_workdir}"));
+            srun_args.push("--description".into());
+            srun_args.push(unit_desc.clone());
+            srun_args.push(runner_full.to_str().unwrap_or("").into());
+            let out = match Command::new("systemd-run").args(&srun_args).output()
             {
                 Ok(o) => o,
                 Err(err) => {
@@ -803,10 +815,17 @@ exit "$STATUS"
             query_local_systemd_pid(&unit_name)
         } else {
             // Fallback when systemd user manager is unavailable (e.g., minimal container/CI)
-            let child = match Command::new("setsid")
+            let mut setsid_cmd = Command::new("setsid");
+            setsid_cmd
                 .arg(&runner_full)
                 .current_dir(&local_workdir)
                 .env("PEERSWARM_STATE_DIR", &state_dir_env)
+                .env("PEERSWARM_JOB_ID", job_id.to_string())
+                .env("PEERSWARM_JOB_UNIT", &unit_name);
+            if let Some(iid) = args.item_id {
+                setsid_cmd.env("PEERSWARM_ITEM_ID", iid.to_string());
+            }
+            let child = match setsid_cmd
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -873,6 +892,8 @@ exit "$STATUS"
             false,
             90,
             None,
+            job_id,
+            args.item_id,
         );
         let out = match Command::new("ssh")
             .args([
@@ -1138,6 +1159,7 @@ fn probe_remote_layout(
 ///   and canonical `PEERSWARM_ROOT`/`PEERSWARM_STATE_DIR` into the remote unit environment.
 /// The remote wrapper checks BOTH payload status AND log/exit-file publication so silent
 /// artifact-write failures never report exit 0.
+#[allow(clippy::too_many_arguments)]
 fn build_remote_unit_command(
     layout: &RemoteLayout,
     workdir: &str,
@@ -1146,6 +1168,8 @@ fn build_remote_unit_command(
     wait_pipe: bool,
     stop_timeout_secs: u64,
     lease_env: Option<&RemoteLeaseEnv<'_>>,
+    job_id: i64,
+    item_id: Option<i64>,
 ) -> String {
     let rdir = &layout.remote_units_dir;
     let remote_log = format!("{rdir}/{unit_base}.log");
@@ -1155,7 +1179,15 @@ fn build_remote_unit_command(
         "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; _PS=(\"${{PIPESTATUS[@]}}\"); ST=\"${{_PS[0]:-1}}\"; TEE_ST=\"${{_PS[1]:-1}}\"; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
         cmd = cmd_str,
     );
-    let mut extra_setenv = String::from(" --setenv=PEERSWARM_HOST_ROLE=worker");
+    let mut extra_setenv = format!(
+        " --setenv=PEERSWARM_HOST_ROLE=worker {} {}",
+        shell_quote(&format!("--setenv=PEERSWARM_JOB_ID={job_id}")),
+        shell_quote(&format!("--setenv=PEERSWARM_JOB_UNIT={unit_base}.service")),
+    );
+    if let Some(iid) = item_id {
+        extra_setenv.push(' ');
+        extra_setenv.push_str(&shell_quote(&format!("--setenv=PEERSWARM_ITEM_ID={iid}")));
+    }
     if let Some(ref repo_root) = layout.remote_repo_root {
         extra_setenv.push(' ');
         extra_setenv.push_str(&shell_quote(&format!("--setenv=PEERSWARM_ROOT={repo_root}")));
@@ -1793,6 +1825,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
         parent_release_by_epoch: parent_release_by,
         compat_prefix: ws.config.resources.compat_env_prefix.as_deref(),
     };
+    let job_item_id = get_job(&conn, args.job_id).ok().and_then(|j| j.item_id);
     let remote_cmd = build_remote_unit_command(
         &layout,
         &args.workdir,
@@ -1801,6 +1834,8 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
         true,
         remote_stop_timeout,
         Some(&lease_env),
+        args.job_id,
+        job_item_id,
     );
 
     println!(

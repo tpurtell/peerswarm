@@ -31,6 +31,14 @@ pub struct PeerRecord {
     pub restart_count: i64,
     #[serde(default)]
     pub last_restart_at: Option<String>,
+    #[serde(default)]
+    pub status_evidence: Option<String>,
+    #[serde(default)]
+    pub status_dismissed_status: Option<String>,
+    #[serde(default)]
+    pub status_dismissed_hash: Option<String>,
+    #[serde(default)]
+    pub status_dismissed_at: Option<String>,
     pub note: Option<String>,
 }
 
@@ -315,6 +323,14 @@ pub struct ResourceTicket {
     pub enclosing_gate_seq: Option<i64>,
     #[serde(default)]
     pub fenced_job_id: Option<i64>,
+    #[serde(default)]
+    pub job_id: Option<i64>,
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub sha: Option<String>,
     pub created_at: String,
     pub granted_at: Option<String>,
     pub released_at: Option<String>,

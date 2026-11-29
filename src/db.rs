@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "11";
+pub const SCHEMA_VERSION: &str = "12";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -479,9 +479,17 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "peers", "schedule_note", "TEXT")?;
     ensure_column(&conn, "peers", "restart_count", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&conn, "peers", "last_restart_at", "TEXT")?;
+    ensure_column(&conn, "peers", "status_evidence", "TEXT")?;
+    ensure_column(&conn, "peers", "status_dismissed_status", "TEXT")?;
+    ensure_column(&conn, "peers", "status_dismissed_hash", "TEXT")?;
+    ensure_column(&conn, "peers", "status_dismissed_at", "TEXT")?;
     ensure_column(&conn, "merges", "review_tier", "TEXT NOT NULL DEFAULT 'standard'")?;
     ensure_column(&conn, "merges", "reviewer_peer", "TEXT")?;
     ensure_column(&conn, "resource_tickets", "fenced_job_id", "INTEGER")?;
+    ensure_column(&conn, "resource_tickets", "job_id", "INTEGER")?;
+    ensure_column(&conn, "resource_tickets", "task", "TEXT")?;
+    ensure_column(&conn, "resource_tickets", "branch", "TEXT")?;
+    ensure_column(&conn, "resource_tickets", "sha", "TEXT")?;
     ensure_column(&conn, "jobs", "exec_mode", "TEXT NOT NULL DEFAULT ''")?;
     ensure_column(&conn, "jobs", "ticket_seq", "INTEGER")?;
     ensure_column(&conn, "jobs", "remote_phase", "TEXT")?;

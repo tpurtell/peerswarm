@@ -40,6 +40,15 @@ pub struct PeerHealth {
     pub nudge_count: i64,
     pub active_item_id: Option<i64>,
     pub diagnostic: Option<String>,
+    /// Exact matched diagnostic line when status is `rate_limited`, `quota_exhausted`, or `error` (Ask #16).
+    #[serde(default)]
+    pub status_evidence: Option<String>,
+    /// SHA-256 hex digest of `status_evidence` for scoped `peer_health` dismissal (Ask #16).
+    #[serde(default)]
+    pub status_evidence_hash: Option<String>,
+    /// True only when operator dismissed this exact `(peer_id, status, status_evidence_hash)` tuple.
+    #[serde(default)]
+    pub status_dismissed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1517,10 +1526,87 @@ pub fn strip_ansi(input: &str) -> String {
     re.replace_all(input, "").replace('\r', "").replace('\0', "")
 }
 
+fn matched_line_for_offset(text: &str, byte_offset: usize) -> String {
+    let clamped = byte_offset.min(text.len());
+    let start = text[..clamped].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = text[clamped..]
+        .find('\n')
+        .map(|i| clamped + i)
+        .unwrap_or(text.len());
+    let line = text[start..end].trim();
+    if line.chars().count() <= 240 {
+        line.to_string()
+    } else {
+        let cut: String = line.chars().take(239).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+pub fn compute_status_evidence_hash(evidence: Option<&str>) -> Option<String> {
+    evidence
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::auth::sha256_hex(s.as_bytes()))
+}
+
+pub fn is_peer_status_dismissed(
+    status: &str,
+    evidence_hash: Option<&str>,
+    dismissed_status: Option<&str>,
+    dismissed_hash: Option<&str>,
+) -> bool {
+    if !matches!(status, "rate_limited" | "quota_exhausted" | "error") {
+        return false;
+    }
+    let Some(eh) = evidence_hash.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    dismissed_status == Some(status) && dismissed_hash == Some(eh)
+}
+
+pub fn dismiss_peer_health(
+    conn: &Connection,
+    peer_id: &str,
+    status: &str,
+    evidence_hash: &str,
+) -> Result<String> {
+    let st = status.trim();
+    let eh = evidence_hash.trim();
+    if st.is_empty() {
+        bail!("status cannot be empty");
+    }
+    if eh.is_empty() {
+        bail!("evidence_hash cannot be empty");
+    }
+    let at = now_iso();
+    let changed = conn.execute(
+        "UPDATE peers
+         SET status_dismissed_status = ?1,
+             status_dismissed_hash = ?2,
+             status_dismissed_at = ?3
+         WHERE id = ?4",
+        params![st, eh, at, peer_id],
+    )?;
+    if changed == 0 {
+        bail!("unknown peer '{peer_id}'");
+    }
+    Ok(at)
+}
+
 /// Classify raw sanitized TUI screen output for agy / claude / codex.
 /// Incorporates TUI quirks observed in production (e.g. Antigravity mode redraws,
 /// braille spinners, background command rows, quota vs transient 429/503 distinctions).
 pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<String>) {
+    let (status, diag, _evidence) = classify_screen_with_evidence(cli, raw_screen);
+    (status, diag)
+}
+
+/// Same as `classify_screen`, also returning the exact matched diagnostic line (`status_evidence`)
+/// whenever status is `rate_limited`, `quota_exhausted`, or `error` (Ask #16).
+pub fn classify_screen_with_evidence(
+    cli: &str,
+    raw_screen: &str,
+) -> (&'static str, Option<String>, Option<String>) {
     let cleaned = strip_ansi(raw_screen);
     let lines: Vec<&str> = cleaned
         .lines()
@@ -1528,7 +1614,7 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
         .filter(|l| !l.trim().is_empty())
         .collect();
     if lines.is_empty() {
-        return ("starting", Some("empty pane output".to_string()));
+        return ("starting", Some("empty pane output".to_string()), None);
     }
 
     let tail_n = lines.len().min(30);
@@ -1542,9 +1628,11 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
         Regex::new(r"(?i)usage_limit_reached|(?:reached|hit|exceeded|out of)\s+(?:your\s+)?weekly limit|weekly limit[^\n]{0,28}(?:reached|exceeded|exhausted|0%\s*left)|hit your (?:usage |)limit|quota exceeded|out of (?:usage|quota|credits)|insufficient_quota|credit balance|spending (?:cap|limit)|billing hard limit|authentication failed|not signed in|please (?:log ?in|sign in)|session expired|invalid_api_key").unwrap()
     });
     if let Some(m) = quota_re.find(&tail) {
+        let ev = matched_line_for_offset(&tail, m.start());
         return (
             "quota_exhausted",
             Some(format!("detected limit/auth error: {}", m.as_str())),
+            Some(ev),
         );
     }
 
@@ -1556,9 +1644,11 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
         Regex::new(r"(?im)\b(?:http(?:/\d(?:\.\d)?)?|(?:status|response|error)(?:[ \t]+code)?|code)\x22?[ \t]*[:=]?[ \t]*(?:429|503)\b|\b(?:429[ \t]+too many requests|503[ \t]+service unavailable)\b|eligibility check failed:[ \t]*UNAVAILABLE|^[ \t•●■✕✖⚠⎿!]*(?:(?:api[ \t]+)?error:[ \t]*|warning:[ \t]*|you(?:'ve been| are| hit your)[ \t]+|the model is[ \t]+|model is[ \t]+)?(?:rate[ -]*limit(?:ed|[ \t]+exceeded|[ \t]+reached|[ \t]+error)|(?:you(?:'ve)?[ \t]+)?hit your rate limit|at capacity|overloaded|too many requests)\b").unwrap()
     });
     if let Some(m) = rate_re.find(&tail) {
+        let ev = matched_line_for_offset(&tail, m.start());
         return (
             "rate_limited",
             Some(format!("detected transient capacity/rate limit: {}", m.as_str())),
+            Some(ev),
         );
     }
 
@@ -1611,7 +1701,7 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
             .unwrap_or(false);
 
     if has_spinner || has_agy_bg || busy_re.is_match(&bottom4) || busy_re.is_match(&bottom2) {
-        return ("busy", None);
+        return ("busy", None, None);
     }
 
     static TRUST_RE: OnceLock<Regex> = OnceLock::new();
@@ -1619,11 +1709,15 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
         Regex::new(r"(?i)do you trust the contents|quick safety check|yes,\s*i trust this folder|permission required|allow this tool|approve\?|press enter to confirm").unwrap()
     });
     if trust_re.is_match(&tail) {
-        return ("asking", Some("waiting on interactive trust/approval prompt".to_string()));
+        return (
+            "asking",
+            Some("waiting on interactive trust/approval prompt".to_string()),
+            None,
+        );
     }
 
     if prompt_at.is_some() {
-        return ("idle", None);
+        return ("idle", None, None);
     }
 
     // Codex viewing a finished child sub-agent has direct input disabled (no `›` prompt shown),
@@ -1633,10 +1727,11 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
         return (
             "idle",
             Some("viewing subagent (direct input disabled)".to_string()),
+            None,
         );
     }
 
-    ("starting", Some("no prompt or busy indicator matched".to_string()))
+    ("starting", Some("no prompt or busy indicator matched".to_string()), None)
 }
 
 pub fn get_peer_record(conn: &Connection, peer_id: &str) -> Result<PeerRecord> {
@@ -1645,7 +1740,8 @@ pub fn get_peer_record(conn: &Connection, peer_id: &str) -> Result<PeerRecord> {
                 session_id, tmux_target, pane_pid, waiter_pid, waiter_start_ticks,
                 last_heartbeat_at, last_seen_at, last_nudge_at, nudge_count, active_item_id,
                 active_account_id, desired_state, schedule_state, schedule_note,
-                restart_count, last_restart_at, note
+                restart_count, last_restart_at, status_evidence,
+                status_dismissed_status, status_dismissed_hash, status_dismissed_at, note
          FROM peers WHERE id = ?1",
         params![peer_id],
         |r| {
@@ -1673,7 +1769,11 @@ pub fn get_peer_record(conn: &Connection, peer_id: &str) -> Result<PeerRecord> {
                 schedule_note: r.get(20)?,
                 restart_count: r.get(21)?,
                 last_restart_at: r.get(22)?,
-                note: r.get(23)?,
+                status_evidence: r.get(23)?,
+                status_dismissed_status: r.get(24)?,
+                status_dismissed_hash: r.get(25)?,
+                status_dismissed_at: r.get(26)?,
+                note: r.get(27)?,
             })
         },
     )
@@ -1709,16 +1809,23 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds().max(0));
 
-    let (pane_alive, pane_pid, child_count, mut status, mut diagnostic) =
+    let (pane_alive, pane_pid, child_count, mut status, mut diagnostic, mut status_evidence) =
         if let Some((dead, pid)) = pane_info(&target) {
             if dead {
-                (false, Some(pid), 0, "dead".to_string(), Some("tmux pane exited".to_string()))
+                (
+                    false,
+                    Some(pid),
+                    0,
+                    "dead".to_string(),
+                    Some("tmux pane exited".to_string()),
+                    None,
+                )
             } else {
                 let tree = process_tree(pid);
                 let children = tree.len().saturating_sub(1);
                 let screen = capture_pane(&target, 120).unwrap_or_default();
-                let (cls, diag) = classify_screen(&peer_cfg.cli, &screen);
-                (true, Some(pid), children, cls.to_string(), diag)
+                let (cls, diag, ev) = classify_screen_with_evidence(&peer_cfg.cli, &screen);
+                (true, Some(pid), children, cls.to_string(), diag, ev)
             }
         } else {
             (
@@ -1727,16 +1834,36 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
                 0,
                 "dead".to_string(),
                 Some("tmux target not running".to_string()),
+                None,
             )
         };
 
     if waiter_alive && !matches!(status.as_str(), "quota_exhausted" | "rate_limited") {
         status = "waiting".to_string();
+        status_evidence = None;
         if !pane_alive {
             // Peer may be running outside tmux in tests or direct CLI invocation
             diagnostic = Some("active peerswarm wait process detected".to_string());
         }
     }
+
+    // Redact status_evidence before storing so DB & snapshot hashes always match and never leak secrets (Ask #16).
+    let stored_evidence: Option<String> =
+        if matches!(status.as_str(), "rate_limited" | "quota_exhausted" | "error") {
+            let raw_ev = status_evidence.or_else(|| diagnostic.clone());
+            raw_ev.map(|s| crate::sessions::redact_secrets_for_workspace(ws, &s))
+        } else if matches!(status.as_str(), "idle" | "busy" | "waiting") {
+            None
+        } else {
+            None
+        };
+    let evidence_hash = compute_status_evidence_hash(stored_evidence.as_deref());
+    let status_dismissed = is_peer_status_dismissed(
+        &status,
+        evidence_hash.as_deref(),
+        rec.status_dismissed_status.as_deref(),
+        rec.status_dismissed_hash.as_deref(),
+    );
 
     // Circuit-breaker evaluation: prevent hammer-spamming dead, out-of-budget, or overwhelmed peers
     let mut breaker_state = rec.breaker_state.clone();
@@ -1802,14 +1929,16 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
             breaker_state = ?3,
             breaker_reason = ?4,
             breaker_tripped_at = ?5,
-            last_seen_at = ?6
-         WHERE id = ?7",
+            status_evidence = ?6,
+            last_seen_at = ?7
+         WHERE id = ?8",
         params![
             status,
             pane_pid,
             breaker_state,
             breaker_reason,
             breaker_tripped_at,
+            stored_evidence,
             now_iso(),
             peer_id
         ],
@@ -1842,6 +1971,9 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         nudge_count: rec.nudge_count,
         active_item_id: rec.active_item_id,
         diagnostic,
+        status_evidence: stored_evidence,
+        status_evidence_hash: evidence_hash,
+        status_dismissed,
     })
 }
 

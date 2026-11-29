@@ -61,9 +61,8 @@ pub struct RequestOriginContext {
 }
 
 impl RequestOriginContext {
-    /// Strict socket peer-IP key for failure lockouts (`Review #43 I1`):
-    /// ignores spoofable `Tailscale-User-Login` headers so spraying fake headers cannot evade
-    /// lockouts or flood the rate-limit table.
+    /// Strict socket peer-IP key for per-client rate limits and login challenge binding
+    /// (`Review #43 I1` + `Review #54 I1`): ignores spoofable `Tailscale-User-Login` headers.
     pub fn peer_rate_key(&self) -> String {
         let ip = self.peer_ip.trim();
         if ip.is_empty() {
@@ -71,19 +70,6 @@ impl RequestOriginContext {
         } else {
             ip.to_string()
         }
-    }
-
-    /// Bucket key for `login/options` (20/min): separates trusted proxy-hop Tailscale identities
-    /// while remaining bounded by a global backstop.
-    pub fn options_rate_key(&self) -> String {
-        let ip = self.peer_rate_key();
-        if let Some(ref ts) = self.tailscale_login {
-            let clean = ts.trim().to_ascii_lowercase();
-            if !clean.is_empty() {
-                return format!("{ip}|ts:{clean}");
-            }
-        }
-        ip
     }
 }
 
@@ -273,17 +259,15 @@ impl ClientRateBucket {
     }
 }
 
-const LOGIN_OPTIONS_GLOBAL_MAX: usize = 120; // Global backstop across all clients per minute
-
 #[derive(Default)]
 struct AuthRuntimeState {
-    /// Separate bounded challenge queues for register vs login so open login traffic can never
-    /// evict a pending registration challenge (Review #38 N3).
+    /// Separate bounded challenge queues for register vs per-peer-IP login so open login traffic
+    /// from another client can NEVER evict a pending registration or operator login challenge
+    /// (Review #38 N3 + Review #54 I1).
     register_challenges: VecDeque<PendingChallenge>,
-    login_challenges: VecDeque<PendingChallenge>,
+    login_challenges: HashMap<String, VecDeque<PendingChallenge>>,
     /// Bounded per-client rate-limit buckets (`Review #43 I1`: locked buckets are NEVER evicted).
     client_rates: HashMap<String, ClientRateBucket>,
-    login_options_global_hits: VecDeque<Instant>,
     denied_event_last: HashMap<String, Instant>,
     /// Monotonic counter of queued security push notifications (for diagnostics & deterministic tests).
     security_push_queued: u64,
@@ -736,11 +720,18 @@ fn audit_details(ctx: Option<&RequestOriginContext>, mut extra: serde_json::Map<
         if !c.host.is_empty() {
             extra.insert("host".into(), serde_json::Value::String(c.host.clone()));
         }
+        let mut has_ts = false;
         if let Some(ref l) = c.tailscale_login {
             extra.insert("tailscale_login".into(), serde_json::Value::String(l.clone()));
+            has_ts = true;
         }
         if let Some(ref n) = c.tailscale_name {
             extra.insert("tailscale_name".into(), serde_json::Value::String(n.clone()));
+            has_ts = true;
+        }
+        if has_ts {
+            // Review #54 N1: loopback proxy headers are informational and not cryptographically verified.
+            extra.insert("tailscale_identity_verified".into(), serde_json::Value::Bool(false));
         }
     }
     serde_json::Value::Object(extra)
@@ -775,11 +766,17 @@ pub fn record_denied_event_throttled(
     if !origin.is_empty() {
         m.insert("origin".into(), serde_json::Value::String(origin.to_string()));
     }
+    let mut has_ts = false;
     if let Some(l) = tailscale_login.filter(|s| !s.is_empty()) {
         m.insert("tailscale_login".into(), serde_json::Value::String(l.to_string()));
+        has_ts = true;
     }
     if let Some(n) = tailscale_name.filter(|s| !s.is_empty()) {
         m.insert("tailscale_name".into(), serde_json::Value::String(n.to_string()));
+        has_ts = true;
+    }
+    if has_ts {
+        m.insert("tailscale_identity_verified".into(), serde_json::Value::Bool(false));
     }
     let summary = if origin.is_empty() {
         format!("Auth denied ({reason}) from {device}")
@@ -1269,6 +1266,7 @@ fn issue_challenge(
     ws: &Workspace,
     purpose: ChallengePurpose,
     label: Option<String>,
+    bind_peer_key: Option<&str>,
 ) -> (String, String, String) {
     let challenge_id = format!("ch_{}", random_hex(4));
     let challenge_b64 = random_b64url(32); // 43 chars base64url
@@ -1276,15 +1274,38 @@ fn issue_challenge(
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     with_runtime_state(ws, |st| {
         let now = Instant::now();
-        // Separate challenge stores for register vs login (Review #38 N3).
+        let ttl = Duration::from_secs(CHALLENGE_TTL_SECS);
         let queue = match purpose {
             ChallengePurpose::Register => &mut st.register_challenges,
-            ChallengePurpose::Login => &mut st.login_challenges,
+            ChallengePurpose::Login => {
+                // Partition login challenges per peer_ip (Review #54 I1) so one client can never
+                // evict or hijack another client's pending login challenge.
+                let key = bind_peer_key.unwrap_or("unknown");
+                if st.login_challenges.len() >= 128 && !st.login_challenges.contains_key(key) {
+                    st.login_challenges.retain(|_, q| {
+                        while q.front().map(|c| now.duration_since(c.created_at) >= ttl).unwrap_or(false) {
+                            q.pop_front();
+                        }
+                        !q.is_empty()
+                    });
+                    if st.login_challenges.len() >= MAX_RATE_BUCKETS {
+                        if let Some(oldest_k) = st
+                            .login_challenges
+                            .iter()
+                            .min_by_key(|(_, q)| q.back().map(|c| c.created_at).unwrap_or(now))
+                            .map(|(k, _)| k.clone())
+                        {
+                            st.login_challenges.remove(&oldest_k);
+                        }
+                    }
+                }
+                st.login_challenges.entry(key.to_string()).or_default()
+            }
         };
         // Prune expired first
         while queue
             .front()
-            .map(|c| now.duration_since(c.created_at) >= Duration::from_secs(CHALLENGE_TTL_SECS))
+            .map(|c| now.duration_since(c.created_at) >= ttl)
             .unwrap_or(false)
         {
             queue.pop_front();
@@ -1304,18 +1325,24 @@ fn issue_challenge(
 }
 
 /// Single-use challenge consumption (consumed on pass OR fail, §8.6).
+/// For `ChallengePurpose::Login`, strictly bound to the issuing `peer_ip` (Review #54 I1).
 fn consume_challenge(
     ws: &Workspace,
     challenge_id: &str,
     expected_purpose: ChallengePurpose,
+    bind_peer_key: Option<&str>,
 ) -> std::result::Result<PendingChallenge, AuthError> {
-    let found = with_runtime_state(ws, |st| {
-        let queue = match expected_purpose {
-            ChallengePurpose::Register => &mut st.register_challenges,
-            ChallengePurpose::Login => &mut st.login_challenges,
-        };
-        let pos = queue.iter().position(|c| c.id == challenge_id)?;
-        queue.remove(pos)
+    let found = with_runtime_state(ws, |st| match expected_purpose {
+        ChallengePurpose::Register => {
+            let pos = st.register_challenges.iter().position(|c| c.id == challenge_id)?;
+            st.register_challenges.remove(pos)
+        }
+        ChallengePurpose::Login => {
+            let key = bind_peer_key.unwrap_or("unknown");
+            let q = st.login_challenges.get_mut(key)?;
+            let pos = q.iter().position(|c| c.id == challenge_id)?;
+            q.remove(pos)
+        }
     });
     let Some(ch) = found else {
         return Err(AuthError::new(
@@ -1351,7 +1378,7 @@ pub fn passkey_register_options(
         .filter(|s| !s.is_empty());
 
     let (challenge_id, challenge_b64, expires_at) =
-        issue_challenge(ws, ChallengePurpose::Register, label_opt);
+        issue_challenge(ws, ChallengePurpose::Register, label_opt, None);
 
     let exclude: Vec<serde_json::Value> = {
         let mut stmt = conn
@@ -1624,7 +1651,7 @@ pub fn passkey_register_verify(
         .ok_or_else(|| AuthError::new(400, "bad_request", "missing credential.response"))?;
 
     // Single-use challenge consumption (consumed whether verification passes or fails!)
-    let ch = consume_challenge(ws, challenge_id, ChallengePurpose::Register)?;
+    let ch = consume_challenge(ws, challenge_id, ChallengePurpose::Register, None)?;
 
     if let Some(alg) = resp.get("publicKeyAlgorithm").and_then(|v| v.as_i64()) {
         if alg != -7 {
@@ -1869,7 +1896,8 @@ pub fn passkey_register_verify(
     Ok((payload, set_cookie))
 }
 
-/// `POST /api/auth/passkey/login/options` (open, rate-limited 20/min per client + global backstop, §8.6–§8.7, Review #43 I1).
+/// `POST /api/auth/passkey/login/options` (open, strictly 20/min per `peer_ip` client bucket,
+/// with challenges partitioned & bound per `peer_ip`, §8.6–§8.7, Review #54 I1).
 pub fn passkey_login_options(
     ws: &Workspace,
     conn: &Connection,
@@ -1877,26 +1905,12 @@ pub fn passkey_login_options(
 ) -> std::result::Result<serde_json::Value, AuthError> {
     let po = require_public_origin(ws)?;
 
-    // Rate limit: 20/min per client + 120/min global backstop
-    let opt_key = ctx.options_rate_key();
+    // Rate limit: 20/min strictly per `peer_ip` (no global cap that allows one client to 429 another!)
+    let peer_key = ctx.peer_rate_key();
     let rate_limited_secs = with_runtime_state(ws, |st| {
         let now = Instant::now();
         let cutoff = now - Duration::from_secs(LOGIN_OPTIONS_WINDOW_SECS);
-        while st
-            .login_options_global_hits
-            .front()
-            .map(|&t| t < cutoff)
-            .unwrap_or(false)
-        {
-            st.login_options_global_hits.pop_front();
-        }
-        if st.login_options_global_hits.len() >= LOGIN_OPTIONS_GLOBAL_MAX {
-            let oldest = st.login_options_global_hits.front().copied().unwrap_or(now);
-            let wait = Duration::from_secs(LOGIN_OPTIONS_WINDOW_SECS)
-                .saturating_sub(now.duration_since(oldest));
-            return Some(wait.as_secs().max(1));
-        }
-        if let Some(b) = st.client_bucket_mut(&opt_key, now) {
+        if let Some(b) = st.client_bucket_mut(&peer_key, now) {
             while b
                 .login_options_hits
                 .front()
@@ -1913,7 +1927,6 @@ pub fn passkey_login_options(
             }
             b.login_options_hits.push_back(now);
         }
-        st.login_options_global_hits.push_back(now);
         None
     });
     if let Some(secs) = rate_limited_secs {
@@ -1938,7 +1951,7 @@ pub fn passkey_login_options(
     }
 
     let (challenge_id, challenge_b64, expires_at) =
-        issue_challenge(ws, ChallengePurpose::Login, None);
+        issue_challenge(ws, ChallengePurpose::Login, None, Some(&peer_key));
 
     Ok(serde_json::json!({
         "challenge_id": challenge_id,
@@ -2069,8 +2082,8 @@ pub fn passkey_login_verify(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AuthError::new(400, "bad_request", "missing credential.id"))?;
 
-    // Single-use challenge consumption (410 if missing/expired/used)
-    let ch = consume_challenge(ws, challenge_id, ChallengePurpose::Login)?;
+    // Single-use challenge consumption strictly bound to issuing peer_ip (410 if missing/expired/used)
+    let ch = consume_challenge(ws, challenge_id, ChallengePurpose::Login, Some(&peer_key))?;
 
     // 1. Parse & verify clientDataJSON
     let cdj_b64 = resp
@@ -2653,5 +2666,82 @@ mod tests {
         );
         assert!(st2.client_rates.contains_key("locked-0"));
         assert_eq!(st2.client_rates.len(), MAX_RATE_BUCKETS);
+    }
+
+    #[test]
+    fn test_login_options_per_peer_ip_and_challenge_isolation() {
+        // Review #54 I1: 125+ requests from peer A must NOT 429 peer B, must NOT evict peer B's
+        // pending login challenge, and peer A cannot consume peer B's login challenge!
+        let tmp = std::env::temp_dir().join(format!(
+            "peerswarm-auth-r54-i1-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("peerswarm.state/work")).unwrap();
+        let cfg_str = "[project]\nname = \"test\"\nmaster = \"agy\"\n\n[dashboard]\npublic_origin = \"https://raptor.tailc49225.ts.net:7788\"\n";
+        let ws = Workspace {
+            repo_root: tmp.clone(),
+            config_path: tmp.join("peerswarm.toml"),
+            config: toml::from_str(cfg_str).unwrap(),
+            host_role: crate::config::HostRole::Coordinator,
+            canonical_host_name: None,
+            coordinator_host: None,
+            state_dir: tmp.join("peerswarm.state"),
+            work_dir: tmp.join("peerswarm.state/work"),
+            db_path: tmp.join("peerswarm.state/work/peerswarm.db"),
+            caches_dir: tmp.join("peerswarm.state/caches"),
+            data_dir: tmp.join("peerswarm.state/work/data"),
+            peers_dir: tmp.join("peerswarm.state/peers"),
+            sessions_path: tmp.join("peerswarm.state/work/sessions.json"),
+            swarm_log_path: tmp.join("peerswarm.state/work/swarm.log"),
+        };
+        let conn = crate::db::open_db(&ws.db_path).unwrap();
+        conn.execute(
+            "INSERT INTO operator_passkeys (id, label, credential_id, public_key_spki, public_key_sec1, sign_count, created_at)
+             VALUES ('pk_test1', 'Phone', 'cred-1', 'spki', 'sec1', 0, '2026-11-29T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        let make_ctx = |ip: &str| RequestOriginContext {
+            cookie_mode: CookieMode::PublicHttps,
+            host: "raptor.tailc49225.ts.net:7788".into(),
+            origin: "https://raptor.tailc49225.ts.net:7788".into(),
+            peer_ip: ip.into(),
+            user_agent: "Safari".into(),
+            device_label: "iPhone · Safari".into(),
+            tailscale_login: None,
+            tailscale_name: None,
+        };
+
+        // Peer B (operator's phone) requests a login challenge first
+        let ctx_b = make_ctx("100.64.0.20");
+        let b_opt = passkey_login_options(&ws, &conn, &ctx_b).unwrap();
+        let b_ch_id = b_opt["challenge_id"].as_str().unwrap().to_string();
+
+        // 7 other peers each send 20 requests (140 total > old 120 global cap!) + peer A sends 25
+        for p in 1..=7 {
+            let ctx_other = make_ctx(&format!("100.64.1.{p}"));
+            for _ in 0..20 {
+                assert!(passkey_login_options(&ws, &conn, &ctx_other).is_ok());
+            }
+            let over = passkey_login_options(&ws, &conn, &ctx_other).unwrap_err();
+            assert_eq!(over.status, 429);
+        }
+
+        // Peer B STILL gets 200 OK (no global cap!)
+        assert!(passkey_login_options(&ws, &conn, &ctx_b).is_ok());
+
+        // Peer A CANNOT consume Peer B's challenge (bound to Peer B's peer_ip!)
+        let err_hijack = consume_challenge(&ws, &b_ch_id, ChallengePurpose::Login, Some("100.64.1.1"))
+            .unwrap_err();
+        assert_eq!(err_hijack.status, 410);
+
+        // Peer B CAN still consume its own original challenge (not evicted by 140 other-peer hits!)
+        let ok_ch = consume_challenge(&ws, &b_ch_id, ChallengePurpose::Login, Some("100.64.0.20"))
+            .unwrap();
+        assert_eq!(ok_ch.id, b_ch_id);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -2123,6 +2123,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "search",
         "auth.session",
         "budget.notices",
+        "lease.holder",
         "stream.slim",
     ];
     if ws.config.dashboard.parsed_public_origin().is_some() {
@@ -2345,10 +2346,66 @@ fn handle_operator_post(
                         Err(e) => write_json_error(stream, 400, &e.to_string()),
                     }
                 }
+                "peer_health" => {
+                    let Some(peer) = v
+                        .get("peer")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return write_json_error(stream, 400, "missing string field 'peer'");
+                    };
+                    if !ws.config.peers.contains_key(peer) {
+                        return write_json_error(stream, 404, &format!("unknown peer '{peer}'"));
+                    }
+                    let Some(status) = v
+                        .get("status")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return write_json_error(stream, 400, "missing string field 'status'");
+                    };
+                    let Some(evidence_hash) = v
+                        .get("evidence_hash")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return write_json_error(
+                            stream,
+                            400,
+                            "missing string field 'evidence_hash'",
+                        );
+                    };
+                    match tmux::dismiss_peer_health(&conn, peer, status, evidence_hash) {
+                        Ok(at) => {
+                            version.fetch_add(1, Ordering::Relaxed);
+                            let body = serde_json::json!({
+                                "ok": true,
+                                "scope": "peer_health",
+                                "peer": peer,
+                                "status": status,
+                                "evidence_hash": evidence_hash,
+                                "at": at,
+                            })
+                            .to_string();
+                            write_response_maybe_gzip(
+                                stream,
+                                200,
+                                "OK",
+                                "application/json",
+                                body.as_bytes(),
+                                accept_gzip,
+                            )
+                        }
+                        Err(e) => write_json_error(stream, 400, &e.to_string()),
+                    }
+                }
                 _ => write_json_error(
                     stream,
                     400,
-                    "invalid 'scope' (expected 'digest', 'chat', 'notices', or 'notice')",
+                    "invalid 'scope' (expected 'digest', 'chat', 'notices', 'notice', or 'peer_health')",
                 ),
             }
         }
@@ -2897,6 +2954,7 @@ pub fn build_replay_json(ws: &Workspace, hours: f64) -> Result<String> {
 }
 
 fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::PeerHealth>> {
+    let secret_literals = sessions::collect_known_secret_literals(ws);
     let mut out = Vec::new();
     for (id, cfg) in &ws.config.peers {
         let Ok(r) = tmux::get_peer_record(conn, id) else {
@@ -2917,6 +2975,16 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
             .pane_pid
             .map(|pid| crate::proc_util::process_tree(pid).len().saturating_sub(1))
             .unwrap_or(0);
+        let status_evidence = r
+            .status_evidence
+            .map(|s| sessions::redact_secrets_with_literals(&s, &secret_literals));
+        let status_evidence_hash = tmux::compute_status_evidence_hash(status_evidence.as_deref());
+        let status_dismissed = tmux::is_peer_status_dismissed(
+            &r.status,
+            status_evidence_hash.as_deref(),
+            r.status_dismissed_status.as_deref(),
+            r.status_dismissed_hash.as_deref(),
+        );
         out.push(tmux::PeerHealth {
             id: r.id,
             vendor: cfg.vendor.clone(),
@@ -2944,6 +3012,9 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
             nudge_count: r.nudge_count,
             active_item_id: r.active_item_id,
             diagnostic: r.note,
+            status_evidence,
+            status_evidence_hash,
+            status_dismissed,
         });
     }
     Ok(out)

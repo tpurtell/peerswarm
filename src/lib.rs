@@ -72,6 +72,9 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
                         preflight_at_grant: a.preflight_at_grant,
                         preflight_timeout_secs: a.preflight_timeout,
                         owner: &owner,
+                        task: a.task.as_deref(),
+                        branch: a.branch.as_deref(),
+                        sha: a.sha.as_deref(),
                         nice: a.nice,
                         command: a.command,
                     },
@@ -102,6 +105,9 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
                         ready_file: a.ready_file.as_deref(),
                         container: a.container.as_deref(),
                         owner: &owner,
+                        task: a.task.as_deref(),
+                        branch: a.branch.as_deref(),
+                        sha: a.sha.as_deref(),
                     },
                 )
             }
@@ -520,6 +526,15 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 |row| row.get(0),
                             )
                             .unwrap_or(0);
+                        let status_evidence = r.status_evidence.clone();
+                        let status_evidence_hash =
+                            tmux::compute_status_evidence_hash(status_evidence.as_deref());
+                        let status_dismissed = tmux::is_peer_status_dismissed(
+                            &r.status,
+                            status_evidence_hash.as_deref(),
+                            r.status_dismissed_status.as_deref(),
+                            r.status_dismissed_hash.as_deref(),
+                        );
                         tmux::PeerHealth {
                             id: r.id,
                             vendor: cfg.vendor.clone(),
@@ -547,6 +562,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                             nudge_count: r.nudge_count,
                             active_item_id: r.active_item_id,
                             diagnostic: r.note,
+                            status_evidence,
+                            status_evidence_hash,
+                            status_dismissed,
                         }
                     })
                     .collect()
@@ -1905,6 +1923,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                             preflight_at_grant: a.preflight_at_grant,
                             preflight_timeout_secs: a.preflight_timeout,
                             owner: &owner,
+                            task: a.task.as_deref(),
+                            branch: a.branch.as_deref(),
+                            sha: a.sha.as_deref(),
                             nice: a.nice,
                             command: a.command,
                         },
@@ -1936,6 +1957,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                             ready_file: a.ready_file.as_deref(),
                             container: a.container.as_deref(),
                             owner: &owner,
+                            task: a.task.as_deref(),
+                            branch: a.branch.as_deref(),
+                            sha: a.sha.as_deref(),
                         },
                     )
                 }

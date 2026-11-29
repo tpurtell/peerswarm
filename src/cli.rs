@@ -990,6 +990,15 @@ pub struct ResourceExecArgs {
     /// Human-readable owner label (defaults to PEERSWARM_PEER or USER)
     #[arg(long)]
     pub owner: Option<String>,
+    /// Optional task/slug label recorded on the lease ticket for Mission Control attribution (§9.4)
+    #[arg(long)]
+    pub task: Option<String>,
+    /// Optional git branch recorded on the lease ticket (§9.4)
+    #[arg(long)]
+    pub branch: Option<String>,
+    /// Optional git SHA recorded on the lease ticket (§9.4)
+    #[arg(long)]
+    pub sha: Option<String>,
     /// Optional nice increment applied to child process (e.g. 19 for CPU builds)
     #[arg(long)]
     pub nice: Option<i32>,
@@ -1030,6 +1039,15 @@ pub struct ResourceHoldArgs {
     pub container: Option<String>,
     #[arg(long)]
     pub owner: Option<String>,
+    /// Optional task/slug label recorded on the lease ticket for Mission Control attribution (§9.4)
+    #[arg(long)]
+    pub task: Option<String>,
+    /// Optional git branch recorded on the lease ticket (§9.4)
+    #[arg(long)]
+    pub branch: Option<String>,
+    /// Optional git SHA recorded on the lease ticket (§9.4)
+    #[arg(long)]
+    pub sha: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

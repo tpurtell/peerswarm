@@ -8082,18 +8082,36 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     ));
     assert!(reg_ok_h.starts_with("HTTP/1.1 201 Created"), "{reg_ok_h}");
 
-    // Now test N3: issue a pending register challenge, flood 18 login/options from another client,
-    // and confirm the register challenge is NOT evicted (returns 401 verification_failed on bad payload, NOT 410!)
+    // Now test N3: issue a pending register challenge, flood 17 login/options from another peer IP
+    // (14 over HTTP + 3 via auth::passkey_login_options on a distinct peer IP so 127.0.0.1 stays
+    // within its strict 20/min per-IP Review #54 I1 budget for the subsequent N4/I1 tests below),
+    // and confirm the register challenge is NOT evicted (returns 401 verification_failed, NOT 410!)
     let (_, ro_n3_b) = http_raw(&format!(
         "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     let ro_n3_v: serde_json::Value = serde_json::from_slice(&ro_n3_b).unwrap();
-    for _ in 0..18 {
+    for _ in 0..10 {
         let (lh, _) = http_raw(&format!(
             "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: flood@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         assert!(lh.starts_with("HTTP/1.1 200 OK"), "{lh}");
+    }
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        let other_ctx = auth::RequestOriginContext {
+            cookie_mode: auth::CookieMode::PublicHttps,
+            host: pub_host.into(),
+            origin: pub_origin.into(),
+            peer_ip: "100.64.9.9".into(),
+            user_agent: "Flood".into(),
+            device_label: "Flood".into(),
+            tailscale_login: None,
+            tailscale_name: None,
+        };
+        for _ in 0..18 {
+            assert!(auth::passkey_login_options(&ws, &conn, &other_ctx).is_ok());
+        }
     }
     let cdj_n3_bad = serde_json::json!({
         "type": "webauthn.create",
@@ -10961,4 +10979,270 @@ fn test_council_36_review_39_staging_cas_hostname_db_guard_tee_failure_and_sync_
         err_inspect.contains("timed out") || err_inspect.contains("deadline"),
         "expected timeout error from slow ls-tree, got: {err_inspect}"
     );
+}
+
+#[test]
+fn test_lease_holder_attribution_and_peer_health_evidence_dismissal() {
+    use peerswarm::{push, resource, server};
+    use rusqlite::params;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    // 1. Verify classify_screen_with_evidence extracts exact diagnostic line on errors & clears on idle/busy
+    let (st_rl, _, ev_rl) = tmux::classify_screen_with_evidence(
+        "claude",
+        "Working on patch...\nError: HTTP 429 Too Many Requests (retry in 30s)\n",
+    );
+    assert_eq!(st_rl, "rate_limited");
+    assert_eq!(
+        ev_rl.as_deref(),
+        Some("Error: HTTP 429 Too Many Requests (retry in 30s)")
+    );
+    let (st_q, _, ev_q) = tmux::classify_screen_with_evidence(
+        "codex",
+        "You have reached your weekly limit for this plan.\n",
+    );
+    assert_eq!(st_q, "quota_exhausted");
+    assert_eq!(
+        ev_q.as_deref(),
+        Some("You have reached your weekly limit for this plan.")
+    );
+    let (st_idle, _, ev_idle) = tmux::classify_screen_with_evidence("agy", "All good\n>\n");
+    assert_eq!(st_idle, "idle");
+    assert!(ev_idle.is_none());
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // Seed an item + durable job so §9.4 lease.holder can attribute to it
+    let item = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "KV keys gate",
+            body: "Verify KV keys",
+            kind: "task",
+            priority: "p1",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("claude"),
+            created_by: "agy",
+            branch: Some("work/claude/kv-keys-u0"),
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    let now = peerswarm::models::now_iso();
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, notify_master, started_at)
+         VALUES ('kv-keys-u0-gate-full3', 'peerswarm-job-kv-keys.service', 'local', 'claude', ?1, '/tmp', '[\"gpu0\"]', 'echo gate', '/tmp/a.log', '/tmp/a.exit', 'running', 1, ?2)",
+        params![item.id, now],
+    )
+    .unwrap();
+    let job_id = conn.last_insert_rowid();
+
+    // Acquire a gpu0 lease with PEERSWARM_JOB_ID + explicit task/branch/sha metadata (§9.4)
+    std::env::set_var("PEERSWARM_JOB_ID", job_id.to_string());
+    let meta = resource::TicketMeta {
+        task: Some("kv-keys-u0"),
+        branch: Some("work/claude/kv-keys-u0"),
+        sha: Some("61e3ce3f5b"),
+    };
+    let grant_job = resource::acquire_ticket_with_meta(
+        &ws,
+        &mut conn,
+        &["gpu0".to_string()],
+        false,
+        false,
+        5,
+        Some(300),
+        false,
+        10,
+        "claude",
+        "scripts/gate.sh",
+        &meta,
+    )
+    .unwrap()
+    .unwrap();
+    std::env::remove_var("PEERSWARM_JOB_ID");
+
+    // Also seed an adhoc gpu1 held ticket (simulating another process) to check `kind: "adhoc"`
+    let my_pid = std::process::id() as i64;
+    let my_ticks = peerswarm::proc_util::read_proc_stat(my_pid)
+        .map(|s| s.start_ticks)
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT INTO resource_tickets (
+            resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+            owner, command, max_run_secs, stop_grace_secs, task, created_at, granted_at
+         ) VALUES ('[\"gpu1\"]', 0, 0, 'held', ?1, ?2, 'codex', 'python3 bench.py', 300, 10, 'bench-sweep', ?3, ?3)",
+        params![my_pid, my_ticks, now],
+    )
+    .unwrap();
+    let adhoc_seq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'gpu1', 0)",
+        params![adhoc_seq],
+    )
+    .unwrap();
+
+    // Seed claude peer with rate_limited + status_evidence for Ask #16
+    let ev1 = "Error: HTTP 429 Too Many Requests from upstream";
+    conn.execute(
+        "UPDATE peers SET status = 'rate_limited', status_evidence = ?1, breaker_state = 'open', breaker_reason = 'test breaker' WHERE id = 'claude'",
+        params![ev1],
+    )
+    .unwrap();
+    drop(conn);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_raw = |raw: &str| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
+        let h = String::from_utf8_lossy(&buf[..split]).to_string();
+        let b = if split + 4 <= buf.len() { buf[split + 4..].to_vec() } else { Vec::new() };
+        (h, b)
+    };
+
+    let (snap_h, snap_b) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    assert!(snap_h.starts_with("HTTP/1.1 200 OK"), "{snap_h}");
+    let snap_v: serde_json::Value = serde_json::from_slice(&snap_b).unwrap();
+    let caps: Vec<&str> = snap_v["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(caps.contains(&"lease.holder"), "missing lease.holder cap: {caps:?}");
+
+    // Verify gpu0 holder attribution (§9.4)
+    let res_arr = snap_v["resources"]["resources"].as_array().unwrap();
+    let gpu0 = res_arr.iter().find(|r| r["name"] == "gpu0").unwrap();
+    let h0 = &gpu0["holders"][0]["holder"];
+    assert_eq!(h0["kind"], "job");
+    assert_eq!(h0["job_id"], job_id);
+    assert_eq!(h0["job_name"], "kv-keys-u0-gate-full3");
+    assert_eq!(h0["item_id"], item.id);
+    assert_eq!(h0["peer"], "claude");
+    assert_eq!(h0["task"], "kv-keys-u0");
+    assert_eq!(h0["branch"], "work/claude/kv-keys-u0");
+    assert_eq!(h0["sha"], "61e3ce3f5b");
+    assert_eq!(h0["source"], "recorded");
+
+    // Verify gpu1 adhoc holder attribution
+    let gpu1 = res_arr.iter().find(|r| r["name"] == "gpu1").unwrap();
+    let h1 = &gpu1["holders"][0]["holder"];
+    assert_eq!(h1["kind"], "adhoc");
+    assert!(h1["job_id"].is_null());
+    assert_eq!(h1["peer"], "codex");
+    assert_eq!(h1["task"], "bench-sweep");
+    assert_eq!(h1["source"], "recorded");
+
+    // Verify Ask #16 status_evidence & scoped peer_health dismissal
+    let claude_p = snap_v["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "claude")
+        .unwrap();
+    assert_eq!(claude_p["status"], "rate_limited");
+    assert_eq!(claude_p["status_evidence"], ev1);
+    assert_eq!(claude_p["status_dismissed"], false);
+    let hash1 = claude_p["status_evidence_hash"].as_str().unwrap().to_string();
+    assert_eq!(hash1.len(), 64);
+
+    // Dismiss strictly for (claude, rate_limited, hash1)
+    let dis_body = serde_json::json!({
+        "scope": "peer_health",
+        "peer": "claude",
+        "status": "rate_limited",
+        "evidence_hash": hash1,
+    })
+    .to_string();
+    let (d_h, _) = http_raw(&format!(
+        "POST /api/operator/read HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{dis_body}",
+        addr.port(),
+        addr.port(),
+        keys.operator_token,
+        dis_body.len()
+    ));
+    assert!(d_h.starts_with("HTTP/1.1 200 OK"), "{d_h}");
+
+    // Snapshot now shows status_dismissed == true while status & breaker_state stay truthful!
+    let (_, snap2_b) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    let snap2_v: serde_json::Value = serde_json::from_slice(&snap2_b).unwrap();
+    let claude_p2 = snap2_v["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "claude")
+        .unwrap();
+    assert_eq!(claude_p2["status"], "rate_limited");
+    assert_eq!(claude_p2["breaker_state"], "open");
+    assert_eq!(claude_p2["status_dismissed"], true);
+
+    // A NEW/different error line MUST resurface immediately (status_dismissed == false)!
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "UPDATE peers SET status_evidence = 'Error: HTTP 503 Service Unavailable' WHERE id = 'claude'",
+            [],
+        )
+        .unwrap();
+    }
+    let (_, snap3_b) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    let snap3_v: serde_json::Value = serde_json::from_slice(&snap3_b).unwrap();
+    let claude_p3 = snap3_v["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "claude")
+        .unwrap();
+    assert_eq!(claude_p3["status_dismissed"], false);
+    assert_ne!(claude_p3["status_evidence_hash"], hash1);
+
+    // Clean up held tickets
+    {
+        let mut conn = open_workspace_db(&ws).unwrap();
+        let _ = resource::release_ticket(&mut conn, grant_job.ticket_seq);
+        let _ = resource::release_ticket(&mut conn, adhoc_seq);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
 }

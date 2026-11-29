@@ -51,6 +51,23 @@ pub struct ResourceStatusEntry {
     pub queued: Vec<QueueSummary>,
 }
 
+/// §9.4 (`lease.holder`): structured attribution linking a held/queued lease row to its owning
+/// durable job, gate, or ad-hoc task.
+#[derive(Debug, Clone, Serialize)]
+pub struct LeaseHolderAttribution {
+    /// `"job" | "gate" | "adhoc" | "unknown"`
+    pub kind: String,
+    pub job_id: Option<i64>,
+    pub job_name: Option<String>,
+    pub item_id: Option<i64>,
+    pub peer: Option<String>,
+    pub task: Option<String>,
+    pub branch: Option<String>,
+    pub sha: Option<String>,
+    /// `"recorded" | "cgroup" | "none"`
+    pub source: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HolderSummary {
     pub seq: i64,
@@ -68,6 +85,7 @@ pub struct HolderSummary {
     pub release_by_epoch: Option<f64>,
     #[serde(default)]
     pub fenced_job_id: Option<i64>,
+    pub holder: LeaseHolderAttribution,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +101,7 @@ pub struct QueueSummary {
     pub job_id: Option<i64>,
     pub max_run_secs: Option<i64>,
     pub created_at: String,
+    pub holder: LeaseHolderAttribution,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,6 +133,13 @@ pub struct GrantInfo {
     pub borrowed_resources: Vec<String>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TicketMeta<'a> {
+    pub task: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub sha: Option<&'a str>,
+}
+
 #[derive(Debug)]
 pub struct ExecOptions<'a> {
     pub locks: Vec<String>,
@@ -127,6 +153,9 @@ pub struct ExecOptions<'a> {
     pub preflight_at_grant: bool,
     pub preflight_timeout_secs: u64,
     pub owner: &'a str,
+    pub task: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub sha: Option<&'a str>,
     pub nice: Option<i32>,
     pub command: Vec<String>,
 }
@@ -146,6 +175,9 @@ pub struct HoldOptions<'a> {
     pub ready_file: Option<&'a Path>,
     pub container: Option<&'a str>,
     pub owner: &'a str,
+    pub task: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub sha: Option<&'a str>,
 }
 
 /// Remove tickets and allocations belonging to dead or PID-recycled processes.
@@ -191,77 +223,244 @@ fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
     Ok(reaped)
 }
 
+#[derive(Debug, Clone)]
+struct JobAttrRow {
+    id: i64,
+    name: String,
+    unit_name: String,
+    host: String,
+    peer_id: Option<String>,
+    item_id: Option<i64>,
+    workdir: String,
+    status: String,
+}
+
+/// Extract leaf systemd `.service` unit name from Linux `/proc/<pid>/cgroup` text (§9.4 fallback).
+pub(crate) fn parse_cgroup_systemd_unit(cgroup_text: &str) -> Option<String> {
+    for line in cgroup_text.lines() {
+        let trimmed = line.trim();
+        let Some((_, path)) = trimmed.rsplit_once(':') else {
+            continue;
+        };
+        for seg in path.rsplit('/') {
+            if seg.ends_with(".service") && !seg.is_empty() {
+                return Some(seg.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn cgroup_systemd_unit_for_pid(pid: i64) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    let content = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    parse_cgroup_systemd_unit(&content)
+}
+
+fn clean_opt_meta(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().filter(|c| !c.is_control()).take(160).collect())
+}
+
 pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<ResourceStatusReport> {
     let reaped = reap_dead_tickets(conn)?;
 
     let active_tickets = load_active_tickets(conn)?;
     let allocs = load_allocations(conn)?;
 
-    // Build lookup maps from jobs (ticket_seq -> (job_id, peer_id), job_id -> peer_id)
-    // so holders[] and queued[] expose derived owner_peer and job_id (§5.2).
-    let mut job_by_ticket: HashMap<i64, (i64, Option<String>)> = HashMap::new();
-    let mut job_peer_by_id: HashMap<i64, Option<String>> = HashMap::new();
+    // Build lookup maps from jobs + worktrees so holders[] and queued[] expose derived owner_peer,
+    // job_id, and full §9.4 `holder` attribution without spawning subprocesses.
+    let mut job_by_id: HashMap<i64, JobAttrRow> = HashMap::new();
+    let mut job_by_ticket: HashMap<i64, i64> = HashMap::new();
+    let mut job_by_unit: HashMap<String, i64> = HashMap::new();
+    let mut active_remote_jobs_by_host: HashMap<String, Vec<i64>> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, peer_id, ticket_seq FROM jobs WHERE status IN ('running', 'queued') OR ticket_seq IS NOT NULL ORDER BY id DESC LIMIT 200",
+        "SELECT id, name, unit_name, host, peer_id, item_id, workdir, ticket_seq, status
+         FROM jobs
+         WHERE status IN ('running', 'queued', 'staging', 'dispatching') OR ticket_seq IS NOT NULL
+         ORDER BY id DESC LIMIT 300",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<i64>>(2)?,
+                JobAttrRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    unit_name: r.get(2)?,
+                    host: r.get(3)?,
+                    peer_id: r.get(4)?,
+                    item_id: r.get(5)?,
+                    workdir: r.get(6)?,
+                    status: r.get(8)?,
+                },
+                r.get::<_, Option<i64>>(7)?,
             ))
         }) {
-            for (jid, peer_id, tseq) in rows.flatten() {
-                job_peer_by_id.insert(jid, peer_id.clone());
+            for (job, tseq) in rows.flatten() {
+                let jid = job.id;
                 if let Some(seq) = tseq {
-                    job_by_ticket.entry(seq).or_insert((jid, peer_id));
+                    job_by_ticket.entry(seq).or_insert(jid);
                 }
+                if !job.unit_name.is_empty() {
+                    job_by_unit.entry(job.unit_name.clone()).or_insert(jid);
+                    if let Some(base) = job.unit_name.strip_suffix(".service") {
+                        job_by_unit.entry(base.to_string()).or_insert(jid);
+                    }
+                }
+                if job.host != "local"
+                    && matches!(
+                        job.status.as_str(),
+                        "running" | "queued" | "staging" | "dispatching"
+                    )
+                {
+                    active_remote_jobs_by_host
+                        .entry(job.host.clone())
+                        .or_default()
+                        .push(jid);
+                }
+                job_by_id.insert(jid, job);
             }
         }
     }
+
+    // Tracked worktrees for O(1) branch/task enrichment from job.workdir
+    let mut worktrees: Vec<(String, String, String)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT path, branch, task_slug FROM worktrees") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            worktrees.extend(rows.flatten());
+        }
+    }
+    let find_worktree_meta = |workdir: &str| -> (Option<String>, Option<String>) {
+        if workdir.is_empty() {
+            return (None, None);
+        }
+        let mut best: Option<(&str, &str, usize)> = None;
+        for (p, br, slug) in &worktrees {
+            if workdir == p || workdir.starts_with(&format!("{}/", p.trim_end_matches('/'))) {
+                if best.map(|(_, _, l)| p.len() > l).unwrap_or(true) {
+                    best = Some((br.as_str(), slug.as_str(), p.len()));
+                }
+            }
+        }
+        match best {
+            Some((br, slug, _)) => (
+                Some(br.to_string()).filter(|s| !s.is_empty()),
+                Some(slug.to_string()).filter(|s| !s.is_empty()),
+            ),
+            None => (None, None),
+        }
+    };
+
     let configured_peers: Vec<String> = ws.config.peers.keys().cloned().collect();
-    let derive_owner = |t: &ResourceTicket| -> (Option<String>, Option<i64>) {
-        let mut job_id = t.fenced_job_id;
-        let mut owner_peer: Option<String> = None;
-        if let Some((jid, pid_opt)) = job_by_ticket.get(&t.seq) {
-            if job_id.is_none() {
-                job_id = Some(*jid);
-            }
-            if owner_peer.is_none() {
-                owner_peer = pid_opt.clone();
+    let infer_peer_from_owner = |owner: &str| -> Option<String> {
+        let lower = owner.trim().to_ascii_lowercase();
+        for p in &configured_peers {
+            if lower == p.to_ascii_lowercase() {
+                return Some(p.clone());
             }
         }
-        if let Some(jid) = job_id {
-            if owner_peer.is_none() {
-                if let Some(p) = job_peer_by_id.get(&jid).and_then(|o| o.clone()) {
-                    owner_peer = Some(p);
+        for p in &configured_peers {
+            let pl = p.to_ascii_lowercase();
+            if lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok == pl)
+            {
+                return Some(p.clone());
+            }
+        }
+        None
+    };
+
+    let resolve_holder = |t: &ResourceTicket| -> (Option<String>, Option<i64>, LeaseHolderAttribution) {
+        // 1. Direct recorded job_id / fenced_job_id / jobs.ticket_seq match
+        let mut matched_job_id: Option<i64> = t
+            .job_id
+            .or(t.fenced_job_id)
+            .or_else(|| job_by_ticket.get(&t.seq).copied());
+        let mut source: &'static str = if matched_job_id.is_some() {
+            "recorded"
+        } else {
+            "none"
+        };
+
+        // 2. Fallback: local /proc/<pid>/cgroup leaf systemd unit -> jobs.unit_name
+        if matched_job_id.is_none() {
+            if let Some(unit) = cgroup_systemd_unit_for_pid(t.pid) {
+                if let Some(&jid) = job_by_unit.get(&unit) {
+                    matched_job_id = Some(jid);
+                    source = "cgroup";
                 }
             }
         }
-        if owner_peer.is_none() {
-            let lower = t.owner.trim().to_ascii_lowercase();
-            // Exact match first, then separator-delimited token match
-            for p in &configured_peers {
-                let pl = p.to_ascii_lowercase();
-                if lower == pl {
-                    owner_peer = Some(p.clone());
-                    break;
-                }
-            }
-            if owner_peer.is_none() {
-                for p in &configured_peers {
-                    let pl = p.to_ascii_lowercase();
-                    let matched = lower
-                        .split(|c: char| !c.is_ascii_alphanumeric())
-                        .any(|tok| tok == pl);
-                    if matched {
-                        owner_peer = Some(p.clone());
+
+        // 3. Fallback: remote host lock with a unique active remote job on that host
+        if matched_job_id.is_none() {
+            for res_name in &t.resources {
+                if let Some(jids) = active_remote_jobs_by_host.get(res_name) {
+                    if jids.len() == 1 {
+                        matched_job_id = Some(jids[0]);
+                        source = "recorded";
                         break;
                     }
                 }
             }
         }
-        (owner_peer, job_id)
+
+        let job_row = matched_job_id.and_then(|jid| job_by_id.get(&jid));
+        let (wt_branch, wt_task) = job_row
+            .map(|j| find_worktree_meta(&j.workdir))
+            .unwrap_or((None, None));
+
+        let peer = job_row
+            .and_then(|j| j.peer_id.clone())
+            .or_else(|| infer_peer_from_owner(&t.owner));
+        let job_name = job_row.map(|j| j.name.clone());
+        let item_id = job_row.and_then(|j| j.item_id);
+        let task = t.task.clone().or(wt_task);
+        let branch = t.branch.clone().or(wt_branch);
+        let sha = t.sha.clone();
+
+        let has_recorded_meta = t.job_id.is_some()
+            || t.fenced_job_id.is_some()
+            || t.task.is_some()
+            || t.branch.is_some()
+            || t.sha.is_some();
+        if source == "none" && has_recorded_meta {
+            source = "recorded";
+        }
+
+        let kind = if matched_job_id.is_some() {
+            "job"
+        } else if t.is_gate {
+            "gate"
+        } else if task.is_some()
+            || (!t.command.trim().is_empty() && t.command.trim() != "peerswarm resource hold")
+        {
+            "adhoc"
+        } else {
+            "unknown"
+        };
+
+        let attr = LeaseHolderAttribution {
+            kind: kind.to_string(),
+            job_id: matched_job_id,
+            job_name,
+            item_id,
+            peer: peer.clone(),
+            task,
+            branch,
+            sha,
+            source: source.to_string(),
+        };
+        (peer, matched_job_id, attr)
     };
 
     let mut names: Vec<String> = ws.config.resources.order.clone();
@@ -297,7 +496,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
             if !t.resources.contains(&name) {
                 continue;
             }
-            let (owner_peer, job_id) = derive_owner(t);
+            let (owner_peer, job_id, holder) = resolve_holder(t);
             if t.state == "held" {
                 let slots: Vec<i64> = allocs
                     .get(&t.seq)
@@ -318,6 +517,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                     granted_at: t.granted_at.clone(),
                     release_by_epoch: t.release_by_epoch,
                     fenced_job_id: t.fenced_job_id,
+                    holder,
                 });
             } else if t.state == "queued" {
                 queued.push(QueueSummary {
@@ -330,6 +530,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                     job_id,
                     max_run_secs: t.max_run_secs,
                     created_at: t.created_at.clone(),
+                    holder,
                 });
             }
         }
@@ -533,8 +734,48 @@ pub fn acquire_ticket(
     owner: &str,
     command_label: &str,
 ) -> Result<std::result::Result<GrantInfo, i32>> {
+    acquire_ticket_with_meta(
+        ws,
+        conn,
+        locks,
+        exclusive,
+        is_gate,
+        wait_secs,
+        max_run_secs,
+        no_backfill,
+        stop_grace_secs,
+        owner,
+        command_label,
+        &TicketMeta::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn acquire_ticket_with_meta(
+    ws: &Workspace,
+    conn: &mut Connection,
+    locks: &[String],
+    exclusive: bool,
+    is_gate: bool,
+    wait_secs: u64,
+    max_run_secs: Option<u64>,
+    no_backfill: bool,
+    stop_grace_secs: u64,
+    owner: &str,
+    command_label: &str,
+    meta: &TicketMeta<'_>,
+) -> Result<std::result::Result<GrantInfo, i32>> {
     let canonical = ws.canonicalize_resources(locks)?;
     let (pid, ticks) = current_pid_and_ticks();
+    let rec_job_id: Option<i64> = std::env::var("PEERSWARM_JOB_ID")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    let rec_task = clean_opt_meta(meta.task)
+        .or_else(|| clean_opt_meta(std::env::var("PEERSWARM_TASK").ok().as_deref()));
+    let rec_branch = clean_opt_meta(meta.branch)
+        .or_else(|| clean_opt_meta(std::env::var("PEERSWARM_BRANCH").ok().as_deref()));
+    let rec_sha = clean_opt_meta(meta.sha)
+        .or_else(|| clean_opt_meta(std::env::var("PEERSWARM_SHA").ok().as_deref()));
 
     // Enqueue atomically after checking nesting
     let (seq, enclosing_gate_seq) = {
@@ -552,8 +793,9 @@ pub fn acquire_ticket(
         tx.execute(
             "INSERT INTO resource_tickets (
                 resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
-                owner, command, max_run_secs, stop_grace_secs, enclosing_gate_seq, created_at
-            ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                owner, command, max_run_secs, stop_grace_secs, enclosing_gate_seq,
+                job_id, task, branch, sha, created_at
+            ) VALUES (?1, ?2, ?3, 'queued', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 res_json,
                 if exclusive { 1 } else { 0 },
@@ -565,6 +807,10 @@ pub fn acquire_ticket(
                 max_run_secs.map(|v| v as i64),
                 stop_grace_secs as i64,
                 gate_seq,
+                rec_job_id,
+                rec_task,
+                rec_branch,
+                rec_sha,
                 now_iso()
             ],
         )?;
@@ -945,7 +1191,12 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
     }
 
     let cmd_label = opts.command.join(" ");
-    let grant = match acquire_ticket(
+    let ticket_meta = TicketMeta {
+        task: opts.task,
+        branch: opts.branch,
+        sha: opts.sha,
+    };
+    let grant = match acquire_ticket_with_meta(
         ws,
         conn,
         &opts.locks,
@@ -957,6 +1208,7 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
         opts.stop_grace_secs,
         opts.owner,
         &cmd_label,
+        &ticket_meta,
     )? {
         Ok(g) => g,
         Err(code) => return Ok(code),
@@ -1126,7 +1378,12 @@ pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) 
         opts.locks
     };
 
-    let grant = match acquire_ticket(
+    let ticket_meta = TicketMeta {
+        task: opts.task,
+        branch: opts.branch,
+        sha: opts.sha,
+    };
+    let grant = match acquire_ticket_with_meta(
         ws,
         conn,
         &resolved_locks,
@@ -1138,6 +1395,7 @@ pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) 
         opts.stop_grace_secs,
         opts.owner,
         "peerswarm resource hold",
+        &ticket_meta,
     )? {
         Ok(g) => g,
         Err(code) => return Ok(code),
@@ -1785,6 +2043,7 @@ fn load_active_tickets(conn: &Connection) -> Result<Vec<ResourceTicket>> {
         "SELECT seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
                 owner, command, max_run_secs, stop_grace_secs, release_by_epoch,
                 backfilled_ahead_of, enclosing_gate_seq, fenced_job_id,
+                job_id, task, branch, sha,
                 created_at, granted_at, released_at
          FROM resource_tickets WHERE state IN ('queued', 'held') ORDER BY seq ASC",
     )?;
@@ -1803,6 +2062,7 @@ fn load_tickets_by_state_in_tx(
         "SELECT seq, resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
                 owner, command, max_run_secs, stop_grace_secs, release_by_epoch,
                 backfilled_ahead_of, enclosing_gate_seq, fenced_job_id,
+                job_id, task, branch, sha,
                 created_at, granted_at, released_at
          FROM resource_tickets WHERE state = ?1 ORDER BY seq ASC",
     )?;
@@ -1858,8 +2118,32 @@ fn map_ticket(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResourceTicket> {
         backfilled_ahead_of: r.get(12)?,
         enclosing_gate_seq: r.get(13)?,
         fenced_job_id: r.get(14)?,
-        created_at: r.get(15)?,
-        granted_at: r.get(16)?,
-        released_at: r.get(17)?,
+        job_id: r.get(15)?,
+        task: r.get(16)?,
+        branch: r.get(17)?,
+        sha: r.get(18)?,
+        created_at: r.get(19)?,
+        granted_at: r.get(20)?,
+        released_at: r.get(21)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cgroup_systemd_unit() {
+        let v2 = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/peerswarm-job-kv-gate-42.service\n";
+        assert_eq!(
+            parse_cgroup_systemd_unit(v2).as_deref(),
+            Some("peerswarm-job-kv-gate-42.service")
+        );
+        let v1 = "1:name=systemd:/user.slice/peerswarm-job-bench-7.service\n";
+        assert_eq!(
+            parse_cgroup_systemd_unit(v1).as_deref(),
+            Some("peerswarm-job-bench-7.service")
+        );
+        assert_eq!(parse_cgroup_systemd_unit("0::/init.scope\n"), None);
+    }
 }
