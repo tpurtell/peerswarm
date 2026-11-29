@@ -433,6 +433,7 @@ fn handle_connection(
             path,
             "/api/operator/reply"
                 | "/api/operator/dismiss"
+                | "/api/operator/send"
                 | "/api/push/subscribe"
                 | "/api/push/unsubscribe"
                 | "/api/push/test"
@@ -822,6 +823,60 @@ fn handle_operator_post(
                 Ok(ask) => {
                     version.fetch_add(1, Ordering::Relaxed);
                     let body = serde_json::to_string(&ask)?;
+                    write_response(stream, 200, "OK", "application/json", body.as_bytes())
+                }
+                Err(e) => write_json_error(stream, 400, &e.to_string()),
+            }
+        }
+        "/api/operator/send" => {
+            let to = v
+                .get("to")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("master");
+            let subject = v
+                .get("subject")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let body_txt = v
+                .get("body")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if subject.is_empty() && body_txt.is_empty() {
+                return write_json_error(stream, 400, "subject or body is required");
+            }
+            let effective_subject = if subject.is_empty() {
+                let first = body_txt.lines().next().unwrap_or("Operator message").trim();
+                first.chars().take(80).collect::<String>()
+            } else {
+                subject.to_string()
+            };
+            let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("request");
+            let priority = v.get("priority").and_then(|x| x.as_str()).unwrap_or("high");
+            let item_id = v.get("item_id").and_then(|x| x.as_i64());
+            match mail::send_mail(
+                ws,
+                &conn,
+                mail::SendMailInput {
+                    from_peer: "operator",
+                    to_target: to,
+                    kind,
+                    priority,
+                    subject: &effective_subject,
+                    body: body_txt,
+                    item_id,
+                    tier_hint: None,
+                    thread_id: None,
+                    artifact_path: None,
+                    allow_nudge: true,
+                },
+            ) {
+                Ok(res) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_string(&res)?;
                     write_response(stream, 200, "OK", "application/json", body.as_bytes())
                 }
                 Err(e) => write_json_error(stream, 400, &e.to_string()),

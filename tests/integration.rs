@@ -1648,6 +1648,18 @@ fn test_dashboard_http_readonly_endpoints_and_security() {
     let agy_inbox = mail::inbox(&conn, "agy", true, 10).unwrap();
     assert!(agy_inbox.iter().any(|m| m.kind == "decision" && m.subject.contains("Close GH #2941?")));
 
+    // Authenticated POST /api/operator/send delivers mail to master/peers
+    let send_body = r#"{"to":"master","priority":"high","subject":"Add ERNIE 5.5 Flash","body":"Please add to v8 backlog."}"#;
+    let ok_send = http_req(&format!(
+        "POST /api/operator/send HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        keys.operator_token,
+        send_body.len(),
+        send_body
+    ));
+    assert!(ok_send.starts_with("HTTP/1.1 200 OK"), "send resp: {ok_send}");
+    let agy_inbox2 = mail::inbox(&conn, "agy", true, 10).unwrap();
+    assert!(agy_inbox2.iter().any(|m| m.subject == "Add ERNIE 5.5 Flash"));
+
     // 7. RFC 8291 Web Push encryption + VAPID JWT generation smoke check
     let vapid_hdr = peerswarm::push::build_vapid_auth_header(
         "https://web.push.apple.com/QBS123456",

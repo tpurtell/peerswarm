@@ -609,7 +609,8 @@
   <div class="inbox-modal-box">
     <div class="card-hdr">
       <div class="card-title">📬 Operator Decision Inbox <span class="pill" id="inboxCountPill">0 open</span></div>
-      <div style="display:flex;gap:6px;align-items:center;">
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <button class="btn" id="btnComposeToggle" onclick="toggleClusterCompose()">✉️ Message</button>
         <button class="btn" id="btnPushToggle" onclick="togglePushNotifications()">🔔 Enable Push</button>
         <button class="btn" id="btnPushTest" onclick="sendTestPush()" style="display:none;">Test</button>
         <button class="btn" onclick="closeOperatorInbox()">✕ Close</button>
@@ -620,6 +621,22 @@
       <input class="inbox-input" id="operatorTokenInput" type="password" placeholder="Paste operator token (`peerswarm ask token`)" />
       <button class="btn active" onclick="saveOperatorToken()">Unlock</button>
       <button class="btn" id="btnClearToken" onclick="clearOperatorToken()" style="display:none;">Lock</button>
+    </div>
+    <div id="clusterComposeBox" style="display:none;padding:12px 14px;background:rgba(15,23,42,0.92);border-bottom:1px solid var(--border);flex-direction:column;gap:8px;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <select class="inbox-input" id="composeTo" style="flex:1;min-width:130px;"></select>
+        <select class="inbox-input" id="composePriority" style="flex:0 0 auto;min-width:105px;">
+          <option value="high" selected>high priority</option>
+          <option value="normal">normal</option>
+          <option value="urgent">urgent</option>
+        </select>
+      </div>
+      <input class="inbox-input" id="composeSubject" type="text" placeholder="Subject (optional — defaults to first line)" />
+      <textarea class="ask-textarea" id="composeBody" rows="3" placeholder="Message to coordinator(s) — e.g. add ERNIE 5.5 Flash Preview to v8..."></textarea>
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn" onclick="toggleClusterCompose(false)">Cancel</button>
+        <button class="btn active" onclick="sendClusterMessage()">Send to Cluster</button>
+      </div>
     </div>
     <div id="inboxNotice" style="display:none;padding:8px 14px;font-size:12px;font-family:var(--mono);background:rgba(56,189,248,0.12);border-bottom:1px solid var(--border);color:#bae6fd;"></div>
     <div class="inbox-scroll" id="operatorInboxList">
@@ -2252,6 +2269,55 @@ async function sendTestPush() {
   try {
     const res = await operatorPost('/api/push/test', { message: 'PeerSwarm iPhone push is live!' });
     setInboxNotice(`Test push delivered: ${res.delivered}/${res.attempted} device(s).`, res.delivered === 0);
+  } catch (e) { console.error(e); }
+}
+
+function populateComposeTargets() {
+  const sel = document.getElementById('composeTo');
+  if (!sel) return;
+  const prev = sel.value || 'master';
+  const master = SNAP?.master || 'master';
+  const peers = (SNAP?.peers || []).map(p => p.id);
+  const opts = [
+    { val: 'master', label: `To: master (${master})` },
+    { val: 'all', label: 'To: all peers (broadcast)' },
+    ...peers.map(id => ({ val: id, label: `To: ${id}` })),
+  ];
+  sel.innerHTML = opts.map(o => `<option value="${escHtml(o.val)}">${escHtml(o.label)}</option>`).join('');
+  if (opts.some(o => o.val === prev)) sel.value = prev;
+}
+
+function toggleClusterCompose(forceState) {
+  const box = document.getElementById('clusterComposeBox');
+  const btn = document.getElementById('btnComposeToggle');
+  const open = typeof forceState === 'boolean' ? forceState : (box.style.display === 'none' || !box.style.display);
+  if (open) populateComposeTargets();
+  box.style.display = open ? 'flex' : 'none';
+  btn.classList.toggle('active', open);
+  if (open) document.getElementById('composeBody')?.focus();
+}
+
+async function sendClusterMessage() {
+  const to = document.getElementById('composeTo')?.value || 'master';
+  const priority = document.getElementById('composePriority')?.value || 'high';
+  const subject = (document.getElementById('composeSubject')?.value || '').trim();
+  const body = (document.getElementById('composeBody')?.value || '').trim();
+  if (!subject && !body) {
+    setInboxNotice('Enter a message or subject to send.', true);
+    return;
+  }
+  try {
+    setInboxNotice(`Sending message to ${to}...`, false);
+    const res = await operatorPost('/api/operator/send', { to, priority, kind: 'request', subject, body });
+    const recips = (res.messages || []).map(m => m.to_peer).join(', ') || to;
+    const nudged = (res.nudges || []).filter(n => n.nudged).map(n => n.peer_id);
+    const nudgeNote = nudged.length ? ` (nudged: ${nudged.join(', ')})` : '';
+    setInboxNotice(`Sent to ${recips}${nudgeNote}.`, false);
+    document.getElementById('composeSubject').value = '';
+    document.getElementById('composeBody').value = '';
+    toggleClusterCompose(false);
+    const sRes = await fetch('/api/snapshot');
+    applySnapshot(await sRes.json());
   } catch (e) { console.error(e); }
 }
 
