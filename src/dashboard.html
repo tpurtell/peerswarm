@@ -239,6 +239,7 @@
   }
   textarea.field { resize: vertical; line-height: 1.4; }
   ::placeholder { color: var(--tx3); opacity: 1; }
+  select.chip { font-size: 16px; }   /* iOS zooms the page when a focused control is under 16 px */
   .meter { position: relative; height: 8px; border-radius: 999px; background: var(--mute-bg); min-width: 0; }
   .meter > i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; background: var(--mc, var(--accent)); max-width: 100%; }
   .meter > u { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--tx); border-radius: 2px; box-shadow: 0 0 0 2px var(--surf); }
@@ -291,10 +292,10 @@
   .peerchip { flex: 1; min-width: 0; min-height: 46px; padding: 6px 10px; border-radius: 12px; border: 1px solid rgba(148,163,184,0.24); background: rgba(15,23,42,0.75); display: flex; flex-direction: column; gap: 1px; box-shadow: inset 3px 0 0 var(--pc); }
   .peerchip b { font-size: 13.5px; color: #f1f5f9; letter-spacing: 0.03em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .peerchip span { font-size: 12px; color: #b6c2d4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .rack { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; padding: 0 12px 10px; }
-  .rchip { min-width: 0; min-height: 46px; padding: 5px 6px 6px; border-radius: 10px; border: 1px solid rgba(148,163,184,0.22); background: rgba(15,23,42,0.75); display: flex; flex-direction: column; gap: 2px; box-shadow: inset 0 3px 0 var(--pc, transparent); }
+  .rack { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 10px; }
+  .rchip { flex: 1 1 auto; min-width: 54px; min-height: 46px; padding: 5px 6px 6px; border-radius: 10px; border: 1px solid rgba(148,163,184,0.22); background: rgba(15,23,42,0.75); display: flex; flex-direction: column; gap: 2px; box-shadow: inset 0 3px 0 var(--pc, transparent); }
   .rchip.busy { background: rgba(34,211,238,0.10); border-color: rgba(34,211,238,0.45); }
-  .rchip b { font-family: var(--mono); font-size: 11px; letter-spacing: -0.3px; font-weight: 600; color: #f1f5f9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rchip b { font-family: var(--mono); font-size: 11.5px; font-weight: 600; color: #f1f5f9; white-space: nowrap; }
   .rchip span { font-size: 12px; color: #b6c2d4; display: flex; justify-content: space-between; gap: 4px; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .rchip span em { font-style: normal; color: #fbbf24; font-weight: 700; }
   .rchip u { display: block; height: 3px; border-radius: 2px; background: rgba(148,163,184,0.22); text-decoration: none; overflow: hidden; margin-top: auto; }
@@ -374,11 +375,11 @@
 
   /* ---------- Session reader, search, chat ---------- */
   .sessbar { display: flex; gap: 8px; position: sticky; top: -12px; z-index: 3; background: var(--bg); padding: 8px 0; margin: -8px 0 -4px; }
-  .evs { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .evs { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .ev { border-radius: 12px; min-width: 0; }
-  .ev-asst { background: var(--surf); border: 1px solid var(--line); padding: 10px 12px; }
-  .ev-user { background: var(--accent-bg); border: 1px solid var(--accent-line); padding: 10px 12px; }
-  .ev-h { display: flex; align-items: baseline; gap: 8px; font-size: 13px; color: var(--tx2); margin-bottom: 4px; }
+  .ev-asst { background: var(--surf); border: 1px solid var(--line); padding: 8px 11px; }
+  .ev-user { background: var(--accent-bg); border: 1px solid var(--accent-line); padding: 8px 11px; }
+  .ev-h { display: flex; align-items: baseline; gap: 8px; font-size: 13px; color: var(--tx2); margin-bottom: 2px; }
   .ev-ts { font-size: 12px; color: var(--tx3); flex: none; }
   .ev-t { font-size: 15px; line-height: 1.45; color: var(--tx); overflow-wrap: anywhere; }
   .ev-t.long { max-height: 15em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 72%, transparent); mask-image: linear-gradient(#000 72%, transparent); }
@@ -412,7 +413,6 @@
   @media (min-width: 700px) {
     .gpus { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
     .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-    .rack { grid-template-columns: repeat(10, minmax(0, 1fr)); }
     #swarmCanvas { height: 400px; }
     #clockBadge { display: inline; }
     .sheet-bg { align-items: center; padding: 24px; }
@@ -862,7 +862,7 @@ const UI = Object.assign({
 UI.seg = Object.assign({ swarm: 'peers', work: 'board', hw: 'gpus' }, UI.seg || {});
 function saveUI() { LS.set('ps_ui', UI); }
 let PANES_FROZEN = false;
-let JOB_LIMIT = 40, SUB_LIMIT = 30;
+let JOB_LIMIT = 40, SUB_LIMIT = 30, MAIL_LIMIT = 25, EVENT_LIMIT = 40;
 let PEER_OPEN = null;       // coordinator shown in the coordinator view
 let CHAT_PEER = null;       // coordinator shown in the messages sheet
 const CHAT = {};            // peer -> { messages, asks, ... } from GET /api/operator/chat (when the server has it)
@@ -887,7 +887,7 @@ function setTab(tab, seg, opts = {}) {
   document.body.dataset.tab = tab;
   document.querySelectorAll('.tabbtn').forEach(b => b.setAttribute('aria-selected', String(b.dataset.tab === tab)));
   const hash = '#' + tab + (SEGS[tab] ? '/' + UI.seg[tab] : '');
-  if (!opts.keepHash && location.hash !== hash) history.replaceState(history.state, '', hash);
+  if (!opts.keepHash && location.hash !== hash) history.replaceState(SHEETS.length ? history.state : null, '', hash);
   renderTab();
   if (changed) window.scrollTo(0, opts.top ? 0 : (SCROLL[tab] || 0));
   mapVisibilityChanged();
@@ -1186,7 +1186,7 @@ function askCard(a) {
     ${opts.length ? `<div class="ask-opts">${opts.map((o, i) => {
       const isRec = /\(recommended\)/i.test(o) || (rec && rec.includes(o.toLowerCase().replace(/\s*\(recommended\)\s*/i, '')));
       return `<button class="optbtn ${isRec ? 'rec' : ''}" data-act="ask-opt" data-id="${a.id}" data-i="${i}"><span>${esc(o.replace(/\s*\(recommended\)\s*/i, ''))}</span>${isRec ? '<span class="star">Recommended</span>' : ''}</button>`;
-    }).join('')}</div>` : ''}
+    }).join('')}</div>` : (a.recommendation ? `<div class="ask-opts"><button class="optbtn rec" data-act="ask-approve" data-id="${a.id}"><span>Go with the recommendation</span></button></div>` : '')}
     <div class="ask-reply">
       <label class="sr" for="askReply_${a.id}">Your decision for ask ${a.id}</label>
       <textarea class="field" id="askReply_${a.id}" rows="1" data-draft="ask:${a.id}" placeholder="${opts.length ? 'Or type your own answer…' : 'Type your decision…'}">${esc(DRAFTS['ask:' + a.id] || '')}</textarea>
@@ -1446,11 +1446,12 @@ function renderSwarm() {
       ...(SNAP.peers || []).map(p => [p.id, p.id, mails.filter(m => m.from_peer === p.id || m.to_peer === p.id).length])];
     put('mailFilters', chips.map(([k, l, n]) => `<button class="chip" aria-pressed="${f === k}" data-act="mail-filter" data-f="${esc(k)}">${esc(l)}<span class="ct">${n}</span></button>`).join(''));
     const list = mails.filter(m => f === 'all' ? true : f === 'unread' ? (!m.acked_at && !m.read_at) : f === 'operator' ? m.from_peer === 'operator' : (m.from_peer === f || m.to_peer === f));
-    put('mailFeed', list.map(mailRow).join('') || '<div class="empty">No mail matches.</div>');
+    put('mailFeed', (list.slice(0, MAIL_LIMIT).map(mailRow).join('') + (list.length > MAIL_LIMIT ? `<button class="btn ghost" data-act="more-mail">Show ${Math.min(25, list.length - MAIL_LIMIT)} more</button>` : '')) || '<div class="empty">No mail matches.</div>');
   } else if (seg === 'events') {
-    put('eventFeed', (SNAP.events || []).map(e => xp('ev:' + e.id,
+    const evs = SNAP.events || [];
+    put('eventFeed', evs.slice(0, EVENT_LIMIT).map(e => xp('ev:' + e.id,
       `<div class="xp-main"><div class="meta nowrap">${tag(e.kind, 'mono' + (/fail/.test(e.kind) ? ' blocked' : ''))} ${pn(e.actor)}<span class="spacer"></span><span>${ago(e.created_at)}</span></div><div class="t2 clamp2">${esc(e.summary)}</div></div>`,
-      `<div class="t3">${new Date(e.created_at).toLocaleString()}</div>${e.details_json ? `<div class="raw mono" style="font-size:12.5px">${esc(e.details_json)}</div>` : ''}`)).join('') || '<div class="empty">No events yet.</div>');
+      `<div class="t3">${new Date(e.created_at).toLocaleString()}</div>${e.details_json ? `<div class="raw mono" style="font-size:12.5px">${esc(e.details_json)}</div>` : ''}`)).join('') + (evs.length > EVENT_LIMIT ? `<button class="btn ghost" data-act="more-events">Show ${evs.length - EVENT_LIMIT} more</button>` : '') || '<div class="empty">No events yet.</div>');
   }
 }
 
@@ -1621,13 +1622,13 @@ function leaseRow(r) {
       return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span class="mono">${i + 1}.</span>${id ? pn(id) : `<b>${esc(q.owner)}</b>`}<span>waited ${fmtDuration(q.created_at)}</span>${q.max_run_secs ? `<span>· runs up to ${fmtSecs(q.max_run_secs)}</span>` : ''}${(q.resources || []).length > 1 ? `<span>· wants ${esc(q.resources.join(' + '))}</span>` : ''}</div>`; }).join('') : ''}`;
   return `<div id="lease-${esc(r.name)}">${xp('lease:' + r.name, head, body)}</div>`;
 }
-function jobRow(j) {
+function jobRow(j, noPeer) {
   const stCls = j.status === 'running' ? 'good' : j.status === 'succeeded' ? 'info' : j.status === 'failed' ? 'crit' : 'warn';
   const sm = getSummary('job', j.id);
   let locks = []; try { locks = JSON.parse(j.locks_json || '[]'); } catch {}
   return `<div class="xp-h" role="button" tabindex="0" data-act="job" data-id="${j.id}">
     <div class="xp-main">
-      <div class="meta nowrap">${pill(stCls, j.status + (j.exit_code != null && j.status !== 'succeeded' ? ` (${j.exit_code})` : ''))}<span class="tag mono">#${j.id}</span>${j.host && j.host !== 'local' ? tag('@' + j.host, 'info mono') : ''}${j.peer_id ? pn(j.peer_id) : ''}
+      <div class="meta nowrap">${pill(stCls, j.status + (j.exit_code != null && j.status !== 'succeeded' ? ` (${j.exit_code})` : ''))}<span class="tag mono">#${j.id}</span>${j.host && j.host !== 'local' ? tag('@' + j.host, 'info mono') : ''}${j.peer_id && !noPeer ? pn(j.peer_id) : ''}
         <span class="spacer"></span><span class="num">${fmtDuration(j.started_at, j.finished_at)}</span></div>
       <div class="t1 clamp1" style="font-size:15.5px">${esc(sm?.short_title || j.name)}</div>
       ${sm?.summary ? `<div class="t2 clamp2">${esc(sm.summary)} ${aiTag(sm)}</div>` : `<div class="t3 mono clamp1">${esc(sm ? j.name : j.command)}</div>`}
@@ -1665,7 +1666,7 @@ function renderHw() {
     put('jobFilters', [['running', 'Running', n('running')], ['failed', 'Failed', n('failed')], ['done', 'Finished', n('succeeded') + n('stopped')], ['all', 'All', jobs.length]]
       .map(([k, l, c]) => `<button class="chip" aria-pressed="${f === k}" data-act="job-filter" data-f="${k}">${l}<span class="ct">${c}</span></button>`).join(''));
     const list = jobs.filter(j => f === 'all' ? true : f === 'done' ? (j.status === 'succeeded' || j.status === 'stopped') : j.status === f);
-    put('jobsFeed', (list.slice(0, JOB_LIMIT).map(jobRow).join('') + (list.length > JOB_LIMIT ? `<button class="btn ghost" data-act="more-jobs">Show ${Math.min(40, list.length - JOB_LIMIT)} more</button>` : ''))
+    put('jobsFeed', (list.slice(0, JOB_LIMIT).map(j => jobRow(j)).join('') + (list.length > JOB_LIMIT ? `<button class="btn ghost" data-act="more-jobs">Show ${Math.min(40, list.length - JOB_LIMIT)} more</button>` : ''))
       || `<div class="empty">${f === 'running' ? 'No durable jobs are running.' : 'No jobs match.'}</div>`);
   } else if (seg === 'hosts') {
     const hosts = SNAP.host_telemetry || [];
@@ -1823,11 +1824,11 @@ function renderPeer() {
   o += sec('items', 'Working on', d.items.length, d.items.map(i => itemRow(i, true)).join('') || '<div class="empty">No item in progress.</div>');
   o += sec('lanes', 'Subagents', d.subsRunning.length, (d.subsRunning.map(subRow).join('') || '<div class="empty">No subagent running.</div>')
     + (d.subsDone.length ? `<div class="xp-h" role="button" tabindex="0" data-act="go" data-tab="swarm" data-seg="subagents"><div class="xp-main"><span class="t3">${d.subsDone.length} finished recently</span></div>${CHEV}</div>` : ''));
-  const jl = d.jobsRunning.map(jobRow).join('') + d.held.map(x => leaseLine(x, false)).join('') + d.waiting.map(x => leaseLine(x, true)).join('');
+  const jl = d.jobsRunning.map(j => jobRow(j, true)).join('') + d.held.map(x => leaseLine(x, false)).join('') + d.waiting.map(x => leaseLine(x, true)).join('');
   const recentJobs = d.jobsDone.slice(0, 4);
   o += sec('jobs', 'Jobs and leases', d.jobsRunning.length + d.held.length + d.waiting.length,
     (jl || '<div class="empty">No running job, no lease held or queued.</div>') +
-    (recentJobs.length ? `<div class="grp-h" style="cursor:default;min-height:36px;padding:8px 14px;font-size:12.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--tx3)">Recently finished</div>` + recentJobs.map(jobRow).join('') : ''));
+    (recentJobs.length ? `<div class="grp-h" style="cursor:default;min-height:36px;padding:8px 14px;font-size:12.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--tx3)">Recently finished</div>` + recentJobs.map(j => jobRow(j, true)).join('') : ''));
   const rm = d.reviewsToDo.length + d.reviewsAuthored.length + d.merges.length;
   o += sec('reviews', 'Reviews and merges', rm,
     (d.reviewsToDo.length ? `<div class="grp-h" style="cursor:default;min-height:36px;padding:8px 14px;font-size:12.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--tx3)">To review</div>` + d.reviewsToDo.map(reviewRow).join('') : '') +
@@ -2813,7 +2814,7 @@ function animLoop(nowMs) {
     const py = u * u * a.y + 2 * u * pk.t * my + pk.t * pk.t * b.y;
     ctx.fillStyle = pk.color; ctx.shadowColor = pk.color; ctx.shadowBlur = 14;
     ctx.beginPath(); ctx.arc(px, py, 5.2, 0, Math.PI * 2); ctx.fill(); ctx.shadowBlur = 0;
-    if (pk.label && i === PACKETS.length - 1) label(ctx, pk.label, px, Math.max(18, py - 14), w, '#f8fafc');
+    if (pk.label && !MAP.narrow && i === PACKETS.length - 1) label(ctx, pk.label, px, Math.max(18, py - 14), w, '#f8fafc');
   }
 
   // Hover label for a satellite (pointer devices)
@@ -3163,6 +3164,7 @@ const ACT = {
   'replay-range'(d) { loadReplay(parseFloat(d.range)); },
   'replay-speed'(d) { setReplaySpeed(parseFloat(d.speed)); },
   'ask-opt'(d) { const a = (SNAP.operator_asks || []).find(x => String(x.id) === d.id); if (a && a.options[Number(d.i)] != null) queueDecision('reply', a.id, a.options[Number(d.i)]); },
+  'ask-approve'(d) { queueDecision('reply', Number(d.id), 'Approved: go with your recommendation.'); },
   'ask-send'(d) { const v = ($('askReply_' + d.id)?.value || '').trim(); if (!v) { toast('Type a decision, or tap one of the options.', { error: true }); return; } queueDecision('reply', Number(d.id), v); },
   'ask-dismiss'(d) { queueDecision('dismiss', Number(d.id)); },
   ask(d) { closeAllSheets(); const a = (SNAP.operator_asks || []).find(x => String(x.id) === String(d.id)); if (a && a.status !== 'open') { X.add('decisions'); X.add('ask:' + a.id); HTML_CACHE.decisionsBox = null; } focusAsk(a && a.status === 'open' ? d.id : null); renderNeeds(); },
@@ -3176,12 +3178,14 @@ const ACT = {
   pane(d) { UI.pane = d.id || null; saveUI(); renderConsoles(true); },
   'pane-mode'(d) { UI.paneMode = d.mode; saveUI(); renderConsoles(true); },
   'pane-freeze'() { PANES_FROZEN = !PANES_FROZEN; renderConsoles(true); },
-  'mail-filter'(d) { UI.mailFilter = d.f; saveUI(); renderSwarm(); },
+  'mail-filter'(d) { UI.mailFilter = d.f; MAIL_LIMIT = 25; saveUI(); renderSwarm(); },
   'job-filter'(d) { UI.jobFilter = d.f; JOB_LIMIT = 40; saveUI(); renderHw(); },
   'item-kind'(d) { UI.itemKind = d.kind; saveUI(); renderWork(); },
   'item-group'() { UI.itemGroup = UI.itemGroup === 'owner' ? 'status' : 'owner'; saveUI(); ['agy', 'claude', 'codex', 'none', ...(SNAP.peers || []).map(p => p.id)].forEach(k => X.add('grp:owner:' + k)); renderWork(); },
   'more-jobs'() { JOB_LIMIT += 40; renderHw(); },
   'more-subs'() { SUB_LIMIT += 40; renderSwarm(); },
+  'more-mail'() { MAIL_LIMIT += 25; renderSwarm(); },
+  'more-events'() { EVENT_LIMIT += 60; renderSwarm(); },
   unlock() { saveOperatorToken(); },
   lock() { clearOperatorToken(); },
   'push-toggle'() { togglePushNotifications(); },
@@ -3206,7 +3210,7 @@ const ACT = {
     const h = (window._HITS || [])[Number(d.i)]; if (!h) return;
     const n = h.nav;
     if (n.act === 'sess-hit') { closeAllSheets(); openPeer(n.peer, 'session', { around: n.id, q: SEARCH.q.trim() }); }
-    else if (n.act === 'mail') { UI.mailFilter = 'all'; X.add('mail:' + n.id); go('swarm', 'mail'); requestAnimationFrame(() => document.querySelector(`[data-xk="mail:${n.id}"]`)?.scrollIntoView({ block: 'center' })); }
+    else if (n.act === 'mail') { UI.mailFilter = 'all'; MAIL_LIMIT = 200; X.add('mail:' + n.id); go('swarm', 'mail'); requestAnimationFrame(() => document.querySelector(`[data-xk="mail:${n.id}"]`)?.scrollIntoView({ block: 'center' })); }
     else if (n.act === 'job') openJobLog(n.id);
     else if (n.act === 'sub') openSubagentBrief(n.id);
     else if (ACT[n.act]) ACT[n.act](n);
