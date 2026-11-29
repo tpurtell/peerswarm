@@ -1106,16 +1106,18 @@ fn resolve_host_role(
                 .filter(|s| !s.is_empty())
         });
 
+    // Tracked repo `coordinator_host` takes precedence over any task-local override state_dir;
+    // only canonical `<canonical_state_dir>/host.toml` may refine it locally.
     let coordinator_host = canonical_local
         .as_ref()
         .and_then(|(h, _)| h.coordinator_host.as_deref())
+        .or(config.swarm.coordinator_host.as_deref())
+        .or(config.project.coordinator_host.as_deref())
         .or_else(|| {
             override_local
                 .as_ref()
                 .and_then(|(h, _)| h.coordinator_host.as_deref())
         })
-        .or(config.swarm.coordinator_host.as_deref())
-        .or(config.project.coordinator_host.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
@@ -1194,4 +1196,114 @@ fn resolve_host_role(
     }
 
     Ok((intrinsic_role, canonical_host_name, coordinator_host))
+}
+
+/// Enforce canonical worker DB refusal at ANY database-opening boundary (`db::open_db` and
+/// `db::open_workspace_db`), evaluating the exact same canonical host-local identity
+/// (`<canonical_state_dir>/host.toml`, tracked `peerswarm.toml` `coordinator_host` vs canonical
+/// local hostname/aliases, and `PEERSWARM_HOST_ROLE`).
+pub fn ensure_not_worker_for_db_path(path: &Path) -> Result<()> {
+    if let Ok(env_role) = std::env::var("PEERSWARM_HOST_ROLE") {
+        if env_role.trim().eq_ignore_ascii_case("worker") {
+            bail!(
+                "this host is a PeerSwarm worker (PEERSWARM_HOST_ROLE=worker); refusing to open or create {}",
+                path.display()
+            );
+        }
+    }
+
+    // 1. Walk ancestors for owning `peerswarm.toml` and evaluate full canonical `resolve_host_role`
+    //    (covers hostname-derived worker status via `coordinator_host` even without `host.toml`,
+    //     and ensures task-local `PEERSWARM_STATE_DIR` cannot bypass canonical `host.toml`).
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.join(CONFIG_FILENAME).is_file() {
+            candidates.push(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    let owning_root = if let Some(outer) = candidates.iter().rev().find(|root| {
+        if let Ok(text) = std::fs::read_to_string(root.join(CONFIG_FILENAME)) {
+            if let Ok(cfg) = toml::from_str::<Config>(&text) {
+                let sd = resolve_state_dir(root, &cfg.project.state_dir);
+                return path.starts_with(&sd);
+            }
+        }
+        false
+    }) {
+        Some(outer.clone())
+    } else {
+        candidates.first().cloned()
+    };
+
+    if let Some(repo_root) = owning_root {
+        let cfg_path = repo_root.join(CONFIG_FILENAME);
+        let raw = std::fs::read_to_string(&cfg_path)
+            .with_context(|| format!("failed reading {}", cfg_path.display()))?;
+        let config: Config = toml::from_str(&raw)
+            .with_context(|| format!("failed parsing {}", cfg_path.display()))?;
+        let canonical_state_dir = resolve_state_dir(&repo_root, &config.project.state_dir);
+        let effective_state_dir = std::env::var("PEERSWARM_STATE_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| resolve_state_dir(&repo_root, s.trim()))
+            .unwrap_or_else(|| canonical_state_dir.clone());
+        let (role, _, coord) =
+            resolve_host_role(&config, &canonical_state_dir, &effective_state_dir)?;
+        if role == HostRole::Worker {
+            bail!(
+                "this host is a PeerSwarm worker; run coordinator commands on {} (refusing to open or create {})",
+                coord.as_deref().unwrap_or("the coordinator host"),
+                path.display()
+            );
+        }
+    }
+
+    // 2. Also inspect up to 3 parent directories of `path` directly for standalone `host.toml`
+    //    (covers raw `open_db` on paths outside any repo root, e.g. custom state dirs).
+    let mut dir_cur = path.parent();
+    for _ in 0..3 {
+        let Some(dir) = dir_cur else {
+            break;
+        };
+        if let Some((cfg, host_path)) = load_host_local_config(dir)? {
+            let coord = cfg
+                .coordinator_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut is_worker = false;
+            if let Some(ref role_str) = cfg.host_role {
+                if !role_str.trim().is_empty() {
+                    if parse_host_role(role_str, &host_path.display().to_string())?
+                        == HostRole::Worker
+                    {
+                        is_worker = true;
+                    }
+                }
+            } else if let Some(c) = coord {
+                let expected = short_hostname(c);
+                let actual = cfg
+                    .host_name
+                    .as_deref()
+                    .map(short_hostname)
+                    .filter(|s| !s.is_empty())
+                    .or_else(local_hostname_short);
+                if !expected.is_empty() && actual.as_deref() != Some(expected.as_str()) {
+                    is_worker = true;
+                }
+            }
+            if is_worker {
+                bail!(
+                    "this host is a PeerSwarm worker; run coordinator commands on {} (refusing to open or create {})",
+                    coord.unwrap_or("the coordinator host"),
+                    path.display()
+                );
+            }
+        }
+        dir_cur = dir.parent();
+    }
+
+    Ok(())
 }

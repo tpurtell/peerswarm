@@ -1,6 +1,6 @@
-use crate::config::{host_local_role_from_state_dir, HostRole, Workspace};
+use crate::config::{ensure_not_worker_for_db_path, Workspace};
 use crate::models::{now_iso, EventRecord};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
@@ -418,35 +418,8 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
     Ok(())
 }
 
-fn ensure_not_worker_db(path: &Path) -> Result<()> {
-    if let Ok(env_role) = std::env::var("PEERSWARM_HOST_ROLE") {
-        if env_role.trim().eq_ignore_ascii_case("worker") {
-            bail!(
-                "this host is a PeerSwarm worker (PEERSWARM_HOST_ROLE=worker); refusing to open or create {}",
-                path.display()
-            );
-        }
-    }
-    // Check immediate parent and grandparent (e.g. `<state_dir>/work/peerswarm.db` -> `<state_dir>/host.toml`)
-    let mut cur = path.parent();
-    for _ in 0..3 {
-        let Some(dir) = cur else {
-            break;
-        };
-        if let Some((HostRole::Worker, coord)) = host_local_role_from_state_dir(dir)? {
-            bail!(
-                "this host is a PeerSwarm worker; run coordinator commands on {} (refusing to open or create {})",
-                coord.as_deref().unwrap_or("the coordinator host"),
-                path.display()
-            );
-        }
-        cur = dir.parent();
-    }
-    Ok(())
-}
-
 pub fn open_db(path: &Path) -> Result<Connection> {
-    ensure_not_worker_db(path)?;
+    ensure_not_worker_for_db_path(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed creating DB directory {}", parent.display()))?;

@@ -5431,7 +5431,41 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
     assert!(String::from_utf8_lossy(&tombstoned.stderr).contains("fenced/revoked"));
     std::fs::remove_file(claim_dir.join("fenced")).unwrap();
 
-    //    (h) Canonical host identity via `host.toml` `host_name` (e.g. WSL2 `oliver` -> `maxq`):
+    //    (h) B3: Missing / empty / invalid / mismatched PEERSWARM_PARENT_ALLOC_SLOTS MUST fail closed (exit 77)!
+    let no_slots = clean_cmd()
+        .env("PEERSWARM_LOCKS_HELD", &worker_host)
+        .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
+        .env("PEERSWARM_REMOTE_HOST", &worker_host)
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(no_slots.status.code(), Some(77));
+    assert!(String::from_utf8_lossy(&no_slots.stderr).contains("missing PEERSWARM_PARENT_ALLOC_SLOTS"));
+
+    for bad_slots in [
+        "{}".to_string(),
+        format!(r#"{{"{worker_host}":[]}}"#),
+        r#"{"gpu0":[0]}"#.to_string(),
+        format!(r#"{{"{worker_host}":[-1]}}"#),
+    ] {
+        let out = clean_cmd()
+            .env("PEERSWARM_LOCKS_HELD", &worker_host)
+            .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
+            .env("PEERSWARM_REMOTE_HOST", &worker_host)
+            .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+            .env("PEERSWARM_PARENT_ALLOC_SLOTS", &bad_slots)
+            .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(77),
+            "bad PEERSWARM_PARENT_ALLOC_SLOTS '{bad_slots}' must fail closed"
+        );
+    }
+
+    //    (i) Canonical host identity via `host.toml` `host_name` (e.g. WSL2 `oliver` -> `maxq`):
     //        when host.toml maps this machine to `maxq`, PEERSWARM_REMOTE_HOST=maxq + LOCKS_HELD=maxq
     //        succeeds while mismatched `cassowary` still fails closed!
     std::fs::write(
@@ -5444,6 +5478,7 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
         .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
         .env("PEERSWARM_REMOTE_HOST", "maxq")
         .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .env("PEERSWARM_PARENT_ALLOC_SLOTS", r#"{"maxq":[0]}"#)
         .args([
             "--root",
             root.to_str().unwrap(),
@@ -5469,6 +5504,7 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
         .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
         .env("PEERSWARM_REMOTE_HOST", "cassowary")
         .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .env("PEERSWARM_PARENT_ALLOC_SLOTS", r#"{"cassowary":[0]}"#)
         .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
         .output()
         .unwrap();
@@ -5480,14 +5516,61 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
     )
     .unwrap();
 
-    //    (i) Parent launcher dies (releases kernel `flock` on `launch.lock`) -> MUST fail closed (exit 77)!
+    //    (j) B3: Mid-run parent lease termination MUST tear down running worker `exec` child and exit 77!
+    let exec_started = claim_dir.join("child.started");
+    let mut live_exec = clean_cmd()
+        .env("PEERSWARM_LOCKS_HELD", &worker_host)
+        .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
+        .env("PEERSWARM_REMOTE_HOST", &worker_host)
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .env("PEERSWARM_PARENT_ALLOC_SLOTS", &parent_slots_json)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "cpu-gate",
+            "--stop-grace",
+            "1",
+            "--",
+            "bash",
+            "-c",
+            &format!(
+                "touch {}; sleep 30",
+                tmux::shell_quote(&exec_started.display().to_string())
+            ),
+        ])
+        .spawn()
+        .unwrap();
+    wait_for_file(&exec_started, 5);
+    // Kill/release parent launcher lock mid-run!
     std::fs::write(&lock_release, "1").unwrap();
     let _ = parent_locker.wait();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let exec_status = loop {
+        if let Some(st) = live_exec.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B3: worker resource exec did not terminate child after parent claim ended!"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert_eq!(
+        exec_status.code(),
+        Some(77),
+        "B3: mid-run parent claim end must terminate child and exit 77"
+    );
+
+    //    (k) Launching worker `exec` AFTER parent launcher died -> MUST fail closed (exit 77)!
     let dead_parent = clean_cmd()
         .env("PEERSWARM_LOCKS_HELD", &worker_host)
         .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
         .env("PEERSWARM_REMOTE_HOST", &worker_host)
         .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .env("PEERSWARM_PARENT_ALLOC_SLOTS", &parent_slots_json)
         .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
         .output()
         .unwrap();
@@ -6311,4 +6394,254 @@ capacity = 2
     );
     let failed_sync = jobs::resolve_job(&conn, "sync-unowned").unwrap();
     assert_eq!(failed_sync.status, "failed", "I8: sync failure must be durably recorded in SQLite");
+    let owner1: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(format!("{}.owner.json", wt1.display())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        owner1["status"], "ready",
+        "I6: verified generation owner.json must transition staging -> ready"
+    );
+}
+
+#[test]
+fn test_council_36_review_39_staging_cas_hostname_db_guard_tee_failure_and_sync_deadline() {
+    use peerswarm::db::open_db;
+    use peerswarm::jobs;
+    use peerswarm::proc_util::current_pid_and_ticks;
+
+    // 1. B2: Remote-direct `staging` job is NOT prematurely finalized by collector refresh while
+    //    launcher PID is alive; `stop_job` cancels it cleanly with ZERO SSH, and atomic CAS
+    //    `claim_remote_direct_dispatch` refuses dispatch!
+    let (_coord_tmp, coord_root) = setup_worker_capable_repo(None);
+    let ws = Workspace::discover(Some(&coord_root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    let (my_pid, my_ticks) = current_pid_and_ticks();
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command,
+             log_path, exit_file, status, notify_master, started_at, last_checked_at,
+             exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested,
+             launcher_pid, launcher_pid_start_ticks, remote_units_dir)
+         VALUES ('staging-direct', 'peerswarm-staging-direct.service', 'maxq', 'agy', '.', '[]', 'true',
+                 'maxq:/tmp/peerswarm-staging-direct.log', 'maxq:/tmp/peerswarm-staging-direct.exit',
+                 'staging', 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z',
+                 'remote_direct', NULL, NULL, 0, 0, ?1, ?2, NULL)",
+        rusqlite::params![my_pid, my_ticks],
+    )
+    .unwrap();
+    let staging_id = conn.last_insert_rowid();
+
+    // Collector refresh (even with probe_remotes=true) MUST leave live `staging` job untouched!
+    let refreshed = jobs::refresh_running_jobs(&ws, &conn, true).unwrap();
+    assert_eq!(refreshed, 0);
+    assert_eq!(jobs::get_job(&conn, staging_id).unwrap().status, "staging");
+
+    // Canceling a `staging` job transitions it to `stopped` cleanly (zero SSH!), and atomic CAS
+    // `claim_remote_direct_dispatch` MUST return false (refusing remote dispatch!).
+    let stopped = jobs::stop_job(&ws, &conn, &staging_id.to_string()).unwrap();
+    assert_eq!(stopped.status, "stopped");
+    assert!(stopped.cancel_requested);
+    let claimed = jobs::claim_remote_direct_dispatch(
+        &conn,
+        staging_id,
+        "maxq:/tmp/peerswarm-staging-direct.log",
+        "maxq:/tmp/peerswarm-staging-direct.exit",
+        "/tmp",
+    )
+    .unwrap();
+    assert!(
+        !claimed,
+        "B2: canceled staging job MUST fail atomic dispatch CAS and never dispatch"
+    );
+    assert_eq!(jobs::get_job(&conn, staging_id).unwrap().status, "stopped");
+
+    // 2. I4: Raw `db::open_db` refuses on hostname-derived worker identity (`[swarm] coordinator_host`)
+    //    even WITHOUT `host.toml`!
+    let (_w_tmp, w_root) = setup_worker_capable_repo(Some("definitely-another-coordinator-host"));
+    let w_db = w_root.join("peerswarm.state/work/peerswarm.db");
+    assert!(!w_root.join("peerswarm.state/host.toml").exists());
+    let raw_open_err = open_db(&w_db)
+        .expect_err("I4: raw open_db must refuse hostname-derived worker even without host.toml");
+    assert!(
+        raw_open_err.to_string().contains("PeerSwarm worker"),
+        "unexpected error: {raw_open_err:#}"
+    );
+    assert!(!w_db.exists(), "I4: raw open_db must NEVER create worker DB");
+
+    // Also verify task-local override `host.toml` cannot override tracked `coordinator_host`!
+    let alt_state = w_root.join("task-alt-state");
+    std::fs::create_dir_all(&alt_state).unwrap();
+    let local_host = peerswarm::config::local_hostname_short().unwrap();
+    std::fs::write(
+        alt_state.join("host.toml"),
+        format!("coordinator_host = \"{local_host}\"\n"),
+    )
+    .unwrap();
+    let bin = bin_path();
+    let ov_check = Command::new(&bin)
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .env("PEERSWARM_STATE_DIR", &alt_state)
+        .args(["--root", w_root.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(
+        !ov_check.status.success(),
+        "I4: task-local host.toml coordinator_host must NOT override tracked peerswarm.toml coordinator_host!"
+    );
+    assert!(!alt_state.join("work/peerswarm.db").exists());
+
+    // 3. I5: Pipeline `tee` failure (unwritable log path while `.exit` IS writable and payload is `true`)
+    //    MUST record non-zero exit via single-snapshot `PIPESTATUS[@]` (NEVER 0)!
+    let (_rem_tmp, rem_root) = setup_worker_capable_repo(Some("raptor"));
+    let rem_units = rem_root
+        .canonicalize()
+        .unwrap()
+        .join("peerswarm.state/work/data/remote-units");
+    std::fs::create_dir_all(&rem_units).unwrap();
+    // Custom mock SSH that makes the target `$PEERSWARM_REMOTE_LOG` path a directory BEFORE running
+    // the remote wrapper, so `tee -a` fails while `$PEERSWARM_REMOTE_EXIT` IS writable!
+    let tee_mock_tmp = TempDir::new().unwrap();
+    let (tee_mock_bin, tee_mock_path) = setup_real_exec_mock_ssh(tee_mock_tmp.path());
+    let orig_sr = std::fs::read_to_string(tee_mock_bin.join("systemd-run")).unwrap();
+    let patched_sr = orig_sr.replace(
+        "exec env \"${ENV_ARGS[@]}\" \"$@\" 9>&-",
+        "for kv in \"${ENV_ARGS[@]}\"; do case \"$kv\" in PEERSWARM_REMOTE_LOG=*) mkdir -p \"${kv#PEERSWARM_REMOTE_LOG=}\" ;; esac; done\nexec env \"${ENV_ARGS[@]}\" \"$@\" 9>&-",
+    );
+    assert_ne!(orig_sr, patched_sr, "mock systemd-run patch must apply");
+    std::fs::write(tee_mock_bin.join("systemd-run"), patched_sr).unwrap();
+
+    let tee_fail = Command::new(&bin)
+        .env("PATH", &tee_mock_path)
+        .args([
+            "--root",
+            coord_root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "tee-fail-check",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--workdir",
+            rem_root.to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !tee_fail.status.success(),
+        "I5: tee failure on unwritable log must fail non-zero even when payload is `true`"
+    );
+    let tee_job = jobs::resolve_job(&conn, "tee-fail-check").unwrap();
+    assert_eq!(tee_job.status, "failed");
+    let tee_exit_path = tee_job.exit_file.split_once(':').unwrap().1;
+    let tee_exit_val = std::fs::read_to_string(tee_exit_path).unwrap();
+    assert_ne!(
+        tee_exit_val.trim(),
+        "0",
+        "I5: .exit file MUST NOT record 0 when tee failed (got {:?})",
+        tee_exit_val
+    );
+
+    // 4. I6: Local git bundle creation obeys overall `PEERSWARM_SYNC_TIMEOUT_SECS` deadline!
+    let sync_tmp = TempDir::new().unwrap();
+    let local_git = sync_tmp.path().join("local-sync");
+    let remote_git = sync_tmp.path().join("remote-sync");
+    std::fs::create_dir_all(&local_git).unwrap();
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&local_git, &["init", "-b", "dev"]);
+    run_git(&local_git, &["config", "user.email", "t@peerswarm.local"]);
+    run_git(&local_git, &["config", "user.name", "Test"]);
+    std::fs::write(local_git.join(".gitignore"), "peerswarm.state/\n").unwrap();
+    std::fs::write(
+        local_git.join("peerswarm.toml"),
+        "[project]\nname = \"demo\"\nintegration_branch = \"dev\"\nstate_dir = \"peerswarm.state\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini\"\n\n[resources]\norder = [\"maxq\", \"build\", \"cpu-gate\"]\n\n[resources.definitions.maxq]\ncapacity = 1\nssh_host = \"maxq\"\n",
+    )
+    .unwrap();
+    run_git(&local_git, &["add", "."]);
+    run_git(&local_git, &["commit", "-m", "init"]);
+    run_git(sync_tmp.path(), &["clone", local_git.to_str().unwrap(), remote_git.to_str().unwrap()]);
+    std::fs::create_dir_all(remote_git.join("peerswarm.state/work/data")).unwrap();
+    // Add a new local commit so bundle creation MUST run
+    std::fs::write(local_git.join("extra.txt"), "v2\n").unwrap();
+    run_git(&local_git, &["add", "extra.txt"]);
+    run_git(&local_git, &["commit", "-m", "v2"]);
+
+    let lws = Workspace::discover(Some(&local_git)).unwrap();
+    state::init_workspace(&lws, true).unwrap();
+    let lconn = open_workspace_db(&lws).unwrap();
+
+    // Wrap `git` so `bundle create` sleeps 5s while `PEERSWARM_SYNC_TIMEOUT_SECS=1`!
+    let slow_mock_tmp = TempDir::new().unwrap();
+    let (slow_bin, slow_path) = setup_real_exec_mock_ssh(slow_mock_tmp.path());
+    let real_git = String::from_utf8_lossy(
+        &Command::new("which").arg("git").output().unwrap().stdout,
+    )
+    .trim()
+    .to_string();
+    let slow_git = slow_bin.join("git");
+    std::fs::write(
+        &slow_git,
+        format!(
+            "#!/usr/bin/env bash\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"bundle\" ]; then sleep 5; fi\ndone\nexec {} \"$@\"\n",
+            tmux::shell_quote(&real_git)
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&slow_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let t0 = std::time::Instant::now();
+    let timed_out_sync = Command::new(&bin)
+        .env("PATH", &slow_path)
+        .env("PEERSWARM_REMOTE_REPO", &remote_git)
+        .env("PEERSWARM_SYNC_TIMEOUT_SECS", "1")
+        .args([
+            "--root",
+            local_git.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "slow-bundle-timeout",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--workdir",
+            local_git.to_str().unwrap(),
+            "--sync",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        !timed_out_sync.status.success(),
+        "I6: slow local git bundle must fail when sync deadline expires"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "I6: local git bundle must be killed promptly at 1s deadline (took {:?})",
+        elapsed
+    );
+    let err_s = String::from_utf8_lossy(&timed_out_sync.stderr);
+    assert!(
+        err_s.contains("timed out") || err_s.contains("deadline"),
+        "expected timeout error in stderr, got: {err_s}"
+    );
+    let timed_job = jobs::resolve_job(&lconn, "slow-bundle-timeout").unwrap();
+    assert_eq!(timed_job.status, "failed");
 }

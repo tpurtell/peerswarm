@@ -240,9 +240,35 @@ fn mark_launch_failed(conn: &Connection, job_id: i64, is_remote_sup: bool) {
                 remote_phase = COALESCE(?1, remote_phase),
                 finished_at = COALESCE(finished_at, ?2),
                 last_checked_at = ?2
-          WHERE id = ?3",
+          WHERE id = ?3 AND status IN ('running', 'staging')",
         params![phase, now, job_id],
     );
+}
+
+/// Atomically transition a `remote_direct` job from `'staging'` -> `'running'` right before
+/// invoking SSH dispatch, persisting exact remote artifact paths in the same transaction.
+/// Returns `Ok(true)` if the dispatch claim succeeded, or `Ok(false)` if the job was already
+/// canceled or finalized while staging (caller MUST abort without invoking SSH!).
+pub fn claim_remote_direct_dispatch(
+    conn: &Connection,
+    job_id: i64,
+    exact_log: &str,
+    exact_exit: &str,
+    remote_units_dir: &str,
+) -> Result<bool> {
+    let tx = ImmediateTx::begin(conn)?;
+    let n = conn.execute(
+        "UPDATE jobs
+            SET status = 'running',
+                log_path = ?1,
+                exit_file = ?2,
+                remote_units_dir = ?3,
+                last_checked_at = ?4
+          WHERE id = ?5 AND status = 'staging' AND cancel_requested = 0",
+        params![exact_log, exact_exit, remote_units_dir, now_iso(), job_id],
+    )?;
+    tx.commit()?;
+    Ok(n > 0)
 }
 
 /// Launch a crash-proof detached background job (using `systemd-run --user --collect` in its own
@@ -381,6 +407,14 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
     let started_at = now_iso();
 
     let (launcher_pid, launcher_ticks) = current_pid_and_ticks();
+    // Unlocked `remote_direct` jobs start in `'staging'` while `--sync` and `probe_remote_layout`
+    // run so the collector can never prematurely finalize a not-yet-dispatched job; dispatch
+    // requires an atomic `'staging' -> 'running'` CAS right before SSH launch.
+    let initial_status = if use_local_supervisor {
+        "running"
+    } else {
+        "staging"
+    };
 
     // Register durable job row FIRST to allocate the unique monotonic `job_id` before any
     // remote sync materialization or launch (ensures immutable per-job generations and durable
@@ -391,7 +425,7 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
              brief_path, log_path, exit_file, status, notify_master, started_at, last_checked_at,
              exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested,
              launcher_pid, launcher_pid_start_ticks, remote_units_dir)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', ?12, ?13, ?13, ?14, NULL, ?15, 0, 0, ?16, ?17, NULL)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15, NULL, ?16, 0, 0, ?17, ?18, NULL)",
         params![
             slug,
             unit_name,
@@ -404,6 +438,7 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             args.brief_path,
             log_rel,
             exit_rel,
+            initial_status,
             if args.notify_master { 1 } else { 0 },
             started_at,
             exec_mode,
@@ -665,6 +700,18 @@ exit "$STATUS"
             format!("PeerSwarm remote job #{job_id} ({host}): {slug}")
         };
 
+        // Re-check durable job state right before spawning local supervisor (in case `job stop`
+        // canceled this job while `--sync` was in progress).
+        {
+            let cur = get_job(conn, job_id)?;
+            if cur.status != "running" || cur.cancel_requested {
+                bail!(
+                    "job #{job_id} was canceled or finalized before launch (status={}); refusing spawn",
+                    cur.status
+                );
+            }
+        }
+
         let launched_pid: Option<i64> = if systemd_user_available() {
             let out = match Command::new("systemd-run")
                 .args([
@@ -731,21 +778,14 @@ exit "$STATUS"
         }
     } else {
         // Unlocked remote SSH detached systemd-run --user launch:
-        // Probe and persist the exact remote_units_dir + log/exit paths ONCE before dispatch so
-        // launch, log retrieval, and completion always use the exact same persisted paths!
+        // Probe the exact remote_units_dir + log/exit paths while still in `'staging'`, then
+        // atomically claim `'staging' -> 'running'` BEFORE dispatching over SSH so a job that
+        // was canceled or finalized during staging NEVER dispatches!
         let layout = match resolved_remote_layout {
             Some(l) => l,
             None => {
                 match probe_remote_layout(ws, &host, &workdir, Instant::now() + Duration::from_secs(12)) {
-                    Ok(l) => {
-                        let exact_log = format!("{host}:{}/{unit_base}.log", l.remote_units_dir);
-                        let exact_exit = format!("{host}:{}/{unit_base}.exit", l.remote_units_dir);
-                        conn.execute(
-                            "UPDATE jobs SET log_path = ?1, exit_file = ?2, remote_units_dir = ?3, last_checked_at = ?4 WHERE id = ?5",
-                            params![exact_log, exact_exit, l.remote_units_dir, now_iso(), job_id],
-                        )?;
-                        l
-                    }
+                    Ok(l) => l,
                     Err(err) => {
                         mark_launch_failed(conn, job_id, false);
                         return Err(err);
@@ -753,6 +793,21 @@ exit "$STATUS"
                 }
             }
         };
+        let exact_log = format!("{host}:{}/{unit_base}.log", layout.remote_units_dir);
+        let exact_exit = format!("{host}:{}/{unit_base}.exit", layout.remote_units_dir);
+        if !claim_remote_direct_dispatch(
+            conn,
+            job_id,
+            &exact_log,
+            &exact_exit,
+            &layout.remote_units_dir,
+        )? {
+            let cur = get_job(conn, job_id)?;
+            bail!(
+                "job #{job_id} was canceled or finalized during staging (status={}); refusing remote dispatch",
+                cur.status
+            );
+        }
         let remote_cmd = build_remote_unit_command(
             &layout,
             &workdir,
@@ -994,7 +1049,7 @@ fn build_remote_unit_command(
     let remote_exit = format!("{rdir}/{unit_base}.exit");
     let wait_flags = if wait_pipe { "--wait --pipe " } else { "" };
     let body = format!(
-        "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; ST=${{PIPESTATUS[0]}}; TEE_ST=${{PIPESTATUS[1]}}; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
+        "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; _PS=(\"${{PIPESTATUS[@]}}\"); ST=\"${{_PS[0]:-1}}\"; TEE_ST=\"${{_PS[1]:-1}}\"; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
         cmd = cmd_str,
     );
     let mut extra_setenv = String::from(" --setenv=PEERSWARM_HOST_ROLE=worker");
@@ -2996,6 +3051,28 @@ pub fn refresh_single_job(
         }
     }
     let job = get_job(conn, job_id)?;
+    if job.status == "staging" {
+        // Staging jobs have NOT been dispatched yet: NEVER probe remote systemd or finalize
+        // prematurely while `--sync` / layout probe is still running! Only recover if the
+        // launching CLI process itself has died before finishing staging.
+        if let Some(lpid) = job.launcher_pid {
+            if !is_process_alive(lpid, job.launcher_pid_start_ticks.unwrap_or(0)) {
+                let tx = ImmediateTx::begin(conn)?;
+                let n = conn.execute(
+                    "UPDATE jobs
+                        SET status = 'failed',
+                            exit_code = 1,
+                            finished_at = COALESCE(finished_at, ?1),
+                            last_checked_at = ?1
+                      WHERE id = ?2 AND status = 'staging'",
+                    params![now_iso(), job.id],
+                )?;
+                tx.commit()?;
+                return Ok(n > 0);
+            }
+        }
+        return Ok(false);
+    }
     if job.status != "running" {
         return Ok(false);
     }
@@ -3214,10 +3291,10 @@ pub fn refresh_single_job(
 /// Sync live status for all currently running durable jobs (locally via systemd/.exit/PID;
 /// optionally over SSH for remote hosts and fenced jobs needing reconciliation).
 pub fn refresh_running_jobs(ws: &Workspace, conn: &Connection, probe_remotes: bool) -> Result<usize> {
-    let running = list_jobs_raw(conn, false, None, None)?;
+    let active = list_jobs_raw(conn, false, None, None)?;
     let mut updated = 0usize;
-    for job in running {
-        if job.status != "running" {
+    for job in active {
+        if job.status != "running" && job.status != "staging" {
             continue;
         }
         let dl = Some(Instant::now() + Duration::from_secs(12));
@@ -3249,7 +3326,7 @@ pub fn list_jobs_raw(
     let mut clauses = Vec::new();
     let mut vals: Vec<rusqlite::types::Value> = Vec::new();
     if !include_finished {
-        clauses.push("status = 'running'".to_string());
+        clauses.push("status IN ('running', 'staging')".to_string());
     }
     if let Some(p) = peer_filter {
         clauses.push(format!("peer_id = ?{}", vals.len() + 1));
@@ -3267,7 +3344,7 @@ pub fn list_jobs_raw(
     let sql = format!(
         "SELECT {JOB_SELECT_COLS}
          FROM jobs {where_sql}
-         ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END, id DESC
+         ORDER BY CASE WHEN status IN ('running', 'staging') THEN 0 ELSE 1 END, id DESC
          LIMIT 100"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -3449,6 +3526,7 @@ fn stop_local_supervisor_unit(job: &JobRecord, deadline: Instant) -> Result<()> 
 }
 
 enum StopPlan {
+    StopStaging { job: JobRecord },
     StopQueuedRemote { job: JobRecord },
     StopDispatchedRemote { job: JobRecord },
     StopLocal { job: JobRecord },
@@ -3464,58 +3542,73 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
     let plan = {
         let tx = ImmediateTx::begin(conn)?;
         let job = resolve_job(conn, target)?;
-        if job.status != "running" {
+        if job.status != "running" && job.status != "staging" {
             tx.commit()?;
             return Ok(job);
         }
         let now = now_iso();
-        let p = match effective_exec_mode(&job) {
-            "remote_supervised" => {
-                if matches!(
-                    job.remote_phase.as_deref(),
-                    Some("starting") | Some("queued")
-                ) {
-                    // Atomically cancel BEFORE remote dispatch -> guaranteed zero-SSH!
-                    conn.execute(
-                        "UPDATE jobs
-                            SET cancel_requested = 1,
-                                terminate_requested = 1,
-                                remote_phase = 'terminal',
-                                status = 'stopped',
-                                finished_at = COALESCE(finished_at, ?1),
-                                last_checked_at = ?1
-                          WHERE id = ?2",
-                        params![now, job.id],
-                    )?;
-                    StopPlan::StopQueuedRemote { job }
-                } else {
-                    // Remote dispatch already happened -> keep status='running' until BOTH local
-                    // supervisor quiescence AND remote stop are authoritatively confirmed!
-                    conn.execute(
-                        "UPDATE jobs
-                            SET cancel_requested = 1,
-                                terminate_requested = 1,
-                                remote_phase = 'stopping',
-                                last_checked_at = ?1
-                          WHERE id = ?2",
-                        params![now, job.id],
-                    )?;
-                    StopPlan::StopDispatchedRemote { job }
+        let p = if job.status == "staging" {
+            // Atomically cancel BEFORE remote dispatch -> atomic CAS in `run_job` aborts launch!
+            conn.execute(
+                "UPDATE jobs
+                    SET cancel_requested = 1,
+                        terminate_requested = 1,
+                        status = 'stopped',
+                        finished_at = COALESCE(finished_at, ?1),
+                        last_checked_at = ?1
+                  WHERE id = ?2 AND status = 'staging'",
+                params![now, job.id],
+            )?;
+            StopPlan::StopStaging { job }
+        } else {
+            match effective_exec_mode(&job) {
+                "remote_supervised" => {
+                    if matches!(
+                        job.remote_phase.as_deref(),
+                        Some("starting") | Some("queued")
+                    ) {
+                        // Atomically cancel BEFORE remote dispatch -> guaranteed zero-SSH!
+                        conn.execute(
+                            "UPDATE jobs
+                                SET cancel_requested = 1,
+                                    terminate_requested = 1,
+                                    remote_phase = 'terminal',
+                                    status = 'stopped',
+                                    finished_at = COALESCE(finished_at, ?1),
+                                    last_checked_at = ?1
+                              WHERE id = ?2",
+                            params![now, job.id],
+                        )?;
+                        StopPlan::StopQueuedRemote { job }
+                    } else {
+                        // Remote dispatch already happened -> keep status='running' until BOTH local
+                        // supervisor quiescence AND remote stop are authoritatively confirmed!
+                        conn.execute(
+                            "UPDATE jobs
+                                SET cancel_requested = 1,
+                                    terminate_requested = 1,
+                                    remote_phase = 'stopping',
+                                    last_checked_at = ?1
+                              WHERE id = ?2",
+                            params![now, job.id],
+                        )?;
+                        StopPlan::StopDispatchedRemote { job }
+                    }
                 }
-            }
-            "local" => {
-                conn.execute(
-                    "UPDATE jobs SET cancel_requested = 1, terminate_requested = 1, last_checked_at = ?1 WHERE id = ?2",
-                    params![now, job.id],
-                )?;
-                StopPlan::StopLocal { job }
-            }
-            _ => {
-                conn.execute(
-                    "UPDATE jobs SET cancel_requested = 1, terminate_requested = 1, last_checked_at = ?1 WHERE id = ?2",
-                    params![now, job.id],
-                )?;
-                StopPlan::StopDirectRemote { job }
+                "local" => {
+                    conn.execute(
+                        "UPDATE jobs SET cancel_requested = 1, terminate_requested = 1, last_checked_at = ?1 WHERE id = ?2",
+                        params![now, job.id],
+                    )?;
+                    StopPlan::StopLocal { job }
+                }
+                _ => {
+                    conn.execute(
+                        "UPDATE jobs SET cancel_requested = 1, terminate_requested = 1, last_checked_at = ?1 WHERE id = ?2",
+                        params![now, job.id],
+                    )?;
+                    StopPlan::StopDirectRemote { job }
+                }
             }
         };
         tx.commit()?;
@@ -3525,6 +3618,19 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
     let remote_stop_grace = Duration::from_secs(configured_remote_stop_grace_secs());
     let local_stop_deadline = Instant::now() + Duration::from_secs(95);
     match plan {
+        StopPlan::StopStaging { job } => {
+            log_event(
+                conn,
+                "job.stop",
+                "operator",
+                &format!(
+                    "Stopped staging remote job #{} '{}' ({}) before dispatch",
+                    job.id, job.name, job.unit_name
+                ),
+                None,
+            )?;
+            get_job(conn, job.id)
+        }
         StopPlan::StopQueuedRemote { job } => {
             // Stop local supervisor (releases queued resource ticket cleanly; zero SSH calls).
             let _ = stop_local_supervisor_unit(&job, local_stop_deadline);
@@ -3671,7 +3777,7 @@ pub fn wait_job(
     loop {
         let _ = refresh_single_job(ws, conn, job.id, true, deadline);
         let cur = get_job(conn, job.id)?;
-        if cur.status != "running" {
+        if cur.status != "running" && cur.status != "staging" {
             return Ok((cur, false));
         }
         if let Some(dl) = deadline {
@@ -4315,15 +4421,37 @@ fn probe_remote_repo(
     })
 }
 
+fn run_git_bounded(dir: &Path, args: &[&str], deadline: Instant) -> Result<std::process::Output> {
+    let dir_str = dir.to_string_lossy().to_string();
+    let mut full_args: Vec<&str> = Vec::with_capacity(args.len() + 2);
+    full_args.push("-C");
+    full_args.push(&dir_str);
+    full_args.extend_from_slice(args);
+    run_local_cmd_bounded("git", &full_args, Some(deadline)).ok_or_else(|| {
+        anyhow::anyhow!(
+            "local git {:?} in {} timed out (sync deadline exceeded) or failed to spawn",
+            args,
+            dir.display()
+        )
+    })
+}
+
 fn create_git_bundle(
     local_repo: &Path,
     expected_sha: &str,
     remote_bases: &[String],
     bundle_path: &Path,
+    deadline: Instant,
 ) -> Result<()> {
-    let head = run_git_capture(local_repo, &["rev-parse", "--verify", "HEAD"])?
-        .trim()
-        .to_string();
+    let head_out = run_git_bounded(local_repo, &["rev-parse", "--verify", "HEAD"], deadline)?;
+    if !head_out.status.success() {
+        bail!(
+            "git rev-parse HEAD failed in {}: {}",
+            local_repo.display(),
+            String::from_utf8_lossy(&head_out.stderr).trim()
+        );
+    }
+    let head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
     if head != expected_sha {
         bail!(
             "local repo {} HEAD changed during --sync ({head} != {expected_sha})",
@@ -4336,50 +4464,31 @@ fn create_git_bundle(
         if base == expected_sha {
             continue;
         }
-        let ok = Command::new("git")
-            .arg("-C")
-            .arg(local_repo)
-            .args(["cat-file", "-e", &format!("{base}^{{commit}}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
+        let spec = format!("{base}^{{commit}}");
+        let out = run_git_bounded(local_repo, &["cat-file", "-e", &spec], deadline)?;
+        if out.status.success() {
             common_bases.push(format!("^{base}"));
         }
     }
 
+    let bundle_str = bundle_path.to_string_lossy().to_string();
     if !common_bases.is_empty() {
-        let mut cmd = Command::new("git");
-        cmd.arg("-C")
-            .arg(local_repo)
-            .args(["bundle", "create"])
-            .arg(bundle_path)
-            .arg("HEAD");
+        let mut args: Vec<&str> = vec!["bundle", "create", &bundle_str, "HEAD"];
         for neg in &common_bases {
-            cmd.arg(neg);
+            args.push(neg.as_str());
         }
-        if let Ok(out) = cmd.output() {
-            if out.status.success()
-                && std::fs::metadata(bundle_path)
-                    .map(|m| m.len() > 0)
-                    .unwrap_or(false)
-            {
-                return Ok(());
-            }
+        let out = run_git_bounded(local_repo, &args, deadline)?;
+        if out.status.success()
+            && std::fs::metadata(bundle_path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false)
+        {
+            return Ok(());
         }
         let _ = std::fs::remove_file(bundle_path);
     }
 
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(local_repo)
-        .args(["bundle", "create"])
-        .arg(bundle_path)
-        .arg("HEAD")
-        .output()
-        .with_context(|| format!("failed running git bundle create in {}", local_repo.display()))?;
+    let out = run_git_bounded(local_repo, &["bundle", "create", &bundle_str, "HEAD"], deadline)?;
     if !out.status.success() {
         bail!(
             "git bundle create failed in {}: {}",
@@ -4487,17 +4596,34 @@ fn materialize_remote_worktree(
     let lock_q = shell_quote(&format!("{remote_repo_abs}/.git/peerswarm-sync.lock"));
     let owner_path = format!("{worktree_abs}.owner.json");
     let owner_tmp_path = format!("{worktree_abs}.owner.json.tmp");
-    let owner_json = serde_json::to_string_pretty(&serde_json::json!({
+    let created_at = now_iso();
+    let subs_json: Vec<serde_json::Value> = snapshot
+        .submodules
+        .iter()
+        .map(|s| serde_json::json!({"path": s.rel_path, "sha": s.sha}))
+        .collect();
+    let owner_staging_json = serde_json::to_string_pretty(&serde_json::json!({
         "job_id": job_id,
         "peer": peer_slug,
         "slug": sync_slug,
+        "status": "staging",
         "super_sha": snapshot.super_sha,
-        "submodules": snapshot.submodules.iter().map(|s| serde_json::json!({"path": s.rel_path, "sha": s.sha})).collect::<Vec<_>>(),
-        "created_at": now_iso(),
+        "submodules": subs_json,
+        "created_at": created_at,
+    }))?;
+    let owner_ready_json = serde_json::to_string_pretty(&serde_json::json!({
+        "job_id": job_id,
+        "peer": peer_slug,
+        "slug": sync_slug,
+        "status": "ready",
+        "super_sha": snapshot.super_sha,
+        "submodules": subs_json,
+        "created_at": created_at,
     }))?;
     let owner_q = shell_quote(&owner_path);
     let owner_tmp_q = shell_quote(&owner_tmp_path);
-    let owner_json_q = shell_quote(&owner_json);
+    let owner_staging_q = shell_quote(&owner_staging_json);
+    let owner_ready_q = shell_quote(&owner_ready_json);
 
     let mut script = format!(
         "set -euo pipefail\n\
@@ -4513,13 +4639,19 @@ fn materialize_remote_worktree(
            echo \"refusing --sync: generation path $WT already exists (never overwrite an existing generation)\" >&2\n\
            exit 1\n\
          fi\n\
-         cleanup_on_err() {{\n\
-           rm -rf \"$WT\" {owner_tmp_q} {owner_q}\n\
-           git -C {repo_q} worktree prune >/dev/null 2>&1 || true\n\
+         _CLEANUP_ARMED=0\n\
+         _READY=0\n\
+         cleanup_on_exit() {{\n\
+           if [ \"$_CLEANUP_ARMED\" -eq 1 ] && [ \"$_READY\" -ne 1 ]; then\n\
+             rm -rf \"$WT\" {owner_tmp_q} {owner_q}\n\
+             git -C {repo_q} worktree prune >/dev/null 2>&1 || true\n\
+           fi\n\
          }}\n\
-         trap cleanup_on_err ERR\n\
-         git -C {repo_q} update-ref {ref_q} {super_q}\n\
+         trap cleanup_on_exit EXIT\n\
          mkdir -p \"$SLUG_DIR\"\n\
+         _CLEANUP_ARMED=1\n\
+         printf '%s\\n' {owner_staging_q} > {owner_tmp_q} && mv -f {owner_tmp_q} {owner_q}\n\
+         git -C {repo_q} update-ref {ref_q} {super_q}\n\
          git -C {repo_q} worktree prune\n\
          git -C {repo_q} worktree add --detach \"$WT\" {super_q}\n",
         lock_q = lock_q,
@@ -4529,6 +4661,7 @@ fn materialize_remote_worktree(
         wt_q = wt_q,
         owner_tmp_q = owner_tmp_q,
         owner_q = owner_q,
+        owner_staging_q = owner_staging_q,
     );
 
     for sub in &snapshot.submodules {
@@ -4604,9 +4737,9 @@ fn materialize_remote_worktree(
            printf '%s\\n' \"$BAD_SUBS\" >&2\n\
            exit 1\n\
          fi\n\
-         printf '%s\\n' {owner_json_q} > {owner_tmp_q} && mv -f {owner_tmp_q} {owner_q}\n\
-         trap - ERR\n",
-        owner_json_q = owner_json_q,
+         printf '%s\\n' {owner_ready_q} > {owner_tmp_q} && mv -f {owner_tmp_q} {owner_q}\n\
+         _READY=1\n",
+        owner_ready_q = owner_ready_q,
         owner_tmp_q = owner_tmp_q,
         owner_q = owner_q,
     ));
@@ -4623,13 +4756,13 @@ fn materialize_remote_worktree(
     Ok(())
 }
 
-/// Git-native exact code delivery (Council #36 Vote #2 + Review #34 B2/I6/I8):
+/// Git-native exact code delivery (Council #36 Vote #2 + Review #34/#39 B2/I6/I8):
 /// Transfers exact local HEAD + COMPLETE recursive gitlink manifest (including unpublished local
 /// commits at arbitrary nesting depth) via bounded git bundle over SSH into the remote canonical
 /// checkout, materializes an immutable per-job detached git worktree under
 /// `<remote_repo>/<state_dir>/peers/<peer>/tasks/<slug>/j<job_id>`, verifies every superproject
-/// and recursive submodule SHA + clean tracked status, records ownership atomically, and returns
-/// the resolved worktree + canonical remote state paths.
+/// and recursive submodule SHA + clean tracked status, records staging->ready ownership atomically,
+/// and returns the resolved worktree + canonical remote state paths.
 fn sync_git_to_remote(
     ws: &Workspace,
     host: &str,
@@ -4655,6 +4788,7 @@ fn sync_git_to_remote(
             &snapshot.super_sha,
             &probe.super_bases,
             &tmp_path,
+            deadline,
         )?;
         stream_bundle_to_remote(
             host,
@@ -4680,7 +4814,7 @@ fn sync_git_to_remote(
         let _guard = TempFileGuard(tmp_path.clone());
         let sub_local = snapshot.top_dir.join(&sub.rel_path);
         let bases = probe.sub_bases.get(idx).map(Vec::as_slice).unwrap_or(&[]);
-        create_git_bundle(&sub_local, &sub.sha, bases, &tmp_path)?;
+        create_git_bundle(&sub_local, &sub.sha, bases, &tmp_path, deadline)?;
         stream_bundle_to_remote(
             host,
             &probe.resolved_repo,

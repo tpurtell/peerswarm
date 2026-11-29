@@ -945,6 +945,7 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
         opts.max_run_secs,
         grant_instant,
         opts.stop_grace_secs,
+        None,
     )?;
 
     let _ = release_ticket(conn, seq);
@@ -956,14 +957,20 @@ fn supervise_child(
     max_run_secs: Option<u64>,
     grant_instant: Instant,
     stop_grace_secs: u64,
+    parent_claim: Option<(&Path, &str)>,
 ) -> Result<i32> {
     let pgid = child.id() as i32;
     let mut stopping_since: Option<Instant> = None;
     let mut stop_reason_sig: Option<i32> = None;
     let mut overran = false;
+    let mut parent_revoked = false;
+    let mut last_claim_check = Instant::now();
 
     loop {
         if let Some(status) = child.try_wait()? {
+            if parent_revoked {
+                return Ok(EXIT_WORKER_LEASE_REFUSED);
+            }
             if overran {
                 return Ok(EXIT_MAX_RUN_OVERRAN);
             }
@@ -990,6 +997,22 @@ fn supervise_child(
                     signal_process_group(pgid, libc::SIGTERM);
                 }
             }
+            if stopping_since.is_none() {
+                if let Some((claim_dir, fence_id)) = parent_claim {
+                    if last_claim_check.elapsed() >= Duration::from_millis(500) {
+                        last_claim_check = Instant::now();
+                        if let Err(reason) = verify_parent_claim_active(claim_dir, fence_id) {
+                            parent_revoked = true;
+                            stopping_since = Some(Instant::now());
+                            eprintln!(
+                                "peerswarm resource: parent lease '{}' is no longer active ({reason}); sending SIGTERM to process group {}",
+                                fence_id, pgid
+                            );
+                            signal_process_group(pgid, libc::SIGTERM);
+                        }
+                    }
+                }
+            }
         } else if let Some(started) = stopping_since {
             if started.elapsed() >= Duration::from_secs(stop_grace_secs) {
                 eprintln!(
@@ -998,6 +1021,9 @@ fn supervise_child(
                 );
                 signal_process_group(pgid, libc::SIGKILL);
                 let _ = child.wait();
+                if parent_revoked {
+                    return Ok(EXIT_WORKER_LEASE_REFUSED);
+                }
                 if overran {
                     return Ok(EXIT_MAX_RUN_OVERRAN);
                 }
@@ -1302,7 +1328,8 @@ fn validate_worker_borrowed_lease(
         return Ok(Err(EXIT_WORKER_LEASE_REFUSED));
     }
 
-    // 5. Parse actual parent coordinator allocation metadata (never fabricate slot 0 / exclusivity / TTL)
+    // 5. Require verified, non-empty parent coordinator allocation metadata consistent with
+    //    PEERSWARM_LOCKS_HELD and this worker host (never accept missing/empty/mismatched slots).
     let parent_alloc_slots: BTreeMap<String, Vec<i64>> =
         match std::env::var("PEERSWARM_PARENT_ALLOC_SLOTS") {
             Ok(raw) if !raw.trim().is_empty() => match serde_json::from_str(raw.trim()) {
@@ -1315,8 +1342,50 @@ fn validate_worker_borrowed_lease(
                     return Ok(Err(EXIT_WORKER_LEASE_REFUSED));
                 }
             },
-            _ => BTreeMap::new(),
+            _ => {
+                eprintln!(
+                    "peerswarm resource: worker mode refused lock {:?}: missing PEERSWARM_PARENT_ALLOC_SLOTS for fenced lease '{}'; launch via `peerswarm job run --host {} --locks {} -- <cmd>` from {}",
+                    canonical, fence_id, remote_host, remote_host, coord
+                );
+                return Ok(Err(EXIT_WORKER_LEASE_REFUSED));
+            }
         };
+    if parent_alloc_slots.is_empty() {
+        eprintln!(
+            "peerswarm resource: worker mode refused lock {:?}: empty PEERSWARM_PARENT_ALLOC_SLOTS for fenced lease '{}'",
+            canonical, fence_id
+        );
+        return Ok(Err(EXIT_WORKER_LEASE_REFUSED));
+    }
+    let mut has_worker_host_alloc = false;
+    for (res_name, slots) in &parent_alloc_slots {
+        if slots.is_empty() || slots.iter().any(|s| *s < 0) {
+            eprintln!(
+                "peerswarm resource: worker mode refused lock {:?}: invalid slot allocation {:?} for resource '{}' in PEERSWARM_PARENT_ALLOC_SLOTS",
+                canonical, slots, res_name
+            );
+            return Ok(Err(EXIT_WORKER_LEASE_REFUSED));
+        }
+        if !held_locks.iter().any(|h| h == res_name) {
+            eprintln!(
+                "peerswarm resource: worker mode refused lock {:?}: PEERSWARM_PARENT_ALLOC_SLOTS resource '{}' is not present in PEERSWARM_LOCKS_HELD ({})",
+                canonical,
+                res_name,
+                held_locks.join(",")
+            );
+            return Ok(Err(EXIT_WORKER_LEASE_REFUSED));
+        }
+        if resource_matches_host(ws, res_name, &remote_host) {
+            has_worker_host_alloc = true;
+        }
+    }
+    if !has_worker_host_alloc {
+        eprintln!(
+            "peerswarm resource: worker mode refused lock {:?}: PEERSWARM_PARENT_ALLOC_SLOTS does not contain an active slot allocation for worker host '{}'",
+            canonical, remote_host
+        );
+        return Ok(Err(EXIT_WORKER_LEASE_REFUSED));
+    }
     let parent_exclusive = match std::env::var("PEERSWARM_PARENT_EXCLUSIVE") {
         Ok(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "true" => true,
@@ -1400,6 +1469,13 @@ pub fn exec_with_locks_worker(ws: &Workspace, opts: ExecOptions<'_>) -> Result<i
             eprintln!("peerswarm resource: preflight failed in worker mode: {err}");
             return Ok(EXIT_PREFLIGHT_FAILED);
         }
+        if let Err(reason) = verify_parent_claim_active(&lease.claim_dir, &lease.fence_id) {
+            eprintln!(
+                "peerswarm resource: worker mode refused launch after preflight: parent lease '{}' is no longer active ({reason})",
+                lease.fence_id
+            );
+            return Ok(EXIT_WORKER_LEASE_REFUSED);
+        }
     }
 
     let grant_instant = Instant::now();
@@ -1449,6 +1525,7 @@ pub fn exec_with_locks_worker(ws: &Workspace, opts: ExecOptions<'_>) -> Result<i
         opts.max_run_secs,
         grant_instant,
         opts.stop_grace_secs,
+        Some((&lease.claim_dir, &lease.fence_id)),
     )
 }
 
