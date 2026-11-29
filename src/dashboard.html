@@ -141,6 +141,11 @@
   body[data-tab="hw"] #tab-hw, body[data-tab="budget"] #tab-budget { display: flex; }
   .rail { display: none; flex-direction: column; gap: 12px; min-width: 0; }
   .rail > * { flex: none; }
+  #lockCard { border-color: var(--warn); }
+  body.authlock .rail, body.authlock main, body.authlock .tabbar { display: none !important; }
+  body.authlock .shell { padding-bottom: 20px; }
+  #lockCard .needs-h { gap: 10px; color: var(--warn); } #lockCard h2 { color: var(--tx); }
+  @media (min-width: 1280px) { #lockCard { grid-column: 1 / -1; } }
   .dots { min-width: 0; overflow-wrap: anywhere; }
   body[data-tab="now"] .rail { display: flex; }
 
@@ -504,6 +509,7 @@
 </nav>
 
 <div class="shell">
+  <section class="card" id="lockCard" role="alert" hidden></section>
   <!-- Needs you: first thing on the Now tab on a phone; a persistent right column on wide screens -->
   <aside class="rail" id="needsRail" aria-label="Needs you">
     <section class="card" id="needsCard">
@@ -684,6 +690,7 @@
             <input class="field" id="operatorTokenInput" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Operator token" />
             <button class="btn primary" id="btnUnlock" data-act="unlock">Unlock</button>
           </div>
+          <div class="t2" id="authHow" hidden></div>
           <button class="btn danger" id="btnClearToken" data-act="lock" hidden>Lock this device</button>
         </div>
       </section>
@@ -1141,7 +1148,7 @@ function renderChrome() {
   $('chatBadge').hidden = !unread; $('chatBadge').textContent = String(unread);
   document.title = openAsks > 0 ? `(${openAsks}) PeerSwarm Mission Control · ${SNAP.project}` : `PeerSwarm Mission Control · ${SNAP.project}`;
   if ('setAppBadge' in navigator) { try { (openAsks + unread) > 0 ? navigator.setAppBadge(openAsks + unread) : navigator.clearAppBadge(); } catch {} }
-  $('btnLock').hidden = !!getOperatorToken();
+  $('btnLock').hidden = isUnlocked();
   renderConn();
 }
 function renderConn() {
@@ -1263,7 +1270,7 @@ function renderNeeds() {
   pl.className = 'pill ' + (open.length ? 'crit' : crit ? 'crit' : ALERTS.some(a => a.sev === 'warn') ? 'warn' : 'good');
   pl.textContent = open.length ? `${open.length} to answer` : crit ? `${crit} critical` : ALERTS.some(a => a.sev === 'warn') ? 'Worth a look' : 'All clear';
 
-  put('lockBar', !getOperatorToken() && open.length
+  put('lockBar', !isUnlocked() && open.length
     ? `<div class="lockbar"><svg class="ic"><use href="#i-lock"/></svg><span style="flex:1">This device is locked. Unlock it to answer.</span><button class="btn sm primary" data-act="settings">Unlock</button></div>` : '');
 
   const dg = cap('digest') ? serverDigest() : clientDigest();
@@ -1974,7 +1981,7 @@ function renderSession() {
 }
 async function sessFetch(peer, params) {
   const qs = new URLSearchParams(params).toString();
-  const r = await fetch(`/api/session/${encodeURIComponent(peer)}${qs ? '?' + qs : ''}`);
+  const r = await api(`/api/session/${encodeURIComponent(peer)}${qs ? '?' + qs : ''}`);
   if (!r.ok) throw new Error(`session: HTTP ${r.status}`);
   return r.json();
 }
@@ -2021,7 +2028,7 @@ function sessTail(peer) { // live tail only while the reader is open, at the hea
   const s = SESS[peer];
   if (!s || !cap('session') || s.nextAfter || document.hidden || PEER_OPEN !== peer || PEER_MODE !== 'session') return;
   const last = s.events[s.events.length - 1];
-  const es = s.es = new EventSource(`/api/session/${encodeURIComponent(peer)}/stream${last ? '?after=' + encodeURIComponent(last.id) : ''}`);
+  const es = s.es = new EventSource(`/api/session/${encodeURIComponent(peer)}/stream${last ? '?after=' + encodeURIComponent(last.id) : ''}`, { withCredentials: false });
   es.addEventListener('session', (m) => {
     let e; try { e = JSON.parse(m.data); } catch { return; }
     if (s.events.some(x => x.id === e.id)) return;
@@ -2083,7 +2090,7 @@ async function runSearch(more) {
   try {
     const p = new URLSearchParams({ q, peer: SEARCH.peer, limit: '30' });
     if (more && SEARCH.next) p.set('before', SEARCH.next);
-    const r = await fetch('/api/search?' + p.toString());
+    const r = await api('/api/search?' + p.toString());
     if (!r.ok) throw new Error(`search: HTTP ${r.status}`);
     const d = await r.json();
     if (q !== SEARCH.q.trim()) return;
@@ -2129,7 +2136,7 @@ async function loadChat(peer, force) {
   st.busy = true;
   const want = SNAP.operator_chat?.threads?.[peer]?.last_message_id ?? null;
   try {
-    const r = await fetch(`/api/operator/chat?peer=${encodeURIComponent(peer)}&limit=50`);
+    const r = await api(`/api/operator/chat?peer=${encodeURIComponent(peer)}&limit=50`);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     CHAT[peer] = await r.json();
     CHAT[peer]._last = want;
@@ -2142,7 +2149,7 @@ async function loadChat(peer, force) {
   if (CHAT_PEER === peer && CHAT[peer]) { renderChat(true); markChatRead(peer); }
 }
 function markChatRead(peer) {
-  if (!cap('read_marks') || !getOperatorToken() || document.hidden) return;
+  if (!cap('read_marks') || !isUnlocked() || document.hidden) return;
   const msgs = (CHAT[peer]?.messages || []).filter(m => m.from !== 'operator');
   const last = msgs.length ? msgs[msgs.length - 1].id : null;
   if (last == null || (CHAT[peer].read_up_to || 0) >= last) return;
@@ -2199,7 +2206,7 @@ function renderChat(toEnd) {
     <div class="ask-reply"><label class="sr" for="composeBody">Message to ${esc(peer)}</label>
       <textarea class="field" id="composeBody" rows="1" data-draft="${esc(dk)}" placeholder="Message ${esc(peer === 'all' ? 'all coordinators' : peer)}…">${esc(DRAFTS[dk] || '')}</textarea>
       <button class="btn primary" data-act="chat-send" aria-label="Send"><svg class="ic"><use href="#i-send"/></svg></button></div>
-    ${getOperatorToken() ? '' : `<div class="t3">This device is locked. <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings">Unlock to send</button></div>`}`);
+    ${isUnlocked() ? '' : `<div class="t3">This device is locked. <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings">Unlock to send</button></div>`}`);
 }
 let CHAT_SENDING = false;
 async function sendChat() {
@@ -2272,7 +2279,7 @@ async function openArtifact(path) {
   }
   openDetail(relPath.split('/').pop(), `<div class="t3 mono">${esc(relPath)}</div>`, 'Loading…');
   try {
-    const r = await fetch('/api/artifact?path=' + encodeURIComponent(relPath));
+    const r = await api('/api/artifact?path=' + encodeURIComponent(relPath));
     const d = await r.json();
     $('modalContent').textContent = d.content ?? d.error ?? 'Empty';
     if (d.truncated) $('modalMeta').innerHTML += `<div class="t3">Showing the first 512 KB of ${fmtTok(d.size_bytes)}B.</div>`;
@@ -2289,7 +2296,7 @@ async function openJobLog(jobId) {
     <dt>Log</dt><dd class="mono" style="font-size:12.5px">${esc(j.log_path || '–')}</dd></dl>`;
   openDetail(`Job #${jobId} · ${j.name}`, meta(), 'Loading the log…');
   try {
-    const r = await fetch(`/api/job-log?id=${encodeURIComponent(jobId)}&lines=250`);
+    const r = await api(`/api/job-log?id=${encodeURIComponent(jobId)}&lines=250`);
     const d = await r.json();
     Object.assign(j, { unit_name: d.unit_name ?? j.unit_name, host: d.host ?? j.host, status: d.status ?? j.status, exit_code: d.exit_code ?? j.exit_code, log_path: d.log_path ?? j.log_path });
     $('modalMeta').innerHTML = meta();
@@ -2403,7 +2410,7 @@ async function loadReplay(hours) {
   REPLAY.hours = hours;
   document.querySelectorAll('[data-range]').forEach(b => b.classList.toggle('active', parseFloat(b.dataset.range) === hours));
   try {
-    const res = await fetch(`/api/replay?hours=${hours}`);
+    const res = await api(`/api/replay?hours=${hours}`);
     const data = await res.json();
     REPLAY.frames = data.frames || [];
     REPLAY.startMs = new Date(data.start_ts).getTime();
@@ -2976,33 +2983,172 @@ function drawGpuChart() {
 }
 
 // ---------- Operator access ----------
+// One model (contract §8): the operator token, or a passkey, starts a server-side session held in an HttpOnly
+// cookie. The cookie authorizes the sensitive reads, both event streams and every write. A server from before
+// sessions answers 404/405 to the session endpoint; then the page runs as it always did (token header on writes).
 let SW_REG = null;
 function getOperatorToken() { try { return localStorage.getItem('peerswarm_op_token') || ''; } catch { return ''; } }
-function updateAuthBar() {
-  const tok = getOperatorToken();
-  const lbl = $('authStatusLabel');
-  lbl.textContent = tok ? 'Unlocked' : 'Locked';
-  lbl.className = 'pill ' + (tok ? 'good' : 'warn');
-  $('operatorAuthBar').hidden = !!tok;
-  $('authHelp').hidden = !!tok;
-  $('btnClearToken').hidden = !tok;
-  $('btnLock').hidden = !!tok;
+const AUTH = {
+  legacy: null,        // true: the server has no session endpoint; false: it has; null: not asked yet
+  session: false,      // a session cookie is known to be active
+  via: null,           // 'token' | 'passkey'
+  label: null, passkeyId: null,
+  passkeys: { enabled: false, origin: null, rpId: null, any: false },
+  locked: false,       // the server refused a read for lack of a credential
+  forbidden: null,     // message when the server refused this origin
+  minting: null, lastMint: 0,
+};
+function isUnlocked() { return !!getOperatorToken() || AUTH.session; }
+function applySessionInfo(d) {
+  if (!d) return;
+  const se = d.session || {};
+  AUTH.session = !!se.active;
+  AUTH.via = se.active ? (se.via || AUTH.via || 'token') : null;
+  AUTH.label = se.label || null; AUTH.passkeyId = se.passkey_id || null;
+  if (d.passkeys) AUTH.passkeys = { enabled: !!d.passkeys.enabled, origin: d.passkeys.origin || null, rpId: d.passkeys.rp_id || null, any: !!d.passkeys.any_registered };
+  if (AUTH.session) { AUTH.locked = false; AUTH.forbidden = null; }
 }
-function saveOperatorToken() {
+// Ask the server whether this browser already has a session (the cookie itself is invisible to script).
+async function loadAuthStatus() {
+  try {
+    const r = await fetch('/api/operator/session', { credentials: 'same-origin', headers: getOperatorToken() ? { 'X-Operator-Token': getOperatorToken() } : {} });
+    if (r.status === 404 || r.status === 405) { if (AUTH.legacy == null) AUTH.legacy = true; return; }
+    if (!r.ok) return;
+    AUTH.legacy = false;
+    applySessionInfo(await r.json());
+  } catch {}
+  renderLock();
+}
+// Turn the stored token into a session cookie. Single-flight; safe to call often.
+function ensureSession(force) {
+  const tok = getOperatorToken();
+  if (!tok || AUTH.legacy === true) return Promise.resolve(false);
+  if (AUTH.session && !force) return Promise.resolve(true);
+  if (AUTH.minting) return AUTH.minting;
+  AUTH.minting = (async () => {
+    try {
+      const r = await fetch('/api/operator/session', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-Operator-Token': tok, 'X-PeerSwarm-Session': '1' }, body: '{}',
+      });
+      if (r.status === 404 || r.status === 405) { AUTH.legacy = true; return false; }
+      if (r.status === 401) { tokenRejected(); return false; }
+      if (r.status === 403 || r.status === 409) { await noteForbidden(r); return false; }
+      if (!r.ok) return false;
+      AUTH.legacy = false;
+      const d = await r.json().catch(() => ({}));
+      applySessionInfo({ session: Object.assign({ active: true, via: 'token' }, d.session || {}) });
+      return true;
+    } catch { return false; } finally { AUTH.minting = null; AUTH.lastMint = Date.now(); renderLock(); }
+  })();
+  return AUTH.minting;
+}
+function tokenRejected() {
+  try { localStorage.removeItem('peerswarm_op_token'); } catch {}
+  AUTH.session = false;
+  updateAuthBar();
+  openSettings('That token was rejected. Paste a fresh one from `peerswarm ask token`.', true);
+}
+async function noteForbidden(res) {
+  let d = {}; try { d = await res.json(); } catch {}
+  const where = AUTH.passkeys.origin || 'its HTTPS tailnet address';
+  AUTH.forbidden = d.code === 'session_header_required' ? 'The server refused the request (missing session header). Reload the page.'
+    : d.code === 'insecure_origin' ? `The server will not start a session over this address. Open the dashboard at ${where}.`
+    : `The server refused this address (${location.origin}). Open the dashboard at ${where}.`;
+  renderLock();
+  toast(AUTH.forbidden, { error: true, ms: 8000 });
+}
+async function purgeLocalData() { // nothing readable may stay on a device that is no longer signed in
+  if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
+}
+function authRequired() { // a read was refused for lack of a credential, and the stored token (if any) could not fix it
+  if (AUTH.locked) return;
+  AUTH.session = false; AUTH.locked = true;
+  disconnectSse(); sessStop();
+  // If the page was showing data (the session was revoked from elsewhere), drop it all: reload into the locked state.
+  if (SNAP) { purgeLocalData().then(() => location.reload()); return; }
+  purgeLocalData();
+  renderLock();
+}
+// Every read goes through here: cookies are sent explicitly, a 401 mints a session from the token and retries once.
+async function api(url, opts) {
+  const o = Object.assign({ credentials: 'same-origin' }, opts || {});
+  let r = await fetch(url, o);
+  if (r.status === 401 && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) r = await fetch(url, o);
+  if (r.status === 401) authRequired();
+  else if (r.status === 403) noteForbidden(r.clone());
+  return r;
+}
+function renderLock() {
+  const el = $('lockCard'); if (!el) return;
+  document.body.classList.toggle('authlock', AUTH.locked && !SNAP);   // locked with nothing to show: only the unlock card
+  if (AUTH.locked && !SNAP) put('statusStrip', '<span class="kv warn"><b>Locked</b></span>');
+  if (!AUTH.locked && !AUTH.forbidden) { if (!el.hidden) { el.hidden = true; el.innerHTML = ''; } updateAuthBar(); return; }
+  el.hidden = false;
+  el.innerHTML = AUTH.forbidden && !AUTH.locked
+    ? `<div class="needs-h"><h2>Wrong address</h2></div><div class="card-b t2">${esc(AUTH.forbidden)}</div>`
+    : `<div class="needs-h"><svg class="ic"><use href="#i-lock"/></svg><h2>This device is locked</h2></div>
+       <div class="card-b" style="display:flex;flex-direction:column;gap:12px">
+         <div class="t2">${SNAP ? 'Unlock to read mail, sessions and artifacts, and to answer.' : 'Unlock to see the swarm.'}${AUTH.forbidden ? ' ' + esc(AUTH.forbidden) : ''}</div>
+         <div class="acts">${passkeyUsable() && AUTH.passkeys.any ? `<button class="btn primary" data-act="passkey-login">${esc(passkeyVerb())}</button>` : ''}
+           <button class="btn ${passkeyUsable() && AUTH.passkeys.any ? '' : 'primary'}" data-act="settings">Use the token</button></div>
+       </div>`;
+  updateAuthBar();
+}
+function passkeyUsable() { return false; }   // replaced below once the passkey code is loaded
+function passkeyVerb() { return 'Unlock with a passkey'; }
+async function unlocked() { // called after a token is saved or a passkey login succeeds
+  AUTH.locked = false; AUTH.forbidden = null;
+  renderLock(); updateAuthBar();
+  HTML_CACHE.lockBar = HTML_CACHE.chatBar = null;
+  await refreshSnapshot();
+  api('/api/panes').then(r => r.ok ? r.json() : null).then(d => { if (d) PANES = d.panes || {}; }).catch(() => {});
+  connectSse();
+  if (SNAP) renderAll();
+}
+function updateAuthBar() {
+  const open = isUnlocked();
+  const lbl = $('authStatusLabel');
+  lbl.textContent = open ? 'Unlocked' : 'Locked';
+  lbl.className = 'pill ' + (open ? 'good' : 'warn');
+  $('operatorAuthBar').hidden = !!getOperatorToken() || AUTH.session;
+  $('authHelp').hidden = open;
+  $('btnClearToken').hidden = !open;
+  $('btnLock').hidden = open;
+  const how = $('authHow');
+  if (how) {
+    how.hidden = !open;
+    how.textContent = AUTH.session
+      ? (AUTH.via === 'passkey' ? `Signed in with a passkey${AUTH.label ? ' (' + AUTH.label + ')' : ''}.` : 'Signed in with the operator token.') + (getOperatorToken() ? ' The token is also stored on this device.' : '')
+      : (open ? 'The operator token is stored on this device.' : '');
+  }
+}
+async function saveOperatorToken() {
   const inp = $('operatorTokenInput');
   const val = (inp.value || '').trim();
   if (!val) { setInboxNotice('Paste the token from `peerswarm ask token`.', true); return; }
   try { localStorage.setItem('peerswarm_op_token', val); } catch {}
   inp.value = '';
   updateAuthBar();
-  setInboxNotice('Operator token saved on this device.', false);
-  HTML_CACHE.lockBar = HTML_CACHE.chatBar = null; renderAll();
+  const ok = await ensureSession(true);
+  if (!getOperatorToken()) return;            // the server rejected it; tokenRejected() has said so
+  setInboxNotice(ok ? 'Unlocked. This device is signed in.' : 'Operator token saved on this device.', false);
+  await unlocked();
 }
-function clearOperatorToken() {
+async function clearOperatorToken() { // "Lock this device": forget the token, end the session, leave nothing readable behind
   try { localStorage.removeItem('peerswarm_op_token'); } catch {}
+  const hadSession = AUTH.session;
+  AUTH.session = false; AUTH.via = null;
+  if (AUTH.legacy === false) {
+    try { await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' }, body: '{"all":false}' }); } catch {}
+    await purgeLocalData();
+    location.reload();   // comes back locked, with nothing from the old session left in the page
+    return;
+  }
   updateAuthBar();
-  setInboxNotice('Operator token cleared from this device.', false);
-  HTML_CACHE.lockBar = HTML_CACHE.chatBar = null; if (SNAP) renderAll();
+  setInboxNotice(hadSession ? 'Signed out and locked on this device.' : 'Operator token cleared from this device.', false);
+  HTML_CACHE.lockBar = HTML_CACHE.chatBar = null;
+  if (SNAP) renderAll();
 }
 function openSettings(msg, isError) {
   updateAuthBar();
@@ -3012,21 +3158,24 @@ function openSettings(msg, isError) {
   $('aboutLine').textContent = SNAP ? `${SNAP.project} on ${SNAP.hostname} · ${SNAP.push_subscription_count || 0} device(s) subscribed to push · data ${agoWords(SNAP.server_time)}` : '';
   openSheet('settingsSheet');
   if (msg) setInboxNotice(msg, isError);
-  if (!getOperatorToken()) setTimeout(() => $('operatorTokenInput').focus({ preventScroll: true }), 50);
+  if (!isUnlocked()) setTimeout(() => $('operatorTokenInput').focus({ preventScroll: true }), 50);
 }
 async function operatorPost(path, payload, opts = {}) {
-  const tok = getOperatorToken();
-  if (!tok) {
-    if (!opts.quiet) openSettings('Unlock first with your operator token (run `peerswarm ask token` on the host).', true);
+  if (!isUnlocked()) {
+    if (!opts.quiet) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
     throw new Error('missing token');
   }
+  const send = () => {
+    const tok = getOperatorToken();
+    const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
+    if (tok) headers['X-Operator-Token'] = tok;   // also sent while it is stored, so a pre-session server still accepts the write
+    return fetch(path, { method: opts.method || 'POST', keepalive: true, credentials: 'same-origin', headers, body: JSON.stringify(payload || {}) });
+  };
   let res;
   try {
-    res = await fetch(path, {
-      method: 'POST', keepalive: true,
-      headers: { 'Content-Type': 'application/json', 'X-Operator-Token': tok },
-      body: JSON.stringify(payload || {}),
-    });
+    res = await send();
+    // The session may have been revoked or never minted: make one from the token and try once more.
+    if (res.status === 401 && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) res = await send();
   } catch (e) {
     if (!opts.quiet) toast('Not sent: no connection. Your text is kept.', { error: true, ms: 6000 });
     throw e;
@@ -3035,16 +3184,21 @@ async function operatorPost(path, payload, opts = {}) {
   let data = {};
   try { data = JSON.parse(txt); } catch { data = { error: txt }; }
   if (!res.ok) {
-    if (res.status === 401) { clearOperatorToken(); if (!opts.quiet) openSettings('That token was rejected. Paste a fresh one from `peerswarm ask token`.', true); }
-    else if (!opts.quiet) toast(data.error || `HTTP ${res.status}`, { error: true, ms: 6000 });
-    throw new Error(data.error || `HTTP ${res.status}`);
+    if (res.status === 401) {
+      if (getOperatorToken()) tokenRejected();
+      else { AUTH.session = false; updateAuthBar(); if (!opts.quiet) openSettings('This device is signed out. Unlock again to continue.', true); }
+    } else if (res.status === 403 && (data.code === 'foreign_origin' || data.code === 'session_header_required')) {
+      noteForbidden(new Response(JSON.stringify(data), { status: 403 }));
+    } else if (!opts.quiet) toast(data.error || `HTTP ${res.status}`, { error: true, ms: 6000 });
+    const err = new Error(data.error || `HTTP ${res.status}`); err.status = res.status; err.code = data.code; err.data = data;
+    throw err;
   }
   return data;
 }
 function fromSwCache(res) { return res.headers.get('X-PeerSwarm-Cached') === '1'; }
 async function refreshSnapshot() {
   try {
-    const r = await fetch('/api/snapshot');
+    const r = await api('/api/snapshot');
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     if (fromSwCache(r)) {
       // The network failed and the service worker answered from its cache. What is in memory is at least
@@ -3060,7 +3214,7 @@ async function refreshSnapshot() {
 // ---------- Answering asks: one tap, with a short undo window so a thumb slip is not a decision ----------
 function rerenderAsks() { HTML_CACHE.operatorInboxList = null; renderNeeds(); }
 function queueDecision(kind, id, answer) {
-  if (!getOperatorToken()) { openSettings('Unlock first with your operator token (run `peerswarm ask token` on the host).', true); return; }
+  if (!isUnlocked()) { openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true); return; }
   flushPending();
   if (!Number(UI.undo)) { doDecision(kind, id, answer); return; }
   PENDING_SEND = { kind, id, answer: kind === 'dismiss' ? 'Dismissed' : answer };
@@ -3102,7 +3256,7 @@ async function doDecision(kind, id, answer) {
 }
 function markDigestSeen() {
   DIGEST_SHOWN_AT = 0; HAS_DIGEST = false;
-  if (cap('digest') && cap('read_marks') && SNAP.last_event_id != null && getOperatorToken()) {
+  if (cap('digest') && cap('read_marks') && SNAP.last_event_id != null && isUnlocked()) {
     operatorPost('/api/operator/read', { scope: 'digest', up_to_event_id: SNAP.last_event_id }, { quiet: true }).then(refreshSnapshot).catch(() => {});
     if (SNAP.digest) { SNAP.digest.counts = {}; SNAP.digest.summary = null; SNAP.digest.highlights = []; }
   }
@@ -3152,7 +3306,7 @@ async function togglePushNotifications() {
       await refreshPushButton();
       return;
     }
-    if (!getOperatorToken()) { setInboxNotice('Unlock with the operator token first.', true); return; }
+    if (!isUnlocked()) { setInboxNotice('Unlock this device first.', true); return; }
     const perm = await Notification.requestPermission();
     if (perm !== 'granted') { setInboxNotice('Notification permission was denied. Allow notifications for PeerSwarm in the phone settings.', true); return; }
     const vapid = SNAP?.vapid_public_key;
@@ -3237,7 +3391,7 @@ const ACT = {
   'sess-latest'(d) { const s = SESS[d.id]; if (s && s.nextAfter) { s.events = []; s.nextAfter = null; s.focusId = null; s.q = ''; sessOpen(d.id); } else { const b = $('peerBody'); b.scrollTop = b.scrollHeight; } },
   async 'ev-full'(d) {
     try {
-      const r = await fetch(`/api/session/${encodeURIComponent(d.peer)}/event?id=${encodeURIComponent(d.id)}`);
+      const r = await api(`/api/session/${encodeURIComponent(d.peer)}/event?id=${encodeURIComponent(d.id)}`);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const e = await r.json();
       openDetail(`${e.tool?.name || e.role} · ${clock(e.ts)}`, e.truncated ? '<div class="t3">Cut at the server limit.</div>' : '', e.text || '');
@@ -3317,9 +3471,9 @@ function applySnapshot(snap, opts = {}) {
 
 let ES = null, ES_RETRY = 0;
 function connectSse() {
-  if (ES || document.hidden) return;
+  if (ES || document.hidden || AUTH.locked) return;
   if (CONN !== 'live') CONN = SNAP ? 'reconnecting' : 'connecting';
-  const es = ES = new EventSource('/api/stream');
+  const es = ES = new EventSource('/api/stream', { withCredentials: false });   // same-origin: the session cookie goes with it
   es.addEventListener('snapshot', (e) => {
     CONN = 'live';
     let snap; try { snap = JSON.parse(e.data); } catch { return; }
@@ -3336,7 +3490,13 @@ function connectSse() {
     es.close(); if (ES === es) ES = null;
     CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
     renderConn();
-    clearTimeout(ES_RETRY); ES_RETRY = setTimeout(connectSse, 3000);
+    clearTimeout(ES_RETRY);
+    ES_RETRY = setTimeout(async () => {
+      // An EventSource error carries no status. If the stream was refused for lack of a session, a snapshot
+      // read finds out (and mints one from the token, or shows the lock) before the stream is tried again.
+      if (AUTH.legacy === false && !document.hidden && Date.now() - AUTH.lastMint > 20000) { AUTH.lastMint = Date.now(); await refreshSnapshot(); }
+      connectSse();
+    }, 3000);
   };
 }
 function disconnectSse() { if (ES) { ES.close(); ES = null; } clearTimeout(ES_RETRY); }
@@ -3397,13 +3557,17 @@ async function bootstrap() {
     });
   }
 
+  // Start (or find) the operator session before the first read, so a server that requires one never sees a bare request.
+  if (getOperatorToken()) await ensureSession();
+  if (!AUTH.session && AUTH.legacy !== true) await loadAuthStatus();
+
   // Paint from the last snapshot the service worker kept, then replace it with live data.
   let live = false;
   if ('caches' in window) {
-    caches.match('/api/snapshot').then(r => r && r.json()).then(s => { if (s && !live && !SNAP) applySnapshot(s, { cached: true }); }).catch(() => {});
+    caches.match('/api/snapshot').then(r => r && r.json()).then(s => { if (s && !live && !SNAP && !AUTH.locked) applySnapshot(s, { cached: true }); }).catch(() => {});
   }
   try {
-    const [sRes, pRes] = await Promise.all([fetch('/api/snapshot'), fetch('/api/panes').catch(() => ({ ok: false }))]);
+    const [sRes, pRes] = await Promise.all([api('/api/snapshot'), api('/api/panes').catch(() => ({ ok: false }))]);
     if (!sRes.ok) throw new Error(`snapshot: HTTP ${sRes.status}`);
     const snap = await sRes.json();
     if (fromSwCache(sRes)) {
@@ -3415,11 +3579,11 @@ async function bootstrap() {
     }
     if (pRes.ok) { PANES = (await pRes.json()).panes || {}; if (UI.tab === 'swarm') renderSwarm(); }
   } catch (e) {
-    console.warn('initial load failed', e);
+    if (!AUTH.locked) console.warn('initial load failed', e);
     CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
     renderConn();
   }
-  if (wantInbox) focusAsk(null);
+  if (wantInbox && SNAP) focusAsk(null);
   connectSse();
 }
 bootstrap();
