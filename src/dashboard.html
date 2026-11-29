@@ -1295,7 +1295,7 @@ function renderNow() {
     const st = (!p.pane_alive || p.status === 'dead') ? 'down' : p.schedule_state !== 'active' && p.schedule_state ? p.schedule_state : String(p.status).replace(/_/g, ' ');
     return `<button class="peerchip" style="--pc:${peerHex(p.id, p.vendor)}" data-act="peer" data-id="${esc(p.id)}" aria-label="Open ${esc(p.id)}">
       <b>${esc(p.id.toUpperCase())}${p.role === 'master' ? ' ★' : ''}</b>
-      <span>${esc(st)}${p.active_item_id ? ' · #' + p.active_item_id : ''}${p.unacked_count ? ' · ' + p.unacked_count + ' unread' : ''}</span></button>`;
+      <span>${esc(st)}${p.active_item_id ? ' · #' + p.active_item_id : ''}</span></button>`;
   }).join(''));
 
   const res = SNAP.resources?.resources || [];
