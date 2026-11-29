@@ -839,7 +839,87 @@ pub fn resolve_safe_artifact_path(ws: &Workspace, rel: &str) -> Option<PathBuf> 
     }
 }
 
+/// Strip `Attachment: ...` delivery lines and any `/operator-uploads/` host paths before
+/// sending chat/mail text to DeepSeek or rendering previews (§9.7).
+pub fn strip_attachment_lines_for_summary(text: &str, attachment_count: usize) -> String {
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            !t.starts_with("Attachment:") && !t.contains("operator-uploads/")
+        })
+        .collect();
+    let joined = kept.join("\n").trim().to_string();
+    if joined.is_empty() && attachment_count > 0 {
+        if attachment_count == 1 {
+            "[1 attachment]".to_string()
+        } else {
+            format!("[{attachment_count} attachments]")
+        }
+    } else {
+        joined
+    }
+}
+
+fn is_operator_upload_artifact(art: &crate::models::ArtifactRecord) -> bool {
+    art.category.is_some()
+        || matches!(art.kind.as_str(), "image" | "file")
+        || art.rel_path.contains("operator-uploads/")
+}
+
+fn local_summary_for_upload_artifact(art: &crate::models::ArtifactRecord) -> LlmSummary {
+    let cat = art.category.as_deref().unwrap_or(art.kind.as_str());
+    let name = art
+        .original_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+    let size_str = crate::artifact::format_human_bytes(
+        art.bytes.unwrap_or_else(|| art.size_bytes.max(0) as u64),
+    );
+    let summary = if cat == "image" {
+        if let (Some(w), Some(h)) = (art.width, art.height) {
+            format!("Screenshot ({w}x{h}, {size_str}): {name}")
+        } else {
+            format!("Screenshot ({size_str}): {name}")
+        }
+    } else {
+        format!("Uploaded {cat} file ({size_str}): {name}")
+    };
+    LlmSummary {
+        entity_type: "artifact".to_string(),
+        entity_id: art.rel_path.clone(),
+        short_title: name.chars().take(64).collect(),
+        summary,
+        source_hash: art.sha256.clone().unwrap_or_default(),
+        generated_at: art.created_at.clone(),
+        model: "local".to_string(),
+        updated_at: art.created_at.clone(),
+        stale: false,
+        bullets: Vec::new(),
+        tags: vec![cat.to_string()],
+        verdict: None,
+        next: None,
+        source: Some("local".to_string()),
+    }
+}
+
 fn build_artifact_job(ws: &Workspace, rel: &str) -> Option<PendingSummaryJob> {
+    // §9.7: Never send operator upload bytes or binary files to DeepSeek!
+    let low = rel.to_ascii_lowercase();
+    if low.contains("operator-uploads/")
+        || low.ends_with(".png")
+        || low.ends_with(".jpg")
+        || low.ends_with(".jpeg")
+        || low.ends_with(".webp")
+        || low.ends_with(".gif")
+        || low.ends_with(".pdf")
+        || low.ends_with(".zip")
+        || low.ends_with(".gz")
+        || low.ends_with(".tgz")
+    {
+        return None;
+    }
     let resolved = resolve_safe_artifact_path(ws, rel)?;
     let raw = read_bounded_head(&resolved, ARTIFACT_READ_MAX_BYTES, 4_000)?;
     let redacted = sessions::redact_secrets_for_workspace(ws, &raw);
@@ -888,6 +968,11 @@ pub fn lookup_or_request_summary(
                     let literals = sessions::collect_known_secret_literals(ws);
                     return Ok(SummaryLookupOutcome::Ready(
                         author_summary_from_artifact_redacted(&art, &literals),
+                    ));
+                }
+                if is_operator_upload_artifact(&art) {
+                    return Ok(SummaryLookupOutcome::Ready(
+                        local_summary_for_upload_artifact(&art),
                     ));
                 }
             }
@@ -1052,9 +1137,12 @@ pub fn collect_all_pending_jobs(
             .collect();
         for (et, eid) in reqs {
             if et == "artifact" {
-                // Never run DeepSeek on link/author-summarized artifacts (§9.3).
+                // Never run DeepSeek on link/author-summarized artifacts (§9.3) or operator uploads (§9.7).
                 if let Ok(Some(art)) = crate::artifact::get_artifact_by_rel_path(conn, &eid) {
-                    if art.url.is_some() || art.author_summary.is_some() {
+                    if art.url.is_some()
+                        || art.author_summary.is_some()
+                        || is_operator_upload_artifact(&art)
+                    {
                         let _ = conn.execute(
                             "DELETE FROM summary_requests WHERE entity_type = 'artifact' AND entity_id = ?1",
                             params![eid],
@@ -1550,7 +1638,7 @@ pub fn collect_all_pending_jobs(
         let bucket = (count - 9) / 4;
         let mut msgs = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT from_peer, subject, body FROM messages
+            "SELECT from_peer, subject, body, attachments_json FROM messages
              WHERE (from_peer = 'operator' AND to_peer = ?1)
                 OR (from_peer = ?1 AND to_peer = 'operator')
              ORDER BY id DESC LIMIT 16",
@@ -1559,10 +1647,17 @@ pub fn collect_all_pending_jobs(
                 let from: String = r.get(0)?;
                 let subj: String = r.get(1)?;
                 let body: String = r.get(2)?;
-                let snippet = if body.trim().is_empty() {
-                    redact(&truncate_input(&subj, 200))
+                let att_json: Option<String> = r.get(3)?;
+                let att_cnt = crate::artifact::parse_attachment_ids_json(att_json.as_deref()).len();
+                let clean_body = strip_attachment_lines_for_summary(&body, 0);
+                let snippet = if clean_body.trim().is_empty() {
+                    if !subj.trim().is_empty() {
+                        redact(&truncate_input(&subj, 200))
+                    } else {
+                        strip_attachment_lines_for_summary("", att_cnt)
+                    }
                 } else {
-                    redact(&truncate_input(&body, 260))
+                    redact(&truncate_input(&clean_body, 260))
                 };
                 Ok(format!("{from}: {snippet}"))
             }) {
@@ -1602,16 +1697,22 @@ pub fn collect_all_pending_jobs(
             let (thread_id, cnt) = r;
             let mut parts = Vec::new();
             if let Ok(mut m_stmt) = conn.prepare(
-                "SELECT from_peer, to_peer, subject, body FROM messages
+                "SELECT from_peer, to_peer, subject, body, attachments_json FROM messages
                  WHERE thread_id = ?1 ORDER BY id ASC LIMIT 12",
             ) {
                 if let Ok(m_rows) = m_stmt.query_map(params![thread_id], |mr| {
+                    let from: String = mr.get(0)?;
+                    let to: String = mr.get(1)?;
+                    let subj: String = mr.get(2)?;
+                    let body: String = mr.get(3)?;
+                    let att_json: Option<String> = mr.get(4)?;
+                    let att_cnt =
+                        crate::artifact::parse_attachment_ids_json(att_json.as_deref()).len();
+                    let clean_body = strip_attachment_lines_for_summary(&body, att_cnt);
                     Ok(format!(
-                        "{}->{} ({}): {}",
-                        mr.get::<_, String>(0)?,
-                        mr.get::<_, String>(1)?,
-                        redact(&mr.get::<_, String>(2)?),
-                        redact(&truncate_input(&mr.get::<_, String>(3)?, 400))
+                        "{from}->{to} ({}): {}",
+                        redact(&subj),
+                        redact(&truncate_input(&clean_body, 400))
                     ))
                 }) {
                     parts.extend(m_rows.flatten());
@@ -1638,7 +1739,7 @@ pub fn collect_all_pending_jobs(
     // --- Priority 3: Recent Individual Mail Messages ---
     {
         let mut stmt = conn.prepare(
-            "SELECT id, from_peer, to_peer, kind, subject, body
+            "SELECT id, from_peer, to_peer, kind, subject, body, attachments_json
              FROM messages
              ORDER BY id DESC
              LIMIT 18",
@@ -1651,13 +1752,20 @@ pub fn collect_all_pending_jobs(
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
             ))
         })?;
         for r in rows.flatten() {
-            let (id, from, to, kind, subj, body) = r;
+            let (id, from, to, kind, subj, body, att_json) = r;
+            let att_ids = crate::artifact::parse_attachment_ids_json(att_json.as_deref());
+            let clean_body = strip_attachment_lines_for_summary(&body, 0);
+            // §9.7: Attachment-only messages synthesize their label locally without an LLM call!
+            if clean_body.trim().is_empty() && !att_ids.is_empty() {
+                continue;
+            }
             let eid = id.to_string();
             let red_subj = redact(&subj);
-            let red_body = redact(&truncate_input(&body, 600));
+            let red_body = redact(&truncate_input(&clean_body, 600));
             let src = format!("mail|{from}|{to}|{kind}|{red_subj}|{red_body}");
             let h = content_hash(&src);
             maybe_enqueue(

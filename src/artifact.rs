@@ -1,11 +1,26 @@
 use crate::config::Workspace;
 use crate::db::log_event;
-use crate::models::{now_iso, ArtifactRecord};
+use crate::models::{now_iso, ArtifactRecord, ChatAttachmentView};
 use anyhow::{bail, Context, Result};
 use chrono::Local;
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::imageops::FilterType;
+use image::{ImageEncoder, ImageFormat, ImageReader, Limits};
 use rusqlite::{params, Connection, OptionalExtension};
-use std::io::Read;
+use std::collections::HashSet;
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+
+pub const MAX_ATTACHMENT_UPLOAD_BYTES: usize = 25 * 1024 * 1024; // 25 MiB hard streaming cap (§9.7)
+pub const MAX_CHAT_ATTACHMENTS: usize = 4;
+const MAX_IMAGE_DECODE_DIM: u32 = 16_384;
+const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_IMAGE_STORED_DIM: u32 = 4096;
+
+const ARTIFACT_SELECT_COLS: &str = "id, rel_path, kind, item_id, peer_id, description, size_bytes, created_at,
+                external_url, title, author_summary, author_bullets_json, author_tags_json,
+                category, original_name, mime, width, height, bytes, sha256";
 
 pub fn today_dir(ws: &Workspace) -> Result<PathBuf> {
     let now = Local::now();
@@ -97,6 +112,13 @@ pub fn put_artifact(
             author_summary: None,
             bullets: None,
             tags: None,
+            category: None,
+            original_name: None,
+            mime: None,
+            width: None,
+            height: None,
+            bytes: None,
+            sha256: None,
             size_bytes,
             created_at,
         },
@@ -283,21 +305,30 @@ pub fn link_artifact(
         author_summary: Some(clean_summary),
         bullets,
         tags,
+        category: None,
+        original_name: None,
+        mime: None,
+        width: None,
+        height: None,
+        bytes: None,
+        sha256: None,
         size_bytes: 0,
         created_at,
     })
 }
 
 pub fn get_artifact_by_rel_path(conn: &Connection, rel_path: &str) -> Result<Option<ArtifactRecord>> {
-    conn.query_row(
-        "SELECT id, rel_path, kind, item_id, peer_id, description, size_bytes, created_at,
-                external_url, title, author_summary, author_bullets_json, author_tags_json
-         FROM artifacts WHERE rel_path = ?1",
-        params![rel_path],
-        map_artifact,
-    )
-    .optional()
-    .map_err(Into::into)
+    let sql = format!("SELECT {ARTIFACT_SELECT_COLS} FROM artifacts WHERE rel_path = ?1");
+    conn.query_row(&sql, params![rel_path], map_artifact)
+        .optional()
+        .map_err(Into::into)
+}
+
+pub fn get_artifact_by_id(conn: &Connection, id: i64) -> Result<Option<ArtifactRecord>> {
+    let sql = format!("SELECT {ARTIFACT_SELECT_COLS} FROM artifacts WHERE id = ?1");
+    conn.query_row(&sql, params![id], map_artifact)
+        .optional()
+        .map_err(Into::into)
 }
 
 pub fn list_artifacts(
@@ -307,20 +338,18 @@ pub fn list_artifacts(
 ) -> Result<Vec<ArtifactRecord>> {
     let mut out = Vec::new();
     if let Some(iid) = item_id {
-        let mut stmt = conn.prepare(
-            "SELECT id, rel_path, kind, item_id, peer_id, description, size_bytes, created_at,
-                    external_url, title, author_summary, author_bullets_json, author_tags_json
-             FROM artifacts WHERE item_id = ?1 ORDER BY id DESC LIMIT ?2",
-        )?;
+        let sql = format!(
+            "SELECT {ARTIFACT_SELECT_COLS} FROM artifacts WHERE item_id = ?1 ORDER BY id DESC LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         for row in stmt.query_map(params![iid, limit], map_artifact)? {
             out.push(row?);
         }
     } else {
-        let mut stmt = conn.prepare(
-            "SELECT id, rel_path, kind, item_id, peer_id, description, size_bytes, created_at,
-                    external_url, title, author_summary, author_bullets_json, author_tags_json
-             FROM artifacts ORDER BY id DESC LIMIT ?1",
-        )?;
+        let sql = format!(
+            "SELECT {ARTIFACT_SELECT_COLS} FROM artifacts ORDER BY id DESC LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         for row in stmt.query_map(params![limit], map_artifact)? {
             out.push(row?);
         }
@@ -335,6 +364,13 @@ fn map_artifact(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactRecord> {
     let author_summary: Option<String> = r.get(10)?;
     let bullets_raw: Option<String> = r.get(11)?;
     let tags_raw: Option<String> = r.get(12)?;
+    let category: Option<String> = r.get(13)?;
+    let original_name: Option<String> = r.get(14)?;
+    let mime: Option<String> = r.get(15)?;
+    let width: Option<u32> = r.get::<_, Option<i64>>(16)?.and_then(|v| u32::try_from(v).ok());
+    let height: Option<u32> = r.get::<_, Option<i64>>(17)?.and_then(|v| u32::try_from(v).ok());
+    let bytes: Option<u64> = r.get::<_, Option<i64>>(18)?.and_then(|v| u64::try_from(v).ok());
+    let sha256: Option<String> = r.get(19)?;
     let bullets: Option<Vec<String>> = bullets_raw
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
@@ -359,6 +395,13 @@ fn map_artifact(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactRecord> {
         author_summary,
         bullets,
         tags,
+        category,
+        original_name,
+        mime,
+        width,
+        height,
+        bytes,
+        sha256,
         size_bytes: r.get(6)?,
         created_at: r.get(7)?,
     })
@@ -375,4 +418,960 @@ fn sanitize_filename(name: &str) -> Result<String> {
         bail!("invalid artifact filename '{}'", name);
     }
     Ok(trimmed.to_string())
+}
+
+// ============================================================================
+// §9.7 Operator Chat Screenshot & Safe File Attachments (`chat.attachments`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct UploadError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl UploadError {
+    pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn to_json_string(&self) -> String {
+        serde_json::json!({
+            "error": self.message,
+            "code": self.code,
+        })
+        .to_string()
+    }
+}
+
+const ALLOWED_TEXT_EXTS: &[&str] = &[
+    "txt", "md", "log", "json", "jsonl", "csv", "tsv", "yaml", "yml", "toml", "diff", "patch",
+    "py", "rs", "sh", "js", "ts", "jsx", "tsx", "html", "htm", "css", "xml", "sql", "c", "h",
+    "cpp", "cu", "cuh", "proto", "ini", "cfg", "conf",
+];
+
+fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Sanitize an optional client-supplied `X-Filename` header: strips directory components,
+/// control characters, NULs, quotes, semicolons, backslashes, and leading dots; clamps to <= 128 chars.
+pub fn sanitize_upload_filename(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode_utf8(raw);
+    let base = decoded
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && c != '\0'
+                && c != '"'
+                && c != '\''
+                && c != ';'
+                && c != '/'
+                && c != '\\'
+        })
+        .collect::<String>()
+        .trim()
+        .trim_start_matches('.')
+        .trim()
+        .chars()
+        .take(128)
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Strictly ASCII-safe filename for `Content-Disposition: attachment; filename="..."`.
+pub fn ascii_safe_disposition_filename(name: &str, fallback_ext: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('.')
+        .chars()
+        .take(96)
+        .collect();
+    if cleaned.is_empty() {
+        format!("attachment.{fallback_ext}")
+    } else {
+        cleaned
+    }
+}
+
+fn extract_lower_extension(filename: &str) -> Option<String> {
+    let low = filename.to_ascii_lowercase();
+    if low.ends_with(".tar.gz") && low.len() > ".tar.gz".len() {
+        return Some("tar.gz".to_string());
+    }
+    let (stem, ext) = low.rsplit_once('.')?;
+    if stem.is_empty() || ext.is_empty() {
+        return None;
+    }
+    Some(ext.to_string())
+}
+
+fn atomic_write_bytes(dest: &Path, data: &[u8]) -> Result<()> {
+    if dest.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("failed creating temp upload {}", tmp.display()))?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, dest).with_context(|| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("failed moving {} -> {}", tmp.display(), dest.display())
+    })?;
+    Ok(())
+}
+
+fn encode_sanitized_image(
+    img: &image::DynamicImage,
+    prefer_png: bool,
+) -> std::result::Result<(Vec<u8>, &'static str, &'static str), UploadError> {
+    let w = img.width();
+    let h = img.height();
+    let mut out = Vec::new();
+    if prefer_png || img.color().has_alpha() {
+        let enc = PngEncoder::new(&mut out);
+        if img.color().has_alpha() {
+            let rgba = img.to_rgba8();
+            enc.write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
+                .map_err(|e| {
+                    UploadError::new(400, "invalid_image", format!("failed encoding PNG: {e}"))
+                })?;
+        } else {
+            let rgb = img.to_rgb8();
+            enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
+                .map_err(|e| {
+                    UploadError::new(400, "invalid_image", format!("failed encoding PNG: {e}"))
+                })?;
+        }
+        Ok((out, "image/png", "png"))
+    } else {
+        let rgb = img.to_rgb8();
+        let mut enc = JpegEncoder::new_with_quality(&mut out, 88);
+        enc.encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .map_err(|e| {
+                UploadError::new(400, "invalid_image", format!("failed encoding JPEG: {e}"))
+            })?;
+        Ok((out, "image/jpeg", "jpg"))
+    }
+}
+
+fn strict_image_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DECODE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DECODE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+    limits
+}
+
+/// Validate, sanitize (re-encoding images to strip 100% metadata and downscale >4096px),
+/// content-address, store atomically under `work/data/YYYY/MM/DD/operator-uploads/`, and index
+/// an operator chat attachment in SQLite (`§9.7`).
+pub fn upload_operator_attachment(
+    ws: &Workspace,
+    conn: &Connection,
+    raw_bytes: &[u8],
+    content_type_hdr: &str,
+    filename_hdr: Option<&str>,
+) -> std::result::Result<ChatAttachmentView, UploadError> {
+    if raw_bytes.is_empty() {
+        return Err(UploadError::new(400, "empty_body", "upload body is empty"));
+    }
+    if raw_bytes.len() > MAX_ATTACHMENT_UPLOAD_BYTES {
+        return Err(UploadError::new(
+            413,
+            "payload_too_large",
+            "attachment exceeds 25 MiB limit",
+        ));
+    }
+
+    let ct_base = content_type_hdr
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let clean_name = sanitize_upload_filename(filename_hdr);
+    let ext_opt = clean_name.as_deref().and_then(extract_lower_extension);
+    let ct_generic = ct_base.is_empty() || ct_base == "application/octet-stream";
+
+    // Explicitly block SVG and raw HEIC/HEIF regardless of extension/MIME combination.
+    if ct_base == "image/svg+xml"
+        || ct_base == "image/heic"
+        || ct_base == "image/heif"
+        || matches!(ext_opt.as_deref(), Some("svg" | "heic" | "heif"))
+    {
+        return Err(UploadError::new(
+            415,
+            "unsupported_media_type",
+            format!(
+                "unsupported media type '{}'",
+                if ct_base.is_empty() {
+                    ext_opt.as_deref().unwrap_or("unknown")
+                } else {
+                    ct_base.as_str()
+                }
+            ),
+        ));
+    }
+
+    enum UploadPlan {
+        Image(ImageFormat, bool), // (format, prefer_png)
+        Text(String),             // safe_ext
+        Pdf,
+        ArchiveZip,
+        ArchiveGzip(String),      // "tar.gz" or "gz"
+    }
+
+    let plan = match ct_base.as_str() {
+        "image/png" => UploadPlan::Image(ImageFormat::Png, true),
+        "image/jpeg" => UploadPlan::Image(ImageFormat::Jpeg, false),
+        "image/webp" => UploadPlan::Image(ImageFormat::WebP, false),
+        "image/gif" => UploadPlan::Image(ImageFormat::Gif, true),
+        "application/pdf" => UploadPlan::Pdf,
+        "application/zip" | "application/x-zip-compressed" => UploadPlan::ArchiveZip,
+        "application/gzip" | "application/x-gzip" => {
+            let safe_ext = match ext_opt.as_deref() {
+                Some("tar.gz" | "tgz") => "tar.gz".to_string(),
+                _ => "gz".to_string(),
+            };
+            UploadPlan::ArchiveGzip(safe_ext)
+        }
+        _ if ct_base.starts_with("text/")
+            || matches!(
+                ct_base.as_str(),
+                "application/json"
+                    | "application/toml"
+                    | "application/yaml"
+                    | "application/x-yaml"
+                    | "application/xml"
+                    | "application/javascript"
+                    | "application/x-javascript"
+                    | "application/x-sh"
+            ) =>
+        {
+            // Never allow disallowed extensions (e.g. .exe, .dll) even when paired with text/plain!
+            if let Some(ref ext) = ext_opt {
+                if !ALLOWED_TEXT_EXTS.contains(&ext.as_str()) {
+                    return Err(UploadError::new(
+                        415,
+                        "unsupported_media_type",
+                        format!("disallowed file extension '.{ext}'"),
+                    ));
+                }
+                UploadPlan::Text(ext.clone())
+            } else {
+                let default_ext = match ct_base.as_str() {
+                    "application/json" => "json",
+                    "application/toml" => "toml",
+                    "application/yaml" | "application/x-yaml" => "yaml",
+                    "text/markdown" => "md",
+                    "text/csv" => "csv",
+                    _ => "txt",
+                };
+                UploadPlan::Text(default_ext.to_string())
+            }
+        }
+        _ if ct_generic => match ext_opt.as_deref() {
+            Some("png") => UploadPlan::Image(ImageFormat::Png, true),
+            Some("jpg" | "jpeg") => UploadPlan::Image(ImageFormat::Jpeg, false),
+            Some("webp") => UploadPlan::Image(ImageFormat::WebP, false),
+            Some("gif") => UploadPlan::Image(ImageFormat::Gif, true),
+            Some("pdf") => UploadPlan::Pdf,
+            Some("zip") => UploadPlan::ArchiveZip,
+            Some("tar.gz" | "tgz") => UploadPlan::ArchiveGzip("tar.gz".to_string()),
+            Some("gz") => UploadPlan::ArchiveGzip("gz".to_string()),
+            Some(ext) if ALLOWED_TEXT_EXTS.contains(&ext) => UploadPlan::Text(ext.to_string()),
+            _ => {
+                return Err(UploadError::new(
+                    415,
+                    "unsupported_media_type",
+                    "unsupported media type or file extension",
+                ));
+            }
+        },
+        _ => {
+            return Err(UploadError::new(
+                415,
+                "unsupported_media_type",
+                format!("unsupported Content-Type '{ct_base}'"),
+            ));
+        }
+    };
+
+    let (category, kind, stored_bytes, served_mime, safe_ext, width, height): (
+        &'static str,
+        &'static str,
+        Vec<u8>,
+        &'static str,
+        String,
+        Option<u32>,
+        Option<u32>,
+    ) = match plan {
+        UploadPlan::Image(fmt, prefer_png) => {
+            let mut reader = ImageReader::with_format(Cursor::new(raw_bytes), fmt);
+            reader.limits(strict_image_limits());
+            let mut img = reader.decode().map_err(|e| {
+                UploadError::new(400, "invalid_image", format!("failed decoding image: {e}"))
+            })?;
+            if img.width() == 0 || img.height() == 0 {
+                return Err(UploadError::new(
+                    400,
+                    "invalid_image",
+                    "image dimensions must be non-zero",
+                ));
+            }
+            if img.width() > MAX_IMAGE_STORED_DIM || img.height() > MAX_IMAGE_STORED_DIM {
+                img = img.resize(MAX_IMAGE_STORED_DIM, MAX_IMAGE_STORED_DIM, FilterType::Triangle);
+            }
+            let (encoded, mime, ext) = encode_sanitized_image(&img, prefer_png)?;
+            (
+                "image",
+                "image",
+                encoded,
+                mime,
+                ext.to_string(),
+                Some(img.width()),
+                Some(img.height()),
+            )
+        }
+        UploadPlan::Text(ext) => {
+            if raw_bytes.contains(&0) {
+                return Err(UploadError::new(
+                    400,
+                    "invalid_file",
+                    "text attachment contains NUL bytes (binary content rejected)",
+                ));
+            }
+            if std::str::from_utf8(raw_bytes).is_err() {
+                return Err(UploadError::new(
+                    400,
+                    "invalid_file",
+                    "text attachment is not valid UTF-8",
+                ));
+            }
+            (
+                "text",
+                "file",
+                raw_bytes.to_vec(),
+                "text/plain; charset=utf-8",
+                ext,
+                None,
+                None,
+            )
+        }
+        UploadPlan::Pdf => {
+            if !raw_bytes.starts_with(b"%PDF-") {
+                return Err(UploadError::new(
+                    400,
+                    "invalid_file",
+                    "PDF attachment missing %PDF- header",
+                ));
+            }
+            (
+                "pdf",
+                "file",
+                raw_bytes.to_vec(),
+                "application/pdf",
+                "pdf".to_string(),
+                None,
+                None,
+            )
+        }
+        UploadPlan::ArchiveZip => {
+            if !(raw_bytes.starts_with(b"PK\x03\x04") || raw_bytes.starts_with(b"PK\x05\x06")) {
+                return Err(UploadError::new(
+                    400,
+                    "invalid_file",
+                    "ZIP attachment missing valid PK magic header",
+                ));
+            }
+            (
+                "archive",
+                "file",
+                raw_bytes.to_vec(),
+                "application/octet-stream",
+                "zip".to_string(),
+                None,
+                None,
+            )
+        }
+        UploadPlan::ArchiveGzip(ext) => {
+            if !(raw_bytes.len() >= 2 && raw_bytes[0] == 0x1f && raw_bytes[1] == 0x8b) {
+                return Err(UploadError::new(
+                    400,
+                    "invalid_file",
+                    "gzip attachment missing valid 0x1f 0x8b magic header",
+                ));
+            }
+            (
+                "archive",
+                "file",
+                raw_bytes.to_vec(),
+                "application/octet-stream",
+                ext,
+                None,
+                None,
+            )
+        }
+    };
+
+    let sha256 = crate::auth::sha256_hex(&stored_bytes);
+    let display_name = clean_name.unwrap_or_else(|| format!("{}.{safe_ext}", &sha256[..12]));
+    let stored_len = stored_bytes.len() as u64;
+
+    let upload_dir = today_dir(ws)
+        .map_err(|e| UploadError::new(500, "storage_error", e.to_string()))?
+        .join("operator-uploads");
+    std::fs::create_dir_all(&upload_dir)
+        .map_err(|e| UploadError::new(500, "storage_error", e.to_string()))?;
+    let full_path = upload_dir.join(format!("{sha256}.{safe_ext}"));
+    atomic_write_bytes(&full_path, &stored_bytes)
+        .map_err(|e| UploadError::new(500, "storage_error", e.to_string()))?;
+
+    let rel_path = full_path
+        .strip_prefix(&ws.work_dir)
+        .unwrap_or(&full_path)
+        .display()
+        .to_string();
+    let desc = if let (Some(w), Some(h)) = (width, height) {
+        format!("Operator screenshot ({w}x{h}, {served_mime}): {display_name}")
+    } else {
+        format!("Operator file ({category}, {served_mime}): {display_name}")
+    };
+    let created_at = now_iso();
+
+    conn.execute(
+        "INSERT INTO artifacts (
+            rel_path, kind, item_id, peer_id, description, size_bytes, created_at,
+            category, original_name, mime, width, height, bytes, sha256
+         ) VALUES (?1, ?2, NULL, 'operator', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+         ON CONFLICT(rel_path) DO UPDATE SET
+            kind = excluded.kind,
+            description = excluded.description,
+            size_bytes = excluded.size_bytes,
+            category = excluded.category,
+            original_name = excluded.original_name,
+            mime = excluded.mime,
+            width = excluded.width,
+            height = excluded.height,
+            bytes = excluded.bytes,
+            sha256 = excluded.sha256",
+        params![
+            rel_path,
+            kind,
+            desc,
+            stored_len as i64,
+            created_at,
+            category,
+            display_name,
+            served_mime,
+            width.map(|v| v as i64),
+            height.map(|v| v as i64),
+            stored_len as i64,
+            sha256,
+        ],
+    )
+    .map_err(|e| UploadError::new(500, "db_error", e.to_string()))?;
+
+    let id: i64 = conn
+        .query_row(
+            "SELECT id FROM artifacts WHERE rel_path = ?1",
+            params![rel_path],
+            |r| r.get(0),
+        )
+        .map_err(|e| UploadError::new(500, "db_error", e.to_string()))?;
+
+    let _ = log_event(
+        conn,
+        "operator.attachment",
+        "operator",
+        &format!("Uploaded {category} attachment #{id} ({display_name}, {stored_len} bytes)"),
+        Some(&serde_json::json!({
+            "attachment_id": id,
+            "category": category,
+            "mime": served_mime,
+            "bytes": stored_len,
+            "width": width,
+            "height": height,
+        })),
+    );
+
+    Ok(ChatAttachmentView {
+        id,
+        category: category.to_string(),
+        name: display_name,
+        mime: served_mime.to_string(),
+        bytes: stored_len,
+        width,
+        height,
+        path: rel_path,
+        url: format!("/api/operator/attachments/{id}"),
+        thumb_url: if category == "image" {
+            Some(format!("/api/operator/attachments/{id}?w=320"))
+        } else {
+            None
+        },
+        sha256,
+    })
+}
+
+pub fn attachment_view_from_artifact(art: &ArtifactRecord) -> Option<ChatAttachmentView> {
+    let category = art.category.as_deref()?;
+    if !matches!(category, "image" | "text" | "pdf" | "archive") {
+        return None;
+    }
+    let name = art
+        .original_name
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            Path::new(&art.rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("attachment")
+                .to_string()
+        });
+    let mime = art
+        .mime
+        .clone()
+        .unwrap_or_else(|| match category {
+            "image" => "image/png".to_string(),
+            "text" => "text/plain; charset=utf-8".to_string(),
+            "pdf" => "application/pdf".to_string(),
+            _ => "application/octet-stream".to_string(),
+        });
+    let bytes = art.bytes.unwrap_or_else(|| art.size_bytes.max(0) as u64);
+    let sha256 = art.sha256.clone().unwrap_or_default();
+    Some(ChatAttachmentView {
+        id: art.id,
+        category: category.to_string(),
+        name,
+        mime,
+        bytes,
+        width: art.width,
+        height: art.height,
+        path: art.rel_path.clone(),
+        url: format!("/api/operator/attachments/{}", art.id),
+        thumb_url: if category == "image" {
+            Some(format!("/api/operator/attachments/{}?w=320", art.id))
+        } else {
+            None
+        },
+        sha256,
+    })
+}
+
+/// Fetch an uploaded operator attachment by ID (only returns rows with a valid attachment category).
+pub fn get_operator_attachment(conn: &Connection, id: i64) -> Result<Option<(ArtifactRecord, ChatAttachmentView)>> {
+    let Some(art) = get_artifact_by_id(conn, id)? else {
+        return Ok(None);
+    };
+    let Some(view) = attachment_view_from_artifact(&art) else {
+        return Ok(None);
+    };
+    Ok(Some((art, view)))
+}
+
+/// Validate a chat send's `attachments: [id, ...]` list: max 4 unique positive IDs, every ID
+/// must reference an uploaded operator attachment whose canonical file exists under `work/data/`.
+pub fn resolve_attachments_for_send(
+    ws: &Workspace,
+    conn: &Connection,
+    ids: &[i64],
+) -> std::result::Result<Vec<(ChatAttachmentView, PathBuf)>, String> {
+    if ids.len() > MAX_CHAT_ATTACHMENTS {
+        return Err(format!(
+            "too many attachments (max {MAX_CHAT_ATTACHMENTS})"
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if id <= 0 {
+            return Err(format!("invalid attachment id {id}"));
+        }
+        if !seen.insert(id) {
+            return Err(format!("duplicate attachment id {id}"));
+        }
+        let Some((art, view)) = get_operator_attachment(conn, id).map_err(|e| e.to_string())? else {
+            return Err(format!("unknown or non-attachment artifact id {id}"));
+        };
+        let Some(abs_path) = crate::summarizer::resolve_safe_artifact_path(ws, &art.rel_path) else {
+            return Err(format!("attachment #{id} file missing on disk"));
+        };
+        out.push((view, abs_path));
+    }
+    Ok(out)
+}
+
+pub fn parse_attachment_ids_json(raw: Option<&str>) -> Vec<i64> {
+    raw.and_then(|s| serde_json::from_str::<Vec<i64>>(s).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_attachments_by_ids(conn: &Connection, ids: &[i64]) -> Vec<ChatAttachmentView> {
+    let mut out = Vec::new();
+    for &id in ids {
+        if let Ok(Some((_, view))) = get_operator_attachment(conn, id) {
+            out.push(view);
+        }
+    }
+    out
+}
+
+pub fn format_human_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        let kib = (bytes + 512) / 1024;
+        format!("{} KiB", kib.max(1))
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub fn format_attachment_delivery_line(att: &ChatAttachmentView, abs_path: &Path) -> String {
+    let size_str = format_human_bytes(att.bytes);
+    let mime_base = att.mime.split(';').next().unwrap_or(&att.mime).trim();
+    if att.category == "image" {
+        if let (Some(w), Some(h)) = (att.width, att.height) {
+            return format!(
+                "Attachment: {} ({mime_base}, {w}x{h}, {size_str}, original: {})",
+                abs_path.display(),
+                att.name
+            );
+        }
+    }
+    format!(
+        "Attachment: {} ({mime_base}, {size_str}, original: {})",
+        abs_path.display(),
+        att.name
+    )
+}
+
+pub fn format_attachments_auto_subject(atts: &[ChatAttachmentView]) -> String {
+    if atts.is_empty() {
+        return "Operator message".to_string();
+    }
+    let all_images = atts.iter().all(|a| a.category == "image");
+    if all_images {
+        if atts.len() == 1 {
+            "[1 screenshot]".to_string()
+        } else {
+            format!("[{} screenshots]", atts.len())
+        }
+    } else if atts.len() == 1 {
+        format!("[1 file: {}]", atts[0].name)
+    } else {
+        format!("[{} attachments]", atts.len())
+    }
+}
+
+/// Quantize a requested thumbnail width `?w=<px>` into at most 2 buckets (`320` or `640`)
+/// to prevent arbitrary-width cache-amplification DoS (§9.7). Returns `None` for full original.
+pub fn quantize_thumb_width(raw_w: Option<u32>) -> Option<u32> {
+    match raw_w {
+        Some(1..=320) => Some(320),
+        Some(321..=640) => Some(640),
+        _ => None,
+    }
+}
+
+/// Resolve or lazily generate + atomically cache a quantized thumbnail (`320` or `640` px wide)
+/// for an uploaded image attachment. Never upscales; falls back to `orig_path` if `orig_width <= bucket`.
+pub fn get_or_build_image_thumbnail(
+    orig_path: &Path,
+    att: &ChatAttachmentView,
+    bucket_w: u32,
+) -> Result<Vec<u8>> {
+    if att.category != "image" {
+        return std::fs::read(orig_path).context("failed reading attachment");
+    }
+    if let Some(ow) = att.width {
+        if ow <= bucket_w {
+            return std::fs::read(orig_path).context("failed reading original image");
+        }
+    }
+    let ext = if att.mime == "image/jpeg" { "jpg" } else { "png" };
+    let thumb_dir = orig_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("thumbs");
+    let thumb_key = if att.sha256.is_empty() {
+        format!("id{}", att.id)
+    } else {
+        att.sha256.clone()
+    };
+    let thumb_path = thumb_dir.join(format!("{thumb_key}_w{bucket_w}.{ext}"));
+    if thumb_path.is_file() {
+        if let Ok(bytes) = std::fs::read(&thumb_path) {
+            return Ok(bytes);
+        }
+    }
+
+    let orig_bytes = std::fs::read(orig_path).context("failed reading original image")?;
+    let fmt = if att.mime == "image/jpeg" {
+        ImageFormat::Jpeg
+    } else {
+        ImageFormat::Png
+    };
+    let mut reader = ImageReader::with_format(Cursor::new(&orig_bytes), fmt);
+    reader.limits(strict_image_limits());
+    let img = reader.decode().context("failed decoding stored image for thumb")?;
+    if img.width() <= bucket_w {
+        return Ok(orig_bytes);
+    }
+    let scaled_h = (((img.height() as u64) * (bucket_w as u64) + (img.width() as u64 / 2))
+        / (img.width() as u64))
+        .max(1) as u32;
+    let thumb = img.resize(bucket_w, scaled_h, FilterType::Triangle);
+    let mut encoded = Vec::new();
+    if ext == "png" {
+        let enc = PngEncoder::new(&mut encoded);
+        if thumb.color().has_alpha() {
+            let rgba = thumb.to_rgba8();
+            enc.write_image(&rgba, thumb.width(), thumb.height(), image::ExtendedColorType::Rgba8)?;
+        } else {
+            let rgb = thumb.to_rgb8();
+            enc.write_image(&rgb, thumb.width(), thumb.height(), image::ExtendedColorType::Rgb8)?;
+        }
+    } else {
+        let rgb = thumb.to_rgb8();
+        let mut enc = JpegEncoder::new_with_quality(&mut encoded, 85);
+        enc.encode(&rgb, thumb.width(), thumb.height(), image::ExtendedColorType::Rgb8)?;
+    }
+    let _ = atomic_write_bytes(&thumb_path, &encoded);
+    Ok(encoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{ImageBuffer, Rgba};
+
+    fn make_png_with_text_chunk(w: u32, h: u32, secret_text: &str) -> Vec<u8> {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(w, h, Rgba([40, 120, 220, 255]));
+        let mut raw = Vec::new();
+        let enc = PngEncoder::new(&mut raw);
+        enc.write_image(&img, w, h, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        // Inject a PNG tEXt chunk right before the trailing IEND chunk (last 12 bytes)
+        let iend_pos = raw.len() - 12;
+        let mut data = b"Comment\0".to_vec();
+        data.extend_from_slice(secret_text.as_bytes());
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"tEXt");
+        chunk.extend_from_slice(&data);
+        // CRC32 over type + data (IEEE 802.3)
+        let mut crc: u32 = 0xffff_ffff;
+        for &b in b"tEXt".iter().chain(data.iter()) {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        chunk.extend_from_slice(&(!crc).to_be_bytes());
+        let mut out = Vec::with_capacity(raw.len() + chunk.len());
+        out.extend_from_slice(&raw[..iend_pos]);
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&raw[iend_pos..]);
+        out
+    }
+
+    fn make_jpeg_with_exif_app1(w: u32, h: u32, exif_marker: &str) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(w, h, image::Rgb([200, 80, 40]));
+        let mut raw = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut raw, 90);
+        enc.encode(&img, w, h, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        // Inject APP1 EXIF segment right after SOI (FF D8)
+        let mut payload = b"Exif\0\0".to_vec();
+        payload.extend_from_slice(exif_marker.as_bytes());
+        let seg_len = (payload.len() + 2) as u16;
+        let mut out = Vec::with_capacity(raw.len() + payload.len() + 4);
+        out.extend_from_slice(&raw[..2]);
+        out.extend_from_slice(&[0xFF, 0xE1]);
+        out.extend_from_slice(&seg_len.to_be_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&raw[2..]);
+        out
+    }
+
+    #[test]
+    fn test_sanitize_upload_filename_and_quantize_thumb() {
+        assert_eq!(
+            sanitize_upload_filename(Some("../../etc/my%20shot.png")).as_deref(),
+            Some("my shot.png")
+        );
+        assert_eq!(
+            sanitize_upload_filename(Some("C:\\Users\\tj\\.hidden\"bad;.log")).as_deref(),
+            Some("hiddenbad.log")
+        );
+        assert_eq!(sanitize_upload_filename(Some("...")), None);
+        assert_eq!(quantize_thumb_width(None), None);
+        assert_eq!(quantize_thumb_width(Some(0)), None);
+        assert_eq!(quantize_thumb_width(Some(1)), Some(320));
+        assert_eq!(quantize_thumb_width(Some(320)), Some(320));
+        assert_eq!(quantize_thumb_width(Some(321)), Some(640));
+        assert_eq!(quantize_thumb_width(Some(640)), Some(640));
+        assert_eq!(quantize_thumb_width(Some(641)), None);
+    }
+
+    #[test]
+    fn test_image_upload_strips_metadata_downscales_and_thumbs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir_all(root.join("peerswarm.state/work")).unwrap();
+        let cfg = "[project]\nname = \"test\"\nmaster = \"agy\"\n";
+        let ws = Workspace {
+            repo_root: root.clone(),
+            config_path: root.join("peerswarm.toml"),
+            config: toml::from_str(cfg).unwrap(),
+            host_role: crate::config::HostRole::Coordinator,
+            canonical_host_name: None,
+            coordinator_host: None,
+            state_dir: root.join("peerswarm.state"),
+            work_dir: root.join("peerswarm.state/work"),
+            db_path: root.join("peerswarm.state/work/peerswarm.db"),
+            caches_dir: root.join("peerswarm.state/caches"),
+            data_dir: root.join("peerswarm.state/work/data"),
+            peers_dir: root.join("peerswarm.state/peers"),
+            sessions_path: root.join("peerswarm.state/work/sessions.json"),
+            swarm_log_path: root.join("peerswarm.state/work/swarm.log"),
+        };
+        let conn = crate::db::open_db(&ws.db_path).unwrap();
+
+        // 1. PNG with tEXt metadata -> stripped on re-encode
+        let png_marker = "GPS_SECRET_PNG_TEXT_MARKER_991";
+        let png_bytes = make_png_with_text_chunk(1000, 500, png_marker);
+        assert!(png_bytes.windows(png_marker.len()).any(|w| w == png_marker.as_bytes()));
+        let att_png = upload_operator_attachment(
+            &ws,
+            &conn,
+            &png_bytes,
+            "image/png; charset=binary",
+            Some("shot.png"),
+        )
+        .unwrap();
+        assert_eq!(att_png.category, "image");
+        assert_eq!(att_png.mime, "image/png");
+        assert_eq!(att_png.width, Some(1000));
+        assert_eq!(att_png.height, Some(500));
+        let stored_png_path = ws.work_dir.join(&att_png.path);
+        let stored_png = std::fs::read(&stored_png_path).unwrap();
+        assert!(
+            !stored_png.windows(png_marker.len()).any(|w| w == png_marker.as_bytes()),
+            "PNG tEXt metadata must be stripped!"
+        );
+
+        // Quantized 320px thumbnail -> valid 320x160 PNG
+        let thumb_bytes = get_or_build_image_thumbnail(&stored_png_path, &att_png, 320).unwrap();
+        let thumb_img = image::load_from_memory(&thumb_bytes).unwrap();
+        assert_eq!(thumb_img.width(), 320);
+        assert_eq!(thumb_img.height(), 160);
+
+        // 2. JPEG with EXIF APP1 -> stripped on re-encode
+        let exif_marker = "EXIF_GPS_SECRET_COORDS_7788";
+        let jpg_bytes = make_jpeg_with_exif_app1(320, 240, exif_marker);
+        assert!(jpg_bytes.windows(exif_marker.len()).any(|w| w == exif_marker.as_bytes()));
+        let att_jpg = upload_operator_attachment(
+            &ws,
+            &conn,
+            &jpg_bytes,
+            "image/jpeg",
+            Some("photo.jpg"),
+        )
+        .unwrap();
+        assert_eq!(att_jpg.mime, "image/jpeg");
+        let stored_jpg = std::fs::read(ws.work_dir.join(&att_jpg.path)).unwrap();
+        assert!(
+            !stored_jpg.windows(exif_marker.len()).any(|w| w == exif_marker.as_bytes()),
+            "JPEG EXIF APP1 metadata must be stripped!"
+        );
+
+        // 3. WebP (opaque) -> re-encoded to JPEG; GIF -> re-encoded to PNG
+        let webp_img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            64,
+            48,
+            image::Rgb([10, 200, 30]),
+        ));
+        let mut webp_buf = Vec::new();
+        webp_img
+            .write_to(&mut Cursor::new(&mut webp_buf), ImageFormat::WebP)
+            .unwrap();
+        let att_webp = upload_operator_attachment(&ws, &conn, &webp_buf, "image/webp", None).unwrap();
+        assert_eq!(att_webp.mime, "image/jpeg");
+        assert_eq!(att_webp.width, Some(64));
+
+        let mut gif_buf = Vec::new();
+        webp_img
+            .write_to(&mut Cursor::new(&mut gif_buf), ImageFormat::Gif)
+            .unwrap();
+        let att_gif = upload_operator_attachment(&ws, &conn, &gif_buf, "image/gif", Some("anim.gif")).unwrap();
+        assert_eq!(att_gif.mime, "image/png");
+        assert_eq!(att_gif.width, Some(64));
+
+        // 4. Oversized dimension (5000x100) -> proportionally downscaled to 4096x82
+        let big_png = make_png_with_text_chunk(5000, 100, "strip-me");
+        let att_big = upload_operator_attachment(&ws, &conn, &big_png, "image/png", Some("wide.png")).unwrap();
+        assert_eq!(att_big.width, Some(4096));
+        assert_eq!(att_big.height, Some(82));
+    }
 }

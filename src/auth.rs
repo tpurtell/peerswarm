@@ -317,6 +317,8 @@ struct AuthRuntimeState {
     login_cid_hmac_key: Option<[u8; 32]>,
     /// Bounded per-client rate-limit buckets (`Review #43 I1`: locked buckets are NEVER evicted).
     client_rates: HashMap<String, ClientRateBucket>,
+    /// Bounded per-operator-session/token upload rate-limit buckets (10 uploads/min, §9.7).
+    upload_rates: HashMap<String, VecDeque<Instant>>,
     denied_event_last: HashMap<String, Instant>,
     /// Monotonic counter of queued security push notifications (for diagnostics & deterministic tests).
     security_push_queued: u64,
@@ -367,6 +369,51 @@ impl AuthRuntimeState {
 
 pub fn security_push_queued_count(ws: &Workspace) -> u64 {
     with_runtime_state(ws, |st| st.security_push_queued)
+}
+
+/// Enforce the §9.7 operator attachment upload rate limit (10 uploads/min per operator session/token key).
+/// Prunes expired timestamps & empty buckets and never evicts active buckets.
+pub fn check_upload_rate_limit(ws: &Workspace, rate_key: &str) -> std::result::Result<(), AuthError> {
+    const UPLOAD_WINDOW_SECS: u64 = 60;
+    const UPLOAD_MAX_PER_MIN: usize = 10;
+
+    let key = if rate_key.trim().is_empty() {
+        "unknown"
+    } else {
+        rate_key.trim()
+    };
+    with_runtime_state(ws, |st| {
+        let now = Instant::now();
+        let win = Duration::from_secs(UPLOAD_WINDOW_SECS);
+        if st.upload_rates.len() >= 128 {
+            st.upload_rates.retain(|_, q| {
+                while q.front().map(|&t| now.duration_since(t) >= win).unwrap_or(false) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+        }
+        if !st.upload_rates.contains_key(key) && st.upload_rates.len() >= MAX_RATE_BUCKETS {
+            return Err(AuthError::service_unavailable(
+                5,
+                "Too many concurrent upload sessions; try again shortly.",
+            ));
+        }
+        let q = st.upload_rates.entry(key.to_string()).or_default();
+        while q.front().map(|&t| now.duration_since(t) >= win).unwrap_or(false) {
+            q.pop_front();
+        }
+        if q.len() >= UPLOAD_MAX_PER_MIN {
+            let oldest = q.front().copied().unwrap_or(now);
+            let wait = win.saturating_sub(now.duration_since(oldest));
+            return Err(AuthError::rate_limited(
+                wait.as_secs().max(1),
+                "Too many attachment uploads; wait a moment (max 10/min).",
+            ));
+        }
+        q.push_back(now);
+        Ok(())
+    })
 }
 
 fn runtime_states() -> &'static Mutex<HashMap<PathBuf, AuthRuntimeState>> {

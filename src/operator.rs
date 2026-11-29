@@ -986,6 +986,8 @@ pub struct OperatorChatMessage {
     pub ask_id: Option<i64>,
     pub artifact_path: Option<String>,
     pub reply_to: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::models::ChatAttachmentView>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1018,7 +1020,12 @@ pub struct OperatorChatOverview {
 }
 
 fn preview_text(body: &str, subject: &str, max_chars: usize) -> String {
-    let raw = if body.trim().is_empty() { subject } else { body };
+    let stripped = crate::summarizer::strip_attachment_lines_for_summary(body, 0);
+    let raw = if stripped.trim().is_empty() {
+        subject
+    } else {
+        stripped.as_str()
+    };
     let clean: String = raw
         .replace('\r', " ")
         .replace('\n', " ")
@@ -1058,14 +1065,14 @@ pub fn load_chat_history(
             .unwrap_or((0, None))
     };
 
-    let mut raw_rows: Vec<crate::models::MailMessage> = Vec::new();
+    let mut raw_rows: Vec<(crate::models::MailMessage, Option<String>)> = Vec::new();
     if peer == "all" {
         // Broadcasts sent by operator (thread_id = 'op-all' or sent to multiple peers in one thread)
         let before_clause = if before.is_some() { "AND m.id < ?1" } else { "" };
         let sql = format!(
             "SELECT m.id, m.thread_id, m.from_peer, m.to_peer, m.kind, m.priority, m.subject, m.body,
                     m.item_id, m.tier_hint, m.artifact_path, m.created_at, m.read_at, m.acked_at,
-                    m.delivered_at, m.reply_to, m.client_id
+                    m.delivered_at, m.reply_to, m.client_id, m.attachments_json
              FROM messages m
              WHERE m.id IN (
                SELECT MIN(id) FROM messages
@@ -1089,25 +1096,30 @@ pub fn load_chat_history(
             } else {
                 r.get(3)?
             };
-            Ok(crate::models::MailMessage {
-                id: r.get(0)?,
-                thread_id: r.get(1)?,
-                from_peer: from,
-                to_peer: to,
-                kind: r.get(4)?,
-                priority: r.get(5)?,
-                subject: r.get(6)?,
-                body: r.get(7)?,
-                item_id: r.get(8)?,
-                tier_hint: r.get(9)?,
-                artifact_path: r.get(10)?,
-                created_at: r.get(11)?,
-                read_at: r.get(12)?,
-                acked_at: r.get(13)?,
-                delivered_at: r.get(14)?,
-                reply_to: r.get(15)?,
-                client_id: r.get(16)?,
-            })
+            let att_json: Option<String> = r.get(17)?;
+            Ok((
+                crate::models::MailMessage {
+                    id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    from_peer: from,
+                    to_peer: to,
+                    kind: r.get(4)?,
+                    priority: r.get(5)?,
+                    subject: r.get(6)?,
+                    body: r.get(7)?,
+                    item_id: r.get(8)?,
+                    tier_hint: r.get(9)?,
+                    artifact_path: r.get(10)?,
+                    created_at: r.get(11)?,
+                    read_at: r.get(12)?,
+                    acked_at: r.get(13)?,
+                    delivered_at: r.get(14)?,
+                    reply_to: r.get(15)?,
+                    client_id: r.get(16)?,
+                    attachments: Vec::new(),
+                },
+                att_json,
+            ))
         };
         if let Some(b) = before {
             for r in stmt.query_map(params![b, fetch_lim], map_fn)? {
@@ -1122,7 +1134,7 @@ pub fn load_chat_history(
         let sql = if before.is_some() {
             "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
                     item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
-                    delivered_at, reply_to, client_id
+                    delivered_at, reply_to, client_id, attachments_json
              FROM messages
              WHERE ((from_peer = 'operator' AND to_peer = ?1)
                  OR (from_peer = ?1 AND to_peer = 'operator'))
@@ -1132,7 +1144,7 @@ pub fn load_chat_history(
         } else {
             "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
                     item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
-                    delivered_at, reply_to, client_id
+                    delivered_at, reply_to, client_id, attachments_json
              FROM messages
              WHERE ((from_peer = 'operator' AND to_peer = ?1)
                  OR (from_peer = ?1 AND to_peer = 'operator'))
@@ -1141,25 +1153,30 @@ pub fn load_chat_history(
         };
         let mut stmt = conn.prepare(sql)?;
         let map_fn = |r: &rusqlite::Row<'_>| {
-            Ok(crate::models::MailMessage {
-                id: r.get(0)?,
-                thread_id: r.get(1)?,
-                from_peer: r.get(2)?,
-                to_peer: r.get(3)?,
-                kind: r.get(4)?,
-                priority: r.get(5)?,
-                subject: r.get(6)?,
-                body: r.get(7)?,
-                item_id: r.get(8)?,
-                tier_hint: r.get(9)?,
-                artifact_path: r.get(10)?,
-                created_at: r.get(11)?,
-                read_at: r.get(12)?,
-                acked_at: r.get(13)?,
-                delivered_at: r.get(14)?,
-                reply_to: r.get(15)?,
-                client_id: r.get(16)?,
-            })
+            let att_json: Option<String> = r.get(17)?;
+            Ok((
+                crate::models::MailMessage {
+                    id: r.get(0)?,
+                    thread_id: r.get(1)?,
+                    from_peer: r.get(2)?,
+                    to_peer: r.get(3)?,
+                    kind: r.get(4)?,
+                    priority: r.get(5)?,
+                    subject: r.get(6)?,
+                    body: r.get(7)?,
+                    item_id: r.get(8)?,
+                    tier_hint: r.get(9)?,
+                    artifact_path: r.get(10)?,
+                    created_at: r.get(11)?,
+                    read_at: r.get(12)?,
+                    acked_at: r.get(13)?,
+                    delivered_at: r.get(14)?,
+                    reply_to: r.get(15)?,
+                    client_id: r.get(16)?,
+                    attachments: Vec::new(),
+                },
+                att_json,
+            ))
         };
         if let Some(b) = before {
             for r in stmt.query_map(params![peer, b, fetch_lim], map_fn)? {
@@ -1179,7 +1196,7 @@ pub fn load_chat_history(
 
     let messages: Vec<OperatorChatMessage> = raw_rows
         .into_iter()
-        .map(|m| {
+        .map(|(m, att_json)| {
             let effective_read_at = if m.to_peer == "operator" {
                 if m.id <= read_up_to {
                     read_at_mark.clone()
@@ -1188,6 +1205,12 @@ pub fn load_chat_history(
                 }
             } else {
                 m.read_at.or(m.acked_at)
+            };
+            let att_ids = crate::artifact::parse_attachment_ids_json(att_json.as_deref());
+            let attachments = if att_ids.is_empty() {
+                Vec::new()
+            } else {
+                crate::artifact::load_attachments_by_ids(conn, &att_ids)
             };
             OperatorChatMessage {
                 id: m.id,
@@ -1204,6 +1227,7 @@ pub fn load_chat_history(
                 ask_id: None,
                 artifact_path: m.artifact_path,
                 reply_to: m.reply_to,
+                attachments,
             }
         })
         .collect();

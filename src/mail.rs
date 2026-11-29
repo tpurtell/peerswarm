@@ -38,7 +38,7 @@ pub struct SendMailResult {
 }
 
 pub fn send_mail(ws: &Workspace, conn: &Connection, input: SendMailInput<'_>) -> Result<SendMailResult> {
-    send_mail_ext(ws, conn, input, None, None)
+    send_mail_with_attachments(ws, conn, input, None, None, &[])
 }
 
 pub fn send_mail_ext(
@@ -47,6 +47,17 @@ pub fn send_mail_ext(
     input: SendMailInput<'_>,
     reply_to: Option<i64>,
     client_id: Option<&str>,
+) -> Result<SendMailResult> {
+    send_mail_with_attachments(ws, conn, input, reply_to, client_id, &[])
+}
+
+pub fn send_mail_with_attachments(
+    ws: &Workspace,
+    conn: &Connection,
+    input: SendMailInput<'_>,
+    reply_to: Option<i64>,
+    client_id: Option<&str>,
+    attachment_ids: &[i64],
 ) -> Result<SendMailResult> {
     if !VALID_MAIL_KINDS.contains(&input.kind) {
         bail!(
@@ -149,11 +160,18 @@ pub fn send_mail_ext(
             None
         };
 
+        let attachments_json: Option<String> = if attachment_ids.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(attachment_ids)?)
+        };
+
         conn.execute(
             "INSERT INTO messages (
                 thread_id, from_peer, to_peer, kind, priority, subject, body,
-                item_id, tier_hint, artifact_path, created_at, delivered_at, reply_to, client_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                item_id, tier_hint, artifact_path, created_at, delivered_at, reply_to, client_id,
+                attachments_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 thread_id,
                 input.from_peer,
@@ -168,7 +186,8 @@ pub fn send_mail_ext(
                 now,
                 initial_delivered_at,
                 reply_to,
-                clean_client_id
+                clean_client_id,
+                attachments_json
             ],
         )?;
         let id = conn.last_insert_rowid();
@@ -270,17 +289,28 @@ pub fn send_mail_ext(
     })
 }
 
+fn hydrate_message_attachments(conn: &Connection, msg: &mut MailMessage, raw_json: Option<&str>) {
+    let ids = crate::artifact::parse_attachment_ids_json(raw_json);
+    if !ids.is_empty() {
+        msg.attachments = crate::artifact::load_attachments_by_ids(conn, &ids);
+    }
+}
+
 pub fn get_message(conn: &Connection, id: i64) -> Result<MailMessage> {
-    conn.query_row(
-        "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
-                item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
-                delivered_at, reply_to, client_id
-         FROM messages WHERE id = ?1",
-        params![id],
-        map_message,
-    )
-    .optional()?
-    .ok_or_else(|| anyhow::anyhow!("message #{id} not found"))
+    let pair = conn
+        .query_row(
+            "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
+                    item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
+                    delivered_at, reply_to, client_id, attachments_json
+             FROM messages WHERE id = ?1",
+            params![id],
+            map_message_with_att_json,
+        )
+        .optional()?
+        .ok_or_else(|| anyhow::anyhow!("message #{id} not found"))?;
+    let (mut msg, att_json) = pair;
+    hydrate_message_attachments(conn, &mut msg, att_json.as_deref());
+    Ok(msg)
 }
 
 pub fn inbox(
@@ -292,7 +322,7 @@ pub fn inbox(
     let sql = if unread_only {
         "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
                 item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
-                delivered_at, reply_to, client_id
+                delivered_at, reply_to, client_id, attachments_json
          FROM messages WHERE to_peer = ?1 AND acked_at IS NULL
          ORDER BY
            CASE WHEN kind = 'chat' AND from_peer = 'operator' THEN -1
@@ -305,14 +335,19 @@ pub fn inbox(
     } else {
         "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
                 item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
-                delivered_at, reply_to, client_id
+                delivered_at, reply_to, client_id, attachments_json
          FROM messages WHERE to_peer = ?1
          ORDER BY id DESC LIMIT ?2"
     };
     let mut stmt = conn.prepare(sql)?;
-    let mut out = Vec::new();
-    for r in stmt.query_map(params![peer, limit], map_message)? {
-        out.push(r?);
+    let mut pairs = Vec::new();
+    for r in stmt.query_map(params![peer, limit], map_message_with_att_json)? {
+        pairs.push(r?);
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for (mut m, att_json) in pairs {
+        hydrate_message_attachments(conn, &mut m, att_json.as_deref());
+        out.push(m);
     }
     Ok(out)
 }
@@ -368,12 +403,17 @@ pub fn list_thread(conn: &Connection, thread_id: &str) -> Result<Vec<MailMessage
     let mut stmt = conn.prepare(
         "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
                 item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
-                delivered_at, reply_to, client_id
+                delivered_at, reply_to, client_id, attachments_json
          FROM messages WHERE thread_id = ?1 ORDER BY id ASC",
     )?;
-    let mut out = Vec::new();
-    for r in stmt.query_map(params![thread_id], map_message)? {
-        out.push(r?);
+    let mut pairs = Vec::new();
+    for r in stmt.query_map(params![thread_id], map_message_with_att_json)? {
+        pairs.push(r?);
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for (mut m, att_json) in pairs {
+        hydrate_message_attachments(conn, &mut m, att_json.as_deref());
+        out.push(m);
     }
     Ok(out)
 }
@@ -402,15 +442,20 @@ pub fn list_all_mail(
     let sql = format!(
         "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
                 item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
-                delivered_at, reply_to, client_id
+                delivered_at, reply_to, client_id, attachments_json
          FROM messages {where_sql} ORDER BY id DESC LIMIT ?{}",
         values.len() + 1
     );
     values.push(rusqlite::types::Value::Integer(limit));
     let mut stmt = conn.prepare(&sql)?;
-    let mut out = Vec::new();
-    for r in stmt.query_map(rusqlite::params_from_iter(values.iter()), map_message)? {
-        out.push(r?);
+    let mut pairs = Vec::new();
+    for r in stmt.query_map(rusqlite::params_from_iter(values.iter()), map_message_with_att_json)? {
+        pairs.push(r?);
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for (mut m, att_json) in pairs {
+        hydrate_message_attachments(conn, &mut m, att_json.as_deref());
+        out.push(m);
     }
     Ok(out)
 }
@@ -556,8 +601,8 @@ pub fn wait_for_events(
     }
 }
 
-fn map_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessage> {
-    Ok(MailMessage {
+fn map_message_with_att_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<(MailMessage, Option<String>)> {
+    let msg = MailMessage {
         id: r.get(0)?,
         thread_id: r.get(1)?,
         from_peer: r.get(2)?,
@@ -575,5 +620,8 @@ fn map_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<MailMessage> {
         delivered_at: r.get(14)?,
         reply_to: r.get(15)?,
         client_id: r.get(16)?,
-    })
+        attachments: Vec::new(),
+    };
+    let att_json: Option<String> = r.get(17)?;
+    Ok((msg, att_json))
 }

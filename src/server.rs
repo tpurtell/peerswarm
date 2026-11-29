@@ -414,6 +414,11 @@ fn handle_connection(
     }
     // Parse request headers
     let mut content_length: usize = 0;
+    let mut content_length_opt: Option<usize> = None;
+    let mut content_length_invalid = false;
+    let mut content_type_hdr = String::new();
+    let mut x_filename_hdr = String::new();
+    let mut transfer_encoding_hdr = String::new();
     let mut operator_token_hdr = String::new();
     let mut cookie_hdr = String::new();
     let mut host_hdr = String::new();
@@ -436,8 +441,23 @@ fn handle_connection(
             let kl = k.trim().to_ascii_lowercase();
             let vt = v.trim();
             match kl.as_str() {
-                "content-length" => {
-                    content_length = vt.parse::<usize>().unwrap_or(0);
+                "content-length" => match vt.parse::<usize>() {
+                    Ok(v) => {
+                        content_length = v;
+                        content_length_opt = Some(v);
+                    }
+                    Err(_) => {
+                        content_length_invalid = true;
+                    }
+                },
+                "content-type" => {
+                    content_type_hdr = vt.to_string();
+                }
+                "x-filename" => {
+                    x_filename_hdr = vt.to_string();
+                }
+                "transfer-encoding" => {
+                    transfer_encoding_hdr = vt.to_ascii_lowercase();
                 }
                 "x-operator-token" => {
                     operator_token_hdr = vt.to_string();
@@ -652,6 +672,8 @@ fn handle_connection(
                     | "/api/operator/reply"
                     | "/api/operator/dismiss"
                     | "/api/operator/send"
+                    | "/api/operator/chat"
+                    | "/api/operator/attachments"
                     | "/api/operator/read"
                     | "/api/push/subscribe"
                     | "/api/push/unsubscribe"
@@ -666,6 +688,72 @@ fn handle_connection(
                 br#"{"error":"read-only dashboard: only GET/HEAD allowed on this endpoint"}"#,
             );
         }
+
+        // §9.7: Streaming binary attachment upload (up to 25 MiB) — MUST authenticate & rate-limit
+        // BEFORE reading the body (and bypass the 64 KiB JSON body cap!).
+        if path == "/api/operator/attachments" {
+            if let Err(err) = caller.check_authorized_for_write(has_session_header) {
+                auth::record_denied_event_throttled(
+                    &ws,
+                    &conn,
+                    err.code,
+                    &origin_ctx.device_label,
+                    &origin_ctx.origin,
+                    origin_ctx.tailscale_login.as_deref(),
+                    origin_ctx.tailscale_name.as_deref(),
+                );
+                return write_auth_error(&mut stream, &err);
+            }
+            let rate_key = if let Some(ref sh) = caller.session_token_hash {
+                format!("sess:{sh}")
+            } else if caller.token_valid == Some(true) {
+                format!("tok:{}", auth::sha256_hex(operator_token_hdr.trim().as_bytes()))
+            } else {
+                origin_ctx.peer_rate_key()
+            };
+            if let Err(err) = auth::check_upload_rate_limit(&ws, &rate_key) {
+                return write_auth_error(&mut stream, &err);
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let raw_bytes = match read_bounded_upload_body(
+                &mut reader,
+                content_length_opt,
+                content_length_invalid,
+                &transfer_encoding_hdr,
+                artifact::MAX_ATTACHMENT_UPLOAD_BYTES,
+            ) {
+                Ok(b) => b,
+                Err(err) => return write_upload_error(&mut stream, &err),
+            };
+            let fname_opt = if x_filename_hdr.trim().is_empty() {
+                None
+            } else {
+                Some(x_filename_hdr.as_str())
+            };
+            return match artifact::upload_operator_attachment(
+                &ws,
+                &conn,
+                &raw_bytes,
+                &content_type_hdr,
+                fname_opt,
+            ) {
+                Ok(att) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_string(&att)?;
+                    write_response_with_opt_cookie(
+                        &mut stream,
+                        201,
+                        "Created",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie.as_deref(),
+                    )
+                }
+                Err(err) => write_upload_error(&mut stream, &err),
+            };
+        }
+
         if content_length > 64 * 1024 {
             return write_json_error(&mut stream, 413, "request body too large (max 64 KiB)");
         }
@@ -1032,6 +1120,18 @@ fn handle_connection(
             .map(SseStreamAuth::SessionHash)
     };
     drop(conn);
+
+    // §9.7: Authenticated operator attachment serving (inline images + quantized ?w= thumbnails,
+    // safe text/plain + Content-Disposition downloads for files; strictly gated behind /api/ auth!).
+    if let Some(id_raw) = path.strip_prefix("/api/operator/attachments/") {
+        return handle_get_operator_attachment(
+            &mut stream,
+            &ws,
+            id_raw,
+            query,
+            renew_cookie.as_deref(),
+        );
+    }
 
     // Dynamic session reader routes: /api/session/<peer>, /api/session/<peer>/event, /api/session/<peer>/stream
     if let Some(rest) = path.strip_prefix("/api/session/") {
@@ -2139,6 +2239,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "lease.holder",
         "peer.health_dismiss",
         "job.retry_chain",
+        "chat.attachments",
         "stream.slim",
     ];
     if ws.config.dashboard.parsed_public_origin().is_some() {
@@ -2502,7 +2603,7 @@ fn handle_operator_post(
                 Err(e) => write_json_error(stream, 400, &e.to_string()),
             }
         }
-        "/api/operator/send" => {
+        "/api/operator/send" | "/api/operator/chat" => {
             let client_id = v
                 .get("client_id")
                 .and_then(|x| x.as_str())
@@ -2524,16 +2625,78 @@ fn handle_operator_post(
                 .and_then(|x| x.as_str())
                 .map(str::trim)
                 .unwrap_or("");
-            if subject.is_empty() && body_txt.is_empty() {
-                return write_json_error(stream, 400, "subject or body is required");
+
+            // §9.7: Optional `attachments: [id, ...]` (max 4 uploaded operator attachments)
+            let att_ids: Vec<i64> = match v.get("attachments") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(arr)) => {
+                    let mut ids = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(id) = item.as_i64() else {
+                            return write_json_error(
+                                stream,
+                                400,
+                                "field 'attachments' must be an array of integer attachment IDs",
+                            );
+                        };
+                        ids.push(id);
+                    }
+                    ids
+                }
+                Some(_) => {
+                    return write_json_error(
+                        stream,
+                        400,
+                        "field 'attachments' must be an array of integer attachment IDs",
+                    );
+                }
+            };
+            let resolved_atts = match artifact::resolve_attachments_for_send(ws, &conn, &att_ids) {
+                Ok(v) => v,
+                Err(msg) => return write_json_error(stream, 400, &msg),
+            };
+            let att_views: Vec<crate::models::ChatAttachmentView> =
+                resolved_atts.iter().map(|(a, _)| a.clone()).collect();
+
+            if subject.is_empty() && body_txt.is_empty() && resolved_atts.is_empty() {
+                return write_json_error(
+                    stream,
+                    400,
+                    "subject, body, or attachments is required",
+                );
             }
             let effective_subject = if subject.is_empty() {
-                let first = body_txt.lines().next().unwrap_or("Operator message").trim();
-                first.chars().take(80).collect::<String>()
+                if !body_txt.is_empty() {
+                    let first = body_txt.lines().next().unwrap_or("Operator message").trim();
+                    first.chars().take(80).collect::<String>()
+                } else {
+                    artifact::format_attachments_auto_subject(&att_views)
+                }
             } else {
                 subject.to_string()
             };
-            let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("request");
+            let delivered_body = if resolved_atts.is_empty() {
+                body_txt.to_string()
+            } else {
+                let att_lines: Vec<String> = resolved_atts
+                    .iter()
+                    .map(|(att, abs_path)| artifact::format_attachment_delivery_line(att, abs_path))
+                    .collect();
+                if body_txt.is_empty() {
+                    att_lines.join("\n")
+                } else {
+                    format!("{body_txt}\n\n{}", att_lines.join("\n"))
+                }
+            };
+            let default_kind = if path == "/api/operator/chat" {
+                "chat"
+            } else {
+                "request"
+            };
+            let kind = v
+                .get("kind")
+                .and_then(|x| x.as_str())
+                .unwrap_or(default_kind);
             let priority = v.get("priority").and_then(|x| x.as_str()).unwrap_or("high");
             let item_id = v.get("item_id").and_then(|x| x.as_i64());
             let thread_id = v
@@ -2546,7 +2709,7 @@ fn handle_operator_post(
             // I7: Atomic insert-first `client_id` claim inside BEGIN IMMEDIATE with payload hash check
             if let Some(cid) = client_id {
                 let req_hash = summarizer::content_hash(&format!(
-                    "{to}|{kind}|{priority}|{subject}|{body_txt}|{thread_id:?}|{reply_to:?}"
+                    "{to}|{kind}|{priority}|{subject}|{body_txt}|{thread_id:?}|{reply_to:?}|{att_ids:?}"
                 ));
                 match operator::claim_send_dedupe(&mut conn, cid, &req_hash) {
                     Ok(operator::SendDedupeClaim::Acquired) => {}
@@ -2571,7 +2734,7 @@ fn handle_operator_post(
                 }
             }
 
-            match mail::send_mail_ext(
+            match mail::send_mail_with_attachments(
                 ws,
                 &conn,
                 mail::SendMailInput {
@@ -2580,7 +2743,7 @@ fn handle_operator_post(
                     kind,
                     priority,
                     subject: &effective_subject,
-                    body: body_txt,
+                    body: &delivered_body,
                     item_id,
                     tier_hint: None,
                     thread_id,
@@ -2589,6 +2752,7 @@ fn handle_operator_post(
                 },
                 reply_to,
                 client_id,
+                &att_ids,
             ) {
                 Ok(res) => {
                     version.fetch_add(1, Ordering::Relaxed);
@@ -3301,10 +3465,210 @@ fn status_reason(status: u16) -> &'static str {
         409 => "Conflict",
         410 => "Gone",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
+}
+
+fn write_upload_error(stream: &mut TcpStream, err: &artifact::UploadError) -> Result<()> {
+    let body = err.to_json_string();
+    let reason = status_reason(err.status);
+    let header = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        err.status,
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Stream-read a binary upload body strictly capped at `max_bytes` (supports both `Content-Length`
+/// and `Transfer-Encoding: chunked`) so oversized bodies fail fast with `413 Payload Too Large`
+/// without ever buffering more than `max_bytes` (§9.7).
+fn read_bounded_upload_body(
+    reader: &mut BufReader<TcpStream>,
+    content_length_opt: Option<usize>,
+    content_length_invalid: bool,
+    transfer_encoding: &str,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, artifact::UploadError> {
+    if content_length_invalid {
+        return Err(artifact::UploadError::new(
+            400,
+            "bad_request",
+            "invalid Content-Length header",
+        ));
+    }
+    if transfer_encoding.contains("chunked") {
+        let mut out = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).map_err(|e| {
+                artifact::UploadError::new(400, "bad_request", format!("truncated chunked body: {e}"))
+            })?;
+            if n == 0 {
+                return Err(artifact::UploadError::new(
+                    400,
+                    "bad_request",
+                    "unexpected EOF in chunked upload",
+                ));
+            }
+            let size_hex = line.split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
+                artifact::UploadError::new(400, "bad_request", "invalid chunk size header")
+            })?;
+            if chunk_len == 0 {
+                break;
+            }
+            if out.len().saturating_add(chunk_len) > max_bytes {
+                return Err(artifact::UploadError::new(
+                    413,
+                    "payload_too_large",
+                    "attachment exceeds 25 MiB limit",
+                ));
+            }
+            let mut rem = chunk_len;
+            let mut tmp = [0u8; 32 * 1024];
+            while rem > 0 {
+                let want = rem.min(tmp.len());
+                reader.read_exact(&mut tmp[..want]).map_err(|e| {
+                    artifact::UploadError::new(
+                        400,
+                        "bad_request",
+                        format!("truncated chunk payload: {e}"),
+                    )
+                })?;
+                out.extend_from_slice(&tmp[..want]);
+                rem -= want;
+            }
+            // Consume trailing CRLF after chunk data
+            line.clear();
+            let _ = reader.read_line(&mut line);
+        }
+        return Ok(out);
+    }
+
+    let Some(cl) = content_length_opt else {
+        return Err(artifact::UploadError::new(
+            400,
+            "bad_request",
+            "missing Content-Length header",
+        ));
+    };
+    if cl > max_bytes {
+        return Err(artifact::UploadError::new(
+            413,
+            "payload_too_large",
+            "attachment exceeds 25 MiB limit",
+        ));
+    }
+    let mut out = Vec::with_capacity(cl.min(64 * 1024));
+    let mut rem = cl;
+    let mut tmp = [0u8; 64 * 1024];
+    while rem > 0 {
+        let want = rem.min(tmp.len());
+        reader.read_exact(&mut tmp[..want]).map_err(|e| {
+            artifact::UploadError::new(400, "bad_request", format!("truncated upload body: {e}"))
+        })?;
+        out.extend_from_slice(&tmp[..want]);
+        rem -= want;
+    }
+    Ok(out)
+}
+
+fn handle_get_operator_attachment(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    id_raw: &str,
+    query: Option<&str>,
+    renew_cookie: Option<&str>,
+) -> Result<()> {
+    let clean_id = id_raw.trim().trim_end_matches('/');
+    if clean_id.is_empty() || clean_id.contains('/') {
+        return write_json_error(stream, 404, "attachment not found");
+    }
+    let Ok(id) = clean_id.parse::<i64>() else {
+        return write_json_error(stream, 404, "attachment not found");
+    };
+    if id <= 0 {
+        return write_json_error(stream, 404, "attachment not found");
+    }
+    let conn = db::open_workspace_db(ws)?;
+    let Some((art, view)) = artifact::get_operator_attachment(&conn, id)? else {
+        return write_json_error(stream, 404, "attachment not found");
+    };
+    let Some(abs_path) = summarizer::resolve_safe_artifact_path(ws, &art.rel_path) else {
+        return write_json_error(stream, 404, "attachment file not found");
+    };
+
+    let (bytes, content_type, disposition): (Vec<u8>, String, String) =
+        match view.category.as_str() {
+            "image" => {
+                let raw_w = parse_query_param(query, "w").and_then(|s| s.parse::<u32>().ok());
+                let bytes = match artifact::quantize_thumb_width(raw_w) {
+                    Some(bucket_w) => artifact::get_or_build_image_thumbnail(&abs_path, &view, bucket_w)
+                        .unwrap_or_else(|_| std::fs::read(&abs_path).unwrap_or_default()),
+                    None => std::fs::read(&abs_path)?,
+                };
+                let ct = if view.mime == "image/jpeg" {
+                    "image/jpeg"
+                } else {
+                    "image/png"
+                };
+                (bytes, ct.to_string(), "inline".to_string())
+            }
+            "text" => {
+                let bytes = std::fs::read(&abs_path)?;
+                let inline = parse_bool_param(query, "inline");
+                let disp = if inline {
+                    "inline".to_string()
+                } else {
+                    format!(
+                        "attachment; filename=\"{}\"",
+                        artifact::ascii_safe_disposition_filename(&view.name, "txt")
+                    )
+                };
+                // ALWAYS text/plain; charset=utf-8 — never text/html or application/javascript!
+                (bytes, "text/plain; charset=utf-8".to_string(), disp)
+            }
+            "pdf" => {
+                let bytes = std::fs::read(&abs_path)?;
+                let disp = format!(
+                    "attachment; filename=\"{}\"",
+                    artifact::ascii_safe_disposition_filename(&view.name, "pdf")
+                );
+                (bytes, "application/pdf".to_string(), disp)
+            }
+            _ => {
+                let bytes = std::fs::read(&abs_path)?;
+                let ext = std::path::Path::new(&art.rel_path)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("bin");
+                let disp = format!(
+                    "attachment; filename=\"{}\"",
+                    artifact::ascii_safe_disposition_filename(&view.name, ext)
+                );
+                (bytes, "application/octet-stream".to_string(), disp)
+            }
+        };
+
+    let cookie_line = renew_cookie
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .unwrap_or_default();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Disposition: {disposition}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private, no-store\r\nContent-Security-Policy: default-src 'none'; sandbox\r\n{cookie_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&bytes)?;
+    stream.flush()?;
+    Ok(())
 }
 
 fn write_auth_error(stream: &mut TcpStream, err: &auth::AuthError) -> Result<()> {

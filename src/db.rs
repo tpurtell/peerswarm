@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "13";
+pub const SCHEMA_VERSION: &str = "14";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -511,14 +511,23 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "messages", "delivered_at", "TEXT")?;
     ensure_column(&conn, "messages", "reply_to", "INTEGER")?;
     ensure_column(&conn, "messages", "client_id", "TEXT")?;
+    ensure_column(&conn, "messages", "attachments_json", "TEXT")?;
     ensure_column(&conn, "artifacts", "external_url", "TEXT")?;
     ensure_column(&conn, "artifacts", "title", "TEXT")?;
     ensure_column(&conn, "artifacts", "author_summary", "TEXT")?;
     ensure_column(&conn, "artifacts", "author_bullets_json", "TEXT")?;
     ensure_column(&conn, "artifacts", "author_tags_json", "TEXT")?;
+    ensure_column(&conn, "artifacts", "category", "TEXT")?;
+    ensure_column(&conn, "artifacts", "original_name", "TEXT")?;
+    ensure_column(&conn, "artifacts", "mime", "TEXT")?;
+    ensure_column(&conn, "artifacts", "width", "INTEGER")?;
+    ensure_column(&conn, "artifacts", "height", "INTEGER")?;
+    ensure_column(&conn, "artifacts", "bytes", "INTEGER")?;
+    ensure_column(&conn, "artifacts", "sha256", "TEXT")?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_jobs_retried_from ON jobs(retried_from_job_id) WHERE retried_from_job_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_artifacts_sha256 ON artifacts(sha256) WHERE sha256 IS NOT NULL;
          CREATE TABLE IF NOT EXISTS operator_sessions (
              id TEXT PRIMARY KEY,
              token_hash TEXT NOT NULL UNIQUE,

@@ -12189,3 +12189,521 @@ fn test_review77_retry_chain_cross_peer_beyond_100_window_and_duplicate_rejectio
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
+    use image::codecs::png::PngEncoder;
+    use image::{ImageBuffer, ImageEncoder, Rgba};
+    use peerswarm::{artifact, mail, push, server, summarizer};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // Pre-create a regular non-attachment markdown artifact to verify chat send rejects it (400)
+    let regular_art_id = {
+        let conn = open_workspace_db(&ws).unwrap();
+        let (art, _) = artifact::put_artifact(
+            &ws,
+            &conn,
+            "regular-note.md",
+            None,
+            Some("# regular markdown"),
+            "note",
+            None,
+            Some("claude"),
+            "regular note",
+        )
+        .unwrap();
+        art.id
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_bytes = |head: &str, body: &[u8]| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(head.as_bytes()).unwrap();
+        if !body.is_empty() {
+            s.write_all(body).unwrap();
+        }
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(buf.len());
+        let h = String::from_utf8_lossy(&buf[..split]).to_string();
+        let b = if split + 4 <= buf.len() {
+            buf[split + 4..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (h, b)
+    };
+
+    // 1. Snapshot advertises "chat.attachments"
+    let (snap0_h, snap0_b) = http_bytes(
+        &format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(snap0_h.starts_with("HTTP/1.1 200 OK"), "{snap0_h}");
+    let snap0: serde_json::Value = serde_json::from_slice(&snap0_b).unwrap();
+    let caps: Vec<&str> = snap0["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(caps.contains(&"chat.attachments"), "missing chat.attachments: {caps:?}");
+
+    // 2. Upload an 800x400 PNG screenshot -> 201 Created with exact unified shape
+    let img_buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
+        ImageBuffer::from_pixel(800, 400, Rgba([30, 140, 210, 255]));
+    let mut png_bytes = Vec::new();
+    PngEncoder::new(&mut png_bytes)
+        .write_image(&img_buf, 800, 400, image::ExtendedColorType::Rgba8)
+        .unwrap();
+
+    let (up_img_h, up_img_b) = http_bytes(
+        &format!(
+            "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Type: image/png\r\nX-Filename: ../../my%20shot.png\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            png_bytes.len()
+        ),
+        &png_bytes,
+    );
+    assert!(up_img_h.starts_with("HTTP/1.1 201 Created"), "{up_img_h}");
+    let att_img: serde_json::Value = serde_json::from_slice(&up_img_b).unwrap();
+    let img_id = att_img["id"].as_i64().unwrap();
+    assert_eq!(att_img["category"], "image");
+    assert_eq!(att_img["name"], "my shot.png");
+    assert_eq!(att_img["mime"], "image/png");
+    assert_eq!(att_img["width"], 800);
+    assert_eq!(att_img["height"], 400);
+    assert_eq!(att_img["url"], format!("/api/operator/attachments/{img_id}"));
+    assert_eq!(
+        att_img["thumb_url"],
+        format!("/api/operator/attachments/{img_id}?w=320")
+    );
+    assert_eq!(att_img["sha256"].as_str().unwrap().len(), 64);
+
+    // 3. Unauthenticated GET /api/operator/attachments/<id> & ?w=320 -> 401 Unauthorized!
+    let (unauth_h, _) = http_bytes(
+        &format!(
+            "GET /api/operator/attachments/{img_id} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            addr.port()
+        ),
+        &[],
+    );
+    assert!(unauth_h.starts_with("HTTP/1.1 401 Unauthorized"), "{unauth_h}");
+    let (unauth_th, _) = http_bytes(
+        &format!(
+            "GET /api/operator/attachments/{img_id}?w=320 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            addr.port()
+        ),
+        &[],
+    );
+    assert!(unauth_th.starts_with("HTTP/1.1 401 Unauthorized"), "{unauth_th}");
+
+    // 4. Authenticated GET original & quantized ?w=320 thumbnail -> security headers + width==320
+    let (get_img_h, get_img_b) = http_bytes(
+        &format!(
+            "GET /api/operator/attachments/{img_id} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(get_img_h.starts_with("HTTP/1.1 200 OK"), "{get_img_h}");
+    assert!(get_img_h.contains("Content-Type: image/png"));
+    assert!(get_img_h.contains("Content-Disposition: inline"));
+    assert!(get_img_h.contains("X-Content-Type-Options: nosniff"));
+    assert!(get_img_h.contains("Cache-Control: private, no-store"));
+    assert!(get_img_h.contains("Content-Security-Policy: default-src 'none'; sandbox"));
+    assert_eq!(image::load_from_memory(&get_img_b).unwrap().width(), 800);
+
+    let (get_th_h, get_th_b) = http_bytes(
+        &format!(
+            "GET /api/operator/attachments/{img_id}?w=320 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(get_th_h.starts_with("HTTP/1.1 200 OK"), "{get_th_h}");
+    assert!(get_th_h.contains("X-Content-Type-Options: nosniff"));
+    let th_decoded = image::load_from_memory(&get_th_b).unwrap();
+    assert_eq!(th_decoded.width(), 320);
+    assert_eq!(th_decoded.height(), 160);
+
+    // 5. Safe file uploads: .html (MUST serve as text/plain + attachment!), .pdf, .zip, .tar.gz
+    let html_bytes = b"<html><body><script>alert(1)</script></body></html>";
+    let (up_html_h, up_html_b) = http_bytes(
+        &format!(
+            "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Type: text/html\r\nX-Filename: page.html\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            html_bytes.len()
+        ),
+        html_bytes,
+    );
+    assert!(up_html_h.starts_with("HTTP/1.1 201 Created"), "{up_html_h}");
+    let att_html: serde_json::Value = serde_json::from_slice(&up_html_b).unwrap();
+    let html_id = att_html["id"].as_i64().unwrap();
+    assert_eq!(att_html["category"], "text");
+    assert_eq!(att_html["mime"], "text/plain; charset=utf-8");
+    assert!(att_html["width"].is_null());
+    assert!(att_html["thumb_url"].is_null());
+
+    let (get_html_h, _) = http_bytes(
+        &format!(
+            "GET /api/operator/attachments/{html_id} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(get_html_h.starts_with("HTTP/1.1 200 OK"), "{get_html_h}");
+    assert!(get_html_h.contains("Content-Type: text/plain; charset=utf-8"));
+    assert!(get_html_h.contains("Content-Disposition: attachment; filename=\"page.html\""));
+    assert!(get_html_h.contains("Content-Security-Policy: default-src 'none'; sandbox"));
+
+    let pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+    let (up_pdf_h, up_pdf_b) = http_bytes(
+        &format!(
+            "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Type: application/pdf\r\nX-Filename: spec.pdf\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            pdf_bytes.len()
+        ),
+        pdf_bytes,
+    );
+    assert!(up_pdf_h.starts_with("HTTP/1.1 201 Created"), "{up_pdf_h}");
+    let pdf_id = serde_json::from_slice::<serde_json::Value>(&up_pdf_b).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (get_pdf_h, _) = http_bytes(
+        &format!(
+            "GET /api/operator/attachments/{pdf_id} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(get_pdf_h.contains("Content-Type: application/pdf"));
+    assert!(get_pdf_h.contains("Content-Disposition: attachment; filename=\"spec.pdf\""));
+
+    let zip_bytes = b"PK\x03\x04\x14\x00\x00\x00\x00\x00dummyzip";
+    let (up_zip_h, up_zip_b) = http_bytes(
+        &format!(
+            "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Type: application/zip\r\nX-Filename: logs.zip\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            zip_bytes.len()
+        ),
+        zip_bytes,
+    );
+    assert!(up_zip_h.starts_with("HTTP/1.1 201 Created"), "{up_zip_h}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&up_zip_b).unwrap()["category"],
+        "archive"
+    );
+
+    let gz_bytes = b"\x1f\x8b\x08\x00\x00\x00\x00\x00dummygz";
+    let (up_gz_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Type: application/gzip\r\nX-Filename: bundle.tar.gz\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            gz_bytes.len()
+        ),
+        gz_bytes,
+    );
+    assert!(up_gz_h.starts_with("HTTP/1.1 201 Created"), "{up_gz_h}");
+
+    // 6. Security rejections: corrupt image (400), NUL fake .txt (400), SVG/HEIC/.exe (415), >25 MiB (413)
+    // Use a separate operator session cookie for rejection & rate-limit probes so token bucket stays fresh
+    let (sess_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+            addr.port(),
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    let sess_cookie = sess_h
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+        .unwrap()
+        .split_once(':')
+        .unwrap()
+        .1
+        .trim()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let (bad_img_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {sess_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Type: image/png\r\nContent-Length: 12\r\n\r\n",
+            addr.port(),
+            addr.port()
+        ),
+        b"not-a-png!!!",
+    );
+    assert!(bad_img_h.starts_with("HTTP/1.1 400 Bad Request"), "{bad_img_h}");
+
+    let (nul_txt_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {sess_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Type: text/plain\r\nX-Filename: fake.txt\r\nContent-Length: 6\r\n\r\n",
+            addr.port(),
+            addr.port()
+        ),
+        b"abc\x00de",
+    );
+    assert!(nul_txt_h.starts_with("HTTP/1.1 400 Bad Request"), "{nul_txt_h}");
+
+    for (ct, fname, payload) in [
+        ("image/heic", "pic.heic", b"fakeheic".as_slice()),
+        ("image/svg+xml", "xss.svg", b"<svg/>".as_slice()),
+        ("text/plain", "evil.exe", b"MZhello".as_slice()),
+    ] {
+        let (h, _) = http_bytes(
+            &format!(
+                "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {sess_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Type: {ct}\r\nX-Filename: {fname}\r\nContent-Length: {}\r\n\r\n",
+                addr.port(),
+                addr.port(),
+                payload.len()
+            ),
+            payload,
+        );
+        assert!(
+            h.starts_with("HTTP/1.1 415 Unsupported Media Type"),
+            "{ct}/{fname} must be 415: {h}"
+        );
+    }
+
+    // >25 MiB Content-Length rejected immediately with 413 Payload Too Large (no body sent!)
+    let (big_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {sess_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            artifact::MAX_ATTACHMENT_UPLOAD_BYTES + 1
+        ),
+        &[],
+    );
+    assert!(big_h.starts_with("HTTP/1.1 413 Payload Too Large"), "{big_h}");
+
+    // 7. Chat send with attachments + empty body -> delivers Attachment: <abs_path> line + hydrates snapshot!
+    let chat_empty_body = serde_json::json!({
+        "to": "claude",
+        "body": "",
+        "attachments": [img_id],
+    })
+    .to_string();
+    let (send1_h, send1_b) = http_bytes(
+        &format!(
+            "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            chat_empty_body.len()
+        ),
+        chat_empty_body.as_bytes(),
+    );
+    assert!(send1_h.starts_with("HTTP/1.1 200 OK"), "{send1_h}");
+    let send1_v: serde_json::Value = serde_json::from_slice(&send1_b).unwrap();
+    let msg1 = &send1_v["messages"][0];
+    let msg1_id = msg1["id"].as_i64().unwrap();
+    assert_eq!(msg1["subject"], "[1 screenshot]");
+    let msg1_body = msg1["body"].as_str().unwrap();
+    assert!(
+        msg1_body.starts_with("Attachment: /")
+            && msg1_body.contains("operator-uploads/")
+            && msg1_body.contains("image/png, 800x400")
+            && msg1_body.contains("original: my shot.png"),
+        "unexpected delivered body: {msg1_body}"
+    );
+    assert_eq!(msg1["attachments"][0]["id"], img_id);
+    assert_eq!(msg1["attachments"][0]["name"], "my shot.png");
+
+    // Coordinator mail inbox receives the exact Attachment: line + attachments[]
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        let inbox_msgs = mail::inbox(&conn, "claude", true, 10).unwrap();
+        let m = inbox_msgs.iter().find(|m| m.id == msg1_id).unwrap();
+        assert!(m.body.contains("Attachment: /"));
+        assert_eq!(m.attachments.len(), 1);
+        assert_eq!(m.attachments[0].id, img_id);
+    }
+
+    // Chat send with text + file attachment via /api/operator/send
+    let chat_text_body = serde_json::json!({
+        "to": "claude",
+        "kind": "chat",
+        "body": "See attached HTML capture",
+        "attachments": [html_id],
+    })
+    .to_string();
+    let (send2_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/send HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            chat_text_body.len()
+        ),
+        chat_text_body.as_bytes(),
+    );
+    assert!(send2_h.starts_with("HTTP/1.1 200 OK"), "{send2_h}");
+
+    // Reject >4 attachments, duplicates, unknown ID, and non-attachment artifact ID (400)
+    for bad_atts in [
+        serde_json::json!([img_id, html_id, pdf_id, img_id, html_id]),
+        serde_json::json!([img_id, img_id]),
+        serde_json::json!([999999]),
+        serde_json::json!([regular_art_id]),
+    ] {
+        let p = serde_json::json!({ "to": "claude", "body": "x", "attachments": bad_atts }).to_string();
+        let (bh, _) = http_bytes(
+            &format!(
+                "POST /api/operator/send HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+                addr.port(),
+                addr.port(),
+                keys.operator_token,
+                p.len()
+            ),
+            p.as_bytes(),
+        );
+        assert!(bh.starts_with("HTTP/1.1 400 Bad Request"), "bad {bad_atts}: {bh}");
+    }
+
+    // Snapshot & GET /api/operator/chat include hydrated attachments[]
+    let (_, snap_b) = http_bytes(
+        &format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    let snap_v: serde_json::Value = serde_json::from_slice(&snap_b).unwrap();
+    let snap_m1 = snap_v["mail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(msg1_id))
+        .unwrap();
+    assert_eq!(snap_m1["attachments"][0]["id"], img_id);
+    assert_eq!(
+        snap_m1["attachments"][0]["thumb_url"],
+        format!("/api/operator/attachments/{img_id}?w=320")
+    );
+
+    let (_, chat_b) = http_bytes(
+        &format!(
+            "GET /api/operator/chat?peer=claude HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    let chat_v: serde_json::Value = serde_json::from_slice(&chat_b).unwrap();
+    let chat_m1 = chat_v["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(msg1_id))
+        .unwrap();
+    assert_eq!(chat_m1["attachments"][0]["id"], img_id);
+
+    // 8. DeepSeek / summarizer exclusion: NEVER send operator-uploads paths or image bytes,
+    //    attachment-only messages produce ZERO LLM jobs, and GET /api/summary returns local summary!
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        let existing = summarizer::load_summary_map(&conn).unwrap();
+        let pending = summarizer::collect_all_pending_jobs(&ws, &conn, &existing, false).unwrap();
+        for job in &pending {
+            assert!(
+                !job.user_prompt.contains("operator-uploads/")
+                    && !job.user_prompt.contains("Attachment:"),
+                "summarizer prompt leaked upload path: {}",
+                job.user_prompt
+            );
+            assert!(
+                !(job.entity_type == "mail" && job.entity_id == msg1_id.to_string()),
+                "attachment-only message must NOT enqueue a DeepSeek LLM job"
+            );
+        }
+        let img_rel = att_img["path"].as_str().unwrap();
+        match summarizer::lookup_or_request_summary(&ws, &conn, "artifact", img_rel).unwrap() {
+            summarizer::SummaryLookupOutcome::Ready(s) => {
+                assert_eq!(s.model, "local");
+                assert_eq!(s.source.as_deref(), Some("local"));
+            }
+            other => panic!("expected immediate local summary for uploaded image, got {other:?}"),
+        }
+        let req_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM summary_requests", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(req_cnt, 0, "upload artifact summary must never enqueue summary_requests");
+    }
+
+    // 9. Upload rate limit: >10 uploads/min on the same session cookie -> 429 Too Many Requests + Retry-After
+    // (sess_cookie already used 6 hits in step 6 -> 4 more succeed/fail, 11th hits 429!)
+    let mut got_429 = false;
+    for _ in 0..8 {
+        let (h, b) = http_bytes(
+            &format!(
+                "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nCookie: {sess_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Type: text/plain\r\nX-Filename: rl.txt\r\nContent-Length: 2\r\n\r\n",
+                addr.port(),
+                addr.port()
+            ),
+            b"ok",
+        );
+        if h.starts_with("HTTP/1.1 429 Too Many Requests") {
+            assert!(h.contains("Retry-After:"));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&b).unwrap()["code"],
+                "rate_limited"
+            );
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "expected 429 after 10 uploads/min on same session");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
