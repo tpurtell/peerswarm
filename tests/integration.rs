@@ -1217,6 +1217,7 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
             notify_master: false,
             sync: false,
             sync_slug: None,
+            retried_from_job_id: None,
             command: vec!["bash".into(), "-lc".into(), "echo HELLO_DURABLE_JOB".into()],
         },
     )
@@ -1245,6 +1246,7 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
             notify_master: true,
             sync: false,
             sync_slug: None,
+            retried_from_job_id: None,
             command: vec!["bash".into(), "-lc".into(), "echo BOOM_FAIL >&2; exit 7".into()],
         },
     )
@@ -2730,6 +2732,7 @@ fn test_remote_durable_job_exclusive_validation_fails_closed() {
             notify_master: false,
             sync: false,
             sync_slug: None,
+            retried_from_job_id: None,
             command: vec!["true".into()],
         },
     )
@@ -2755,6 +2758,7 @@ fn test_remote_durable_job_exclusive_validation_fails_closed() {
             notify_master: false,
             sync: false,
             sync_slug: None,
+            retried_from_job_id: None,
             command: vec!["true".into()],
         },
     )
@@ -11560,4 +11564,334 @@ fn test_review56_remote_holder_validation_and_dismissal_clear_on_recovery() {
         rec_after.status_dismissed_status.as_deref(),
         rec_after.status_dismissed_hash.as_deref(),
     ));
+}
+
+#[test]
+fn test_job_retry_chain_explicit_link_inference_and_snapshot_api() {
+    use peerswarm::{jobs, push, server};
+    use rusqlite::params;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // 1. Validate --retries rejects unknown predecessor job ID
+    let bad_retry = jobs::run_job(
+        &ws,
+        &conn,
+        jobs::RunJobArgs {
+            name: "bad-retry".into(),
+            peer_id: Some("claude".into()),
+            host: None,
+            item_id: None,
+            workdir: Some(root.clone()),
+            locks: vec![],
+            exclusive: false,
+            max_run: None,
+            brief_path: None,
+            notify_master: false,
+            sync: false,
+            sync_slug: None,
+            retried_from_job_id: Some(99999),
+            command: vec!["true".into()],
+        },
+    )
+    .unwrap_err();
+    assert!(
+        bad_retry.to_string().contains("not found"),
+        "unexpected error: {bad_retry:#}"
+    );
+
+    // 2. Real durable job fails, then explicit --retries launches retry job & succeeds
+    let j_fail = jobs::run_job(
+        &ws,
+        &conn,
+        jobs::RunJobArgs {
+            name: "explicit-orig".into(),
+            peer_id: Some("claude".into()),
+            host: None,
+            item_id: None,
+            workdir: Some(root.clone()),
+            locks: vec![],
+            exclusive: false,
+            max_run: None,
+            brief_path: None,
+            notify_master: false,
+            sync: false,
+            sync_slug: None,
+            retried_from_job_id: None,
+            command: vec!["bash".into(), "-lc".into(), "exit 1".into()],
+        },
+    )
+    .unwrap();
+    let (j_fail_done, _) = jobs::wait_job(&ws, &conn, &j_fail.id.to_string(), 15).unwrap();
+    assert_eq!(j_fail_done.status, "failed");
+
+    let j_exp_retry = jobs::run_job(
+        &ws,
+        &conn,
+        jobs::RunJobArgs {
+            name: "completely-different-retry-name".into(),
+            peer_id: Some("claude".into()),
+            host: None,
+            item_id: None,
+            workdir: Some(root.clone()),
+            locks: vec![],
+            exclusive: false,
+            max_run: None,
+            brief_path: None,
+            notify_master: false,
+            sync: false,
+            sync_slug: None,
+            retried_from_job_id: Some(j_fail.id),
+            command: vec!["bash".into(), "-lc".into(), "echo RETRIED_OK".into()],
+        },
+    )
+    .unwrap();
+    let (j_exp_done, _) = jobs::wait_job(&ws, &conn, &j_exp_retry.id.to_string(), 15).unwrap();
+    assert_eq!(j_exp_done.status, "succeeded");
+    assert_eq!(j_exp_done.retried_from_job_id, Some(j_fail.id));
+
+    // 3. Seed multi-hop inferred chain + explicit `link_retry_job` + negative cases
+    let insert_job = |name: &str,
+                      peer: &str,
+                      workdir: &str,
+                      status: &str,
+                      started_at: &str,
+                      finished_at: Option<&str>|
+     -> i64 {
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, command, workdir, log_path, exit_file, status, started_at, finished_at)
+             VALUES (?1, ?2, 'local', ?3, 'echo test', ?4, '/tmp/j.log', '/tmp/j.exit', ?5, ?6, ?7)",
+            params![
+                name,
+                format!("u-{name}-{started_at}"),
+                peer,
+                workdir,
+                status,
+                started_at,
+                finished_at
+            ],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+
+    // Multi-hop inferred chain: k3-sm120-row-curves -> -r2 (failed) -> -r2 (succeeded)
+    let j_inf1 = insert_job(
+        "k3-sm120-row-curves",
+        "claude",
+        "/wt/k3",
+        "failed",
+        "2026-11-30T01:00:00Z",
+        Some("2026-11-30T01:05:00Z"),
+    );
+    let j_inf2 = insert_job(
+        "k3-sm120-row-curves-r2",
+        "claude",
+        "/wt/k3",
+        "failed",
+        "2026-11-30T01:10:00Z",
+        Some("2026-11-30T01:15:00Z"),
+    );
+    let j_inf3 = insert_job(
+        "k3-sm120-row-curves-r2",
+        "claude",
+        "/wt/k3",
+        "succeeded",
+        "2026-11-30T01:20:00Z",
+        Some("2026-11-30T01:25:00Z"),
+    );
+
+    // Explicit `peerswarm job link` between differently named jobs + rejection checks
+    let j_man_a = insert_job(
+        "manual-a",
+        "codex",
+        "/wt/man",
+        "stopped",
+        "2026-11-30T02:00:00Z",
+        Some("2026-11-30T02:02:00Z"),
+    );
+    let j_man_b = insert_job(
+        "manual-b-fix",
+        "codex",
+        "/wt/man",
+        "failed",
+        "2026-11-30T02:05:00Z",
+        Some("2026-11-30T02:08:00Z"),
+    );
+    // Reject self-link, backwards link, and missing job
+    assert!(jobs::link_retry_job(&conn, j_man_a, j_man_a).is_err());
+    assert!(jobs::link_retry_job(&conn, j_man_b, j_man_a).is_err());
+    assert!(jobs::link_retry_job(&conn, j_man_a, 888888).is_err());
+    // Valid explicit forward link succeeds
+    jobs::link_retry_job(&conn, j_man_a, j_man_b).unwrap();
+
+    // Negative non-link cases: distinct steps, different host suffix, different workdir, overlap
+    let j_step1 = insert_job(
+        "suite-p2-step1",
+        "claude",
+        "/wt/suite",
+        "failed",
+        "2026-11-30T03:00:00Z",
+        Some("2026-11-30T03:05:00Z"),
+    );
+    let _j_step2 = insert_job(
+        "suite-p2-step2",
+        "claude",
+        "/wt/suite",
+        "succeeded",
+        "2026-11-30T03:06:00Z",
+        Some("2026-11-30T03:10:00Z"),
+    );
+    let j_overlap_a = insert_job(
+        "overlap-work",
+        "claude",
+        "/wt/ov",
+        "failed",
+        "2026-11-30T03:00:00Z",
+        Some("2026-11-30T03:10:00Z"),
+    );
+    let _j_overlap_b = insert_job(
+        "overlap-work",
+        "claude",
+        "/wt/ov",
+        "succeeded",
+        "2026-11-30T03:05:00Z",
+        Some("2026-11-30T03:12:00Z"),
+    );
+    drop(conn);
+
+    // 4. Verify live HTTP /api/snapshot & /api/job?id= expose "job.retry_chain" + all 6 fields
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_raw = |raw: &str| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(buf.len());
+        let h = String::from_utf8_lossy(&buf[..split]).to_string();
+        let b = if split + 4 <= buf.len() {
+            buf[split + 4..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (h, b)
+    };
+
+    let (snap_h, snap_b) = http_raw(&format!(
+        "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    assert!(snap_h.starts_with("HTTP/1.1 200 OK"), "{snap_h}");
+    let snap_v: serde_json::Value = serde_json::from_slice(&snap_b).unwrap();
+    let caps: Vec<&str> = snap_v["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        caps.contains(&"job.retry_chain"),
+        "missing job.retry_chain capability: {caps:?}"
+    );
+
+    let jobs_arr = snap_v["jobs"].as_array().unwrap();
+    let find_job = |id: i64| -> &serde_json::Value {
+        jobs_arr
+            .iter()
+            .find(|j| j["id"].as_i64() == Some(id))
+            .unwrap_or_else(|| panic!("missing job #{id} in snapshot"))
+    };
+
+    // Explicit --retries link
+    let jf = find_job(j_fail.id);
+    assert_eq!(jf["status"], "failed");
+    assert_eq!(jf["effective_state"], "retried");
+    assert_eq!(jf["superseded_by_job_id"], j_exp_retry.id);
+    assert_eq!(jf["latest_job_id"], j_exp_retry.id);
+    assert_eq!(jf["latest_job_status"], "succeeded");
+    assert_eq!(jf["retry_link_source"], "explicit");
+
+    // 3-hop inferred chain (#j_inf1 -> #j_inf2 -> #j_inf3)
+    let ji1 = find_job(j_inf1);
+    assert_eq!(ji1["status"], "failed");
+    assert_eq!(ji1["effective_state"], "retried");
+    assert_eq!(ji1["superseded_by_job_id"], j_inf2);
+    assert_eq!(ji1["latest_job_id"], j_inf3);
+    assert_eq!(ji1["latest_job_status"], "succeeded");
+    assert_eq!(ji1["retry_link_source"], "inferred");
+
+    let ji2 = find_job(j_inf2);
+    assert_eq!(ji2["retried_from_job_id"], j_inf1);
+    assert_eq!(ji2["superseded_by_job_id"], j_inf3);
+    assert_eq!(ji2["latest_job_id"], j_inf3);
+    assert_eq!(ji2["effective_state"], "retried");
+
+    let ji3 = find_job(j_inf3);
+    assert_eq!(ji3["retried_from_job_id"], j_inf2);
+    assert!(ji3["superseded_by_job_id"].is_null());
+    assert_eq!(ji3["effective_state"], "succeeded");
+
+    // Explicit link to a FAILED retry: predecessor is "retried", terminal failure stays "failed"!
+    let jma = find_job(j_man_a);
+    assert_eq!(jma["status"], "stopped");
+    assert_eq!(jma["effective_state"], "retried");
+    assert_eq!(jma["superseded_by_job_id"], j_man_b);
+    assert_eq!(jma["latest_job_id"], j_man_b);
+    assert_eq!(jma["latest_job_status"], "failed");
+    assert_eq!(jma["retry_link_source"], "explicit");
+    let jmb = find_job(j_man_b);
+    assert_eq!(jmb["status"], "failed");
+    assert_eq!(jmb["effective_state"], "failed");
+    assert!(jmb["superseded_by_job_id"].is_null());
+    assert_eq!(jmb["retried_from_job_id"], j_man_a);
+
+    // Negative cases stayed unlinked & failed
+    for neg_id in [j_step1, j_overlap_a] {
+        let jn = find_job(neg_id);
+        assert_eq!(jn["effective_state"], "failed");
+        assert!(jn["superseded_by_job_id"].is_null());
+        assert!(jn["retry_link_source"].is_null());
+    }
+
+    // Single-job endpoint GET /api/job?id= also returns enriched retry chain
+    let (single_h, single_b) = http_raw(&format!(
+        "GET /api/job?id={j_inf1} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+        addr.port(),
+        keys.operator_token
+    ));
+    assert!(single_h.starts_with("HTTP/1.1 200 OK"), "{single_h}");
+    let single_v: serde_json::Value = serde_json::from_slice(&single_b).unwrap();
+    assert_eq!(single_v["effective_state"], "retried");
+    assert_eq!(single_v["superseded_by_job_id"], j_inf2);
+    assert_eq!(single_v["latest_job_id"], j_inf3);
+    assert_eq!(single_v["latest_job_status"], "succeeded");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
 }

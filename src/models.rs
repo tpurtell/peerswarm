@@ -89,6 +89,24 @@ pub struct JobRecord {
     pub launcher_pid_start_ticks: Option<i64>,
     #[serde(default)]
     pub remote_units_dir: Option<String>,
+    /// §9.6 (`job.retry_chain`): direct predecessor job ID (explicitly recorded or inferred).
+    #[serde(default)]
+    pub retried_from_job_id: Option<i64>,
+    /// §9.6 (`job.retry_chain`): direct successor retry job ID (explicit or inferred).
+    #[serde(default)]
+    pub superseded_by_job_id: Option<i64>,
+    /// §9.6 (`job.retry_chain`): terminal head of the retry chain when superseded.
+    #[serde(default)]
+    pub latest_job_id: Option<i64>,
+    /// §9.6 (`job.retry_chain`): status of `latest_job_id`.
+    #[serde(default)]
+    pub latest_job_status: Option<String>,
+    /// §9.6 (`job.retry_chain`): `"explicit"` or `"inferred"` when superseded; `None` otherwise.
+    #[serde(default)]
+    pub retry_link_source: Option<String>,
+    /// §9.6 (`job.retry_chain`): `"retried"` when `status` is failed/stopped and superseded; else `status`.
+    #[serde(default)]
+    pub effective_state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -24,7 +24,7 @@ const JOB_SELECT_COLS: &str = "id, name, unit_name, host, peer_id, item_id, work
                 brief_path, log_path, exit_file, status, exit_code, pid, pid_start_ticks, notify_master,
                 started_at, finished_at, last_checked_at, exec_mode, ticket_seq, remote_phase,
                 cancel_requested, terminate_requested, launcher_pid, launcher_pid_start_ticks,
-                remote_units_dir";
+                remote_units_dir, retried_from_job_id";
 
 const EXIT_REMOTE_CLAIM_FENCED: i32 = 85;
 static REMOTE_RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -92,6 +92,7 @@ pub struct RunJobArgs {
     pub notify_master: bool,
     pub sync: bool,
     pub sync_slug: Option<String>,
+    pub retried_from_job_id: Option<i64>,
     pub command: Vec<String>,
 }
 
@@ -339,6 +340,18 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
     if slug.is_empty() {
         bail!("job --name must contain alphanumeric characters");
     }
+    if let Some(prev_id) = args.retried_from_job_id {
+        if prev_id <= 0 {
+            bail!("--retries job id must be positive");
+        }
+        let exists: bool = conn
+            .query_row("SELECT 1 FROM jobs WHERE id = ?1", params![prev_id], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            bail!("--retries job #{prev_id} not found");
+        }
+    }
     let host = args
         .host
         .as_deref()
@@ -482,8 +495,8 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             (name, unit_name, host, peer_id, item_id, workdir, locks_json, command,
              brief_path, log_path, exit_file, status, notify_master, started_at, last_checked_at,
              exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested,
-             launcher_pid, launcher_pid_start_ticks, remote_units_dir)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15, NULL, ?16, 0, 0, ?17, ?18, NULL)",
+             launcher_pid, launcher_pid_start_ticks, remote_units_dir, retried_from_job_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15, NULL, ?16, 0, 0, ?17, ?18, NULL, ?19)",
         params![
             slug,
             unit_name,
@@ -503,6 +516,7 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             initial_remote_phase,
             launcher_pid,
             launcher_ticks,
+            args.retried_from_job_id,
         ],
     )?;
     let job_id = conn.last_insert_rowid();
@@ -4182,6 +4196,7 @@ fn query_local_systemd_state(unit_name: &str, deadline: Option<Instant>) -> Loca
 }
 
 fn map_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
+    let status: String = r.get(12)?;
     Ok(JobRecord {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -4195,7 +4210,8 @@ fn map_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         brief_path: r.get(9)?,
         log_path: r.get(10)?,
         exit_file: r.get(11)?,
-        status: r.get(12)?,
+        effective_state: status.clone(),
+        status,
         exit_code: r.get(13)?,
         pid: r.get(14)?,
         pid_start_ticks: r.get(15)?,
@@ -4211,6 +4227,11 @@ fn map_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         launcher_pid: r.get(25)?,
         launcher_pid_start_ticks: r.get(26)?,
         remote_units_dir: r.get(27)?,
+        retried_from_job_id: r.get(28)?,
+        superseded_by_job_id: None,
+        latest_job_id: None,
+        latest_job_status: None,
+        retry_link_source: None,
     })
 }
 
@@ -5099,4 +5120,663 @@ fn sync_git_to_remote(
         remote_state_dir: probe.resolved_state_dir,
         remote_units_dir: probe.remote_units_dir,
     })
+}
+
+// ============================================================================
+// §9.6 Job Retry Chains (`job.retry_chain`)
+// ============================================================================
+
+/// Explicitly link an earlier failed/stopped job (`failed_id`) to its newer retry job (`retry_id`)
+/// by setting `jobs.retried_from_job_id = failed_id WHERE id = retry_id` (§9.6).
+/// Rejects missing jobs, non-positive IDs, self-links, backwards links (`retry_id <= failed_id`),
+/// and cycles.
+pub fn link_retry_job(conn: &Connection, failed_id: i64, retry_id: i64) -> Result<()> {
+    if failed_id <= 0 || retry_id <= 0 {
+        bail!("job IDs must be positive integers");
+    }
+    if failed_id == retry_id {
+        bail!("cannot link job #{failed_id} to itself");
+    }
+    if retry_id <= failed_id {
+        bail!("retry job #{retry_id} must have a strictly higher ID than failed job #{failed_id}");
+    }
+    let tx = ImmediateTx::begin(conn)?;
+    let failed_exists: bool = conn
+        .query_row("SELECT 1 FROM jobs WHERE id = ?1", params![failed_id], |_| {
+            Ok(true)
+        })
+        .optional()?
+        .unwrap_or(false);
+    if !failed_exists {
+        bail!("failed job #{failed_id} not found");
+    }
+    let retry_exists: bool = conn
+        .query_row("SELECT 1 FROM jobs WHERE id = ?1", params![retry_id], |_| {
+            Ok(true)
+        })
+        .optional()?
+        .unwrap_or(false);
+    if !retry_exists {
+        bail!("retry job #{retry_id} not found");
+    }
+
+    // Defensive cycle check: walk explicit ancestors from `failed_id` to guarantee zero cycles.
+    let mut visited = HashSet::new();
+    visited.insert(retry_id);
+    let mut cur = Some(failed_id);
+    let mut hops = 0usize;
+    while let Some(cid) = cur {
+        if !visited.insert(cid) {
+            bail!("retry link #{failed_id} -> #{retry_id} would introduce a cycle");
+        }
+        hops += 1;
+        if hops > 128 {
+            bail!("retry ancestor chain exceeded maximum depth while checking for cycles");
+        }
+        cur = conn
+            .query_row(
+                "SELECT retried_from_job_id FROM jobs WHERE id = ?1",
+                params![cid],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten();
+    }
+
+    conn.execute(
+        "UPDATE jobs SET retried_from_job_id = ?1 WHERE id = ?2",
+        params![failed_id, retry_id],
+    )?;
+    let _ = log_event(
+        conn,
+        "job.retry_linked",
+        "operator",
+        &format!("Linked job #{failed_id} -> retry job #{retry_id}"),
+        Some(&serde_json::json!({
+            "failed_job_id": failed_id,
+            "retry_job_id": retry_id,
+        })),
+    );
+    tx.commit()?;
+    Ok(())
+}
+
+fn is_explicit_retry_suffix(seg: &str) -> bool {
+    // ONLY explicit retry markers: r\d+, retry\d*, try\d*, attempt\d*.
+    // NEVER strip step\d+, full\d+, v\d+, bare \d+, or host/arch/role tokens (mail #612).
+    if let Some(rest) = seg.strip_prefix('r') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    for pfx in ["retry", "try", "attempt"] {
+        if let Some(rest) = seg.strip_prefix(pfx) {
+            if rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Normalize a job name for strict retry-chain inference (§9.6):
+/// lowercases and strips ONLY trailing explicit retry markers (`-r\d+`, `-retry\d*`,
+/// `-try\d*`, `-attempt\d*`). Never strips `-step\d+`, `-full\d+`, bare `-\d+`, or
+/// host/arch/role suffixes (`-sm120`, `-sm121`, `-maxq`, `-kakapo`, `-gpu0`, `-base`, `-final`).
+pub fn normalize_job_retry_key(name: &str) -> String {
+    let mut cur = name.trim().to_ascii_lowercase();
+    loop {
+        let Some(pos) = cur.rfind(|c| c == '-' || c == '_') else {
+            break;
+        };
+        let prefix = &cur[..pos];
+        let suffix = &cur[pos + 1..];
+        if prefix.is_empty() || !is_explicit_retry_suffix(suffix) {
+            break;
+        }
+        cur = prefix.to_string();
+    }
+    cur
+}
+
+fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+/// Populate `retried_from_job_id`, `superseded_by_job_id`, `latest_job_id`, `latest_job_status`,
+/// `retry_link_source`, and `effective_state` across a job slice (§9.6).
+pub fn enrich_job_retry_chains(jobs: &mut [JobRecord]) {
+    const MAX_INFER_WINDOW_HOURS: i64 = 24;
+    const MAX_CHAIN_HOPS: usize = 64;
+
+    let mut id_to_idx: HashMap<i64, usize> = HashMap::with_capacity(jobs.len());
+    let mut id_to_status: HashMap<i64, String> = HashMap::with_capacity(jobs.len());
+    let mut explicit_pred: HashMap<i64, i64> = HashMap::new();
+    for (idx, j) in jobs.iter_mut().enumerate() {
+        j.superseded_by_job_id = None;
+        j.latest_job_id = None;
+        j.latest_job_status = None;
+        j.retry_link_source = None;
+        j.effective_state = j.status.clone();
+        id_to_idx.insert(j.id, idx);
+        id_to_status.insert(j.id, j.status.clone());
+        if let Some(prev_id) = j.retried_from_job_id {
+            if prev_id > 0 && prev_id < j.id {
+                explicit_pred.insert(j.id, prev_id);
+            }
+        }
+    }
+
+    let mut sorted_indices: Vec<usize> = (0..jobs.len()).collect();
+    sorted_indices.sort_by_key(|&i| jobs[i].id);
+
+    // 1. Seed direct successor map from explicit `retried_from_job_id` links (earliest successor wins).
+    let mut succ: HashMap<i64, (i64, &'static str)> = HashMap::new();
+    for &b_idx in &sorted_indices {
+        let b = &jobs[b_idx];
+        if let Some(&a_id) = explicit_pred.get(&b.id) {
+            if id_to_idx.contains_key(&a_id) {
+                succ.entry(a_id).or_insert((b.id, "explicit"));
+            }
+        }
+    }
+
+    // Precompute normalized keys and timestamps for deterministic inference.
+    let norm_keys: Vec<String> = jobs
+        .iter()
+        .map(|j| normalize_job_retry_key(&j.name))
+        .collect();
+    let started_ts: Vec<Option<DateTime<Utc>>> = jobs
+        .iter()
+        .map(|j| parse_rfc3339_utc(&j.started_at))
+        .collect();
+    let finished_or_started_ts: Vec<Option<DateTime<Utc>>> = jobs
+        .iter()
+        .enumerate()
+        .map(|(i, j)| {
+            j.finished_at
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(parse_rfc3339_utc)
+                .or(started_ts[i])
+        })
+        .collect();
+
+    // 2. Strict deterministic inference for non-explicitly-superseded failed/stopped jobs.
+    let mut inferred_pred: HashMap<i64, i64> = HashMap::new();
+    for (pos_a, &a_idx) in sorted_indices.iter().enumerate() {
+        let a = &jobs[a_idx];
+        if !matches!(a.status.as_str(), "failed" | "stopped") {
+            continue;
+        }
+        if succ.contains_key(&a.id) {
+            continue;
+        }
+        let key_a = &norm_keys[a_idx];
+        if key_a.is_empty() {
+            continue;
+        }
+        let a_ref_str = a
+            .finished_at
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(a.started_at.as_str());
+        let a_ref_ts = finished_or_started_ts[a_idx];
+        let a_wd = a.workdir.trim();
+
+        for &b_idx in &sorted_indices[pos_a + 1..] {
+            let b = &jobs[b_idx];
+            if b.id <= a.id {
+                continue;
+            }
+            if a.peer_id != b.peer_id {
+                continue;
+            }
+            if a_wd != b.workdir.trim() {
+                continue;
+            }
+            if norm_keys[b_idx] != *key_a {
+                continue;
+            }
+            if let Some(&b_exp_prev) = explicit_pred.get(&b.id) {
+                if b_exp_prev != a.id {
+                    continue;
+                }
+            }
+            let time_ok = match (a_ref_ts, started_ts[b_idx]) {
+                (Some(at), Some(bt)) => {
+                    bt >= at && (bt - at) <= chrono::Duration::hours(MAX_INFER_WINDOW_HOURS)
+                }
+                _ => b.started_at.as_str() >= a_ref_str,
+            };
+            if !time_ok {
+                continue;
+            }
+            succ.insert(a.id, (b.id, "inferred"));
+            if !explicit_pred.contains_key(&b.id) {
+                inferred_pred.entry(b.id).or_insert(a.id);
+            }
+            break;
+        }
+    }
+
+    // 3. Populate chain heads (with cycle protection) and effective_state.
+    for j in jobs.iter_mut() {
+        if j.retried_from_job_id.is_none() {
+            j.retried_from_job_id = inferred_pred.get(&j.id).copied();
+        }
+        if let Some(&(next_id, src)) = succ.get(&j.id) {
+            let mut visited = HashSet::new();
+            visited.insert(j.id);
+            let mut cur = next_id;
+            let mut hops = 0usize;
+            while hops < MAX_CHAIN_HOPS {
+                if !visited.insert(cur) {
+                    break;
+                }
+                if let Some(&(nxt, _)) = succ.get(&cur) {
+                    if !visited.contains(&nxt) {
+                        cur = nxt;
+                        hops += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            j.superseded_by_job_id = Some(next_id);
+            j.retry_link_source = Some(src.to_string());
+            j.latest_job_id = Some(cur);
+            j.latest_job_status = id_to_status.get(&cur).cloned();
+        }
+        j.effective_state = if matches!(j.status.as_str(), "failed" | "stopped")
+            && j.superseded_by_job_id.is_some()
+        {
+            "retried".to_string()
+        } else {
+            j.status.clone()
+        };
+    }
+}
+
+/// Enrich a single `JobRecord` (e.g., `GET /api/job?id=<id>`) with retry-chain metadata against
+/// the recent jobs window.
+pub fn enrich_single_job(conn: &Connection, job: &mut JobRecord) {
+    let mut window = list_jobs_raw(conn, true, None, None).unwrap_or_default();
+    if !window.iter().any(|j| j.id == job.id) {
+        window.push(job.clone());
+    }
+    enrich_job_retry_chains(&mut window);
+    if let Some(enriched) = window.into_iter().find(|j| j.id == job.id) {
+        job.retried_from_job_id = enriched.retried_from_job_id;
+        job.superseded_by_job_id = enriched.superseded_by_job_id;
+        job.latest_job_id = enriched.latest_job_id;
+        job.latest_job_status = enriched.latest_job_status;
+        job.retry_link_source = enriched.retry_link_source;
+        job.effective_state = enriched.effective_state;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_job(
+        id: i64,
+        name: &str,
+        peer: Option<&str>,
+        workdir: &str,
+        status: &str,
+        started_at: &str,
+        finished_at: Option<&str>,
+        retried_from: Option<i64>,
+    ) -> JobRecord {
+        JobRecord {
+            id,
+            name: name.to_string(),
+            unit_name: format!("unit-{id}.service"),
+            host: "local".to_string(),
+            peer_id: peer.map(str::to_string),
+            item_id: None,
+            workdir: workdir.to_string(),
+            locks_json: "[]".to_string(),
+            command: "echo ok".to_string(),
+            brief_path: None,
+            log_path: format!("/tmp/j{id}.log"),
+            exit_file: format!("/tmp/j{id}.exit"),
+            effective_state: status.to_string(),
+            status: status.to_string(),
+            exit_code: None,
+            pid: None,
+            pid_start_ticks: None,
+            notify_master: false,
+            started_at: started_at.to_string(),
+            finished_at: finished_at.map(str::to_string),
+            last_checked_at: None,
+            exec_mode: "local".to_string(),
+            ticket_seq: None,
+            remote_phase: None,
+            cancel_requested: false,
+            terminate_requested: false,
+            launcher_pid: None,
+            launcher_pid_start_ticks: None,
+            remote_units_dir: None,
+            retried_from_job_id: retried_from,
+            superseded_by_job_id: None,
+            latest_job_id: None,
+            latest_job_status: None,
+            retry_link_source: None,
+        }
+    }
+
+    #[test]
+    fn test_normalize_job_retry_key_strict_explicit_markers_only() {
+        // Positive cases: explicit trailing retry markers strip cleanly
+        assert_eq!(
+            normalize_job_retry_key("k3-sm120-row-curves-r2"),
+            "k3-sm120-row-curves"
+        );
+        assert_eq!(normalize_job_retry_key("kv-k1b-gate-r2"), "kv-k1b-gate");
+        assert_eq!(normalize_job_retry_key("foo-retry"), "foo");
+        assert_eq!(normalize_job_retry_key("foo-retry3"), "foo");
+        assert_eq!(normalize_job_retry_key("foo-try2"), "foo");
+        assert_eq!(normalize_job_retry_key("foo-attempt4"), "foo");
+        assert_eq!(normalize_job_retry_key("foo-R2-RETRY"), "foo");
+
+        // Negative cases: distinct steps, full variants, bare digits, and hardware/role tokens MUST NOT collapse!
+        assert_ne!(
+            normalize_job_retry_key("suite-p2-step1"),
+            normalize_job_retry_key("suite-p2-step2")
+        );
+        assert_ne!(
+            normalize_job_retry_key("duel1-a-r2-step1"),
+            normalize_job_retry_key("duel1-a-r2-step2")
+        );
+        assert_ne!(
+            normalize_job_retry_key("kv-gate-full2"),
+            normalize_job_retry_key("kv-gate-full3")
+        );
+        assert_ne!(
+            normalize_job_retry_key("foo-1"),
+            normalize_job_retry_key("foo-2")
+        );
+        assert_ne!(
+            normalize_job_retry_key("foo-sm120"),
+            normalize_job_retry_key("foo-sm121")
+        );
+        assert_ne!(
+            normalize_job_retry_key("foo-maxq"),
+            normalize_job_retry_key("foo-kakapo")
+        );
+        assert_ne!(
+            normalize_job_retry_key("foo-maxq"),
+            normalize_job_retry_key("foo-cassowary")
+        );
+        assert_ne!(
+            normalize_job_retry_key("foo-gpu0"),
+            normalize_job_retry_key("foo-gpu1")
+        );
+        assert_ne!(
+            normalize_job_retry_key("foo-base"),
+            normalize_job_retry_key("foo-final")
+        );
+        assert_eq!(normalize_job_retry_key("r2"), "r2");
+    }
+
+    #[test]
+    fn test_enrich_job_retry_chains_multihop_and_negative_cases() {
+        let mut jobs = vec![
+            // 3-hop chain: #389 (failed) -> #395 (failed) -> #406 (succeeded)
+            mk_job(
+                389,
+                "k3-sm120-row-curves",
+                Some("claude"),
+                "/wt/k3",
+                "failed",
+                "2026-11-30T01:00:00Z",
+                Some("2026-11-30T01:05:00Z"),
+                None,
+            ),
+            mk_job(
+                395,
+                "k3-sm120-row-curves-r2",
+                Some("claude"),
+                "/wt/k3",
+                "failed",
+                "2026-11-30T01:10:00Z",
+                Some("2026-11-30T01:15:00Z"),
+                None,
+            ),
+            mk_job(
+                406,
+                "k3-sm120-row-curves-r2",
+                Some("claude"),
+                "/wt/k3",
+                "succeeded",
+                "2026-11-30T01:20:00Z",
+                Some("2026-11-30T01:30:00Z"),
+                None,
+            ),
+            // Failed retry terminal head stays failed (never hidden!)
+            mk_job(
+                410,
+                "kv-k1b-gate-r2",
+                Some("codex"),
+                "/wt/kv",
+                "stopped",
+                "2026-11-30T02:00:00Z",
+                Some("2026-11-30T02:05:00Z"),
+                None,
+            ),
+            mk_job(
+                411,
+                "kv-k1b-gate-r2",
+                Some("codex"),
+                "/wt/kv",
+                "failed",
+                "2026-11-30T02:06:00Z",
+                Some("2026-11-30T02:10:00Z"),
+                None,
+            ),
+            // NEGATIVE 1: distinct step names MUST NOT link
+            mk_job(
+                501,
+                "suite-p2-step1",
+                Some("claude"),
+                "/wt/suite",
+                "failed",
+                "2026-11-30T03:00:00Z",
+                Some("2026-11-30T03:05:00Z"),
+                None,
+            ),
+            mk_job(
+                502,
+                "suite-p2-step2",
+                Some("claude"),
+                "/wt/suite",
+                "running",
+                "2026-11-30T03:06:00Z",
+                None,
+                None,
+            ),
+            // NEGATIVE 2: different host suffixes MUST NOT link
+            mk_job(
+                510,
+                "bench-maxq",
+                Some("claude"),
+                "/wt/bench",
+                "failed",
+                "2026-11-30T03:00:00Z",
+                Some("2026-11-30T03:05:00Z"),
+                None,
+            ),
+            mk_job(
+                511,
+                "bench-kakapo",
+                Some("claude"),
+                "/wt/bench",
+                "succeeded",
+                "2026-11-30T03:06:00Z",
+                Some("2026-11-30T03:10:00Z"),
+                None,
+            ),
+            // NEGATIVE 3: different workdir MUST NOT link
+            mk_job(
+                520,
+                "gate-check",
+                Some("claude"),
+                "/wt/branch-a",
+                "failed",
+                "2026-11-30T03:00:00Z",
+                Some("2026-11-30T03:05:00Z"),
+                None,
+            ),
+            mk_job(
+                521,
+                "gate-check",
+                Some("claude"),
+                "/wt/branch-b",
+                "succeeded",
+                "2026-11-30T03:06:00Z",
+                Some("2026-11-30T03:10:00Z"),
+                None,
+            ),
+            // NEGATIVE 4: B started BEFORE A finished (concurrent overlap) MUST NOT link
+            mk_job(
+                530,
+                "overlap-job",
+                Some("claude"),
+                "/wt/ov",
+                "failed",
+                "2026-11-30T03:00:00Z",
+                Some("2026-11-30T03:10:00Z"),
+                None,
+            ),
+            mk_job(
+                531,
+                "overlap-job",
+                Some("claude"),
+                "/wt/ov",
+                "succeeded",
+                "2026-11-30T03:05:00Z",
+                Some("2026-11-30T03:12:00Z"),
+                None,
+            ),
+            // NEGATIVE 5: different peer MUST NOT link
+            mk_job(
+                540,
+                "shared-name",
+                Some("claude"),
+                "/wt/shared",
+                "failed",
+                "2026-11-30T03:00:00Z",
+                Some("2026-11-30T03:05:00Z"),
+                None,
+            ),
+            mk_job(
+                541,
+                "shared-name",
+                Some("codex"),
+                "/wt/shared",
+                "succeeded",
+                "2026-11-30T03:06:00Z",
+                Some("2026-11-30T03:10:00Z"),
+                None,
+            ),
+            // NEGATIVE 6: succeeded job followed by newer run is NOT retried
+            mk_job(
+                550,
+                "green-job",
+                Some("claude"),
+                "/wt/green",
+                "succeeded",
+                "2026-11-30T03:00:00Z",
+                Some("2026-11-30T03:05:00Z"),
+                None,
+            ),
+            mk_job(
+                551,
+                "green-job",
+                Some("claude"),
+                "/wt/green",
+                "failed",
+                "2026-11-30T03:06:00Z",
+                Some("2026-11-30T03:10:00Z"),
+                None,
+            ),
+            // NEGATIVE 7: > 24h gap MUST NOT link
+            mk_job(
+                560,
+                "old-job",
+                Some("claude"),
+                "/wt/old",
+                "failed",
+                "2026-11-28T01:00:00Z",
+                Some("2026-11-28T01:05:00Z"),
+                None,
+            ),
+            mk_job(
+                561,
+                "old-job",
+                Some("claude"),
+                "/wt/old",
+                "succeeded",
+                "2026-11-29T02:00:00Z",
+                Some("2026-11-29T02:05:00Z"),
+                None,
+            ),
+        ];
+
+        enrich_job_retry_chains(&mut jobs);
+        let by_id = |id: i64| jobs.iter().find(|j| j.id == id).unwrap();
+
+        // 3-hop chain #389 -> #395 -> #406
+        let j389 = by_id(389);
+        assert_eq!(j389.status, "failed");
+        assert_eq!(j389.effective_state, "retried");
+        assert_eq!(j389.retried_from_job_id, None);
+        assert_eq!(j389.superseded_by_job_id, Some(395));
+        assert_eq!(j389.latest_job_id, Some(406));
+        assert_eq!(j389.latest_job_status.as_deref(), Some("succeeded"));
+        assert_eq!(j389.retry_link_source.as_deref(), Some("inferred"));
+
+        let j395 = by_id(395);
+        assert_eq!(j395.effective_state, "retried");
+        assert_eq!(j395.retried_from_job_id, Some(389));
+        assert_eq!(j395.superseded_by_job_id, Some(406));
+        assert_eq!(j395.latest_job_id, Some(406));
+        assert_eq!(j395.latest_job_status.as_deref(), Some("succeeded"));
+        assert_eq!(j395.retry_link_source.as_deref(), Some("inferred"));
+
+        let j406 = by_id(406);
+        assert_eq!(j406.effective_state, "succeeded");
+        assert_eq!(j406.retried_from_job_id, Some(395));
+        assert_eq!(j406.superseded_by_job_id, None);
+        assert_eq!(j406.latest_job_id, None);
+        assert_eq!(j406.retry_link_source, None);
+
+        // Terminal failure #411 stays surfaced as failed while #410 is retried
+        let j410 = by_id(410);
+        assert_eq!(j410.effective_state, "retried");
+        assert_eq!(j410.superseded_by_job_id, Some(411));
+        assert_eq!(j410.latest_job_id, Some(411));
+        assert_eq!(j410.latest_job_status.as_deref(), Some("failed"));
+        let j411 = by_id(411);
+        assert_eq!(j411.effective_state, "failed");
+        assert_eq!(j411.superseded_by_job_id, None);
+        assert_eq!(j411.retried_from_job_id, Some(410));
+
+        // All 7 negative cases MUST NOT link
+        for neg_id in [501, 510, 520, 530, 540, 550, 560] {
+            let j = by_id(neg_id);
+            assert_eq!(
+                j.superseded_by_job_id, None,
+                "job #{neg_id} ({}) must NOT infer a retry link",
+                j.name
+            );
+            assert_eq!(j.effective_state, j.status);
+            assert_eq!(j.retry_link_source, None);
+        }
+    }
 }

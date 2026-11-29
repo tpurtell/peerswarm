@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "12";
+pub const SCHEMA_VERSION: &str = "13";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -499,6 +499,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "jobs", "launcher_pid_start_ticks", "INTEGER")?;
     ensure_column(&conn, "jobs", "pid_start_ticks", "INTEGER")?;
     ensure_column(&conn, "jobs", "remote_units_dir", "TEXT")?;
+    ensure_column(&conn, "jobs", "retried_from_job_id", "INTEGER")?;
     ensure_column(&conn, "llm_summaries", "bullets_json", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "tags_json", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "verdict", "TEXT")?;
@@ -517,6 +518,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "artifacts", "author_tags_json", "TEXT")?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_jobs_retried_from ON jobs(retried_from_job_id) WHERE retried_from_job_id IS NOT NULL;
          CREATE TABLE IF NOT EXISTS operator_sessions (
              id TEXT PRIMARY KEY,
              token_hash TEXT NOT NULL UNIQUE,

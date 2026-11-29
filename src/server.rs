@@ -1052,7 +1052,11 @@ fn handle_connection(
             let Some(id_s) = parse_query_param(query, "id").filter(|s| !s.trim().is_empty()) else {
                 return write_json_error(&mut stream, 400, "missing ?id= parameter");
             };
-            match db::open_workspace_db(&ws).and_then(|c| jobs::resolve_job(&c, &id_s)) {
+            match db::open_workspace_db(&ws).and_then(|c| {
+                let mut job = jobs::resolve_job(&c, &id_s)?;
+                jobs::enrich_single_job(&c, &mut job);
+                Ok(job)
+            }) {
                 Ok(mut job) => {
                     job.command = sessions::redact_secrets_for_workspace(&ws, &job.command);
                     let body = serde_json::to_string(&job)?;
@@ -1948,7 +1952,8 @@ fn build_peer_detail_json(ws: &Workspace, peer_id: &str) -> Result<String> {
     for s in &mut peer_subagents {
         s.brief = sessions::redact_secrets_with_literals(&s.brief, &literals);
     }
-    let all_peer_jobs = jobs::list_jobs_raw(&conn, true, Some(peer_id), None)?;
+    let mut all_peer_jobs = jobs::list_jobs_raw(&conn, true, Some(peer_id), None)?;
+    jobs::enrich_job_retry_chains(&mut all_peer_jobs);
     let mut peer_jobs = Vec::new();
     let mut finished_added = 0usize;
     for mut j in all_peer_jobs {
@@ -2076,6 +2081,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         }
     }
     let mut all_jobs = jobs::list_jobs_raw(&conn, true, None, None)?;
+    jobs::enrich_job_retry_chains(&mut all_jobs);
     for j in &mut all_jobs {
         j.command = sessions::redact_secrets_with_literals(&j.command, &secret_literals);
     }
@@ -2132,6 +2138,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "budget.notices",
         "lease.holder",
         "peer.health_dismiss",
+        "job.retry_chain",
         "stream.slim",
     ];
     if ws.config.dashboard.parsed_public_origin().is_some() {

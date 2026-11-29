@@ -2560,6 +2560,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     notify_master,
                     sync,
                     sync_slug,
+                    retries,
                     command,
                 } => {
                     let peer_id = peer.or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()));
@@ -2579,6 +2580,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             notify_master,
                             sync,
                             sync_slug,
+                            retried_from_job_id: retries,
                             command,
                         },
                     )?;
@@ -2589,6 +2591,22 @@ pub fn run(cli: Cli) -> Result<i32> {
                             "Started durable job #{} '{}' on {} (unit={} log={})",
                             rec.id, rec.name, rec.host, rec.unit_name, rec.log_path
                         );
+                    }
+                    Ok(0)
+                }
+                JobCmd::Link { failed_id, by } => {
+                    jobs::link_retry_job(&conn, failed_id, by)?;
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "failed_job_id": failed_id,
+                                "retry_job_id": by,
+                            })
+                        );
+                    } else {
+                        println!("Linked job #{failed_id} -> retry job #{by}");
                     }
                     Ok(0)
                 }

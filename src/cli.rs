@@ -1261,9 +1261,21 @@ pub enum JobCmd {
         /// Optional remote worktree slug under peerswarm.state/peers/<peer>/tasks/<slug>/j<job_id> (requires --sync; defaults to sanitized --name)
         #[arg(long)]
         sync_slug: Option<String>,
+        /// Optional earlier job ID that this job explicitly retries (§9.6)
+        #[arg(long)]
+        retries: Option<i64>,
         /// Command and arguments to run in the detached unit
         #[arg(last = true, required = true)]
         command: Vec<String>,
+    },
+    /// Explicitly link a failed/stopped job to its retry successor job (§9.6)
+    #[command(alias = "supersede")]
+    Link {
+        /// Earlier failed/stopped predecessor job ID
+        failed_id: i64,
+        /// Newer retry successor job ID
+        #[arg(long)]
+        by: i64,
     },
     /// List durable detached jobs (defaults to running; pass --all for recent completed/failed)
     List {
