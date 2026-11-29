@@ -61,21 +61,29 @@ pub struct RequestOriginContext {
 }
 
 impl RequestOriginContext {
-    /// Per-client rate-limit bucket key combining socket peer IP and Tailscale identity when present
-    /// (Review #38 I1: prevents one tailnet device or local process from locking out the operator).
-    pub fn client_rate_key(&self) -> String {
-        let ip = if self.peer_ip.trim().is_empty() {
-            "unknown"
+    /// Strict socket peer-IP key for failure lockouts (`Review #43 I1`):
+    /// ignores spoofable `Tailscale-User-Login` headers so spraying fake headers cannot evade
+    /// lockouts or flood the rate-limit table.
+    pub fn peer_rate_key(&self) -> String {
+        let ip = self.peer_ip.trim();
+        if ip.is_empty() {
+            "unknown".to_string()
         } else {
-            self.peer_ip.trim()
-        };
+            ip.to_string()
+        }
+    }
+
+    /// Bucket key for `login/options` (20/min): separates trusted proxy-hop Tailscale identities
+    /// while remaining bounded by a global backstop.
+    pub fn options_rate_key(&self) -> String {
+        let ip = self.peer_rate_key();
         if let Some(ref ts) = self.tailscale_login {
             let clean = ts.trim().to_ascii_lowercase();
             if !clean.is_empty() {
                 return format!("{ip}|ts:{clean}");
             }
         }
-        ip.to_string()
+        ip
     }
 }
 
@@ -254,12 +262,18 @@ impl ClientRateBucket {
         }
     }
 
+    fn is_locked(&self, now: Instant) -> bool {
+        self.login_locked_until.map(|u| u > now).unwrap_or(false)
+            || self.token_locked_until.map(|u| u > now).unwrap_or(false)
+    }
+
     fn is_idle_and_stale(&self, now: Instant) -> bool {
-        let locked = self.login_locked_until.map(|u| u > now).unwrap_or(false)
-            || self.token_locked_until.map(|u| u > now).unwrap_or(false);
-        !locked && now.duration_since(self.last_seen) >= Duration::from_secs(RATE_BUCKET_STALE_SECS)
+        !self.is_locked(now)
+            && now.duration_since(self.last_seen) >= Duration::from_secs(RATE_BUCKET_STALE_SECS)
     }
 }
+
+const LOGIN_OPTIONS_GLOBAL_MAX: usize = 120; // Global backstop across all clients per minute
 
 #[derive(Default)]
 struct AuthRuntimeState {
@@ -267,25 +281,38 @@ struct AuthRuntimeState {
     /// evict a pending registration challenge (Review #38 N3).
     register_challenges: VecDeque<PendingChallenge>,
     login_challenges: VecDeque<PendingChallenge>,
-    /// Per-client rate-limit buckets keyed by `peer_ip` (+ `Tailscale-User-Login` when present) (Review #38 I1).
+    /// Bounded per-client rate-limit buckets (`Review #43 I1`: locked buckets are NEVER evicted).
     client_rates: HashMap<String, ClientRateBucket>,
+    login_options_global_hits: VecDeque<Instant>,
     denied_event_last: HashMap<String, Instant>,
     /// Monotonic counter of queued security push notifications (for diagnostics & deterministic tests).
     security_push_queued: u64,
 }
 
 impl AuthRuntimeState {
-    fn client_bucket_mut(&mut self, key: &str, now: Instant) -> &mut ClientRateBucket {
-        if self.client_rates.len() >= 128 && !self.client_rates.contains_key(key) {
+    /// Look up or insert a rate-limit bucket without EVER evicting an actively locked bucket
+    /// (`Review #43 I1`). If all `MAX_RATE_BUCKETS` entries are actively locked, returns `None`
+    /// so sprayed keys cannot evict existing locks.
+    fn client_bucket_mut(&mut self, key: &str, now: Instant) -> Option<&mut ClientRateBucket> {
+        if self.client_rates.contains_key(key) {
+            let b = self.client_rates.get_mut(key).unwrap();
+            b.last_seen = now;
+            return Some(b);
+        }
+        if self.client_rates.len() >= 128 {
             self.client_rates.retain(|_, b| !b.is_idle_and_stale(now));
             if self.client_rates.len() >= MAX_RATE_BUCKETS {
-                if let Some(oldest_key) = self
+                // Evict ONLY the oldest UNLOCKED bucket; never evict an active lock!
+                if let Some(oldest_unlocked) = self
                     .client_rates
                     .iter()
+                    .filter(|(_, b)| !b.is_locked(now))
                     .min_by_key(|(_, b)| b.last_seen)
                     .map(|(k, _)| k.clone())
                 {
-                    self.client_rates.remove(&oldest_key);
+                    self.client_rates.remove(&oldest_unlocked);
+                } else {
+                    return None;
                 }
             }
         }
@@ -294,7 +321,7 @@ impl AuthRuntimeState {
             .entry(key.to_string())
             .or_insert_with(|| ClientRateBucket::new(now));
         b.last_seen = now;
-        b
+        Some(b)
     }
 }
 
@@ -613,6 +640,13 @@ pub fn validate_request_origin(
         }
     }
 
+    // Review #43 N6: Only trust Tailscale identity headers from the local loopback proxy hop
+    // (`tailscale serve` connects from 127.0.0.1 / ::1 to PublicHttps origin), never from direct LAN peers.
+    let from_proxy_hop = matches!(peer_ip.trim(), "127.0.0.1" | "::1" | "::ffff:127.0.0.1")
+        && cookie_mode == CookieMode::PublicHttps;
+    let trusted_ts_login = if from_proxy_hop { ts_login } else { None };
+    let trusted_ts_name = if from_proxy_hop { ts_name } else { None };
+
     Ok(RequestOriginContext {
         cookie_mode,
         host: req_host_port,
@@ -620,8 +654,8 @@ pub fn validate_request_origin(
         peer_ip: peer_ip.trim().to_string(),
         user_agent: user_agent_hdr.trim().to_string(),
         device_label,
-        tailscale_login: ts_login,
-        tailscale_name: ts_name,
+        tailscale_login: trusted_ts_login,
+        tailscale_name: trusted_ts_name,
     })
 }
 
@@ -822,19 +856,14 @@ fn mint_session(
         ],
     )?;
 
-    // Review #38 I4: Push on EVERY token-based session start (regardless of UA/label match),
-    // while keeping passkey logins quiet for already-registered credentials (register/remove push explicitly).
+    // Review #38 I4 + Review #43 N5: Push on EVERY token-based session start (regardless of UA/label),
+    // omitting raw spoofable Tailscale-User-Login from push body text (audit details_json retains it).
     if via == "token" {
-        let ts_suffix = ctx
-            .tailscale_login
-            .as_deref()
-            .map(|l| format!(" ({l})"))
-            .unwrap_or_default();
         maybe_push_security_alert(
             ws,
             conn,
             "PeerSwarm: Token sign-in",
-            &format!("{} signed in with operator token{ts_suffix}.", ctx.device_label),
+            &format!("{} signed in with operator token.", ctx.device_label),
             &format!("peerswarm-auth-token-{}", id),
         );
     }
@@ -1087,7 +1116,9 @@ pub fn build_session_status_json(
     }))
 }
 
-/// `POST /api/operator/session`: mint a session cookie from `X-Operator-Token` (§8.7).
+/// `POST /api/operator/session`: mint a session cookie from `X-Operator-Token` (§8.7, Review #43 I1).
+/// Verifies the 96-bit operator token BEFORE consulting the per-peer failure lock so an attacker
+/// sharing the loopback proxy hop can NEVER lock out the real operator.
 pub fn start_token_session(
     ws: &Workspace,
     conn: &Connection,
@@ -1096,29 +1127,32 @@ pub fn start_token_session(
     operator_token_hdr: &str,
     body: &serde_json::Value,
 ) -> std::result::Result<(serde_json::Value, String), AuthError> {
-    // 1. Check per-client 10-wrong-tokens-in-5-min lock (scoped to POST /api/operator/session only, Review #38 I1!)
-    let client_key = ctx.client_rate_key();
-    let locked_secs = with_runtime_state(ws, |st| {
-        let now = Instant::now();
-        let b = st.client_bucket_mut(&client_key, now);
-        if let Some(until) = b.token_locked_until {
-            if until > now {
-                return Some((until - now).as_secs().max(1));
-            }
-            b.token_locked_until = None;
-        }
-        None
-    });
-    if let Some(secs) = locked_secs {
-        return Err(AuthError::rate_limited(
-            secs,
-            "Too many failed token attempts; try again later.",
-        ));
-    }
+    let peer_key = ctx.peer_rate_key();
 
-    // 2. Verify X-Operator-Token in constant time
+    // 1. Verify X-Operator-Token in constant time FIRST (valid token ALWAYS bypasses & clears lock!)
     let provided = operator_token_hdr.trim();
     if provided.is_empty() || !ct_eq(provided.as_bytes(), keys.operator_token.as_bytes()) {
+        // Check if this peer IP is already locked before recording another attempt
+        let already_locked_secs = with_runtime_state(ws, |st| {
+            let now = Instant::now();
+            if let Some(b) = st.client_rates.get_mut(&peer_key) {
+                b.last_seen = now;
+                if let Some(until) = b.token_locked_until {
+                    if until > now {
+                        return Some((until - now).as_secs().max(1));
+                    }
+                    b.token_locked_until = None;
+                }
+            }
+            None
+        });
+        if let Some(secs) = already_locked_secs {
+            return Err(AuthError::rate_limited(
+                secs,
+                "Too many failed token attempts; try again later.",
+            ));
+        }
+
         record_denied_event_throttled(
             ws,
             conn,
@@ -1131,7 +1165,9 @@ pub fn start_token_session(
         let tripped = with_runtime_state(ws, |st| {
             let now = Instant::now();
             let cutoff = now - Duration::from_secs(TOKEN_SESSION_WINDOW_SECS);
-            let b = st.client_bucket_mut(&client_key, now);
+            let Some(b) = st.client_bucket_mut(&peer_key, now) else {
+                return false;
+            };
             while b
                 .token_session_failures
                 .front()
@@ -1161,7 +1197,7 @@ pub fn start_token_session(
         ));
     }
 
-    // 3. Refuse to issue cookies over plain LAN HTTP (§8.2, §8.7 -> 409 insecure_origin)
+    // 2. Refuse to issue cookies over plain LAN HTTP (§8.2, §8.7 -> 409 insecure_origin)
     if ctx.cookie_mode == CookieMode::InsecureLan {
         return Err(AuthError::new(
             409,
@@ -1170,12 +1206,12 @@ pub fn start_token_session(
         ));
     }
 
-    // Clear this client's failure streak on valid token
+    // Clear this peer's failure streak on valid token
     with_runtime_state(ws, |st| {
-        let now = Instant::now();
-        let b = st.client_bucket_mut(&client_key, now);
-        b.token_session_failures.clear();
-        b.token_locked_until = None;
+        if let Some(b) = st.client_rates.get_mut(&peer_key) {
+            b.token_session_failures.clear();
+            b.token_locked_until = None;
+        }
     });
 
     let label = sanitize_label(body.get("label").and_then(|v| v.as_str()), &ctx.user_agent);
@@ -1833,7 +1869,7 @@ pub fn passkey_register_verify(
     Ok((payload, set_cookie))
 }
 
-/// `POST /api/auth/passkey/login/options` (open, rate-limited 20/min per client, §8.6–§8.7, Review #38 I1).
+/// `POST /api/auth/passkey/login/options` (open, rate-limited 20/min per client + global backstop, §8.6–§8.7, Review #43 I1).
 pub fn passkey_login_options(
     ws: &Workspace,
     conn: &Connection,
@@ -1841,27 +1877,43 @@ pub fn passkey_login_options(
 ) -> std::result::Result<serde_json::Value, AuthError> {
     let po = require_public_origin(ws)?;
 
-    // Rate limit: 20/min per client (peer_ip + Tailscale-User-Login when present)
-    let client_key = ctx.client_rate_key();
+    // Rate limit: 20/min per client + 120/min global backstop
+    let opt_key = ctx.options_rate_key();
     let rate_limited_secs = with_runtime_state(ws, |st| {
         let now = Instant::now();
         let cutoff = now - Duration::from_secs(LOGIN_OPTIONS_WINDOW_SECS);
-        let b = st.client_bucket_mut(&client_key, now);
-        while b
-            .login_options_hits
+        while st
+            .login_options_global_hits
             .front()
             .map(|&t| t < cutoff)
             .unwrap_or(false)
         {
-            b.login_options_hits.pop_front();
+            st.login_options_global_hits.pop_front();
         }
-        if b.login_options_hits.len() >= LOGIN_OPTIONS_MAX {
-            let oldest = b.login_options_hits.front().copied().unwrap_or(now);
+        if st.login_options_global_hits.len() >= LOGIN_OPTIONS_GLOBAL_MAX {
+            let oldest = st.login_options_global_hits.front().copied().unwrap_or(now);
             let wait = Duration::from_secs(LOGIN_OPTIONS_WINDOW_SECS)
                 .saturating_sub(now.duration_since(oldest));
             return Some(wait.as_secs().max(1));
         }
-        b.login_options_hits.push_back(now);
+        if let Some(b) = st.client_bucket_mut(&opt_key, now) {
+            while b
+                .login_options_hits
+                .front()
+                .map(|&t| t < cutoff)
+                .unwrap_or(false)
+            {
+                b.login_options_hits.pop_front();
+            }
+            if b.login_options_hits.len() >= LOGIN_OPTIONS_MAX {
+                let oldest = b.login_options_hits.front().copied().unwrap_or(now);
+                let wait = Duration::from_secs(LOGIN_OPTIONS_WINDOW_SECS)
+                    .saturating_sub(now.duration_since(oldest));
+                return Some(wait.as_secs().max(1));
+            }
+            b.login_options_hits.push_back(now);
+        }
+        st.login_options_global_hits.push_back(now);
         None
     });
     if let Some(secs) = rate_limited_secs {
@@ -1907,6 +1959,27 @@ fn record_passkey_login_failure(
     ctx: &RequestOriginContext,
     reason: &str,
 ) -> AuthError {
+    let peer_key = ctx.peer_rate_key();
+    let already_locked_secs = with_runtime_state(ws, |st| {
+        let now = Instant::now();
+        if let Some(b) = st.client_rates.get_mut(&peer_key) {
+            b.last_seen = now;
+            if let Some(until) = b.login_locked_until {
+                if until > now {
+                    return Some((until - now).as_secs().max(1));
+                }
+                b.login_locked_until = None;
+            }
+        }
+        None
+    });
+    if let Some(secs) = already_locked_secs {
+        return AuthError::rate_limited(
+            secs,
+            "Passkey login temporarily locked; use the operator token or wait.",
+        );
+    }
+
     let mut extra = serde_json::Map::new();
     extra.insert("reason".into(), serde_json::Value::String(reason.to_string()));
     let _ = record_event(
@@ -1918,11 +1991,12 @@ fn record_passkey_login_failure(
         Some(&audit_details(Some(ctx), extra)),
     );
 
-    let client_key = ctx.client_rate_key();
     let tripped = with_runtime_state(ws, |st| {
         let now = Instant::now();
         let cutoff = now - Duration::from_secs(LOGIN_VERIFY_WINDOW_SECS);
-        let b = st.client_bucket_mut(&client_key, now);
+        let Some(b) = st.client_bucket_mut(&peer_key, now) else {
+            return None;
+        };
         while b
             .login_verify_failures
             .front()
@@ -1960,7 +2034,9 @@ fn record_passkey_login_failure(
     AuthError::new(401, "verification_failed", "Passkey verification failed.")
 }
 
-/// `POST /api/auth/passkey/login/verify` (open, 5 failures in 5m -> 5m per-client lock, §8.6–§8.7, Review #38 I1).
+/// `POST /api/auth/passkey/login/verify` (open, 5 failures in 5m -> 5m per-peer lock, §8.6–§8.7, Review #43 I1).
+/// Verifies the cryptographic ES256 passkey assertion BEFORE enforcing the failure lock so a valid
+/// passkey sign-in from the operator ALWAYS succeeds and clears any prior failure streak.
 pub fn passkey_login_verify(
     ws: &Workspace,
     conn: &Connection,
@@ -1969,26 +2045,7 @@ pub fn passkey_login_verify(
     body: &serde_json::Value,
 ) -> std::result::Result<(serde_json::Value, String), AuthError> {
     let po = require_public_origin(ws)?;
-
-    // Check per-client 5/5m lock first
-    let client_key = ctx.client_rate_key();
-    let locked_secs = with_runtime_state(ws, |st| {
-        let now = Instant::now();
-        let b = st.client_bucket_mut(&client_key, now);
-        if let Some(until) = b.login_locked_until {
-            if until > now {
-                return Some((until - now).as_secs().max(1));
-            }
-            b.login_locked_until = None;
-        }
-        None
-    });
-    if let Some(secs) = locked_secs {
-        return Err(AuthError::rate_limited(
-            secs,
-            "Passkey login temporarily locked; use the operator token or wait.",
-        ));
-    }
+    let peer_key = ctx.peer_rate_key();
 
     let challenge_id = body
         .get("challenge_id")
@@ -2116,12 +2173,12 @@ pub fn passkey_login_verify(
         return Err(record_passkey_login_failure(ws, conn, ctx, "counter"));
     }
 
-    // Clear this client's login failure streak on verified login
+    // Clear this peer's login failure streak on verified login
     with_runtime_state(ws, |st| {
-        let now = Instant::now();
-        let b = st.client_bucket_mut(&client_key, now);
-        b.login_verify_failures.clear();
-        b.login_locked_until = None;
+        if let Some(b) = st.client_rates.get_mut(&peer_key) {
+            b.login_verify_failures.clear();
+            b.login_locked_until = None;
+        }
     });
 
     let now = now_iso();
@@ -2556,5 +2613,45 @@ mod tests {
         let crafted_nint = [0x3bu8, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         let mut pos5 = 0usize;
         assert!(cbor_parse(&crafted_nint, &mut pos5, 0).is_err());
+    }
+
+    #[test]
+    fn test_locked_rate_limit_buckets_are_never_evicted() {
+        // Review #43 I1: spraying 600+ distinct keys must NEVER evict an actively locked bucket!
+        let mut st = AuthRuntimeState::default();
+        let now = Instant::now();
+        let locked_until = now + Duration::from_secs(300);
+        {
+            let b = st.client_bucket_mut("10.0.0.1", now).unwrap();
+            b.token_locked_until = Some(locked_until);
+        }
+        // Spray 650 distinct unlocked keys (exceeds MAX_RATE_BUCKETS = 512)
+        for i in 0..650 {
+            let key = format!("10.1.{}.{}", i / 256, i % 256);
+            let _ = st.client_bucket_mut(&key, now + Duration::from_millis(i as u64 + 1));
+        }
+        assert!(
+            st.client_rates
+                .get("10.0.0.1")
+                .and_then(|b| b.token_locked_until)
+                .map(|u| u > now)
+                .unwrap_or(false),
+            "locked bucket 10.0.0.1 must survive 650-key spray"
+        );
+
+        // Now fill ALL 512 slots with locked buckets and verify a 513th key cannot evict any of them
+        let mut st2 = AuthRuntimeState::default();
+        for i in 0..MAX_RATE_BUCKETS {
+            let key = format!("locked-{i}");
+            let b = st2.client_bucket_mut(&key, now).unwrap();
+            b.login_locked_until = Some(locked_until);
+        }
+        assert!(
+            st2.client_bucket_mut("overflow-key", now + Duration::from_secs(1))
+                .is_none(),
+            "when all 512 buckets are locked, new keys must be dropped rather than evicting locks"
+        );
+        assert!(st2.client_rates.contains_key("locked-0"));
+        assert_eq!(st2.client_rates.len(), MAX_RATE_BUCKETS);
     }
 }

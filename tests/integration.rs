@@ -8090,10 +8090,11 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
         "N4: counter 5 -> 0 must be rejected: {n4_zero_h}"
     );
 
-    // --- [I1] Per-client rate limiting: attacker@tailnet locks itself out, tj@tailnet logs in cleanly! ---
-    for attempt in 1..=5 {
+    // --- [I1 / Review #43] Bulletproof per-peer rate limiting (credential-first + header-spray proof) ---
+    // N4 above was already failure #1 on 127.0.0.1, so 4 more bad assertions lock 127.0.0.1 (5th = 429)
+    for attempt in 2..=6 {
         let (_, opt_b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker-{attempt}@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         let opt_v: serde_json::Value = serde_json::from_slice(&opt_b).unwrap();
         let bad_body = build_login_verify_body(
@@ -8104,29 +8105,36 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
             &sk_other, // wrong signing key!
         );
         let (h, _) = http_raw(&format!(
-            "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker@tailnet\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker-{attempt}@tailnet\r\nContent-Length: {}\r\n\r\n{bad_body}",
             bad_body.len()
         ));
         if attempt < 5 {
             assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "attacker attempt {attempt}: {h}");
         } else {
-            assert!(h.starts_with("HTTP/1.1 429 Too Many Requests"), "attacker 5th fail must lock: {h}");
+            assert!(h.starts_with("HTTP/1.1 429 Too Many Requests"), "attempt {attempt} must be locked: {h}");
         }
     }
 
-    // Attacker also locks itself out on token exchange (10 failures)
-    for attempt in 1..=10 {
+    // Attacker sprays 15 wrong tokens with fresh spoofed Tailscale-User-Login headers (including tj@tailnet!):
+    // 1..9 -> 401, 10..15 -> 429 (ZERO evasion via header spoofing!)
+    for attempt in 1..=15 {
+        let spoof = if attempt == 10 {
+            "tj@tailnet".to_string()
+        } else {
+            format!("spray-{attempt}@tailnet")
+        };
         let (h, _) = http_raw(&format!(
-            "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker@tailnet\r\nX-Operator-Token: bad-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: {spoof}\r\nX-Operator-Token: bad-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         if attempt < 10 {
-            assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "{h}");
+            assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "spray {attempt}: {h}");
         } else {
-            assert!(h.starts_with("HTTP/1.1 429 Too Many Requests"), "{h}");
+            assert!(h.starts_with("HTTP/1.1 429 Too Many Requests"), "spray {attempt} must stay locked: {h}");
         }
     }
 
-    // Meanwhile tj@tailnet is COMPLETELY UNAFFECTED for both passkey login (counter 6) and token session!
+    // Meanwhile the real operator on the EXACT SAME locked 127.0.0.1 + tj@tailnet SUCCEEDS
+    // for BOTH a valid passkey assertion (counter 6) AND the valid operator token (credential-first)!
     let push_before_pk_login = auth::security_push_queued_count(&ws);
     let (tj_opt_h, tj_opt_b) = http_raw(&format!(
         "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
@@ -8286,6 +8294,57 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     assert!(
         fresh_h.starts_with("HTTP/1.1 200 OK"),
         "N2: out-of-band token rotation check must preserve post-rotation sessions: {fresh_h}"
+    );
+
+    // --- [Review #43 N4] Token-authenticated SSE stream closes immediately upon token rotation ---
+    let mut tok_sse = TcpStream::connect(addr).unwrap();
+    tok_sse
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    tok_sse
+        .write_all(
+            format!(
+                "GET /api/stream HTTP/1.1\r\nHost: {pub_host}\r\nX-Operator-Token: {}\r\n\r\n",
+                rotated_keys.operator_token
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut tok_reader = BufReader::new(tok_sse);
+    let mut got_tok_snap = false;
+    for _ in 0..40 {
+        let mut line = String::new();
+        let n = tok_reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "token SSE stream closed before initial snapshot");
+        if line.starts_with("event: snapshot") {
+            got_tok_snap = true;
+            break;
+        }
+    }
+    assert!(got_tok_snap, "expected initial snapshot on token SSE stream");
+
+    // Rotate operator token -> open token SSE stream MUST hit clean EOF!
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        push::rotate_operator_token(&ws, &conn).unwrap();
+    }
+    ver.fetch_add(1, Ordering::Relaxed);
+    let mut tok_eof = false;
+    let deadline2 = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline2 {
+        let mut line = String::new();
+        match tok_reader.read_line(&mut line) {
+            Ok(0) => {
+                tok_eof = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        tok_eof,
+        "Review #43 N4: rotating operator token must close open token-authenticated SSE streams"
     );
 
     push_stop.store(true, Ordering::Relaxed);

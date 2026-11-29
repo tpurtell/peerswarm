@@ -1002,10 +1002,15 @@ fn handle_connection(
         );
     }
 
-    let sse_session_hash = if caller.token_valid == Some(true) {
-        None
+    let sse_auth = if caller.token_valid == Some(true) {
+        Some(SseStreamAuth::OperatorTokenHash(auth::sha256_hex(
+            operator_token_hdr.trim().as_bytes(),
+        )))
     } else {
-        caller.session_token_hash.clone()
+        caller
+            .session_token_hash
+            .clone()
+            .map(SseStreamAuth::SessionHash)
     };
     drop(conn);
 
@@ -1019,7 +1024,7 @@ fn handle_connection(
             query,
             accept_gzip,
             renew_cookie.as_deref(),
-            sse_session_hash.as_deref(),
+            sse_auth.as_ref(),
         );
     }
 
@@ -1394,11 +1399,17 @@ fn handle_connection(
                 slim,
                 include_series,
                 renew_cookie.as_deref(),
-                sse_session_hash.as_deref(),
+                sse_auth.as_ref(),
             )
         }
         _ => write_response(&mut stream, 404, "Not Found", "text/plain", b"Not Found"),
     }
+}
+
+#[derive(Clone)]
+enum SseStreamAuth {
+    SessionHash(String),
+    OperatorTokenHash(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1410,7 +1421,7 @@ fn handle_session_route(
     query: Option<&str>,
     accept_gzip: bool,
     renew_cookie: Option<&str>,
-    session_hash: Option<&str>,
+    sse_auth: Option<&SseStreamAuth>,
 ) -> Result<()> {
     let trimmed = rest.trim_matches('/');
     let mut segs = trimmed.split('/');
@@ -1511,26 +1522,34 @@ fn handle_session_route(
                 peer,
                 after.as_deref(),
                 renew_cookie,
-                session_hash,
+                sse_auth,
             )
         }
         Some(_) => write_json_error(stream, 404, "unknown session endpoint"),
     }
 }
 
-/// Review #38 I2: Re-check session cookie validity for open SSE streams (fail closed if revoked,
-/// rotated, or unreadable). Streams authenticated via `X-Operator-Token` pass `None`.
-fn sse_session_still_active(ws: &Workspace, session_hash: Option<&str>) -> bool {
-    let Some(sh) = session_hash else {
-        return true;
+/// Review #38 I2 + Review #43 N4: Re-check session cookie revocation AND operator-token rotation
+/// for open SSE streams (fail closed if revoked, rotated, or unreadable).
+fn sse_session_still_active(ws: &Workspace, sse_auth: Option<&SseStreamAuth>) -> bool {
+    let Some(auth_kind) = sse_auth else {
+        return false;
     };
     let Ok(keys) = push::ensure_operator_keys(ws) else {
         return false;
     };
-    let Ok(conn) = db::open_workspace_db(ws) else {
-        return false;
-    };
-    auth::is_session_hash_active(&conn, &keys, sh)
+    match auth_kind {
+        SseStreamAuth::OperatorTokenHash(presented_hash) => {
+            let cur_hash = auth::sha256_hex(keys.operator_token.as_bytes());
+            auth::ct_eq(presented_hash.as_bytes(), cur_hash.as_bytes())
+        }
+        SseStreamAuth::SessionHash(sh) => {
+            let Ok(conn) = db::open_workspace_db(ws) else {
+                return false;
+            };
+            auth::is_session_hash_active(&conn, &keys, sh)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1541,7 +1560,7 @@ fn handle_session_sse_stream(
     peer: &str,
     after: Option<&str>,
     renew_cookie: Option<&str>,
-    session_hash: Option<&str>,
+    sse_auth: Option<&SseStreamAuth>,
 ) -> Result<()> {
     let home = sessions::resolve_session_home();
     let mut last_rowid = {
@@ -1586,7 +1605,7 @@ fn handle_session_sse_stream(
 
     let mut ticks = 0u64;
     while !stop.load(Ordering::Relaxed) {
-        if !sse_session_still_active(ws, session_hash) {
+        if !sse_session_still_active(ws, sse_auth) {
             break;
         }
         let mut emitted = false;
@@ -1603,7 +1622,7 @@ fn handle_session_sse_stream(
             );
             if let Ok(events) = sessions::query_events_after_rowid(&sconn, peer, last_rowid, 100) {
                 for (rowid, ev) in events {
-                    if !sse_session_still_active(ws, session_hash) {
+                    if !sse_session_still_active(ws, sse_auth) {
                         return Ok(());
                     }
                     last_rowid = rowid;
@@ -1618,7 +1637,7 @@ fn handle_session_sse_stream(
             }
         }
         if !emitted && ticks % 6 == 0 {
-            if !sse_session_still_active(ws, session_hash) {
+            if !sse_session_still_active(ws, sse_auth) {
                 break;
             }
             if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
@@ -1640,7 +1659,7 @@ fn handle_sse_stream(
     slim: bool,
     include_series: bool,
     renew_cookie: Option<&str>,
-    session_hash: Option<&str>,
+    sse_auth: Option<&SseStreamAuth>,
 ) -> Result<()> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let cookie_line = renew_cookie
@@ -1668,7 +1687,7 @@ fn handle_sse_stream(
     let mut ticks = 0u64;
 
     while !stop.load(Ordering::Relaxed) {
-        if !sse_session_still_active(ws, session_hash) {
+        if !sse_session_still_active(ws, sse_auth) {
             break;
         }
         let mut chat_changed = false;
@@ -1699,7 +1718,7 @@ fn handle_sse_stream(
                     ))
                 }) {
                     for r in rows.flatten() {
-                        if !sse_session_still_active(ws, session_hash) {
+                        if !sse_session_still_active(ws, sse_auth) {
                             return Ok(());
                         }
                         let (id, from, to, kind, priority, subject, body, item_id, artifact_path, created_at, read_at, delivered_at, reply_to) = r;
@@ -1736,7 +1755,7 @@ fn handle_sse_stream(
 
         let cur_ver = version.load(Ordering::Relaxed);
         if cur_ver != last_ver || chat_changed || ticks == 0 {
-            if !sse_session_still_active(ws, session_hash) {
+            if !sse_session_still_active(ws, sse_auth) {
                 break;
             }
             last_ver = cur_ver;
@@ -1749,7 +1768,7 @@ fn handle_sse_stream(
             if let Ok(panes) = build_panes_json(ws) {
                 let h = hash_str(&panes);
                 if h != last_pane_hash {
-                    if !sse_session_still_active(ws, session_hash) {
+                    if !sse_session_still_active(ws, sse_auth) {
                         break;
                     }
                     last_pane_hash = h;
@@ -1760,7 +1779,7 @@ fn handle_sse_stream(
                 }
             }
         } else if ticks % 5 == 0 {
-            if !sse_session_still_active(ws, session_hash) {
+            if !sse_session_still_active(ws, sse_auth) {
                 break;
             }
             if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
