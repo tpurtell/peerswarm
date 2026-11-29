@@ -1953,7 +1953,7 @@ fn build_peer_detail_json(ws: &Workspace, peer_id: &str) -> Result<String> {
         s.brief = sessions::redact_secrets_with_literals(&s.brief, &literals);
     }
     let mut all_peer_jobs = jobs::list_jobs_raw(&conn, true, Some(peer_id), None)?;
-    jobs::enrich_job_retry_chains(&mut all_peer_jobs);
+    jobs::enrich_jobs_from_db(&conn, &mut all_peer_jobs);
     let mut peer_jobs = Vec::new();
     let mut finished_added = 0usize;
     for mut j in all_peer_jobs {
@@ -2081,7 +2081,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         }
     }
     let mut all_jobs = jobs::list_jobs_raw(&conn, true, None, None)?;
-    jobs::enrich_job_retry_chains(&mut all_jobs);
+    jobs::enrich_jobs_from_db(&conn, &mut all_jobs);
     for j in &mut all_jobs {
         j.command = sessions::redact_secrets_with_literals(&j.command, &secret_literals);
     }

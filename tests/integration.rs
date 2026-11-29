@@ -11895,3 +11895,246 @@ fn test_job_retry_chain_explicit_link_inference_and_snapshot_api() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn test_review77_retry_chain_cross_peer_beyond_100_window_and_duplicate_rejection() {
+    use peerswarm::{jobs, push, server};
+    use rusqlite::params;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    let insert_job = |name: &str,
+                      peer: &str,
+                      workdir: &str,
+                      status: &str,
+                      started_at: &str,
+                      finished_at: Option<&str>|
+     -> i64 {
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, command, workdir, log_path, exit_file, status, started_at, finished_at)
+             VALUES (?1, ?2, 'local', ?3, 'echo test', ?4, '/tmp/j.log', '/tmp/j.exit', ?5, ?6, ?7)",
+            params![
+                name,
+                format!("u-{name}-{started_at}"),
+                peer,
+                workdir,
+                status,
+                started_at,
+                finished_at
+            ],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    };
+
+    // 1. Older 3-hop explicit chain (#old_a -> #old_b -> #old_c) that will be pushed OUTSIDE
+    //    the 100-job snapshot cap by 110 newer filler jobs!
+    let old_a = insert_job(
+        "ancient-orig",
+        "claude",
+        "/wt/ancient",
+        "failed",
+        "2026-11-20T01:00:00Z",
+        Some("2026-11-20T01:05:00Z"),
+    );
+    let old_b = insert_job(
+        "ancient-retry-1",
+        "claude",
+        "/wt/ancient",
+        "failed",
+        "2026-11-20T01:10:00Z",
+        Some("2026-11-20T01:15:00Z"),
+    );
+    let old_c = insert_job(
+        "ancient-retry-2",
+        "codex",
+        "/wt/ancient-codex",
+        "succeeded",
+        "2026-11-20T01:20:00Z",
+        Some("2026-11-20T01:25:00Z"),
+    );
+    jobs::link_retry_job(&conn, old_a, old_b).unwrap();
+    jobs::link_retry_job(&conn, old_b, old_c).unwrap();
+
+    // Duplicate explicit successor & duplicate explicit predecessor MUST be rejected (Review #77 I1)
+    let dup_err = jobs::link_retry_job(&conn, old_a, old_c).unwrap_err();
+    assert!(
+        dup_err.to_string().contains("already explicitly retried")
+            || dup_err.to_string().contains("already explicitly retries"),
+        "expected duplicate explicit rejection, got: {dup_err:#}"
+    );
+    let dup_run_err = jobs::run_job(
+        &ws,
+        &conn,
+        jobs::RunJobArgs {
+            name: "dup-retries-flag".into(),
+            peer_id: Some("claude".into()),
+            host: None,
+            item_id: None,
+            workdir: Some(root.clone()),
+            locks: vec![],
+            exclusive: false,
+            max_run: None,
+            brief_path: None,
+            notify_master: false,
+            sync: false,
+            sync_slug: None,
+            retried_from_job_id: Some(old_a),
+            command: vec!["true".into()],
+        },
+    )
+    .unwrap_err();
+    assert!(
+        dup_run_err.to_string().contains("already explicitly retried"),
+        "expected duplicate --retries rejection, got: {dup_run_err:#}"
+    );
+
+    // Insert 110 filler jobs so old_a/old_b/old_c fall outside the 100-job snapshot cap
+    for i in 0..110 {
+        insert_job(
+            &format!("filler-{i:03}"),
+            "agy",
+            "/wt/filler",
+            "succeeded",
+            &format!("2026-11-25T00:{:02}:{:02}Z", i / 60, i % 60),
+            Some(&format!("2026-11-25T00:{:02}:{:02}Z", i / 60, i % 60)),
+        );
+    }
+
+    // 2. Explicit CROSS-PEER retry: claude failed #x_a explicitly retried by codex succeeded #x_b
+    let x_a = insert_job(
+        "cross-peer-orig",
+        "claude",
+        "/wt/cross-claude",
+        "failed",
+        "2026-11-30T04:00:00Z",
+        Some("2026-11-30T04:05:00Z"),
+    );
+    let x_b = insert_job(
+        "cross-peer-takeover",
+        "codex",
+        "/wt/cross-codex",
+        "succeeded",
+        "2026-11-30T04:10:00Z",
+        Some("2026-11-30T04:15:00Z"),
+    );
+    jobs::link_retry_job(&conn, x_a, x_b).unwrap();
+
+    // 3. Inferred retry on claude: #inf_a (failed) -> #inf_b (running)
+    let inf_a = insert_job(
+        "consistent-gate",
+        "claude",
+        "/wt/cons",
+        "failed",
+        "2026-11-30T05:00:00Z",
+        Some("2026-11-30T05:05:00Z"),
+    );
+    let inf_b = insert_job(
+        "consistent-gate-r2",
+        "claude",
+        "/wt/cons",
+        "running",
+        "2026-11-30T05:08:00Z",
+        None,
+    );
+    drop(conn);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_json = |path: &str| -> serde_json::Value {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(buf.len());
+        let h = String::from_utf8_lossy(&buf[..split]).to_string();
+        assert!(h.starts_with("HTTP/1.1 200 OK"), "{path}: {h}");
+        serde_json::from_slice(&buf[split + 4..]).unwrap()
+    };
+
+    // (a) Beyond-100-window old_a STILL resolves full explicit chain old_a -> old_b -> old_c in /api/job!
+    let old_v = http_json(&format!("/api/job?id={old_a}"));
+    assert_eq!(old_v["status"], "failed");
+    assert_eq!(old_v["effective_state"], "retried");
+    assert_eq!(old_v["superseded_by_job_id"], old_b);
+    assert_eq!(old_v["latest_job_id"], old_c);
+    assert_eq!(old_v["latest_job_status"], "succeeded");
+    assert_eq!(old_v["retry_link_source"], "explicit");
+
+    // (b) /api/snapshot, /api/peer?id=claude, and /api/job?id= MUST agree 100% on BOTH
+    //     explicit cross-peer retry (x_a -> x_b) AND inferred retry (inf_a -> inf_b)!
+    let snap = http_json("/api/snapshot");
+    let peer_claude = http_json("/api/peer?id=claude");
+    let job_xa = http_json(&format!("/api/job?id={x_a}"));
+    let job_infa = http_json(&format!("/api/job?id={inf_a}"));
+
+    let retry_tuple = |v: &serde_json::Value| {
+        (
+            v["retried_from_job_id"].clone(),
+            v["superseded_by_job_id"].clone(),
+            v["latest_job_id"].clone(),
+            v["latest_job_status"].clone(),
+            v["retry_link_source"].clone(),
+            v["effective_state"].clone(),
+        )
+    };
+    fn find_in(arr: &serde_json::Value, id: i64) -> &serde_json::Value {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"].as_i64() == Some(id))
+            .unwrap_or_else(|| panic!("missing job #{id}"))
+    }
+
+    let snap_xa = find_in(&snap["jobs"], x_a);
+    let peer_xa = find_in(&peer_claude["jobs"], x_a);
+    assert_eq!(snap_xa["effective_state"], "retried");
+    assert_eq!(snap_xa["superseded_by_job_id"], x_b);
+    assert_eq!(snap_xa["latest_job_id"], x_b);
+    assert_eq!(snap_xa["latest_job_status"], "succeeded");
+    assert_eq!(snap_xa["retry_link_source"], "explicit");
+    assert_eq!(retry_tuple(snap_xa), retry_tuple(peer_xa));
+    assert_eq!(retry_tuple(snap_xa), retry_tuple(&job_xa));
+
+    let snap_infa = find_in(&snap["jobs"], inf_a);
+    let peer_infa = find_in(&peer_claude["jobs"], inf_a);
+    assert_eq!(snap_infa["effective_state"], "retried");
+    assert_eq!(snap_infa["superseded_by_job_id"], inf_b);
+    assert_eq!(snap_infa["latest_job_id"], inf_b);
+    assert_eq!(snap_infa["latest_job_status"], "running");
+    assert_eq!(snap_infa["retry_link_source"], "inferred");
+    assert_eq!(retry_tuple(snap_infa), retry_tuple(peer_infa));
+    assert_eq!(retry_tuple(snap_infa), retry_tuple(&job_infa));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

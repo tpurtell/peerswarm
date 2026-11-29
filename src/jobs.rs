@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -351,6 +351,16 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         if !exists {
             bail!("--retries job #{prev_id} not found");
         }
+        if let Some(existing_succ) = conn
+            .query_row(
+                "SELECT id FROM jobs WHERE retried_from_job_id = ?1 LIMIT 1",
+                params![prev_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            bail!("--retries job #{prev_id} is already explicitly retried by job #{existing_succ}");
+        }
     }
     let host = args
         .host
@@ -489,37 +499,57 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
 
     // Register durable job row FIRST to allocate the unique monotonic `job_id` before any
     // remote sync materialization or launch (ensures immutable per-job generations and durable
-    // failure recording if sync/probe/launch fails).
-    conn.execute(
-        "INSERT INTO jobs
-            (name, unit_name, host, peer_id, item_id, workdir, locks_json, command,
-             brief_path, log_path, exit_file, status, notify_master, started_at, last_checked_at,
-             exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested,
-             launcher_pid, launcher_pid_start_ticks, remote_units_dir, retried_from_job_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15, NULL, ?16, 0, 0, ?17, ?18, NULL, ?19)",
-        params![
-            slug,
-            unit_name,
-            host,
-            args.peer_id,
-            args.item_id,
-            workdir,
-            locks_json,
-            cmd_str,
-            args.brief_path,
-            log_rel,
-            exit_rel,
-            initial_status,
-            if args.notify_master { 1 } else { 0 },
-            started_at,
-            exec_mode,
-            initial_remote_phase,
-            launcher_pid,
-            launcher_ticks,
-            args.retried_from_job_id,
-        ],
-    )?;
-    let job_id = conn.last_insert_rowid();
+    // failure recording if sync/probe/launch fails). Re-check explicit `--retries` 1-to-1
+    // uniqueness atomically inside ImmediateTx so concurrent launches cannot fork a chain.
+    let job_id = {
+        let tx = ImmediateTx::begin(conn)?;
+        if let Some(prev_id) = args.retried_from_job_id {
+            if let Some(existing_succ) = conn
+                .query_row(
+                    "SELECT id FROM jobs WHERE retried_from_job_id = ?1 LIMIT 1",
+                    params![prev_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                bail!(
+                    "--retries job #{prev_id} is already explicitly retried by job #{existing_succ}"
+                );
+            }
+        }
+        conn.execute(
+            "INSERT INTO jobs
+                (name, unit_name, host, peer_id, item_id, workdir, locks_json, command,
+                 brief_path, log_path, exit_file, status, notify_master, started_at, last_checked_at,
+                 exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested,
+                 launcher_pid, launcher_pid_start_ticks, remote_units_dir, retried_from_job_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14, ?15, NULL, ?16, 0, 0, ?17, ?18, NULL, ?19)",
+            params![
+                slug,
+                unit_name,
+                host,
+                args.peer_id,
+                args.item_id,
+                workdir,
+                locks_json,
+                cmd_str,
+                args.brief_path,
+                log_rel,
+                exit_rel,
+                initial_status,
+                if args.notify_master { 1 } else { 0 },
+                started_at,
+                exec_mode,
+                initial_remote_phase,
+                launcher_pid,
+                launcher_ticks,
+                args.retried_from_job_id,
+            ],
+        )?;
+        let jid = conn.last_insert_rowid();
+        tx.commit()?;
+        jid
+    };
 
     // If --sync is enabled, materialize an immutable per-job generation `tasks/<slug>/j<job_id>`
     // with bounded overall deadline, and record the resolved remote workdir & remote_units_dir.
@@ -5150,14 +5180,32 @@ pub fn link_retry_job(conn: &Connection, failed_id: i64, retry_id: i64) -> Resul
     if !failed_exists {
         bail!("failed job #{failed_id} not found");
     }
-    let retry_exists: bool = conn
-        .query_row("SELECT 1 FROM jobs WHERE id = ?1", params![retry_id], |_| {
-            Ok(true)
-        })
-        .optional()?
-        .unwrap_or(false);
-    if !retry_exists {
+    let retry_existing_pred: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT retried_from_job_id FROM jobs WHERE id = ?1",
+            params![retry_id],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?;
+    let Some(retry_pred) = retry_existing_pred else {
         bail!("retry job #{retry_id} not found");
+    };
+    // Enforce strict 1-to-1 linear explicit chains (Review #77 I1):
+    // neither predecessor nor successor may already participate in a different explicit edge.
+    if let Some(other_pred) = retry_pred {
+        if other_pred != failed_id {
+            bail!("retry job #{retry_id} already explicitly retries job #{other_pred}");
+        }
+    }
+    if let Some(other_succ) = conn
+        .query_row(
+            "SELECT id FROM jobs WHERE retried_from_job_id = ?1 AND id != ?2 LIMIT 1",
+            params![failed_id, retry_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        bail!("job #{failed_id} is already explicitly retried by job #{other_succ}");
     }
 
     // Defensive cycle check: walk explicit ancestors from `failed_id` to guarantee zero cycles.
@@ -5246,14 +5294,19 @@ fn parse_rfc3339_utc(raw: &str) -> Option<DateTime<Utc>> {
 }
 
 /// Populate `retried_from_job_id`, `superseded_by_job_id`, `latest_job_id`, `latest_job_status`,
-/// `retry_link_source`, and `effective_state` across a job slice (§9.6).
+/// `retry_link_source`, and `effective_state` across a job slice (§9.6, Review #77 I1 + N1).
+///
+/// Enforces strict 1-to-1 linear chain ownership: for any pair `(A, B)` present in `jobs`,
+/// `A.superseded_by_job_id == Some(B.id)` iff `B.retried_from_job_id == Some(A.id)`.
+/// Ambiguous inference (more than one un-superseded failed/stopped predecessor matching the
+/// same earliest candidate successor `B`) is declined so unrelated failures stay surfaced.
 pub fn enrich_job_retry_chains(jobs: &mut [JobRecord]) {
     const MAX_INFER_WINDOW_HOURS: i64 = 24;
     const MAX_CHAIN_HOPS: usize = 64;
 
     let mut id_to_idx: HashMap<i64, usize> = HashMap::with_capacity(jobs.len());
     let mut id_to_status: HashMap<i64, String> = HashMap::with_capacity(jobs.len());
-    let mut explicit_pred: HashMap<i64, i64> = HashMap::new();
+    let mut raw_explicit_pred: HashMap<i64, i64> = HashMap::new();
     for (idx, j) in jobs.iter_mut().enumerate() {
         j.superseded_by_job_id = None;
         j.latest_job_id = None;
@@ -5264,7 +5317,7 @@ pub fn enrich_job_retry_chains(jobs: &mut [JobRecord]) {
         id_to_status.insert(j.id, j.status.clone());
         if let Some(prev_id) = j.retried_from_job_id {
             if prev_id > 0 && prev_id < j.id {
-                explicit_pred.insert(j.id, prev_id);
+                raw_explicit_pred.insert(j.id, prev_id);
             }
         }
     }
@@ -5272,18 +5325,29 @@ pub fn enrich_job_retry_chains(jobs: &mut [JobRecord]) {
     let mut sorted_indices: Vec<usize> = (0..jobs.len()).collect();
     sorted_indices.sort_by_key(|&i| jobs[i].id);
 
-    // 1. Seed direct successor map from explicit `retried_from_job_id` links (earliest successor wins).
+    // 1. Canonicalize explicit `retried_from_job_id` links into a strict 1-to-1 linear graph
+    //    (if legacy DB rows ever had multiple explicit successors for one predecessor, the
+    //    earliest explicit successor owns the edge and the conflicting link is dropped).
     let mut succ: HashMap<i64, (i64, &'static str)> = HashMap::new();
+    let mut pred: HashMap<i64, i64> = HashMap::new();
     for &b_idx in &sorted_indices {
-        let b = &jobs[b_idx];
-        if let Some(&a_id) = explicit_pred.get(&b.id) {
+        let b_id = jobs[b_idx].id;
+        if let Some(&a_id) = raw_explicit_pred.get(&b_id) {
             if id_to_idx.contains_key(&a_id) {
-                succ.entry(a_id).or_insert((b.id, "explicit"));
+                if !succ.contains_key(&a_id) && !pred.contains_key(&b_id) {
+                    succ.insert(a_id, (b_id, "explicit"));
+                    pred.insert(b_id, a_id);
+                }
+            } else {
+                // External predecessor outside a standalone unit-test slice: reserve B's pred slot
+                // so inference never steals B.
+                pred.insert(b_id, a_id);
             }
         }
     }
 
-    // Precompute normalized keys and timestamps for deterministic inference.
+    // Precompute normalized keys and strict RFC3339 timestamps (Review #77 N1: never fall back
+    // to lexical comparison; malformed non-empty finished_at or started_at declines inference).
     let norm_keys: Vec<String> = jobs
         .iter()
         .map(|j| normalize_job_retry_key(&j.name))
@@ -5296,16 +5360,22 @@ pub fn enrich_job_retry_chains(jobs: &mut [JobRecord]) {
         .iter()
         .enumerate()
         .map(|(i, j)| {
-            j.finished_at
+            match j
+                .finished_at
                 .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .and_then(parse_rfc3339_utc)
-                .or(started_ts[i])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(fin) => parse_rfc3339_utc(fin),
+                None => started_ts[i],
+            }
         })
         .collect();
 
-    // 2. Strict deterministic inference for non-explicitly-superseded failed/stopped jobs.
-    let mut inferred_pred: HashMap<i64, i64> = HashMap::new();
+    // 2. Strict 1-to-1 deterministic inference with ambiguous-inference refusal (Review #77 I1):
+    //    Collect each eligible un-superseded failed/stopped job A's earliest matching candidate B,
+    //    then bind A -> B ONLY when B is unambiguously claimed by a single A.
+    let mut candidates_for_b: HashMap<i64, Vec<i64>> = HashMap::new();
     for (pos_a, &a_idx) in sorted_indices.iter().enumerate() {
         let a = &jobs[a_idx];
         if !matches!(a.status.as_str(), "failed" | "stopped") {
@@ -5318,17 +5388,17 @@ pub fn enrich_job_retry_chains(jobs: &mut [JobRecord]) {
         if key_a.is_empty() {
             continue;
         }
-        let a_ref_str = a
-            .finished_at
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(a.started_at.as_str());
-        let a_ref_ts = finished_or_started_ts[a_idx];
+        let Some(a_ref_ts) = finished_or_started_ts[a_idx] else {
+            continue;
+        };
         let a_wd = a.workdir.trim();
 
         for &b_idx in &sorted_indices[pos_a + 1..] {
             let b = &jobs[b_idx];
             if b.id <= a.id {
+                continue;
+            }
+            if pred.contains_key(&b.id) {
                 continue;
             }
             if a.peer_id != b.peer_id {
@@ -5340,33 +5410,34 @@ pub fn enrich_job_retry_chains(jobs: &mut [JobRecord]) {
             if norm_keys[b_idx] != *key_a {
                 continue;
             }
-            if let Some(&b_exp_prev) = explicit_pred.get(&b.id) {
-                if b_exp_prev != a.id {
-                    continue;
-                }
-            }
-            let time_ok = match (a_ref_ts, started_ts[b_idx]) {
-                (Some(at), Some(bt)) => {
-                    bt >= at && (bt - at) <= chrono::Duration::hours(MAX_INFER_WINDOW_HOURS)
-                }
-                _ => b.started_at.as_str() >= a_ref_str,
+            let Some(b_start_ts) = started_ts[b_idx] else {
+                continue;
             };
-            if !time_ok {
+            if b_start_ts < a_ref_ts
+                || (b_start_ts - a_ref_ts) > chrono::Duration::hours(MAX_INFER_WINDOW_HOURS)
+            {
                 continue;
             }
-            succ.insert(a.id, (b.id, "inferred"));
-            if !explicit_pred.contains_key(&b.id) {
-                inferred_pred.entry(b.id).or_insert(a.id);
-            }
+            candidates_for_b.entry(b.id).or_default().push(a.id);
             break;
         }
     }
 
-    // 3. Populate chain heads (with cycle protection) and effective_state.
-    for j in jobs.iter_mut() {
-        if j.retried_from_job_id.is_none() {
-            j.retried_from_job_id = inferred_pred.get(&j.id).copied();
+    for (b_id, a_ids) in candidates_for_b {
+        if a_ids.len() == 1 {
+            let a_id = a_ids[0];
+            if !succ.contains_key(&a_id) && !pred.contains_key(&b_id) {
+                succ.insert(a_id, (b_id, "inferred"));
+                pred.insert(b_id, a_id);
+            }
         }
+        // If a_ids.len() > 1: ambiguous — multiple un-superseded failures compete for the same
+        // earliest successor B; decline inference for all of them so none are falsely quieted.
+    }
+
+    // 3. Populate strict 1-to-1 fields, chain heads (with cycle protection), and effective_state.
+    for j in jobs.iter_mut() {
+        j.retried_from_job_id = pred.get(&j.id).copied();
         if let Some(&(next_id, src)) = succ.get(&j.id) {
             let mut visited = HashSet::new();
             visited.insert(j.id);
@@ -5400,22 +5471,130 @@ pub fn enrich_job_retry_chains(jobs: &mut [JobRecord]) {
     }
 }
 
-/// Enrich a single `JobRecord` (e.g., `GET /api/job?id=<id>`) with retry-chain metadata against
-/// the recent jobs window.
+fn expand_explicit_chains_from_db(conn: &Connection, universe: &mut HashMap<i64, JobRecord>) {
+    const MAX_EXPLICIT_EXPANSION: usize = 256;
+    let mut frontier: VecDeque<i64> = universe.keys().copied().collect();
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut added = 0usize;
+
+    let get_sql = format!("SELECT {JOB_SELECT_COLS} FROM jobs WHERE id = ?1");
+    let fwd_sql = format!(
+        "SELECT {JOB_SELECT_COLS} FROM jobs WHERE retried_from_job_id = ?1 ORDER BY id ASC LIMIT 8"
+    );
+
+    while let Some(cid) = frontier.pop_front() {
+        if !seen.insert(cid) || added >= MAX_EXPLICIT_EXPANSION {
+            continue;
+        }
+        // Backward explicit edge
+        let prev_opt = universe.get(&cid).and_then(|j| j.retried_from_job_id);
+        if let Some(pid) = prev_opt {
+            if pid > 0 && !universe.contains_key(&pid) && added < MAX_EXPLICIT_EXPANSION {
+                if let Ok(Some(prev_job)) =
+                    conn.query_row(&get_sql, params![pid], map_job).optional()
+                {
+                    universe.insert(prev_job.id, prev_job);
+                    frontier.push_back(pid);
+                    added += 1;
+                }
+            }
+        }
+        // Forward explicit edges (indexed via idx_jobs_retried_from)
+        if let Ok(mut stmt) = conn.prepare(&fwd_sql) {
+            if let Ok(rows) = stmt.query_map(params![cid], map_job) {
+                for child in rows.flatten() {
+                    if !universe.contains_key(&child.id) && added < MAX_EXPLICIT_EXPANSION {
+                        let ch_id = child.id;
+                        universe.insert(ch_id, child);
+                        frontier.push_back(ch_id);
+                        added += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shared DB-backed retry-chain enricher used by `/api/snapshot`, `/api/peer`, AND `/api/job`
+/// (Review #77 I2):
+/// 1. Resolves full explicit retry chains (backward & forward via `idx_jobs_retried_from`)
+///    directly from SQLite, independent of display caps or peer filters.
+/// 2. Pulls a common unfiltered sibling context per `(peer_id, workdir)` so inferred chains
+///    and ambiguity checks produce byte-identical fields across every endpoint.
+pub fn enrich_jobs_from_db(conn: &Connection, displayed: &mut [JobRecord]) {
+    if displayed.is_empty() {
+        return;
+    }
+    let mut universe: HashMap<i64, JobRecord> = HashMap::with_capacity(displayed.len() * 2);
+    for j in displayed.iter() {
+        universe.insert(j.id, j.clone());
+    }
+
+    // Pass 1: expand full explicit chains from displayed jobs.
+    expand_explicit_chains_from_db(conn, &mut universe);
+
+    // Pass 2: pull common unfiltered inference siblings for every `(peer_id, workdir)` present
+    // in `universe` (inference requires exact `peer_id` + `workdir` equality, so this yields
+    // the exact same inference & ambiguity neighborhood regardless of caller endpoint!).
+    let mut scopes: HashSet<(Option<String>, String)> = HashSet::new();
+    for j in universe.values() {
+        scopes.insert((j.peer_id.clone(), j.workdir.clone()));
+    }
+    let sql_some = format!(
+        "SELECT {JOB_SELECT_COLS} FROM jobs
+         WHERE peer_id = ?1 AND workdir = ?2
+         ORDER BY id DESC LIMIT 200"
+    );
+    let sql_none = format!(
+        "SELECT {JOB_SELECT_COLS} FROM jobs
+         WHERE peer_id IS NULL AND workdir = ?1
+         ORDER BY id DESC LIMIT 200"
+    );
+    for (peer_opt, workdir) in scopes {
+        match peer_opt {
+            Some(peer) => {
+                if let Ok(mut stmt) = conn.prepare(&sql_some) {
+                    if let Ok(rows) = stmt.query_map(params![peer, workdir], map_job) {
+                        for row in rows.flatten() {
+                            universe.entry(row.id).or_insert(row);
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Ok(mut stmt) = conn.prepare(&sql_none) {
+                    if let Ok(rows) = stmt.query_map(params![workdir], map_job) {
+                        for row in rows.flatten() {
+                            universe.entry(row.id).or_insert(row);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: expand explicit chains once more in case any inferred sibling links explicitly
+    // across peers or workdirs.
+    expand_explicit_chains_from_db(conn, &mut universe);
+
+    let mut all_vec: Vec<JobRecord> = universe.into_values().collect();
+    enrich_job_retry_chains(&mut all_vec);
+    let enriched_map: HashMap<i64, JobRecord> = all_vec.into_iter().map(|j| (j.id, j)).collect();
+    for j in displayed.iter_mut() {
+        if let Some(en) = enriched_map.get(&j.id) {
+            j.retried_from_job_id = en.retried_from_job_id;
+            j.superseded_by_job_id = en.superseded_by_job_id;
+            j.latest_job_id = en.latest_job_id;
+            j.latest_job_status = en.latest_job_status.clone();
+            j.retry_link_source = en.retry_link_source.clone();
+            j.effective_state = en.effective_state.clone();
+        }
+    }
+}
+
+/// Enrich a single `JobRecord` (e.g., `GET /api/job?id=<id>`) using the shared DB-backed enricher.
 pub fn enrich_single_job(conn: &Connection, job: &mut JobRecord) {
-    let mut window = list_jobs_raw(conn, true, None, None).unwrap_or_default();
-    if !window.iter().any(|j| j.id == job.id) {
-        window.push(job.clone());
-    }
-    enrich_job_retry_chains(&mut window);
-    if let Some(enriched) = window.into_iter().find(|j| j.id == job.id) {
-        job.retried_from_job_id = enriched.retried_from_job_id;
-        job.superseded_by_job_id = enriched.superseded_by_job_id;
-        job.latest_job_id = enriched.latest_job_id;
-        job.latest_job_status = enriched.latest_job_status;
-        job.retry_link_source = enriched.retry_link_source;
-        job.effective_state = enriched.effective_state;
-    }
+    enrich_jobs_from_db(conn, std::slice::from_mut(job));
 }
 
 #[cfg(test)]
@@ -5777,6 +5956,187 @@ mod tests {
             );
             assert_eq!(j.effective_state, j.status);
             assert_eq!(j.retry_link_source, None);
+        }
+
+        // Strict 1-to-1 invariant across EVERY job in the slice (Review #77 I1)
+        assert_strict_1to1_invariant(&jobs);
+    }
+
+    fn assert_strict_1to1_invariant(jobs: &[JobRecord]) {
+        let by_id: HashMap<i64, &JobRecord> = jobs.iter().map(|j| (j.id, j)).collect();
+        for a in jobs {
+            if let Some(b_id) = a.superseded_by_job_id {
+                let b = by_id
+                    .get(&b_id)
+                    .unwrap_or_else(|| panic!("successor #{b_id} missing from slice"));
+                assert_eq!(
+                    b.retried_from_job_id,
+                    Some(a.id),
+                    "1-to-1 violated: #{} -> #{} but #{} has retried_from={:?}",
+                    a.id,
+                    b_id,
+                    b_id,
+                    b.retried_from_job_id
+                );
+            }
+            if let Some(a_id) = a.retried_from_job_id {
+                if let Some(pred_job) = by_id.get(&a_id) {
+                    assert_eq!(
+                        pred_job.superseded_by_job_id,
+                        Some(a.id),
+                        "1-to-1 violated: #{} has retried_from=#{} but #{} has superseded_by={:?}",
+                        a.id,
+                        a_id,
+                        a_id,
+                        pred_job.superseded_by_job_id
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_ambiguous_overlapping_failures_decline_inference_and_enforce_1to1() {
+        let mut jobs = vec![
+            // Two overlapping failed attempts before one later run -> AMBIGUOUS -> BOTH stay failed!
+            mk_job(
+                101,
+                "k3-bench",
+                Some("claude"),
+                "/wt/k3",
+                "failed",
+                "2026-11-30T01:00:00Z",
+                Some("2026-11-30T01:10:00Z"),
+                None,
+            ),
+            mk_job(
+                102,
+                "k3-bench",
+                Some("claude"),
+                "/wt/k3",
+                "failed",
+                "2026-11-30T01:02:00Z",
+                Some("2026-11-30T01:10:00Z"),
+                None,
+            ),
+            mk_job(
+                103,
+                "k3-bench-r2",
+                Some("claude"),
+                "/wt/k3",
+                "succeeded",
+                "2026-11-30T01:15:00Z",
+                Some("2026-11-30T01:20:00Z"),
+                None,
+            ),
+            // Legacy/corrupt duplicate explicit successors pointing to #200 -> earliest #201 owns
+            // the 1-to-1 edge and #202 drops its conflicting reverse pointer!
+            mk_job(
+                200,
+                "legacy-orig",
+                Some("codex"),
+                "/wt/leg",
+                "failed",
+                "2026-11-30T02:00:00Z",
+                Some("2026-11-30T02:05:00Z"),
+                None,
+            ),
+            mk_job(
+                201,
+                "legacy-r1",
+                Some("codex"),
+                "/wt/leg",
+                "failed",
+                "2026-11-30T02:06:00Z",
+                Some("2026-11-30T02:08:00Z"),
+                Some(200),
+            ),
+            mk_job(
+                202,
+                "legacy-r2",
+                Some("codex"),
+                "/wt/leg",
+                "succeeded",
+                "2026-11-30T02:09:00Z",
+                Some("2026-11-30T02:12:00Z"),
+                Some(200),
+            ),
+        ];
+
+        enrich_job_retry_chains(&mut jobs);
+        assert_strict_1to1_invariant(&jobs);
+        let by_id = |id: i64| jobs.iter().find(|j| j.id == id).unwrap();
+
+        // Ambiguous overlapping failures #101 & #102 MUST both remain active "failed"
+        for id in [101, 102] {
+            let j = by_id(id);
+            assert_eq!(j.effective_state, "failed");
+            assert_eq!(j.superseded_by_job_id, None);
+            assert_eq!(j.retry_link_source, None);
+        }
+        assert_eq!(by_id(103).retried_from_job_id, None);
+
+        // Duplicate explicit successors: #200 -> #201 (explicit), #202 does NOT retain #200
+        let j200 = by_id(200);
+        assert_eq!(j200.superseded_by_job_id, Some(201));
+        assert_eq!(j200.retry_link_source.as_deref(), Some("explicit"));
+        assert_eq!(by_id(201).retried_from_job_id, Some(200));
+        assert_ne!(by_id(202).retried_from_job_id, Some(200));
+    }
+
+    #[test]
+    fn test_malformed_timestamps_decline_inference() {
+        let mut jobs = vec![
+            // Lexically ordered ("2026-bad-1" < "2026-bad-2") but NOT valid RFC3339 -> decline!
+            mk_job(
+                301,
+                "ts-check",
+                Some("claude"),
+                "/wt/ts",
+                "failed",
+                "2026-bad-1",
+                Some("2026-bad-1"),
+                None,
+            ),
+            mk_job(
+                302,
+                "ts-check",
+                Some("claude"),
+                "/wt/ts",
+                "succeeded",
+                "2026-bad-2",
+                Some("2026-bad-3"),
+                None,
+            ),
+            // Valid started_at but malformed non-empty finished_at -> decline (no silent fallback)!
+            mk_job(
+                303,
+                "ts-fin-bad",
+                Some("claude"),
+                "/wt/ts",
+                "failed",
+                "2026-11-30T01:00:00Z",
+                Some("not-a-timestamp"),
+                None,
+            ),
+            mk_job(
+                304,
+                "ts-fin-bad",
+                Some("claude"),
+                "/wt/ts",
+                "succeeded",
+                "2026-11-30T01:05:00Z",
+                Some("2026-11-30T01:10:00Z"),
+                None,
+            ),
+        ];
+
+        enrich_job_retry_chains(&mut jobs);
+        assert_strict_1to1_invariant(&jobs);
+        for id in [301, 303] {
+            let j = jobs.iter().find(|j| j.id == id).unwrap();
+            assert_eq!(j.superseded_by_job_id, None);
+            assert_eq!(j.effective_state, "failed");
         }
     }
 }
