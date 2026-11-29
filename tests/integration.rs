@@ -2351,9 +2351,35 @@ held_slots() {{
 
 printf 'CALL host=%s cmd=%s\n' "$HOST" "$REMOTE_CMD" >> "$MOCK_DIR/ssh_calls.log"
 
-if [ -f "$MOCK_DIR/partitioned" ]; then
+if [ -f "$MOCK_DIR/hang_host_$HOST" ]; then
+    sleep 10
+    exit 255
+fi
+
+if [ -f "$MOCK_DIR/partitioned" ] || [ -f "$MOCK_DIR/partitioned_$HOST" ]; then
     echo "ssh: connect to host $HOST: Connection timed out" >&2
     exit 255
+fi
+
+extract_claim_unit() {{
+    printf '%s' "$1" | sed -n 's|.*/tmp/\([^/[:space:]'"'"']*\)\.claim.*|\1|p'
+}}
+
+if [[ "$REMOTE_CMD" == *"FENCED_QUIESCENT"* ]] && [[ "$REMOTE_CMD" == *"flock -n 9"* ]]; then
+    SLOTS="$(held_slots)"
+    CLAIM_UNIT="$(extract_claim_unit "$REMOTE_CMD")"
+    CLAIM_DIR="$MOCK_DIR/claims/${{CLAIM_UNIT:-default}}"
+    mkdir -p "$CLAIM_DIR"
+    exec 9>"$CLAIM_DIR/launch.lock"
+    if flock -n 9; then
+        : > "$CLAIM_DIR/fenced"
+        printf 'FENCE_CLAIM host=%s unit=%s result=FENCED_QUIESCENT held_slots=%s\n' "$HOST" "$CLAIM_UNIT" "$SLOTS" >> "$MOCK_DIR/stop_events.log"
+        echo "FENCED_QUIESCENT"
+    else
+        printf 'FENCE_CLAIM host=%s unit=%s result=LAUNCHER_ALIVE held_slots=%s\n' "$HOST" "$CLAIM_UNIT" "$SLOTS" >> "$MOCK_DIR/stop_events.log"
+        echo "LAUNCHER_ALIVE"
+    fi
+    exit 0
 fi
 
 if [[ "$REMOTE_CMD" == *"systemctl --user stop "* ]]; then
@@ -2387,13 +2413,6 @@ if [[ "$REMOTE_CMD" == *"systemctl --user show "* ]]; then
         printf 'SHOW_EMPTY host=%s held_slots=%s\n' "$HOST" "$SLOTS" >> "$MOCK_DIR/stop_events.log"
         exit 0
     fi
-    if [ -f "$MOCK_DIR/dispatch_late_start" ]; then
-        rm -f "$MOCK_DIR/dispatch_late_start"
-        printf 'active\n' > "$MOCK_DIR/remote_state"
-        printf 'SHOW_STATE host=%s held_slots=%s state=not-found-then-late-start\n' "$HOST" "$SLOTS" >> "$MOCK_DIR/stop_events.log"
-        printf 'LoadState=not-found\nActiveState=inactive\nSubState=dead\n'
-        exit 0
-    fi
     STATE="inactive"
     if [ -f "$MOCK_DIR/remote_state" ]; then
         STATE="$(cat "$MOCK_DIR/remote_state")"
@@ -2422,6 +2441,29 @@ if [[ "$REMOTE_CMD" == *"systemd-run --user "* ]]; then
         echo "Failed to start remote unit" >&2
         exit 1
     fi
+    CLAIM_UNIT="$(extract_claim_unit "$REMOTE_CMD")"
+    CLAIM_DIR="$MOCK_DIR/claims/${{CLAIM_UNIT:-default}}"
+    mkdir -p "$CLAIM_DIR"
+
+    # Simulate an in-flight TCP/sshd handshake that stalls before reaching remote flock!
+    if [ -f "$MOCK_DIR/handshake_delay_gate" ]; then
+        printf '%s\n' "$REMOTE_CMD" > "$MOCK_DIR/captured_launch_cmd"
+        touch "$MOCK_DIR/handshake_in_flight"
+        while [ ! -f "$MOCK_DIR/release_delayed_sshd" ]; do
+            sleep 0.05
+        done
+        exit 255
+    fi
+
+    if [[ "$REMOTE_CMD" == *"flock -x 9"* ]]; then
+        exec 9>"$CLAIM_DIR/launch.lock"
+        flock -x 9 || exit 85
+        if [ -f "$CLAIM_DIR/fenced" ]; then
+            echo "REMOTE_CLAIM_FENCED host=$HOST"
+            exit 85
+        fi
+    fi
+
     SLOTS="$(held_slots)"
     printf 'active\n' > "$MOCK_DIR/remote_state"
     printf 'LAUNCH host=%s held_slots=%s\n' "$HOST" "$SLOTS" >> "$MOCK_DIR/launch_events.log"
@@ -3796,77 +3838,197 @@ fn test_remote_durable_job_quiescence_guards_alive_stopping_dispatching_and_atom
     assert!(stop_ok.status.success());
     assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
 
-    // 2. Dispatching quiescence double-check: supervisor dead in `dispatching`, 1st remote query
-    //    returns `not-found` and 2nd query (after settle delay) observes late-started `active` unit!
-    //    Reconciliation MUST NOT prematurely release the fence on the 1st `not-found`!
+    // 2. REAL injected mid-handshake SIGKILL during in-flight launch + deterministic `flock + fenced`
+    //    claim protocol + `_finish` preserves `'dispatching'` + `LAUNCHER_ALIVE` blocks release!
     let _ = std::fs::remove_file(mock_dir.join("hold_remote"));
     let _ = std::fs::remove_file(mock_dir.join("remote_stop_requested"));
     let _ = std::fs::remove_file(mock_dir.join("remote_running"));
+    let _ = std::fs::remove_file(mock_dir.join("remote_state"));
+    let _ = std::fs::remove_file(mock_dir.join("remote_exit_code"));
+    std::fs::write(mock_dir.join("handshake_delay_gate"), "1").unwrap();
 
-    // Create a synthetic fenced ticket + dead-supervisor `dispatching` job row
+    let hs_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-mid-handshake",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--",
+            "sleep",
+            "300",
+        ])
+        .output()
+        .unwrap();
+    assert!(hs_out.status.success());
+    let hs_rec: peerswarm::models::JobRecord = serde_json::from_slice(&hs_out.stdout).unwrap();
+    wait_for_file(&mock_dir.join("handshake_in_flight"), 10);
+
+    // Must remain in `dispatching` (NOT prematurely advanced to `running`) while fenced!
+    let mid_rec = jobs::get_job(&conn, hs_rec.id).unwrap();
+    assert_eq!(
+        mid_rec.remote_phase.as_deref(),
+        Some("dispatching"),
+        "in-flight launch must stay in `dispatching` phase: {:?}",
+        mid_rec
+    );
+    let mid_res = query_resource_entry(&ws, &mut conn, "seed-a");
+    assert_eq!(mid_res.held_slots, 2);
+    let holder_pid = mid_res.holders[0].pid;
+
+    // SIGKILL local supervisor mid-handshake (while simulated remote sshd exec is still in flight!)
+    let _ = Command::new("systemctl")
+        .args(["--user", "kill", "-s", "KILL", &hs_rec.unit_name])
+        .status();
+    if let Some(pid) = mid_rec.pid {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+    let dead_dl = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < dead_dl && peerswarm::proc_util::is_process_alive(holder_pid, 0) {
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Regression: `_finish` (`mark_job_finished`) MUST keep the job non-terminal & fenced!
+    let after_finish = jobs::mark_job_finished(&ws, &conn, hs_rec.id, 137).unwrap();
+    assert_eq!(after_finish.status, "running");
+    assert_eq!(after_finish.remote_phase.as_deref(), Some("reconciling"));
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 2);
+
+    // Reconciler runs `flock -n 9`, creates `fenced` (`FENCED_QUIESCENT`), confirms `not-found`,
+    // and releases the coordinator lease cleanly!
+    let probe_hs = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "job", "list", "--probe-remotes"])
+        .output()
+        .unwrap();
+    assert!(probe_hs.status.success());
+    let hs_done = jobs::get_job(&conn, hs_rec.id).unwrap();
+    assert_eq!(hs_done.status, "failed");
+    assert_eq!(hs_done.remote_phase.as_deref(), Some("terminal"));
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+
+    // NOW replay the exact delayed launch command arriving late on the remote host:
+    // it acquires `flock -x 9`, sees `fenced`, and exits 85 WITHOUT ever starting `systemd-run`!
+    let _ = std::fs::remove_file(mock_dir.join("handshake_delay_gate"));
+    let _ = std::fs::remove_file(mock_dir.join("handshake_in_flight"));
+    let captured_cmd = std::fs::read_to_string(mock_dir.join("captured_launch_cmd")).unwrap();
+    let late_out = Command::new(mock_dir.join("bin/ssh"))
+        .args(["-n", "seed-a", captured_cmd.trim()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        late_out.status.code(),
+        Some(85),
+        "delayed sshd launch MUST exit 85 (blocked by remote flock+fenced claim)! stdout={} stderr={}",
+        String::from_utf8_lossy(&late_out.stdout),
+        String::from_utf8_lossy(&late_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&late_out.stdout).contains("REMOTE_CLAIM_FENCED"),
+        "expected REMOTE_CLAIM_FENCED, got: {}",
+        String::from_utf8_lossy(&late_out.stdout)
+    );
+    assert!(
+        !mock_dir.join("remote_running").exists(),
+        "delayed launch MUST NOT start remote unit after claim was fenced!"
+    );
+
+    // 2b. `LAUNCHER_ALIVE`: while a remote launcher holds real `flock -x 9` on launch.lock AND
+    //     `systemctl --user show` returns `not-found`, reconciler MUST keep the lease fenced!
     let mut dead_child = Command::new("true").spawn().unwrap();
     let dead_pid = dead_child.id() as i64;
     let _ = dead_child.wait();
+    let unit_base_la = "peerswarm-demo-launcher-alive";
+    let claim_dir_la = mock_dir.join("claims").join(unit_base_la);
+    std::fs::create_dir_all(&claim_dir_la).unwrap();
+    let lock_file_la = claim_dir_la.join("launch.lock");
+    let lock_ready_la = claim_dir_la.join("lock_held");
+    let lock_release_la = claim_dir_la.join("lock_release");
+
+    // Hold REAL kernel `flock -x 9` in a helper child process while remote_state is `inactive` (`not-found`)
+    let mut flock_holder = Command::new("bash")
+        .args([
+            "-c",
+            &format!(
+                "exec 9>{}; flock -x 9; touch {}; while [ ! -f {} ]; do sleep 0.05; done",
+                tmux::shell_quote(&lock_file_la.display().to_string()),
+                tmux::shell_quote(&lock_ready_la.display().to_string()),
+                tmux::shell_quote(&lock_release_la.display().to_string()),
+            ),
+        ])
+        .spawn()
+        .unwrap();
+    wait_for_file(&lock_ready_la, 5);
+    std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
 
     conn.execute(
         "INSERT INTO jobs
             (name, unit_name, host, peer_id, workdir, locks_json, command,
-             log_path, exit_file, status, pid, notify_master, started_at, last_checked_at,
+             log_path, exit_file, status, pid, pid_start_ticks, notify_master, started_at, last_checked_at,
              exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested)
-         VALUES ('disp-quiesce', 'peerswarm-demo-disp-quiesce.service', 'seed-a', 'claude', '.', '[\"seed-a\"]', 'sleep 60',
-                 'data/disp.log', 'data/disp.exit', 'running', ?1, 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z',
+         VALUES ('launcher-alive', ?1, 'seed-a', 'claude', '.', '[\"seed-a\"]', 'sleep 60',
+                 'data/la.log', 'data/la.exit', 'running', ?2, 1, 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z',
                  'remote_supervised', NULL, 'dispatching', 0, 0)",
-        rusqlite::params![dead_pid],
+        rusqlite::params![format!("{unit_base_la}.service"), dead_pid],
     )
     .unwrap();
-    let disp_job_id = conn.last_insert_rowid();
+    let la_job_id = conn.last_insert_rowid();
     conn.execute(
         "INSERT INTO resource_tickets
             (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, fenced_job_id, created_at, granted_at)
-         VALUES ('[\"seed-a\"]', 1, 0, 'held', ?1, 1, 'claude', 'disp', ?2, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
-        rusqlite::params![dead_pid, disp_job_id],
+         VALUES ('[\"seed-a\"]', 1, 0, 'held', ?1, 1, 'claude', 'la', ?2, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
+        rusqlite::params![dead_pid, la_job_id],
     )
     .unwrap();
-    let disp_ticket_seq = conn.last_insert_rowid();
+    let la_ticket_seq = conn.last_insert_rowid();
     conn.execute(
         "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'seed-a', 0), (?1, 'seed-a', 1)",
-        rusqlite::params![disp_ticket_seq],
+        rusqlite::params![la_ticket_seq],
     )
     .unwrap();
     conn.execute(
         "UPDATE jobs SET ticket_seq = ?1 WHERE id = ?2",
-        rusqlite::params![disp_ticket_seq, disp_job_id],
+        rusqlite::params![la_ticket_seq, la_job_id],
     )
     .unwrap();
 
-    // Inject late start after first `not-found`
-    std::fs::write(mock_dir.join("dispatch_late_start"), "1").unwrap();
-    let probe_cmd = Command::new(&bin)
+    let probe_la = Command::new(&bin)
         .env("PATH", &mock_path)
-        .env("PEERSWARM_DISPATCH_QUIESCENCE_MS", "150")
         .args(["--root", root.to_str().unwrap(), "job", "list", "--probe-remotes"])
         .output()
         .unwrap();
-    assert!(probe_cmd.status.success());
-
-    // Fence MUST remain held because the 2nd quiescence check caught the late-started `active` unit!
-    assert_eq!(jobs::get_job(&conn, disp_job_id).unwrap().status, "running");
+    assert!(probe_la.status.success());
+    // Lease MUST remain fenced because remote `flock -n 9` returned `LAUNCHER_ALIVE`!
+    assert_eq!(jobs::get_job(&conn, la_job_id).unwrap().status, "running");
     assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 2);
 
-    // Once remote unit truly ends (`inactive` + exit code 0), reconciliation releases the fence!
-    std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
+    // Release remote flock -> reconciliation now fences claim (`FENCED_QUIESCENT`) & releases lease!
+    std::fs::write(&lock_release_la, "1").unwrap();
+    let _ = flock_holder.wait();
     std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
-    let probe_done = Command::new(&bin)
+    let probe_la_done = Command::new(&bin)
         .env("PATH", &mock_path)
-        .env("PEERSWARM_DISPATCH_QUIESCENCE_MS", "100")
         .args(["--root", root.to_str().unwrap(), "job", "list", "--probe-remotes"])
         .output()
         .unwrap();
-    assert!(probe_done.status.success());
-    let disp_done = jobs::get_job(&conn, disp_job_id).unwrap();
-    assert_eq!(disp_done.status, "succeeded");
-    assert_eq!(disp_done.exit_code, Some(0));
-    assert_eq!(disp_done.remote_phase.as_deref(), Some("terminal"));
+    assert!(probe_la_done.status.success());
+    let la_done = jobs::get_job(&conn, la_job_id).unwrap();
+    assert_eq!(la_done.status, "succeeded");
+    assert_eq!(la_done.exit_code, Some(0));
+    assert_eq!(la_done.remote_phase.as_deref(), Some("terminal"));
     assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
 
     // 3. Atomic terminal outcome publication: hammering refresh_running_jobs concurrently during
@@ -4347,4 +4509,278 @@ fn test_remote_durable_job_collector_auto_recovery_timeout_intent_backfill_and_s
     assert_eq!(cr_done.exit_code, Some(0));
     assert_eq!(cr_done.remote_phase.as_deref(), Some("terminal"));
     assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+}
+
+#[test]
+fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_terminal_no_exit() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    // 1. PID reuse: systemd unit is `NotFound` while `job.pid` belongs to a LIVE UNRELATED process
+    //    (our own test PID!) with mismatched `pid_start_ticks` -> MUST reconcile & release cleanly!
+    let live_unrelated_pid = std::process::id() as i64;
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command,
+             log_path, exit_file, status, pid, pid_start_ticks, notify_master, started_at, last_checked_at,
+             exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested)
+         VALUES ('pid-reuse', 'peerswarm-demo-pid-reuse.service', 'seed-a', 'claude', '.', '[\"seed-a\"]', 'true',
+                 'data/pr.log', 'data/pr.exit', 'running', ?1, 1, 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z',
+                 'remote_supervised', NULL, 'reconciling', 0, 0)",
+        rusqlite::params![live_unrelated_pid],
+    )
+    .unwrap();
+    let pr_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_tickets
+            (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, fenced_job_id, created_at, granted_at)
+         VALUES ('[\"seed-a\"]', 1, 0, 'held', ?1, 1, 'claude', 'pr', ?2, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
+        rusqlite::params![live_unrelated_pid, pr_id],
+    )
+    .unwrap();
+    let pr_seq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'seed-a', 0), (?1, 'seed-a', 1)",
+        rusqlite::params![pr_seq],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE jobs SET ticket_seq = ?1 WHERE id = ?2",
+        rusqlite::params![pr_seq, pr_id],
+    )
+    .unwrap();
+    std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
+    std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
+
+    let pr_probe = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "job", "list", "--probe-remotes"])
+        .output()
+        .unwrap();
+    assert!(pr_probe.status.success());
+    let pr_done = jobs::get_job(&conn, pr_id).unwrap();
+    assert_eq!(pr_done.status, "succeeded", "reused PID with mismatched start_ticks must not block reconciliation: {:?}", pr_done);
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+
+    // 2. Multi-job collector with 1 hanging/dead host (`seed-b`) + 1 healthy orphan (`seed-a`):
+    //    The dead host MUST NOT starve the healthy orphan from reconciling within a single tick!
+    let mut dead_sup = Command::new("true").spawn().unwrap();
+    let dead_spid = dead_sup.id() as i64;
+    let _ = dead_sup.wait();
+
+    // Older orphan on healthy `seed-a`
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command,
+             log_path, exit_file, status, pid, pid_start_ticks, notify_master, started_at, last_checked_at,
+             exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested)
+         VALUES ('healthy-orphan', 'peerswarm-demo-healthy-orphan.service', 'seed-a', 'claude', '.', '[\"seed-a\"]', 'true',
+                 'data/ho.log', 'data/ho.exit', 'running', ?1, 1, 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z',
+                 'remote_supervised', NULL, 'reconciling', 0, 0)",
+        rusqlite::params![dead_spid],
+    )
+    .unwrap();
+    let ho_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_tickets
+            (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, fenced_job_id, created_at, granted_at)
+         VALUES ('[\"seed-a\"]', 1, 0, 'held', ?1, 1, 'claude', 'ho', ?2, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
+        rusqlite::params![dead_spid, ho_id],
+    )
+    .unwrap();
+    let ho_seq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'seed-a', 0), (?1, 'seed-a', 1)",
+        rusqlite::params![ho_seq],
+    )
+    .unwrap();
+    conn.execute("UPDATE jobs SET ticket_seq = ?1 WHERE id = ?2", rusqlite::params![ho_seq, ho_id]).unwrap();
+
+    // Two newer orphans on hanging/dead `seed-b`
+    for k in 0..2 {
+        conn.execute(
+            "INSERT INTO jobs
+                (name, unit_name, host, peer_id, workdir, locks_json, command,
+                 log_path, exit_file, status, pid, pid_start_ticks, notify_master, started_at, last_checked_at,
+                 exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested)
+             VALUES (?1, ?2, 'seed-b', 'codex', '.', '[\"seed-b\"]', 'sleep 60',
+                     'data/dh.log', 'data/dh.exit', 'running', ?3, 1, 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z',
+                     'remote_supervised', NULL, 'reconciling', 0, 0)",
+            rusqlite::params![
+                format!("dead-host-{k}"),
+                format!("peerswarm-demo-dead-host-{k}.service"),
+                dead_spid
+            ],
+        )
+        .unwrap();
+        let dh_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO resource_tickets
+                (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, fenced_job_id, created_at, granted_at)
+             VALUES ('[\"seed-b\"]', 0, 0, 'held', ?1, 1, 'codex', 'dh', ?2, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
+            rusqlite::params![dead_spid, dh_id],
+        )
+        .unwrap();
+        let dh_seq = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'seed-b', ?2)",
+            rusqlite::params![dh_seq, k],
+        )
+        .unwrap();
+        conn.execute("UPDATE jobs SET ticket_seq = ?1 WHERE id = ?2", rusqlite::params![dh_seq, dh_id]).unwrap();
+    }
+    std::fs::write(mock_dir.join("hang_host_seed-b"), "1").unwrap();
+    std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
+    std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
+
+    // Run `peerswarm serve` collector: healthy `seed-a` orphan MUST recover within 1 tick despite hanging `seed-b`!
+    let mut serve_child = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "serve",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--no-usage-probe",
+            "--no-auto-failover",
+            "--no-watchdog",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let recov_dl = Instant::now() + Duration::from_secs(6);
+    loop {
+        if jobs::get_job(&conn, ho_id).unwrap().status == "succeeded"
+            && query_resource_entry(&ws, &mut conn, "seed-a").held_slots == 0
+        {
+            break;
+        }
+        if Instant::now() >= recov_dl {
+            let _ = serve_child.kill();
+            let _ = serve_child.wait();
+            panic!(
+                "dead host seed-b starved healthy orphan seed-a! ho={:?} res_a={:?}",
+                jobs::get_job(&conn, ho_id).unwrap(),
+                query_resource_entry(&ws, &mut conn, "seed-a")
+            );
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let _ = serve_child.kill();
+    let _ = serve_child.wait();
+    // Hanging `seed-b` orphans MUST remain safely fenced!
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-b").held_slots, 2);
+    let _ = std::fs::remove_file(mock_dir.join("hang_host_seed-b"));
+
+    // 3. Crash-proof `--max-run` after SIGKILL (`terminate_requested == false`):
+    //    Kill local supervisor BEFORE `--max-run 1` fires, wait for `max_run_secs` to elapse,
+    //    then reconcile -> MUST actively issue remote `stop` and finalize with exit `124`!
+    let _ = std::fs::remove_file(mock_dir.join("remote_stop_requested"));
+    let _ = std::fs::remove_file(mock_dir.join("remote_running"));
+    let _ = std::fs::remove_file(mock_dir.join("stop_events.log"));
+    std::fs::write(mock_dir.join("hold_remote"), "1").unwrap();
+
+    let mr_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "remote-crash-maxrun",
+            "--peer",
+            "claude",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--exclusive",
+            "--max-run",
+            "1",
+            "--",
+            "sleep",
+            "300",
+        ])
+        .output()
+        .unwrap();
+    assert!(mr_out.status.success());
+    let mr_rec: peerswarm::models::JobRecord = serde_json::from_slice(&mr_out.stdout).unwrap();
+    wait_for_file(&mock_dir.join("remote_running"), 10);
+
+    // Immediately SIGKILL local supervisor BEFORE `--max-run 1` fires so `terminate_requested` stays false!
+    let mr_res = query_resource_entry(&ws, &mut conn, "seed-a");
+    let mr_holder_pid = mr_res.holders[0].pid;
+    let _ = Command::new("systemctl")
+        .args(["--user", "kill", "-s", "KILL", &mr_rec.unit_name])
+        .status();
+    if let Some(pid) = jobs::get_job(&conn, mr_rec.id).unwrap().pid {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+    let dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < dl && peerswarm::proc_util::is_process_alive(mr_holder_pid, 0) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Confirm `terminate_requested` is STILL false (supervisor died via SIGKILL, no signal handler ran)
+    let mr_pre = jobs::get_job(&conn, mr_rec.id).unwrap();
+    assert!(!mr_pre.terminate_requested);
+    assert!(!mr_pre.cancel_requested);
+
+    // Wait past `max_run_secs = 1`
+    thread::sleep(Duration::from_millis(1200));
+
+    let mr_reconcile = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &mr_rec.id.to_string(), "--timeout", "10"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        mr_reconcile.status.code(),
+        Some(124),
+        "crash-proof max-run reconciliation must actively stop remote unit and exit 124"
+    );
+    let stop_log = std::fs::read_to_string(mock_dir.join("stop_events.log")).unwrap_or_default();
+    assert!(
+        stop_log.contains("STOP_CALLED host=seed-a held_slots=2"),
+        "reconciliation MUST actively issue remote stop after max_run elapses post-SIGKILL! log:\n{stop_log}"
+    );
+    let mr_done = jobs::get_job(&conn, mr_rec.id).unwrap();
+    assert_eq!(mr_done.status, "failed");
+    assert_eq!(mr_done.exit_code, Some(124));
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+
+    // 4. Nit #1: `remote_phase = 'terminal'` with `status = 'running'` and `exit_code = NULL`
+    //    must finalize to `failed (1)` instead of staying `running` forever!
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command,
+             log_path, exit_file, status, notify_master, started_at, last_checked_at,
+             exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested)
+         VALUES ('term-no-exit', 'peerswarm-demo-term-no-exit.service', 'seed-a', 'claude', '.', '[\"seed-a\"]', 'true',
+                 'data/tne.log', 'data/tne.exit', 'running', 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z',
+                 'remote_supervised', NULL, 'terminal', 0, 0)",
+        [],
+    )
+    .unwrap();
+    let tne_id = conn.last_insert_rowid();
+    let changed = jobs::refresh_single_job(&ws, &conn, tne_id, false, Some(Instant::now() + Duration::from_secs(3))).unwrap();
+    assert!(changed);
+    let tne_done = jobs::get_job(&conn, tne_id).unwrap();
+    assert_eq!(tne_done.status, "failed");
+    assert_eq!(tne_done.exit_code, Some(1));
 }

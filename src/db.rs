@@ -321,6 +321,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     status TEXT NOT NULL DEFAULT 'running',
     exit_code INTEGER,
     pid INTEGER,
+    pid_start_ticks INTEGER,
     notify_master INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     finished_at TEXT,
@@ -447,6 +448,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "jobs", "terminate_requested", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&conn, "jobs", "launcher_pid", "INTEGER")?;
     ensure_column(&conn, "jobs", "launcher_pid_start_ticks", "INTEGER")?;
+    ensure_column(&conn, "jobs", "pid_start_ticks", "INTEGER")?;
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
         params![SCHEMA_VERSION],

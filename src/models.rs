@@ -59,6 +59,8 @@ pub struct JobRecord {
     pub status: String,
     pub exit_code: Option<i64>,
     pub pid: Option<i64>,
+    #[serde(default)]
+    pub pid_start_ticks: Option<i64>,
     pub notify_master: bool,
     pub started_at: String,
     pub finished_at: Option<String>,

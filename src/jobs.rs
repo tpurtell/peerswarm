@@ -3,7 +3,9 @@ use crate::config::{sanitize_tmux_name, Workspace};
 use crate::db::{self, log_event};
 use crate::mail;
 use crate::models::{now_iso, JobRecord};
-use crate::proc_util::{ancestor_pids, current_pid_and_ticks, is_process_alive, signal_process_group};
+use crate::proc_util::{
+    ancestor_pids, current_pid_and_ticks, is_process_alive, read_proc_stat, signal_process_group,
+};
 use crate::resource;
 use crate::tmux::shell_quote;
 use anyhow::{bail, Context, Result};
@@ -14,16 +16,18 @@ use std::collections::{HashMap, HashSet};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const JOB_SELECT_COLS: &str = "id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command,
-                brief_path, log_path, exit_file, status, exit_code, pid, notify_master,
+                brief_path, log_path, exit_file, status, exit_code, pid, pid_start_ticks, notify_master,
                 started_at, finished_at, last_checked_at, exec_mode, ticket_seq, remote_phase,
                 cancel_requested, terminate_requested, launcher_pid, launcher_pid_start_ticks";
 
+const EXIT_REMOTE_CLAIM_FENCED: i32 = 85;
 static REMOTE_RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static COLLECTOR_ROTATE_IDX: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn handle_remote_signal(sig: libc::c_int) {
     REMOTE_RECEIVED_SIGNAL.store(sig, Ordering::SeqCst);
@@ -105,6 +109,25 @@ pub enum RemoteUnitCheck {
     ConfirmedEnded { active_state: String },
     StillActive { active_state: String },
     Unknown { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteFenceCheck {
+    /// Exclusive non-blocking `flock` succeeded and `/tmp/<unit>.claim/fenced` was durably written:
+    /// no remote launcher currently holds the claim lock, and any delayed launch arriving later
+    /// will observe `fenced` under `flock -x` and exit 85 without starting `systemd-run`.
+    FencedQuiescent,
+    /// A remote SSH launcher still holds `/tmp/<unit>.claim/launch.lock`.
+    LauncherAlive,
+    /// Could not authoritatively evaluate or fence the remote claim (SSH failure/timeout/error).
+    Unknown { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileOutcome {
+    Finalized,
+    PendingHostHealthy,
+    PendingHostUnreachable,
 }
 
 #[derive(Debug, Clone)]
@@ -596,9 +619,10 @@ exit "$STATUS"
             Some(child.id() as i64)
         };
 
+        let launched_pid_ticks = launched_pid.and_then(|p| read_proc_stat(p).map(|s| s.start_ticks));
         conn.execute(
-            "UPDATE jobs SET pid = COALESCE(?1, pid) WHERE id = ?2",
-            params![launched_pid, job_id],
+            "UPDATE jobs SET pid = COALESCE(?1, pid), pid_start_ticks = COALESCE(?2, pid_start_ticks) WHERE id = ?3",
+            params![launched_pid, launched_pid_ticks, job_id],
         )?;
         if is_remote_supervised {
             // Only advance `starting` -> `queued` (never regress if supervisor already moved past `queued`).
@@ -658,6 +682,10 @@ exit "$STATUS"
 }
 
 /// Build the remote shell command that launches `systemd-run --user` on the target host.
+/// When `wait_pipe` is true (used for `remote_supervised` fenced jobs), acquires an exclusive
+/// kernel `flock` on `/tmp/<unit>.claim/launch.lock` and checks `/tmp/<unit>.claim/fenced`
+/// BEFORE invoking `systemd-run`. If reconciliation already fenced the claim while launch was
+/// in flight, the delayed launch exits 85 without ever starting a remote unit.
 fn build_remote_unit_command(
     workdir: &str,
     unit_base: &str,
@@ -674,14 +702,29 @@ fn build_remote_unit_command(
         rlog = shell_quote(&remote_log),
         rexit = shell_quote(&remote_exit),
     );
-    format!(
-        "mkdir -p /tmp && cd {wd} && systemd-run --user --unit={unit} --collect {wait_flags}--expand-environment=no --property=KillMode=control-group --property=TimeoutStopSec={stop_to}s --setenv=PATH=\"$PATH\" --setenv=HOME=\"$HOME\" --working-directory=\"$PWD\" -- /usr/bin/env bash -lc {body}",
+    let launch_part = format!(
+        "cd {wd} && systemd-run --user --unit={unit} --collect {wait_flags}--expand-environment=no --property=KillMode=control-group --property=TimeoutStopSec={stop_to}s --setenv=PATH=\"$PATH\" --setenv=HOME=\"$HOME\" --working-directory=\"$PWD\" -- /usr/bin/env bash -lc {body}",
         wd = shell_quote(workdir),
         unit = shell_quote(unit_base),
         wait_flags = wait_flags,
         stop_to = stop_timeout_secs,
         body = shell_quote(&body),
-    )
+    );
+    if wait_pipe {
+        let claim_dir = format!("/tmp/{unit_base}.claim");
+        let claim_lock = format!("{claim_dir}/launch.lock");
+        let claim_fenced = format!("{claim_dir}/fenced");
+        format!(
+            "mkdir -p /tmp {cdir} || exit {fenced_rc}; exec 9>{clock} || exit {fenced_rc}; flock -x 9 || exit {fenced_rc}; if [ -f {cfenced} ]; then exit {fenced_rc}; fi; {launch}",
+            cdir = shell_quote(&claim_dir),
+            clock = shell_quote(&claim_lock),
+            cfenced = shell_quote(&claim_fenced),
+            fenced_rc = EXIT_REMOTE_CLAIM_FENCED,
+            launch = launch_part,
+        )
+    } else {
+        format!("mkdir -p /tmp && {launch_part}")
+    }
 }
 
 fn paths_match(a: &Path, b: &Path) -> bool {
@@ -855,14 +898,12 @@ fn mark_remote_reconciling(conn: &Connection, job_id: i64, ticket_seq: Option<i6
                 params![seq],
             );
         }
-        // Preserve `'dispatching'` until dispatch resolution is observed (`StillActive` or
-        // quiescent `ConfirmedEnded`) so repeated refreshes never bypass the quiescence double-check.
+        // `reconcile_fenced_remote_job` unconditionally enforces the remote `flock + fenced` claim
+        // protocol across all non-terminal phases, so transitioning to `'reconciling'` clearly
+        // surfaces recovery state without weakening dispatch quiescence.
         let _ = conn.execute(
             "UPDATE jobs
-                SET remote_phase = CASE
-                        WHEN remote_phase IN ('terminal', 'dispatching') THEN remote_phase
-                        ELSE 'reconciling'
-                    END,
+                SET remote_phase = CASE WHEN remote_phase = 'terminal' THEN 'terminal' ELSE 'reconciling' END,
                     last_checked_at = ?1
               WHERE id = ?2",
             params![now, job_id],
@@ -1041,10 +1082,8 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
         }
     };
     let ssh_pgid = child.id() as i32;
-    let _ = conn.execute(
-        "UPDATE jobs SET remote_phase = 'running', last_checked_at = ?1 WHERE id = ?2 AND remote_phase = 'dispatching'",
-        params![now_iso(), args.job_id],
-    );
+    // Do NOT prematurely advance `remote_phase = 'running'` before remote launch resolution;
+    // keep `'dispatching'` durable until remote exit/reconciliation resolves the flock claim.
 
     loop {
         let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
@@ -1055,6 +1094,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                 args.job_id,
                 ticket_seq,
                 &args.host,
+                &args.unit_base,
                 &unit_name,
                 Some((&mut child, ssh_pgid)),
                 sig,
@@ -1084,6 +1124,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                     args.job_id,
                     ticket_seq,
                     &args.host,
+                    &args.unit_base,
                     &unit_name,
                     None,
                     post_sig,
@@ -1111,17 +1152,26 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                         args.job_id,
                         ticket_seq,
                         &args.host,
+                        &args.unit_base,
                         &unit_name,
                         None,
                         sig_eff,
                         stop_grace,
                     );
                 }
+                Some(EXIT_REMOTE_CLAIM_FENCED) => {
+                    // Reconciler already fenced our remote claim before `systemd-run` started.
+                    eprintln!(
+                        "[peerswarm-remote] remote claim for {unit_name} on {} was fenced (exit {EXIT_REMOTE_CLAIM_FENCED}); exiting cleanly",
+                        args.host
+                    );
+                    return Ok(EXIT_REMOTE_CLAIM_FENCED);
+                }
                 Some(255) => {
                     // SSH transport error / disconnect: hold the fenced allocation until remote
-                    // termination is authoritatively confirmed.
+                    // claim quiescence AND remote unit termination are authoritatively confirmed.
                     eprintln!(
-                        "[peerswarm-remote] ssh exited 255 for {unit_name} on {}; verifying remote unit termination before unfencing ticket #{ticket_seq}",
+                        "[peerswarm-remote] ssh exited 255 for {unit_name} on {}; verifying remote claim & unit termination before unfencing ticket #{ticket_seq}",
                         args.host
                     );
                     return resolve_remote_after_ssh_exit(
@@ -1130,6 +1180,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                         args.job_id,
                         ticket_seq,
                         &args.host,
+                        &args.unit_base,
                         &unit_name,
                         &remote_exit,
                         None,
@@ -1137,13 +1188,14 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                     );
                 }
                 Some(code) => {
-                    // Always require an authoritative ConfirmedEnded observation before unfencing!
+                    // Always require authoritative remote claim fence + ConfirmedEnded before unfencing!
                     return resolve_remote_after_ssh_exit(
                         ws,
                         &conn,
                         args.job_id,
                         ticket_seq,
                         &args.host,
+                        &args.unit_base,
                         &unit_name,
                         &remote_exit,
                         Some(code),
@@ -1175,28 +1227,29 @@ fn handle_remote_signal_stop(
     job_id: i64,
     ticket_seq: i64,
     host: &str,
+    unit_base: &str,
     unit_name: &str,
     in_flight_ssh: Option<(&mut Child, i32)>,
     sig: i32,
     stop_grace: Duration,
 ) -> Result<i32> {
     eprintln!(
-        "[peerswarm-remote] received signal {sig}; persisting termination intent, resolving launch ssh, and stopping remote unit {unit_name} on {host} before unfencing ticket #{ticket_seq}"
+        "[peerswarm-remote] received signal {sig}; persisting termination intent, resolving launch ssh, fencing claim, and stopping remote unit {unit_name} on {host} before unfencing ticket #{ticket_seq}"
     );
     // Persist timeout/signal termination intent durably BEFORE cleanup so supervisor loss never
     // leaves a timed-out remote workload running past its limit during later reconciliation.
     persist_terminate_intent(conn, job_id);
 
-    // Close launch-vs-stop race: terminate and reap the in-flight launch SSH child BEFORE
-    // issuing remote stop / accepting a terminal absence observation!
+    // Close launch-vs-stop race: terminate and reap the local launch SSH child BEFORE
+    // fencing the remote claim & stopping the remote unit.
     if let Some((child, pgid)) = in_flight_ssh {
         terminate_child_pgid(child, pgid, Duration::from_secs(3));
     }
 
-    match stop_and_verify_remote_unit_quiescent(host, unit_name, stop_grace, true) {
+    match stop_and_verify_remote_unit_fenced(host, unit_base, unit_name, stop_grace) {
         RemoteUnitCheck::ConfirmedEnded { active_state } => {
             eprintln!(
-                "[peerswarm-remote] confirmed remote unit {unit_name} on {host} ended ({active_state}); atomically finalizing and unfencing ticket #{ticket_seq}"
+                "[peerswarm-remote] fenced claim & confirmed remote unit {unit_name} on {host} ended ({active_state}); atomically finalizing and unfencing ticket #{ticket_seq}"
             );
             let cancel_req: bool = conn
                 .query_row(
@@ -1233,13 +1286,29 @@ fn resolve_remote_after_ssh_exit(
     job_id: i64,
     ticket_seq: i64,
     host: &str,
+    unit_base: &str,
     unit_name: &str,
     remote_exit: &str,
     observed_ssh_code: Option<i32>,
     stop_grace: Duration,
 ) -> Result<i32> {
     let check_deadline = Instant::now() + Duration::from_secs(15);
-    let initial = query_remote_unit_authoritative(host, unit_name, check_deadline);
+    // For transport disconnect (`observed_ssh_code == None`), fence the remote claim first so a
+    // still-alive remote sshd launcher cannot be misread as `not-found`.
+    let initial = if observed_ssh_code.is_none() {
+        match claim_remote_fence(host, unit_base, check_deadline) {
+            RemoteFenceCheck::FencedQuiescent => {
+                query_remote_unit_authoritative(host, unit_name, check_deadline)
+            }
+            RemoteFenceCheck::LauncherAlive => RemoteUnitCheck::StillActive {
+                active_state: "launcher-alive".to_string(),
+            },
+            RemoteFenceCheck::Unknown { reason } => RemoteUnitCheck::Unknown { reason },
+        }
+    } else {
+        query_remote_unit_authoritative(host, unit_name, check_deadline)
+    };
+
     match initial {
         RemoteUnitCheck::ConfirmedEnded { active_state } => {
             let final_code = match observed_ssh_code {
@@ -1273,9 +1342,16 @@ fn resolve_remote_after_ssh_exit(
             Ok(final_code)
         }
         RemoteUnitCheck::StillActive { .. } => {
-            // Remote unit is still running despite SSH exiting! Keep holding & polling until ended.
-            let (check, exit_opt) =
-                wait_remote_unit_until_ended(conn, job_id, host, unit_name, remote_exit, stop_grace);
+            // Remote unit or launcher is still running despite SSH exiting! Keep holding & polling.
+            let (check, exit_opt) = wait_remote_unit_until_ended(
+                conn,
+                job_id,
+                host,
+                unit_base,
+                unit_name,
+                remote_exit,
+                stop_grace,
+            );
             match check {
                 RemoteUnitCheck::ConfirmedEnded { active_state } => {
                     let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
@@ -1334,6 +1410,7 @@ fn resolve_remote_after_ssh_exit(
                     conn,
                     job_id,
                     host,
+                    unit_base,
                     unit_name,
                     remote_exit,
                     stop_grace,
@@ -1555,11 +1632,44 @@ fn configured_remote_stop_grace_secs() -> u64 {
         .unwrap_or(70)
 }
 
-fn configured_dispatch_quiescence_ms() -> u64 {
-    std::env::var("PEERSWARM_DISPATCH_QUIESCENCE_MS")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(500)
+/// Atomically evaluate & fence the remote launch claim via non-blocking kernel `flock`:
+/// - `FencedQuiescent`: no remote launcher holds the claim lock, and `/tmp/<unit>.claim/fenced`
+///   was durably created under the exclusive lock so no delayed launch can ever start `systemd-run`.
+/// - `LauncherAlive`: a remote SSH launcher currently holds `/tmp/<unit>.claim/launch.lock`.
+/// - `Unknown`: SSH/flock failed or timed out; caller MUST keep the coordinator lease fenced.
+fn claim_remote_fence(host: &str, unit_base: &str, deadline: Instant) -> RemoteFenceCheck {
+    let claim_dir = format!("/tmp/{unit_base}.claim");
+    let claim_lock = format!("{claim_dir}/launch.lock");
+    let claim_fenced = format!("{claim_dir}/fenced");
+    let cmd = format!(
+        "mkdir -p /tmp {cdir} && exec 9>{clock} && if flock -n 9; then : > {cfenced} && echo FENCED_QUIESCENT; else echo LAUNCHER_ALIVE; fi",
+        cdir = shell_quote(&claim_dir),
+        clock = shell_quote(&claim_lock),
+        cfenced = shell_quote(&claim_fenced),
+    );
+    let Some(out) = run_ssh_bounded(host, &cmd, deadline) else {
+        return RemoteFenceCheck::Unknown {
+            reason: format!("remote fence claim timed out or failed to spawn on {host}"),
+        };
+    };
+    if !out.status.success() {
+        return RemoteFenceCheck::Unknown {
+            reason: format!(
+                "remote fence claim exited {:?}: {}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        };
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let last = stdout.lines().rev().find(|l| !l.trim().is_empty()).map(str::trim);
+    match last {
+        Some("FENCED_QUIESCENT") => RemoteFenceCheck::FencedQuiescent,
+        Some("LAUNCHER_ALIVE") => RemoteFenceCheck::LauncherAlive,
+        other => RemoteFenceCheck::Unknown {
+            reason: format!("unexpected remote fence claim output: {other:?}"),
+        },
+    }
 }
 
 /// Issue `systemctl --user stop <unit_name>` on `<host>` (without suppressing errors) and verify
@@ -1568,19 +1678,6 @@ pub fn stop_and_verify_remote_unit(
     host: &str,
     unit_name: &str,
     timeout: Duration,
-) -> RemoteUnitCheck {
-    stop_and_verify_remote_unit_quiescent(host, unit_name, timeout, false)
-}
-
-/// Issue `systemctl --user stop -- <unit_name>` and verify `ConfirmedEnded`.
-/// When `double_check_quiescence` is true (used whenever remote launch may have been in flight),
-/// requires a second authoritative `ConfirmedEnded` observation after a quiescence settle delay
-/// so a late-arriving `sshd` launch cannot race past a single premature `not-found` observation.
-fn stop_and_verify_remote_unit_quiescent(
-    host: &str,
-    unit_name: &str,
-    timeout: Duration,
-    double_check_quiescence: bool,
 ) -> RemoteUnitCheck {
     let deadline = Instant::now() + timeout;
     let stop_cmd = format!("systemctl --user stop -- {}", shell_quote(unit_name));
@@ -1596,48 +1693,14 @@ fn stop_and_verify_remote_unit_quiescent(
     };
 
     let mut last_check = RemoteUnitCheck::Unknown {
-        reason: stop_err_note
-            .clone()
-            .unwrap_or_else(|| "verification deadline expired".to_string()),
+        reason: stop_err_note.unwrap_or_else(|| "verification deadline expired".to_string()),
     };
     let mut consecutive_unknown = 0usize;
-    let quiescence_dur = Duration::from_millis(configured_dispatch_quiescence_ms());
 
     while Instant::now() < deadline {
         let check = query_remote_unit_authoritative(host, unit_name, deadline);
         match &check {
-            RemoteUnitCheck::ConfirmedEnded { .. } => {
-                if !double_check_quiescence {
-                    return check;
-                }
-                // Quiescence double-check: wait settle window and confirm unit did not start late
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if !quiescence_dur.is_zero() {
-                    if remaining <= quiescence_dur {
-                        return RemoteUnitCheck::Unknown {
-                            reason: "insufficient remaining budget for dispatch quiescence re-verification".to_string(),
-                        };
-                    }
-                    thread::sleep(quiescence_dur);
-                }
-                let recheck = query_remote_unit_authoritative(host, unit_name, deadline);
-                match &recheck {
-                    RemoteUnitCheck::ConfirmedEnded { .. } => return recheck,
-                    RemoteUnitCheck::StillActive { .. } => {
-                        // A late in-flight launch started the unit; stop it and continue verifying!
-                        consecutive_unknown = 0;
-                        let _ = run_ssh_bounded(host, &stop_cmd, deadline);
-                        last_check = recheck;
-                    }
-                    RemoteUnitCheck::Unknown { .. } => {
-                        consecutive_unknown += 1;
-                        last_check = recheck;
-                        if consecutive_unknown >= 4 {
-                            return last_check;
-                        }
-                    }
-                }
-            }
+            RemoteUnitCheck::ConfirmedEnded { .. } => return check,
             RemoteUnitCheck::StillActive { active_state } => {
                 consecutive_unknown = 0;
                 if matches!(active_state.as_str(), "active" | "activating") {
@@ -1662,12 +1725,89 @@ fn stop_and_verify_remote_unit_quiescent(
     last_check
 }
 
-/// Poll remote unit state until authoritatively confirmed ended, honoring local signals cleanly.
-/// If host remains unreachable after bounded probes, returns `Unknown` (caller MUST keep ticket fenced!).
+/// Deterministically fence the remote claim (`flock -n` + write `fenced`), stop the remote unit,
+/// and require BOTH `FencedQuiescent` AND authoritative `ConfirmedEnded` before returning
+/// `ConfirmedEnded`. Eliminates any mid-handshake launch-vs-stop race without sleep heuristics.
+fn stop_and_verify_remote_unit_fenced(
+    host: &str,
+    unit_base: &str,
+    unit_name: &str,
+    timeout: Duration,
+) -> RemoteUnitCheck {
+    let deadline = Instant::now() + timeout;
+    let stop_cmd = format!("systemctl --user stop -- {}", shell_quote(unit_name));
+    let stop_out = run_ssh_bounded(host, &stop_cmd, deadline);
+    let stop_err_note = match &stop_out {
+        None => Some("stop command timed out or failed to spawn".to_string()),
+        Some(o) if !o.status.success() => Some(format!(
+            "stop exited {:?}: {}",
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Some(_) => None,
+    };
+
+    let mut last_check = RemoteUnitCheck::Unknown {
+        reason: stop_err_note.unwrap_or_else(|| "verification deadline expired".to_string()),
+    };
+    let mut consecutive_unknown = 0usize;
+
+    while Instant::now() < deadline {
+        match claim_remote_fence(host, unit_base, deadline) {
+            RemoteFenceCheck::FencedQuiescent => {
+                let check = query_remote_unit_authoritative(host, unit_name, deadline);
+                match &check {
+                    RemoteUnitCheck::ConfirmedEnded { .. } => return check,
+                    RemoteUnitCheck::StillActive { active_state } => {
+                        consecutive_unknown = 0;
+                        if matches!(active_state.as_str(), "active" | "activating") {
+                            let _ = run_ssh_bounded(host, &stop_cmd, deadline);
+                        }
+                        last_check = check;
+                    }
+                    RemoteUnitCheck::Unknown { .. } => {
+                        consecutive_unknown += 1;
+                        last_check = check;
+                        if consecutive_unknown >= 4 {
+                            return last_check;
+                        }
+                    }
+                }
+            }
+            RemoteFenceCheck::LauncherAlive => {
+                // Remote SSH launcher still holds flock -> issue stop so `systemd-run --wait`
+                // terminates and releases flock; NEVER trust `not-found` while launcher is alive!
+                consecutive_unknown = 0;
+                let _ = run_ssh_bounded(host, &stop_cmd, deadline);
+                last_check = RemoteUnitCheck::StillActive {
+                    active_state: "launcher-alive".to_string(),
+                };
+            }
+            RemoteFenceCheck::Unknown { reason } => {
+                consecutive_unknown += 1;
+                last_check = RemoteUnitCheck::Unknown { reason };
+                if consecutive_unknown >= 4 {
+                    return last_check;
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(250)));
+    }
+    last_check
+}
+
+/// Poll remote claim & unit state until BOTH `FencedQuiescent` AND `ConfirmedEnded`, honoring
+/// local signals cleanly. If host remains unreachable after bounded probes, returns `Unknown`
+/// (caller MUST keep ticket fenced!).
 fn wait_remote_unit_until_ended(
     conn: &Connection,
     job_id: i64,
     host: &str,
+    unit_base: &str,
     unit_name: &str,
     remote_exit: &str,
     stop_grace: Duration,
@@ -1678,21 +1818,37 @@ fn wait_remote_unit_until_ended(
         let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
             persist_terminate_intent(conn, job_id);
-            let check = stop_and_verify_remote_unit_quiescent(host, unit_name, stop_grace, true);
+            let check = stop_and_verify_remote_unit_fenced(host, unit_base, unit_name, stop_grace);
             return (check, None);
         }
 
         let probe_deadline = Instant::now() + Duration::from_secs(10);
-        match query_remote_unit_authoritative(host, unit_name, probe_deadline) {
-            RemoteUnitCheck::ConfirmedEnded { active_state } => {
-                let code =
-                    read_remote_exit_code(host, remote_exit, Instant::now() + Duration::from_secs(8));
-                return (RemoteUnitCheck::ConfirmedEnded { active_state }, code);
+        match claim_remote_fence(host, unit_base, probe_deadline) {
+            RemoteFenceCheck::FencedQuiescent => {
+                match query_remote_unit_authoritative(host, unit_name, probe_deadline) {
+                    RemoteUnitCheck::ConfirmedEnded { active_state } => {
+                        let code = read_remote_exit_code(
+                            host,
+                            remote_exit,
+                            Instant::now() + Duration::from_secs(8),
+                        );
+                        return (RemoteUnitCheck::ConfirmedEnded { active_state }, code);
+                    }
+                    RemoteUnitCheck::StillActive { .. } => {
+                        consecutive_unknown = 0;
+                    }
+                    RemoteUnitCheck::Unknown { reason } => {
+                        consecutive_unknown += 1;
+                        if consecutive_unknown >= 4 {
+                            return (RemoteUnitCheck::Unknown { reason }, None);
+                        }
+                    }
+                }
             }
-            RemoteUnitCheck::StillActive { .. } => {
+            RemoteFenceCheck::LauncherAlive => {
                 consecutive_unknown = 0;
             }
-            RemoteUnitCheck::Unknown { reason } => {
+            RemoteFenceCheck::Unknown { reason } => {
                 consecutive_unknown += 1;
                 if consecutive_unknown >= 4 {
                     return (RemoteUnitCheck::Unknown { reason }, None);
@@ -1704,7 +1860,8 @@ fn wait_remote_unit_until_ended(
             let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
             if sig != 0 {
                 persist_terminate_intent(conn, job_id);
-                let check = stop_and_verify_remote_unit_quiescent(host, unit_name, stop_grace, true);
+                let check =
+                    stop_and_verify_remote_unit_fenced(host, unit_base, unit_name, stop_grace);
                 return (check, None);
             }
             thread::sleep(Duration::from_millis(100));
@@ -1897,7 +2054,7 @@ pub fn mark_job_finished(
             }
             _ => {
                 // Remote dispatch occurred and termination is NOT confirmed ended!
-                // Keep non-terminal (`running` / `reconciling`) and keep ticket fenced.
+                // Keep non-terminal and preserve `'dispatching'` until claim quiescence resolves.
                 let now = now_iso();
                 if let Some(seq) = rec.ticket_seq {
                     let _ = conn.execute(
@@ -1906,7 +2063,10 @@ pub fn mark_job_finished(
                     );
                 }
                 conn.execute(
-                    "UPDATE jobs SET remote_phase = 'reconciling', last_checked_at = ?1 WHERE id = ?2",
+                    "UPDATE jobs
+                        SET remote_phase = CASE WHEN remote_phase = 'terminal' THEN 'terminal' ELSE 'reconciling' END,
+                            last_checked_at = ?1
+                      WHERE id = ?2",
                     params![now, job_id],
                 )?;
                 tx.commit()?;
@@ -1934,83 +2094,66 @@ pub fn mark_job_finished(
 }
 
 /// Reconcile a fenced `remote_supervised` job against its remote host.
-/// Precondition: local supervisor MUST be authoritatively confirmed `LocalSupervisorState::Ended`
-/// (re-verified defensively here so no caller can ever release a fence while dispatch is live).
-/// Returns `Ok(true)` if the job transitioned to a terminal state (unfenced & released),
-/// `Ok(false)` if remote termination could not be confirmed (remains fenced & non-terminal).
+/// Preconditions enforced here:
+/// 1. Local supervisor MUST be authoritatively confirmed `LocalSupervisorState::Ended`.
+/// 2. Remote claim MUST be deterministically fenced (`FencedQuiescent` via `flock -n` + write
+///    `/tmp/<unit>.claim/fenced`) BEFORE trusting `LoadState=not-found` or releasing the fence.
+/// 3. Enforces crash-proof `--max-run` by issuing remote stop if `max_run_secs` has elapsed even
+///    when the local supervisor died without running a signal handler (`terminate_requested == false`).
 fn reconcile_fenced_remote_job(
     ws: &Workspace,
     conn: &Connection,
     job: &JobRecord,
     deadline: Instant,
-) -> Result<bool> {
+) -> Result<ReconcileOutcome> {
     if Instant::now() >= deadline {
-        return Ok(false);
+        return Ok(ReconcileOutcome::PendingHostUnreachable);
     }
     // Defensive quiescence precondition: NEVER probe/release a fence while local supervisor is
     // alive or its state is unknown!
     if check_local_supervisor_state(job, Some(deadline)) != LocalSupervisorState::Ended {
-        return Ok(false);
+        return Ok(ReconcileOutcome::PendingHostHealthy);
     }
 
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Ok(false);
+        return Ok(ReconcileOutcome::PendingHostUnreachable);
     }
 
-    let needs_stop = job.cancel_requested || job.terminate_requested;
-    let was_dispatching = job.remote_phase.as_deref() == Some("dispatching");
+    let unit_base = job.unit_name.trim_end_matches(".service");
+    let max_run_overran = job
+        .ticket_seq
+        .map(|seq| check_max_run_elapsed(conn, seq))
+        .unwrap_or(false);
+    let needs_stop = job.cancel_requested || job.terminate_requested || max_run_overran;
 
     let check = if needs_stop {
-        stop_and_verify_remote_unit_quiescent(&job.host, &job.unit_name, remaining, true)
-    } else if was_dispatching {
-        // Supervisor died during `dispatching` before SSH confirmed launch resolution:
-        // verify quiescence across a settle window so an in-flight `sshd` handshake cannot start
-        // the unit after a single premature `not-found` observation!
-        let first = query_remote_unit_authoritative(&job.host, &job.unit_name, deadline);
-        match first {
-            RemoteUnitCheck::ConfirmedEnded { .. } => {
-                let quiescence_dur = Duration::from_millis(configured_dispatch_quiescence_ms());
-                let rem2 = deadline.saturating_duration_since(Instant::now());
-                if !quiescence_dur.is_zero() {
-                    if rem2 <= quiescence_dur {
-                        RemoteUnitCheck::Unknown {
-                            reason: "insufficient remaining budget for dispatching quiescence check".to_string(),
-                        }
-                    } else {
-                        thread::sleep(quiescence_dur);
-                        query_remote_unit_authoritative(&job.host, &job.unit_name, deadline)
-                    }
-                } else {
-                    query_remote_unit_authoritative(&job.host, &job.unit_name, deadline)
-                }
-            }
-            other => other,
-        }
+        stop_and_verify_remote_unit_fenced(&job.host, unit_base, &job.unit_name, remaining)
     } else {
-        query_remote_unit_authoritative(&job.host, &job.unit_name, deadline)
+        // Deterministically fence the remote launch claim BEFORE trusting any `not-found` response!
+        match claim_remote_fence(&job.host, unit_base, deadline) {
+            RemoteFenceCheck::FencedQuiescent => {
+                query_remote_unit_authoritative(&job.host, &job.unit_name, deadline)
+            }
+            RemoteFenceCheck::LauncherAlive => RemoteUnitCheck::StillActive {
+                active_state: "launcher-alive".to_string(),
+            },
+            RemoteFenceCheck::Unknown { reason } => RemoteUnitCheck::Unknown { reason },
+        }
     };
 
     match check {
         RemoteUnitCheck::ConfirmedEnded { active_state } => {
-            let unit_base = job.unit_name.trim_end_matches(".service");
             let remote_exit = format!("/tmp/{unit_base}.exit");
             // Strict overall deadline: never extend past `deadline`!
             let exit_dl = deadline.min(Instant::now() + Duration::from_secs(5));
             let remote_code = read_remote_exit_code(&job.host, &remote_exit, exit_dl);
             let (status, exit_code): (&str, i64) = if job.cancel_requested {
                 ("stopped", remote_code.unwrap_or(143) as i64)
+            } else if max_run_overran {
+                ("failed", resource::EXIT_MAX_RUN_OVERRAN as i64)
             } else if job.terminate_requested {
-                let code = if job
-                    .ticket_seq
-                    .map(|seq| check_max_run_elapsed(conn, seq))
-                    .unwrap_or(false)
-                {
-                    resource::EXIT_MAX_RUN_OVERRAN as i64
-                } else {
-                    remote_code.unwrap_or(143) as i64
-                };
-                ("failed", code)
+                ("failed", remote_code.unwrap_or(143) as i64)
             } else if let Some(code) = remote_code {
                 (if code == 0 { "succeeded" } else { "failed" }, code as i64)
             } else {
@@ -2026,59 +2169,89 @@ fn reconcile_fenced_remote_job(
                 status,
                 exit_code,
             )?;
-            Ok(true)
+            Ok(ReconcileOutcome::Finalized)
         }
-        RemoteUnitCheck::StillActive { .. } => {
-            // Remote unit is confirmed running (dispatch succeeded); safe to move to `reconciling`.
-            if let Ok(tx) = ImmediateTx::begin(conn) {
-                if let Some(seq) = job.ticket_seq {
+        RemoteUnitCheck::StillActive { active_state } => {
+            if active_state != "launcher-alive" {
+                // Remote unit is confirmed running (dispatch succeeded); safe to move to `reconciling`.
+                if let Ok(tx) = ImmediateTx::begin(conn) {
+                    if let Some(seq) = job.ticket_seq {
+                        let _ = conn.execute(
+                            "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
+                            params![seq],
+                        );
+                    }
                     let _ = conn.execute(
-                        "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
-                        params![seq],
+                        "UPDATE jobs
+                            SET remote_phase = CASE WHEN remote_phase = 'terminal' THEN 'terminal' ELSE 'reconciling' END,
+                                last_checked_at = ?1
+                          WHERE id = ?2",
+                        params![now_iso(), job.id],
                     );
+                    let _ = tx.commit();
                 }
-                let _ = conn.execute(
-                    "UPDATE jobs
-                        SET remote_phase = CASE WHEN remote_phase = 'terminal' THEN 'terminal' ELSE 'reconciling' END,
-                            last_checked_at = ?1
-                      WHERE id = ?2",
-                    params![now_iso(), job.id],
-                );
-                let _ = tx.commit();
+            } else {
+                mark_remote_reconciling(conn, job.id, job.ticket_seq);
             }
-            Ok(false)
+            Ok(ReconcileOutcome::PendingHostHealthy)
         }
         RemoteUnitCheck::Unknown { .. } => {
             mark_remote_reconciling(conn, job.id, job.ticket_seq);
-            Ok(false)
+            Ok(ReconcileOutcome::PendingHostUnreachable)
         }
     }
 }
 
 /// Automatically reconcile orphaned/reconciling fenced `remote_supervised` jobs whose local
 /// supervisor has authoritatively ended, strictly bounded by `budget` for periodic collectors.
+/// Rotates scan order across ticks, tracks unreachable hosts per tick to avoid repeated timeouts,
+/// and allocates a fair per-job sub-budget so one dead host never starves healthy orphans.
 pub fn reconcile_fenced_remote_jobs(
     ws: &Workspace,
     conn: &Connection,
     budget: Duration,
 ) -> Result<usize> {
-    let deadline = Instant::now() + budget;
-    let running = list_jobs_raw(conn, false, None, None)?;
+    let overall_deadline = Instant::now() + budget;
+    let mut candidates: Vec<JobRecord> = list_jobs_raw(conn, false, None, None)?
+        .into_iter()
+        .filter(|job| {
+            effective_exec_mode(job) == "remote_supervised"
+                && matches!(
+                    job.remote_phase.as_deref(),
+                    Some("dispatching") | Some("running") | Some("stopping") | Some("reconciling")
+                )
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    // Deterministic order (`id ASC`) rotated each tick so no host/job sits permanently at the tail
+    candidates.sort_by_key(|j| j.id);
+    let len = candidates.len();
+    let offset = COLLECTOR_ROTATE_IDX.fetch_add(1, Ordering::Relaxed) % len;
+    candidates.rotate_left(offset);
+
+    let mut failed_hosts: HashSet<String> = HashSet::new();
     let mut reconciled = 0usize;
-    for job in running {
-        if Instant::now() >= deadline {
+
+    for (idx, job) in candidates.iter().enumerate() {
+        let now = Instant::now();
+        if now >= overall_deadline {
             break;
         }
-        if effective_exec_mode(&job) != "remote_supervised" {
+        if failed_hosts.contains(&job.host) {
             continue;
         }
-        if !matches!(
-            job.remote_phase.as_deref(),
-            Some("dispatching") | Some("running") | Some("stopping") | Some("reconciling")
-        ) {
-            continue;
-        }
-        if check_local_supervisor_state(&job, Some(deadline)) != LocalSupervisorState::Ended {
+        let remaining_jobs = (len - idx).max(1) as u32;
+        let rem_total = overall_deadline.saturating_duration_since(now);
+        let slice = (rem_total / remaining_jobs)
+            .min(Duration::from_secs(2))
+            .max(Duration::from_millis(250))
+            .min(rem_total);
+        let job_deadline = now + slice;
+
+        if check_local_supervisor_state(job, Some(job_deadline)) != LocalSupervisorState::Ended {
             continue;
         }
         mark_remote_reconciling(conn, job.id, job.ticket_seq);
@@ -2086,8 +2259,14 @@ pub fn reconcile_fenced_remote_jobs(
         if refreshed.status != "running" {
             continue;
         }
-        if reconcile_fenced_remote_job(ws, conn, &refreshed, deadline)? {
-            reconciled += 1;
+        match reconcile_fenced_remote_job(ws, conn, &refreshed, job_deadline)? {
+            ReconcileOutcome::Finalized => {
+                reconciled += 1;
+            }
+            ReconcileOutcome::PendingHostHealthy => {}
+            ReconcileOutcome::PendingHostUnreachable => {
+                failed_hosts.insert(job.host.clone());
+            }
         }
     }
     Ok(reconciled)
@@ -2103,8 +2282,11 @@ fn check_local_supervisor_state(
             LocalUnitState::Failed { .. }
             | LocalUnitState::Inactive { .. }
             | LocalUnitState::NotFound => {
-                if let Some(pid) = job.pid {
-                    if is_process_alive(pid, 0) {
+                // With KillMode=control-group, systemd reporting NotFound/Inactive/Failed means the
+                // unit cgroup has exited. Only treat `job.pid` as Alive if we have a matching
+                // positive `pid_start_ticks` (preventing PID-reuse lockups after reboot/recycling).
+                if let (Some(pid), Some(ticks)) = (job.pid, job.pid_start_ticks) {
+                    if ticks > 0 && is_process_alive(pid, ticks) {
                         return LocalSupervisorState::Alive;
                     }
                 }
@@ -2113,7 +2295,7 @@ fn check_local_supervisor_state(
             LocalUnitState::Unknown => LocalSupervisorState::Unknown,
         }
     } else if let Some(pid) = job.pid {
-        if is_process_alive(pid, 0) {
+        if is_process_alive(pid, job.pid_start_ticks.unwrap_or(0)) {
             LocalSupervisorState::Alive
         } else {
             LocalSupervisorState::Ended
@@ -2158,9 +2340,10 @@ pub fn refresh_single_job(
             if systemd_user_available() {
                 match query_local_systemd_state(&job.unit_name, deadline) {
                     LocalUnitState::Active { pid } => {
+                        let pid_ticks = pid.and_then(|p| read_proc_stat(p).map(|s| s.start_ticks));
                         let _ = conn.execute(
-                            "UPDATE jobs SET pid = COALESCE(?1, pid), last_checked_at = ?2 WHERE id = ?3",
-                            params![pid, now, job.id],
+                            "UPDATE jobs SET pid = COALESCE(?1, pid), pid_start_ticks = COALESCE(?2, pid_start_ticks), last_checked_at = ?3 WHERE id = ?4",
+                            params![pid, pid_ticks, now, job.id],
                         );
                     }
                     LocalUnitState::Failed { code } => {
@@ -2198,7 +2381,7 @@ pub fn refresh_single_job(
                     }
                 }
             } else if let Some(pid) = job.pid {
-                if !is_process_alive(pid, 0) {
+                if !is_process_alive(pid, job.pid_start_ticks.unwrap_or(0)) {
                     if let Some(exit_p) = resolve_local_exit_path(ws, &job) {
                         if let Ok(raw) = std::fs::read_to_string(&exit_p) {
                             if let Ok(code) = raw.trim().parse::<i64>() {
@@ -2244,17 +2427,18 @@ pub fn refresh_single_job(
                 }
                 Some("terminal") => {
                     // Remote end already confirmed & unfenced (atomic publication normally already
-                    // set `status != 'running'`). Only fallback if an older/interrupted row had
-                    // `remote_phase='terminal'` with `status='running'`.
-                    if let Some(code) = job.exit_code.or_else(|| {
-                        resolve_local_exit_path(ws, &job)
-                            .and_then(|p| std::fs::read_to_string(p).ok())
-                            .and_then(|raw| raw.trim().parse::<i64>().ok())
-                    }) {
-                        let _ = mark_job_finished(ws, conn, job.id, code);
-                        return Ok(true);
-                    }
-                    Ok(false)
+                    // set `status != 'running'`). Fallback cleanly if an older/interrupted row had
+                    // `remote_phase='terminal'` with `status='running'` and no exit code.
+                    let code = job
+                        .exit_code
+                        .or_else(|| {
+                            resolve_local_exit_path(ws, &job)
+                                .and_then(|p| std::fs::read_to_string(p).ok())
+                                .and_then(|raw| raw.trim().parse::<i64>().ok())
+                        })
+                        .unwrap_or(if job.cancel_requested { 143 } else { 1 });
+                    let _ = mark_job_finished(ws, conn, job.id, code);
+                    Ok(true)
                 }
                 Some("queued") => {
                     // Remote dispatch has NOT occurred yet. Check local exit file first.
@@ -2313,7 +2497,8 @@ pub fn refresh_single_job(
                                 if refreshed.status != "running" {
                                     return Ok(false);
                                 }
-                                return reconcile_fenced_remote_job(ws, conn, &refreshed, dl);
+                                return Ok(reconcile_fenced_remote_job(ws, conn, &refreshed, dl)?
+                                    == ReconcileOutcome::Finalized);
                             }
                             Ok(false)
                         }
@@ -2565,18 +2750,21 @@ fn stop_local_supervisor_unit(job: &JobRecord, deadline: Instant) -> Result<()> 
         }
         Ok(())
     } else if let Some(pid) = job.pid {
-        signal_process_group(pid as i32, libc::SIGTERM);
-        unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
-        }
-        while Instant::now() < deadline && is_process_alive(pid, 0) {
-            thread::sleep(Duration::from_millis(100));
-        }
-        if is_process_alive(pid, 0) {
-            bail!(
-                "local supervisor PID {pid} for {} did not exit before deadline",
-                job.unit_name
-            );
+        let ticks = job.pid_start_ticks.unwrap_or(0);
+        if is_process_alive(pid, ticks) {
+            signal_process_group(pid as i32, libc::SIGTERM);
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
+            while Instant::now() < deadline && is_process_alive(pid, ticks) {
+                thread::sleep(Duration::from_millis(100));
+            }
+            if is_process_alive(pid, ticks) {
+                bail!(
+                    "local supervisor PID {pid} for {} did not exit before deadline",
+                    job.unit_name
+                );
+            }
         }
         Ok(())
     } else {
@@ -2705,15 +2893,14 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
             }
 
             // 3. Supervisor ended without confirming remote termination (or died earlier via SIGKILL):
-            //    explicitly reconcile & stop on remote host (with quiescence double-check) before
-            //    allowing ticket release.
-            let reconciled = reconcile_fenced_remote_job(
+            //    explicitly fence remote claim & stop on remote host before allowing ticket release.
+            let outcome = reconcile_fenced_remote_job(
                 ws,
                 conn,
                 &cur,
                 Instant::now() + remote_stop_grace,
             )?;
-            if !reconciled {
+            if outcome != ReconcileOutcome::Finalized {
                 bail!(
                     "failed to confirm termination of remote unit {} on {} for job #{}; coordinator resource lease remains fenced for reconciliation",
                     cur.unit_name,
@@ -2966,17 +3153,18 @@ fn map_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         status: r.get(12)?,
         exit_code: r.get(13)?,
         pid: r.get(14)?,
-        notify_master: r.get::<_, i64>(15)? != 0,
-        started_at: r.get(16)?,
-        finished_at: r.get(17)?,
-        last_checked_at: r.get(18)?,
-        exec_mode: r.get::<_, Option<String>>(19)?.unwrap_or_default(),
-        ticket_seq: r.get(20)?,
-        remote_phase: r.get(21)?,
-        cancel_requested: r.get::<_, Option<i64>>(22)?.unwrap_or(0) != 0,
-        terminate_requested: r.get::<_, Option<i64>>(23)?.unwrap_or(0) != 0,
-        launcher_pid: r.get(24)?,
-        launcher_pid_start_ticks: r.get(25)?,
+        pid_start_ticks: r.get(15)?,
+        notify_master: r.get::<_, i64>(16)? != 0,
+        started_at: r.get(17)?,
+        finished_at: r.get(18)?,
+        last_checked_at: r.get(19)?,
+        exec_mode: r.get::<_, Option<String>>(20)?.unwrap_or_default(),
+        ticket_seq: r.get(21)?,
+        remote_phase: r.get(22)?,
+        cancel_requested: r.get::<_, Option<i64>>(23)?.unwrap_or(0) != 0,
+        terminate_requested: r.get::<_, Option<i64>>(24)?.unwrap_or(0) != 0,
+        launcher_pid: r.get(25)?,
+        launcher_pid_start_ticks: r.get(26)?,
     })
 }
 
