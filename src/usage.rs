@@ -728,9 +728,13 @@ pub fn probe_peer_usage(
         record_usage_snapshot(conn, peer_id, &account_id, &bar)?;
     }
 
-    // Only drive `/usage` / `/status` when peer is idle (or quota_exhausted), unless forced.
-    // Never stomp on a busy, waiting, or trust-prompt pane.
-    if !force && !matches!(health.status.as_str(), "idle" | "quota_exhausted") {
+    // Only drive `/usage` / `/status` when peer is idle, quota_exhausted, or `waiting`
+    // (background `peerswarm wait` running while TUI prompt itself is idle), unless forced.
+    // Never stomp on a busy or trust-prompt pane.
+    let screen_idle = tmux::classify_screen(&peer_cfg.cli, &initial_screen).0 == "idle";
+    let safe_to_probe = matches!(health.status.as_str(), "idle" | "quota_exhausted")
+        || (health.status == "waiting" && screen_idle);
+    if !force && !safe_to_probe {
         return Ok(None);
     }
 

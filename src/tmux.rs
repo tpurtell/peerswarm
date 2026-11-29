@@ -1441,6 +1441,18 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
             .rev()
             .find(|&i| lines[i].trim_start().starts_with('›'));
     }
+    // Claude Code renders dim ghost prompt suggestions after `❯` (e.g. `❯ add git branch...`)
+    // above its status footer (`bypass permissions` / `shift+tab` / `to manage`).
+    if prompt_at.is_none()
+        && cli == "claude"
+        && (bottom4.contains("bypass permissions")
+            || bottom4.contains("shift+tab")
+            || bottom4.contains("to manage"))
+    {
+        prompt_at = (prompt_scan_start..lines.len())
+            .rev()
+            .find(|&i| lines[i].trim_start().starts_with('❯'));
+    }
 
     static SPINNER_RE: OnceLock<Regex> = OnceLock::new();
     let spinner_re = SPINNER_RE.get_or_init(|| Regex::new(r"^\s*[⠁-⣿]").unwrap());
