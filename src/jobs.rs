@@ -5471,11 +5471,18 @@ pub fn enrich_job_retry_chains(jobs: &mut [JobRecord]) {
     }
 }
 
-fn expand_explicit_chains_from_db(conn: &Connection, universe: &mut HashMap<i64, JobRecord>) {
+fn expand_explicit_chains_from_db(
+    conn: &Connection,
+    universe: &mut HashMap<i64, JobRecord>,
+    seen: &mut HashSet<i64>,
+    explicit_added: &mut usize,
+) {
     const MAX_EXPLICIT_EXPANSION: usize = 256;
-    let mut frontier: VecDeque<i64> = universe.keys().copied().collect();
-    let mut seen: HashSet<i64> = HashSet::new();
-    let mut added = 0usize;
+    let mut frontier: VecDeque<i64> = universe
+        .keys()
+        .copied()
+        .filter(|id| !seen.contains(id))
+        .collect();
 
     let get_sql = format!("SELECT {JOB_SELECT_COLS} FROM jobs WHERE id = ?1");
     let fwd_sql = format!(
@@ -5483,19 +5490,19 @@ fn expand_explicit_chains_from_db(conn: &Connection, universe: &mut HashMap<i64,
     );
 
     while let Some(cid) = frontier.pop_front() {
-        if !seen.insert(cid) || added >= MAX_EXPLICIT_EXPANSION {
+        if !seen.insert(cid) || *explicit_added >= MAX_EXPLICIT_EXPANSION {
             continue;
         }
         // Backward explicit edge
         let prev_opt = universe.get(&cid).and_then(|j| j.retried_from_job_id);
         if let Some(pid) = prev_opt {
-            if pid > 0 && !universe.contains_key(&pid) && added < MAX_EXPLICIT_EXPANSION {
+            if pid > 0 && !universe.contains_key(&pid) && *explicit_added < MAX_EXPLICIT_EXPANSION {
                 if let Ok(Some(prev_job)) =
                     conn.query_row(&get_sql, params![pid], map_job).optional()
                 {
                     universe.insert(prev_job.id, prev_job);
                     frontier.push_back(pid);
-                    added += 1;
+                    *explicit_added += 1;
                 }
             }
         }
@@ -5503,11 +5510,13 @@ fn expand_explicit_chains_from_db(conn: &Connection, universe: &mut HashMap<i64,
         if let Ok(mut stmt) = conn.prepare(&fwd_sql) {
             if let Ok(rows) = stmt.query_map(params![cid], map_job) {
                 for child in rows.flatten() {
-                    if !universe.contains_key(&child.id) && added < MAX_EXPLICIT_EXPANSION {
+                    if !universe.contains_key(&child.id)
+                        && *explicit_added < MAX_EXPLICIT_EXPANSION
+                    {
                         let ch_id = child.id;
                         universe.insert(ch_id, child);
                         frontier.push_back(ch_id);
-                        added += 1;
+                        *explicit_added += 1;
                     }
                 }
             }
@@ -5516,12 +5525,18 @@ fn expand_explicit_chains_from_db(conn: &Connection, universe: &mut HashMap<i64,
 }
 
 /// Shared DB-backed retry-chain enricher used by `/api/snapshot`, `/api/peer`, AND `/api/job`
-/// (Review #77 I2):
-/// 1. Resolves full explicit retry chains (backward & forward via `idx_jobs_retried_from`)
-///    directly from SQLite, independent of display caps or peer filters.
-/// 2. Pulls a common unfiltered sibling context per `(peer_id, workdir)` so inferred chains
-///    and ambiguity checks produce byte-identical fields across every endpoint.
+/// (Review #77 I2 + Review #79 I1):
+/// Runs a bounded fixed-point loop (up to 8 rounds, 256 explicit relatives, 200 recent jobs per
+/// `(peer_id, workdir)` scope, 2048 total pooled jobs) alternating:
+/// 1. Expanding explicit relatives backward & forward from SQLite (`idx_jobs_retried_from`),
+///    independent of display caps or peer filters.
+/// 2. Loading sibling jobs for every newly discovered `(peer_id, workdir)` scope not yet loaded.
+/// Stops as soon as a round discovers no new job IDs so mixed `inferred -> explicit -> inferred`
+/// cross-scope chains resolve identically across `/api/snapshot`, `/api/peer`, and `/api/job`.
 pub fn enrich_jobs_from_db(conn: &Connection, displayed: &mut [JobRecord]) {
+    const MAX_FIXED_POINT_ROUNDS: usize = 8;
+    const MAX_UNIVERSE_JOBS: usize = 2048;
+
     if displayed.is_empty() {
         return;
     }
@@ -5530,16 +5545,6 @@ pub fn enrich_jobs_from_db(conn: &Connection, displayed: &mut [JobRecord]) {
         universe.insert(j.id, j.clone());
     }
 
-    // Pass 1: expand full explicit chains from displayed jobs.
-    expand_explicit_chains_from_db(conn, &mut universe);
-
-    // Pass 2: pull common unfiltered inference siblings for every `(peer_id, workdir)` present
-    // in `universe` (inference requires exact `peer_id` + `workdir` equality, so this yields
-    // the exact same inference & ambiguity neighborhood regardless of caller endpoint!).
-    let mut scopes: HashSet<(Option<String>, String)> = HashSet::new();
-    for j in universe.values() {
-        scopes.insert((j.peer_id.clone(), j.workdir.clone()));
-    }
     let sql_some = format!(
         "SELECT {JOB_SELECT_COLS} FROM jobs
          WHERE peer_id = ?1 AND workdir = ?2
@@ -5550,32 +5555,68 @@ pub fn enrich_jobs_from_db(conn: &Connection, displayed: &mut [JobRecord]) {
          WHERE peer_id IS NULL AND workdir = ?1
          ORDER BY id DESC LIMIT 200"
     );
-    for (peer_opt, workdir) in scopes {
-        match peer_opt {
-            Some(peer) => {
-                if let Ok(mut stmt) = conn.prepare(&sql_some) {
-                    if let Ok(rows) = stmt.query_map(params![peer, workdir], map_job) {
-                        for row in rows.flatten() {
-                            universe.entry(row.id).or_insert(row);
+
+    let mut loaded_scopes: HashSet<(Option<String>, String)> = HashSet::new();
+    let mut expanded_explicit_ids: HashSet<i64> = HashSet::new();
+    let mut explicit_added = 0usize;
+
+    for _round in 0..MAX_FIXED_POINT_ROUNDS {
+        let before_len = universe.len();
+
+        // Step 1: expand explicit relatives (backward & forward) for any newly discovered job IDs.
+        expand_explicit_chains_from_db(
+            conn,
+            &mut universe,
+            &mut expanded_explicit_ids,
+            &mut explicit_added,
+        );
+
+        // Step 2: load sibling jobs for any `(peer_id, workdir)` scope not yet in `loaded_scopes`.
+        let pending_scopes: Vec<(Option<String>, String)> = universe
+            .values()
+            .map(|j| (j.peer_id.clone(), j.workdir.clone()))
+            .filter(|sc| !loaded_scopes.contains(sc))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+
+        for (peer_opt, workdir) in pending_scopes {
+            if universe.len() >= MAX_UNIVERSE_JOBS {
+                break;
+            }
+            loaded_scopes.insert((peer_opt.clone(), workdir.clone()));
+            match peer_opt {
+                Some(peer) => {
+                    if let Ok(mut stmt) = conn.prepare(&sql_some) {
+                        if let Ok(rows) = stmt.query_map(params![peer, workdir], map_job) {
+                            for row in rows.flatten() {
+                                if universe.len() >= MAX_UNIVERSE_JOBS {
+                                    break;
+                                }
+                                universe.entry(row.id).or_insert(row);
+                            }
                         }
                     }
                 }
-            }
-            None => {
-                if let Ok(mut stmt) = conn.prepare(&sql_none) {
-                    if let Ok(rows) = stmt.query_map(params![workdir], map_job) {
-                        for row in rows.flatten() {
-                            universe.entry(row.id).or_insert(row);
+                None => {
+                    if let Ok(mut stmt) = conn.prepare(&sql_none) {
+                        if let Ok(rows) = stmt.query_map(params![workdir], map_job) {
+                            for row in rows.flatten() {
+                                if universe.len() >= MAX_UNIVERSE_JOBS {
+                                    break;
+                                }
+                                universe.entry(row.id).or_insert(row);
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    // Pass 3: expand explicit chains once more in case any inferred sibling links explicitly
-    // across peers or workdirs.
-    expand_explicit_chains_from_db(conn, &mut universe);
+        if universe.len() == before_len || universe.len() >= MAX_UNIVERSE_JOBS {
+            break;
+        }
+    }
 
     let mut all_vec: Vec<JobRecord> = universe.into_values().collect();
     enrich_job_retry_chains(&mut all_vec);

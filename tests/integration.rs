@@ -12046,6 +12046,44 @@ fn test_review77_retry_chain_cross_peer_beyond_100_window_and_duplicate_rejectio
         "2026-11-30T05:08:00Z",
         None,
     );
+
+    // 4. Mixed cross-scope chain (Review #79 I1):
+    //    mix_a -> mix_b (inferred in scope X: claude,/wt/scope-x)
+    //    mix_b -> mix_c (explicit cross-scope to Y: codex,/wt/scope-y)
+    //    mix_c -> mix_d (inferred in scope Y: codex,/wt/scope-y)
+    let mix_a = insert_job(
+        "mixed-chain-job",
+        "claude",
+        "/wt/scope-x",
+        "failed",
+        "2026-11-30T06:00:00Z",
+        Some("2026-11-30T06:05:00Z"),
+    );
+    let mix_b = insert_job(
+        "mixed-chain-job-r2",
+        "claude",
+        "/wt/scope-x",
+        "failed",
+        "2026-11-30T06:06:00Z",
+        Some("2026-11-30T06:10:00Z"),
+    );
+    let mix_c = insert_job(
+        "mixed-takeover",
+        "codex",
+        "/wt/scope-y",
+        "failed",
+        "2026-11-30T06:12:00Z",
+        Some("2026-11-30T06:16:00Z"),
+    );
+    let mix_d = insert_job(
+        "mixed-takeover-r2",
+        "codex",
+        "/wt/scope-y",
+        "succeeded",
+        "2026-11-30T06:18:00Z",
+        Some("2026-11-30T06:22:00Z"),
+    );
+    jobs::link_retry_job(&conn, mix_b, mix_c).unwrap();
     drop(conn);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -12134,6 +12172,19 @@ fn test_review77_retry_chain_cross_peer_beyond_100_window_and_duplicate_rejectio
     assert_eq!(snap_infa["retry_link_source"], "inferred");
     assert_eq!(retry_tuple(snap_infa), retry_tuple(peer_infa));
     assert_eq!(retry_tuple(snap_infa), retry_tuple(&job_infa));
+
+    // (c) Mixed cross-scope chain A -> B (inferred X) -> C (explicit to Y) -> D (inferred Y):
+    //     /api/snapshot, /api/peer?id=claude, AND /api/job?id=mix_a MUST ALL resolve latest_job_id == mix_d!
+    let job_mix_a = http_json(&format!("/api/job?id={mix_a}"));
+    let snap_mix_a = find_in(&snap["jobs"], mix_a);
+    let peer_mix_a = find_in(&peer_claude["jobs"], mix_a);
+    assert_eq!(snap_mix_a["effective_state"], "retried");
+    assert_eq!(snap_mix_a["superseded_by_job_id"], mix_b);
+    assert_eq!(snap_mix_a["latest_job_id"], mix_d);
+    assert_eq!(snap_mix_a["latest_job_status"], "succeeded");
+    assert_eq!(snap_mix_a["retry_link_source"], "inferred");
+    assert_eq!(retry_tuple(snap_mix_a), retry_tuple(peer_mix_a));
+    assert_eq!(retry_tuple(snap_mix_a), retry_tuple(&job_mix_a));
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
