@@ -1,5 +1,5 @@
 // PeerSwarm service worker: Web Push, an offline app shell, and the last snapshot for instant paint.
-const SHELL_CACHE = 'peerswarm-shell-v3';
+const SHELL_CACHE = 'peerswarm-shell-v4';
 const DATA_CACHE = 'peerswarm-data-v1';
 const SHELL_ASSETS = ['/', '/manifest.webmanifest', '/icon-180.png', '/icon-192.png'];
 
@@ -49,6 +49,8 @@ async function snapshotResponse(request) {
   try {
     const res = await fetch(request);
     if (res && res.ok) cache.put('/api/snapshot', res.clone());
+    // Signed out or refused: the copy kept for offline use belongs to a session that no longer exists.
+    else if (res && (res.status === 401 || res.status === 403)) await cache.delete('/api/snapshot');
     return res;
   } catch (err) {
     const cached = await cache.match('/api/snapshot');
@@ -80,8 +82,8 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname === '/' || url.pathname === '/index.html') {
     event.respondWith(shellResponse(event)); // the app page only; a navigation to any other path goes to the network
-  } else if (url.pathname === '/api/snapshot' && !url.search) {
-    event.respondWith(snapshotResponse(req));
+  } else if (url.pathname === '/api/snapshot' && (!url.search || url.search === '?slim=1')) {
+    event.respondWith(snapshotResponse(req)); // kept under one key whichever shape the page asked for
   } else if (url.pathname === '/manifest.webmanifest' || /^\/icon-\d+\.png$/.test(url.pathname)) {
     event.respondWith(staticResponse(event));
   }
