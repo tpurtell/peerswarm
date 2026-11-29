@@ -943,6 +943,10 @@ function pn(id) {
   if (!peerOf(id)) return `<b>${esc(id)}</b>`;
   return `<span class="pn ref-peer" role="button" tabindex="0" data-act="ref" data-type="peer" data-id="${esc(id)}" data-copy="${esc(id)}" style="--pc:${pvar(id)}"><i></i>${esc(id)}</span>`;
 }
+function leasePeer(h) { // who a lease or ticket belongs to: the server's own answer first, then the free-form owner string
+  const known = (id) => (id && peerOf(id) ? id : null);
+  return known(h.owner_peer) || known(h.holder && h.holder.peer) || ownerPeer(h.owner);
+}
 function ownerPeer(owner) { // lease owners are free-form strings; match the coordinator by substring (as the server does today)
   if (!owner) return null;
   const o = String(owner).toLowerCase();
@@ -1333,11 +1337,11 @@ function peerData(id) {
   const res = SNAP?.resources?.resources || [];
   const held = [], waiting = [];
   for (const r of res) {
-    for (const h of (r.holders || [])) if (ownerPeer(h.owner) === id) {
+    for (const h of (r.holders || [])) if (leasePeer(h) === id) {
       const prev = held.find(x => x.seq === h.seq && h.seq != null);
       if (prev) prev.names.push(r.name); else held.push({ ...h, names: [r.name] });
     }
-    for (const q of (r.queued || [])) if (ownerPeer(q.owner) === id && !waiting.some(x => x.seq === q.seq)) {
+    for (const q of (r.queued || [])) if (leasePeer(q) === id && !waiting.some(x => x.seq === q.seq)) {
       waiting.push({ ...q, names: q.resources || [r.name] });
     }
   }
@@ -1380,9 +1384,15 @@ function statusPill(p) {
 // A health alert shows the exact line that set it off, and can be dismissed for that line only. The dismissal is tied
 // to the coordinator, the state and a hash of the diagnostic, so a new error shows again, and the state itself is never
 // hidden: a dismissed alert stays in Needs-you as one quiet line, and every status pill keeps saying what the state is.
-// The server sends the matched line as peer.status_evidence ("peer.status_evidence") and keeps dismissals
-// ("peer.status_dismiss"); until it does, the recorded reason stands in for the line and a dismissal stays on this device.
-const ST_DISMISSED = LS.get('ps_status_dismissed', {});   // "peer|status|hash" -> time dismissed here, or 0 for "show it again"
+// The server owns this when it sends the fields (contract 9.5): peers[].status_evidence (the line), status_evidence_hash
+// and status_dismissed, for the states rate_limited, quota_exhausted and error; a dismissal is
+// POST /api/operator/read {scope:"peer_health", peer, status, evidence_hash}. Its status_dismissed is the truth, and it
+// clears a dismissal itself when the coordinator recovers. Only against a server that sends none of these fields does
+// the page keep dismissals itself (per device), and it ends them the same way. Where the server sends the fields but has
+// no diagnostic for a state (a coordinator that is down, a breaker with no evidence line), there is nothing to dismiss.
+const ST_DISMISSED = LS.get('ps_status_dismissed', {});   // "peer|state|hash" -> time dismissed on this device
+const ST_PENDING = {};                                    // the same key -> the value just sent to the server, until a snapshot agrees
+const HEALTH_WIRE = ['rate_limited', 'quota_exhausted', 'error'];
 function hash32(str) { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0; return h.toString(16).padStart(8, '0'); }
 function peerHealth(p) { // the state an alert is raised for, in the order the alerts use
   if (!p) return null;
@@ -1390,34 +1400,68 @@ function peerHealth(p) { // the state an alert is raised for, in the order the a
   if (p.status === 'quota_exhausted') return { status: 'quota_exhausted', label: 'out of quota', sev: 'crit', text: `${p.id} is out of quota`, fallback: p.breaker_reason || p.diagnostic || 'Waiting for a reset or an account switch.' };
   if (p.breaker_state === 'open') return { status: 'breaker_open', label: 'breaker open', sev: 'crit', text: `${p.id}: circuit breaker open`, fallback: p.breaker_reason || p.diagnostic || '' };
   if (p.status === 'rate_limited') return { status: 'rate_limited', label: 'rate limited', sev: 'warn', text: `${p.id} is rate limited`, fallback: p.diagnostic || p.breaker_reason || '' };
+  if (p.status === 'error') return { status: 'error', label: 'error', sev: 'warn', text: `${p.id} reports an error`, fallback: p.diagnostic || p.breaker_reason || '' };
   return null;
 }
 function statusEvidence(p) {
   const h = peerHealth(p); if (!h) return null;
-  const se = cap('peer.status_evidence') && p.status_evidence && typeof p.status_evidence === 'object' ? p.status_evidence : null;
-  const mine = se && (!se.status || se.status === h.status || se.status === p.status) && typeof se.line === 'string' && se.line.trim() ? se : null;
-  const line = mine ? mine.line : h.fallback;
-  const e = Object.assign({ peer: p.id, recorded: !!mine, line: String(line || ''), context: mine && Array.isArray(mine.context) ? mine.context.map(String) : [],
-    source: mine?.source || '', pattern: mine?.pattern || '', at: mine?.matched_at || null }, h);
-  e.hash = (mine && mine.hash) ? String(mine.hash) : hash32(h.status + '|' + e.line);
+  const wire = HEALTH_WIRE.includes(p.status) ? p.status : null;                        // the state the server keeps evidence for
+  const hasFields = 'status_evidence_hash' in p || 'status_dismissed' in p;              // this server sends the fields at all
+  const server = !!(hasFields && wire && p.status_evidence_hash);                        // and covers this alert
+  const line = server && typeof p.status_evidence === 'string' && p.status_evidence.trim() ? p.status_evidence : h.fallback;
+  const e = Object.assign({ peer: p.id, server, wire, line: String(line || ''),
+    exact: server && !!p.status_evidence && p.status_evidence !== p.diagnostic }, h);     // the matched line itself, not only the recorded reason
+  e.hash = server ? String(p.status_evidence_hash) : hash32(h.status + '|' + e.line);
   e.key = `${p.id}|${h.status}|${e.hash}`;
-  const local = ST_DISMISSED[e.key];
-  e.dismissed = local != null ? local > 0 : !!(mine && mine.dismissed);
-  e.dismissedAt = local > 0 ? new Date(local).toISOString() : (mine && mine.dismissed_at) || null;
+  if (server) {
+    if (e.key in ST_PENDING && !!p.status_dismissed === ST_PENDING[e.key]) delete ST_PENDING[e.key];   // the snapshot caught up
+    e.dismissed = e.key in ST_PENDING ? ST_PENDING[e.key] : !!p.status_dismissed;
+    e.dismissedAt = null;
+    e.canUndo = cap('peer.health_dismiss');
+    e.canDismiss = true;
+  } else {
+    e.canDismiss = !hasFields;                           // the server decides what can be dismissed once it sends the fields
+    e.dismissed = e.canDismiss && ST_DISMISSED[e.key] > 0;
+    e.dismissedAt = e.dismissed ? new Date(ST_DISMISSED[e.key]).toISOString() : null;
+    e.canUndo = true;
+  }
   return e;
 }
-function dismissStatus(peer, status, hash, undo) {
-  const key = `${peer}|${status}|${hash}`;
-  ST_DISMISSED[key] = undo ? 0 : Date.now();
-  const keys = Object.keys(ST_DISMISSED); if (keys.length > 80) keys.slice(0, keys.length - 80).forEach(k => delete ST_DISMISSED[k]);
-  LS.set('ps_status_dismissed', ST_DISMISSED);
-  if (cap('peer.status_dismiss') && isUnlocked()) operatorPost('/api/operator/read', { scope: 'peer_status', peer, status, evidence_hash: hash, undo: !!undo }, { quiet: true }).catch(() => {});
+function pruneDismissed() { // a dismissal on this device ends when the coordinator recovers or moves to another state, as it does on the server
+  let changed = false;
+  for (const k of Object.keys(ST_DISMISSED)) {
+    const [peer, state] = k.split('|'), p = peerOf(peer), h = p ? peerHealth(p) : null;
+    const serverOwns = p && ('status_evidence_hash' in p || 'status_dismissed' in p);
+    if (!p || !h || h.status !== state || serverOwns || !(ST_DISMISSED[k] > 0)) { delete ST_DISMISSED[k]; changed = true; }
+  }
+  for (const k of Object.keys(ST_PENDING)) { const [peer, state] = k.split('|'), h = peerHealth(peerOf(peer)); if (!h || h.status !== state) delete ST_PENDING[k]; }
+  if (changed) LS.set('ps_status_dismissed', ST_DISMISSED);
+}
+function afterDismissChange(peer) {
   HTML_CACHE.alertList = null;
   renderChrome(); renderNeeds();
   if (DOC && DOC.statusPeer === peer) { Object.assign(DOC, statusDoc(peer)); renderDoc(); }
-  if (!undo) toast('Dismissed for this diagnostic. A new one shows again.', { action: 'Undo', ms: 6000, onAction: () => dismissStatus(peer, status, hash, true) });
 }
-function terminalMatches(peer, e) { // without the exact line from the server: lines in the terminal now that carry the recorded reason's last phrase
+function dismissStatus(peer, undo) {
+  const e = statusEvidence(peerOf(peer)); if (!e || !e.canDismiss) return;
+  if (e.server) {
+    if (!isUnlocked()) { openSettings('Unlock this device to dismiss.', true); return; }
+    if (undo && !e.canUndo) return;
+    ST_PENDING[e.key] = !undo;                           // shown at once; the next snapshot confirms it
+    const body = { scope: 'peer_health', peer, status: e.wire, evidence_hash: e.hash };
+    if (undo) body.undo = true;                          // only a server with "peer.health_dismiss" understands this
+    operatorPost('/api/operator/read', body, { quiet: true }).catch(() => {
+      delete ST_PENDING[e.key]; afterDismissChange(peer);
+      toast('The server did not take that. Nothing changed.', { error: true });
+    });
+  } else {
+    if (undo) delete ST_DISMISSED[e.key]; else ST_DISMISSED[e.key] = Date.now();
+    LS.set('ps_status_dismissed', ST_DISMISSED);
+  }
+  afterDismissChange(peer);
+  if (!undo) toast('Dismissed for this diagnostic. A new one shows again.', e.canUndo ? { action: 'Undo', ms: 6000, onAction: () => dismissStatus(peer, true) } : { ms: 4500 });
+}
+function terminalMatches(peer, e) { // when all there is is a recorded reason: lines in the terminal now that carry its last phrase
   const needle = (/:\s*([^:]{4,})$/.exec(e.line) || [])[1];
   const text = PANES[peer]?.plain_content;
   if (!needle || !text) return { needle: '', lines: [] };
@@ -1427,27 +1471,26 @@ function terminalMatches(peer, e) { // without the exact line from the server: l
 function statusDoc(peer) {
   const p = peerOf(peer), e = statusEvidence(p);
   if (!e) return { title: `${peer} is fine`, statusPeer: peer, text: '', html: `<div class="card" style="padding:14px"><div class="meta">${pn(peer)}${statusPill(p)}</div><div class="t2" style="margin-top:8px">Nothing is flagged for ${esc(peer)} now.</div></div>` };
-  const where = { tui: 'its terminal output', pane: 'its terminal output', http: 'an HTTP response', cli: 'the CLI output', probe: 'the usage probe' }[e.source] || (e.source ? esc(e.source) : '');
-  const tm = e.recorded ? { needle: '', lines: [] } : terminalMatches(peer, e);
-  const before = e.context.slice(0, Math.max(0, e.context.indexOf(e.line))), after = e.context.indexOf(e.line) >= 0 ? e.context.slice(e.context.indexOf(e.line) + 1) : [];
+  const tm = e.exact ? { needle: '', lines: [] } : terminalMatches(peer, e);
   const html = `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
-      <div class="meta" style="font-size:14px">${pn(peer)}${pill(e.sev === 'crit' ? 'crit' : 'warn', e.label)}${e.at ? `<span>matched ${agoWords(e.at)}</span>` : ''}${e.dismissed ? tag('dismissed') : ''}</div>
-      <div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">${e.recorded ? 'The line that set it off' : 'The reason on record'}</div>
-      ${e.line ? `<pre class="md-code" style="white-space:pre-wrap;overflow-wrap:anywhere" data-copy="${esc(e.line)}" tabindex="0">${before.length ? `<span style="color:#9aa8bc">${esc(before.slice(-3).join('\n'))}\n</span>` : ''}<mark>${esc(e.line)}</mark>${after.length ? `<span style="color:#9aa8bc">\n${esc(after.slice(0, 3).join('\n'))}</span>` : ''}</pre>` : '<div class="t2">Nothing was recorded.</div>'}
-      ${e.line ? `<button class="btn sm ghost" style="align-self:flex-start;padding:0" data-act="copy" data-text="${esc(e.line)}">${e.recorded ? 'Copy the line' : 'Copy this text'}</button>` : ''}
-      ${e.recorded ? `<div class="t3">${where ? 'Matched in ' + where : 'Matched'}${e.pattern ? ` by the rule <span class="mono">${esc(e.pattern)}</span>` : ''} · diagnostic <span class="mono" data-copy="${esc(e.hash)}">${esc(e.hash)}</span></div>`
-        : `<div class="t3">This server does not yet say which line matched. This is the reason it recorded.</div>`}
+      <div class="meta" style="font-size:14px">${pn(peer)}${pill(e.sev === 'crit' ? 'crit' : 'warn', e.label)}${e.dismissed ? tag('dismissed') : ''}</div>
+      <div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">${e.exact ? 'The line that set it off' : 'The reason on record'}</div>
+      ${e.line ? `<pre class="md-code" style="white-space:pre-wrap;overflow-wrap:anywhere" data-copy="${esc(e.line)}" tabindex="0"><mark>${esc(e.line)}</mark></pre>
+        <button class="btn sm ghost" style="align-self:flex-start;padding:0" data-act="copy" data-text="${esc(e.line)}">${e.exact ? 'Copy the line' : 'Copy this text'}</button>` : '<div class="t2">Nothing was recorded.</div>'}
+      ${e.server ? `<div class="t3">Matched in ${esc(peer)}'s terminal output · diagnostic <span class="mono" data-copy="${esc(e.hash)}" title="${esc(e.hash)}">${esc(e.hash.slice(0, 10))}</span></div>`
+        : `<div class="t3">The server keeps no matched line for this state. This is the reason it recorded.</div>`}
       ${tm.lines.length ? `<div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">In the terminal now, lines with “${esc(tm.needle)}”</div><pre class="md-code" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(tm.lines.join('\n'))}</pre>` : ''}
     </div>
     <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
-      <div class="t2">${e.dismissed
-        ? `Dismissed ${e.dismissedAt ? agoWords(e.dismissedAt) : ''} for this diagnostic. It stays out of your way until the diagnostic changes. ${esc(peer)} still shows as ${esc(e.label)} everywhere else.`
+      <div class="t2">${!e.canDismiss ? `The server keeps no diagnostic for this state, so there is nothing to dismiss. It clears when ${esc(peer)} recovers.` : e.dismissed
+        ? `Dismissed${e.dismissedAt ? ' ' + agoWords(e.dismissedAt) : ''} for this diagnostic. It stays out of your way until the diagnostic changes or ${esc(peer)} recovers. ${esc(peer)} still shows as ${esc(e.label)} everywhere else.`
         : `If this is a false alarm, dismiss it for this diagnostic. A different error, or the same state for a new reason, shows again. ${esc(peer)} keeps showing as ${esc(e.label)} everywhere else until it clears.`}</div>
-      <div class="acts">${e.dismissed
-        ? `<button class="btn" data-act="status-dismiss" data-peer="${esc(peer)}" data-status="${esc(e.status)}" data-hash="${esc(e.hash)}" data-undo="1">Show it again</button>`
-        : `<button class="btn primary" data-act="status-dismiss" data-peer="${esc(peer)}" data-status="${esc(e.status)}" data-hash="${esc(e.hash)}">Dismiss this one</button>`}
+      <div class="acts">${!e.canDismiss ? '' : e.dismissed
+        ? (e.canUndo ? `<button class="btn" data-act="status-dismiss" data-peer="${esc(peer)}" data-undo="1">Show it again</button>` : '')
+        : `<button class="btn primary" data-act="status-dismiss" data-peer="${esc(peer)}">Dismiss this one</button>`}
         <button class="btn" data-act="peer" data-id="${esc(peer)}">Open ${esc(peer)}</button><button class="btn" data-act="peer-console" data-id="${esc(peer)}">Console</button></div>
-      ${cap('peer.status_dismiss') ? '' : '<div class="t3">A dismissal stays on this device until the server keeps them.</div>'}
+      ${e.server ? (e.dismissed && !e.canUndo ? '<div class="t3">This server cannot take a dismissal back yet. It ends by itself when the diagnostic changes or the coordinator recovers.</div>' : '')
+        : (e.canDismiss ? '<div class="t3">This dismissal stays on this device.</div>' : '')}
     </div>`;
   return { title: `${peer} · ${e.label}`, statusPeer: peer, html, text: '', kind: 'log', meta: '' };
 }
@@ -1461,6 +1504,7 @@ function computeAlerts() {
   const out = [];
   const add = (sev, text, sub, nav, refs, ev) => out.push({ sev, text, sub, nav, refs, ev });
   if (!SNAP) return out;
+  pruneDismissed();
   const cl = SNAP.budget?.cluster || {};
   for (const p of (SNAP.peers || [])) {
     const nav = { act: 'peer', id: p.id, tab: 'swarm' };
@@ -1732,7 +1776,7 @@ function renderNeeds() {
   const alerts = ALERTS.map((a, i) => `
     <div class="alert ${a.sev}" role="button" tabindex="0" data-act="alert" data-i="${i}" style="cursor:pointer">
       <span class="sev" aria-hidden="true">${a.sev === 'info' ? 'i' : '!'}</span>
-      <span class="xp-main"><span class="t1" style="font-size:15.5px">${esc(a.text)}</span>${a.sub ? (a.ev ? `<span class="t2 clamp2 mono" style="font-size:13px">${esc(a.sub)}</span><span class="t3">${a.ev.recorded ? 'Tap for the line that set it off' : 'Tap for the detail'}</span>` : `<span class="t2 clamp2">${fmtRefs(a.sub, C1)}</span>`) : ''}${a.refs && a.refs.length ? `<span class="meta" style="margin-top:3px">${a.refs.map(([t, id, o]) => chip(t, id, o)).join('')}</span>` : ''}</span>
+      <span class="xp-main"><span class="t1" style="font-size:15.5px">${esc(a.text)}</span>${a.sub ? (a.ev ? `<span class="t2 clamp2 mono" style="font-size:13px">${esc(a.sub)}</span><span class="t3">${a.ev.exact ? 'Tap for the line that set it off' : 'Tap for the detail'}</span>` : `<span class="t2 clamp2">${fmtRefs(a.sub, C1)}</span>`) : ''}${a.refs && a.refs.length ? `<span class="meta" style="margin-top:3px">${a.refs.map(([t, id, o]) => chip(t, id, o)).join('')}</span>` : ''}</span>
       ${CHEV}
     </div>`).join('');
   const quiet = DISMISSED_ALERTS.map(a => `<div class="xp-h" role="button" tabindex="0" data-act="peer-status" data-id="${esc(a.ev.peer)}" style="min-height:44px;padding:8px 14px">
@@ -1760,7 +1804,7 @@ function renderNow() {
 
   const res = SNAP.resources?.resources || [];
   put('rackChips', res.map(r => {
-    const holder = r.holders && r.holders.length ? ownerPeer(r.holders[0].owner) : null;
+    const holder = r.holders && r.holders.length ? leasePeer(r.holders[0]) : null;
     const g = gpuForResource(r.name);
     const q = (r.queued || []).length;
     return `<button class="rchip ${r.held_slots > 0 ? 'busy' : ''}" style="${holder ? `--pc:${peerHex(holder)}` : ''}" data-act="lease" data-name="${esc(r.name)}"
@@ -2218,7 +2262,7 @@ function shortGpu(name) { return String(name || '').replace(/^NVIDIA\s+/, '').re
 function leaseRow(r) {
   const holders = r.holders || [], queued = r.queued || [];
   const g = gpuForResource(r.name);
-  const hold = (h) => { const id = ownerPeer(h.owner); return `${id ? pn(id) : `<b>${esc(h.owner)}</b>`} <span>${fmtDuration(h.granted_at)} in${h.release_by_epoch ? ` · ${fmtUntil(new Date(h.release_by_epoch * 1000).toISOString())} left` : ''}</span>`; };
+  const hold = (h) => { const id = leasePeer(h); return `${id ? pn(id) : `<b>${esc(h.owner)}</b>`} <span>${fmtDuration(h.granted_at)} in${h.release_by_epoch ? ` · ${fmtUntil(new Date(h.release_by_epoch * 1000).toISOString())} left` : ''}</span>`; };
   const head = `<div class="xp-main">
       <div class="meta nowrap"><b class="t1 mono" style="font-size:15.5px">${esc(r.name)}</b>${pill(r.held_slots > 0 ? 'info' : '', r.held_slots > 0 ? `${r.held_slots}/${r.capacity} held` : 'free')}
         ${queued.length ? tag(`${queued.length} waiting`, 'p1') : ''}<span class="spacer"></span>${g ? `<span class="num">${Math.round(g.util_pct || 0)}% GPU</span>` : ''}</div>
@@ -2227,7 +2271,7 @@ function leaseRow(r) {
   const cmd = (h) => h.command ? `<div class="t3 mono" style="font-size:12px;max-height:56px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere" data-copy="${esc(h.command)}">${esc(h.command)}</div>` : '';
   const body = `<div class="t2">${esc(r.description || '')}</div>
     ${holders.map(h => `<div style="display:flex;flex-direction:column;gap:6px"><div class="meta" style="font-size:14.5px;color:var(--tx2)">Held by ${hold(h)}${h.exclusive ? tag('exclusive', 'p1') : ''}${h.is_gate ? tag('gate') : ''}</div>${holderHtml(h, [r.name])}${cmd(h)}</div>`).join('')}
-    ${queued.length ? `<div class="t3" style="font-weight:700;text-transform:uppercase;letter-spacing:.05em">Waiting</div>` + queued.map((q, i) => { const id = ownerPeer(q.owner);
+    ${queued.length ? `<div class="t3" style="font-weight:700;text-transform:uppercase;letter-spacing:.05em">Waiting</div>` + queued.map((q, i) => { const id = leasePeer(q);
       return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span class="mono">${i + 1}.</span>${id ? pn(id) : `<b>${esc(q.owner)}</b>`}<span>waited ${fmtDuration(q.created_at)}</span>${q.max_run_secs ? `<span>· runs up to ${fmtSecs(q.max_run_secs)}</span>` : ''}${(q.resources || []).length > 1 ? `<span>· wants ${esc(q.resources.join(' + '))}</span>` : ''}</div>${holderHtml(q, q.resources || [r.name])}`; }).join('') : ''}`;
   return `<div id="lease-${esc(r.name)}">${xp('lease:' + r.name, head, body)}</div>`;
 }
@@ -2251,8 +2295,8 @@ function leaseTag(name) { return `<span class="tag mono" role="button" tabindex=
 function leaseHolder(h, names) {
   if (cap('lease.holder') && h.holder && typeof h.holder === 'object') return Object.assign({ kind: 'adhoc', source: 'recorded' }, h.holder);
   const job = (id) => (SNAP.jobs || []).find(j => String(j.id) === String(id));
-  if (h.fenced_job_id != null) { const j = job(h.fenced_job_id); return { kind: 'job', job_id: h.fenced_job_id, job_name: j?.name || '', item_id: j?.item_id ?? null, peer: j?.peer_id || ownerPeer(h.owner), source: 'recorded' }; }
-  const peer = ownerPeer(h.owner);
+  if (h.fenced_job_id != null) { const j = job(h.fenced_job_id); return { kind: 'job', job_id: h.fenced_job_id, job_name: j?.name || '', item_id: j?.item_id ?? null, peer: j?.peer_id || leasePeer(h), source: 'recorded' }; }
+  const peer = leasePeer(h);
   const c = peer ? (SNAP.jobs || []).filter(j => ['running', 'queued', 'pending'].includes(j.status) && j.peer_id === peer && jobLocks(j).some(l => names.includes(l))) : [];
   if (c.length === 1) return { kind: 'job', job_id: c[0].id, job_name: c[0].name, item_id: c[0].item_id ?? null, peer, source: 'matched' };
   return { kind: 'unknown', peer, source: 'none' };
@@ -2282,7 +2326,7 @@ function renderHw() {
     const multi = {}; gpus.forEach(g => multi[g.host] = (multi[g.host] || 0) + 1);
     put('gpuTiles', gpus.map(g => {
       const r = resourceForGpu(g);
-      const holder = r && r.holders && r.holders.length ? ownerPeer(r.holders[0].owner) : null;
+      const holder = r && r.holders && r.holders.length ? leasePeer(r.holders[0]) : null;
       const hd = r && r.holders && r.holders.length ? leaseHolder(r.holders[0], [r.name]) : null;
       const util = Math.round(g.util_pct || 0);
       const q = r ? (r.queued || []).length : 0;
@@ -2585,7 +2629,7 @@ function mdLite(src) {
     return fmtDecor(raw, (html) => { held.push(html); return `\u0001${held.length - 1}\u0001`; })
       .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>').replace(/\u0001(\d+)\u0001/g, (m, k) => held[Number(k)] ?? '');
   };
-  const inline = (t) => String(t).split(/(`[^`\n]+`)/g).map((part, i) => (i % 2 ? `<code>${esc(part.slice(1, -1))}</code>` : linkify(part, decorate))).join('');
+  const inline = (t) => String(t).split(/(`[^`\n]+`)/g).map((part, i) => (i % 2 ? (codeRef(part.slice(1, -1)) || `<code>${esc(part.slice(1, -1))}</code>`) : linkify(part, decorate))).join('');
   return String(src || '').replace(/\s+$/, '').split(/```/).map((blk, i) => {
     if (i % 2) return `<pre class="md-code">${esc(blk.replace(/^[a-zA-Z0-9_+-]*\n/, '').replace(/\n$/, ''))}</pre>`;
     return blk.split('\n').map(l => {
@@ -3070,16 +3114,7 @@ function fmtDecor(raw, hold, ctx = {}) {
   const held = hold ? null : [];
   const h = hold || ((html) => { held.push(html); return `\u0002${held.length - 1}\u0002`; });
   const inl = { inline: true, word: !ctx.compact }, inlB = { inline: true, word: false };   // a branch name is long enough: its state is the icon
-  const code = (c) => { // `code` that is exactly a finding tag, an artifact, or a branch is that thing
-    if (/^\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]$/.test(c)) return findingChip(c.slice(1, -1));
-    const art = /^(?:(?:\/[\w.@+-]+)+\/work\/)?(data\/20\d\d\/[\w.@+\/-]+\.[a-z0-9]{1,6})$/.exec(c);
-    if (art) return chip('artifact', art[1], inl);
-    const known = /^[\w.@+-]+\.[a-z0-9]{1,6}$/.test(c) ? (SNAP?.artifacts || []).find(a => a.rel_path.split('/').pop() === c) : null;
-    if (known) return chip('artifact', known.rel_path, inl);
-    const br = /^(work\/([a-z0-9_-]+)\/[\w.\/-]*[\w-])(?:@([0-9a-f]{7,40}))?$/.exec(c);
-    if (br && peerOf(br[2])) return chip('branch', br[1] + (br[3] ? '@' + br[3] : ''), inlB);
-    return `<code>${c}</code>`;
-  };
+  const code = (c) => codeRef(c, inl, inlB) || `<code>${c}</code>`;
   const gh = (n, text) => SNAP?.github_repo ? h(`<a href="https://github.com/${esc(SNAP.github_repo)}/issues/${n}" target="_blank" rel="noopener noreferrer">${text}</a>`) : text;
   let t = esc(raw)
     .replace(/`([^`\n]+)`/g, (m, c) => h(code(c)))
@@ -3097,6 +3132,16 @@ function fmtDecor(raw, hold, ctx = {}) {
     .replace(/(^|[\s(])#(\d{4,6})\b/g, (m, pre, n) => pre + gh(n, '#' + n));
   if (ctx.item) t = t.replace(/(^|[\s(,\/])#(\d{1,3})\b/g, (m, pre, n) => (SNAP?.items || []).some(x => String(x.id) === n) ? pre + h(chip('item', n, inl)) : m);
   return held ? t.replace(/\u0002(\d+)\u0002/g, (m, k) => held[Number(k)] ?? '') : t;
+}
+function codeRef(c, inl = { inline: true }, inlB = { inline: true, word: false }) { // `code` that is exactly a finding tag, an artifact or a branch is that thing; '' when it is plain code
+  if (/^\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]$/.test(c)) return findingChip(c.slice(1, -1));
+  const art = /^(?:(?:\/[\w.@+-]+)+\/work\/)?(data\/20\d\d\/[\w.@+\/-]+\.[a-z0-9]{1,6})$/.exec(c);
+  if (art) return chip('artifact', art[1], inl);
+  const known = /^[\w.@+-]+\.[a-z0-9]{1,6}$/.test(c) ? (SNAP?.artifacts || []).find(a => a.rel_path.split('/').pop() === c) : null;
+  if (known) return chip('artifact', known.rel_path, inl);
+  const br = /^(work\/([a-z0-9_-]+)\/[\w.\/-]*[\w-])(?:@([0-9a-f]{7,40}))?$/.exec(c);
+  if (br && peerOf(br[2])) return chip('branch', br[1] + (br[3] ? '@' + br[3] : ''), inlB);
+  return '';
 }
 function findingChip(kind) {
   const cls = kind === 'BLOCKER' || kind === 'MAJOR' ? 'p0' : kind === 'IMPORTANT' ? 'p1' : '';
@@ -3159,7 +3204,8 @@ function mdInline(raw, base) {
   const held = [];
   const hold = (html) => { held.push(html); return `\u0000${held.length - 1}\u0000`; };
   let t = String(raw).replace(/`([^`\n]+)`/g, (m, c) => {
-    if (/^\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]$/.test(c)) return hold(findingChip(c.slice(1, -1)));
+    const ref = codeRef(c);
+    if (ref) return hold(ref);
     if (/^(?:[\w.@-]+\/)+[\w.@-]+\.[a-z]{1,5}(?::\d+(?:[-,]\s?\d+)*)?$/.test(c)) return hold(`<code class="fileref" role="button" tabindex="0" data-act="copy" data-text="${esc(c)}" title="Copy path">${esc(c)}</code>`);
     return hold(`<code>${esc(c)}</code>`);
   });
@@ -3793,7 +3839,7 @@ function animLoop(nowMs) {
     for (const r of resList) {
       const rp = NODE_POS['rack:' + r.name]; if (!rp) continue;
       const holderRaw = MODE === 'replay' ? (REPLAY.virtualLocks[r.name] || null) : (r.holders && r.holders.length ? r.holders[0].owner : null);
-      const holder = ownerPeer(holderRaw);
+      const holder = MODE === 'replay' ? ownerPeer(holderRaw) : (r.holders && r.holders.length ? leasePeer(r.holders[0]) : null);
       const held = MODE === 'replay' ? (holderRaw ? 1 : 0) : r.held_slots;
       const gpu = gpuOf(r.name);
       const chipH = 46, x = rp.x - chipW / 2, y = rp.y - chipH / 2;
@@ -4738,7 +4784,7 @@ const ACT = {
   ask(d) { closeAllSheets(); const a = (SNAP.operator_asks || []).find(x => String(x.id) === String(d.id)); if (a && a.status !== 'open') { X.add('decisions'); X.add('ask:' + a.id); HTML_CACHE.decisionsBox = null; } focusAsk(a && a.status === 'open' ? d.id : null); renderNeeds(); },
   alert(d) { const a = ALERTS[Number(d.i)]; if (!a) return; if (a.nav.act === 'peer-status') openStatusEvidence(a.nav.id); else if (a.nav.act === 'peer') openPeer(a.nav.id); else ACT.go(a.nav); },
   'peer-status'(d) { openStatusEvidence(d.id); },
-  'status-dismiss'(d) { dismissStatus(d.peer, d.status, d.hash, !!d.undo); },
+  'status-dismiss'(d) { dismissStatus(d.peer, !!d.undo); },
   'digest-seen'() { markDigestSeen(); },
   'notice-seen'(d) { dismissBudgetNotice(d.id); },
   'notice-open'(d) { openNotice(d.id); },
