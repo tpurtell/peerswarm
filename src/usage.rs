@@ -1524,6 +1524,17 @@ pub fn tail_codex_jsonl(
             continue;
         };
 
+        // Child rollouts begin with a forked copy of the parent's conversation history.
+        // Skip any forked prefix events predating this child's start time so parent
+        // `spawn_agent` / `SubAgentActivity` / assistant lines aren't replayed as duplicates.
+        if let Some((_, ref started_at)) = child_sub {
+            if let Some(ts) = v.get("timestamp").and_then(|x| x.as_str()) {
+                if ts < started_at.as_str() {
+                    continue;
+                }
+            }
+        }
+
         // 1. Capture Codex SubAgentActivity lifecycle events (started/interacted/completed/failed).
         // These carry plaintext `agent_path`, `model`, `reasoning_effort`, and `agent_thread_id`,
         // allowing clean deduplication with `spawn_agent` and accurate completion tracking.
