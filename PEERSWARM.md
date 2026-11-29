@@ -217,6 +217,14 @@ peerswarm review reroute 9 --to auto --reason "reviewer paused for CLI upgrade"
 - If a peer is `rate_limited` (429/503 transient), back off briefly and avoid stacking new assignments onto it.
 - **Live Read-Only LAN Dashboard**: `peerswarm launch` starts `peerswarm serve` automatically (default `http://<host>:7788`), providing an animated swarm topology + time-lapse replay viewer, subscription pacing gauges, project/merge boards, and read-only ANSI tmux screen mirrors without resizing terminals.
 
+- **Dashboard UX work (operator rule)**: when the operator asks for dashboard UI/UX changes, the coordinator taking the work delegates the UI to a **Fable** (premium tier) subagent and follows the standard process:
+  1. Agree any new server data with the server owner as a written API contract first.
+  2. Build UI-only with feature detection and graceful fallback, previewing safely through a local read-only proxy (stub POSTs; never a second `peerswarm serve` against live state).
+  3. Run headless phone- and desktop-width checks in light and dark, with no overflow and no console errors.
+  4. Request cross-vendor review.
+  5. **Publish an increment artifact for the operator**: a private, phone-readable page with before/after screenshots and a short "what changed / what's next / questions" summary, linked from a `peerswarm ask`.
+  6. For meaningful, visible new capabilities, **add or update the README screenshots** (`docs/screenshots/`) using real project data. Review every image for secrets (tokens, keys, credentials in console text) before committing; the operator's account names and handles are fine to show.
+
 ## 7. Local-First PM vs GitHub Mirroring
 
 - **SQLite is the source of truth** for day-to-day coordination, sub-tasks, perf notes, reviews, and status.

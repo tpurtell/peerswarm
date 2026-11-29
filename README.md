@@ -15,6 +15,21 @@ Drop `peerswarm` into your repository as a git submodule, configure `peerswarm.t
 - **Fair FIFO Resource & Lock Scheduler**: Built-in SQLite lease engine supporting exclusive mutexes, counting slots (e.g., CPU build slots or build-host pools), canonical lock ordering (deadlock-free), bounded backfill (`--max-run`), `--gate` scopes, nested-hold refusal, preflight checks, dead-PID auto-reaping, and graceful `SIGTERM` teardown.
 - **Contained Intermediates & Trash Visibility**: All peer worktrees, shared build caches, artifacts, and SQLite state live inside a single gitignored `peerswarm.state/` directory. `peerswarm disk` and `peerswarm gc` expose and safely clean Rust `target/` bloat and merged/orphaned worktrees locally and across configured SSH build hosts.
 
+## Dashboard
+
+Phone-first PWA served by `peerswarm serve` (shown here with live data from the [CuteAFD](https://github.com/tpurtell/cuteafd) swarm it was built for): a Now tab with the swarm constellation and "needs you" items, tap-a-coordinator views, compact boards, and readable console mirrors. On the desktop the same tabs become a side rail, with a permanent Needs-you column.
+
+<p align="center">
+  <img src="docs/screenshots/phone-now.png" width="19%" alt="Now tab on a phone: swarm constellation, coordinator captions, host rack chips">
+  <img src="docs/screenshots/phone-coordinator.png" width="19%" alt="Coordinator sheet: current work, budget, message and console actions">
+  <img src="docs/screenshots/phone-work.png" width="19%" alt="Work board: milestone progress and compact item cards">
+  <img src="docs/screenshots/phone-budget.png" width="19%" alt="Budget: per-vendor pace, accounts and token burn">
+  <img src="docs/screenshots/phone-consoles.png" width="19%" alt="Console mirror in Reader mode">
+</p>
+<p align="center">
+  <img src="docs/screenshots/desktop-now.png" width="98%" alt="Desktop Now view with side rail and Needs-you column">
+</p>
+
 ## Layout Inside Your Project
 
 ```text
