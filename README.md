@@ -23,8 +23,18 @@ Phone-first PWA served by `peerswarm serve` (shown here with live data from the 
   <img src="docs/screenshots/phone-now.png" width="19%" alt="Now tab on a phone: swarm constellation, coordinator captions, host rack chips">
   <img src="docs/screenshots/phone-coordinator.png" width="19%" alt="Coordinator sheet: current work, budget, message and console actions">
   <img src="docs/screenshots/phone-work.png" width="19%" alt="Work board: milestone progress and compact item cards">
-  <img src="docs/screenshots/phone-budget.png" width="19%" alt="Budget: per-vendor pace, accounts and token burn">
+  <img src="docs/screenshots/phone-budget.png" width="19%" alt="Budget: weekly allowance left per vendor, pace, hours left at the current rate, and Codex credits on the same line">
   <img src="docs/screenshots/phone-consoles.png" width="19%" alt="Console mirror in Reader mode">
+</p>
+
+Rows read summary first. Reviews, mail, jobs, items and artifacts show a one-line AI summary (written on the server and cached, and marked as AI); a tap opens the main points, the next step and tags, and the original text is one more tap away. Reports and other artifacts open in a document viewer that renders Markdown, JSON and logs. Each coordinator's session can be read back and searched, with a hit opened in place in the transcript. Messages is a thread per coordinator, with the decisions it asked for in line. Budget shows a burn rate and hours left for every vendor. The operator token signs a device in once and the server keeps the session in an HttpOnly cookie; a device can then add a passkey and unlock with Face ID or Touch ID, and Settings lists the devices that are signed in.
+
+<p align="center">
+  <img src="docs/screenshots/phone-reviews.png" width="19%" alt="Reviews: an expanded review with its AI summary line, main points, next step and tags">
+  <img src="docs/screenshots/phone-document.png" width="19%" alt="Document viewer: a Markdown report rendered with its summary card on top">
+  <img src="docs/screenshots/phone-session.png" width="19%" alt="Session reader: a coordinator's transcript opened at a search hit, with the matches highlighted">
+  <img src="docs/screenshots/phone-chat.png" width="19%" alt="Messages: a question from the operator and the coordinator's reply">
+  <img src="docs/screenshots/phone-settings.png" width="19%" alt="Settings: operator access, passkeys and the devices that are signed in">
 </p>
 <p align="center">
   <img src="docs/screenshots/desktop-now.png" width="98%" alt="Desktop Now view with side rail and Needs-you column">
