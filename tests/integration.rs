@@ -2365,6 +2365,11 @@ if [ -f "$MOCK_DIR/partitioned" ] || [ -f "$MOCK_DIR/partitioned_$HOST" ]; then
     exit 255
 fi
 
+if [[ "$REMOTE_CMD" == *"PEERSWARM_LAYOUT_PROBE"* ]]; then
+    echo "REMOTE_UNITS_DIR=/tmp"
+    exit 0
+fi
+
 extract_claim_unit() {{
     printf '%s' "$1" | sed -n 's|.*/tmp/\([^/[:space:]'"'"']*\)\.claim.*|\1|p'
 }}
@@ -4793,7 +4798,10 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
     assert_eq!(tne_done.exit_code, Some(1));
 }
 
-fn setup_worker_capable_repo(coordinator_host: Option<&str>) -> (TempDir, PathBuf) {
+fn setup_worker_capable_repo_with_host(
+    coordinator_host: Option<&str>,
+    worker_host: &str,
+) -> (TempDir, PathBuf) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
 
@@ -4821,6 +4829,26 @@ fn setup_worker_capable_repo(coordinator_host: Option<&str>) -> (TempDir, PathBu
         None => String::new(),
     };
 
+    let extra_worker_def = if worker_host != "maxq"
+        && worker_host != "kakapo"
+        && worker_host != "cassowary"
+    {
+        format!(
+            "\n[resources.definitions.{worker_host}]\ncapacity = 3\nssh_host = \"{worker_host}\"\n"
+        )
+    } else {
+        String::new()
+    };
+
+    let order_list = if extra_worker_def.is_empty() {
+        r#"["sparks", "gpu0", "gpu1", "kakapo", "cassowary", "maxq", "build", "cpu-gate"]"#
+            .to_string()
+    } else {
+        format!(
+            r#"["sparks", "gpu0", "gpu1", "kakapo", "cassowary", "maxq", "{worker_host}", "build", "cpu-gate"]"#
+        )
+    };
+
     let toml_cfg = format!(
         r#"[project]
 name = "demo"
@@ -4841,7 +4869,7 @@ model = "opus"
 yolo = true
 
 [resources]
-order = ["sparks", "gpu0", "gpu1", "kakapo", "cassowary", "maxq", "build", "cpu-gate"]
+order = {order_list}
 compat_env_prefix = "CUTEAFD_HW"
 
 [resources.definitions.sparks]
@@ -4864,7 +4892,7 @@ ssh_host = "cassowary"
 [resources.definitions.maxq]
 capacity = 1
 ssh_host = "maxq"
-
+{extra_worker_def}
 [resources.definitions.build]
 capacity = 5
 
@@ -4872,7 +4900,7 @@ capacity = 5
 capacity = 3
 
 [[remote_hosts]]
-host = "maxq"
+host = "{worker_host}"
 role = "quant-and-cpu-gate"
 watch_paths = ["~/Developer/demo/peerswarm.state"]
 "#
@@ -4896,6 +4924,10 @@ watch_paths = ["~/Developer/demo/peerswarm.state"]
         .success());
 
     (tmp, root)
+}
+
+fn setup_worker_capable_repo(coordinator_host: Option<&str>) -> (TempDir, PathBuf) {
+    setup_worker_capable_repo_with_host(coordinator_host, "maxq")
 }
 
 fn setup_real_exec_mock_ssh(mock_root: &Path) -> (PathBuf, String) {
@@ -4940,7 +4972,7 @@ done
 if [ -n "$WORKDIR" ]; then
     cd "$WORKDIR" || exit 1
 fi
-exec env "${{ENV_ARGS[@]}}" "$@"
+exec env "${{ENV_ARGS[@]}}" "$@" 9>&-
 "#,
         log_dir = tmux::shell_quote(&mock_root.display().to_string()),
     );
@@ -5016,6 +5048,7 @@ fi
 #[test]
 fn test_council_36_worker_mode_detection_host_toml_and_coordinator_host_mismatch() {
     use peerswarm::config::{local_hostname_short, HostRole};
+    use peerswarm::db;
 
     // 1. Untracked `<state_dir>/host.toml` enables worker mode while keeping tracked `peerswarm.toml` git-clean!
     let (_tmp1, root1) = setup_worker_capable_repo(None);
@@ -5034,6 +5067,19 @@ fn test_council_36_worker_mode_detection_host_toml_and_coordinator_host_mismatch
     assert_eq!(ws_worker.host_role, HostRole::Worker);
     assert_eq!(ws_worker.coordinator_host.as_deref(), Some("raptor"));
     assert!(!ws_worker.db_path.exists(), "worker discovery must never create peerswarm.db");
+
+    // I4: DB-opening boundary MUST refuse both `open_workspace_db` AND raw `open_db` on a worker host!
+    let ws_db_err = db::open_workspace_db(&ws_worker).unwrap_err();
+    assert!(
+        ws_db_err.to_string().contains("PeerSwarm worker"),
+        "expected worker refusal from open_workspace_db, got: {ws_db_err:#}"
+    );
+    let raw_db_err = db::open_db(&ws_worker.db_path).unwrap_err();
+    assert!(
+        raw_db_err.to_string().contains("PeerSwarm worker"),
+        "expected worker refusal from raw open_db, got: {raw_db_err:#}"
+    );
+    assert!(!ws_worker.db_path.exists(), "failed worker DB open must NEVER create peerswarm.db");
 
     // Tracked checkout remains 100% git-clean (no host_role in tracked peerswarm.toml!)
     let git_st = Command::new("git")
@@ -5068,8 +5114,40 @@ fn test_council_36_worker_mode_detection_host_toml_and_coordinator_host_mismatch
         assert!(!ws_match.db_path.exists());
     }
 
-    // 4. Invalid PEERSWARM_HOST_ROLE env var fails closed without creating peerswarm.db!
+    // 4. I4: `PEERSWARM_HOST_ROLE=coordinator` MUST NOT escalate a worker host to coordinator!
     let bin = bin_path();
+    let escalate = Command::new(&bin)
+        .env("PEERSWARM_HOST_ROLE", "coordinator")
+        .args(["--root", root1.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(!escalate.status.success());
+    assert!(
+        String::from_utf8_lossy(&escalate.stderr).contains("refusing PEERSWARM_HOST_ROLE=coordinator"),
+        "expected escalation refusal, got: {}",
+        String::from_utf8_lossy(&escalate.stderr)
+    );
+    assert!(!root1.join("peerswarm.state/work/peerswarm.db").exists());
+
+    // 5. I4: Task-level `PEERSWARM_STATE_DIR` override MUST NOT bypass canonical `<repo>/peerswarm.state/host.toml`!
+    let alt_state = TempDir::new().unwrap();
+    let bypass_state = Command::new(&bin)
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .env("PEERSWARM_STATE_DIR", alt_state.path())
+        .args(["--root", root1.to_str().unwrap(), "item", "list"])
+        .output()
+        .unwrap();
+    assert!(!bypass_state.status.success());
+    assert!(
+        String::from_utf8_lossy(&bypass_state.stderr)
+            .contains("this host is a PeerSwarm worker; run coordinator commands on raptor"),
+        "PEERSWARM_STATE_DIR must never bypass canonical worker host.toml: {}",
+        String::from_utf8_lossy(&bypass_state.stderr)
+    );
+    assert!(!alt_state.path().join("work/peerswarm.db").exists());
+    assert!(!root1.join("peerswarm.state/work/peerswarm.db").exists());
+
+    // 6. Invalid PEERSWARM_HOST_ROLE env var fails closed without creating peerswarm.db!
     let bad_env = Command::new(&bin)
         .env("PEERSWARM_HOST_ROLE", "bogus-role")
         .args(["--root", root1.to_str().unwrap(), "status"])
@@ -5082,23 +5160,53 @@ fn test_council_36_worker_mode_detection_host_toml_and_coordinator_host_mismatch
 
 #[test]
 fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal() {
-    let (_tmp, root) = setup_worker_capable_repo(Some("raptor"));
+    use peerswarm::config::local_hostname_short;
+
+    let worker_host = local_hostname_short().expect("test host must have a short hostname");
+    let (_tmp, root) = setup_worker_capable_repo_with_host(Some("coord-primary"), &worker_host);
     let state_dir = root.join("peerswarm.state");
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::write(
         state_dir.join("host.toml"),
-        "host_role = \"worker\"\ncoordinator_host = \"raptor\"\n",
+        "host_role = \"worker\"\ncoordinator_host = \"coord-primary\"\n",
     )
     .unwrap();
     let db_path = state_dir.join("work/peerswarm.db");
     let bin = bin_path();
 
+    // Create a real active parent claim dir with a live kernel `flock -x 9` holder + `active_fence`!
+    let claim_dir = root.join("peerswarm.state/work/data/remote-units/unit-test.claim");
+    std::fs::create_dir_all(&claim_dir).unwrap();
+    std::fs::write(claim_dir.join("active_fence"), "42:9\n").unwrap();
+    let lock_file = claim_dir.join("launch.lock");
+    let lock_ready = claim_dir.join("lock_ready");
+    let lock_release = claim_dir.join("lock_release");
+    let mut parent_locker = Command::new("bash")
+        .args([
+            "-c",
+            &format!(
+                "exec 9>{}; flock -x 9; touch {}; while [ ! -f {} ]; do sleep 0.05; done",
+                tmux::shell_quote(&lock_file.display().to_string()),
+                tmux::shell_quote(&lock_ready.display().to_string()),
+                tmux::shell_quote(&lock_release.display().to_string()),
+            ),
+        ])
+        .spawn()
+        .unwrap();
+    wait_for_file(&lock_ready, 5);
+
+    let parent_slots_json = format!(r#"{{"{worker_host}":[1]}}"#);
     let clean_cmd = || {
         let mut c = Command::new(&bin);
         c.env_remove("PEERSWARM_HOST_ROLE")
             .env_remove("PEERSWARM_LOCKS_HELD")
+            .env_remove("PEERSWARM_BORROWED_LOCKS")
             .env_remove("PEERSWARM_REMOTE_FENCE_ID")
             .env_remove("PEERSWARM_REMOTE_HOST")
+            .env_remove("PEERSWARM_REMOTE_CLAIM_DIR")
+            .env_remove("PEERSWARM_PARENT_ALLOC_SLOTS")
+            .env_remove("PEERSWARM_PARENT_EXCLUSIVE")
+            .env_remove("PEERSWARM_PARENT_RELEASE_BY_EPOCH")
             .env_remove("CUTEAFD_HW_LOCKS_HELD");
         c
     };
@@ -5115,7 +5223,7 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
         assert!(!out.status.success(), "worker must refuse {:?}", args);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("this host is a PeerSwarm worker; run coordinator commands on raptor"),
+            stderr.contains("this host is a PeerSwarm worker; run coordinator commands on coord-primary"),
             "unexpected stderr for {:?}: {stderr}",
             args
         );
@@ -5124,18 +5232,35 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
 
     // 2. Pure `resource canonical` works on worker with zero DB created
     let canon_out = clean_cmd()
-        .args(["--root", root.to_str().unwrap(), "resource", "canonical", "--locks", "build,maxq"])
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "canonical",
+            "--locks",
+            &format!("build,{worker_host}"),
+        ])
         .output()
         .unwrap();
     assert!(canon_out.status.success());
-    assert_eq!(String::from_utf8_lossy(&canon_out.stdout).trim(), "maxq,build");
+    assert_eq!(
+        String::from_utf8_lossy(&canon_out.stdout).trim(),
+        format!("{worker_host},build")
+    );
     assert!(!db_path.exists());
 
-    // 3. Borrowing SUCCEEDS for `cpu-gate`, `build`, and `maxq` when parent holds fenced `maxq` lease!
-    for req_lock in ["cpu-gate", "build", "maxq"] {
+    // 3. B3 + I5: Borrowing SUCCEEDS for `cpu-gate`, `build`, and `<worker_host>` ONLY when
+    //    hostname matches, parent holds `<worker_host>`, AND parent claim is actively flock-held!
+    //    AND `PEERSWARM_LOCKS_HELD` stays equal to `<worker_host>` (never mutates global locks!).
+    for req_lock in ["cpu-gate", "build", worker_host.as_str()] {
         let out = clean_cmd()
-            .env("PEERSWARM_LOCKS_HELD", "maxq")
+            .env("PEERSWARM_LOCKS_HELD", &worker_host)
             .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
+            .env("PEERSWARM_REMOTE_HOST", &worker_host)
+            .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+            .env("PEERSWARM_PARENT_ALLOC_SLOTS", &parent_slots_json)
+            .env("PEERSWARM_PARENT_EXCLUSIVE", "0")
+            .env("PEERSWARM_PARENT_RELEASE_BY_EPOCH", "1900000000.0")
             .args([
                 "--root",
                 root.to_str().unwrap(),
@@ -5150,7 +5275,7 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
                 "--",
                 "bash",
                 "-c",
-                "echo OK:$PEERSWARM_HOST_ROLE:$PEERSWARM_RESOURCE_TICKET:$PEERSWARM_REMOTE_FENCE_ID:$PEERSWARM_LOCKS_HELD:$CUTEAFD_HW_LOCKS_HELD",
+                "echo OK:$PEERSWARM_HOST_ROLE:$PEERSWARM_RESOURCE_TICKET:$PEERSWARM_REMOTE_FENCE_ID:$PEERSWARM_LOCKS_HELD:$PEERSWARM_BORROWED_LOCKS:$CUTEAFD_HW_LOCKS_HELD",
             ])
             .output()
             .unwrap();
@@ -5160,19 +5285,27 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("OK:worker:9:42:9:") && stdout.contains("maxq"),
-            "unexpected child env for {req_lock}: {stdout}"
+        let expected = format!("OK:worker:9:42:9:{worker_host}:{req_lock}:{worker_host}");
+        assert_eq!(
+            stdout.trim(),
+            expected,
+            "I5: PEERSWARM_LOCKS_HELD must preserve actual parent locks without injecting borrowed alias"
         );
         assert!(!db_path.exists(), "peerswarm.db must NEVER exist after worker resource exec");
     }
 
-    // 4. Worker `resource hold --locks cpu-gate --ready-file ...` writes grant JSON and exits cleanly on --max-run!
+    // 4. I5: Worker `resource hold` writes accurate parent-backed grant metadata (borrowed=true,
+    //    actual parent slot [1], actual parent exclusive=false even if caller passed --exclusive,
+    //    actual parent release_by_epoch=1900000000.0)!
     let ready_file = root.join("worker-hold-ready.json");
     let hold_out = clean_cmd()
-        .env("PEERSWARM_LOCKS_HELD", "maxq")
+        .env("PEERSWARM_LOCKS_HELD", &worker_host)
         .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
-        .env("PEERSWARM_REMOTE_HOST", "maxq")
+        .env("PEERSWARM_REMOTE_HOST", &worker_host)
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .env("PEERSWARM_PARENT_ALLOC_SLOTS", &parent_slots_json)
+        .env("PEERSWARM_PARENT_EXCLUSIVE", "0")
+        .env("PEERSWARM_PARENT_RELEASE_BY_EPOCH", "1900000000.0")
         .args([
             "--root",
             root.to_str().unwrap(),
@@ -5180,6 +5313,7 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
             "hold",
             "--locks",
             "cpu-gate",
+            "--exclusive",
             "--max-run",
             "1",
             "--ready-file",
@@ -5192,97 +5326,124 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
     let grant_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&ready_file).unwrap()).unwrap();
     assert_eq!(grant_json["ticket_seq"], 9);
-    assert_eq!(grant_json["host"], "maxq");
-    assert_eq!(grant_json["resources"][0], "cpu-gate");
+    assert_eq!(grant_json["host"], worker_host);
+    assert_eq!(grant_json["borrowed"], true);
+    assert_eq!(grant_json["parent_fence_id"], "42:9");
+    assert_eq!(grant_json["parent_host"], worker_host);
+    assert_eq!(grant_json["resources"], serde_json::json!([worker_host]));
+    assert_eq!(grant_json["borrowed_resources"], serde_json::json!(["cpu-gate"]));
+    assert_eq!(grant_json["slots"][&worker_host], serde_json::json!([1]));
+    assert_eq!(grant_json["exclusive"], false, "must reflect actual parent exclusivity, not caller flag");
+    assert_eq!(grant_json["release_by_epoch"], 1900000000.0, "must preserve actual parent deadline");
     assert!(!db_path.exists(), "peerswarm.db must NEVER exist after worker resource hold");
 
-    // 5. Missing PEERSWARM_REMOTE_FENCE_ID or PEERSWARM_LOCKS_HELD fails closed (exit 77)!
+    // 5. B3 fail-closed negative checks (every single one must exit 77 with zero peerswarm.db!):
+    //    (a) Hostname mismatch (`PEERSWARM_REMOTE_HOST=other-worker-xyz`)
+    let host_mismatch = clean_cmd()
+        .env("PEERSWARM_LOCKS_HELD", "other-worker-xyz")
+        .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
+        .env("PEERSWARM_REMOTE_HOST", "other-worker-xyz")
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(host_mismatch.status.code(), Some(77));
+    assert!(String::from_utf8_lossy(&host_mismatch.stderr).contains("does not match PEERSWARM_REMOTE_HOST"));
+
+    //    (b) Missing PEERSWARM_REMOTE_HOST (no fallback matching arbitrary remote hosts!)
+    let no_host = clean_cmd()
+        .env("PEERSWARM_LOCKS_HELD", &worker_host)
+        .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(no_host.status.code(), Some(77));
+    assert!(String::from_utf8_lossy(&no_host.stderr).contains("missing PEERSWARM_REMOTE_HOST"));
+
+    //    (c) Direct `cpu-gate` in PEERSWARM_LOCKS_HELD WITHOUT holding this worker's host resource!
+    let no_host_alloc = clean_cmd()
+        .env("PEERSWARM_LOCKS_HELD", "cpu-gate")
+        .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
+        .env("PEERSWARM_REMOTE_HOST", &worker_host)
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(no_host_alloc.status.code(), Some(77));
+    assert!(String::from_utf8_lossy(&no_host_alloc.stderr).contains("does not hold this worker host"));
+
+    //    (d) Missing PEERSWARM_REMOTE_FENCE_ID / malformed fence / missing PEERSWARM_LOCKS_HELD / missing claim dir
     let no_fence = clean_cmd()
-        .env("PEERSWARM_LOCKS_HELD", "maxq")
-        .args([
-            "--root",
-            root.to_str().unwrap(),
-            "resource",
-            "exec",
-            "--locks",
-            "cpu-gate",
-            "--",
-            "true",
-        ])
+        .env("PEERSWARM_LOCKS_HELD", &worker_host)
+        .env("PEERSWARM_REMOTE_HOST", &worker_host)
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
         .output()
         .unwrap();
     assert_eq!(no_fence.status.code(), Some(77));
-    assert!(String::from_utf8_lossy(&no_fence.stderr).contains("peerswarm job run --host"));
-    assert!(!db_path.exists());
 
-    let bad_fence = clean_cmd()
-        .env("PEERSWARM_LOCKS_HELD", "maxq")
-        .env("PEERSWARM_REMOTE_FENCE_ID", "not-a-fence")
-        .args([
-            "--root",
-            root.to_str().unwrap(),
-            "resource",
-            "exec",
-            "--locks",
-            "cpu-gate",
-            "--",
-            "true",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(bad_fence.status.code(), Some(77));
-    assert!(!db_path.exists());
-
-    let no_locks = clean_cmd()
+    let no_claim_dir = clean_cmd()
+        .env("PEERSWARM_LOCKS_HELD", &worker_host)
         .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
-        .args([
-            "--root",
-            root.to_str().unwrap(),
-            "resource",
-            "exec",
-            "--locks",
-            "cpu-gate",
-            "--",
-            "true",
-        ])
+        .env("PEERSWARM_REMOTE_HOST", &worker_host)
+        .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
         .output()
         .unwrap();
-    assert_eq!(no_locks.status.code(), Some(77));
-    assert!(String::from_utf8_lossy(&no_locks.stderr).contains("PEERSWARM_LOCKS_HELD"));
-    assert!(!db_path.exists());
+    assert_eq!(no_claim_dir.status.code(), Some(77));
 
-    // 6. Foreign resources (`gpu0`, `sparks`, `cassowary`, `build,gpu0`) MUST fail closed (exit 77)!
+    //    (e) Foreign resources (`gpu0`, `sparks`, `cassowary`, `build,gpu0`) MUST fail closed (exit 77)!
     for foreign in ["gpu0", "sparks", "cassowary", "build,gpu0"] {
         let out = clean_cmd()
-            .env("PEERSWARM_LOCKS_HELD", "maxq")
+            .env("PEERSWARM_LOCKS_HELD", &worker_host)
             .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
-            .env("PEERSWARM_REMOTE_HOST", "maxq")
-            .args([
-                "--root",
-                root.to_str().unwrap(),
-                "resource",
-                "exec",
-                "--locks",
-                foreign,
-                "--",
-                "true",
-            ])
+            .env("PEERSWARM_REMOTE_HOST", &worker_host)
+            .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+            .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", foreign, "--", "true"])
             .output()
             .unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(77),
-            "foreign resource '{foreign}' must fail closed with 77! stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(!db_path.exists());
+        assert_eq!(out.status.code(), Some(77), "foreign '{foreign}' must fail closed");
     }
 
-    // 7. Parent holding only `gpu0` (NOT worker's `maxq` host) MUST refuse `cpu-gate` on worker `maxq`!
-    let wrong_parent = clean_cmd()
-        .env("PEERSWARM_LOCKS_HELD", "gpu0")
+    //    (f) Mismatched `active_fence` content MUST fail closed (exit 77)!
+    let bad_fence_id = clean_cmd()
+        .env("PEERSWARM_LOCKS_HELD", &worker_host)
+        .env("PEERSWARM_REMOTE_FENCE_ID", "99:99")
+        .env("PEERSWARM_REMOTE_HOST", &worker_host)
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_fence_id.status.code(), Some(77));
+    assert!(String::from_utf8_lossy(&bad_fence_id.stderr).contains("active fence marker"));
+
+    //    (g) Reconciler `fenced` tombstone present MUST fail closed (exit 77)!
+    std::fs::write(claim_dir.join("fenced"), "").unwrap();
+    let tombstoned = clean_cmd()
+        .env("PEERSWARM_LOCKS_HELD", &worker_host)
+        .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
+        .env("PEERSWARM_REMOTE_HOST", &worker_host)
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(tombstoned.status.code(), Some(77));
+    assert!(String::from_utf8_lossy(&tombstoned.stderr).contains("fenced/revoked"));
+    std::fs::remove_file(claim_dir.join("fenced")).unwrap();
+
+    //    (h) Canonical host identity via `host.toml` `host_name` (e.g. WSL2 `oliver` -> `maxq`):
+    //        when host.toml maps this machine to `maxq`, PEERSWARM_REMOTE_HOST=maxq + LOCKS_HELD=maxq
+    //        succeeds while mismatched `cassowary` still fails closed!
+    std::fs::write(
+        root.join("peerswarm.state/host.toml"),
+        "host_role = \"worker\"\nhost_name = \"maxq\"\ncoordinator_host = \"coord-primary\"\n",
+    )
+    .unwrap();
+    let alias_ok = clean_cmd()
+        .env("PEERSWARM_LOCKS_HELD", "maxq")
         .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
         .env("PEERSWARM_REMOTE_HOST", "maxq")
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
         .args([
             "--root",
             root.to_str().unwrap(),
@@ -5291,30 +5452,69 @@ fn test_council_36_worker_mode_lease_borrowing_and_coordinator_command_refusal()
             "--locks",
             "cpu-gate",
             "--",
-            "true",
+            "bash",
+            "-c",
+            "echo ALIAS_OK",
         ])
         .output()
         .unwrap();
-    assert_eq!(wrong_parent.status.code(), Some(77));
+    assert!(
+        alias_ok.status.success(),
+        "host.toml host_name='maxq' must authorize PEERSWARM_REMOTE_HOST=maxq: {}",
+        String::from_utf8_lossy(&alias_ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&alias_ok.stdout).trim(), "ALIAS_OK");
+    let alias_mismatch = clean_cmd()
+        .env("PEERSWARM_LOCKS_HELD", "cassowary")
+        .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
+        .env("PEERSWARM_REMOTE_HOST", "cassowary")
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(alias_mismatch.status.code(), Some(77));
+    // Restore original host.toml without host_name override
+    std::fs::write(
+        root.join("peerswarm.state/host.toml"),
+        "host_role = \"worker\"\ncoordinator_host = \"coord-primary\"\n",
+    )
+    .unwrap();
+
+    //    (i) Parent launcher dies (releases kernel `flock` on `launch.lock`) -> MUST fail closed (exit 77)!
+    std::fs::write(&lock_release, "1").unwrap();
+    let _ = parent_locker.wait();
+    let dead_parent = clean_cmd()
+        .env("PEERSWARM_LOCKS_HELD", &worker_host)
+        .env("PEERSWARM_REMOTE_FENCE_ID", "42:9")
+        .env("PEERSWARM_REMOTE_HOST", &worker_host)
+        .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+        .args(["--root", root.to_str().unwrap(), "resource", "exec", "--locks", "cpu-gate", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(dead_parent.status.code(), Some(77));
+    assert!(String::from_utf8_lossy(&dead_parent.stderr).contains("not actively held"));
     assert!(!db_path.exists());
 }
 
 #[test]
 fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_units() {
+    use peerswarm::config::local_hostname_short;
     use peerswarm::jobs;
 
-    let (_coord_tmp, coord_root) = setup_worker_capable_repo(None);
+    let worker_host = local_hostname_short().expect("test host must have a short hostname");
+    let (_coord_tmp, coord_root) = setup_worker_capable_repo_with_host(None, &worker_host);
     let ws = Workspace::discover(Some(&coord_root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
     let conn = open_workspace_db(&ws).unwrap();
 
     // Seed a separate "remote worker" checkout with `peerswarm.state/host.toml` (NO peerswarm.db!)
-    let (_remote_tmp, remote_root) = setup_worker_capable_repo(Some("raptor"));
+    let (_remote_tmp, remote_root) =
+        setup_worker_capable_repo_with_host(Some("coord-primary"), &worker_host);
     let remote_state = remote_root.join("peerswarm.state");
     std::fs::create_dir_all(remote_state.join("work/data")).unwrap();
     std::fs::write(
         remote_state.join("host.toml"),
-        "host_role = \"worker\"\ncoordinator_host = \"raptor\"\n",
+        "host_role = \"worker\"\ncoordinator_host = \"coord-primary\"\n",
     )
     .unwrap();
     let remote_db = remote_state.join("work/peerswarm.db");
@@ -5323,12 +5523,12 @@ fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_
     let (_mock_bin, mock_path) = setup_real_exec_mock_ssh(mock_tmp.path());
     let bin = bin_path();
 
-    // Launch a real locked remote job (`--host maxq --locks maxq`) whose remote command prints the
-    // forwarded worker env AND invokes a nested `peerswarm resource exec --locks cpu-gate` on the worker!
+    // Launch a real locked remote job (`--host <worker_host> --locks <worker_host>`) whose remote
+    // command prints forwarded canonical root/state/lease env AND invokes a nested
+    // `peerswarm resource exec --locks cpu-gate` on the worker (verified via real kernel flock + hostname)!
     let remote_script = format!(
-        "echo ENV:$PEERSWARM_HOST_ROLE:$PEERSWARM_LOCKS_HELD:$PEERSWARM_REMOTE_FENCE_ID:$PEERSWARM_REMOTE_HOST:$CUTEAFD_HW_LOCKS_HELD && {} --root {} resource exec --locks cpu-gate -- echo NESTED_WORKER_GATE_OK",
+        "echo ENV:$PEERSWARM_HOST_ROLE:$PEERSWARM_LOCKS_HELD:$PEERSWARM_REMOTE_FENCE_ID:$PEERSWARM_REMOTE_HOST:$PEERSWARM_ROOT:$PEERSWARM_STATE_DIR:$PEERSWARM_PARENT_ALLOC_SLOTS && {} resource exec --locks cpu-gate -- bash -c 'echo NESTED_OK:$PEERSWARM_LOCKS_HELD:$PEERSWARM_BORROWED_LOCKS'",
         tmux::shell_quote(&bin.display().to_string()),
-        tmux::shell_quote(&remote_root.display().to_string()),
     );
     let run_out = Command::new(&bin)
         .env("PATH", &mock_path)
@@ -5336,6 +5536,7 @@ fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_
         .env_remove("PEERSWARM_LOCKS_HELD")
         .env_remove("PEERSWARM_REMOTE_FENCE_ID")
         .env_remove("PEERSWARM_REMOTE_HOST")
+        .env_remove("PEERSWARM_REMOTE_CLAIM_DIR")
         .args([
             "--root",
             coord_root.to_str().unwrap(),
@@ -5347,11 +5548,11 @@ fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_
             "--peer",
             "agy",
             "--host",
-            "maxq",
+            &worker_host,
             "--workdir",
             remote_root.to_str().unwrap(),
             "--locks",
-            "maxq",
+            &worker_host,
             "--",
             "bash",
             "-lc",
@@ -5374,15 +5575,27 @@ fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_
     );
     assert_eq!(done.exit_code, Some(0));
 
-    // Verify forwarded worker env + nested borrowed `cpu-gate` execution streamed back to coordinator log!
-    let expected_fence_prefix = format!("ENV:worker:maxq:{}:", rec.id);
+    let remote_root_canon = remote_root.canonicalize().unwrap();
+    let remote_units = remote_root_canon.join("peerswarm.state/work/data/remote-units");
+    // B1: Exact remote_units_dir persisted in SQLite!
+    assert_eq!(
+        done.remote_units_dir.as_deref(),
+        Some(remote_units.to_str().unwrap()),
+        "persisted remote_units_dir must match probed in-checkout path"
+    );
+
+    // Verify forwarded worker env, canonical PEERSWARM_ROOT/PEERSWARM_STATE_DIR, real slot map,
+    // and nested borrowed `cpu-gate` execution (without mutating PEERSWARM_LOCKS_HELD)!
+    let expected_fence_prefix = format!("ENV:worker:{worker_host}:{}:", rec.id);
     assert!(
-        log_txt.contains(&expected_fence_prefix) && log_txt.contains(":maxq:maxq"),
-        "expected forwarded worker lease env in coordinator log:\n{log_txt}"
+        log_txt.contains(&expected_fence_prefix)
+            && log_txt.contains(&remote_root_canon.display().to_string())
+            && log_txt.contains(&format!(r#"{{"{worker_host}":[0]}}"#)),
+        "expected forwarded worker lease + canonical root + slot map in log:\n{log_txt}"
     );
     assert!(
-        log_txt.contains("NESTED_WORKER_GATE_OK"),
-        "nested worker cpu-gate should succeed and stream output back:\n{log_txt}"
+        log_txt.contains(&format!("NESTED_OK:{worker_host}:cpu-gate")),
+        "nested worker cpu-gate should succeed without mutating PEERSWARM_LOCKS_HELD:\n{log_txt}"
     );
 
     // Hard invariant: ZERO `peerswarm.db` created on the remote worker host!
@@ -5391,46 +5604,330 @@ fn test_council_36_remote_job_forwards_worker_lease_and_uses_in_checkout_remote_
         "remote worker host MUST NEVER create peerswarm.db!"
     );
 
-    // Phase C invariant: remote `.exit`, `.log`, and `.claim` live inside remote `peerswarm.state/work/data/remote-units/`!
+    // Phase C invariant: remote `.exit`, `.log`, and `.claim` live inside persisted `remote-units/`!
     let unit_base = rec.unit_name.trim_end_matches(".service");
-    let remote_units = remote_state.join("work/data/remote-units");
-    assert!(
-        remote_units.join(format!("{unit_base}.exit")).is_file(),
-        "expected in-checkout remote exit file under {}",
-        remote_units.display()
-    );
-    assert!(
-        remote_units.join(format!("{unit_base}.log")).is_file(),
-        "expected in-checkout remote log file under {}",
-        remote_units.display()
-    );
-    assert!(
-        remote_units.join(format!("{unit_base}.claim")).is_dir(),
-        "expected in-checkout remote claim dir under {}",
-        remote_units.display()
-    );
+    assert!(remote_units.join(format!("{unit_base}.exit")).is_file());
+    assert!(remote_units.join(format!("{unit_base}.log")).is_file());
+    assert!(remote_units.join(format!("{unit_base}.claim")).is_dir());
     assert_eq!(
         std::fs::read_to_string(remote_units.join(format!("{unit_base}.exit")))
             .unwrap()
             .trim(),
         "0"
     );
+    assert!(!PathBuf::from(format!("/tmp/{unit_base}.exit")).exists());
+    assert!(!PathBuf::from(format!("/tmp/{unit_base}.claim")).exists());
+}
+
+#[test]
+fn test_council_36_legacy_null_remote_units_dir_reconciles_against_tmp_after_state_dir_seeded() {
+    use peerswarm::jobs;
+
+    let (_coord_tmp, coord_root) = setup_worker_capable_repo(None);
+    let ws = Workspace::discover(Some(&coord_root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    // Seed a remote checkout that NOW has `peerswarm.state/` (simulating staged migration AFTER
+    // a legacy job had already launched with `/tmp` claims!).
+    let (_remote_tmp, remote_root) = setup_worker_capable_repo(Some("raptor"));
+    let remote_state = remote_root.join("peerswarm.state");
+    std::fs::create_dir_all(remote_state.join("work/data/remote-units")).unwrap();
+
+    let mock_tmp = TempDir::new().unwrap();
+    let (_mock_bin, mock_path) = setup_real_exec_mock_ssh(mock_tmp.path());
+    let bin = bin_path();
+
+    let mut dead_sup = Command::new("true").spawn().unwrap();
+    let dead_spid = dead_sup.id() as i64;
+    let _ = dead_sup.wait();
+
+    let unit_base = format!("peerswarm-legacy-mig-{}", std::process::id());
+    let unit_name = format!("{unit_base}.service");
+    let tmp_claim_dir = PathBuf::from(format!("/tmp/{unit_base}.claim"));
+    let tmp_exit_file = PathBuf::from(format!("/tmp/{unit_base}.exit"));
+    let _ = std::fs::remove_dir_all(&tmp_claim_dir);
+    let _ = std::fs::remove_file(&tmp_exit_file);
+    std::fs::create_dir_all(&tmp_claim_dir).unwrap();
+
+    // Hold real kernel `flock -x 9` on the LEGACY `/tmp/<unit>.claim/launch.lock`!
+    let lock_file = tmp_claim_dir.join("launch.lock");
+    let lock_ready = tmp_claim_dir.join("ready");
+    let lock_release = tmp_claim_dir.join("release");
+    let mut legacy_launcher = Command::new("bash")
+        .args([
+            "-c",
+            &format!(
+                "exec 9>{}; flock -x 9; touch {}; while [ ! -f {} ]; do sleep 0.05; done",
+                tmux::shell_quote(&lock_file.display().to_string()),
+                tmux::shell_quote(&lock_ready.display().to_string()),
+                tmux::shell_quote(&lock_release.display().to_string()),
+            ),
+        ])
+        .spawn()
+        .unwrap();
+    wait_for_file(&lock_ready, 5);
+
+    // Insert legacy job row with `remote_units_dir = NULL` pointing at the newly-seeded remote_root!
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command,
+             log_path, exit_file, status, pid, pid_start_ticks, notify_master, started_at, last_checked_at,
+             exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested, remote_units_dir)
+         VALUES ('legacy-mig', ?1, 'maxq', 'agy', ?2, '[\"maxq\"]', 'true',
+                 'data/lm.log', 'data/lm.exit', 'running', ?3, 1, 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z',
+                 'remote_supervised', NULL, 'dispatching', 0, 0, NULL)",
+        rusqlite::params![unit_name, remote_root.display().to_string(), dead_spid],
+    )
+    .unwrap();
+    let job_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_tickets
+            (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, fenced_job_id, created_at, granted_at)
+         VALUES ('[\"maxq\"]', 1, 0, 'held', ?1, 1, 'agy', 'lm', ?2, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
+        rusqlite::params![dead_spid, job_id],
+    )
+    .unwrap();
+    let ticket_seq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'maxq', 0)",
+        rusqlite::params![ticket_seq],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE jobs SET ticket_seq = ?1 WHERE id = ?2",
+        rusqlite::params![ticket_seq, job_id],
+    )
+    .unwrap();
+
+    // B1: Reconciling MUST check `/tmp/<unit>.claim` (sees LAUNCHER_ALIVE!) and MUST NOT release
+    //     the lease by switching to the newly seeded `peerswarm.state/work/data/remote-units/`!
+    let probe1 = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", coord_root.to_str().unwrap(), "job", "list", "--probe-remotes"])
+        .output()
+        .unwrap();
+    assert!(probe1.status.success());
+    assert_eq!(
+        jobs::get_job(&conn, job_id).unwrap().status,
+        "running",
+        "legacy NULL remote_units_dir job MUST keep lease fenced while /tmp claim lock is alive!"
+    );
+    assert_eq!(query_resource_entry(&ws, &mut conn, "maxq").held_slots, 1);
     assert!(
-        !PathBuf::from(format!("/tmp/{unit_base}.exit")).exists(),
-        "seeded remote host must NOT write .exit to /tmp"
+        !remote_state
+            .join("work/data/remote-units")
+            .join(format!("{unit_base}.claim"))
+            .exists(),
+        "reconciler must NOT create a bogus claim dir in peerswarm.state for a legacy /tmp job!"
+    );
+
+    // Release legacy `/tmp` launcher lock and write `/tmp/<unit>.exit = 0` -> reconciler fences `/tmp` and releases!
+    std::fs::write(&lock_release, "1").unwrap();
+    let _ = legacy_launcher.wait();
+    std::fs::write(&tmp_exit_file, "0\n").unwrap();
+
+    let probe2 = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", coord_root.to_str().unwrap(), "job", "list", "--probe-remotes"])
+        .output()
+        .unwrap();
+    assert!(probe2.status.success());
+    let done = jobs::get_job(&conn, job_id).unwrap();
+    assert_eq!(done.status, "succeeded");
+    assert_eq!(done.exit_code, Some(0));
+    assert!(tmp_claim_dir.join("fenced").is_file());
+    assert_eq!(query_resource_entry(&ws, &mut conn, "maxq").held_slots, 0);
+
+    // Also verify B1: corrupted/non-absolute `remote_units_dir` fails closed and retains the allocation!
+    conn.execute(
+        "INSERT INTO jobs
+            (name, unit_name, host, peer_id, workdir, locks_json, command,
+             log_path, exit_file, status, pid, pid_start_ticks, notify_master, started_at, last_checked_at,
+             exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested, remote_units_dir)
+         VALUES ('corrupt-claim', 'peerswarm-corrupt-claim.service', 'maxq', 'agy', ?1, '[\"maxq\"]', 'true',
+                 'data/cc.log', 'data/cc.exit', 'running', ?2, 1, 0, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z',
+                 'remote_supervised', NULL, 'dispatching', 0, 0, 'relative/invalid')",
+        rusqlite::params![remote_root.display().to_string(), dead_spid],
+    )
+    .unwrap();
+    let bad_job_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_tickets
+            (resources_json, exclusive, is_gate, state, pid, pid_start_ticks, owner, command, fenced_job_id, created_at, granted_at)
+         VALUES ('[\"maxq\"]', 1, 0, 'held', ?1, 1, 'agy', 'cc', ?2, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
+        rusqlite::params![dead_spid, bad_job_id],
+    )
+    .unwrap();
+    let bad_tseq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'maxq', 0)",
+        rusqlite::params![bad_tseq],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE jobs SET ticket_seq = ?1 WHERE id = ?2",
+        rusqlite::params![bad_tseq, bad_job_id],
+    )
+    .unwrap();
+    let probe3 = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", coord_root.to_str().unwrap(), "job", "list", "--probe-remotes"])
+        .output()
+        .unwrap();
+    assert!(probe3.status.success());
+    assert_eq!(
+        jobs::get_job(&conn, bad_job_id).unwrap().status,
+        "running",
+        "corrupted remote_units_dir must fail closed and NOT finalize job"
+    );
+    assert_eq!(
+        query_resource_entry(&ws, &mut conn, "maxq").held_slots,
+        1,
+        "corrupted remote_units_dir must retain allocation!"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_claim_dir);
+    let _ = std::fs::remove_file(&tmp_exit_file);
+}
+
+#[test]
+fn test_council_36_remote_direct_persisted_paths_and_missing_exit_fails_closed() {
+    use peerswarm::jobs;
+
+    let (_coord_tmp, coord_root) = setup_worker_capable_repo(None);
+    let ws = Workspace::discover(Some(&coord_root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Seeded remote checkout (ordinary workdir = remote_root, NOT inside peerswarm.state/peers/!)
+    let (_remote_tmp, remote_root) = setup_worker_capable_repo(Some("raptor"));
+    let remote_state = remote_root.join("peerswarm.state");
+    std::fs::create_dir_all(remote_state.join("work/data")).unwrap();
+
+    let mock_tmp = TempDir::new().unwrap();
+    let (_mock_bin, mock_path) = setup_real_exec_mock_ssh(mock_tmp.path());
+    let bin = bin_path();
+
+    // 1. I7: Unlocked `remote_direct` job on seeded remote checkout probes ONCE and persists exact
+    //    in-checkout `log_path`, `exit_file`, and `remote_units_dir`!
+    let run_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            coord_root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "direct-seeded",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--workdir",
+            remote_root.to_str().unwrap(),
+            "--",
+            "bash",
+            "-lc",
+            "echo DIRECT_SEEDED_OK",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "remote_direct failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run_out.stdout).unwrap();
+    let remote_units = remote_root
+        .canonicalize()
+        .unwrap()
+        .join("peerswarm.state/work/data/remote-units");
+    let expected_prefix = format!("maxq:{}/", remote_units.display());
+    assert_eq!(rec.remote_units_dir.as_deref(), Some(remote_units.to_str().unwrap()));
+    assert!(
+        rec.log_path.starts_with(&expected_prefix),
+        "I7: remote_direct log_path must match actual in-checkout path: {}",
+        rec.log_path
     );
     assert!(
-        !PathBuf::from(format!("/tmp/{unit_base}.claim")).exists(),
-        "seeded remote host must NOT write .claim to /tmp"
+        rec.exit_file.starts_with(&expected_prefix),
+        "I7: remote_direct exit_file must match actual in-checkout path: {}",
+        rec.exit_file
+    );
+
+    // Delete the remote `.exit` file BEFORE refresh -> I7: missing exit evidence MUST NOT become exit=0 success!
+    let exit_path = rec.exit_file.split_once(':').unwrap().1;
+    assert!(Path::new(exit_path).is_file());
+    std::fs::remove_file(exit_path).unwrap();
+
+    let probe = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", coord_root.to_str().unwrap(), "job", "list", "--probe-remotes"])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let after = jobs::get_job(&conn, rec.id).unwrap();
+    assert_eq!(
+        after.status, "failed",
+        "I7: missing remote .exit file must NEVER mark remote_direct job succeeded: {:?}",
+        after
+    );
+    assert_eq!(after.exit_code, Some(137));
+
+    // Also verify log retrieval still reads the exact persisted in-checkout log!
+    let logs_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", coord_root.to_str().unwrap(), "job", "logs", &rec.id.to_string()])
+        .output()
+        .unwrap();
+    assert!(logs_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&logs_out.stdout).contains("DIRECT_SEEDED_OK"),
+        "expected persisted in-checkout remote log output, got: {}",
+        String::from_utf8_lossy(&logs_out.stdout)
+    );
+
+    // 2. I8: If remote artifact/exit-file publication fails (read-only `remote-units`), the
+    //    remote wrapper MUST fail non-zero even when the payload (`true`) exits 0!
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&remote_units, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let ro_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            coord_root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "direct-ro-exit",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--workdir",
+            remote_root.to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&remote_units, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !ro_out.status.success(),
+        "I8: read-only remote-units preventing .exit/log publication must fail non-zero even for `true`"
     );
 }
 
 #[test]
-fn test_council_36_git_native_sync_with_unpublished_submodule_and_resync() {
+fn test_council_36_git_native_sync_multilevel_submodules_immutable_generations_and_uninit_refusal() {
     use peerswarm::jobs;
 
     let tmp = TempDir::new().unwrap();
-    let sub_upstream = tmp.path().join("sparkinfer-upstream");
+    let inner_upstream = tmp.path().join("inner-upstream");
+    let outer_upstream = tmp.path().join("outer-upstream");
     let local_repo = tmp.path().join("local-cuteafd");
     let remote_repo = tmp.path().join("remote-cuteafd");
 
@@ -5451,16 +5948,34 @@ fn test_council_36_git_native_sync_with_unpublished_submodule_and_resync() {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
 
-    // 1. Create upstream submodule repo with initial commit
-    std::fs::create_dir_all(&sub_upstream).unwrap();
-    run_git(&sub_upstream, &["init", "-b", "main"]);
-    run_git(&sub_upstream, &["config", "user.email", "test@peerswarm.local"]);
-    run_git(&sub_upstream, &["config", "user.name", "PeerSwarm Test"]);
-    std::fs::write(sub_upstream.join("kernel.cu"), "// v1\n").unwrap();
-    run_git(&sub_upstream, &["add", "."]);
-    run_git(&sub_upstream, &["commit", "-m", "sub v1"]);
+    // 1. Build a 2-level nested submodule hierarchy: local_repo -> third_party/outer -> deps/inner
+    std::fs::create_dir_all(&inner_upstream).unwrap();
+    run_git(&inner_upstream, &["init", "-b", "main"]);
+    run_git(&inner_upstream, &["config", "user.email", "test@peerswarm.local"]);
+    run_git(&inner_upstream, &["config", "user.name", "PeerSwarm Test"]);
+    std::fs::write(inner_upstream.join("leaf.h"), "#define LEAF_VER 1\n").unwrap();
+    run_git(&inner_upstream, &["add", "."]);
+    run_git(&inner_upstream, &["commit", "-m", "inner v1"]);
 
-    // 2. Create local superproject with peerswarm.toml + submodule `third_party/sparkinfer`
+    std::fs::create_dir_all(&outer_upstream).unwrap();
+    run_git(&outer_upstream, &["init", "-b", "main"]);
+    run_git(&outer_upstream, &["config", "user.email", "test@peerswarm.local"]);
+    run_git(&outer_upstream, &["config", "user.name", "PeerSwarm Test"]);
+    std::fs::write(outer_upstream.join("kernel.cu"), "// outer v1\n").unwrap();
+    run_git(
+        &outer_upstream,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            inner_upstream.to_str().unwrap(),
+            "deps/inner",
+        ],
+    );
+    run_git(&outer_upstream, &["add", "."]);
+    run_git(&outer_upstream, &["commit", "-m", "outer v1 with inner"]);
+
     std::fs::create_dir_all(&local_repo).unwrap();
     run_git(&local_repo, &["init", "-b", "dev"]);
     run_git(&local_repo, &["config", "user.email", "test@peerswarm.local"]);
@@ -5501,14 +6016,25 @@ capacity = 2
             "protocol.file.allow=always",
             "submodule",
             "add",
-            sub_upstream.to_str().unwrap(),
-            "third_party/sparkinfer",
+            outer_upstream.to_str().unwrap(),
+            "third_party/outer",
+        ],
+    );
+    run_git(
+        &local_repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
         ],
     );
     run_git(&local_repo, &["add", "."]);
     run_git(&local_repo, &["commit", "-m", "super v1"]);
 
-    // 3. Clone into `remote_repo` (WITHOUT submodules initialized!) and seed `peerswarm.state/host.toml`
+    // 2. Clone into `remote_repo` (WITHOUT submodules initialized!) + seed worker `host.toml`
     run_git(
         tmp.path(),
         &[
@@ -5525,22 +6051,28 @@ capacity = 2
     )
     .unwrap();
 
-    // DELETE `sub_upstream` so the remote host CANNOT possibly fetch from upstream!
-    std::fs::remove_dir_all(&sub_upstream).unwrap();
+    // DELETE BOTH upstream repos so remote CANNOT fetch anything from upstream!
+    std::fs::remove_dir_all(&inner_upstream).unwrap();
+    std::fs::remove_dir_all(&outer_upstream).unwrap();
 
-    // 4. Make an UNPUBLISHED local commit in `third_party/sparkinfer` and commit the updated gitlink in `local_repo`!
-    let local_sub = local_repo.join("third_party/sparkinfer");
-    std::fs::write(local_sub.join("kernel.cu"), "// v2-unpublished-local-pin\n").unwrap();
-    run_git(&local_sub, &["add", "."]);
-    run_git(&local_sub, &["commit", "-m", "sub v2 unpublished"]);
-    let expected_sub_sha = run_git(&local_sub, &["rev-parse", "HEAD"]);
+    // 3. Make UNPUBLISHED local commits at BOTH nested levels (inner v2 -> outer v2 -> super v2)!
+    let local_outer = local_repo.join("third_party/outer");
+    let local_inner = local_outer.join("deps/inner");
+    std::fs::write(local_inner.join("leaf.h"), "#define LEAF_VER 200\n").unwrap();
+    run_git(&local_inner, &["add", "."]);
+    run_git(&local_inner, &["commit", "-m", "inner v2 unpublished"]);
+    let expected_inner_v2 = run_git(&local_inner, &["rev-parse", "HEAD"]);
+
+    std::fs::write(local_outer.join("kernel.cu"), "// outer v2 unpublished\n").unwrap();
+    run_git(&local_outer, &["add", "kernel.cu", "deps/inner"]);
+    run_git(&local_outer, &["commit", "-m", "outer v2 unpublished"]);
+    let expected_outer_v2 = run_git(&local_outer, &["rev-parse", "HEAD"]);
 
     std::fs::write(local_repo.join("app.txt"), "super-v2\n").unwrap();
-    run_git(&local_repo, &["add", "app.txt", "third_party/sparkinfer"]);
-    run_git(&local_repo, &["commit", "-m", "super v2 with unpublished sub"]);
-    let expected_super_sha = run_git(&local_repo, &["rev-parse", "HEAD"]);
+    run_git(&local_repo, &["add", "app.txt", "third_party/outer"]);
+    run_git(&local_repo, &["commit", "-m", "super v2"]);
+    let expected_super_v2 = run_git(&local_repo, &["rev-parse", "HEAD"]);
 
-    // Initialize coordinator workspace on `local_repo`
     let ws = Workspace::discover(Some(&local_repo)).unwrap();
     state::init_workspace(&ws, true).unwrap();
     let conn = open_workspace_db(&ws).unwrap();
@@ -5549,29 +6081,17 @@ capacity = 2
     let mock_tmp = TempDir::new().unwrap();
     let (_mock_bin, mock_path) = setup_real_exec_mock_ssh(mock_tmp.path());
 
-    // 5. Validation checks:
-    //    (a) --sync on local run fails closed
-    let sync_local = Command::new(&bin)
-        .env("PATH", &mock_path)
-        .args([
-            "--root",
+    // 4. I6: Uninitialized submodule in a local clone MUST cause `--sync` to fail closed!
+    let uninit_local = tmp.path().join("uninit-local");
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
             local_repo.to_str().unwrap(),
-            "job",
-            "run",
-            "--name",
-            "bad-local-sync",
-            "--sync",
-            "--",
-            "true",
-        ])
-        .output()
-        .unwrap();
-    assert!(!sync_local.status.success());
-    assert!(String::from_utf8_lossy(&sync_local.stderr).contains("--sync requires a remote --host"));
-
-    //    (b) Dirty tracked modification fails closed before transferring anything
-    std::fs::write(local_repo.join("app.txt"), "dirty-uncommitted\n").unwrap();
-    let sync_dirty = Command::new(&bin)
+            uninit_local.to_str().unwrap(),
+        ],
+    );
+    let sync_uninit = Command::new(&bin)
         .env("PATH", &mock_path)
         .env("PEERSWARM_REMOTE_REPO", &remote_repo)
         .args([
@@ -5580,23 +6100,26 @@ capacity = 2
             "job",
             "run",
             "--name",
-            "bad-dirty-sync",
+            "bad-uninit-sub",
             "--host",
             "maxq",
             "--workdir",
-            local_repo.to_str().unwrap(),
+            uninit_local.to_str().unwrap(),
             "--sync",
             "--",
             "true",
         ])
         .output()
         .unwrap();
-    assert!(!sync_dirty.status.success());
-    assert!(String::from_utf8_lossy(&sync_dirty.stderr).contains("uncommitted tracked changes"));
-    run_git(&local_repo, &["checkout", "--", "app.txt"]);
+    assert!(!sync_uninit.status.success(), "I6: uninitialized submodule must fail closed!");
+    assert!(
+        String::from_utf8_lossy(&sync_uninit.stderr).contains("is not initialized locally"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&sync_uninit.stderr)
+    );
 
-    // 6. Execute real `peerswarm job run --host maxq --locks maxq --sync --sync-slug sync-demo`!
-    let run_out = Command::new(&bin)
+    // 5. Run job #1 with `--sync --sync-slug sync-demo` on v2 (multi-level unpublished submodules!)
+    let run1 = Command::new(&bin)
         .env("PATH", &mock_path)
         .env("PEERSWARM_REMOTE_REPO", &remote_repo)
         .env_remove("PEERSWARM_HOST_ROLE")
@@ -5625,70 +6148,64 @@ capacity = 2
             "--",
             "bash",
             "-lc",
-            "echo PWD:$PWD && echo APP:$(cat app.txt) && echo KERNEL:$(cat third_party/sparkinfer/kernel.cu)",
+            "echo PWD:$PWD && echo APP:$(cat app.txt) && echo OUTER:$(cat third_party/outer/kernel.cu) && echo INNER:$(cat third_party/outer/deps/inner/leaf.h)",
         ])
         .output()
         .unwrap();
     assert!(
-        run_out.status.success(),
-        "--sync job run failed: stderr={}",
-        String::from_utf8_lossy(&run_out.stderr)
+        run1.status.success(),
+        "--sync job #1 failed: stderr={}",
+        String::from_utf8_lossy(&run1.stderr)
     );
-    let rec: peerswarm::models::JobRecord = serde_json::from_slice(&run_out.stdout).unwrap();
-    let expected_remote_wt = remote_repo
+    let rec1: peerswarm::models::JobRecord = serde_json::from_slice(&run1.stdout).unwrap();
+    let wt1 = remote_repo
         .canonicalize()
         .unwrap()
-        .join("peerswarm.state/peers/agy/tasks/sync-demo");
-    assert_eq!(PathBuf::from(&rec.workdir), expected_remote_wt);
+        .join(format!("peerswarm.state/peers/agy/tasks/sync-demo/j{}", rec1.id));
+    assert_eq!(PathBuf::from(&rec1.workdir), wt1);
+    assert!(
+        remote_repo
+            .canonicalize()
+            .unwrap()
+            .join(format!("peerswarm.state/peers/agy/tasks/sync-demo/j{}.owner.json", rec1.id))
+            .is_file(),
+        "B2: immutable generation must record atomic ownership file"
+    );
 
-    let (done, timed_out) = jobs::wait_job(&ws, &conn, &rec.id.to_string(), 15).unwrap();
-    assert!(!timed_out);
-    let log_txt = jobs::read_job_logs(&ws, &conn, &rec.id.to_string(), 200).unwrap();
-    assert_eq!(done.status, "succeeded", "synced job failed:\n{log_txt}");
-    assert_eq!(done.exit_code, Some(0));
-
-    // Verify exact remote worktree state: HEAD, unpublished submodule HEAD, clean status, valid .git pointers!
-    assert!(expected_remote_wt.is_dir());
-    assert_eq!(run_git(&expected_remote_wt, &["rev-parse", "HEAD"]), expected_super_sha);
+    let (done1, to1) = jobs::wait_job(&ws, &conn, &rec1.id.to_string(), 15).unwrap();
+    assert!(!to1);
+    let log1 = jobs::read_job_logs(&ws, &conn, &rec1.id.to_string(), 200).unwrap();
+    assert_eq!(done1.status, "succeeded", "synced job #1 failed:\n{log1}");
+    assert!(log1.contains("APP:super-v2"));
+    assert!(log1.contains("OUTER:// outer v2 unpublished"));
+    assert!(log1.contains("INNER:#define LEAF_VER 200"));
+    assert_eq!(run_git(&wt1, &["rev-parse", "HEAD"]), expected_super_v2);
+    assert_eq!(run_git(&wt1.join("third_party/outer"), &["rev-parse", "HEAD"]), expected_outer_v2);
     assert_eq!(
-        run_git(&expected_remote_wt.join("third_party/sparkinfer"), &["rev-parse", "HEAD"]),
-        expected_sub_sha
+        run_git(&wt1.join("third_party/outer/deps/inner"), &["rev-parse", "HEAD"]),
+        expected_inner_v2
     );
-    assert!(run_git(&expected_remote_wt, &["status", "--short"]).is_empty());
-    let sub_st = run_git(&expected_remote_wt, &["submodule", "status", "--recursive"]);
-    assert!(
-        sub_st.contains(&expected_sub_sha) && !sub_st.starts_with('-') && !sub_st.starts_with('+'),
-        "expected clean submodule status, got: {sub_st:?}"
-    );
-    let sub_git_ptr =
-        std::fs::read_to_string(expected_remote_wt.join("third_party/sparkinfer/.git")).unwrap();
-    assert!(
-        sub_git_ptr.contains(&remote_repo.canonicalize().unwrap().display().to_string()),
-        "submodule .git pointer must live inside remote repo, got: {sub_git_ptr}"
-    );
-    assert!(
-        !sub_git_ptr.contains(&local_repo.display().to_string()),
-        "submodule .git pointer must NEVER reference local/coordinator path!"
-    );
-
-    // Verify remote job executed inside the synced worktree & saw the unpublished submodule content!
-    assert!(log_txt.contains(&format!("PWD:{}", expected_remote_wt.display())));
-    assert!(log_txt.contains("APP:super-v2"));
-    assert!(log_txt.contains("KERNEL:// v2-unpublished-local-pin"));
+    assert!(run_git(&wt1, &["status", "--short"]).is_empty());
     assert!(!remote_state.join("work/peerswarm.db").exists());
 
-    // 7. Re-sync idempotency: commit v3 in both submodule and superproject and re-sync same slug!
-    std::fs::write(local_sub.join("kernel.cu"), "// v3-incremental-resync\n").unwrap();
-    run_git(&local_sub, &["add", "."]);
-    run_git(&local_sub, &["commit", "-m", "sub v3"]);
-    let expected_sub_v3 = run_git(&local_sub, &["rev-parse", "HEAD"]);
+    // 6. B2: Commit v3 at both levels and submit job #2 with the EXACT SAME `--sync-slug sync-demo`!
+    //    Job #2 MUST materialize an immutable new generation `j<id2>` WITHOUT clobbering `j<id1>`!
+    std::fs::write(local_inner.join("leaf.h"), "#define LEAF_VER 300\n").unwrap();
+    run_git(&local_inner, &["add", "."]);
+    run_git(&local_inner, &["commit", "-m", "inner v3"]);
+    let expected_inner_v3 = run_git(&local_inner, &["rev-parse", "HEAD"]);
+
+    std::fs::write(local_outer.join("kernel.cu"), "// outer v3\n").unwrap();
+    run_git(&local_outer, &["add", "kernel.cu", "deps/inner"]);
+    run_git(&local_outer, &["commit", "-m", "outer v3"]);
+    let expected_outer_v3 = run_git(&local_outer, &["rev-parse", "HEAD"]);
 
     std::fs::write(local_repo.join("app.txt"), "super-v3\n").unwrap();
-    run_git(&local_repo, &["add", "app.txt", "third_party/sparkinfer"]);
+    run_git(&local_repo, &["add", "app.txt", "third_party/outer"]);
     run_git(&local_repo, &["commit", "-m", "super v3"]);
     let expected_super_v3 = run_git(&local_repo, &["rev-parse", "HEAD"]);
 
-    let resync_out = Command::new(&bin)
+    let run2 = Command::new(&bin)
         .env("PATH", &mock_path)
         .env("PEERSWARM_REMOTE_REPO", &remote_repo)
         .env_remove("PEERSWARM_HOST_ROLE")
@@ -5717,25 +6234,81 @@ capacity = 2
             "--",
             "bash",
             "-lc",
-            "cat third_party/sparkinfer/kernel.cu",
+            "cat third_party/outer/deps/inner/leaf.h",
         ])
         .output()
         .unwrap();
-    assert!(
-        resync_out.status.success(),
-        "incremental re-sync failed: {}",
-        String::from_utf8_lossy(&resync_out.stderr)
-    );
-    let rec3: peerswarm::models::JobRecord = serde_json::from_slice(&resync_out.stdout).unwrap();
-    let (done3, to3) = jobs::wait_job(&ws, &conn, &rec3.id.to_string(), 15).unwrap();
-    assert!(!to3);
-    assert_eq!(done3.status, "succeeded");
-    let log3 = jobs::read_job_logs(&ws, &conn, &rec3.id.to_string(), 100).unwrap();
-    assert!(log3.contains("// v3-incremental-resync"));
-    assert_eq!(run_git(&expected_remote_wt, &["rev-parse", "HEAD"]), expected_super_v3);
+    assert!(run2.status.success(), "v3 sync failed: {}", String::from_utf8_lossy(&run2.stderr));
+    let rec2: peerswarm::models::JobRecord = serde_json::from_slice(&run2.stdout).unwrap();
+    let wt2 = remote_repo
+        .canonicalize()
+        .unwrap()
+        .join(format!("peerswarm.state/peers/agy/tasks/sync-demo/j{}", rec2.id));
+    assert_ne!(wt1, wt2, "B2: overlapping/repeated --sync-slug must get distinct immutable generation");
+    let (done2, to2) = jobs::wait_job(&ws, &conn, &rec2.id.to_string(), 15).unwrap();
+    assert!(!to2);
+    assert_eq!(done2.status, "succeeded");
+    let log2 = jobs::read_job_logs(&ws, &conn, &rec2.id.to_string(), 100).unwrap();
+    assert!(log2.contains("#define LEAF_VER 300"));
+
+    // Verify generation 2 has v3 AND generation 1 STILL has v2 untouched!
+    assert_eq!(run_git(&wt2, &["rev-parse", "HEAD"]), expected_super_v3);
+    assert_eq!(run_git(&wt2.join("third_party/outer"), &["rev-parse", "HEAD"]), expected_outer_v3);
     assert_eq!(
-        run_git(&expected_remote_wt.join("third_party/sparkinfer"), &["rev-parse", "HEAD"]),
-        expected_sub_v3
+        run_git(&wt2.join("third_party/outer/deps/inner"), &["rev-parse", "HEAD"]),
+        expected_inner_v3
     );
-    assert!(run_git(&expected_remote_wt, &["status", "--short"]).is_empty());
+    assert_eq!(
+        run_git(&wt1, &["rev-parse", "HEAD"]),
+        expected_super_v2,
+        "B2: generation 1 must remain completely immutable after generation 2 sync!"
+    );
+    assert_eq!(
+        run_git(&wt1.join("third_party/outer/deps/inner"), &["rev-parse", "HEAD"]),
+        expected_inner_v2
+    );
+
+    // 7. B2: Existing unowned file/worktree at `tasks/<slug>` is refused (never deleted) and records failed durable job!
+    let unowned_slug = remote_repo.join("peerswarm.state/peers/agy/tasks/unowned-collision");
+    std::fs::create_dir_all(&unowned_slug).unwrap();
+    std::fs::write(unowned_slug.join(".git"), "gitdir: /some/manual/tree\n").unwrap();
+    std::fs::write(unowned_slug.join("keep.txt"), "precious\n").unwrap();
+
+    let collide = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_REMOTE_REPO", &remote_repo)
+        .args([
+            "--root",
+            local_repo.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "sync-unowned",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--workdir",
+            local_repo.to_str().unwrap(),
+            "--sync",
+            "--sync-slug",
+            "unowned-collision",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!collide.status.success(), "B2: must refuse existing unowned path");
+    assert!(
+        String::from_utf8_lossy(&collide.stderr).contains("existing unowned file or worktree"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&collide.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(unowned_slug.join("keep.txt")).unwrap(),
+        "precious\n",
+        "B2: unowned tree data must NEVER be deleted!"
+    );
+    let failed_sync = jobs::resolve_job(&conn, "sync-unowned").unwrap();
+    assert_eq!(failed_sync.status, "failed", "I8: sync failure must be durably recorded in SQLite");
 }

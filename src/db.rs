@@ -1,11 +1,11 @@
-use crate::config::Workspace;
+use crate::config::{host_local_role_from_state_dir, HostRole, Workspace};
 use crate::models::{now_iso, EventRecord};
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "6";
+pub const SCHEMA_VERSION: &str = "7";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -332,7 +332,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     terminate_requested INTEGER NOT NULL DEFAULT 0,
     launcher_pid INTEGER,
-    launcher_pid_start_ticks INTEGER
+    launcher_pid_start_ticks INTEGER,
+    remote_units_dir TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
@@ -417,7 +418,35 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
     Ok(())
 }
 
+fn ensure_not_worker_db(path: &Path) -> Result<()> {
+    if let Ok(env_role) = std::env::var("PEERSWARM_HOST_ROLE") {
+        if env_role.trim().eq_ignore_ascii_case("worker") {
+            bail!(
+                "this host is a PeerSwarm worker (PEERSWARM_HOST_ROLE=worker); refusing to open or create {}",
+                path.display()
+            );
+        }
+    }
+    // Check immediate parent and grandparent (e.g. `<state_dir>/work/peerswarm.db` -> `<state_dir>/host.toml`)
+    let mut cur = path.parent();
+    for _ in 0..3 {
+        let Some(dir) = cur else {
+            break;
+        };
+        if let Some((HostRole::Worker, coord)) = host_local_role_from_state_dir(dir)? {
+            bail!(
+                "this host is a PeerSwarm worker; run coordinator commands on {} (refusing to open or create {})",
+                coord.as_deref().unwrap_or("the coordinator host"),
+                path.display()
+            );
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
 pub fn open_db(path: &Path) -> Result<Connection> {
+    ensure_not_worker_db(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed creating DB directory {}", parent.display()))?;
@@ -449,6 +478,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "jobs", "launcher_pid", "INTEGER")?;
     ensure_column(&conn, "jobs", "launcher_pid_start_ticks", "INTEGER")?;
     ensure_column(&conn, "jobs", "pid_start_ticks", "INTEGER")?;
+    ensure_column(&conn, "jobs", "remote_units_dir", "TEXT")?;
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
         params![SCHEMA_VERSION],
@@ -457,6 +487,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 }
 
 pub fn open_workspace_db(ws: &Workspace) -> Result<Connection> {
+    ws.ensure_coordinator("open workspace database")?;
     let conn = open_db(&ws.db_path)?;
     sync_configured_peers(&conn, ws)?;
     Ok(conn)

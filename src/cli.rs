@@ -1153,7 +1153,7 @@ pub enum JobCmd {
         /// Related local work item ID
         #[arg(long)]
         item: Option<i64>,
-        /// Working directory (defaults to CWD locally)
+        /// Working directory (defaults to CWD locally; with --sync, identifies the local source git repository to transfer while remote execution runs at the materialized repo root and untracked local files are not transferred)
         #[arg(long)]
         workdir: Option<PathBuf>,
         /// Optional comma-separated resource locks to wrap via `peerswarm resource exec`
@@ -1171,10 +1171,10 @@ pub enum JobCmd {
         /// Also send high-priority alert mail to master if this job fails
         #[arg(long)]
         notify_master: bool,
-        /// Sync exact local git HEAD + recursive submodules to a detached worktree on --host before running
+        /// Sync exact committed local git HEAD + all recursive submodules (excluding untracked local files) into an immutable per-job detached worktree on --host before running at the materialized repo root
         #[arg(long)]
         sync: bool,
-        /// Optional remote worktree slug under peerswarm.state/peers/<peer>/tasks/<slug> (requires --sync; defaults to sanitized --name)
+        /// Optional remote worktree slug under peerswarm.state/peers/<peer>/tasks/<slug>/j<job_id> (requires --sync; defaults to sanitized --name)
         #[arg(long)]
         sync_slug: Option<String>,
         /// Command and arguments to run in the detached unit

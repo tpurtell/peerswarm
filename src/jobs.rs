@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 const JOB_SELECT_COLS: &str = "id, name, unit_name, host, peer_id, item_id, workdir, locks_json, command,
                 brief_path, log_path, exit_file, status, exit_code, pid, pid_start_ticks, notify_master,
                 started_at, finished_at, last_checked_at, exec_mode, ticket_seq, remote_phase,
-                cancel_requested, terminate_requested, launcher_pid, launcher_pid_start_ticks";
+                cancel_requested, terminate_requested, launcher_pid, launcher_pid_start_ticks,
+                remote_units_dir";
 
 const EXIT_REMOTE_CLAIM_FENCED: i32 = 85;
 static REMOTE_RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -292,7 +293,9 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
     let is_remote_supervised = exec_mode == "remote_supervised";
     let use_local_supervisor = exec_mode != "remote_direct";
 
-    let workdir = if args.sync {
+    // Local pre-registration validation for --sync: verify clean source repo + complete recursive
+    // gitlink manifest BEFORE inserting a durable job row.
+    let sync_plan = if args.sync {
         let sync_slug_raw = args.sync_slug.as_deref().unwrap_or(&slug);
         let sync_slug = sanitize_unit_slug(sync_slug_raw);
         if sync_slug.is_empty() {
@@ -308,20 +311,24 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             .workdir
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ws.repo_root.clone()));
-        sync_git_to_remote(ws, &host, &source_dir, &peer_slug, &sync_slug)?
+        let snapshot = inspect_local_git_tree(&source_dir)?;
+        Some((snapshot, peer_slug, sync_slug))
     } else {
-        args.workdir
-            .clone()
-            .unwrap_or_else(|| {
-                if is_local {
-                    std::env::current_dir().unwrap_or_else(|_| ws.repo_root.clone())
-                } else {
-                    PathBuf::from(".")
-                }
-            })
-            .display()
-            .to_string()
+        None
     };
+
+    let mut workdir = args
+        .workdir
+        .clone()
+        .unwrap_or_else(|| {
+            if is_local {
+                std::env::current_dir().unwrap_or_else(|_| ws.repo_root.clone())
+            } else {
+                PathBuf::from(".")
+            }
+        })
+        .display()
+        .to_string();
 
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
     let proj_slug = sanitize_tmux_name(&ws.config.project.name);
@@ -359,19 +366,8 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
                 phase,
             )
         } else {
-            let (remote_log, remote_exit) = if let Some(rstate) =
-                infer_remote_state_dir_from_workdir(ws, &workdir)
-            {
-                (
-                    format!("{host}:{rstate}/work/data/remote-units/{unit_base}.log"),
-                    format!("{host}:{rstate}/work/data/remote-units/{unit_base}.exit"),
-                )
-            } else {
-                (
-                    format!("{host}:/tmp/{unit_base}.log"),
-                    format!("{host}:/tmp/{unit_base}.exit"),
-                )
-            };
+            let remote_log = format!("{host}:/tmp/{unit_base}.log");
+            let remote_exit = format!("{host}:/tmp/{unit_base}.exit");
             (None, None, None, None, remote_log, remote_exit, None)
         };
 
@@ -386,14 +382,16 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
 
     let (launcher_pid, launcher_ticks) = current_pid_and_ticks();
 
-    // Insert job record with exact exec_mode, paths, launcher identity, and initial phase before launching.
+    // Register durable job row FIRST to allocate the unique monotonic `job_id` before any
+    // remote sync materialization or launch (ensures immutable per-job generations and durable
+    // failure recording if sync/probe/launch fails).
     conn.execute(
         "INSERT INTO jobs
             (name, unit_name, host, peer_id, item_id, workdir, locks_json, command,
              brief_path, log_path, exit_file, status, notify_master, started_at, last_checked_at,
              exec_mode, ticket_seq, remote_phase, cancel_requested, terminate_requested,
-             launcher_pid, launcher_pid_start_ticks)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', ?12, ?13, ?13, ?14, NULL, ?15, 0, 0, ?16, ?17)",
+             launcher_pid, launcher_pid_start_ticks, remote_units_dir)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'running', ?12, ?13, ?13, ?14, NULL, ?15, 0, 0, ?16, ?17, NULL)",
         params![
             slug,
             unit_name,
@@ -415,6 +413,68 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         ],
     )?;
     let job_id = conn.last_insert_rowid();
+
+    // If --sync is enabled, materialize an immutable per-job generation `tasks/<slug>/j<job_id>`
+    // with bounded overall deadline, and record the resolved remote workdir & remote_units_dir.
+    let mut resolved_remote_layout: Option<RemoteLayout> = None;
+    if let Some((snapshot, peer_slug, sync_slug)) = sync_plan {
+        let sync_deadline = Instant::now() + Duration::from_secs(configured_sync_timeout_secs());
+        match sync_git_to_remote(
+            ws,
+            &host,
+            &snapshot,
+            &peer_slug,
+            &sync_slug,
+            job_id,
+            sync_deadline,
+        ) {
+            Ok(sync_res) => {
+                workdir = sync_res.worktree_path.clone();
+                let layout = RemoteLayout {
+                    remote_units_dir: sync_res.remote_units_dir.clone(),
+                    remote_repo_root: Some(sync_res.remote_repo_root.clone()),
+                    remote_state_dir: Some(sync_res.remote_state_dir.clone()),
+                };
+                if use_local_supervisor {
+                    conn.execute(
+                        "UPDATE jobs SET workdir = ?1, remote_units_dir = ?2, last_checked_at = ?3 WHERE id = ?4",
+                        params![workdir, layout.remote_units_dir, now_iso(), job_id],
+                    )?;
+                } else {
+                    let exact_log = format!("{host}:{}/{unit_base}.log", layout.remote_units_dir);
+                    let exact_exit = format!("{host}:{}/{unit_base}.exit", layout.remote_units_dir);
+                    conn.execute(
+                        "UPDATE jobs SET workdir = ?1, log_path = ?2, exit_file = ?3, remote_units_dir = ?4, last_checked_at = ?5 WHERE id = ?6",
+                        params![
+                            workdir,
+                            exact_log,
+                            exact_exit,
+                            layout.remote_units_dir,
+                            now_iso(),
+                            job_id
+                        ],
+                    )?;
+                }
+                resolved_remote_layout = Some(layout);
+            }
+            Err(err) => {
+                mark_launch_failed(conn, job_id, is_remote_supervised);
+                let _ = log_event(
+                    conn,
+                    "job.sync_failed",
+                    args.peer_id.as_deref().unwrap_or("operator"),
+                    &format!("Git --sync failed for job #{job_id} '{slug}' on {host}: {err:#}"),
+                    Some(&serde_json::json!({
+                        "job_id": job_id,
+                        "name": slug,
+                        "host": host,
+                        "error": format!("{err:#}"),
+                    })),
+                );
+                return Err(err);
+            }
+        }
+    }
 
     let ps_exe = resolve_peerswarm_exe();
 
@@ -670,8 +730,38 @@ exit "$STATUS"
             )?;
         }
     } else {
-        // Unlocked remote SSH detached systemd-run --user launch
-        let remote_cmd = build_remote_unit_command(ws, &workdir, &unit_base, &cmd_str, false, 90, None);
+        // Unlocked remote SSH detached systemd-run --user launch:
+        // Probe and persist the exact remote_units_dir + log/exit paths ONCE before dispatch so
+        // launch, log retrieval, and completion always use the exact same persisted paths!
+        let layout = match resolved_remote_layout {
+            Some(l) => l,
+            None => {
+                match probe_remote_layout(ws, &host, &workdir, Instant::now() + Duration::from_secs(12)) {
+                    Ok(l) => {
+                        let exact_log = format!("{host}:{}/{unit_base}.log", l.remote_units_dir);
+                        let exact_exit = format!("{host}:{}/{unit_base}.exit", l.remote_units_dir);
+                        conn.execute(
+                            "UPDATE jobs SET log_path = ?1, exit_file = ?2, remote_units_dir = ?3, last_checked_at = ?4 WHERE id = ?5",
+                            params![exact_log, exact_exit, l.remote_units_dir, now_iso(), job_id],
+                        )?;
+                        l
+                    }
+                    Err(err) => {
+                        mark_launch_failed(conn, job_id, false);
+                        return Err(err);
+                    }
+                }
+            }
+        };
+        let remote_cmd = build_remote_unit_command(
+            &layout,
+            &workdir,
+            &unit_base,
+            &cmd_str,
+            false,
+            90,
+            None,
+        );
         let out = match Command::new("ssh")
             .args([
                 "-n",
@@ -719,10 +809,21 @@ exit "$STATUS"
     get_job(conn, job_id)
 }
 
+#[derive(Debug, Clone)]
+struct RemoteLayout {
+    remote_units_dir: String,
+    remote_repo_root: Option<String>,
+    remote_state_dir: Option<String>,
+}
+
 struct RemoteLeaseEnv<'a> {
     locks_csv: &'a str,
     fence_id: &'a str,
     remote_host: &'a str,
+    claim_dir: &'a str,
+    parent_alloc_slots_json: &'a str,
+    parent_exclusive: bool,
+    parent_release_by_epoch: Option<f64>,
     compat_prefix: Option<&'a str>,
 }
 
@@ -734,27 +835,58 @@ fn state_dir_basename(ws: &Workspace) -> &str {
         .unwrap_or("peerswarm.state")
 }
 
-/// If `workdir` already points inside a remote `<state_dir>` (e.g. from `--sync`),
-/// return the `<remote_repo>/<state_dir>` prefix so `remote_direct` rows record in-checkout paths.
-fn infer_remote_state_dir_from_workdir(ws: &Workspace, workdir: &str) -> Option<String> {
+/// Derive canonical `RemoteLayout` from an already-persisted `remote_units_dir` (e.g. from `--sync`)
+/// without an extra SSH round-trip.
+fn layout_from_persisted_units_dir(ws: &Workspace, remote_units_dir: &str) -> RemoteLayout {
     let state_name = state_dir_basename(ws);
-    let needle = format!("/{state_name}/");
-    if let Some(idx) = workdir.find(&needle) {
-        return Some(format!("{}/{state_name}", &workdir[..idx]));
+    let suffix = format!("/{state_name}/work/data/remote-units");
+    if let Some(repo_prefix) = remote_units_dir.strip_suffix(&suffix) {
+        if !repo_prefix.is_empty() {
+            return RemoteLayout {
+                remote_units_dir: remote_units_dir.to_string(),
+                remote_repo_root: Some(repo_prefix.to_string()),
+                remote_state_dir: Some(format!("{repo_prefix}/{state_name}")),
+            };
+        }
     }
-    let suffix = format!("/{state_name}");
-    if workdir.ends_with(&suffix) {
-        return Some(workdir.to_string());
+    RemoteLayout {
+        remote_units_dir: remote_units_dir.to_string(),
+        remote_repo_root: None,
+        remote_state_dir: None,
     }
-    None
 }
 
-/// Shared shell snippet executed on a remote host to resolve `_ps_rdir`:
-/// - Walks up from `workdir` looking for `<state_dir_name>` (e.g. `peerswarm.state`)
-/// - Otherwise checks `$HOME/Developer/<project_name>/<state_dir_name>` (and `cuteafd` default)
-/// - Sets `_ps_rdir="<found>/work/data/remote-units"` when present, or `""` to fall back to `/tmp`.
-/// Used identically by launcher, fence-claim, and exit-file reader so all three agree on path.
-fn remote_units_dir_shell_preamble(ws: &Workspace, workdir: &str) -> String {
+/// Resolve the persisted claim/artifact directory for reconciliation & exit-file reads.
+/// - Legacy pre-migration rows (`remote_units_dir == None`) conservatively use `"/tmp"` so
+///   staged rollout of `peerswarm.state/` on a remote host NEVER shifts an in-flight job's claim
+///   namespace mid-lifecycle.
+/// - Corrupted/non-absolute `Some(...)` fails closed so reconciliation retains the allocation.
+fn reconcile_remote_units_dir(job: &JobRecord) -> Result<&str> {
+    match job.remote_units_dir.as_deref() {
+        None => Ok("/tmp"),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('/') {
+                bail!(
+                    "job #{} has invalid persisted remote_units_dir {:?}",
+                    job.id,
+                    s
+                );
+            }
+            Ok(trimmed)
+        }
+    }
+}
+
+/// One-shot bounded SSH probe to decide a remote job's canonical `remote_units_dir`, `PEERSWARM_ROOT`,
+/// and `PEERSWARM_STATE_DIR` ONCE before dispatch so the exact resolved path is persisted immutably
+/// in `jobs.remote_units_dir` and reused by launch, cancellation, log retrieval, and reconciliation.
+fn probe_remote_layout(
+    ws: &Workspace,
+    host: &str,
+    workdir: &str,
+    deadline: Instant,
+) -> Result<RemoteLayout> {
     let state_name = state_dir_basename(ws);
     let proj_name = ws.config.project.name.trim();
     let state_q = shell_quote(state_name);
@@ -762,31 +894,94 @@ fn remote_units_dir_shell_preamble(ws: &Workspace, workdir: &str) -> String {
     let proj_check = if !proj_name.is_empty() && proj_name != "cuteafd" {
         let proj_q = shell_quote(proj_name);
         format!(
-            "if [ -z \"$_ps_rdir\" ] && [ -d \"$HOME/Developer/\"{proj_q}\"/\"{st_q} ]; then _ps_rdir=\"$HOME/Developer/\"{proj_q}\"/\"{st_q}\"/work/data/remote-units\"; fi; ",
+            "if [ -z \"$_ps_state\" ] && [ -d \"$HOME/Developer/\"{proj_q}\"/\"{st_q} ]; then _ps_repo=\"$(cd \"$HOME/Developer/\"{proj_q} && pwd -P)\"; _ps_state=\"$_ps_repo/\"{st_q}; fi; ",
             proj_q = proj_q,
             st_q = state_q,
         )
     } else {
         String::new()
     };
-    format!(
-        "_ps_rdir=\"\"; _ps_wd={wd_q}; if [ \"$_ps_wd\" = \".\" ] || [ -z \"$_ps_wd\" ]; then _ps_cur=\"$PWD\"; else _ps_cur=\"$_ps_wd\"; fi; case \"$_ps_cur\" in /*) ;; *) _ps_cur=\"$PWD/$_ps_cur\" ;; esac; while [ -n \"$_ps_cur\" ] && [ \"$_ps_cur\" != \"/\" ]; do if [ -d \"$_ps_cur/\"{st_q} ]; then _ps_rdir=\"$_ps_cur/\"{st_q}\"/work/data/remote-units\"; break; fi; if [ \"$(basename \"$_ps_cur\")\" = {st_q} ] && [ -d \"$_ps_cur\" ]; then _ps_rdir=\"$_ps_cur/work/data/remote-units\"; break; fi; _ps_next=\"$(dirname \"$_ps_cur\")\"; [ \"$_ps_next\" = \"$_ps_cur\" ] && break; _ps_cur=\"$_ps_next\"; done; {proj_check}if [ -z \"$_ps_rdir\" ] && [ -d \"$HOME/Developer/cuteafd/\"{st_q} ]; then _ps_rdir=\"$HOME/Developer/cuteafd/\"{st_q}\"/work/data/remote-units\"; fi; ",
+    let script = format!(
+        "# PEERSWARM_LAYOUT_PROBE\n\
+         _ps_repo=\"\"; _ps_state=\"\"; _ps_wd={wd_q}; \
+         if [ \"$_ps_wd\" = \".\" ] || [ -z \"$_ps_wd\" ]; then _ps_cur=\"$PWD\"; else _ps_cur=\"$_ps_wd\"; fi; \
+         case \"$_ps_cur\" in /*) ;; *) _ps_cur=\"$PWD/$_ps_cur\" ;; esac; \
+         while [ -n \"$_ps_cur\" ] && [ \"$_ps_cur\" != \"/\" ]; do \
+           if [ -d \"$_ps_cur/\"{st_q} ]; then _ps_repo=\"$(cd \"$_ps_cur\" && pwd -P)\"; _ps_state=\"$_ps_repo/\"{st_q}; break; fi; \
+           if [ \"$(basename \"$_ps_cur\")\" = {st_q} ] && [ -d \"$_ps_cur\" ]; then _ps_state=\"$(cd \"$_ps_cur\" && pwd -P)\"; _ps_repo=\"$(dirname \"$_ps_state\")\"; break; fi; \
+           _ps_next=\"$(dirname \"$_ps_cur\")\"; [ \"$_ps_next\" = \"$_ps_cur\" ] && break; _ps_cur=\"$_ps_next\"; \
+         done; \
+         {proj_check}\
+         if [ -z \"$_ps_state\" ] && [ -d \"$HOME/Developer/cuteafd/\"{st_q} ]; then _ps_repo=\"$(cd \"$HOME/Developer/cuteafd\" && pwd -P)\"; _ps_state=\"$_ps_repo/\"{st_q}; fi; \
+         if [ -n \"$_ps_state\" ]; then \
+           printf 'REMOTE_UNITS_DIR=%s/work/data/remote-units\\n' \"$_ps_state\"; \
+           printf 'REMOTE_STATE_DIR=%s\\n' \"$_ps_state\"; \
+           [ -n \"$_ps_repo\" ] && printf 'REMOTE_REPO_ROOT=%s\\n' \"$_ps_repo\"; \
+         else \
+           printf 'REMOTE_UNITS_DIR=/tmp\\n'; \
+         fi",
         wd_q = wd_q,
         st_q = state_q,
         proj_check = proj_check,
-    )
+    );
+    let Some(out) = run_ssh_bounded(host, &script, deadline) else {
+        bail!("remote layout probe on {host} timed out or failed to spawn");
+    };
+    if !out.status.success() {
+        bail!(
+            "remote layout probe on {host} failed (exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut remote_units_dir: Option<String> = None;
+    let mut remote_repo_root: Option<String> = None;
+    let mut remote_state_dir: Option<String> = None;
+    for line in stdout.lines() {
+        if let Some(v) = line.strip_prefix("REMOTE_UNITS_DIR=") {
+            let t = v.trim();
+            if !t.is_empty() {
+                remote_units_dir = Some(t.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("REMOTE_REPO_ROOT=") {
+            let t = v.trim();
+            if !t.is_empty() {
+                remote_repo_root = Some(t.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("REMOTE_STATE_DIR=") {
+            let t = v.trim();
+            if !t.is_empty() {
+                remote_state_dir = Some(t.to_string());
+            }
+        }
+    }
+    let Some(rdir) = remote_units_dir else {
+        bail!("remote layout probe on {host} returned no REMOTE_UNITS_DIR (stdout={stdout:?})");
+    };
+    if !rdir.starts_with('/') {
+        bail!("remote layout probe on {host} returned non-absolute REMOTE_UNITS_DIR={rdir:?}");
+    }
+    Ok(RemoteLayout {
+        remote_units_dir: rdir,
+        remote_repo_root,
+        remote_state_dir,
+    })
 }
 
-/// Build the remote shell command that launches `systemd-run --user` on the target host.
-/// When `peerswarm.state/` exists on the remote host (in `workdir`'s checkout or under
-/// `$HOME/Developer/<project>/peerswarm.state`), stores `.log`, `.exit`, and `.claim` under
-/// `<remote_state_dir>/work/data/remote-units/`; falls back cleanly to `/tmp/` on unseeded hosts.
-/// When `wait_pipe` is true (used for `remote_supervised` fenced jobs), acquires an exclusive
-/// kernel `flock` on `<rdir>/<unit>.claim/launch.lock` and checks `<rdir>/<unit>.claim/fenced`
-/// BEFORE invoking `systemd-run`, and forwards `PEERSWARM_HOST_ROLE=worker`, `PEERSWARM_LOCKS_HELD`,
-/// `PEERSWARM_REMOTE_FENCE_ID`, and `PEERSWARM_REMOTE_HOST` into the remote unit environment.
+/// Build the remote shell command that launches `systemd-run --user` on the target host using
+/// the EXACT persisted `layout.remote_units_dir` (no runtime filesystem guessing!).
+/// When `wait_pipe` is true (used for `remote_supervised` fenced jobs):
+/// - Acquires exclusive kernel `flock` on `<rdir>/<unit>.claim/launch.lock`
+/// - Refuses with exit 85 if `<rdir>/<unit>.claim/fenced` exists
+/// - Atomically writes `<rdir>/<unit>.claim/active_fence` with `<job_id>:<ticket_seq>` while held
+/// - Forwards `PEERSWARM_HOST_ROLE=worker`, `PEERSWARM_LOCKS_HELD`, `PEERSWARM_REMOTE_FENCE_ID`,
+///   `PEERSWARM_REMOTE_HOST`, `PEERSWARM_REMOTE_CLAIM_DIR`, parent slot/exclusivity/deadline metadata,
+///   and canonical `PEERSWARM_ROOT`/`PEERSWARM_STATE_DIR` into the remote unit environment.
+/// The remote wrapper checks BOTH payload status AND log/exit-file publication so silent
+/// artifact-write failures never report exit 0.
 fn build_remote_unit_command(
-    ws: &Workspace,
+    layout: &RemoteLayout,
     workdir: &str,
     unit_base: &str,
     cmd_str: &str,
@@ -794,13 +989,25 @@ fn build_remote_unit_command(
     stop_timeout_secs: u64,
     lease_env: Option<&RemoteLeaseEnv<'_>>,
 ) -> String {
-    let preamble = remote_units_dir_shell_preamble(ws, workdir);
+    let rdir = &layout.remote_units_dir;
+    let remote_log = format!("{rdir}/{unit_base}.log");
+    let remote_exit = format!("{rdir}/{unit_base}.exit");
     let wait_flags = if wait_pipe { "--wait --pipe " } else { "" };
     let body = format!(
-        "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; ST=${{PIPESTATUS[0]}}; printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\"; exit \"$ST\"",
+        "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; ST=${{PIPESTATUS[0]}}; TEE_ST=${{PIPESTATUS[1]}}; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
         cmd = cmd_str,
     );
     let mut extra_setenv = String::from(" --setenv=PEERSWARM_HOST_ROLE=worker");
+    if let Some(ref repo_root) = layout.remote_repo_root {
+        extra_setenv.push(' ');
+        extra_setenv.push_str(&shell_quote(&format!("--setenv=PEERSWARM_ROOT={repo_root}")));
+    }
+    if let Some(ref state_dir) = layout.remote_state_dir {
+        extra_setenv.push(' ');
+        extra_setenv.push_str(&shell_quote(&format!(
+            "--setenv=PEERSWARM_STATE_DIR={state_dir}"
+        )));
+    }
     if let Some(le) = lease_env {
         extra_setenv.push(' ');
         extra_setenv.push_str(&shell_quote(&format!(
@@ -817,6 +1024,27 @@ fn build_remote_unit_command(
             "--setenv=PEERSWARM_REMOTE_HOST={}",
             le.remote_host
         )));
+        extra_setenv.push(' ');
+        extra_setenv.push_str(&shell_quote(&format!(
+            "--setenv=PEERSWARM_REMOTE_CLAIM_DIR={}",
+            le.claim_dir
+        )));
+        extra_setenv.push(' ');
+        extra_setenv.push_str(&shell_quote(&format!(
+            "--setenv=PEERSWARM_PARENT_ALLOC_SLOTS={}",
+            le.parent_alloc_slots_json
+        )));
+        extra_setenv.push(' ');
+        extra_setenv.push_str(&shell_quote(&format!(
+            "--setenv=PEERSWARM_PARENT_EXCLUSIVE={}",
+            if le.parent_exclusive { "1" } else { "0" }
+        )));
+        if let Some(rel) = le.parent_release_by_epoch {
+            extra_setenv.push(' ');
+            extra_setenv.push_str(&shell_quote(&format!(
+                "--setenv=PEERSWARM_PARENT_RELEASE_BY_EPOCH={rel:.3}"
+            )));
+        }
         if let Some(pfx) = le.compat_prefix {
             extra_setenv.push(' ');
             extra_setenv.push_str(&shell_quote(&format!(
@@ -826,37 +1054,45 @@ fn build_remote_unit_command(
         }
     }
     let launch_part = format!(
-        "cd {wd} && systemd-run --user --unit={unit} --collect {wait_flags}--expand-environment=no --property=KillMode=control-group --property=TimeoutStopSec={stop_to}s --setenv=PATH=\"$PATH\" --setenv=HOME=\"$HOME\" --setenv=PEERSWARM_REMOTE_LOG=\"$_ps_rlog\" --setenv=PEERSWARM_REMOTE_EXIT=\"$_ps_rexit\"{extra_setenv} --working-directory=\"$PWD\" -- /usr/bin/env bash -lc {body}",
+        "cd {wd} && systemd-run --user --unit={unit} --collect {wait_flags}--expand-environment=no --property=KillMode=control-group --property=TimeoutStopSec={stop_to}s --setenv=PATH=\"$PATH\" --setenv=HOME=\"$HOME\" {rlog_env} {rexit_env}{extra_setenv} --working-directory=\"$PWD\" -- /usr/bin/env bash -lc {body}",
         wd = shell_quote(workdir),
         unit = shell_quote(unit_base),
         wait_flags = wait_flags,
         stop_to = stop_timeout_secs,
+        rlog_env = shell_quote(&format!("--setenv=PEERSWARM_REMOTE_LOG={remote_log}")),
+        rexit_env = shell_quote(&format!("--setenv=PEERSWARM_REMOTE_EXIT={remote_exit}")),
         extra_setenv = extra_setenv,
         body = shell_quote(&body),
     );
-    let tmp_log = format!("/tmp/{unit_base}.log");
-    let tmp_exit = format!("/tmp/{unit_base}.exit");
-    let tmp_claim = format!("/tmp/{unit_base}.claim");
     if wait_pipe {
+        let claim_dir = format!("{rdir}/{unit_base}.claim");
+        let claim_lock = format!("{claim_dir}/launch.lock");
+        let claim_fenced = format!("{claim_dir}/fenced");
+        let active_fence = format!("{claim_dir}/active_fence");
+        let active_fence_tmp = format!("{claim_dir}/active_fence.tmp");
+        let active_marker_step = if let Some(le) = lease_env {
+            format!(
+                "printf '%s\\n' {fid} > {aftmp} && mv -f {aftmp} {af} || exit {fenced_rc}; trap 'rm -f {af}' EXIT; ",
+                fid = shell_quote(le.fence_id),
+                aftmp = shell_quote(&active_fence_tmp),
+                af = shell_quote(&active_fence),
+                fenced_rc = EXIT_REMOTE_CLAIM_FENCED,
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "{preamble}if [ -n \"$_ps_rdir\" ]; then mkdir -p \"$_ps_rdir\" \"$_ps_rdir/{u}.claim\" || exit {fenced_rc}; _ps_cdir=\"$_ps_rdir/{u}.claim\"; _ps_rlog=\"$_ps_rdir/{u}.log\"; _ps_rexit=\"$_ps_rdir/{u}.exit\"; else mkdir -p /tmp {tc} || exit {fenced_rc}; _ps_cdir={tc}; _ps_rlog={tl}; _ps_rexit={te}; fi; exec 9>\"$_ps_cdir/launch.lock\" || exit {fenced_rc}; flock -x 9 || exit {fenced_rc}; if [ -f \"$_ps_cdir/fenced\" ]; then exit {fenced_rc}; fi; {launch}",
-            preamble = preamble,
-            u = unit_base,
-            tc = shell_quote(&tmp_claim),
-            tl = shell_quote(&tmp_log),
-            te = shell_quote(&tmp_exit),
+            "mkdir -p {rdir_q} {cdir_q} || exit {fenced_rc}; exec 9>{clock_q} || exit {fenced_rc}; flock -x 9 || exit {fenced_rc}; if [ -f {cfenced_q} ]; then exit {fenced_rc}; fi; {active_marker_step}{launch}",
+            rdir_q = shell_quote(rdir),
+            cdir_q = shell_quote(&claim_dir),
+            clock_q = shell_quote(&claim_lock),
+            cfenced_q = shell_quote(&claim_fenced),
             fenced_rc = EXIT_REMOTE_CLAIM_FENCED,
+            active_marker_step = active_marker_step,
             launch = launch_part,
         )
     } else {
-        format!(
-            "{preamble}if [ -n \"$_ps_rdir\" ]; then mkdir -p \"$_ps_rdir\"; _ps_rlog=\"$_ps_rdir/{u}.log\"; _ps_rexit=\"$_ps_rdir/{u}.exit\"; else mkdir -p /tmp; _ps_rlog={tl}; _ps_rexit={te}; fi && {launch}",
-            preamble = preamble,
-            u = unit_base,
-            tl = shell_quote(&tmp_log),
-            te = shell_quote(&tmp_exit),
-            launch = launch_part,
-        )
+        format!("mkdir -p {} && {launch_part}", shell_quote(rdir))
     }
 }
 
@@ -867,23 +1103,32 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
+enum PreCheckTransition {
+    CanceledBeforeDispatch,
+    ReadyToDispatch {
+        ticket_seq: i64,
+        existing_remote_units_dir: Option<String>,
+    },
+}
+
 enum FenceTransition {
     CanceledBeforeDispatch,
     Fenced {
         ticket_seq: i64,
         locks: Vec<String>,
+        alloc_slots: BTreeMap<String, Vec<i64>>,
+        exclusive: bool,
+        release_by_epoch: Option<f64>,
     },
 }
 
-/// Atomically verify DB identity, held ticket ownership/allocations, and serialize cancellation
-/// against remote dispatch. If canceled before dispatch, returns `CanceledBeforeDispatch` without
-/// fencing so `resource exec` releases immediately with ZERO SSH calls. Otherwise atomically sets
-/// `resource_tickets.fenced_job_id = job_id` and `jobs.ticket_seq, remote_phase = 'dispatching'`.
-fn validate_and_fence_remote_dispatch(
+/// Pre-dispatch validation (ZERO SSH): verify held ticket ownership, slot allocations, and
+/// cancellation state BEFORE probing the remote host layout.
+fn precheck_remote_dispatch(
     ws: &Workspace,
     conn: &Connection,
     args: &RemoteExecArgs,
-) -> Result<FenceTransition> {
+) -> Result<PreCheckTransition> {
     let ticket_raw = std::env::var("PEERSWARM_RESOURCE_TICKET")
         .context("_remote-exec requires PEERSWARM_RESOURCE_TICKET from an active `peerswarm resource exec` lease")?;
     let ticket_seq: i64 = ticket_raw
@@ -919,7 +1164,6 @@ fn validate_and_fence_remote_dispatch(
         bail!("refusing _remote-exec for job #{}: no required locks recorded", job.id);
     }
 
-    // Validate live held ticket, ancestor ownership, fencing exclusivity, and slot allocations.
     let ticket_row: Option<(String, i64, i64, i64, Option<i64>)> = conn
         .query_row(
             "SELECT state, pid, pid_start_ticks, exclusive, fenced_job_id
@@ -984,7 +1228,150 @@ fn validate_and_fence_remote_dispatch(
         }
     }
 
-    // Atomic cancel check BEFORE fencing or spawning SSH!
+    let canceled = job.cancel_requested
+        || job.status != "running"
+        || matches!(
+            job.remote_phase.as_deref(),
+            Some("stopping") | Some("terminal")
+        )
+        || REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0;
+    if canceled {
+        let now = now_iso();
+        conn.execute(
+            "UPDATE jobs
+                SET status = CASE WHEN status = 'running' THEN 'stopped' ELSE status END,
+                    remote_phase = 'terminal',
+                    finished_at = COALESCE(finished_at, ?1),
+                    last_checked_at = ?1
+              WHERE id = ?2",
+            params![now, job.id],
+        )?;
+        tx.commit()?;
+        return Ok(PreCheckTransition::CanceledBeforeDispatch);
+    }
+
+    tx.commit()?;
+    Ok(PreCheckTransition::ReadyToDispatch {
+        ticket_seq,
+        existing_remote_units_dir: job.remote_units_dir,
+    })
+}
+
+/// Atomically verify DB identity, held ticket ownership/allocations, serialize cancellation
+/// against remote dispatch, and persist the immutable `remote_units_dir` alongside fencing.
+/// If canceled before dispatch, returns `CanceledBeforeDispatch` without fencing so
+/// `resource exec` releases immediately. Otherwise atomically sets
+/// `resource_tickets.fenced_job_id = job_id` and `jobs.ticket_seq, remote_phase = 'dispatching', remote_units_dir`.
+fn validate_and_fence_remote_dispatch(
+    ws: &Workspace,
+    conn: &Connection,
+    args: &RemoteExecArgs,
+    ticket_seq: i64,
+    remote_units_dir: &str,
+) -> Result<FenceTransition> {
+    let expected_unit = format!("{}.service", args.unit_base);
+    let ancestors: HashSet<(i64, i64)> = ancestor_pids(std::process::id() as i64).into_iter().collect();
+
+    let tx = ImmediateTx::begin(conn)?;
+    let job = get_job(conn, args.job_id)?;
+    if effective_exec_mode(&job) != "remote_supervised" {
+        bail!(
+            "refusing _remote-exec for job #{}: exec_mode is '{}', expected 'remote_supervised'",
+            job.id,
+            effective_exec_mode(&job)
+        );
+    }
+    if job.host != args.host || job.unit_name != expected_unit {
+        bail!(
+            "refusing _remote-exec for job #{}: expected host='{}' unit='{}', got host='{}' unit='{}'",
+            job.id,
+            job.host,
+            job.unit_name,
+            args.host,
+            expected_unit
+        );
+    }
+    let required_locks: Vec<String> = serde_json::from_str(&job.locks_json)
+        .with_context(|| format!("invalid locks_json for job #{}", job.id))?;
+    if required_locks.is_empty() {
+        bail!("refusing _remote-exec for job #{}: no required locks recorded", job.id);
+    }
+
+    // Validate live held ticket, ancestor ownership, fencing exclusivity, and slot allocations.
+    let ticket_row: Option<(String, i64, i64, i64, Option<i64>, Option<f64>)> = conn
+        .query_row(
+            "SELECT state, pid, pid_start_ticks, exclusive, fenced_job_id, release_by_epoch
+               FROM resource_tickets
+              WHERE seq = ?1",
+            params![ticket_seq],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((t_state, t_pid, t_ticks, t_excl_i, t_fenced, t_release_by)) = ticket_row else {
+        bail!("refusing _remote-exec: resource ticket #{ticket_seq} not found");
+    };
+    if t_state != "held" {
+        bail!(
+            "refusing _remote-exec: resource ticket #{ticket_seq} is in state '{t_state}', expected 'held'"
+        );
+    }
+    if !ancestors.contains(&(t_pid, t_ticks)) {
+        bail!(
+            "refusing _remote-exec: ticket #{ticket_seq} belongs to PID {t_pid} which is not a live ancestor of this process"
+        );
+    }
+    if let Some(other_job) = t_fenced {
+        if other_job != job.id {
+            bail!(
+                "refusing _remote-exec: ticket #{ticket_seq} is already fenced to job #{other_job}"
+            );
+        }
+    }
+    let t_exclusive = t_excl_i != 0;
+    if args.exclusive && !t_exclusive {
+        bail!(
+            "refusing _remote-exec: job #{} requires exclusive hold but ticket #{ticket_seq} is non-exclusive",
+            job.id
+        );
+    }
+
+    let mut alloc_slots: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT resource, slot_index FROM resource_allocations WHERE ticket_seq = ?1 ORDER BY resource, slot_index",
+        )?;
+        let rows = stmt.query_map(params![ticket_seq], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (res, slot) = row?;
+            alloc_slots.entry(res).or_default().push(slot);
+        }
+    }
+    for req in &required_locks {
+        let held_cnt = alloc_slots.get(req).map(Vec::len).unwrap_or(0);
+        let needed = if args.exclusive {
+            ws.resource_capacity(req)
+        } else {
+            1
+        };
+        if held_cnt < needed {
+            bail!(
+                "refusing _remote-exec: ticket #{ticket_seq} holds {held_cnt} slot(s) on '{req}', requires {needed}"
+            );
+        }
+    }
+
+    // Atomic cancel check BEFORE fencing or spawning remote unit!
     let canceled = job.cancel_requested
         || job.status != "running"
         || matches!(
@@ -1007,7 +1394,7 @@ fn validate_and_fence_remote_dispatch(
         return Ok(FenceTransition::CanceledBeforeDispatch);
     }
 
-    // Atomically fence the held ticket and record dispatch intent BEFORE spawning SSH.
+    // Atomically fence the held ticket and persist the immutable remote_units_dir BEFORE spawning SSH.
     let now = now_iso();
     conn.execute(
         "UPDATE resource_tickets SET fenced_job_id = ?1 WHERE seq = ?2 AND state = 'held'",
@@ -1017,14 +1404,18 @@ fn validate_and_fence_remote_dispatch(
         "UPDATE jobs
             SET ticket_seq = ?1,
                 remote_phase = 'dispatching',
-                last_checked_at = ?2
-          WHERE id = ?3",
-        params![ticket_seq, now, job.id],
+                remote_units_dir = COALESCE(remote_units_dir, ?2),
+                last_checked_at = ?3
+          WHERE id = ?4",
+        params![ticket_seq, remote_units_dir, now, job.id],
     )?;
     tx.commit()?;
     Ok(FenceTransition::Fenced {
         ticket_seq,
         locks: required_locks,
+        alloc_slots,
+        exclusive: t_exclusive,
+        release_by_epoch: t_release_by,
     })
 }
 
@@ -1146,16 +1537,78 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     install_remote_signal_handlers();
 
     let conn = db::open_workspace_db(ws)?;
-    let (ticket_seq, fenced_locks) = match validate_and_fence_remote_dispatch(ws, &conn, &args)? {
-        FenceTransition::CanceledBeforeDispatch => {
-            eprintln!(
-                "[peerswarm-remote] job #{} canceled before remote dispatch; exiting with zero SSH calls",
-                args.job_id
-            );
-            return Ok(143);
+    let (pre_ticket_seq, existing_remote_units_dir) =
+        match precheck_remote_dispatch(ws, &conn, &args)? {
+            PreCheckTransition::CanceledBeforeDispatch => {
+                eprintln!(
+                    "[peerswarm-remote] job #{} canceled before remote dispatch; exiting with zero SSH calls",
+                    args.job_id
+                );
+                return Ok(143);
+            }
+            PreCheckTransition::ReadyToDispatch {
+                ticket_seq,
+                existing_remote_units_dir,
+            } => (ticket_seq, existing_remote_units_dir),
+        };
+
+    // Resolve the remote units directory ONCE before fencing/launching so the exact path is
+    // durably persisted in `jobs.remote_units_dir` and never re-guessed during recovery!
+    let layout = match existing_remote_units_dir {
+        Some(ref persisted) if !persisted.trim().is_empty() && persisted.starts_with('/') => {
+            layout_from_persisted_units_dir(ws, persisted.trim())
         }
-        FenceTransition::Fenced { ticket_seq, locks } => (ticket_seq, locks),
+        Some(ref bad) => {
+            let _ = finalize_fenced_remote_job_atomic(ws, &conn, args.job_id, None, "failed", 1);
+            bail!("job #{} has invalid persisted remote_units_dir {:?}", args.job_id, bad);
+        }
+        None => {
+            match probe_remote_layout(
+                ws,
+                &args.host,
+                &args.workdir,
+                Instant::now() + Duration::from_secs(12),
+            ) {
+                Ok(l) => l,
+                Err(err) => {
+                    // Zero remote unit started -> mark failed without fencing so ticket releases cleanly!
+                    let _ = finalize_fenced_remote_job_atomic(
+                        ws,
+                        &conn,
+                        args.job_id,
+                        None,
+                        "failed",
+                        1,
+                    );
+                    return Err(err);
+                }
+            }
+        }
     };
+
+    let (ticket_seq, fenced_locks, alloc_slots, parent_exclusive, parent_release_by) =
+        match validate_and_fence_remote_dispatch(
+            ws,
+            &conn,
+            &args,
+            pre_ticket_seq,
+            &layout.remote_units_dir,
+        )? {
+            FenceTransition::CanceledBeforeDispatch => {
+                eprintln!(
+                    "[peerswarm-remote] job #{} canceled before remote dispatch; exiting cleanly",
+                    args.job_id
+                );
+                return Ok(143);
+            }
+            FenceTransition::Fenced {
+                ticket_seq,
+                locks,
+                alloc_slots,
+                exclusive,
+                release_by_epoch,
+            } => (ticket_seq, locks, alloc_slots, exclusive, release_by_epoch),
+        };
 
     let unit_name = format!("{}.service", args.unit_base);
     let cmd_str = args
@@ -1170,14 +1623,20 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     let remote_stop_timeout = args.stop_grace_secs.saturating_sub(10).clamp(5, 60);
     let locks_csv = fenced_locks.join(",");
     let fence_id = format!("{}:{}", args.job_id, ticket_seq);
+    let claim_dir = format!("{}/{}.claim", layout.remote_units_dir, args.unit_base);
+    let parent_alloc_slots_json = serde_json::to_string(&alloc_slots)?;
     let lease_env = RemoteLeaseEnv {
         locks_csv: &locks_csv,
         fence_id: &fence_id,
         remote_host: &args.host,
+        claim_dir: &claim_dir,
+        parent_alloc_slots_json: &parent_alloc_slots_json,
+        parent_exclusive,
+        parent_release_by_epoch: parent_release_by,
         compat_prefix: ws.config.resources.compat_env_prefix.as_deref(),
     };
     let remote_cmd = build_remote_unit_command(
-        ws,
+        &layout,
         &args.workdir,
         &args.unit_base,
         &cmd_str,
@@ -1242,7 +1701,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                 args.job_id,
                 ticket_seq,
                 &args.host,
-                &args.workdir,
+                &layout.remote_units_dir,
                 &args.unit_base,
                 &unit_name,
                 Some((&mut child, ssh_pgid)),
@@ -1273,7 +1732,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                     args.job_id,
                     ticket_seq,
                     &args.host,
-                    &args.workdir,
+                    &layout.remote_units_dir,
                     &args.unit_base,
                     &unit_name,
                     None,
@@ -1302,7 +1761,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                         args.job_id,
                         ticket_seq,
                         &args.host,
-                        &args.workdir,
+                        &layout.remote_units_dir,
                         &args.unit_base,
                         &unit_name,
                         None,
@@ -1331,7 +1790,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                         args.job_id,
                         ticket_seq,
                         &args.host,
-                        &args.workdir,
+                        &layout.remote_units_dir,
                         &args.unit_base,
                         &unit_name,
                         None,
@@ -1346,7 +1805,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                         args.job_id,
                         ticket_seq,
                         &args.host,
-                        &args.workdir,
+                        &layout.remote_units_dir,
                         &args.unit_base,
                         &unit_name,
                         Some(code),
@@ -1378,7 +1837,7 @@ fn handle_remote_signal_stop(
     job_id: i64,
     ticket_seq: i64,
     host: &str,
-    workdir: &str,
+    remote_units_dir: &str,
     unit_base: &str,
     unit_name: &str,
     in_flight_ssh: Option<(&mut Child, i32)>,
@@ -1398,7 +1857,13 @@ fn handle_remote_signal_stop(
         terminate_child_pgid(child, pgid, Duration::from_secs(3));
     }
 
-    match stop_and_verify_remote_unit_fenced(ws, host, workdir, unit_base, unit_name, stop_grace) {
+    match stop_and_verify_remote_unit_fenced(
+        host,
+        remote_units_dir,
+        unit_base,
+        unit_name,
+        stop_grace,
+    ) {
         RemoteUnitCheck::ConfirmedEnded { active_state } => {
             eprintln!(
                 "[peerswarm-remote] fenced claim & confirmed remote unit {unit_name} on {host} ended ({active_state}); atomically finalizing and unfencing ticket #{ticket_seq}"
@@ -1438,7 +1903,7 @@ fn resolve_remote_after_ssh_exit(
     job_id: i64,
     ticket_seq: i64,
     host: &str,
-    workdir: &str,
+    remote_units_dir: &str,
     unit_base: &str,
     unit_name: &str,
     observed_ssh_code: Option<i32>,
@@ -1448,7 +1913,7 @@ fn resolve_remote_after_ssh_exit(
     // For transport disconnect (`observed_ssh_code == None`), fence the remote claim first so a
     // still-alive remote sshd launcher cannot be misread as `not-found`.
     let initial = if observed_ssh_code.is_none() {
-        match claim_remote_fence(ws, host, workdir, unit_base, check_deadline) {
+        match claim_remote_fence(host, remote_units_dir, unit_base, check_deadline) {
             RemoteFenceCheck::FencedQuiescent => {
                 query_remote_unit_authoritative(host, unit_name, check_deadline)
             }
@@ -1466,9 +1931,8 @@ fn resolve_remote_after_ssh_exit(
             let final_code = match observed_ssh_code {
                 Some(c) => c,
                 None => read_remote_exit_code_for_unit(
-                    ws,
                     host,
-                    workdir,
+                    remote_units_dir,
                     unit_base,
                     Instant::now() + Duration::from_secs(8),
                 )
@@ -1502,11 +1966,10 @@ fn resolve_remote_after_ssh_exit(
         RemoteUnitCheck::StillActive { .. } => {
             // Remote unit or launcher is still running despite SSH exiting! Keep holding & polling.
             let (check, exit_opt) = wait_remote_unit_until_ended(
-                ws,
                 conn,
                 job_id,
                 host,
-                workdir,
+                remote_units_dir,
                 unit_base,
                 unit_name,
                 stop_grace,
@@ -1566,11 +2029,10 @@ fn resolve_remote_after_ssh_exit(
             if observed_ssh_code.is_none() {
                 // Initial disconnect probe failed -> retry boundedly in case of brief transient blip
                 let (check, exit_opt) = wait_remote_unit_until_ended(
-                    ws,
                     conn,
                     job_id,
                     host,
-                    workdir,
+                    remote_units_dir,
                     unit_base,
                     unit_name,
                     stop_grace,
@@ -1784,28 +2246,16 @@ fn read_remote_exit_code(host: &str, remote_exit: &str, deadline: Instant) -> Op
     String::from_utf8_lossy(&out.stdout).trim().parse::<i32>().ok()
 }
 
-/// Read remote exit file for a unit, preferring `<remote_state_dir>/work/data/remote-units/<unit>.exit`
-/// and falling back to `/tmp/<unit>.exit` when the remote host is unseeded.
+/// Read remote exit file for a unit from its EXACT persisted `remote_units_dir`
+/// (or `/tmp` for legacy rows where `remote_units_dir IS NULL`). Never re-guesses from filesystem!
 fn read_remote_exit_code_for_unit(
-    ws: &Workspace,
     host: &str,
-    workdir: &str,
+    remote_units_dir: &str,
     unit_base: &str,
     deadline: Instant,
 ) -> Option<i32> {
-    let preamble = remote_units_dir_shell_preamble(ws, workdir);
-    let tmp_exit = format!("/tmp/{unit_base}.exit");
-    let cmd = format!(
-        "cat \"$({preamble}if [ -n \"$_ps_rdir\" ] && [ -f \"$_ps_rdir/{u}.exit\" ]; then printf '%s' \"$_ps_rdir/{u}.exit\"; else printf '%s' {te}; fi)\"",
-        preamble = preamble,
-        u = unit_base,
-        te = shell_quote(&tmp_exit),
-    );
-    let out = run_ssh_bounded(host, &cmd, deadline)?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout).trim().parse::<i32>().ok()
+    let remote_exit = format!("{remote_units_dir}/{unit_base}.exit");
+    read_remote_exit_code(host, &remote_exit, deadline)
 }
 
 fn configured_remote_stop_grace_secs() -> u64 {
@@ -1816,25 +2266,35 @@ fn configured_remote_stop_grace_secs() -> u64 {
         .unwrap_or(70)
 }
 
-/// Atomically evaluate & fence the remote launch claim via non-blocking kernel `flock`:
+fn configured_sync_timeout_secs() -> u64 {
+    std::env::var("PEERSWARM_SYNC_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(300)
+}
+
+/// Atomically evaluate & fence the remote launch claim via non-blocking kernel `flock`
+/// against the job's EXACT persisted `remote_units_dir` (never shifting namespaces mid-lifecycle):
 /// - `FencedQuiescent`: no remote launcher holds the claim lock, and `<rdir>/<unit>.claim/fenced`
 ///   was durably created under the exclusive lock so no delayed launch can ever start `systemd-run`.
 /// - `LauncherAlive`: a remote SSH launcher currently holds `<rdir>/<unit>.claim/launch.lock`.
 /// - `Unknown`: SSH/flock failed or timed out; caller MUST keep the coordinator lease fenced.
 fn claim_remote_fence(
-    ws: &Workspace,
     host: &str,
-    workdir: &str,
+    remote_units_dir: &str,
     unit_base: &str,
     deadline: Instant,
 ) -> RemoteFenceCheck {
-    let preamble = remote_units_dir_shell_preamble(ws, workdir);
-    let tmp_claim = format!("/tmp/{unit_base}.claim");
+    let claim_dir = format!("{remote_units_dir}/{unit_base}.claim");
+    let claim_lock = format!("{claim_dir}/launch.lock");
+    let claim_fenced = format!("{claim_dir}/fenced");
     let cmd = format!(
-        "{preamble}if [ -n \"$_ps_rdir\" ]; then mkdir -p \"$_ps_rdir\" \"$_ps_rdir/{u}.claim\" && _ps_cdir=\"$_ps_rdir/{u}.claim\"; else mkdir -p /tmp {tc} && _ps_cdir={tc}; fi && exec 9>\"$_ps_cdir/launch.lock\" && if flock -n 9; then : > \"$_ps_cdir/fenced\" && echo FENCED_QUIESCENT; else echo LAUNCHER_ALIVE; fi",
-        preamble = preamble,
-        u = unit_base,
-        tc = shell_quote(&tmp_claim),
+        "mkdir -p {rdir} {cdir} && exec 9>{clock} && if flock -n 9; then : > {cfenced} && echo FENCED_QUIESCENT; else echo LAUNCHER_ALIVE; fi",
+        rdir = shell_quote(remote_units_dir),
+        cdir = shell_quote(&claim_dir),
+        clock = shell_quote(&claim_lock),
+        cfenced = shell_quote(&claim_fenced),
     );
     let Some(out) = run_ssh_bounded(host, &cmd, deadline) else {
         return RemoteFenceCheck::Unknown {
@@ -1918,9 +2378,8 @@ pub fn stop_and_verify_remote_unit(
 /// and require BOTH `FencedQuiescent` AND authoritative `ConfirmedEnded` before returning
 /// `ConfirmedEnded`. Eliminates any mid-handshake launch-vs-stop race without sleep heuristics.
 fn stop_and_verify_remote_unit_fenced(
-    ws: &Workspace,
     host: &str,
-    workdir: &str,
+    remote_units_dir: &str,
     unit_base: &str,
     unit_name: &str,
     timeout: Duration,
@@ -1944,7 +2403,7 @@ fn stop_and_verify_remote_unit_fenced(
     let mut consecutive_unknown = 0usize;
 
     while Instant::now() < deadline {
-        match claim_remote_fence(ws, host, workdir, unit_base, deadline) {
+        match claim_remote_fence(host, remote_units_dir, unit_base, deadline) {
             RemoteFenceCheck::FencedQuiescent => {
                 let check = query_remote_unit_authoritative(host, unit_name, deadline);
                 match &check {
@@ -1996,11 +2455,10 @@ fn stop_and_verify_remote_unit_fenced(
 /// (caller MUST keep ticket fenced!).
 #[allow(clippy::too_many_arguments)]
 fn wait_remote_unit_until_ended(
-    ws: &Workspace,
     conn: &Connection,
     job_id: i64,
     host: &str,
-    workdir: &str,
+    remote_units_dir: &str,
     unit_base: &str,
     unit_name: &str,
     stop_grace: Duration,
@@ -2011,20 +2469,24 @@ fn wait_remote_unit_until_ended(
         let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
             persist_terminate_intent(conn, job_id);
-            let check =
-                stop_and_verify_remote_unit_fenced(ws, host, workdir, unit_base, unit_name, stop_grace);
+            let check = stop_and_verify_remote_unit_fenced(
+                host,
+                remote_units_dir,
+                unit_base,
+                unit_name,
+                stop_grace,
+            );
             return (check, None);
         }
 
         let probe_deadline = Instant::now() + Duration::from_secs(10);
-        match claim_remote_fence(ws, host, workdir, unit_base, probe_deadline) {
+        match claim_remote_fence(host, remote_units_dir, unit_base, probe_deadline) {
             RemoteFenceCheck::FencedQuiescent => {
                 match query_remote_unit_authoritative(host, unit_name, probe_deadline) {
                     RemoteUnitCheck::ConfirmedEnded { active_state } => {
                         let code = read_remote_exit_code_for_unit(
-                            ws,
                             host,
-                            workdir,
+                            remote_units_dir,
                             unit_base,
                             Instant::now() + Duration::from_secs(8),
                         );
@@ -2057,7 +2519,11 @@ fn wait_remote_unit_until_ended(
             if sig != 0 {
                 persist_terminate_intent(conn, job_id);
                 let check = stop_and_verify_remote_unit_fenced(
-                    ws, host, workdir, unit_base, unit_name, stop_grace,
+                    host,
+                    remote_units_dir,
+                    unit_base,
+                    unit_name,
+                    stop_grace,
                 );
                 return (check, None);
             }
@@ -2324,18 +2790,23 @@ fn reconcile_fenced_remote_job(
         .unwrap_or(false);
     let needs_stop = job.cancel_requested || job.terminate_requested || max_run_overran;
 
+    let Ok(remote_units_dir) = reconcile_remote_units_dir(job) else {
+        // Unknown or corrupted persisted claim identity -> retain allocation safely!
+        mark_remote_reconciling(conn, job.id, job.ticket_seq);
+        return Ok(ReconcileOutcome::PendingHostUnreachable);
+    };
+
     let check = if needs_stop {
         stop_and_verify_remote_unit_fenced(
-            ws,
             &job.host,
-            &job.workdir,
+            remote_units_dir,
             unit_base,
             &job.unit_name,
             remaining,
         )
     } else {
         // Deterministically fence the remote launch claim BEFORE trusting any `not-found` response!
-        match claim_remote_fence(ws, &job.host, &job.workdir, unit_base, deadline) {
+        match claim_remote_fence(&job.host, remote_units_dir, unit_base, deadline) {
             RemoteFenceCheck::FencedQuiescent => {
                 query_remote_unit_authoritative(&job.host, &job.unit_name, deadline)
             }
@@ -2351,7 +2822,7 @@ fn reconcile_fenced_remote_job(
             // Strict overall deadline: never extend past `deadline`!
             let exit_dl = deadline.min(Instant::now() + Duration::from_secs(5));
             let remote_code =
-                read_remote_exit_code_for_unit(ws, &job.host, &job.workdir, unit_base, exit_dl);
+                read_remote_exit_code_for_unit(&job.host, remote_units_dir, unit_base, exit_dl);
             let (status, exit_code): (&str, i64) = if job.cancel_requested {
                 ("stopped", remote_code.unwrap_or(143) as i64)
             } else if max_run_overran {
@@ -2720,9 +3191,10 @@ pub fn refresh_single_job(
                 RemoteUnitCheck::ConfirmedEnded { active_state } => {
                     let remote_exit = job.exit_file.split_once(':').map(|(_, p)| p).unwrap_or("");
                     let exit_dl = dl.min(Instant::now() + Duration::from_secs(5));
+                    // Never treat missing/unreadable remote exit evidence as exit=0 success!
                     let code = read_remote_exit_code(&job.host, remote_exit, exit_dl)
                         .map(|c| c as i64)
-                        .unwrap_or(if active_state == "failed" { 1 } else { 0 });
+                        .unwrap_or(if active_state == "failed" { 1 } else { 137 });
                     let _ = mark_job_finished(ws, conn, job.id, code);
                     Ok(true)
                 }
@@ -3369,6 +3841,7 @@ fn map_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         terminate_requested: r.get::<_, Option<i64>>(24)?.unwrap_or(0) != 0,
         launcher_pid: r.get(25)?,
         launcher_pid_start_ticks: r.get(26)?,
+        remote_units_dir: r.get(27)?,
     })
 }
 
@@ -3400,11 +3873,21 @@ struct LocalGitSnapshot {
 #[derive(Debug, Clone)]
 struct RemoteSyncProbe {
     resolved_repo: String,
+    resolved_state_dir: String,
     resolved_worktree: String,
+    remote_units_dir: String,
     have_super: bool,
     super_bases: Vec<String>,
     have_subs: Vec<bool>,
     sub_bases: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteSyncResult {
+    worktree_path: String,
+    remote_repo_root: String,
+    remote_state_dir: String,
+    remote_units_dir: String,
 }
 
 struct TempFileGuard(PathBuf);
@@ -3437,6 +3920,175 @@ fn run_git_capture(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// Bounded SSH helper that streams `stdin_file` over `ssh -T` while enforcing an overall
+/// wall-clock `deadline` via process-group SIGTERM -> SIGKILL.
+fn run_ssh_stdin_bounded(
+    host: &str,
+    remote_cmd: &str,
+    stdin_file: std::fs::File,
+    deadline: Instant,
+) -> Option<std::process::Output> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let remaining_secs = deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs()
+        .clamp(1, 10);
+    let connect_timeout = format!("ConnectTimeout={remaining_secs}");
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        &connect_timeout,
+        host,
+        remote_cmd,
+    ])
+    .stdin(Stdio::from(stdin_file))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ok()?;
+    let pgid = child.id() as i32;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+        if Instant::now() >= deadline {
+            signal_process_group(pgid, libc::SIGTERM);
+            thread::sleep(Duration::from_millis(100));
+            signal_process_group(pgid, libc::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Recursively derive the COMPLETE gitlink manifest from committed git trees (`git ls-tree -r`
+/// mode `160000` entries), descending into each submodule's exact committed tree SHA.
+/// Fails closed if ANY required recursive submodule is uninitialized locally, dirty, missing its
+/// exact commit object, or checked out at a different HEAD.
+fn collect_recursive_gitlinks(
+    repo_dir: &Path,
+    tree_sha: &str,
+    prefix: &str,
+    out: &mut Vec<LocalSubmoduleSpec>,
+) -> Result<()> {
+    let listing = run_git_capture(repo_dir, &["ls-tree", "-r", "--full-tree", tree_sha])?;
+    for raw_line in listing.lines() {
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let Some((meta, rel_in_repo)) = raw_line.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split_whitespace();
+        let mode = parts.next().unwrap_or("");
+        let obj_type = parts.next().unwrap_or("");
+        let gitlink_sha = parts.next().unwrap_or("");
+        if mode != "160000" || obj_type != "commit" {
+            continue;
+        }
+        if !is_valid_git_sha(gitlink_sha) {
+            bail!(
+                "refusing --sync: invalid gitlink SHA '{gitlink_sha}' for '{rel_in_repo}' in {}",
+                repo_dir.display()
+            );
+        }
+        let full_rel_path = if prefix.is_empty() {
+            rel_in_repo.to_string()
+        } else {
+            format!("{prefix}/{rel_in_repo}")
+        };
+        let sub_abs = repo_dir.join(rel_in_repo);
+        if !sub_abs.join(".git").exists() {
+            bail!(
+                "refusing --sync: required submodule '{}' (commit {}) is not initialized locally; run `git submodule update --init --recursive` first",
+                full_rel_path,
+                gitlink_sha
+            );
+        }
+        if Command::new("git")
+            .arg("-C")
+            .arg(&sub_abs)
+            .args(["rev-parse", "--git-dir"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| !s.success())
+            .unwrap_or(true)
+        {
+            bail!(
+                "refusing --sync: required submodule '{}' (commit {}) does not have a valid local git directory",
+                full_rel_path,
+                gitlink_sha
+            );
+        }
+        let sub_dirty = run_git_capture(
+            &sub_abs,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+                "--ignore-submodules=none",
+            ],
+        )?;
+        if !sub_dirty.trim().is_empty() {
+            bail!(
+                "refusing --sync: submodule '{}' has uncommitted tracked changes (commit or stash first):\n{}",
+                full_rel_path,
+                sub_dirty.trim()
+            );
+        }
+        let has_obj = Command::new("git")
+            .arg("-C")
+            .arg(&sub_abs)
+            .args(["cat-file", "-e", &format!("{gitlink_sha}^{{commit}}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_obj {
+            bail!(
+                "refusing --sync: submodule '{}' is missing required commit object {}",
+                full_rel_path,
+                gitlink_sha
+            );
+        }
+        let actual_sub_sha = run_git_capture(&sub_abs, &["rev-parse", "--verify", "HEAD"])?
+            .trim()
+            .to_string();
+        if actual_sub_sha != gitlink_sha {
+            bail!(
+                "refusing --sync: submodule '{}' HEAD {} differs from committed gitlink {}",
+                full_rel_path,
+                actual_sub_sha,
+                gitlink_sha
+            );
+        }
+
+        out.push(LocalSubmoduleSpec {
+            rel_path: full_rel_path.clone(),
+            sha: gitlink_sha.to_string(),
+        });
+        // Descend recursively into this submodule's exact committed tree SHA
+        collect_recursive_gitlinks(&sub_abs, gitlink_sha, &full_rel_path, out)?;
+    }
+    Ok(())
+}
+
 fn inspect_local_git_tree(source_dir: &Path) -> Result<LocalGitSnapshot> {
     if !source_dir.is_dir() {
         bail!(
@@ -3450,7 +4102,12 @@ fn inspect_local_git_tree(source_dir: &Path) -> Result<LocalGitSnapshot> {
 
     let dirty = run_git_capture(
         &top_dir,
-        &["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"],
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+        ],
     )?;
     if !dirty.trim().is_empty() {
         bail!(
@@ -3471,69 +4128,8 @@ fn inspect_local_git_tree(source_dir: &Path) -> Result<LocalGitSnapshot> {
         );
     }
 
-    let sub_status = run_git_capture(&top_dir, &["submodule", "status", "--recursive"])?;
     let mut submodules = Vec::new();
-    for raw_line in sub_status.lines() {
-        if raw_line.trim().is_empty() {
-            continue;
-        }
-        let prefix = raw_line.chars().next().unwrap_or(' ');
-        if prefix == '-' {
-            // Uninitialized submodule: skip cleanly
-            continue;
-        }
-        if prefix == 'U' {
-            bail!("refusing --sync: submodule has unresolved merge conflict: {raw_line}");
-        }
-        if prefix == '+' {
-            bail!(
-                "refusing --sync: submodule HEAD differs from committed gitlink (commit submodule pointer first): {raw_line}"
-            );
-        }
-        let rest_after_prefix = raw_line[prefix.len_utf8()..].trim();
-        let Some((sha_part, path_and_desc)) = rest_after_prefix.split_once(' ') else {
-            bail!("refusing --sync: could not parse submodule status line: {raw_line:?}");
-        };
-        let sha = sha_part.trim().to_string();
-        if !is_valid_git_sha(&sha) {
-            bail!("refusing --sync: invalid submodule SHA '{sha}' in line: {raw_line:?}");
-        }
-        let path_trimmed = path_and_desc.trim();
-        let rel_path = if path_trimmed.ends_with(')') {
-            path_trimmed
-                .rsplit_once(" (")
-                .map(|(p, _)| p.trim())
-                .unwrap_or(path_trimmed)
-        } else {
-            path_trimmed
-        }
-        .to_string();
-        if rel_path.is_empty() {
-            bail!("refusing --sync: empty submodule path in line: {raw_line:?}");
-        }
-
-        let sub_abs = top_dir.join(&rel_path);
-        let sub_dirty = run_git_capture(&sub_abs, &["status", "--porcelain", "--untracked-files=no"])?;
-        if !sub_dirty.trim().is_empty() {
-            bail!(
-                "refusing --sync: submodule '{}' has uncommitted tracked changes (commit or stash first):\n{}",
-                rel_path,
-                sub_dirty.trim()
-            );
-        }
-        let actual_sub_sha = run_git_capture(&sub_abs, &["rev-parse", "--verify", "HEAD"])?
-            .trim()
-            .to_string();
-        if actual_sub_sha != sha {
-            bail!(
-                "refusing --sync: submodule '{}' HEAD {} != expected {}",
-                rel_path,
-                actual_sub_sha,
-                sha
-            );
-        }
-        submodules.push(LocalSubmoduleSpec { rel_path, sha });
-    }
+    collect_recursive_gitlinks(&top_dir, &super_sha, "", &mut submodules)?;
 
     Ok(LocalGitSnapshot {
         top_dir,
@@ -3575,6 +4171,8 @@ fn probe_remote_repo(
     snapshot: &LocalGitSnapshot,
     peer_slug: &str,
     sync_slug: &str,
+    job_id: i64,
+    deadline: Instant,
 ) -> Result<RemoteSyncProbe> {
     let repo_expr = remote_repo_shell_expr(ws, host);
     let state_name = state_dir_basename(ws);
@@ -3586,8 +4184,11 @@ fn probe_remote_repo(
            exit 1\n\
          fi\n\
          RESOLVED_REPO=\"$(cd \"$REMOTE_REPO\" && pwd -P)\"\n\
+         RESOLVED_STATE=\"$RESOLVED_REPO/{state}\"\n\
          printf 'RESOLVED_REPO=%s\\n' \"$RESOLVED_REPO\"\n\
-         printf 'RESOLVED_WORKTREE=%s\\n' \"$RESOLVED_REPO/{state}/peers/{peer}/tasks/{slug}\"\n\
+         printf 'RESOLVED_STATE=%s\\n' \"$RESOLVED_STATE\"\n\
+         printf 'RESOLVED_WORKTREE=%s\\n' \"$RESOLVED_STATE/peers/{peer}/tasks/{slug}/j{job_id}\"\n\
+         printf 'REMOTE_UNITS_DIR=%s\\n' \"$RESOLVED_STATE/work/data/remote-units\"\n\
          if git -C \"$RESOLVED_REPO\" cat-file -e {super_sha}'^{{commit}}' 2>/dev/null; then\n\
            echo 'HAVE_SUPER=1'\n\
          else\n\
@@ -3598,6 +4199,7 @@ fn probe_remote_repo(
         state = state_name,
         peer = peer_slug,
         slug = sync_slug,
+        job_id = job_id,
         super_sha = shell_quote(&snapshot.super_sha),
     );
 
@@ -3605,17 +4207,25 @@ fn probe_remote_repo(
         let rel_q = shell_quote(&sub.rel_path);
         let sha_q = shell_quote(&sub.sha);
         script.push_str(&format!(
-            "if [ -e \"$RESOLVED_REPO/\"{rel_q}\"/.git\" ]; then\n\
-               SUB_STORE=\"$(git -C \"$RESOLVED_REPO/\"{rel_q} rev-parse --absolute-git-dir)\"\n\
-             else\n\
-               SUB_STORE=\"$RESOLVED_REPO/.git/modules/\"{rel_q}\n\
+            "SUB_CACHE=\"$RESOLVED_REPO/.git/peerswarm-submodules/\"{rel_q}\".git\"\n\
+             SUB_FOUND=0\n\
+             if [ -f \"$SUB_CACHE/HEAD\" ] && git --git-dir=\"$SUB_CACHE\" cat-file -e {sha_q}'^{{commit}}' 2>/dev/null; then\n\
+               SUB_FOUND=1\n\
+             elif [ -e \"$RESOLVED_REPO/\"{rel_q}\"/.git\" ]; then\n\
+               SUB_LIVE=\"$(git -C \"$RESOLVED_REPO/\"{rel_q} rev-parse --absolute-git-dir)\"\n\
+               if [ -f \"$SUB_LIVE/HEAD\" ] && git --git-dir=\"$SUB_LIVE\" cat-file -e {sha_q}'^{{commit}}' 2>/dev/null; then\n\
+                 SUB_FOUND=1\n\
+               fi\n\
              fi\n\
-             if [ -f \"$SUB_STORE/HEAD\" ] && git --git-dir=\"$SUB_STORE\" cat-file -e {sha_q}'^{{commit}}' 2>/dev/null; then\n\
+             if [ \"$SUB_FOUND\" = \"1\" ]; then\n\
                echo 'HAVE_SUB_{idx}=1'\n\
              else\n\
                echo 'HAVE_SUB_{idx}=0'\n\
-               if [ -f \"$SUB_STORE/HEAD\" ]; then\n\
-                 git --git-dir=\"$SUB_STORE\" for-each-ref --format='SUB_BASE_{idx}=%(objectname)' refs/heads refs/remotes refs/peerswarm/sync | head -n 32 || true\n\
+               if [ -f \"$SUB_CACHE/HEAD\" ]; then\n\
+                 git --git-dir=\"$SUB_CACHE\" for-each-ref --format='SUB_BASE_{idx}=%(objectname)' refs/heads refs/remotes refs/peerswarm/sync | head -n 32 || true\n\
+               elif [ -e \"$RESOLVED_REPO/\"{rel_q}\"/.git\" ]; then\n\
+                 SUB_LIVE=\"$(git -C \"$RESOLVED_REPO/\"{rel_q} rev-parse --absolute-git-dir)\"\n\
+                 [ -f \"$SUB_LIVE/HEAD\" ] && git --git-dir=\"$SUB_LIVE\" for-each-ref --format='SUB_BASE_{idx}=%(objectname)' refs/heads refs/remotes refs/peerswarm/sync | head -n 32 || true\n\
                fi\n\
              fi\n",
             rel_q = rel_q,
@@ -3624,19 +4234,9 @@ fn probe_remote_repo(
         ));
     }
 
-    let out = Command::new("ssh")
-        .args([
-            "-n",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            host,
-            &script,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed probing remote git checkout on {host}"))?;
+    let Some(out) = run_ssh_bounded(host, &script, deadline) else {
+        bail!("remote --sync probe timed out or failed to spawn on {host}");
+    };
     if !out.status.success() {
         bail!(
             "remote --sync probe failed on {host}: {}",
@@ -3646,7 +4246,9 @@ fn probe_remote_repo(
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut resolved_repo = String::new();
+    let mut resolved_state_dir = String::new();
     let mut resolved_worktree = String::new();
+    let mut remote_units_dir = String::new();
     let mut have_super = false;
     let mut super_bases = Vec::new();
     let mut have_subs = vec![false; snapshot.submodules.len()];
@@ -3655,8 +4257,12 @@ fn probe_remote_repo(
     for line in stdout.lines() {
         if let Some(v) = line.strip_prefix("RESOLVED_REPO=") {
             resolved_repo = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("RESOLVED_STATE=") {
+            resolved_state_dir = v.trim().to_string();
         } else if let Some(v) = line.strip_prefix("RESOLVED_WORKTREE=") {
             resolved_worktree = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("REMOTE_UNITS_DIR=") {
+            remote_units_dir = v.trim().to_string();
         } else if let Some(v) = line.strip_prefix("HAVE_SUPER=") {
             have_super = v.trim() == "1";
         } else if let Some(v) = line.strip_prefix("SUPER_BASE=") {
@@ -3687,15 +4293,21 @@ fn probe_remote_repo(
         }
     }
 
-    if resolved_repo.is_empty() || resolved_worktree.is_empty() {
+    if resolved_repo.is_empty()
+        || resolved_state_dir.is_empty()
+        || resolved_worktree.is_empty()
+        || remote_units_dir.is_empty()
+    {
         bail!(
-            "remote --sync probe on {host} did not return RESOLVED_REPO/RESOLVED_WORKTREE (stdout={stdout:?})"
+            "remote --sync probe on {host} did not return complete resolved paths (stdout={stdout:?})"
         );
     }
 
     Ok(RemoteSyncProbe {
         resolved_repo,
+        resolved_state_dir,
         resolved_worktree,
+        remote_units_dir,
         have_super,
         super_bases,
         have_subs,
@@ -3787,6 +4399,7 @@ fn stream_bundle_to_remote(
     sync_ref: &str,
     expected_sha: &str,
     bundle_path: &Path,
+    deadline: Instant,
 ) -> Result<()> {
     let repo_q = shell_quote(remote_repo_abs);
     let ref_q = shell_quote(sync_ref);
@@ -3805,17 +4418,13 @@ fn stream_bundle_to_remote(
         Some(sub_rel) => {
             let rel_q = shell_quote(sub_rel);
             format!(
-                "if [ -e {repo_q}\"/\"{rel_q}\"/.git\" ]; then\n\
-                   SUB_STORE=\"$(git -C {repo_q}\"/\"{rel_q} rev-parse --absolute-git-dir)\"\n\
-                 else\n\
-                   SUB_STORE={repo_q}\"/.git/modules/\"{rel_q}\n\
+                "SUB_CACHE={repo_q}\"/.git/peerswarm-submodules/\"{rel_q}\".git\"\n\
+                 if [ ! -f \"$SUB_CACHE/HEAD\" ]; then\n\
+                   mkdir -p \"$SUB_CACHE\"\n\
+                   git init --bare -q \"$SUB_CACHE\"\n\
                  fi\n\
-                 if [ ! -f \"$SUB_STORE/HEAD\" ]; then\n\
-                   mkdir -p \"$SUB_STORE\"\n\
-                   git init --bare -q \"$SUB_STORE\"\n\
-                 fi\n\
-                 git --git-dir=\"$SUB_STORE\" fetch --no-tags --no-recurse-submodules \"$TMP_B\" \"+HEAD:\"{ref_q}\n\
-                 git --git-dir=\"$SUB_STORE\" cat-file -e {sha_q}'^{{commit}}'\n",
+                 git --git-dir=\"$SUB_CACHE\" fetch --no-tags --no-recurse-submodules \"$TMP_B\" \"+HEAD:\"{ref_q}\n\
+                 git --git-dir=\"$SUB_CACHE\" cat-file -e {sha_q}'^{{commit}}'\n",
                 repo_q = repo_q,
                 rel_q = rel_q,
                 ref_q = ref_q,
@@ -3843,19 +4452,12 @@ fn stream_bundle_to_remote(
 
     let file = std::fs::File::open(bundle_path)
         .with_context(|| format!("failed opening git bundle {}", bundle_path.display()))?;
-    let out = Command::new("ssh")
-        .args([
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            host,
-            &remote_script,
-        ])
-        .stdin(Stdio::from(file))
-        .output()
-        .with_context(|| format!("failed streaming git bundle to {host}"))?;
+    let Some(out) = run_ssh_stdin_bounded(host, &remote_script, file, deadline) else {
+        bail!(
+            "streaming git bundle to {host} (target={}) timed out or failed to spawn",
+            target_sub_rel.unwrap_or("<superproject>")
+        );
+    };
     if !out.status.success() {
         bail!(
             "remote bundle fetch failed on {host} (target={}): {}",
@@ -3866,121 +4468,152 @@ fn stream_bundle_to_remote(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_remote_worktree(
     host: &str,
     remote_repo_abs: &str,
     worktree_abs: &str,
     snapshot: &LocalGitSnapshot,
     sync_ref: &str,
+    job_id: i64,
+    peer_slug: &str,
+    sync_slug: &str,
+    deadline: Instant,
 ) -> Result<()> {
     let repo_q = shell_quote(remote_repo_abs);
     let wt_q = shell_quote(worktree_abs);
     let ref_q = shell_quote(sync_ref);
     let super_q = shell_quote(&snapshot.super_sha);
     let lock_q = shell_quote(&format!("{remote_repo_abs}/.git/peerswarm-sync.lock"));
+    let owner_path = format!("{worktree_abs}.owner.json");
+    let owner_tmp_path = format!("{worktree_abs}.owner.json.tmp");
+    let owner_json = serde_json::to_string_pretty(&serde_json::json!({
+        "job_id": job_id,
+        "peer": peer_slug,
+        "slug": sync_slug,
+        "super_sha": snapshot.super_sha,
+        "submodules": snapshot.submodules.iter().map(|s| serde_json::json!({"path": s.rel_path, "sha": s.sha})).collect::<Vec<_>>(),
+        "created_at": now_iso(),
+    }))?;
+    let owner_q = shell_quote(&owner_path);
+    let owner_tmp_q = shell_quote(&owner_tmp_path);
+    let owner_json_q = shell_quote(&owner_json);
 
     let mut script = format!(
         "set -euo pipefail\n\
          exec 9>{lock_q}\n\
          flock -x 9\n\
+         WT={wt_q}\n\
+         SLUG_DIR=\"$(dirname \"$WT\")\"\n\
+         if [ -f \"$SLUG_DIR\" ] || [ -e \"$SLUG_DIR/.git\" ]; then\n\
+           echo \"refusing --sync: existing unowned file or worktree at $SLUG_DIR\" >&2\n\
+           exit 1\n\
+         fi\n\
+         if [ -e \"$WT\" ]; then\n\
+           echo \"refusing --sync: generation path $WT already exists (never overwrite an existing generation)\" >&2\n\
+           exit 1\n\
+         fi\n\
+         cleanup_on_err() {{\n\
+           rm -rf \"$WT\" {owner_tmp_q} {owner_q}\n\
+           git -C {repo_q} worktree prune >/dev/null 2>&1 || true\n\
+         }}\n\
+         trap cleanup_on_err ERR\n\
          git -C {repo_q} update-ref {ref_q} {super_q}\n\
-         mkdir -p \"$(dirname {wt_q})\"\n\
-         if [ -e {wt_q}\"/.git\" ] && git -C {wt_q} rev-parse --git-dir >/dev/null 2>&1; then\n\
-           git -C {wt_q} checkout --detach --force {super_q}\n\
-           git -C {wt_q} reset --hard {super_q}\n\
-         else\n\
-           rm -rf {wt_q}\n\
-           git -C {repo_q} worktree prune\n\
-           git -C {repo_q} worktree add --force --detach {wt_q} {super_q}\n\
-         fi\n",
+         mkdir -p \"$SLUG_DIR\"\n\
+         git -C {repo_q} worktree prune\n\
+         git -C {repo_q} worktree add --detach \"$WT\" {super_q}\n",
         lock_q = lock_q,
         repo_q = repo_q,
         ref_q = ref_q,
         super_q = super_q,
         wt_q = wt_q,
+        owner_tmp_q = owner_tmp_q,
+        owner_q = owner_q,
     );
 
     for sub in &snapshot.submodules {
         let rel_q = shell_quote(&sub.rel_path);
         let sha_q = shell_quote(&sub.sha);
         script.push_str(&format!(
-            "if [ -e {repo_q}\"/\"{rel_q}\"/.git\" ]; then\n\
+            "SUB_CACHE={repo_q}\"/.git/peerswarm-submodules/\"{rel_q}\".git\"\n\
+             if [ -f \"$SUB_CACHE/HEAD\" ] && git --git-dir=\"$SUB_CACHE\" cat-file -e {sha_q}'^{{commit}}' 2>/dev/null; then\n\
+               SUB_STORE=\"$SUB_CACHE\"\n\
+             elif [ -e {repo_q}\"/\"{rel_q}\"/.git\" ]; then\n\
                SUB_STORE=\"$(git -C {repo_q}\"/\"{rel_q} rev-parse --absolute-git-dir)\"\n\
              else\n\
-               SUB_STORE={repo_q}\"/.git/modules/\"{rel_q}\n\
+               echo \"missing remote submodule object store for \"{rel_q} >&2\n\
+               exit 1\n\
              fi\n\
+             git --git-dir=\"$SUB_STORE\" cat-file -e {sha_q}'^{{commit}}'\n\
              git --git-dir=\"$SUB_STORE\" update-ref {ref_q} {sha_q}\n\
-             WT_SUB={wt_q}\"/\"{rel_q}\n\
+             WT_SUB=\"$WT/\"{rel_q}\n\
              PARENT_REPO=\"$(git -C \"$(dirname \"$WT_SUB\")\" rev-parse --show-toplevel)\"\n\
              REL_IN_PARENT=\"${{WT_SUB#\"$PARENT_REPO/\"}}\"\n\
              PARENT_GITDIR=\"$(git -C \"$PARENT_REPO\" rev-parse --absolute-git-dir)\"\n\
              WT_SUB_GITDIR=\"$PARENT_GITDIR/modules/$REL_IN_PARENT\"\n\
-             if [ -e \"$WT_SUB/.git\" ] && git -C \"$WT_SUB\" rev-parse --git-dir >/dev/null 2>&1; then\n\
-               git -C \"$WT_SUB\" fetch --no-tags --no-recurse-submodules \"$SUB_STORE\" \"+\"{ref_q}\":\"{ref_q}\n\
-               git -C \"$WT_SUB\" checkout --detach --force {sha_q}\n\
-               git -C \"$WT_SUB\" reset --hard {sha_q}\n\
-             else\n\
-               rm -rf \"$WT_SUB\" \"$WT_SUB_GITDIR\"\n\
-               mkdir -p \"$(dirname \"$WT_SUB_GITDIR\")\"\n\
-               git -c protocol.file.allow=always clone --no-checkout --separate-git-dir \"$WT_SUB_GITDIR\" \"$SUB_STORE\" \"$WT_SUB\"\n\
-               git -C \"$WT_SUB\" checkout --detach --force {sha_q}\n\
-             fi\n\
+             rm -rf \"$WT_SUB\" \"$WT_SUB_GITDIR\"\n\
+             mkdir -p \"$(dirname \"$WT_SUB_GITDIR\")\"\n\
+             git -c protocol.file.allow=always clone --no-checkout --separate-git-dir \"$WT_SUB_GITDIR\" \"$SUB_STORE\" \"$WT_SUB\"\n\
+             git -C \"$WT_SUB\" checkout --detach --force {sha_q}\n\
              git -C \"$PARENT_REPO\" submodule init -- \"$REL_IN_PARENT\"\n",
             repo_q = repo_q,
             rel_q = rel_q,
             ref_q = ref_q,
             sha_q = sha_q,
-            wt_q = wt_q,
         ));
     }
 
-    // Strict post-sync verification on the remote host
+    // Strict post-sync verification across superproject + every recursive submodule
     script.push_str(&format!(
-        "GOT_SUPER=\"$(git -C {wt_q} rev-parse --verify HEAD)\"\n\
+        "GOT_SUPER=\"$(git -C \"$WT\" rev-parse --verify HEAD)\"\n\
          if [ \"$GOT_SUPER\" != {super_q} ]; then\n\
            echo \"remote worktree HEAD mismatch: got $GOT_SUPER expected \"{super_q} >&2\n\
            exit 1\n\
          fi\n",
-        wt_q = wt_q,
         super_q = super_q,
     ));
     for sub in &snapshot.submodules {
         let rel_q = shell_quote(&sub.rel_path);
         let sha_q = shell_quote(&sub.sha);
         script.push_str(&format!(
-            "GOT_SUB=\"$(git -C {wt_q}\"/\"{rel_q} rev-parse --verify HEAD)\"\n\
+            "GOT_SUB=\"$(git -C \"$WT/\"{rel_q} rev-parse --verify HEAD)\"\n\
              if [ \"$GOT_SUB\" != {sha_q} ]; then\n\
                echo \"remote submodule \"{rel_q}\" HEAD mismatch: got $GOT_SUB expected \"{sha_q} >&2\n\
                exit 1\n\
+             fi\n\
+             SUB_DIRTY=\"$(git -C \"$WT/\"{rel_q} status --porcelain --untracked-files=no --ignore-submodules=none)\"\n\
+             if [ -n \"$SUB_DIRTY\" ]; then\n\
+               echo \"remote synced submodule \"{rel_q}\" is dirty:\" >&2\n\
+               printf '%s\\n' \"$SUB_DIRTY\" >&2\n\
+               exit 1\n\
              fi\n",
-            wt_q = wt_q,
             rel_q = rel_q,
             sha_q = sha_q,
         ));
     }
     script.push_str(&format!(
-        "DIRTY=\"$(git -C {wt_q} status --porcelain --untracked-files=no)\"\n\
+        "DIRTY=\"$(git -C \"$WT\" status --porcelain --untracked-files=no --ignore-submodules=none)\"\n\
          if [ -n \"$DIRTY\" ]; then\n\
            echo \"remote synced worktree is dirty:\" >&2\n\
            printf '%s\\n' \"$DIRTY\" >&2\n\
            exit 1\n\
-         fi\n",
-        wt_q = wt_q,
+         fi\n\
+         BAD_SUBS=\"$(git -C \"$WT\" submodule status --recursive | grep -E '^[-+U]' || true)\"\n\
+         if [ -n \"$BAD_SUBS\" ]; then\n\
+           echo \"remote synced worktree has incomplete/mismatched submodules:\" >&2\n\
+           printf '%s\\n' \"$BAD_SUBS\" >&2\n\
+           exit 1\n\
+         fi\n\
+         printf '%s\\n' {owner_json_q} > {owner_tmp_q} && mv -f {owner_tmp_q} {owner_q}\n\
+         trap - ERR\n",
+        owner_json_q = owner_json_q,
+        owner_tmp_q = owner_tmp_q,
+        owner_q = owner_q,
     ));
 
-    let out = Command::new("ssh")
-        .args([
-            "-n",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            host,
-            &script,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("failed materializing synced remote worktree on {host}"))?;
+    let Some(out) = run_ssh_bounded(host, &script, deadline) else {
+        bail!("materializing synced remote worktree on {host} timed out or failed to spawn");
+    };
     if !out.status.success() {
         bail!(
             "remote --sync worktree setup failed on {host}: {}",
@@ -3990,22 +4623,25 @@ fn materialize_remote_worktree(
     Ok(())
 }
 
-/// Git-native exact code delivery (Council #36 Vote #2):
-/// Transfers exact local HEAD + every initialized recursive submodule commit (including
-/// unpublished local commits) via git bundle over SSH into the remote canonical checkout,
-/// materializes a real detached git worktree under `<remote_repo>/<state_dir>/peers/<peer>/tasks/<slug>`,
-/// verifies exact HEAD & submodule SHAs and clean tracked status, and returns the resolved worktree path.
+/// Git-native exact code delivery (Council #36 Vote #2 + Review #34 B2/I6/I8):
+/// Transfers exact local HEAD + COMPLETE recursive gitlink manifest (including unpublished local
+/// commits at arbitrary nesting depth) via bounded git bundle over SSH into the remote canonical
+/// checkout, materializes an immutable per-job detached git worktree under
+/// `<remote_repo>/<state_dir>/peers/<peer>/tasks/<slug>/j<job_id>`, verifies every superproject
+/// and recursive submodule SHA + clean tracked status, records ownership atomically, and returns
+/// the resolved worktree + canonical remote state paths.
 fn sync_git_to_remote(
     ws: &Workspace,
     host: &str,
-    source_dir: &Path,
+    snapshot: &LocalGitSnapshot,
     peer_slug: &str,
     sync_slug: &str,
-) -> Result<String> {
-    let snapshot = inspect_local_git_tree(source_dir)?;
-    let probe = probe_remote_repo(ws, host, &snapshot, peer_slug, sync_slug)?;
+    job_id: i64,
+    deadline: Instant,
+) -> Result<RemoteSyncResult> {
+    let probe = probe_remote_repo(ws, host, snapshot, peer_slug, sync_slug, job_id, deadline)?;
     let state_name = state_dir_basename(ws);
-    let sync_ref = format!("refs/peerswarm/sync/{peer_slug}/{sync_slug}");
+    let sync_ref = format!("refs/peerswarm/sync/{peer_slug}/{sync_slug}/j{job_id}");
 
     if !probe.have_super {
         let tmp_path = std::env::temp_dir().join(format!(
@@ -4028,6 +4664,7 @@ fn sync_git_to_remote(
             &sync_ref,
             &snapshot.super_sha,
             &tmp_path,
+            deadline,
         )?;
     }
 
@@ -4052,6 +4689,7 @@ fn sync_git_to_remote(
             &sync_ref,
             &sub.sha,
             &tmp_path,
+            deadline,
         )?;
     }
 
@@ -4059,9 +4697,18 @@ fn sync_git_to_remote(
         host,
         &probe.resolved_repo,
         &probe.resolved_worktree,
-        &snapshot,
+        snapshot,
         &sync_ref,
+        job_id,
+        peer_slug,
+        sync_slug,
+        deadline,
     )?;
 
-    Ok(probe.resolved_worktree)
+    Ok(RemoteSyncResult {
+        worktree_path: probe.resolved_worktree,
+        remote_repo_root: probe.resolved_repo,
+        remote_state_dir: probe.resolved_state_dir,
+        remote_units_dir: probe.remote_units_dir,
+    })
 }

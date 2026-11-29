@@ -28,6 +28,10 @@ pub struct SwarmConfig {
 pub struct HostLocalConfig {
     #[serde(default)]
     pub host_role: Option<String>,
+    /// Optional canonical cluster host name for this machine (useful when the OS hostname
+    /// differs from the SSH/resource name, e.g. WSL2 `oliver` -> `maxq`).
+    #[serde(default)]
+    pub host_name: Option<String>,
     #[serde(default)]
     pub coordinator_host: Option<String>,
 }
@@ -650,6 +654,7 @@ pub struct Workspace {
     pub config_path: PathBuf,
     pub config: Config,
     pub host_role: HostRole,
+    pub canonical_host_name: Option<String>,
     pub coordinator_host: Option<String>,
     pub state_dir: PathBuf,
     pub peers_dir: PathBuf,
@@ -733,14 +738,15 @@ impl Workspace {
             .with_context(|| format!("failed parsing {}", config_path.display()))?;
         validate_config(&config)?;
 
+        let canonical_state_dir = resolve_state_dir(&repo_root, &config.project.state_dir);
         let state_dir = if let Ok(env_state) = std::env::var("PEERSWARM_STATE_DIR") {
             if !env_state.trim().is_empty() {
                 resolve_state_dir(&repo_root, env_state.trim())
             } else {
-                resolve_state_dir(&repo_root, &config.project.state_dir)
+                canonical_state_dir.clone()
             }
         } else {
-            resolve_state_dir(&repo_root, &config.project.state_dir)
+            canonical_state_dir.clone()
         };
         let peers_dir = state_dir.join("peers");
         let caches_dir = if config.caches.subdir.starts_with('/') {
@@ -753,13 +759,15 @@ impl Workspace {
         let db_path = work_dir.join("peerswarm.db");
         let sessions_path = work_dir.join("sessions.json");
         let swarm_log_path = work_dir.join("swarm.log");
-        let (host_role, coordinator_host) = resolve_host_role(&config, &state_dir)?;
+        let (host_role, canonical_host_name, coordinator_host) =
+            resolve_host_role(&config, &canonical_state_dir, &state_dir)?;
 
         Ok(Self {
             repo_root,
             config_path,
             config,
             host_role,
+            canonical_host_name,
             coordinator_host,
             state_dir,
             peers_dir,
@@ -774,6 +782,12 @@ impl Workspace {
 
     pub fn is_worker(&self) -> bool {
         self.host_role == HostRole::Worker
+    }
+
+    /// Normalize a hostname (short name / FQDN) through `telemetry.host_aliases`
+    /// (e.g., WSL2 `oliver` -> `maxq`).
+    pub fn canonicalize_host_name(&self, raw: &str) -> String {
+        canonicalize_host_alias(&self.config, raw)
     }
 
     pub fn coordinator_host_label(&self) -> &str {
@@ -1008,62 +1022,176 @@ fn parse_host_role(raw: &str, source: &str) -> Result<HostRole> {
     }
 }
 
-/// Resolve host-local role without ever storing `host_role` in tracked `peerswarm.toml`:
-/// 1. `PEERSWARM_HOST_ROLE` env override (`worker` | `coordinator`)
-/// 2. Optional untracked `<state_dir>/host.toml` (`host_role = "worker" | "coordinator"`)
-/// 3. Optional `coordinator_host` (in `<state_dir>/host.toml`, `[swarm]`, or `[project]`)
-///    compared against local `gethostname()` short name (mismatch -> `Worker`)
-/// 4. Default: `Coordinator`
-fn resolve_host_role(config: &Config, state_dir: &Path) -> Result<(HostRole, Option<String>)> {
+/// Read and parse optional `<state_dir>/host.toml`. Fails closed on unreadable or malformed TOML.
+pub fn load_host_local_config(state_dir: &Path) -> Result<Option<(HostLocalConfig, PathBuf)>> {
     let host_toml_path = state_dir.join(HOST_CONFIG_FILENAME);
-    let host_local: Option<HostLocalConfig> = if host_toml_path.is_file() {
-        let raw = std::fs::read_to_string(&host_toml_path)
-            .with_context(|| format!("failed reading {}", host_toml_path.display()))?;
-        let parsed: HostLocalConfig = toml::from_str(&raw)
-            .with_context(|| format!("failed parsing {}", host_toml_path.display()))?;
-        Some(parsed)
+    if !host_toml_path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&host_toml_path)
+        .with_context(|| format!("failed reading {}", host_toml_path.display()))?;
+    let parsed: HostLocalConfig = toml::from_str(&raw)
+        .with_context(|| format!("failed parsing {}", host_toml_path.display()))?;
+    Ok(Some((parsed, host_toml_path)))
+}
+
+/// Inspect `<state_dir>/host.toml` directly (used by the DB-opening guard in `db.rs`).
+pub fn host_local_role_from_state_dir(state_dir: &Path) -> Result<Option<(HostRole, Option<String>)>> {
+    let Some((cfg, path)) = load_host_local_config(state_dir)? else {
+        return Ok(None);
+    };
+    let coord = cfg
+        .coordinator_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref role_str) = cfg.host_role {
+        if !role_str.trim().is_empty() {
+            let role = parse_host_role(role_str, &path.display().to_string())?;
+            return Ok(Some((role, coord)));
+        }
+    }
+    Ok(None)
+}
+
+pub fn canonicalize_host_alias(config: &Config, raw: &str) -> String {
+    let short = short_hostname(raw);
+    if short.is_empty() {
+        return short;
+    }
+    for (alias, target) in &config.telemetry.host_aliases {
+        if short_hostname(alias) == short {
+            let mapped = short_hostname(target);
+            if !mapped.is_empty() {
+                return mapped;
+            }
+        }
+    }
+    short
+}
+
+/// Resolve host-local role without ever storing `host_role` in tracked `peerswarm.toml`:
+/// 1. Establish canonical host-local identity from `<canonical_state_dir>/host.toml` (independent
+///    of any task-level `PEERSWARM_STATE_DIR` override) and `coordinator_host` vs canonical local
+///    host identity (`host.toml` `host_name` -> `telemetry.host_aliases` -> `gethostname()`).
+///    If a task-level `<state_dir>/host.toml` additionally declares `worker`, restrict further.
+/// 2. Apply `PEERSWARM_HOST_ROLE` env var:
+///    - `"worker"` may restrict a coordinator process into worker mode (e.g. remote jobs / tests).
+///    - `"coordinator"` MUST NEVER escalate a host marked as `worker` by canonical host-local
+///      configuration or `coordinator_host` mismatch (fails closed).
+/// 3. Default (no `host.toml`, no `coordinator_host`, no env): `Coordinator`.
+fn resolve_host_role(
+    config: &Config,
+    canonical_state_dir: &Path,
+    effective_state_dir: &Path,
+) -> Result<(HostRole, Option<String>, Option<String>)> {
+    let canonical_local = load_host_local_config(canonical_state_dir)?;
+    let override_local = if effective_state_dir != canonical_state_dir {
+        load_host_local_config(effective_state_dir)?
     } else {
         None
     };
 
-    let coordinator_host = host_local
+    // Canonical local host identity comes ONLY from canonical host.toml `host_name` or OS
+    // hostname mapped through tracked `telemetry.host_aliases` (never overridable by env vars).
+    let canonical_host_name = canonical_local
         .as_ref()
-        .and_then(|h| h.coordinator_host.as_deref())
+        .and_then(|(h, _)| h.host_name.as_deref())
+        .map(|s| canonicalize_host_alias(config, s))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            local_hostname_short()
+                .map(|os| canonicalize_host_alias(config, &os))
+                .filter(|s| !s.is_empty())
+        });
+
+    let coordinator_host = canonical_local
+        .as_ref()
+        .and_then(|(h, _)| h.coordinator_host.as_deref())
+        .or_else(|| {
+            override_local
+                .as_ref()
+                .and_then(|(h, _)| h.coordinator_host.as_deref())
+        })
         .or(config.swarm.coordinator_host.as_deref())
         .or(config.project.coordinator_host.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    if let Ok(env_role) = std::env::var("PEERSWARM_HOST_ROLE") {
-        if !env_role.trim().is_empty() {
-            let role = parse_host_role(&env_role, "PEERSWARM_HOST_ROLE")?;
-            return Ok((role, coordinator_host));
-        }
-    }
+    // 1. Canonical host-local identity (cannot be bypassed by PEERSWARM_STATE_DIR)
+    let mut intrinsic_role = HostRole::Coordinator;
+    let mut intrinsic_source: Option<String> = None;
 
-    if let Some(ref local_cfg) = host_local {
+    if let Some((ref local_cfg, ref path)) = canonical_local {
         if let Some(ref role_str) = local_cfg.host_role {
             if !role_str.trim().is_empty() {
-                let role = parse_host_role(role_str, &host_toml_path.display().to_string())?;
-                return Ok((role, coordinator_host));
+                intrinsic_role = parse_host_role(role_str, &path.display().to_string())?;
+                intrinsic_source = Some(path.display().to_string());
             }
         }
     }
 
-    if let Some(ref coord) = coordinator_host {
-        let expected = short_hostname(coord);
-        if !expected.is_empty() {
-            match local_hostname_short() {
-                Some(actual) if actual == expected => {
-                    return Ok((HostRole::Coordinator, coordinator_host));
-                }
-                _ => {
-                    return Ok((HostRole::Worker, coordinator_host));
+    // If canonical host.toml did not explicitly declare host_role, check coordinator_host vs hostname
+    if intrinsic_source.is_none() {
+        if let Some(ref coord) = coordinator_host {
+            let expected = canonicalize_host_alias(config, coord);
+            if !expected.is_empty() {
+                match canonical_host_name.as_deref() {
+                    Some(actual) if actual == expected => {
+                        intrinsic_role = HostRole::Coordinator;
+                    }
+                    actual => {
+                        intrinsic_role = HostRole::Worker;
+                        intrinsic_source = Some(format!(
+                            "coordinator_host '{}' != local host '{}'",
+                            coord,
+                            actual.unwrap_or("<unknown>")
+                        ));
+                    }
                 }
             }
         }
     }
 
-    Ok((HostRole::Coordinator, coordinator_host))
+    // Also inspect override state_dir's host.toml strictly monotonically (may restrict to worker,
+    // never weaken a canonical worker to coordinator).
+    if let Some((ref ov_cfg, ref ov_path)) = override_local {
+        if let Some(ref role_str) = ov_cfg.host_role {
+            if !role_str.trim().is_empty() {
+                let ov_role = parse_host_role(role_str, &ov_path.display().to_string())?;
+                if ov_role == HostRole::Worker {
+                    intrinsic_role = HostRole::Worker;
+                    if intrinsic_source.is_none() {
+                        intrinsic_source = Some(ov_path.display().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Apply PEERSWARM_HOST_ROLE env var (restriction-only; never escalates worker -> coordinator)
+    if let Ok(env_role) = std::env::var("PEERSWARM_HOST_ROLE") {
+        if !env_role.trim().is_empty() {
+            let requested = parse_host_role(&env_role, "PEERSWARM_HOST_ROLE")?;
+            match (intrinsic_role, requested) {
+                (HostRole::Worker, HostRole::Coordinator) => {
+                    bail!(
+                        "refusing PEERSWARM_HOST_ROLE=coordinator: host-local configuration ({}) marks this host as a PeerSwarm worker; run coordinator commands on {}",
+                        intrinsic_source.as_deref().unwrap_or("host.toml"),
+                        coordinator_host.as_deref().unwrap_or("the coordinator host")
+                    );
+                }
+                (_, HostRole::Worker) => {
+                    return Ok((HostRole::Worker, canonical_host_name, coordinator_host));
+                }
+                (HostRole::Coordinator, HostRole::Coordinator) => {
+                    return Ok((HostRole::Coordinator, canonical_host_name, coordinator_host));
+                }
+            }
+        }
+    }
+
+    Ok((intrinsic_role, canonical_host_name, coordinator_host))
 }
