@@ -480,6 +480,29 @@ fn test_tui_screen_classifier_patterns() {
         tmux::classify_screen("agy", "Error: Eligibility check failed: UNAVAILABLE (code 503)\n").0,
         "rate_limited"
     );
+    // Ordinary mail/issue IDs, counts, and health summaries are not errors.
+    for screen in [
+        "Acked #429 (#238 pin-bump-1-f4-gate-r2).\n❯ \n",
+        "Added item #503; 429 tests passed.\n❯ \n",
+        "agy [master] status=rate_limited inbox=2\n❯ \n",
+        "Review found rate limited requests are handled by the client.\n❯ \n",
+    ] {
+        let (status, diagnostic) = tmux::classify_screen("agy", screen);
+        assert_eq!(status, "idle", "{screen:?}: {diagnostic:?}");
+    }
+    for screen in [
+        "HTTP 429 Too Many Requests\n",
+        "API Error: 429\n",
+        "Error: Eligibility check failed: UNAVAILABLE (code 503)\n",
+        "Error: rate limit exceeded\n",
+        "Rate limited. Please retry later.\n",
+        "You've hit your rate limit. Please retry later.\n",
+        r#"API Error: {"code":429,"message":"retry later"}"#,
+        "⚠ The model is at capacity\n",
+    ] {
+        let (status, diagnostic) = tmux::classify_screen("agy", screen);
+        assert_eq!(status, "rate_limited", "{screen:?}: {diagnostic:?}");
+    }
     assert_eq!(
         tmux::classify_screen("codex", "API Error: usage_limit_reached resets_in_seconds=259200\n").0,
         "quota_exhausted"

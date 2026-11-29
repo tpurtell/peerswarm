@@ -1522,7 +1522,10 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
 
     static RATE_RE: OnceLock<Regex> = OnceLock::new();
     let rate_re = RATE_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:429|503)\b|UNAVAILABLE\s*\(code 503\)|eligibility check failed:\s*UNAVAILABLE|rate[\s_-]*limit(?:ed|\s+exceeded|\s+reached|\s+error)|hit your rate limit|at capacity|overloaded|too many requests").unwrap()
+        // A bare number can be a mail/item ID or a test count, not an HTTP
+        // status (e.g. agy displayed "Acked #429"). A health table's
+        // rate_limited enum is likewise not an upstream provider error.
+        Regex::new(r"(?im)\b(?:http(?:/\d(?:\.\d)?)?|(?:status|response|error)(?:[ \t]+code)?|code)\x22?[ \t]*[:=]?[ \t]*(?:429|503)\b|\b(?:429[ \t]+too many requests|503[ \t]+service unavailable)\b|eligibility check failed:[ \t]*UNAVAILABLE|^[ \t•●■✕✖⚠⎿!]*(?:(?:api[ \t]+)?error:[ \t]*|warning:[ \t]*|you(?:'ve been| are| hit your)[ \t]+|the model is[ \t]+|model is[ \t]+)?(?:rate[ -]*limit(?:ed|[ \t]+exceeded|[ \t]+reached|[ \t]+error)|(?:you(?:'ve)?[ \t]+)?hit your rate limit|at capacity|overloaded|too many requests)\b").unwrap()
     });
     if let Some(m) = rate_re.find(&tail) {
         return (
