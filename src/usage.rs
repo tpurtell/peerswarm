@@ -1449,6 +1449,32 @@ fn codex_thread_uuid_from_stem(stem: &str) -> Option<&str> {
     }
 }
 
+fn codex_rollout_is_child(path: &Path) -> bool {
+    let Ok(f) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(f);
+    let mut first = String::new();
+    if reader.read_line(&mut first).is_err() {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&first) else {
+        return false;
+    };
+    let Some(pl) = v.get("payload") else {
+        return false;
+    };
+    pl.get("parent_thread_id")
+        .and_then(|x| x.as_str())
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+        || pl
+            .get("forked_from_id")
+            .and_then(|x| x.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
+}
+
 pub fn tail_codex_jsonl(
     conn: &Connection,
     peer_id: &str,
@@ -1478,8 +1504,10 @@ pub fn tail_codex_jsonl(
         .unwrap_or("")
         .to_string();
 
-    // If this rollout file belongs to a Codex child subagent (`codex:<agent_thread_id>`),
-    // attribute its tokens and plaintext worker updates directly to that subagent row.
+    // Detect child rollouts both via `session_meta.parent_thread_id`/`forked_from_id`
+    // (works even if the child file is tailed before the parent's `SubAgentActivity` flushes)
+    // and via matching `codex:<uuid>` rows in `subagents`.
+    let has_fork_header = codex_rollout_is_child(path);
     let child_sub: Option<(String, String)> = codex_thread_uuid_from_stem(&session_id).and_then(|uuid| {
         let sub_id = format!("codex:{uuid}");
         conn.query_row(
@@ -1490,6 +1518,10 @@ pub fn tail_codex_jsonl(
         .ok()
         .map(|started_at| (sub_id, started_at))
     });
+    let is_child_rollout = has_fork_header || child_sub.is_some();
+    // On an initial scan from byte 0 of a real forked child rollout, skip all forked parent
+    // history lines until the child receives its own `agent_message` (`NEW_TASK`).
+    let mut in_child_own_turn = !has_fork_header || offset > 0;
 
     let mut deltas = 0usize;
     let mut total_new = 0i64;
@@ -1507,6 +1539,12 @@ pub fn tail_codex_jsonl(
             break;
         }
         offset += n as u64;
+        if is_child_rollout && !in_child_own_turn {
+            if line.contains("\"agent_message\"") && line.contains("NEW_TASK") {
+                in_child_own_turn = true;
+            }
+            continue;
+        }
         let maybe_child_msg = child_sub.is_some()
             && line.contains("\"assistant\"")
             && line.contains("\"message\"");
@@ -1524,9 +1562,7 @@ pub fn tail_codex_jsonl(
             continue;
         };
 
-        // Child rollouts begin with a forked copy of the parent's conversation history.
-        // Skip any forked prefix events predating this child's start time so parent
-        // `spawn_agent` / `SubAgentActivity` / assistant lines aren't replayed as duplicates.
+        // Extra timestamp guard for child rollouts resumed mid-stream
         if let Some((_, ref started_at)) = child_sub {
             if let Some(ts) = v.get("timestamp").and_then(|x| x.as_str()) {
                 if ts < started_at.as_str() {
@@ -2767,7 +2803,11 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
         .map(|v: f64| (v * 10.0).round() / 10.0)
     };
 
-    let gpu_feed_status = match gpu_1h_avg_util_pct.or(gpu_avg_util_pct) {
+    let effective_gpu_util = match (gpu_avg_util_pct, gpu_1h_avg_util_pct) {
+        (Some(cur), Some(avg1h)) => Some(cur.max(avg1h)),
+        (cur, avg1h) => cur.or(avg1h),
+    };
+    let gpu_feed_status = match effective_gpu_util {
         Some(u) if u >= 70.0 => "saturated".to_string(),
         Some(u) if u >= 25.0 => "moderate".to_string(),
         Some(_) => "underutilized".to_string(),
