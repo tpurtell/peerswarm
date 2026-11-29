@@ -79,6 +79,8 @@ pub struct JobRecord {
     pub launcher_pid: Option<i64>,
     #[serde(default)]
     pub launcher_pid_start_ticks: Option<i64>,
+    #[serde(default)]
+    pub remote_units_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

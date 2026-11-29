@@ -1,11 +1,11 @@
-use crate::config::Workspace;
+use crate::config::{ensure_not_worker_for_db_path, Workspace};
 use crate::models::{now_iso, EventRecord};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "10";
+pub const SCHEMA_VERSION: &str = "11";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -332,7 +332,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     terminate_requested INTEGER NOT NULL DEFAULT 0,
     launcher_pid INTEGER,
-    launcher_pid_start_ticks INTEGER
+    launcher_pid_start_ticks INTEGER,
+    remote_units_dir TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, id);
@@ -457,6 +458,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
 }
 
 pub fn open_db(path: &Path) -> Result<Connection> {
+    ensure_not_worker_for_db_path(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed creating DB directory {}", parent.display()))?;
@@ -488,6 +490,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "jobs", "launcher_pid", "INTEGER")?;
     ensure_column(&conn, "jobs", "launcher_pid_start_ticks", "INTEGER")?;
     ensure_column(&conn, "jobs", "pid_start_ticks", "INTEGER")?;
+    ensure_column(&conn, "jobs", "remote_units_dir", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "bullets_json", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "tags_json", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "verdict", "TEXT")?;
@@ -582,6 +585,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 }
 
 pub fn open_workspace_db(ws: &Workspace) -> Result<Connection> {
+    ws.ensure_coordinator("open workspace database")?;
     let conn = open_db(&ws.db_path)?;
     sync_configured_peers(&conn, ws)?;
     Ok(conn)
