@@ -1858,12 +1858,24 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
             None
         };
     let evidence_hash = compute_status_evidence_hash(stored_evidence.as_deref());
-    let status_dismissed = is_peer_status_dismissed(
-        &status,
-        evidence_hash.as_deref(),
-        rec.status_dismissed_status.as_deref(),
-        rec.status_dismissed_hash.as_deref(),
-    );
+    // Clear stale health dismissal when the peer recovers or transitions away from the dismissed
+    // status so a future recurrence of the same diagnostic surfaces cleanly (Review #56 N3).
+    let clear_dismissal = matches!(status.as_str(), "idle" | "busy" | "waiting")
+        || rec
+            .status_dismissed_status
+            .as_deref()
+            .map(|s| s != status.as_str())
+            .unwrap_or(false);
+    let status_dismissed = if clear_dismissal {
+        false
+    } else {
+        is_peer_status_dismissed(
+            &status,
+            evidence_hash.as_deref(),
+            rec.status_dismissed_status.as_deref(),
+            rec.status_dismissed_hash.as_deref(),
+        )
+    };
 
     // Circuit-breaker evaluation: prevent hammer-spamming dead, out-of-budget, or overwhelmed peers
     let mut breaker_state = rec.breaker_state.clone();
@@ -1922,27 +1934,54 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         );
     }
 
-    conn.execute(
-        "UPDATE peers SET
-            status = ?1,
-            pane_pid = ?2,
-            breaker_state = ?3,
-            breaker_reason = ?4,
-            breaker_tripped_at = ?5,
-            status_evidence = ?6,
-            last_seen_at = ?7
-         WHERE id = ?8",
-        params![
-            status,
-            pane_pid,
-            breaker_state,
-            breaker_reason,
-            breaker_tripped_at,
-            stored_evidence,
-            now_iso(),
-            peer_id
-        ],
-    )?;
+    if clear_dismissal && rec.status_dismissed_status.is_some() {
+        conn.execute(
+            "UPDATE peers SET
+                status = ?1,
+                pane_pid = ?2,
+                breaker_state = ?3,
+                breaker_reason = ?4,
+                breaker_tripped_at = ?5,
+                status_evidence = ?6,
+                status_dismissed_status = NULL,
+                status_dismissed_hash = NULL,
+                status_dismissed_at = NULL,
+                last_seen_at = ?7
+             WHERE id = ?8",
+            params![
+                status,
+                pane_pid,
+                breaker_state,
+                breaker_reason,
+                breaker_tripped_at,
+                stored_evidence,
+                now_iso(),
+                peer_id
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE peers SET
+                status = ?1,
+                pane_pid = ?2,
+                breaker_state = ?3,
+                breaker_reason = ?4,
+                breaker_tripped_at = ?5,
+                status_evidence = ?6,
+                last_seen_at = ?7
+             WHERE id = ?8",
+            params![
+                status,
+                pane_pid,
+                breaker_state,
+                breaker_reason,
+                breaker_tripped_at,
+                stored_evidence,
+                now_iso(),
+                peer_id
+            ],
+        )?;
+    }
 
     Ok(PeerHealth {
         id: peer_id.to_string(),
@@ -2086,7 +2125,14 @@ pub fn maybe_nudge_peer(
 
 pub fn reset_breaker(conn: &Connection, peer_id: &str) -> Result<()> {
     let changed = conn.execute(
-        "UPDATE peers SET breaker_state = 'closed', breaker_reason = NULL, breaker_tripped_at = NULL WHERE id = ?1",
+        "UPDATE peers SET
+            breaker_state = 'closed',
+            breaker_reason = NULL,
+            breaker_tripped_at = NULL,
+            status_dismissed_status = NULL,
+            status_dismissed_hash = NULL,
+            status_dismissed_at = NULL
+         WHERE id = ?1",
         params![peer_id],
     )?;
     if changed == 0 {

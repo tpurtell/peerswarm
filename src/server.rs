@@ -744,8 +744,8 @@ fn handle_connection(
                 );
             }
             "/api/auth/passkey/login/options" => {
-                return match auth::passkey_login_options(&ws, &conn, &origin_ctx) {
-                    Ok(resp) => {
+                return match auth::passkey_login_options(&ws, &conn, &origin_ctx, &cookie_hdr) {
+                    Ok((resp, set_cookie)) => {
                         let body = resp.to_string();
                         write_response_with_opt_cookie(
                             &mut stream,
@@ -754,7 +754,7 @@ fn handle_connection(
                             "application/json",
                             body.as_bytes(),
                             accept_gzip,
-                            None,
+                            set_cookie.as_deref(),
                         )
                     }
                     Err(err) => write_auth_error(&mut stream, &err),
@@ -770,7 +770,14 @@ fn handle_connection(
                         );
                     }
                 };
-                return match auth::passkey_login_verify(&ws, &conn, &keys, &origin_ctx, &body_v) {
+                return match auth::passkey_login_verify(
+                    &ws,
+                    &conn,
+                    &keys,
+                    &origin_ctx,
+                    &cookie_hdr,
+                    &body_v,
+                ) {
                     Ok((resp, set_cookie)) => {
                         let body = resp.to_string();
                         let cookie_opt = if set_cookie.is_empty() {

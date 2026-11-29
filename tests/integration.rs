@@ -7384,6 +7384,8 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
         "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(lo_h.starts_with("HTTP/1.1 200 OK"), "{lo_h} {lo_b}");
+    let login_cid_cookie = extract_cookie(&lo_h);
+    assert!(login_cid_cookie.starts_with("__Host-peerswarm_login_cid="));
     let lo_v: serde_json::Value = serde_json::from_str(&lo_b).unwrap();
     assert_eq!(lo_v["public_key"]["allowCredentials"].as_array().unwrap().len(), 0);
     let login_body = serde_json::json!({
@@ -7392,7 +7394,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
     })
     .to_string();
     let (lv_h, lv_b) = http_req(&format!(
-        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {login_cid_cookie}\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1\r\nContent-Length: {}\r\n\r\n{}",
         login_body.len(),
         login_body
     ));
@@ -7401,9 +7403,10 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
     assert!(pk_cookie.starts_with("__Host-peerswarm_session="));
 
     // 9. Sign-counter replay rejection (signCount=6 <= stored 6 -> 401 verification_failed)
-    let (_, lo2_b) = http_req(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+    let (lo2_h, lo2_b) = http_req(&format!(
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {login_cid_cookie}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
+    assert!(lo2_h.starts_with("HTTP/1.1 200 OK"), "{lo2_h} {lo2_b}");
     let lo2_v: serde_json::Value = serde_json::from_str(&lo2_b).unwrap();
     let replay_body = serde_json::json!({
         "challenge_id": lo2_v["challenge_id"],
@@ -7411,7 +7414,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
     })
     .to_string();
     let (rep_h, rep_b) = http_req(&format!(
-        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {login_cid_cookie}\r\nContent-Length: {}\r\n\r\n{}",
         replay_body.len(),
         replay_body
     ));
@@ -7690,10 +7693,31 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     }
 
     // 4. Rate limit: 5 failed login/verify -> 429 rate_limited + Retry-After + auth.passkey.locked
+    let mut rl_login_cid = String::new();
     for attempt in 1..=5 {
-        let (_, opt_b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+        let cookie_line = if rl_login_cid.is_empty() {
+            String::new()
+        } else {
+            format!("Cookie: {rl_login_cid}\r\n")
+        };
+        let (opt_h, opt_b) = http_raw(&format!(
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\n{cookie_line}Content-Length: 2\r\n\r\n{{}}"
         ));
+        assert!(opt_h.starts_with("HTTP/1.1 200 OK"), "{opt_h}");
+        if rl_login_cid.is_empty() {
+            rl_login_cid = opt_h
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+                .unwrap()
+                .split_once(':')
+                .unwrap()
+                .1
+                .trim()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string();
+        }
         let opt_v: serde_json::Value = serde_json::from_slice(&opt_b).unwrap();
         let bad_cdj = URL_SAFE_NO_PAD.encode(
             serde_json::json!({"type":"webauthn.get","challenge":opt_v["public_key"]["challenge"],"origin":"https://wrong.origin"}).to_string(),
@@ -7711,7 +7735,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
         })
         .to_string();
         let (h, b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {rl_login_cid}\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         ));
@@ -7743,11 +7767,13 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     ));
     assert!(cli_ok_h.starts_with("HTTP/1.1 200 OK"), "CLI X-Operator-Token GETs must not be locked out");
 
-    // 6. Rate limit: 20/min on POST /api/auth/passkey/login/options (we already used 5 above -> 16 more hits 429)
+    // 6. Rate limit: 20/min strictly per login_cid cookie on POST /api/auth/passkey/login/options
+    // (we already used 5 with rl_login_cid above -> 16 more with rl_login_cid hits 429, while a
+    // different browser without rl_login_cid on the SAME 127.0.0.1 still gets 200 OK!)
     let mut got_429 = false;
     for _ in 0..17 {
         let (h, b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {rl_login_cid}\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         if h.starts_with("HTTP/1.1 429 Too Many Requests") {
             assert!(h.contains("Retry-After:"));
@@ -7756,7 +7782,14 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
             break;
         }
     }
-    assert!(got_429, "expected 429 after 20 login/options calls in 1 min");
+    assert!(got_429, "expected 429 after 20 login/options calls for the same login_cid in 1 min");
+    let (other_browser_h, _) = http_raw(&format!(
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    assert!(
+        other_browser_h.starts_with("HTTP/1.1 200 OK"),
+        "a fresh browser on 127.0.0.1 must NOT be 429'd by another login_cid: {other_browser_h}"
+    );
 
     // 7. POST /api/auth/logout is safe to repeat even unauthenticated
     let (lo_unauth_h, lo_unauth_b) = http_raw(&format!(
@@ -8082,36 +8115,43 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     ));
     assert!(reg_ok_h.starts_with("HTTP/1.1 201 Created"), "{reg_ok_h}");
 
-    // Now test N3: issue a pending register challenge, flood 17 login/options from another peer IP
-    // (14 over HTTP + 3 via auth::passkey_login_options on a distinct peer IP so 127.0.0.1 stays
-    // within its strict 20/min per-IP Review #54 I1 budget for the subsequent N4/I1 tests below),
-    // and confirm the register challenge is NOT evicted (returns 401 verification_failed, NOT 410!)
+    // Now test N3 + Review #56 I2:
+    // 1) Issue a pending register challenge AND a pending operator login challenge on 127.0.0.1.
+    // 2) Flood 25 cookieless login/options from 127.0.0.1 (simulating tailscale serve shared loopback!).
+    // 3) Confirm NEITHER the register challenge NOR the operator's login challenge is evicted or 429'd!
+    let extract_set_cookie_pair = |hdr: &str| -> String {
+        hdr.lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1
+            .trim()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    };
     let (_, ro_n3_b) = http_raw(&format!(
         "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     let ro_n3_v: serde_json::Value = serde_json::from_slice(&ro_n3_b).unwrap();
-    for _ in 0..10 {
+
+    // Operator fetches a login challenge BEFORE the 25-request 127.0.0.1 flood (Review #56 I2)
+    let (op_pre_h, op_pre_b) = http_raw(&format!(
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+    ));
+    assert!(op_pre_h.starts_with("HTTP/1.1 200 OK"), "{op_pre_h}");
+    let op_pre_cid = extract_set_cookie_pair(&op_pre_h);
+    let op_pre_v: serde_json::Value = serde_json::from_slice(&op_pre_b).unwrap();
+
+    // Attacker sends 25 cookieless login/options from 127.0.0.1 without operator's login_cid cookie
+    for _ in 0..25 {
         let (lh, _) = http_raw(&format!(
             "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: flood@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         assert!(lh.starts_with("HTTP/1.1 200 OK"), "{lh}");
-    }
-    {
-        let conn = open_workspace_db(&ws).unwrap();
-        let other_ctx = auth::RequestOriginContext {
-            cookie_mode: auth::CookieMode::PublicHttps,
-            host: pub_host.into(),
-            origin: pub_origin.into(),
-            peer_ip: "100.64.9.9".into(),
-            user_agent: "Flood".into(),
-            device_label: "Flood".into(),
-            tailscale_login: None,
-            tailscale_name: None,
-        };
-        for _ in 0..18 {
-            assert!(auth::passkey_login_options(&ws, &conn, &other_ctx).is_ok());
-        }
     }
     let cdj_n3_bad = serde_json::json!({
         "type": "webauthn.create",
@@ -8137,33 +8177,43 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
         "N3: register challenge must not be evicted by login flood (expected 401, not 410): {n3_h}"
     );
 
-    // --- [N4] Counter drop 5 -> 0 MUST be rejected (401); 5 -> 6 succeeds (200) ---
-    let (_, lo_n4_b) = http_raw(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
-    ));
-    let lo_n4_v: serde_json::Value = serde_json::from_slice(&lo_n4_b).unwrap();
-    let zero_ctr_body = build_login_verify_body(
-        lo_n4_v["challenge_id"].as_str().unwrap(),
-        lo_n4_v["public_key"]["challenge"].as_str().unwrap(),
+    // Review #56 I2: Attacker trying to use operator's pre-flood challenge WITHOUT operator's
+    // login_cid cookie gets 410 (and does NOT consume operator's challenge!).
+    let hijack_body = build_login_verify_body(
+        op_pre_v["challenge_id"].as_str().unwrap(),
+        op_pre_v["public_key"]["challenge"].as_str().unwrap(),
         &cred_id_b64,
-        0, // dropped from 5 to 0!
+        0,
         &sk_real,
     );
+    let (hijack_h, _) = http_raw(&format!(
+        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: {}\r\n\r\n{hijack_body}",
+        hijack_body.len()
+    ));
+    assert!(
+        hijack_h.starts_with("HTTP/1.1 410 Gone"),
+        "I2: verify without matching login_cid cookie must return 410: {hijack_h}"
+    );
+
+    // --- [N4] Counter drop 5 -> 0 MUST be rejected (401) using the operator's pre-flood challenge
+    // (which also proves the 25-request 127.0.0.1 flood did NOT evict op_pre_v!) ---
     let (n4_zero_h, _) = http_raw(&format!(
-        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: {}\r\n\r\n{zero_ctr_body}",
-        zero_ctr_body.len()
+        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {op_pre_cid}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: {}\r\n\r\n{hijack_body}",
+        hijack_body.len()
     ));
     assert!(
         n4_zero_h.starts_with("HTTP/1.1 401 Unauthorized"),
-        "N4: counter 5 -> 0 must be rejected: {n4_zero_h}"
+        "N4 + I2: counter 5 -> 0 with matching login_cid must return 401 (proving pre-flood challenge survived!): {n4_zero_h}"
     );
 
     // --- [I1 / Review #43] Bulletproof per-peer rate limiting (credential-first + header-spray proof) ---
     // N4 above was already failure #1 on 127.0.0.1, so 4 more bad assertions lock 127.0.0.1 (5th = 429)
     for attempt in 2..=6 {
-        let (_, opt_b) = http_raw(&format!(
+        let (opt_h, opt_b) = http_raw(&format!(
             "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker-{attempt}@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
+        assert!(opt_h.starts_with("HTTP/1.1 200 OK"), "{opt_h}");
+        let att_cid = extract_set_cookie_pair(&opt_h);
         let opt_v: serde_json::Value = serde_json::from_slice(&opt_b).unwrap();
         let bad_body = build_login_verify_body(
             opt_v["challenge_id"].as_str().unwrap(),
@@ -8173,7 +8223,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
             &sk_other, // wrong signing key!
         );
         let (h, _) = http_raw(&format!(
-            "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker-{attempt}@tailnet\r\nContent-Length: {}\r\n\r\n{bad_body}",
+            "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {att_cid}\r\nTailscale-User-Login: attacker-{attempt}@tailnet\r\nContent-Length: {}\r\n\r\n{bad_body}",
             bad_body.len()
         ));
         if attempt < 5 {
@@ -8205,9 +8255,9 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     // for BOTH a valid passkey assertion (counter 6) AND the valid operator token (credential-first)!
     let push_before_pk_login = auth::security_push_queued_count(&ws);
     let (tj_opt_h, tj_opt_b) = http_raw(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {op_pre_cid}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
-    assert!(tj_opt_h.starts_with("HTTP/1.1 200 OK"), "I1: tj login/options must succeed: {tj_opt_h}");
+    assert!(tj_opt_h.starts_with("HTTP/1.1 200 OK"), "I1+I2: tj login/options must succeed: {tj_opt_h}");
     let tj_opt_v: serde_json::Value = serde_json::from_slice(&tj_opt_b).unwrap();
     let ok_login_body = build_login_verify_body(
         tj_opt_v["challenge_id"].as_str().unwrap(),
@@ -8217,7 +8267,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
         &sk_real,
     );
     let (tj_ver_h, _) = http_raw(&format!(
-        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: {}\r\n\r\n{ok_login_body}",
+        "POST /api/auth/passkey/login/verify HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {op_pre_cid}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: {}\r\n\r\n{ok_login_body}",
         ok_login_body.len()
     ));
     assert!(
@@ -11245,4 +11295,195 @@ fn test_lease_holder_attribution_and_peer_health_evidence_dismissal() {
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
+}
+
+#[test]
+fn test_review56_remote_holder_validation_and_dismissal_clear_on_recovery() {
+    use peerswarm::{resource, tmux};
+    use rusqlite::params;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let my_pid = std::process::id() as i64;
+    let my_ticks = peerswarm::proc_util::read_proc_stat(my_pid)
+        .map(|s| s.start_ticks)
+        .unwrap_or(0);
+
+    // --- [N2] Fabricated PEERSWARM_JOB_ID=999999 must be rejected at acquire AND resolve_holder ---
+    // Acquire first (before seeding synthetic same-PID tickets) so nesting guard stays happy.
+    std::env::set_var("PEERSWARM_JOB_ID", "999999");
+    let grant_bogus = resource::acquire_ticket_with_meta(
+        &ws,
+        &mut conn,
+        &["build".to_string()],
+        false,
+        false,
+        5,
+        Some(60),
+        false,
+        10,
+        "codex",
+        "cargo check",
+        &resource::TicketMeta::default(),
+    )
+    .unwrap()
+    .unwrap();
+    std::env::remove_var("PEERSWARM_JOB_ID");
+    let stored_jid: Option<i64> = conn
+        .query_row(
+            "SELECT job_id FROM resource_tickets WHERE seq = ?1",
+            params![grant_bogus.ticket_seq],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_jid, None, "N2: non-existent PEERSWARM_JOB_ID must not be persisted");
+
+    // Even if a bogus job_id was injected directly in DB, resolve_holder must NOT attribute kind="job"
+    conn.execute(
+        "UPDATE resource_tickets SET job_id = 999999 WHERE seq = ?1",
+        params![grant_bogus.ticket_seq],
+    )
+    .unwrap();
+
+    // --- [I1] Queued/staging remote jobs must NEVER be credited for a held ad-hoc lease ---
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, command, workdir, log_path, exit_file, status, started_at)
+         VALUES ('waiting-remote', 'peerswarm-job-waiting', 'maxq', 'claude', 'echo wait', '/tmp', '/tmp/w.log', '/tmp/w.exit', 'queued', ?1)",
+        params![now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, command, workdir, log_path, exit_file, status, started_at)
+         VALUES ('staging-remote', 'peerswarm-job-staging', 'maxq', 'claude', 'echo stage', '/tmp', '/tmp/s.log', '/tmp/s.exit', 'staging', ?1)",
+        params![now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_tickets (
+            resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+            owner, command, max_run_secs, stop_grace_secs, created_at, granted_at
+         ) VALUES ('[\"maxq\"]', 0, 0, 'held', ?1, ?2, 'codex', 'rsync -az model/', 300, 10, ?3, ?3)",
+        params![my_pid, my_ticks, now],
+    )
+    .unwrap();
+    let maxq_adhoc_seq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'maxq', 0)",
+        params![maxq_adhoc_seq],
+    )
+    .unwrap();
+
+    // --- [I1] A truly running remote job (with ticket_seq IS NULL) matches held ticket as source="inferred",
+    //          and NEVER matches a queued ticket! ---
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, command, workdir, log_path, exit_file, status, started_at)
+         VALUES ('running-rhea', 'peerswarm-job-rhea', 'rhea', 'claude', 'echo run', '/tmp', '/tmp/r.log', '/tmp/r.exit', 'running', ?1)",
+        params![now],
+    )
+    .unwrap();
+    let rhea_job_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_tickets (
+            resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+            owner, command, max_run_secs, stop_grace_secs, created_at, granted_at
+         ) VALUES ('[\"rhea\"]', 0, 0, 'held', ?1, ?2, 'claude', 'ssh rhea run', 300, 10, ?3, ?3)",
+        params![my_pid, my_ticks, now],
+    )
+    .unwrap();
+    let rhea_held_seq = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'rhea', 0)",
+        params![rhea_held_seq],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO resource_tickets (
+            resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+            owner, command, max_run_secs, stop_grace_secs, created_at
+         ) VALUES ('[\"rhea\"]', 0, 0, 'queued', ?1, ?2, 'codex', 'ssh rhea queued', 300, 10, ?3)",
+        params![my_pid, my_ticks, now],
+    )
+    .unwrap();
+    let rhea_queued_seq = conn.last_insert_rowid();
+
+    let status_report = resource::resource_status(&ws, &mut conn).unwrap();
+
+    // Check maxq: ad-hoc lease is NOT credited to queued/staging remote jobs
+    let maxq_entry = status_report
+        .resources
+        .iter()
+        .find(|r| r.name == "maxq")
+        .unwrap();
+    assert_eq!(maxq_entry.holders.len(), 1);
+    let maxq_h = &maxq_entry.holders[0].holder;
+    assert_eq!(maxq_h.kind, "adhoc");
+    assert_eq!(maxq_h.job_id, None);
+    assert_eq!(maxq_h.job_name, None);
+    assert_eq!(maxq_h.source, "none");
+
+    // Check rhea: held ticket gets source="inferred"; queued ticket does NOT match running job
+    let rhea_entry = status_report
+        .resources
+        .iter()
+        .find(|r| r.name == "rhea")
+        .unwrap();
+    assert_eq!(rhea_entry.holders.len(), 1);
+    assert_eq!(rhea_entry.holders[0].holder.kind, "job");
+    assert_eq!(rhea_entry.holders[0].holder.job_id, Some(rhea_job_id));
+    assert_eq!(rhea_entry.holders[0].holder.source, "inferred");
+    assert_eq!(rhea_entry.queued.len(), 1);
+    assert_eq!(rhea_entry.queued[0].holder.kind, "adhoc");
+    assert_eq!(rhea_entry.queued[0].holder.job_id, None);
+    assert_eq!(rhea_entry.queued[0].holder.source, "none");
+
+    // Check build: injected bogus job_id=999999 does NOT spoof kind="job"
+    let build_entry = status_report
+        .resources
+        .iter()
+        .find(|r| r.name == "build")
+        .unwrap();
+    let bogus_h = build_entry
+        .holders
+        .iter()
+        .find(|h| h.seq == grant_bogus.ticket_seq)
+        .unwrap();
+    assert_eq!(bogus_h.holder.kind, "adhoc");
+    assert_eq!(bogus_h.holder.job_id, None);
+
+    // Cleanup tickets
+    let _ = resource::release_ticket(&mut conn, grant_bogus.ticket_seq);
+    let _ = resource::release_ticket(&mut conn, maxq_adhoc_seq);
+    let _ = resource::release_ticket(&mut conn, rhea_held_seq);
+    let _ = resource::release_ticket(&mut conn, rhea_queued_seq);
+
+    // --- [N3] Peer health dismissal clears on recovery/status change so a later recurrence surfaces ---
+    let ev_same = "Error: weekly quota limit reached";
+    let ev_hash = tmux::compute_status_evidence_hash(Some(ev_same)).unwrap();
+    conn.execute(
+        "UPDATE peers SET status = 'rate_limited', status_evidence = ?1, waiter_pid = ?2, waiter_start_ticks = ?3 WHERE id = 'claude'",
+        params![ev_same, my_pid, my_ticks],
+    )
+    .unwrap();
+    tmux::dismiss_peer_health(&conn, "claude", "rate_limited", &ev_hash).unwrap();
+    let rec_before = tmux::get_peer_record(&conn, "claude").unwrap();
+    assert_eq!(rec_before.status_dismissed_status.as_deref(), Some("rate_limited"));
+
+    // Probe transitions claude (with live waiter_pid and no tmux pane) to status="waiting" -> clears dismissal!
+    let health = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
+    assert_eq!(health.status, "waiting");
+    assert!(!health.status_dismissed);
+    let rec_after = tmux::get_peer_record(&conn, "claude").unwrap();
+    assert_eq!(rec_after.status_dismissed_status, None);
+    assert_eq!(rec_after.status_dismissed_hash, None);
+    assert_eq!(rec_after.status_dismissed_at, None);
+
+    // If the exact same error line recurs later, it MUST surface (status_dismissed == false)
+    assert!(!tmux::is_peer_status_dismissed(
+        "rate_limited",
+        Some(&ev_hash),
+        rec_after.status_dismissed_status.as_deref(),
+        rec_after.status_dismissed_hash.as_deref(),
+    ));
 }

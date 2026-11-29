@@ -447,6 +447,10 @@ pub fn wait_for_events(
             waiter_pid = ?1,
             waiter_start_ticks = ?2,
             status = 'waiting',
+            status_evidence = NULL,
+            status_dismissed_status = NULL,
+            status_dismissed_hash = NULL,
+            status_dismissed_at = NULL,
             last_heartbeat_at = ?3,
             last_seen_at = ?3
          WHERE id = ?4",

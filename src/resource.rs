@@ -251,8 +251,12 @@ pub(crate) fn parse_cgroup_systemd_unit(cgroup_text: &str) -> Option<String> {
     None
 }
 
-fn cgroup_systemd_unit_for_pid(pid: i64) -> Option<String> {
+fn cgroup_systemd_unit_for_pid(pid: i64, expected_start_ticks: i64) -> Option<String> {
     if pid <= 0 {
+        return None;
+    }
+    // Guard against PID reuse before reading /proc/<pid>/cgroup (Review #56 N1).
+    if !is_process_alive(pid, expected_start_ticks) {
         return None;
     }
     let content = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
@@ -276,7 +280,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
     let mut job_by_id: HashMap<i64, JobAttrRow> = HashMap::new();
     let mut job_by_ticket: HashMap<i64, i64> = HashMap::new();
     let mut job_by_unit: HashMap<String, i64> = HashMap::new();
-    let mut active_remote_jobs_by_host: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut running_remote_jobs_by_host: HashMap<String, Vec<i64>> = HashMap::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT id, name, unit_name, host, peer_id, item_id, workdir, ticket_seq, status
          FROM jobs
@@ -309,13 +313,11 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                         job_by_unit.entry(base.to_string()).or_insert(jid);
                     }
                 }
-                if job.host != "local"
-                    && matches!(
-                        job.status.as_str(),
-                        "running" | "queued" | "staging" | "dispatching"
-                    )
-                {
-                    active_remote_jobs_by_host
+                // Review #56 I1: ONLY truly running remote jobs without an already-bound ticket_seq
+                // (never queued/staging/dispatching jobs, and never jobs already bound to a different
+                // ticket) are eligible for inferred remote-host attribution.
+                if job.host != "local" && job.status == "running" && tseq.is_none() {
+                    running_remote_jobs_by_host
                         .entry(job.host.clone())
                         .or_default()
                         .push(jid);
@@ -380,10 +382,12 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
     };
 
     let resolve_holder = |t: &ResourceTicket| -> (Option<String>, Option<i64>, LeaseHolderAttribution) {
-        // 1. Direct recorded job_id / fenced_job_id / jobs.ticket_seq match
+        // 1. Direct recorded job_id / fenced_job_id / jobs.ticket_seq match.
+        // Only trust job_id / fenced_job_id when the referenced job row exists in jobs (Review #56 N2).
         let mut matched_job_id: Option<i64> = t
             .job_id
-            .or(t.fenced_job_id)
+            .filter(|jid| job_by_id.contains_key(jid))
+            .or_else(|| t.fenced_job_id.filter(|jid| job_by_id.contains_key(jid)))
             .or_else(|| job_by_ticket.get(&t.seq).copied());
         let mut source: &'static str = if matched_job_id.is_some() {
             "recorded"
@@ -392,8 +396,9 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
         };
 
         // 2. Fallback: local /proc/<pid>/cgroup leaf systemd unit -> jobs.unit_name
+        // (checks pid_start_ticks to prevent PID-reuse misattribution, Review #56 N1).
         if matched_job_id.is_none() {
-            if let Some(unit) = cgroup_systemd_unit_for_pid(t.pid) {
+            if let Some(unit) = cgroup_systemd_unit_for_pid(t.pid, t.pid_start_ticks) {
                 if let Some(&jid) = job_by_unit.get(&unit) {
                     matched_job_id = Some(jid);
                     source = "cgroup";
@@ -401,13 +406,15 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
             }
         }
 
-        // 3. Fallback: remote host lock with a unique active remote job on that host
-        if matched_job_id.is_none() {
+        // 3. Fallback: held remote-host lock with a unique truly-running remote job on that host.
+        // Never attribute a queued ticket to a running job or a held ticket to a queued/staging/dispatching
+        // job, and always label fallback matches `source: "inferred"` (Review #56 I1).
+        if matched_job_id.is_none() && t.state == "held" {
             for res_name in &t.resources {
-                if let Some(jids) = active_remote_jobs_by_host.get(res_name) {
+                if let Some(jids) = running_remote_jobs_by_host.get(res_name) {
                     if jids.len() == 1 {
                         matched_job_id = Some(jids[0]);
-                        source = "recorded";
+                        source = "inferred";
                         break;
                     }
                 }
@@ -428,11 +435,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
         let branch = t.branch.clone().or(wt_branch);
         let sha = t.sha.clone();
 
-        let has_recorded_meta = t.job_id.is_some()
-            || t.fenced_job_id.is_some()
-            || t.task.is_some()
-            || t.branch.is_some()
-            || t.sha.is_some();
+        let has_recorded_meta = t.task.is_some() || t.branch.is_some() || t.sha.is_some();
         if source == "none" && has_recorded_meta {
             source = "recorded";
         }
@@ -767,9 +770,10 @@ pub fn acquire_ticket_with_meta(
 ) -> Result<std::result::Result<GrantInfo, i32>> {
     let canonical = ws.canonicalize_resources(locks)?;
     let (pid, ticks) = current_pid_and_ticks();
-    let rec_job_id: Option<i64> = std::env::var("PEERSWARM_JOB_ID")
+    let raw_job_id: Option<i64> = std::env::var("PEERSWARM_JOB_ID")
         .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok());
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&id| id > 0);
     let rec_task = clean_opt_meta(meta.task)
         .or_else(|| clean_opt_meta(std::env::var("PEERSWARM_TASK").ok().as_deref()));
     let rec_branch = clean_opt_meta(meta.branch)
@@ -788,6 +792,24 @@ pub fn acquire_ticket_with_meta(
                 eprintln!("peerswarm resource: {msg}");
                 return Ok(Err(EXIT_NESTED_REFUSED));
             }
+        };
+        // Validate PEERSWARM_JOB_ID against existing active rows in `jobs` so fabricated/stale
+        // env values cannot spoof job attribution (Review #56 N2).
+        let rec_job_id: Option<i64> = match raw_job_id {
+            Some(jid) => {
+                let valid_job: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM jobs
+                         WHERE id = ?1
+                           AND status IN ('running', 'queued', 'staging', 'dispatching')",
+                        params![jid],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if valid_job { Some(jid) } else { None }
+            }
+            None => None,
         };
         let res_json = serde_json::to_string(&canonical)?;
         tx.execute(
@@ -2145,5 +2167,14 @@ mod tests {
             Some("peerswarm-job-bench-7.service")
         );
         assert_eq!(parse_cgroup_systemd_unit("0::/init.scope\n"), None);
+    }
+
+    #[test]
+    fn test_cgroup_systemd_unit_rejects_pid_reuse() {
+        let (pid, real_ticks) = current_pid_and_ticks();
+        let bogus_ticks = real_ticks.wrapping_add(12345).max(1);
+        assert_ne!(bogus_ticks, real_ticks);
+        // Mismatched start_ticks (recycled PID) MUST return None without trusting /proc/<pid>/cgroup (Review #56 N1).
+        assert_eq!(cgroup_systemd_unit_for_pid(pid, bogus_ticks), None);
     }
 }
