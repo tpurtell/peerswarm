@@ -5,9 +5,11 @@ use crate::models::now_iso;
 use crate::pm;
 use crate::push;
 use anyhow::{bail, Result};
+use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::process::Command;
+use std::sync::OnceLock;
 
 pub const VALID_ASK_PRIORITIES: &[&str] = &["normal", "high", "urgent"];
 
@@ -123,6 +125,58 @@ pub fn list_asks(
     Ok(out)
 }
 
+/// Detect an explicit GitHub issue/PR reference (`https://github.com/<repo>/(issues|pull)/<N>`
+/// or `GH #N` / `GitHub #N` / `PR #N`) from ask text without misinterpreting bare local `#N` IDs.
+fn detect_gh_issue_from_text(text: &str, repo: Option<&str>) -> Option<i64> {
+    static GH_URL_RE: OnceLock<Regex> = OnceLock::new();
+    static GH_TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let url_re = GH_URL_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:issues|pull)/(\d+)",
+        )
+        .unwrap()
+    });
+    for cap in url_re.captures_iter(text) {
+        let cap_repo = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        if repo.is_none_or(|r| r.eq_ignore_ascii_case(cap_repo)) {
+            if let Some(n) = cap.get(2).and_then(|m| m.as_str().parse::<i64>().ok()) {
+                return Some(n);
+            }
+        }
+    }
+    let tag_re = GH_TAG_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:gh|github|pr)\s*#(\d+)\b").unwrap()
+    });
+    if let Some(cap) = tag_re.captures(text) {
+        if let Some(n) = cap.get(1).and_then(|m| m.as_str().parse::<i64>().ok()) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Ensure the ask body includes the full clickable GitHub URL whenever a repo and issue/PR number
+/// are known, avoiding duplication if an issue or pull URL for that number is already present.
+fn ensure_gh_url_in_body(body: &str, repo: Option<&str>, gh_num: Option<i64>) -> String {
+    let trimmed = body.trim();
+    let (Some(repo), Some(num)) = (repo.map(str::trim).filter(|r| !r.is_empty()), gh_num) else {
+        return trimmed.to_string();
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    let repo_lower = repo.to_ascii_lowercase();
+    let issue_needle = format!("github.com/{repo_lower}/issues/{num}");
+    let pull_needle = format!("github.com/{repo_lower}/pull/{num}");
+    if lower.contains(&issue_needle) || lower.contains(&pull_needle) {
+        return trimmed.to_string();
+    }
+    let url = format!("https://github.com/{repo}/issues/{num}");
+    if trimmed.is_empty() {
+        format!("GitHub: {url}")
+    } else {
+        format!("{trimmed}\n\nGitHub: {url}")
+    }
+}
+
 /// Create a structured Operator Inbox ask, mirror details onto the linked local item and
 /// (best-effort) GitHub issue, and dispatch an iOS/browser Web Push notification.
 pub fn create_ask(
@@ -141,15 +195,29 @@ pub fn create_ask(
         bail!("operator ask subject cannot be empty");
     }
 
-    // Resolve GitHub issue number from linked local PM item if not explicitly provided
-    let mut gh_num = input.gh_issue_number;
-    if gh_num.is_none() {
+    let gh_repo = ws
+        .config
+        .github
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+
+    // Resolve GitHub issue number from explicit flag, linked local PM item, or explicit GH/PR text
+    let mut explicit_gh_num = input.gh_issue_number;
+    if explicit_gh_num.is_none() {
         if let Some(iid) = input.item_id {
             if let Ok(item) = pm::get_item(conn, iid) {
-                gh_num = item.gh_issue_number;
+                explicit_gh_num = item.gh_issue_number;
             }
         }
     }
+    let gh_num = explicit_gh_num
+        .or_else(|| detect_gh_issue_from_text(input.subject, gh_repo))
+        .or_else(|| detect_gh_issue_from_text(input.body, gh_repo));
+
+    let raw_body = input.body.trim();
+    let enriched_body = ensure_gh_url_in_body(raw_body, gh_repo, gh_num);
 
     let cleaned_opts: Vec<String> = input
         .options
@@ -171,7 +239,7 @@ pub fn create_ask(
             gh_num,
             input.priority,
             input.subject.trim(),
-            input.body.trim(),
+            enriched_body,
             input.recommendation.map(str::trim).filter(|s| !s.is_empty()),
             opts_json,
             input.artifact_path.map(str::trim).filter(|s| !s.is_empty()),
@@ -199,13 +267,13 @@ pub fn create_ask(
         let _ = pm::add_comment(conn, iid, &ask.from_peer, &ticket_md);
     }
 
-    // Best-effort mirror onto GitHub issue so the operator can browse full context on GitHub too
+    // Best-effort mirror onto GitHub issue (only when explicitly linked via --gh-issue or --item)
     if input.mirror_github && ws.config.github.enabled {
-        if let Some(num) = ask.gh_issue_number {
-            if let Some(repo) = ws.config.github.repo.clone().filter(|r| !r.trim().is_empty()) {
+        if let Some(num) = explicit_gh_num {
+            if let Some(repo) = gh_repo.map(str::to_string) {
                 let mut gh_body = format!(
                     "### PeerSwarm Operator Decision Needed (#{id})\n**From:** `{}` | **Priority:** `{}`\n\n**{}**\n\n{}",
-                    ask.from_peer, ask.priority, ask.subject, ask.body
+                    ask.from_peer, ask.priority, ask.subject, raw_body
                 );
                 if let Some(rec) = &ask.recommendation {
                     gh_body.push_str(&format!("\n\n**Recommendation:** {rec}"));
@@ -391,4 +459,76 @@ pub fn dismiss_ask(
         None,
     )?;
     get_ask(conn, ask_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ensure_gh_url_in_body_appends_once() {
+        let got = ensure_gh_url_in_body("Ready to close?", Some("tpurtell/cuteafd"), Some(2943));
+        assert_eq!(
+            got,
+            "Ready to close?\n\nGitHub: https://github.com/tpurtell/cuteafd/issues/2943"
+        );
+
+        let empty = ensure_gh_url_in_body("", Some("tpurtell/cuteafd"), Some(2943));
+        assert_eq!(empty, "GitHub: https://github.com/tpurtell/cuteafd/issues/2943");
+
+        let already_issue = ensure_gh_url_in_body(
+            "See https://github.com/tpurtell/cuteafd/issues/2943 for logs.",
+            Some("tpurtell/cuteafd"),
+            Some(2943),
+        );
+        assert_eq!(
+            already_issue,
+            "See https://github.com/tpurtell/cuteafd/issues/2943 for logs."
+        );
+
+        let already_pr = ensure_gh_url_in_body(
+            "Review https://github.com/tpurtell/cuteafd/pull/2943 before merge.",
+            Some("tpurtell/cuteafd"),
+            Some(2943),
+        );
+        assert_eq!(
+            already_pr,
+            "Review https://github.com/tpurtell/cuteafd/pull/2943 before merge."
+        );
+
+        let no_repo = ensure_gh_url_in_body("Hello", None, Some(2943));
+        assert_eq!(no_repo, "Hello");
+    }
+
+    #[test]
+    fn test_detect_gh_issue_from_text() {
+        assert_eq!(
+            detect_gh_issue_from_text("Close GH #2943?", Some("tpurtell/cuteafd")),
+            Some(2943)
+        );
+        assert_eq!(
+            detect_gh_issue_from_text("Check PR #2950 please", Some("tpurtell/cuteafd")),
+            Some(2950)
+        );
+        assert_eq!(
+            detect_gh_issue_from_text(
+                "See https://github.com/tpurtell/cuteafd/pull/2955#discussion_r1",
+                Some("tpurtell/cuteafd")
+            ),
+            Some(2955)
+        );
+        // Bare local ticket IDs like #1 must not be misinterpreted as GitHub issues
+        assert_eq!(
+            detect_gh_issue_from_text("Update item #1 and ask #5", Some("tpurtell/cuteafd")),
+            None
+        );
+        // Different repo URL must not match configured repo
+        assert_eq!(
+            detect_gh_issue_from_text(
+                "Upstream https://github.com/other/repo/issues/99",
+                Some("tpurtell/cuteafd")
+            ),
+            None
+        );
+    }
 }

@@ -686,6 +686,26 @@ function fmtAgo(iso) {
 function escHtml(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+function linkifyHtml(s) {
+  const raw = String(s ?? '');
+  const parts = raw.split(/(https?:\/\/[^\s<>"'`]+)/g);
+  return parts.map((part, idx) => {
+    if (idx % 2 === 0) return escHtml(part);
+    let url = part;
+    let trail = '';
+    while (url.length > 0 && /[.,;:!?\]}]/.test(url[url.length - 1])) {
+      trail = url[url.length - 1] + trail;
+      url = url.slice(0, -1);
+    }
+    while (url.endsWith(')') && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) {
+      trail = ')' + trail;
+      url = url.slice(0, -1);
+    }
+    if (!/^https?:\/\/[^/\s]+/.test(url)) return escHtml(part);
+    const safeUrl = escHtml(url);
+    return `<a href="${safeUrl}" target="_blank" rel="noopener" style="color:#7dd3fc;text-decoration:underline;word-break:break-all;">${safeUrl}</a>${escHtml(trail)}`;
+  }).join('');
+}
 function getSummary(type, id) {
   return SNAP?.summaries?.[type]?.[String(id)] || null;
 }
@@ -2176,7 +2196,7 @@ function renderOperatorInbox() {
       ? `<button class="btn" style="padding:2px 8px;font-size:10px;" onclick='openArtifact(${JSON.stringify(a.artifact_path)})'>📄 Artifact</button>`
       : '';
     const recHtml = a.recommendation
-      ? `<div class="ask-rec"><b>Recommendation:</b> ${escHtml(a.recommendation)}</div>`
+      ? `<div class="ask-rec"><b>Recommendation:</b> ${linkifyHtml(a.recommendation)}</div>`
       : '';
     const optsHtml = (isOpen && Array.isArray(a.options) && a.options.length)
       ? `<div class="ask-opts">${a.options.map(opt => `<button class="ask-opt-btn" onclick='submitAskReply(${a.id}, ${JSON.stringify(opt)})'>${escHtml(opt)}</button>`).join('')}</div>`
@@ -2189,7 +2209,7 @@ function renderOperatorInbox() {
              <button class="btn" onclick="dismissAsk(${a.id})">Dismiss</button>
            </div>
          </div>`
-      : `<div class="ask-answer-box"><b>${escHtml(a.status.toUpperCase())}:</b> ${escHtml(a.answer || '(no note)')} <span style="opacity:0.7;">· ${escHtml(a.answered_by || 'operator')} · ${fmtAgo(a.answered_at)}</span></div>`;
+      : `<div class="ask-answer-box"><b>${escHtml(a.status.toUpperCase())}:</b> ${linkifyHtml(a.answer || '(no note)')} <span style="opacity:0.7;">· ${escHtml(a.answered_by || 'operator')} · ${fmtAgo(a.answered_at)}</span></div>`;
 
     return `
       <div class="ask-card ${isOpen ? 'open' : 'answered'}">
@@ -2202,7 +2222,7 @@ function renderOperatorInbox() {
           <span style="font-size:11px;color:var(--text-2);font-family:var(--mono);">${fmtAgo(a.created_at)}</span>
         </div>
         <div class="ask-subj">${escHtml(a.subject)}</div>
-        ${a.body ? `<div class="ask-body">${escHtml(a.body)}</div>` : ''}
+        ${a.body ? `<div class="ask-body">${linkifyHtml(a.body)}</div>` : ''}
         ${recHtml}
         ${optsHtml}
         ${replyHtml}

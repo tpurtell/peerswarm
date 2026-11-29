@@ -2527,7 +2527,18 @@ pub fn run(cli: Cli) -> Result<i32> {
                             println!("Item: #{iid}");
                         }
                         if let Some(gh) = ask.gh_issue_number {
-                            println!("GitHub Issue: #{gh}");
+                            if let Some(repo) = ws
+                                .config
+                                .github
+                                .repo
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|r| !r.is_empty())
+                            {
+                                println!("GitHub Issue: #{gh} (https://github.com/{repo}/issues/{gh})");
+                            } else {
+                                println!("GitHub Issue: #{gh}");
+                            }
                         }
                         if let Some(rec) = &ask.recommendation {
                             println!("Recommendation: {rec}");
