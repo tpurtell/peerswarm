@@ -632,7 +632,12 @@
     <div class="sheet-h"><h2 id="peerSheetTitle">Coordinator</h2><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
     <div class="peertabs" id="peerTabs" role="tablist"></div>
     <div id="peerModeBar" style="flex:none;padding:8px 12px;background:var(--surf);border-bottom:1px solid var(--line)"></div>
-    <div class="sheet-b" id="peerBody"><div class="cols" id="peerHead"></div><div class="cols" id="peerOverview"></div><div class="cols" id="peerSession" hidden></div></div>
+    <div class="sheet-b" id="peerBody"><div class="cols" id="peerHead"></div><div class="cols" id="peerOverview"></div><div class="cols" id="peerSession" hidden>
+      <div class="sessbar"><label class="sr" for="sessSearch">Search this session</label>
+        <input class="field" id="sessSearch" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Search this session…" />
+        <button class="btn" data-act="sess-search">Search</button></div>
+      <div class="cols" id="sessView"></div>
+    </div></div>
   </div>
 </div>
 
@@ -833,11 +838,27 @@ function grp(key, title, count, inner, cls = '') {
   return `<section class="card grp ${cls}${open ? ' open' : ''}" data-xk="${esc(key)}"><div class="grp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp">${CHEV}<span>${title}</span><span class="ct">${count}</span></div><div class="list">${inner}</div></section>`;
 }
 const HTML_CACHE = {};
+// Rule for every live region: never rebuild a subtree that holds the focused text control. Replacing it destroys
+// the input, and on iOS that drops the keyboard mid-word. The update is kept and applied when focus leaves.
+const PENDING_HTML = {};
+function holdsFocus(el) {
+  const a = document.activeElement;
+  return !!a && !!el && a !== document.body && el.contains(a) && (/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) || a.isContentEditable);
+}
 function put(id, html) {
-  if (HTML_CACHE[id] === html) return false;
+  if (HTML_CACHE[id] === html) { delete PENDING_HTML[id]; return false; }
   const el = $(id); if (!el) return false;
+  if (holdsFocus(el)) { PENDING_HTML[id] = html; return false; }
+  delete PENDING_HTML[id];
   HTML_CACHE[id] = html; el.innerHTML = html; return true;
 }
+function flushPendingHtml() {
+  for (const id of Object.keys(PENDING_HTML)) {
+    const el = $(id);
+    if (el && !holdsFocus(el)) { const h = PENDING_HTML[id]; delete PENDING_HTML[id]; put(id, h); }
+  }
+}
+document.addEventListener('focusout', () => setTimeout(flushPendingHtml, 0));
 function meter(v, color, mark, thin) {
   const w = v == null ? 0 : Math.max(0, Math.min(100, v));
   return `<div class="meter${thin ? ' thin' : ''}" style="--mc:${color || 'var(--accent)'}"><i style="width:${w}%"></i>${mark != null ? `<u style="left:${Math.max(0, Math.min(100, mark))}%" title="Even pace"></u>` : ''}</div>`;
@@ -1167,7 +1188,7 @@ function renderConn() {
 let PENDING_SEND = null;    // an answer inside its undo window: { id, answer, timer }
 const DRAFTS = LS.get('ps_drafts', {});
 function saveDraft(key, val) { if (val) DRAFTS[key] = val; else delete DRAFTS[key]; LS.set('ps_drafts', DRAFTS); }
-function typingIn(el) { const a = document.activeElement; return a && el && el.contains(a) && (a.tagName === 'TEXTAREA' || a.tagName === 'INPUT'); }
+function typingIn(el) { return holdsFocus(el); }
 
 function askCard(a) {
   const ghRepo = SNAP.github_repo || '';
@@ -1954,23 +1975,33 @@ function evRow(e, results, st) {
 }
 function renderSession() {
   const id = PEER_OPEN; if (!id || PEER_MODE !== 'session') return;
-  const box = $('peerSession');
+  const box = $('sessView');      // the search box above it is static markup and is never rebuilt
   const s = SESS[id] || {};
-  const bar = `<div class="sessbar"><label class="sr" for="sessSearch">Search ${esc(id)}'s session</label>
-      <input class="field" id="sessSearch" type="search" enterkeyhint="search" autocomplete="off" placeholder="Search ${esc(id)}'s session…" value="${esc(s.q || '')}" />
-      <button class="btn" data-act="sess-search" data-id="${esc(id)}">Search</button></div>`;
+  const inp = $('sessSearch');
+  if (inp.dataset.peer !== id) {  // a different coordinator: relabel, and reset the text unless it is being typed in
+    inp.dataset.peer = id;
+    inp.placeholder = `Search ${id}'s session…`;
+    if (document.activeElement !== inp) inp.value = s.q || '';
+  }
   if (!cap('session')) {
+    const sig = `${id}:${PANES[id]?.content_hash || '-'}`;
+    if (box.dataset.sig === sig) return;                       // the terminal has not changed: nothing to do
+    const b = $('peerBody');
+    const samePeer = (box.dataset.sig || '').split(':')[0] === id;
+    const atEnd = !samePeer || (b.scrollHeight - b.scrollTop - b.clientHeight < 60), top = b.scrollTop;
+    box.dataset.sig = sig;
     const tail = paneTail(id, 120);
-    box.innerHTML = `${bar}<div class="banner" style="border-radius:12px;border:1px solid var(--line)">The full session history arrives with the next server update. Until then this is the live terminal tail.</div>
+    box.innerHTML = `<div class="banner" style="border-radius:12px;border:1px solid var(--line)">The full session history arrives with the next server update. Until then this is the live terminal tail.</div>
       <pre class="term-b reader" style="max-height:none;border-radius:14px;background:#03060d" tabindex="0">${esc(tail ?? '(no pane capture yet)')}</pre>`;
-    const b = $('peerBody'); b.scrollTop = b.scrollHeight;
+    b.scrollTop = atEnd ? b.scrollHeight : top;                // follow the tail only if you were at it
     return;
   }
+  box.dataset.sig = '';
   const evs = s.events || [];
   const results = {}; const calls = new Set();
   for (const e of evs) { if (e.kind === 'tool_result' && e.tool?.call_id) results[e.tool.call_id] = e; if (e.kind === 'tool_call' && e.tool?.call_id) calls.add(e.tool.call_id); }
   const st = { peer: id, lastModel: null, focusId: s.focusId, calls };
-  box.innerHTML = bar +
+  box.innerHTML =
     (s.error ? `<div class="banner crit" style="border-radius:12px">${esc(s.error)}</div>` : '') +
     (s.hasMore ? `<div class="ev-notice" id="sessOlder">${s.loading ? 'Loading earlier…' : 'Scroll up for earlier'}</div>` : (evs.length ? '<div class="ev-notice">Start of the recorded session</div>' : '')) +
     `<div class="evs" id="sessList">${evs.map(e => evRow(e, results, st)).join('')}</div>` +
@@ -3214,6 +3245,8 @@ async function refreshSnapshot() {
 // ---------- Answering asks: one tap, with a short undo window so a thumb slip is not a decision ----------
 function rerenderAsks() { HTML_CACHE.operatorInboxList = null; renderNeeds(); }
 function queueDecision(kind, id, answer) {
+  // A decision was made: let go of the reply box so the card can redraw (iOS keeps a textarea focused when a button is tapped).
+  if (holdsFocus($('operatorInboxList'))) document.activeElement.blur();
   if (!isUnlocked()) { openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true); return; }
   flushPending();
   if (!Number(UI.undo)) { doDecision(kind, id, answer); return; }
@@ -3387,7 +3420,7 @@ const ACT = {
   search() { openSearch(); },
   'search-scope'(d) { SEARCH.peer = d.peer; runSearch(false); },
   'search-more'() { runSearch(true); },
-  'sess-search'(d) { openSearch($('sessSearch')?.value || '', d.id); },
+  'sess-search'() { openSearch($('sessSearch')?.value || '', PEER_OPEN); },
   'sess-latest'(d) { const s = SESS[d.id]; if (s && s.nextAfter) { s.events = []; s.nextAfter = null; s.focusId = null; s.q = ''; sessOpen(d.id); } else { const b = $('peerBody'); b.scrollTop = b.scrollHeight; } },
   async 'ev-full'(d) {
     try {
