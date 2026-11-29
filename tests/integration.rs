@@ -2036,4 +2036,25 @@ fn test_external_gpu_db_idle_alert_swarm_log_and_fork_worktree() {
     assert!(listed.iter().any(|w| w.task_slug.as_deref() == Some("ernie-kernel")));
     state::remove_worktree(&ws, &conn, "ernie-kernel", false).unwrap();
     assert!(!Path::new(&wt.path).exists());
+
+    // 3. Regression: healthy Codex `/status` output ("Weekly limit: 78% left" + "information on rate limits")
+    // must classify as `idle`, NEVER false-positive `quota_exhausted` or `rate_limited`!
+    let codex_status_screen = r#"
+/status
+
+  >_ OpenAI Codex (v0.172.0)
+
+  Visit https://chatgpt.com/settings/usage for up-to-date
+  information on rate limits and credits
+
+  Context window:      95% left (32.9K used / 475K)
+  Weekly limit:        [████████████████░░░░] 78% left (resets 3:41 AM on 2 Dec)
+  Credits:             56777 credits
+
+› Ask Codex to do anything
+
+  GPT-6.2-Sol high · Context 95% left · weekly 78% left · 0 out
+"#;
+    let (cls, diag) = tmux::classify_screen("codex", codex_status_screen);
+    assert_eq!(cls, "idle", "healthy Codex /status must be idle, got {cls} ({diag:?})");
 }

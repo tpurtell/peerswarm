@@ -1685,23 +1685,6 @@ pub fn tail_agy_jsonl(
             .and_then(|x| x.as_str())
             .unwrap_or("agy")
             .to_string();
-        if is_subagent {
-            let _ = upsert_subagent(
-                conn,
-                &format!("agy:{session_id}"),
-                peer_id,
-                "",
-                &format!("agy-sub-{}", &session_id[..session_id.len().min(8)]),
-                "subagent",
-                &model,
-                None,
-                None,
-                "running",
-                &ts,
-                sum,
-                Some(&path.display().to_string()),
-            );
-        }
 
         conn.execute(
             "INSERT INTO token_deltas

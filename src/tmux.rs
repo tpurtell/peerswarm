@@ -1405,7 +1405,7 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
 
     static QUOTA_RE: OnceLock<Regex> = OnceLock::new();
     let quota_re = QUOTA_RE.get_or_init(|| {
-        Regex::new(r"(?i)usage_limit_reached|weekly limit|hit your (?:usage |)limit|quota exceeded|out of (?:usage|quota|credits)|insufficient_quota|credit balance|spending (?:cap|limit)|billing hard limit|authentication failed|not signed in|please (?:log ?in|sign in)|session expired|invalid_api_key").unwrap()
+        Regex::new(r"(?i)usage_limit_reached|(?:reached|hit|exceeded|out of)\s+(?:your\s+)?weekly limit|weekly limit[^\n]{0,28}(?:reached|exceeded|exhausted|0%\s*left)|hit your (?:usage |)limit|quota exceeded|out of (?:usage|quota|credits)|insufficient_quota|credit balance|spending (?:cap|limit)|billing hard limit|authentication failed|not signed in|please (?:log ?in|sign in)|session expired|invalid_api_key").unwrap()
     });
     if let Some(m) = quota_re.find(&tail) {
         return (
@@ -1416,7 +1416,7 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
 
     static RATE_RE: OnceLock<Regex> = OnceLock::new();
     let rate_re = RATE_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:429|503)\b|UNAVAILABLE\s*\(code 503\)|eligibility check failed:\s*UNAVAILABLE|rate limit|at capacity|overloaded|too many requests").unwrap()
+        Regex::new(r"(?i)\b(?:429|503)\b|UNAVAILABLE\s*\(code 503\)|eligibility check failed:\s*UNAVAILABLE|rate[\s_-]*limit(?:ed|\s+exceeded|\s+reached|\s+error)|hit your rate limit|at capacity|overloaded|too many requests").unwrap()
     });
     if let Some(m) = rate_re.find(&tail) {
         return (

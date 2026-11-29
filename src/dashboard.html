@@ -1092,9 +1092,9 @@ function animLoop(nowMs) {
       ctx.beginPath(); ctx.arc(pos.x, pos.y, radius + 15, tSec*0.5, tSec*0.5 + Math.PI*1.3); ctx.stroke();
     }
 
-    // Orbiting subagent satellites (real tracked subagents with clickable briefs, falling back to child_count)
+    // Orbiting subagent satellites (real tracked running subagents only — never raw OS helper child processes)
     const trackedSubs = (subsByPeer[p.id] || []).slice(0, 8);
-    const satCount = Math.max(trackedSubs.length, Math.min(6, p.child_count > 1 ? p.child_count - 1 : 0));
+    const satCount = trackedSubs.length;
     for (let s = 0; s < satCount; s++) {
       const subObj = trackedSubs[s] || null;
       const ang = tSec * (0.65 + s*0.12) + (s * Math.PI * 2 / Math.max(1, satCount));
