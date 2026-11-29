@@ -94,6 +94,7 @@
 
   /* Hero Topology + Replay Bar */
   .hero-wrap { position: relative; }
+  .canvas-stage { position: relative; }
   #swarmCanvas {
     display: block; width: 100%; height: 410px;
     background: radial-gradient(circle at 50% 42%, rgba(30, 58, 138, 0.22), rgba(5, 8, 17, 0.94) 72%);
@@ -296,20 +297,22 @@
 <main>
   <!-- HERO: Animated Swarm Topology + Time-Lapse Replay -->
   <section class="card hero-wrap">
-    <div class="canvas-overlay-top">
-      <div style="display:flex;gap:8px;align-items:center;">
-        <span class="pill ok" id="canvasSubtitle">Swarm Constellation & Cluster Rack</span>
-        <span class="pill" id="packetCounter">Packets: 0</span>
+    <div class="canvas-stage">
+      <div class="canvas-overlay-top">
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span class="pill ok" id="canvasSubtitle">Swarm Constellation & Cluster Rack</span>
+          <span class="pill" id="packetCounter">Packets: 0</span>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button class="btn active" id="btnLiveMode" onclick="setMode('live')">● LIVE</button>
+          <button class="btn" id="btnReplayMode" onclick="setMode('replay')">▶ TIME-LAPSE REPLAY</button>
+        </div>
       </div>
-      <div style="display:flex;gap:6px;">
-        <button class="btn active" id="btnLiveMode" onclick="setMode('live')">● LIVE</button>
-        <button class="btn" id="btnReplayMode" onclick="setMode('replay')">▶ TIME-LAPSE REPLAY</button>
+      <canvas id="swarmCanvas"></canvas>
+      <div class="canvas-ticker">
+        <div class="ticker-pill" id="liveTicker">Connecting to PeerSwarm telemetry stream...</div>
+        <div class="ticker-pill" id="clockBadge">-</div>
       </div>
-    </div>
-    <canvas id="swarmCanvas"></canvas>
-    <div class="canvas-ticker">
-      <div class="ticker-pill" id="liveTicker">Connecting to PeerSwarm telemetry stream...</div>
-      <div class="ticker-pill" id="clockBadge">-</div>
     </div>
     <div class="replay-bar" id="replayControls">
       <button class="btn" id="btnPlayPause" onclick="toggleReplayPlay()">▶ Play</button>
