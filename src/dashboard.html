@@ -292,6 +292,15 @@
   }
   textarea.field { resize: vertical; line-height: 1.4; }
   ::placeholder { color: var(--tx3); opacity: 1; }
+  /* A coordinator's Budget tile: one quiet line of its own under the figures, for what can be read or done about them. */
+  .btools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .bref { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 12px 0 10px; border-radius: 999px; border: 1px solid var(--line2); background: var(--surf); color: var(--tx2); font-size: 13.5px; font-weight: 650; white-space: nowrap; }
+  .bref svg.ic { width: 18px; height: 18px; }
+  .bref[disabled] { opacity: 0.75; cursor: default; }
+  .bref[aria-busy="true"] svg.ic { animation: bspin 1s linear infinite; }
+  @keyframes bspin { to { transform: rotate(360deg); } }
+  .bnote { font-size: 13px; color: var(--tx2); overflow-wrap: anywhere; }
+  .bnote.bad { color: var(--crit); }
   /* The order a list is in: a chip that names it, and a short menu to change it. */
   .sortchip { gap: 6px; border-style: dashed; }
   .sortchip .ic { width: 15px; height: 15px; flex: none; }
@@ -713,6 +722,7 @@
     <symbol id="i-bang" viewBox="0 0 24 24"><path d="M12 4v10M12 19.5v.5"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5.5l3.5 2"/></symbol>
     <symbol id="i-clip" viewBox="0 0 24 24"><path d="M20 11.5l-8.1 8.1a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4l7.6-7.6"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3M19.5 4.5v4h-4"/></symbol>
     <symbol id="i-sort" viewBox="0 0 24 24"><path d="M4 7h16M4 12h11M4 17h6"/></symbol>
     <symbol id="i-follow" viewBox="0 0 24 24"><path d="M12 4v11M6.5 10l5.5 5.5L17.5 10M5.5 20h13"/></symbol>
   </defs>
@@ -2836,6 +2846,66 @@ function rateText(a) { // the long form, for the expanded account
   if (r.pctPerHour != null) return `${r.pctPerHour.toFixed(2)}% per hour (this week's average)${left ? ' · ' + left : ''}`;
   return 'no rate yet: waiting for the first usage reading';
 }
+// Reading a coordinator's usage now (contract: budget.refresh). One press asks the server to read the active account's
+// usage from that coordinator's own /usage or /status screen, when it can prove the coordinator is idle. The page only
+// asks and says what came back: it never asks again by itself, and every answer is followed by a fresh snapshot,
+// because the reading shown on the tile is the snapshot's, not the answer's.
+const BUDGET_RF = {};          // coordinator -> { busy, note, bad, seq }
+let BUDGET_RF_LIMIT_MS = 20000;   // the server answers within about 8 s. A request with no answer by then is treated as lost: it is not withdrawn, and whatever it answers later is not shown.
+function budgetRefreshHtml(p) {
+  if (!cap('budget.refresh')) return '';
+  const s = BUDGET_RF[p.peer_id] || {}, who = esc(p.peer_id);
+  return `<button class="bref" data-act="budget-refresh" data-id="${who}"${s.busy ? ' disabled aria-busy="true"' : ''} aria-label="${s.busy ? `Reading ${who}’s usage` : `Read ${who}’s usage now`}" title="Reads the active account’s usage from ${who}’s own usage screen, when ${who} is idle. Nothing else is typed, and no account is changed."><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span>${s.busy ? 'Reading…' : 'Refresh'}</span></button>`;
+}
+function budgetNoteHtml(p) { const s = BUDGET_RF[p.peer_id]; return s && s.note ? `<div class="bnote${s.bad ? ' bad' : ''}" role="status">${esc(s.note)}</div>` : ''; }
+function budgetRefreshSaid(peer, res, e) { // what one answer means, in the page's words. -> [text, is it a failure]
+  const n = (v) => typeof v === 'number' && isFinite(v);
+  if (res && res.ok && res.code === 'refreshed') {
+    const parts = [n(res.weekly_remaining_pct) ? `${pct(res.weekly_remaining_pct, 1)} of the week left` : 'the weekly figure is unknown'];
+    if (n(res.five_hour_remaining_pct)) parts.push(`${pct(res.five_hour_remaining_pct, 1)} of the 5-hour window left`);
+    return [`Read ${res.observed_at ? agoWords(res.observed_at) : 'just now'}${res.account_id ? ' from ' + res.account_id : ''}: ${parts.join(', ')}${res.exhausted ? '. Exhausted' : ''}.`, false];
+  }
+  // Whether the usage was read is only said when an answer says it. A lost connection, a gateway's answer or no answer
+  // in time can all follow a refresh that did happen, so those say that it is not known; the snapshot that follows
+  // every answer shows whatever reading the server now has.
+  const unknown = (why) => [`${why}, so it is not known whether ${peer}’s usage was read. The tile shows the server’s newest reading.`, true];
+  if (e === 'late') return unknown(`No answer came back within ${Math.round(BUDGET_RF_LIMIT_MS / 1000)} s`);
+  if (!e) return unknown('The server answered without a result');
+  if (e.message === 'missing token') return ['This device is locked, so nothing was asked. Unlock it and try again.', true];
+  const code = e.code || (e.data && e.data.code) || '', wait = e.data && n(e.data.retry_after_secs) ? Math.max(1, Math.min(30, Math.round(e.data.retry_after_secs))) : null;
+  const by = {
+    unknown_peer: `The server no longer has a coordinator called ${peer}.`,
+    unsupported_peer: `${peer}’s CLI has no usage screen the server can read.`,
+    peer_unavailable: `${peer} is not running, so there is no new reading.`,
+    peer_busy: `${peer} is not at an empty prompt, or is working. Nothing was typed. Try again when it is idle.`,
+    refresh_in_progress: `Something else is using ${peer}’s terminal right now (another refresh, a nudge or an account switch). Try again shortly.`,
+    screen_changed: `${peer}’s screen changed during the refresh, so no more keys were sent. The last reading is kept and the session is left as it is.`,
+    refresh_rate_limited: `The server reads a coordinator’s usage at most once every 30 s.${wait ? ` Try again in ${wait} s.` : ' Try again shortly.'}`,
+    no_reading: 'No new reading came back in time. The last reading is kept.',
+    refresh_failed: 'The refresh failed on the server. The last reading is kept.',
+  };
+  if (by[code]) return [by[code], true];
+  if (e.status === 401) return ['This device is locked or signed out, so nothing was read. Unlock it and try again.', true];   // refused before the handler
+  if (e.status === 403) return [`This device was not allowed to do that (${String(e.message || 'forbidden').slice(0, 120)}), so nothing was read.`, true];
+  if (e.status === 400) return [`The server did not accept the request (${String(e.message || 'invalid').slice(0, 120)}), so nothing was read.`, true];
+  if (e.status) return unknown(`The server answered ${e.status}${e.message ? ' (' + String(e.message).slice(0, 120) + ')' : ''}`);
+  return unknown('The connection was lost before an answer came back');
+}
+async function budgetRefresh(peer) {
+  if (!cap('budget.refresh') || !(SNAP.budget && (SNAP.budget.peers || []).some(p => p.peer_id === peer))) return;
+  const s = BUDGET_RF[peer] || (BUDGET_RF[peer] = {});
+  if (s.busy) return;                                     // one request per coordinator at a time; the button is disabled as well
+  const draw = () => { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); };
+  Object.assign(s, { busy: true, note: '', bad: false }); draw();
+  let res = null, err = null, late = false;
+  const sent = operatorPost('/api/operator/budget-refresh', { peer_id: peer }, { quiet: true }).then((r) => { res = r; }, (e) => { err = e; });
+  await Promise.race([sent, new Promise(r => setTimeout(() => { late = res === null && err === null; r(); }, BUDGET_RF_LIMIT_MS))]);
+  if (late) { sent.then(() => refreshSnapshot()); err = 'late'; res = null; }   // its answer, when it comes, changes no words here: only the snapshot is read again
+  const [note, bad] = budgetRefreshSaid(peer, res, err);
+  Object.assign(s, { busy: false, note, bad }); draw();
+  if (err && err.message === 'missing token') openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
+  else refreshSnapshot();                                 // whatever came back, the tile's reading is the next snapshot's
+}
 function budgetRow(p, inSheet) {
   const col = pvar(p.peer_id);
   const h = peerOf(p.peer_id);
@@ -2848,6 +2918,7 @@ function budgetRow(p, inSheet) {
   if (pace != null) bits.push(`<span style="color:${pace < -5 ? 'var(--warn)' : 'inherit'}">${Math.abs(pace).toFixed(1)} pts ${pace >= 0 ? 'ahead of' : 'behind'} pace</span>`);
   const hl = hoursLeftText(accountRate(act));
   if (hl) bits.push(hl);
+  const tools = [budgetRefreshHtml(p)].filter(Boolean).map((t, i, all) => (i === all.length - 1 && all.length > 1 ? '<span class="spacer"></span>' : '') + t).join('');
   if (act.weekly_resets_at) bits.push(`resets ${fmtUntil(act.weekly_resets_at)}`);
   if (h && h.restart_count > 0) bits.push(`<span title="Restarts and failovers">↻${h.restart_count}</span>`);
   if (p.standby_accounts_ready > 0) bits.push(`${p.standby_accounts_ready} standby`);
@@ -2855,6 +2926,7 @@ function budgetRow(p, inSheet) {
       <div class="meta nowrap"><span class="pn" style="--pc:${col};font-size:16px;letter-spacing:.03em"><i></i>${esc(p.peer_id.toUpperCase())}</span><span class="clamp1" style="min-width:0">${esc(p.model)}</span><span class="spacer"></span>${state ? pill(state[1], state[0]) : pill(stCls, String(p.routing_status).replace('_', ' ').toLowerCase())}</div>
       <div class="meta nowrap"><span style="flex:1;min-width:0">${meter(w, quotaColor(w, col), act.ideal_weekly_remaining_pct)}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${pct(w)} left</b></div>
       <div class="meta nowrap" style="align-items:flex-start"><span class="t3 dots" style="flex:1">${bits.join(' · ') || 'awaiting the first usage probe'}</span>${act.credits_balance != null ? `<span class="t3 num" style="flex:none;white-space:nowrap;color:var(--tx2)">${creditsText(act)}</span>` : ''}</div>
+      ${tools ? `<div class="btools">${tools}</div>` : ''}${budgetNoteHtml(p)}
     </div>`;
   const body = `<div class="t2">${state ? `<b>${esc(state[0][0].toUpperCase() + state[0].slice(1))}.</b> ` : ''}${esc(p.routing_reason || '')} <span class="t3">Routing: ${esc(String(p.routing_status).replace('_', ' ').toLowerCase())}.</span></div>
     ${(p.accounts || []).map(a => accountDetail(a, col)).join('')}
@@ -6598,6 +6670,7 @@ const ACT = {
     else { st.follow = true; st.unseen = 0; scrollToEnd(sc); st.top = sc.scrollTop; }
     paintFollow(key);
   },
+  'budget-refresh'(d) { budgetRefresh(d.id); },
   peer(d) { if ($('chatSheet').classList.contains('open') && SHEETS[SHEETS.length - 1] === 'chatSheet') hideSheet('chatSheet'); openPeer(d.id); },
   'peer-mode'(d) { PEER_MODE = d.mode; renderPeer(); if (d.mode === 'session') sessOpen(PEER_OPEN); else { sessStop(); $('peerBody').scrollTop = 0; restoreStreams(); } },
   'peer-console'(d) { UI.pane = d.id; saveUI(); go('swarm', 'consoles'); },
