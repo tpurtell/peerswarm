@@ -2412,19 +2412,29 @@ pub fn classify_screen_with_evidence(
     let bottom4 = lines[lines.len().saturating_sub(4)..].join("\n");
     let bottom2 = lines[lines.len().saturating_sub(2)..].join("\n");
 
+    static QUOTA_CODE_RE: OnceLock<Regex> = OnceLock::new();
+    let quota_code_re = QUOTA_CODE_RE.get_or_init(|| {
+        // A quota diagnosis can persist an exhausted account and trigger failover.
+        // Machine error tokens alone are also ordinary code/review prose;
+        // require an explicit diagnostic envelope or structured JSON field.
+        Regex::new(concat!(
+            r#"(?im)^[ \t│┃|•●■✕✖✗✘⚠⎿!]*(?:"#,
+            r"(?:(?:api[ \t]+)?error(?:[ \t]*\(\d{3}\))?|http(?:/\d(?:\.\d)?)?[ \t]+4\d\d|unexpected[ \t]+status[ \t]+4\d\d|429[ \t]+too[ \t]+many[ \t]+requests)[^\n]{0,80}:[^\n]*?",
+            r#"|\{[^\n]*?"(?:code|type|error|status)"[ \t]*:[ \t]*")"#,
+            r"(?P<signal>\b(?:usage_limit_reached|insufficient_quota|invalid_api_key|resource_exhausted)\b)"
+        )).unwrap()
+    });
     static QUOTA_RE: OnceLock<Regex> = OnceLock::new();
     let quota_re = QUOTA_RE.get_or_init(|| {
-        // A quota diagnosis can persist an exhausted account and trigger failover.
-        // Require an actual diagnostic, not an arbitrary mention in agent prose
-        // (e.g. "the per-job spending limit" while discussing Colab policy).
-        // Provider API errors may wrap the diagnostic in a JSON error envelope.
+        // The bare diagnostic branch must not treat normal assistant bullet
+        // markers as provider error banners. Require explicit exhausted/low
+        // wording (not a mention of a spending limit or credit balance).
         Regex::new(concat!(
-            r"(?im)^[ \t•●■✕✖⚠⎿!]*",
-            r"(?:(?:api[ \t]+error|error):[ \t]*[^\n]*?)?",
+            r"(?im)^(?:[ \t│┃|•●■✕✖✗✘⚠⎿!]*(?:api[ \t]+error|error)(?:[ \t]*\(\d{3}\))?:[ \t]*(?:\d{3}[ \t]+)?|[ \t│┃|■✕✖✗✘⚠⎿!]*)",
             r"(?P<signal>\b(?:",
-            r"usage_limit_reached|insufficient_quota|invalid_api_key|",
             r"(?:you(?:['’]ve|[ \t]+have)?[ \t]+)?(?:reached|hit|exceeded)[ \t]+(?:your[ \t]+(?:weekly[ \t]+|usage[ \t]+|spending[ \t]+)?(?:limit|cap)|(?:weekly|usage|spending)[ \t]+limit|spending[ \t]+cap)|",
-            r"(?:your[ \t]+)?(?:(?:weekly|usage)[ \t]+(?:quota[ \t]+)?limit|spending[ \t]+(?:cap|limit)|billing[ \t]+hard[ \t]+limit|quota)[ \t]+(?:(?:has[ \t]+been|is)[ \t]+)?(?:reached|exceeded|exhausted|0%[ \t]*left)|",
+            r"(?:you[ \t]+(?:have[ \t]+)?(?:exhausted[ \t]+your[ \t]+capacity|exceeded[ \t]+your[ \t]+current[ \t]+quota))|",
+            r"(?:your[ \t]+)?(?:(?:weekly|usage)[ \t]+(?:quota[ \t]+)?limit|spending[ \t]+(?:cap|limit)|billing[ \t]+hard[ \t]+limit|quota)[: \t·—-]{1,28}(?:(?:has[ \t]+been|is)[ \t]+)?(?:reached|exceeded|exhausted|0%[ \t]*left)|",
             r"(?:you(?:['’]re|[ \t]+are)?[ \t]+)?out[ \t]+of[ \t]+(?:usage|quota|credits)|",
             r"(?:your[ \t]+)?credit[ \t]+balance[ \t]+(?:is[ \t]+)?(?:too[ \t]+low|insufficient|exhausted|zero)|",
             r"authentication[ \t]+failed|(?:you(?:['’]re|[ \t]+are)[ \t]+)?not[ \t]+signed[ \t]+in|",
@@ -2432,7 +2442,7 @@ pub fn classify_screen_with_evidence(
             r")\b)"
         )).unwrap()
     });
-    if let Some(captures) = quota_re.captures(&tail) {
+    if let Some(captures) = quota_code_re.captures(&tail).or_else(|| quota_re.captures(&tail)) {
         let m = captures.name("signal").expect("quota signal capture");
         let ev = matched_line_for_offset(&tail, m.start());
         return (

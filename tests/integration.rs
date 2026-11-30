@@ -644,6 +644,10 @@ fn test_tui_screen_classifier_patterns() {
             "❯ Please log in to test the new onboarding copy.",
             "Error: Colab per-job spending limit configuration is missing.",
             "Quoted provider message: You've hit your weekly limit.",
+            "• usage_limit_reached tripped the breaker in our earlier test.",
+            "● Authentication failed in test #4; fixed.",
+            "The code returns a structured error:\n  insufficient_quota",
+            "The current budget limit is displayed here.",
         ] {
             let screen = format!("{prose}\n❯ \n");
             let (status, diag, evidence) = tmux::classify_screen_with_evidence(cli, &screen);
@@ -661,6 +665,18 @@ fn test_tui_screen_classifier_patterns() {
         "Billing hard limit reached",
         "API Error: {\"error\":{\"code\":\"insufficient_quota\"}}",
         "API Error: 401 invalid_api_key",
+        "✗ API Error (400): {\"error\":{\"type\":\"invalid_api_key\"}}",
+        "HTTP 429: {\"error\":{\"type\":\"usage_limit_reached\"}}",
+        "unexpected status 429 Too Many Requests: {\"error\":{\"type\":\"usage_limit_reached\"}}",
+        "{\"error\":{\"code\":\"insufficient_quota\"}}",
+        "API Error: 429 RESOURCE_EXHAUSTED",
+        "You have exhausted your capacity",
+        "You exceeded your current quota",
+        "Weekly limit: 0% left",
+        "Weekly limit · 0% left",
+        "Usage limit: reached",
+        "Quota: exceeded",
+        "│ You've hit your weekly limit │",
         "⎿  Authentication failed",
         "Please sign in to continue",
     ] {
