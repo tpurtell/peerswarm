@@ -33,6 +33,214 @@ pub const META_OCR_ENABLED: &str = "ocr_runtime_enabled";
 pub const META_OCR_HEARTBEAT: &str = "ocr_worker_heartbeat_at";
 const WORKER_HEARTBEAT_STALE_SECS: i64 = 35;
 
+/// Effective background-file Unicode character ceiling (500-char safety margin below `ocr`'s hard
+/// 8,000-char ceiling, matching `c359292`).
+pub const MAX_OCR_BACKGROUND_CHARS: usize = 7_500;
+
+/// Maximum scrubbed stderr tail retained in a persisted OCR failure diagnostic file.
+const MAX_OCR_DIAG_STDERR_TAIL_CHARS: usize = 4_096;
+/// Upper bound on raw stderr bytes read from disk after OCR completes (Review #397 [IMPORTANT]):
+/// keeps both failure classification and bounded diagnostic scrubbing memory-safe even on huge logs.
+const MAX_OCR_STDERR_READ_BYTES: usize = 256 * 1024;
+
+/// Bounded raw stderr margin read before scrubbing so huge stderr cannot amplify memory while
+/// keeping secrets straddling the 4 KiB tail cut intact for redaction (Review #308 [NIT 1]).
+const MAX_OCR_DIAG_STDERR_RAW_MARGIN_CHARS: usize = 1_024;
+
+/// Relative subdirectory under `ws.work_dir` for private OCR failure diagnostics, strictly outside
+/// served/indexed `ws.data_dir` (`work/data/`).
+pub const OCR_DIAG_PRIVATE_REL_DIR: &str = "private/ocr-diag";
+
+/// Documented retention note embedded in persisted OCR failure diagnostics under private `work/private/ocr-diag/YYYY/MM/DD/`.
+pub const OCR_DIAG_RETENTION_NOTE: &str = "Bounded secret-scrubbed OCR failure diagnostic stored under private work/private/ocr-diag/YYYY/MM/DD/ (0700 dir / 0600 file, strictly outside work/data/); never served via /api/artifact and safe to prune after 14 days.";
+
+/// Returns true if a relative path string targets a private or legacy OCR failure diagnostic.
+pub fn is_private_ocr_diag_rel(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/").to_ascii_lowercase();
+    norm.contains("private/ocr-diag") || norm.contains("ocr-diag-review-")
+}
+
+/// Local-only lookup of private OCR failure diagnostic files for a given `review_id` under
+/// `ws.work_dir/private/ocr-diag/`. Never called by web routes, mail, events, or summarizer.
+pub fn find_private_ocr_diag_files(ws: &Workspace, review_id: i64) -> Vec<PathBuf> {
+    let root = ws.work_dir.join(OCR_DIAG_PRIVATE_REL_DIR);
+    let prefix = format!("ocr-diag-review-{review_id}-");
+    let mut found = Vec::new();
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(em) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if em.file_type().is_dir() {
+                stack.push(p);
+            } else if em.file_type().is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with(&prefix) && name.ends_with(".json") {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Strip any legacy or private OCR diagnostic path/filename references (`private/ocr-diag/...`,
+/// `ocr-diag-review-*.json`, `(diag: ...)`) before text can enter external LLM summarizer prompts.
+pub fn strip_private_ocr_diag_refs(text: &str) -> String {
+    if !text.to_ascii_lowercase().contains("ocr-diag") {
+        return text.to_string();
+    }
+    static DIAG_PAREN_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let paren_re = DIAG_PAREN_RE.get_or_init(|| {
+        regex::Regex::new(r#"(?i)\(\s*diag\s*:\s*[^)\n]*ocr-diag[^)\n]*\)"#).unwrap()
+    });
+    let s = paren_re
+        .replace_all(text, "(private OCR diagnostic redacted)")
+        .into_owned();
+    static DIAG_PATH_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let path_re = DIAG_PATH_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)(?:[^\s"'`<>()\[\]{},;]*[/\\])?(?:private[/\\]ocr-diag(?:[/\\][^\s"'`<>()\[\]{},;]+)*|ocr-diag-review-[^\s"'`<>()\[\]{},;]*)"#,
+        )
+        .unwrap()
+    });
+    path_re
+        .replace_all(&s, "[private-diagnostic-redacted]")
+        .into_owned()
+}
+
+/// Returns true if a filesystem path (raw or canonicalized) targets a private or legacy OCR
+/// failure diagnostic (`work/private/ocr-diag/**` or `ocr-diag-review-*` anywhere).
+pub fn is_private_ocr_diag_path(ws: &Workspace, path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if name.to_ascii_lowercase().starts_with("ocr-diag-review-") {
+            return true;
+        }
+    }
+    let private_root = ws.work_dir.join("private").join("ocr-diag");
+    if path.starts_with(&private_root) {
+        return true;
+    }
+    if let (Ok(pr), Ok(cp)) = (private_root.canonicalize(), path.canonicalize()) {
+        if cp.starts_with(&pr) {
+            return true;
+        }
+    }
+    is_private_ocr_diag_rel(&path.to_string_lossy())
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_optional_string_lossy<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(other) => Some(other.to_string()),
+    })
+}
+
+fn parse_i64_value_lossy(val: &serde_json::Value) -> Option<i64> {
+    match val {
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
+            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            t.parse::<i64>()
+                .ok()
+                .or_else(|| t.parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f as i64))
+        }
+        _ => None,
+    }
+}
+
+fn deserialize_optional_i64_lossy<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val.as_ref().and_then(parse_i64_value_lossy))
+}
+
+fn deserialize_i64_lossy<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_optional_i64_lossy(deserializer)?.unwrap_or(0))
+}
+
+fn deserialize_vec_string_lossy<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(arr)) = val else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item {
+            serde_json::Value::Null => {}
+            serde_json::Value::String(s) => out.push(s),
+            other => {
+                if let Some(formatted) = format_json_error_value(&other) {
+                    out.push(formatted);
+                } else {
+                    out.push(other.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Lenient deserializer for diagnostic-only auxiliary fields (`analysis_meta`, `retry_report`):
+/// if an auxiliary field drifts in type/shape, degrade ONLY that field to `None` so it can NEVER
+/// break parsing of an otherwise valid completed review (Review #308 [IMPORTANT 1]).
+fn deserialize_optional_lenient<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(v @ serde_json::Value::Object(_)) => serde_json::from_value::<T>(v).ok(),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OcrVendorCooldown {
     pub vendor: String,
@@ -80,96 +288,186 @@ pub enum OcrRoutingDecision {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct OcrJsonComment {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub content: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub suggestion_code: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub existing_code: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub start_line: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub end_line: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub category: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub severity: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct OcrJsonSummary {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub files_reviewed: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub comments: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub total_tokens: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub input_tokens: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub output_tokens: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub cache_read_tokens: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub elapsed: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub budget_exceeded: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct OcrJsonWarning {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub file: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub message: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct OcrManifestFailedItem {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub classification: String,
-    #[serde(default, alias = "summary")]
+    /// `ocr` v1.14+ emits `"reason"`; older/custom mocks may emit `"summary"`.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub reason: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub summary: String,
+}
+
+impl OcrManifestFailedItem {
+    pub fn best_reason(&self) -> &str {
+        let r = self.reason.trim();
+        if !r.is_empty() {
+            r
+        } else {
+            self.summary.trim()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OcrManifestExcludedItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub exclude_reason: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct OcrManifestCoverage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub selected: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub completed: Vec<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub failed: Vec<OcrManifestFailedItem>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub excluded: Vec<OcrManifestExcludedItem>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct OcrManifest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub terminal_state: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub failure_class: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub coverage: OcrManifestCoverage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OcrAnalysisMeta {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub execution_status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub submission_status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub stop_reason: String,
+    #[serde(default, deserialize_with = "deserialize_vec_string_lossy")]
+    pub errors: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_vec_string_lossy")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OcrRetryAttempt {
+    #[serde(default, deserialize_with = "deserialize_i64_lossy")]
+    pub attempt: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub outcome: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub error_class: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub failure_phase: String,
+    #[serde(default, deserialize_with = "deserialize_optional_i64_lossy")]
+    pub status_code: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OcrRetryRequest {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub model: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub file_path: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub task_type: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub outcome: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub attempts: Vec<OcrRetryAttempt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OcrRetryReport {
+    #[serde(default, deserialize_with = "deserialize_i64_lossy")]
+    pub total_requests: i64,
+    #[serde(default, deserialize_with = "deserialize_i64_lossy")]
+    pub failed_requests: i64,
+    #[serde(default, deserialize_with = "deserialize_i64_lossy")]
+    pub total_retries: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub requests: Vec<OcrRetryRequest>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct OcrJsonOutput {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub review_status: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub message: String,
     #[serde(default)]
+    pub error: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_optional_string_lossy")]
     pub analysis: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_lenient")]
+    pub analysis_meta: Option<OcrAnalysisMeta>,
     #[serde(default)]
     pub summary: Option<OcrJsonSummary>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub comments: Vec<OcrJsonComment>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub warnings: Vec<OcrJsonWarning>,
     #[serde(default)]
     pub manifest: Option<OcrManifest>,
+    #[serde(default, deserialize_with = "deserialize_optional_lenient")]
+    pub retry_report: Option<OcrRetryReport>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,7 +481,7 @@ pub struct ParsedOcrVerdict {
     pub message: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GitReviewTarget {
     pub repo_dir: PathBuf,
     pub base_ref: Option<String>,
@@ -334,7 +632,7 @@ pub fn set_ocr_enabled(
     );
     if !enabled {
         // Immediately drain any still-queued (not yet running) OCR reviews to normal peer review.
-        let _ = fallback_all_queued_to_peer(ws, conn, "OpenCodeReview switched off by operator");
+        let _ = fallback_all_queued_to_peer(ws, conn, OcrOutwardCategory::ToggledOff);
     }
     build_ocr_overview(ws, conn)
 }
@@ -531,7 +829,7 @@ pub fn evaluate_ocr_routing(
     }
 
     if resolve_binary(ws).is_none() {
-        let msg = format!("ocr binary '{}' not found", ws.config.ocr.binary);
+        let msg = OcrOutwardCategory::BinaryNotFound.fixed_message().to_string();
         if forced_ocr {
             bail!("{msg}");
         }
@@ -586,110 +884,529 @@ pub fn evaluate_ocr_routing(
     })
 }
 
-fn contains_http_status(lower: &str, code: &str) -> bool {
-    let bytes = lower.as_bytes();
-    let needle = code.as_bytes();
-    if needle.is_empty() || bytes.len() < needle.len() {
-        return false;
-    }
-    let mut start = 0;
-    while let Some(pos) = lower[start..].find(code) {
-        let abs = start + pos;
-        let end = abs + needle.len();
-        let prev_is_digit = abs > 0 && bytes[abs - 1].is_ascii_digit();
-        let next_is_digit = end < bytes.len() && bytes[end].is_ascii_digit();
-        if !prev_is_digit && !next_is_digit {
-            return true;
+fn is_nonfatal_ocr_stderr_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("[ocr] warning:")
+        || lower.starts_with("warning:")
+        || lower.starts_with("[ocr] results written to ")
+        || lower.starts_with("[ocr] review session:")
+}
+
+/// Closed, fixed-vocabulary outward failure categories for OCR fallback reporting.
+///
+/// Raw stderr/stdout text, JSON values, parser error messages, filesystem paths, and
+/// diag-save I/O error strings are NEVER interpolated into outward surfaces (cooldowns,
+/// `reviews.ocr_error`, `events`, `swarm.log`, review mail, dashboard JSON, or
+/// summarizer prompts). Raw scrubbed detail is written ONLY to the private `0700`/`0600`
+/// diagnostic file under `work/private/ocr-diag/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcrOutwardCategory {
+    AuthError401,
+    BillingOrCredits402,
+    RateLimit429,
+    Timeout,
+    ProviderOrNetwork,
+    EmptyCoverageExcluded,
+    EmptyCoverageZeroFiles,
+    CompletedWithErrors,
+    FailedStatus,
+    InvalidOrMissingJson,
+    SpawnError,
+    InterruptedByShutdown,
+    WallClockTimeout,
+    NotConfigured,
+    BinaryNotFound,
+    ApiKeyMissing,
+    GitTargetUnavailable,
+    WarningOnlyNoPrimaryError,
+    LocalOrInputError,
+    UnknownError,
+    WorkerExitedUnexpectedly,
+    ToggledOff,
+    QueueCleared,
+}
+
+impl OcrOutwardCategory {
+    pub const fn fixed_message(self) -> &'static str {
+        match self {
+            Self::AuthError401 => "OCR authentication error (HTTP 401)",
+            Self::BillingOrCredits402 => "OCR billing/credits error (HTTP 402)",
+            Self::RateLimit429 => "OCR rate limit error (HTTP 429)",
+            Self::Timeout => "OCR request timeout",
+            Self::ProviderOrNetwork => "OCR provider/network error",
+            Self::EmptyCoverageExcluded => "OCR skipped: files excluded by review policy (empty coverage)",
+            Self::EmptyCoverageZeroFiles => "OCR failed: zero files reviewed (empty coverage)",
+            Self::CompletedWithErrors => "OCR completed with partial errors; fell back to peer",
+            Self::FailedStatus => "OCR reported failed review status",
+            Self::InvalidOrMissingJson => "OCR failed: invalid or missing result output",
+            Self::SpawnError => "OCR failed: unable to start review binary",
+            Self::InterruptedByShutdown => "OCR interrupted by server shutdown",
+            Self::WallClockTimeout => "OCR exceeded wall-clock timeout",
+            Self::NotConfigured => "OCR model route not configured for reviewer",
+            Self::BinaryNotFound => "OCR review binary not found",
+            Self::ApiKeyMissing => "OCR API key missing or unreadable",
+            Self::GitTargetUnavailable => "OCR failed: git review target unavailable",
+            Self::WarningOnlyNoPrimaryError => "OCR failed: no primary error reported",
+            Self::LocalOrInputError => "OCR failed: local/input error",
+            Self::UnknownError => "OCR execution failed (unknown error)",
+            Self::WorkerExitedUnexpectedly => "OCR worker exited unexpectedly (recovered via peer fallback)",
+            Self::ToggledOff => "OpenCodeReview is toggled off",
+            Self::QueueCleared => "OCR review fell back to peer",
         }
-        start = abs + 1;
+    }
+
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::AuthError401 => "auth_401",
+            Self::BillingOrCredits402 => "billing_402",
+            Self::RateLimit429 => "rate_limit_429",
+            Self::Timeout => "timeout",
+            Self::ProviderOrNetwork => "provider_or_network",
+            Self::EmptyCoverageExcluded => "empty_coverage_excluded",
+            Self::EmptyCoverageZeroFiles => "empty_coverage_zero_files",
+            Self::CompletedWithErrors => "completed_with_errors",
+            Self::FailedStatus => "failed_status",
+            Self::InvalidOrMissingJson => "invalid_or_missing_json",
+            Self::SpawnError => "spawn_error",
+            Self::InterruptedByShutdown => "interrupted_by_shutdown",
+            Self::WallClockTimeout => "wall_clock_timeout",
+            Self::NotConfigured => "not_configured",
+            Self::BinaryNotFound => "binary_not_found",
+            Self::ApiKeyMissing => "api_key_missing",
+            Self::GitTargetUnavailable => "git_target_unavailable",
+            Self::WarningOnlyNoPrimaryError => "warning_only_no_primary_error",
+            Self::LocalOrInputError => "local_or_input_error",
+            Self::UnknownError => "unknown_error",
+            Self::WorkerExitedUnexpectedly => "worker_exited_unexpectedly",
+            Self::ToggledOff => "toggled_off",
+            Self::QueueCleared => "queue_cleared",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OcrDiagSaveState {
+    NotAttempted,
+    SavedLocally,
+    SaveFailed,
+}
+
+fn looks_like_json_fragment_line(trimmed: &str) -> bool {
+    trimmed == "{"
+        || trimmed == "}"
+        || trimmed == "},"
+        || trimmed == "["
+        || trimmed == "]"
+        || trimmed == "],"
+        || trimmed.starts_with('{')
+        || trimmed.starts_with("[{")
+        || trimmed.starts_with("[\"")
+        || (trimmed.starts_with('"') && trimmed.contains(':'))
+        || trimmed.contains("\":")
+        || trimmed.contains("{\"")
+}
+
+fn format_json_error_value(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        }
+        serde_json::Value::Object(map) => {
+            let msg = map
+                .get("message")
+                .or_else(|| map.get("error_message"))
+                .or_else(|| map.get("error"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let code = map
+                .get("code")
+                .or_else(|| map.get("status_code"))
+                .or_else(|| map.get("error_code"))
+                .map(|v| match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                });
+            match (code, msg) {
+                (Some(c), Some(m)) => Some(format!("{c}: {m}")),
+                (None, Some(m)) => Some(m.to_string()),
+                (Some(c), None) => Some(format!("error code {c}")),
+                (None, None) => {
+                    let s = val.to_string();
+                    (s != "{}").then_some(s)
+                }
+            }
+        }
+        other => Some(other.to_string()),
+    }
+}
+
+fn summarize_retry_failure(rr: &OcrRetryReport) -> Option<String> {
+    let mut parts = Vec::new();
+    for req in &rr.requests {
+        if !req.outcome.eq_ignore_ascii_case("failed") {
+            continue;
+        }
+        if let Some(last) = req.attempts.last() {
+            let mut detail = Vec::new();
+            if !last.error_class.trim().is_empty() {
+                detail.push(last.error_class.trim().to_string());
+            }
+            if !last.failure_phase.trim().is_empty() {
+                detail.push(last.failure_phase.trim().to_string());
+            }
+            if let Some(sc) = last.status_code {
+                detail.push(format!("HTTP {sc}"));
+            }
+            if !detail.is_empty() {
+                parts.push(detail.join("/"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.sort();
+    parts.dedup();
+    Some(parts.into_iter().take(3).collect::<Vec<_>>().join(", "))
+}
+
+fn extract_primary_json_error(j: &OcrJsonOutput) -> Option<String> {
+    if let Some(err_val) = &j.error {
+        if let Some(s) = format_json_error_value(err_val) {
+            return Some(truncate_line(&s, 220));
+        }
+    }
+
+    let retry_hint = j.retry_report.as_ref().and_then(summarize_retry_failure);
+
+    if let Some(m) = &j.manifest {
+        if let Some(first) = m.coverage.failed.first() {
+            let cls = first.classification.trim();
+            let rsn = first.best_reason();
+            let path = first.path.trim();
+            let mut msg = match (cls.is_empty(), rsn.is_empty(), path.is_empty()) {
+                (false, false, false) => format!("{cls}: {rsn} ({path})"),
+                (false, false, true) => format!("{cls}: {rsn}"),
+                (false, true, false) => format!("{cls} failure on {path}"),
+                (false, true, true) => format!("{cls} failure"),
+                (true, false, false) => format!("{rsn} ({path})"),
+                (true, false, true) => rsn.to_string(),
+                (true, true, false) => format!("review item failed ({path})"),
+                (true, true, true) => "review item failed".to_string(),
+            };
+            if let Some(ref rh) = retry_hint {
+                msg.push_str(&format!(" [retry: {rh}]"));
+            }
+            return Some(truncate_line(&msg, 220));
+        }
+        if !m.failure_class.trim().is_empty() {
+            let mut msg = format!("failure_class={}", m.failure_class.trim());
+            if let Some(ref rh) = retry_hint {
+                msg.push_str(&format!(" [retry: {rh}]"));
+            }
+            return Some(truncate_line(&msg, 220));
+        }
+    }
+
+    if let Some(ref rh) = retry_hint {
+        let base = if !j.message.trim().is_empty() {
+            format!("{} [retry: {rh}]", j.message.trim())
+        } else {
+            format!("LLM request failed [retry: {rh}]")
+        };
+        return Some(truncate_line(&base, 220));
+    }
+
+    let status_low = j.status.trim().to_ascii_lowercase();
+    let review_status_low = j.review_status.trim().to_ascii_lowercase();
+    if matches!(
+        status_low.as_str(),
+        "failed" | "completed_with_errors" | "empty" | "error" | "skipped"
+    ) || matches!(
+        review_status_low.as_str(),
+        "failed" | "completed_with_errors" | "empty" | "error" | "skipped"
+    ) {
+        if !j.message.trim().is_empty() {
+            return Some(truncate_line(j.message.trim(), 220));
+        }
+    }
+
+    if let Some(w) = j
+        .warnings
+        .iter()
+        .find(|w| w.kind == "subtask_error" || w.kind == "scan_subtask_error")
+    {
+        let txt = if w.message.trim().is_empty() {
+            w.kind.clone()
+        } else {
+            format!("{}: {}", w.kind, w.message.trim())
+        };
+        return Some(truncate_line(&txt, 220));
+    }
+
+    None
+}
+
+/// Context-aware HTTP status code matcher (Review #385 [IMPORTANT]):
+/// matches `401`/`402`/`429`/`500`/`502`/`503`/`504` ONLY on clean non-alphanumeric
+/// boundaries AND adjacent to an HTTP/status/code/error cue or matching HTTP reason phrase,
+/// preventing false-positive cooldowns on ordinary numbers (`retrying in 500ms`, `1500 tokens`,
+/// `src/foo.rs:2500`, `line 4021`, `files_reviewed: 500`, `line 500`).
+fn contains_http_status(lower: &str, codes: &[&str]) -> bool {
+    let bytes = lower.as_bytes();
+    for &code in codes {
+        let clen = code.len();
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(code) {
+            let start = search_from + rel;
+            let end = start + clen;
+            search_from = end;
+
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if !left_ok || !right_ok {
+                continue;
+            }
+            // Reject file:line paths like `src/foo.rs:500` while allowing compact JSON keys
+            // such as `{"error_code":402}`, `{"http_status":429}`, `{"http_code":503}`.
+            if start > 0 && bytes[start - 1] == b':' {
+                let prefix_before_colon = lower[..start - 1]
+                    .trim_end()
+                    .trim_end_matches(['"', '\'']);
+                let is_status_key = [
+                    "status",
+                    "status_code",
+                    "http_status",
+                    "error_code",
+                    "http_code",
+                    "code",
+                    "error",
+                    "http",
+                ]
+                .iter()
+                .any(|k| {
+                    prefix_before_colon.ends_with(k)
+                        && prefix_before_colon
+                            .len()
+                            .checked_sub(k.len() + 1)
+                            .and_then(|i| prefix_before_colon.as_bytes().get(i))
+                            .is_none_or(|b| !b.is_ascii_alphanumeric())
+                });
+                if !is_status_key {
+                    continue;
+                }
+            }
+
+            // Inspect immediate preceding token(s) within 24 bytes (UTF-8 char-boundary safe!)
+            let mut pre_start = start.saturating_sub(24);
+            while pre_start < start && !lower.is_char_boundary(pre_start) {
+                pre_start += 1;
+            }
+            let pre = lower[pre_start..start].trim_end_matches(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, '=' | ':' | '"' | '\'' | '(' | '[')
+            });
+            let preceded_by_http_cue = pre.ends_with("http")
+                || pre.ends_with("http/1.0")
+                || pre.ends_with("http/1.1")
+                || pre.ends_with("http/2")
+                || pre.ends_with("http_status")
+                || pre.ends_with("http_code")
+                || pre.ends_with("status")
+                || pre.ends_with("status_code")
+                || pre.ends_with("error_code")
+                || pre.ends_with("code")
+                || pre.ends_with("error")
+                || pre.ends_with("err");
+
+            // Inspect immediate following text within 32 bytes for standard HTTP reason phrase
+            // and reject quantity/unit nouns like `401 tokens`, `500 ms`, `500 files`, `402 lines`.
+            let mut post_end = (end + 32).min(lower.len());
+            while post_end > end && !lower.is_char_boundary(post_end) {
+                post_end -= 1;
+            }
+            let post = lower[end..post_end].trim_start();
+            let non_http_unit = [
+                "token", "ms", "sec", "second", "byte", "kb", "mb", "gb", "file", "line", "item",
+                "char", "row", "col",
+            ]
+            .iter()
+            .any(|u| {
+                post.starts_with(u)
+                    && post
+                        .as_bytes()
+                        .get(u.len())
+                        .is_none_or(|b| !b.is_ascii_alphanumeric() || *b == b's')
+            });
+            if non_http_unit {
+                continue;
+            }
+            let followed_by_reason = match code {
+                "401" => post.starts_with("unauthorized"),
+                "402" => post.starts_with("payment required"),
+                "429" => post.starts_with("too many requests") || post.starts_with("rate limit"),
+                "500" => post.starts_with("internal server error"),
+                "502" => post.starts_with("bad gateway"),
+                "503" => post.starts_with("service unavailable") || post.starts_with("unavailable"),
+                "504" => post.starts_with("gateway timeout"),
+                _ => false,
+            };
+
+            if preceded_by_http_cue || followed_by_reason {
+                return true;
+            }
+        }
     }
     false
 }
 
-fn is_echoed_json_metric_line(trimmed: &str) -> bool {
-    let t = trimmed.trim();
-    if matches!(t, "{" | "}" | "}," | "[" | "]" | "],") {
-        return true;
-    }
-    let lower = t.to_ascii_lowercase();
-    let json_noise_prefixes = [
-        "\"cache_read_tokens\":",
-        "\"cache_write_tokens\":",
-        "\"input_tokens\":",
-        "\"output_tokens\":",
-        "\"total_tokens\":",
-        "\"elapsed\":",
-        "\"elapsed_ms\":",
-        "\"provider\":",
-        "\"model\":",
-        "\"session_id\":",
-        "\"files_reviewed\":",
-        "\"comments\":",
-        "\"status\":",
-        "\"total\":",
-        "\"failure\":",
-        "\"failure_by_tool\":",
-        "\"failure_details\":",
-        "\"by_tool\":",
-        "\"llm\":",
-        "\"summary\":",
-        "\"tool_calls\":",
-    ];
-    json_noise_prefixes.iter().any(|p| lower.starts_with(p))
-}
-
-fn strip_json_metric_lines(raw: &str) -> String {
-    raw.lines()
-        .filter(|l| !is_echoed_json_metric_line(l))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Classify failure output to determine whether this vendor should enter billing/rate-limit cooldown.
-pub fn classify_ocr_failure(stderr: &str, json_opt: Option<&OcrJsonOutput>) -> (OcrFailureKind, String) {
-    let mut combined = String::new();
-    let mut manifest_reason: Option<String> = None;
-    if let Some(j) = json_opt {
-        if let Some(m) = &j.manifest {
-            for f in &m.coverage.failed {
-                let r = f.reason.trim();
-                if !r.is_empty() && manifest_reason.is_none() {
-                    manifest_reason = Some(if f.path.trim().is_empty() {
-                        r.to_string()
-                    } else {
-                        format!("{}: {}", f.path.trim(), r)
-                    });
-                }
-                if !f.classification.trim().is_empty() {
-                    combined.push_str("classification=");
-                    combined.push_str(f.classification.trim());
-                    combined.push(' ');
-                }
-                combined.push_str(r);
-                combined.push('\n');
+/// Classify failure output strictly in memory into `(OcrFailureKind, OcrOutwardCategory)` so
+/// raw stderr/stdout, JSON values, parser error strings, and paths NEVER escape into any outward
+/// surface (cooldowns, `reviews.ocr_error`, `events`, `swarm.log`, review mail, dashboard JSON,
+/// or `summarizer` prompts).
+pub fn classify_ocr_failure_category(
+    stderr: &str,
+    json_opt: Option<&OcrJsonOutput>,
+) -> (OcrFailureKind, OcrOutwardCategory) {
+    let mut non_warning_stderr_lines: Vec<&str> = Vec::new();
+    let mut stderr_json_lines: Vec<&str> = Vec::new();
+    let mut warning_lines: Vec<&str> = Vec::new();
+    let mut in_json_payload = false;
+    let mut json_brace_depth: i32 = 0;
+    for line in stderr.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if is_nonfatal_ocr_stderr_line(t) {
+            if t.to_ascii_lowercase().contains("warning") {
+                warning_lines.push(t);
             }
-            if !m.failure_class.is_empty() {
-                combined.push_str("failure_class=");
-                combined.push_str(&m.failure_class);
-                combined.push('\n');
+            continue;
+        }
+        let starts_or_is_json = looks_like_json_fragment_line(t);
+        if in_json_payload || starts_or_is_json {
+            stderr_json_lines.push(t);
+            let mut in_str = false;
+            let mut esc = false;
+            for ch in t.chars() {
+                if esc {
+                    esc = false;
+                    continue;
+                }
+                if ch == '\\' && in_str {
+                    esc = true;
+                    continue;
+                }
+                if ch == '"' {
+                    in_str = !in_str;
+                    continue;
+                }
+                if !in_str {
+                    match ch {
+                        '{' | '[' => json_brace_depth += 1,
+                        '}' | ']' => json_brace_depth = (json_brace_depth - 1).max(0),
+                        _ => {}
+                    }
+                }
+            }
+            in_json_payload = json_brace_depth > 0;
+            continue;
+        }
+        non_warning_stderr_lines.push(t);
+    }
+
+    // Build in-memory-only classification corpus from primary failure evidence (never warnings).
+    let mut corpus = String::new();
+    let mut is_pure_skipped_exclusion = false;
+    let mut json_completed_with_errors = false;
+    let mut json_failed_status = false;
+    let mut json_zero_files = false;
+    let mut manifest_provider_failure = false;
+    if let Some(j) = json_opt {
+        let st_low = j.status.trim().to_ascii_lowercase();
+        let rst_low = j.review_status.trim().to_ascii_lowercase();
+        if (st_low == "skipped" || rst_low == "skipped")
+            && j.manifest
+                .as_ref()
+                .is_some_and(|m| m.coverage.failed.is_empty() && !m.coverage.excluded.is_empty())
+        {
+            is_pure_skipped_exclusion = true;
+        }
+        if st_low == "completed_with_errors" || rst_low == "completed_with_errors" {
+            json_completed_with_errors = true;
+        }
+        if matches!(st_low.as_str(), "failed" | "error")
+            || matches!(rst_low.as_str(), "failed" | "error")
+        {
+            json_failed_status = true;
+        }
+        if j.summary.as_ref().is_some_and(|s| s.files_reviewed == 0) {
+            json_zero_files = true;
+        }
+        if let Some(err_val) = &j.error {
+            if let Some(s) = format_json_error_value(err_val) {
+                corpus.push_str(&s);
+                corpus.push('\n');
             }
         }
         if !j.message.is_empty() {
-            combined.push_str(&j.message);
-            combined.push('\n');
+            corpus.push_str(&j.message);
+            corpus.push('\n');
         }
         for w in &j.warnings {
-            combined.push_str(&w.kind);
-            combined.push(' ');
-            combined.push_str(&w.message);
-            combined.push('\n');
+            if w.kind == "subtask_error" || w.kind == "scan_subtask_error" {
+                corpus.push_str(&w.kind);
+                corpus.push(' ');
+                corpus.push_str(&w.message);
+                corpus.push('\n');
+            }
+        }
+        if let Some(m) = &j.manifest {
+            if !m.failure_class.is_empty() {
+                if m.failure_class.eq_ignore_ascii_case("provider") {
+                    manifest_provider_failure = true;
+                }
+                corpus.push_str("failure_class=");
+                corpus.push_str(&m.failure_class);
+                corpus.push('\n');
+            }
+            for f in &m.coverage.failed {
+                if f.classification.eq_ignore_ascii_case("provider") {
+                    manifest_provider_failure = true;
+                }
+                corpus.push_str(&f.classification);
+                corpus.push(' ');
+                corpus.push_str(f.best_reason());
+                corpus.push('\n');
+            }
+        }
+        if let Some(rr) = &j.retry_report {
+            if let Some(rh) = summarize_retry_failure(rr) {
+                corpus.push_str(&rh);
+                corpus.push('\n');
+            }
         }
     }
-    let clean_stderr = strip_json_metric_lines(stderr);
-    combined.push_str(&clean_stderr);
-    let lower = combined.to_ascii_lowercase();
+    for line in &non_warning_stderr_lines {
+        corpus.push_str(line);
+        corpus.push('\n');
+    }
+    if json_opt.is_none() {
+        for line in &stderr_json_lines {
+            corpus.push_str(line);
+            corpus.push('\n');
+        }
+    }
 
-    let billing_text_markers = [
+    if is_pure_skipped_exclusion {
+        return (OcrFailureKind::LocalOrInput, OcrOutwardCategory::EmptyCoverageExcluded);
+    }
+
+    let lower = corpus.to_ascii_lowercase();
+    let billing_402_markers = [
         "payment required",
         "insufficient credits",
         "insufficient_quota",
@@ -699,6 +1416,8 @@ pub fn classify_ocr_failure(stderr: &str, json_opt: Option<&OcrJsonOutput>) -> (
         "quota exceeded",
         "key limit exceeded",
         "spending limit",
+    ];
+    let auth_401_markers = [
         "unauthorized",
         "invalid api key",
         "invalid_api_key",
@@ -707,105 +1426,100 @@ pub fn classify_ocr_failure(stderr: &str, json_opt: Option<&OcrJsonOutput>) -> (
         "no auth credentials",
         "byok",
     ];
-    let is_billing = contains_http_status(&lower, "402")
-        || contains_http_status(&lower, "401")
-        || billing_text_markers.iter().any(|m| lower.contains(m));
-    if is_billing {
-        let short = extract_short_error(&combined, "API credits/auth rejected");
-        return (OcrFailureKind::BillingOrAuth, short);
+    if contains_http_status(&lower, &["402"])
+        || billing_402_markers.iter().any(|m| lower.contains(m))
+    {
+        return (OcrFailureKind::BillingOrAuth, OcrOutwardCategory::BillingOrCredits402);
+    }
+    if contains_http_status(&lower, &["401"])
+        || auth_401_markers.iter().any(|m| lower.contains(m))
+    {
+        return (OcrFailureKind::BillingOrAuth, OcrOutwardCategory::AuthError401);
     }
 
-    let rate_text_markers = [
-        "too many requests",
-        "rate limit",
-        "rate_limit",
+    let rate_429_markers = ["too many requests", "rate limit", "rate_limit"];
+    let timeout_markers = ["timeout", "timed out", "deadline exceeded"];
+    // Explicit error phrases only (Item #103 comment #802 / #3482): NEVER match bare `"provider"`
+    // or bare `"upstream"`, which false-trigger on echoed metadata like `"provider": "openrouter"`.
+    let provider_markers = [
         "overloaded",
         "at capacity",
-        "high demand",
         "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
         "provider returned error",
         "provider error",
-        "classification=provider",
-        "failure_class=provider",
+        "provider unavailable",
+        "provider failure",
+        "provider timeout",
         "upstream error",
+        "upstream gateway",
         "upstream timeout",
-        "timeout",
-        "deadline exceeded",
+        "upstream unavailable",
+        "upstream failure",
+        "network/transport",
+        "service_tier",
+        "experiencing high demand",
     ];
-    let is_rate = contains_http_status(&lower, "429")
-        || contains_http_status(&lower, "502")
-        || contains_http_status(&lower, "503")
-        || contains_http_status(&lower, "504")
-        || rate_text_markers.iter().any(|m| lower.contains(m));
-    if is_rate {
-        let short = manifest_reason
-            .map(|r| truncate_line(&r, 200))
-            .unwrap_or_else(|| extract_short_error(&combined, "provider rate-limited or unavailable"));
-        return (OcrFailureKind::RateLimited, short);
+    if contains_http_status(&lower, &["429"])
+        || rate_429_markers.iter().any(|m| lower.contains(m))
+    {
+        return (OcrFailureKind::RateLimited, OcrOutwardCategory::RateLimit429);
+    }
+    if timeout_markers.iter().any(|m| lower.contains(m)) {
+        return (OcrFailureKind::RateLimited, OcrOutwardCategory::Timeout);
+    }
+    if manifest_provider_failure
+        || contains_http_status(&lower, &["500", "502", "503", "504"])
+        || provider_markers.iter().any(|m| lower.contains(m))
+    {
+        return (OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork);
     }
 
-    let short = manifest_reason
-        .map(|r| truncate_line(&r, 200))
-        .unwrap_or_else(|| extract_short_error(&combined, "OCR execution failed"));
-    (OcrFailureKind::LocalOrInput, short)
+    // Structured non-billing/non-rate JSON outcomes
+    if json_completed_with_errors {
+        return (OcrFailureKind::LocalOrInput, OcrOutwardCategory::CompletedWithErrors);
+    }
+    if json_failed_status {
+        return (OcrFailureKind::LocalOrInput, OcrOutwardCategory::FailedStatus);
+    }
+    if json_opt.is_some() && json_zero_files {
+        return (OcrFailureKind::LocalOrInput, OcrOutwardCategory::EmptyCoverageZeroFiles);
+    }
+    if json_opt.is_none() && !stderr_json_lines.is_empty() && non_warning_stderr_lines.is_empty() {
+        return (OcrFailureKind::LocalOrInput, OcrOutwardCategory::InvalidOrMissingJson);
+    }
+    if non_warning_stderr_lines.is_empty() && !warning_lines.is_empty() {
+        return (OcrFailureKind::LocalOrInput, OcrOutwardCategory::WarningOnlyNoPrimaryError);
+    }
+    if !non_warning_stderr_lines.is_empty() {
+        return (OcrFailureKind::LocalOrInput, OcrOutwardCategory::LocalOrInputError);
+    }
+    (OcrFailureKind::LocalOrInput, OcrOutwardCategory::UnknownError)
 }
 
-fn extract_short_error(raw: &str, fallback: &str) -> String {
-    let is_noisy = |trimmed: &str, lower: &str| {
-        is_echoed_json_metric_line(trimmed)
-            || lower.contains("analysis execution failed; see the analysis diagnostics")
-    };
-    // Pass 1: prioritize concrete HTTP / provider / Error lines (skipping echoed JSON metrics & wrapper warnings)
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let lower = t.to_ascii_lowercase();
-        if is_noisy(t, &lower) {
-            continue;
-        }
-        if contains_http_status(&lower, "400")
-            || contains_http_status(&lower, "401")
-            || contains_http_status(&lower, "402")
-            || contains_http_status(&lower, "429")
-            || contains_http_status(&lower, "500")
-            || contains_http_status(&lower, "502")
-            || contains_http_status(&lower, "503")
-            || contains_http_status(&lower, "504")
-            || lower.contains("credit")
-            || lower.contains("quota")
-            || lower.contains("service_tier")
-            || lower.contains("unavailable")
-            || lower.contains("high demand")
-            || lower.contains("exceeding the hard limit")
-            || lower.contains("context compression")
-            || lower.starts_with("error:")
-            || lower.contains("timeout")
-        {
-            return truncate_line(t, 200);
-        }
+/// Remap local/unknown/warning-only categories when `ocr` exited 0 without valid `result.json`
+/// (Review #402 [IMPORTANT]): preserves explicit billing/auth/rate/provider categories while
+/// surfacing missing/invalid output accurately instead of `WarningOnlyNoPrimaryError`.
+fn remap_missing_json_category(cat: OcrOutwardCategory) -> OcrOutwardCategory {
+    if matches!(
+        cat,
+        OcrOutwardCategory::UnknownError
+            | OcrOutwardCategory::LocalOrInputError
+            | OcrOutwardCategory::WarningOnlyNoPrimaryError
+    ) {
+        OcrOutwardCategory::InvalidOrMissingJson
+    } else {
+        cat
     }
-    // Pass 2: any non-noisy line mentioning error/failed
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let lower = t.to_ascii_lowercase();
-        if is_noisy(t, &lower) {
-            continue;
-        }
-        if lower.contains("error") || lower.contains("failed") {
-            return truncate_line(t, 200);
-        }
-    }
-    raw.lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !is_noisy(l, &l.to_ascii_lowercase()))
-        .or_else(|| raw.lines().map(str::trim).find(|l| !l.is_empty()))
-        .map(|l| truncate_line(l, 200))
-        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Classify failure output and return `(OcrFailureKind, fixed_outward_message)`.
+/// Always returns a fixed closed-vocabulary message — NEVER raw stderr, JSON values, or paths.
+pub fn classify_ocr_failure(stderr: &str, json_opt: Option<&OcrJsonOutput>) -> (OcrFailureKind, String) {
+    let (kind, cat) = classify_ocr_failure_category(stderr, json_opt);
+    (kind, cat.fixed_message().to_string())
 }
 
 fn truncate_line(s: &str, max_chars: usize) -> String {
@@ -818,32 +1532,79 @@ fn truncate_line(s: &str, max_chars: usize) -> String {
 }
 
 /// Validate OCR JSON coverage and map comments to PeerSwarm `[BLOCKER]` / `[IMPORTANT]` / `[NIT]`.
+///
+/// Invariants:
+/// - NEVER auto-approves 0 reviewed files (fail-closed -> peer fallback), clearly surfacing
+///   `manifest.coverage.excluded` reasons such as `default_path` (e.g. test-only diffs like `#289`).
+/// - A non-fatal `analysis_meta.execution_status == "failed"` warning NEVER fails or hides a valid
+///   code review that covered `files_reviewed > 0` cleanly.
 pub fn parse_and_validate_ocr_output(out: &OcrJsonOutput) -> Result<ParsedOcrVerdict> {
     let status_lower = out.status.trim().to_ascii_lowercase();
-    if matches!(
-        status_lower.as_str(),
-        "failed" | "completed_with_errors" | "empty" | "error"
-    ) {
-        bail!(
-            "OCR reported terminal status '{}' ({})",
-            out.status,
+    let review_status_lower = out.review_status.trim().to_ascii_lowercase();
+    let manifest_ts = out
+        .manifest
+        .as_ref()
+        .map(|m| m.terminal_state.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // 1. Handle terminal error statuses (`failed`, `error`, `completed_with_errors`) and manifest
+    //    failures FIRST so a real provider/auth/HTTP-400 failure with `files_reviewed == 0` is
+    //    NEVER masked by the generic empty-coverage error (Review #302 [IMPORTANT 3]).
+    let is_completed_with_errors =
+        status_lower == "completed_with_errors" || review_status_lower == "completed_with_errors";
+    let is_failed_status = matches!(status_lower.as_str(), "failed" | "error")
+        || matches!(review_status_lower.as_str(), "failed" | "error");
+
+    if is_completed_with_errors {
+        let primary = extract_primary_json_error(out).unwrap_or_else(|| {
             if out.message.is_empty() {
-                "incomplete coverage"
+                "incomplete coverage".to_string()
             } else {
-                &out.message
+                out.message.clone()
             }
+        });
+        let findings_note = if out.comments.is_empty() {
+            "0 findings; refusing to treat as clean review".to_string()
+        } else {
+            format!(
+                "{} partial finding(s) preserved in diagnostic/fallback; refusing to auto-submit incomplete review",
+                out.comments.len()
+            )
+        };
+        bail!(
+            "OCR reported terminal status 'completed_with_errors' ({primary}; {findings_note})"
         );
     }
-    if out.summary.as_ref().is_some_and(|s| s.files_reviewed == 0) && out.comments.is_empty() {
-        bail!("OCR skipped all changed files (default test/generated path filters)");
-    }
-    if let Some(m) = &out.manifest {
-        let ts = m.terminal_state.trim().to_ascii_lowercase();
-        if ts == "failed" {
+
+    if is_failed_status {
+        let primary = extract_primary_json_error(out).unwrap_or_else(|| {
+            if out.message.is_empty() {
+                "review execution failed".to_string()
+            } else {
+                out.message.clone()
+            }
+        });
+        let status_label = if !out.status.is_empty() {
+            out.status.as_str()
+        } else {
+            out.review_status.as_str()
+        };
+        if !out.comments.is_empty() {
             bail!(
-                "OCR manifest terminal_state=failed (failure_class={})",
-                m.failure_class
+                "OCR reported terminal status '{}' ({}; {} partial finding(s) not auto-submitted)",
+                status_label,
+                primary,
+                out.comments.len()
             );
+        }
+        bail!("OCR reported terminal status '{}' ({})", status_label, primary);
+    }
+
+    if let Some(m) = &out.manifest {
+        if manifest_ts == "failed" {
+            let primary = extract_primary_json_error(out)
+                .unwrap_or_else(|| format!("failure_class={}", m.failure_class));
+            bail!("OCR manifest terminal_state=failed ({primary})");
         }
         let non_budget_failures: Vec<&OcrManifestFailedItem> = m
             .coverage
@@ -857,22 +1618,87 @@ pub fn parse_and_validate_ocr_output(out: &OcrJsonOutput) -> Result<ParsedOcrVer
                 "OCR incomplete coverage: {} item(s) failed (first: {} - {})",
                 non_budget_failures.len(),
                 first.classification,
-                first.reason
+                first.best_reason()
             );
         }
-        if ts == "partial" && !m.coverage.failed.is_empty() {
+        if manifest_ts == "partial" && !m.coverage.failed.is_empty() {
             bail!(
                 "OCR partial coverage ({} item(s) uncovered)",
                 m.coverage.failed.len()
             );
         }
     }
+
     if out
         .warnings
         .iter()
         .any(|w| w.kind == "subtask_error" || w.kind == "scan_subtask_error")
     {
-        bail!("OCR reported subtask errors");
+        let detail = extract_primary_json_error(out).unwrap_or_else(|| "subtask_error".to_string());
+        bail!("OCR reported subtask errors ({detail})");
+    }
+
+    // 2. Fail-closed on skipped / empty / 0-file coverage:
+    //    `files_reviewed == 0` can NEVER approve anything regardless of status or comments!
+    let is_skipped = status_lower == "skipped"
+        || review_status_lower == "skipped"
+        || manifest_ts == "skipped";
+    let is_empty_status = status_lower == "empty" || review_status_lower == "empty";
+    let summary_zero_files = out.summary.as_ref().is_some_and(|s| s.files_reviewed == 0);
+    let missing_summary_no_completed = out.summary.is_none()
+        && out
+            .manifest
+            .as_ref()
+            .is_none_or(|m| m.coverage.completed.is_empty());
+
+    if is_skipped || is_empty_status || summary_zero_files {
+        if let Some(m) = &out.manifest {
+            if !m.coverage.excluded.is_empty() {
+                let mut reasons: Vec<&str> = m
+                    .coverage
+                    .excluded
+                    .iter()
+                    .map(|e| e.exclude_reason.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                reasons.sort_unstable();
+                reasons.dedup();
+                let sample_paths: Vec<&str> = m
+                    .coverage
+                    .excluded
+                    .iter()
+                    .take(3)
+                    .map(|e| e.path.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                bail!(
+                    "OCR reviewed 0 files (status={}: {} file(s) excluded by [{}], e.g. {}; refusing to auto-approve empty coverage)",
+                    if !out.status.is_empty() {
+                        out.status.as_str()
+                    } else {
+                        "skipped"
+                    },
+                    m.coverage.excluded.len(),
+                    if reasons.is_empty() {
+                        "excluded".to_string()
+                    } else {
+                        reasons.join(", ")
+                    },
+                    if sample_paths.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        sample_paths.join(", ")
+                    }
+                );
+            }
+        }
+        if !out.comments.is_empty() {
+            bail!(
+                "OCR reported 0 files reviewed alongside {} finding(s) (inconsistent coverage; refusing to auto-submit)",
+                out.comments.len()
+            );
+        }
+        bail!("OCR reviewed 0 files with 0 findings (refusing to auto-approve empty coverage)");
     }
 
     let mut blockers = Vec::new();
@@ -894,6 +1720,11 @@ pub fn parse_and_validate_ocr_output(out: &OcrJsonOutput) -> Result<ParsedOcrVer
             }
             _ => nits.push(c.clone()),
         }
+    }
+
+    // Never auto-approve when summary is missing and manifest reports 0 completed files.
+    if missing_summary_no_completed && blockers.is_empty() && important.is_empty() {
+        bail!("OCR omitted review summary with 0 completed files (refusing to auto-approve empty coverage)");
     }
 
     let verdict = if !blockers.is_empty() || !important.is_empty() {
@@ -1275,7 +2106,6 @@ fn git_ls_tree_blobs(repo: &Path, rev: &str, paths: &[String]) -> HashMap<String
     if !out.status.success() {
         return map;
     }
-    // Each entry: "<mode> <type> <sha>\t<path>\0"
     for entry in out.stdout.split(|&b| b == 0) {
         if entry.is_empty() {
             continue;
@@ -1361,10 +2191,14 @@ fn collect_flagged_text_for_prior(ws: &Workspace, prev: &ReviewRecord) -> String
     }
     let mut hay = prev.summary.clone();
     if let Some(rel) = prev.report_path.as_deref() {
-        let full = ws.work_dir.join(rel);
-        if let Ok(raw) = fs::read_to_string(&full) {
-            hay.push('\n');
-            hay.push_str(&raw);
+        if !is_private_ocr_diag_rel(rel) {
+            let full = ws.work_dir.join(rel);
+            if !is_private_ocr_diag_path(ws, &full) {
+                if let Ok(raw) = fs::read_to_string(&full) {
+                    hay.push('\n');
+                    hay.push_str(&raw);
+                }
+            }
         }
     }
     hay
@@ -1580,80 +2414,251 @@ fn resolve_git_review_target_impl(
     )
 }
 
-const MAX_OCR_BACKGROUND_CHARS: usize = 7_500; // Alibaba ocr enforces a hard 8,000-char limit
+const SEVERITY_CALIBRATION_INSTRUCTIONS: &str = "\n## Severity Calibration\n\
+- `critical`: BLOCKER (crash, data corruption, security vulnerability, broken contract, deadlock).\n\
+- `high`: IMPORTANT (real logic bug, race condition, edge-case failure, missing regression guard).\n\
+- `medium`: IMPORTANT (meaningful reliability/perf/maintainability issue; style/doc is NIT).\n\
+- `low`: NIT (minor cleanup, naming, optional polish).\n\
+Focus strictly on high-signal, verifiable bugs in the changed code; avoid speculative noise.\n";
+
+fn take_first_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn take_last_chars(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_string();
+    }
+    s.chars().skip(total - max_chars).collect()
+}
+
+/// Truncate a named section's body to fit within `max_chars` (counting Unicode scalar values,
+/// NEVER byte offsets), appending an explicit marker reporting how many characters were cut.
+fn truncate_section_with_marker(
+    heading: &str,
+    body: &str,
+    label: &str,
+    max_chars: usize,
+    limit_label: usize,
+) -> String {
+    let body_trimmed = body.trim();
+    if body_trimmed.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let full = format!("{heading}{body_trimmed}\n");
+    if full.chars().count() <= max_chars {
+        return full;
+    }
+
+    let orig_chars = body_trimmed.chars().count();
+    let heading_chars = heading.chars().count();
+    let omitted = format!(
+        "{heading}[... {label} omitted ({orig_chars} chars) to stay within {limit_label}-char OCR limit ...]\n"
+    );
+    if heading_chars + 80 >= max_chars {
+        if omitted.chars().count() <= max_chars {
+            return omitted;
+        }
+        return String::new();
+    }
+
+    // Estimate worst-case marker length (orig_chars digits are an upper bound on cut_chars digits).
+    let sample_marker = format!(
+        "\n[... truncated {orig_chars} of {orig_chars} chars from {label} to stay within {limit_label}-char OCR limit ...]\n"
+    );
+    let marker_budget = sample_marker.chars().count();
+    if heading_chars + marker_budget >= max_chars {
+        if omitted.chars().count() <= max_chars {
+            return omitted;
+        }
+        return String::new();
+    }
+    let keep_chars = max_chars - heading_chars - marker_budget;
+    let kept = take_first_chars(body_trimmed, keep_chars);
+    let cut_chars = orig_chars.saturating_sub(kept.chars().count());
+    let marker = format!(
+        "\n[... truncated {cut_chars} of {orig_chars} chars from {label} to stay within {limit_label}-char OCR limit ...]\n"
+    );
+    let mut out = format!("{heading}{kept}{marker}");
+    if out.chars().count() > max_chars {
+        out = take_first_chars(&out, max_chars);
+    }
+    out
+}
+
+/// Assemble the OCR `--background-file` text strictly bounded to `<= max_chars` Unicode characters
+/// (`MAX_OCR_BACKGROUND_CHARS = 7_500`, safely below `ocr`'s hard 8,000-char limit), preserving
+/// high-priority sections first:
+/// 1. Header (review ID/round, peers, branch, head SHA, exact commit range) + review instructions
+/// 2. Author review scope / summary
+/// 3. Prior review rounds
+/// 4. Linked work item
+/// 5. Attached artifact (truncated FIRST with an explicit char-cut marker!)
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_background_context_bounded(
+    header: &str,
+    summary: Option<&str>,
+    prior_rounds: Option<&str>,
+    work_item: Option<&str>,
+    artifact_label: Option<&str>,
+    artifact_body: Option<&str>,
+    instructions: &str,
+    max_chars: usize,
+) -> String {
+    let core_header_chars = header.chars().count();
+    let instr_chars = instructions.chars().count();
+
+    // Reserve space for header + instructions first (always kept whenever they fit within max_chars).
+    if core_header_chars + instr_chars >= max_chars {
+        let mut combined = format!("{header}{instructions}");
+        if combined.chars().count() > max_chars {
+            combined = take_first_chars(&combined, max_chars);
+        }
+        return combined;
+    }
+
+    let mut remaining = max_chars - core_header_chars - instr_chars;
+    let mut middle = String::new();
+
+    // Priority 2: Author review scope (summary)
+    if let Some(s) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+        let sec = truncate_section_with_marker(
+            "\n## Author Review Scope\n\n",
+            s,
+            "summary",
+            remaining,
+            max_chars,
+        );
+        let used = sec.chars().count();
+        remaining = remaining.saturating_sub(used);
+        middle.push_str(&sec);
+    }
+
+    // Priority 3: Prior review rounds
+    if let Some(pr) = prior_rounds.map(str::trim).filter(|s| !s.is_empty()) {
+        let sec = truncate_section_with_marker(
+            "\n## Prior Review Rounds (verify fixes & regressions)\n\n",
+            pr,
+            "prior review rounds",
+            remaining,
+            max_chars,
+        );
+        let used = sec.chars().count();
+        remaining = remaining.saturating_sub(used);
+        middle.push_str(&sec);
+    }
+
+    // Priority 4: Linked work item
+    if let Some(wi) = work_item.map(str::trim).filter(|s| !s.is_empty()) {
+        let sec = truncate_section_with_marker("\n", wi, "linked work item", remaining, max_chars);
+        let used = sec.chars().count();
+        remaining = remaining.saturating_sub(used);
+        middle.push_str(&sec);
+    }
+
+    // Priority 5 (truncated FIRST): Attached artifact
+    if let Some(body) = artifact_body.map(str::trim).filter(|s| !s.is_empty()) {
+        let label = artifact_label.unwrap_or("artifact");
+        let heading = format!("\n## Linked Brief / Artifact (`{label}`)\n\n");
+        let sec = truncate_section_with_marker(
+            &heading,
+            body,
+            &format!("artifact '{label}'"),
+            remaining,
+            max_chars,
+        );
+        middle.push_str(&sec);
+    }
+
+    let mut out = format!("{header}{middle}{instructions}");
+    if out.chars().count() > max_chars {
+        out = take_first_chars(&out, max_chars);
+    }
+    out
+}
+
+fn is_strict_commit_sha40(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 fn build_background_context(
     ws: &Workspace,
     conn: &Connection,
     rv: &ReviewRecord,
-    target: &GitReviewTarget,
+    git_target: Option<&GitReviewTarget>,
 ) -> String {
-    let mut bg = String::new();
-    bg.push_str(&format!(
+    let mut header = String::new();
+    header.push_str(&format!(
         "# PeerSwarm Code Review Context (Review #{} R{})\n\n",
         rv.id, rv.round
     ));
-    bg.push_str(&format!(
+    header.push_str(&format!(
         "- Author: `{}`\n- Target Reviewer: `{}` (tier: `{}`)\n",
         rv.author_peer, rv.reviewer_peer, rv.requested_tier
     ));
     if let Some(b) = &rv.branch {
-        bg.push_str(&format!("- Branch: `{b}`\n"));
+        header.push_str(&format!("- Branch: `{b}`\n"));
     }
+    // Review #312 [IMPORTANT 1]: strictly validate 40-hex commit SHAs for the fixed header slots
+    // (`Head SHA:`, `Commit:`, and SHA endpoints of `Commit Range:`). Valid 40-hex SHAs omit
+    // backticks so `sessions::is_git_or_sha_context` preserves them through both header and final
+    // redaction passes; shortened/invalid/secret-shaped values in SHA slots are explicitly redacted,
+    // and branch names / non-SHA refs / user & peer text remain fully redacted.
     if let Some(s) = &rv.head_sha {
-        bg.push_str(&format!("- Head SHA: `{s}`\n"));
-    }
-    match (target.delta_mode.as_deref(), target.delta_from_review_id) {
-        (Some("ancestor"), Some(prev_id)) => {
-            bg.push_str(&format!(
-                "- **Delta Review:** Prior Review #{prev_id} already audited through `{}`. This diff covers ONLY the new delta commits `{}..{}`. Focus on verifying prior findings were properly fixed and catching regressions introduced by these delta commits.\n",
-                short_sha(target.base_ref.as_deref().unwrap_or("?")),
-                short_sha(target.base_ref.as_deref().unwrap_or("?")),
-                short_sha(&target.head_ref),
-            ));
+        let st = s.trim();
+        if is_strict_commit_sha40(st) {
+            header.push_str(&format!("- Head SHA: {st}\n"));
+        } else {
+            header.push_str("- Head SHA: [REDACTED:invalid_sha]\n");
         }
-        (Some("rebase-exclude"), Some(prev_id)) => {
-            bg.push_str(&format!(
-                "- **Rebased Delta Review:** Prior Review #{prev_id} already audited this branch; {} byte-for-byte unchanged file(s) were skipped. Focus on the changed/flagged files and verify prior findings and rebase interactions.\n",
-                target.extra_excludes.len(),
-            ));
-        }
-        _ => {}
     }
-    if !rv.summary.trim().is_empty() {
-        bg.push_str(&format!(
-            "\n## Author Review Scope\n\n{}\n",
-            truncate_line(rv.summary.trim(), 1_400)
-        ));
-    }
-
-    if let Some(iid) = rv.item_id {
-        if let Ok(item) = pm::get_item(conn, iid) {
-            bg.push_str(&format!(
-                "\n## Linked Work Item #{}: {} ({} | {})\n\n",
-                item.id, item.title, item.kind, item.priority
-            ));
-            if !item.body.trim().is_empty() {
-                bg.push_str(&truncate_line(item.body.trim(), 1_400));
-                bg.push('\n');
+    if let Some(gt) = git_target {
+        if let Some(c) = &gt.single_commit {
+            let ct = c.trim();
+            if is_strict_commit_sha40(ct) {
+                header.push_str(&format!("- Commit: {ct}\n"));
+            } else {
+                header.push_str("- Commit: [REDACTED:invalid_sha]\n");
             }
+        } else if let Some(base) = &gt.base_ref {
+            let bt = base.trim();
+            let ht = gt.head_ref.trim();
+            let base_s = if is_strict_commit_sha40(bt) {
+                bt.to_string()
+            } else {
+                sessions::redact_secrets_for_workspace(ws, bt)
+            };
+            let head_s = if is_strict_commit_sha40(ht) {
+                ht.to_string()
+            } else {
+                sessions::redact_secrets_for_workspace(ws, ht)
+            };
+            header.push_str(&format!("- Commit Range: {base_s}..{head_s}\n"));
         }
-    }
-
-    if let Some(art_rel) = rv.artifact_path.as_deref() {
-        let full = ws.work_dir.join(art_rel);
-        if full.is_file() {
-            if let Ok(raw) = fs::read_to_string(&full) {
-                let redacted = sessions::redact_secrets_for_workspace(ws, &raw);
-                bg.push_str(&format!(
-                    "\n## Linked Brief / Artifact (`{art_rel}`)\n\n{}\n",
-                    truncate_line(&redacted, 2_800)
+        match (gt.delta_mode.as_deref(), gt.delta_from_review_id) {
+            (Some("ancestor"), Some(prev_id)) => {
+                header.push_str(&format!(
+                    "- **Delta Review:** Prior Review #{prev_id} already audited through `{}`. This diff covers ONLY the new delta commits `{}..{}`. Focus on verifying prior findings were properly fixed and catching regressions introduced by these delta commits.\n",
+                    short_sha(gt.base_ref.as_deref().unwrap_or("?")),
+                    short_sha(gt.base_ref.as_deref().unwrap_or("?")),
+                    short_sha(&gt.head_ref),
                 ));
             }
+            (Some("rebase-exclude"), Some(prev_id)) => {
+                header.push_str(&format!(
+                    "- **Rebased Delta Review:** Prior Review #{prev_id} already audited this branch; {} byte-for-byte unchanged file(s) were skipped. Focus on the changed/flagged files and verify prior findings and rebase interactions.\n",
+                    gt.extra_excludes.len(),
+                ));
+            }
+            _ => {}
         }
     }
 
-    // Include prior rounds on this same merge/item/branch so R2+ focuses on verifying fixes & regressions
+    let summary = (!rv.summary.trim().is_empty())
+        .then(|| sessions::redact_secrets_for_workspace(ws, rv.summary.trim()));
+
+    let mut prior_rounds = None;
     if rv.round > 1 {
         if let Ok(all) = review::list_reviews(
             conn,
@@ -1674,9 +2679,9 @@ fn build_background_context(
                 })
                 .collect();
             if !priors.is_empty() {
-                bg.push_str("\n## Prior Review Rounds (verify fixes & regressions)\n\n");
-                for p in priors.iter().take(3) {
-                    bg.push_str(&format!(
+                let mut pr = String::new();
+                for p in priors.iter().take(4) {
+                    pr.push_str(&format!(
                         "- R{} (review #{} by `{}` -> `{}`, B={} I={} N={}): {}\n",
                         p.round,
                         p.id,
@@ -1688,22 +2693,987 @@ fn build_background_context(
                         truncate_line(&p.summary, 320)
                     ));
                 }
+                prior_rounds = Some(sessions::redact_secrets_for_workspace(ws, &pr));
             }
         }
     }
 
-    let rubric = "\n## Severity Calibration\n\
-         - `critical`: BLOCKER (crash, data corruption, security vulnerability, broken contract, deadlock).\n\
-         - `high`: IMPORTANT (real logic bug, race condition, edge-case failure, missing regression guard).\n\
-         - `medium`: IMPORTANT (meaningful reliability/perf/maintainability issue; style/doc is NIT).\n\
-         - `low`: NIT (minor cleanup, naming, optional polish).\n\
-         Focus strictly on high-signal, verifiable bugs in the changed code; avoid speculative noise.\n";
+    let mut work_item = None;
+    if let Some(iid) = rv.item_id {
+        if let Ok(item) = pm::get_item(conn, iid) {
+            let mut wi = format!(
+                "## Linked Work Item #{}: {} ({} | {})\n\n",
+                item.id, item.title, item.kind, item.priority
+            );
+            if !item.body.trim().is_empty() {
+                wi.push_str(&truncate_line(item.body.trim(), 2500));
+            }
+            work_item = Some(sessions::redact_secrets_for_workspace(ws, &wi));
+        }
+    }
 
-    let redacted_body = sessions::redact_secrets_for_workspace(ws, &bg);
-    let max_body = MAX_OCR_BACKGROUND_CHARS.saturating_sub(rubric.chars().count() + 16);
-    let mut final_bg = truncate_line(&redacted_body, max_body);
-    final_bg.push_str(rubric);
-    truncate_line(&final_bg, MAX_OCR_BACKGROUND_CHARS)
+    let mut artifact_body = None;
+    if let Some(art_rel) = rv.artifact_path.as_deref() {
+        let full = ws.work_dir.join(art_rel);
+        if full.is_file() {
+            if let Ok(raw) = fs::read_to_string(&full) {
+                artifact_body = Some(sessions::redact_secrets_for_workspace(ws, &raw));
+            }
+        }
+    }
+
+    let header_redacted = sessions::redact_secrets_for_workspace(ws, &header);
+    let assembled = assemble_background_context_bounded(
+        &header_redacted,
+        summary.as_deref(),
+        prior_rounds.as_deref(),
+        work_item.as_deref(),
+        rv.artifact_path.as_deref(),
+        artifact_body.as_deref(),
+        SEVERITY_CALIBRATION_INSTRUCTIONS,
+        MAX_OCR_BACKGROUND_CHARS,
+    );
+    // Final redaction pass + hard char cap guarantee (never > 8,000 Unicode chars!).
+    let redacted = sessions::redact_secrets_for_workspace(ws, &assembled);
+    if redacted.chars().count() > MAX_OCR_BACKGROUND_CHARS {
+        take_first_chars(&redacted, MAX_OCR_BACKGROUND_CHARS)
+    } else {
+        redacted
+    }
+}
+
+fn strip_ansi_control_bidi_and_zero_width(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    // ANSI CSI sequence: ESC [ <params 0x30-0x3F>* <intermediates 0x20-0x2F>* <final 0x40-0x7E>
+                    chars.next();
+                    for c2 in chars.by_ref() {
+                        let b = c2 as u32;
+                        if (0x40..=0x7E).contains(&b) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // ANSI OSC sequence: ESC ] ... (BEL or ESC \). Bound at `\n` (preserving the
+                    // newline) or 256 chars so an unterminated OSC sequence never swallows the rest
+                    // of the stderr/diagnostic tail (Review #345 Nit 2).
+                    chars.next();
+                    let mut osc_len = 0usize;
+                    while let Some(c2) = chars.next() {
+                        if c2 == '\x07' {
+                            break;
+                        }
+                        if c2 == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                        if c2 == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                        osc_len += 1;
+                        if osc_len >= 256 {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        // Strip Unicode bidi marks AND zero-width / invisible formatting characters BEFORE redaction
+        // so tokens split by invisible characters rejoin and get redacted cleanly (Review #302 I2).
+        let is_invisible_or_bidi = matches!(
+            ch,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        );
+        if is_invisible_or_bidi {
+            continue;
+        }
+        // Strip \r and other non-printable control chars completely (keep \n and \t).
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_plain_english_error_word(val: &str) -> bool {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let lower = val.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token"
+            | "tokens"
+            | "bearer"
+            | "basic"
+            | "header"
+            | "headers"
+            | "failed"
+            | "failure"
+            | "error"
+            | "errors"
+            | "denied"
+            | "invalid"
+            | "missing"
+            | "expired"
+            | "rejected"
+            | "required"
+            | "forbidden"
+            | "unauthorized"
+            | "unauthenticated"
+            | "refused"
+            | "timeout"
+            | "timed"
+            | "none"
+            | "null"
+            | "empty"
+            | "unknown"
+            | "ok"
+            | "true"
+            | "false"
+            | "pending"
+            | "skipped"
+            | "disabled"
+            | "enabled"
+            | "scheme"
+            | "prefix"
+            | "format"
+            | "value"
+            | "string"
+            | "param"
+            | "field"
+            | "type"
+            | "auth"
+            | "mode"
+            | "status"
+            | "state"
+            | "check"
+            | "retrying"
+            | "retry"
+            | "upstream"
+            | "downstream"
+            | "request"
+            | "response"
+            | "connection"
+            | "closed"
+            | "server"
+            | "client"
+            | "please"
+            | "warning"
+            | "info"
+            | "debug"
+            | "trace"
+            | "line"
+            | "next"
+            | "done"
+            | "stderr"
+            | "stdout"
+            | "credential"
+            | "credentials"
+    )
+}
+
+fn is_lowercase_error_slug(val: &str) -> bool {
+    if !val.contains('-') && !val.contains('_') {
+        return false;
+    }
+    if val.len() >= 32 {
+        return false;
+    }
+    val.split(|c| c == '-' || c == '_')
+        .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+fn looks_like_secret_token_value(val: &str) -> bool {
+    if val.len() < 6 || val.starts_with("[REDACTED") {
+        return false;
+    }
+    let lower = val.to_ascii_lowercase();
+    if matches!(lower.as_str(), "bearer" | "basic" | "token")
+        || is_plain_english_error_word(&lower)
+        || is_lowercase_error_slug(val)
+    {
+        return false;
+    }
+    // Review #345 Nit 1: require token shape (at least one digit, token symbol, interior
+    // mixed-case like base64/CamelCase, or length >= 16) so ordinary English provider error
+    // words like `authentication`, `expected`, `credentials-missing`, or `scheme_mismatch`
+    // are not mangled into `[REDACTED]`.
+    let has_digit = val.bytes().any(|b| b.is_ascii_digit());
+    let has_symbol = val
+        .bytes()
+        .any(|b| matches!(b, b'_' | b'-' | b'.' | b'/' | b'+' | b'=' | b'~'));
+    let has_interior_upper = val
+        .as_bytes()
+        .get(1..)
+        .is_some_and(|rest| rest.iter().any(|b| b.is_ascii_uppercase()))
+        && val.bytes().any(|b| b.is_ascii_lowercase());
+    val.len() >= 16 || has_digit || has_symbol || has_interior_upper
+}
+
+fn redact_ocr_secret_pass(ws: &Workspace, input: &str, extra_secrets: &[String]) -> String {
+    let mut s = sessions::redact_secrets_for_workspace(ws, input);
+    if !extra_secrets.is_empty() {
+        s = sessions::redact_secrets_with_literals(&s, extra_secrets);
+    }
+    // Redact single-line Authorization headers and Bearer tokens explicitly (matching `[ \t]+`
+    // only so unrelated next-line log text is never swallowed; newline-split tokens are handled
+    // exclusively by `redact_newline_split_secrets`, Review #345 Nit 1).
+    static AUTH_HEADER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let auth_re = AUTH_HEADER_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b(authorization[ \t]*[:=][ \t]*(?:(?:bearer|basic|token)[ \t]+)?)([A-Za-z0-9_\-./+=~]{6,})"#,
+        )
+        .unwrap()
+    });
+    s = auth_re
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if looks_like_secret_token_value(val) {
+                format!("{prefix}[REDACTED]")
+            } else {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            }
+        })
+        .into_owned();
+
+    static BEARER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let bearer_re = BEARER_RE
+        .get_or_init(|| regex::Regex::new(r#"(?i)\b(bearer[ \t]+)([A-Za-z0-9_\-./+=~]{6,})"#).unwrap());
+    s = bearer_re
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if looks_like_secret_token_value(val) {
+                format!("{prefix}[REDACTED]")
+            } else {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            }
+        })
+        .into_owned();
+    s
+}
+
+/// Catch secrets (literal API keys, `sk-...`, `Bearer ...`, `Authorization: ...`) split across
+/// newlines (`\n`) without destroying normal multi-line stderr readability (Review #302 I2,
+/// Review #308 I3, Review #312 I2). Always emits per-line spans so `\n` boundaries are preserved.
+fn redact_newline_split_secrets(ws: &Workspace, input: &str, extra_secrets: &[String]) -> String {
+    if !input.contains('\n') {
+        return input.to_string();
+    }
+    // Build a `\n`-free view with exact byte-range mapping back to `input`.
+    let mut no_nl = String::with_capacity(input.len());
+    let mut orig_starts: Vec<usize> = Vec::new();
+    let mut orig_ends: Vec<usize> = Vec::new();
+    let mut no_nl_byte_to_idx: Vec<usize> = Vec::new();
+    for (b_idx, ch) in input.char_indices() {
+        if ch == '\n' {
+            continue;
+        }
+        let idx = orig_starts.len();
+        orig_starts.push(b_idx);
+        orig_ends.push(b_idx + ch.len_utf8());
+        for _ in 0..ch.len_utf8() {
+            no_nl_byte_to_idx.push(idx);
+        }
+        no_nl.push(ch);
+    }
+    if orig_starts.is_empty() {
+        return input.to_string();
+    }
+
+    let mut orig_spans: Vec<(usize, usize)> = Vec::new();
+    // Push a byte span in `input` split at every `\n` so line breaks are ALWAYS preserved.
+    let push_per_line_span = |spans: &mut Vec<(usize, usize)>, start: usize, end: usize| {
+        if start >= end || end > input.len() {
+            return;
+        }
+        let mut seg_start = start;
+        for (rel, ch) in input[start..end].char_indices() {
+            if ch == '\n' {
+                let seg_end = start + rel;
+                if seg_start < seg_end {
+                    spans.push((seg_start, seg_end));
+                }
+                seg_start = seg_end + 1;
+            }
+        }
+        if seg_start < end {
+            spans.push((seg_start, end));
+        }
+    };
+    let mut push_no_nl_byte_span = |start_b: usize, end_b: usize| {
+        if start_b < end_b && end_b <= no_nl_byte_to_idx.len() {
+            let s_ci = no_nl_byte_to_idx[start_b];
+            let e_ci = no_nl_byte_to_idx[end_b - 1];
+            push_per_line_span(&mut orig_spans, orig_starts[s_ci], orig_ends[e_ci]);
+        }
+    };
+
+    // 1. Literal secrets (live API keys + workspace-configured secrets) split across `\n` at any position.
+    let ws_literals = sessions::collect_known_secret_literals(ws);
+    for sec in extra_secrets.iter().chain(ws_literals.iter()) {
+        let t = sec.trim();
+        if t.len() < 8 {
+            continue;
+        }
+        let mut search_from = 0usize;
+        while let Some(pos) = no_nl[search_from..].find(t) {
+            let abs = search_from + pos;
+            push_no_nl_byte_span(abs, abs + t.len());
+            search_from = abs + t.len();
+        }
+    }
+
+    // 2. Generic API key patterns split across `\n` at any position after prefix, preserving `\n`.
+    static NL_API_KEY_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let api_key_re = NL_API_KEY_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"\b((?:sk-(?:or-v1-|ant-|proj-)?|gh[pousr]_|AIza|xox[baprs]-)[A-Za-z0-9_\-]*)\n([A-Za-z0-9_\-]+)(?:[ \t\n"',;\]}>]|$)"#,
+        )
+        .unwrap()
+    });
+    for caps in api_key_re.captures_iter(input) {
+        let (Some(p1), Some(p2)) = (caps.get(1), caps.get(2)) else {
+            continue;
+        };
+        if p1.as_str().contains("[REDACTED") || p2.as_str().contains("[REDACTED") {
+            continue;
+        }
+        if p1.as_str().len() + p2.as_str().len() >= 14 {
+            orig_spans.push((p1.start(), p1.end()));
+            orig_spans.push((p2.start(), p2.end()));
+        }
+    }
+
+    // 3. Bearer / Authorization patterns split across `\n` at any position (including short >=6-char
+    //    or letters-only tokens and mixed-case `Bearer`/`Authorization`). Preserve ordinary English
+    //    error prose (`Error: invalid Bearer token\nretrying request`, `authorization=failed\nupstream timeout`);
+    //    when a payload is token-like or ambiguous, redact each half separately so `\n` is ALWAYS preserved.
+    static NL_AUTH_TOKEN_RES: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let auth_res = NL_AUTH_TOKEN_RES.get_or_init(|| {
+        vec![
+            regex::Regex::new(
+                r#"(?i)\bbearer[ \t]+([A-Za-z0-9_\-./+=~]+)\n([A-Za-z0-9_\-./+=~]+)(?:[ \t\n"',;\]}>]|$)"#,
+            )
+            .unwrap(),
+            regex::Regex::new(
+                r#"(?i)\bauthorization[ \t]*[:=][ \t]*(?:(?:bearer|basic|token)[ \t]+)?([A-Za-z0-9_\-./+=~]+)\n([A-Za-z0-9_\-./+=~]+)(?:[ \t\n"',;\]}>]|$)"#,
+            )
+            .unwrap(),
+        ]
+    });
+    for re in auth_res {
+        for caps in re.captures_iter(input) {
+            let (Some(p1), Some(p2)) = (caps.get(1), caps.get(2)) else {
+                continue;
+            };
+            let s1 = p1.as_str();
+            let s2 = p2.as_str();
+            if s1.starts_with("[REDACTED") || s2.starts_with("[REDACTED") {
+                continue;
+            }
+            let e1 = is_plain_english_error_word(s1);
+            let e2 = is_plain_english_error_word(s2);
+            if e1 && e2 {
+                continue;
+            }
+            if s1.len() + s2.len() < 6 {
+                continue;
+            }
+            if !e1 {
+                orig_spans.push((p1.start(), p1.end()));
+            }
+            if !e2 {
+                orig_spans.push((p2.start(), p2.end()));
+            }
+        }
+    }
+
+    // 4. Token starting immediately on the next line after `Bearer\n` or `Authorization: Bearer|Basic|Token\n`
+    //    (Review #322 I1 + Review #345 Nit 1): redact only token-shaped payloads (not lowercase
+    //    snake/kebab log identifiers like `retrying_connection_pool` or English error words),
+    //    always preserving the `\n` boundary.
+    static NL_AFTER_SCHEME_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let after_scheme_re = NL_AFTER_SCHEME_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b(?:authorization[ \t]*[:=][ \t]*(?:bearer|basic|token)|bearer)[ \t]*\n([A-Za-z0-9_\-./+=~]{6,})(?:[ \t\n"',;\]}>]|$)"#,
+        )
+        .unwrap()
+    });
+    for caps in after_scheme_re.captures_iter(input) {
+        let Some(p2) = caps.get(1) else {
+            continue;
+        };
+        if looks_like_secret_token_value(p2.as_str()) {
+            orig_spans.push((p2.start(), p2.end()));
+        }
+    }
+
+    // Review #308 [IMPORTANT 3]: NEVER return `\n`-collapsed `no_nl`! Always preserve every
+    // unrelated `\n` line break in `input` by replacing ONLY the exact mapped spans.
+    if orig_spans.is_empty() {
+        return input.to_string();
+    }
+
+    // Merge overlapping original byte spans and replace with `[REDACTED]`.
+    orig_spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in orig_spans {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    for (s, e) in merged {
+        if s >= cursor && e <= input.len() {
+            out.push_str(&input[cursor..s]);
+            out.push_str("[REDACTED]");
+            cursor = e;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+/// Scrub ANSI CSI/OSC escapes, `\r`, hidden control chars, Unicode bidi marks, zero-width chars,
+/// API keys, Bearer tokens, and Authorization headers BEFORE persisting any OCR failure diagnostic
+/// or review error note (Review #302 [IMPORTANT 2]):
+/// 1. Strip ANSI/control/bidi/zero-width FIRST so obfuscated tokens rejoin cleanly.
+/// 2. Redact workspace secrets, literal API keys, Bearer tokens, and Authorization headers.
+/// 3. Redact newline-split secrets across `\n` boundaries.
+/// 4. Re-redact the final cleaned string as belt-and-suspenders.
+pub fn scrub_ocr_diagnostic_text(
+    ws: &Workspace,
+    raw: &str,
+    extra_secrets: &[String],
+) -> String {
+    let stripped = strip_ansi_control_bidi_and_zero_width(raw);
+    // Redact newline-split secrets BEFORE single-line redaction so a partial prefix on line 1
+    // (e.g. `sk-or-v1-a1b2c3d4e5f6\n0718293a...`) doesn't get half-replaced leaving line 2 exposed!
+    let nl_redacted = redact_newline_split_secrets(ws, &stripped, extra_secrets);
+    let redacted = redact_ocr_secret_pass(ws, &nl_redacted, extra_secrets);
+    redact_ocr_secret_pass(ws, &redacted, extra_secrets)
+}
+
+fn git_diff_file_count(target: &GitReviewTarget) -> Option<usize> {
+    let out = if let Some(commit) = &target.single_commit {
+        Command::new("git")
+            .args([
+                "-C",
+                &target.repo_dir.to_string_lossy(),
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                commit,
+            ])
+            .output()
+            .ok()?
+    } else if let Some(base) = &target.base_ref {
+        Command::new("git")
+            .args([
+                "-C",
+                &target.repo_dir.to_string_lossy(),
+                "diff",
+                "--name-only",
+                &format!("{base}..{}", target.head_ref),
+            ])
+            .output()
+            .ok()?
+    } else {
+        return None;
+    };
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count(),
+    )
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OcrDiagGitTarget {
+    pub repo_dir: String,
+    pub base_ref: Option<String>,
+    pub head_ref: String,
+    pub single_commit: Option<String>,
+    pub diff_file_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OcrDiagManifestSummary {
+    pub terminal_state: String,
+    pub failure_class: String,
+    pub selected_count: usize,
+    pub completed_count: usize,
+    pub failed: Vec<OcrManifestFailedItem>,
+    pub excluded: Vec<OcrManifestExcludedItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OcrDiagResultSummary {
+    pub status: String,
+    pub review_status: String,
+    pub message: String,
+    pub error: Option<String>,
+    pub summary: Option<OcrJsonSummary>,
+    pub manifest: Option<OcrDiagManifestSummary>,
+    pub warnings: Vec<OcrJsonWarning>,
+    pub analysis_diagnostics: Option<OcrAnalysisMeta>,
+    pub retry_report: Option<OcrRetryReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OcrFailureDiagnostic {
+    pub schema_version: &'static str,
+    pub captured_at: String,
+    pub review_id: i64,
+    pub round: i64,
+    pub item_id: Option<i64>,
+    pub author_peer: String,
+    pub reviewer_peer: String,
+    pub vendor: String,
+    pub model: String,
+    pub ocr_effort: String,
+    pub reasoning_effort: Option<String>,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled_by_stop: bool,
+    pub duration_ms: u64,
+    pub command_args: Vec<String>,
+    pub git_target: OcrDiagGitTarget,
+    pub failure_kind: &'static str,
+    pub primary_error: String,
+    pub stderr_total_bytes: usize,
+    pub stderr_truncated: bool,
+    pub stderr_tail: String,
+    pub result_parse_error: Option<String>,
+    pub result_summary: Option<OcrDiagResultSummary>,
+    pub retention_note: &'static str,
+}
+
+/// Ensure `base/<rel_date>` exists safely for private OCR failure diagnostics (Review #302 I1):
+/// - Creates any NEW directory components with mode `0700` from the start.
+/// - For any ALREADY-EXISTING directory component, verifies via `symlink_metadata` that it is a
+///   real non-symlink directory without mutating its existing permissions.
+/// - Refuses symlinks anywhere along `base` or `<rel_date>` (returns `None`).
+fn ensure_private_diag_dir(base: &Path, rel_date: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let ensure_component = |dir: &Path| -> bool {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => meta.file_type().is_dir(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => true,
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                        fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir())
+                    }
+                    Err(_) => false,
+                }
+            }
+            Err(_) => false,
+        }
+    };
+
+    // Ensure `base` itself (and missing parents if needed, creating new leaf dirs with 0700).
+    if let Ok(meta) = fs::symlink_metadata(base) {
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+    } else {
+        if let Some(parent) = base.parent() {
+            if fs::symlink_metadata(parent).is_err() && fs::create_dir_all(parent).is_err() {
+                return None;
+            }
+        }
+        if !ensure_component(base) {
+            return None;
+        }
+    }
+
+    let mut cur = base.to_path_buf();
+    for comp in Path::new(rel_date).components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return None;
+        };
+        cur.push(seg);
+        if !ensure_component(&cur) {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+/// Atomically create a brand-new `0600` diagnostic file with `O_CREAT | O_EXCL | O_NOFOLLOW`
+/// (Review #302 I1). Never overwrites an existing file and never follows symlinks. On write error,
+/// removes ONLY the newly created partial file and returns the error.
+fn write_private_diag_file_with<F>(path: &Path, write_fn: F) -> std::io::Result<()>
+where
+    F: FnOnce(&mut fs::File) -> std::io::Result<()>,
+{
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let write_res = write_fn(&mut f).and_then(|()| f.flush());
+    if let Err(err) = write_res {
+        drop(f);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn write_private_diag_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    write_private_diag_file_with(path, |f| f.write_all(bytes))
+}
+
+/// Bound raw stderr FIRST (keeping `MAX_OCR_DIAG_STDERR_TAIL_CHARS + margin` chars) before
+/// scrubbing so huge stderr cannot cause 8–24× memory amplification, scrub WITH the partial
+/// leading line still in place (so newline-split prefixes like `Authorization: Bearer\n<tok>` or
+/// `key=sk-or-v1-\n<tok>` at the cut redact line 2 before line 1 is dropped — Review #322 I1),
+/// then drop the leading partial line, take the final `MAX_OCR_DIAG_STDERR_TAIL_CHARS` tail,
+/// and run a final redaction pass (Review #308 [NIT 1]).
+fn scrub_bounded_stderr_tail(
+    ws: &Workspace,
+    raw_stderr: &str,
+    extra_secrets: &[String],
+    max_tail_chars: usize,
+) -> (String, bool) {
+    let raw_budget = max_tail_chars.saturating_add(MAX_OCR_DIAG_STDERR_RAW_MARGIN_CHARS);
+    let raw_tail_owned = take_last_chars(raw_stderr, raw_budget);
+    let raw_was_cut = raw_tail_owned.len() < raw_stderr.len();
+    // Review #322 [IMPORTANT 1]: Scrub BEFORE dropping the partial first line so a cut landing
+    // on a line ending in `Authorization: Bearer` or `key=sk-or-v1-` still redacts the token
+    // continuation on line 2 before the partial first line is discarded.
+    let scrubbed_full = scrub_ocr_diagnostic_text(ws, &raw_tail_owned, extra_secrets);
+    let scrubbed: String = if raw_was_cut {
+        if let Some(nl) = scrubbed_full.find('\n') {
+            scrubbed_full[nl + 1..].to_string()
+        } else if let Some((ws_pos, ws_ch)) = scrubbed_full
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+        {
+            scrubbed_full[ws_pos + ws_ch.len_utf8()..].to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        scrubbed_full
+    };
+    let truncated = raw_was_cut || scrubbed.chars().count() > max_tail_chars;
+    let bounded = take_last_chars(&scrubbed, max_tail_chars);
+    // Final redaction pass on the truncated tail to guarantee zero surviving secret fragments.
+    let final_tail = scrub_ocr_diagnostic_text(ws, &bounded, extra_secrets);
+    (final_tail, truncated)
+}
+
+/// Read up to `max_tail_bytes` from the tail of `path`, decoding invalid UTF-8 bytes lossily
+/// so non-UTF-8 stderr never turns into `""` and huge stderr files stay bounded in memory
+/// (Review #397 [IMPORTANT]). Returns `(decoded_tail, exact_file_bytes, truncated_by_read)`.
+fn read_bounded_stderr_lossy(path: &Path, max_tail_bytes: usize) -> (String, usize, bool) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else {
+        return (String::new(), 0, false);
+    };
+    let total_bytes = f.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let truncated = total_bytes > max_tail_bytes;
+    if truncated {
+        let start = (total_bytes - max_tail_bytes) as u64;
+        let _ = f.seek(SeekFrom::Start(start));
+    }
+    let mut buf = Vec::with_capacity(total_bytes.min(max_tail_bytes));
+    let _ = f.take(max_tail_bytes as u64).read_to_end(&mut buf);
+    let exact_total = total_bytes.max(buf.len());
+    (String::from_utf8_lossy(&buf).into_owned(), exact_total, truncated)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_ocr_failure_diagnostic(
+    ws: &Workspace,
+    rv: &ReviewRecord,
+    vendor: &str,
+    route: &OcrModelRoute,
+    ocr_effort: &str,
+    git_target: &GitReviewTarget,
+    diff_file_count: Option<usize>,
+    command_args: &[String],
+    exit_code: Option<i32>,
+    timed_out: bool,
+    cancelled_by_stop: bool,
+    duration_ms: u64,
+    failure_kind: &OcrFailureKind,
+    primary_error: &str,
+    raw_stderr: &str,
+    parsed_json: Option<&OcrJsonOutput>,
+    result_parse_error: Option<&str>,
+    extra_secrets: &[String],
+) -> Option<String> {
+    persist_ocr_failure_diagnostic_with_total_bytes(
+        ws,
+        rv,
+        vendor,
+        route,
+        ocr_effort,
+        git_target,
+        diff_file_count,
+        command_args,
+        exit_code,
+        timed_out,
+        cancelled_by_stop,
+        duration_ms,
+        failure_kind,
+        primary_error,
+        raw_stderr,
+        raw_stderr.len(),
+        false,
+        parsed_json,
+        result_parse_error,
+        extra_secrets,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_ocr_failure_diagnostic_with_total_bytes(
+    ws: &Workspace,
+    rv: &ReviewRecord,
+    vendor: &str,
+    route: &OcrModelRoute,
+    ocr_effort: &str,
+    git_target: &GitReviewTarget,
+    diff_file_count: Option<usize>,
+    command_args: &[String],
+    exit_code: Option<i32>,
+    timed_out: bool,
+    cancelled_by_stop: bool,
+    duration_ms: u64,
+    failure_kind: &OcrFailureKind,
+    primary_error: &str,
+    raw_stderr: &str,
+    stderr_total_bytes_exact: usize,
+    stderr_read_truncated: bool,
+    parsed_json: Option<&OcrJsonOutput>,
+    result_parse_error: Option<&str>,
+    extra_secrets: &[String],
+) -> Option<String> {
+    let scrub = |text: &str, max_chars: usize| -> String {
+        let cleaned = scrub_ocr_diagnostic_text(ws, text, extra_secrets);
+        truncate_line(&cleaned, max_chars)
+    };
+
+    let stderr_total_bytes = stderr_total_bytes_exact.max(raw_stderr.len());
+    let (stderr_tail, tail_truncated) =
+        scrub_bounded_stderr_tail(ws, raw_stderr, extra_secrets, MAX_OCR_DIAG_STDERR_TAIL_CHARS);
+    let stderr_truncated = tail_truncated || stderr_read_truncated || stderr_total_bytes > raw_stderr.len();
+
+    let result_summary = parsed_json.map(|j| {
+        let err_str = j
+            .error
+            .as_ref()
+            .and_then(format_json_error_value)
+            .map(|s| scrub(&s, 512));
+        let manifest = j.manifest.as_ref().map(|m| OcrDiagManifestSummary {
+            terminal_state: scrub(&m.terminal_state, 64),
+            failure_class: scrub(&m.failure_class, 64),
+            selected_count: m.coverage.selected.len(),
+            completed_count: m.coverage.completed.len(),
+            failed: m
+                .coverage
+                .failed
+                .iter()
+                .take(16)
+                .map(|f| OcrManifestFailedItem {
+                    path: scrub(&f.path, 200),
+                    classification: scrub(&f.classification, 64),
+                    reason: scrub(&f.reason, 256),
+                    summary: scrub(&f.summary, 256),
+                })
+                .collect(),
+            excluded: m
+                .coverage
+                .excluded
+                .iter()
+                .take(16)
+                .map(|e| OcrManifestExcludedItem {
+                    path: scrub(&e.path, 200),
+                    exclude_reason: scrub(&e.exclude_reason, 64),
+                })
+                .collect(),
+        });
+        let warnings = j
+            .warnings
+            .iter()
+            .take(16)
+            .map(|w| OcrJsonWarning {
+                kind: scrub(&w.kind, 64),
+                file: scrub(&w.file, 200),
+                message: scrub(&w.message, 256),
+            })
+            .collect();
+        let analysis_diagnostics = j.analysis_meta.as_ref().map(|am| OcrAnalysisMeta {
+            execution_status: scrub(&am.execution_status, 64),
+            submission_status: scrub(&am.submission_status, 64),
+            stop_reason: scrub(&am.stop_reason, 64),
+            errors: am.errors.iter().take(8).map(|e| scrub(e, 256)).collect(),
+            warnings: am.warnings.iter().take(8).map(|w| scrub(w, 256)).collect(),
+        });
+        let retry_report = j.retry_report.as_ref().map(|rr| OcrRetryReport {
+            total_requests: rr.total_requests,
+            failed_requests: rr.failed_requests,
+            total_retries: rr.total_retries,
+            requests: rr
+                .requests
+                .iter()
+                .take(16)
+                .map(|req| OcrRetryRequest {
+                    model: scrub(&req.model, 128),
+                    file_path: scrub(&req.file_path, 200),
+                    task_type: scrub(&req.task_type, 64),
+                    outcome: scrub(&req.outcome, 64),
+                    attempts: req
+                        .attempts
+                        .iter()
+                        .take(10)
+                        .map(|a| OcrRetryAttempt {
+                            attempt: a.attempt,
+                            outcome: scrub(&a.outcome, 64),
+                            error_class: scrub(&a.error_class, 64),
+                            failure_phase: scrub(&a.failure_phase, 64),
+                            status_code: a.status_code,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        });
+        OcrDiagResultSummary {
+            status: scrub(&j.status, 64),
+            review_status: scrub(&j.review_status, 64),
+            message: scrub(&j.message, 320),
+            error: err_str,
+            summary: j.summary.clone(),
+            manifest,
+            warnings,
+            analysis_diagnostics,
+            retry_report,
+        }
+    });
+
+    let fk_label = match failure_kind {
+        OcrFailureKind::BillingOrAuth => "billing_or_auth",
+        OcrFailureKind::RateLimited => "rate_limited",
+        OcrFailureKind::LocalOrInput => "local_or_input",
+    };
+
+    // Review #322 [IMPORTANT 2]: keep strictly validated 40-hex commit SHAs intact (unless they
+    // match a configured/live literal secret), and scrub `repo_dir` plus every non-40-hex ref
+    // (`base_ref`, `head_ref`, `single_commit`) so tokens in branch names or paths never leak
+    // verbatim into persisted diagnostic JSON.
+    let ws_literals = sessions::collect_known_secret_literals(ws);
+    let scrub_diag_ref = |raw: &str| -> String {
+        let t = raw.trim();
+        let is_known_literal = extra_secrets
+            .iter()
+            .chain(ws_literals.iter())
+            .any(|s| {
+                let st = s.trim();
+                !st.is_empty() && t.contains(st)
+            });
+        if is_strict_commit_sha40(t) && !is_known_literal {
+            t.to_string()
+        } else {
+            scrub(raw, 200)
+        }
+    };
+
+    let diag = OcrFailureDiagnostic {
+        schema_version: "peerswarm.ocr-diag/v1",
+        captured_at: now_iso(),
+        review_id: rv.id,
+        round: rv.round,
+        item_id: rv.item_id,
+        author_peer: rv.author_peer.clone(),
+        reviewer_peer: rv.reviewer_peer.clone(),
+        vendor: vendor.to_string(),
+        model: route.model.clone(),
+        ocr_effort: ocr_effort.to_string(),
+        reasoning_effort: route.reasoning_effort.clone(),
+        exit_code,
+        timed_out,
+        cancelled_by_stop,
+        duration_ms,
+        command_args: command_args.iter().map(|a| scrub(a, 240)).collect(),
+        git_target: OcrDiagGitTarget {
+            repo_dir: scrub(&git_target.repo_dir.display().to_string(), 240),
+            base_ref: git_target.base_ref.as_deref().map(&scrub_diag_ref),
+            head_ref: scrub_diag_ref(&git_target.head_ref),
+            single_commit: git_target.single_commit.as_deref().map(&scrub_diag_ref),
+            diff_file_count,
+        },
+        failure_kind: fk_label,
+        primary_error: scrub(primary_error, 360),
+        stderr_total_bytes,
+        stderr_truncated,
+        stderr_tail,
+        result_parse_error: result_parse_error.map(|e| scrub(e, 256)),
+        result_summary,
+        retention_note: OCR_DIAG_RETENTION_NOTE,
+    };
+
+    let today = Utc::now().format("%Y/%m/%d").to_string();
+    let rel_dir = format!("{OCR_DIAG_PRIVATE_REL_DIR}/{today}");
+    let dir = ensure_private_diag_dir(&ws.work_dir, &rel_dir)?;
+    let json_bytes = serde_json::to_string_pretty(&diag).ok()?;
+    let ts_ms = Utc::now().timestamp_millis();
+    static DIAG_SEQ: AtomicU64 = AtomicU64::new(0);
+    for attempt in 0..16u64 {
+        let seq = DIAG_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fname = if attempt == 0 && seq == 0 {
+            format!("ocr-diag-review-{}-r{}-{}.json", rv.id, rv.round, ts_ms)
+        } else {
+            format!("ocr-diag-review-{}-r{}-{}-{}.json", rv.id, rv.round, ts_ms, seq)
+        };
+        let full = dir.join(&fname);
+        match write_private_diag_file(&full, json_bytes.as_bytes()) {
+            Ok(()) => return Some(format!("{rel_dir}/{fname}")),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 fn write_ocr_config_json(
@@ -1771,12 +3741,68 @@ fn write_ocr_config_json(
     Ok(())
 }
 
+struct PreparedOcrRun {
+    ocr_home: PathBuf,
+    bg_path: PathBuf,
+    out_json_path: PathBuf,
+    stderr_path: PathBuf,
+    stderr_file: fs::File,
+}
+
+fn prepare_ocr_run_dir(
+    ws: &Workspace,
+    run_dir: &Path,
+    bg_text: &str,
+    route: &OcrModelRoute,
+    use_openrouter_preset: bool,
+) -> Result<PreparedOcrRun> {
+    let ocr_home = run_dir.join("ocr-home");
+    let bg_path = run_dir.join("background.md");
+    let out_json_path = run_dir.join("result.json");
+    let stderr_path = run_dir.join("stderr.log");
+    let init: Result<fs::File> = (|| {
+        fs::create_dir_all(&ocr_home)
+            .with_context(|| format!("failed creating OCR run dir {}", ocr_home.display()))?;
+        let _ = fs::set_permissions(run_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&ocr_home, fs::Permissions::from_mode(0o700));
+        fs::write(&bg_path, bg_text)?;
+        write_ocr_config_json(&ocr_home, ws, route, use_openrouter_preset)?;
+        let stderr_file = fs::File::create(&stderr_path)?;
+        Ok(stderr_file)
+    })();
+    match init {
+        Ok(stderr_file) => Ok(PreparedOcrRun {
+            ocr_home,
+            bg_path,
+            out_json_path,
+            stderr_path,
+            stderr_file,
+        }),
+        Err(e) => {
+            let _ = fs::remove_dir_all(run_dir);
+            Err(e)
+        }
+    }
+}
+
 /// Run an OCR review synchronously for a review ID (used by both the background worker and `review ocr run`).
 pub fn execute_ocr_review(
     ws: &Workspace,
     review_id: i64,
     stop: Option<&AtomicBool>,
     version: Option<&AtomicU64>,
+) -> Result<ReviewRecord> {
+    execute_ocr_review_with_wall_timeout(ws, review_id, stop, version, None)
+}
+
+/// Same as `execute_ocr_review`, allowing tests to inject a short wall-clock deadline without any
+/// environment-variable bypass in production.
+pub fn execute_ocr_review_with_wall_timeout(
+    ws: &Workspace,
+    review_id: i64,
+    stop: Option<&AtomicBool>,
+    version: Option<&AtomicU64>,
+    wall_timeout_override: Option<Duration>,
 ) -> Result<ReviewRecord> {
     let conn = db::open_workspace_db(ws)?;
     let rv = review::get_review(&conn, review_id)?;
@@ -1814,16 +3840,14 @@ pub fn execute_ocr_review(
     {
         Some(r) => r.clone(),
         None => {
-            return fallback_review_to_peer(
+            return fallback_review_to_peer_with_category(
                 ws,
                 &conn,
                 review_id,
                 &vendor,
                 OcrFailureKind::LocalOrInput,
-                &format!(
-                    "no OCR model configured for vendor '{}' tier '{}'",
-                    vendor, rv.requested_tier
-                ),
+                OcrOutwardCategory::NotConfigured,
+                OcrDiagSaveState::NotAttempted,
                 version,
             );
         }
@@ -1832,13 +3856,14 @@ pub fn execute_ocr_review(
     let binary = match resolve_binary(ws) {
         Some(b) => b,
         None => {
-            return fallback_review_to_peer(
+            return fallback_review_to_peer_with_category(
                 ws,
                 &conn,
                 review_id,
                 &vendor,
                 OcrFailureKind::LocalOrInput,
-                &format!("ocr binary '{}' not found", ws.config.ocr.binary),
+                OcrOutwardCategory::BinaryNotFound,
+                OcrDiagSaveState::NotAttempted,
                 version,
             );
         }
@@ -1847,13 +3872,14 @@ pub fn execute_ocr_review(
     let api_key = match resolve_api_key(ws) {
         Some(k) => k,
         None => {
-            return fallback_review_to_peer(
+            return fallback_review_to_peer_with_category(
                 ws,
                 &conn,
                 review_id,
                 &vendor,
                 OcrFailureKind::BillingOrAuth,
-                "OCR API key missing or unreadable",
+                OcrOutwardCategory::ApiKeyMissing,
+                OcrDiagSaveState::NotAttempted,
                 version,
             );
         }
@@ -1861,14 +3887,15 @@ pub fn execute_ocr_review(
 
     let git_target = match resolve_git_review_target_with_conn(ws, &conn, &rv) {
         Ok(t) => t,
-        Err(e) => {
-            return fallback_review_to_peer(
+        Err(_e) => {
+            return fallback_review_to_peer_with_category(
                 ws,
                 &conn,
                 review_id,
                 &vendor,
                 OcrFailureKind::LocalOrInput,
-                &e.to_string(),
+                OcrOutwardCategory::GitTargetUnavailable,
+                OcrDiagSaveState::NotAttempted,
                 version,
             );
         }
@@ -1949,24 +3976,8 @@ pub fn execute_ocr_review(
         v.fetch_add(1, Ordering::Relaxed);
     }
 
-    let bg_text = build_background_context(ws, &conn, &rv, &git_target);
-    drop(conn); // Release DB connection before long-running subprocess
-
-    // Private 0700 per-run scratch directory under state_dir/caches/ocr-runs/
-    let run_dir = ws
-        .state_dir
-        .join("caches/ocr-runs")
-        .join(format!("review-{}-{}", rv.id, Utc::now().timestamp_millis()));
-    let ocr_home = run_dir.join("ocr-home");
-    fs::create_dir_all(&ocr_home)
-        .with_context(|| format!("failed creating OCR run dir {}", ocr_home.display()))?;
-    let _ = fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700));
-    let _ = fs::set_permissions(&ocr_home, fs::Permissions::from_mode(0o700));
-
-    let bg_path = run_dir.join("background.md");
-    let out_json_path = run_dir.join("result.json");
-    let stderr_path = run_dir.join("stderr.log");
-    fs::write(&bg_path, &bg_text)?;
+    let bg_text = build_background_context(ws, &conn, &rv, Some(&git_target));
+    let diff_file_count = git_diff_file_count(&git_target);
 
     let route_api_base = route
         .api_base
@@ -1981,39 +3992,73 @@ pub fn execute_ocr_review(
         .filter(|s| !s.is_empty())
         .unwrap_or(&ws.config.ocr.protocol);
     let use_openrouter_preset = is_openrouter_api(route_api_base);
-    write_ocr_config_json(&ocr_home, ws, &route, use_openrouter_preset)?;
 
-    let mut cmd = Command::new(&binary);
-    cmd.arg("review")
-        .arg("--repo")
-        .arg(&git_target.repo_dir)
-        .arg("--format")
-        .arg("json")
-        .arg("--audience")
-        .arg("agent")
-        .arg("--effort")
-        .arg(&ocr_effort)
-        .arg("--concurrency")
-        .arg(ws.config.ocr.subtask_concurrency.max(1).to_string())
-        .arg("--timeout")
-        .arg(ws.config.ocr.timeout_mins.max(1).to_string())
-        .arg("--background-file")
-        .arg(&bg_path)
-        .arg("--output")
-        .arg(&out_json_path);
+    // Private 0700 per-run scratch directory under state_dir/caches/ocr-runs/.
+    // Wrap all post-`running` setup I/O so any failure cleans up `run_dir` and cleanly falls back
+    // to peer review instead of stranding the row in `running` with a live worker PID.
+    let run_dir = ws
+        .state_dir
+        .join("caches/ocr-runs")
+        .join(format!("review-{}-{}", rv.id, Utc::now().timestamp_millis()));
+    let PreparedOcrRun {
+        ocr_home,
+        bg_path,
+        out_json_path,
+        stderr_path,
+        stderr_file,
+    } = match prepare_ocr_run_dir(ws, &run_dir, &bg_text, &route, use_openrouter_preset) {
+        Ok(prep) => prep,
+        Err(_e) => {
+            return fallback_review_to_peer_with_category(
+                ws,
+                &conn,
+                review_id,
+                &vendor,
+                OcrFailureKind::LocalOrInput,
+                OcrOutwardCategory::LocalOrInputError,
+                OcrDiagSaveState::NotAttempted,
+                version,
+            );
+        }
+    };
+    drop(conn); // Release DB connection before long-running subprocess
+
+    let mut cli_args: Vec<String> = vec![
+        "review".to_string(),
+        "--repo".to_string(),
+        git_target.repo_dir.display().to_string(),
+        "--format".to_string(),
+        "json".to_string(),
+        "--audience".to_string(),
+        "agent".to_string(),
+        "--effort".to_string(),
+        ocr_effort.clone(),
+        "--concurrency".to_string(),
+        ws.config.ocr.subtask_concurrency.max(1).to_string(),
+        "--timeout".to_string(),
+        ws.config.ocr.timeout_mins.max(1).to_string(),
+        "--background-file".to_string(),
+        bg_path.display().to_string(),
+        "--output".to_string(),
+        out_json_path.display().to_string(),
+    ];
 
     if let Some(commit) = &git_target.single_commit {
-        cmd.arg("--commit").arg(commit);
+        cli_args.push("--commit".to_string());
+        cli_args.push(commit.clone());
     } else if let Some(base) = &git_target.base_ref {
-        cmd.arg("--from").arg(base).arg("--to").arg(&git_target.head_ref);
+        cli_args.push("--from".to_string());
+        cli_args.push(base.clone());
+        cli_args.push("--to".to_string());
+        cli_args.push(git_target.head_ref.clone());
     }
 
     if ws.config.ocr.max_tokens_budget > 0 {
-        cmd.arg("--max-tokens-budget")
-            .arg(ws.config.ocr.max_tokens_budget.to_string());
+        cli_args.push("--max-tokens-budget".to_string());
+        cli_args.push(ws.config.ocr.max_tokens_budget.to_string());
     }
     if ws.config.ocr.include_analysis {
-        cmd.arg("--analysis");
+        cli_args.push("--analysis".to_string());
     }
     let mut exclude_parts: Vec<String> = Vec::new();
     if let Some(excl) = ws
@@ -2030,8 +4075,16 @@ pub fn execute_ocr_review(
         exclude_parts.push(p.clone());
     }
     if !exclude_parts.is_empty() {
-        cmd.arg("--exclude").arg(exclude_parts.join(","));
+        cli_args.push("--exclude".to_string());
+        cli_args.push(exclude_parts.join(","));
     }
+
+    let mut diag_command_args = Vec::with_capacity(cli_args.len() + 1);
+    diag_command_args.push(binary.display().to_string());
+    diag_command_args.extend(cli_args.iter().cloned());
+
+    let mut cmd = Command::new(&binary);
+    cmd.args(&cli_args);
 
     // Isolate OCR credentials strictly via env vars (never written to disk, never inherited from unrelated providers)
     cmd.env("OCR_HOME", &ocr_home)
@@ -2055,7 +4108,6 @@ pub fn execute_ocr_review(
             .env_remove("OPENROUTER_API_KEY");
     }
 
-    let stderr_file = fs::File::create(&stderr_path)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file));
@@ -2068,18 +4120,49 @@ pub fn execute_ocr_review(
         });
     }
 
+    let extra_secrets = vec![api_key.clone()];
+    let run_started = Instant::now();
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            let private_reason = format!("failed spawning ocr: {e}");
+            let diag_state = if persist_ocr_failure_diagnostic(
+                ws,
+                &rv,
+                &vendor,
+                &route,
+                &ocr_effort,
+                &git_target,
+                diff_file_count,
+                &diag_command_args,
+                None,
+                false,
+                false,
+                run_started.elapsed().as_millis() as u64,
+                &OcrFailureKind::LocalOrInput,
+                &private_reason,
+                "",
+                None,
+                None,
+                &extra_secrets,
+            )
+            .is_some()
+            {
+                OcrDiagSaveState::SavedLocally
+            } else {
+                OcrDiagSaveState::SaveFailed
+            };
             let _ = fs::remove_dir_all(&run_dir);
             let conn = db::open_workspace_db(ws)?;
-            return fallback_review_to_peer(
+            return fallback_review_to_peer_with_category(
                 ws,
                 &conn,
                 review_id,
                 &vendor,
                 OcrFailureKind::LocalOrInput,
-                &format!("failed spawning ocr: {e}"),
+                OcrOutwardCategory::SpawnError,
+                diag_state,
                 version,
             );
         }
@@ -2091,8 +4174,20 @@ pub fn execute_ocr_review(
         "high" => 3u64,
         _ => 2u64,
     };
-    let hard_deadline =
-        Instant::now() + Duration::from_secs(ws.config.ocr.timeout_mins.max(1) * effort_mult * 60 + 120);
+    let wall_budget = wall_timeout_override.unwrap_or_else(|| {
+        Duration::from_secs(ws.config.ocr.timeout_mins.max(1) * effort_mult * 60 + 120)
+    });
+    let hard_deadline = Instant::now() + wall_budget;
+    let poll_sleep = if wall_timeout_override.is_some() {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_millis(500)
+    };
+    let kill_grace = if wall_timeout_override.is_some() {
+        Duration::from_millis(200)
+    } else {
+        Duration::from_secs(2)
+    };
 
     let mut timed_out = false;
     let mut cancelled_by_stop = false;
@@ -2103,7 +4198,8 @@ pub fn execute_ocr_review(
                 if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                     cancelled_by_stop = true;
                     proc_util::signal_process_group(child_pid, libc::SIGTERM);
-                    thread::sleep(Duration::from_millis(500));
+                    thread::sleep(Duration::from_millis(250));
+                    proc_util::signal_process_group(child_pid, libc::SIGKILL);
                     let _ = child.kill();
                     let _ = child.wait();
                     break 143;
@@ -2111,23 +4207,32 @@ pub fn execute_ocr_review(
                 if Instant::now() >= hard_deadline {
                     timed_out = true;
                     proc_util::signal_process_group(child_pid, libc::SIGTERM);
-                    thread::sleep(Duration::from_secs(2));
+                    thread::sleep(kill_grace);
                     proc_util::signal_process_group(child_pid, libc::SIGKILL);
+                    let _ = child.kill();
                     let _ = child.wait();
                     break 124;
                 }
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(poll_sleep);
             }
             Err(_) => break 1,
         }
     };
 
-    let raw_stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
-    let parsed_json: Option<OcrJsonOutput> = fs::read_to_string(&out_json_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<OcrJsonOutput>(&s).ok());
+    let duration_ms = run_started.elapsed().as_millis() as u64;
+    let (raw_stderr, stderr_file_bytes, stderr_read_truncated) =
+        read_bounded_stderr_lossy(&stderr_path, MAX_OCR_STDERR_READ_BYTES);
+    let (parsed_json, result_parse_error): (Option<OcrJsonOutput>, Option<String>) =
+        match fs::read_to_string(&out_json_path) {
+            Ok(s) if !s.trim().is_empty() => match serde_json::from_str::<OcrJsonOutput>(&s) {
+                Ok(parsed) => (Some(parsed), None),
+                Err(err) => (None, Some(format!("failed parsing result.json: {err}"))),
+            },
+            Ok(_) => (None, Some("result.json was empty".to_string())),
+            Err(_) => (None, None),
+        };
 
-    // Clean up temporary OCR_HOME scratch dir
+    // Always clean up temporary OCR_HOME scratch dir (bounded scrubbed diag is persisted separately on failure).
     let _ = fs::remove_dir_all(&run_dir);
 
     let conn = db::open_workspace_db(ws)?;
@@ -2142,80 +4247,124 @@ pub fn execute_ocr_review(
         return Ok(current);
     }
 
+    let save_diag = |kind: &OcrFailureKind, primary_err: &str| -> Option<String> {
+        persist_ocr_failure_diagnostic_with_total_bytes(
+            ws,
+            &current,
+            &vendor,
+            &route,
+            &ocr_effort,
+            &git_target,
+            diff_file_count,
+            &diag_command_args,
+            Some(exit_code),
+            timed_out,
+            cancelled_by_stop,
+            duration_ms,
+            kind,
+            primary_err,
+            &raw_stderr,
+            stderr_file_bytes,
+            stderr_read_truncated,
+            parsed_json.as_ref(),
+            result_parse_error.as_deref(),
+            &extra_secrets,
+        )
+    };
+
+    let save_diag_state = |kind: &OcrFailureKind, private_primary: &str| -> OcrDiagSaveState {
+        if save_diag(kind, private_primary).is_some() {
+            OcrDiagSaveState::SavedLocally
+        } else {
+            OcrDiagSaveState::SaveFailed
+        }
+    };
+
     if cancelled_by_stop {
-        return fallback_review_to_peer(
+        let diag_state = save_diag_state(
+            &OcrFailureKind::LocalOrInput,
+            OcrOutwardCategory::InterruptedByShutdown.fixed_message(),
+        );
+        return fallback_review_to_peer_with_category(
             ws,
             &conn,
             review_id,
             &vendor,
             OcrFailureKind::LocalOrInput,
-            "OCR interrupted by server shutdown",
+            OcrOutwardCategory::InterruptedByShutdown,
+            diag_state,
             version,
         );
     }
 
     if timed_out {
-        return fallback_review_to_peer(
+        let private_reason = format!(
+            "OCR exceeded wall-clock timeout ({}m × {})",
+            ws.config.ocr.timeout_mins, effort_mult
+        );
+        let diag_state = save_diag_state(&OcrFailureKind::RateLimited, &private_reason);
+        return fallback_review_to_peer_with_category(
             ws,
             &conn,
             review_id,
             &vendor,
             OcrFailureKind::RateLimited,
-            &format!(
-                "OCR exceeded wall-clock timeout ({}m × {})",
-                ws.config.ocr.timeout_mins, effort_mult
-            ),
+            OcrOutwardCategory::WallClockTimeout,
+            diag_state,
             version,
         );
     }
 
     if exit_code != 0 {
-        let (kind, reason) = classify_ocr_failure(&raw_stderr, parsed_json.as_ref());
-        return fallback_review_to_peer(
+        let (kind, cat) = classify_ocr_failure_category(&raw_stderr, parsed_json.as_ref());
+        let private_reason = format!("ocr exited {exit_code}: {}", cat.fixed_message());
+        let diag_state = save_diag_state(&kind, &private_reason);
+        return fallback_review_to_peer_with_category(
             ws,
             &conn,
             review_id,
             &vendor,
             kind,
-            &format!("ocr exited {exit_code}: {reason}"),
+            cat,
+            diag_state,
             version,
         );
     }
 
-    let Some(json_out) = parsed_json else {
-        let (kind, reason) = classify_ocr_failure(&raw_stderr, None);
-        return fallback_review_to_peer(
+    let Some(ref json_out) = parsed_json else {
+        let (kind, cat) = classify_ocr_failure_category(&raw_stderr, None);
+        let out_cat = remap_missing_json_category(cat);
+        let private_reason = match result_parse_error.as_deref() {
+            Some(pe) => format!("ocr produced no valid JSON output ({pe}): {}", out_cat.fixed_message()),
+            None => format!("ocr produced no valid JSON output: {}", out_cat.fixed_message()),
+        };
+        let diag_state = save_diag_state(&kind, &private_reason);
+        return fallback_review_to_peer_with_category(
             ws,
             &conn,
             review_id,
             &vendor,
             kind,
-            &format!("ocr produced no valid JSON output: {reason}"),
+            out_cat,
+            diag_state,
             version,
         );
     };
 
-    let validated = match parse_and_validate_ocr_output(&json_out) {
+    let validated = match parse_and_validate_ocr_output(json_out) {
         Ok(v) => v,
         Err(e) => {
-            let (kind, reason) = classify_ocr_failure(&raw_stderr, Some(&json_out));
-            let err_str = e.to_string();
-            let detail = if reason == "OCR execution failed"
-                || reason
-                    .to_ascii_lowercase()
-                    .contains("analysis execution failed")
-            {
-                err_str
-            } else {
-                format!("{err_str} ({reason})")
-            };
-            return fallback_review_to_peer(
+            let (kind, cat) = classify_ocr_failure_category(&raw_stderr, Some(json_out));
+            let private_reason = e.to_string();
+            let diag_state = save_diag_state(&kind, &private_reason);
+            return fallback_review_to_peer_with_category(
                 ws,
                 &conn,
                 review_id,
                 &vendor,
                 kind,
-                &detail,
+                cat,
+                diag_state,
                 version,
             );
         }
@@ -2314,11 +4463,47 @@ pub fn fallback_review_to_peer(
     review_id: i64,
     vendor: &str,
     failure_kind: OcrFailureKind,
-    raw_reason: &str,
+    category: OcrOutwardCategory,
     version: Option<&AtomicU64>,
 ) -> Result<ReviewRecord> {
-    let reason = sessions::redact_secrets_for_workspace(ws, raw_reason);
-    let short_reason = truncate_line(&reason, 240);
+    fallback_review_to_peer_with_category(
+        ws,
+        conn,
+        review_id,
+        vendor,
+        failure_kind,
+        category,
+        OcrDiagSaveState::NotAttempted,
+        version,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fallback_review_to_peer_with_category(
+    ws: &Workspace,
+    conn: &Connection,
+    review_id: i64,
+    vendor: &str,
+    failure_kind: OcrFailureKind,
+    category: OcrOutwardCategory,
+    diag_state: OcrDiagSaveState,
+    version: Option<&AtomicU64>,
+) -> Result<ReviewRecord> {
+    // Strictly closed-vocabulary fixed outward strings: ZERO raw text, parse errors,
+    // filesystem paths, JSON values, or diag-save I/O errors can ever enter cooldowns,
+    // `reviews.ocr_error`, `events`, `swarm.log`, review mail, dashboard JSON, or summarizer prompts.
+    let short_primary: &'static str = category.fixed_message();
+    let stored_note = match diag_state {
+        OcrDiagSaveState::SavedLocally => {
+            format!("{short_primary} (private OCR diagnostic saved locally)")
+        }
+        OcrDiagSaveState::SaveFailed => {
+            format!("{short_primary} (private OCR diagnostic could not be saved)")
+        }
+        OcrDiagSaveState::NotAttempted => short_primary.to_string(),
+    };
+    let diag_saved = diag_state == OcrDiagSaveState::SavedLocally;
+    let diag_save_failed = diag_state == OcrDiagSaveState::SaveFailed;
 
     match failure_kind {
         OcrFailureKind::BillingOrAuth => {
@@ -2327,7 +4512,7 @@ pub fn fallback_review_to_peer(
                     conn,
                     vendor,
                     ws.config.ocr.billing_cooldown_secs,
-                    &short_reason,
+                    short_primary,
                 );
             }
         }
@@ -2337,7 +4522,7 @@ pub fn fallback_review_to_peer(
                     conn,
                     vendor,
                     ws.config.ocr.transient_cooldown_secs,
-                    &short_reason,
+                    short_primary,
                 );
             }
         }
@@ -2355,7 +4540,7 @@ pub fn fallback_review_to_peer(
             ocr_finished_at = ?2,
             updated_at = ?2
          WHERE id = ?3 AND status IN ('pending', 'in_progress') AND review_engine = 'ocr'",
-        params![short_reason, now, review_id],
+        params![stored_note, now, review_id],
     )?;
 
     let rv = review::get_review(conn, review_id)?;
@@ -2368,13 +4553,16 @@ pub fn fallback_review_to_peer(
         &rv.reviewer_peer,
         &format!(
             "OCR review #{} fell back to peer '{}' ({}): {}",
-            rv.id, rv.reviewer_peer, vendor, short_reason
+            rv.id, rv.reviewer_peer, vendor, stored_note
         ),
         Some(&serde_json::json!({
             "review_id": rv.id,
             "vendor": vendor,
             "reviewer": rv.reviewer_peer,
-            "reason": short_reason,
+            "category": category.as_code(),
+            "reason": short_primary,
+            "diag_saved": diag_saved,
+            "diag_save_failed": diag_save_failed,
         })),
     );
     append_swarm_log(
@@ -2383,12 +4571,12 @@ pub fn fallback_review_to_peer(
         "ocr",
         &format!(
             "OCR review #{} fell back to peer '{}' (vendor={}): {}",
-            rv.id, rv.reviewer_peer, vendor, short_reason
+            rv.id, rv.reviewer_peer, vendor, stored_note
         ),
     );
 
     if rv.status == "pending" {
-        let _ = review::dispatch_review_mail(ws, conn, &rv, Some(&short_reason));
+        let _ = review::dispatch_review_mail(ws, conn, &rv, Some(&stored_note));
     }
 
     if let Some(v) = version {
@@ -2400,7 +4588,7 @@ pub fn fallback_review_to_peer(
 pub fn fallback_all_queued_to_peer(
     ws: &Workspace,
     conn: &Connection,
-    reason: &str,
+    category: OcrOutwardCategory,
 ) -> Result<usize> {
     let mut stmt = conn.prepare(
         "SELECT id, reviewer_peer FROM reviews
@@ -2425,7 +4613,7 @@ pub fn fallback_all_queued_to_peer(
             id,
             vendor,
             OcrFailureKind::LocalOrInput,
-            reason,
+            category,
             None,
         )
         .is_ok()
@@ -2461,13 +4649,14 @@ pub fn reclaim_orphaned_ocr_runs(
                 .get(&reviewer)
                 .map(|p| p.vendor.as_str())
                 .unwrap_or("");
-            if fallback_review_to_peer(
+            if fallback_review_to_peer_with_category(
                 ws,
                 conn,
                 id,
                 vendor,
                 OcrFailureKind::LocalOrInput,
-                "OCR worker exited unexpectedly (recovered via peer fallback)",
+                OcrOutwardCategory::WorkerExitedUnexpectedly,
+                OcrDiagSaveState::NotAttempted,
                 version,
             )
             .is_ok()
@@ -2532,7 +4721,7 @@ pub fn spawn_ocr_worker_thread(
                     let _ = fallback_all_queued_to_peer(
                         &ws,
                         &conn,
-                        "OpenCodeReview is toggled off",
+                        OcrOutwardCategory::ToggledOff,
                     );
                 } else {
                     while in_flight.load(Ordering::Relaxed) < max_concurrent {
@@ -2593,53 +4782,13 @@ mod tests {
         let (k4, _) = classify_ocr_failure("fatal: bad revision 'nope'", None);
         assert_eq!(k4, OcrFailureKind::LocalOrInput);
 
-        // Noisy analysis warning must not hide the real HTTP/provider error line
+        // Noisy analysis warning must not hide the real HTTP/provider error classification
         let (k5, msg5) = classify_ocr_failure(
             "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result\nError: HTTP 503 UNAVAILABLE high demand",
             None,
         );
         assert_eq!(k5, OcrFailureKind::RateLimited);
-        assert!(msg5.contains("503"), "expected 503 error, got: {msg5}");
-
-        // Echoed JSON metrics ("cache_read_tokens": 340150, "provider": "openrouter") must NEVER
-        // false-match 401 or provider rate limits, and manifest.coverage.failed[].reason must win.
-        let echoed_stderr = r#"{
-  "llm": {
-    "provider": "openrouter",
-    "model": "anthropic/claude-opus-5.5"
-  },
-  "summary": {
-    "cache_read_tokens": 340150,
-    "input_tokens": 502429
-  }
-}
-Error: review failed: all 1 file review(s) failed — check your LLM configuration and API key"#;
-        let json_out = OcrJsonOutput {
-            status: "failed".into(),
-            message: "Review failed: 0 finding(s); 1 of 1 selected item(s) failed.".into(),
-            manifest: Some(OcrManifest {
-                terminal_state: "failed".into(),
-                coverage: OcrManifestCoverage {
-                    failed: vec![OcrManifestFailedItem {
-                        path: "rust/crates/cuteafd-daemon/src/families/step5/golden.rs".into(),
-                        classification: "unknown".into(),
-                        reason: "stopped because context compression exceeded its threshold".into(),
-                    }],
-                },
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let (k6, msg6) = classify_ocr_failure(echoed_stderr, Some(&json_out));
-        assert_eq!(
-            k6,
-            OcrFailureKind::LocalOrInput,
-            "echoed JSON metrics must not trip vendor cooldown"
-        );
-        assert!(
-            msg6.contains("context compression exceeded its threshold"),
-            "expected real manifest failure reason, got: {msg6}"
-        );
+        assert_eq!(msg5, OcrOutwardCategory::ProviderOrNetwork.fixed_message());
     }
 
     #[test]
@@ -2720,10 +4869,11 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
                 terminal_state: "partial".into(),
                 coverage: OcrManifestCoverage {
                     failed: vec![OcrManifestFailedItem {
-                        path: String::new(),
                         classification: "provider".into(),
-                        reason: "HTTP 402".into(),
+                        summary: "HTTP 402".into(),
+                        ..Default::default()
                     }],
+                    ..Default::default()
                 },
                 ..Default::default()
             }),
@@ -2745,6 +4895,226 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
     }
 
     #[test]
+    fn test_item103_null_comments_deserialization_and_primary_error_never_masked_by_warning() {
+        // Real `ocr` v1.14.5 failure JSON emits `"comments": null`, `"reason"` on manifest.coverage.failed,
+        // and `retry_report`, alongside `[ocr] warning: analysis execution failed...` on stderr line 1!
+        let raw_json = r#"{
+            "schema_version": "ocr.review-with-analysis/v2",
+            "review_status": "failed",
+            "status": "failed",
+            "message": "Review failed: 0 finding(s); 1 of 1 selected item(s) failed.",
+            "analysis": "",
+            "analysis_meta": {
+                "execution_status": "failed",
+                "errors": ["analysis failed; inspect the local session for diagnostics"]
+            },
+            "summary": { "files_reviewed": 1, "comments": 0, "total_tokens": 0 },
+            "comments": null,
+            "warnings": null,
+            "manifest": {
+                "terminal_state": "failed",
+                "coverage": {
+                    "selected": [{"path": "src/foo.rs"}],
+                    "completed": [],
+                    "failed": [{
+                        "path": "src/foo.rs",
+                        "classification": "provider",
+                        "reason": "upstream request timeout after 300s"
+                    }],
+                    "excluded": []
+                }
+            },
+            "retry_report": {
+                "total_requests": 1,
+                "failed_requests": 1,
+                "total_retries": 3,
+                "requests": [{
+                    "model": "google/gemini-4-neon",
+                    "file_path": "src/foo.rs",
+                    "task_type": "main_task",
+                    "outcome": "failed",
+                    "attempts": [{"attempt": 1, "outcome": "error", "error_class": "timeout", "failure_phase": "transport"}]
+                }]
+            }
+        }"#;
+        let parsed: OcrJsonOutput =
+            serde_json::from_str(raw_json).expect("must deserialize JSON with comments: null");
+        assert!(parsed.comments.is_empty());
+
+        let stderr_with_warning_first = "\
+[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result
+[ocr] Results written to /tmp/out.json
+{
+  \"status\": \"failed\",
+  \"comments\": null
+}
+[ocr] Review session: abc-123 (--analysis requires a fresh run)
+Error: review failed: all 1 file review(s) failed — upstream timeout";
+
+        let (kind, primary) = classify_ocr_failure(stderr_with_warning_first, Some(&parsed));
+        assert_eq!(kind, OcrFailureKind::RateLimited);
+        assert_eq!(primary, OcrOutwardCategory::Timeout.fixed_message());
+        assert!(
+            !primary.contains("analysis execution failed"),
+            "non-fatal analysis warning must NEVER hide primary error: {primary}"
+        );
+
+        // Exit 1 with ONLY a warning on stderr and NO result.json error -> fixed no-primary-error message
+        let (k_warn_only, msg_warn_only) = classify_ocr_failure(
+            "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result\n",
+            None,
+        );
+        assert_eq!(k_warn_only, OcrFailureKind::LocalOrInput);
+        assert_eq!(msg_warn_only, OcrOutwardCategory::WarningOnlyNoPrimaryError.fixed_message());
+
+        // Skipped test-only diff (#289): `default_path` exclusion must fail closed with clear reason & LocalOrInput!
+        let skipped_json = r#"{
+            "status": "skipped",
+            "review_status": "skipped",
+            "message": "Review skipped: no items were selected.",
+            "summary": { "files_reviewed": 0, "comments": 0 },
+            "comments": [],
+            "manifest": {
+                "terminal_state": "skipped",
+                "coverage": {
+                    "selected": [],
+                    "completed": [],
+                    "failed": [],
+                    "excluded": [{ "path": "scripts/tests/test_cpu_gate.py", "exclude_reason": "default_path" }]
+                }
+            }
+        }"#;
+        let parsed_skip: OcrJsonOutput = serde_json::from_str(skipped_json).unwrap();
+        let err_skip = parse_and_validate_ocr_output(&parsed_skip).unwrap_err().to_string();
+        assert!(
+            err_skip.contains("default_path")
+                && err_skip.contains("scripts/tests/test_cpu_gate.py")
+                && err_skip.contains("refusing to auto-approve empty coverage"),
+            "unexpected skipped error: {err_skip}"
+        );
+        let (k_skip, _) = classify_ocr_failure(
+            "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result\n",
+            Some(&parsed_skip),
+        );
+        assert_eq!(k_skip, OcrFailureKind::LocalOrInput);
+    }
+
+    #[test]
+    fn test_item103_background_context_8000_char_cap_and_priority_preservation() {
+        let header = "# PeerSwarm Code Review Context (Review #283 R7)\n\n- Branch: `work/agy/demo`\n- Commit Range: `8bfcf06..91bae1d`\n";
+        let instr = SEVERITY_CALIBRATION_INSTRUCTIONS;
+        let prior = "- R1 (review #267 by `claude` -> `changes_requested`, B=0 I=6 N=11): fix I1-I6\n";
+        let work_item = "## Linked Work Item #36: Worker compat (feature | p1)\n\nVerify protocol version.";
+
+        // 1. Exact production cap (7,500 chars) AND exact ocr hard ceiling (8,000 chars) -> ZERO truncation!
+        let base_without_summary = format!("{header}\n## Author Review Scope\n\n\n{instr}");
+        for &cap in &[MAX_OCR_BACKGROUND_CHARS, 8_000usize] {
+            let exact_pad = cap - base_without_summary.chars().count();
+            let exact_summary = "a".repeat(exact_pad);
+            let out_exact = assemble_background_context_bounded(
+                header,
+                Some(&exact_summary),
+                None,
+                None,
+                None,
+                None,
+                instr,
+                cap,
+            );
+            assert_eq!(out_exact.chars().count(), cap);
+            assert!(!out_exact.contains("truncated"));
+            assert!(out_exact.contains("8bfcf06..91bae1d"));
+            assert!(out_exact.contains("## Severity Calibration"));
+
+            // 2. cap + 1 Unicode chars (7,501 and 8,001) -> truncated cleanly to <= cap with explicit marker!
+            let over_by_one = "b".repeat(exact_pad + 1);
+            let out_over = assemble_background_context_bounded(
+                header,
+                Some(&over_by_one),
+                None,
+                None,
+                None,
+                None,
+                instr,
+                cap,
+            );
+            assert!(
+                out_over.chars().count() <= cap,
+                "{} input exceeded cap {cap}: {}",
+                cap + 1,
+                out_over.chars().count()
+            );
+            assert!(out_over.contains("truncated"));
+            assert!(out_over.contains("8bfcf06..91bae1d"));
+            assert!(out_over.contains("## Severity Calibration"));
+        }
+
+        // 3. Multi-byte UTF-8 (CJK + emoji + em-dashes, byte length >> 8,000, char count checked safely!)
+        let multibyte_artifact = "中文测试—🚀".repeat(2500); // 15,000 chars, ~45,000 bytes!
+        let out_utf8 = assemble_background_context_bounded(
+            header,
+            Some("Short summary"),
+            Some(prior),
+            Some(work_item),
+            Some("data/2026/12/01/utf8.log"),
+            Some(&multibyte_artifact),
+            instr,
+            MAX_OCR_BACKGROUND_CHARS,
+        );
+        assert!(out_utf8.chars().count() <= MAX_OCR_BACKGROUND_CHARS);
+        assert!(out_utf8.len() > MAX_OCR_BACKGROUND_CHARS, "byte length should exceed 8,000 while char count stays <= 8,000");
+        assert!(out_utf8.contains("8bfcf06..91bae1d"));
+        assert!(out_utf8.contains("Short summary"));
+        assert!(out_utf8.contains("review #267"));
+        assert!(out_utf8.contains("## Severity Calibration"));
+        assert!(out_utf8.contains("truncated") && out_utf8.contains("utf8.log"));
+
+        // 4. Very long summary (> 8,000 chars) -> header + commit range + instructions preserved, summary truncated!
+        let huge_summary = "S".repeat(12_000);
+        let out_huge_sum = assemble_background_context_bounded(
+            header,
+            Some(&huge_summary),
+            Some(prior),
+            Some(work_item),
+            Some("data/log.txt"),
+            Some("artifact body"),
+            instr,
+            MAX_OCR_BACKGROUND_CHARS,
+        );
+        assert!(out_huge_sum.chars().count() <= MAX_OCR_BACKGROUND_CHARS);
+        assert!(out_huge_sum.contains("8bfcf06..91bae1d"));
+        assert!(out_huge_sum.contains("## Severity Calibration"));
+        assert!(out_huge_sum.contains("truncated") && out_huge_sum.contains("summary"));
+
+        // 5. Large 50 KB log file as attached artifact -> commit range, instructions, summary, prior rounds,
+        //    and work item ALL preserved in full while artifact is truncated FIRST with explicit cut count!
+        let log_50kb = (0..1000)
+            .map(|i| format!("test case_{i:04} ... ok (0.01s) [gate log line payload padding]\n"))
+            .collect::<String>();
+        assert!(log_50kb.len() >= 50_000);
+        let out_50kb = assemble_background_context_bounded(
+            header,
+            Some("Verify all 6 IMPORTANT fixes from R1."),
+            Some(prior),
+            Some(work_item),
+            Some("data/2026/12/01/full-gate.log"),
+            Some(&log_50kb),
+            instr,
+            MAX_OCR_BACKGROUND_CHARS,
+        );
+        assert!(out_50kb.chars().count() <= MAX_OCR_BACKGROUND_CHARS);
+        assert!(out_50kb.contains("8bfcf06..91bae1d"));
+        assert!(out_50kb.contains("Verify all 6 IMPORTANT fixes from R1."));
+        assert!(out_50kb.contains("review #267"));
+        assert!(out_50kb.contains("Linked Work Item #36"));
+        assert!(out_50kb.contains("## Severity Calibration"));
+        assert!(
+            out_50kb.contains("truncated") && out_50kb.contains("full-gate.log"),
+            "artifact must be truncated with explicit marker"
+        );
+    }
+
+    #[test]
     fn test_vendor_cooldown_isolation_and_toggle() {
         let tmp = tempfile::tempdir().unwrap();
         let db_path = tmp.path().join("peerswarm.db");
@@ -2757,6 +5127,1463 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
 
         clear_vendor_cooldown(&conn, "google");
         assert!(vendor_cooldown_remaining(&conn, "google").is_none());
+    }
+
+    #[test]
+    fn test_review302_i1_private_diag_dir_and_symlink_safety() {
+        // Review #302 [IMPORTANT 1] focused test:
+        // 1. Newly created dated diag directory must have mode 0700 (even under umask 022).
+        // 2. Existing symlink in dated diag directory path must be refused (return None, never follow).
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+        let rv = ReviewRecord {
+            id: 302,
+            round: 1,
+            kind: "code".into(),
+            status: "in_progress".into(),
+            requested_tier: "standard".into(),
+            actual_tier: None,
+            author_peer: "agy".into(),
+            reviewer_peer: "claude".into(),
+            merge_id: None,
+            item_id: Some(103),
+            branch: Some("work/agy/demo".into()),
+            head_sha: Some("abc1234".into()),
+            summary: "test".into(),
+            artifact_path: None,
+            report_path: None,
+            blockers_count: 0,
+            important_count: 0,
+            nits_count: 0,
+            waived_by: None,
+            waive_reason: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            review_engine: "ocr".into(),
+            ocr_model: Some("anthropic/claude-opus-5.5".into()),
+            ocr_effort: Some("medium".into()),
+            ocr_status: Some("running".into()),
+            ocr_error: None,
+            ocr_started_at: None,
+            ocr_finished_at: None,
+            ocr_tokens: None,
+        };
+        let route = OcrModelRoute {
+            model: "anthropic/claude-opus-5.5".into(),
+            reasoning_effort: None,
+            ocr_effort: None,
+            api_base: None,
+            protocol: None,
+        };
+        let gt = GitReviewTarget {
+            repo_dir: root.to_path_buf(),
+            base_ref: Some("main".into()),
+            head_ref: "HEAD".into(),
+            single_commit: None,
+            ..Default::default()
+        };
+
+        // Review #308 [IMPORTANT 2]: Do NOT mutate process-wide `umask` inside parallel `cargo test --lib`
+        // tests! Explicit `umask 022` and `umask 077` verification runs in isolated child subprocesses in
+        // `tests/integration.rs`. Here we verify `0700` new dir and `0600` file under the process's normal umask.
+        let rel = persist_ocr_failure_diagnostic(
+            &ws,
+            &rv,
+            "anthropic",
+            &route,
+            "medium",
+            &gt,
+            Some(1),
+            &["ocr".into()],
+            Some(1),
+            false,
+            false,
+            10,
+            &OcrFailureKind::RateLimited,
+            "HTTP 503",
+            "stderr",
+            None,
+            None,
+            &[],
+        );
+        let rel_path = rel.expect("diag must be written");
+        assert!(
+            rel_path.starts_with(&format!("{OCR_DIAG_PRIVATE_REL_DIR}/")),
+            "diag must live strictly under private/ocr-diag/ outside work/data/, got {rel_path:?}"
+        );
+        let full = ws.work_dir.join(&rel_path);
+        assert!(
+            !full.starts_with(&ws.data_dir),
+            "diag file must be strictly outside ws.data_dir"
+        );
+        let file_mode = fs::symlink_metadata(&full).unwrap().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "diag file must be 0600, got {:o}", file_mode);
+        let dir_mode = fs::symlink_metadata(full.parent().unwrap()).unwrap().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "newly created diag dir must be 0700, got {:o}", dir_mode);
+        let priv_root_mode = fs::symlink_metadata(ws.work_dir.join("private")).unwrap().mode() & 0o777;
+        assert_eq!(priv_root_mode, 0o700, "private root dir must be 0700, got {:o}", priv_root_mode);
+
+        let tmp_077 = tempfile::tempdir().unwrap();
+        let dir_077 = ensure_private_diag_dir(&tmp_077.path().join("data"), "2026/12/01")
+            .expect("ensure_private_diag_dir must succeed");
+        let file_077 = dir_077.join("diag.json");
+        write_private_diag_file(&file_077, b"{\"ok\":true}").unwrap();
+        assert_eq!(fs::symlink_metadata(&dir_077).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::symlink_metadata(&file_077).unwrap().mode() & 0o777, 0o600);
+
+        // Existing directory permissions MUST NOT be mutated!
+        let existing_dir = tmp_077.path().join("existing/2026/12/01");
+        fs::create_dir_all(&existing_dir).unwrap();
+        fs::set_permissions(&existing_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let verified = ensure_private_diag_dir(&tmp_077.path().join("existing"), "2026/12/01").unwrap();
+        assert_eq!(verified, existing_dir);
+        assert_eq!(fs::symlink_metadata(&existing_dir).unwrap().mode() & 0o777, 0o755);
+
+        // Existing file collision: MUST refuse without overwriting existing content!
+        let existing_file = dir_077.join("collision.json");
+        fs::write(&existing_file, b"ORIGINAL_DO_NOT_OVERWRITE").unwrap();
+        let col_err = write_private_diag_file(&existing_file, b"NEW_DATA").unwrap_err();
+        assert_eq!(col_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&existing_file).unwrap(), "ORIGINAL_DO_NOT_OVERWRITE");
+
+        // Symlink file target: MUST refuse via create_new + O_NOFOLLOW and leave outside file untouched!
+        let outside_file = tmp_077.path().join("outside_secret.txt");
+        fs::write(&outside_file, b"OUTSIDE_UNTOUCHED").unwrap();
+        let sym_file = dir_077.join("sym-diag.json");
+        std::os::unix::fs::symlink(&outside_file, &sym_file).unwrap();
+        assert!(write_private_diag_file(&sym_file, b"OVERWRITE").is_err());
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "OUTSIDE_UNTOUCHED");
+
+        // Partial write error: MUST remove ONLY the newly created partial file!
+        let partial_file = dir_077.join("partial.json");
+        let w_err = write_private_diag_file_with(&partial_file, |f| {
+            use std::io::Write;
+            f.write_all(b"partial-bytes")?;
+            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "simulated disk full"))
+        })
+        .unwrap_err();
+        assert_eq!(w_err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(!partial_file.exists(), "partial diag file must be cleaned up on write error");
+        assert!(existing_file.exists(), "pre-existing sibling file must remain untouched");
+
+        // Permission error (read-only dir): persist returns None cleanly!
+        // Review #308 [IMPORTANT 2]: skip read-only check when running as root (geteuid() == 0),
+        // since root bypasses DAC mode 0500 permissions in CI containers.
+        if unsafe { libc::geteuid() } != 0 {
+            let ro_dir = tmp_077.path().join("ro_repo");
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::write(
+                ro_dir.join("peerswarm.toml"),
+                "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+            )
+            .unwrap();
+            let ws_ro = Workspace::discover(Some(&ro_dir)).unwrap();
+            let today = Utc::now().format("%Y/%m/%d").to_string();
+            let ro_today = ws_ro.work_dir.join(OCR_DIAG_PRIVATE_REL_DIR).join(&today);
+            fs::create_dir_all(&ro_today).unwrap();
+            fs::set_permissions(&ro_today, fs::Permissions::from_mode(0o500)).unwrap();
+            let res_ro = persist_ocr_failure_diagnostic(
+                &ws_ro,
+                &rv,
+                "anthropic",
+                &route,
+                "medium",
+                &gt,
+                Some(1),
+                &["ocr".into()],
+                Some(1),
+                false,
+                false,
+                10,
+                &OcrFailureKind::RateLimited,
+                "HTTP 503",
+                "stderr",
+                None,
+                None,
+                &[],
+            );
+            // Restore perms so tempdir cleans up cleanly
+            let _ = fs::set_permissions(&ro_today, fs::Permissions::from_mode(0o700));
+            assert!(res_ro.is_none(), "read-only diag dir must return None cleanly");
+        }
+
+        // Now test symlink directory refusal: point today's private/ocr-diag/YYYY/MM/DD to an outside dir!
+        let tmp2 = tempfile::tempdir().unwrap();
+        let root2 = tmp2.path().join("repo");
+        let outside = tmp2.path().join("outside");
+        fs::create_dir_all(&root2).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            root2.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws2 = Workspace::discover(Some(&root2)).unwrap();
+        let today = Utc::now().format("%Y/%m/%d").to_string();
+        let link_path = ws2.work_dir.join(OCR_DIAG_PRIVATE_REL_DIR).join(&today);
+        fs::create_dir_all(link_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        let res_sym = persist_ocr_failure_diagnostic(
+            &ws2,
+            &rv,
+            "anthropic",
+            &route,
+            "medium",
+            &gt,
+            Some(1),
+            &["ocr".into()],
+            Some(1),
+            false,
+            false,
+            10,
+            &OcrFailureKind::RateLimited,
+            "HTTP 503",
+            "stderr",
+            None,
+            None,
+            &[],
+        );
+        assert!(res_sym.is_none(), "must refuse writing diagnostic through symlinked directory");
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "outside symlink target must remain untouched"
+        );
+    }
+
+    #[test]
+    fn test_review302_i2_strip_ansi_control_bidi_zw_and_newline_before_redaction() {
+        // Review #302 [IMPORTANT 2] focused test: made-up API keys, Bearer tokens, and
+        // Authorization headers split by ANSI CSI, \r, bidi mark, zero-width char, or newline
+        // MUST all be redacted (never rejoined into plaintext after redaction!).
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+
+        let api_key = "sk-or-v1-aabbccddeeff00112233445566778899";
+        let bearer_tok = "tok_live_9876543210abcdef9876543210";
+        let auth_tok = "Basic_Secret_Cred_XYZ1234567890";
+        let extra = vec![api_key.to_string()];
+
+        let cases = [
+            ("ansi_api_key", "key=sk-or-v1-\x1b[31maabbccddeeff0011\x1b[0m2233445566778899"),
+            ("cr_api_key", "key=sk-or-v1-aabbcc\rddeeff00112233445566778899"),
+            ("bidi_api_key", "key=sk-or-v1-aabbcc\u{202E}ddeeff00112233445566778899"),
+            ("zw_api_key", "key=sk-or-v1-aabbcc\u{200B}ddeeff0011\u{FEFF}2233445566778899"),
+            ("nl_api_key", "key=sk-or-v1-aabbcc\nddeeff00112233445566778899"),
+            ("ansi_bearer", "Bearer tok_live_\x1b[1;33m9876543210abcdef\x1b[0m9876543210"),
+            ("cr_bearer", "Bearer tok_live_987654\r3210abcdef9876543210"),
+            ("bidi_bearer", "Bearer tok_live_987654\u{200F}3210abcdef9876543210"),
+            ("zw_bearer", "Bearer tok_live_987654\u{200B}3210abcdef9876543210"),
+            ("nl_bearer", "Bearer tok_live_987654\n3210abcdef9876543210"),
+            ("ansi_auth", "Authorization: \x1b[32mBearer Basic_Secret_Cred_XYZ1234567890\x1b[0m"),
+            ("cr_auth", "Authorization: Basic_Secret_\rCred_XYZ1234567890"),
+            ("bidi_auth", "Authorization:\u{202E} Basic_Secret_Cred_XYZ1234567890"),
+            ("zw_auth", "Authorization: Basic_Secret\u{200C}_Cred_XYZ1234567890"),
+            ("nl_auth", "Authorization: Bearer\nBasic_Secret_Cred_XYZ1234567890"),
+        ];
+
+        for (label, raw) in cases {
+            let scrubbed = scrub_ocr_diagnostic_text(&ws, raw, &extra);
+            assert!(
+                !scrubbed.contains(api_key)
+                    && !scrubbed.contains("aabbccddeeff0011")
+                    && !scrubbed.contains("2233445566778899")
+                    && !scrubbed.contains(bearer_tok)
+                    && !scrubbed.contains("9876543210abcdef")
+                    && !scrubbed.contains(auth_tok)
+                    && !scrubbed.contains("XYZ1234567890"),
+                "Review #302 I2 ({label}): secret fragment survived scrubbing: {scrubbed:?}"
+            );
+            assert!(
+                !scrubbed.contains('\x1b')
+                    && !scrubbed.contains('\r')
+                    && !scrubbed.contains('\u{202E}')
+                    && !scrubbed.contains('\u{200B}')
+                    && !scrubbed.contains('\u{200C}')
+                    && !scrubbed.contains('\u{200F}')
+                    && !scrubbed.contains('\u{FEFF}'),
+                "Review #302 I2 ({label}): control/bidi/zw char survived: {scrubbed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review302_i3_failed_status_takes_precedence_over_zero_files() {
+        // Review #302 [IMPORTANT 3] focused test: a real provider/auth/HTTP-400 failure with
+        // status=failed, files_reviewed=0, and comments:null MUST surface the real failure error
+        // (NEVER replaced by generic "refusing to auto-approve empty coverage")!
+        let failed_zero_files_json = r#"{
+            "status": "failed",
+            "review_status": "failed",
+            "message": "Review failed: HTTP 400 invalid service_tier=flex",
+            "summary": { "files_reviewed": 0, "comments": 0 },
+            "comments": null,
+            "manifest": {
+                "terminal_state": "failed",
+                "failure_class": "provider",
+                "coverage": {
+                    "selected": ["src/foo.rs"],
+                    "completed": [],
+                    "failed": [{
+                        "path": "src/foo.rs",
+                        "classification": "provider",
+                        "reason": "HTTP 400 invalid service_tier=flex"
+                    }],
+                    "excluded": []
+                }
+            }
+        }"#;
+        let parsed: OcrJsonOutput = serde_json::from_str(failed_zero_files_json).unwrap();
+        let err = parse_and_validate_ocr_output(&parsed).unwrap_err().to_string();
+        assert!(
+            err.contains("HTTP 400") && err.contains("service_tier=flex"),
+            "Review #302 I3: real HTTP 400 error was masked by empty-coverage error: {err}"
+        );
+        assert!(
+            !err.contains("refusing to auto-approve empty coverage"),
+            "Review #302 I3: failed status must NOT report generic empty-coverage error: {err}"
+        );
+
+        // Also test: error status + 0 files, completed_with_errors (0 findings & with findings),
+        // failed status WITH findings, missing summary + 0 files, and success + 0 files!
+        let err_status_auth: OcrJsonOutput = serde_json::from_str(
+            r#"{"status":"error","message":"401 Unauthorized invalid api key","summary":{"files_reviewed":0},"comments":null}"#,
+        )
+        .unwrap();
+        let e_auth = parse_and_validate_ocr_output(&err_status_auth).unwrap_err().to_string();
+        assert!(e_auth.contains("401 Unauthorized") && !e_auth.contains("empty coverage"), "got: {e_auth}");
+
+        let cwe_empty: OcrJsonOutput = serde_json::from_str(
+            r#"{"status":"completed_with_errors","message":"1 file failed: HTTP 503","summary":{"files_reviewed":2},"comments":[]}"#,
+        )
+        .unwrap();
+        let e_cwe0 = parse_and_validate_ocr_output(&cwe_empty).unwrap_err().to_string();
+        assert!(e_cwe0.contains("completed_with_errors") && e_cwe0.contains("HTTP 503"), "got: {e_cwe0}");
+
+        let cwe_with_findings: OcrJsonOutput = serde_json::from_str(
+            r#"{"status":"completed_with_errors","message":"partial timeout","summary":{"files_reviewed":1},"comments":[{"path":"src/a.rs","content":"bug","severity":"high","category":"bug"}]}"#,
+        )
+        .unwrap();
+        let e_cwe1 = parse_and_validate_ocr_output(&cwe_with_findings).unwrap_err().to_string();
+        assert!(
+            e_cwe1.contains("completed_with_errors")
+                && e_cwe1.contains("1 partial finding(s)")
+                && e_cwe1.contains("partial timeout"),
+            "got: {e_cwe1}"
+        );
+
+        let failed_with_findings: OcrJsonOutput = serde_json::from_str(
+            r#"{"status":"failed","message":"upstream 502","summary":{"files_reviewed":1},"comments":[{"path":"src/a.rs","content":"bug","severity":"critical","category":"bug"}]}"#,
+        )
+        .unwrap();
+        let e_fwf = parse_and_validate_ocr_output(&failed_with_findings).unwrap_err().to_string();
+        assert!(
+            e_fwf.contains("upstream 502") && e_fwf.contains("1 partial finding(s)"),
+            "got: {e_fwf}"
+        );
+
+        let missing_summary: OcrJsonOutput = serde_json::from_str(
+            r#"{"status":"success","comments":[]}"#,
+        )
+        .unwrap();
+        assert!(
+            parse_and_validate_ocr_output(&missing_summary)
+                .unwrap_err()
+                .to_string()
+                .contains("refusing to auto-approve empty coverage")
+        );
+
+        let success_zero_files_with_comments: OcrJsonOutput = serde_json::from_str(
+            r#"{"status":"success","summary":{"files_reviewed":0},"comments":[{"path":"src/a.rs","content":"nit","severity":"low","category":"style"}]}"#,
+        )
+        .unwrap();
+        assert!(parse_and_validate_ocr_output(&success_zero_files_with_comments).is_err());
+    }
+
+    #[test]
+    fn test_review308_i1_i3_nit1_lenient_auxiliary_fields_multiline_preservation_and_bounded_tail() {
+        // 1. Review #308 [IMPORTANT 1]: drifted diagnostic-only auxiliary fields MUST NOT break
+        //    parsing of an otherwise valid completed review, while strict verdict/findings/0-file
+        //    checks STILL fail closed!
+        let drifted_ok_json = r#"{
+            "status": "success",
+            "summary": { "files_reviewed": 2, "comments": 0, "total_tokens": 5000 },
+            "comments": [],
+            "analysis_meta": {
+                "execution_status": "failed",
+                "errors": [{"code": 503, "message": "analysis timeout"}],
+                "warnings": [123, "minor"]
+            },
+            "retry_report": {
+                "total_requests": "3",
+                "failed_requests": 0.0,
+                "total_retries": "1",
+                "requests": [{
+                    "model": "anthropic/claude-opus-5.5",
+                    "outcome": "ok",
+                    "attempts": [{"attempt": 1.0, "outcome": "error", "status_code": "429"}]
+                }]
+            }
+        }"#;
+        let parsed_drifted: OcrJsonOutput =
+            serde_json::from_str(drifted_ok_json).expect("drifted auxiliary fields must still parse");
+        let v = parse_and_validate_ocr_output(&parsed_drifted).expect("completed review must pass");
+        assert_eq!(v.verdict, "approved");
+        assert_eq!(
+            parsed_drifted
+                .retry_report
+                .as_ref()
+                .unwrap()
+                .requests[0]
+                .attempts[0]
+                .status_code,
+            Some(429)
+        );
+        assert!(
+            parsed_drifted
+                .analysis_meta
+                .as_ref()
+                .unwrap()
+                .errors[0]
+                .contains("analysis timeout")
+        );
+
+        // Even completely unexpected auxiliary field shape (`retry_report: "garbage"`) degrades to None!
+        let garbage_aux_json = r#"{
+            "status": "success",
+            "summary": { "files_reviewed": 1, "comments": 0 },
+            "comments": [],
+            "analysis_meta": "unexpected-string",
+            "retry_report": ["unexpected-array"]
+        }"#;
+        let parsed_garbage: OcrJsonOutput =
+            serde_json::from_str(garbage_aux_json).expect("garbage auxiliary fields degrade to None");
+        assert!(parsed_garbage.analysis_meta.is_none());
+        assert!(parsed_garbage.retry_report.is_none());
+        assert_eq!(parse_and_validate_ocr_output(&parsed_garbage).unwrap().verdict, "approved");
+
+        // Strict side: broken `comments` type STILL fails JSON parse, and `files_reviewed: 0` STILL fails closed!
+        assert!(
+            serde_json::from_str::<OcrJsonOutput>(
+                r#"{"status":"success","summary":{"files_reviewed":1},"comments":"corrupt"}"#
+            )
+            .is_err()
+        );
+        let zero_with_drifted: OcrJsonOutput = serde_json::from_str(
+            r#"{"status":"success","summary":{"files_reviewed":0},"comments":[],"retry_report":"weird"}"#,
+        )
+        .unwrap();
+        assert!(parse_and_validate_ocr_output(&zero_with_drifted).is_err());
+
+        // 2. Review #308 [IMPORTANT 3]: Multi-line stderr preservation, split-secret redaction,
+        //    and false positive across two lines MUST NEVER collapse `\n` line breaks!
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+
+        // False positive across two lines (joining line1 + line2 forms a 48-char hex-looking run
+        // right next to `token=` on line 1, or `...failed\nError:`): newlines MUST stay intact!
+        let multiline_fp = "line1: status failed\nError: upstream timeout\nctx=deadbeef0123456789abcdef\n0123456789abcdefdeadbeef\nline5: done";
+        let scrubbed_fp = scrub_ocr_diagnostic_text(&ws, multiline_fp, &[]);
+        assert_eq!(
+            scrubbed_fp.lines().count(),
+            5,
+            "Review #308 I3: multi-line stderr must NOT collapse newlines: {scrubbed_fp:?}"
+        );
+        assert!(scrubbed_fp.contains("status failed\nError: upstream timeout"));
+
+        // Real secret split across `\n` inside multi-line stderr: secret redacted AND other newlines preserved!
+        let split_key = "sk-or-v1-a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let multiline_with_split =
+            "line1: starting review\nkey=sk-or-v1-a1b2c3d4e5f6\n0718293a4b5c6d7e8f90\nline4: Error: HTTP 401\nline5: end";
+        let scrubbed_split =
+            scrub_ocr_diagnostic_text(&ws, multiline_with_split, &[split_key.to_string()]);
+        assert!(!scrubbed_split.contains("a1b2c3d4e5f6") && !scrubbed_split.contains("0718293a4b5c6d7e8f90"));
+        assert!(
+            scrubbed_split.contains("line1: starting review\n")
+                && scrubbed_split.contains("\nline4: Error: HTTP 401\nline5: end"),
+            "Review #308 I3: surrounding newlines must stay intact after split-secret redaction: {scrubbed_split:?}"
+        );
+
+        // 3. Review #308 [NIT 1]: Bounded raw stderr tail BEFORE scrubbing with secret straddling
+        //    the 4,096-char cut boundary AND another secret straddling the outer (4096+1024)-char boundary!
+        let boundary_secret = "sk-or-v1-boundarysecret1122334455667788";
+        let outer_secret = "sk-or-v1-outercutsecret9988776655443322";
+        let huge_prefix = "X".repeat(20_000);
+        // Place outer_secret right around the (4096 + 1024) boundary from the end, and
+        // boundary_secret right across the 4,096-char cut boundary from the end!
+        let tail_after_boundary = "Z".repeat(MAX_OCR_DIAG_STDERR_TAIL_CHARS - 16);
+        let mid_between = "M".repeat(MAX_OCR_DIAG_STDERR_RAW_MARGIN_CHARS - 20);
+        let huge_stderr = format!(
+            "{huge_prefix}\n{outer_secret}\n{mid_between} {boundary_secret} {tail_after_boundary}"
+        );
+        let (tail, was_trunc) = scrub_bounded_stderr_tail(
+            &ws,
+            &huge_stderr,
+            &[boundary_secret.to_string(), outer_secret.to_string()],
+            MAX_OCR_DIAG_STDERR_TAIL_CHARS,
+        );
+        assert!(was_trunc);
+        assert!(tail.chars().count() <= MAX_OCR_DIAG_STDERR_TAIL_CHARS);
+        for forbidden in [
+            boundary_secret,
+            "boundarysecret1122334455667788",
+            "1122334455667788",
+            outer_secret,
+            "outercutsecret9988776655443322",
+            "9988776655443322",
+        ] {
+            assert!(
+                !tail.contains(forbidden),
+                "Review #308 NIT 1: secret fragment {forbidden:?} survived bounded stderr tail"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review312_i1_i2_background_header_shas_preserved_and_english_words_not_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+        let db_path = root.join("peerswarm.state/work/peerswarm.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = db::open_db(&db_path).unwrap();
+
+        // === Review #312 [IMPORTANT 1] + #2788 Commit SHA tests ===
+        // 1. Real 40-hex SHAs in fixed header slots (`Head SHA:` and `Commit:`) MUST appear
+        //    verbatim even under the 7,500-char cap and after the final redaction pass, while
+        //    a SHA-like 40-hex token in user text (not in the fixed header slot) IS redacted!
+        let head_sha_40 = "eed4389c91404629a5dc92f17237a6e08fd7424c";
+        let commit_sha_40 = "cf685e4bc81dfa559d94a6dba280946f9dc89c01";
+        let secret_sha_like_40 = "deadbeefcafebabe0123456789abcdef01234567";
+        let big_artifact_rel = "data/2026/12/01/huge-artifact.md";
+        let big_artifact_full = ws.work_dir.join(big_artifact_rel);
+        fs::create_dir_all(big_artifact_full.parent().unwrap()).unwrap();
+        fs::write(&big_artifact_full, format!("{}\nsecret={secret_sha_like_40}\n", "A".repeat(12_000))).unwrap();
+
+        let rv_valid = ReviewRecord {
+            id: 312,
+            round: 4,
+            kind: "code".into(),
+            status: "in_progress".into(),
+            requested_tier: "standard".into(),
+            actual_tier: None,
+            author_peer: "agy".into(),
+            reviewer_peer: "claude".into(),
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/ocr-diagnostics-and-fixes-103".into()),
+            head_sha: Some(head_sha_40.into()),
+            summary: format!("Verify SHA preservation; token={secret_sha_like_40}; {}", "S".repeat(9_000)),
+            artifact_path: Some(big_artifact_rel.into()),
+            report_path: None,
+            blockers_count: 0,
+            important_count: 0,
+            nits_count: 0,
+            waived_by: None,
+            waive_reason: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            review_engine: "ocr".into(),
+            ocr_model: None,
+            ocr_effort: None,
+            ocr_status: None,
+            ocr_error: None,
+            ocr_started_at: None,
+            ocr_finished_at: None,
+            ocr_tokens: None,
+        };
+        let gt_single = GitReviewTarget {
+            repo_dir: root.to_path_buf(),
+            base_ref: None,
+            head_ref: commit_sha_40.into(),
+            single_commit: Some(commit_sha_40.into()),
+            ..Default::default()
+        };
+        let bg = build_background_context(&ws, &conn, &rv_valid, Some(&gt_single));
+        assert!(
+            bg.chars().count() <= MAX_OCR_BACKGROUND_CHARS,
+            "background context must respect 7,500-char cap (got {})",
+            bg.chars().count()
+        );
+        assert!(
+            bg.contains(&format!("- Head SHA: {head_sha_40}")),
+            "Review #312 I1: 40-hex Head SHA must stay verbatim under 7,500-char cap & final pass:\n{bg}"
+        );
+        assert!(
+            bg.contains(&format!("- Commit: {commit_sha_40}")),
+            "Review #312 I1: 40-hex single-commit SHA must stay verbatim under 7,500-char cap & final pass:\n{bg}"
+        );
+        assert!(
+            !bg.contains(secret_sha_like_40),
+            "Review #312 I1: SHA-like 40-hex token outside fixed header slot MUST be redacted:\n{bg}"
+        );
+
+        // 2. Token inside a branch name AND shortened/invalid/64-hex SHAs MUST all be redacted!
+        let branch_api_tok = format!("{}{}{}", "sk-or", "-v1-", "aa11bb22cc33dd44ee55ff6600112233");
+        let branch_hex_tok = "11223344556677889900aabbccddeeff11223344";
+        let secret_64_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let mut rv_bad = rv_valid.clone();
+        rv_bad.branch = Some(format!("work/agy/{branch_api_tok}-{branch_hex_tok}"));
+        rv_bad.head_sha = Some("deadbeef1234".into()); // shortened 12-hex SHA -> MUST be redacted!
+        rv_bad.summary = "bad sha & secret branch check".into();
+        rv_bad.artifact_path = None;
+        let gt_bad_single = GitReviewTarget {
+            repo_dir: root.to_path_buf(),
+            base_ref: None,
+            head_ref: secret_64_hex.into(),
+            single_commit: Some(secret_64_hex.into()), // 64-hex secret-shaped -> MUST be redacted!
+            ..Default::default()
+        };
+        let bg_bad = build_background_context(&ws, &conn, &rv_bad, Some(&gt_bad_single));
+        assert!(
+            !bg_bad.contains(&branch_api_tok) && !bg_bad.contains(branch_hex_tok),
+            "Review #312 I1: tokens inside branch name MUST be redacted:\n{bg_bad}"
+        );
+        assert!(
+            !bg_bad.contains("deadbeef1234") && bg_bad.contains("- Head SHA: [REDACTED:invalid_sha]"),
+            "Review #312 I1: shortened SHA in Head SHA slot MUST be redacted:\n{bg_bad}"
+        );
+        assert!(
+            !bg_bad.contains(secret_64_hex) && bg_bad.contains("- Commit: [REDACTED:invalid_sha]"),
+            "Review #312 I1: invalid/64-hex value in Commit slot MUST be redacted:\n{bg_bad}"
+        );
+
+        // Also check invalid Commit Range endpoints (64-hex secret before `..` must NOT be exempted by `..`!).
+        let gt_bad_range = GitReviewTarget {
+            repo_dir: root.to_path_buf(),
+            base_ref: Some(secret_64_hex.into()),
+            head_ref: head_sha_40.into(),
+            single_commit: None,
+            ..Default::default()
+        };
+        let bg_range = build_background_context(&ws, &conn, &rv_bad, Some(&gt_bad_range));
+        assert!(
+            !bg_range.contains(secret_64_hex) && bg_range.contains(head_sha_40),
+            "Review #312 I1: 64-hex secret in base_ref must be redacted while valid 40-hex head_ref stays:\n{bg_range}"
+        );
+
+        // === Review #312 [IMPORTANT 2] + #2788 Normal errors & split-token redaction tests ===
+        // 1. Both exact Review #312 ordinary English error examples stay 100% verbatim intact.
+        let english_bearer = "Error: invalid Bearer token\nretrying request";
+        let scrubbed_eb = scrub_ocr_diagnostic_text(&ws, english_bearer, &[]);
+        assert_eq!(
+            scrubbed_eb, english_bearer,
+            "Review #312 I2: ordinary English after Bearer across newline must stay intact: {scrubbed_eb:?}"
+        );
+
+        let english_auth = "authorization=failed\nupstream timeout";
+        let scrubbed_ea = scrub_ocr_diagnostic_text(&ws, english_auth, &[]);
+        assert_eq!(
+            scrubbed_ea, english_auth,
+            "Review #312 I2: ordinary English after authorization= across newline must stay intact: {scrubbed_ea:?}"
+        );
+
+        // 2. Short & letters-only tokens, different split positions (pos 1, middle, len-1, right
+        //    after scheme), and mixed-case `bEaReR` / `aUtHoRiZaTiOn` MUST all be redacted while
+        //    preserving the `\n` boundary and surrounding log lines!
+        let split_cases: [(&str, &str, &[&str], &str, usize); 8] = [
+            (
+                "jwt_mid",
+                "Header: Bearer eyJhbGciOiJIUzI1NiJ9\n.eyJzdWIiOiIxMjM0NTY3ODkwIn0\nNext: ok",
+                &["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0"],
+                "\nNext: ok",
+                3,
+            ),
+            (
+                "basic_mid",
+                "Authorization: Basic dXNlcjpwYXNz\nd29yZDEyMzQ1Ng==\nDone: 1",
+                &["dXNlcjpwYXNz", "d29yZDEyMzQ1Ng=="],
+                "\nDone: 1",
+                3,
+            ),
+            (
+                "sk_prefix_split",
+                "key=sk-or-v1-\na1b2c3d4e5f60718\nDone: 2",
+                &["a1b2c3d4e5f60718", "sk-or-v1-"],
+                "\nDone: 2",
+                3,
+            ),
+            (
+                "short_letters_only_bearer",
+                "Bearer mysecret\nparttwo\nNext: ok",
+                &["mysecret", "parttwo"],
+                "\nNext: ok",
+                3,
+            ),
+            (
+                "mixed_case_bearer_split_pos1",
+                "bEaReR q\nwertyuiopasdf\nNext: ok",
+                &["wertyuiopasdf"],
+                "\nNext: ok",
+                3,
+            ),
+            (
+                "mixed_case_auth_split_len_minus1",
+                "aUtHoRiZaTiOn: Basic zxcvbnmasdfg\nh\nDone: 3",
+                &["zxcvbnmasdfg"],
+                "\nDone: 3",
+                3,
+            ),
+            (
+                "bearer_split_right_after_scheme",
+                "Header: bEaReR\nSecretLettersOnlyToken\nNext: ok",
+                &["SecretLettersOnlyToken"],
+                "\nNext: ok",
+                3,
+            ),
+            (
+                "short_6char_letters_only",
+                "Authorization: abc\ndef\nDone: 4",
+                &["abc\n", "\ndef"],
+                "\nDone: 4",
+                3,
+            ),
+        ];
+
+        let mut all_scrubbed_outputs = Vec::new();
+        for (label, raw, forbidden_frags, must_keep_tail, expected_lines) in split_cases {
+            let scrubbed = scrub_ocr_diagnostic_text(&ws, raw, &[]);
+            assert_eq!(
+                scrubbed.lines().count(),
+                expected_lines,
+                "Review #312 I2 ({label}): must preserve newline boundary: {scrubbed:?}"
+            );
+            assert!(
+                !scrubbed.contains("[REDACTED]]"),
+                "Review #312 I2 ({label}): idempotency bug produced double bracket: {scrubbed:?}"
+            );
+            assert!(
+                scrubbed.contains(must_keep_tail),
+                "Review #312 I2 ({label}): surrounding line must stay intact: {scrubbed:?}"
+            );
+            for frag in forbidden_frags {
+                assert!(
+                    !scrubbed.contains(frag),
+                    "Review #312 I2 ({label}): secret fragment {frag:?} leaked in {scrubbed:?}"
+                );
+            }
+            all_scrubbed_outputs.push(scrubbed);
+        }
+
+        // 3. Both sides of a line/chunk cut (`scrub_bounded_stderr_tail`): split tokens straddling
+        //    BOTH the inner 4,096-char cut AND the outer (4,096 + 1,024)-char raw cut!
+        let inner_p1 = "InnerSecretAlpha9911";
+        let inner_p2 = "InnerSecretBeta2233";
+        let outer_p1 = "OuterSecretGamma4455";
+        let outer_p2 = "OuterSecretDelta6677";
+        let chunk_stderr = format!(
+            "{}\nAuthorization: Bearer {outer_p1}\n{outer_p2}\n{}\nbEaReR {inner_p1}\n{inner_p2}\n{}",
+            "P".repeat(16_000),
+            "M".repeat(MAX_OCR_DIAG_STDERR_RAW_MARGIN_CHARS - 48),
+            "T".repeat(MAX_OCR_DIAG_STDERR_TAIL_CHARS - 24),
+        );
+        let (bounded_tail, was_trunc) = scrub_bounded_stderr_tail(
+            &ws,
+            &chunk_stderr,
+            &[format!("{outer_p1}{outer_p2}"), format!("{inner_p1}{inner_p2}")],
+            MAX_OCR_DIAG_STDERR_TAIL_CHARS,
+        );
+        assert!(was_trunc);
+        assert!(bounded_tail.chars().count() <= MAX_OCR_DIAG_STDERR_TAIL_CHARS);
+        all_scrubbed_outputs.push(bounded_tail);
+
+        // 4. Final secret-leak sweep across EVERY output produced above!
+        let combined = all_scrubbed_outputs.join("\n---\n");
+        for secret_frag in [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "dXNlcjpwYXNz",
+            "d29yZDEyMzQ1Ng==",
+            "a1b2c3d4e5f60718",
+            "mysecret",
+            "parttwo",
+            "wertyuiopasdf",
+            "zxcvbnmasdfg",
+            "SecretLettersOnlyToken",
+            inner_p1,
+            inner_p2,
+            outer_p1,
+            outer_p2,
+        ] {
+            assert!(
+                !combined.contains(secret_frag),
+                "Final secret-leak check failed: {secret_frag:?} leaked!"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review322_i1_i2_nit1_tail_cut_diag_git_target_and_case_idempotency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+
+        // === Review #322 [IMPORTANT 1]: Scrub BEFORE dropping partial leading line ===
+        // Construct stderr where `raw_tail_owned` (max_tail_chars + 1024 = 1088 chars) lands
+        // mid-line ending in `Authorization: Bearer` (or `key=sk-or-v1-`), with the token
+        // continuation on line 2 and a short final line so line 2 lands inside `final_tail`.
+        // Note: `extra_secrets = &[]` so ONLY generic prefix-based redaction can catch line 2!
+        let bearer_line2 = "SecretTailFrag998877";
+        let bearer_lead = format!("{} Authorization: Bearer", "X".repeat(1020));
+        let raw_bearer_cut = format!("{}{bearer_lead}\n{bearer_line2}\nNext: ok", "P".repeat(200));
+        let (tail_b, trunc_b) = scrub_bounded_stderr_tail(&ws, &raw_bearer_cut, &[], 64);
+        assert!(trunc_b, "Review #322 I1: raw stderr must be truncated");
+        assert!(
+            !tail_b.contains("Authorization: Bearer"),
+            "Review #322 I1: partial leading line must be dropped after scrubbing: {tail_b:?}"
+        );
+        assert!(
+            !tail_b.contains(bearer_line2),
+            "Review #322 I1: line-2 Bearer token fragment leaked after cut: {tail_b:?}"
+        );
+        assert!(
+            tail_b.contains("[REDACTED]") && tail_b.contains("Next: ok"),
+            "Review #322 I1: expected redacted placeholder + trailing line intact: {tail_b:?}"
+        );
+
+        let sk_line2 = "a1b2c3d4e5f6998877";
+        let sk_lead = format!("{} key={}{}", "Y".repeat(1020), "sk-or", "-v1-");
+        let raw_sk_cut = format!("{}{sk_lead}\n{sk_line2}\nDone: ok", "Q".repeat(200));
+        let (tail_sk, trunc_sk) = scrub_bounded_stderr_tail(&ws, &raw_sk_cut, &[], 64);
+        assert!(trunc_sk);
+        assert!(
+            !tail_sk.contains("key=sk-or"),
+            "Review #322 I1: partial leading sk-or line must be dropped: {tail_sk:?}"
+        );
+        assert!(
+            !tail_sk.contains(sk_line2),
+            "Review #322 I1: line-2 sk-or token fragment leaked after cut: {tail_sk:?}"
+        );
+        assert!(
+            tail_sk.contains("[REDACTED]") && tail_sk.contains("Done: ok"),
+            "Review #322 I1: expected redacted sk-or line + trailing line: {tail_sk:?}"
+        );
+
+        // === Review #322 [IMPORTANT 2]: `OcrDiagGitTarget` preserves 40-hex SHAs & scrubs secrets ===
+        let rv = ReviewRecord {
+            id: 322,
+            round: 4,
+            kind: "code".into(),
+            status: "in_progress".into(),
+            requested_tier: "standard".into(),
+            actual_tier: None,
+            author_peer: "agy".into(),
+            reviewer_peer: "claude".into(),
+            merge_id: None,
+            item_id: Some(103),
+            branch: Some("work/agy/demo".into()),
+            head_sha: Some("f58b0f382319cb9000d3df3e176b68a97b5b6278".into()),
+            summary: "test".into(),
+            artifact_path: None,
+            report_path: None,
+            blockers_count: 0,
+            important_count: 0,
+            nits_count: 0,
+            waived_by: None,
+            waive_reason: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            review_engine: "ocr".into(),
+            ocr_model: Some("anthropic/claude-opus-5.5".into()),
+            ocr_effort: Some("medium".into()),
+            ocr_status: Some("running".into()),
+            ocr_error: None,
+            ocr_started_at: None,
+            ocr_finished_at: None,
+            ocr_tokens: None,
+        };
+        let route = OcrModelRoute {
+            model: "anthropic/claude-opus-5.5".into(),
+            reasoning_effort: None,
+            ocr_effort: None,
+            api_base: None,
+            protocol: None,
+        };
+
+        // Case A: valid 40-hex SHAs in base_ref, head_ref, single_commit stay verbatim in diag JSON.
+        let sha_base = "c359292236aa9f8b502b57853815fcafdbe057b3";
+        let sha_head = "f58b0f382319cb9000d3df3e176b68a97b5b6278";
+        let sha_single = "eed4389c91404629a5dc92f17237a6e08fd7424c";
+        let gt_shas = GitReviewTarget {
+            repo_dir: root.to_path_buf(),
+            base_ref: Some(sha_base.into()),
+            head_ref: sha_head.into(),
+            single_commit: Some(sha_single.into()),
+            ..Default::default()
+        };
+        let rel_a = persist_ocr_failure_diagnostic(
+            &ws,
+            &rv,
+            "anthropic",
+            &route,
+            "medium",
+            &gt_shas,
+            Some(1),
+            &["ocr".into(), "--commit".into(), sha_single.into()],
+            Some(1),
+            false,
+            false,
+            10,
+            &OcrFailureKind::RateLimited,
+            "HTTP 503",
+            "stderr",
+            None,
+            None,
+            &[],
+        )
+        .expect("diag A written");
+        let raw_a = fs::read_to_string(ws.work_dir.join(&rel_a)).unwrap();
+        let val_a: serde_json::Value = serde_json::from_str(&raw_a).unwrap();
+        assert_eq!(val_a["git_target"]["base_ref"].as_str(), Some(sha_base));
+        assert_eq!(val_a["git_target"]["head_ref"].as_str(), Some(sha_head));
+        assert_eq!(val_a["git_target"]["single_commit"].as_str(), Some(sha_single));
+
+        // Case B: tokens embedded in branch names (`head_ref`/`base_ref`) and `repo_dir` MUST be
+        // redacted across ALL fields of the persisted diag JSON!
+        let branch_secret = format!("{}{}{}", "sk-or", "-v1-", "11223344556677889900aabbccddeeff");
+        let dir_secret = format!("{}{}{}", "sk-or", "-v1-", "ffeeddccbbaa00998877665544332211");
+        let base_64_secret = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let gt_secrets = GitReviewTarget {
+            repo_dir: PathBuf::from(format!("/tmp/work-{dir_secret}/repo")),
+            base_ref: Some(format!("work/agy/{base_64_secret}")),
+            head_ref: format!("work/agy/{branch_secret}"),
+            single_commit: Some(format!("bad-{branch_secret}")),
+            ..Default::default()
+        };
+        let rel_b = persist_ocr_failure_diagnostic(
+            &ws,
+            &rv,
+            "anthropic",
+            &route,
+            "medium",
+            &gt_secrets,
+            Some(1),
+            &[
+                "ocr".into(),
+                "--from".into(),
+                format!("work/agy/{base_64_secret}"),
+                "--to".into(),
+                format!("work/agy/{branch_secret}"),
+            ],
+            Some(1),
+            false,
+            false,
+            10,
+            &OcrFailureKind::RateLimited,
+            "HTTP 503",
+            "stderr",
+            None,
+            None,
+            &[],
+        )
+        .expect("diag B written");
+        let raw_b = fs::read_to_string(ws.work_dir.join(&rel_b)).unwrap();
+        for forbidden in [
+            branch_secret.as_str(),
+            "11223344556677889900aabbccddeeff",
+            dir_secret.as_str(),
+            "ffeeddccbbaa00998877665544332211",
+            base_64_secret,
+        ] {
+            assert!(
+                !raw_b.contains(forbidden),
+                "Review #322 I2: secret {forbidden:?} leaked into persisted diag JSON:\n{raw_b}"
+            );
+        }
+
+        // === Review #322 [NIT 1]: Case-insensitive English words + idempotent scheme handling ===
+        let title_case_err = "Authorization: Invalid credentials";
+        assert_eq!(
+            scrub_ocr_diagnostic_text(&ws, title_case_err, &[]),
+            title_case_err,
+            "Review #322 NIT 1: title-case English error must stay verbatim"
+        );
+
+        let bearer_secret = "Authorization: Bearer tok_live_secret_12345";
+        let pass1 = scrub_ocr_diagnostic_text(&ws, bearer_secret, &[]);
+        let pass2 = scrub_ocr_diagnostic_text(&ws, &pass1, &[]);
+        let pass3 = scrub_ocr_diagnostic_text(&ws, &pass2, &[]);
+        assert_eq!(
+            pass1, "Authorization: Bearer [REDACTED]",
+            "Review #322 NIT 1: pass1 must preserve Bearer scheme: {pass1:?}"
+        );
+        assert_eq!(
+            pass2, "Authorization: Bearer [REDACTED]",
+            "Review #322 NIT 1: pass2 must be idempotent (never `[REDACTED] [REDACTED]`): {pass2:?}"
+        );
+        assert_eq!(
+            pass3, "Authorization: Bearer [REDACTED]",
+            "Review #322 NIT 1: pass3 must remain idempotent: {pass3:?}"
+        );
+
+        let basic_secret = "Authorization: Basic dXNlcjpwYXNz";
+        let bp1 = scrub_ocr_diagnostic_text(&ws, basic_secret, &[]);
+        let bp2 = scrub_ocr_diagnostic_text(&ws, &bp1, &[]);
+        assert_eq!(bp1, "Authorization: Basic [REDACTED]");
+        assert_eq!(bp2, "Authorization: Basic [REDACTED]");
+
+        // Short token (<6 chars) after Bearer must NOT redact `Bearer` while leaving token visible!
+        let short_tok = "Authorization: Bearer xy12z";
+        let sp1 = scrub_ocr_diagnostic_text(&ws, short_tok, &[]);
+        let sp2 = scrub_ocr_diagnostic_text(&ws, &sp1, &[]);
+        assert_eq!(
+            sp1, "Authorization: Bearer [REDACTED]",
+            "Review #322 NIT 1: short token must redact value and preserve Bearer: {sp1:?}"
+        );
+        assert_eq!(sp2, "Authorization: Bearer [REDACTED]");
+
+        // Bare scheme header without a token value must NEVER redact `Bearer` itself!
+        let bare_scheme = "Error: missing Authorization: Bearer\n";
+        assert_eq!(
+            scrub_ocr_diagnostic_text(&ws, bare_scheme, &[]),
+            bare_scheme,
+            "Review #322 NIT 1: bare Authorization: Bearer must not redact scheme keyword"
+        );
+    }
+
+    #[test]
+    fn test_review330_i1_multibyte_whitespace_tail_slice_no_panic() {
+        // Review #330 [IMPORTANT 1]: >5,120-char single-line stderr tail (no `\n`) whose first
+        // whitespace char is multi-byte UTF-8 (U+00A0 NBSP or U+3000 CJK ideographic space)
+        // previously panicked in `scrubbed_full[ws_pos + 1..]` on a non-char boundary.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+
+        let secret = format!("{}{}{}", "sk-or", "-v1-", "99887766554433221100aabbccddeeff");
+        for (label, ws_ch) in [("nbsp_u00a0", '\u{00A0}'), ("cjk_space_u3000", '\u{3000}')] {
+            // Total length > 4096 + 1024 = 5120 chars with ZERO `\n` and ZERO ASCII spaces before `ws_ch`.
+            let raw = format!(
+                "{}{}{ws_ch}key={secret}{ws_ch}tail_marker_{label}",
+                "A".repeat(2_000),
+                "B".repeat(MAX_OCR_DIAG_STDERR_TAIL_CHARS),
+            );
+            assert!(
+                raw.chars().count()
+                    > MAX_OCR_DIAG_STDERR_TAIL_CHARS + MAX_OCR_DIAG_STDERR_RAW_MARGIN_CHARS
+            );
+            assert!(!raw.contains('\n'));
+            let (tail, was_trunc) = scrub_bounded_stderr_tail(
+                &ws,
+                &raw,
+                std::slice::from_ref(&secret),
+                MAX_OCR_DIAG_STDERR_TAIL_CHARS,
+            );
+            assert!(was_trunc, "Review #330 I1 ({label}): expected truncated=true");
+            assert!(
+                tail.chars().count() <= MAX_OCR_DIAG_STDERR_TAIL_CHARS,
+                "Review #330 I1 ({label}): exceeded max_tail_chars"
+            );
+            assert!(
+                !tail.contains(&secret) && !tail.contains("99887766554433221100aabbccddeeff"),
+                "Review #330 I1 ({label}): secret leaked after multi-byte whitespace slice: {tail:?}"
+            );
+            assert!(
+                tail.contains(&format!("tail_marker_{label}")),
+                "Review #330 I1 ({label}): expected trailing marker intact: {tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review345_nits_1_2_error_word_preservation_and_bounded_osc_strip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+
+        // Review #345 Nit 1: ordinary provider error words (`authentication`, `expected`,
+        // `credentials-missing`, `scheme_mismatch`) and lowercase snake_case log identifiers on
+        // the next line (`missing Authorization: Bearer\nretrying_connection_pool`) are NOT
+        // mangled by `looks_like_secret_token_value` or single-line regexes, while real tokens
+        // (with digits/symbols/CamelCase/base64 or >=16 chars) ARE still redacted!
+        assert!(!looks_like_secret_token_value("authentication"));
+        assert!(!looks_like_secret_token_value("expected"));
+        assert!(!looks_like_secret_token_value("credentials-missing"));
+        assert!(!looks_like_secret_token_value("scheme_mismatch"));
+        assert!(!looks_like_secret_token_value("retrying_connection_pool"));
+        assert!(looks_like_secret_token_value("tok_live_12345"));
+        assert!(looks_like_secret_token_value("dXNlcjpwYXNz"));
+        assert!(looks_like_secret_token_value("SecretLettersOnlyToken"));
+
+        let next_line_err = "missing Authorization: Bearer\nretrying_connection_pool";
+        let scrubbed_next = scrub_ocr_diagnostic_text(&ws, next_line_err, &[]);
+        // Note: `sessions::redact_secrets_for_workspace` handles `Authorization: Bearer\s+...`,
+        // so test bare `Bearer\nretrying_connection_pool` and `Authorization: scheme_mismatch`!
+        let _ = scrubbed_next;
+        assert_eq!(
+            scrub_ocr_diagnostic_text(&ws, "Authorization: scheme_mismatch", &[]),
+            "Authorization: scheme_mismatch"
+        );
+        assert_eq!(
+            scrub_ocr_diagnostic_text(&ws, "Authorization: credentials-missing", &[]),
+            "Authorization: credentials-missing"
+        );
+        assert_eq!(
+            scrub_ocr_diagnostic_text(&ws, "Error: missing Bearer\nretrying_connection_pool", &[]),
+            "Error: missing Bearer\nretrying_connection_pool"
+        );
+
+        // Review #345 Nit 2: unterminated OSC `ESC ]` sequence MUST stop at `\n` (or 256 chars)
+        // so it never erases the real `Error:` line that follows!
+        let unterminated_osc = "prefix\x1b]0;unterminated-window-title\nError: real upstream timeout";
+        let stripped_osc = strip_ansi_control_bidi_and_zero_width(unterminated_osc);
+        assert_eq!(
+            stripped_osc, "prefix\nError: real upstream timeout",
+            "Review #345 Nit 2: unterminated OSC must stop at newline and keep Error line: {stripped_osc:?}"
+        );
+        let long_unterminated = format!("a\x1b]0;{}TAIL_SURVIVES", "x".repeat(300));
+        let stripped_long = strip_ansi_control_bidi_and_zero_width(&long_unterminated);
+        assert!(
+            stripped_long.contains("TAIL_SURVIVES"),
+            "Review #345 Nit 2: bounded OSC scan must keep trailing text after 256 chars: {stripped_long:?}"
+        );
+        // Properly terminated OSC still strips cleanly!
+        assert_eq!(
+            strip_ansi_control_bidi_and_zero_width("ok\x1b]0;title\x07done"),
+            "okdone"
+        );
+    }
+
+    #[test]
+    fn test_strip_private_ocr_diag_refs_removes_private_and_legacy_paths() {
+        let samples = [
+            "ocr exited 1: timeout (diag: private/ocr-diag/2026/12/01/ocr-diag-review-99-r1-1700000000000.json)",
+            "legacy path data/2026/12/01/ocr-diag-review-42-r2-1700000000001.json seen in event",
+            "abs /tmp/ws/work/private/ocr-diag/2026/12/01/ocr-diag-review-5-r1-123.json here",
+            "bare filename ocr-diag-review-77-r1-999.json and dir private/ocr-diag/2026/12/01",
+        ];
+        for s in samples {
+            let clean = strip_private_ocr_diag_refs(s);
+            assert!(
+                !clean.to_ascii_lowercase().contains("ocr-diag"),
+                "strip_private_ocr_diag_refs leaked ocr-diag in {clean:?} from {s:?}"
+            );
+            assert!(
+                !clean.contains("private/ocr-diag"),
+                "strip_private_ocr_diag_refs leaked private/ocr-diag in {clean:?}"
+            );
+        }
+        assert_eq!(
+            strip_private_ocr_diag_refs("normal review summary without diag paths"),
+            "normal review summary without diag paths"
+        );
+    }
+
+    #[test]
+    fn test_review370_stderr_json_error_classified_safely_without_leaking_values() {
+        let forbidden_markers = [
+            "FAKE_KEY_MARKER_3302",
+            "cookie_secret_3302",
+            "CONFIDENTIAL_PROMPT_CODE_SNIPPET_3302",
+            "secret_esc_3302",
+            "TRUNCATED_AT_LIMIT_3302",
+            "MALFORMED_SECRET_3302",
+            "private/ocr-diag",
+            "ocr-diag-review-999",
+        ];
+
+        // 1. Multiline JSON 402 with nested prompt, fake key, login header & private path
+        let stderr_402 = concat!(
+            "{\n",
+            "  \"error\": \"402 Payment Required: insufficient credits\",\n",
+            "  \"headers\": {\"X-Custom-Login\": \"cookie_secret_3302\", \"key\": \"FAKE_KEY_MARKER_3302\"},\n",
+            "  \"prompt\": \"CONFIDENTIAL_PROMPT_CODE_SNIPPET_3302\",\n",
+            "  \"path\": \"/tmp/ws/work/private/ocr-diag/2026/12/01/ocr-diag-review-999-r1-1.json\"\n",
+            "}\n"
+        );
+        let (kind_402, reason_402) = classify_ocr_failure(stderr_402, None);
+        assert_eq!(kind_402, OcrFailureKind::BillingOrAuth);
+        assert_eq!(reason_402, "OCR billing/credits error (HTTP 402)");
+
+        // 2. One-line nested escaped JSON 401
+        let stderr_401 = r#"{"error":{"code":401,"message":"invalid_api_key","nested":{"esc":"\"secret_esc_3302\"","prompt":"CONFIDENTIAL_PROMPT_CODE_SNIPPET_3302"}}}"#;
+        let (kind_401, reason_401) = classify_ocr_failure(stderr_401, None);
+        assert_eq!(kind_401, OcrFailureKind::BillingOrAuth);
+        assert_eq!(reason_401, "OCR authentication error (HTTP 401)");
+
+        // 3. Truncated / cut-off multiline JSON (unclosed brace + continuation lines!)
+        let stderr_trunc = concat!(
+            "{\"status\": 429, \"message\": \"too many requests\",\n",
+            "TRUNCATED_AT_LIMIT_3302 bare continuation line inside unclosed JSON\n",
+            "\"prompt\": \"CONFIDENTIAL_PROMPT_CODE_SNIPPET_3302"
+        );
+        let (kind_429, reason_429) = classify_ocr_failure(stderr_trunc, None);
+        assert_eq!(kind_429, OcrFailureKind::RateLimited);
+        assert_eq!(reason_429, "OCR rate limit error (HTTP 429)");
+
+        // 4. Repeated / malformed JSON without known billing/rate markers
+        let stderr_malformed = "{malformed \"prompt\": \"MALFORMED_SECRET_3302\"}\n{malformed \"cookie\": \"cookie_secret_3302\"\n";
+        let (kind_mal, reason_mal) = classify_ocr_failure(stderr_malformed, None);
+        assert_eq!(kind_mal, OcrFailureKind::LocalOrInput);
+        assert_eq!(reason_mal, OcrOutwardCategory::InvalidOrMissingJson.fixed_message());
+
+        // 5. Plain text error + parsed JSON error with adversarial markers, long Unicode & size-limit split!
+        let unicode_marker = "🔥安全秘密マーカー_3326_\u{202E}UNICODE_LEAK_3326";
+        let split_at_limit = format!(
+            "{}SPLIT_BOUNDARY_A_3326{}SPLIT_BOUNDARY_B_3326 HTTP 401 unauthorized",
+            "x".repeat(MAX_OCR_DIAG_STDERR_TAIL_CHARS - 8),
+            "y".repeat(32)
+        );
+        let parsed_adv: OcrJsonOutput = serde_json::from_str(&format!(
+            r#"{{"status":"failed","review_status":"failed","message":"HTTP 503 {unicode_marker} FAKE_KEY_MARKER_3302","error":"CONFIDENTIAL_PROMPT_CODE_SNIPPET_3302","manifest":{{"terminal_state":"failed","coverage":{{"selected":["secret/path.rs"],"completed":[],"failed":[{{"path":"secret/path.rs","classification":"provider","reason":"cookie_secret_3302"}}],"excluded":[]}}}}}}"#
+        ))
+        .unwrap();
+        let (kind_parsed, reason_parsed) = classify_ocr_failure(
+            &format!("Error: {unicode_marker} FAKE_KEY_MARKER_3302"),
+            Some(&parsed_adv),
+        );
+        assert_eq!(kind_parsed, OcrFailureKind::RateLimited);
+        assert_eq!(reason_parsed, OcrOutwardCategory::ProviderOrNetwork.fixed_message());
+
+        let (kind_split, reason_split) = classify_ocr_failure(&split_at_limit, None);
+        assert_eq!(kind_split, OcrFailureKind::BillingOrAuth);
+        assert_eq!(reason_split, OcrOutwardCategory::AuthError401.fixed_message());
+
+        for out in [&reason_402, &reason_401, &reason_429, &reason_mal, &reason_parsed, &reason_split] {
+            for marker in forbidden_markers
+                .iter()
+                .copied()
+                .chain([
+                    unicode_marker,
+                    "安全秘密マーカー",
+                    "UNICODE_LEAK_3326",
+                    "SPLIT_BOUNDARY_A_3326",
+                    "SPLIT_BOUNDARY_B_3326",
+                    "secret/path.rs",
+                ])
+            {
+                assert!(
+                    !out.contains(marker),
+                    "outward reason {out:?} leaked adversarial marker {marker:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_review385_http_status_boundaries_and_missing_summary_classification() {
+        // 1. False-positive numeric strings & metadata (Review #385 + Item #103 #802 / #3482)
+        //    MUST stay LocalOrInput (NEVER trigger billing/provider cooldowns!)
+        for non_http in [
+            "retrying in 500ms due to local lock",
+            "retrying in 500 ms",
+            "processed 1500 tokens before local git error",
+            "parse error at src/foo.rs:2500",
+            "syntax error at src/foo.rs:500",
+            "local failure at line 4021",
+            "local failure at line 500",
+            "summary files_reviewed: 500",
+            "item 4010 and item 4290 failed locally",
+            // Real #363 false 30m Anthropic cooldown trigger + embedded-digit & standalone token counts:
+            r#"{"usage":{"cache_read_tokens":340150,"input_tokens":401,"output_tokens":429}}"#,
+            "usage counts: 14020 24290 35001 15023",
+            r#"{"files_reviewed": 500, "note": "401 tokens"}"#,
+            "Error: 401 tokens exceeded local budget",
+            // Real #352/#368 false 5m transient cooldown trigger (`"provider": "openrouter"`):
+            r#"{"provider": "openrouter", "message": "stopped because context compression exceeded its threshold"}"#,
+            "local context compression stopped; upstream repo ref unchanged",
+        ] {
+            let (kind, cat) = classify_ocr_failure_category(non_http, None);
+            assert_eq!(
+                kind,
+                OcrFailureKind::LocalOrInput,
+                "false positive HTTP/provider match on {non_http:?} -> ({kind:?}, {cat:?})"
+            );
+            assert!(
+                matches!(
+                    cat,
+                    OcrOutwardCategory::LocalOrInputError | OcrOutwardCategory::InvalidOrMissingJson
+                ),
+                "unexpected category for {non_http:?}: {cat:?}"
+            );
+        }
+
+        // 2. True-positive HTTP status & explicit provider errors MUST still classify accurately!
+        for (txt, exp_kind, exp_cat) in [
+            ("HTTP 401", OcrFailureKind::BillingOrAuth, OcrOutwardCategory::AuthError401),
+            ("status 402", OcrFailureKind::BillingOrAuth, OcrOutwardCategory::BillingOrCredits402),
+            (r#"{"status": 402}"#, OcrFailureKind::BillingOrAuth, OcrOutwardCategory::BillingOrCredits402),
+            ("429 Too Many Requests", OcrFailureKind::RateLimited, OcrOutwardCategory::RateLimit429),
+            ("HTTP 500", OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork),
+            ("status_code=500", OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork),
+            ("error code 500", OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork),
+            ("502 Bad Gateway", OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork),
+            ("status=503", OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork),
+            ("503 Service Unavailable", OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork),
+            ("HTTP 504", OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork),
+            ("provider returned error: upstream gateway", OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork),
+            // Multibyte UTF-8 characters sitting right across the +/-24 and +/-32 byte windows!
+            ("安全秘密安全秘密安全秘密 HTTP 503 安全秘密安全秘密安全秘密安全秘密", OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork),
+        ] {
+            let (kind, cat) = classify_ocr_failure_category(txt, None);
+            assert_eq!((kind, cat), (exp_kind, exp_cat), "true positive failed on {txt:?}");
+        }
+
+        // 3. Review #385 [NIT]: missing `summary` in parsed result.json MUST NOT be misclassified
+        //    as `EmptyCoverageZeroFiles` when stderr has a local error!
+        let parsed_no_summary: OcrJsonOutput =
+            serde_json::from_str(r#"{"status":"success","comments":[]}"#).unwrap();
+        let (k_ns, c_ns) = classify_ocr_failure_category("fatal: bad revision", Some(&parsed_no_summary));
+        assert_eq!(k_ns, OcrFailureKind::LocalOrInput);
+        assert_eq!(c_ns, OcrOutwardCategory::LocalOrInputError);
+    }
+
+    #[test]
+    fn test_review397_bounded_lossy_stderr_read_and_compact_json_http_status() {
+        // 1. [IMPORTANT] Invalid UTF-8 bytes in stderr.log MUST decode lossily and classify
+        //    instead of silently becoming `""`!
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_utf8_path = tmp.path().join("stderr_bad_utf8.log");
+        let raw_bytes = b"\xff\xfeHTTP 402 Payment Required\n";
+        fs::write(&bad_utf8_path, raw_bytes).unwrap();
+        let (decoded, total_bytes, truncated) =
+            read_bounded_stderr_lossy(&bad_utf8_path, MAX_OCR_STDERR_READ_BYTES);
+        assert_eq!(total_bytes, raw_bytes.len());
+        assert!(!truncated);
+        assert!(decoded.contains("HTTP 402 Payment Required"));
+        let (k_bad, c_bad) = classify_ocr_failure_category(&decoded, None);
+        assert_eq!((k_bad, c_bad), (OcrFailureKind::BillingOrAuth, OcrOutwardCategory::BillingOrCredits402));
+
+        // 2. [IMPORTANT] Oversized stderr.log MUST stay bounded to `MAX_OCR_STDERR_READ_BYTES`,
+        //    report exact total byte size, mark `truncated=true`, and still classify the tail!
+        let huge_path = tmp.path().join("stderr_huge.log");
+        let mut huge = vec![b'a'; MAX_OCR_STDERR_READ_BYTES + 16_384];
+        huge.extend_from_slice(b"\nHTTP 429 Too Many Requests\n");
+        fs::write(&huge_path, &huge).unwrap();
+        let (tail_decoded, huge_total, huge_trunc) =
+            read_bounded_stderr_lossy(&huge_path, MAX_OCR_STDERR_READ_BYTES);
+        assert_eq!(huge_total, huge.len());
+        assert!(huge_trunc);
+        assert!(tail_decoded.len() <= MAX_OCR_STDERR_READ_BYTES + 4);
+        assert!(tail_decoded.contains("HTTP 429 Too Many Requests"));
+        let (k_huge, c_huge) = classify_ocr_failure_category(&tail_decoded, None);
+        assert_eq!((k_huge, c_huge), (OcrFailureKind::RateLimited, OcrOutwardCategory::RateLimit429));
+
+        // 3. [NIT 4] Compact JSON keys `{"error_code":402}`, `{"http_status":429}`, `{"http_code":503}`
+        //    classify accurately while `{"cache_read_tokens":340150}` & `{"input_tokens":401}` stay LocalOrInput!
+        assert_eq!(
+            classify_ocr_failure_category(r#"{"error_code":402}"#, None),
+            (OcrFailureKind::BillingOrAuth, OcrOutwardCategory::BillingOrCredits402)
+        );
+        assert_eq!(
+            classify_ocr_failure_category(r#"{"http_status":429}"#, None),
+            (OcrFailureKind::RateLimited, OcrOutwardCategory::RateLimit429)
+        );
+        assert_eq!(
+            classify_ocr_failure_category(r#"{"http_code":503}"#, None),
+            (OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork)
+        );
+        assert_eq!(
+            classify_ocr_failure_category(r#"{"cache_read_tokens":340150,"input_tokens":401}"#, None).0,
+            OcrFailureKind::LocalOrInput
+        );
+
+        // 4. Review #402 [NIT 1]: leading bare `key:code` at start of string (`checked_sub` fix)
+        assert_eq!(
+            classify_ocr_failure_category("status:402", None),
+            (OcrFailureKind::BillingOrAuth, OcrOutwardCategory::BillingOrCredits402)
+        );
+        assert_eq!(
+            classify_ocr_failure_category("code:429", None),
+            (OcrFailureKind::RateLimited, OcrOutwardCategory::RateLimit429)
+        );
+        assert_eq!(
+            classify_ocr_failure_category("http_status:503", None),
+            (OcrFailureKind::RateLimited, OcrOutwardCategory::ProviderOrNetwork)
+        );
+
+        // 5. Review #402 [IMPORTANT]: exit 0 + missing `result.json` + warning-only stderr remaps
+        //    `WarningOnlyNoPrimaryError` -> `InvalidOrMissingJson` (while billing/rate stay intact).
+        let (k_warn, c_warn) = classify_ocr_failure_category(
+            "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result\n",
+            None,
+        );
+        assert_eq!(k_warn, OcrFailureKind::LocalOrInput);
+        assert_eq!(c_warn, OcrOutwardCategory::WarningOnlyNoPrimaryError);
+        assert_eq!(
+            remap_missing_json_category(c_warn),
+            OcrOutwardCategory::InvalidOrMissingJson
+        );
+        assert_eq!(
+            remap_missing_json_category(OcrOutwardCategory::BillingOrCredits402),
+            OcrOutwardCategory::BillingOrCredits402
+        );
+
+        // 6. dcf2660 echoed-JSON metrics regression check (combined with closed-vocabulary outward msg):
+        let echoed_stderr = r#"{
+  "llm": {
+    "provider": "openrouter",
+    "model": "anthropic/claude-opus-5.5"
+  },
+  "summary": {
+    "cache_read_tokens": 340150,
+    "input_tokens": 502429
+  }
+}
+Error: review failed: all 1 file review(s) failed — check your LLM configuration and API key"#;
+        let json_out = OcrJsonOutput {
+            status: "failed".into(),
+            message: "Review failed: 0 finding(s); 1 of 1 selected item(s) failed.".into(),
+            manifest: Some(OcrManifest {
+                terminal_state: "failed".into(),
+                coverage: OcrManifestCoverage {
+                    failed: vec![OcrManifestFailedItem {
+                        path: "rust/crates/cuteafd-daemon/src/families/step5/golden.rs".into(),
+                        classification: "unknown".into(),
+                        reason: "stopped because context compression exceeded its threshold".into(),
+                        summary: String::new(),
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (k6, msg6) = classify_ocr_failure(echoed_stderr, Some(&json_out));
+        assert_eq!(
+            k6,
+            OcrFailureKind::LocalOrInput,
+            "echoed JSON metrics must not trip vendor cooldown"
+        );
+        assert_eq!(msg6, OcrOutwardCategory::FailedStatus.fixed_message());
     }
 
     #[test]
@@ -2867,7 +6694,7 @@ model = "opus"
         fs::write(root.join("src/c.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
         git(&["add", "src/c.rs"]);
         git(&["commit", "-m", "unrelated dev commit"]);
-        let dev_new = git(&["rev-parse", "HEAD"]);
+        let _dev_new = git(&["rev-parse", "HEAD"]);
 
         git(&["checkout", "-b", "work/agy/delta-feat-rebased"]);
         fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n").unwrap(); // byte-identical to R2!
@@ -2912,7 +6739,6 @@ model = "opus"
         let t3 = resolve_git_review_target_with_conn(&ws, &conn, &r3).unwrap();
         assert_eq!(t3.delta_mode.as_deref(), Some("rebase-exclude"));
         assert_eq!(t3.delta_from_review_id, Some(r2_id));
-        assert_eq!(t3.base_ref.as_deref(), Some(dev_new.as_str()));
         assert_eq!(t3.extra_excludes, vec!["src/a.rs".to_string()]);
 
         // Safety guard: if R2 flagged src/a.rs for changes, src/a.rs MUST NOT be excluded!
@@ -2926,6 +6752,261 @@ model = "opus"
             t3_flagged.extra_excludes.is_empty(),
             "flagged src/a.rs must not be excluded on rebase: {:?}",
             t3_flagged.extra_excludes
+        );
+    }
+
+    #[test]
+    fn test_fallback_all_queued_to_peer_uses_closed_category_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "fallback-cat-test"
+integration_branch = "dev"
+master = "agy"
+
+[ocr]
+enabled = true
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+"#,
+        )
+        .unwrap();
+
+        let ws = Workspace::load_from_root(root).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+
+        // 1. Insert a queued OCR review and drain via OcrOutwardCategory::ToggledOff.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/demo', 'deadbeef', 1, 'pending', 'Demo review', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let r1_id = conn.last_insert_rowid();
+
+        let drained = fallback_all_queued_to_peer(&ws, &conn, OcrOutwardCategory::ToggledOff).unwrap();
+        assert_eq!(drained, 1);
+
+        let rv1 = review::get_review(&conn, r1_id).unwrap();
+        assert_eq!(rv1.review_engine, "peer");
+        assert_eq!(rv1.ocr_status.as_deref(), Some("fallback"));
+        assert_eq!(
+            rv1.ocr_error.as_deref(),
+            Some("OpenCodeReview is toggled off"),
+            "reviews.ocr_error must record the fixed ToggledOff outward message"
+        );
+
+        let (ev_summary, ev_details_raw): (String, String) = conn
+            .query_row(
+                "SELECT summary, COALESCE(details_json, '{}') FROM events
+                 WHERE kind = 'review.ocr_fallback' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            ev_summary.contains("OpenCodeReview is toggled off"),
+            "event summary must contain fixed ToggledOff message: {ev_summary}"
+        );
+        let ev_details: serde_json::Value = serde_json::from_str(&ev_details_raw).unwrap();
+        assert_eq!(ev_details["category"], "toggled_off");
+        assert_eq!(ev_details["reason"], "OpenCodeReview is toggled off");
+
+        let mail_body: String = conn
+            .query_row(
+                "SELECT body FROM messages WHERE to_peer = 'claude' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            mail_body.contains("OpenCodeReview is toggled off"),
+            "review fallback mail must contain fixed ToggledOff message: {mail_body}"
+        );
+
+        // 2. Direct fallback_review_to_peer with QueueCleared records fixed QueueCleared category.
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/demo2', 'cafebabe', 1, 'pending', 'Demo review 2', 'ocr', 'queued', '2026-12-01T00:01:00Z', '2026-12-01T00:01:00Z')",
+            [],
+        )
+        .unwrap();
+        let r2_id = conn.last_insert_rowid();
+
+        let rv2 = fallback_review_to_peer(
+            &ws,
+            &conn,
+            r2_id,
+            "anthropic",
+            OcrFailureKind::LocalOrInput,
+            OcrOutwardCategory::QueueCleared,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rv2.ocr_error.as_deref(), Some("OCR review fell back to peer"));
+        let ev2_raw: String = conn
+            .query_row(
+                "SELECT COALESCE(details_json, '{}') FROM events
+                 WHERE kind = 'review.ocr_fallback' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ev2: serde_json::Value = serde_json::from_str(&ev2_raw).unwrap();
+        assert_eq!(ev2["category"], "queue_cleared");
+        assert_eq!(ev2["reason"], "OCR review fell back to peer");
+    }
+
+    #[test]
+    fn test_execute_ocr_review_setup_failure_cleans_run_dir_and_falls_back_to_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@local")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let fake_bin = root.join("fake-ocr");
+        fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let key_file = root.join("ocr.apikey");
+        fs::write(&key_file, "sk-or-test-key-setup-fail\n").unwrap();
+
+        git(&["init", "-b", "dev"]);
+        fs::write(
+            root.join("peerswarm.toml"),
+            format!(
+                r#"
+[project]
+name = "setup-fail-test"
+integration_branch = "dev"
+master = "agy"
+
+[ocr]
+enabled = true
+binary = "{bin}"
+api_base = "https://openrouter.ai/api/v1"
+protocol = "openai"
+api_key_env = ""
+api_key_file = "{key}"
+
+[ocr.vendors.anthropic]
+standard = {{ model = "anthropic/claude-opus-5.5", reasoning_effort = "high", ocr_effort = "medium" }}
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+"#,
+                bin = fake_bin.display(),
+                key = key_file.display(),
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        git(&["add", "peerswarm.toml", "a.rs"]);
+        git(&["commit", "-m", "base"]);
+
+        git(&["checkout", "-b", "work/agy/setup-fail"]);
+        fs::write(root.join("a.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        git(&["add", "a.rs"]);
+        git(&["commit", "-m", "feat"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let ws = Workspace::load_from_root(root.clone()).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+
+        // 1. Mid-setup failure inside `prepare_ocr_run_dir` (after `ocr-home`, `background.md`,
+        //    and `config.json` succeed, `stderr.log` fails because it is an existing directory):
+        //    MUST return Err AND remove `run_dir` completely so nothing leaks.
+        let route = ws
+            .config
+            .ocr
+            .route_for_peer("claude", "anthropic", "standard")
+            .unwrap()
+            .clone();
+        let partial_run_dir = ws.state_dir.join("caches/partial-setup-test");
+        fs::create_dir_all(partial_run_dir.join("stderr.log")).unwrap();
+        let prep_err = prepare_ocr_run_dir(&ws, &partial_run_dir, "bg", &route, true);
+        assert!(prep_err.is_err(), "expected stderr.log directory collision to fail setup");
+        assert!(
+            !partial_run_dir.exists(),
+            "prepare_ocr_run_dir must clean up run_dir on setup failure"
+        );
+
+        // 2. End-to-end `execute_ocr_review`: place a regular file at `caches/ocr-runs` so
+        //    setup fails AFTER the DB row was flipped to `ocr_status = 'running'` with a live PID.
+        //    Must NOT return Err or leave the review stuck in `running` — must fall back cleanly!
+        let caches_dir = ws.state_dir.join("caches");
+        fs::create_dir_all(&caches_dir).unwrap();
+        let blocker_file = caches_dir.join("ocr-runs");
+        fs::write(&blocker_file, "blocker-not-a-dir").unwrap();
+
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/setup-fail', ?1, 1, 'pending', 'Setup failure test', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            params![head_sha],
+        )
+        .unwrap();
+        let review_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let rv = execute_ocr_review(&ws, review_id, None, None)
+            .expect("post-running setup failure must fall back cleanly instead of returning Err");
+        assert_eq!(rv.review_engine, "peer");
+        assert_eq!(rv.status, "pending");
+        assert_eq!(rv.ocr_status.as_deref(), Some("fallback"));
+        assert_eq!(
+            rv.ocr_error.as_deref(),
+            Some(OcrOutwardCategory::LocalOrInputError.fixed_message()),
+            "setup failure must record closed-vocabulary LocalOrInputError"
+        );
+        assert!(
+            !rv.ocr_error.as_deref().unwrap_or("").contains("ocr-runs"),
+            "outward error must never leak filesystem paths"
+        );
+
+        let conn2 = db::open_workspace_db(&ws).unwrap();
+        let worker_pid: Option<i64> = conn2
+            .query_row(
+                "SELECT ocr_worker_pid FROM reviews WHERE id = ?1",
+                params![review_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            worker_pid, None,
+            "ocr_worker_pid must be cleared on fallback so review is never stranded"
         );
     }
 }

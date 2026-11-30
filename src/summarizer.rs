@@ -1232,13 +1232,20 @@ pub fn sanitize_upload_paths_for_prompt(text: &str) -> String {
             out_lines.push(line.to_string());
         }
     }
-    out_lines.join("\n")
+    out_lines
+        .into_iter()
+        .map(|l| crate::ocr::strip_private_ocr_diag_refs(&l))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Bounded tail reader using `SeekFrom::End` (`I1`): never reads multi-GB logs into memory
 /// and never reads files inside `operator-uploads/` (§9.7).
 fn read_tail_lines(ws: &Workspace, path: &Path, max_lines: usize, max_chars: usize) -> Option<String> {
-    if is_operator_upload_path(ws, path) || is_binary_upload_ext(path) {
+    if is_operator_upload_path(ws, path)
+        || is_binary_upload_ext(path)
+        || crate::ocr::is_private_ocr_diag_path(ws, path)
+    {
         return None;
     }
     let mut f = File::open(path).ok()?;
@@ -1272,7 +1279,10 @@ fn read_tail_lines(ws: &Workspace, path: &Path, max_lines: usize, max_chars: usi
 }
 
 fn read_bounded_head(ws: &Workspace, path: &Path, max_bytes: usize, max_chars: usize) -> Option<String> {
-    if is_operator_upload_path(ws, path) || is_binary_upload_ext(path) {
+    if is_operator_upload_path(ws, path)
+        || is_binary_upload_ext(path)
+        || crate::ocr::is_private_ocr_diag_path(ws, path)
+    {
         return None;
     }
     let mut f = File::open(path).ok()?;
@@ -1284,8 +1294,11 @@ fn read_bounded_head(ws: &Workspace, path: &Path, max_bytes: usize, max_chars: u
 }
 
 fn read_report_head(ws: &Workspace, rel_or_abs: &str, max_chars: usize) -> Option<String> {
+    if crate::ocr::is_private_ocr_diag_rel(rel_or_abs) {
+        return None;
+    }
     let p = Path::new(rel_or_abs);
-    if is_operator_upload_path(ws, p) || is_binary_upload_ext(p) {
+    if is_operator_upload_path(ws, p) || is_binary_upload_ext(p) || crate::ocr::is_private_ocr_diag_path(ws, p) {
         return None;
     }
     let candidate = if p.is_absolute() {
@@ -1295,7 +1308,10 @@ fn read_report_head(ws: &Workspace, rel_or_abs: &str, max_chars: usize) -> Optio
     } else {
         ws.data_dir.join(rel_or_abs)
     };
-    if is_operator_upload_path(ws, &candidate) || is_binary_upload_ext(&candidate) {
+    if is_operator_upload_path(ws, &candidate)
+        || is_binary_upload_ext(&candidate)
+        || crate::ocr::is_private_ocr_diag_path(ws, &candidate)
+    {
         return None;
     }
     read_bounded_head(ws, &candidate, ARTIFACT_READ_MAX_BYTES, max_chars)
@@ -1304,7 +1320,11 @@ fn read_report_head(ws: &Workspace, rel_or_abs: &str, max_chars: usize) -> Optio
 /// Safely resolve an artifact path strictly under `ws.data_dir` (blocks `..`, leading `/`, and symlinks outside `data_dir`).
 pub fn resolve_safe_artifact_path(ws: &Workspace, rel: &str) -> Option<PathBuf> {
     let clean = rel.trim();
-    if clean.is_empty() || clean.contains("..") || clean.starts_with('/') {
+    if clean.is_empty()
+        || clean.contains("..")
+        || clean.starts_with('/')
+        || crate::ocr::is_private_ocr_diag_rel(clean)
+    {
         return None;
     }
     let candidate = if clean.starts_with("data/") {
@@ -1314,6 +1334,9 @@ pub fn resolve_safe_artifact_path(ws: &Workspace, rel: &str) -> Option<PathBuf> 
     };
     let base = ws.data_dir.canonicalize().ok()?;
     let resolved = candidate.canonicalize().ok()?;
+    if crate::ocr::is_private_ocr_diag_path(ws, &resolved) {
+        return None;
+    }
     if resolved.starts_with(&base) && resolved.is_file() {
         Some(resolved)
     } else {
@@ -1387,13 +1410,21 @@ fn local_summary_for_upload_artifact(art: &crate::models::ArtifactRecord) -> Llm
 }
 
 fn build_artifact_job(ws: &Workspace, rel: &str) -> Option<PendingSummaryJob> {
-    // §9.7: Never send operator upload bytes, symlinks into operator-uploads/, or binary files to DeepSeek!
+    // §9.7 / §7.3(b): Never send operator upload bytes, symlinks into operator-uploads/,
+    // private/legacy OCR diagnostics, or binary files to external summary providers!
     let rel_path = Path::new(rel);
-    if is_operator_upload_path(ws, rel_path) || is_binary_upload_ext(rel_path) {
+    if is_operator_upload_path(ws, rel_path)
+        || is_binary_upload_ext(rel_path)
+        || crate::ocr::is_private_ocr_diag_rel(rel)
+        || crate::ocr::is_private_ocr_diag_path(ws, rel_path)
+    {
         return None;
     }
     let resolved = resolve_safe_artifact_path(ws, rel)?;
-    if is_operator_upload_path(ws, &resolved) || is_binary_upload_ext(&resolved) {
+    if is_operator_upload_path(ws, &resolved)
+        || is_binary_upload_ext(&resolved)
+        || crate::ocr::is_private_ocr_diag_path(ws, &resolved)
+    {
         return None;
     }
     let raw = read_bounded_head(ws, &resolved, ARTIFACT_READ_MAX_BYTES, 4_000)?;
@@ -3489,5 +3520,88 @@ mod tests {
             rv_job.source_label, "review status + counts",
             "excluded report must not be labeled as report excerpt"
         );
+    }
+
+    #[test]
+    fn test_private_and_legacy_ocr_diag_paths_stripped_from_all_llm_prompts() {
+        let (_tmp, ws, conn) = temp_workspace();
+        let priv_dir = ws.work_dir.join("private/ocr-diag/2026/12/01");
+        std::fs::create_dir_all(&priv_dir).unwrap();
+        let priv_file = priv_dir.join("ocr-diag-review-701-r1-1700000000001.json");
+        let priv_marker = "PRIVATE_OCR_DIAG_BODY_SHOULD_NEVER_LEAK_701";
+        std::fs::write(&priv_file, format!("{{\"secret\":\"{priv_marker}\"}}\n")).unwrap();
+
+        let leg_dir = ws.data_dir.join("2026/12/01");
+        std::fs::create_dir_all(&leg_dir).unwrap();
+        let leg_file = leg_dir.join("ocr-diag-review-702-r1-1700000000002.json");
+        let leg_marker = "LEGACY_OCR_DIAG_BODY_SHOULD_NEVER_LEAK_702";
+        std::fs::write(&leg_file, format!("{{\"legacy\":\"{leg_marker}\"}}\n")).unwrap();
+
+        // Direct readers must refuse both private and legacy OCR diag files
+        assert!(read_report_head(&ws, "private/ocr-diag/2026/12/01/ocr-diag-review-701-r1-1700000000001.json", 1000).is_none());
+        assert!(read_report_head(&ws, "data/2026/12/01/ocr-diag-review-702-r1-1700000000002.json", 1000).is_none());
+        assert!(build_artifact_job(&ws, "data/2026/12/01/ocr-diag-review-702-r1-1700000000002.json").is_none());
+
+        // Seed historical DB rows (events, reviews, messages) carrying both private & legacy diag paths
+        let now = crate::models::now_iso();
+        conn.execute(
+            "INSERT INTO events (kind, actor, summary, details_json, created_at)
+             VALUES ('review.ocr_fallback', 'claude',
+                     'OCR review #701 fell back (diag: private/ocr-diag/2026/12/01/ocr-diag-review-701-r1-1700000000001.json)',
+                     '{\"diag_path\":\"private/ocr-diag/2026/12/01/ocr-diag-review-701-r1-1700000000001.json\"}', ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (kind, actor, summary, details_json, created_at)
+             VALUES ('review.ocr_fallback', 'codex',
+                     'Legacy event referencing data/2026/12/01/ocr-diag-review-702-r1-1700000000002.json directly',
+                     NULL, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, status, summary, report_path, ocr_error, created_at, updated_at)
+             VALUES ('code', 'agy', 'codex', 'pending',
+                     'Fallback summary mentioning private/ocr-diag/2026/12/01/ocr-diag-review-701-r1-1700000000001.json',
+                     ?1,
+                     'timeout (diag: private/ocr-diag/2026/12/01/ocr-diag-review-701-r1-1700000000001.json)',
+                     ?2, ?2)",
+            params![priv_file.to_str().unwrap(), now],
+        )
+        .unwrap();
+
+        let existing = BTreeMap::new();
+        let pending = collect_all_pending_jobs(&ws, &conn, &existing, true).unwrap();
+        assert!(
+            pending.iter().any(|j| j.entity_type == "digest"),
+            "expected digest summary job covering events"
+        );
+        assert!(
+            pending.iter().any(|j| j.entity_type == "pulse"),
+            "expected pulse summary job covering events"
+        );
+        assert!(
+            pending.iter().any(|j| j.entity_type == "review"),
+            "expected review summary job"
+        );
+        for job in &pending {
+            for forbidden in [
+                "private/ocr-diag",
+                "ocr-diag-review-",
+                "ocr-diag-review-701",
+                "ocr-diag-review-702",
+                priv_marker,
+                leg_marker,
+            ] {
+                assert!(
+                    !job.user_prompt.contains(forbidden),
+                    "job {}/{} leaked {forbidden:?} in LLM prompt: {}",
+                    job.entity_type,
+                    job.entity_id,
+                    job.user_prompt
+                );
+            }
+        }
     }
 }

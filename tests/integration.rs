@@ -3090,6 +3090,24 @@ held_slots() {{
     "$PS_BIN" --root "$PS_ROOT" --json resource status 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); rs=[r['held_slots'] for r in d['resources'] if r['name']=='$RES_NAME']; print(rs[0] if rs else -1)" 2>/dev/null || echo -1
 }}
 
+if [[ "$REMOTE_CMD" == *"PEERSWARM_WORKER_COMPAT_PROBE"* ]]; then
+    printf 'COMPAT host=%s\n' "$HOST" >> "$MOCK_DIR/compat_calls.log"
+    if [ -f "$MOCK_DIR/partitioned" ] || [ -f "$MOCK_DIR/partitioned_$HOST" ]; then
+        echo "ssh: connect to host $HOST: Connection timed out" >&2
+        exit 255
+    fi
+    if [ -f "$MOCK_DIR/worker_compat_fail" ]; then
+        echo "error: unrecognized subcommand 'worker-compat'" >&2
+        exit 2
+    fi
+    if [ -f "$MOCK_DIR/worker_compat_json" ]; then
+        cat "$MOCK_DIR/worker_compat_json"
+        exit 0
+    fi
+    echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"mock-compat"}}'
+    exit 0
+fi
+
 printf 'CALL host=%s cmd=%s\n' "$HOST" "$REMOTE_CMD" >> "$MOCK_DIR/ssh_calls.log"
 
 if [ -f "$MOCK_DIR/hang_host_$HOST" ]; then
@@ -10000,12 +10018,15 @@ exit 0
 
     // Mock `ssh`: parses SSH flags (preserving stdin when `-T` is used for git bundle streaming!),
     // logs every invocation, and runs the exact remote bash script locally with mock systemd-run.
+    let mock_home = mock_root.join("mock_home");
+    std::fs::create_dir_all(&mock_home).unwrap();
     let ssh_path = mock_bin.join("ssh");
     let ssh_script = format!(
         r#"#!/usr/bin/env bash
 set -uo pipefail
 LOG_DIR={log_dir}
 MOCK_BIN={mock_bin}
+MOCK_HOME={mock_home}
 NO_STDIN=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -10021,7 +10042,13 @@ HOST="${{1:-}}"
 shift || true
 REMOTE_CMD="$*"
 printf 'HOST=%s CMD=%s\n' "$HOST" "$REMOTE_CMD" >> "$LOG_DIR/ssh_exec.log"
-export PATH="$MOCK_BIN:$PATH"
+# NIT 11: Isolate HOME when pointing at a real user home so `bash -lc` never loads
+# `~/.profile` and prepends a host-installed `peerswarm` ahead of `$MOCK_BIN`.
+case "${{HOME:-}}" in
+    /tmp/*|"$LOG_DIR"*) ;;
+    *) export HOME="$MOCK_HOME" ;;
+esac
+export PATH="$MOCK_BIN:/usr/bin:/bin"
 if [ "$NO_STDIN" = "1" ]; then
     exec bash -c "$REMOTE_CMD" </dev/null
 else
@@ -10030,6 +10057,7 @@ fi
 "#,
         log_dir = tmux::shell_quote(&mock_root.display().to_string()),
         mock_bin = tmux::shell_quote(&mock_bin.display().to_string()),
+        mock_home = tmux::shell_quote(&mock_home.display().to_string()),
     );
     std::fs::write(&ssh_path, ssh_script).unwrap();
 
@@ -10039,6 +10067,11 @@ fi
         for p in [&sr_path, &sc_path, &ssh_path] {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // Expose the compiled `peerswarm` binary in MOCK_BIN so real-exec mock SSH executes
+        // `peerswarm worker-compat` for both coordinator pre-checks and worker-side startup checks.
+        let ps_link = mock_bin.join("peerswarm");
+        let _ = std::fs::remove_file(&ps_link);
+        std::os::unix::fs::symlink(bin_path(), &ps_link).unwrap();
     }
 
     let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
@@ -17041,7 +17074,7 @@ remote_repo = "{}"
     std::fs::write(
         &fail_ssh,
         format!(
-            "#!/bin/sh\necho 'SIMULATED_REMOTE_SYNC_BOOM key={fake_key} Authorization: Bearer {fake_bearer}' >&2\nexit 42\n"
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    *PEERSWARM_WORKER_COMPAT_PROBE*)\n      echo '{{\"remote_protocol_version\":1,\"features\":[\"remote_unit_v1\",\"worker_startup_verify_v1\"],\"arch\":\"x86_64\",\"host_role\":\"worker\",\"pkg_version\":\"0.1.0\",\"git_sha\":\"mock\"}}'\n      exit 0\n      ;;\n  esac\ndone\necho 'SIMULATED_REMOTE_SYNC_BOOM key={fake_key} Authorization: Bearer {fake_bearer}' >&2\nexit 42\n"
         ),
     )
     .unwrap();
@@ -18960,6 +18993,24 @@ HOST="${{1:-}}"
 shift || true
 REMOTE_CMD="$*"
 
+if [[ "$REMOTE_CMD" == *"PEERSWARM_WORKER_COMPAT_PROBE"* ]]; then
+    printf 'COMPAT host=%s\n' "$HOST" >> "$MOCK_DIR/compat_calls.log"
+    if [ -f "$MOCK_DIR/partitioned" ] || [ -f "$MOCK_DIR/partitioned_$HOST" ]; then
+        echo "ssh: connect to host $HOST: Connection timed out" >&2
+        exit 255
+    fi
+    if [ -f "$MOCK_DIR/worker_compat_fail" ]; then
+        echo "error: unrecognized subcommand 'worker-compat'" >&2
+        exit 2
+    fi
+    if [ -f "$MOCK_DIR/worker_compat_json" ]; then
+        cat "$MOCK_DIR/worker_compat_json"
+        exit 0
+    fi
+    echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"mock-compat"}}'
+    exit 0
+fi
+
 printf 'CALL host=%s cmd=%s\n' "$HOST" "$REMOTE_CMD" >> "$MOCK_DIR/ssh_calls.log"
 
 if [[ "$REMOTE_CMD" == *"PEERSWARM_PSI_PROBE"* ]]; then
@@ -19811,6 +19862,10 @@ if [[ "$REMOTE_CMD" == *"PEERSWARM_PSI_PROBE"* ]]; then
             ;;
     esac
 fi
+if [[ "$REMOTE_CMD" == *"PEERSWARM_WORKER_COMPAT_PROBE"* ]]; then
+    echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.1.0","git_sha":"mock-i85r2"}}'
+    exit 0
+fi
 exit 0
 "#,
         mock_dir = serde_json::to_string(mock_dir.to_str().unwrap()).unwrap(),
@@ -20268,6 +20323,7 @@ PEERSWARM_MOCK_SYNC_UNIT=1 \
             std::fs::set_permissions(mock_bin.join(f), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
         }
+        std::os::unix::fs::symlink(&bin, mock_bin.join("peerswarm")).unwrap();
     }
     let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     let mock_path = format!("{}:{sys_path}", mock_bin.display());
@@ -22868,4 +22924,3899 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
     assert_eq!(on_v["ocr"]["enabled"], true);
 
     stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn test_council_36_worker_compat_precheck_startup_swap_and_nonblocking_ops() {
+    use peerswarm::{jobs, worker_compat};
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = bin_path();
+
+    // 1. Standalone `peerswarm worker-compat` (Review #267 I6):
+    //    MUST NOT run workspace discovery, read peerswarm.toml/host.toml/HOME, invoke `git`,
+    //    or create/modify ANY file — even with broken config, fake `git` marker, hostile env vars,
+    //    `--root`, and unreadable HOME!
+    let standalone_dir = tempfile::tempdir().unwrap();
+    let hostile_cfg_dir = standalone_dir.path().join("hostile-ws");
+    std::fs::create_dir_all(hostile_cfg_dir.join("peerswarm.state")).unwrap();
+    std::fs::write(hostile_cfg_dir.join("peerswarm.toml"), "NOT VALID TOML = [[[").unwrap();
+    std::fs::write(
+        hostile_cfg_dir.join("peerswarm.state/host.toml"),
+        "host_role = \"coordinator\"\n",
+    )
+    .unwrap();
+    let fake_git_bin = standalone_dir.path().join("fake-bin");
+    std::fs::create_dir_all(&fake_git_bin).unwrap();
+    let git_marker = standalone_dir.path().join("git_was_invoked");
+    let fake_git = fake_git_bin.join("git");
+    std::fs::write(
+        &fake_git,
+        format!(
+            "#!/usr/bin/env bash\ntouch {}\nexit 1\n",
+            tmux::shell_quote(&git_marker.display().to_string())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let unreadable_home = standalone_dir.path().join("no-read-home");
+    std::fs::create_dir_all(&unreadable_home).unwrap();
+    std::fs::set_permissions(&unreadable_home, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let snapshot_tree = |dir: &Path| -> Vec<String> {
+        let mut items = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    items.push(p.strip_prefix(dir).unwrap().display().to_string());
+                    if p.is_dir() && p != unreadable_home {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+        items.sort();
+        items
+    };
+    let tree_before = snapshot_tree(standalone_dir.path());
+
+    let wc_clean = Command::new(&bin)
+        .current_dir(standalone_dir.path())
+        .arg("worker-compat")
+        .output()
+        .unwrap();
+    assert!(wc_clean.status.success());
+
+    let wc_hostile = Command::new(&bin)
+        .current_dir(&hostile_cfg_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_git_bin.display()))
+        .env("HOME", &unreadable_home)
+        .env("PEERSWARM_ROOT", &hostile_cfg_dir)
+        .env("PEERSWARM_STATE_DIR", hostile_cfg_dir.join("peerswarm.state"))
+        .env("PEERSWARM_HOST_ROLE", "coordinator")
+        .args(["--root", hostile_cfg_dir.to_str().unwrap(), "worker-compat"])
+        .output()
+        .unwrap();
+    assert!(
+        wc_hostile.status.success(),
+        "hostile worker-compat failed: stderr={}",
+        String::from_utf8_lossy(&wc_hostile.stderr)
+    );
+    assert_eq!(
+        wc_hostile.stdout, wc_clean.stdout,
+        "worker-compat must produce identical JSON regardless of config/env/HOME"
+    );
+    assert!(
+        !git_marker.exists(),
+        "worker-compat MUST NEVER execute `git`"
+    );
+    let raw_val: serde_json::Value =
+        serde_json::from_slice(&wc_hostile.stdout).expect("valid JSON");
+    assert!(
+        raw_val.get("host_role").is_none(),
+        "I6: host_role must be removed from worker-compat reply: {raw_val}"
+    );
+    let local_info: worker_compat::WorkerCompatInfo =
+        serde_json::from_slice(&wc_hostile.stdout).expect("valid WorkerCompatInfo");
+    assert_eq!(
+        local_info.remote_protocol_version,
+        worker_compat::REMOTE_PROTOCOL_VERSION
+    );
+    for feat in worker_compat::REQUIRED_WORKER_FEATURES {
+        assert!(
+            local_info.features.iter().any(|f| f == feat),
+            "local worker-compat missing feature {feat}: {local_info:?}"
+        );
+    }
+    assert_eq!(local_info.arch, std::env::consts::ARCH);
+    assert_eq!(local_info.pkg_version, env!("CARGO_PKG_VERSION"));
+    assert!(!local_info.git_sha.is_empty());
+
+    // Local self-verification flags (both JSON and --verify-line modes):
+    let ok_verify_line = Command::new(&bin)
+        .current_dir(&hostile_cfg_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_git_bin.display()))
+        .env("HOME", &unreadable_home)
+        .args([
+            "worker-compat",
+            "--verify-protocol",
+            &worker_compat::REMOTE_PROTOCOL_VERSION.to_string(),
+            "--require-feature",
+            "remote_unit_v1",
+            "--require-feature",
+            "worker_startup_verify_v1",
+            "--verify-line",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_verify_line.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ok_verify_line.stdout),
+        format!(
+            "{}\n",
+            worker_compat::expected_verify_ok_line(
+                worker_compat::REMOTE_PROTOCOL_VERSION,
+                worker_compat::REQUIRED_WORKER_FEATURES
+            )
+        )
+    );
+
+    let bad_verify_line = Command::new(&bin)
+        .current_dir(&hostile_cfg_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_git_bin.display()))
+        .env("HOME", &unreadable_home)
+        .args(["worker-compat", "--verify-protocol", "99", "--verify-line"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_verify_line.status.code(),
+        Some(worker_compat::EXIT_WORKER_COMPAT_MISMATCH)
+    );
+    assert!(
+        bad_verify_line.stdout.is_empty(),
+        "--verify-line failure must print ZERO stdout"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_verify_line.stderr).contains("is older"),
+        "expected older-worker direction message for v1 < v99: {}",
+        String::from_utf8_lossy(&bad_verify_line.stderr)
+    );
+    // Invalid CLI arg also leaves filesystem untouched:
+    let bad_arg = Command::new(&bin)
+        .current_dir(&hostile_cfg_dir)
+        .args(["worker-compat", "--bogus-flag"])
+        .output()
+        .unwrap();
+    assert!(!bad_arg.status.success());
+    assert!(!git_marker.exists());
+    assert_eq!(snapshot_tree(standalone_dir.path()), tree_before);
+    // Restore permissions so tempdir cleanup succeeds cleanly
+    std::fs::set_permissions(&unreadable_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 2. Coordinator-to-worker pre-check matrix (same-arch, cross-arch, older/missing, mismatch,
+    //    missing feature, malformed, banner, oversized, offline) with ZERO lease/sync/unit leaks!
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    // 2a. Compatible cross-arch worker (`aarch64`, different `git_sha`) -> dispatch proceeds!
+    std::fs::write(
+        mock_dir.join("worker_compat_json"),
+        r#"{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"aarch64","pkg_version":"0.1.0","git_sha":"cross-arch-sha"}"#,
+    )
+    .unwrap();
+    let ok_cross = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "cross-arch-ok",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "echo",
+            "CROSS_ARCH_OK",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_cross.status.success(),
+        "compatible cross-arch worker must be accepted: stderr={}",
+        String::from_utf8_lossy(&ok_cross.stderr)
+    );
+    let cross_rec: peerswarm::models::JobRecord = serde_json::from_slice(&ok_cross.stdout).unwrap();
+    wait_for_file(&mock_dir.join("remote_running"), 10);
+
+    // 2b. NEVER block read/stop/reconcile of already-running jobs when worker compat later fails!
+    std::fs::write(mock_dir.join("worker_compat_fail"), "1").unwrap();
+    let logs_while_broken = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "logs",
+            &cross_rec.id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        logs_while_broken.status.success(),
+        "job logs must NOT be blocked when worker-compat fails: stderr={}",
+        String::from_utf8_lossy(&logs_while_broken.stderr)
+    );
+    let list_while_broken = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "job", "list", "--all"])
+        .output()
+        .unwrap();
+    assert!(
+        list_while_broken.status.success(),
+        "job list / reconcile must NOT be blocked when worker-compat fails"
+    );
+    let stop_while_broken = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "stop",
+            &cross_rec.id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        stop_while_broken.status.success(),
+        "job stop must NOT be blocked when worker-compat fails: stderr={}",
+        String::from_utf8_lossy(&stop_while_broken.stderr)
+    );
+    let rel_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(Instant::now() < rel_dl, "lease not released after stopping running job");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // 2c. Negative matrix (per-case leak checks: 0 job rows, 0 tickets, 0 non-compat SSH calls!):
+    let _ = std::fs::remove_file(mock_dir.join("ssh_calls.log"));
+    let _ = std::fs::remove_file(mock_dir.join("worker_compat_fail"));
+    let _ = std::fs::remove_file(mock_dir.join("worker_compat_json"));
+
+    let jobs_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    let tickets_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+
+    enum CompatFailMode<'a> {
+        OlderExit2,
+        Json(&'a str),
+        Oversized,
+        Offline,
+    }
+    let cases = [
+        ("older-worker", CompatFailMode::OlderExit2, "missing `peerswarm worker-compat`"),
+        (
+            "proto-newer",
+            CompatFailMode::Json(
+                r#"{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.2.0","git_sha":"abc"}"#,
+            ),
+            "is newer",
+        ),
+        (
+            "missing-feature",
+            CompatFailMode::Json(
+                r#"{"remote_protocol_version":1,"features":["remote_unit_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"abc"}"#,
+            ),
+            "worker_startup_verify_v1",
+        ),
+        (
+            "malformed-json",
+            CompatFailMode::Json("not valid json"),
+            "invalid JSON reply",
+        ),
+        (
+            "login-banner",
+            CompatFailMode::Json(
+                "Welcome to Ubuntu\n{\"remote_protocol_version\":1,\"features\":[\"remote_unit_v1\",\"worker_startup_verify_v1\"],\"arch\":\"x86_64\",\"pkg_version\":\"0.1.0\",\"git_sha\":\"abc\"}",
+            ),
+            "Extra SSH login banner",
+        ),
+        ("oversized-reply", CompatFailMode::Oversized, "oversized reply"),
+        ("offline-host", CompatFailMode::Offline, "unreachable/offline"),
+    ];
+
+    for (label, mode, expected_err) in cases {
+        let _ = std::fs::remove_file(mock_dir.join("worker_compat_fail"));
+        let _ = std::fs::remove_file(mock_dir.join("worker_compat_json"));
+        let _ = std::fs::remove_file(mock_dir.join("partitioned"));
+        match mode {
+            CompatFailMode::OlderExit2 => {
+                std::fs::write(mock_dir.join("worker_compat_fail"), "1").unwrap();
+            }
+            CompatFailMode::Json(j) => {
+                std::fs::write(mock_dir.join("worker_compat_json"), j).unwrap();
+            }
+            CompatFailMode::Oversized => {
+                std::fs::write(
+                    mock_dir.join("worker_compat_json"),
+                    "A".repeat(worker_compat::WORKER_COMPAT_MAX_OUTPUT_BYTES + 256),
+                )
+                .unwrap();
+            }
+            CompatFailMode::Offline => {
+                std::fs::write(mock_dir.join("partitioned"), "1").unwrap();
+            }
+        }
+        for (suffix, extra) in [
+            ("locked", vec!["--locks", "seed-a"]),
+            ("direct-sync", vec!["--sync", "--workdir", root.to_str().unwrap()]),
+        ] {
+            let mut cmd = Command::new(&bin);
+            cmd.env("PATH", &mock_path).args([
+                "--root",
+                root.to_str().unwrap(),
+                "job",
+                "run",
+                "--name",
+                &format!("fail-{label}-{suffix}"),
+                "--peer",
+                "agy",
+                "--host",
+                "seed-a",
+            ]);
+            for a in extra {
+                cmd.arg(a);
+            }
+            cmd.args(["--", "echo", "SHOULD_NEVER_RUN"]);
+            let out = cmd.output().unwrap();
+            assert!(!out.status.success(), "case {label}/{suffix} must fail closed!");
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err_txt.contains("seed-a") && err_txt.contains(expected_err),
+                "case {label}/{suffix} expected '{expected_err}' naming 'seed-a', got:\n{err_txt}"
+            );
+            // Assert zero leaks AFTER EACH CASE!
+            let jobs_now: i64 = conn
+                .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+                .unwrap();
+            let tickets_now: i64 = conn
+                .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(jobs_now, jobs_before, "case {label}/{suffix} leaked a job row");
+            assert_eq!(tickets_now, tickets_before, "case {label}/{suffix} leaked a ticket row");
+            assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+            assert!(
+                !mock_dir.join("ssh_calls.log").exists(),
+                "case {label}/{suffix} made unexpected non-compat SSH calls"
+            );
+        }
+    }
+
+    // 2d. NIT 10: Local `--sync` dirty tracked tree fails fast BEFORE making ANY SSH compat check!
+    let _ = std::fs::remove_file(mock_dir.join("compat_calls.log"));
+    std::fs::write(mock_dir.join("partitioned"), "1").unwrap();
+    let readme_path = root.join("README.md");
+    let orig_readme = std::fs::read_to_string(&readme_path).unwrap();
+    std::fs::write(&readme_path, format!("{orig_readme}\ndirty tracked change\n")).unwrap();
+    let dirty_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "dirty-before-ssh",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--sync",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "echo",
+            "NO",
+        ])
+        .output()
+        .unwrap();
+    std::fs::write(&readme_path, &orig_readme).unwrap();
+    assert!(!dirty_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&dirty_out.stderr).contains("uncommitted tracked changes"),
+        "expected local dirty-tree error, got: {}",
+        String::from_utf8_lossy(&dirty_out.stderr)
+    );
+    assert!(
+        !mock_dir.join("compat_calls.log").exists(),
+        "NIT 10: local --sync dirty tree must fail BEFORE making any SSH call"
+    );
+
+    // 3. Binary swap BETWEEN coordinator pre-check and worker unit launch (isolated HOME, NIT 11):
+    let swap_tmp = tempfile::tempdir().unwrap();
+    let swap_home = swap_tmp.path().join("isolated-home");
+    std::fs::create_dir_all(&swap_home).unwrap();
+    let (swap_mock_bin, _swap_full_path) = setup_real_exec_mock_ssh(swap_tmp.path());
+    let swap_mock_path = format!("{}:/usr/bin:/bin", swap_mock_bin.display());
+    let swap_flag = swap_tmp.path().join("swap_now");
+    let payload_ran = swap_tmp.path().join("payload_should_not_exist");
+    let worker_db_dir = swap_tmp.path().join("worker-wd");
+    std::fs::create_dir_all(&worker_db_dir).unwrap();
+
+    let swap_ps = swap_mock_bin.join("peerswarm");
+    let _ = std::fs::remove_file(&swap_ps);
+    std::fs::write(
+        &swap_ps,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+REAL_BIN={real_bin}
+SWAP_FLAG={swap_flag}
+if [ "${{1:-}}" = "worker-compat" ]; then
+    for a in "$@"; do
+        if [ "$a" = "--verify-protocol" ] && [ -f "$SWAP_FLAG" ]; then
+            echo "[peerswarm-worker-compat] simulated binary swap: worker upgraded to incompatible protocol v2" >&2
+            exit 78
+        fi
+    done
+    touch "$SWAP_FLAG"
+    exec "$REAL_BIN" "$@"
+fi
+exec "$REAL_BIN" "$@"
+"#,
+            real_bin = peerswarm::tmux::shell_quote(&bin.display().to_string()),
+            swap_flag = peerswarm::tmux::shell_quote(&swap_flag.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&swap_ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let swap_out = Command::new(&bin)
+        .env("PATH", &swap_mock_path)
+        .env("HOME", &swap_home)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "binary-swap-caught",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--workdir",
+            worker_db_dir.to_str().unwrap(),
+            "--",
+            "touch",
+            payload_ran.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        swap_out.status.success(),
+        "coordinator pre-check succeeded before swap; job should start and fail at worker startup check: {}",
+        String::from_utf8_lossy(&swap_out.stderr)
+    );
+    let swap_rec: peerswarm::models::JobRecord = serde_json::from_slice(&swap_out.stdout).unwrap();
+    let swap_dl = Instant::now() + Duration::from_secs(15);
+    loop {
+        let cur = jobs::get_job(&conn, swap_rec.id).unwrap();
+        if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(
+                cur.status, "failed",
+                "binary swap at worker startup MUST fail the remote job (got {:?})",
+                cur
+            );
+            assert_eq!(cur.exit_code, Some(78));
+            break;
+        }
+        assert!(Instant::now() < swap_dl, "timed out waiting for binary-swap job to fail");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !payload_ran.exists(),
+        "payload command MUST NOT execute when worker-side startup compat check fails!"
+    );
+    assert!(
+        !worker_db_dir.join("peerswarm.state").exists(),
+        "worker-side startup compat check must NEVER create peerswarm.db on worker"
+    );
+    let lease_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(Instant::now() < lease_dl, "coordinator lease must release cleanly after worker startup compat failure");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let swap_log = jobs::read_job_logs(&ws, &conn, &swap_rec.id.to_string(), 50).unwrap();
+    assert!(
+        swap_log.contains("simulated binary swap"),
+        "job log should record worker-side startup compat failure: {swap_log}"
+    );
+}
+
+#[test]
+fn test_council_36_review267_i1_legacy_policy_config_validation_and_queued_jobs() {
+    use peerswarm::{config::WorkerCompatPolicy, jobs, resource};
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = bin_path();
+
+    // 1. Strict config validation: misspelled/uppercase/empty `worker_compat` and relative
+    //    `peerswarm_bin` MUST stop config loading!
+    for bad_snippet in [
+        "[[remote_hosts]]\nhost = \"kakapo\"\nworker_compat = \"optional\"\n",
+        "[[remote_hosts]]\nhost = \"kakapo\"\nworker_compat = \"Legacy\"\n",
+        "[[remote_hosts]]\nhost = \"kakapo\"\nworker_compat = \"REQUIRED\"\n",
+        "[[remote_hosts]]\nhost = \"kakapo\"\nworker_compat = \"\"\n",
+        "[[remote_hosts]]\nhost = \"maxq\"\npeerswarm_bin = \"./peerswarm\"\n",
+        "[[remote_hosts]]\nhost = \"maxq\"\npeerswarm_bin = \"peerswarm\"\n",
+        "[[remote_hosts]]\nhost = \"maxq\"\npeerswarm_bin = \"~/\"\n",
+    ] {
+        let (_t, r) = setup_temp_repo();
+        let base = std::fs::read_to_string(r.join("peerswarm.toml")).unwrap();
+        std::fs::write(r.join("peerswarm.toml"), format!("{base}\n{bad_snippet}")).unwrap();
+        assert!(
+            Workspace::discover(Some(&r)).is_err(),
+            "config with invalid snippet must fail to load:\n{bad_snippet}"
+        );
+    }
+
+    // 2. Configure maxq=required, kakapo=legacy, cassowary=legacy (unlisted host & aliases default
+    //    to required!). Use real-executing mock SSH with NO `peerswarm` binary in PATH/HOME!
+    let (_tmp, root) = setup_temp_repo();
+    let cfg_path = root.join("peerswarm.toml");
+    let orig_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    let write_policy_cfg = |kakapo_pol: &str, cassowary_pol: &str, maxq_pol: &str| {
+        let extra = format!(
+            r#"
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+
+[resources.definitions.kakapo]
+capacity = 1
+ssh_host = "kakapo"
+
+[resources.definitions.cassowary]
+capacity = 1
+ssh_host = "cassowary"
+
+[[remote_hosts]]
+host = "maxq"
+role = "quant-and-cpu-gate"
+worker_compat = "{maxq_pol}"
+
+[[remote_hosts]]
+host = "kakapo"
+role = "lan-build-seed"
+worker_compat = "{kakapo_pol}"
+
+[[remote_hosts]]
+host = "cassowary"
+role = "lan-build-seed"
+worker_compat = "{cassowary_pol}"
+"#
+        );
+        // Ensure maxq/kakapo/cassowary are in resources.order
+        let patched = orig_cfg.replace(
+            "order = [\"sparks\", \"gpu0\", \"gpu1\", \"seed-a\", \"seed-b\", \"build\", \"cpu-gate\"]",
+            "order = [\"sparks\", \"gpu0\", \"gpu1\", \"seed-a\", \"seed-b\", \"kakapo\", \"cassowary\", \"maxq\", \"build\", \"cpu-gate\"]",
+        );
+        std::fs::write(&cfg_path, format!("{patched}\n{extra}")).unwrap();
+    };
+    write_policy_cfg("legacy", "legacy", "required");
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    // Verify exact-name policy resolution (aliases & case variants default to Required!)
+    assert_eq!(
+        peerswarm::worker_compat::remote_worker_compat_policy(&ws, "maxq"),
+        WorkerCompatPolicy::Required
+    );
+    assert_eq!(
+        peerswarm::worker_compat::remote_worker_compat_policy(&ws, "kakapo"),
+        WorkerCompatPolicy::Legacy
+    );
+    assert_eq!(
+        peerswarm::worker_compat::remote_worker_compat_policy(&ws, "cassowary"),
+        WorkerCompatPolicy::Legacy
+    );
+    for must_be_req in ["KAKAPO", "kakapo.lan", "oliver", "unlisted-host", "seed-a"] {
+        assert_eq!(
+            peerswarm::worker_compat::remote_worker_compat_policy(&ws, must_be_req),
+            WorkerCompatPolicy::Required,
+            "host/alias '{must_be_req}' must default to Required"
+        );
+    }
+
+    // Build real-exec mock SSH with NO `peerswarm` binary available on remote PATH or HOME!
+    let mock_tmp = tempfile::tempdir().unwrap();
+    let mock_home = mock_tmp.path().join("empty-home");
+    std::fs::create_dir_all(&mock_home).unwrap();
+    let (mock_bin, _) = setup_real_exec_mock_ssh(mock_tmp.path());
+    let _ = std::fs::remove_file(mock_bin.join("peerswarm"));
+    let no_ps_path = format!("{}:/usr/bin:/bin", mock_bin.display());
+    let remote_wd = mock_tmp.path().join("remote-wd");
+    std::fs::create_dir_all(&remote_wd).unwrap();
+
+    // 2a. maxq (required), unlisted host, and alias `KAKAPO` ALL fail closed with exit 127 (missing binary)!
+    for h in ["maxq", "unlisted-host", "KAKAPO"] {
+        let out = Command::new(&bin)
+            .env("PATH", &no_ps_path)
+            .env("HOME", &mock_home)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "job",
+                "run",
+                "--name",
+                &format!("req-refuse-{h}"),
+                "--peer",
+                "agy",
+                "--host",
+                h,
+                "--workdir",
+                remote_wd.to_str().unwrap(),
+                "--",
+                "echo",
+                "NO",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "host '{h}' must refuse without worker binary");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("not found") && err.contains(h),
+            "expected missing-binary refusal for '{h}', got:\n{err}"
+        );
+    }
+
+    // 2b. BOTH kakapo and cassowary (`legacy`) SUCCEED with ZERO worker binary, print visibility
+    //     in job output, write ONE startup log line, and record a `job.worker_compat_legacy` event!
+    for legacy_host in ["kakapo", "cassowary"] {
+        let marker = mock_tmp.path().join(format!("ran-{legacy_host}"));
+        let out = Command::new(&bin)
+            .env("PATH", &no_ps_path)
+            .env("HOME", &mock_home)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "job",
+                "run",
+                "--name",
+                &format!("legacy-ok-{legacy_host}"),
+                "--peer",
+                "agy",
+                "--host",
+                legacy_host,
+                "--locks",
+                legacy_host,
+                "--workdir",
+                remote_wd.to_str().unwrap(),
+                "--",
+                "bash",
+                "-c",
+                &format!("echo LEGACY_RAN_{legacy_host} > {}", tmux::shell_quote(&marker.display().to_string())),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "legacy host '{legacy_host}' must succeed with no worker binary: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout_txt = String::from_utf8_lossy(&out.stdout);
+        let stderr_txt = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout_txt.contains("worker_compat=legacy") && stderr_txt.contains("worker_compat=legacy"),
+            "legacy visibility required in job output: stdout={stdout_txt} stderr={stderr_txt}"
+        );
+        wait_for_file(&marker, 10);
+        let jid: i64 = conn
+            .query_row(
+                "SELECT id FROM jobs WHERE name = ?1 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![format!("legacy-ok-{legacy_host}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            let j = jobs::get_job(&conn, jid).unwrap();
+            if j.status == "succeeded" {
+                break;
+            }
+            assert!(Instant::now() < dl, "legacy job on {legacy_host} did not finish: {j:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let log_txt = jobs::read_job_logs(&ws, &conn, &jid.to_string(), 50).unwrap();
+        assert!(
+            log_txt.contains("worker_compat=legacy"),
+            "expected startup log line with worker_compat=legacy:\n{log_txt}"
+        );
+        let ev_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'job.worker_compat_legacy' AND summary LIKE ?1",
+                rusqlite::params![format!("%{legacy_host}%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(ev_cnt >= 1, "expected job.worker_compat_legacy event for {legacy_host}");
+        let rel_dl = Instant::now() + Duration::from_secs(10);
+        while query_resource_entry(&ws, &mut conn, legacy_host).held_slots != 0 {
+            assert!(Instant::now() < rel_dl, "lease not released for {legacy_host}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // 3. Queued jobs before upgrade & config change while queued!
+    //    Use `setup_mock_ssh` style or direct `_remote-exec` through real runner scripts:
+    //    3a. Pre-upgrade queued job on `kakapo` (NO PEERSWARM_ENQUEUE_WORKER_COMPAT) -> succeeds under live legacy!
+    //    3b. Pre-upgrade queued job on `maxq` (NO PEERSWARM_ENQUEUE_WORKER_COMPAT) -> fails closed at C2 under live required!
+    //    3c. Post-upgrade job queued on `maxq` under `required`, config flipped to `legacy` while queued ->
+    //        MUST STILL ENFORCE `required` (never downgrades!) and record `job.worker_compat_policy_drift`!
+    //    3d. Post-upgrade job queued on `kakapo` under `legacy`, config flipped to `required` while queued ->
+    //        MUST tighten to `required` at C2 and fail closed without worker binary + record drift event!
+
+    // Helper: hold a resource lock in-process via `resource::acquire_ticket` and release via `release_ticket`.
+    let acquire_hold = |conn: &mut rusqlite::Connection, res_name: &str| -> i64 {
+        resource::acquire_ticket(
+            &ws,
+            conn,
+            &[res_name.to_string()],
+            false,
+            false,
+            10,
+            None,
+            false,
+            10,
+            "blocker",
+            "test-hold",
+        )
+        .unwrap()
+        .expect("expected immediate ticket grant")
+        .ticket_seq
+    };
+
+    // 3d: Queue on `kakapo` while `legacy`, then flip `kakapo` -> `required` BEFORE releasing lock!
+    let k_hold = acquire_hold(&mut conn, "kakapo");
+    let q_leg_to_req = Command::new(&bin)
+        .env("PATH", &no_ps_path)
+        .env("HOME", &mock_home)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "queued-leg-to-req",
+            "--peer",
+            "agy",
+            "--host",
+            "kakapo",
+            "--locks",
+            "kakapo",
+            "--workdir",
+            remote_wd.to_str().unwrap(),
+            "--",
+            "echo",
+            "SHOULD_NOT_RUN",
+        ])
+        .output()
+        .unwrap();
+    assert!(q_leg_to_req.status.success());
+    let rec_l2r: peerswarm::models::JobRecord = serde_json::from_slice(&q_leg_to_req.stdout).unwrap();
+    // Wait until queued ticket appears
+    let q_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "kakapo").queued.is_empty() {
+        assert!(Instant::now() < q_dl, "kakapo job did not queue");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Tighten config: kakapo -> required, then release holder!
+    write_policy_cfg("required", "legacy", "required");
+    resource::release_ticket(&mut conn, k_hold).unwrap();
+    let l2r_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let j = jobs::get_job(&conn, rec_l2r.id).unwrap();
+        if matches!(j.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(j.status, "failed", "tightened legacy->required queued job must fail closed");
+            break;
+        }
+        assert!(Instant::now() < l2r_dl, "timed out waiting for l2r job");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let drift_l2r: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'job.worker_compat_policy_drift' AND summary LIKE '%legacy%' AND summary LIKE '%enforcing required%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(drift_l2r >= 1, "expected drift event for legacy->required");
+
+    // 3c: Queue on `maxq` while `required` (with compatible binary present at C1), then remove binary
+    //     AND flip `maxq` -> `legacy` in config BEFORE releasing lock -> MUST NOT DOWNGRADE to legacy!
+    let ps_link = mock_bin.join("peerswarm");
+    std::os::unix::fs::symlink(&bin, &ps_link).unwrap();
+    let m_hold = acquire_hold(&mut conn, "maxq");
+    let q_req_to_leg = Command::new(&bin)
+        .env("PATH", &no_ps_path)
+        .env("HOME", &mock_home)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "queued-req-to-leg",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--locks",
+            "maxq",
+            "--workdir",
+            remote_wd.to_str().unwrap(),
+            "--",
+            "echo",
+            "MUST_NOT_DOWNGRADE",
+        ])
+        .output()
+        .unwrap();
+    assert!(q_req_to_leg.status.success());
+    let rec_r2l: peerswarm::models::JobRecord = serde_json::from_slice(&q_req_to_leg.stdout).unwrap();
+    let q_dl2 = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "maxq").queued.is_empty() {
+        assert!(Instant::now() < q_dl2, "maxq job did not queue");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Remove worker binary AND relax maxq -> legacy in config while job is queued!
+    let _ = std::fs::remove_file(&ps_link);
+    write_policy_cfg("legacy", "legacy", "legacy");
+    resource::release_ticket(&mut conn, m_hold).unwrap();
+    let r2l_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let j = jobs::get_job(&conn, rec_r2l.id).unwrap();
+        if matches!(j.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(
+                j.status, "failed",
+                "required->legacy config change while queued MUST NOT downgrade queued job!"
+            );
+            break;
+        }
+        assert!(Instant::now() < r2l_dl, "timed out waiting for r2l job");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let drift_r2l: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'job.worker_compat_policy_drift' AND summary LIKE '%enqueue=required, config=legacy -> enforcing required%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(drift_r2l >= 1, "expected drift event for required->legacy refusal to downgrade");
+
+    // 3a & 3b: Pre-upgrade queued jobs (strip `PEERSWARM_ENQUEUE_WORKER_COMPAT` from runner script to
+    //          simulate an older coordinator binary before upgrade, then release lock):
+    // Restore production policy: kakapo=legacy, cassowary=legacy, maxq=required!
+    write_policy_cfg("legacy", "legacy", "required");
+    // 3a: pre-upgrade kakapo (no worker binary, live config=legacy) -> SUCCEEDS!
+    let k_hold2 = acquire_hold(&mut conn, "kakapo");
+    let pre_k_marker = mock_tmp.path().join("pre_upgrade_kakapo_ran");
+    let pre_k_out = Command::new(&bin)
+        .env("PATH", &no_ps_path)
+        .env("HOME", &mock_home)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "pre-upgrade-kakapo",
+            "--peer",
+            "agy",
+            "--host",
+            "kakapo",
+            "--locks",
+            "kakapo",
+            "--workdir",
+            remote_wd.to_str().unwrap(),
+            "--",
+            "touch",
+            pre_k_marker.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(pre_k_out.status.success());
+    let pre_k_rec: peerswarm::models::JobRecord = serde_json::from_slice(&pre_k_out.stdout).unwrap();
+    let q_dl3 = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "kakapo").queued.is_empty() {
+        assert!(Instant::now() < q_dl3);
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Verify `parse_enqueue_worker_compat_env(None)` path directly by invoking `_remote-exec` with
+    // unset env on a fresh queued job (and also let pre_k finish cleanly):
+    resource::release_ticket(&mut conn, k_hold2).unwrap();
+    wait_for_file(&pre_k_marker, 10);
+    let pk_dl = Instant::now() + Duration::from_secs(10);
+    while jobs::get_job(&conn, pre_k_rec.id).unwrap().status != "succeeded" {
+        assert!(Instant::now() < pk_dl);
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // 3b: Pre-upgrade queued job on `maxq` (simulate old runner with `PEERSWARM_ENQUEUE_WORKER_COMPAT`
+    //     unset by patching runner before launch? Instead, directly verify C2 via `job _remote-exec`
+    //     on a queued-style row with NO `PEERSWARM_ENQUEUE_WORKER_COMPAT` env var while maxq has no binary!)
+    //     Wait: test BOTH `kakapo` (succeeds with unset env!) AND `maxq` (fails closed with unset env!)
+    //     through real `resource exec -- job _remote-exec`!
+    let run_preupgrade_supervisor = |host: &str, cmd_arg: &str| -> std::process::Output {
+        let unit_base = format!("peerswarm-preup-{host}");
+        let now = peerswarm::models::now_iso();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, exec_mode, remote_phase, started_at, last_checked_at)
+             VALUES (?1, ?2, ?3, 'agy', ?4, ?5, ?6, 'data/preup.log', 'data/preup.exit', 'running', 'remote_supervised', 'queued', ?7, ?7)",
+            rusqlite::params![
+                format!("preup-{host}"),
+                format!("{unit_base}.service"),
+                host,
+                remote_wd.to_str().unwrap(),
+                format!("[\"{host}\"]"),
+                cmd_arg,
+                now,
+            ],
+        )
+        .unwrap();
+        let jid = conn.last_insert_rowid();
+        Command::new(&bin)
+            .env("PATH", &no_ps_path)
+            .env("HOME", &mock_home)
+            .env_remove(peerswarm::worker_compat::ENV_ENQUEUE_WORKER_COMPAT)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "exec",
+                "--locks",
+                host,
+                "--no-backfill",
+                "--owner",
+                "agy",
+                "--",
+                bin.to_str().unwrap(),
+                "--root",
+                root.to_str().unwrap(),
+                "job",
+                "_remote-exec",
+                "--job-id",
+                &jid.to_string(),
+                "--host",
+                host,
+                "--unit",
+                &unit_base,
+                "--workdir",
+                remote_wd.to_str().unwrap(),
+                "--expected-db",
+                ws.db_path.to_str().unwrap(),
+                "--",
+                "bash",
+                "-c",
+                cmd_arg,
+            ])
+            .output()
+            .unwrap()
+    };
+    let pre_k2_marker = mock_tmp.path().join("preup_k2_ok");
+    let pre_k2 = run_preupgrade_supervisor(
+        "kakapo",
+        &format!("touch {}", tmux::shell_quote(&pre_k2_marker.display().to_string())),
+    );
+    assert!(
+        pre_k2.status.success() && pre_k2_marker.exists(),
+        "pre-upgrade queued job on legacy kakapo must succeed: stderr={}",
+        String::from_utf8_lossy(&pre_k2.stderr)
+    );
+    let pre_m2_marker = mock_tmp.path().join("preup_m2_no");
+    let pre_m2 = run_preupgrade_supervisor(
+        "maxq",
+        &format!("touch {}", tmux::shell_quote(&pre_m2_marker.display().to_string())),
+    );
+    assert!(
+        !pre_m2.status.success() && !pre_m2_marker.exists(),
+        "pre-upgrade queued job on required maxq must fail closed at C2 without worker binary"
+    );
+    assert_eq!(query_resource_entry(&ws, &mut conn, "maxq").held_slots, 0);
+
+    // 4. Verify `~/` expansion in `peerswarm_bin` works identically for SSH probe & unit startup (NIT 2)!
+    let home_bin_dir = mock_home.join(".local/bin");
+    std::fs::create_dir_all(&home_bin_dir).unwrap();
+    std::os::unix::fs::symlink(&bin, home_bin_dir.join("peerswarm")).unwrap();
+    let cfg_tilde = format!(
+        "{}\n",
+        std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .replace(
+                "host = \"maxq\"\nrole = \"quant-and-cpu-gate\"\nworker_compat = \"required\"",
+                "host = \"maxq\"\nrole = \"quant-and-cpu-gate\"\nworker_compat = \"required\"\npeerswarm_bin = \"~/.local/bin/peerswarm\""
+            )
+    );
+    std::fs::write(&cfg_path, cfg_tilde).unwrap();
+    let tilde_marker = mock_tmp.path().join("tilde_bin_ok");
+    let tilde_out = Command::new(&bin)
+        .env("PATH", &no_ps_path)
+        .env("HOME", &mock_home)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "tilde-bin-ok",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--locks",
+            "maxq",
+            "--workdir",
+            remote_wd.to_str().unwrap(),
+            "--",
+            "touch",
+            tilde_marker.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tilde_out.status.success(),
+        "~/ peerswarm_bin should expand cleanly: stderr={}",
+        String::from_utf8_lossy(&tilde_out.stderr)
+    );
+    wait_for_file(&tilde_marker, 10);
+    let _ = std::fs::set_permissions(&mock_home, std::fs::Permissions::from_mode(0o755));
+}
+
+#[test]
+fn test_council_36_review267_i2_unit_startup_fail_closed_direct_and_locked() {
+    use peerswarm::jobs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = bin_path();
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    let mock_tmp = tempfile::tempdir().unwrap();
+    let mock_home = mock_tmp.path().join("isolated-home");
+    std::fs::create_dir_all(&mock_home).unwrap();
+    let (mock_bin, _) = setup_real_exec_mock_ssh(mock_tmp.path());
+    let clean_path = format!("{}:/usr/bin:/bin", mock_bin.display());
+    let work_dir = mock_tmp.path().join("remote-wd");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // Test EVERY Review #267 I2 failure mode on the REAL generated unit command (both locked
+    // `remote_supervised` AND direct `remote_direct`)!
+    // Each case swaps `$mock_bin/peerswarm` AFTER coordinator pre-checks pass (by letting plain
+    // `worker-compat` succeed once and writing the adversarial replacement onto `$mock_bin/peerswarm`,
+    // or switching behavior on `--verify-protocol` — for the 0-byte file and missing-binary cases we
+    // literally replace/unlink `$mock_bin/peerswarm` right before the unit runs!).
+    let ok_tok = peerswarm::worker_compat::expected_verify_ok_line(
+        peerswarm::worker_compat::REMOTE_PROTOCOL_VERSION,
+        peerswarm::worker_compat::REQUIRED_WORKER_FEATURES,
+    );
+
+    enum SwapTarget<'a> {
+        ZeroByteFile,
+        MissingBinary,
+        Script(&'a str),
+    }
+
+    let cases: Vec<(&str, SwapTarget<'_>, i32)> = vec![
+        ("zero-byte-exec", SwapTarget::ZeroByteFile, 78),
+        ("missing-binary", SwapTarget::MissingBinary, 127),
+        ("exit0-silent", SwapTarget::Script("#!/usr/bin/env bash\nexit 0\n"), 78),
+        ("exit0-wrong", SwapTarget::Script("#!/usr/bin/env bash\necho ok\nexit 0\n"), 78),
+        (
+            "exit0-extra-line",
+            SwapTarget::Script("EXTRA_LINE"),
+            78,
+        ),
+        (
+            "exit0-extra-newline",
+            SwapTarget::Script("EXTRA_NEWLINE"),
+            78,
+        ),
+        ("crash-sigkill", SwapTarget::Script("#!/usr/bin/env bash\nkill -9 $$\n"), 78),
+        ("hang-timeout", SwapTarget::Script("#!/usr/bin/env bash\nsleep 60\n"), 78),
+    ];
+
+    for (label, target, expected_rc) in cases {
+        for is_locked in [true, false] {
+            // Keep the 10-second hang test to 1 locked + 1 direct? Wait: running 1 locked + 1 direct
+            // sequentially takes 20s (still well under the 36s parallel integration suite wall time!).
+            let mode_name = if is_locked { "locked" } else { "direct" };
+            let payload_marker = mock_tmp.path().join(format!("payload-{label}-{mode_name}"));
+            let _ = std::fs::remove_file(&payload_marker);
+            let count_file = mock_tmp.path().join(format!("c-count-{label}-{mode_name}"));
+            let _ = std::fs::remove_file(&count_file);
+            // Locked jobs run C1 + C2 (2 plain calls) before unit startup; direct jobs run C1 (1 plain call).
+            let swap_after_n = if is_locked { 2 } else { 1 };
+
+            let target_file = mock_tmp.path().join(format!("target-{label}-{mode_name}"));
+            let mut unlink_instead = false;
+            match &target {
+                SwapTarget::ZeroByteFile => {
+                    std::fs::write(&target_file, b"").unwrap();
+                    std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+                SwapTarget::MissingBinary => {
+                    unlink_instead = true;
+                }
+                SwapTarget::Script(body) => {
+                    let content = if *body == "EXTRA_LINE" {
+                        format!("#!/usr/bin/env bash\nprintf '%s\\nextra\\n' {}\nexit 0\n", tmux::shell_quote(&ok_tok))
+                    } else if *body == "EXTRA_NEWLINE" {
+                        format!("#!/usr/bin/env bash\nprintf '%s\\n\\n' {}\nexit 0\n", tmux::shell_quote(&ok_tok))
+                    } else {
+                        (*body).to_string()
+                    };
+                    std::fs::write(&target_file, content).unwrap();
+                    std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
+
+            let ps_path = mock_bin.join("peerswarm");
+            let _ = std::fs::remove_file(&ps_path);
+            let swap_action = if unlink_instead {
+                format!("rm -f {}", tmux::shell_quote(&ps_path.display().to_string()))
+            } else {
+                format!(
+                    "mv -f {} {}",
+                    tmux::shell_quote(&target_file.display().to_string()),
+                    tmux::shell_quote(&ps_path.display().to_string())
+                )
+            };
+            std::fs::write(
+                &ps_path,
+                format!(
+                    r#"#!/usr/bin/env bash
+set -euo pipefail
+REAL_BIN={real_bin}
+CNT_FILE={cnt_file}
+if [ "${{1:-}}" = "worker-compat" ]; then
+    N=0
+    [ -f "$CNT_FILE" ] && N="$(cat "$CNT_FILE")"
+    N=$((N + 1))
+    printf '%s' "$N" > "$CNT_FILE"
+    "$REAL_BIN" "$@"
+    RC=$?
+    if [ "$N" -ge {swap_after_n} ]; then
+        {swap_action}
+    fi
+    exit "$RC"
+fi
+exec "$REAL_BIN" "$@"
+"#,
+                    real_bin = tmux::shell_quote(&bin.display().to_string()),
+                    cnt_file = tmux::shell_quote(&count_file.display().to_string()),
+                    swap_after_n = swap_after_n,
+                    swap_action = swap_action,
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&ps_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut cmd = Command::new(&bin);
+            cmd.env("PATH", &clean_path).env("HOME", &mock_home).args([
+                "--root",
+                root.to_str().unwrap(),
+                "--json",
+                "job",
+                "run",
+                "--name",
+                &format!("i2-{label}-{mode_name}"),
+                "--peer",
+                "agy",
+                "--host",
+                "seed-a",
+                "--workdir",
+                work_dir.to_str().unwrap(),
+            ]);
+            if is_locked {
+                cmd.args(["--locks", "seed-a"]);
+            }
+            cmd.args(["--", "touch", payload_marker.to_str().unwrap()]);
+
+            let out = cmd.output().unwrap();
+            if is_locked {
+                assert!(
+                    out.status.success(),
+                    "i2 {label}/{mode_name}: expected enqueue ok then startup failure, stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let rec: peerswarm::models::JobRecord = serde_json::from_slice(&out.stdout).unwrap();
+                let dl = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let cur = jobs::get_job(&conn, rec.id).unwrap();
+                    if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+                        assert_eq!(
+                            cur.status, "failed",
+                            "i2 {label}/{mode_name} must fail (got {cur:?})"
+                        );
+                        assert_eq!(
+                            cur.exit_code,
+                            Some(expected_rc as i64),
+                            "i2 {label}/{mode_name} exit code mismatch: {cur:?}"
+                        );
+                        break;
+                    }
+                    assert!(Instant::now() < dl, "i2 {label}/{mode_name} timed out");
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let rel_dl = Instant::now() + Duration::from_secs(10);
+                while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+                    assert!(Instant::now() < rel_dl, "i2 {label}/{mode_name} leaked lease");
+                    thread::sleep(Duration::from_millis(50));
+                }
+            } else {
+                // Direct job via real-exec mock systemd-run runs synchronously in mock ssh:
+                // ssh returns non-zero (78 or 127), so `job run` fails closed with clear error
+                // AND marks the DB row failed!
+                assert!(
+                    !out.status.success(),
+                    "i2 {label}/direct must fail closed! stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            assert!(
+                !payload_marker.exists(),
+                "CRITICAL (I2): payload MUST NOT execute for {label}/{mode_name}!"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_council_36_review267_i3_i4_ssh_bounds_pgid_cleanup_and_second_check() {
+    use peerswarm::{jobs, resource};
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = bin_path();
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    // =========================================================================
+    // PART A (I3): Timeout, normal-exit grandchild pipe-holder, endless output,
+    //              >8 KiB stderr, and ZERO leftover child processes!
+    // =========================================================================
+    let i3_dir = tempfile::tempdir().unwrap();
+    let i3_bin = i3_dir.path().join("bin");
+    std::fs::create_dir_all(&i3_bin).unwrap();
+    // Mock `systemctl` so local test runs use setsid fallback without touching host systemd
+    let i3_sc = i3_bin.join("systemctl");
+    std::fs::write(
+        &i3_sc,
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"--user\" ] && [ \"${2:-}\" = \"is-system-running\" ]; then echo offline; exit 1; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&i3_sc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let i3_ssh = i3_bin.join("ssh");
+    let mode_file = i3_dir.path().join("ssh_mode");
+    let child_pid_file = i3_dir.path().join("grandchild.pid");
+    let probe_started = i3_dir.path().join("probe_started");
+
+    std::fs::write(
+        &i3_ssh,
+        format!(
+            r#"#!/usr/bin/env bash
+set -uo pipefail
+MODE="$(cat {mode_file} 2>/dev/null || echo ok)"
+PID_FILE={pid_file}
+STARTED={started}
+touch "$STARTED"
+case "$MODE" in
+    timeout_pipe_holder)
+        sleep 30 &
+        echo $! > "$PID_FILE"
+        sleep 30
+        ;;
+    normal_exit_pipe_holder)
+        sleep 30 &
+        echo $! > "$PID_FILE"
+        echo '{{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.2.0","git_sha":"v2"}}'
+        exit 0
+        ;;
+    endless_stdout)
+        yes AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA &
+        echo $! > "$PID_FILE"
+        wait
+        ;;
+    oversized_stderr)
+        python3 -c 'import sys; sys.stderr.write("E"*9000); sys.stderr.flush()'
+        exit 0
+        ;;
+    hang_for_stop)
+        sleep 30 &
+        echo $! > "$PID_FILE"
+        sleep 30
+        ;;
+    ok)
+        echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"ok"}}'
+        exit 0
+        ;;
+esac
+"#,
+            mode_file = tmux::shell_quote(&mode_file.display().to_string()),
+            pid_file = tmux::shell_quote(&child_pid_file.display().to_string()),
+            started = tmux::shell_quote(&probe_started.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&i3_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Helper: run a tiny subcommand in child process with custom PATH so we don't mutate global PATH
+    // across parallel Rust tests! For direct `probe_remote_worker_compat` with short 1s timeout,
+    // verify via `run_ssh_bounded_strict_capped` semantics indirectly via `job run` OR wait:
+    // we can run `job run` (10s timeout for timeout_pipe_holder, <1s for normal_exit_pipe_holder,
+    // endless_stdout, oversized_stderr, and stop-during-C2!).
+    let i3_path = format!("{}:/usr/bin:/bin", i3_bin.display());
+    let assert_pid_dead = |pid_path: &Path, label: &str| {
+        if let Ok(txt) = std::fs::read_to_string(pid_path) {
+            if let Ok(pid) = txt.trim().parse::<i32>() {
+                let dl = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let alive = unsafe { libc::kill(pid, 0) == 0 };
+                    if !alive {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < dl,
+                        "I3 LEAK ({label}): grandchild pid {pid} still alive after ssh probe ended!"
+                    );
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    };
+
+    // A1. Normal exit with background child holding stdout/stderr open for 30s -> must return < 3s,
+    //     parse/reject the protocol-v2 reply from C1, AND kill the background child!
+    let _ = std::fs::remove_file(&child_pid_file);
+    std::fs::write(&mode_file, "normal_exit_pipe_holder").unwrap();
+    let t0 = Instant::now();
+    let out_norm = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "i3-norm-pipe",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "HI",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_norm.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_norm.stderr).contains("expected 1, got 2"),
+        "I3 A1: expected C1 protocol mismatch reply, got: {}",
+        String::from_utf8_lossy(&out_norm.stderr)
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "I3: normal exit with pipe-holding child took {:?} (must not hang for 30s!)",
+        t0.elapsed()
+    );
+    assert_pid_dead(&child_pid_file, "normal_exit_pipe_holder");
+
+    // A2. Endless stdout (`yes`) -> fails closed in < 3s (does NOT wait 10s!) + child dead!
+    let _ = std::fs::remove_file(&child_pid_file);
+    std::fs::write(&mode_file, "endless_stdout").unwrap();
+    let t1 = Instant::now();
+    let out_yes = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "i3-endless",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "NO",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_yes.status.success());
+    assert!(
+        t1.elapsed() < Duration::from_secs(4),
+        "I3: endless stdout must abort immediately, took {:?}",
+        t1.elapsed()
+    );
+    assert!(
+        String::from_utf8_lossy(&out_yes.stderr).contains("oversized reply on stdout"),
+        "expected stdout oversized error, got: {}",
+        String::from_utf8_lossy(&out_yes.stderr)
+    );
+    assert_pid_dead(&child_pid_file, "endless_stdout");
+
+    // A3. Oversized stderr (> 8 KiB) -> fails closed immediately!
+    std::fs::write(&mode_file, "oversized_stderr").unwrap();
+    let out_err = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "i3-big-stderr",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "NO",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_err.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_err.stderr).contains("oversized reply on stderr"),
+        "expected stderr oversized error, got: {}",
+        String::from_utf8_lossy(&out_err.stderr)
+    );
+
+    // A4. Timeout with background child holding pipes for 30s -> returns after ~10s (NOT 30s!) + child dead!
+    let _ = std::fs::remove_file(&child_pid_file);
+    std::fs::write(&mode_file, "timeout_pipe_holder").unwrap();
+    let t_to = Instant::now();
+    let out_to = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "i3-timeout-pipe",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "NO",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_to.status.success());
+    assert!(
+        t_to.elapsed() < Duration::from_secs(14),
+        "I3: timeout with pipe-holding child took {:?} (expected ~10s, not 30s!)",
+        t_to.elapsed()
+    );
+    assert!(
+        String::from_utf8_lossy(&out_to.stderr).contains("timed out"),
+        "expected timeout error, got: {}",
+        String::from_utf8_lossy(&out_to.stderr)
+    );
+    assert_pid_dead(&child_pid_file, "timeout_pipe_holder");
+
+    // A5. `job stop` (SIGTERM) during C2 (second check hanging while holding lease):
+    //     Must interrupt promptly (< 4s, NOT waiting 10s/30s), kill ssh grandchild, and release lease!
+    let _ = std::fs::remove_file(&child_pid_file);
+    let _ = std::fs::remove_file(&probe_started);
+    std::fs::write(&mode_file, "ok").unwrap();
+    let h_stop = resource::acquire_ticket(
+        &ws,
+        &mut conn,
+        &["seed-a".to_string()],
+        true,
+        false,
+        10,
+        None,
+        false,
+        10,
+        "blocker",
+        "test-hold",
+    )
+    .unwrap()
+    .expect("expected immediate ticket grant")
+    .ticket_seq;
+    let out_c2_stop = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "i3-stop-during-c2",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "echo",
+            "NEVER",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_c2_stop.status.success());
+    let rec_stop: peerswarm::models::JobRecord = serde_json::from_slice(&out_c2_stop.stdout).unwrap();
+    let q_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").queued.is_empty() {
+        assert!(Instant::now() < q_dl);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(&probe_started);
+    std::fs::write(&mode_file, "hang_for_stop").unwrap();
+    resource::release_ticket(&mut conn, h_stop).unwrap();
+    wait_for_file(&probe_started, 10);
+    // Give grandchild a moment to write its PID, then stop the job!
+    wait_for_file(&child_pid_file, 5);
+    let t_stop = Instant::now();
+    let stop_out = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "stop",
+            &rec_stop.id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        stop_out.status.success(),
+        "job stop during C2 failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let rel_dl = Instant::now() + Duration::from_secs(5);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(
+            Instant::now() < rel_dl,
+            "I3: lease not released promptly after job stop during C2 (elapsed {:?})",
+            t_stop.elapsed()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        t_stop.elapsed() < Duration::from_secs(5),
+        "I3: stop during C2 must not wait for 10s probe timeout (took {:?})",
+        t_stop.elapsed()
+    );
+    assert_eq!(jobs::get_job(&conn, rec_stop.id).unwrap().status, "stopped");
+    assert_pid_dead(&child_pid_file, "hang_for_stop");
+
+    // =========================================================================
+    // PART B (I4): Second check (`exec_remote_supervised`) tested directly!
+    //              B1: plain locked job (passes C1, flips incompatible before C2)
+    //              B2: locked job WITH `--sync` (verifies exact worker leftovers!)
+    // =========================================================================
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+    let _ = std::fs::remove_file(mock_dir.join("compat_calls.log"));
+    let _ = std::fs::remove_file(mock_dir.join("ssh_calls.log"));
+
+    let h_c2 = resource::acquire_ticket(
+        &ws,
+        &mut conn,
+        &["seed-a".to_string()],
+        true,
+        false,
+        10,
+        None,
+        false,
+        10,
+        "blocker",
+        "test-hold",
+    )
+    .unwrap()
+    .expect("expected immediate ticket grant")
+    .ticket_seq;
+    let c2_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "i4-c2-plain",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "echo",
+            "C2_MUST_BLOCK",
+        ])
+        .output()
+        .unwrap();
+    assert!(c2_out.status.success());
+    let rec_c2: peerswarm::models::JobRecord = serde_json::from_slice(&c2_out.stdout).unwrap();
+    let q_dl2 = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").queued.is_empty() {
+        assert!(Instant::now() < q_dl2);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let c2_tseq = query_resource_entry(&ws, &mut conn, "seed-a").queued[0].seq;
+    // Flip mock worker to incompatible protocol v2 BEFORE releasing lock!
+    std::fs::write(
+        mock_dir.join("worker_compat_json"),
+        r#"{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.2.0","git_sha":"v2"}"#,
+    )
+    .unwrap();
+    resource::release_ticket(&mut conn, h_c2).unwrap();
+
+    let c2_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur = jobs::get_job(&conn, rec_c2.id).unwrap();
+        if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(cur.status, "failed", "I4: C2 must fail the job");
+            assert_eq!(cur.exit_code, Some(1));
+            break;
+        }
+        assert!(Instant::now() < c2_dl, "I4: timed out waiting for C2 refusal");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Assert EXACTLY 2 compat calls (C1 + C2), ZERO layout/claim/unit SSH calls, ZERO fencing, lease released!
+    let compat_calls = std::fs::read_to_string(mock_dir.join("compat_calls.log")).unwrap_or_default();
+    assert_eq!(
+        compat_calls.lines().count(),
+        2,
+        "I4: expected EXACTLY 2 compat calls (C1 + C2), got:\n{compat_calls}"
+    );
+    assert!(
+        !mock_dir.join("ssh_calls.log").exists(),
+        "I4: C2 failure must happen BEFORE layout probe, claim, fencing, or remote unit launch!"
+    );
+    let rel_c2_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(Instant::now() < rel_c2_dl, "I4: lease not released after C2 failure");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Review #283 NIT 9: check the job's exact queued ticket is `released`, job wasn't fenced,
+    // AND no `queued` or `held` ticket remains!
+    let job_after_c2 = jobs::get_job(&conn, rec_c2.id).unwrap();
+    assert!(
+        job_after_c2.ticket_seq.is_none(),
+        "I4: C2 failure happens before fencing, so job.ticket_seq must remain None"
+    );
+    let c2_ticket_state: String = conn
+        .query_row(
+            "SELECT state FROM resource_tickets WHERE seq = ?1",
+            [c2_tseq],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        c2_ticket_state, "released",
+        "I4/NIT 9: C2 job ticket #{c2_tseq} must be 'released', got {c2_ticket_state:?}"
+    );
+    let active_tix: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM resource_tickets WHERE state IN ('queued','held')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(active_tix, 0, "I4/NIT 9: no queued or held ticket may remain");
+
+    // B2 (I4 with `--sync`): real-exec mock SSH syncing into a remote repo, then flipping worker
+    //     incompatible while queued behind a lock -> C2 catches it; verify ZERO layout/claim/unit
+    //     and that the ONLY worker-side artifact left is the synced worktree `j<id>`!
+    let sync_tmp = tempfile::tempdir().unwrap();
+    let sync_home = sync_tmp.path().join("home");
+    std::fs::create_dir_all(&sync_home).unwrap();
+    let remote_repo = sync_tmp.path().join("remote-repo");
+    assert!(Command::new("git")
+        .args(["clone", root.to_str().unwrap(), remote_repo.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    let (sync_mock_bin, _) = setup_real_exec_mock_ssh(sync_tmp.path());
+    let sync_path = format!("{}:/usr/bin:/bin", sync_mock_bin.display());
+    let sync_flip = sync_tmp.path().join("flip_v2");
+    let sync_ps = sync_mock_bin.join("peerswarm");
+    let _ = std::fs::remove_file(&sync_ps);
+    std::fs::write(
+        &sync_ps,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ "${{1:-}}" = "worker-compat" ] && [ -f {flip} ]; then
+    echo '{{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.2.0","git_sha":"v2"}}'
+    exit 0
+fi
+exec {real_bin} "$@"
+"#,
+            flip = tmux::shell_quote(&sync_flip.display().to_string()),
+            real_bin = tmux::shell_quote(&bin.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&sync_ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let h_sync = resource::acquire_ticket(
+        &ws,
+        &mut conn,
+        &["seed-a".to_string()],
+        true,
+        false,
+        10,
+        None,
+        false,
+        10,
+        "blocker",
+        "test-hold",
+    )
+    .unwrap()
+    .expect("expected immediate ticket grant")
+    .ticket_seq;
+    let sync_out = Command::new(&bin)
+        .env("PATH", &sync_path)
+        .env("HOME", &sync_home)
+        .env("PEERSWARM_REMOTE_REPO", &remote_repo)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "i4-c2-sync",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--sync",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "echo",
+            "SYNC_C2_MUST_NOT_RUN",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sync_out.status.success(),
+        "I4 --sync enqueue failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let rec_sync: peerswarm::models::JobRecord = serde_json::from_slice(&sync_out.stdout).unwrap();
+    let q_dl3 = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").queued.is_empty() {
+        assert!(Instant::now() < q_dl3);
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Flip worker to incompatible v2 AFTER `--sync` already ran, BEFORE releasing lock!
+    std::fs::write(&sync_flip, "1").unwrap();
+    resource::release_ticket(&mut conn, h_sync).unwrap();
+    let sync_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur = jobs::get_job(&conn, rec_sync.id).unwrap();
+        if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(cur.status, "failed", "I4 --sync: C2 must fail the job");
+            assert_eq!(cur.exit_code, Some(1));
+            break;
+        }
+        assert!(Instant::now() < sync_dl, "I4 --sync timed out");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let rel_c2_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(Instant::now() < rel_c2_dl, "I4: lease not released after C2 failure");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Exact inventory of what `--sync` + C2 failure left behind on the worker:
+    // 1. Synced worktree `j<id>` exists (created before queuing).
+    // 2. ZERO `systemd-run` invocations, ZERO `.claim` dir, ZERO remote `.log`/`.exit` files!
+    let synced_wt = remote_repo.join(format!(
+        "peerswarm.state/peers/agy/tasks/i4-c2-sync/j{}",
+        rec_sync.id
+    ));
+    assert!(
+        synced_wt.is_dir(),
+        "expected synced worktree {} to exist",
+        synced_wt.display()
+    );
+    assert!(
+        !sync_tmp.path().join("systemd_run.log").exists(),
+        "I4 --sync: C2 failure must NOT invoke systemd-run on worker"
+    );
+    let units_dir = remote_repo.join("peerswarm.state/work/data/remote-units");
+    let leftover_unit_entries: Vec<String> = std::fs::read_dir(&units_dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        leftover_unit_entries.is_empty(),
+        "I4 --sync: C2 failure must leave ZERO remote unit/claim/log/exit files, found: {leftover_unit_entries:?}"
+    );
+}
+
+#[test]
+fn test_worker_compat_review283_nits_2_3_7_hard_bounds_c1_stop_and_redaction() {
+    use peerswarm::{jobs, resource};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let bin = bin_path();
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    // =========================================================================
+    // 1. NIT 2 (REQUIRED): Locked job where worker binary swaps after C2 to a
+    //    rogue script spawning `sleep 60` holding stdout & stderr open!
+    //    Must terminate promptly (<< 60s), kill the child, refuse payload (exit 78),
+    //    and release the lease & ticket (`released`, zero `queued`/`held`).
+    // =========================================================================
+    let nit2_tmp = tempfile::tempdir().unwrap();
+    let (nit2_mock_bin, _) = setup_real_exec_mock_ssh(nit2_tmp.path());
+    let nit2_path = format!("{}:/usr/bin:/bin", nit2_mock_bin.display());
+    let nit2_child_pid_file = nit2_tmp.path().join("rogue_child.pid");
+    let nit2_payload_marker = nit2_tmp.path().join("payload_ran");
+    let nit2_ps = nit2_mock_bin.join("peerswarm");
+    let _ = std::fs::remove_file(&nit2_ps);
+    // Pass plain `worker-compat` (C1 & C2), then misbehave on `--verify-line` (unit check U)!
+    std::fs::write(
+        &nit2_ps,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+  if [ "$arg" = "--verify-line" ]; then
+    sleep 60 &
+    echo $! > {child_pid}
+    echo "rogue worker keeping stderr open" >&2
+    exit 1
+  fi
+done
+exec {real_bin} "$@"
+"#,
+            child_pid = tmux::shell_quote(&nit2_child_pid_file.display().to_string()),
+            real_bin = tmux::shell_quote(&bin.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&nit2_ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let nit2_t0 = Instant::now();
+    let nit2_out = Command::new(&bin)
+        .env("PATH", &nit2_path)
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "nit2-locked-child-stdio",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "touch",
+            nit2_payload_marker.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        nit2_out.status.success(),
+        "NIT 2 enqueue failed: {}",
+        String::from_utf8_lossy(&nit2_out.stderr)
+    );
+    let rec_nit2: peerswarm::models::JobRecord = serde_json::from_slice(&nit2_out.stdout).unwrap();
+    let nit2_dl = Instant::now() + Duration::from_secs(12);
+    loop {
+        let cur = jobs::get_job(&conn, rec_nit2.id).unwrap();
+        if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(cur.status, "failed", "NIT 2: locked unit check must fail job");
+            assert_eq!(cur.exit_code, Some(peerswarm::worker_compat::EXIT_WORKER_COMPAT_MISMATCH as i64));
+            break;
+        }
+        assert!(Instant::now() < nit2_dl, "NIT 2: locked job stalled waiting for child holding stderr open!");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let nit2_elapsed = nit2_t0.elapsed();
+    assert!(
+        nit2_elapsed < Duration::from_secs(12),
+        "NIT 2: locked job took {nit2_elapsed:?} (should not wait on 60s child)"
+    );
+    assert!(
+        !nit2_payload_marker.exists(),
+        "NIT 2: payload MUST NOT run after rogue unit check"
+    );
+    // Lease & ticket must be released promptly!
+    let nit2_rel_dl = Instant::now() + Duration::from_secs(5);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(Instant::now() < nit2_rel_dl, "NIT 2: lease not released promptly");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let nit2_job_final = jobs::get_job(&conn, rec_nit2.id).unwrap();
+    let nit2_tseq = nit2_job_final.ticket_seq.unwrap();
+    let nit2_tstate: String = conn
+        .query_row("SELECT state FROM resource_tickets WHERE seq = ?1", [nit2_tseq], |r| r.get(0))
+        .unwrap();
+    assert_eq!(nit2_tstate, "released");
+    let active_after_nit2: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource_tickets WHERE state IN ('queued','held')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(active_after_nit2, 0);
+    // Rogue background `sleep 60` child must be DEAD (no leak)!
+    let rogue_pid: i32 = std::fs::read_to_string(&nit2_child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(rogue_pid, 0) },
+        -1,
+        "NIT 2: rogue background child pid {rogue_pid} leaked after unit check!"
+    );
+
+    // =========================================================================
+    // 2. NIT 3 (REQUIRED):
+    //    (a) Stopping `peerswarm job run` via SIGTERM during C1 must terminate
+    //        promptly, kill & reap the SSH process (NO orphan SSH!), and create
+    //        ZERO new job rows and ZERO resource tickets.
+    //    (b) Missing `timeout` on worker fails closed cleanly with exit 78.
+    // =========================================================================
+    let jobs_before_c1: i64 = conn
+        .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    let tix_before_c1: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+
+    let nit3_tmp = tempfile::tempdir().unwrap();
+    let nit3_bin = nit3_tmp.path().join("bin");
+    std::fs::create_dir_all(&nit3_bin).unwrap();
+    let ssh_pid_file = nit3_tmp.path().join("c1_ssh.pid");
+    let ssh_script = nit3_bin.join("ssh");
+    std::fs::write(
+        &ssh_script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             echo $$ > {}\n\
+             exec sleep 60\n",
+            tmux::shell_quote(&ssh_pid_file.display().to_string())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let c1_child = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit3_bin.display()))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "nit3-c1-stop",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "echo",
+            "NEVER",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait for mock SSH to start during C1
+    let wait_ssh_dl = Instant::now() + Duration::from_secs(5);
+    while !ssh_pid_file.exists()
+        || std::fs::read_to_string(&ssh_pid_file)
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+    {
+        assert!(Instant::now() < wait_ssh_dl, "NIT 3a: mock SSH never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let c1_ssh_pid: i32 = std::fs::read_to_string(&ssh_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(c1_ssh_pid, 0) }, 0, "NIT 3a: mock SSH should be alive");
+
+    // Send SIGTERM to `peerswarm job run` while blocked inside C1!
+    let stop_t0 = Instant::now();
+    unsafe {
+        libc::kill(c1_child.id() as i32, libc::SIGTERM);
+    }
+    let c1_out = c1_child.wait_with_output().unwrap();
+    let stop_elapsed = stop_t0.elapsed();
+    assert!(!c1_out.status.success(), "NIT 3a: interrupted job run must fail");
+    assert!(
+        stop_elapsed < Duration::from_secs(3),
+        "NIT 3a: stopping job run during C1 took too long ({stop_elapsed:?})"
+    );
+    let c1_stderr = String::from_utf8_lossy(&c1_out.stderr);
+    assert!(
+        c1_stderr.contains("interrupted by signal"),
+        "NIT 3a: expected clean C1 signal interrupt message, got: {c1_stderr}"
+    );
+    // Mock SSH PID must be DEAD (no orphan SSH process left behind!)
+    let dead_dl = Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::kill(c1_ssh_pid, 0) } == 0 {
+        assert!(
+            Instant::now() < dead_dl,
+            "NIT 3a: orphan mock SSH pid {c1_ssh_pid} still running after stopping job run during C1!"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let jobs_after_c1: i64 = conn
+        .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    let tix_after_c1: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(jobs_after_c1, jobs_before_c1, "NIT 3a: stopped C1 must create zero job rows");
+    assert_eq!(tix_after_c1, tix_before_c1, "NIT 3a: stopped C1 must create zero tickets");
+
+    // NIT 3b: Real remote probe executes `timeout -k 1 5` — verify missing `timeout` fails closed with exit 78!
+    let nit3b_bin = nit3_tmp.path().join("bin_no_timeout");
+    std::fs::create_dir_all(&nit3b_bin).unwrap();
+    // Mock SSH runs the remote probe script in a restricted PATH that omits `timeout`!
+    let ssh_no_timeout = nit3b_bin.join("ssh");
+    std::fs::write(
+        &ssh_no_timeout,
+        "#!/usr/bin/env bash\n\
+         remote_cmd=\"${!#}\"\n\
+         env -i PATH=/nonexistent /bin/bash -c \"$remote_cmd\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh_no_timeout, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let no_to_out = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit3b_bin.display()))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "nit3b-no-timeout",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "NEVER",
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_to_out.status.success());
+    let no_to_err = String::from_utf8_lossy(&no_to_out.stderr);
+    assert!(
+        no_to_err.contains("timeout"),
+        "NIT 3b: missing remote timeout must report clear error, got: {no_to_err}"
+    );
+
+    // =========================================================================
+    // 3. NIT 7: Valid JSON with long secret-like token in numeric field ->
+    //    redacted & length-bounded in BOTH C1 CLI stderr AND C2 job log/event!
+    // =========================================================================
+    let nit7_secret_buf = format!(
+        "{}{}{}",
+        "sk-or",
+        "-v1-",
+        "99887766554433221100aabbccddeeff99887766554433221100aabbccddeeff"
+    );
+    let nit7_secret: &str = &nit7_secret_buf;
+    let nit7_tmp = tempfile::tempdir().unwrap();
+    let nit7_bin = nit7_tmp.path().join("bin");
+    std::fs::create_dir_all(&nit7_bin).unwrap();
+    let nit7_flip = nit7_tmp.path().join("flip_secret_json");
+    let nit7_ssh = nit7_bin.join("ssh");
+    std::fs::write(
+        &nit7_ssh,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ -f {flip} ]; then
+  printf '{{"remote_protocol_version":"Bearer {secret} %0300d","features":[],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"x"}}\n' 0
+  exit 0
+fi
+printf '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"ok"}}\n'
+"#,
+            flip = tmux::shell_quote(&nit7_flip.display().to_string()),
+            secret = nit7_secret,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&nit7_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // C1 CLI stderr redaction check
+    std::fs::write(&nit7_flip, "1").unwrap();
+    let c1_sec_out = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit7_bin.display()))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "nit7-c1-secret",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "NEVER",
+        ])
+        .output()
+        .unwrap();
+    assert!(!c1_sec_out.status.success());
+    let c1_sec_err = String::from_utf8_lossy(&c1_sec_out.stderr);
+    assert!(
+        !c1_sec_err.contains(nit7_secret),
+        "NIT 7: secret leaked in C1 CLI stderr: {c1_sec_err}"
+    );
+    assert!(
+        c1_sec_err.len() < 800,
+        "NIT 7: C1 CLI stderr not length-bounded ({} bytes)",
+        c1_sec_err.len()
+    );
+
+    let nit7_sc = nit7_bin.join("systemctl");
+    std::fs::write(
+        &nit7_sc,
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"--user\" ] && [ \"${2:-}\" = \"is-system-running\" ]; then echo offline; exit 1; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&nit7_sc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // C2 job log & event redaction check (C1 passes, then flip before lock release!)
+    let _ = std::fs::remove_file(&nit7_flip);
+    let h_nit7 = resource::acquire_ticket(
+        &ws,
+        &mut conn,
+        &["seed-a".to_string()],
+        true,
+        false,
+        10,
+        None,
+        false,
+        10,
+        "test-holder-nit7",
+        "hold",
+    )
+    .unwrap()
+    .expect("expected immediate ticket grant")
+    .ticket_seq;
+    let c2_sec_out = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit7_bin.display()))
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "nit7-c2-secret",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "echo",
+            "NEVER",
+        ])
+        .output()
+        .unwrap();
+    assert!(c2_sec_out.status.success());
+    let rec_nit7: peerswarm::models::JobRecord = serde_json::from_slice(&c2_sec_out.stdout).unwrap();
+    let q_dl_n7 = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").queued.is_empty() {
+        assert!(Instant::now() < q_dl_n7);
+        thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::write(&nit7_flip, "1").unwrap();
+    resource::release_ticket(&mut conn, h_nit7).unwrap();
+    let c2_dl_n7 = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur = jobs::get_job(&conn, rec_nit7.id).unwrap();
+        if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(cur.status, "failed");
+            break;
+        }
+        assert!(Instant::now() < c2_dl_n7);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let nit7_log = std::fs::read_to_string(ws.work_dir.join(&rec_nit7.log_path)).unwrap_or_default();
+    assert!(
+        !nit7_log.contains(nit7_secret),
+        "NIT 7: secret leaked in C2 job log: {nit7_log}"
+    );
+    assert!(
+        nit7_log.contains("invalid JSON reply"),
+        "NIT 7: expected sanitized JSON parse error in C2 job log, got: {nit7_log}"
+    );
+    let nit7_ev: String = conn
+        .query_row(
+            "SELECT summary || ' ' || COALESCE(details_json, '') FROM events WHERE kind = 'job.worker_compat_refused' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !nit7_ev.contains(nit7_secret),
+        "NIT 7: secret leaked in C2 refusal event: {nit7_ev}"
+    );
+
+    // =========================================================================
+    // 4. Review #311 [NIT 2]: Changing `peerswarm.toml` during C1 MUST NOT make
+    //    the printed startup line disagree with the policy actually enforced by
+    //    `run_job` (runner script + DB)!
+    // =========================================================================
+    let nit2_311_tmp = tempfile::tempdir().unwrap();
+    let (nit2_311_bin, _) = setup_real_exec_mock_ssh(nit2_311_tmp.path());
+    // Wrap mock ssh so during C1 it mutates `peerswarm.toml` on disk (`required` -> `legacy`)
+    // before forwarding to real mock ssh!
+    let orig_ssh = nit2_311_bin.join("ssh");
+    let real_mock_ssh = nit2_311_bin.join("ssh.real");
+    std::fs::rename(&orig_ssh, &real_mock_ssh).unwrap();
+    let cfg_path = root.join("peerswarm.toml");
+    let orig_cfg_txt = std::fs::read_to_string(&cfg_path).unwrap();
+    let mutated_cfg_txt = format!(
+        "{orig_cfg_txt}\n[[remote_hosts]]\nhost = \"seed-a\"\nworker_compat = \"legacy\"\n"
+    );
+    let mutated_cfg_file = nit2_311_tmp.path().join("mutated_peerswarm.toml");
+    std::fs::write(&mutated_cfg_file, &mutated_cfg_txt).unwrap();
+    std::fs::write(
+        &orig_ssh,
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             cp -f {mutated} {cfg}\n\
+             exec {real_ssh} \"$@\"\n",
+            mutated = tmux::shell_quote(&mutated_cfg_file.display().to_string()),
+            cfg = tmux::shell_quote(&cfg_path.display().to_string()),
+            real_ssh = tmux::shell_quote(&real_mock_ssh.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&orig_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let nit2_311_out = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit2_311_bin.display()))
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "nit2-311-policy-consistency",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "echo",
+            "OK",
+        ])
+        .output()
+        .unwrap();
+    // Restore original config immediately
+    let _ = std::fs::write(&cfg_path, &orig_cfg_txt);
+    assert!(
+        nit2_311_out.status.success(),
+        "Review #311 NIT 2 job run failed: {}",
+        String::from_utf8_lossy(&nit2_311_out.stderr)
+    );
+    let stdout_311 = String::from_utf8_lossy(&nit2_311_out.stdout);
+    assert!(
+        stdout_311.contains("Started durable job #")
+            && !stdout_311.contains("worker_compat=legacy"),
+        "Review #311 NIT 2: startup line must match enforced `required` policy even if peerswarm.toml changed during C1: {stdout_311}"
+    );
+    // Also verify `job run --host local` prints cleanly without `worker_compat=legacy` (enforced_compat_policy = None)!
+    let local_out = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit7_bin.display()))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "nit2-311-local",
+            "--peer",
+            "agy",
+            "--host",
+            "local",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        local_out.status.success(),
+        "local job run failed: {}",
+        String::from_utf8_lossy(&local_out.stderr)
+    );
+    let local_stdout = String::from_utf8_lossy(&local_out.stdout);
+    assert!(
+        local_stdout.contains("Started durable job #")
+            && !local_stdout.contains("worker_compat=legacy"),
+        "local job startup line must not show worker_compat=legacy: {local_stdout}"
+    );
+}
+
+#[test]
+fn test_item103_ocr_diagnostics_warning_handling_background_cap_and_secret_scrubbing() {
+    use peerswarm::{artifact, ocr, review};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+
+    // Create a feature branch with 1 changed file so git diff_file_count == 1!
+    assert!(Command::new("git")
+        .args(["checkout", "-b", "work/codex/item103-ocr-test"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(root.join("feature.rs"), "pub fn item103_demo() -> u32 { 7 }\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "feature.rs"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-m", "feat: item103 ocr fixture"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    let head_sha = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&root)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let fake_dir = tempfile::tempdir().unwrap();
+    let mode_file = fake_dir.path().join("mode");
+    let pid_file = fake_dir.path().join("bg_child.pid");
+    let bg_len_file = fake_dir.path().join("bg_chars.txt");
+    let fake_key_file = fake_dir.path().join("ocr.key");
+    let custom_secret_key = "ps_item103_literal_secret_key_9876543210";
+    std::fs::write(&fake_key_file, format!("{custom_secret_key}\n")).unwrap();
+    std::fs::set_permissions(&fake_key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let fake_ocr = fake_dir.path().join("fake-ocr");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+MODE="$(cat {mode_file})"
+OUT=""
+BG=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output|-o) OUT="$2"; shift 2 ;;
+    --background-file|-B) BG="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+# Enforce real OCR's 8,000-Unicode-character hard limit on --background-file!
+if [ -n "$BG" ] && [ -f "$BG" ]; then
+  BG_CHARS="$(python3 -c 'import sys; print(len(open(sys.argv[1], encoding="utf-8").read()))' "$BG")"
+  printf '%s' "$BG_CHARS" > {bg_len_file}
+  if [ "$BG_CHARS" -gt 8000 ]; then
+    echo "Error: background content is $BG_CHARS characters, exceeding the hard limit of 8000 (aborting)" >&2
+    exit 1
+  fi
+fi
+
+case "$MODE" in
+  normal_pass)
+    cat > "$OUT" <<'JSON'
+{{
+  "status": "complete",
+  "message": "Clean review.",
+  "summary": {{ "files_reviewed": 1, "comments": 0, "total_tokens": 1200, "elapsed": "1s" }},
+  "comments": [],
+  "manifest": {{ "terminal_state": "complete", "coverage": {{ "selected": [{{"path": "feature.rs"}}], "completed": [{{"path": "feature.rs"}}], "failed": [], "excluded": [] }} }}
+}}
+JSON
+    exit 0
+    ;;
+
+  analysis_warn_good_review)
+    echo "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result" >&2
+    cat > "$OUT" <<'JSON'
+{{
+  "schema_version": "ocr.review-with-analysis/v2",
+  "review_status": "complete",
+  "status": "complete",
+  "analysis": "",
+  "analysis_meta": {{
+    "execution_status": "failed",
+    "submission_status": "not_submitted",
+    "errors": ["analysis failed; inspect the local session for diagnostics"]
+  }},
+  "summary": {{ "files_reviewed": 1, "comments": 1, "total_tokens": 3400, "elapsed": "3s" }},
+  "comments": [{{
+    "path": "feature.rs",
+    "content": "Return value should be checked against overflow.",
+    "start_line": 1,
+    "end_line": 1,
+    "category": "bug",
+    "severity": "high"
+  }}],
+  "manifest": {{ "terminal_state": "complete", "coverage": {{ "selected": [{{"path": "feature.rs"}}], "completed": [{{"path": "feature.rs"}}], "failed": [], "excluded": [] }} }}
+}}
+JSON
+    exit 0
+    ;;
+
+  exit1_warn_plus_null_comments_json)
+    echo "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result" >&2
+    echo "[ocr] Results written to $OUT" >&2
+    printf '{{\n  "status": "failed",\n  "comments": null\n}}\n' >&2
+    echo "[ocr] Review session: deadbeef (--analysis requires a fresh run)" >&2
+    cat > "$OUT" <<'JSON'
+{{
+  "schema_version": "ocr.review-with-analysis/v2",
+  "review_status": "failed",
+  "status": "failed",
+  "message": "Review failed: 0 finding(s); 1 of 1 selected item(s) failed.",
+  "analysis": "",
+  "analysis_meta": {{
+    "execution_status": "failed",
+    "errors": ["analysis failed; inspect the local session for diagnostics"]
+  }},
+  "summary": {{ "files_reviewed": 1, "comments": 0, "total_tokens": 0, "elapsed": "304s" }},
+  "comments": null,
+  "warnings": null,
+  "manifest": {{
+    "terminal_state": "failed",
+    "coverage": {{
+      "selected": [{{"path": "feature.rs"}}],
+      "completed": [],
+      "failed": [{{
+        "path": "feature.rs",
+        "classification": "provider",
+        "reason": "upstream provider timeout after 300s"
+      }}],
+      "excluded": []
+    }}
+  }},
+  "retry_report": {{
+    "total_requests": 1,
+    "failed_requests": 1,
+    "total_retries": 2,
+    "requests": [{{
+      "model": "google/gemini-4-neon",
+      "file_path": "feature.rs",
+      "task_type": "main_task",
+      "outcome": "failed",
+      "attempts": [{{ "attempt": 1, "outcome": "error", "error_class": "timeout", "failure_phase": "transport", "status_code": 504 }}]
+    }}]
+  }}
+}}
+JSON
+    exit 1
+    ;;
+
+  exit1_warning_only)
+    echo "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result" >&2
+    exit 1
+    ;;
+
+  zero_files_skipped)
+    echo "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result" >&2
+    cat > "$OUT" <<'JSON'
+{{
+  "schema_version": "ocr.review-with-analysis/v2",
+  "review_status": "skipped",
+  "status": "skipped",
+  "message": "Review skipped: no items were selected.",
+  "analysis": "",
+  "analysis_meta": {{
+    "execution_status": "failed",
+    "errors": ["analysis failed"]
+  }},
+  "summary": {{ "files_reviewed": 0, "comments": 0, "total_tokens": 0, "elapsed": "0s" }},
+  "comments": [],
+  "manifest": {{
+    "terminal_state": "skipped",
+    "coverage": {{
+      "selected": [],
+      "completed": [],
+      "failed": [],
+      "excluded": [{{ "path": "scripts/tests/test_cpu_gate.py", "exclude_reason": "default_path" }}]
+    }}
+  }}
+}}
+JSON
+    exit 0
+    ;;
+
+  timeout_hang)
+    sleep 30 &
+    echo $! > {pid_file}
+    echo "[ocr] starting slow request..." >&2
+    sleep 30
+    ;;
+
+  secret_leak)
+    echo "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result" >&2
+    printf 'Error: HTTP 401 Unauthorized Authorization: Bearer sk-or-v1-liveleak99999999999999999999 X-Api-Key: custom-hdr-secret-777777 key=%s bidi=\xe2\x80\xaeTAIL\n' "${{OPENROUTER_API_KEY:-none}}" >&2
+    cat > "$OUT" <<JSON
+{{
+  "status": "failed",
+  "error": "Authorization: Bearer sk-or-v1-liveleak99999999999999999999 key=${{OPENROUTER_API_KEY:-none}}",
+  "comments": null
+}}
+JSON
+    exit 1
+    ;;
+esac
+"#,
+        mode_file = tmux::shell_quote(&mode_file.display().to_string()),
+        pid_file = tmux::shell_quote(&pid_file.display().to_string()),
+        bg_len_file = tmux::shell_quote(&bg_len_file.display().to_string()),
+    );
+    std::fs::write(&fake_ocr, script).unwrap();
+    std::fs::set_permissions(&fake_ocr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Configure `[ocr]` pointing at fake-ocr with dummy key file (zero network, zero real keys!)
+    let mut cfg = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg.push_str(&format!(
+        r#"
+[ocr]
+enabled = true
+binary = "{}"
+api_base = "https://openrouter.ai/api/v1"
+protocol = "openai"
+api_key_env = ""
+api_key_file = "{}"
+default_effort = "medium"
+include_analysis = true
+billing_cooldown_secs = 1800
+transient_cooldown_secs = 300
+
+[ocr.vendors.anthropic]
+standard = {{ model = "anthropic/claude-opus-5.5", reasoning_effort = "high", ocr_effort = "medium" }}
+
+[ocr.vendors.google]
+standard = {{ model = "google/gemini-4-neon", reasoning_effort = "high", ocr_effort = "medium" }}
+
+[ocr.vendors.openai]
+standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effort = "medium" }}
+"#,
+        fake_ocr.display(),
+        fake_key_file.display()
+    ));
+    std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    ocr::record_worker_heartbeat(&conn);
+
+    // Store a 50 KB gate-log artifact to verify the 8,000-char background cap end-to-end (#283)!
+    let big_log = (0..900)
+        .map(|i| format!("test suite_case_{i:04} ... ok (0.02s) [large 50KB gate log line]\n"))
+        .collect::<String>();
+    assert!(big_log.len() > 50_000);
+    let (big_art, _) = artifact::put_artifact(
+        &ws,
+        &conn,
+        "big-gate.log",
+        None,
+        Some(&big_log),
+        "log",
+        None,
+        Some("codex"),
+        "50KB gate log",
+    )
+    .unwrap();
+
+    let find_only_diag = |review_id: i64, ocr_err: &str| -> PathBuf {
+        assert!(
+            ocr_err.contains("(private OCR diagnostic saved locally)"),
+            "expected generic local-diag notice in ocr_error: {ocr_err}"
+        );
+        assert!(
+            !ocr_err.contains("private/ocr-diag") && !ocr_err.contains("ocr-diag-review-"),
+            "ocr_error must NEVER expose private diag path or filename: {ocr_err}"
+        );
+        let found = ocr::find_private_ocr_diag_files(&ws, review_id);
+        assert_eq!(
+            found.len(),
+            1,
+            "expected exactly 1 private diag file for review #{review_id}, got {found:?}"
+        );
+        let p = found.into_iter().next().unwrap();
+        let fname = p.file_name().unwrap().to_string_lossy().to_string();
+        assert!(
+            !ocr_err.contains(&fname),
+            "ocr_error must NEVER expose diag filename {fname:?}: {ocr_err}"
+        );
+        assert!(
+            !p.starts_with(&ws.data_dir),
+            "private diag file must live strictly outside data_dir: {}",
+            p.display()
+        );
+        p
+    };
+
+    // 1. Normal OCR review passing WITH a 50 KB attached artifact -> background capped <= 8,000 chars, passes!
+    std::fs::write(&mode_file, "normal_pass").unwrap();
+    let req1 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: Some(&big_art.rel_path),
+            summary: "Normal review with 50KB gate log artifact",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r1 = ocr::execute_ocr_review(&ws, req1.reviews[0].id, None, None).unwrap();
+    assert_eq!(r1.status, "approved");
+    assert_eq!(r1.ocr_status.as_deref(), Some("completed"));
+    assert!(r1.ocr_error.is_none());
+    let bg_chars: usize = std::fs::read_to_string(&bg_len_file).unwrap().trim().parse().unwrap();
+    assert!(
+        bg_chars <= ocr::MAX_OCR_BACKGROUND_CHARS,
+        "50KB artifact background must be capped <= 8,000 chars, got {bg_chars}"
+    );
+
+    // 2. Failed analysis warning with a GOOD review -> MUST SUCCEED and NOT hide verdict!
+    std::fs::write(&mode_file, "analysis_warn_good_review").unwrap();
+    let req2 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Good review despite analysis warning",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r2 = ocr::execute_ocr_review(&ws, req2.reviews[0].id, None, None).unwrap();
+    assert_eq!(r2.status, "changes_requested");
+    assert_eq!(r2.ocr_status.as_deref(), Some("completed"));
+    assert_eq!(r2.important_count, 1);
+
+    // 3. Exit 1 with analysis warning + real error in result.json (`"comments": null`!) ->
+    //    real error surfaced in ocr_error (NOT warning!), bounded scrubbed diag persisted!
+    std::fs::write(&mode_file, "exit1_warn_plus_null_comments_json").unwrap();
+    let req3 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "agy",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Exit 1 with warning + real JSON error",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r3 = ocr::execute_ocr_review(&ws, req3.reviews[0].id, None, None).unwrap();
+    assert_eq!(r3.review_engine, "peer");
+    assert_eq!(r3.ocr_status.as_deref(), Some("fallback"));
+    assert_eq!(r3.status, "pending");
+    let r3_err = r3.ocr_error.as_deref().unwrap_or("");
+    assert!(
+        !r3_err.contains("analysis execution failed"),
+        "non-fatal warning must NEVER mask primary error in ocr_error: {r3_err}"
+    );
+    assert!(
+        r3_err.contains("timeout") || r3_err.contains("upstream"),
+        "expected real primary timeout/provider error in ocr_error: {r3_err}"
+    );
+    let diag3_full = find_only_diag(r3.id, r3_err);
+    assert!(diag3_full.is_file(), "expected diag file {}", diag3_full.display());
+    assert_eq!(
+        std::fs::metadata(&diag3_full).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let diag3_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&diag3_full).unwrap()).unwrap();
+    assert_eq!(diag3_val["exit_code"], 1);
+    assert_eq!(diag3_val["git_target"]["diff_file_count"], 1);
+    assert_eq!(
+        diag3_val["result_summary"]["manifest"]["failed"][0]["reason"],
+        "upstream provider timeout after 300s"
+    );
+    assert_eq!(
+        diag3_val["result_summary"]["retry_report"]["requests"][0]["attempts"][0]["error_class"],
+        "timeout"
+    );
+    assert_eq!(
+        diag3_val["result_summary"]["analysis_diagnostics"]["execution_status"],
+        "failed"
+    );
+    assert!(diag3_val["retention_note"].as_str().unwrap().contains("14 days"));
+    ocr::clear_all_cooldowns(&conn).unwrap();
+
+    // 4. Exit 1 with ONLY `[ocr] warning: analysis execution failed` and NO result.json ->
+    //    explicit missing-primary-error note + diag saved!
+    std::fs::write(&mode_file, "exit1_warning_only").unwrap();
+    let req4 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Exit 1 warning only",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r4 = ocr::execute_ocr_review(&ws, req4.reviews[0].id, None, None).unwrap();
+    assert_eq!(r4.ocr_status.as_deref(), Some("fallback"));
+    let r4_err = r4.ocr_error.as_deref().unwrap_or("");
+    assert!(
+        r4_err.contains("no primary error reported"),
+        "expected missing-primary-error note: {r4_err}"
+    );
+    let diag4_full = find_only_diag(r4.id, r4_err);
+    assert!(diag4_full.is_file());
+
+    // 5. 0 files reviewed (`status=skipped`, excluded by `default_path`) -> FAIL CLOSED, NEVER
+    //    auto-approved, clear exclusion reason in ocr_error, ZERO vendor cooldown, diag saved!
+    ocr::clear_all_cooldowns(&conn).unwrap();
+    std::fs::write(&mode_file, "zero_files_skipped").unwrap();
+    let req5 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "0 files reviewed test-only diff",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r5 = ocr::execute_ocr_review(&ws, req5.reviews[0].id, None, None).unwrap();
+    assert_eq!(r5.status, "pending", "0-file OCR review must NEVER auto-approve!");
+    assert_eq!(r5.review_engine, "peer");
+    assert_eq!(r5.ocr_status.as_deref(), Some("fallback"));
+    assert!(
+        ocr::vendor_cooldown_remaining(&conn, "anthropic").is_none(),
+        "default_path skipped review must NOT put vendor in cooldown"
+    );
+    let r5_err = r5.ocr_error.as_deref().unwrap_or("");
+    assert!(
+        r5_err.contains("excluded by review policy (empty coverage)"),
+        "expected fixed exclusion category in ocr_error: {r5_err}"
+    );
+    assert!(
+        !r5_err.contains("analysis execution failed") && !r5_err.contains("test_cpu_gate.py"),
+        "outward ocr_error must NEVER leak warning text or raw file paths: {r5_err}"
+    );
+    let diag5_full = find_only_diag(r5.id, r5_err);
+    assert!(diag5_full.is_file());
+    let diag5_txt = std::fs::read_to_string(&diag5_full).unwrap();
+    assert!(
+        diag5_txt.contains("default_path") && diag5_txt.contains("test_cpu_gate.py"),
+        "private 0600 diag file must retain scrubbed exclusion details"
+    );
+
+    // 6. Timeout -> clean process-group kill (background child dead!), fallback, diag retained!
+    let _ = std::fs::remove_file(&pid_file);
+    std::fs::write(&mode_file, "timeout_hang").unwrap();
+    let req6 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "agy",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Timeout test",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r6 = ocr::execute_ocr_review_with_wall_timeout(
+        &ws,
+        req6.reviews[0].id,
+        None,
+        None,
+        Some(Duration::from_millis(600)),
+    )
+    .unwrap();
+    assert_eq!(r6.review_engine, "peer");
+    assert_eq!(r6.ocr_status.as_deref(), Some("fallback"));
+    let r6_err = r6.ocr_error.as_deref().unwrap_or("");
+    assert!(r6_err.contains("timeout"), "expected timeout in ocr_error: {r6_err}");
+    let diag6_full = find_only_diag(r6.id, r6_err);
+    let diag6_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&diag6_full).unwrap()).unwrap();
+    assert_eq!(diag6_val["timed_out"], true);
+    assert_eq!(diag6_val["exit_code"], 124);
+    if let Ok(pid_txt) = std::fs::read_to_string(&pid_file) {
+        if let Ok(pid) = pid_txt.trim().parse::<i32>() {
+            let dl = Instant::now() + Duration::from_secs(2);
+            while unsafe { libc::kill(pid, 0) == 0 } {
+                assert!(Instant::now() < dl, "timed-out OCR grandchild PID {pid} leaked!");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    ocr::clear_all_cooldowns(&conn).unwrap();
+
+    // 7. Secret & bidi scrubbing end-to-end: NO Bearer token, X-Api-Key, literal API key, or bidi
+    //    override may appear in ocr_error, events, swarm.log, OR the persisted diagnostic file!
+    std::fs::write(&mode_file, "secret_leak").unwrap();
+    let req7 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Secret scrubbing test",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r7 = ocr::execute_ocr_review(&ws, req7.reviews[0].id, None, None).unwrap();
+    assert_eq!(r7.ocr_status.as_deref(), Some("fallback"));
+    let r7_err = r7.ocr_error.as_deref().unwrap_or("");
+    let diag7_full = find_only_diag(r7.id, r7_err);
+    let diag7_txt = std::fs::read_to_string(&diag7_full).unwrap();
+    let swarm_log_txt = std::fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+
+    for forbidden in [
+        "sk-or-v1-liveleak99999999999999999999",
+        "custom-hdr-secret-777777",
+        custom_secret_key,
+        "\u{202E}",
+    ] {
+        assert!(!r7_err.contains(forbidden), "leaked {forbidden:?} in ocr_error: {r7_err}");
+        assert!(!diag7_txt.contains(forbidden), "leaked {forbidden:?} in diag JSON: {diag7_txt}");
+        assert!(!swarm_log_txt.contains(forbidden), "leaked {forbidden:?} in swarm.log");
+    }
+
+    // Success paths (r1, r2) must NOT create any private diag files.
+    assert!(ocr::find_private_ocr_diag_files(&ws, r1.id).is_empty());
+    assert!(ocr::find_private_ocr_diag_files(&ws, r2.id).is_empty());
+
+    // Outward-surface privacy invariant: ZERO occurrences of private diag dir, filename, or
+    // `ocr-diag-review-` across `reviews.ocr_error`, `events` (summary + details_json),
+    // `messages` (subject + body), `swarm.log`, AND all `summarizer` LLM prompts!
+    let mut diag_filenames: Vec<String> = Vec::new();
+    for p in [&diag3_full, &diag4_full, &diag5_full, &diag6_full, &diag7_full] {
+        diag_filenames.push(p.file_name().unwrap().to_string_lossy().to_string());
+    }
+    let assert_no_diag_ref = |surface: &str, text: &str| {
+        assert!(
+            !text.contains("private/ocr-diag") && !text.contains("ocr-diag-review-"),
+            "{surface} leaked private OCR diag path/prefix: {text}"
+        );
+        for fname in &diag_filenames {
+            assert!(
+                !text.contains(fname.as_str()),
+                "{surface} leaked private OCR diag filename {fname:?}: {text}"
+            );
+        }
+    };
+    assert_no_diag_ref("swarm.log", &swarm_log_txt);
+    {
+        let mut stmt = conn.prepare("SELECT COALESCE(ocr_error, '') FROM reviews").unwrap();
+        for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().flatten() {
+            assert_no_diag_ref("reviews.ocr_error", &row);
+        }
+        let mut stmt = conn
+            .prepare("SELECT summary, COALESCE(details_json, '') FROM events")
+            .unwrap();
+        for (summary, details) in stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .flatten()
+        {
+            assert_no_diag_ref("events.summary", &summary);
+            assert_no_diag_ref("events.details_json", &details);
+        }
+        let mut stmt = conn.prepare("SELECT subject, body FROM messages").unwrap();
+        for (subject, body) in stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .flatten()
+        {
+            assert_no_diag_ref("messages.subject", &subject);
+            assert_no_diag_ref("messages.body", &body);
+        }
+        let pending = peerswarm::summarizer::collect_all_pending_jobs(
+            &ws,
+            &conn,
+            &std::collections::BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        assert!(!pending.is_empty(), "expected summarizer jobs to verify prompt privacy");
+        for job in &pending {
+            assert_no_diag_ref(&format!("summarizer:{}:{}", job.entity_type, job.entity_id), &job.user_prompt);
+        }
+    }
+
+    // Confirm zero leftover per-run scratch directories under caches/ocr-runs/!
+    let runs_dir = ws.state_dir.join("caches/ocr-runs");
+    let leftover_runs: Vec<_> = std::fs::read_dir(&runs_dir)
+        .ok()
+        .map(|rd| rd.flatten().collect())
+        .unwrap_or_default();
+    assert!(
+        leftover_runs.is_empty(),
+        "temporary ocr-runs scratch dirs must be cleaned up: {leftover_runs:?}"
+    );
+}
+
+#[test]
+fn test_review302_i1_i2_i3_private_diag_secret_scrubbing_and_failed_status_matrix() {
+    use peerswarm::{ocr, review};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let (_tmp, root) = setup_temp_repo();
+    let fake_dir = tempfile::tempdir().unwrap();
+    let api_key_file = fake_dir.path().join("fake.apikey");
+    let live_api_key = "sk-or-v1-r302livekey11223344556677889900";
+    std::fs::write(&api_key_file, format!("{live_api_key}\n")).unwrap();
+    let mode_file = fake_dir.path().join("mode");
+    let fake_ocr = fake_dir.path().join("fake-ocr");
+
+    // Fake OCR CLI covering EVERY Review #302 I2 & I3 end-to-end scenario (zero network, zero real keys)
+    std::fs::write(
+        &fake_ocr,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+OUT=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output) OUT="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+MODE="$(cat {mode_file})"
+case "$MODE" in
+  provider_zero_files)
+    cat > "$OUT" <<'JSON'
+{{"status":"failed","review_status":"failed","message":"Provider upstream 503 overloaded","summary":{{"files_reviewed":0,"comments":0}},"comments":null,"manifest":{{"terminal_state":"failed","failure_class":"provider","coverage":{{"selected":["feature.rs"],"completed":[],"failed":[{{"path":"feature.rs","classification":"provider","reason":"HTTP 503 Service Unavailable"}}],"excluded":[]}}}}}}
+JSON
+    exit 0
+    ;;
+  auth_zero_files)
+    cat > "$OUT" <<'JSON'
+{{"status":"error","review_status":"error","message":"401 Unauthorized: invalid_api_key","summary":{{"files_reviewed":0,"comments":0}},"comments":null}}
+JSON
+    exit 0
+    ;;
+  flex_400_zero_files)
+    cat > "$OUT" <<'JSON'
+{{"status":"failed","review_status":"failed","message":"HTTP 400 Bad Request: invalid service_tier flex","summary":{{"files_reviewed":0,"comments":0}},"comments":null,"manifest":{{"terminal_state":"failed","failure_class":"provider","coverage":{{"selected":["feature.rs"],"completed":[],"failed":[{{"path":"feature.rs","classification":"provider","reason":"HTTP 400 invalid service_tier flex"}}],"excluded":[]}}}}}}
+JSON
+    exit 0
+    ;;
+  skipped_default_path)
+    cat > "$OUT" <<'JSON'
+{{"status":"skipped","review_status":"skipped","message":"Review skipped: no items selected","summary":{{"files_reviewed":0,"comments":0}},"comments":[],"manifest":{{"terminal_state":"skipped","coverage":{{"selected":[],"completed":[],"failed":[],"excluded":[{{"path":"scripts/tests/test_cpu_gate.py","exclude_reason":"default_path"}}]}}}}}}
+JSON
+    exit 0
+    ;;
+  failed_with_findings)
+    cat > "$OUT" <<'JSON'
+{{"status":"failed","review_status":"failed","message":"HTTP 502 upstream gateway error","summary":{{"files_reviewed":1,"comments":1}},"comments":[{{"path":"feature.rs","content":"Null deref","start_line":1,"end_line":2,"category":"bug","severity":"critical"}}]}}
+JSON
+    exit 0
+    ;;
+  completed_with_errors_empty)
+    cat > "$OUT" <<'JSON'
+{{"status":"completed_with_errors","review_status":"completed_with_errors","message":"1 of 2 files timed out","summary":{{"files_reviewed":1,"comments":0}},"comments":[]}}
+JSON
+    exit 0
+    ;;
+  completed_with_errors_findings)
+    cat > "$OUT" <<'JSON'
+{{"status":"completed_with_errors","review_status":"completed_with_errors","message":"subtask timeout","summary":{{"files_reviewed":1,"comments":1}},"comments":[{{"path":"feature.rs","content":"Leak","start_line":1,"end_line":2,"category":"bug","severity":"high"}}]}}
+JSON
+    exit 0
+    ;;
+  missing_summary_empty)
+    cat > "$OUT" <<'JSON'
+{{"status":"success","comments":[]}}
+JSON
+    exit 0
+    ;;
+  mixed_zero_files_with_comments)
+    cat > "$OUT" <<'JSON'
+{{"status":"success","summary":{{"files_reviewed":0,"comments":1}},"comments":[{{"path":"feature.rs","content":"Minor","start_line":1,"end_line":1,"category":"style","severity":"low"}}]}}
+JSON
+    exit 0
+    ;;
+  obfuscated_secrets)
+    python3 -c 'import sys; sys.stderr.write(
+        "Error: HTTP 401 key=sk-or-v1-\x1b[31mr302livekey11223344\x1b[0m556677889900 "
+        "cr=sk-or-v1-r302livekey\r11223344556677889900 "
+        "bidi=Bearer tok_bidi_\u202e9988776655443322 "
+        "zw=Authorization: Bearer tok_zw_\u200b1122334455667788 "
+        "nl=Authorization: Bearer\ntok_nl_5566778899001122\n"
+    )'
+    exit 1
+    ;;
+  missing_json_adversarial_stderr_402)
+    cat >&2 <<'EOF'
+{{
+  "error": {{"code": 402, "message": "Payment Required"}},
+  "headers": {{"X-Custom-Login": "adv_login_cookie_3302", "X-Key": "adv_fake_key_3302"}},
+  "prompt": "ADV_PROMPT_CODE_TEXT_3302",
+  "diag_path": "/tmp/ws/work/private/ocr-diag/2026/12/01/ocr-diag-review-888-r1-1.json",
+  "truncated": "ADV_TRUNCATED_FRAGMENT_3302
+EOF
+    exit 1
+    ;;
+  parsed_json_adversarial_503)
+    cat > "$OUT" <<'JSON'
+{{"status":"failed","review_status":"failed","message":"HTTP 503 ADV_PARSED_MSG_3326 🔥安全秘密","error":"ADV_PARSED_ERR_3326","summary":{{"files_reviewed":0,"comments":0}},"comments":null,"manifest":{{"terminal_state":"failed","failure_class":"provider","coverage":{{"selected":["secret/adv_file_3326.rs"],"completed":[],"failed":[{{"path":"secret/adv_file_3326.rs","classification":"provider","reason":"ADV_MANIFEST_REASON_3326"}}],"excluded":[]}}}}}}
+JSON
+    exit 0
+    ;;
+  false_pos_cache_read_tokens_340150)
+    cat >&2 <<'EOF'
+{{"usage":{{"cache_read_tokens":340150,"input_tokens":401,"output_tokens":429}},"files_reviewed":500}}
+EOF
+    exit 1
+    ;;
+  false_pos_provider_openrouter_context_compression)
+    cat >&2 <<'EOF'
+{{"provider":"openrouter","message":"stopped because context compression exceeded its threshold"}}
+EOF
+    exit 1
+    ;;
+  true_pos_http_401_stderr)
+    echo "Error: HTTP 401 unauthorized (secret_marker_3482_401)" >&2
+    exit 1
+    ;;
+  true_pos_http_429_stderr)
+    echo "Error: 429 Too Many Requests (secret_marker_3482_429)" >&2
+    exit 1
+    ;;
+  true_pos_provider_returned_error)
+    echo "Error: provider returned error (secret_marker_3482_prov)" >&2
+    exit 1
+    ;;
+esac
+"#,
+            mode_file = tmux::shell_quote(&mode_file.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ocr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Configure OCR in peerswarm.toml
+    let mut cfg_txt = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg_txt.push_str(&format!(
+        r#"
+[ocr]
+enabled = true
+binary = "{}"
+api_key_file = "{}"
+api_base = "http://127.0.0.1:1/v1"
+protocol = "openai"
+include_analysis = false
+timeout_mins = 1
+
+[ocr.vendors.anthropic.standard]
+model = "anthropic/claude-opus-5.5"
+"#,
+        fake_ocr.display(),
+        api_key_file.display(),
+    ));
+    std::fs::write(root.join("peerswarm.toml"), cfg_txt).unwrap();
+
+    // Create a 1-file feature branch commit so git target resolves cleanly
+    assert!(Command::new("git")
+        .current_dir(&root)
+        .args(["checkout", "-b", "work/codex/r302-test"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(root.join("feature.rs"), "pub fn r302() -> u32 { 302 }\n").unwrap();
+    assert!(Command::new("git")
+        .current_dir(&root)
+        .args(["add", "feature.rs"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .current_dir(&root)
+        .args(["commit", "-m", "feat: r302 fixture"])
+        .status()
+        .unwrap()
+        .success());
+    let head_sha = String::from_utf8(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert!(Command::new("git")
+        .current_dir(&root)
+        .args(["checkout", "dev"])
+        .status()
+        .unwrap()
+        .success());
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    ocr::record_worker_heartbeat(&conn);
+
+    let run_case = |mode: &str| -> (peerswarm::models::ReviewRecord, String, String, Option<ocr::OcrVendorCooldown>) {
+        ocr::clear_all_cooldowns(&conn).unwrap();
+        std::fs::write(&mode_file, mode).unwrap();
+        let req = review::request_review(
+            &ws,
+            &conn,
+            review::RequestReviewInput {
+                kind: "code",
+                author_peer: "codex",
+                reviewer_spec: "claude",
+                requested_tier: "standard",
+                merge_id: None,
+                item_id: None,
+                branch: Some("work/codex/r302-test"),
+                head_sha: Some(&head_sha),
+                artifact_path: None,
+                summary: mode,
+                engine: "auto",
+                send_mail: false,
+                no_probe: true,
+            },
+        )
+        .unwrap();
+        let rv = ocr::execute_ocr_review(&ws, req.reviews[0].id, None, None).unwrap();
+        let err_note = rv.ocr_error.clone().unwrap_or_default();
+        assert!(
+            err_note.contains("(private OCR diagnostic saved locally)"),
+            "{mode}: expected generic local-diag notice in ocr_error: {err_note}"
+        );
+        assert!(
+            !err_note.contains("private/ocr-diag") && !err_note.contains("ocr-diag-review-"),
+            "{mode}: ocr_error must NEVER expose private diag path or filename: {err_note}"
+        );
+        let found = ocr::find_private_ocr_diag_files(&ws, rv.id);
+        assert_eq!(found.len(), 1, "{mode}: expected 1 private diag file, got {found:?}");
+        let diag_full = found.into_iter().next().unwrap();
+        // Review #302 I1: every saved diag file must be 0600!
+        let fmode = std::fs::symlink_metadata(&diag_full).unwrap().mode() & 0o777;
+        assert_eq!(fmode, 0o600, "{mode}: diag file mode must be 0600, got {:o}", fmode);
+        let diag_txt = std::fs::read_to_string(&diag_full).unwrap();
+        let cd = ocr::vendor_cooldown_remaining(&conn, "anthropic");
+        (rv, err_note, diag_txt, cd)
+    };
+
+    // I3.1 Provider error + 0 files -> fallback, RateLimited cooldown, fixed ProviderOrNetwork category (NOT empty coverage!)
+    let (rv1, note1, diag1, cd1) = run_case("provider_zero_files");
+    assert_eq!(rv1.review_engine, "peer");
+    assert_eq!(rv1.ocr_status.as_deref(), Some("fallback"));
+    assert!(note1.contains("OCR provider/network error") && !note1.contains("empty coverage"), "provider_zero_files: {note1}");
+    assert!(diag1.contains("\"failure_kind\": \"rate_limited\"") && diag1.contains("HTTP 503"), "provider_zero_files diag: {diag1}");
+    assert!(cd1.is_some(), "provider_zero_files should set transient vendor cooldown");
+
+    // I3.2 Auth/sign-in error + 0 files -> fallback, BillingOrAuth cooldown, fixed 401 category!
+    let (rv2, note2, diag2, cd2) = run_case("auth_zero_files");
+    assert_eq!(rv2.review_engine, "peer");
+    assert_eq!(rv2.ocr_status.as_deref(), Some("fallback"));
+    assert!(note2.contains("OCR authentication error (HTTP 401)") && !note2.contains("empty coverage"), "auth_zero_files: {note2}");
+    assert!(diag2.contains("\"failure_kind\": \"billing_or_auth\""), "auth_zero_files diag: {diag2}");
+    assert!(cd2.is_some(), "auth_zero_files should set billing/auth cooldown");
+
+    // I3.3 HTTP 400 from flex + 0 files -> fallback, fixed provider category (NOT empty coverage!)
+    let (rv3, note3, diag3, _) = run_case("flex_400_zero_files");
+    assert_eq!(rv3.review_engine, "peer");
+    assert_eq!(rv3.ocr_status.as_deref(), Some("fallback"));
+    assert!(
+        note3.contains("OCR provider/network error") && !note3.contains("empty coverage"),
+        "flex_400_zero_files: {note3}"
+    );
+    assert!(diag3.contains("service_tier"), "private diag should retain scrubbed service_tier detail");
+
+    // I3.4 Skipped default_path -> fallback, LocalOrInput (ZERO vendor cooldown), fixed exclusion category!
+    let (rv4, note4, diag4, cd4) = run_case("skipped_default_path");
+    assert_eq!(rv4.review_engine, "peer");
+    assert_eq!(rv4.ocr_status.as_deref(), Some("fallback"));
+    assert!(
+        note4.contains("excluded by review policy (empty coverage)") && !note4.contains("test_cpu_gate.py"),
+        "skipped_default_path: {note4}"
+    );
+    assert!(diag4.contains("\"failure_kind\": \"local_or_input\"") && diag4.contains("default_path"));
+    assert!(cd4.is_none(), "skipped_default_path must NOT trigger vendor cooldown");
+
+    // I3.5 Findings WITH failed status -> fail closed (never auto-submitted), fixed provider category!
+    let (rv5, note5, diag5, _) = run_case("failed_with_findings");
+    assert_eq!(rv5.review_engine, "peer");
+    assert_eq!(rv5.status, "pending");
+    assert!(note5.contains("OCR provider/network error"), "failed_with_findings: {note5}");
+    assert!(diag5.contains("HTTP 502"), "private diag retains scrubbed HTTP 502 detail");
+
+    // I3.6 completed_with_errors (0 findings AND with findings) -> fail closed (never approved, fixed category!)
+    let (rv6a, note6a, diag6a, _) = run_case("completed_with_errors_empty");
+    assert_eq!(rv6a.review_engine, "peer");
+    assert_eq!(rv6a.status, "pending");
+    assert!(note6a.contains("OCR request timeout"), "cwe_empty: {note6a}");
+    assert!(diag6a.contains("timed out"));
+
+    let (rv6b, note6b, diag6b, _) = run_case("completed_with_errors_findings");
+    assert_eq!(rv6b.review_engine, "peer");
+    assert_eq!(rv6b.status, "pending");
+    assert!(note6b.contains("OCR request timeout"), "cwe_findings: {note6b}");
+    assert!(diag6b.contains("subtask timeout"));
+
+    // I3.7 Missing summary & mixed 0-files-with-comments -> NEVER auto-approve!
+    let (rv7a, note7a, _, _) = run_case("missing_summary_empty");
+    assert_eq!(rv7a.review_engine, "peer");
+    assert_eq!(rv7a.status, "pending");
+    assert!(
+        note7a.contains("OCR execution failed (unknown error)")
+            || note7a.contains("OCR failed: local/input error"),
+        "missing_summary_empty (Review #385 Nit: missing summary != 0 files): {note7a}"
+    );
+
+    let (rv7b, note7b, _, _) = run_case("mixed_zero_files_with_comments");
+    assert_eq!(rv7b.review_engine, "peer");
+    assert_eq!(rv7b.status, "pending");
+    assert!(note7b.contains("zero files reviewed (empty coverage)"), "mixed_zero_files_with_comments: {note7b}");
+
+    // I2 End-to-end: ANSI, \r, bidi, zero-width, and newline split secrets MUST be scrubbed in
+    //    BOTH the saved 0600 diag file AND `reviews.ocr_error`!
+    let (rv8, note8, diag8, _) = run_case("obfuscated_secrets");
+    assert_eq!(rv8.review_engine, "peer");
+    assert_eq!(rv8.ocr_status.as_deref(), Some("fallback"));
+    for forbidden in [
+        live_api_key,
+        "r302livekey11223344",
+        "556677889900",
+        "tok_bidi_",
+        "9988776655443322",
+        "tok_zw_",
+        "1122334455667788",
+        "tok_nl_",
+        "5566778899001122",
+        "\x1b",
+        "\u{202E}",
+        "\u{200B}",
+    ] {
+        assert!(!note8.contains(forbidden), "I2 leak of {forbidden:?} in reviews.ocr_error: {note8}");
+        assert!(!diag8.contains(forbidden), "I2 leak of {forbidden:?} in saved diag JSON: {diag8}");
+    }
+
+    // Claude #3302 / #3326 + Codex #3321 end-to-end:
+    // (a) Missing result.json + adversarial stderr JSON (fake key, login header, prompt/code text,
+    //     private path, truncated unclosed JSON) -> BillingOrAuth (402), fixed status only!
+    let (rv9, note9, _diag9, cd9) = run_case("missing_json_adversarial_stderr_402");
+    assert_eq!(rv9.review_engine, "peer");
+    assert_eq!(rv9.ocr_status.as_deref(), Some("fallback"));
+    assert!(cd9.is_some(), "402 JSON stderr must still trigger BillingOrAuth cooldown");
+    assert_eq!(
+        note9,
+        "OCR billing/credits error (HTTP 402) (private OCR diagnostic saved locally)"
+    );
+
+    // (b) Parsed result.json + adversarial error/message/manifest/Unicode -> RateLimited (503), fixed status only!
+    let (rv10, note10, _diag10, cd10) = run_case("parsed_json_adversarial_503");
+    assert_eq!(rv10.review_engine, "peer");
+    assert_eq!(rv10.ocr_status.as_deref(), Some("fallback"));
+    assert!(cd10.is_some(), "503 parsed JSON must trigger RateLimited cooldown");
+    assert_eq!(
+        note10,
+        "OCR provider/network error (private OCR diagnostic saved locally)"
+    );
+
+    // Item #103 comment #802 / #3482 end-to-end vendor cooldown & pause verification:
+    // (1) `"cache_read_tokens": 340150` MUST NOT set billing/provider error or pause vendor!
+    let (_rv_fp1, note_fp1, _diag_fp1, cd_fp1) = run_case("false_pos_cache_read_tokens_340150");
+    assert!(
+        cd_fp1.is_none(),
+        "cache_read_tokens=340150 must NEVER pause vendor with a cooldown: {cd_fp1:?}"
+    );
+    assert!(
+        !note_fp1.contains("401") && !note_fp1.contains("402") && !note_fp1.contains("340150"),
+        "false-positive cache_read_tokens leaked into ocr_error: {note_fp1}"
+    );
+    assert!(
+        matches!(
+            ocr::evaluate_ocr_routing(&ws, &conn, "code", "auto", "claude", "standard", Some("work/codex/r302-test"), Some(&head_sha)).unwrap(),
+            ocr::OcrRoutingDecision::UseOcr { .. }
+        ),
+        "vendor must remain unpaused (UseOcr) after false_pos_cache_read_tokens_340150"
+    );
+
+    // (2) `"provider": "openrouter"` + context compression error MUST NOT pause vendor!
+    let (_rv_fp2, note_fp2, _diag_fp2, cd_fp2) =
+        run_case("false_pos_provider_openrouter_context_compression");
+    assert!(
+        cd_fp2.is_none(),
+        "echoed provider=openrouter metadata must NEVER pause vendor: {cd_fp2:?}"
+    );
+    assert!(
+        !note_fp2.contains("openrouter")
+            && !note_fp2.contains("context compression")
+            && !note_fp2.contains("provider/network"),
+        "false-positive provider metadata leaked or misclassified in ocr_error: {note_fp2}"
+    );
+    assert!(
+        matches!(
+            ocr::evaluate_ocr_routing(&ws, &conn, "code", "auto", "claude", "standard", Some("work/codex/r302-test"), Some(&head_sha)).unwrap(),
+            ocr::OcrRoutingDecision::UseOcr { .. }
+        ),
+        "vendor must remain unpaused (UseOcr) after context compression error"
+    );
+
+    // (3) True HTTP 401 -> sets billing cooldown & pauses vendor with closed-vocabulary message!
+    let (_rv_tp401, note_tp401, _diag_tp401, cd_tp401) = run_case("true_pos_http_401_stderr");
+    assert_eq!(
+        note_tp401,
+        "OCR authentication error (HTTP 401) (private OCR diagnostic saved locally)"
+    );
+    assert!(!note_tp401.contains("secret_marker_3482_401"));
+    let cd_401 = cd_tp401.expect("real HTTP 401 must set billing cooldown");
+    assert!(
+        cd_401.remaining_secs > ws.config.ocr.transient_cooldown_secs as i64,
+        "HTTP 401 must use billing cooldown ({}s), got {}s",
+        ws.config.ocr.billing_cooldown_secs,
+        cd_401.remaining_secs
+    );
+    assert!(matches!(
+        ocr::evaluate_ocr_routing(&ws, &conn, "code", "auto", "claude", "standard", Some("work/codex/r302-test"), Some(&head_sha)).unwrap(),
+        ocr::OcrRoutingDecision::UsePeer { mark_fallback: true, .. }
+    ));
+
+    // (4) True HTTP 429 & `provider returned error` -> set transient cooldown & pause vendor!
+    let (_rv_tp429, note_tp429, _diag_tp429, cd_tp429) = run_case("true_pos_http_429_stderr");
+    assert_eq!(
+        note_tp429,
+        "OCR rate limit error (HTTP 429) (private OCR diagnostic saved locally)"
+    );
+    assert!(!note_tp429.contains("secret_marker_3482_429"));
+    let cd_429 = cd_tp429.expect("real HTTP 429 must set transient cooldown");
+    assert!(cd_429.remaining_secs <= ws.config.ocr.transient_cooldown_secs as i64);
+    assert!(matches!(
+        ocr::evaluate_ocr_routing(&ws, &conn, "code", "auto", "claude", "standard", Some("work/codex/r302-test"), Some(&head_sha)).unwrap(),
+        ocr::OcrRoutingDecision::UsePeer { mark_fallback: true, .. }
+    ));
+
+    let (_rv_tpprov, note_tpprov, _diag_tpprov, cd_tpprov) = run_case("true_pos_provider_returned_error");
+    assert_eq!(
+        note_tpprov,
+        "OCR provider/network error (private OCR diagnostic saved locally)"
+    );
+    assert!(!note_tpprov.contains("secret_marker_3482_prov"));
+    assert!(cd_tpprov.is_some(), "explicit 'provider returned error' must set transient cooldown");
+
+    // (c) Diag-save failure (`chmod 0500` on today's private diag dir): emits fixed
+    //     "(private OCR diagnostic could not be saved)" with ZERO raw text, path, or io::Error!
+    let today_priv_dir = ws
+        .work_dir
+        .join(ocr::OCR_DIAG_PRIVATE_REL_DIR)
+        .join(chrono::Utc::now().format("%Y/%m/%d").to_string());
+    std::fs::set_permissions(&today_priv_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    ocr::clear_all_cooldowns(&conn).unwrap();
+    std::fs::write(&mode_file, "missing_json_adversarial_stderr_402").unwrap();
+    let req11 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/r302-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "diag_save_fail",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let rv11 = ocr::execute_ocr_review(&ws, req11.reviews[0].id, None, None).unwrap();
+    std::fs::set_permissions(&today_priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let note11 = rv11.ocr_error.as_deref().unwrap_or("");
+    assert_eq!(
+        note11,
+        "OCR billing/credits error (HTTP 402) (private OCR diagnostic could not be saved)"
+    );
+
+    let adv_markers = [
+        "adv_login_cookie_3302",
+        "adv_fake_key_3302",
+        "ADV_PROMPT_CODE_TEXT_3302",
+        "ADV_TRUNCATED_FRAGMENT_3302",
+        "ADV_PARSED_MSG_3326",
+        "ADV_PARSED_ERR_3326",
+        "ADV_MANIFEST_REASON_3326",
+        "adv_file_3326.rs",
+        "安全秘密",
+        "ocr-diag-review-888",
+        "private/ocr-diag",
+        "Permission denied",
+    ];
+    let log_after_9 = std::fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+    for m in adv_markers {
+        assert!(!note9.contains(m), "leaked {m:?} in note9: {note9}");
+        assert!(!note10.contains(m), "leaked {m:?} in note10: {note10}");
+        assert!(!note11.contains(m), "leaked {m:?} in note11: {note11}");
+        assert!(!log_after_9.contains(m), "leaked {m:?} in swarm.log");
+    }
+    // Check vendor cooldown reason in schema_meta too!
+    {
+        let mut st = conn.prepare("SELECT key, value FROM schema_meta WHERE key LIKE 'ocr_cooldown%'").unwrap();
+        for (k, v) in st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .flatten()
+        {
+            for m in adv_markers {
+                assert!(!v.contains(m), "leaked {m:?} in schema_meta[{k}]: {v}");
+            }
+        }
+    }
+    {
+        let mut st = conn.prepare("SELECT summary, COALESCE(details_json, '') FROM events").unwrap();
+        for (s, d) in st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .flatten()
+        {
+            for m in adv_markers {
+                assert!(!s.contains(m), "leaked {m:?} in events.summary: {s}");
+                assert!(!d.contains(m), "leaked {m:?} in events.details_json: {d}");
+            }
+        }
+        let mut st = conn.prepare("SELECT subject, body FROM messages").unwrap();
+        for (s, b) in st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .flatten()
+        {
+            for m in adv_markers {
+                assert!(!s.contains(m), "leaked {m:?} in messages.subject: {s}");
+                assert!(!b.contains(m), "leaked {m:?} in messages.body: {b}");
+            }
+        }
+        let jobs = peerswarm::summarizer::collect_all_pending_jobs(
+            &ws,
+            &conn,
+            &std::collections::BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        for j in &jobs {
+            for m in adv_markers {
+                assert!(!j.user_prompt.contains(m), "leaked {m:?} in summarizer prompt: {}", j.user_prompt);
+            }
+        }
+    }
+
+    // Review #308 [IMPORTANT 2]: Verify `umask 022` and `umask 077` in isolated child subprocesses
+    // (never mutating process-wide umask inside parallel `cargo test --lib` threads!), proving
+    // newly created dated diag dirs are `0700` and diag files are `0600` under both umasks!
+    let bin = bin_path();
+    for umask_val in ["022", "077"] {
+        let sub_root = tempfile::tempdir().unwrap();
+        let sub_repo = sub_root.path().join("repo");
+        std::fs::create_dir_all(&sub_repo).unwrap();
+        std::fs::copy(root.join("peerswarm.toml"), sub_repo.join("peerswarm.toml")).unwrap();
+        std::fs::write(sub_repo.join(".gitignore"), "peerswarm.state/\n").unwrap();
+        std::fs::write(sub_repo.join("README.md"), "# demo\n").unwrap();
+        assert!(Command::new("git").current_dir(&sub_repo).args(["init", "-b", "dev"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["config", "user.email", "t@e.com"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["config", "user.name", "T"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["add", "."]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["commit", "-m", "init"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["checkout", "-b", "work/codex/umask-test"]).status().unwrap().success());
+        std::fs::write(sub_repo.join("f.rs"), "pub fn x() {}\n").unwrap();
+        assert!(Command::new("git").current_dir(&sub_repo).args(["add", "f.rs"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["commit", "-m", "feat"]).status().unwrap().success());
+        let sub_sha = String::from_utf8(
+            Command::new("git").current_dir(&sub_repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+        ).unwrap().trim().to_string();
+        assert!(Command::new("git").current_dir(&sub_repo).args(["checkout", "dev"]).status().unwrap().success());
+
+        let sub_ws = Workspace::discover(Some(&sub_repo)).unwrap();
+        state::init_workspace(&sub_ws, true).unwrap();
+        let sub_conn = open_workspace_db(&sub_ws).unwrap();
+        ocr::record_worker_heartbeat(&sub_conn);
+        std::fs::write(&mode_file, "provider_zero_files").unwrap();
+        let sub_req = review::request_review(
+            &sub_ws,
+            &sub_conn,
+            review::RequestReviewInput {
+                kind: "code",
+                author_peer: "codex",
+                reviewer_spec: "claude",
+                requested_tier: "standard",
+                merge_id: None,
+                item_id: None,
+                branch: Some("work/codex/umask-test"),
+                head_sha: Some(&sub_sha),
+                artifact_path: None,
+                summary: "umask subprocess check",
+                engine: "auto",
+                send_mail: false,
+                no_probe: true,
+            },
+        )
+        .unwrap();
+        let sub_id = sub_req.reviews[0].id;
+        // Remove today's dated private diag dir if pre-created so the child process creates it fresh under its own umask!
+        let today = chrono::Utc::now().format("%Y/%m/%d").to_string();
+        let _ = std::fs::remove_dir_all(sub_ws.work_dir.join(ocr::OCR_DIAG_PRIVATE_REL_DIR).join(&today));
+
+        let sh_out = Command::new("sh")
+            .args([
+                "-c",
+                &format!("umask {umask_val} && exec \"$0\" --root \"$1\" review ocr run \"$2\""),
+                bin.to_str().unwrap(),
+                sub_repo.to_str().unwrap(),
+                &sub_id.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            sh_out.status.success(),
+            "umask {umask_val} subprocess review ocr run failed: {}",
+            String::from_utf8_lossy(&sh_out.stderr)
+        );
+        let sub_rv = review::get_review(&sub_conn, sub_id).unwrap();
+        let sub_note = sub_rv.ocr_error.as_deref().unwrap_or("");
+        assert!(
+            sub_note.contains("(private OCR diagnostic saved locally)"),
+            "umask {umask_val}: expected generic local-diag notice in ocr_error: {sub_note}"
+        );
+        assert!(
+            !sub_note.contains("private/ocr-diag") && !sub_note.contains("ocr-diag-review-"),
+            "umask {umask_val}: ocr_error must NEVER expose private diag path: {sub_note}"
+        );
+        let sub_found = ocr::find_private_ocr_diag_files(&sub_ws, sub_id);
+        assert_eq!(sub_found.len(), 1, "umask {umask_val}: expected 1 private diag file");
+        let sub_diag_full = sub_found.into_iter().next().unwrap();
+        assert!(
+            sub_diag_full.starts_with(sub_ws.work_dir.join(ocr::OCR_DIAG_PRIVATE_REL_DIR)),
+            "umask {umask_val}: diag must live under private/ocr-diag/ outside data_dir, got {}",
+            sub_diag_full.display()
+        );
+        assert!(
+            !sub_diag_full.starts_with(&sub_ws.data_dir),
+            "umask {umask_val}: diag file must be strictly outside data_dir"
+        );
+        let sub_fmode = std::fs::symlink_metadata(&sub_diag_full).unwrap().mode() & 0o777;
+        let sub_dmode = std::fs::symlink_metadata(sub_diag_full.parent().unwrap()).unwrap().mode() & 0o777;
+        assert_eq!(sub_fmode, 0o600, "umask {umask_val}: diag file must be 0600, got {:o}", sub_fmode);
+        assert_eq!(sub_dmode, 0o700, "umask {umask_val}: newly created diag dir must be 0700, got {:o}", sub_dmode);
+    }
+
+    // §7.3(b): Live Mission Control `GET /api/artifact` & `summarizer::resolve_safe_artifact_path`
+    // MUST refuse BOTH the new private path (`private/ocr-diag/...`) AND any legacy
+    // `data/YYYY/MM/DD/ocr-diag-review-*.json` path (including traversal & symlink-canonicalized forms),
+    // while normal artifacts under `work/data/` continue to work!
+    {
+        use peerswarm::{artifact, server, summarizer};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+
+        // 1. Seed a normal artifact (must still return 200 OK).
+        let (ok_art, _) = artifact::put_artifact(
+            &ws,
+            &conn,
+            "normal-note.md",
+            None,
+            Some("normal artifact body"),
+            "note",
+            None,
+            Some("agy"),
+            "test",
+        )
+        .unwrap();
+
+        // 2. Seed a legacy OCR diag inside `ws.data_dir` AND a symlink inside `ws.data_dir` pointing
+        //    to the real private OCR diag outside `ws.data_dir`.
+        let legacy_rel = "data/2026/12/01/ocr-diag-review-999-r1-1700000000000.json";
+        let legacy_abs = ws.work_dir.join(legacy_rel);
+        std::fs::create_dir_all(legacy_abs.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_abs, r#"{"legacy":"must_not_serve"}"#).unwrap();
+
+        let priv_diag_rel = format!("{}/2026/12/01/ocr-diag-review-998-r1-1700000000001.json", ocr::OCR_DIAG_PRIVATE_REL_DIR);
+        let priv_diag_abs = ws.work_dir.join(&priv_diag_rel);
+        std::fs::create_dir_all(priv_diag_abs.parent().unwrap()).unwrap();
+        std::fs::write(&priv_diag_abs, r#"{"private":"must_not_serve"}"#).unwrap();
+
+        let sym_inside_data = ws.data_dir.join("2026/12/01/innocent-alias.json");
+        std::os::unix::fs::symlink(&priv_diag_abs, &sym_inside_data).unwrap();
+        let sym_legacy_inside_data = ws.data_dir.join("2026/12/01/innocent-legacy-alias.json");
+        std::os::unix::fs::symlink(&legacy_abs, &sym_legacy_inside_data).unwrap();
+
+        // Summarizer path resolver MUST reject all private/legacy/symlinked OCR diag paths!
+        assert!(summarizer::resolve_safe_artifact_path(&ws, &ok_art.rel_path).is_some());
+        for forbidden in [
+            priv_diag_rel.as_str(),
+            legacy_rel,
+            "2026/12/01/ocr-diag-review-999-r1-1700000000000.json",
+            "../private/ocr-diag/2026/12/01/ocr-diag-review-998-r1-1700000000001.json",
+            "data/2026/12/01/innocent-alias.json",
+            "data/2026/12/01/innocent-legacy-alias.json",
+        ] {
+            assert!(
+                summarizer::resolve_safe_artifact_path(&ws, forbidden).is_none(),
+                "summarizer::resolve_safe_artifact_path must reject OCR diag path {forbidden:?}"
+            );
+        }
+
+        // Start live server on ephemeral loopback port and test `GET /api/artifact` with valid operator token!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ver = Arc::new(AtomicU64::new(1));
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        let ws_bg = ws.clone();
+        let handle = thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        });
+        let keys = peerswarm::push::ensure_operator_keys(&ws).unwrap();
+        let http_get = |path_q: &str| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req = format!(
+                "GET /api/artifact?path={path_q} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+                keys.operator_token
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut buf = String::new();
+            s.read_to_string(&mut buf).unwrap();
+            buf
+        };
+
+        let ok_resp = http_get(&ok_art.rel_path);
+        assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "normal artifact must succeed: {ok_resp}");
+        assert!(ok_resp.contains("normal artifact body"));
+
+        // Unauthenticated and bad-token requests MUST fail closed with 401 BEFORE looking up any file!
+        let http_get_raw = |path_q: &str, auth_hdr: Option<&str>| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let hdr = auth_hdr
+                .map(|t| format!("X-Operator-Token: {t}\r\n"))
+                .unwrap_or_default();
+            let req = format!("GET /api/artifact?path={path_q} HTTP/1.1\r\nHost: localhost\r\n{hdr}\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            let mut buf = String::new();
+            s.read_to_string(&mut buf).unwrap();
+            buf
+        };
+        for unauth_path in [priv_diag_rel.as_str(), legacy_rel, ok_art.rel_path.as_str()] {
+            let r_no = http_get_raw(unauth_path, None);
+            assert!(
+                r_no.starts_with("HTTP/1.1 401 Unauthorized"),
+                "unauthenticated /api/artifact for {unauth_path:?} must return 401, got: {r_no}"
+            );
+            let r_bad = http_get_raw(unauth_path, Some("wrong-operator-token-xyz"));
+            assert!(
+                r_bad.starts_with("HTTP/1.1 401 Unauthorized"),
+                "bad-token /api/artifact for {unauth_path:?} must return 401, got: {r_bad}"
+            );
+        }
+
+        for forbidden in [
+            priv_diag_rel.as_str(),
+            legacy_rel,
+            "2026/12/01/ocr-diag-review-999-r1-1700000000000.json",
+            "../private/ocr-diag/2026/12/01/ocr-diag-review-998-r1-1700000000001.json",
+            "data/2026/12/01/innocent-alias.json",
+            "data/2026/12/01/innocent-legacy-alias.json",
+        ] {
+            let resp = http_get(forbidden);
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "GET /api/artifact must refuse OCR diag path {forbidden:?} with 403, got: {resp}"
+            );
+            assert!(
+                !resp.contains("must_not_serve"),
+                "GET /api/artifact leaked diag body for {forbidden:?}: {resp}"
+            );
+        }
+
+        // Dashboard JSON output (`/api/snapshot` & `/api/overview`) must contain ZERO private OCR diag paths/filenames!
+        for api_ep in ["/api/snapshot", "/api/overview"] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let req = format!(
+                "GET {api_ep} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+                keys.operator_token
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK"),
+                "authenticated {api_ep} should succeed: {}",
+                &resp[..resp.len().min(200)]
+            );
+            assert!(
+                !resp.contains("private/ocr-diag") && !resp.contains("ocr-diag-review-"),
+                "{api_ep} leaked private OCR diag path or filename in dashboard JSON!"
+            );
+            for m in adv_markers {
+                assert!(
+                    !resp.contains(m),
+                    "{api_ep} leaked adversarial missing-result.json stderr marker {m:?} in dashboard JSON!"
+                );
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
 }

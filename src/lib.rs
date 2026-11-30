@@ -1,6 +1,9 @@
 pub mod accounts;
 pub mod artifact;
 pub mod auth;
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod build_git_hints;
 pub mod cli;
 pub mod colab;
 pub mod config;
@@ -27,6 +30,7 @@ pub mod state;
 pub mod summarizer;
 pub mod tmux;
 pub mod usage;
+pub mod worker_compat;
 
 use anyhow::{bail, Result};
 use cli::*;
@@ -253,10 +257,28 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
             ws.ensure_coordinator("gc")?;
             unreachable!()
         }
+        Commands::WorkerCompat { .. } => {
+            unreachable!("worker-compat is handled before Workspace::discover")
+        }
     }
 }
 
 pub fn run(cli: Cli) -> Result<i32> {
+    // Council #36 Pre-B1: `worker-compat` is 100% read-only and must NEVER call Workspace::discover,
+    // read config files, run `git`, or open/touch/create `peerswarm.db` (works anywhere!).
+    if let Commands::WorkerCompat {
+        verify_protocol,
+        require_features,
+        verify_line,
+    } = cli.command
+    {
+        return worker_compat::run_worker_compat_cli(
+            verify_protocol,
+            &require_features,
+            verify_line,
+        );
+    }
+
     let ws = Workspace::discover(cli.root.as_deref())?;
     let json_mode = cli.json;
 
@@ -2591,6 +2613,10 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
+        Commands::WorkerCompat { .. } => {
+            unreachable!("worker-compat is handled before Workspace::discover")
+        }
+
         Commands::Gc {
             apply,
             targets,
@@ -2891,7 +2917,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     } else {
                         None
                     };
-                    let rec = jobs::run_job(
+                    let (rec, enforced_compat_policy) = jobs::run_job_with_compat_policy(
                         &ws,
                         &conn,
                         jobs::RunJobArgs {
@@ -2916,9 +2942,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&rec)?);
                     } else {
+                        let compat_tag = match enforced_compat_policy {
+                            Some(config::WorkerCompatPolicy::Legacy) => " worker_compat=legacy",
+                            Some(config::WorkerCompatPolicy::Required) | None => "",
+                        };
                         println!(
-                            "Started durable job #{} '{}' on {} (unit={} log={})",
-                            rec.id, rec.name, rec.host, rec.unit_name, rec.log_path
+                            "Started durable job #{} '{}' on {} (unit={} log={}{})",
+                            rec.id, rec.name, rec.host, rec.unit_name, rec.log_path, compat_tag
                         );
                     }
                     Ok(0)

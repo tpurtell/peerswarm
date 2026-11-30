@@ -2139,6 +2139,13 @@ fn serve_artifact(
     renew_cookie: Option<&str>,
 ) -> Result<()> {
     let rel = url_decode(rel_raw);
+    if crate::ocr::is_private_ocr_diag_rel(&rel) {
+        return write_json_error(
+            stream,
+            403,
+            "private OCR diagnostic files are never served via /api/artifact",
+        );
+    }
     if rel.contains("..") || rel.starts_with('/') {
         return write_json_error(stream, 403, "path outside artifacts directory forbidden");
     }
@@ -2153,6 +2160,13 @@ fn serve_artifact(
     let Ok(resolved) = candidate.canonicalize() else {
         return write_json_error(stream, 404, "artifact not found");
     };
+    if crate::ocr::is_private_ocr_diag_path(ws, &resolved) {
+        return write_json_error(
+            stream,
+            403,
+            "private OCR diagnostic files are never served via /api/artifact",
+        );
+    }
     if !resolved.starts_with(&base) || !resolved.is_file() {
         return write_json_error(stream, 403, "path outside artifacts directory forbidden");
     }

@@ -1386,6 +1386,46 @@ impl ColabConfig {
     }
 }
 
+/// Per-host worker compatibility policy for coordinator-to-worker dispatch (Review #267 I1).
+///
+/// Defaults to `Required` (including for any unlisted host or host alias).
+/// `Legacy` MUST be configured explicitly by exact host name (e.g. `kakapo`, `cassowary` until
+/// their approved worker cutover) and skips coordinator + unit `worker-compat` checks while
+/// logging explicit visibility notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerCompatPolicy {
+    #[default]
+    Required,
+    Legacy,
+}
+
+impl WorkerCompatPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkerCompatPolicy::Required => "required",
+            WorkerCompatPolicy::Legacy => "legacy",
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for WorkerCompatPolicy {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "required" => Ok(WorkerCompatPolicy::Required),
+            "legacy" => Ok(WorkerCompatPolicy::Legacy),
+            _ => Err(serde::de::Error::custom(format!(
+                "invalid worker_compat policy {:?}: expected exact lowercase \"required\" or \"legacy\"",
+                raw
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteHostConfig {
     pub host: String,
@@ -1398,6 +1438,14 @@ pub struct RemoteHostConfig {
     /// (defaults to `$HOME/Developer/<project.name>` on the remote host)
     #[serde(default)]
     pub remote_repo: Option<String>,
+    /// Optional explicit path to the `peerswarm` worker executable on this remote host
+    /// (must be an absolute `/...` path or `~/...`; matched by exact `host` name only).
+    #[serde(default)]
+    pub peerswarm_bin: Option<String>,
+    /// Coordinator-to-worker compatibility policy for this exact host name (`"required"` default,
+    /// or explicit `"legacy"` for hosts without a worker binary until their approved cutover).
+    #[serde(default)]
+    pub worker_compat: WorkerCompatPolicy,
 }
 
 #[derive(Debug, Clone)]
@@ -1807,6 +1855,46 @@ fn validate_config(cfg: &Config) -> Result<()> {
             cfg.colab.absent_recheck_delay_secs,
             MIN_COLAB_ABSENT_RECHECK_DELAY_SECS
         );
+    }
+    let mut seen_remote_hosts = std::collections::BTreeSet::new();
+    for rh in &cfg.remote_hosts {
+        let host = rh.host.trim();
+        if host.is_empty() || host != rh.host {
+            bail!(
+                "[[remote_hosts]] host {:?} must be non-empty with no leading/trailing whitespace",
+                rh.host
+            );
+        }
+        if !seen_remote_hosts.insert(host.to_string()) {
+            bail!(
+                "[[remote_hosts]] defines duplicate host entry {:?}",
+                rh.host
+            );
+        }
+        if let Some(ref bin) = rh.peerswarm_bin {
+            if bin.trim().is_empty() || bin != bin.trim() {
+                bail!(
+                    "[[remote_hosts]] host '{}' has invalid peerswarm_bin {:?}: must be non-empty with no leading/trailing whitespace",
+                    rh.host,
+                    bin
+                );
+            }
+            if bin.chars().any(|c| c.is_control()) {
+                bail!(
+                    "[[remote_hosts]] host '{}' has invalid peerswarm_bin: control characters are not allowed",
+                    rh.host
+                );
+            }
+            let valid_prefix = bin.starts_with('/')
+                || (bin.starts_with("~/") && bin.len() > 2);
+            if !valid_prefix {
+                bail!(
+                    "[[remote_hosts]] host '{}' has invalid peerswarm_bin {:?}: relative paths are rejected (must start with '/' or '~/')",
+                    rh.host,
+                    bin
+                );
+            }
+        }
     }
     Ok(())
 }

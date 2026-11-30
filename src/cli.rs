@@ -285,6 +285,19 @@ pub enum Commands {
         cmd: AskCmd,
     },
 
+    /// Read-only protocol & feature compatibility report for coordinator-to-worker dispatch (never touches peerswarm.db)
+    WorkerCompat {
+        /// Optional expected remote protocol version to verify locally (exits 78 on mismatch)
+        #[arg(long)]
+        verify_protocol: Option<u32>,
+        /// Optional required feature string(s) to verify locally (repeatable; exits 78 if missing)
+        #[arg(long = "require-feature")]
+        require_features: Vec<String>,
+        /// Emit ONLY the exact single-line positive verification token on stdout on pass (exits 78 with empty stdout on mismatch)
+        #[arg(long)]
+        verify_line: bool,
+    },
+
     /// Read-only list-only preview of Rust target dirs, merged worktrees, and stale builds (`--apply` disabled pending tracked-GC redesign)
     Gc {
         /// Currently disabled (refuses before opening DB, Docker, or SSH pending Item #57 tracked-GC redesign)

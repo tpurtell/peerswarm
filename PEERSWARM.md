@@ -120,9 +120,29 @@ peerswarm worktree create --peer codex --task k8-fuse-fork --repo ~/Developer/sp
 peerswarm resource exec --locks build --nice 19 -- cargo test --workspace
 peerswarm resource exec --locks sparks,gpu1 --max-run 1800 -- ./run-benchmark.sh
 
+# Launch a remote durable job on a worker host (runs fail-closed `peerswarm worker-compat` pre-check before leases/--sync/launch and re-verifies at remote unit startup):
+peerswarm job run --name v8-gate --peer agy --host maxq --locks maxq-build --sync -- ./run-gate.sh
+
+# Inspect local/worker protocol & feature compatibility (100% compile-time read-only; zero workspace discovery, git, config, or DB access):
+peerswarm worker-compat
+peerswarm worker-compat --verify-protocol 1 --require-feature remote_unit_v1 --require-feature worker_startup_verify_v1 --verify-line
+
 # Safely clean up worktree after merge (recursively checks submodules, stashes, local commits, mounts, active jobs/tickets, and same-UID PIDs)
 peerswarm worktree remove k8-fuse
 ```
+
+### Worker Compatibility Policy & Safe v1 Rollout Order
+
+- **Per-host policy (`[[remote_hosts]]`):** Each remote host supports `worker_compat = "required"` (default, including any unlisted host or host alias; invalid/misspelled values fail config loading) or explicit `"legacy"` (exact host name match ONLY — aliases never inherit `"legacy"`).
+  - Set `maxq` to `worker_compat = "required"`.
+  - Set **only** `kakapo` and `cassowary` to `worker_compat = "legacy"` until each host passes its own approved worker rollout. `"legacy"` skips coordinator C1/C2 and unit startup checks (preserving existing coordinator-generated unit behavior without installing a worker binary), while logging explicit visibility notices in `job run` output, one startup log line, and `events`.
+  - Optional `peerswarm_bin` on `[[remote_hosts]]` (exact host match only) accepts absolute `/...` or `~/...` paths (relative paths rejected). Checks resolve `peerswarm` by path at check time (not inode-pinned); payload commands invoking plain `peerswarm` still resolve via `PATH`, and `git_sha` is build info only (use verified source + binary `sha256sum` for deploy proof).
+- **Compatible v1 rollout ONLY (no drain required):** This workers-first sequence applies ONLY to compatible v1 upgrades (where old coordinators do not check and new v1 workers add `worker-compat`). **Before any future breaking protocol bump (`v1 -> v2`), the coordinator MUST first ship a reviewed overlapping version range supporting both v1 and v2.**
+  1. **Live Policy Config FIRST (while `raptor` is still old):** Review, gate, and land the exact `[[remote_hosts]]` policy in `peerswarm.toml` (and check any `maxq` copy of `peerswarm.toml` with the same parser!) **before** updating `raptor`: `maxq` set to `"required"`, **only** `kakapo` and `cassowary` set to `"legacy"`, every other host unset or `"required"`, and zero duplicate host names. **Important:** older `raptor` ignores unknown `worker_compat` fields and will NOT catch a typo before upgrade, whereas new `raptor` fails closed on invalid `peerswarm.toml` (including `job stop`, `job logs`, and recovery) until fixed — so validate the exact live file with a TOML parser before switching.
+  2. **Workers (`maxq`) SECOND:** Record current binary path (`command -v peerswarm` via plain SSH AND `bash -lc`, `readlink -f`, `sha256sum`, `stat -L -c '%a %U:%G %s'`), active units, and confirm no local `peerswarm.db` exists. Stage the verified `0755` x86-64 binary on the same filesystem, back up the old binary, atomically `mv -f` over the real target (never `cp` in place!), then verify `sha256sum` AND **both** plain JSON (`peerswarm worker-compat` returning one valid JSON object with no extra text) **and** `--verify-line` (`peerswarm worker-compat --verify-protocol 1 --require-feature remote_unit_v1 --require-feature worker_startup_verify_v1 --verify-line`) via **both** plain SSH and `bash -lc`. Older `raptor` continues working normally. **If any check fails, stop — do not update `raptor`.**
+  3. **Coordinator (`raptor`) THIRD:** Re-verify `maxq` plain JSON + `--verify-line`, confirm the live `peerswarm.toml` policy, DB schema version (v23 on `c359292`; verify the backup binary supports the live schema before any rollback!), and that no `job run` launch is currently in flight (running/queued units do not need draining). Back up the current live `raptor` binary (e.g. `014a9b1d` / `c359292`), atomically `mv -f` the verified `0755` binary over the real installed target, verify `sha256sum`, and run normal dashboard restart if needed.
+  4. **Running vs queued jobs & hard check bounds:** Already-running jobs are unaffected across atomic rename, and failed compat checks never block `job logs`, `job stop`, or reconciliation. **Queued** jobs ARE re-checked at C2 when their lease is granted: pre-upgrade queued jobs follow live `peerswarm.toml` (`legacy` on `kakapo`/`cassowary`, `required` on `maxq`), while post-upgrade `required` jobs never silently downgrade to `legacy` (and `legacy` jobs tighten to `required` if config changes while queued). Every remote compat probe (C1/C2) is hard-bounded on both sides (`10s` coordinator SSH + PGID cleanup + C1 signal cleanup + Linux `PR_SET_PDEATHSIG`, and `timeout -k 2 8` on the worker), and the unit startup check (`U`) runs in isolated FIFOs + its own PGID under `timeout -k 2 10` without inheriting `tee`'s pipes so lingering children cannot hold a lease.
+  5. **Rollback order (`raptor` FIRST):** Verify the `raptor` backup supports the live DB schema (e.g. v23 `c359292`; never roll back to a v23 binary on a v24 database!), restore it atomically on the same filesystem first, and keep the compatible new `maxq` binary in place (old `raptor` + new `maxq` is compatible; zero drain). Restore `maxq` only if its new binary is faulty AND only after `raptor` is rolled back and no unstarted new-coordinator units remain pending startup verification. **Never roll `maxq` back while new `raptor` is live.**
 
 ### Submitting to the Merge Queue (Peer -> Master)
 
@@ -210,6 +230,10 @@ peerswarm review waive 8 --by agy --reason "Deferring refactor to follow-up item
 # Reroute a stalled review to the other healthy vendor:
 peerswarm review reroute 9 --to auto --reason "reviewer paused for CLI upgrade"
 ```
+
+- **OpenCodeReview (`ocr`) background cap & failure diagnostics:**
+  - `--background-file` is strictly capped at `<= 7,500` Unicode characters (a 500-char safety margin below `ocr`'s hard 8,000-character limit), preserving commit range, severity instructions, review summary, prior rounds, and linked item first while truncating large attached artifacts first with an explicit cut marker.
+  - When an OCR run fails or falls back (e.g., provider error, timeout, or 0-file `default_path` exclusion), its temporary `caches/ocr-runs/` scratch dir is still deleted, while a bounded (`<= 4 KiB` stderr tail), `0600`, secret- and bidi-scrubbed diagnostic JSON (`ocr-diag-review-<id>-r<round>-<ts>.json` — never storing API keys, auth headers, env vars, or full prompts) is persisted under dated `peerswarm.state/work/data/YYYY/MM/DD/` and linked from `reviews.ocr_error`. Retention follows dated `work/data/YYYY/MM/DD/` job logs/artifacts (safe to prune after 14 days).
 
 ## 6. Health, Subscription Budgets, Multi-Account Failover & No-Spam Etiquette
 

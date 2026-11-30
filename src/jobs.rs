@@ -1,5 +1,5 @@
 use crate::artifact;
-use crate::config::{sanitize_tmux_name, Workspace};
+use crate::config::{sanitize_tmux_name, WorkerCompatPolicy, Workspace};
 use crate::db::{self, log_event};
 use crate::mail;
 use crate::models::{now_iso, JobRecord};
@@ -17,8 +17,8 @@ use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,10 +30,138 @@ const JOB_SELECT_COLS: &str = "id, name, unit_name, host, peer_id, item_id, work
 
 const EXIT_REMOTE_CLAIM_FENCED: i32 = 85;
 static REMOTE_RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static C1_COMPAT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static COLLECTOR_ROTATE_IDX: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn handle_remote_signal(sig: libc::c_int) {
     REMOTE_RECEIVED_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+/// Signal handler for C1 pre-dispatch `worker-compat` checks.
+/// If multiple distinct stop signals arrive while the guard is active (e.g. `SIGINT` then
+/// `SIGTERM`), `AtomicI32::store` retains the latest signal number, which is either consumed
+/// once by the probe/`check_c1_late_signal` `Err` path OR re-delivered once to the restored
+/// handler by outermost `Drop` (never lost, never handled twice).
+extern "C" fn handle_c1_compat_signal(sig: libc::c_int) {
+    C1_COMPAT_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+struct C1SigState {
+    depth: usize,
+    old_term: libc::sigaction,
+    old_int: libc::sigaction,
+    old_hup: libc::sigaction,
+    replaced_term: bool,
+    replaced_int: bool,
+    replaced_hup: bool,
+}
+
+// SAFETY: `C1SigState` is only accessed while holding `C1_SIG_LOCK`.
+unsafe impl Send for C1SigState {}
+
+static C1_SIG_LOCK: std::sync::OnceLock<std::sync::Mutex<C1SigState>> = std::sync::OnceLock::new();
+
+/// Scoped RAII signal handler for C1 pre-dispatch `worker-compat` SSH checks (Review #283 NIT 3,
+/// Review #307 [IMPORTANT 2]).
+/// Ensures stopping `peerswarm job run` (`SIGTERM`/`SIGINT`/`SIGHUP`) during C1 interrupts the
+/// SSH probe, kills & reaps its entire process group, and restores prior signal handlers on drop.
+/// Preserves `SIG_IGN` dispositions (e.g. `nohup` SIGHUP, backgrounded script SIGINT) untouched.
+struct ScopedC1SignalGuard;
+
+impl ScopedC1SignalGuard {
+    fn install() -> Self {
+        let lock = C1_SIG_LOCK.get_or_init(|| {
+            std::sync::Mutex::new(C1SigState {
+                depth: 0,
+                old_term: unsafe { std::mem::zeroed() },
+                old_int: unsafe { std::mem::zeroed() },
+                old_hup: unsafe { std::mem::zeroed() },
+                replaced_term: false,
+                replaced_int: false,
+                replaced_hup: false,
+            })
+        });
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *guard;
+        if st.depth == 0 {
+            C1_COMPAT_SIGNAL.store(0, Ordering::SeqCst);
+            st.replaced_term = false;
+            st.replaced_int = false;
+            st.replaced_hup = false;
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = handle_c1_compat_signal as *const () as usize;
+                libc::sigemptyset(&mut sa.sa_mask);
+                sa.sa_flags = 0;
+                for (sig, old, replaced) in [
+                    (libc::SIGTERM, &mut st.old_term, &mut st.replaced_term),
+                    (libc::SIGINT, &mut st.old_int, &mut st.replaced_int),
+                    (libc::SIGHUP, &mut st.old_hup, &mut st.replaced_hup),
+                ] {
+                    if libc::sigaction(sig, std::ptr::null(), old) == 0
+                        && old.sa_sigaction != libc::SIG_IGN
+                    {
+                        if libc::sigaction(sig, &sa, std::ptr::null_mut()) == 0 {
+                            *replaced = true;
+                        }
+                    }
+                }
+            }
+        }
+        st.depth += 1;
+        Self
+    }
+}
+
+impl Drop for ScopedC1SignalGuard {
+    fn drop(&mut self) {
+        let mut pending_to_reraise = 0;
+        if let Some(lock) = C1_SIG_LOCK.get() {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.depth > 0 {
+                st.depth -= 1;
+                if st.depth == 0 {
+                    unsafe {
+                        if st.replaced_term {
+                            libc::sigaction(libc::SIGTERM, &st.old_term, std::ptr::null_mut());
+                        }
+                        if st.replaced_int {
+                            libc::sigaction(libc::SIGINT, &st.old_int, std::ptr::null_mut());
+                        }
+                        if st.replaced_hup {
+                            libc::sigaction(libc::SIGHUP, &st.old_hup, std::ptr::null_mut());
+                        }
+                    }
+                    st.replaced_term = false;
+                    st.replaced_int = false;
+                    st.replaced_hup = false;
+                    // Review #311 [NIT 1]: consume any unconsumed signal that arrived between
+                    // `check_c1_late_signal` and `Drop`, and re-deliver it AFTER releasing the
+                    // lock so the restored original disposition handles it (zero lost-signal gap).
+                    pending_to_reraise = C1_COMPAT_SIGNAL.swap(0, Ordering::SeqCst);
+                }
+            }
+        }
+        if pending_to_reraise != 0 {
+            unsafe {
+                libc::raise(pending_to_reraise);
+            }
+        }
+    }
+}
+
+fn check_c1_late_signal(host: &str) -> Result<()> {
+    // Review #307 NIT 4 & Review #311 NIT 1: atomically consume `C1_COMPAT_SIGNAL` so an
+    // already-handled Err abort does not double-raise in `Drop`, while any signal arriving
+    // after this check is still re-raised by `Drop` to the restored handler.
+    let late_sig = C1_COMPAT_SIGNAL.swap(0, Ordering::SeqCst);
+    if late_sig != 0 {
+        bail!(
+            "[peerswarm-worker-compat] compatibility check for host '{host}' interrupted by signal {late_sig}; \
+             aborted cleanly before creating any job row, lease, or sync"
+        );
+    }
+    Ok(())
 }
 
 fn install_remote_signal_handlers() {
@@ -362,6 +490,16 @@ pub fn fail_remote_direct_dispatch(conn: &Connection, job_id: i64) -> Result<boo
 /// cgroup slice, locally or over SSH on a cluster host), capturing logs & exit status in SQLite
 /// and alerting the owning peer (and optionally master) on failure.
 pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<JobRecord> {
+    run_job_with_compat_policy(ws, conn, args).map(|(rec, _)| rec)
+}
+
+/// Same as `run_job`, also returning the exact `WorkerCompatPolicy` enforced for remote launches
+/// (`None` for local/colab jobs) so CLI output never recomputes policy from config (Review #311 NIT 2).
+pub fn run_job_with_compat_policy(
+    ws: &Workspace,
+    conn: &Connection,
+    args: RunJobArgs,
+) -> Result<(JobRecord, Option<WorkerCompatPolicy>)> {
     if args.command.is_empty() {
         bail!("job command cannot be empty");
     }
@@ -591,7 +729,8 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
     let use_local_supervisor = exec_mode != "remote_direct";
 
     // Local pre-registration validation for --sync: verify clean source repo + complete recursive
-    // gitlink manifest BEFORE inserting a durable job row, bounded by the same overall sync deadline.
+    // gitlink manifest BEFORE making any SSH compatibility check or inserting a durable job row,
+    // bounded by the same overall sync deadline (Review #267 NIT 10).
     let sync_plan = if args.sync {
         let sync_deadline = Instant::now() + Duration::from_secs(configured_sync_timeout_secs());
         let sync_slug_raw = args.sync_slug.as_deref().unwrap_or(&slug);
@@ -611,6 +750,51 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ws.repo_root.clone()));
         let snapshot = inspect_local_git_tree(&source_dir, sync_deadline)?;
         Some((snapshot, peer_slug, sync_slug, sync_deadline))
+    } else {
+        None
+    };
+
+    // Council #36 Pre-B1 / Review #267 I1: Per-host coordinator-to-worker protocol/feature
+    // compatibility check (defaults to `Required` for every host/alias unless explicitly set to
+    // `worker_compat = "legacy"` by exact host name in `[[remote_hosts]]`).
+    // Runs BEFORE any job row, lease, `--sync` transfer, worker write, or remote unit creation!
+    let remote_compat_policy = if !is_local && !is_colab {
+        let policy = crate::worker_compat::remote_worker_compat_policy(ws, &host);
+        match policy {
+            WorkerCompatPolicy::Required => {
+                // Review #283 NIT 3: catch SIGTERM/SIGINT/SIGHUP during C1 so stopping `job run`
+                // immediately kills & reaps the SSH process group without leaving an orphan SSH.
+                let _c1_sig_guard = ScopedC1SignalGuard::install();
+                match crate::worker_compat::probe_remote_worker_compat_with_interrupt(
+                    ws,
+                    &host,
+                    Duration::from_secs(crate::worker_compat::WORKER_COMPAT_PROBE_TIMEOUT_SECS),
+                    Some(&C1_COMPAT_SIGNAL),
+                ) {
+                    Ok(_) => {
+                        check_c1_late_signal(&host)?;
+                    }
+                    Err(crate::worker_compat::WorkerCompatProbeError::Interrupted(sig)) => {
+                        // Consume handled signal so `_c1_sig_guard`'s `Drop` does not re-raise it
+                        // after we already cleaned up SSH and are returning a clean Err (Review #311 NIT 1).
+                        C1_COMPAT_SIGNAL.swap(0, Ordering::SeqCst);
+                        bail!(
+                            "[peerswarm-worker-compat] compatibility check for host '{host}' interrupted by signal {sig}; \
+                             SSH probe cleaned up before creating any job row, lease, or sync"
+                        );
+                    }
+                    Err(crate::worker_compat::WorkerCompatProbeError::Failed(err)) => {
+                        return Err(err);
+                    }
+                }
+            }
+            WorkerCompatPolicy::Legacy => {
+                eprintln!(
+                    "[peerswarm-worker-compat] host '{host}' uses worker_compat=legacy (skipping coordinator/unit worker-compat checks)"
+                );
+            }
+        }
+        Some(policy)
     } else {
         None
     };
@@ -784,6 +968,24 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         jid
     };
 
+    if remote_compat_policy == Some(WorkerCompatPolicy::Legacy) {
+        let _ = log_event(
+            conn,
+            "job.worker_compat_legacy",
+            args.peer_id.as_deref().unwrap_or("operator"),
+            &format!(
+                "Job #{job_id} '{slug}' on host '{host}' enqueued under explicit worker_compat=legacy (compat checks skipped)"
+            ),
+            Some(&serde_json::json!({
+                "job_id": job_id,
+                "name": slug,
+                "host": host,
+                "phase": "enqueue",
+                "worker_compat": "legacy",
+            })),
+        );
+    }
+
     // If --sync is enabled, materialize an immutable per-job generation `tasks/<slug>/j<job_id>`
     // with bounded overall deadline, and record the resolved remote workdir & remote_units_dir.
     let mut resolved_remote_layout: Option<RemoteLayout> = None;
@@ -915,9 +1117,10 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             cmd_str.clone()
         } else {
             // Remote durable job with coordinator locks: run inside a local supervisor wrapped in
-            // `peerswarm resource exec` so ZERO SSH calls happen before the coordinator lease is
-            // granted, and the ticket is durably fenced in SQLite until authoritative remote
-            // termination is confirmed.
+            // `peerswarm resource exec` so ZERO layout/fence/unit SSH calls happen before the
+            // coordinator lease is granted (after C1 pre-enqueue `worker-compat` passes when
+            // required), and the ticket is durably fenced in SQLite until authoritative remote
+            // termination is confirmed (Review #267 NIT 9).
             let remote_stop_grace = configured_remote_stop_grace_secs();
             let mut inner = vec![
                 shell_quote(&ps_exe),
@@ -1013,6 +1216,20 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             }
             lines.join("\n")
         };
+        let compat_policy_export = remote_compat_policy
+            .map(|p| {
+                format!(
+                    "export {}={}",
+                    crate::worker_compat::ENV_ENQUEUE_WORKER_COMPAT,
+                    p.as_str()
+                )
+            })
+            .unwrap_or_default();
+        let compat_start_tag = if remote_compat_policy == Some(WorkerCompatPolicy::Legacy) {
+            " worker_compat=legacy"
+        } else {
+            ""
+        };
         let script = format!(
             r#"#!/usr/bin/env bash
 set -uo pipefail
@@ -1024,6 +1241,7 @@ export PEERSWARM_JOB_UNIT={unit_q}
 {peer_export}
 {item_export}
 {build_jobs_export}
+{compat_policy_export}
 {test_tmux_export}
 exec 3>&1
 if ! ( mkdir -p {log_dir} && : >>{log_file} ) 2>/dev/null; then
@@ -1034,7 +1252,7 @@ if ! ( mkdir -p {log_dir} && : >>{log_file} ) 2>/dev/null; then
     exit 1
 fi
 exec >>{log_file} 2>&1
-_START_LINE="$(printf '[peerswarm-job #%s %s] started %s host=%s workdir=%s' {job_id} {unit_q} "$(date -Is)" {host_q} {wd_q})"
+_START_LINE="$(printf '[peerswarm-job #%s %s] started %s host=%s workdir=%s%s' {job_id} {unit_q} "$(date -Is)" {host_q} {wd_q} {compat_start_tag_q})"
 printf '%s\n' "$_START_LINE"
 printf '%s\n' "$_START_LINE" >&3 2>/dev/null || true
 CHILD_PID=""
@@ -1098,6 +1316,7 @@ exit "$STATUS"
                 .unwrap_or_default(),
             item_export = item_export,
             build_jobs_export = build_jobs_export,
+            compat_policy_export = compat_policy_export,
             test_tmux_export = test_tmux_export,
             log_dir = shell_quote(&today.display().to_string()),
             log_file = shell_quote(&log_full.display().to_string()),
@@ -1106,6 +1325,7 @@ exit "$STATUS"
             unit_q = shell_quote(&unit_name),
             host_q = shell_quote(&host),
             wd_q = shell_quote(&workdir),
+            compat_start_tag_q = shell_quote(compat_start_tag),
             exec_line = exec_line,
             ps_exe = shell_quote(&ps_exe),
         );
@@ -1268,6 +1488,9 @@ exit "$STATUS"
             );
         }
         let remote_cmd = build_remote_unit_command(
+            ws,
+            &host,
+            remote_compat_policy.unwrap_or(WorkerCompatPolicy::Required),
             &layout,
             &workdir,
             &unit_base,
@@ -1368,26 +1591,26 @@ exit "$STATUS"
         })),
     )?;
 
-    get_job(conn, job_id)
+    Ok((get_job(conn, job_id)?, remote_compat_policy))
 }
 
 #[derive(Debug, Clone)]
-struct RemoteLayout {
-    remote_units_dir: String,
-    remote_repo_root: Option<String>,
-    remote_state_dir: Option<String>,
+pub(crate) struct RemoteLayout {
+    pub(crate) remote_units_dir: String,
+    pub(crate) remote_repo_root: Option<String>,
+    pub(crate) remote_state_dir: Option<String>,
 }
 
-struct RemoteLeaseEnv<'a> {
-    locks_csv: &'a str,
-    fence_id: &'a str,
-    remote_host: &'a str,
-    claim_dir: &'a str,
-    parent_alloc_slots_json: &'a str,
-    parent_exclusive: bool,
-    parent_release_by_epoch: Option<f64>,
-    compat_prefix: Option<&'a str>,
-    default_build_jobs: Option<u32>,
+pub(crate) struct RemoteLeaseEnv<'a> {
+    pub(crate) locks_csv: &'a str,
+    pub(crate) fence_id: &'a str,
+    pub(crate) remote_host: &'a str,
+    pub(crate) claim_dir: &'a str,
+    pub(crate) parent_alloc_slots_json: &'a str,
+    pub(crate) parent_exclusive: bool,
+    pub(crate) parent_release_by_epoch: Option<f64>,
+    pub(crate) compat_prefix: Option<&'a str>,
+    pub(crate) default_build_jobs: Option<u32>,
 }
 
 fn state_dir_basename(ws: &Workspace) -> &str {
@@ -1544,7 +1767,10 @@ fn probe_remote_layout(
 /// The remote wrapper checks BOTH payload status AND log/exit-file publication so silent
 /// artifact-write failures never report exit 0.
 #[allow(clippy::too_many_arguments)]
-fn build_remote_unit_command(
+pub(crate) fn build_remote_unit_command(
+    ws: &Workspace,
+    host: &str,
+    compat_policy: WorkerCompatPolicy,
     layout: &RemoteLayout,
     workdir: &str,
     unit_base: &str,
@@ -1559,6 +1785,24 @@ fn build_remote_unit_command(
     let remote_log = format!("{rdir}/{unit_base}.log");
     let remote_exit = format!("{rdir}/{unit_base}.exit");
     let wait_flags = if wait_pipe { "--wait --pipe " } else { "" };
+    // Council #36 Pre-B1 / Review #267 I1 & I2:
+    // - Under `Required` (default): verify worker compatibility at remote unit startup with an
+    //   exact positive verification line + timeout + bounded read BEFORE running the payload.
+    // - Under explicit `Legacy` (e.g. kakapo/cassowary until approved cutover): skip the worker
+    //   binary check so hosts without `peerswarm` keep working, emitting ONE clear startup log line.
+    let guarded_cmd = match compat_policy {
+        WorkerCompatPolicy::Required => {
+            let startup_compat =
+                crate::worker_compat::build_worker_startup_compat_check_snippet(ws, host);
+            format!("{startup_compat} && ( {cmd_str} )")
+        }
+        WorkerCompatPolicy::Legacy => {
+            let host_q = shell_quote(host);
+            format!(
+                "printf '[peerswarm-remote #%s] worker_compat=legacy host=%s (startup compat check skipped by explicit config)\\n' \"${{PEERSWARM_JOB_ID:-?}}\" {host_q}; ( {cmd_str} )"
+            )
+        }
+    };
     // Item #86:
     // - When `wait_pipe` is true (`remote_supervised`), `systemd-run --wait --pipe` binds unit
     //   stdout/stderr directly to the SSH pipe (bypassing remote journald), and the coordinator's
@@ -1570,12 +1814,12 @@ fn build_remote_unit_command(
     let body = if wait_pipe {
         format!(
             "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; _PS=(\"${{PIPESTATUS[@]}}\"); ST=\"${{_PS[0]:-1}}\"; TEE_ST=\"${{_PS[1]:-1}}\"; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
-            cmd = cmd_str,
+            cmd = guarded_cmd,
         )
     } else {
         format!(
             "exec 3>&1; set +e; if ! ( : >>\"$PEERSWARM_REMOTE_LOG\" ) 2>/dev/null; then ST=1; printf '[peerswarm-remote #%s] ERROR: failed opening remote log %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_LOG\" >&3 2>/dev/null || true; ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ) 2>/dev/null || true; exec 3>&-; exit \"$ST\"; fi; exec >>\"$PEERSWARM_REMOTE_LOG\" 2>&1; printf '[peerswarm-remote #%s] started %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" >&3 2>/dev/null || true; ( {cmd} ) 3>&-; ST=$?; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then printf '[peerswarm-remote #%s] ERROR: failed publishing remote exit file %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_EXIT\" >&3 2>/dev/null || true; echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2 || true; exec 3>&-; exit 1; fi; printf '[peerswarm-remote #%s] finished %s exit=%s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" \"$ST\" >&3 2>/dev/null || true; exec 3>&-; exit \"$ST\"",
-            cmd = cmd_str,
+            cmd = guarded_cmd,
         )
     };
     let mut extra_setenv = format!(
@@ -2149,6 +2393,133 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
             } => (ticket_seq, existing_remote_units_dir),
         };
 
+    // Council #36 Pre-B1 / Review #267 I1, I3, I4:
+    // Resolve effective compat policy for this queued job:
+    // - Pre-upgrade queued jobs (no PEERSWARM_ENQUEUE_WORKER_COMPAT) follow live `peerswarm.toml`.
+    // - Post-upgrade queued jobs NEVER silently downgrade from `required` to `legacy` if config
+    //   changes while queued (and tighten immediately if config moved `legacy` -> `required`).
+    // - Any policy drift or `legacy` bypass is explicitly logged + recorded in `events`.
+    let enqueue_compat_policy = crate::worker_compat::parse_enqueue_worker_compat_env(
+        std::env::var(crate::worker_compat::ENV_ENQUEUE_WORKER_COMPAT)
+            .ok()
+            .as_deref(),
+    );
+    let live_compat_policy = crate::worker_compat::remote_worker_compat_policy(ws, &args.host);
+    let effective_compat_policy = crate::worker_compat::resolve_queued_worker_compat_policy(
+        enqueue_compat_policy,
+        live_compat_policy,
+    );
+    if let Some(enq) = enqueue_compat_policy {
+        if enq != live_compat_policy {
+            let note = format!(
+                "Job #{} on host '{}' saw worker_compat config change while queued (enqueue={}, config={} -> enforcing {})",
+                args.job_id,
+                args.host,
+                enq.as_str(),
+                live_compat_policy.as_str(),
+                effective_compat_policy.as_str()
+            );
+            eprintln!("[peerswarm-worker-compat] {note}");
+            let _ = log_event(
+                &conn,
+                "job.worker_compat_policy_drift",
+                "supervisor",
+                &note,
+                Some(&serde_json::json!({
+                    "job_id": args.job_id,
+                    "host": args.host,
+                    "enqueue_policy": enq.as_str(),
+                    "config_policy": live_compat_policy.as_str(),
+                    "effective_policy": effective_compat_policy.as_str(),
+                })),
+            );
+        }
+    }
+
+    match effective_compat_policy {
+        WorkerCompatPolicy::Required => {
+            // Re-verify remote worker compatibility immediately after lease grant and BEFORE
+            // fencing or launching the remote unit (never cached; catches worker binary changes
+            // while queued; propagates supervisor stop signal; fails closed without fencing so
+            // the coordinator lease releases cleanly!).
+            match crate::worker_compat::probe_remote_worker_compat_with_interrupt(
+                ws,
+                &args.host,
+                Duration::from_secs(crate::worker_compat::WORKER_COMPAT_PROBE_TIMEOUT_SECS),
+                Some(&REMOTE_RECEIVED_SIGNAL),
+            ) {
+                Ok(_) => {}
+                Err(crate::worker_compat::WorkerCompatProbeError::Interrupted(sig)) => {
+                    let exit_code = 128 + sig;
+                    eprintln!(
+                        "[peerswarm-worker-compat] job #{} interrupted by signal {} during pre-launch compatibility check; releasing lease without fencing",
+                        args.job_id, sig
+                    );
+                    let _ = finalize_fenced_remote_job_atomic(
+                        ws,
+                        &conn,
+                        args.job_id,
+                        None,
+                        "stopped",
+                        exit_code as i64,
+                    );
+                    return Ok(exit_code);
+                }
+                Err(crate::worker_compat::WorkerCompatProbeError::Failed(err)) => {
+                    let safe_msg =
+                        crate::worker_compat::sanitize_stderr_for_error(ws, &format!("{err:#}"), 400);
+                    eprintln!("{safe_msg}");
+                    let _ = log_event(
+                        &conn,
+                        "job.worker_compat_refused",
+                        "supervisor",
+                        &format!(
+                            "Job #{} on host '{}' refused at post-lease worker-compat check: {safe_msg}",
+                            args.job_id, args.host
+                        ),
+                        Some(&serde_json::json!({
+                            "job_id": args.job_id,
+                            "host": args.host,
+                            "phase": "post_lease",
+                            "error": safe_msg,
+                        })),
+                    );
+                    let _ = finalize_fenced_remote_job_atomic(
+                        ws,
+                        &conn,
+                        args.job_id,
+                        None,
+                        "failed",
+                        1,
+                    );
+                    // Review #283 NIT 7: return the already-redacted, length-bounded message so
+                    // raw unredacted parser details never reach the job log.
+                    return Err(anyhow::anyhow!("{safe_msg}"));
+                }
+            }
+        }
+        WorkerCompatPolicy::Legacy => {
+            let note = format!(
+                "Job #{} on host '{}' running under explicit worker_compat=legacy (post-lease & startup compat checks skipped)",
+                args.job_id, args.host
+            );
+            eprintln!("[peerswarm-remote #{}] {note}", args.job_id);
+            let _ = log_event(
+                &conn,
+                "job.worker_compat_legacy",
+                "supervisor",
+                &note,
+                Some(&serde_json::json!({
+                    "job_id": args.job_id,
+                    "host": args.host,
+                    "phase": "post_lease",
+                    "enqueue_policy": enqueue_compat_policy.map(|p| p.as_str()),
+                    "worker_compat": "legacy",
+                })),
+            );
+        }
+    }
+
     // Resolve the remote units directory ONCE before fencing/launching so the exact path is
     // durably persisted in `jobs.remote_units_dir` and never re-guessed during recovery!
     let layout = match existing_remote_units_dir {
@@ -2240,6 +2611,9 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     };
     let job_item_id = get_job(&conn, args.job_id).ok().and_then(|j| j.item_id);
     let remote_cmd = build_remote_unit_command(
+        ws,
+        &args.host,
+        effective_compat_policy,
         &layout,
         &args.workdir,
         &args.unit_base,
@@ -2722,14 +3096,27 @@ pub(crate) enum BoundedSshOutcome {
     Output(std::process::Output),
     Interrupted(i32),
     TimedOut,
+    OutputExceeded { stream: &'static str },
     SpawnFailed(String),
 }
 
-fn read_pipe_bounded(mut reader: impl Read, max_bytes: Option<usize>) -> Vec<u8> {
+fn read_pipe_bounded(
+    mut reader: impl Read,
+    max_bytes: Option<usize>,
+    overflow_flag: Option<Arc<AtomicBool>>,
+) -> Vec<u8> {
     match max_bytes {
         None => {
             let mut buf = Vec::new();
-            let _ = reader.read_to_end(&mut buf);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
             buf
         }
         Some(cap) => {
@@ -2737,13 +3124,21 @@ fn read_pipe_bounded(mut reader: impl Read, max_bytes: Option<usize>) -> Vec<u8>
             let mut chunk = [0u8; 2048];
             loop {
                 match reader.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
                     Ok(n) => {
                         if buf.len() < cap {
                             let take = (cap - buf.len()).min(n);
                             buf.extend_from_slice(&chunk[..take]);
                         }
+                        if let Some(ref flag) = overflow_flag {
+                            if buf.len() >= cap {
+                                flag.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
             buf
@@ -2751,8 +3146,36 @@ fn read_pipe_bounded(mut reader: impl Read, max_bytes: Option<usize>) -> Vec<u8>
     }
 }
 
+/// Non-reaping child exit probe on Linux (`waitid(..., WNOWAIT)`) so strict process-group cleanup
+/// can signal `-pgid` BEFORE reaping the leader PID, eliminating any PID-reuse window (Review #283 NIT 4).
+#[cfg(target_os = "linux")]
+fn child_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let si_pid = unsafe { info.si_pid() };
+    Ok(si_pid == pid as libc::pid_t)
+}
+
 /// Drain `child`'s piped stdout and stderr concurrently on background reader threads while
 /// polling `child.try_wait()` against `deadline` (and optional signal `interrupt_flag`).
+///
+/// When `strict_cleanup_pgid` is true (used by `run_ssh_bounded_strict_capped` for `worker-compat`):
+/// - On normal child exit, bounds pipe draining to `min(remaining, 200ms)`; if a leftover child
+///   in `pgid` still holds stdout/stderr open, kills the entire process group promptly AND always
+///   kills `-pgid` BEFORE reaping the leader PID so ZERO orphaned SSH child processes remain (Review #267 I3, #283 NIT 4).
+/// - When `abort_on_overflow` is true and either stream reaches `max_bytes` (passed as `MAX + 1`),
+///   immediately kills `-pgid`, reaps `child`, and returns `BoundedSshOutcome::OutputExceeded`.
+#[allow(clippy::too_many_arguments)]
 fn wait_child_with_output_bounded_inner(
     mut child: Child,
     pgid: i32,
@@ -2761,18 +3184,23 @@ fn wait_child_with_output_bounded_inner(
     poll_interval: Duration,
     max_bytes: Option<usize>,
     interrupt_flag: Option<&AtomicI32>,
+    strict_cleanup_pgid: bool,
+    abort_on_overflow: bool,
 ) -> BoundedSshOutcome {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
     let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    let out_overflow = abort_on_overflow.then(|| Arc::new(AtomicBool::new(false)));
+    let err_overflow = abort_on_overflow.then(|| Arc::new(AtomicBool::new(false)));
 
     if let Some(out) = stdout_pipe {
+        let ov = out_overflow.clone();
         let _ = thread::Builder::new()
             .name("ps-pipe-out".into())
             .spawn(move || {
-                let buf = read_pipe_bounded(out, max_bytes);
+                let buf = read_pipe_bounded(out, max_bytes, ov);
                 let _ = out_tx.send(buf);
             });
     } else {
@@ -2780,15 +3208,32 @@ fn wait_child_with_output_bounded_inner(
     }
 
     if let Some(err) = stderr_pipe {
+        let ov = err_overflow.clone();
         let _ = thread::Builder::new()
             .name("ps-pipe-err".into())
             .spawn(move || {
-                let buf = read_pipe_bounded(err, max_bytes);
+                let buf = read_pipe_bounded(err, max_bytes, ov);
                 let _ = err_tx.send(buf);
             });
     } else {
         let _ = err_tx.send(Vec::new());
     }
+
+    let check_overflow = || -> Option<&'static str> {
+        if out_overflow
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            Some("stdout")
+        } else if err_overflow
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            Some("stderr")
+        } else {
+            None
+        }
+    };
 
     loop {
         if let Some(flag) = interrupt_flag {
@@ -2804,33 +3249,104 @@ fn wait_child_with_output_bounded_inner(
                 return BoundedSshOutcome::Interrupted(sig);
             }
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // Allow reader threads to finish draining remaining kernel pipe bytes up to
-                // the remaining deadline (with a 500ms floor for just-exited fast commands),
-                // without blocking forever if a detached grandchild kept an FD open.
-                let drain_deadline = Instant::now()
-                    + deadline
+        if let Some(stream) = check_overflow() {
+            signal_process_group(pgid, libc::SIGTERM);
+            thread::sleep(kill_grace.min(Duration::from_millis(50)));
+            signal_process_group(pgid, libc::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_rx.recv_timeout(Duration::from_millis(50));
+            let _ = err_rx.recv_timeout(Duration::from_millis(50));
+            return BoundedSshOutcome::OutputExceeded { stream };
+        }
+        if strict_cleanup_pgid {
+            #[cfg(target_os = "linux")]
+            let exited_state = child_exited_without_reaping(child.id());
+            #[cfg(not(target_os = "linux"))]
+            let exited_state: std::io::Result<bool> = match child.try_wait() {
+                Ok(Some(_)) => Ok(true),
+                Ok(None) => Ok(false),
+                Err(e) => Err(e),
+            };
+            match exited_state {
+                Ok(true) => {
+                    // Normal exit detected BEFORE reaping the leader PID (on Linux via WNOWAIT),
+                    // so `pgid` cannot be recycled by the OS while we drain pipes & clean up `-pgid`!
+                    let short_wait = deadline
                         .saturating_duration_since(Instant::now())
-                        .max(Duration::from_millis(500));
-                let stdout = out_rx
-                    .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-                    .unwrap_or_default();
-                let stderr = err_rx
-                    .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-                    .unwrap_or_default();
-                return BoundedSshOutcome::Output(std::process::Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
+                        .min(Duration::from_millis(200));
+                    let mut out_val = out_rx.recv_timeout(short_wait).ok();
+                    let err_wait = if out_val.is_some() {
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(200))
+                    } else {
+                        Duration::from_millis(0)
+                    };
+                    let mut err_val = err_rx.recv_timeout(err_wait).ok();
+                    if out_val.is_none() || err_val.is_none() {
+                        signal_process_group(pgid, libc::SIGTERM);
+                        thread::sleep(kill_grace.min(Duration::from_millis(50)));
+                        signal_process_group(pgid, libc::SIGKILL);
+                        if out_val.is_none() {
+                            out_val = out_rx.recv_timeout(Duration::from_millis(200)).ok();
+                        }
+                        if err_val.is_none() {
+                            err_val = err_rx.recv_timeout(Duration::from_millis(200)).ok();
+                        }
+                    }
+                    // Unconditionally clean up any remaining child in `ssh`'s own process group
+                    // BEFORE reaping the leader zombie PID (zero PID-reuse window).
+                    signal_process_group(pgid, libc::SIGKILL);
+                    let status = match child.wait() {
+                        Ok(s) => s,
+                        Err(_) => return BoundedSshOutcome::TimedOut,
+                    };
+                    if let Some(stream) = check_overflow() {
+                        return BoundedSshOutcome::OutputExceeded { stream };
+                    }
+                    return BoundedSshOutcome::Output(std::process::Output {
+                        status,
+                        stdout: out_val.unwrap_or_default(),
+                        stderr: err_val.unwrap_or_default(),
+                    });
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    signal_process_group(pgid, libc::SIGKILL);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return BoundedSshOutcome::TimedOut;
+                }
             }
-            Ok(None) => {}
-            Err(_) => {
-                signal_process_group(pgid, libc::SIGKILL);
-                let _ = child.kill();
-                let _ = child.wait();
-                return BoundedSshOutcome::TimedOut;
+        } else {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // Non-strict callers (e.g. `maxq-build` pressure checks, remote_direct launch):
+                    // keep full drain budget so delayed output readers never miss pressure readings (NIT 4).
+                    let drain_deadline = Instant::now()
+                        + deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(500));
+                    let stdout = out_rx
+                        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_default();
+                    let stderr = err_rx
+                        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_default();
+                    return BoundedSshOutcome::Output(std::process::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    signal_process_group(pgid, libc::SIGKILL);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return BoundedSshOutcome::TimedOut;
+                }
             }
         }
         if Instant::now() >= deadline {
@@ -2869,18 +3385,61 @@ fn wait_child_with_output_bounded(
         poll_interval,
         None,
         None,
+        false,
+        false,
     ) {
         BoundedSshOutcome::Output(o) => Some(o),
         _ => None,
     }
 }
 
-pub(crate) fn run_ssh_bounded_capped(
+fn build_ssh_bounded_capped_args(
+    host: &str,
+    remote_cmd: &str,
+    connect_timeout_secs: u64,
+    strict_no_multiplex: bool,
+) -> Vec<String> {
+    let connect_timeout = format!("ConnectTimeout={connect_timeout_secs}");
+    let mut args = vec![
+        "-n".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+    ];
+    // Review #307 [IMPORTANT 1]: only disable SSH ControlMaster multiplexing for strict
+    // `worker-compat` probes (`abort_on_overflow = true`), preserving multiplexing for non-strict
+    // callers like `resource.rs` PSI pressure probes.
+    if strict_no_multiplex {
+        args.push("-o".to_string());
+        args.push("ControlMaster=no".to_string());
+        args.push("-o".to_string());
+        args.push("ControlPath=none".to_string());
+    }
+    args.push("-o".to_string());
+    args.push(connect_timeout);
+    args.push(host.to_string());
+    args.push(remote_cmd.to_string());
+    args
+}
+
+fn compute_ssh_connect_timeout_secs(remaining_secs: u64, abort_on_overflow: bool) -> u64 {
+    if abort_on_overflow {
+        // Review #397 [NIT 5]: leave headroom for the remote `worker-compat` timeout so
+        // remote exit 124 diagnostics remain reachable on slow SSH handshakes.
+        remaining_secs
+            .saturating_sub(crate::worker_compat::WORKER_COMPAT_REMOTE_TIMEOUT_SECS + 1)
+            .max(1)
+    } else {
+        remaining_secs
+    }
+}
+
+fn run_ssh_bounded_capped_impl(
     host: &str,
     remote_cmd: &str,
     deadline: Instant,
     max_bytes: usize,
     interrupt_flag: Option<&AtomicI32>,
+    abort_on_overflow: bool,
 ) -> BoundedSshOutcome {
     if let Some(flag) = interrupt_flag {
         let sig = flag.load(Ordering::SeqCst);
@@ -2895,23 +3454,28 @@ pub(crate) fn run_ssh_bounded_capped(
         .saturating_duration_since(Instant::now())
         .as_secs()
         .clamp(1, 10);
-    let connect_timeout = format!("ConnectTimeout={remaining_secs}");
+    let connect_timeout_secs =
+        compute_ssh_connect_timeout_secs(remaining_secs, abort_on_overflow);
+    let ssh_args =
+        build_ssh_bounded_capped_args(host, remote_cmd, connect_timeout_secs, abort_on_overflow);
     let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-n",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        &connect_timeout,
-        host,
-        remote_cmd,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args(&ssh_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let parent_pid = std::process::id() as libc::pid_t;
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             libc::setpgid(0, 0);
+            // Review #283 NIT 3: even if the coordinator process is hard-killed (`SIGKILL`)
+            // mid-probe, deliver SIGTERM to the SSH child immediately on Linux.
+            #[cfg(target_os = "linux")]
+            if abort_on_overflow {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if libc::getppid() != parent_pid {
+                    libc::_exit(143);
+                }
+            }
             Ok(())
         });
     }
@@ -2920,15 +3484,46 @@ pub(crate) fn run_ssh_bounded_capped(
         Err(err) => return BoundedSshOutcome::SpawnFailed(err.to_string()),
     };
     let pgid = child.id() as i32;
+    let cap = if abort_on_overflow {
+        max_bytes.saturating_add(1)
+    } else {
+        max_bytes
+    };
     wait_child_with_output_bounded_inner(
         child,
         pgid,
         deadline,
         Duration::from_millis(100),
         Duration::from_millis(25),
-        Some(max_bytes),
+        Some(cap),
         interrupt_flag,
+        abort_on_overflow,
+        abort_on_overflow,
     )
+}
+
+pub(crate) fn run_ssh_bounded_capped(
+    host: &str,
+    remote_cmd: &str,
+    deadline: Instant,
+    max_bytes: usize,
+    interrupt_flag: Option<&AtomicI32>,
+) -> BoundedSshOutcome {
+    run_ssh_bounded_capped_impl(host, remote_cmd, deadline, max_bytes, interrupt_flag, false)
+}
+
+/// Strictly bounded SSH helper for `worker-compat` probes (Review #267 I3):
+/// reads at most `max_bytes + 1` bytes per stream, immediately kills `-pgid` and returns
+/// `OutputExceeded` on overflow, cleans up leftover processes in `-pgid` on timeout, signal, OR
+/// normal exit, and disables SSH ControlMaster multiplexing (`ControlMaster=no`, `ControlPath=none`).
+pub(crate) fn run_ssh_bounded_strict_capped(
+    host: &str,
+    remote_cmd: &str,
+    deadline: Instant,
+    max_bytes: usize,
+    interrupt_flag: Option<&AtomicI32>,
+) -> BoundedSshOutcome {
+    run_ssh_bounded_capped_impl(host, remote_cmd, deadline, max_bytes, interrupt_flag, true)
 }
 
 fn run_ssh_bounded(host: &str, remote_cmd: &str, deadline: Instant) -> Option<std::process::Output> {
@@ -7126,5 +7721,263 @@ mod tests {
         // Host-prefixed remote log spec returns None (must fetch via SSH)
         job.log_path = "maxq:/home/tj/remote.log".to_string();
         assert_eq!(resolve_local_log_path(&ws, &job), None);
+    }
+
+    #[test]
+    fn test_review307_i1_ssh_multiplexing_only_disabled_in_strict_mode() {
+        let strict = build_ssh_bounded_capped_args("maxq", "true", 8, true);
+        assert!(strict.iter().any(|a| a == "ControlMaster=no"));
+        assert!(strict.iter().any(|a| a == "ControlPath=none"));
+        assert!(strict.iter().any(|a| a == "ConnectTimeout=8"));
+
+        let non_strict = build_ssh_bounded_capped_args("maxq", "true", 8, false);
+        assert!(
+            !non_strict.iter().any(|a| a.contains("ControlMaster")),
+            "non-strict SSH probe (e.g. PSI check) must preserve ControlMaster multiplexing: {non_strict:?}"
+        );
+        assert!(
+            !non_strict.iter().any(|a| a.contains("ControlPath")),
+            "non-strict SSH probe must preserve ControlPath multiplexing: {non_strict:?}"
+        );
+        assert!(non_strict.iter().any(|a| a == "BatchMode=yes"));
+        assert!(non_strict.iter().any(|a| a == "ConnectTimeout=8"));
+
+        // Review #397 [NIT 5]: strict worker-compat probes reserve headroom for remote timeout.
+        assert_eq!(compute_ssh_connect_timeout_secs(10, true), 4);
+        assert_eq!(compute_ssh_connect_timeout_secs(6, true), 1);
+        assert_eq!(compute_ssh_connect_timeout_secs(3, true), 1);
+        assert_eq!(compute_ssh_connect_timeout_secs(10, false), 10);
+    }
+
+    #[test]
+    fn test_review307_i2_and_nit4_scoped_c1_signal_guard_sig_ign_normal_nested_and_late_signal() {
+        // Save current SIGHUP & SIGTERM dispositions:
+        // - Set SIGHUP = SIG_IGN (simulating `nohup`)
+        // - Set SIGTERM = SIG_DFL (normal signal)
+        let mut orig_hup: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut orig_term: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut ign: libc::sigaction = unsafe { std::mem::zeroed() };
+        ign.sa_sigaction = libc::SIG_IGN;
+        let mut dfl: libc::sigaction = unsafe { std::mem::zeroed() };
+        dfl.sa_sigaction = libc::SIG_DFL;
+        unsafe {
+            libc::sigemptyset(&mut ign.sa_mask);
+            libc::sigemptyset(&mut dfl.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGHUP, &ign, &mut orig_hup), 0);
+            assert_eq!(libc::sigaction(libc::SIGTERM, &dfl, &mut orig_term), 0);
+        }
+
+        let read_disp = |sig: libc::c_int| -> usize {
+            let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe {
+                assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut cur), 0);
+            }
+            cur.sa_sigaction
+        };
+        let handler_addr = handle_c1_compat_signal as *const () as usize;
+
+        {
+            let outer = ScopedC1SignalGuard::install();
+            // 1. Ignored signal (SIGHUP=SIG_IGN) is preserved untouched.
+            assert_eq!(read_disp(libc::SIGHUP), libc::SIG_IGN);
+            // 2. Normal signal (SIGTERM=SIG_DFL) installs our C1 handler.
+            assert_eq!(read_disp(libc::SIGTERM), handler_addr);
+
+            // 3. Nested guard: inner drop must NOT leave any gap (handler stays installed & flag intact!).
+            {
+                let _inner = ScopedC1SignalGuard::install();
+                assert_eq!(read_disp(libc::SIGHUP), libc::SIG_IGN);
+                assert_eq!(read_disp(libc::SIGTERM), handler_addr);
+                // Simulate a late stop signal arriving right after C1 probe returned Ok(_),
+                // BEFORE the guard drops!
+                handle_c1_compat_signal(libc::SIGTERM);
+                assert_eq!(C1_COMPAT_SIGNAL.load(Ordering::SeqCst), libc::SIGTERM);
+            }
+            // After inner guard drops, outer guard STILL holds handler AND late signal is NOT cleared!
+            assert_eq!(read_disp(libc::SIGTERM), handler_addr);
+            assert_eq!(read_disp(libc::SIGHUP), libc::SIG_IGN);
+            assert_eq!(C1_COMPAT_SIGNAL.load(Ordering::SeqCst), libc::SIGTERM);
+
+            // 4. Review #307 NIT 4: `check_c1_late_signal` catches the late signal before outer drops!
+            let late_err = check_c1_late_signal("maxq")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                late_err.contains("interrupted by signal") && late_err.contains("maxq"),
+                "expected late-signal abort before guard drop, got: {late_err}"
+            );
+            drop(outer);
+        }
+
+        let after_hup = read_disp(libc::SIGHUP);
+        let after_term = read_disp(libc::SIGTERM);
+        let flag_after_drop = C1_COMPAT_SIGNAL.load(Ordering::SeqCst);
+        // Restore original dispositions before asserting
+        unsafe {
+            let _ = libc::sigaction(libc::SIGHUP, &orig_hup, std::ptr::null_mut());
+            let _ = libc::sigaction(libc::SIGTERM, &orig_term, std::ptr::null_mut());
+        }
+        assert_eq!(after_hup, libc::SIG_IGN, "SIGHUP SIG_IGN must remain untouched after drop");
+        assert_eq!(after_term, libc::SIG_DFL, "SIGTERM must be restored to original SIG_DFL after drop");
+        assert_eq!(flag_after_drop, 0, "C1_COMPAT_SIGNAL must be cleared on outer guard drop");
+        assert!(check_c1_late_signal("maxq").is_ok(), "clean state must pass check_c1_late_signal");
+
+        // 5. Review #311 [NIT 1]: an UNCONSUMED signal arriving right after `check_c1_late_signal`
+        //    and before outermost `Drop` must be re-delivered via `libc::raise` to the restored
+        //    original signal handler (zero lost-signal gap!).
+        static RESTORED_SIG_RECEIVED: AtomicI32 = AtomicI32::new(0);
+        extern "C" fn test_restored_handler(sig: libc::c_int) {
+            RESTORED_SIG_RECEIVED.store(sig, Ordering::SeqCst);
+        }
+        RESTORED_SIG_RECEIVED.store(0, Ordering::SeqCst);
+        let mut custom_sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        custom_sa.sa_sigaction = test_restored_handler as *const () as usize;
+        unsafe {
+            libc::sigemptyset(&mut custom_sa.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGTERM, &custom_sa, &mut orig_term), 0);
+        }
+        {
+            let _guard = ScopedC1SignalGuard::install();
+            assert_eq!(read_disp(libc::SIGTERM), handler_addr);
+            // Simulate signal arriving in the tiny window AFTER `check_c1_late_signal` returned Ok,
+            // right before `_guard` drops (so `C1_COMPAT_SIGNAL` is non-zero and unconsumed!).
+            handle_c1_compat_signal(libc::SIGTERM);
+        }
+        let delivered = RESTORED_SIG_RECEIVED.load(Ordering::SeqCst);
+        let flag_after_reraise = C1_COMPAT_SIGNAL.load(Ordering::SeqCst);
+        unsafe {
+            let _ = libc::sigaction(libc::SIGTERM, &orig_term, std::ptr::null_mut());
+        }
+        assert_eq!(
+            delivered,
+            libc::SIGTERM,
+            "Review #311 NIT 1: outermost Drop must re-deliver unconsumed pending signal to restored handler"
+        );
+        assert_eq!(flag_after_reraise, 0, "C1_COMPAT_SIGNAL must be cleared after re-delivery");
+
+        // 6. Multiple signals while guard is active: latest signal retained, consumed once without
+        //    double-delivery on drop!
+        RESTORED_SIG_RECEIVED.store(0, Ordering::SeqCst);
+        unsafe {
+            assert_eq!(libc::sigaction(libc::SIGTERM, &custom_sa, &mut orig_term), 0);
+        }
+        {
+            let _guard = ScopedC1SignalGuard::install();
+            handle_c1_compat_signal(libc::SIGINT);
+            handle_c1_compat_signal(libc::SIGTERM);
+            let err = check_c1_late_signal("maxq").unwrap_err().to_string();
+            assert!(err.contains(&format!("signal {}", libc::SIGTERM)));
+            // Consumed via swap(0) -> Drop must NOT re-raise!
+        }
+        let after_consumed = RESTORED_SIG_RECEIVED.load(Ordering::SeqCst);
+        unsafe {
+            let _ = libc::sigaction(libc::SIGTERM, &orig_term, std::ptr::null_mut());
+        }
+        assert_eq!(
+            after_consumed, 0,
+            "Review #311 NIT 1: already-consumed signal must NOT be re-delivered on Drop"
+        );
+    }
+
+    #[test]
+    fn test_review311_nit1_c1_drop_reraises_unconsumed_signal_in_subprocess() {
+        use std::os::unix::process::ExitStatusExt;
+
+        // Use `PS_R311_*` prefix (NOT `PEERSWARM_*`, which Item #72's pre-main test constructor strips!).
+        if let Ok(mode) = std::env::var("PS_R311_SUBPROC_C1_DROP_CASE") {
+            let marker = std::env::var("PS_R311_SUBPROC_C1_DROP_MARKER").unwrap();
+            let mut dfl: libc::sigaction = unsafe { std::mem::zeroed() };
+            dfl.sa_sigaction = libc::SIG_DFL;
+            unsafe {
+                libc::sigemptyset(&mut dfl.sa_mask);
+                assert_eq!(libc::sigaction(libc::SIGTERM, &dfl, std::ptr::null_mut()), 0);
+            }
+            if mode == "unconsumed" {
+                {
+                    let _guard = ScopedC1SignalGuard::install();
+                    // C1 probe & check_c1_late_signal both succeeded cleanly:
+                    check_c1_late_signal("seed-a").unwrap();
+                    // Deterministically deliver a real OS SIGTERM right in the gap AFTER
+                    // `check_c1_late_signal` and BEFORE `ScopedC1SignalGuard::drop`!
+                    unsafe {
+                        libc::raise(libc::SIGTERM);
+                    }
+                }
+                // MUST NEVER REACH HERE (Drop must restore SIG_DFL and re-raise SIGTERM)!
+                let _ = std::fs::write(&marker, "SIGNAL_LOST");
+                std::process::exit(99);
+            } else if mode == "handled_late" {
+                let res = {
+                    let _guard = ScopedC1SignalGuard::install();
+                    unsafe {
+                        libc::raise(libc::SIGTERM);
+                    }
+                    check_c1_late_signal("seed-a")
+                };
+                // Consumed by check_c1_late_signal -> Drop must NOT kill the process!
+                assert!(res.is_err());
+                std::fs::write(&marker, "HANDLED_CLEANLY").unwrap();
+                return;
+            }
+            panic!("unknown mode {mode}");
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        crate::state::init_workspace(&ws, true).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let marker_unconsumed = tmp.path().join("unconsumed.marker");
+        let st_unconsumed = Command::new(&exe)
+            .env("PS_R311_SUBPROC_C1_DROP_CASE", "unconsumed")
+            .env("PS_R311_SUBPROC_C1_DROP_MARKER", &marker_unconsumed)
+            .args([
+                "--exact",
+                "jobs::tests::test_review311_nit1_c1_drop_reraises_unconsumed_signal_in_subprocess",
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(
+            st_unconsumed.signal(),
+            Some(libc::SIGTERM),
+            "unconsumed signal between check_c1_late_signal and Drop must terminate subprocess via SIGTERM, got {st_unconsumed:?}"
+        );
+        assert!(
+            !marker_unconsumed.exists(),
+            "code after ScopedC1SignalGuard drop MUST NOT execute when unconsumed SIGTERM arrived!"
+        );
+        let jobs_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0)).unwrap();
+        let tix_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jobs_cnt, 0, "zero job rows created");
+        assert_eq!(tix_cnt, 0, "zero resource tickets created");
+
+        let marker_handled = tmp.path().join("handled.marker");
+        let st_handled = Command::new(&exe)
+            .env("PS_R311_SUBPROC_C1_DROP_CASE", "handled_late")
+            .env("PS_R311_SUBPROC_C1_DROP_MARKER", &marker_handled)
+            .args([
+                "--exact",
+                "jobs::tests::test_review311_nit1_c1_drop_reraises_unconsumed_signal_in_subprocess",
+            ])
+            .status()
+            .unwrap();
+        assert!(
+            st_handled.success(),
+            "handled late signal must NOT double-raise SIGTERM in Drop: {st_handled:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker_handled).unwrap(),
+            "HANDLED_CLEANLY"
+        );
     }
 }
