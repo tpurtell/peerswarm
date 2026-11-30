@@ -23459,3 +23459,298 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effor
         "temporary ocr-runs scratch dirs must be cleaned up: {leftover_runs:?}"
     );
 }
+
+#[test]
+fn test_review302_i1_i2_i3_private_diag_secret_scrubbing_and_failed_status_matrix() {
+    use peerswarm::{ocr, review};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let (_tmp, root) = setup_temp_repo();
+    let fake_dir = tempfile::tempdir().unwrap();
+    let api_key_file = fake_dir.path().join("fake.apikey");
+    let live_api_key = "sk-or-v1-r302livekey11223344556677889900";
+    std::fs::write(&api_key_file, format!("{live_api_key}\n")).unwrap();
+    let mode_file = fake_dir.path().join("mode");
+    let fake_ocr = fake_dir.path().join("fake-ocr");
+
+    // Fake OCR CLI covering EVERY Review #302 I2 & I3 end-to-end scenario (zero network, zero real keys)
+    std::fs::write(
+        &fake_ocr,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+OUT=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o|--output) OUT="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+MODE="$(cat {mode_file})"
+case "$MODE" in
+  provider_zero_files)
+    cat > "$OUT" <<'JSON'
+{{"status":"failed","review_status":"failed","message":"Provider upstream 503 overloaded","summary":{{"files_reviewed":0,"comments":0}},"comments":null,"manifest":{{"terminal_state":"failed","failure_class":"provider","coverage":{{"selected":["feature.rs"],"completed":[],"failed":[{{"path":"feature.rs","classification":"provider","reason":"HTTP 503 Service Unavailable"}}],"excluded":[]}}}}}}
+JSON
+    exit 0
+    ;;
+  auth_zero_files)
+    cat > "$OUT" <<'JSON'
+{{"status":"error","review_status":"error","message":"401 Unauthorized: invalid_api_key","summary":{{"files_reviewed":0,"comments":0}},"comments":null}}
+JSON
+    exit 0
+    ;;
+  flex_400_zero_files)
+    cat > "$OUT" <<'JSON'
+{{"status":"failed","review_status":"failed","message":"HTTP 400 Bad Request: invalid service_tier flex","summary":{{"files_reviewed":0,"comments":0}},"comments":null,"manifest":{{"terminal_state":"failed","failure_class":"provider","coverage":{{"selected":["feature.rs"],"completed":[],"failed":[{{"path":"feature.rs","classification":"provider","reason":"HTTP 400 invalid service_tier flex"}}],"excluded":[]}}}}}}
+JSON
+    exit 0
+    ;;
+  skipped_default_path)
+    cat > "$OUT" <<'JSON'
+{{"status":"skipped","review_status":"skipped","message":"Review skipped: no items selected","summary":{{"files_reviewed":0,"comments":0}},"comments":[],"manifest":{{"terminal_state":"skipped","coverage":{{"selected":[],"completed":[],"failed":[],"excluded":[{{"path":"scripts/tests/test_cpu_gate.py","exclude_reason":"default_path"}}]}}}}}}
+JSON
+    exit 0
+    ;;
+  failed_with_findings)
+    cat > "$OUT" <<'JSON'
+{{"status":"failed","review_status":"failed","message":"HTTP 502 upstream gateway error","summary":{{"files_reviewed":1,"comments":1}},"comments":[{{"path":"feature.rs","content":"Null deref","start_line":1,"end_line":2,"category":"bug","severity":"critical"}}]}}
+JSON
+    exit 0
+    ;;
+  completed_with_errors_empty)
+    cat > "$OUT" <<'JSON'
+{{"status":"completed_with_errors","review_status":"completed_with_errors","message":"1 of 2 files timed out","summary":{{"files_reviewed":1,"comments":0}},"comments":[]}}
+JSON
+    exit 0
+    ;;
+  completed_with_errors_findings)
+    cat > "$OUT" <<'JSON'
+{{"status":"completed_with_errors","review_status":"completed_with_errors","message":"subtask timeout","summary":{{"files_reviewed":1,"comments":1}},"comments":[{{"path":"feature.rs","content":"Leak","start_line":1,"end_line":2,"category":"bug","severity":"high"}}]}}
+JSON
+    exit 0
+    ;;
+  missing_summary_empty)
+    cat > "$OUT" <<'JSON'
+{{"status":"success","comments":[]}}
+JSON
+    exit 0
+    ;;
+  mixed_zero_files_with_comments)
+    cat > "$OUT" <<'JSON'
+{{"status":"success","summary":{{"files_reviewed":0,"comments":1}},"comments":[{{"path":"feature.rs","content":"Minor","start_line":1,"end_line":1,"category":"style","severity":"low"}}]}}
+JSON
+    exit 0
+    ;;
+  obfuscated_secrets)
+    python3 -c 'import sys; sys.stderr.write(
+        "Error: HTTP 401 key=sk-or-v1-\x1b[31mr302livekey11223344\x1b[0m556677889900 "
+        "cr=sk-or-v1-r302livekey\r11223344556677889900 "
+        "bidi=Bearer tok_bidi_\u202e9988776655443322 "
+        "zw=Authorization: Bearer tok_zw_\u200b1122334455667788 "
+        "nl=Authorization: Bearer\ntok_nl_5566778899001122\n"
+    )'
+    exit 1
+    ;;
+esac
+"#,
+            mode_file = tmux::shell_quote(&mode_file.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ocr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Configure OCR in peerswarm.toml
+    let mut cfg_txt = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg_txt.push_str(&format!(
+        r#"
+[ocr]
+enabled = true
+binary = "{}"
+api_key_file = "{}"
+api_base = "http://127.0.0.1:1/v1"
+protocol = "openai"
+include_analysis = false
+timeout_mins = 1
+
+[ocr.vendors.anthropic.standard]
+model = "anthropic/claude-opus-5.5"
+"#,
+        fake_ocr.display(),
+        api_key_file.display(),
+    ));
+    std::fs::write(root.join("peerswarm.toml"), cfg_txt).unwrap();
+
+    // Create a 1-file feature branch commit so git target resolves cleanly
+    assert!(Command::new("git")
+        .current_dir(&root)
+        .args(["checkout", "-b", "work/codex/r302-test"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(root.join("feature.rs"), "pub fn r302() -> u32 { 302 }\n").unwrap();
+    assert!(Command::new("git")
+        .current_dir(&root)
+        .args(["add", "feature.rs"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .current_dir(&root)
+        .args(["commit", "-m", "feat: r302 fixture"])
+        .status()
+        .unwrap()
+        .success());
+    let head_sha = String::from_utf8(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert!(Command::new("git")
+        .current_dir(&root)
+        .args(["checkout", "dev"])
+        .status()
+        .unwrap()
+        .success());
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    ocr::record_worker_heartbeat(&conn);
+
+    let extract_diag_path = |note: &str| -> String {
+        let marker = "(diag: ";
+        let start = note.find(marker).expect("expected diag path in ocr_error") + marker.len();
+        let rest = &note[start..];
+        let end = rest.find(')').expect("expected closing paren");
+        rest[..end].to_string()
+    };
+
+    let run_case = |mode: &str| -> (peerswarm::models::ReviewRecord, String, String, Option<ocr::OcrVendorCooldown>) {
+        ocr::clear_all_cooldowns(&conn).unwrap();
+        std::fs::write(&mode_file, mode).unwrap();
+        let req = review::request_review(
+            &ws,
+            &conn,
+            review::RequestReviewInput {
+                kind: "code",
+                author_peer: "codex",
+                reviewer_spec: "claude",
+                requested_tier: "standard",
+                merge_id: None,
+                item_id: None,
+                branch: Some("work/codex/r302-test"),
+                head_sha: Some(&head_sha),
+                artifact_path: None,
+                summary: mode,
+                engine: "auto",
+                send_mail: false,
+                no_probe: true,
+            },
+        )
+        .unwrap();
+        let rv = ocr::execute_ocr_review(&ws, req.reviews[0].id, None, None).unwrap();
+        let err_note = rv.ocr_error.clone().unwrap_or_default();
+        let diag_rel = extract_diag_path(&err_note);
+        let diag_full = ws.work_dir.join(&diag_rel);
+        // Review #302 I1: every saved diag file must be 0600!
+        let fmode = std::fs::symlink_metadata(&diag_full).unwrap().mode() & 0o777;
+        assert_eq!(fmode, 0o600, "{mode}: diag file mode must be 0600, got {:o}", fmode);
+        let diag_txt = std::fs::read_to_string(&diag_full).unwrap();
+        let cd = ocr::vendor_cooldown_remaining(&conn, "anthropic");
+        (rv, err_note, diag_txt, cd)
+    };
+
+    // I3.1 Provider error + 0 files -> fallback, RateLimited cooldown, real error in ocr_error (NOT empty coverage!)
+    let (rv1, note1, diag1, cd1) = run_case("provider_zero_files");
+    assert_eq!(rv1.review_engine, "peer");
+    assert_eq!(rv1.ocr_status.as_deref(), Some("fallback"));
+    assert!(note1.contains("HTTP 503") && !note1.contains("empty coverage"), "provider_zero_files: {note1}");
+    assert!(diag1.contains("\"failure_kind\": \"rate_limited\""), "provider_zero_files diag: {diag1}");
+    assert!(cd1.is_some(), "provider_zero_files should set transient vendor cooldown");
+
+    // I3.2 Auth/sign-in error + 0 files -> fallback, BillingOrAuth cooldown, real 401 in ocr_error!
+    let (rv2, note2, diag2, cd2) = run_case("auth_zero_files");
+    assert_eq!(rv2.review_engine, "peer");
+    assert_eq!(rv2.ocr_status.as_deref(), Some("fallback"));
+    assert!(note2.contains("401 Unauthorized") && !note2.contains("empty coverage"), "auth_zero_files: {note2}");
+    assert!(diag2.contains("\"failure_kind\": \"billing_or_auth\""), "auth_zero_files diag: {diag2}");
+    assert!(cd2.is_some(), "auth_zero_files should set billing/auth cooldown");
+
+    // I3.3 HTTP 400 from flex + 0 files -> fallback, real HTTP 400 flex error in ocr_error!
+    let (rv3, note3, _, _) = run_case("flex_400_zero_files");
+    assert_eq!(rv3.review_engine, "peer");
+    assert_eq!(rv3.ocr_status.as_deref(), Some("fallback"));
+    assert!(
+        note3.contains("HTTP 400") && note3.contains("service_tier") && !note3.contains("empty coverage"),
+        "flex_400_zero_files: {note3}"
+    );
+
+    // I3.4 Skipped default_path -> fallback, LocalOrInput (ZERO vendor cooldown), default_path shown!
+    let (rv4, note4, diag4, cd4) = run_case("skipped_default_path");
+    assert_eq!(rv4.review_engine, "peer");
+    assert_eq!(rv4.ocr_status.as_deref(), Some("fallback"));
+    assert!(note4.contains("default_path") && note4.contains("test_cpu_gate.py"), "skipped_default_path: {note4}");
+    assert!(diag4.contains("\"failure_kind\": \"local_or_input\""));
+    assert!(cd4.is_none(), "skipped_default_path must NOT trigger vendor cooldown");
+
+    // I3.5 Findings WITH failed status -> fail closed (never auto-submitted), preserves error & count!
+    let (rv5, note5, _, _) = run_case("failed_with_findings");
+    assert_eq!(rv5.review_engine, "peer");
+    assert_eq!(rv5.status, "pending");
+    assert!(note5.contains("HTTP 502") && note5.contains("1 partial finding(s)"), "failed_with_findings: {note5}");
+
+    // I3.6 completed_with_errors (0 findings AND with findings) -> fail closed (never approved, never drops findings!)
+    let (rv6a, note6a, _, _) = run_case("completed_with_errors_empty");
+    assert_eq!(rv6a.review_engine, "peer");
+    assert_eq!(rv6a.status, "pending");
+    assert!(note6a.contains("completed_with_errors") && note6a.contains("timed out"), "cwe_empty: {note6a}");
+
+    let (rv6b, note6b, _, _) = run_case("completed_with_errors_findings");
+    assert_eq!(rv6b.review_engine, "peer");
+    assert_eq!(rv6b.status, "pending");
+    assert!(
+        note6b.contains("completed_with_errors") && note6b.contains("1 partial finding(s)"),
+        "cwe_findings: {note6b}"
+    );
+
+    // I3.7 Missing summary & mixed 0-files-with-comments -> NEVER auto-approve!
+    let (rv7a, note7a, _, _) = run_case("missing_summary_empty");
+    assert_eq!(rv7a.review_engine, "peer");
+    assert_eq!(rv7a.status, "pending");
+    assert!(note7a.contains("empty coverage"), "missing_summary_empty: {note7a}");
+
+    let (rv7b, note7b, _, _) = run_case("mixed_zero_files_with_comments");
+    assert_eq!(rv7b.review_engine, "peer");
+    assert_eq!(rv7b.status, "pending");
+    assert!(note7b.contains("0 files reviewed"), "mixed_zero_files_with_comments: {note7b}");
+
+    // I2 End-to-end: ANSI, \r, bidi, zero-width, and newline split secrets MUST be scrubbed in
+    //    BOTH the saved 0600 diag file AND `reviews.ocr_error`!
+    let (rv8, note8, diag8, _) = run_case("obfuscated_secrets");
+    assert_eq!(rv8.review_engine, "peer");
+    assert_eq!(rv8.ocr_status.as_deref(), Some("fallback"));
+    for forbidden in [
+        live_api_key,
+        "r302livekey11223344",
+        "556677889900",
+        "tok_bidi_",
+        "9988776655443322",
+        "tok_zw_",
+        "1122334455667788",
+        "tok_nl_",
+        "5566778899001122",
+        "\x1b",
+        "\u{202E}",
+        "\u{200B}",
+    ] {
+        assert!(!note8.contains(forbidden), "I2 leak of {forbidden:?} in reviews.ocr_error: {note8}");
+        assert!(!diag8.contains(forbidden), "I2 leak of {forbidden:?} in saved diag JSON: {diag8}");
+    }
+}
