@@ -7431,6 +7431,17 @@ fn test_r2_summarizer_redaction_lazy_artifact_review_bullets_and_tags() {
     assert_eq!(pend_v["pending"], true);
     assert_eq!(pend_v["kind"], "artifact");
     assert!(pend_v["last_failure_at"].is_null());
+    // In-progress artifact attempt must not fake a failure, but an aged
+    // unfinished reservation is reported as interrupted for this exact hash.
+    conn.execute("INSERT INTO summarizer_calls(entity_type,entity_id,ok,created_at,finished_at,source_hash)
+        SELECT entity_type,entity_id,0,strftime('%Y-%m-%dT%H:%M:%SZ','now'),NULL,source_hash
+        FROM summary_requests WHERE entity_type='artifact' AND entity_id=?1", [&art.rel_path]).unwrap();
+    let (_, running_body) = http_get(&format!("/api/summary?kind=artifact&id={}", art.rel_path));
+    assert!(serde_json::from_str::<serde_json::Value>(&running_body).unwrap()["last_failure_at"].is_null());
+    conn.execute("UPDATE summarizer_calls SET created_at=strftime('%Y-%m-%dT%H:%M:%SZ','now','-5 minutes') WHERE entity_id=?1", [&art.rel_path]).unwrap();
+    let (_, interrupted_body) = http_get(&format!("/api/summary?kind=artifact&id={}", art.rel_path));
+    assert!(serde_json::from_str::<serde_json::Value>(&interrupted_body).unwrap()["last_failure_at"].is_string());
+    conn.execute("DELETE FROM summarizer_calls WHERE entity_id=?1 AND finished_at IS NULL", [&art.rel_path]).unwrap();
     conn.execute("UPDATE summary_requests SET requested_at='2000-01-01T00:00:00Z' WHERE entity_id=?1",
         [&art.rel_path]).unwrap();
     summarizer::record_summarizer_call(&conn, "artifact", &art.rel_path, false).unwrap();
@@ -7498,6 +7509,13 @@ fn test_r2_summarizer_redaction_lazy_artifact_review_bullets_and_tags() {
 
     let (rp_h, _) = http_get(&format!("/api/summary?kind=review&id={rev_id}"));
     assert!(rp_h.starts_with("HTTP/1.1 202 Accepted"));
+    conn.execute("INSERT INTO summarizer_calls(entity_type,entity_id,ok,created_at,finished_at)
+        VALUES('review',?1,0,strftime('%Y-%m-%dT%H:%M:%SZ','now'),NULL)", [rev_id.to_string()]).unwrap();
+    let (_, running_review) = http_get(&format!("/api/summary?kind=review&id={rev_id}"));
+    assert!(serde_json::from_str::<serde_json::Value>(&running_review).unwrap()["last_failure_at"].is_null());
+    conn.execute("UPDATE summarizer_calls SET finished_at=created_at WHERE entity_type='review' AND entity_id=?1", [rev_id.to_string()]).unwrap();
+    let (_, failed_review) = http_get(&format!("/api/summary?kind=review&id={rev_id}"));
+    assert!(serde_json::from_str::<serde_json::Value>(&failed_review).unwrap()["last_failure_at"].is_string());
     summarizer::upsert_summary_full(
         &conn,
         "review",

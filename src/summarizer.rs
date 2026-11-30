@@ -446,23 +446,41 @@ fn enqueue_summary_request_for_hash(
     Ok(())
 }
 
-/// Last actual attempt, not the last failure followed by a successful fallback.
+// The overall HTTP deadline bounds the longest normal attempt, including body
+// reads. Allow a further 45s for DB finalization and scheduler delays. DNS may
+// still exceed a ureq deadline; an aged reservation is treated as interrupted.
+const SUMMARY_CONNECT_TIMEOUT_SECS: i64 = 5;
+const SUMMARY_WRITE_TIMEOUT_SECS: i64 = 10;
+const SUMMARY_FAST_READ_TIMEOUT_SECS: i64 = 20;
+const SUMMARY_REASONING_READ_TIMEOUT_SECS: i64 = 120;
+const SUMMARY_INTERRUPTED_SECS: i64 = SUMMARY_CONNECT_TIMEOUT_SECS + SUMMARY_WRITE_TIMEOUT_SECS
+    + SUMMARY_REASONING_READ_TIMEOUT_SECS + 45;
+const SUMMARY_FAILURE_MIN_BACKOFF_SECS: i64 = 60;
+const SUMMARY_FAILURE_MAX_BACKOFF_SECS: i64 = 3600;
+
+fn cutoff_at(now: DateTime<Utc>, secs: i64) -> String {
+    (now - ChronoDuration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// Last completed (or aged/interrupted) attempt, not a running reservation.
+/// Empty finished_at is the legacy completed-row marker, NULL is in-flight.
 pub fn last_failed_attempt_at(conn: &Connection, entity_type: &str, entity_id: &str) -> Result<Option<String>> {
+    visible_failed_attempt_at(conn, entity_type, entity_id, None, Utc::now())
+}
+
+fn visible_failed_attempt_at(conn: &Connection, kind: &str, id: &str, hash: Option<&str>, now: DateTime<Utc>) -> Result<Option<String>> {
     let attempt: Option<(bool, String)> = conn.query_row(
-        "SELECT ok, COALESCE(finished_at, created_at) FROM summarizer_calls
-         WHERE entity_type=?1 AND entity_id=?2 ORDER BY id DESC LIMIT 1",
-        params![entity_type, entity_id],
+        "SELECT ok, COALESCE(NULLIF(finished_at,''),created_at) FROM summarizer_calls
+         WHERE entity_type=?1 AND entity_id=?2 AND (?3 IS NULL OR source_hash=?3)
+           AND (finished_at IS NOT NULL OR created_at<=?4) ORDER BY id DESC LIMIT 1",
+        params![kind, id, hash, cutoff_at(now, SUMMARY_INTERRUPTED_SECS)],
         |r| Ok((r.get(0)?, r.get(1)?)),
     ).optional()?;
     Ok(attempt.and_then(|(ok, at)| (!ok).then_some(at)))
 }
 
-const SUMMARY_FAILURE_MIN_BACKOFF_SECS: i64 = 60;
-const SUMMARY_FAILURE_MAX_BACKOFF_SECS: i64 = 3600;
-
 fn summary_failure_cutoff() -> String {
-    (Utc::now() - ChronoDuration::seconds(SUMMARY_FAILURE_MIN_BACKOFF_SECS))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    cutoff_at(Utc::now(), SUMMARY_FAILURE_MIN_BACKOFF_SECS)
 }
 
 fn retry_delay_secs(failures: u32) -> i64 {
@@ -504,30 +522,38 @@ fn record_summary_failure(conn: &Connection, job: &PendingSummaryJob, now: DateT
 }
 
 fn summary_failure_in_backoff(conn: &Connection, job: &PendingSummaryJob) -> Result<bool> {
-    // Reset the exponential delay for new content, but retain the per-entity
-    // minimum after a failed provider attempt (e.g. rapidly changing terminal text).
-    if last_failed_attempt_at(conn, &job.entity_type, &job.entity_id)?
-        .is_some_and(|at| at > summary_failure_cutoff())
-    {
-        return Ok(true);
-    }
-    // UTC timestamps are persisted over service restarts.
+    summary_failure_in_backoff_at(conn, job, Utc::now())
+}
+
+fn summary_failure_in_backoff_at(conn: &Connection, job: &PendingSummaryJob, now: DateTime<Utc>) -> Result<bool> {
+    // A live reservation blocks another worker until the bounded stale horizon.
+    // Completed failures keep the minimum delay even when content changes.
+    let blocked: bool = conn.query_row(
+        "SELECT COALESCE((SELECT CASE WHEN finished_at IS NULL THEN created_at>?3
+           ELSE NOT ok AND COALESCE(NULLIF(finished_at,''),created_at)>?4 END
+         FROM summarizer_calls WHERE entity_type=?1 AND entity_id=?2 ORDER BY id DESC LIMIT 1),0)",
+        params![job.entity_type, job.entity_id, cutoff_at(now, SUMMARY_INTERRUPTED_SECS),
+            cutoff_at(now, SUMMARY_FAILURE_MIN_BACKOFF_SECS)], |r| r.get(0),
+    )?;
+    if blocked { return Ok(true); }
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM summarizer_retries WHERE entity_type=?1
          AND entity_id=?2 AND source_hash=?3 AND retry_at>?4)",
-        params![job.entity_type, job.entity_id, job.source_hash, now_iso()], |r| r.get(0),
+        params![job.entity_type, job.entity_id, job.source_hash, now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)], |r| r.get(0),
     )?)
 }
 
 fn pending_failure_at(conn: &Connection, kind: &str, id: &str, hash: Option<&str>) -> Result<Option<String>> {
+    let visible = visible_failed_attempt_at(conn, kind, id, hash, Utc::now())?;
     if let Some(hash) = hash {
-        return Ok(conn.query_row(
+        let retry: Option<String> = conn.query_row(
             "SELECT last_failure_at FROM summarizer_retries
              WHERE entity_type=?1 AND entity_id=?2 AND source_hash=?3",
             params![kind,id,hash], |r| r.get(0),
-        ).optional()?);
+        ).optional()?;
+        return Ok(visible.max(retry));
     }
-    last_failed_attempt_at(conn, kind, id)
+    Ok(visible)
 }
 
 pub fn mark_summary_stale(
@@ -720,13 +746,14 @@ enum AttemptReservation {
     Reserved(i64),
     MinuteFull,
     ReasoningFull,
+    EntityBlocked,
 }
 
 /// Serialize count and reservation across all workers. A durable fail-closed
 /// row is charged before dispatch; never hold a SQLite transaction over I/O.
 fn reserve_summary_attempt(
     conn: &Connection, job: &PendingSummaryJob, limit: i64,
-    reasoning_limit: Option<usize>, clock: impl FnOnce() -> DateTime<Utc>,
+    reasoning_limit: Option<usize>, check_entity: bool, clock: impl FnOnce() -> DateTime<Utc>,
 ) -> Result<AttemptReservation> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let now = clock();
@@ -735,6 +762,9 @@ fn reserve_summary_attempt(
         "SELECT COUNT(*) FROM summarizer_calls WHERE created_at >= ?1", [&cutoff], |r| r.get(0),
     )?;
     if count >= limit { return Ok(AttemptReservation::MinuteFull); }
+    if check_entity && summary_failure_in_backoff_at(&tx, job, now)? {
+        return Ok(AttemptReservation::EntityBlocked);
+    }
     if let Some(limit) = reasoning_limit {
         if !reserve_reasoning_in_transaction(&tx, limit, now.timestamp())? {
             return Ok(AttemptReservation::ReasoningFull);
@@ -742,8 +772,8 @@ fn reserve_summary_attempt(
     }
     let at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     tx.execute(
-        "INSERT INTO summarizer_calls (entity_type, entity_id, ok, created_at) VALUES (?1, ?2, 0, ?3)",
-        params![job.entity_type, job.entity_id, at],
+        "INSERT INTO summarizer_calls (entity_type, entity_id, ok, created_at, finished_at, source_hash) VALUES (?1, ?2, 0, ?3, NULL, ?4)",
+        params![job.entity_type, job.entity_id, at, job.source_hash],
     )?;
     let id = tx.last_insert_rowid();
     let old = (now - ChronoDuration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -945,15 +975,13 @@ pub fn call_fast_llm(
         system_prompt,
         user_prompt,
     );
+    let read_secs = if reasoning_effort.is_some() { SUMMARY_REASONING_READ_TIMEOUT_SECS } else { SUMMARY_FAST_READ_TIMEOUT_SECS };
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(if reasoning_effort.is_some() {
-            120
-        } else {
-            20
-        }))
-        .timeout_write(Duration::from_secs(10))
+        .timeout_connect(Duration::from_secs(SUMMARY_CONNECT_TIMEOUT_SECS as u64))
+        .timeout_read(Duration::from_secs(read_secs as u64))
+        .timeout_write(Duration::from_secs(SUMMARY_WRITE_TIMEOUT_SECS as u64))
+        .timeout(Duration::from_secs((SUMMARY_CONNECT_TIMEOUT_SECS + SUMMARY_WRITE_TIMEOUT_SECS + read_secs) as u64))
         .build();
 
     let resp = agent
@@ -1585,12 +1613,13 @@ pub fn collect_all_pending_jobs(
                  AND f.source_hash=r.source_hash
              WHERE r.entity_type='artifact'
              ORDER BY (COALESCE(f.retry_at>?1,0) OR COALESCE(
-                 (SELECT NOT c.ok AND COALESCE(c.finished_at,c.created_at)>?2 FROM summarizer_calls c
+                 (SELECT CASE WHEN c.finished_at IS NULL THEN c.created_at>?3
+                   ELSE NOT c.ok AND COALESCE(NULLIF(c.finished_at,''),c.created_at)>?2 END FROM summarizer_calls c
                   WHERE c.entity_type=r.entity_type AND c.entity_id=r.entity_id
                   ORDER BY c.id DESC LIMIT 1),0)), r.priority, r.requested_at LIMIT 20",
         )?;
         let reqs: Vec<(String, Option<String>)> = stmt
-            .query_map([now_iso(), summary_failure_cutoff()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([now_iso(), summary_failure_cutoff(), cutoff_at(Utc::now(), SUMMARY_INTERRUPTED_SECS)], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (eid, requested_hash) in reqs {
             // A request may be superseded by a GET for changed content while
@@ -2468,7 +2497,7 @@ fn run_summarizer_pass_with(
     let has_alternates = routes.len() > 1;
 
     let mut attempted_jobs = 0usize;
-    for job in all_pending {
+    'jobs: for job in all_pending {
         if attempted_jobs >= batch_cap {
             break;
         }
@@ -2491,9 +2520,10 @@ fn run_summarizer_pass_with(
                 continue;
             }
             let id = match reserve_summary_attempt(conn, &job, max_per_min,
-                route.reasoning_effort.map(|_| cfg.max_reasoning_calls_per_hour), Utc::now)? {
+                route.reasoning_effort.map(|_| cfg.max_reasoning_calls_per_hour), !attempted, Utc::now)? {
                 AttemptReservation::Reserved(id) => id,
                 AttemptReservation::MinuteFull => break,
+                AttemptReservation::EntityBlocked => continue 'jobs,
                 // Keep the queue moving on the explicitly configured fast route.
                 AttemptReservation::ReasoningFull => continue,
             };
@@ -3060,7 +3090,7 @@ mod tests {
                 let c = Connection::open(&path).unwrap();
                 c.busy_timeout(Duration::from_secs(5)).unwrap();
                 barrier.wait();
-                reserve_summary_attempt(&c, &job, 1, Some(2), Utc::now).unwrap()
+                reserve_summary_attempt(&c, &job, 1, Some(2), true, Utc::now).unwrap()
             })
         }).collect();
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
@@ -3070,6 +3100,32 @@ mod tests {
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM summarizer_calls WHERE ok=0 AND finished_at IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
         let reasoning: Vec<i64> = serde_json::from_str(&db::get_meta(&conn, "summarizer_reasoning_attempts").unwrap()).unwrap();
         assert_eq!(reasoning.len(), 1, "a minute-denied route must not consume hourly reasoning budget");
+    }
+
+    #[test]
+    fn in_flight_attempt_is_not_failure_but_blocks_other_workers_until_interrupted() {
+        let (_tmp, ws, conn) = fallback_test_workspace(true, 20);
+        conn.execute("INSERT INTO items(title,created_at,updated_at) VALUES('Fixture item',?1,?1)", [now_iso()]).unwrap();
+        let job = PendingSummaryJob { priority: 0, entity_type: "item".into(), entity_id: "1".into(),
+            source_hash: "fixture-hash".into(), source_label: "fixture".into(),
+            system_prompt: String::new(), user_prompt: String::new() };
+        let start = Utc::now();
+        let AttemptReservation::Reserved(id) = reserve_summary_attempt(&conn, &job, 20, None, true, || start).unwrap() else { panic!("not reserved") };
+        let pending = || lookup_or_request_summary(&ws, &conn, "item", "1").unwrap();
+        assert!(matches!(pending(), SummaryLookupOutcome::Pending { last_failure_at: None, .. }));
+        let second = db::open_db(&ws.db_path).unwrap();
+        assert_eq!(reserve_summary_attempt(&second, &job, 20, None, true, || start + ChronoDuration::seconds(61)).unwrap(), AttemptReservation::EntityBlocked);
+        assert!(visible_failed_attempt_at(&conn, "item", "1", None, start + ChronoDuration::seconds(SUMMARY_INTERRUPTED_SECS - 1)).unwrap().is_none());
+        assert!(visible_failed_attempt_at(&conn, "item", "1", None, start + ChronoDuration::seconds(SUMMARY_INTERRUPTED_SECS + 1)).unwrap().is_some());
+        assert!(!summary_failure_in_backoff_at(&conn, &job, start + ChronoDuration::seconds(SUMMARY_INTERRUPTED_SECS + 1)).unwrap());
+        finish_summary_attempt(&conn, id, false).unwrap();
+        assert!(matches!(pending(), SummaryLookupOutcome::Pending { last_failure_at: Some(_), .. }));
+        // A fallback reservation does not pretend its prior failure disappeared yet.
+        let AttemptReservation::Reserved(next) = reserve_summary_attempt(&conn, &job, 20, None, false, Utc::now).unwrap() else { panic!("fallback denied") };
+        assert!(matches!(pending(), SummaryLookupOutcome::Pending { last_failure_at: Some(_), .. }));
+        finish_summary_attempt(&conn, next, true).unwrap();
+        assert!(matches!(pending(), SummaryLookupOutcome::Pending { last_failure_at: None, .. }));
+        assert_eq!(calls_in_last_secs(&conn, 60), 2);
     }
 
     #[test]
@@ -3088,7 +3144,7 @@ mod tests {
         assert!(db::get_meta(&conn, "summarizer_reasoning_attempts").is_none());
         let job = build_artifact_job(&ws, "data/reserve.md").unwrap();
         conn.execute_batch("DROP TRIGGER fail_attempt; DROP TABLE summarizer_calls;").unwrap();
-        assert!(reserve_summary_attempt(&conn, &job, 3, None, Utc::now).is_err());
+        assert!(reserve_summary_attempt(&conn, &job, 3, None, true, Utc::now).is_err());
         assert!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, _| {
             panic!("dispatched despite invalid call table")
         }).is_err());
@@ -3138,6 +3194,7 @@ mod tests {
         {
             let c = db::open_db(&path).unwrap();
             c.execute_batch("ALTER TABLE summarizer_calls DROP COLUMN finished_at;
+                ALTER TABLE summarizer_calls DROP COLUMN source_hash;
                 UPDATE schema_meta SET value='20' WHERE key='version';
                 INSERT INTO summarizer_calls(entity_type,entity_id,ok,created_at)
                 VALUES('artifact','old.md',0,'2026-11-30T01:01:00Z');").unwrap();

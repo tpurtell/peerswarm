@@ -456,7 +456,8 @@ CREATE TABLE IF NOT EXISTS summarizer_calls (
     entity_id TEXT NOT NULL,
     ok INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT DEFAULT '',
+    source_hash TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_summarizer_calls_time ON summarizer_calls(created_at);
@@ -543,7 +544,8 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "jobs", "remote_units_dir", "TEXT")?;
     ensure_column(&conn, "jobs", "retried_from_job_id", "INTEGER")?;
     ensure_column(&conn, "summary_requests", "source_hash", "TEXT")?;
-    ensure_column(&conn, "summarizer_calls", "finished_at", "TEXT")?;
+    ensure_column(&conn, "summarizer_calls", "finished_at", "TEXT DEFAULT ''")?;
+    ensure_column(&conn, "summarizer_calls", "source_hash", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "bullets_json", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "tags_json", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "verdict", "TEXT")?;
