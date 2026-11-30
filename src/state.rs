@@ -1,7 +1,7 @@
 use crate::config::Workspace;
 use crate::db::{log_event, open_workspace_db};
 use crate::models::{now_iso, WorktreeRecord};
-use crate::proc_util::{pids_using_path, pids_using_paths};
+use crate::proc_util::{pids_using_path, pids_using_path_strict, pids_using_paths};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -538,43 +538,60 @@ fn discover_direct_submodules(dir: &Path) -> Result<Vec<(String, Option<String>)
         }
     }
 
-    // 2. Also parse `.gitmodules` if present so any declared submodule path is never missed
+    // 2. Also parse `.gitmodules` if present so any declared submodule path is never missed.
+    //    Distinguish genuine absence (`NotFound`) from I/O errors or symlinks (Review #175 I3).
     let gm_path = dir.join(".gitmodules");
-    if gm_path.exists() {
-        let out = Command::new("git")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .arg("-C")
-            .arg(dir)
-            .args([
-                "config",
-                "--file",
-                ".gitmodules",
-                "--null",
-                "--get-regexp",
-                r"^submodule\..*\.path$",
-            ])
-            .output()
-            .with_context(|| format!("failed reading .gitmodules in {}", dir.display()))?;
-        // Exit code 1 with empty stderr simply means `.gitmodules` has no matching path entries.
-        if !out.status.success() && out.status.code() != Some(1) {
+    match std::fs::symlink_metadata(&gm_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
             bail!(
-                "failed parsing .gitmodules in {}: {}",
-                dir.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                "failed inspecting .gitmodules in {}: {e}",
+                dir.display()
             );
         }
-        for rec in out.stdout.split(|&b| b == 0) {
-            if rec.is_empty() {
-                continue;
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!(
+                    "refusing removal: .gitmodules in {} is a symlink or non-regular file",
+                    dir.display()
+                );
             }
-            if let Some(nl) = rec.iter().position(|&b| b == b'\n') {
-                let rel = std::str::from_utf8(&rec[nl + 1..])
-                    .with_context(|| format!("non-UTF8 .gitmodules path in {}", dir.display()))?
-                    .trim()
-                    .trim_end_matches('/')
-                    .to_string();
-                if !rel.is_empty() {
-                    subs.entry(rel).or_insert(None);
+            let out = Command::new("git")
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "config",
+                    "--file",
+                    ".gitmodules",
+                    "--null",
+                    "--get-regexp",
+                    r"^submodule\..*\.path$",
+                ])
+                .output()
+                .with_context(|| format!("failed reading .gitmodules in {}", dir.display()))?;
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            // Exit code 1 with empty stderr simply means `.gitmodules` has no matching path entries.
+            if !out.status.success() && !(out.status.code() == Some(1) && stderr.is_empty()) {
+                bail!(
+                    "failed parsing .gitmodules in {} (exit={:?}): {stderr}",
+                    dir.display(),
+                    out.status.code()
+                );
+            }
+            for rec in out.stdout.split(|&b| b == 0) {
+                if rec.is_empty() {
+                    continue;
+                }
+                if let Some(nl) = rec.iter().position(|&b| b == b'\n') {
+                    let rel = std::str::from_utf8(&rec[nl + 1..])
+                        .with_context(|| format!("non-UTF8 .gitmodules path in {}", dir.display()))?
+                        .trim()
+                        .trim_end_matches('/')
+                        .to_string();
+                    if !rel.is_empty() {
+                        subs.entry(rel).or_insert(None);
+                    }
                 }
             }
         }
@@ -587,6 +604,7 @@ fn summarize_porcelain_changes(stdout: &[u8]) -> String {
     let mut staged = 0usize;
     let mut modified = 0usize;
     let mut untracked = 0usize;
+    let mut ignored = 0usize;
     let mut sample: Vec<String> = Vec::new();
     for entry in stdout.split(|&b| b == 0) {
         if entry.len() < 3 {
@@ -597,11 +615,13 @@ fn summarize_porcelain_changes(stdout: &[u8]) -> String {
         let path_part = String::from_utf8_lossy(&entry[3..]).to_string();
         if x == '?' && y == '?' {
             untracked += 1;
+        } else if x == '!' && y == '!' {
+            ignored += 1;
         } else {
-            if x != ' ' && x != '?' {
+            if x != ' ' && x != '?' && x != '!' {
                 staged += 1;
             }
-            if y != ' ' && y != '?' {
+            if y != ' ' && y != '?' && y != '!' {
                 modified += 1;
             }
         }
@@ -619,6 +639,9 @@ fn summarize_porcelain_changes(stdout: &[u8]) -> String {
     if untracked > 0 {
         kinds.push(format!("{untracked} untracked"));
     }
+    if ignored > 0 {
+        kinds.push(format!("{ignored} ignored"));
+    }
     if kinds.is_empty() {
         kinds.push("uncommitted changes".to_string());
     }
@@ -627,6 +650,94 @@ fn summarize_porcelain_changes(stdout: &[u8]) -> String {
     } else {
         format!("{} ({})", kinds.join(", "), sample.join("; "))
     }
+}
+
+/// Read exact gitlink commit recorded in `HEAD` of `dir` for `sub_rel` using fail-closed
+/// `git ls-tree -z HEAD -- <sub_rel>` (distinguishes genuine absence from git errors, Review #175 I3).
+fn recorded_submodule_sha_in_head(dir: &Path, sub_rel: &str) -> Result<Option<String>> {
+    let out = run_git_readonly(dir, &["ls-tree", "-z", "HEAD", "--", sub_rel])?;
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let path = std::str::from_utf8(&entry[tab_pos + 1..])
+            .unwrap_or("")
+            .trim_end_matches('/');
+        if path != sub_rel {
+            continue;
+        }
+        let meta = std::str::from_utf8(&entry[..tab_pos]).unwrap_or("");
+        let mut parts = meta.split_whitespace();
+        let mode = parts.next().unwrap_or("");
+        let obj_type = parts.next().unwrap_or("");
+        let sha = parts.next().unwrap_or("");
+        if mode == "160000" && obj_type == "commit" && !sha.is_empty() {
+            return Ok(Some(sha.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Verify a submodule checkout directory and its gitdir are strictly confined inside the worktree
+/// and owning repository's `.git` store (refusing symlink escapes or crafted `gitdir:` paths, I3).
+fn verify_submodule_confinement(
+    parent_dir: &Path,
+    sub_dir: &Path,
+    owner_repo: &Path,
+    full_rel: &str,
+) -> Result<()> {
+    let canon_parent = parent_dir.canonicalize().with_context(|| {
+        format!(
+            "failed canonicalizing parent '{}' for submodule '{full_rel}'",
+            parent_dir.display()
+        )
+    })?;
+    let canon_sub = sub_dir.canonicalize().with_context(|| {
+        format!(
+            "failed canonicalizing submodule '{full_rel}' at '{}'",
+            sub_dir.display()
+        )
+    })?;
+    if !canon_sub.starts_with(&canon_parent) || canon_sub == canon_parent {
+        bail!(
+            "refusing removal: submodule '{full_rel}' ({}) escapes outside parent worktree ({})",
+            canon_sub.display(),
+            canon_parent.display()
+        );
+    }
+
+    let gitdir_out = run_git_readonly(&canon_sub, &["rev-parse", "--absolute-git-dir"])?;
+    let gitdir_raw = String::from_utf8_lossy(&gitdir_out.stdout).trim().to_string();
+    if gitdir_raw.is_empty() {
+        bail!("refusing removal: submodule '{full_rel}' resolved an empty gitdir");
+    }
+    let canon_gitdir = Path::new(&gitdir_raw).canonicalize().with_context(|| {
+        format!(
+            "failed canonicalizing gitdir '{}' for submodule '{full_rel}'",
+            gitdir_raw
+        )
+    })?;
+    let canon_owner_git = owner_repo.join(".git").canonicalize().with_context(|| {
+        format!(
+            "failed canonicalizing owning repo .git dir for '{}'",
+            owner_repo.display()
+        )
+    })?;
+    let allowed_worktrees = canon_owner_git.join("worktrees");
+    let allowed_modules = canon_owner_git.join("modules");
+    let confined_gitdir = canon_gitdir.starts_with(&canon_sub)
+        || canon_gitdir.starts_with(&allowed_worktrees)
+        || canon_gitdir.starts_with(&allowed_modules);
+    if !confined_gitdir {
+        bail!(
+            "refusing removal: submodule '{full_rel}' gitdir ({}) escapes outside worktree/owning repo .git store",
+            canon_gitdir.display()
+        );
+    }
+    Ok(())
 }
 
 fn verify_checkout_tree_recursive(
@@ -653,52 +764,76 @@ fn verify_checkout_tree_recursive(
             Some(p) => format!("{p}/{sub_rel}"),
         };
         let sub_dir = dir.join(&sub_rel);
+        // Distinguish genuine absence (`NotFound`) from I/O errors or symlinked submodule dirs (I3)
+        let sub_meta = match std::fs::symlink_metadata(&sub_dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                bail!(
+                    "failed inspecting submodule directory '{full_rel}' ({}): {e}",
+                    sub_dir.display()
+                );
+            }
+            Ok(m) => m,
+        };
+        if sub_meta.file_type().is_symlink() {
+            bail!(
+                "refusing removal: submodule path '{full_rel}' ({}) is a symlink",
+                sub_dir.display()
+            );
+        }
+        if !sub_meta.is_dir() {
+            bail!(
+                "refusing removal: submodule path '{full_rel}' ({}) is not a directory",
+                sub_dir.display()
+            );
+        }
+
         let sub_git = sub_dir.join(".git");
-        if sub_git.exists() {
-            // Query exact commit recorded in parent HEAD for this submodule (if present in HEAD)
-            let head_spec = format!("HEAD:{sub_rel}");
-            let head_out = Command::new("git")
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .arg("-C")
-                .arg(dir)
-                .args(["rev-parse", "--verify", "--quiet", &head_spec])
-                .output()
-                .with_context(|| {
+        match std::fs::symlink_metadata(&sub_git) {
+            Ok(git_meta) => {
+                if git_meta.file_type().is_symlink() {
+                    bail!(
+                        "refusing removal: submodule '{full_rel}' .git ({}) is a symlink",
+                        sub_git.display()
+                    );
+                }
+                verify_submodule_confinement(dir, &sub_dir, owner_repo, &full_rel)?;
+                let recorded_sha = recorded_submodule_sha_in_head(dir, &sub_rel)?;
+                verify_checkout_tree_recursive(
+                    &sub_dir,
+                    owner_repo,
+                    Some(&full_rel),
+                    recorded_sha.as_deref(),
+                    found_submodules,
+                )?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Uninitialized submodule dir must be empty; refuse if files exist inside it!
+                let mut entries = std::fs::read_dir(&sub_dir).with_context(|| {
                     format!(
-                        "failed checking parent recorded SHA for submodule '{full_rel}'"
+                        "failed inspecting uninitialized submodule directory '{}'",
+                        sub_dir.display()
                     )
                 })?;
-            let recorded_sha = if head_out.status.success() {
-                let s = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
-                (!s.is_empty()).then_some(s)
-            } else {
-                None
-            };
-            verify_checkout_tree_recursive(
-                &sub_dir,
-                owner_repo,
-                Some(&full_rel),
-                recorded_sha.as_deref(),
-                found_submodules,
-            )?;
-        } else if sub_dir.is_dir() {
-            // Uninitialized submodule dir must be empty; refuse if files exist inside it!
-            let mut entries = std::fs::read_dir(&sub_dir).with_context(|| {
-                format!(
-                    "failed inspecting uninitialized submodule directory '{}'",
-                    sub_dir.display()
-                )
-            })?;
-            if entries.next().transpose()?.is_some() {
+                if entries.next().transpose()?.is_some() {
+                    bail!(
+                        "refusing removal: uninitialized submodule '{full_rel}' contains files in {} (pass --force to discard)",
+                        sub_dir.display()
+                    );
+                }
+            }
+            Err(e) => {
                 bail!(
-                    "refusing removal: uninitialized submodule '{full_rel}' contains files in {} (pass --force to discard)",
-                    sub_dir.display()
+                    "failed inspecting submodule .git for '{full_rel}' ({}): {e}",
+                    sub_git.display()
                 );
             }
         }
     }
 
-    // 2. Check modified, staged, and untracked files (fail-closed; NEVER ignores submodules!)
+    // 2. Check modified, staged, untracked, AND ignored untracked files (fail-closed; NEVER
+    //    ignores submodules, and includes `--ignored=matching` per Review #175 I1 because
+    //    `git worktree remove --force` deletes ignored untracked files too!).
     let status_out = run_git_readonly(
         dir,
         &[
@@ -706,13 +841,14 @@ fn verify_checkout_tree_recursive(
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
+            "--ignored=matching",
             "--ignore-submodules=none",
         ],
     )?;
     if !status_out.stdout.is_empty() {
         let summary = summarize_porcelain_changes(&status_out.stdout);
         bail!(
-            "refusing removal: {label} has uncommitted edits: {summary} (commit/clean or pass --force)"
+            "refusing removal: {label} has uncommitted/untracked/ignored files: {summary} (commit/clean or pass --force)"
         );
     }
 
@@ -728,7 +864,7 @@ fn verify_checkout_tree_recursive(
         );
     }
 
-    // 4. Check local-only / unreferenced commits
+    // 4. Check local-only / externally-unretained commits & refs (Review #175 B1)
     let head_sha = String::from_utf8_lossy(&run_git_readonly(dir, &["rev-parse", "HEAD"])?.stdout)
         .trim()
         .to_string();
@@ -746,14 +882,16 @@ fn verify_checkout_tree_recursive(
             }
         }
 
-        // Check whether HEAD or ANY local branch in this submodule has commits not reachable from
-        // any remote-tracking ref or tag!
-        let remotes_out = run_git_readonly(dir, &["for-each-ref", "refs/remotes", "refs/tags"])?;
-        let has_remote_or_tag_refs = !String::from_utf8_lossy(&remotes_out.stdout).trim().is_empty();
-        if has_remote_or_tag_refs {
+        // B1: NEVER treat checkout-local `--tags` as external retention!
+        // Check EVERY local branch tip (`--branches`), EVERY local tag tip (`--tags`), AND `HEAD`
+        // against genuine external retention (`--remotes`, or external owning repo's submodule
+        // object store when offline with no remote-tracking refs).
+        let remotes_out = run_git_readonly(dir, &["for-each-ref", "refs/remotes"])?;
+        let has_remote_refs = !String::from_utf8_lossy(&remotes_out.stdout).trim().is_empty();
+        if has_remote_refs {
             let unpushed_out = run_git_readonly(
                 dir,
-                &["rev-list", "--branches", "HEAD", "--not", "--remotes", "--tags"],
+                &["rev-list", "--branches", "--tags", "HEAD", "--not", "--remotes"],
             )?;
             let unpushed: Vec<String> = String::from_utf8_lossy(&unpushed_out.stdout)
                 .lines()
@@ -763,34 +901,58 @@ fn verify_checkout_tree_recursive(
                 .collect();
             if !unpushed.is_empty() {
                 bail!(
-                    "refusing removal: {label} has {} local-only commit(s) not reachable from any remote/tag (e.g. {}) (push or pass --force)",
+                    "refusing removal: {label} has {} local-only commit(s) (on HEAD, local branch, or local tag) not reachable from any remote-tracking ref (e.g. {}) (push or pass --force)",
                     unpushed.len(),
                     unpushed[0]
                 );
             }
         } else {
-            // No remote-tracking refs or tags in submodule: verify HEAD exists in owner_repo's
-            // main submodule store (`<owner_repo>/.git/modules/<sub_rel>`), otherwise fail closed!
+            // No remote-tracking refs in submodule: verify HEAD and EVERY local branch/tag commit
+            // exists in the external owning repo's submodule store (`<owner_repo>/.git/modules/<sub_rel>`).
             let owner_mod = owner_repo.join(".git/modules").join(sub_rel);
-            let exists_in_owner = owner_mod.exists()
-                && Command::new("git")
-                    .env("GIT_OPTIONAL_LOCKS", "0")
-                    .arg("--git-dir")
-                    .arg(&owner_mod)
-                    .args(["cat-file", "-e", &format!("{head_sha}^{{commit}}")])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-            if !exists_in_owner {
-                bail!(
-                    "refusing removal: {label} has no remote-tracking refs and HEAD ({head_sha}) is not backed by {} (pass --force to discard)",
-                    owner_mod.display()
-                );
+            let refs_out = run_git_readonly(
+                dir,
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname)^{commit} %(refname)",
+                    "refs/heads",
+                    "refs/tags",
+                ],
+            )?;
+            let mut to_check: Vec<(String, String)> = vec![(head_sha.clone(), "HEAD".to_string())];
+            for line in String::from_utf8_lossy(&refs_out.stdout).lines() {
+                if let Some((obj_spec, refname)) = line.trim().split_once(' ') {
+                    let resolved_commit = run_git_readonly(dir, &["rev-parse", "--verify", obj_spec])?;
+                    let sha = String::from_utf8_lossy(&resolved_commit.stdout)
+                        .trim()
+                        .to_string();
+                    if !sha.is_empty() {
+                        to_check.push((sha, refname.to_string()));
+                    }
+                }
+            }
+            for (sha, refname) in to_check {
+                let exists_in_owner = owner_mod.exists()
+                    && Command::new("git")
+                        .env("GIT_OPTIONAL_LOCKS", "0")
+                        .arg("--git-dir")
+                        .arg(&owner_mod)
+                        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                if !exists_in_owner {
+                    bail!(
+                        "refusing removal: {label} ref '{refname}' ({sha}) has no remote-tracking refs and is not backed externally by {} (pass --force to discard)",
+                        owner_mod.display()
+                    );
+                }
             }
         }
     } else {
-        // Main worktree: refuse detached HEAD commit unreachable from any branch, remote, or tag
-        // (such a commit exists ONLY in this checkout and becomes unreachable on removal).
+        // Main worktree: linked worktree shares `refs/heads/*` and `refs/tags/*` in `owner_repo/.git`
+        // (external to this checkout), so a detached HEAD commit unreachable from any branch,
+        // remote, or tag exists ONLY in this checkout and would become dangling on removal.
         let dangling_out = run_git_readonly(
             dir,
             &["rev-list", "HEAD", "--not", "--branches", "--remotes", "--tags"],
@@ -814,11 +976,18 @@ fn verify_checkout_tree_recursive(
 }
 
 /// Fail-closed recursive pre-removal safety check for `remove_worktree` (without `--force`).
-/// Returns `Ok(has_submodules)` only when the worktree and every initialized submodule/nested
-/// submodule have no active PIDs, no modified/staged/untracked files, no stashes, and no
-/// local-only commits.
+/// Runs recursive git checks across the worktree and all submodules/nested submodules FIRST, then
+/// runs the fail-closed `/proc` active-process check LAST (narrowing the residual TOCTOU window
+/// before `git worktree remove`, Review #175 I4).
 fn verify_worktree_safe_to_remove(resolved: &Path, owner_repo: &Path) -> Result<bool> {
-    let active = pids_using_path(resolved);
+    let mut found_submodules = false;
+    verify_checkout_tree_recursive(resolved, owner_repo, None, None, &mut found_submodules)?;
+    let active = pids_using_path_strict(resolved).with_context(|| {
+        format!(
+            "refusing removal: failed active-process /proc check for worktree {}",
+            resolved.display()
+        )
+    })?;
     if !active.is_empty() {
         bail!(
             "refusing removal: worktree {} has active processes: {:?} (pass --force to override)",
@@ -826,8 +995,6 @@ fn verify_worktree_safe_to_remove(resolved: &Path, owner_repo: &Path) -> Result<
             active
         );
     }
-    let mut found_submodules = false;
-    verify_checkout_tree_recursive(resolved, owner_repo, None, None, &mut found_submodules)?;
     Ok(found_submodules)
 }
 
@@ -853,9 +1020,11 @@ fn owning_repo_for_worktree(wt: &Path) -> Option<PathBuf> {
 }
 
 fn resolve_worktree_target(ws: &Workspace, conn: &Connection, target: &str) -> Result<PathBuf> {
+    // Review #175 (I2): Return the RAW path (without canonicalizing!) and check `symlink_metadata`
+    // so `ensure_managed_task_worktree_path` can inspect and reject direct symlink inputs!
     let direct = PathBuf::from(target);
-    if direct.exists() {
-        return Ok(direct.canonicalize().unwrap_or(direct));
+    if std::fs::symlink_metadata(&direct).is_ok() {
+        return Ok(direct);
     }
     let mut stmt = conn.prepare("SELECT path FROM worktrees WHERE task_slug = ?1 OR path = ?1")?;
     let matches: Vec<String> = stmt
@@ -871,7 +1040,7 @@ fn resolve_worktree_target(ws: &Workspace, conn: &Connection, target: &str) -> R
     // Check under peers/<peer>/tasks/<slug>
     for peer in ws.config.peers.keys() {
         let candidate = ws.peer_tasks_dir(peer).join(target);
-        if candidate.exists() {
+        if std::fs::symlink_metadata(&candidate).is_ok() {
             return Ok(candidate);
         }
     }

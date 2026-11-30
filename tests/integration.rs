@@ -17507,9 +17507,10 @@ fn test_item71_worktree_remove_submodule_and_nested_submodule_safety() {
     run_git(&inner_upstream, &["add", "."]);
     run_git(&inner_upstream, &["commit", "-m", "inner v1"]);
 
-    // 2. Build outer submodule upstream containing nested submodule `inner`
+    // 2. Build outer submodule upstream containing nested submodule `inner` + `.gitignore`
     std::fs::create_dir_all(&outer_upstream).unwrap();
     run_git(&outer_upstream, &["init", "-b", "main"]);
+    std::fs::write(outer_upstream.join(".gitignore"), "*.ignored\n").unwrap();
     std::fs::write(outer_upstream.join("outer.txt"), "outer-v1\n").unwrap();
     run_git(
         &outer_upstream,
@@ -17700,6 +17701,77 @@ model = "opus"
     // Restore superproject + submodule back to clean upstream commit
     run_git(&wt_path, &["reset", "--hard", "HEAD~1"]);
     run_git(&outer_dir, &["checkout", "--detach", &orig_outer_sha]);
+
+    // (e3 - Review #175 B1) Private local branch tip inside submodule (even when HEAD is back at
+    // upstream!) MUST be refused because the submodule gitdir is deleted with the worktree!
+    run_git(&outer_dir, &["checkout", "-b", "private-sub-branch"]);
+    std::fs::write(outer_dir.join("branch_only.txt"), "private-branch\n").unwrap();
+    run_git(&outer_dir, &["add", "branch_only.txt"]);
+    run_git(&outer_dir, &["commit", "-m", "private submodule branch tip"]);
+    run_git(&outer_dir, &["checkout", "--detach", &orig_outer_sha]);
+    let err_e3 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(e3) private submodule branch tip MUST be refused even when HEAD is clean");
+    let msg_e3 = format!("{err_e3:#}");
+    assert!(
+        msg_e3.contains("third_party/outer") && msg_e3.contains("local-only commit"),
+        "(e3) expected private branch refusal, got: {msg_e3}"
+    );
+    // (e4 - Review #175 B1) Private local tag inside submodule (no branch, HEAD back at upstream!)
+    // MUST NOT be treated as external retention — MUST be refused!
+    run_git(&outer_dir, &["tag", "private-sub-tag", "private-sub-branch"]);
+    run_git(&outer_dir, &["branch", "-D", "private-sub-branch"]);
+    let err_e4 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(e4) private submodule tag MUST NOT count as external retention");
+    let msg_e4 = format!("{err_e4:#}");
+    assert!(
+        msg_e4.contains("third_party/outer") && msg_e4.contains("local-only commit"),
+        "(e4) expected private tag refusal, got: {msg_e4}"
+    );
+    run_git(&outer_dir, &["tag", "-d", "private-sub-tag"]);
+
+    // (e5 - Review #175 I1) Ignored untracked file inside submodule MUST be refused without
+    // `--force` (because `git worktree remove --force` deletes ignored untracked files too!) and
+    // preserved intact!
+    let ignored_file = outer_dir.join("local-secret.ignored");
+    std::fs::write(&ignored_file, "keep-ignored\n").unwrap();
+    let err_ign = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(e5) ignored untracked file inside submodule MUST be refused");
+    let msg_ign = format!("{err_ign:#}");
+    assert!(
+        msg_ign.contains("third_party/outer") && msg_ign.contains("ignored"),
+        "(e5) expected ignored file refusal, got: {msg_ign}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ignored_file).unwrap(),
+        "keep-ignored\n",
+        "(e5) ignored file must be preserved"
+    );
+    std::fs::remove_file(&ignored_file).unwrap();
+
+    // (e6 - Review #175 I2) Direct symlink pointing to a managed worktree inside `tasks/` MUST be
+    // rejected BEFORE canonicalization (both without and with `--force`), leaving real worktree intact!
+    #[cfg(unix)]
+    {
+        let ext_link = tmp_canon.join("wt-external-symlink");
+        std::os::unix::fs::symlink(&wt_path, &ext_link).unwrap();
+        let tasks_link = ws.peer_tasks_dir("claude").join("symlink-alias");
+        std::os::unix::fs::symlink(&wt_path, &tasks_link).unwrap();
+        for link in [&ext_link, &tasks_link] {
+            for use_force in [false, true] {
+                let err_sym = state::remove_worktree(&ws, &conn, link.to_str().unwrap(), use_force)
+                    .expect_err("(e6) symlink input pointing to managed worktree MUST be refused");
+                let msg_sym = format!("{err_sym:#}");
+                assert!(
+                    msg_sym.contains("symlink"),
+                    "(e6) expected symlink refusal for {}, got: {msg_sym}",
+                    link.display()
+                );
+            }
+        }
+        assert!(wt_path.is_dir(), "(e6) real managed worktree must remain untouched");
+        std::fs::remove_file(&ext_link).unwrap();
+        std::fs::remove_file(&tasks_link).unwrap();
+    }
 
     // (f) Modified AND untracked file inside NESTED submodule (`third_party/outer/inner`) -> REFUSED!
     std::fs::write(inner_dir.join("inner.txt"), "nested-dirty\n").unwrap();

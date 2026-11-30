@@ -1088,10 +1088,10 @@ pub enum WorktreeCmd {
         #[arg(long)]
         peer: Option<String>,
     },
-    /// Safely remove a managed task worktree by slug or path (recursively checks active PIDs, uncommitted/staged/untracked files, stashes, and local-only commits across the worktree and all submodules)
+    /// Safely remove a managed task worktree by slug or path (recursively checks uncommitted/staged/untracked/ignored files, stashes — note main-repo stashes are shared across linked worktrees while submodule stashes are worktree-private — unretained local branches/tags/HEAD commits, and active PIDs across the worktree and all submodules)
     Remove {
         target: String,
-        /// Permanently delete the worktree even if active or dirty, discarding ALL uncommitted edits, untracked files, stashes, and local-only commits across the worktree and every submodule/nested submodule
+        /// Permanently delete the worktree (passing `--force --force` to git, overriding locked worktrees too) even if active or dirty, discarding ALL uncommitted edits, untracked/ignored files, stashes, and local-only branches/tags/commits across the worktree and every submodule/nested submodule
         #[arg(long)]
         force: bool,
     },
