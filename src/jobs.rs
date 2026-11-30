@@ -1,5 +1,5 @@
 use crate::artifact;
-use crate::config::{sanitize_tmux_name, Workspace};
+use crate::config::{sanitize_tmux_name, WorkerCompatPolicy, Workspace};
 use crate::db::{self, log_event};
 use crate::mail;
 use crate::models::{now_iso, JobRecord};
@@ -17,8 +17,8 @@ use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -572,17 +572,6 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         crate::resource::validate_pressure_lock_combination(ws, &canonical_locks)?;
     }
 
-    // Council #36 Pre-B1: Fail-closed coordinator-to-worker protocol/feature compatibility check
-    // on EVERY remote SSH dispatch (never cached; runs BEFORE any job row, lease, `--sync`,
-    // worker write, or remote unit creation). Never blocks read/stop/reconcile of running jobs!
-    if !is_local && !is_colab {
-        crate::worker_compat::probe_remote_worker_compat(
-            ws,
-            &host,
-            Duration::from_secs(crate::worker_compat::WORKER_COMPAT_PROBE_TIMEOUT_SECS),
-        )?;
-    }
-
     let capped_build_jobs =
         crate::resource::effective_default_build_jobs(ws, &canonical_locks).map(|max_jobs| {
             let existing = std::env::var("CARGO_BUILD_JOBS").ok();
@@ -602,7 +591,8 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
     let use_local_supervisor = exec_mode != "remote_direct";
 
     // Local pre-registration validation for --sync: verify clean source repo + complete recursive
-    // gitlink manifest BEFORE inserting a durable job row, bounded by the same overall sync deadline.
+    // gitlink manifest BEFORE making any SSH compatibility check or inserting a durable job row,
+    // bounded by the same overall sync deadline (Review #267 NIT 10).
     let sync_plan = if args.sync {
         let sync_deadline = Instant::now() + Duration::from_secs(configured_sync_timeout_secs());
         let sync_slug_raw = args.sync_slug.as_deref().unwrap_or(&slug);
@@ -622,6 +612,31 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ws.repo_root.clone()));
         let snapshot = inspect_local_git_tree(&source_dir, sync_deadline)?;
         Some((snapshot, peer_slug, sync_slug, sync_deadline))
+    } else {
+        None
+    };
+
+    // Council #36 Pre-B1 / Review #267 I1: Per-host coordinator-to-worker protocol/feature
+    // compatibility check (defaults to `Required` for every host/alias unless explicitly set to
+    // `worker_compat = "legacy"` by exact host name in `[[remote_hosts]]`).
+    // Runs BEFORE any job row, lease, `--sync` transfer, worker write, or remote unit creation!
+    let remote_compat_policy = if !is_local && !is_colab {
+        let policy = crate::worker_compat::remote_worker_compat_policy(ws, &host);
+        match policy {
+            WorkerCompatPolicy::Required => {
+                crate::worker_compat::probe_remote_worker_compat(
+                    ws,
+                    &host,
+                    Duration::from_secs(crate::worker_compat::WORKER_COMPAT_PROBE_TIMEOUT_SECS),
+                )?;
+            }
+            WorkerCompatPolicy::Legacy => {
+                eprintln!(
+                    "[peerswarm-worker-compat] host '{host}' uses worker_compat=legacy (skipping coordinator/unit worker-compat checks)"
+                );
+            }
+        }
+        Some(policy)
     } else {
         None
     };
@@ -795,6 +810,24 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         jid
     };
 
+    if remote_compat_policy == Some(WorkerCompatPolicy::Legacy) {
+        let _ = log_event(
+            conn,
+            "job.worker_compat_legacy",
+            args.peer_id.as_deref().unwrap_or("operator"),
+            &format!(
+                "Job #{job_id} '{slug}' on host '{host}' enqueued under explicit worker_compat=legacy (compat checks skipped)"
+            ),
+            Some(&serde_json::json!({
+                "job_id": job_id,
+                "name": slug,
+                "host": host,
+                "phase": "enqueue",
+                "worker_compat": "legacy",
+            })),
+        );
+    }
+
     // If --sync is enabled, materialize an immutable per-job generation `tasks/<slug>/j<job_id>`
     // with bounded overall deadline, and record the resolved remote workdir & remote_units_dir.
     let mut resolved_remote_layout: Option<RemoteLayout> = None;
@@ -926,9 +959,10 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             cmd_str.clone()
         } else {
             // Remote durable job with coordinator locks: run inside a local supervisor wrapped in
-            // `peerswarm resource exec` so ZERO SSH calls happen before the coordinator lease is
-            // granted, and the ticket is durably fenced in SQLite until authoritative remote
-            // termination is confirmed.
+            // `peerswarm resource exec` so ZERO layout/fence/unit SSH calls happen before the
+            // coordinator lease is granted (after C1 pre-enqueue `worker-compat` passes when
+            // required), and the ticket is durably fenced in SQLite until authoritative remote
+            // termination is confirmed (Review #267 NIT 9).
             let remote_stop_grace = configured_remote_stop_grace_secs();
             let mut inner = vec![
                 shell_quote(&ps_exe),
@@ -1024,6 +1058,20 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             }
             lines.join("\n")
         };
+        let compat_policy_export = remote_compat_policy
+            .map(|p| {
+                format!(
+                    "export {}={}",
+                    crate::worker_compat::ENV_ENQUEUE_WORKER_COMPAT,
+                    p.as_str()
+                )
+            })
+            .unwrap_or_default();
+        let compat_start_tag = if remote_compat_policy == Some(WorkerCompatPolicy::Legacy) {
+            " worker_compat=legacy"
+        } else {
+            ""
+        };
         let script = format!(
             r#"#!/usr/bin/env bash
 set -uo pipefail
@@ -1035,6 +1083,7 @@ export PEERSWARM_JOB_UNIT={unit_q}
 {peer_export}
 {item_export}
 {build_jobs_export}
+{compat_policy_export}
 {test_tmux_export}
 exec 3>&1
 if ! ( mkdir -p {log_dir} && : >>{log_file} ) 2>/dev/null; then
@@ -1045,7 +1094,7 @@ if ! ( mkdir -p {log_dir} && : >>{log_file} ) 2>/dev/null; then
     exit 1
 fi
 exec >>{log_file} 2>&1
-_START_LINE="$(printf '[peerswarm-job #%s %s] started %s host=%s workdir=%s' {job_id} {unit_q} "$(date -Is)" {host_q} {wd_q})"
+_START_LINE="$(printf '[peerswarm-job #%s %s] started %s host=%s workdir=%s%s' {job_id} {unit_q} "$(date -Is)" {host_q} {wd_q} {compat_start_tag_q})"
 printf '%s\n' "$_START_LINE"
 printf '%s\n' "$_START_LINE" >&3 2>/dev/null || true
 CHILD_PID=""
@@ -1109,6 +1158,7 @@ exit "$STATUS"
                 .unwrap_or_default(),
             item_export = item_export,
             build_jobs_export = build_jobs_export,
+            compat_policy_export = compat_policy_export,
             test_tmux_export = test_tmux_export,
             log_dir = shell_quote(&today.display().to_string()),
             log_file = shell_quote(&log_full.display().to_string()),
@@ -1117,6 +1167,7 @@ exit "$STATUS"
             unit_q = shell_quote(&unit_name),
             host_q = shell_quote(&host),
             wd_q = shell_quote(&workdir),
+            compat_start_tag_q = shell_quote(compat_start_tag),
             exec_line = exec_line,
             ps_exe = shell_quote(&ps_exe),
         );
@@ -1281,6 +1332,7 @@ exit "$STATUS"
         let remote_cmd = build_remote_unit_command(
             ws,
             &host,
+            remote_compat_policy.unwrap_or(WorkerCompatPolicy::Required),
             &layout,
             &workdir,
             &unit_base,
@@ -1385,22 +1437,22 @@ exit "$STATUS"
 }
 
 #[derive(Debug, Clone)]
-struct RemoteLayout {
-    remote_units_dir: String,
-    remote_repo_root: Option<String>,
-    remote_state_dir: Option<String>,
+pub(crate) struct RemoteLayout {
+    pub(crate) remote_units_dir: String,
+    pub(crate) remote_repo_root: Option<String>,
+    pub(crate) remote_state_dir: Option<String>,
 }
 
-struct RemoteLeaseEnv<'a> {
-    locks_csv: &'a str,
-    fence_id: &'a str,
-    remote_host: &'a str,
-    claim_dir: &'a str,
-    parent_alloc_slots_json: &'a str,
-    parent_exclusive: bool,
-    parent_release_by_epoch: Option<f64>,
-    compat_prefix: Option<&'a str>,
-    default_build_jobs: Option<u32>,
+pub(crate) struct RemoteLeaseEnv<'a> {
+    pub(crate) locks_csv: &'a str,
+    pub(crate) fence_id: &'a str,
+    pub(crate) remote_host: &'a str,
+    pub(crate) claim_dir: &'a str,
+    pub(crate) parent_alloc_slots_json: &'a str,
+    pub(crate) parent_exclusive: bool,
+    pub(crate) parent_release_by_epoch: Option<f64>,
+    pub(crate) compat_prefix: Option<&'a str>,
+    pub(crate) default_build_jobs: Option<u32>,
 }
 
 fn state_dir_basename(ws: &Workspace) -> &str {
@@ -1557,9 +1609,10 @@ fn probe_remote_layout(
 /// The remote wrapper checks BOTH payload status AND log/exit-file publication so silent
 /// artifact-write failures never report exit 0.
 #[allow(clippy::too_many_arguments)]
-fn build_remote_unit_command(
+pub(crate) fn build_remote_unit_command(
     ws: &Workspace,
     host: &str,
+    compat_policy: WorkerCompatPolicy,
     layout: &RemoteLayout,
     workdir: &str,
     unit_base: &str,
@@ -1574,12 +1627,24 @@ fn build_remote_unit_command(
     let remote_log = format!("{rdir}/{unit_base}.log");
     let remote_exit = format!("{rdir}/{unit_base}.exit");
     let wait_flags = if wait_pipe { "--wait --pipe " } else { "" };
-    // Council #36 Pre-B1: Re-verify worker binary compatibility at remote unit startup BEFORE
-    // executing the user's command (guards against binary swaps between coordinator pre-check and
-    // remote unit launch).
-    let startup_compat =
-        crate::worker_compat::build_worker_startup_compat_check_snippet(ws, host);
-    let guarded_cmd = format!("{startup_compat} && ( {cmd_str} )");
+    // Council #36 Pre-B1 / Review #267 I1 & I2:
+    // - Under `Required` (default): verify worker compatibility at remote unit startup with an
+    //   exact positive verification line + timeout + bounded read BEFORE running the payload.
+    // - Under explicit `Legacy` (e.g. kakapo/cassowary until approved cutover): skip the worker
+    //   binary check so hosts without `peerswarm` keep working, emitting ONE clear startup log line.
+    let guarded_cmd = match compat_policy {
+        WorkerCompatPolicy::Required => {
+            let startup_compat =
+                crate::worker_compat::build_worker_startup_compat_check_snippet(ws, host);
+            format!("{startup_compat} && ( {cmd_str} )")
+        }
+        WorkerCompatPolicy::Legacy => {
+            let host_q = shell_quote(host);
+            format!(
+                "printf '[peerswarm-remote #%s] worker_compat=legacy host=%s (startup compat check skipped by explicit config)\\n' \"${{PEERSWARM_JOB_ID:-?}}\" {host_q}; ( {cmd_str} )"
+            )
+        }
+    };
     // Item #86:
     // - When `wait_pipe` is true (`remote_supervised`), `systemd-run --wait --pipe` binds unit
     //   stdout/stderr directly to the SSH pipe (bypassing remote journald), and the coordinator's
@@ -2170,16 +2235,129 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
             } => (ticket_seq, existing_remote_units_dir),
         };
 
-    // Council #36 Pre-B1: Re-verify remote worker compatibility immediately after lease grant and
-    // BEFORE fencing or launching the remote unit (never cached; catches worker binary changes
-    // while queued; fails closed without fencing so the coordinator lease releases cleanly!).
-    if let Err(err) = crate::worker_compat::probe_remote_worker_compat(
-        ws,
-        &args.host,
-        Duration::from_secs(crate::worker_compat::WORKER_COMPAT_PROBE_TIMEOUT_SECS),
-    ) {
-        let _ = finalize_fenced_remote_job_atomic(ws, &conn, args.job_id, None, "failed", 1);
-        return Err(err);
+    // Council #36 Pre-B1 / Review #267 I1, I3, I4:
+    // Resolve effective compat policy for this queued job:
+    // - Pre-upgrade queued jobs (no PEERSWARM_ENQUEUE_WORKER_COMPAT) follow live `peerswarm.toml`.
+    // - Post-upgrade queued jobs NEVER silently downgrade from `required` to `legacy` if config
+    //   changes while queued (and tighten immediately if config moved `legacy` -> `required`).
+    // - Any policy drift or `legacy` bypass is explicitly logged + recorded in `events`.
+    let enqueue_compat_policy = crate::worker_compat::parse_enqueue_worker_compat_env(
+        std::env::var(crate::worker_compat::ENV_ENQUEUE_WORKER_COMPAT)
+            .ok()
+            .as_deref(),
+    );
+    let live_compat_policy = crate::worker_compat::remote_worker_compat_policy(ws, &args.host);
+    let effective_compat_policy = crate::worker_compat::resolve_queued_worker_compat_policy(
+        enqueue_compat_policy,
+        live_compat_policy,
+    );
+    if let Some(enq) = enqueue_compat_policy {
+        if enq != live_compat_policy {
+            let note = format!(
+                "Job #{} on host '{}' saw worker_compat config change while queued (enqueue={}, config={} -> enforcing {})",
+                args.job_id,
+                args.host,
+                enq.as_str(),
+                live_compat_policy.as_str(),
+                effective_compat_policy.as_str()
+            );
+            eprintln!("[peerswarm-worker-compat] {note}");
+            let _ = log_event(
+                &conn,
+                "job.worker_compat_policy_drift",
+                "supervisor",
+                &note,
+                Some(&serde_json::json!({
+                    "job_id": args.job_id,
+                    "host": args.host,
+                    "enqueue_policy": enq.as_str(),
+                    "config_policy": live_compat_policy.as_str(),
+                    "effective_policy": effective_compat_policy.as_str(),
+                })),
+            );
+        }
+    }
+
+    match effective_compat_policy {
+        WorkerCompatPolicy::Required => {
+            // Re-verify remote worker compatibility immediately after lease grant and BEFORE
+            // fencing or launching the remote unit (never cached; catches worker binary changes
+            // while queued; propagates supervisor stop signal; fails closed without fencing so
+            // the coordinator lease releases cleanly!).
+            match crate::worker_compat::probe_remote_worker_compat_with_interrupt(
+                ws,
+                &args.host,
+                Duration::from_secs(crate::worker_compat::WORKER_COMPAT_PROBE_TIMEOUT_SECS),
+                Some(&REMOTE_RECEIVED_SIGNAL),
+            ) {
+                Ok(_) => {}
+                Err(crate::worker_compat::WorkerCompatProbeError::Interrupted(sig)) => {
+                    let exit_code = 128 + sig;
+                    eprintln!(
+                        "[peerswarm-worker-compat] job #{} interrupted by signal {} during pre-launch compatibility check; releasing lease without fencing",
+                        args.job_id, sig
+                    );
+                    let _ = finalize_fenced_remote_job_atomic(
+                        ws,
+                        &conn,
+                        args.job_id,
+                        None,
+                        "stopped",
+                        exit_code as i64,
+                    );
+                    return Ok(exit_code);
+                }
+                Err(crate::worker_compat::WorkerCompatProbeError::Failed(err)) => {
+                    let safe_msg =
+                        crate::worker_compat::sanitize_stderr_for_error(ws, &format!("{err:#}"), 400);
+                    eprintln!("{safe_msg}");
+                    let _ = log_event(
+                        &conn,
+                        "job.worker_compat_refused",
+                        "supervisor",
+                        &format!(
+                            "Job #{} on host '{}' refused at post-lease worker-compat check: {safe_msg}",
+                            args.job_id, args.host
+                        ),
+                        Some(&serde_json::json!({
+                            "job_id": args.job_id,
+                            "host": args.host,
+                            "phase": "post_lease",
+                            "error": safe_msg,
+                        })),
+                    );
+                    let _ = finalize_fenced_remote_job_atomic(
+                        ws,
+                        &conn,
+                        args.job_id,
+                        None,
+                        "failed",
+                        1,
+                    );
+                    return Err(err);
+                }
+            }
+        }
+        WorkerCompatPolicy::Legacy => {
+            let note = format!(
+                "Job #{} on host '{}' running under explicit worker_compat=legacy (post-lease & startup compat checks skipped)",
+                args.job_id, args.host
+            );
+            eprintln!("[peerswarm-remote #{}] {note}", args.job_id);
+            let _ = log_event(
+                &conn,
+                "job.worker_compat_legacy",
+                "supervisor",
+                &note,
+                Some(&serde_json::json!({
+                    "job_id": args.job_id,
+                    "host": args.host,
+                    "phase": "post_lease",
+                    "enqueue_policy": enqueue_compat_policy.map(|p| p.as_str()),
+                    "worker_compat": "legacy",
+                })),
+            );
+        }
     }
 
     // Resolve the remote units directory ONCE before fencing/launching so the exact path is
@@ -2275,6 +2453,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     let remote_cmd = build_remote_unit_command(
         ws,
         &args.host,
+        effective_compat_policy,
         &layout,
         &args.workdir,
         &args.unit_base,
@@ -2757,14 +2936,27 @@ pub(crate) enum BoundedSshOutcome {
     Output(std::process::Output),
     Interrupted(i32),
     TimedOut,
+    OutputExceeded { stream: &'static str },
     SpawnFailed(String),
 }
 
-fn read_pipe_bounded(mut reader: impl Read, max_bytes: Option<usize>) -> Vec<u8> {
+fn read_pipe_bounded(
+    mut reader: impl Read,
+    max_bytes: Option<usize>,
+    overflow_flag: Option<Arc<AtomicBool>>,
+) -> Vec<u8> {
     match max_bytes {
         None => {
             let mut buf = Vec::new();
-            let _ = reader.read_to_end(&mut buf);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
             buf
         }
         Some(cap) => {
@@ -2772,13 +2964,21 @@ fn read_pipe_bounded(mut reader: impl Read, max_bytes: Option<usize>) -> Vec<u8>
             let mut chunk = [0u8; 2048];
             loop {
                 match reader.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
                     Ok(n) => {
                         if buf.len() < cap {
                             let take = (cap - buf.len()).min(n);
                             buf.extend_from_slice(&chunk[..take]);
                         }
+                        if let Some(ref flag) = overflow_flag {
+                            if buf.len() >= cap {
+                                flag.store(true, Ordering::SeqCst);
+                                break;
+                            }
+                        }
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
             buf
@@ -2788,6 +2988,15 @@ fn read_pipe_bounded(mut reader: impl Read, max_bytes: Option<usize>) -> Vec<u8>
 
 /// Drain `child`'s piped stdout and stderr concurrently on background reader threads while
 /// polling `child.try_wait()` against `deadline` (and optional signal `interrupt_flag`).
+///
+/// When `strict_cleanup_pgid` is true (used by `run_ssh_bounded_strict_capped` and
+/// `run_ssh_bounded_capped`):
+/// - On normal child exit, bounds pipe draining to `min(remaining, 200ms)`; if a leftover child
+///   in `pgid` still holds stdout/stderr open, kills the entire process group promptly AND always
+///   kills `-pgid` after normal exit so ZERO orphaned SSH child processes remain (Review #267 I3).
+/// - When `abort_on_overflow` is true and either stream reaches `max_bytes` (passed as `MAX + 1`),
+///   immediately kills `-pgid`, reaps `child`, and returns `BoundedSshOutcome::OutputExceeded`.
+#[allow(clippy::too_many_arguments)]
 fn wait_child_with_output_bounded_inner(
     mut child: Child,
     pgid: i32,
@@ -2796,18 +3005,23 @@ fn wait_child_with_output_bounded_inner(
     poll_interval: Duration,
     max_bytes: Option<usize>,
     interrupt_flag: Option<&AtomicI32>,
+    strict_cleanup_pgid: bool,
+    abort_on_overflow: bool,
 ) -> BoundedSshOutcome {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
     let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    let out_overflow = abort_on_overflow.then(|| Arc::new(AtomicBool::new(false)));
+    let err_overflow = abort_on_overflow.then(|| Arc::new(AtomicBool::new(false)));
 
     if let Some(out) = stdout_pipe {
+        let ov = out_overflow.clone();
         let _ = thread::Builder::new()
             .name("ps-pipe-out".into())
             .spawn(move || {
-                let buf = read_pipe_bounded(out, max_bytes);
+                let buf = read_pipe_bounded(out, max_bytes, ov);
                 let _ = out_tx.send(buf);
             });
     } else {
@@ -2815,15 +3029,32 @@ fn wait_child_with_output_bounded_inner(
     }
 
     if let Some(err) = stderr_pipe {
+        let ov = err_overflow.clone();
         let _ = thread::Builder::new()
             .name("ps-pipe-err".into())
             .spawn(move || {
-                let buf = read_pipe_bounded(err, max_bytes);
+                let buf = read_pipe_bounded(err, max_bytes, ov);
                 let _ = err_tx.send(buf);
             });
     } else {
         let _ = err_tx.send(Vec::new());
     }
+
+    let check_overflow = || -> Option<&'static str> {
+        if out_overflow
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            Some("stdout")
+        } else if err_overflow
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+        {
+            Some("stderr")
+        } else {
+            None
+        }
+    };
 
     loop {
         if let Some(flag) = interrupt_flag {
@@ -2839,11 +3070,57 @@ fn wait_child_with_output_bounded_inner(
                 return BoundedSshOutcome::Interrupted(sig);
             }
         }
+        if let Some(stream) = check_overflow() {
+            signal_process_group(pgid, libc::SIGTERM);
+            thread::sleep(kill_grace.min(Duration::from_millis(50)));
+            signal_process_group(pgid, libc::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_rx.recv_timeout(Duration::from_millis(50));
+            let _ = err_rx.recv_timeout(Duration::from_millis(50));
+            return BoundedSshOutcome::OutputExceeded { stream };
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
-                // Allow reader threads to finish draining remaining kernel pipe bytes up to
-                // the remaining deadline (with a 500ms floor for just-exited fast commands),
-                // without blocking forever if a detached grandchild kept an FD open.
+                if strict_cleanup_pgid {
+                    // Normal exit: bound pipe drain tightly (<= 200ms) so a leftover SSH child
+                    // holding stdout/stderr open can NEVER stall up to the full probe deadline.
+                    let short_wait = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(200));
+                    let mut out_val = out_rx.recv_timeout(short_wait).ok();
+                    let err_wait = if out_val.is_some() {
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(200))
+                    } else {
+                        Duration::from_millis(0)
+                    };
+                    let mut err_val = err_rx.recv_timeout(err_wait).ok();
+                    if out_val.is_none() || err_val.is_none() {
+                        signal_process_group(pgid, libc::SIGTERM);
+                        thread::sleep(kill_grace.min(Duration::from_millis(50)));
+                        signal_process_group(pgid, libc::SIGKILL);
+                        if out_val.is_none() {
+                            out_val = out_rx.recv_timeout(Duration::from_millis(200)).ok();
+                        }
+                        if err_val.is_none() {
+                            err_val = err_rx.recv_timeout(Duration::from_millis(200)).ok();
+                        }
+                    }
+                    // Unconditionally clean up any remaining child in `ssh`'s own process group
+                    // (e.g. background ProxyCommand or helper that closed stdio and kept running).
+                    signal_process_group(pgid, libc::SIGKILL);
+                    if let Some(stream) = check_overflow() {
+                        return BoundedSshOutcome::OutputExceeded { stream };
+                    }
+                    return BoundedSshOutcome::Output(std::process::Output {
+                        status,
+                        stdout: out_val.unwrap_or_default(),
+                        stderr: err_val.unwrap_or_default(),
+                    });
+                }
+                // Legacy non-strict callers (e.g. remote_direct launch under mock tests):
                 let drain_deadline = Instant::now()
                     + deadline
                         .saturating_duration_since(Instant::now())
@@ -2904,18 +3181,21 @@ fn wait_child_with_output_bounded(
         poll_interval,
         None,
         None,
+        false,
+        false,
     ) {
         BoundedSshOutcome::Output(o) => Some(o),
         _ => None,
     }
 }
 
-pub(crate) fn run_ssh_bounded_capped(
+fn run_ssh_bounded_capped_impl(
     host: &str,
     remote_cmd: &str,
     deadline: Instant,
     max_bytes: usize,
     interrupt_flag: Option<&AtomicI32>,
+    abort_on_overflow: bool,
 ) -> BoundedSshOutcome {
     if let Some(flag) = interrupt_flag {
         let sig = flag.load(Ordering::SeqCst);
@@ -2937,6 +3217,10 @@ pub(crate) fn run_ssh_bounded_capped(
         "-o",
         "BatchMode=yes",
         "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
         &connect_timeout,
         host,
         remote_cmd,
@@ -2955,15 +3239,46 @@ pub(crate) fn run_ssh_bounded_capped(
         Err(err) => return BoundedSshOutcome::SpawnFailed(err.to_string()),
     };
     let pgid = child.id() as i32;
+    let cap = if abort_on_overflow {
+        max_bytes.saturating_add(1)
+    } else {
+        max_bytes
+    };
     wait_child_with_output_bounded_inner(
         child,
         pgid,
         deadline,
         Duration::from_millis(100),
         Duration::from_millis(25),
-        Some(max_bytes),
+        Some(cap),
         interrupt_flag,
+        true,
+        abort_on_overflow,
     )
+}
+
+pub(crate) fn run_ssh_bounded_capped(
+    host: &str,
+    remote_cmd: &str,
+    deadline: Instant,
+    max_bytes: usize,
+    interrupt_flag: Option<&AtomicI32>,
+) -> BoundedSshOutcome {
+    run_ssh_bounded_capped_impl(host, remote_cmd, deadline, max_bytes, interrupt_flag, false)
+}
+
+/// Strictly bounded SSH helper for `worker-compat` probes (Review #267 I3):
+/// reads at most `max_bytes + 1` bytes per stream, immediately kills `-pgid` and returns
+/// `OutputExceeded` on overflow, cleans up leftover processes in `-pgid` on timeout, signal, OR
+/// normal exit, and disables SSH ControlMaster multiplexing (`ControlMaster=no`, `ControlPath=none`).
+pub(crate) fn run_ssh_bounded_strict_capped(
+    host: &str,
+    remote_cmd: &str,
+    deadline: Instant,
+    max_bytes: usize,
+    interrupt_flag: Option<&AtomicI32>,
+) -> BoundedSshOutcome {
+    run_ssh_bounded_capped_impl(host, remote_cmd, deadline, max_bytes, interrupt_flag, true)
 }
 
 fn run_ssh_bounded(host: &str, remote_cmd: &str, deadline: Instant) -> Option<std::process::Output> {

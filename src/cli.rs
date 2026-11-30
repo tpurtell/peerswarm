@@ -293,6 +293,9 @@ pub enum Commands {
         /// Optional required feature string(s) to verify locally (repeatable; exits 78 if missing)
         #[arg(long = "require-feature")]
         require_features: Vec<String>,
+        /// Emit ONLY the exact single-line positive verification token on stdout on pass (exits 78 with empty stdout on mismatch)
+        #[arg(long)]
+        verify_line: bool,
     },
 
     /// Read-only list-only preview of Rust target dirs, merged worktrees, and stale builds (`--apply` disabled pending tracked-GC redesign)

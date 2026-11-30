@@ -4,23 +4,31 @@
 //! - **`REMOTE_PROTOCOL_VERSION` (u32):** Bump ONLY on a breaking change to the coordinator-to-worker
 //!   wire contract — e.g., incompatible changes to remote unit wrapper semantics, claim/fence lock
 //!   layout, exit-file publication, `--sync` bundle protocol, or `worker-compat` CLI/JSON schema.
+//!   Before ANY future breaking bump (`v1 -> v2`), the coordinator MUST first ship a reviewed
+//!   overlapping version range supporting both `v1` and `v2`; exact matching applies only within v1.
 //! - **`WORKER_COMPAT_FEATURES` / `REQUIRED_WORKER_FEATURES`:** Add a new feature string for additive
 //!   capabilities negotiated independently without breaking compatible minor-commit or cross-arch builds.
-//! - **`git_sha`:** Informational diagnostic metadata ONLY — never fail compatibility solely because
-//!   `git_sha` or `arch` differs between coordinator (e.g. `x86_64`) and worker (e.g. `aarch64`).
+//! - **`git_sha`:** Build info ONLY (may be `"unknown"` in source-archive builds) — NEVER used for
+//!   compatibility or deploy proof (use verified source + binary SHA-256 instead). Cross-arch pairings
+//!   (e.g. `x86_64` coordinator -> `aarch64` worker) are explicitly accepted.
 //!
-//! ## Safe Rollout Order
-//! Because older worker binaries do not implement `peerswarm worker-compat`, always deploy a new
-//! binary to worker hosts (e.g. `maxq`) **FIRST** (exposing `worker-compat` with zero disruption to
-//! running jobs), and deploy to the coordinator host (e.g. `raptor`) **SECOND**.
+//! ## Per-Host Policy & Safe v1 Rollout Order
+//! - Each `[[remote_hosts]]` entry has `worker_compat = "required"` (the default, including for any
+//!   unlisted host or host alias) or explicit `"legacy"` (exact host name only, e.g. `kakapo` and
+//!   `cassowary` until their own approved worker cutover).
+//! - For this compatible v1 rollout (where older coordinators do not check and older workers lack
+//!   `worker-compat`), deploy `maxq` FIRST (verify `worker-compat` via SSH + login shell), then deploy
+//!   `raptor` SECOND. Rollback order is `raptor` FIRST (leaving compatible new `maxq` in place).
+//! - Path resolution (not inode pinning): each check resolves `peerswarm` by configured `peerswarm_bin`
+//!   or `PATH` -> `$HOME/.local/bin/peerswarm` -> release target; payload commands invoking plain
+//!   `peerswarm` resolve via `PATH`, and a swap AFTER the unit startup check is out of scope.
 
-use crate::config::{HostRole, Workspace};
+use crate::config::{WorkerCompatPolicy, Workspace};
+use crate::jobs::{run_ssh_bounded_strict_capped, BoundedSshOutcome};
 use crate::tmux::shell_quote;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicI32;
 use std::time::{Duration, Instant};
 
 /// Breaking wire-protocol version between coordinator and remote worker binaries.
@@ -32,59 +40,93 @@ pub const WORKER_COMPAT_FEATURES: &[&str] = &["remote_unit_v1", "worker_startup_
 /// Capabilities required by this coordinator before dispatching any remote durable job.
 pub const REQUIRED_WORKER_FEATURES: &[&str] = &["remote_unit_v1", "worker_startup_verify_v1"];
 
-/// Bounded timeout for the coordinator's SSH `worker-compat` pre-check.
+/// Bounded timeout for the coordinator's SSH `worker-compat` pre-check (C1 & C2).
 pub const WORKER_COMPAT_PROBE_TIMEOUT_SECS: u64 = 10;
 
+/// Bounded timeout for the worker-side startup compatibility self-check inside the remote unit (U).
+pub const WORKER_COMPAT_STARTUP_TIMEOUT_SECS: u64 = 10;
+
 /// Maximum allowed stdout/stderr size (bytes) read from the remote `worker-compat` probe.
-/// Oversized replies fail closed immediately to protect coordinator memory and parsers.
+/// Oversized replies (> 8 KiB) fail closed immediately to protect coordinator memory and parsers.
 pub const WORKER_COMPAT_MAX_OUTPUT_BYTES: usize = 8192;
 
-/// Exit code emitted by `peerswarm worker-compat --verify-protocol ...` on incompatibility.
+/// Maximum allowed stdout size (bytes) captured from the unit's `--verify-line` self-check.
+pub const WORKER_COMPAT_VERIFY_LINE_MAX_BYTES: usize = 512;
+
+/// Exit code emitted by `peerswarm worker-compat --verify-protocol ...` and unit startup check failures.
 pub const EXIT_WORKER_COMPAT_MISMATCH: i32 = 78;
+
+/// Env var exported into `remote_supervised` runner scripts to record the enqueue-time compat policy
+/// without adding CLI flags to `_remote-exec` (preserving seamless rollback to older coordinators).
+pub const ENV_ENQUEUE_WORKER_COMPAT: &str = "PEERSWARM_ENQUEUE_WORKER_COMPAT";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerCompatInfo {
     pub remote_protocol_version: u32,
     pub features: Vec<String>,
     pub arch: String,
-    pub host_role: String,
     pub pkg_version: String,
+    /// Build info only (may be `"unknown"`). Never used for compatibility or deploy proof.
     pub git_sha: String,
+}
+
+#[derive(Debug)]
+pub enum WorkerCompatProbeError {
+    Interrupted(i32),
+    Failed(anyhow::Error),
+}
+
+impl WorkerCompatProbeError {
+    pub fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            WorkerCompatProbeError::Interrupted(sig) => {
+                anyhow!("worker compatibility check interrupted by signal {sig}")
+            }
+            WorkerCompatProbeError::Failed(err) => err,
+        }
+    }
 }
 
 fn compile_time_git_sha() -> &'static str {
     option_env!("PEERSWARM_GIT_SHA").unwrap_or("unknown")
 }
 
-/// Resolve this host's role read-only without EVER opening, creating, or touching `peerswarm.db`.
-fn detect_local_host_role_readonly(root: Option<&Path>) -> String {
-    if let Ok(env_role) = std::env::var("PEERSWARM_HOST_ROLE") {
-        let low = env_role.trim().to_ascii_lowercase();
-        if matches!(low.as_str(), "worker" | "coordinator") {
-            return low;
+/// Sanitize untrusted worker/SSH text before printing to terminal or job logs:
+/// escapes all control characters and clamps length so remote output cannot spoof or flood logs.
+pub fn sanitize_for_error(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            truncated = true;
+            break;
         }
-    }
-    if let Ok(ws) = Workspace::discover(root) {
-        return match ws.host_role {
-            HostRole::Worker => "worker".to_string(),
-            HostRole::Coordinator => "coordinator".to_string(),
-        };
-    }
-    // Standalone fallback: inspect default cuteafd state dir's `host.toml` read-only if present.
-    if let Ok(home) = std::env::var("HOME") {
-        let candidate = Path::new(&home).join("Developer/cuteafd/peerswarm.state");
-        if let Ok(Some((role, _))) = crate::config::host_local_role_from_state_dir(&candidate) {
-            return match role {
-                HostRole::Worker => "worker".to_string(),
-                HostRole::Coordinator => "coordinator".to_string(),
-            };
+        if ch.is_control() {
+            for esc in ch.escape_default() {
+                out.push(esc);
+            }
+        } else {
+            out.push(ch);
         }
+        count += 1;
     }
-    "worker".to_string()
+    if truncated {
+        out.push_str("...(truncated)");
+    }
+    out
 }
 
-/// Build the local binary's read-only compatibility info payload (zero DB access).
-pub fn local_worker_compat_info(root: Option<&Path>) -> WorkerCompatInfo {
+/// Redact secrets and escape control characters on remote stderr before surfacing it in errors.
+pub fn sanitize_stderr_for_error(ws: &Workspace, raw: &str, max_chars: usize) -> String {
+    let redacted = crate::sessions::redact_secrets_for_workspace(ws, raw.trim());
+    sanitize_for_error(&redacted, max_chars)
+}
+
+/// Build the local binary's read-only compatibility info payload using compile-time constants ONLY.
+/// Performs ZERO workspace discovery, ZERO config/file reads, ZERO `git` calls, ZERO env reads,
+/// and ZERO database access (Review #267 I6).
+pub fn local_worker_compat_info() -> WorkerCompatInfo {
     WorkerCompatInfo {
         remote_protocol_version: REMOTE_PROTOCOL_VERSION,
         features: WORKER_COMPAT_FEATURES
@@ -92,25 +134,53 @@ pub fn local_worker_compat_info(root: Option<&Path>) -> WorkerCompatInfo {
             .map(|s| (*s).to_string())
             .collect(),
         arch: std::env::consts::ARCH.to_string(),
-        host_role: detect_local_host_role_readonly(root),
         pkg_version: env!("CARGO_PKG_VERSION").to_string(),
         git_sha: compile_time_git_sha().to_string(),
     }
 }
 
-/// Execute `peerswarm worker-compat` (100% read-only; never opens or creates `peerswarm.db`).
+/// Compute the exact single-line positive verification token expected from
+/// `peerswarm worker-compat --verify-protocol <P> [--require-feature <F>...] --verify-line`.
+/// An empty executable file or silent script cannot produce this line by accident (Review #267 I2).
+pub fn expected_verify_ok_line(expected_protocol: u32, required_features: &[&str]) -> String {
+    let mut feats: Vec<&str> = required_features.to_vec();
+    feats.sort_unstable();
+    feats.dedup();
+    format!(
+        "PEERSWARM_WORKER_COMPAT_OK v{expected_protocol} {}",
+        feats.join(",")
+    )
+}
+
+/// Execute `peerswarm worker-compat` (100% pure compile-time report; never runs workspace discovery,
+/// never reads config/HOME, never invokes `git`, never opens or creates `peerswarm.db`).
 pub fn run_worker_compat_cli(
-    root: Option<&Path>,
     verify_protocol: Option<u32>,
     require_features: &[String],
+    verify_line: bool,
 ) -> Result<i32> {
-    let info = local_worker_compat_info(root);
+    let info = local_worker_compat_info();
+
+    if verify_line {
+        let expected_proto = verify_protocol.unwrap_or(REMOTE_PROTOCOL_VERSION);
+        let req_refs: Vec<&str> = require_features.iter().map(String::as_str).collect();
+        if let Err(err) =
+            validate_worker_compat_info("local-worker", &info, expected_proto, &req_refs)
+        {
+            eprintln!("[peerswarm-worker-compat] {err:#}");
+            return Ok(EXIT_WORKER_COMPAT_MISMATCH);
+        }
+        println!("{}", expected_verify_ok_line(expected_proto, &req_refs));
+        return Ok(0);
+    }
+
     println!("{}", serde_json::to_string(&info)?);
 
     if verify_protocol.is_some() || !require_features.is_empty() {
         let expected_proto = verify_protocol.unwrap_or(REMOTE_PROTOCOL_VERSION);
         let req_refs: Vec<&str> = require_features.iter().map(String::as_str).collect();
-        if let Err(err) = validate_worker_compat_info("local-worker", &info, expected_proto, &req_refs)
+        if let Err(err) =
+            validate_worker_compat_info("local-worker", &info, expected_proto, &req_refs)
         {
             eprintln!("[peerswarm-worker-compat] {err:#}");
             return Ok(EXIT_WORKER_COMPAT_MISMATCH);
@@ -122,35 +192,43 @@ pub fn run_worker_compat_cli(
 
 /// Validate a parsed `WorkerCompatInfo` against expected protocol version and required features.
 /// Deliberately ignores `git_sha` and allows cross-arch (`x86_64` <-> `aarch64`) pairings!
+/// Sanitizes untrusted worker fields before formatting errors (NIT 6) and reports mismatch direction
+/// accurately (I5).
 pub fn validate_worker_compat_info(
     host: &str,
     info: &WorkerCompatInfo,
     expected_protocol: u32,
     required_features: &[&str],
 ) -> Result<()> {
+    let safe_pkg = sanitize_for_error(&info.pkg_version, 64);
+    let safe_sha = sanitize_for_error(&info.git_sha, 64);
+    let safe_arch = sanitize_for_error(&info.arch, 64);
+
     if info.remote_protocol_version != expected_protocol {
+        let guidance = if info.remote_protocol_version < expected_protocol {
+            format!(
+                "Worker on '{host}' is older (v{} < coordinator v{expected_protocol}). \
+                 Update the `peerswarm` worker binary on '{host}' before dispatching remote jobs.",
+                info.remote_protocol_version
+            )
+        } else {
+            format!(
+                "Worker on '{host}' is newer (v{} > coordinator v{expected_protocol}). \
+                 Do NOT downgrade the worker blindly; update the coordinator (with overlapping protocol support before breaking bumps) or verify the rollout order.",
+                info.remote_protocol_version
+            )
+        };
         bail!(
-            "worker compatibility check failed for host '{host}': remote_protocol_version mismatch \
-             (expected {}, got {}; worker pkg={} git_sha={} arch={}). \
-             Update the `peerswarm` worker binary on '{host}' to match protocol v{expected_protocol} before dispatching remote jobs.",
-            expected_protocol,
+            "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
+             remote_protocol_version mismatch (expected {expected_protocol}, got {}; \
+             worker pkg={safe_pkg:?} git_sha={safe_sha:?} arch={safe_arch:?}). {guidance}",
             info.remote_protocol_version,
-            info.pkg_version,
-            info.git_sha,
-            info.arch
-        );
-    }
-    if !matches!(info.host_role.as_str(), "worker" | "coordinator") {
-        bail!(
-            "worker compatibility check failed for host '{host}': invalid host_role {:?} \
-             (expected \"worker\" or \"coordinator\"). Update the `peerswarm` worker binary on '{host}'.",
-            info.host_role
         );
     }
     if info.arch.trim().is_empty() {
         bail!(
-            "worker compatibility check failed for host '{host}': worker reported empty arch. \
-             Update the `peerswarm` worker binary on '{host}'."
+            "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
+             worker reported empty arch. Verify the `peerswarm` worker binary on '{host}'."
         );
     }
     let missing: Vec<&str> = required_features
@@ -159,16 +237,19 @@ pub fn validate_worker_compat_info(
         .filter(|req| !info.features.iter().any(|f| f == req))
         .collect();
     if !missing.is_empty() {
+        let safe_feats: Vec<String> = info
+            .features
+            .iter()
+            .take(16)
+            .map(|f| sanitize_for_error(f, 64))
+            .collect();
         bail!(
-            "worker compatibility check failed for host '{host}': missing required feature(s) [{}] \
-             (worker reports features={:?}, protocol=v{}, pkg={}, git_sha={}, arch={}). \
+            "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
+             missing required feature(s) [{}] (worker reports features={safe_feats:?}, \
+             protocol=v{}, pkg={safe_pkg:?}, git_sha={safe_sha:?}, arch={safe_arch:?}). \
              Update the `peerswarm` worker binary on '{host}' before dispatching remote jobs.",
             missing.join(", "),
-            info.features,
             info.remote_protocol_version,
-            info.pkg_version,
-            info.git_sha,
-            info.arch
         );
     }
     Ok(())
@@ -181,56 +262,135 @@ pub fn parse_and_validate_worker_compat_reply(
     expected_protocol: u32,
     required_features: &[&str],
 ) -> Result<WorkerCompatInfo> {
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
+    if stdout.len() > WORKER_COMPAT_MAX_OUTPUT_BYTES {
         bail!(
-            "worker compatibility check failed for host '{host}': empty reply from `peerswarm worker-compat` \
-             (expected JSON with remote_protocol_version={expected_protocol}). \
-             Update the `peerswarm` worker binary on '{host}'."
-        );
-    }
-    if trimmed.len() > WORKER_COMPAT_MAX_OUTPUT_BYTES {
-        bail!(
-            "worker compatibility check failed for host '{host}': oversized reply ({} bytes > {} byte limit).",
-            trimmed.len(),
+            "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
+             oversized reply ({} bytes > {} byte limit).",
+            stdout.len(),
             WORKER_COMPAT_MAX_OUTPUT_BYTES
         );
     }
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
+             empty reply from `peerswarm worker-compat` (expected JSON with remote_protocol_version={expected_protocol}). \
+             Verify the `peerswarm` worker binary on '{host}'."
+        );
+    }
     let info: WorkerCompatInfo = serde_json::from_str(trimmed).with_context(|| {
-        let snippet: String = trimmed.chars().take(160).collect();
+        let snippet = sanitize_for_error(trimmed, 160);
+        let extra_hint = if trimmed.contains('{') && trimmed.contains('}') {
+            " Extra SSH login banner or shell rc output on stdout blocks compatibility checks safely; \
+              silence non-interactive shell stdout (e.g. ~/.bashrc / ~/.profile / MOTD) on the remote host."
+        } else {
+            " Check for SSH login banners on stdout or an outdated/corrupt `peerswarm` binary on the remote host."
+        };
         format!(
-            "worker compatibility check failed for host '{host}': invalid JSON reply from `peerswarm worker-compat` \
-             (expected protocol v{expected_protocol}, got {snippet:?}). \
-             Update the `peerswarm` worker binary on '{host}'."
+            "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
+             invalid JSON reply from `peerswarm worker-compat` (expected protocol v{expected_protocol}, got {snippet:?}).{extra_hint}"
         )
     })?;
     validate_worker_compat_info(host, &info, expected_protocol, required_features)?;
     Ok(info)
 }
 
-/// Look up any explicitly configured `peerswarm_bin` for `host` in `[[remote_hosts]]`.
+/// Resolve the configured `worker_compat` policy for `host` using **exact** `[[remote_hosts]]` host
+/// name matching (NEVER case-insensitive, NEVER telemetry/SSH aliases).
+/// Defaults to `WorkerCompatPolicy::Required` for any unlisted host or alias (Review #267 I1).
+pub fn remote_worker_compat_policy(ws: &Workspace, host: &str) -> WorkerCompatPolicy {
+    ws.config
+        .remote_hosts
+        .iter()
+        .find(|rh| rh.host == host)
+        .map(|rh| rh.worker_compat)
+        .unwrap_or(WorkerCompatPolicy::Required)
+}
+
+/// Parse the enqueue-time `PEERSWARM_ENQUEUE_WORKER_COMPAT` env value for a queued job.
+/// - Absent/empty -> `None` (pre-upgrade queued job; falls back to live config policy).
+/// - `"legacy"` -> `Some(Legacy)`.
+/// - `"required"` or any unrecognized/corrupt value -> `Some(Required)` (fail closed!).
+pub fn parse_enqueue_worker_compat_env(raw: Option<&str>) -> Option<WorkerCompatPolicy> {
+    let val = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    match val {
+        "legacy" => Some(WorkerCompatPolicy::Legacy),
+        _ => Some(WorkerCompatPolicy::Required),
+    }
+}
+
+/// Resolve the effective C2 policy for a queued job given its optional enqueue-time policy and the
+/// current live config policy.
+///
+/// Monotonicity invariant (Review #267 I1):
+/// - A job queued before the upgrade (`enqueue = None`) follows `live_config`.
+/// - A job queued with `Required` NEVER downgrades to `Legacy` even if config is later relaxed.
+/// - A job queued with `Legacy` upgrades to `Required` immediately if config is later tightened.
+pub fn resolve_queued_worker_compat_policy(
+    enqueue: Option<WorkerCompatPolicy>,
+    live_config: WorkerCompatPolicy,
+) -> WorkerCompatPolicy {
+    match (enqueue, live_config) {
+        (Some(WorkerCompatPolicy::Required), _) => WorkerCompatPolicy::Required,
+        (_, WorkerCompatPolicy::Required) => WorkerCompatPolicy::Required,
+        (None | Some(WorkerCompatPolicy::Legacy), WorkerCompatPolicy::Legacy) => {
+            WorkerCompatPolicy::Legacy
+        }
+    }
+}
+
+/// Look up any explicitly configured `peerswarm_bin` for `host` in `[[remote_hosts]]` by **exact**
+/// host name match (consistent with `remote_repo` and `worker_compat`; aliases do NOT inherit).
 pub fn configured_remote_peerswarm_bin(ws: &Workspace, host: &str) -> Option<String> {
     ws.config
         .remote_hosts
         .iter()
-        .find(|rh| rh.host.eq_ignore_ascii_case(host))
+        .find(|rh| rh.host == host)
         .and_then(|rh| rh.peerswarm_bin.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
 }
 
-/// Build a POSIX-safe bash snippet that resolves `_ps_bin` to the exact remote `peerswarm` worker
-/// executable (configured path first, otherwise `PATH` -> `$HOME/.local/bin/peerswarm` -> project release binary).
+/// Convert a validated `peerswarm_bin` path (`/abs/...` or `~/rel/...`) into a POSIX-safe shell
+/// expression that expands `~/` consistently via `"$HOME/"` in both SSH probes and unit startup.
+/// Rejects relative paths and control characters (Review #267 NIT 2).
+pub fn remote_peerswarm_bin_shell_expr(bin: &str) -> Result<String> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() || trimmed != bin || trimmed.chars().any(|c| c.is_control()) {
+        bail!("invalid peerswarm_bin {bin:?}: must be non-empty without whitespace padding or control characters");
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if rest.is_empty() {
+            bail!("invalid peerswarm_bin {bin:?}: path after '~/' cannot be empty");
+        }
+        return Ok(format!("\"$HOME/\"{}", shell_quote(rest)));
+    }
+    if trimmed.starts_with('/') {
+        return Ok(shell_quote(trimmed));
+    }
+    bail!("invalid peerswarm_bin {bin:?}: relative paths are rejected (must start with '/' or '~/')");
+}
+
+/// Build a POSIX-safe bash snippet that resolves `_ps_bin` to the remote `peerswarm` worker
+/// executable (configured `peerswarm_bin` with no fallback, otherwise `PATH` -> `$HOME/.local/bin/peerswarm`
+/// -> project release binary). No `PEERSWARM_REMOTE_BIN` env override (Review #267 NIT 2).
 pub fn build_remote_peerswarm_resolve_snippet(ws: &Workspace, host: &str) -> String {
     if let Some(explicit) = configured_remote_peerswarm_bin(ws, host) {
-        let eq = shell_quote(&explicit);
+        if let Ok(expr) = remote_peerswarm_bin_shell_expr(&explicit) {
+            let disp_q = shell_quote(&explicit);
+            return format!(
+                "_ps_bin={expr}; \
+                 if [ ! -x \"$_ps_bin\" ]; then \
+                   printf '[peerswarm-worker-compat] ERROR: configured peerswarm worker binary %s (resolved %s) is missing or not executable on %s\\n' {disp_q} \"$_ps_bin\" \"$(hostname 2>/dev/null || echo unknown)\" >&2; \
+                   exit 127; \
+                 fi"
+            );
+        }
+        // Defensively fail closed even if someone mutated `Config` in-memory without `validate_config`.
+        let disp_q = shell_quote(&explicit);
         return format!(
-            "_ps_bin={eq}; \
-             if [ ! -x \"$_ps_bin\" ]; then \
-               printf 'configured peerswarm worker binary %s is missing or not executable on %s\\n' {eq} \"$(hostname 2>/dev/null || echo unknown)\" >&2; \
-               exit 127; \
-             fi"
+            "printf '[peerswarm-worker-compat] ERROR: invalid configured peerswarm_bin %s (must start with / or ~/)\\n' {disp_q} >&2; exit 127"
         );
     }
     let proj_name = ws.config.project.name.trim();
@@ -245,9 +405,7 @@ pub fn build_remote_peerswarm_resolve_snippet(ws: &Workspace, host: &str) -> Str
     };
     format!(
         "_ps_bin=\"\"; \
-         if [ -n \"${{PEERSWARM_REMOTE_BIN:-}}\" ] && [ -x \"${{PEERSWARM_REMOTE_BIN:-}}\" ]; then \
-           _ps_bin=\"$PEERSWARM_REMOTE_BIN\"; \
-         elif command -v peerswarm >/dev/null 2>&1; then \
+         if command -v peerswarm >/dev/null 2>&1; then \
            _ps_bin=\"$(command -v peerswarm)\"; \
          elif [ -x \"$HOME/.local/bin/peerswarm\" ]; then \
            _ps_bin=\"$HOME/.local/bin/peerswarm\"; \
@@ -256,21 +414,29 @@ pub fn build_remote_peerswarm_resolve_snippet(ws: &Workspace, host: &str) -> Str
            _ps_bin=\"$HOME/Developer/cuteafd/peerswarm/target/release/peerswarm\"; \
          fi; \
          if [ -z \"$_ps_bin\" ]; then \
-           printf 'peerswarm worker binary not found on %s (install or update peerswarm on the worker host)\\n' \"$(hostname 2>/dev/null || echo unknown)\" >&2; \
+           printf '[peerswarm-worker-compat] ERROR: peerswarm worker binary not found on %s (checked PATH, ~/.local/bin/peerswarm, and release target)\\n' \"$(hostname 2>/dev/null || echo unknown)\" >&2; \
            exit 127; \
          fi"
     )
 }
 
-/// Build the remote SSH script for the coordinator's non-cached `worker-compat` pre-check.
+/// Build the remote SSH script for the coordinator's non-cached `worker-compat` pre-check (C1 & C2).
 pub fn build_remote_compat_probe_script(ws: &Workspace, host: &str) -> String {
     let resolve = build_remote_peerswarm_resolve_snippet(ws, host);
     format!("# PEERSWARM_WORKER_COMPAT_PROBE\n{resolve}; exec \"$_ps_bin\" worker-compat")
 }
 
 /// Build the worker-side startup compatibility self-check executed inside the launched remote unit
-/// immediately BEFORE running the user's job payload (guards against a binary swap between the
-/// coordinator pre-check and remote unit startup — Council #36 `#2137`/`#2138`).
+/// immediately BEFORE running the user's job payload (Review #267 I2 & I3).
+///
+/// Fails closed unless ALL of the following hold within `WORKER_COMPAT_STARTUP_TIMEOUT_SECS`:
+/// 1. `timeout` is available and `_ps_bin` resolves to an executable file (else exit 127/78).
+/// 2. `"$_ps_bin" worker-compat --verify-protocol <P> --require-feature <F>... --verify-line`
+///    exits `0` (not timed out / crashed / non-zero).
+/// 3. Captured stdout (bounded to `VERIFY_LINE_MAX_BYTES + 1` bytes with NUL bytes neutralized)
+///    equals the EXACT positive verification token followed by a single newline and nothing else.
+///    An empty executable file, silent exit-0 script, wrong token, extra newline, extra output,
+///    hang, crash, or missing binary ALL fail closed before the payload can run!
 pub fn build_worker_startup_compat_check_snippet(ws: &Workspace, host: &str) -> String {
     let resolve = build_remote_peerswarm_resolve_snippet(ws, host);
     let mut feat_args = String::new();
@@ -278,162 +444,141 @@ pub fn build_worker_startup_compat_check_snippet(ws: &Workspace, host: &str) -> 
         feat_args.push_str(" --require-feature ");
         feat_args.push_str(&shell_quote(feat));
     }
+    let expected_line = expected_verify_ok_line(REMOTE_PROTOCOL_VERSION, REQUIRED_WORKER_FEATURES);
+    let expected_q = shell_quote(&expected_line);
+    let host_q = shell_quote(host);
+    let timeout_secs = WORKER_COMPAT_STARTUP_TIMEOUT_SECS;
+    let max_plus_one = WORKER_COMPAT_VERIFY_LINE_MAX_BYTES + 1;
     format!(
-        "{{ {resolve}; \"$_ps_bin\" worker-compat --verify-protocol {proto}{feat_args} >/dev/null; }}",
+        "( \
+           if ! command -v timeout >/dev/null 2>&1; then \
+             printf '[peerswarm-worker-compat] ERROR: required timeout utility missing on %s; refusing to run payload\\n' {host_q} >&2; \
+             exit {mismatch_rc}; \
+           fi; \
+           {resolve}; \
+           _ps_exp=\"$(printf '%s\\n:0:0:0' {expected_q})\"; \
+           _ps_cap=\"$( {{ timeout -k 2 {timeout_secs} \"$_ps_bin\" worker-compat --verify-protocol {proto}{feat_args} --verify-line | timeout -k 2 {timeout_secs} head -c {max_plus_one} | tr '\\0' '?'; _ps_ps=(\"${{PIPESTATUS[@]}}\"); printf ':%s:%s:%s' \"${{_ps_ps[0]:-1}}\" \"${{_ps_ps[1]:-1}}\" \"${{_ps_ps[2]:-1}}\"; }} )\"; \
+           if [ \"$_ps_cap\" != \"$_ps_exp\" ]; then \
+             _ps_stat=\"${{_ps_cap##*$'\n'}}\"; \
+             printf '[peerswarm-worker-compat] ERROR: worker startup compatibility self-check failed on %s (bin=%s status=%s); refusing to run job payload\\n' {host_q} \"$_ps_bin\" \"$_ps_stat\" >&2; \
+             exit {mismatch_rc}; \
+           fi \
+         )",
+        host_q = host_q,
+        mismatch_rc = EXIT_WORKER_COMPAT_MISMATCH,
         resolve = resolve,
+        expected_q = expected_q,
+        timeout_secs = timeout_secs,
         proto = REMOTE_PROTOCOL_VERSION,
         feat_args = feat_args,
+        max_plus_one = max_plus_one,
     )
 }
 
-struct BoundedStreamResult {
-    bytes: Vec<u8>,
-    exceeded: bool,
-}
-
-fn spawn_bounded_reader<R: Read + Send + 'static>(
-    mut reader: R,
-    limit: usize,
-) -> std::thread::JoinHandle<BoundedStreamResult> {
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 1024];
-        let mut exceeded = false;
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let remaining = limit.saturating_sub(out.len());
-                    if n > remaining {
-                        out.extend_from_slice(&buf[..remaining]);
-                        exceeded = true;
-                        break;
-                    }
-                    out.extend_from_slice(&buf[..n]);
-                }
-                Err(_) => break,
-            }
-        }
-        BoundedStreamResult {
-            bytes: out,
-            exceeded,
-        }
-    })
-}
-
-/// Probe a remote worker over SSH (`peerswarm worker-compat`) with strict timeout and output-size
-/// bounds, NEVER cached, failing closed on missing binary, older worker without `worker-compat`,
-/// unreachable host, oversized output, invalid JSON, protocol mismatch, or missing required feature.
-pub fn probe_remote_worker_compat(
+/// Probe a remote worker over SSH (`peerswarm worker-compat`) via `run_ssh_bounded_strict_capped`
+/// (own process group, strict `MAX + 1` byte abort, bounded timeout, stop-signal propagation, and
+/// post-exit process-group cleanup). NEVER cached; fails closed on every error mode (Review #267 I3).
+pub fn probe_remote_worker_compat_with_interrupt(
     ws: &Workspace,
     host: &str,
     timeout: Duration,
-) -> Result<WorkerCompatInfo> {
+    interrupt_flag: Option<&AtomicI32>,
+) -> std::result::Result<WorkerCompatInfo, WorkerCompatProbeError> {
     let script = build_remote_compat_probe_script(ws, host);
-    let connect_timeout = timeout.as_secs().clamp(1, 10).to_string();
-    let mut child = Command::new("ssh")
-        .args([
-            "-n",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            &format!("ConnectTimeout={connect_timeout}"),
-            host,
-            &script,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| {
-            format!("worker compatibility check failed for host '{host}': failed spawning ssh")
-        })?;
-
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| anyhow!("failed capturing ssh stdout for worker-compat probe"))?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| anyhow!("failed capturing ssh stderr for worker-compat probe"))?;
-
-    let stdout_handle = spawn_bounded_reader(stdout_pipe, WORKER_COMPAT_MAX_OUTPUT_BYTES);
-    let stderr_handle = spawn_bounded_reader(stderr_pipe, WORKER_COMPAT_MAX_OUTPUT_BYTES);
-
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(err).with_context(|| {
-                    format!("worker compatibility check failed waiting on ssh for host '{host}'")
-                });
-            }
+
+    let out = match run_ssh_bounded_strict_capped(
+        host,
+        &script,
+        deadline,
+        WORKER_COMPAT_MAX_OUTPUT_BYTES,
+        interrupt_flag,
+    ) {
+        BoundedSshOutcome::Interrupted(sig) => {
+            return Err(WorkerCompatProbeError::Interrupted(sig));
         }
+        BoundedSshOutcome::TimedOut => {
+            return Err(WorkerCompatProbeError::Failed(anyhow!(
+                "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
+                 timed out after {}s waiting for `peerswarm worker-compat` over SSH (host may be offline, hung, or unreachable).",
+                timeout.as_secs()
+            )));
+        }
+        BoundedSshOutcome::OutputExceeded { stream } => {
+            return Err(WorkerCompatProbeError::Failed(anyhow!(
+                "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
+                 oversized reply on {stream} (> {} bytes) from `peerswarm worker-compat`. \
+                 Check for noisy SSH login output or a misbehaving worker binary on '{host}'.",
+                WORKER_COMPAT_MAX_OUTPUT_BYTES
+            )));
+        }
+        BoundedSshOutcome::SpawnFailed(err) => {
+            return Err(WorkerCompatProbeError::Failed(anyhow!(
+                "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
+                 failed spawning ssh: {err}"
+            )));
+        }
+        BoundedSshOutcome::Output(o) => o,
     };
 
-    let out_res = stdout_handle.join().unwrap_or(BoundedStreamResult {
-        bytes: Vec::new(),
-        exceeded: false,
-    });
-    let err_res = stderr_handle.join().unwrap_or(BoundedStreamResult {
-        bytes: Vec::new(),
-        exceeded: false,
-    });
-
-    if out_res.exceeded || err_res.exceeded {
-        bail!(
-            "worker compatibility check failed for host '{host}': oversized reply (> {} bytes) from `peerswarm worker-compat`. \
-             Verify the worker binary and SSH startup output on '{host}'.",
+    if out.stdout.len() > WORKER_COMPAT_MAX_OUTPUT_BYTES
+        || out.stderr.len() > WORKER_COMPAT_MAX_OUTPUT_BYTES
+    {
+        return Err(WorkerCompatProbeError::Failed(anyhow!(
+            "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
+             oversized reply (> {} bytes) from `peerswarm worker-compat`. \
+             Check for noisy SSH login output or a misbehaving worker binary on '{host}'.",
             WORKER_COMPAT_MAX_OUTPUT_BYTES
-        );
+        )));
     }
 
-    let Some(st) = status else {
-        bail!(
-            "worker compatibility check failed for host '{host}': timed out after {}s waiting for `peerswarm worker-compat` over SSH (host may be offline or unreachable).",
-            timeout.as_secs()
-        );
-    };
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    let stderr_safe = sanitize_stderr_for_error(ws, &stderr_str, 320);
 
-    let stdout_str = String::from_utf8_lossy(&out_res.bytes);
-    let stderr_str = String::from_utf8_lossy(&err_res.bytes);
-    let stderr_trim = stderr_str.trim();
-
-    if !st.success() {
-        let code_str = st
+    if !out.status.success() {
+        let code_str = out
+            .status
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "signal".to_string());
-        let hint = if st.code() == Some(255) {
-            format!("SSH transport failed (host '{host}' unreachable/offline or auth refused).")
-        } else if st.code() == Some(127) {
-            format!("`peerswarm` worker binary not found on '{host}'. Install or update `peerswarm` on '{host}'.")
-        } else {
-            format!(
-                "Worker binary on '{host}' may be older and missing `peerswarm worker-compat` \
-                 (expected remote_protocol_version={REMOTE_PROTOCOL_VERSION}). Update `peerswarm` on '{host}' first."
-            )
+        let stderr_low = stderr_str.to_ascii_lowercase();
+        let hint = match out.status.code() {
+            None => format!(
+                "SSH or remote worker process terminated by signal (crash/killed) on '{host}'."
+            ),
+            Some(255) => format!(
+                "SSH transport failed (host '{host}' unreachable/offline or auth refused)."
+            ),
+            Some(127) => format!(
+                "`peerswarm` worker binary not found on '{host}' (checked configured peerswarm_bin / PATH / ~/.local/bin/peerswarm)."
+            ),
+            Some(126) => format!(
+                "`peerswarm` worker binary on '{host}' is not executable, wrong architecture, or permission denied."
+            ),
+            Some(2)
+                if stderr_low.contains("unrecognized subcommand")
+                    || stderr_low.contains("unexpected argument")
+                    || stderr_low.contains("worker-compat")
+                    || stderr_safe.is_empty() =>
+            {
+                format!(
+                    "Worker binary on '{host}' appears older and missing `peerswarm worker-compat` \
+                     (expected remote_protocol_version={REMOTE_PROTOCOL_VERSION}). Update `peerswarm` on '{host}' first."
+                )
+            }
+            Some(other) => format!(
+                "Remote `peerswarm worker-compat` command failed on '{host}' with exit code {other}."
+            ),
         };
-        let detail = if stderr_trim.is_empty() {
+        let detail = if stderr_safe.is_empty() {
             String::new()
         } else {
-            format!(" stderr={stderr_trim:?}")
+            format!(" stderr={stderr_safe:?}")
         };
-        bail!(
-            "worker compatibility check failed for host '{host}' (exit {code_str}): {hint}{detail}"
-        );
+        return Err(WorkerCompatProbeError::Failed(anyhow!(
+            "[peerswarm-worker-compat] compatibility check failed for host '{host}' (exit {code_str}): {hint}{detail}"
+        )));
     }
 
     parse_and_validate_worker_compat_reply(
@@ -442,6 +587,17 @@ pub fn probe_remote_worker_compat(
         REMOTE_PROTOCOL_VERSION,
         REQUIRED_WORKER_FEATURES,
     )
+    .map_err(WorkerCompatProbeError::Failed)
+}
+
+/// Convenience wrapper for coordinator C1 (`run_job`) without a supervisor interrupt flag.
+pub fn probe_remote_worker_compat(
+    ws: &Workspace,
+    host: &str,
+    timeout: Duration,
+) -> Result<WorkerCompatInfo> {
+    probe_remote_worker_compat_with_interrupt(ws, host, timeout, None)
+        .map_err(WorkerCompatProbeError::into_anyhow)
 }
 
 #[cfg(test)]
@@ -451,7 +607,7 @@ mod tests {
     #[test]
     fn test_worker_compat_validation_cross_arch_protocol_features_and_errors() {
         // 1. Compatible cross-arch worker with different git_sha -> PASS!
-        let cross_arch = r#"{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1","extra_future_feat"],"arch":"aarch64","host_role":"worker","pkg_version":"0.1.0","git_sha":"abcdef123456"}"#;
+        let cross_arch = r#"{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1","extra_future_feat"],"arch":"aarch64","pkg_version":"0.1.0","git_sha":"abcdef123456"}"#;
         let info = parse_and_validate_worker_compat_reply(
             "spark-arm",
             cross_arch,
@@ -460,22 +616,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(info.arch, "aarch64");
-        assert_eq!(info.host_role, "worker");
 
-        // 2. Protocol version mismatch -> FAIL CLOSED with host + expected vs actual!
-        let bad_proto = r#"{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.2.0","git_sha":"deadbeef"}"#;
-        let err_proto = parse_and_validate_worker_compat_reply(
+        // 2a. Newer worker (v2 > coordinator v1) -> FAIL CLOSED with direction-accurate guidance (I5)!
+        let newer_proto = r#"{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.2.0","git_sha":"deadbeef"}"#;
+        let err_newer = parse_and_validate_worker_compat_reply(
             "maxq",
-            bad_proto,
+            newer_proto,
             REMOTE_PROTOCOL_VERSION,
             REQUIRED_WORKER_FEATURES,
         )
         .unwrap_err()
         .to_string();
-        assert!(err_proto.contains("maxq") && err_proto.contains("expected 1, got 2"));
+        assert!(
+            err_newer.contains("maxq")
+                && err_newer.contains("expected 1, got 2")
+                && err_newer.contains("is newer"),
+            "unexpected newer-worker error: {err_newer}"
+        );
+
+        // 2b. Older worker (v1 < coordinator v2) -> FAIL CLOSED telling operator to update worker (I5)!
+        let older_proto = r#"{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"oldsha"}"#;
+        let err_older = parse_and_validate_worker_compat_reply(
+            "maxq",
+            older_proto,
+            2,
+            REQUIRED_WORKER_FEATURES,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_older.contains("maxq")
+                && err_older.contains("expected 2, got 1")
+                && err_older.contains("is older"),
+            "unexpected older-worker error: {err_older}"
+        );
 
         // 3. Missing required feature -> FAIL CLOSED naming missing feature!
-        let missing_feat = r#"{"remote_protocol_version":1,"features":["remote_unit_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.1.0","git_sha":"111111"}"#;
+        let missing_feat = r#"{"remote_protocol_version":1,"features":["remote_unit_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"111111"}"#;
         let err_feat = parse_and_validate_worker_compat_reply(
             "maxq",
             missing_feat,
@@ -486,17 +663,36 @@ mod tests {
         .to_string();
         assert!(err_feat.contains("worker_startup_verify_v1") && err_feat.contains("maxq"));
 
-        // 4. Invalid host_role -> FAIL CLOSED!
-        let bad_role = r#"{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","host_role":"bogus","pkg_version":"0.1.0","git_sha":"111111"}"#;
-        assert!(parse_and_validate_worker_compat_reply(
+        // 4. Control chars in worker fields are escaped in errors (NIT 6)!
+        let ctrl_proto = r#"{"remote_protocol_version":2,"features":["remote_unit_v1"],"arch":"x86\u001b[31m","pkg_version":"0.2\nFAKE","git_sha":"abc\rdef"}"#;
+        let err_ctrl = parse_and_validate_worker_compat_reply(
             "maxq",
-            bad_role,
+            ctrl_proto,
             REMOTE_PROTOCOL_VERSION,
             REQUIRED_WORKER_FEATURES,
         )
-        .is_err());
+        .unwrap_err()
+        .to_string();
+        assert!(!err_ctrl.contains('\x1b'), "raw ESC leaked: {err_ctrl:?}");
+        assert!(!err_ctrl.contains('\r'), "raw CR leaked: {err_ctrl:?}");
+        assert!(!err_ctrl.contains('\n'), "raw LF leaked: {err_ctrl:?}");
 
-        // 5. Malformed JSON & empty & oversized -> FAIL CLOSED!
+        // 5. SSH banner + JSON -> FAIL CLOSED with clear extra-output guidance (NIT 5)!
+        let banner_json = format!("Welcome to Ubuntu\n{cross_arch}");
+        let err_banner = parse_and_validate_worker_compat_reply(
+            "maxq",
+            &banner_json,
+            REMOTE_PROTOCOL_VERSION,
+            REQUIRED_WORKER_FEATURES,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_banner.contains("Extra SSH login banner"),
+            "expected extra-SSH-output guidance, got: {err_banner}"
+        );
+
+        // 6. Malformed JSON, empty, oversized -> FAIL CLOSED!
         assert!(parse_and_validate_worker_compat_reply(
             "maxq",
             "not json at all",
@@ -511,7 +707,7 @@ mod tests {
             REQUIRED_WORKER_FEATURES,
         )
         .is_err());
-        let huge = "x".repeat(WORKER_COMPAT_MAX_OUTPUT_BYTES + 64);
+        let huge = "x".repeat(WORKER_COMPAT_MAX_OUTPUT_BYTES + 1);
         assert!(parse_and_validate_worker_compat_reply(
             "maxq",
             &huge,
@@ -521,5 +717,142 @@ mod tests {
         .unwrap_err()
         .to_string()
         .contains("oversized"));
+
+        // 7. peerswarm_bin path validation & consistent `~/` expansion (NIT 2)!
+        assert_eq!(
+            remote_peerswarm_bin_shell_expr("/usr/local/bin/peerswarm").unwrap(),
+            "/usr/local/bin/peerswarm"
+        );
+        assert_eq!(
+            remote_peerswarm_bin_shell_expr("~/.local/bin/peerswarm").unwrap(),
+            "\"$HOME/\".local/bin/peerswarm"
+        );
+        assert!(remote_peerswarm_bin_shell_expr("peerswarm").is_err());
+        assert!(remote_peerswarm_bin_shell_expr("./peerswarm").is_err());
+        assert!(remote_peerswarm_bin_shell_expr("~/").is_err());
+        assert!(remote_peerswarm_bin_shell_expr("/bin/peerswarm\n").is_err());
+
+        // 8. Queued-job policy monotonicity (I1):
+        assert_eq!(
+            resolve_queued_worker_compat_policy(None, WorkerCompatPolicy::Legacy),
+            WorkerCompatPolicy::Legacy
+        );
+        assert_eq!(
+            resolve_queued_worker_compat_policy(None, WorkerCompatPolicy::Required),
+            WorkerCompatPolicy::Required
+        );
+        assert_eq!(
+            resolve_queued_worker_compat_policy(
+                Some(WorkerCompatPolicy::Required),
+                WorkerCompatPolicy::Legacy
+            ),
+            WorkerCompatPolicy::Required
+        );
+        assert_eq!(
+            resolve_queued_worker_compat_policy(
+                Some(WorkerCompatPolicy::Legacy),
+                WorkerCompatPolicy::Required
+            ),
+            WorkerCompatPolicy::Required
+        );
+        assert_eq!(
+            resolve_queued_worker_compat_policy(
+                Some(WorkerCompatPolicy::Legacy),
+                WorkerCompatPolicy::Legacy
+            ),
+            WorkerCompatPolicy::Legacy
+        );
+    }
+
+    #[test]
+    fn test_worker_compat_feature_contract_links_real_unit_command() {
+        // Review #267 NIT 4: tie `remote_unit_v1` and `worker_startup_verify_v1` to the real
+        // coordinator-generated unit command (lease env vars, claim lock/fence, CARGO_BUILD_JOBS,
+        // atomic exit file, and positive-token timeout-bounded startup check).
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            r#"[project]
+name = "demo"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[[remote_hosts]]
+host = "maxq"
+worker_compat = "required"
+
+[[remote_hosts]]
+host = "kakapo"
+worker_compat = "legacy"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+        let layout = crate::jobs::RemoteLayout {
+            remote_units_dir: "/tmp/units".to_string(),
+            remote_repo_root: Some("/tmp/repo".to_string()),
+            remote_state_dir: Some("/tmp/repo/peerswarm.state".to_string()),
+        };
+        let lease = crate::jobs::RemoteLeaseEnv {
+            locks_csv: "maxq-build",
+            fence_id: "42:7",
+            remote_host: "maxq",
+            claim_dir: "/tmp/units/u1.claim",
+            parent_alloc_slots_json: "{\"maxq-build\":1}",
+            parent_exclusive: false,
+            parent_release_by_epoch: None,
+            compat_prefix: Some("CUTEAFD_HW"),
+            default_build_jobs: Some(8),
+        };
+        let cmd_req = crate::jobs::build_remote_unit_command(
+            &ws,
+            "maxq",
+            WorkerCompatPolicy::Required,
+            &layout,
+            "/tmp/wd",
+            "u1",
+            "echo HI",
+            true,
+            90,
+            Some(&lease),
+            42,
+            Some(36),
+        );
+        // `remote_unit_v1` interface contract:
+        assert!(cmd_req.contains("flock -x 9"));
+        assert!(cmd_req.contains("PEERSWARM_LOCKS_HELD=maxq-build"));
+        assert!(cmd_req.contains("PEERSWARM_REMOTE_FENCE_ID=42:7"));
+        assert!(cmd_req.contains("PEERSWARM_REMOTE_CLAIM_DIR=/tmp/units/u1.claim"));
+        assert!(cmd_req.contains("CARGO_BUILD_JOBS=8"));
+        assert!(cmd_req.contains("PEERSWARM_REMOTE_EXIT"));
+        // `worker_startup_verify_v1` positive-token + timeout contract:
+        assert!(cmd_req.contains("--verify-line"));
+        assert!(cmd_req.contains("timeout -k 2 10"));
+        assert!(cmd_req.contains("PEERSWARM_WORKER_COMPAT_OK v1 remote_unit_v1,worker_startup_verify_v1"));
+
+        // Explicit `legacy` skips unit startup compat check and emits visibility line:
+        let cmd_leg = crate::jobs::build_remote_unit_command(
+            &ws,
+            "kakapo",
+            WorkerCompatPolicy::Legacy,
+            &layout,
+            "/tmp/wd",
+            "u2",
+            "echo HI",
+            true,
+            90,
+            Some(&lease),
+            43,
+            None,
+        );
+        assert!(!cmd_leg.contains("--verify-line"));
+        assert!(cmd_leg.contains("worker_compat=legacy"));
     }
 }

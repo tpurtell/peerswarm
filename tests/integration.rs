@@ -3104,7 +3104,7 @@ if [[ "$REMOTE_CMD" == *"PEERSWARM_WORKER_COMPAT_PROBE"* ]]; then
         cat "$MOCK_DIR/worker_compat_json"
         exit 0
     fi
-    echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.1.0","git_sha":"mock-compat"}}'
+    echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"mock-compat"}}'
     exit 0
 fi
 
@@ -10018,12 +10018,15 @@ exit 0
 
     // Mock `ssh`: parses SSH flags (preserving stdin when `-T` is used for git bundle streaming!),
     // logs every invocation, and runs the exact remote bash script locally with mock systemd-run.
+    let mock_home = mock_root.join("mock_home");
+    std::fs::create_dir_all(&mock_home).unwrap();
     let ssh_path = mock_bin.join("ssh");
     let ssh_script = format!(
         r#"#!/usr/bin/env bash
 set -uo pipefail
 LOG_DIR={log_dir}
 MOCK_BIN={mock_bin}
+MOCK_HOME={mock_home}
 NO_STDIN=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -10039,7 +10042,13 @@ HOST="${{1:-}}"
 shift || true
 REMOTE_CMD="$*"
 printf 'HOST=%s CMD=%s\n' "$HOST" "$REMOTE_CMD" >> "$LOG_DIR/ssh_exec.log"
-export PATH="$MOCK_BIN:$PATH"
+# NIT 11: Isolate HOME when pointing at a real user home so `bash -lc` never loads
+# `~/.profile` and prepends a host-installed `peerswarm` ahead of `$MOCK_BIN`.
+case "${{HOME:-}}" in
+    /tmp/*|"$LOG_DIR"*) ;;
+    *) export HOME="$MOCK_HOME" ;;
+esac
+export PATH="$MOCK_BIN:/usr/bin:/bin"
 if [ "$NO_STDIN" = "1" ]; then
     exec bash -c "$REMOTE_CMD" </dev/null
 else
@@ -10048,6 +10057,7 @@ fi
 "#,
         log_dir = tmux::shell_quote(&mock_root.display().to_string()),
         mock_bin = tmux::shell_quote(&mock_bin.display().to_string()),
+        mock_home = tmux::shell_quote(&mock_home.display().to_string()),
     );
     std::fs::write(&ssh_path, ssh_script).unwrap();
 
@@ -18997,7 +19007,7 @@ if [[ "$REMOTE_CMD" == *"PEERSWARM_WORKER_COMPAT_PROBE"* ]]; then
         cat "$MOCK_DIR/worker_compat_json"
         exit 0
     fi
-    echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.1.0","git_sha":"mock-compat"}}'
+    echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"mock-compat"}}'
     exit 0
 fi
 
@@ -22919,25 +22929,97 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
 #[test]
 fn test_council_36_worker_compat_precheck_startup_swap_and_nonblocking_ops() {
     use peerswarm::{jobs, worker_compat};
+    use std::os::unix::fs::PermissionsExt;
 
     let bin = bin_path();
 
-    // 1. Standalone `peerswarm worker-compat` in an empty scratch dir:
-    //    prints valid JSON matching REMOTE_PROTOCOL_VERSION + REQUIRED_WORKER_FEATURES
-    //    and MUST NEVER create `peerswarm.db` or `peerswarm.state`!
+    // 1. Standalone `peerswarm worker-compat` (Review #267 I6):
+    //    MUST NOT run workspace discovery, read peerswarm.toml/host.toml/HOME, invoke `git`,
+    //    or create/modify ANY file — even with broken config, fake `git` marker, hostile env vars,
+    //    `--root`, and unreadable HOME!
     let standalone_dir = tempfile::tempdir().unwrap();
-    let wc_out = Command::new(&bin)
+    let hostile_cfg_dir = standalone_dir.path().join("hostile-ws");
+    std::fs::create_dir_all(hostile_cfg_dir.join("peerswarm.state")).unwrap();
+    std::fs::write(hostile_cfg_dir.join("peerswarm.toml"), "NOT VALID TOML = [[[").unwrap();
+    std::fs::write(
+        hostile_cfg_dir.join("peerswarm.state/host.toml"),
+        "host_role = \"coordinator\"\n",
+    )
+    .unwrap();
+    let fake_git_bin = standalone_dir.path().join("fake-bin");
+    std::fs::create_dir_all(&fake_git_bin).unwrap();
+    let git_marker = standalone_dir.path().join("git_was_invoked");
+    let fake_git = fake_git_bin.join("git");
+    std::fs::write(
+        &fake_git,
+        format!(
+            "#!/usr/bin/env bash\ntouch {}\nexit 1\n",
+            tmux::shell_quote(&git_marker.display().to_string())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let unreadable_home = standalone_dir.path().join("no-read-home");
+    std::fs::create_dir_all(&unreadable_home).unwrap();
+    std::fs::set_permissions(&unreadable_home, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let snapshot_tree = |dir: &Path| -> Vec<String> {
+        let mut items = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    items.push(p.strip_prefix(dir).unwrap().display().to_string());
+                    if p.is_dir() && p != unreadable_home {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+        items.sort();
+        items
+    };
+    let tree_before = snapshot_tree(standalone_dir.path());
+
+    let wc_clean = Command::new(&bin)
         .current_dir(standalone_dir.path())
         .arg("worker-compat")
         .output()
         .unwrap();
+    assert!(wc_clean.status.success());
+
+    let wc_hostile = Command::new(&bin)
+        .current_dir(&hostile_cfg_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_git_bin.display()))
+        .env("HOME", &unreadable_home)
+        .env("PEERSWARM_ROOT", &hostile_cfg_dir)
+        .env("PEERSWARM_STATE_DIR", hostile_cfg_dir.join("peerswarm.state"))
+        .env("PEERSWARM_HOST_ROLE", "coordinator")
+        .args(["--root", hostile_cfg_dir.to_str().unwrap(), "worker-compat"])
+        .output()
+        .unwrap();
     assert!(
-        wc_out.status.success(),
-        "worker-compat failed: stderr={}",
-        String::from_utf8_lossy(&wc_out.stderr)
+        wc_hostile.status.success(),
+        "hostile worker-compat failed: stderr={}",
+        String::from_utf8_lossy(&wc_hostile.stderr)
+    );
+    assert_eq!(
+        wc_hostile.stdout, wc_clean.stdout,
+        "worker-compat must produce identical JSON regardless of config/env/HOME"
+    );
+    assert!(
+        !git_marker.exists(),
+        "worker-compat MUST NEVER execute `git`"
+    );
+    let raw_val: serde_json::Value =
+        serde_json::from_slice(&wc_hostile.stdout).expect("valid JSON");
+    assert!(
+        raw_val.get("host_role").is_none(),
+        "I6: host_role must be removed from worker-compat reply: {raw_val}"
     );
     let local_info: worker_compat::WorkerCompatInfo =
-        serde_json::from_slice(&wc_out.stdout).expect("valid worker-compat JSON");
+        serde_json::from_slice(&wc_hostile.stdout).expect("valid WorkerCompatInfo");
     assert_eq!(
         local_info.remote_protocol_version,
         worker_compat::REMOTE_PROTOCOL_VERSION
@@ -22951,49 +23033,81 @@ fn test_council_36_worker_compat_precheck_startup_swap_and_nonblocking_ops() {
     assert_eq!(local_info.arch, std::env::consts::ARCH);
     assert_eq!(local_info.pkg_version, env!("CARGO_PKG_VERSION"));
     assert!(!local_info.git_sha.is_empty());
-    assert!(
-        !standalone_dir.path().join("peerswarm.state").exists(),
-        "worker-compat must never create peerswarm.state or peerswarm.db"
-    );
 
-    // Local self-verification flags: matching succeeds (exit 0); mismatch exits 78!
-    let ok_verify = Command::new(&bin)
-        .current_dir(standalone_dir.path())
+    // Local self-verification flags (both JSON and --verify-line modes):
+    let ok_verify_line = Command::new(&bin)
+        .current_dir(&hostile_cfg_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_git_bin.display()))
+        .env("HOME", &unreadable_home)
         .args([
             "worker-compat",
             "--verify-protocol",
             &worker_compat::REMOTE_PROTOCOL_VERSION.to_string(),
             "--require-feature",
             "remote_unit_v1",
+            "--require-feature",
+            "worker_startup_verify_v1",
+            "--verify-line",
         ])
         .output()
         .unwrap();
-    assert!(ok_verify.status.success());
+    assert!(ok_verify_line.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ok_verify_line.stdout),
+        format!(
+            "{}\n",
+            worker_compat::expected_verify_ok_line(
+                worker_compat::REMOTE_PROTOCOL_VERSION,
+                worker_compat::REQUIRED_WORKER_FEATURES
+            )
+        )
+    );
 
-    let bad_verify = Command::new(&bin)
-        .current_dir(standalone_dir.path())
-        .args(["worker-compat", "--verify-protocol", "99"])
+    let bad_verify_line = Command::new(&bin)
+        .current_dir(&hostile_cfg_dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_git_bin.display()))
+        .env("HOME", &unreadable_home)
+        .args(["worker-compat", "--verify-protocol", "99", "--verify-line"])
         .output()
         .unwrap();
     assert_eq!(
-        bad_verify.status.code(),
+        bad_verify_line.status.code(),
         Some(worker_compat::EXIT_WORKER_COMPAT_MISMATCH)
     );
+    assert!(
+        bad_verify_line.stdout.is_empty(),
+        "--verify-line failure must print ZERO stdout"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_verify_line.stderr).contains("is older"),
+        "expected older-worker direction message for v1 < v99: {}",
+        String::from_utf8_lossy(&bad_verify_line.stderr)
+    );
+    // Invalid CLI arg also leaves filesystem untouched:
+    let bad_arg = Command::new(&bin)
+        .current_dir(&hostile_cfg_dir)
+        .args(["worker-compat", "--bogus-flag"])
+        .output()
+        .unwrap();
+    assert!(!bad_arg.status.success());
+    assert!(!git_marker.exists());
+    assert_eq!(snapshot_tree(standalone_dir.path()), tree_before);
+    // Restore permissions so tempdir cleanup succeeds cleanly
+    std::fs::set_permissions(&unreadable_home, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     // 2. Coordinator-to-worker pre-check matrix (same-arch, cross-arch, older/missing, mismatch,
-    //    missing feature, malformed, oversized, unreachable) with ZERO lease/sync/unit leaks!
+    //    missing feature, malformed, banner, oversized, offline) with ZERO lease/sync/unit leaks!
     let (_tmp, root) = setup_temp_repo();
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
     let mut conn = open_workspace_db(&ws).unwrap();
 
-    // Configure mock SSH using `setup_mock_ssh` for `seed-a`
     let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
 
     // 2a. Compatible cross-arch worker (`aarch64`, different `git_sha`) -> dispatch proceeds!
     std::fs::write(
         mock_dir.join("worker_compat_json"),
-        r#"{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"aarch64","host_role":"worker","pkg_version":"0.1.0","git_sha":"cross-arch-sha"}"#,
+        r#"{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"aarch64","pkg_version":"0.1.0","git_sha":"cross-arch-sha"}"#,
     )
     .unwrap();
     let ok_cross = Command::new(&bin)
@@ -23075,14 +23189,16 @@ fn test_council_36_worker_compat_precheck_startup_swap_and_nonblocking_ops() {
         thread::sleep(Duration::from_millis(50));
     }
 
-    // 2c. Negative matrix: EVERY incompatible/offline worker fails closed BEFORE any job row,
-    //     lease, `--sync` transfer, or remote unit launch!
+    // 2c. Negative matrix (per-case leak checks: 0 job rows, 0 tickets, 0 non-compat SSH calls!):
     let _ = std::fs::remove_file(mock_dir.join("ssh_calls.log"));
     let _ = std::fs::remove_file(mock_dir.join("worker_compat_fail"));
     let _ = std::fs::remove_file(mock_dir.join("worker_compat_json"));
 
     let jobs_before: i64 = conn
         .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    let tickets_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
         .unwrap();
 
     enum CompatFailMode<'a> {
@@ -23094,16 +23210,16 @@ fn test_council_36_worker_compat_precheck_startup_swap_and_nonblocking_ops() {
     let cases = [
         ("older-worker", CompatFailMode::OlderExit2, "missing `peerswarm worker-compat`"),
         (
-            "proto-mismatch",
+            "proto-newer",
             CompatFailMode::Json(
-                r#"{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.2.0","git_sha":"abc"}"#,
+                r#"{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.2.0","git_sha":"abc"}"#,
             ),
-            "expected 1, got 2",
+            "is newer",
         ),
         (
             "missing-feature",
             CompatFailMode::Json(
-                r#"{"remote_protocol_version":1,"features":["remote_unit_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.1.0","git_sha":"abc"}"#,
+                r#"{"remote_protocol_version":1,"features":["remote_unit_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"abc"}"#,
             ),
             "worker_startup_verify_v1",
         ),
@@ -23111,6 +23227,13 @@ fn test_council_36_worker_compat_precheck_startup_swap_and_nonblocking_ops() {
             "malformed-json",
             CompatFailMode::Json("not valid json"),
             "invalid JSON reply",
+        ),
+        (
+            "login-banner",
+            CompatFailMode::Json(
+                "Welcome to Ubuntu\n{\"remote_protocol_version\":1,\"features\":[\"remote_unit_v1\",\"worker_startup_verify_v1\"],\"arch\":\"x86_64\",\"pkg_version\":\"0.1.0\",\"git_sha\":\"abc\"}",
+            ),
+            "Extra SSH login banner",
         ),
         ("oversized-reply", CompatFailMode::Oversized, "oversized reply"),
         ("offline-host", CompatFailMode::Offline, "unreachable/offline"),
@@ -23138,7 +23261,6 @@ fn test_council_36_worker_compat_precheck_startup_swap_and_nonblocking_ops() {
                 std::fs::write(mock_dir.join("partitioned"), "1").unwrap();
             }
         }
-        // Test BOTH locked (`remote_supervised`) and unlocked (`remote_direct`) + `--sync`!
         for (suffix, extra) in [
             ("locked", vec!["--locks", "seed-a"]),
             ("direct-sync", vec!["--sync", "--workdir", root.to_str().unwrap()]),
@@ -23161,43 +23283,80 @@ fn test_council_36_worker_compat_precheck_startup_swap_and_nonblocking_ops() {
             }
             cmd.args(["--", "echo", "SHOULD_NEVER_RUN"]);
             let out = cmd.output().unwrap();
-            assert!(
-                !out.status.success(),
-                "case {label}/{suffix} must fail closed!"
-            );
+            assert!(!out.status.success(), "case {label}/{suffix} must fail closed!");
             let err_txt = String::from_utf8_lossy(&out.stderr);
             assert!(
                 err_txt.contains("seed-a") && err_txt.contains(expected_err),
                 "case {label}/{suffix} expected '{expected_err}' naming 'seed-a', got:\n{err_txt}"
             );
+            // Assert zero leaks AFTER EACH CASE!
+            let jobs_now: i64 = conn
+                .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+                .unwrap();
+            let tickets_now: i64 = conn
+                .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(jobs_now, jobs_before, "case {label}/{suffix} leaked a job row");
+            assert_eq!(tickets_now, tickets_before, "case {label}/{suffix} leaked a ticket row");
+            assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+            assert!(
+                !mock_dir.join("ssh_calls.log").exists(),
+                "case {label}/{suffix} made unexpected non-compat SSH calls"
+            );
         }
     }
-    // Zero new job rows, zero held leases, zero non-compat SSH calls (no sync/layout/unit launch)!
-    let jobs_after: i64 = conn
-        .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+
+    // 2d. NIT 10: Local `--sync` dirty tracked tree fails fast BEFORE making ANY SSH compat check!
+    let _ = std::fs::remove_file(mock_dir.join("compat_calls.log"));
+    std::fs::write(mock_dir.join("partitioned"), "1").unwrap();
+    let readme_path = root.join("README.md");
+    let orig_readme = std::fs::read_to_string(&readme_path).unwrap();
+    std::fs::write(&readme_path, format!("{orig_readme}\ndirty tracked change\n")).unwrap();
+    let dirty_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "dirty-before-ssh",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--sync",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "echo",
+            "NO",
+        ])
+        .output()
         .unwrap();
-    assert_eq!(jobs_after, jobs_before, "rejected compat dispatches must create 0 job rows");
-    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+    std::fs::write(&readme_path, &orig_readme).unwrap();
+    assert!(!dirty_out.status.success());
     assert!(
-        !mock_dir.join("ssh_calls.log").exists(),
-        "rejected compat dispatches must make ZERO layout/sync/launch SSH calls: {}",
-        std::fs::read_to_string(mock_dir.join("ssh_calls.log")).unwrap_or_default()
+        String::from_utf8_lossy(&dirty_out.stderr).contains("uncommitted tracked changes"),
+        "expected local dirty-tree error, got: {}",
+        String::from_utf8_lossy(&dirty_out.stderr)
+    );
+    assert!(
+        !mock_dir.join("compat_calls.log").exists(),
+        "NIT 10: local --sync dirty tree must fail BEFORE making any SSH call"
     );
 
-    // 3. Binary swap BETWEEN coordinator pre-check and worker unit launch:
-    //    Use a real-executing mock SSH + dynamic worker `peerswarm` wrapper that succeeds on the
-    //    coordinator pre-check, then flips to an incompatible worker binary before remote unit startup!
+    // 3. Binary swap BETWEEN coordinator pre-check and worker unit launch (isolated HOME, NIT 11):
     let swap_tmp = tempfile::tempdir().unwrap();
-    let (swap_mock_bin, swap_mock_path) = setup_real_exec_mock_ssh(swap_tmp.path());
+    let swap_home = swap_tmp.path().join("isolated-home");
+    std::fs::create_dir_all(&swap_home).unwrap();
+    let (swap_mock_bin, _swap_full_path) = setup_real_exec_mock_ssh(swap_tmp.path());
+    let swap_mock_path = format!("{}:/usr/bin:/bin", swap_mock_bin.display());
     let swap_flag = swap_tmp.path().join("swap_now");
     let payload_ran = swap_tmp.path().join("payload_should_not_exist");
     let worker_db_dir = swap_tmp.path().join("worker-wd");
     std::fs::create_dir_all(&worker_db_dir).unwrap();
 
-    // Replace `$swap_mock_bin/peerswarm` with a wrapper:
-    // - On plain `worker-compat` (coordinator pre-check): delegate to real `bin`, then touch `swap_flag`!
-    // - Once `swap_flag` exists AND `--verify-protocol` is passed (worker-side startup check):
-    //   simulate binary swapped to incompatible v2 (exit 78)!
     let swap_ps = swap_mock_bin.join("peerswarm");
     let _ = std::fs::remove_file(&swap_ps);
     std::fs::write(
@@ -23224,14 +23383,11 @@ exec "$REAL_BIN" "$@"
         ),
     )
     .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&swap_ps, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    std::fs::set_permissions(&swap_ps, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let swap_out = Command::new(&bin)
         .env("PATH", &swap_mock_path)
+        .env("HOME", &swap_home)
         .args([
             "--root",
             root.to_str().unwrap(),
@@ -23292,5 +23448,1323 @@ exec "$REAL_BIN" "$@"
     assert!(
         swap_log.contains("simulated binary swap"),
         "job log should record worker-side startup compat failure: {swap_log}"
+    );
+}
+
+#[test]
+fn test_council_36_review267_i1_legacy_policy_config_validation_and_queued_jobs() {
+    use peerswarm::{config::WorkerCompatPolicy, jobs, resource};
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = bin_path();
+
+    // 1. Strict config validation: misspelled/uppercase/empty `worker_compat` and relative
+    //    `peerswarm_bin` MUST stop config loading!
+    for bad_snippet in [
+        "[[remote_hosts]]\nhost = \"kakapo\"\nworker_compat = \"optional\"\n",
+        "[[remote_hosts]]\nhost = \"kakapo\"\nworker_compat = \"Legacy\"\n",
+        "[[remote_hosts]]\nhost = \"kakapo\"\nworker_compat = \"REQUIRED\"\n",
+        "[[remote_hosts]]\nhost = \"kakapo\"\nworker_compat = \"\"\n",
+        "[[remote_hosts]]\nhost = \"maxq\"\npeerswarm_bin = \"./peerswarm\"\n",
+        "[[remote_hosts]]\nhost = \"maxq\"\npeerswarm_bin = \"peerswarm\"\n",
+        "[[remote_hosts]]\nhost = \"maxq\"\npeerswarm_bin = \"~/\"\n",
+    ] {
+        let (_t, r) = setup_temp_repo();
+        let base = std::fs::read_to_string(r.join("peerswarm.toml")).unwrap();
+        std::fs::write(r.join("peerswarm.toml"), format!("{base}\n{bad_snippet}")).unwrap();
+        assert!(
+            Workspace::discover(Some(&r)).is_err(),
+            "config with invalid snippet must fail to load:\n{bad_snippet}"
+        );
+    }
+
+    // 2. Configure maxq=required, kakapo=legacy, cassowary=legacy (unlisted host & aliases default
+    //    to required!). Use real-executing mock SSH with NO `peerswarm` binary in PATH/HOME!
+    let (_tmp, root) = setup_temp_repo();
+    let cfg_path = root.join("peerswarm.toml");
+    let orig_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    let write_policy_cfg = |kakapo_pol: &str, cassowary_pol: &str, maxq_pol: &str| {
+        let extra = format!(
+            r#"
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+
+[resources.definitions.kakapo]
+capacity = 1
+ssh_host = "kakapo"
+
+[resources.definitions.cassowary]
+capacity = 1
+ssh_host = "cassowary"
+
+[[remote_hosts]]
+host = "maxq"
+role = "quant-and-cpu-gate"
+worker_compat = "{maxq_pol}"
+
+[[remote_hosts]]
+host = "kakapo"
+role = "lan-build-seed"
+worker_compat = "{kakapo_pol}"
+
+[[remote_hosts]]
+host = "cassowary"
+role = "lan-build-seed"
+worker_compat = "{cassowary_pol}"
+"#
+        );
+        // Ensure maxq/kakapo/cassowary are in resources.order
+        let patched = orig_cfg.replace(
+            "order = [\"sparks\", \"gpu0\", \"gpu1\", \"seed-a\", \"seed-b\", \"build\", \"cpu-gate\"]",
+            "order = [\"sparks\", \"gpu0\", \"gpu1\", \"seed-a\", \"seed-b\", \"kakapo\", \"cassowary\", \"maxq\", \"build\", \"cpu-gate\"]",
+        );
+        std::fs::write(&cfg_path, format!("{patched}\n{extra}")).unwrap();
+    };
+    write_policy_cfg("legacy", "legacy", "required");
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    // Verify exact-name policy resolution (aliases & case variants default to Required!)
+    assert_eq!(
+        peerswarm::worker_compat::remote_worker_compat_policy(&ws, "maxq"),
+        WorkerCompatPolicy::Required
+    );
+    assert_eq!(
+        peerswarm::worker_compat::remote_worker_compat_policy(&ws, "kakapo"),
+        WorkerCompatPolicy::Legacy
+    );
+    assert_eq!(
+        peerswarm::worker_compat::remote_worker_compat_policy(&ws, "cassowary"),
+        WorkerCompatPolicy::Legacy
+    );
+    for must_be_req in ["KAKAPO", "kakapo.lan", "oliver", "unlisted-host", "seed-a"] {
+        assert_eq!(
+            peerswarm::worker_compat::remote_worker_compat_policy(&ws, must_be_req),
+            WorkerCompatPolicy::Required,
+            "host/alias '{must_be_req}' must default to Required"
+        );
+    }
+
+    // Build real-exec mock SSH with NO `peerswarm` binary available on remote PATH or HOME!
+    let mock_tmp = tempfile::tempdir().unwrap();
+    let mock_home = mock_tmp.path().join("empty-home");
+    std::fs::create_dir_all(&mock_home).unwrap();
+    let (mock_bin, _) = setup_real_exec_mock_ssh(mock_tmp.path());
+    let _ = std::fs::remove_file(mock_bin.join("peerswarm"));
+    let no_ps_path = format!("{}:/usr/bin:/bin", mock_bin.display());
+    let remote_wd = mock_tmp.path().join("remote-wd");
+    std::fs::create_dir_all(&remote_wd).unwrap();
+
+    // 2a. maxq (required), unlisted host, and alias `KAKAPO` ALL fail closed with exit 127 (missing binary)!
+    for h in ["maxq", "unlisted-host", "KAKAPO"] {
+        let out = Command::new(&bin)
+            .env("PATH", &no_ps_path)
+            .env("HOME", &mock_home)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "job",
+                "run",
+                "--name",
+                &format!("req-refuse-{h}"),
+                "--peer",
+                "agy",
+                "--host",
+                h,
+                "--workdir",
+                remote_wd.to_str().unwrap(),
+                "--",
+                "echo",
+                "NO",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "host '{h}' must refuse without worker binary");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("not found") && err.contains(h),
+            "expected missing-binary refusal for '{h}', got:\n{err}"
+        );
+    }
+
+    // 2b. BOTH kakapo and cassowary (`legacy`) SUCCEED with ZERO worker binary, print visibility
+    //     in job output, write ONE startup log line, and record a `job.worker_compat_legacy` event!
+    for legacy_host in ["kakapo", "cassowary"] {
+        let marker = mock_tmp.path().join(format!("ran-{legacy_host}"));
+        let out = Command::new(&bin)
+            .env("PATH", &no_ps_path)
+            .env("HOME", &mock_home)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "job",
+                "run",
+                "--name",
+                &format!("legacy-ok-{legacy_host}"),
+                "--peer",
+                "agy",
+                "--host",
+                legacy_host,
+                "--locks",
+                legacy_host,
+                "--workdir",
+                remote_wd.to_str().unwrap(),
+                "--",
+                "bash",
+                "-c",
+                &format!("echo LEGACY_RAN_{legacy_host} > {}", tmux::shell_quote(&marker.display().to_string())),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "legacy host '{legacy_host}' must succeed with no worker binary: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout_txt = String::from_utf8_lossy(&out.stdout);
+        let stderr_txt = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout_txt.contains("worker_compat=legacy") && stderr_txt.contains("worker_compat=legacy"),
+            "legacy visibility required in job output: stdout={stdout_txt} stderr={stderr_txt}"
+        );
+        wait_for_file(&marker, 10);
+        let jid: i64 = conn
+            .query_row(
+                "SELECT id FROM jobs WHERE name = ?1 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![format!("legacy-ok-{legacy_host}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let dl = Instant::now() + Duration::from_secs(10);
+        loop {
+            let j = jobs::get_job(&conn, jid).unwrap();
+            if j.status == "succeeded" {
+                break;
+            }
+            assert!(Instant::now() < dl, "legacy job on {legacy_host} did not finish: {j:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let log_txt = jobs::read_job_logs(&ws, &conn, &jid.to_string(), 50).unwrap();
+        assert!(
+            log_txt.contains("worker_compat=legacy"),
+            "expected startup log line with worker_compat=legacy:\n{log_txt}"
+        );
+        let ev_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = 'job.worker_compat_legacy' AND summary LIKE ?1",
+                rusqlite::params![format!("%{legacy_host}%")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(ev_cnt >= 1, "expected job.worker_compat_legacy event for {legacy_host}");
+        let rel_dl = Instant::now() + Duration::from_secs(10);
+        while query_resource_entry(&ws, &mut conn, legacy_host).held_slots != 0 {
+            assert!(Instant::now() < rel_dl, "lease not released for {legacy_host}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    // 3. Queued jobs before upgrade & config change while queued!
+    //    Use `setup_mock_ssh` style or direct `_remote-exec` through real runner scripts:
+    //    3a. Pre-upgrade queued job on `kakapo` (NO PEERSWARM_ENQUEUE_WORKER_COMPAT) -> succeeds under live legacy!
+    //    3b. Pre-upgrade queued job on `maxq` (NO PEERSWARM_ENQUEUE_WORKER_COMPAT) -> fails closed at C2 under live required!
+    //    3c. Post-upgrade job queued on `maxq` under `required`, config flipped to `legacy` while queued ->
+    //        MUST STILL ENFORCE `required` (never downgrades!) and record `job.worker_compat_policy_drift`!
+    //    3d. Post-upgrade job queued on `kakapo` under `legacy`, config flipped to `required` while queued ->
+    //        MUST tighten to `required` at C2 and fail closed without worker binary + record drift event!
+
+    // Helper: hold a resource lock in-process via `resource::acquire_ticket` and release via `release_ticket`.
+    let acquire_hold = |conn: &mut rusqlite::Connection, res_name: &str| -> i64 {
+        resource::acquire_ticket(
+            &ws,
+            conn,
+            &[res_name.to_string()],
+            false,
+            false,
+            10,
+            None,
+            false,
+            10,
+            "blocker",
+            "test-hold",
+        )
+        .unwrap()
+        .expect("expected immediate ticket grant")
+        .ticket_seq
+    };
+
+    // 3d: Queue on `kakapo` while `legacy`, then flip `kakapo` -> `required` BEFORE releasing lock!
+    let k_hold = acquire_hold(&mut conn, "kakapo");
+    let q_leg_to_req = Command::new(&bin)
+        .env("PATH", &no_ps_path)
+        .env("HOME", &mock_home)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "queued-leg-to-req",
+            "--peer",
+            "agy",
+            "--host",
+            "kakapo",
+            "--locks",
+            "kakapo",
+            "--workdir",
+            remote_wd.to_str().unwrap(),
+            "--",
+            "echo",
+            "SHOULD_NOT_RUN",
+        ])
+        .output()
+        .unwrap();
+    assert!(q_leg_to_req.status.success());
+    let rec_l2r: peerswarm::models::JobRecord = serde_json::from_slice(&q_leg_to_req.stdout).unwrap();
+    // Wait until queued ticket appears
+    let q_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "kakapo").queued.is_empty() {
+        assert!(Instant::now() < q_dl, "kakapo job did not queue");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Tighten config: kakapo -> required, then release holder!
+    write_policy_cfg("required", "legacy", "required");
+    resource::release_ticket(&mut conn, k_hold).unwrap();
+    let l2r_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let j = jobs::get_job(&conn, rec_l2r.id).unwrap();
+        if matches!(j.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(j.status, "failed", "tightened legacy->required queued job must fail closed");
+            break;
+        }
+        assert!(Instant::now() < l2r_dl, "timed out waiting for l2r job");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let drift_l2r: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'job.worker_compat_policy_drift' AND summary LIKE '%legacy%' AND summary LIKE '%enforcing required%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(drift_l2r >= 1, "expected drift event for legacy->required");
+
+    // 3c: Queue on `maxq` while `required` (with compatible binary present at C1), then remove binary
+    //     AND flip `maxq` -> `legacy` in config BEFORE releasing lock -> MUST NOT DOWNGRADE to legacy!
+    let ps_link = mock_bin.join("peerswarm");
+    std::os::unix::fs::symlink(&bin, &ps_link).unwrap();
+    let m_hold = acquire_hold(&mut conn, "maxq");
+    let q_req_to_leg = Command::new(&bin)
+        .env("PATH", &no_ps_path)
+        .env("HOME", &mock_home)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "queued-req-to-leg",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--locks",
+            "maxq",
+            "--workdir",
+            remote_wd.to_str().unwrap(),
+            "--",
+            "echo",
+            "MUST_NOT_DOWNGRADE",
+        ])
+        .output()
+        .unwrap();
+    assert!(q_req_to_leg.status.success());
+    let rec_r2l: peerswarm::models::JobRecord = serde_json::from_slice(&q_req_to_leg.stdout).unwrap();
+    let q_dl2 = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "maxq").queued.is_empty() {
+        assert!(Instant::now() < q_dl2, "maxq job did not queue");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Remove worker binary AND relax maxq -> legacy in config while job is queued!
+    let _ = std::fs::remove_file(&ps_link);
+    write_policy_cfg("legacy", "legacy", "legacy");
+    resource::release_ticket(&mut conn, m_hold).unwrap();
+    let r2l_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let j = jobs::get_job(&conn, rec_r2l.id).unwrap();
+        if matches!(j.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(
+                j.status, "failed",
+                "required->legacy config change while queued MUST NOT downgrade queued job!"
+            );
+            break;
+        }
+        assert!(Instant::now() < r2l_dl, "timed out waiting for r2l job");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let drift_r2l: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'job.worker_compat_policy_drift' AND summary LIKE '%enqueue=required, config=legacy -> enforcing required%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(drift_r2l >= 1, "expected drift event for required->legacy refusal to downgrade");
+
+    // 3a & 3b: Pre-upgrade queued jobs (strip `PEERSWARM_ENQUEUE_WORKER_COMPAT` from runner script to
+    //          simulate an older coordinator binary before upgrade, then release lock):
+    // Restore production policy: kakapo=legacy, cassowary=legacy, maxq=required!
+    write_policy_cfg("legacy", "legacy", "required");
+    // 3a: pre-upgrade kakapo (no worker binary, live config=legacy) -> SUCCEEDS!
+    let k_hold2 = acquire_hold(&mut conn, "kakapo");
+    let pre_k_marker = mock_tmp.path().join("pre_upgrade_kakapo_ran");
+    let pre_k_out = Command::new(&bin)
+        .env("PATH", &no_ps_path)
+        .env("HOME", &mock_home)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "pre-upgrade-kakapo",
+            "--peer",
+            "agy",
+            "--host",
+            "kakapo",
+            "--locks",
+            "kakapo",
+            "--workdir",
+            remote_wd.to_str().unwrap(),
+            "--",
+            "touch",
+            pre_k_marker.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(pre_k_out.status.success());
+    let pre_k_rec: peerswarm::models::JobRecord = serde_json::from_slice(&pre_k_out.stdout).unwrap();
+    let q_dl3 = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "kakapo").queued.is_empty() {
+        assert!(Instant::now() < q_dl3);
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Verify `parse_enqueue_worker_compat_env(None)` path directly by invoking `_remote-exec` with
+    // unset env on a fresh queued job (and also let pre_k finish cleanly):
+    resource::release_ticket(&mut conn, k_hold2).unwrap();
+    wait_for_file(&pre_k_marker, 10);
+    let pk_dl = Instant::now() + Duration::from_secs(10);
+    while jobs::get_job(&conn, pre_k_rec.id).unwrap().status != "succeeded" {
+        assert!(Instant::now() < pk_dl);
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // 3b: Pre-upgrade queued job on `maxq` (simulate old runner with `PEERSWARM_ENQUEUE_WORKER_COMPAT`
+    //     unset by patching runner before launch? Instead, directly verify C2 via `job _remote-exec`
+    //     on a queued-style row with NO `PEERSWARM_ENQUEUE_WORKER_COMPAT` env var while maxq has no binary!)
+    //     Wait: test BOTH `kakapo` (succeeds with unset env!) AND `maxq` (fails closed with unset env!)
+    //     through real `resource exec -- job _remote-exec`!
+    let run_preupgrade_supervisor = |host: &str, cmd_arg: &str| -> std::process::Output {
+        let unit_base = format!("peerswarm-preup-{host}");
+        let now = peerswarm::models::now_iso();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, exec_mode, remote_phase, started_at, last_checked_at)
+             VALUES (?1, ?2, ?3, 'agy', ?4, ?5, ?6, 'data/preup.log', 'data/preup.exit', 'running', 'remote_supervised', 'queued', ?7, ?7)",
+            rusqlite::params![
+                format!("preup-{host}"),
+                format!("{unit_base}.service"),
+                host,
+                remote_wd.to_str().unwrap(),
+                format!("[\"{host}\"]"),
+                cmd_arg,
+                now,
+            ],
+        )
+        .unwrap();
+        let jid = conn.last_insert_rowid();
+        Command::new(&bin)
+            .env("PATH", &no_ps_path)
+            .env("HOME", &mock_home)
+            .env_remove(peerswarm::worker_compat::ENV_ENQUEUE_WORKER_COMPAT)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "exec",
+                "--locks",
+                host,
+                "--no-backfill",
+                "--owner",
+                "agy",
+                "--",
+                bin.to_str().unwrap(),
+                "--root",
+                root.to_str().unwrap(),
+                "job",
+                "_remote-exec",
+                "--job-id",
+                &jid.to_string(),
+                "--host",
+                host,
+                "--unit",
+                &unit_base,
+                "--workdir",
+                remote_wd.to_str().unwrap(),
+                "--expected-db",
+                ws.db_path.to_str().unwrap(),
+                "--",
+                "bash",
+                "-c",
+                cmd_arg,
+            ])
+            .output()
+            .unwrap()
+    };
+    let pre_k2_marker = mock_tmp.path().join("preup_k2_ok");
+    let pre_k2 = run_preupgrade_supervisor(
+        "kakapo",
+        &format!("touch {}", tmux::shell_quote(&pre_k2_marker.display().to_string())),
+    );
+    assert!(
+        pre_k2.status.success() && pre_k2_marker.exists(),
+        "pre-upgrade queued job on legacy kakapo must succeed: stderr={}",
+        String::from_utf8_lossy(&pre_k2.stderr)
+    );
+    let pre_m2_marker = mock_tmp.path().join("preup_m2_no");
+    let pre_m2 = run_preupgrade_supervisor(
+        "maxq",
+        &format!("touch {}", tmux::shell_quote(&pre_m2_marker.display().to_string())),
+    );
+    assert!(
+        !pre_m2.status.success() && !pre_m2_marker.exists(),
+        "pre-upgrade queued job on required maxq must fail closed at C2 without worker binary"
+    );
+    assert_eq!(query_resource_entry(&ws, &mut conn, "maxq").held_slots, 0);
+
+    // 4. Verify `~/` expansion in `peerswarm_bin` works identically for SSH probe & unit startup (NIT 2)!
+    let home_bin_dir = mock_home.join(".local/bin");
+    std::fs::create_dir_all(&home_bin_dir).unwrap();
+    std::os::unix::fs::symlink(&bin, home_bin_dir.join("peerswarm")).unwrap();
+    let cfg_tilde = format!(
+        "{}\n",
+        std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .replace(
+                "host = \"maxq\"\nrole = \"quant-and-cpu-gate\"\nworker_compat = \"required\"",
+                "host = \"maxq\"\nrole = \"quant-and-cpu-gate\"\nworker_compat = \"required\"\npeerswarm_bin = \"~/.local/bin/peerswarm\""
+            )
+    );
+    std::fs::write(&cfg_path, cfg_tilde).unwrap();
+    let tilde_marker = mock_tmp.path().join("tilde_bin_ok");
+    let tilde_out = Command::new(&bin)
+        .env("PATH", &no_ps_path)
+        .env("HOME", &mock_home)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "tilde-bin-ok",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--locks",
+            "maxq",
+            "--workdir",
+            remote_wd.to_str().unwrap(),
+            "--",
+            "touch",
+            tilde_marker.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tilde_out.status.success(),
+        "~/ peerswarm_bin should expand cleanly: stderr={}",
+        String::from_utf8_lossy(&tilde_out.stderr)
+    );
+    wait_for_file(&tilde_marker, 10);
+    let _ = std::fs::set_permissions(&mock_home, std::fs::Permissions::from_mode(0o755));
+}
+
+#[test]
+fn test_council_36_review267_i2_unit_startup_fail_closed_direct_and_locked() {
+    use peerswarm::jobs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = bin_path();
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    let mock_tmp = tempfile::tempdir().unwrap();
+    let mock_home = mock_tmp.path().join("isolated-home");
+    std::fs::create_dir_all(&mock_home).unwrap();
+    let (mock_bin, _) = setup_real_exec_mock_ssh(mock_tmp.path());
+    let clean_path = format!("{}:/usr/bin:/bin", mock_bin.display());
+    let work_dir = mock_tmp.path().join("remote-wd");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // Test EVERY Review #267 I2 failure mode on the REAL generated unit command (both locked
+    // `remote_supervised` AND direct `remote_direct`)!
+    // Each case swaps `$mock_bin/peerswarm` AFTER coordinator pre-checks pass (by letting plain
+    // `worker-compat` succeed once and writing the adversarial replacement onto `$mock_bin/peerswarm`,
+    // or switching behavior on `--verify-protocol` — for the 0-byte file and missing-binary cases we
+    // literally replace/unlink `$mock_bin/peerswarm` right before the unit runs!).
+    let ok_tok = peerswarm::worker_compat::expected_verify_ok_line(
+        peerswarm::worker_compat::REMOTE_PROTOCOL_VERSION,
+        peerswarm::worker_compat::REQUIRED_WORKER_FEATURES,
+    );
+
+    enum SwapTarget<'a> {
+        ZeroByteFile,
+        MissingBinary,
+        Script(&'a str),
+    }
+
+    let cases: Vec<(&str, SwapTarget<'_>, i32)> = vec![
+        ("zero-byte-exec", SwapTarget::ZeroByteFile, 78),
+        ("missing-binary", SwapTarget::MissingBinary, 127),
+        ("exit0-silent", SwapTarget::Script("#!/usr/bin/env bash\nexit 0\n"), 78),
+        ("exit0-wrong", SwapTarget::Script("#!/usr/bin/env bash\necho ok\nexit 0\n"), 78),
+        (
+            "exit0-extra-line",
+            SwapTarget::Script("EXTRA_LINE"),
+            78,
+        ),
+        (
+            "exit0-extra-newline",
+            SwapTarget::Script("EXTRA_NEWLINE"),
+            78,
+        ),
+        ("crash-sigkill", SwapTarget::Script("#!/usr/bin/env bash\nkill -9 $$\n"), 78),
+        ("hang-timeout", SwapTarget::Script("#!/usr/bin/env bash\nsleep 60\n"), 78),
+    ];
+
+    for (label, target, expected_rc) in cases {
+        for is_locked in [true, false] {
+            // Keep the 10-second hang test to 1 locked + 1 direct? Wait: running 1 locked + 1 direct
+            // sequentially takes 20s (still well under the 36s parallel integration suite wall time!).
+            let mode_name = if is_locked { "locked" } else { "direct" };
+            let payload_marker = mock_tmp.path().join(format!("payload-{label}-{mode_name}"));
+            let _ = std::fs::remove_file(&payload_marker);
+            let count_file = mock_tmp.path().join(format!("c-count-{label}-{mode_name}"));
+            let _ = std::fs::remove_file(&count_file);
+            // Locked jobs run C1 + C2 (2 plain calls) before unit startup; direct jobs run C1 (1 plain call).
+            let swap_after_n = if is_locked { 2 } else { 1 };
+
+            let target_file = mock_tmp.path().join(format!("target-{label}-{mode_name}"));
+            let mut unlink_instead = false;
+            match &target {
+                SwapTarget::ZeroByteFile => {
+                    std::fs::write(&target_file, b"").unwrap();
+                    std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+                SwapTarget::MissingBinary => {
+                    unlink_instead = true;
+                }
+                SwapTarget::Script(body) => {
+                    let content = if *body == "EXTRA_LINE" {
+                        format!("#!/usr/bin/env bash\nprintf '%s\\nextra\\n' {}\nexit 0\n", tmux::shell_quote(&ok_tok))
+                    } else if *body == "EXTRA_NEWLINE" {
+                        format!("#!/usr/bin/env bash\nprintf '%s\\n\\n' {}\nexit 0\n", tmux::shell_quote(&ok_tok))
+                    } else {
+                        (*body).to_string()
+                    };
+                    std::fs::write(&target_file, content).unwrap();
+                    std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
+
+            let ps_path = mock_bin.join("peerswarm");
+            let _ = std::fs::remove_file(&ps_path);
+            let swap_action = if unlink_instead {
+                format!("rm -f {}", tmux::shell_quote(&ps_path.display().to_string()))
+            } else {
+                format!(
+                    "mv -f {} {}",
+                    tmux::shell_quote(&target_file.display().to_string()),
+                    tmux::shell_quote(&ps_path.display().to_string())
+                )
+            };
+            std::fs::write(
+                &ps_path,
+                format!(
+                    r#"#!/usr/bin/env bash
+set -euo pipefail
+REAL_BIN={real_bin}
+CNT_FILE={cnt_file}
+if [ "${{1:-}}" = "worker-compat" ]; then
+    N=0
+    [ -f "$CNT_FILE" ] && N="$(cat "$CNT_FILE")"
+    N=$((N + 1))
+    printf '%s' "$N" > "$CNT_FILE"
+    "$REAL_BIN" "$@"
+    RC=$?
+    if [ "$N" -ge {swap_after_n} ]; then
+        {swap_action}
+    fi
+    exit "$RC"
+fi
+exec "$REAL_BIN" "$@"
+"#,
+                    real_bin = tmux::shell_quote(&bin.display().to_string()),
+                    cnt_file = tmux::shell_quote(&count_file.display().to_string()),
+                    swap_after_n = swap_after_n,
+                    swap_action = swap_action,
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&ps_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut cmd = Command::new(&bin);
+            cmd.env("PATH", &clean_path).env("HOME", &mock_home).args([
+                "--root",
+                root.to_str().unwrap(),
+                "--json",
+                "job",
+                "run",
+                "--name",
+                &format!("i2-{label}-{mode_name}"),
+                "--peer",
+                "agy",
+                "--host",
+                "seed-a",
+                "--workdir",
+                work_dir.to_str().unwrap(),
+            ]);
+            if is_locked {
+                cmd.args(["--locks", "seed-a"]);
+            }
+            cmd.args(["--", "touch", payload_marker.to_str().unwrap()]);
+
+            let out = cmd.output().unwrap();
+            if is_locked {
+                assert!(
+                    out.status.success(),
+                    "i2 {label}/{mode_name}: expected enqueue ok then startup failure, stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let rec: peerswarm::models::JobRecord = serde_json::from_slice(&out.stdout).unwrap();
+                let dl = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let cur = jobs::get_job(&conn, rec.id).unwrap();
+                    if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+                        assert_eq!(
+                            cur.status, "failed",
+                            "i2 {label}/{mode_name} must fail (got {cur:?})"
+                        );
+                        assert_eq!(
+                            cur.exit_code,
+                            Some(expected_rc as i64),
+                            "i2 {label}/{mode_name} exit code mismatch: {cur:?}"
+                        );
+                        break;
+                    }
+                    assert!(Instant::now() < dl, "i2 {label}/{mode_name} timed out");
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let rel_dl = Instant::now() + Duration::from_secs(10);
+                while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+                    assert!(Instant::now() < rel_dl, "i2 {label}/{mode_name} leaked lease");
+                    thread::sleep(Duration::from_millis(50));
+                }
+            } else {
+                // Direct job via real-exec mock systemd-run runs synchronously in mock ssh:
+                // ssh returns non-zero (78 or 127), so `job run` fails closed with clear error
+                // AND marks the DB row failed!
+                assert!(
+                    !out.status.success(),
+                    "i2 {label}/direct must fail closed! stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            assert!(
+                !payload_marker.exists(),
+                "CRITICAL (I2): payload MUST NOT execute for {label}/{mode_name}!"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_council_36_review267_i3_i4_ssh_bounds_pgid_cleanup_and_second_check() {
+    use peerswarm::{jobs, resource};
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = bin_path();
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    // =========================================================================
+    // PART A (I3): Timeout, normal-exit grandchild pipe-holder, endless output,
+    //              >8 KiB stderr, and ZERO leftover child processes!
+    // =========================================================================
+    let i3_dir = tempfile::tempdir().unwrap();
+    let i3_bin = i3_dir.path().join("bin");
+    std::fs::create_dir_all(&i3_bin).unwrap();
+    // Mock `systemctl` so local test runs use setsid fallback without touching host systemd
+    let i3_sc = i3_bin.join("systemctl");
+    std::fs::write(
+        &i3_sc,
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"--user\" ] && [ \"${2:-}\" = \"is-system-running\" ]; then echo offline; exit 1; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&i3_sc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let i3_ssh = i3_bin.join("ssh");
+    let mode_file = i3_dir.path().join("ssh_mode");
+    let child_pid_file = i3_dir.path().join("grandchild.pid");
+    let probe_started = i3_dir.path().join("probe_started");
+
+    std::fs::write(
+        &i3_ssh,
+        format!(
+            r#"#!/usr/bin/env bash
+set -uo pipefail
+MODE="$(cat {mode_file} 2>/dev/null || echo ok)"
+PID_FILE={pid_file}
+STARTED={started}
+touch "$STARTED"
+case "$MODE" in
+    timeout_pipe_holder)
+        sleep 30 &
+        echo $! > "$PID_FILE"
+        sleep 30
+        ;;
+    normal_exit_pipe_holder)
+        sleep 30 &
+        echo $! > "$PID_FILE"
+        echo '{{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.2.0","git_sha":"v2"}}'
+        exit 0
+        ;;
+    endless_stdout)
+        yes AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA &
+        echo $! > "$PID_FILE"
+        wait
+        ;;
+    oversized_stderr)
+        python3 -c 'import sys; sys.stderr.write("E"*9000); sys.stderr.flush()'
+        exit 0
+        ;;
+    hang_for_stop)
+        sleep 30 &
+        echo $! > "$PID_FILE"
+        sleep 30
+        ;;
+    ok)
+        echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"ok"}}'
+        exit 0
+        ;;
+esac
+"#,
+            mode_file = tmux::shell_quote(&mode_file.display().to_string()),
+            pid_file = tmux::shell_quote(&child_pid_file.display().to_string()),
+            started = tmux::shell_quote(&probe_started.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&i3_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Helper: run a tiny subcommand in child process with custom PATH so we don't mutate global PATH
+    // across parallel Rust tests! For direct `probe_remote_worker_compat` with short 1s timeout,
+    // verify via `run_ssh_bounded_strict_capped` semantics indirectly via `job run` OR wait:
+    // we can run `job run` (10s timeout for timeout_pipe_holder, <1s for normal_exit_pipe_holder,
+    // endless_stdout, oversized_stderr, and stop-during-C2!).
+    let i3_path = format!("{}:/usr/bin:/bin", i3_bin.display());
+    let assert_pid_dead = |pid_path: &Path, label: &str| {
+        if let Ok(txt) = std::fs::read_to_string(pid_path) {
+            if let Ok(pid) = txt.trim().parse::<i32>() {
+                let dl = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let alive = unsafe { libc::kill(pid, 0) == 0 };
+                    if !alive {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < dl,
+                        "I3 LEAK ({label}): grandchild pid {pid} still alive after ssh probe ended!"
+                    );
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    };
+
+    // A1. Normal exit with background child holding stdout/stderr open for 30s -> must return < 3s,
+    //     parse/reject the protocol-v2 reply from C1, AND kill the background child!
+    let _ = std::fs::remove_file(&child_pid_file);
+    std::fs::write(&mode_file, "normal_exit_pipe_holder").unwrap();
+    let t0 = Instant::now();
+    let out_norm = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "i3-norm-pipe",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "HI",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_norm.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_norm.stderr).contains("expected 1, got 2"),
+        "I3 A1: expected C1 protocol mismatch reply, got: {}",
+        String::from_utf8_lossy(&out_norm.stderr)
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "I3: normal exit with pipe-holding child took {:?} (must not hang for 30s!)",
+        t0.elapsed()
+    );
+    assert_pid_dead(&child_pid_file, "normal_exit_pipe_holder");
+
+    // A2. Endless stdout (`yes`) -> fails closed in < 3s (does NOT wait 10s!) + child dead!
+    let _ = std::fs::remove_file(&child_pid_file);
+    std::fs::write(&mode_file, "endless_stdout").unwrap();
+    let t1 = Instant::now();
+    let out_yes = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "i3-endless",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "NO",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_yes.status.success());
+    assert!(
+        t1.elapsed() < Duration::from_secs(4),
+        "I3: endless stdout must abort immediately, took {:?}",
+        t1.elapsed()
+    );
+    assert!(
+        String::from_utf8_lossy(&out_yes.stderr).contains("oversized reply on stdout"),
+        "expected stdout oversized error, got: {}",
+        String::from_utf8_lossy(&out_yes.stderr)
+    );
+    assert_pid_dead(&child_pid_file, "endless_stdout");
+
+    // A3. Oversized stderr (> 8 KiB) -> fails closed immediately!
+    std::fs::write(&mode_file, "oversized_stderr").unwrap();
+    let out_err = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "i3-big-stderr",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "NO",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_err.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_err.stderr).contains("oversized reply on stderr"),
+        "expected stderr oversized error, got: {}",
+        String::from_utf8_lossy(&out_err.stderr)
+    );
+
+    // A4. Timeout with background child holding pipes for 30s -> returns after ~10s (NOT 30s!) + child dead!
+    let _ = std::fs::remove_file(&child_pid_file);
+    std::fs::write(&mode_file, "timeout_pipe_holder").unwrap();
+    let t_to = Instant::now();
+    let out_to = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "i3-timeout-pipe",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "NO",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_to.status.success());
+    assert!(
+        t_to.elapsed() < Duration::from_secs(14),
+        "I3: timeout with pipe-holding child took {:?} (expected ~10s, not 30s!)",
+        t_to.elapsed()
+    );
+    assert!(
+        String::from_utf8_lossy(&out_to.stderr).contains("timed out"),
+        "expected timeout error, got: {}",
+        String::from_utf8_lossy(&out_to.stderr)
+    );
+    assert_pid_dead(&child_pid_file, "timeout_pipe_holder");
+
+    // A5. `job stop` (SIGTERM) during C2 (second check hanging while holding lease):
+    //     Must interrupt promptly (< 4s, NOT waiting 10s/30s), kill ssh grandchild, and release lease!
+    let _ = std::fs::remove_file(&child_pid_file);
+    let _ = std::fs::remove_file(&probe_started);
+    std::fs::write(&mode_file, "ok").unwrap();
+    let h_stop = resource::acquire_ticket(
+        &ws,
+        &mut conn,
+        &["seed-a".to_string()],
+        true,
+        false,
+        10,
+        None,
+        false,
+        10,
+        "blocker",
+        "test-hold",
+    )
+    .unwrap()
+    .expect("expected immediate ticket grant")
+    .ticket_seq;
+    let out_c2_stop = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "i3-stop-during-c2",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "echo",
+            "NEVER",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_c2_stop.status.success());
+    let rec_stop: peerswarm::models::JobRecord = serde_json::from_slice(&out_c2_stop.stdout).unwrap();
+    let q_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").queued.is_empty() {
+        assert!(Instant::now() < q_dl);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(&probe_started);
+    std::fs::write(&mode_file, "hang_for_stop").unwrap();
+    resource::release_ticket(&mut conn, h_stop).unwrap();
+    wait_for_file(&probe_started, 10);
+    // Give grandchild a moment to write its PID, then stop the job!
+    wait_for_file(&child_pid_file, 5);
+    let t_stop = Instant::now();
+    let stop_out = Command::new(&bin)
+        .env("PATH", &i3_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "stop",
+            &rec_stop.id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        stop_out.status.success(),
+        "job stop during C2 failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let rel_dl = Instant::now() + Duration::from_secs(5);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(
+            Instant::now() < rel_dl,
+            "I3: lease not released promptly after job stop during C2 (elapsed {:?})",
+            t_stop.elapsed()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        t_stop.elapsed() < Duration::from_secs(5),
+        "I3: stop during C2 must not wait for 10s probe timeout (took {:?})",
+        t_stop.elapsed()
+    );
+    assert_eq!(jobs::get_job(&conn, rec_stop.id).unwrap().status, "stopped");
+    assert_pid_dead(&child_pid_file, "hang_for_stop");
+
+    // =========================================================================
+    // PART B (I4): Second check (`exec_remote_supervised`) tested directly!
+    //              B1: plain locked job (passes C1, flips incompatible before C2)
+    //              B2: locked job WITH `--sync` (verifies exact worker leftovers!)
+    // =========================================================================
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+    let _ = std::fs::remove_file(mock_dir.join("compat_calls.log"));
+    let _ = std::fs::remove_file(mock_dir.join("ssh_calls.log"));
+
+    let h_c2 = resource::acquire_ticket(
+        &ws,
+        &mut conn,
+        &["seed-a".to_string()],
+        true,
+        false,
+        10,
+        None,
+        false,
+        10,
+        "blocker",
+        "test-hold",
+    )
+    .unwrap()
+    .expect("expected immediate ticket grant")
+    .ticket_seq;
+    let c2_out = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "i4-c2-plain",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "echo",
+            "C2_MUST_BLOCK",
+        ])
+        .output()
+        .unwrap();
+    assert!(c2_out.status.success());
+    let rec_c2: peerswarm::models::JobRecord = serde_json::from_slice(&c2_out.stdout).unwrap();
+    let q_dl2 = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").queued.is_empty() {
+        assert!(Instant::now() < q_dl2);
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Flip mock worker to incompatible protocol v2 BEFORE releasing lock!
+    std::fs::write(
+        mock_dir.join("worker_compat_json"),
+        r#"{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.2.0","git_sha":"v2"}"#,
+    )
+    .unwrap();
+    resource::release_ticket(&mut conn, h_c2).unwrap();
+
+    let c2_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur = jobs::get_job(&conn, rec_c2.id).unwrap();
+        if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(cur.status, "failed", "I4: C2 must fail the job");
+            assert_eq!(cur.exit_code, Some(1));
+            break;
+        }
+        assert!(Instant::now() < c2_dl, "I4: timed out waiting for C2 refusal");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Assert EXACTLY 2 compat calls (C1 + C2), ZERO layout/claim/unit SSH calls, ZERO fencing, lease released!
+    let compat_calls = std::fs::read_to_string(mock_dir.join("compat_calls.log")).unwrap_or_default();
+    assert_eq!(
+        compat_calls.lines().count(),
+        2,
+        "I4: expected EXACTLY 2 compat calls (C1 + C2), got:\n{compat_calls}"
+    );
+    assert!(
+        !mock_dir.join("ssh_calls.log").exists(),
+        "I4: C2 failure must happen BEFORE layout probe, claim, fencing, or remote unit launch!"
+    );
+    let rel_c2_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(Instant::now() < rel_c2_dl, "I4: lease not released after C2 failure");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let active_tix: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM resource_tickets WHERE state IN ('queued','granted','active')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(active_tix, 0, "I4: ticket and allocation must be completely released");
+
+    // B2 (I4 with `--sync`): real-exec mock SSH syncing into a remote repo, then flipping worker
+    //     incompatible while queued behind a lock -> C2 catches it; verify ZERO layout/claim/unit
+    //     and that the ONLY worker-side artifact left is the synced worktree `j<id>`!
+    let sync_tmp = tempfile::tempdir().unwrap();
+    let sync_home = sync_tmp.path().join("home");
+    std::fs::create_dir_all(&sync_home).unwrap();
+    let remote_repo = sync_tmp.path().join("remote-repo");
+    assert!(Command::new("git")
+        .args(["clone", root.to_str().unwrap(), remote_repo.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    let (sync_mock_bin, _) = setup_real_exec_mock_ssh(sync_tmp.path());
+    let sync_path = format!("{}:/usr/bin:/bin", sync_mock_bin.display());
+    let sync_flip = sync_tmp.path().join("flip_v2");
+    let sync_ps = sync_mock_bin.join("peerswarm");
+    let _ = std::fs::remove_file(&sync_ps);
+    std::fs::write(
+        &sync_ps,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ "${{1:-}}" = "worker-compat" ] && [ -f {flip} ]; then
+    echo '{{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.2.0","git_sha":"v2"}}'
+    exit 0
+fi
+exec {real_bin} "$@"
+"#,
+            flip = tmux::shell_quote(&sync_flip.display().to_string()),
+            real_bin = tmux::shell_quote(&bin.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&sync_ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let h_sync = resource::acquire_ticket(
+        &ws,
+        &mut conn,
+        &["seed-a".to_string()],
+        true,
+        false,
+        10,
+        None,
+        false,
+        10,
+        "blocker",
+        "test-hold",
+    )
+    .unwrap()
+    .expect("expected immediate ticket grant")
+    .ticket_seq;
+    let sync_out = Command::new(&bin)
+        .env("PATH", &sync_path)
+        .env("HOME", &sync_home)
+        .env("PEERSWARM_REMOTE_REPO", &remote_repo)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "i4-c2-sync",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--sync",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "echo",
+            "SYNC_C2_MUST_NOT_RUN",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sync_out.status.success(),
+        "I4 --sync enqueue failed: {}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    let rec_sync: peerswarm::models::JobRecord = serde_json::from_slice(&sync_out.stdout).unwrap();
+    let q_dl3 = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").queued.is_empty() {
+        assert!(Instant::now() < q_dl3);
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Flip worker to incompatible v2 AFTER `--sync` already ran, BEFORE releasing lock!
+    std::fs::write(&sync_flip, "1").unwrap();
+    resource::release_ticket(&mut conn, h_sync).unwrap();
+    let sync_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur = jobs::get_job(&conn, rec_sync.id).unwrap();
+        if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(cur.status, "failed", "I4 --sync: C2 must fail the job");
+            assert_eq!(cur.exit_code, Some(1));
+            break;
+        }
+        assert!(Instant::now() < sync_dl, "I4 --sync timed out");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let rel_c2_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(Instant::now() < rel_c2_dl, "I4: lease not released after C2 failure");
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Exact inventory of what `--sync` + C2 failure left behind on the worker:
+    // 1. Synced worktree `j<id>` exists (created before queuing).
+    // 2. ZERO `systemd-run` invocations, ZERO `.claim` dir, ZERO remote `.log`/`.exit` files!
+    let synced_wt = remote_repo.join(format!(
+        "peerswarm.state/peers/agy/tasks/i4-c2-sync/j{}",
+        rec_sync.id
+    ));
+    assert!(
+        synced_wt.is_dir(),
+        "expected synced worktree {} to exist",
+        synced_wt.display()
+    );
+    assert!(
+        !sync_tmp.path().join("systemd_run.log").exists(),
+        "I4 --sync: C2 failure must NOT invoke systemd-run on worker"
+    );
+    let units_dir = remote_repo.join("peerswarm.state/work/data/remote-units");
+    let leftover_unit_entries: Vec<String> = std::fs::read_dir(&units_dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        leftover_unit_entries.is_empty(),
+        "I4 --sync: C2 failure must leave ZERO remote unit/claim/log/exit files, found: {leftover_unit_entries:?}"
     );
 }

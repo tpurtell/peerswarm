@@ -372,6 +372,9 @@ fn probe_remote_psi(host: &str, probe_deadline: Instant) -> std::result::Result<
         crate::jobs::BoundedSshOutcome::TimedOut => Err(PsiProbeError::Unreadable(
             "ssh PSI probe timed out".to_string(),
         )),
+        crate::jobs::BoundedSshOutcome::OutputExceeded { stream } => Err(PsiProbeError::Unreadable(
+            format!("ssh PSI probe {stream} exceeded byte limit"),
+        )),
         crate::jobs::BoundedSshOutcome::SpawnFailed(err) => Err(PsiProbeError::Unreadable(
             format!("failed spawning ssh PSI probe: {err}"),
         )),

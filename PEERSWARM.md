@@ -123,17 +123,25 @@ peerswarm resource exec --locks sparks,gpu1 --max-run 1800 -- ./run-benchmark.sh
 # Launch a remote durable job on a worker host (runs fail-closed `peerswarm worker-compat` pre-check before leases/--sync/launch and re-verifies at remote unit startup):
 peerswarm job run --name v8-gate --peer agy --host maxq --locks maxq-build --sync -- ./run-gate.sh
 
-# Inspect local/worker protocol & feature compatibility (100% read-only; never touches peerswarm.db):
+# Inspect local/worker protocol & feature compatibility (100% compile-time read-only; zero workspace discovery, git, config, or DB access):
 peerswarm worker-compat
-
-# Safe rollout order for protocol/binary upgrades across coordinator + workers:
-# 1. Deploy the new `peerswarm` binary to worker hosts (e.g. `maxq`) FIRST (exposes `worker-compat`, zero disruption to running jobs).
-# 2. Deploy the new `peerswarm` binary to the coordinator host (e.g. `raptor`) SECOND.
-# Failed compat checks refuse only NEW remote dispatches — they never block `job logs`, `job stop`, or reconciliation of already-running jobs.
+peerswarm worker-compat --verify-protocol 1 --require-feature remote_unit_v1 --require-feature worker_startup_verify_v1 --verify-line
 
 # Safely clean up worktree after merge (recursively checks submodules, stashes, local commits, mounts, active jobs/tickets, and same-UID PIDs)
 peerswarm worktree remove k8-fuse
 ```
+
+### Worker Compatibility Policy & Safe v1 Rollout Order
+
+- **Per-host policy (`[[remote_hosts]]`):** Each remote host supports `worker_compat = "required"` (default, including any unlisted host or host alias; invalid/misspelled values fail config loading) or explicit `"legacy"` (exact host name match ONLY — aliases never inherit `"legacy"`).
+  - Set `maxq` to `worker_compat = "required"`.
+  - Set **only** `kakapo` and `cassowary` to `worker_compat = "legacy"` until each host passes its own approved worker rollout. `"legacy"` skips coordinator C1/C2 and unit startup checks (preserving existing coordinator-generated unit behavior without installing a worker binary), while logging explicit visibility notices in `job run` output, one startup log line, and `events`.
+  - Optional `peerswarm_bin` on `[[remote_hosts]]` (exact host match only) accepts absolute `/...` or `~/...` paths (relative paths rejected). Checks resolve `peerswarm` by path at check time (not inode-pinned); payload commands invoking plain `peerswarm` still resolve via `PATH`, and `git_sha` is build info only (use verified source + binary `sha256sum` for deploy proof).
+- **Compatible v1 rollout ONLY (no drain required):** This workers-first sequence applies ONLY to compatible v1 upgrades (where old coordinators do not check and new v1 workers add `worker-compat`). **Before any future breaking protocol bump (`v1 -> v2`), the coordinator MUST first ship a reviewed overlapping version range supporting both v1 and v2.**
+  1. **Workers (`maxq`) FIRST:** Record current binary path (`command -v peerswarm` via plain SSH AND `bash -lc`, `readlink -f`, `sha256sum`, `stat -L -c '%a %U:%G %s'`), confirm no local `peerswarm.db` exists, stage the verified `0755` binary on the same filesystem, back up the old binary, atomically `mv -f` over the real target (never `cp` in place!), verify `sha256sum` + `peerswarm worker-compat --verify-protocol 1 --require-feature remote_unit_v1 --require-feature worker_startup_verify_v1 --verify-line` via both SSH and `bash -lc`. Older `raptor` continues working normally.
+  2. **Coordinator (`raptor`) SECOND:** Re-verify `maxq` `worker-compat`, confirm `peerswarm.toml` has `kakapo`/`cassowary` on `"legacy"` and `maxq` on `"required"`, back up the old binary, atomically `mv -f` the verified `0755` binary over the real installed target, verify `sha256sum`, and run normal dashboard restart if needed.
+  3. **Running vs queued jobs:** Already-running jobs are unaffected across atomic rename, and failed compat checks never block `job logs`, `job stop`, or reconciliation. **Queued** jobs ARE re-checked at C2 when their lease is granted: pre-upgrade queued jobs follow live `peerswarm.toml` (`legacy` on `kakapo`/`cassowary`, `required` on `maxq`), while post-upgrade `required` jobs never silently downgrade to `legacy` (and `legacy` jobs tighten to `required` if config changes while queued).
+  4. **Rollback order (`raptor` FIRST):** Restore verified `raptor` backup atomically on the same filesystem first and keep the compatible new `maxq` binary in place (old `raptor` + new `maxq` is compatible; zero drain). Restore `maxq` only if its new binary is faulty AND only after `raptor` is rolled back and no unstarted new-coordinator units remain pending startup verification. **Never roll `maxq` back while new `raptor` is live.**
 
 ### Submitting to the Merge Queue (Peer -> Master)
 

@@ -261,17 +261,18 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
 }
 
 pub fn run(cli: Cli) -> Result<i32> {
-    // Council #36 Pre-B1: `worker-compat` is 100% read-only and must NEVER open, touch, or create
-    // `peerswarm.db` (works on coordinators, workers, and standalone directories outside a repo).
+    // Council #36 Pre-B1: `worker-compat` is 100% read-only and must NEVER call Workspace::discover,
+    // read config files, run `git`, or open/touch/create `peerswarm.db` (works anywhere!).
     if let Commands::WorkerCompat {
         verify_protocol,
         require_features,
+        verify_line,
     } = cli.command
     {
         return worker_compat::run_worker_compat_cli(
-            cli.root.as_deref(),
             verify_protocol,
             &require_features,
+            verify_line,
         );
     }
 
@@ -2938,9 +2939,17 @@ pub fn run(cli: Cli) -> Result<i32> {
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&rec)?);
                     } else {
+                        let compat_tag = if rec.host != "local" && rec.host != "colab" {
+                            match worker_compat::remote_worker_compat_policy(&ws, &rec.host) {
+                                config::WorkerCompatPolicy::Legacy => " worker_compat=legacy",
+                                config::WorkerCompatPolicy::Required => "",
+                            }
+                        } else {
+                            ""
+                        };
                         println!(
-                            "Started durable job #{} '{}' on {} (unit={} log={})",
-                            rec.id, rec.name, rec.host, rec.unit_name, rec.log_path
+                            "Started durable job #{} '{}' on {} (unit={} log={}{})",
+                            rec.id, rec.name, rec.host, rec.unit_name, rec.log_path, compat_tag
                         );
                     }
                     Ok(0)
