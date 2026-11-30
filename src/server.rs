@@ -1374,7 +1374,15 @@ fn handle_connection(
                 let role = parse_query_param(query, "role").filter(|s| !s.is_empty());
                 let unread = parse_query_param(query, "unread").is_none() || parse_bool_param(query, "unread");
                 let sort = parse_query_param(query, "sort").filter(|s| !s.is_empty()).unwrap_or_else(|| "activity_desc".into());
-                crate::github_intake::thread_list_payload(&conn, role.as_deref(), unread, &sort, limit.unwrap_or(50), offset)
+                let activity = parse_query_param(query, "activity").filter(|s| !s.is_empty());
+                let state = parse_query_param(query, "state").filter(|s| !s.is_empty());
+                let kind = parse_query_param(query, "kind").filter(|s| !s.is_empty());
+                let repo = parse_query_param(query, "repo").filter(|s| !s.is_empty());
+                crate::github_intake::thread_list_payload(&conn, role.as_deref(), unread, &sort,
+                    limit.unwrap_or(50), offset, crate::github_intake::ThreadListFilters {
+                        activity: activity.as_deref(), state: state.as_deref(),
+                        kind: kind.as_deref(), repo: repo.as_deref(),
+                    })
             } else {
                 let role = parse_query_param(query, "role").filter(|s| !s.is_empty());
                 let unread = parse_bool_param(query, "unread");
@@ -2440,6 +2448,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     if ws.config.github.intake_enabled {
         capabilities.push("github.intake");
         capabilities.push("github.intake.threads");
+        capabilities.push("github.intake.filters");
         capabilities.push("github.intake.work_items");
     }
     if ws.config.colab.enabled {

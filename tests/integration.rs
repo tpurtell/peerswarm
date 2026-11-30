@@ -14362,6 +14362,22 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     assert_eq!(status,200);
     assert_eq!(groups["threads"].as_array().unwrap().len(),1);
     assert_eq!(groups["threads"][0]["unread_count"],4);
+    // The canonical parent has unknown lifecycle, but is a PR. Filters apply
+    // before paging and do not mutate read state or the Now badge.
+    for (query, expected) in [
+        ("activity=new&state=all&kind=pr&repo=DEMO%2FPROJECT",1),
+        ("activity=all&state=open",0), ("activity=all&state=closed",0),
+        ("activity=seen",0), ("activity=all&kind=issue",0), ("activity=all&repo=other%2Frepo",0),
+        ("activity=new&unread=false",1),
+    ] {
+        let (status, filtered)=request(addr,"GET",&format!("{threads}?{query}"),true,None);
+        assert_eq!(status,200,"{query}");
+        assert_eq!(filtered["threads"].as_array().unwrap().len(),expected,"{query}");
+        assert_eq!(filtered["repositories"],json!(["demo/project"]));
+    }
+    for query in ["activity=bad","state=bad","kind=bad","repo=bad"] {
+        assert_eq!(request(addr,"GET",&format!("{threads}?{query}"),true,None).0,400);
+    }
     let (status,thread)=request(addr,"GET","/api/github-intake/thread?repo=demo%2Fproject&number=12",true,None);
     assert_eq!(status,200);
     assert_eq!(thread["entries"].as_array().unwrap().len(),4);
@@ -14369,6 +14385,7 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     let (_,snapshot)=request(addr,"GET","/api/snapshot",true,None);
     assert_eq!(snapshot["github_intake"]["unread"],1);
     assert!(snapshot["capabilities"].as_array().unwrap().iter().any(|x|x=="github.intake.threads"));
+    assert!(snapshot["capabilities"].as_array().unwrap().iter().any(|x|x=="github.intake.filters"));
     let clear="/api/operator/github-intake/clear";
     let seen="/api/operator/github-intake/thread-seen";
     assert_eq!(request(addr,"POST",seen,false,Some(json!({"repo":"demo/project","number":12,"through":through}))).0,401);
