@@ -1259,7 +1259,7 @@ const SORTS = { // list -> { title, opts: [[id, label, arrow, compare, how a scr
     ['newest', 'Newest', '↓', byNum(at(h => h.ts)), 'newest first'],
     ['oldest', 'Oldest', '↑', byNum(at(h => h.ts), 1), 'oldest first']] },
 };
-const SORT = LS.get('ps_sort', {});     // list -> option id; anything unknown falls back to the list's default
+const SORT = ((v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {}))(LS.get('ps_sort', {}));   // list -> option id; anything unknown (or not an object at all) falls back to the defaults
 function sortOpt(list) { const o = SORTS[list].opts; return o.find(x => x[0] === (SORT && SORT[list])) || o[0]; }
 function sorted(list, rows) { // a sorted copy; rows that compare equal keep the order they came in
   const cmp = sortOpt(list)[3];
@@ -2459,7 +2459,7 @@ function renderWork() {
   } else if (seg === 'merges') {
     const cl = SNAP.budget?.cluster || {};
     const nOpen = pendingMerges().length;
-    const merges = withPinned(sorted('merges', SNAP.merges || []).filter((m, i) => i < 30 + nOpen || MERGE_OPEN(m)), 9999, PIN.merge);   // thirty finished ones, and always the whole queue, in the chosen order
+    const merges = withPinned(sorted('merges', SNAP.merges || []).filter((m, i) => i < 30 + nOpen || MERGE_OPEN(m) || String(m.id) === String(PIN.merge)), 9999, PIN.merge);   // thirty finished ones, and always the whole queue, in the chosen order
     const pend = pendingMerges();
     const risk = cl.rebase_risk || 'low';
     put('mergesBox', `<div class="card-h"><div class="card-t">Merge queue</div><span class="spacer"></span>${pill(risk === 'high' ? 'crit' : risk === 'elevated' ? 'warn' : 'good', 'rebase risk ' + risk)}</div>
