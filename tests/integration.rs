@@ -15611,5 +15611,182 @@ fn test_colab_review151_strict_proof_baseline_fail_closed_final_cap_and_fresh_re
     assert_eq!(raced_ver_after, 1);
 }
 
+#[test]
+fn test_colab_review154_post_alloc_telemetry_required_and_post_select_liveness() {
+    use peerswarm::colab;
 
+    let (_tmp, root) = setup_temp_repo();
+    let mock_dir = root.join("mock_colab_r154");
+    let mock_bin = write_mock_colab_cli(&mock_dir);
+    enable_colab_in_repo(&root, &mock_bin, 2, 1, 120);
+    let bin = bin_path();
 
+    let set_mock_fields = |updates: serde_json::Value| {
+        let sf = mock_dir.join("server_state.json");
+        let mut st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sf).unwrap()).unwrap();
+        for (k, v) in updates.as_object().unwrap() {
+            st[k] = v.clone();
+        }
+        std::fs::write(&sf, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    };
+
+    let fetch_row = |jid: i64| -> (String, Option<String>, bool, i64) {
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let conn = open_workspace_db(&ws).unwrap();
+        conn.query_row(
+            "SELECT cj.state, cj.stop_reason, cj.teardown_verified, COALESCE(j.exit_code, -1)
+               FROM colab_jobs cj JOIN jobs j ON j.id = cj.job_id WHERE cj.job_id = ?1",
+            rusqlite::params![jid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)),
+        )
+        .unwrap()
+    };
+
+    // (a1) Fast no-sync job (`true`) where baseline usage (#1) succeeds, then EVERY post-allocation
+    //      `colab usage` fails (post-provision, post-ssh, AND final check) -> MUST NOT exit 0!
+    //      Must fail closed with exit 127 (`telemetry_unavailable`).
+    set_mock_fields(serde_json::json!({ "usage_calls": 0, "fail_usage_after": 1 }));
+    let r_fast = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "fast-no-post-usage",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "10",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_fast.status.success(), "stderr={}", String::from_utf8_lossy(&r_fast.stderr));
+    let jid_fast = serde_json::from_slice::<serde_json::Value>(&r_fast.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let w_fast = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &jid_fast.to_string(), "--timeout", "30"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        w_fast.status.code(),
+        Some(127),
+        "fast job with zero successful post-allocation usage samples must fail closed (127)"
+    );
+    let (st_f, reason_f, ver_f, rc_f) = fetch_row(jid_fast);
+    assert_eq!(st_f, "failed");
+    assert_eq!(reason_f.as_deref(), Some("telemetry_unavailable"));
+    assert!(ver_f);
+    assert_eq!(rc_f, 127);
+
+    // (a2) Mid-provision usage outage: `colab new` hangs 15s while `monitor_poll_secs = 1` and
+    //      `fail_usage_after = 1` -> mid-provision usage loop aborts well before 15s with exit 127!
+    set_mock_fields(serde_json::json!({
+        "usage_calls": 0,
+        "fail_usage_after": 1,
+        "provision_hang_secs": 15.0
+    }));
+    let t0 = std::time::Instant::now();
+    let r_prov = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "mid-prov-usage-fail",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "10",
+            "--provision-timeout",
+            "20",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_prov.status.success());
+    let jid_prov = serde_json::from_slice::<serde_json::Value>(&r_prov.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let w_prov = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &jid_prov.to_string(), "--timeout", "20"])
+        .output()
+        .unwrap();
+    assert_eq!(w_prov.status.code(), Some(127));
+    assert!(
+        t0.elapsed().as_secs() < 12,
+        "mid-provision telemetry guard should abort before 15s hang (took {:?})",
+        t0.elapsed()
+    );
+    let (st_p, reason_p, ver_p, _) = fetch_row(jid_prov);
+    assert_eq!(st_p, "failed");
+    assert_eq!(reason_p.as_deref(), Some("telemetry_unavailable"));
+    assert!(ver_p);
+
+    // (b) Candidate liveness checked AFTER selecting candidates (before authoritative `query_colab_sessions`):
+    //     A freshly inserted `running` job (even with `pid = NULL` and empty server sessions) must NOT
+    //     be classified as dead or trigger a fresh post-death reconcile; once its `jobs.status` transitions
+    //     to `failed`, the post-SELECT check confirms death and reconciles via a fresh authoritative query.
+    set_mock_fields(serde_json::json!({
+        "fail_usage_after": serde_json::Value::Null,
+        "provision_hang_secs": 0.0,
+        "sessions": {},
+        "sessions_calls": 0
+    }));
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, pid, started_at, last_checked_at, exec_mode)
+         VALUES ('fresh-live', 'uf.service', 'colab', 'agy', '.', '[]', 'sleep 60', 'f.log', 'f.exit', 'running', NULL, ?1, ?1, 'colab')",
+        rusqlite::params![now],
+    )
+    .unwrap();
+    let fresh_jid = conn.last_insert_rowid();
+    let fresh_cfg = colab::job_colab_config_path(&ws, fresh_jid);
+    conn.execute(
+        "INSERT INTO colab_jobs (job_id, session_name, endpoint, config_path, gpu_type, high_mem, cu_cap, max_run_secs, state, created_at, teardown_verified)
+         VALUES (?1, ?2, 'm-s-fresh-ep', ?3, 'G4', 0, 10.0, 600, 'provisioning', ?4, 0)",
+        rusqlite::params![fresh_jid, format!("ps-j{fresh_jid}-fresh"), fresh_cfg.display().to_string(), now],
+    )
+    .unwrap();
+
+    let rep_live = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert!(rep_live.reconciled_absent_jobs.is_empty(), "live running job must NOT be reconciled");
+    let st_calls_live: u64 = serde_json::from_str::<serde_json::Value>(
+        &std::fs::read_to_string(mock_dir.join("server_state.json")).unwrap(),
+    )
+    .unwrap()["sessions_calls"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(st_calls_live, 1, "no dead candidates -> only initial sessions query should run");
+
+    // Now mark job ended (`failed`) and poll again -> post-SELECT check confirms death and runs
+    // the fresh authoritative `colab sessions` query (#2 + #3 = total 3)!
+    conn.execute(
+        "UPDATE jobs SET status = 'failed', finished_at = ?1 WHERE id = ?2",
+        rusqlite::params![now, fresh_jid],
+    )
+    .unwrap();
+    let rep_dead = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert_eq!(rep_dead.reconciled_absent_jobs, vec![fresh_jid]);
+    let st_calls_dead: u64 = serde_json::from_str::<serde_json::Value>(
+        &std::fs::read_to_string(mock_dir.join("server_state.json")).unwrap(),
+    )
+    .unwrap()["sessions_calls"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(st_calls_dead, 3, "expected initial + fresh post-death sessions query");
+}

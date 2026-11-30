@@ -962,6 +962,8 @@ struct BilledGuardState {
     next_cu_check: Instant,
     last_usage_ok: Instant,
     consecutive_usage_failures: u32,
+    post_alloc: bool,
+    had_post_alloc_usage_sample: bool,
 }
 
 impl BilledGuardState {
@@ -991,6 +993,8 @@ impl BilledGuardState {
             next_cu_check: now + Duration::from_secs(monitor_secs),
             last_usage_ok: now,
             consecutive_usage_failures: 0,
+            post_alloc: false,
+            had_post_alloc_usage_sample: false,
         }
     }
 
@@ -1015,6 +1019,9 @@ impl BilledGuardState {
             Ok(u) => {
                 self.consecutive_usage_failures = 0;
                 self.last_usage_ok = Instant::now();
+                if self.post_alloc {
+                    self.had_post_alloc_usage_sample = true;
+                }
                 // Usage-only snapshot: sessions = None preserves last full `colab sessions` list!
                 let _ = record_telemetry(conn, &now_iso(), Some(&u), None, None);
                 if self.cu_start.is_none() {
@@ -1072,10 +1079,13 @@ impl BilledGuardState {
 }
 
 fn spawn_and_wait_provision(
+    ws: &Workspace,
+    conn: &Connection,
+    guard: &mut BilledGuardState,
     program: &str,
     args: &[&str],
     deadline: Instant,
-) -> Result<(Option<std::process::ExitStatus>, String, String, bool, bool)> {
+) -> Result<(Option<std::process::ExitStatus>, String, String, bool, Option<GuardAbort>)> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -1108,13 +1118,14 @@ fn spawn_and_wait_provision(
     });
 
     let mut timed_out = false;
-    let mut signaled = false;
+    let mut aborted: Option<GuardAbort> = None;
     let status = loop {
         if let Ok(Some(st)) = child.try_wait() {
             break Some(st);
         }
-        if COLAB_STOP_REQUESTED.load(Ordering::SeqCst) {
-            signaled = true;
+        // Poll signal, --max-run, --cu-cap, and usage telemetry health DURING provisioning too!
+        if let Some(ab) = guard.check_now(ws, conn, false) {
+            aborted = Some(ab);
             terminate_pgroup(pgid, &mut child, Duration::from_secs(3));
             break child.try_wait().ok().flatten();
         }
@@ -1135,7 +1146,7 @@ fn spawn_and_wait_provision(
         .map(|b| String::from_utf8_lossy(&b).to_string())
         .unwrap_or_default();
 
-    Ok((status, stdout, stderr, timed_out, signaled))
+    Ok((status, stdout, stderr, timed_out, aborted))
 }
 
 /// Run a billed Colab phase (`upload`, `ssh`, or `download`) while continuously enforcing
@@ -1380,21 +1391,27 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
     let new_args = build_colab_args(Some(&cfg_path), &new_sub_refs);
     let new_arg_refs: Vec<&str> = new_args.iter().map(String::as_str).collect();
 
-    let prov_res =
-        spawn_and_wait_provision(ws.config.colab.colab_bin.trim(), &new_arg_refs, prov_deadline);
+    let prov_res = spawn_and_wait_provision(
+        ws,
+        &conn,
+        &mut guard,
+        ws.config.colab.colab_bin.trim(),
+        &new_arg_refs,
+        prov_deadline,
+    );
 
     match prov_res {
-        Ok((status, stdout, stderr, timed_out, signaled)) => {
+        Ok((status, stdout, stderr, timed_out, aborted)) => {
             if !stdout.trim().is_empty() {
                 eprintln!("{}", stdout.trim());
             }
             if !stderr.trim().is_empty() {
                 eprintln!("{}", stderr.trim());
             }
-            if signaled {
-                stop_reason = Some("signal".to_string());
-                final_state = "stopped";
-                exit_code = 143;
+            if let Some(ab) = aborted {
+                stop_reason = Some(ab.reason().to_string());
+                final_state = ab.final_state();
+                exit_code = ab.exit_code();
             } else if timed_out {
                 let hit_max_run = Instant::now() >= guard.max_run_deadline;
                 eprintln!(
@@ -1429,6 +1446,8 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
             exit_code = 1;
         }
     }
+
+    guard.post_alloc = true;
 
     // Read durable endpoint EXCLUSIVELY from THIS job's isolated `sessions.json` for `session_name`.
     // NEVER infer an endpoint by display name from a server `colab sessions` listing!
@@ -1730,6 +1749,7 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
     .ok();
     let cu_end = end_usage.as_ref().map(|u| u.balance_cu);
     if let Some(ref u) = end_usage {
+        guard.had_post_alloc_usage_sample = true;
         let _ = record_telemetry(&conn, &now_iso(), Some(u), None, None);
     }
     let final_cu_spent = match (cu_start, cu_end) {
@@ -1746,6 +1766,20 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
         exit_code = 125;
         if verified {
             final_state = "stopped";
+        }
+    }
+
+    // Fail closed if EVERY post-allocation `colab usage` check (including the final check) failed:
+    // never return exit 0 without at least one valid post-allocation usage sample!
+    if exit_code == 0 && !guard.had_post_alloc_usage_sample {
+        eprintln!(
+            "[peerswarm-colab] ERROR: no valid post-allocation `colab usage` sample succeeded for job #{}; failing closed (exit 127)",
+            args.job_id
+        );
+        stop_reason = Some("telemetry_unavailable".to_string());
+        exit_code = 127;
+        if verified {
+            final_state = "failed";
         }
     }
 
@@ -1918,17 +1952,21 @@ pub fn poll_and_reap_once(
         });
     }
 
-    let (live_job_ids, live_endpoints) = live_colab_job_endpoints(conn);
-
-    // Reconcile dead/unverified `colab_jobs` rows ONLY using a FRESH authoritative `colab sessions`
-    // query taken AFTER inspecting those rows and confirming their supervisor is already dead.
-    // Never reuse the pre-DB-read `sessions` snapshot (prevents stale pre-allocation absence race!).
+    // Reconcile dead/unverified `colab_jobs` rows in STRICT causal order:
+    //   1. SELECT candidate unverified `colab_jobs` rows (joining `jobs.status`/`pid`)
+    //   2. Compute fresh post-SELECT `live_before_query` and confirm each candidate is dead
+    //   3. Execute a FRESH authoritative `query_colab_sessions` AFTER confirming death
+    //   4. Recheck `live_after` and reconcile only candidates confirmed absent in that fresh query.
+    // This eliminates both the stale pre-allocation listing race AND the live_job_ids-before-SELECT race!
     let mut reconciled_absent_jobs = Vec::new();
     if !dry_run {
-        let mut dead_candidates: Vec<(i64, Option<String>)> = Vec::new();
+        let mut raw_candidates: Vec<(i64, Option<String>, String, String, String, Option<i64>, Option<i64>)> =
+            Vec::new();
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT cj.job_id, cj.endpoint, cj.session_name, cj.config_path
+            "SELECT cj.job_id, cj.endpoint, cj.session_name, cj.config_path,
+                    j.status, j.pid, j.pid_start_ticks
                FROM colab_jobs cj
+               JOIN jobs j ON j.id = cj.job_id
               WHERE cj.teardown_verified = 0",
         ) {
             if let Ok(rows) = stmt.query_map([], |r| {
@@ -1937,23 +1975,39 @@ pub fn poll_and_reap_once(
                     r.get::<_, Option<String>>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
                 ))
             }) {
-                for (jid, ep, sname, cfg_str) in rows.flatten() {
-                    if live_job_ids.contains(&jid) {
-                        continue;
-                    }
-                    let cfg_p = PathBuf::from(&cfg_str);
-                    let resolved_ep = ep
-                        .filter(|e| !e.trim().is_empty())
-                        .or_else(|| read_endpoint_from_sessions_json(&cfg_p, &sname));
-                    dead_candidates.push((jid, resolved_ep));
-                }
+                raw_candidates.extend(rows.flatten());
             }
         }
 
+        // Compute liveness strictly AFTER the candidate SELECT!
+        let (live_before_query, _) = live_colab_job_endpoints(conn);
+        let mut dead_candidates: Vec<(i64, Option<String>)> = Vec::new();
+        for (jid, ep, sname, cfg_str, jstatus, pid, ticks) in raw_candidates {
+            if live_before_query.contains(&jid) {
+                continue;
+            }
+            let status_ended = !matches!(jstatus.as_str(), "running" | "staging" | "dispatching");
+            let pid_dead = match pid {
+                Some(p) if p > 0 => !is_process_alive(p, ticks.unwrap_or(0)),
+                _ => false,
+            };
+            if !status_ended && !pid_dead {
+                continue;
+            }
+            let cfg_p = PathBuf::from(&cfg_str);
+            let resolved_ep = ep
+                .filter(|e| !e.trim().is_empty())
+                .or_else(|| read_endpoint_from_sessions_json(&cfg_p, &sname));
+            dead_candidates.push((jid, resolved_ep));
+        }
+
         if !dead_candidates.is_empty() {
-            // Perform a fresh authoritative `colab sessions` check AFTER reading dead candidates!
+            // Perform a fresh authoritative `colab sessions` check AFTER confirming candidates are dead!
             if let Ok(mut fresh_sessions) = query_colab_sessions(ws, None, timeout) {
                 correlate_sessions(ws, conn, &mut fresh_sessions);
                 let fresh_endpoints: HashSet<String> = fresh_sessions
@@ -1993,6 +2047,8 @@ pub fn poll_and_reap_once(
             }
         }
     }
+
+    let (live_job_ids, live_endpoints) = live_colab_job_endpoints(conn);
 
     let grace_secs = ws.config.colab.orphan_grace_secs as i64;
     let mut seen_keys: HashSet<String> = HashSet::new();
