@@ -26207,4 +26207,84 @@ model = "anthropic/claude-opus-5.5"
         assert!(!note8.contains(forbidden), "I2 leak of {forbidden:?} in reviews.ocr_error: {note8}");
         assert!(!diag8.contains(forbidden), "I2 leak of {forbidden:?} in saved diag JSON: {diag8}");
     }
+
+    // Review #308 [IMPORTANT 2]: Verify `umask 022` and `umask 077` in isolated child subprocesses
+    // (never mutating process-wide umask inside parallel `cargo test --lib` threads!), proving
+    // newly created dated diag dirs are `0700` and diag files are `0600` under both umasks!
+    let bin = bin_path();
+    for umask_val in ["022", "077"] {
+        let sub_root = tempfile::tempdir().unwrap();
+        let sub_repo = sub_root.path().join("repo");
+        std::fs::create_dir_all(&sub_repo).unwrap();
+        std::fs::copy(root.join("peerswarm.toml"), sub_repo.join("peerswarm.toml")).unwrap();
+        std::fs::write(sub_repo.join(".gitignore"), "peerswarm.state/\n").unwrap();
+        std::fs::write(sub_repo.join("README.md"), "# demo\n").unwrap();
+        assert!(Command::new("git").current_dir(&sub_repo).args(["init", "-b", "dev"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["config", "user.email", "t@e.com"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["config", "user.name", "T"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["add", "."]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["commit", "-m", "init"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["checkout", "-b", "work/codex/umask-test"]).status().unwrap().success());
+        std::fs::write(sub_repo.join("f.rs"), "pub fn x() {}\n").unwrap();
+        assert!(Command::new("git").current_dir(&sub_repo).args(["add", "f.rs"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&sub_repo).args(["commit", "-m", "feat"]).status().unwrap().success());
+        let sub_sha = String::from_utf8(
+            Command::new("git").current_dir(&sub_repo).args(["rev-parse", "HEAD"]).output().unwrap().stdout,
+        ).unwrap().trim().to_string();
+        assert!(Command::new("git").current_dir(&sub_repo).args(["checkout", "dev"]).status().unwrap().success());
+
+        let sub_ws = Workspace::discover(Some(&sub_repo)).unwrap();
+        state::init_workspace(&sub_ws, true).unwrap();
+        let sub_conn = open_workspace_db(&sub_ws).unwrap();
+        ocr::record_worker_heartbeat(&sub_conn);
+        std::fs::write(&mode_file, "provider_zero_files").unwrap();
+        let sub_req = review::request_review(
+            &sub_ws,
+            &sub_conn,
+            review::RequestReviewInput {
+                kind: "code",
+                author_peer: "codex",
+                reviewer_spec: "claude",
+                requested_tier: "standard",
+                merge_id: None,
+                item_id: None,
+                branch: Some("work/codex/umask-test"),
+                head_sha: Some(&sub_sha),
+                artifact_path: None,
+                summary: "umask subprocess check",
+                engine: "auto",
+                send_mail: false,
+                no_probe: true,
+            },
+        )
+        .unwrap();
+        let sub_id = sub_req.reviews[0].id;
+        // Remove today's dated dir if pre-created so the child process creates it fresh under its own umask!
+        let today = chrono::Utc::now().format("%Y/%m/%d").to_string();
+        let _ = std::fs::remove_dir_all(sub_ws.data_dir.join(&today));
+
+        let sh_out = Command::new("sh")
+            .args([
+                "-c",
+                &format!("umask {umask_val} && exec \"$0\" --root \"$1\" review ocr run \"$2\""),
+                bin.to_str().unwrap(),
+                sub_repo.to_str().unwrap(),
+                &sub_id.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            sh_out.status.success(),
+            "umask {umask_val} subprocess review ocr run failed: {}",
+            String::from_utf8_lossy(&sh_out.stderr)
+        );
+        let sub_rv = review::get_review(&sub_conn, sub_id).unwrap();
+        let sub_note = sub_rv.ocr_error.as_deref().unwrap_or("");
+        let sub_diag_rel = extract_diag_path(sub_note);
+        let sub_diag_full = sub_ws.work_dir.join(&sub_diag_rel);
+        let sub_fmode = std::fs::symlink_metadata(&sub_diag_full).unwrap().mode() & 0o777;
+        let sub_dmode = std::fs::symlink_metadata(sub_diag_full.parent().unwrap()).unwrap().mode() & 0o777;
+        assert_eq!(sub_fmode, 0o600, "umask {umask_val}: diag file must be 0600, got {:o}", sub_fmode);
+        assert_eq!(sub_dmode, 0o700, "umask {umask_val}: newly created diag dir must be 0700, got {:o}", sub_dmode);
+    }
 }
