@@ -120,7 +120,7 @@ peerswarm worktree create --peer codex --task k8-fuse-fork --repo ~/Developer/sp
 peerswarm resource exec --locks build --nice 19 -- cargo test --workspace
 peerswarm resource exec --locks sparks,gpu1 --max-run 1800 -- ./run-benchmark.sh
 
-# Clean up worktree after merge (WARNING — Item #71: check submodules manually for uncommitted edits before removing!)
+# Safely clean up worktree after merge (recursively checks submodules, stashes, local commits, mounts, active jobs/tickets, and same-UID PIDs)
 peerswarm worktree remove k8-fuse
 ```
 

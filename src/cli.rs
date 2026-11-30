@@ -1088,7 +1088,7 @@ pub enum WorktreeCmd {
         #[arg(long)]
         peer: Option<String>,
     },
-    /// Safely remove a managed task worktree by slug or path (recursively checks uncommitted/staged/untracked/ignored files, stashes — main worktree checks shared superproject `refs/stash`, while each submodule checks its own worktree-private `refs/stash` — externally-unretained local branches/tags/HEAD commits, and active PIDs across the worktree and all submodules)
+    /// Safely remove a managed task worktree by slug or path (recursively checks uncommitted/staged/untracked/ignored files, stashes — main worktree checks shared superproject `refs/stash`, while each submodule checks its own worktree-private `refs/stash` — externally-unretained local branches/tags/HEAD commits, `/proc/self/mountinfo` mount overlaps, active SQLite jobs/resource tickets, and same-UID `/proc` active PIDs across the worktree and all submodules; note non-root `/proc` cannot inspect open FDs of other-UID or non-dumpable privileged processes)
     Remove {
         target: String,
         /// Permanently delete the worktree (passing `--force --force` to git, overriding locked worktrees too) even if active or dirty, discarding ALL uncommitted edits, untracked/ignored files, worktree-private submodule stashes, and local-only branches/tags/commits across the worktree and every submodule/nested submodule

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct ProcStat {
@@ -177,7 +177,15 @@ fn has_nonzero_capabilities(proc_dir: &Path) -> bool {
 /// 2. Kernel `SUID_DUMP_DISABLE` (`PR_SET_DUMPABLE=0`, e.g. `sshd-session`, `ssh-agent`, `(sd-pam)`),
 ///    where the kernel re-owns `/proc/<pid>/{cwd,exe,root,fd}` to `uid 0`, or
 /// 3. Same-UID daemon holding elevated Linux capabilities (`CapPrm`/`CapEff != 0`, e.g. user `systemd`, `sparknestd`).
+///
 /// Ordinary unprivileged same-UID processes return `false` and therefore fail closed on `EACCES`.
+///
+/// **Non-root `/proc` visibility limit (Review #179 `[I1]`):** when running unprivileged, the Linux
+/// kernel hides `/proc/<pid>/{cwd,exe,root,fd}` for processes matching (1)-(3). Absence of a target
+/// path in `cmdline` for such a process is ONLY a best-effort heuristic and NEVER proves the process
+/// holds no open files or mounts inside the target directory. Callers guarding destructive operations
+/// (such as `remove_worktree`) MUST pair this scan with `/proc/self/mountinfo` overlap checks and
+/// live SQLite `jobs`/`resource_tickets` checks.
 fn is_kernel_ptrace_restricted(proc_dir: &Path, proc_uid: u32, entry_path: &Path, my_uid: u32) -> bool {
     if my_uid == 0 {
         return false;
@@ -379,8 +387,10 @@ fn pids_using_paths_strict_in_proc(
             }
         }
 
-        // Fallback safety for kernel-ptrace-restricted daemons: if cmdline directly references a
-        // target path, treat it as active rather than silently ignoring it.
+        // Best-effort heuristic for kernel-ptrace-restricted processes whose `cwd`/`exe`/`root`/`fd`
+        // are hidden from non-root callers: if `cmdline` directly references a target path, flag it
+        // as active. NOTE: absence of a cmdline match does NOT prove no open files/mounts exist for
+        // privileged or other-UID processes (Review #179 `[I1]`).
         if saw_ptrace_eacces && matched.len() < targets.len() {
             if let Some(ref raw_cmd) = cmdline_bytes {
                 let cmd_str = String::from_utf8_lossy(raw_cmd);
@@ -407,6 +417,147 @@ fn pids_using_paths_strict_in_proc(
         }
     }
     Ok(result)
+}
+
+/// Unescape octal escapes (`\040`, `\011`, `\012`, `\134`) used in `/proc/self/mountinfo` paths.
+fn unescape_mountinfo_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d0 = bytes[i + 1];
+            let d1 = bytes[i + 2];
+            let d2 = bytes[i + 3];
+            if (b'0'..=b'7').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Inspect `/proc/self/mountinfo` (fail-closed) for any mount overlapping `dir` (Review #179 `[I1]`):
+/// - Any mount whose mount point is AT or INSIDE `dir` (e.g., nested tmpfs/overlay/bind mount), OR
+/// - Any bind mount on the same `major:minor` device whose filesystem `<root>` is AT or INSIDE `dir`'s
+///   filesystem-relative path (e.g., a worktree bind-mounted into a container or root namespace).
+pub fn mounts_overlapping_path(dir: &Path) -> anyhow::Result<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        mounts_overlapping_path_in_mountinfo(Path::new("/proc/self/mountinfo"), dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        Ok(Vec::new())
+    }
+}
+
+fn mounts_overlapping_path_in_mountinfo(
+    mountinfo_path: &Path,
+    dir: &Path,
+) -> anyhow::Result<Vec<String>> {
+    let canon_target = dir.canonicalize().map_err(|e| {
+        anyhow::anyhow!(
+            "failed canonicalizing '{}' for mountinfo overlap check: {e}",
+            dir.display()
+        )
+    })?;
+    let raw = std::fs::read_to_string(mountinfo_path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed reading {} for mount overlap check: {e}",
+            mountinfo_path.display()
+        )
+    })?;
+
+    struct MountEntry {
+        dev: String,
+        root: PathBuf,
+        mount_point: PathBuf,
+    }
+
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let dev = fields[2].to_string();
+        let root = PathBuf::from(unescape_mountinfo_field(fields[3]));
+        let mount_point = PathBuf::from(unescape_mountinfo_field(fields[4]));
+        entries.push(MountEntry {
+            dev,
+            root,
+            mount_point,
+        });
+    }
+
+    // Locate the most-specific mount containing `canon_target` to compute its device & fs-relative path.
+    let mut containing: Option<&MountEntry> = None;
+    for entry in &entries {
+        if canon_target.starts_with(&entry.mount_point) {
+            let better = match containing {
+                None => true,
+                Some(prev) => entry.mount_point.as_os_str().len() > prev.mount_point.as_os_str().len(),
+            };
+            if better {
+                containing = Some(entry);
+            }
+        }
+    }
+
+    let target_fs_rel: Option<(String, PathBuf, PathBuf)> = containing.and_then(|c| {
+        let suffix = canon_target.strip_prefix(&c.mount_point).ok()?;
+        let fs_rel = if suffix.as_os_str().is_empty() {
+            c.root.clone()
+        } else {
+            c.root.join(suffix)
+        };
+        Some((c.dev.clone(), fs_rel, c.mount_point.clone()))
+    });
+
+    let mut overlaps = Vec::new();
+    for entry in &entries {
+        // 1. Mount point is AT or INSIDE `canon_target` (nested mount or direct mount on worktree).
+        if entry.mount_point.starts_with(&canon_target) {
+            overlaps.push(format!(
+                "mount_point={} (root={}, dev={})",
+                entry.mount_point.display(),
+                entry.root.display(),
+                entry.dev
+            ));
+            continue;
+        }
+        // 2. Bind mount exposing `canon_target` (or a subdirectory of it) elsewhere on the host.
+        if let Some((ref target_dev, ref fs_rel, ref base_mp)) = target_fs_rel {
+            if entry.dev == *target_dev
+                && entry.mount_point != *base_mp
+                && entry.root.starts_with(fs_rel)
+            {
+                overlaps.push(format!(
+                    "bind_mount={} (root={}, dev={})",
+                    entry.mount_point.display(),
+                    entry.root.display(),
+                    entry.dev
+                ));
+            }
+        }
+    }
+    overlaps.sort();
+    overlaps.dedup();
+    Ok(overlaps)
 }
 
 #[cfg(test)]
@@ -449,6 +600,56 @@ mod tests {
                 assert!(msg.contains("uncertain active-process inspection"), "msg={msg}");
             }
         }
+    }
+
+    #[test]
+    fn test_mounts_overlapping_path_detects_nested_and_bind_mounts_and_ignores_parent_fs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("my-wt");
+        std::fs::create_dir_all(&target).unwrap();
+        let canon = target.canonicalize().unwrap();
+        let canon_str = canon.display().to_string();
+        let mountinfo = tmp.path().join("mountinfo");
+
+        // 1. Only parent `/` mount -> no overlap
+        std::fs::write(
+            &mountinfo,
+            "21 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n",
+        )
+        .unwrap();
+        assert!(mounts_overlapping_path_in_mountinfo(&mountinfo, &target)
+            .unwrap()
+            .is_empty());
+
+        // 2. Nested mount inside target (with octal-escaped space) -> detected!
+        let escaped_nested = format!("{canon_str}/sub\\040mnt");
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "21 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n\
+                 99 21 0:45 / {escaped_nested} rw,nosuid - tmpfs tmpfs rw\n"
+            ),
+        )
+        .unwrap();
+        let ov_nested = mounts_overlapping_path_in_mountinfo(&mountinfo, &target).unwrap();
+        assert_eq!(ov_nested.len(), 1, "expected nested mount overlap: {ov_nested:?}");
+        assert!(ov_nested[0].contains("sub mnt"), "got {:?}", ov_nested);
+
+        // 3. Bind mount exposing target (or subdir) elsewhere on the host -> detected!
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "21 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n\
+                 100 21 259:2 {canon_str}/sub /var/lib/docker/overlay2/wt rw - ext4 /dev/nvme0n1p2 rw\n"
+            ),
+        )
+        .unwrap();
+        let ov_bind = mounts_overlapping_path_in_mountinfo(&mountinfo, &target).unwrap();
+        assert_eq!(ov_bind.len(), 1, "expected bind mount overlap: {ov_bind:?}");
+        assert!(ov_bind[0].contains("bind_mount=/var/lib/docker/overlay2/wt"), "got {:?}", ov_bind);
+
+        // 4. Missing/unreadable mountinfo -> fails closed!
+        assert!(mounts_overlapping_path_in_mountinfo(&tmp.path().join("no-such-mountinfo"), &target).is_err());
     }
 }
 
