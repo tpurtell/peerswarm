@@ -2979,7 +2979,7 @@ function budgetRefreshSaid(peer, res, e) { // what one answer means, in the page
   if (by[code]) return [by[code], true];
   // Refused before the handler. With a token stored on this device, one request cannot tell a rejected token from
   // a session that has ended, and Settings would still say "Unlocked": the tile offers the check itself (budgetSignIn).
-  if (e.status === 401 && e.stale) return ['This device signed in again while the request was out, so nothing was read. Press Refresh again.', true];
+  if (e.status === 401 && e.stale) return ['This device’s sign-in changed while the request was out, so nothing was read. Press Refresh again.', true];
   if (e.status === 401) return getOperatorToken() ? ['This device couldn’t sign in, so nothing was read.', true] : ['This device is signed out, so nothing was read. Unlock it, then press Refresh again.', true];
   if (e.status === 403) return [`This device was not allowed to do that (${String(e.message || 'forbidden').slice(0, 120)}), so nothing was read.`, true];
   if (e.status === 400) return [`The server did not accept the request (${String(e.message || 'invalid').slice(0, 120)}), so nothing was read.`, true];
@@ -4763,9 +4763,15 @@ function uploadBlob(e, blob, type, retried) {
     xhr.onabort = () => reject(new Error('aborted'));
     xhr.onload = async () => {
       let data = {}; try { data = JSON.parse(xhr.responseText); } catch {}
-      if (xhr.status === 401 && !retried && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) {
-        if (e.removed) { reject(new Error('aborted')); return; }
-        uploadBlob(e, blob, type, true).then(resolve, reject); return;
+      // Sent once more only as operatorPost does it: after the gate's own 401, when the stored token has passed its
+      // check and that token and its session are still the ones in force (uploadBlob reads the token as it starts).
+      if (xhr.status === 401 && !retried && getOperatorToken() && AUTH.legacy !== true && data.code === 'auth_required') {
+        const c = await sessionChecked(true);
+        if (c.ok && c.same() && AUTH.session && AUTH.signIn === c.signIn) {
+          if (e.removed) { reject(new Error('aborted')); return; }
+          uploadBlob(e, blob, type, true).then(resolve, reject); return;
+        }
+        if (c.ok) { reject(new Error('The server refused it, and this device’s sign-in changed again before it could be sent a second time. Attach it again.')); return; }
       }
       if ((xhr.status === 201 || xhr.status === 200) && data.id != null) resolve(data);
       else reject(new Error(attErrorText(xhr.status, data, e, xhr.getResponseHeader('Retry-After'))));
@@ -6268,17 +6274,29 @@ const AUTH = {
   mintSilent: false,   // that check opens no sheet and shows no message: true only while every caller waiting on it asked for that
   mintSeq: 0,          // a number for each check, carried in its result
   mintId: 0,           // the number of the check that is running (0: none). A check that is no longer the running one changes nothing
-  signIns: 0,          // goes up each time the page is told a session is active (a sign-in, or the server confirming one)
+  signIn: 0,           // the number of the sign-in in force (see applySessionInfo); it means something only while AUTH.session is true
+  signInSeq: 0,        // the last number given out
+  signInKey: '',       // how and when the server says the session the page last knew began (via, since, passkey): tells the same session read again from another one
 };
 function isUnlocked() { return !!getOperatorToken() || AUTH.session; }
-function applySessionInfo(d) {
+// made: true when d is the answer to a sign-in this page has just made (a token check the server accepted, a passkey
+// sign-in or a new passkey), which is a new session; left out when d is a read of the state there is.
+// AUTH.signIn gets a new number for a sign-in the page made, and when a read of the state shows a session other than
+// the one the page last knew (one made elsewhere, for instance in another tab). The same session read again keeps
+// its number, and so does a session that has ended. A request remembers the number it was sent under (operatorPost).
+function applySessionInfo(d, made) {
   if (!d) return;
   const se = d.session || {};
   AUTH.session = !!se.active;
   AUTH.via = se.active ? (se.via || AUTH.via || 'token') : null;
   AUTH.label = se.label || null; AUTH.passkeyId = se.passkey_id || null;
   if (d.passkeys) AUTH.passkeys = { enabled: !!d.passkeys.enabled, origin: d.passkeys.origin || null, rpId: d.passkeys.rp_id || null, any: !!d.passkeys.any_registered };
-  if (AUTH.session) { AUTH.signIns++; AUTH.locked = false; AUTH.lockAll = false; AUTH.forbidden = null; }
+  if (AUTH.session) {
+    const key = `${se.via || ''}|${se.since || ''}|${se.passkey_id || ''}`;
+    if (made || key !== AUTH.signInKey) AUTH.signIn = ++AUTH.signInSeq;
+    AUTH.signInKey = key;
+    AUTH.locked = false; AUTH.lockAll = false; AUTH.forbidden = null;
+  }
 }
 // Ask the server whether this browser already has a session (the cookie itself is invisible to script).
 async function loadAuthStatus() {
@@ -6303,40 +6321,49 @@ async function loadAuthStatus() {
 // check makes it an ordinary one again, so it is never left without its message; that is looked at when the answer
 // is applied, not when the check starts.
 // sessionCheck resolves to what its check found, for the callers waiting on it and nobody else:
-//   { id, ok, kind, text, wait }
+//   { id, ok, kind, text, wait, superseded, signIn, same }
 //   kind  'ok' | 'rejected' | 'refused' (the address; text says why) | 'limited' (429; wait = seconds to wait, or null
 //         if the server gave none) | 'error' (another answer; text = its status) | 'legacy' (a server with no sign-in
 //         service) | 'unchecked' (no answer: no connection) | 'unknown' (no answer within AUTH_CHECK_LIMIT_MS) |
 //         'changed' | 'none'
 // about the token that was stored when it was called ('changed': that token was replaced or cleared meanwhile, so
 // nothing is claimed about it; 'none': no token was stored). Nothing about a check, and no token, is kept after it.
+// superseded is true only when the server did answer about the checked token (it accepted or refused it) and that
+// token had been replaced or cleared by then: the one case where the answer is about the wrong token and nothing else.
+// signIn is the number of the sign-in the check made (0 unless ok). same() says whether the token the check was
+// about is still the stored one; the result itself holds no token.
 // A check has a time limit that covers its answer's body too. When it runs out the check is given up: its request is
 // cancelled, it is no longer the running check (so a new one starts fresh and is not tied to it), and whatever it
 // answers later changes nothing. The result is 'unknown', because the server may still have signed this device in.
-// ensureSession is the same check for everyone else: true or false, as before. If the token was replaced while its
-// check ran, that check says nothing about the token stored now, so the token stored now is checked (twice more at
-// most) before a caller is told "false" and treats its 401 as a failed sign-in.
+// sessionChecked is the check for a caller whose request got a 401. If the server's answer was about a token that
+// had been replaced by then (superseded), it says nothing about the token stored now, so the token stored now is
+// checked, twice more at most and one check after the other, before the caller is told the sign-in failed. No
+// answer, a rate limit, a refused address or any other answer is not such a case: it is not about one token, so it
+// is the result, whichever token is stored by then. A cleared token ends it at once.
+// ensureSession is that, as true or false, as before.
 let AUTH_CHECK_LIMIT_MS = 15000;
-async function ensureSession(force, silent) {
+async function sessionChecked(force, silent) {
   let o = await sessionCheck(force, silent);
-  for (let more = 0; more < 2 && o.kind === 'changed' && getOperatorToken() && AUTH.legacy !== true; more++) o = await sessionCheck(force, silent);
-  return o.ok;
+  for (let more = 0; more < 2 && !o.ok && o.superseded && getOperatorToken() && AUTH.legacy !== true; more++) o = await sessionCheck(force, silent);
+  return o;
 }
+function ensureSession(force, silent) { return sessionChecked(force, silent).then(o => o.ok); }
 function sessionCheck(force, silent) {
   const tok = getOperatorToken();
-  if (!tok || AUTH.legacy === true) return Promise.resolve({ id: 0, ok: false, kind: tok ? 'legacy' : 'none', text: '', wait: null });
-  if (AUTH.session && !force) return Promise.resolve({ id: 0, ok: true, kind: 'ok', text: '', wait: null });
+  const same = () => getOperatorToken() === tok;
+  if (!tok || AUTH.legacy === true) return Promise.resolve({ id: 0, ok: false, kind: tok ? 'legacy' : 'none', text: '', wait: null, superseded: false, signIn: 0, same });
+  if (AUTH.session && !force) return Promise.resolve({ id: 0, ok: true, kind: 'ok', text: '', wait: null, superseded: false, signIn: AUTH.signIn, same });
   if (AUTH.minting) {
     if (AUTH.mintTok === tok) { if (!silent) AUTH.mintSilent = false; return AUTH.minting; }
     // Another token's check is running: not this token's answer, whatever it says. Wait for it, then check what is
     // stored by then. If that is no longer the token this call was about, the caller is told so.
-    const again = () => getOperatorToken() === tok ? sessionCheck(force, silent) : sessionCheck(force, silent).then(o => ({ id: o.id, ok: o.ok, kind: 'changed', text: '', wait: null }));
+    const again = () => getOperatorToken() === tok ? sessionCheck(force, silent) : sessionCheck(force, silent).then(o => ({ id: o.id, ok: o.ok, kind: 'changed', text: '', wait: null, superseded: o.superseded, signIn: o.signIn, same: o.same }));
     return AUTH.minting.then(again, again);
   }
   const id = ++AUTH.mintSeq, stop = new AbortController(), live = () => AUTH.mintId === id;
   AUTH.mintId = id; AUTH.mintTok = tok; AUTH.mintSilent = !!silent;
   const check = (async () => {
-    let ok = false, kind = 'unchecked', text = '', wait = null;
+    let ok = false, kind = 'unchecked', text = '', wait = null, answered = false, signIn = 0;   // answered: the server accepted or refused this token (an answer about the token itself). signIn: the number of the sign-in this check made
     try {
       const r = await fetch('/api/operator/session', {
         method: 'POST', credentials: 'same-origin', signal: stop.signal,
@@ -6347,6 +6374,7 @@ function sessionCheck(force, silent) {
       else {
         AUTH.legacy = false;                     // the endpoint exists, whatever it answers next
         if (r.status === 401) {
+          answered = true;
           if (getOperatorToken() === tok) { tokenRejected(AUTH.mintSilent); kind = 'rejected'; }   // only the token that was refused is removed
         } else if (r.status === 403 || r.status === 409) {
           // A refused address is about this page, not about one token: it is noted whichever token is stored by now.
@@ -6359,16 +6387,17 @@ function sessionCheck(force, silent) {
         } else if (r.ok) {
           const d = await r.json().catch(() => ({}));
           if (!live()) return null;
+          answered = true;
           if (getOperatorToken() === tok) {      // replaced or cleared meanwhile: this answer signs nothing in
-            applySessionInfo({ session: Object.assign({ active: true, via: 'token' }, d.session || {}) });
-            ok = true; kind = 'ok';
+            applySessionInfo({ session: Object.assign({ active: true, via: 'token' }, d.session || {}) }, true);
+            ok = true; kind = 'ok'; signIn = AUTH.signIn;
           }
         } else { kind = 'error'; text = `HTTP ${r.status}`; }
       }
     } catch {}
     if (!live()) return null;
     if (kind !== 'rejected' && getOperatorToken() !== tok) { kind = 'changed'; text = ''; wait = null; }   // whatever came back, it is no longer about the stored token
-    return { id, ok, kind, text, wait };
+    return { id, ok, kind, text, wait, superseded: kind === 'changed' && answered, signIn, same };
   })();
   let timer = 0;
   const limit = new Promise(r => { timer = setTimeout(() => r(null), AUTH_CHECK_LIMIT_MS); });
@@ -6377,7 +6406,7 @@ function sessionCheck(force, silent) {
     if (live()) { AUTH.mintId = 0; AUTH.minting = null; AUTH.mintTok = null; AUTH.lastMint = Date.now(); }
     if (!o) stop.abort();                        // out of time: the request is cancelled, body and all
     renderLock();
-    return o || { id, ok: false, kind: getOperatorToken() === tok ? 'unknown' : 'changed', text: '', wait: null };
+    return o || { id, ok: false, kind: getOperatorToken() === tok ? 'unknown' : 'changed', text: '', wait: null, superseded: false, signIn: 0, same };
   });
   return AUTH.minting;
 }
@@ -6546,7 +6575,7 @@ async function passkeyLogin() {
     if (!cred) { toast('No passkey was chosen. Nothing changed.', { error: true }); return; }
     const v = await authCall('POST', '/api/auth/passkey/login/verify', { challenge_id: opts.challenge_id, credential: credentialJSON(cred) });
     if (v.status === 200) {
-      applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}) });
+      applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}) }, true);
       toast(`Unlocked${AUTH.label ? ' as ' + AUTH.label : ''}.`);
       closeAllSheets();
       await unlocked();
@@ -6575,7 +6604,7 @@ async function passkeyRegister() {
     if (!cred) { setInboxNotice('No passkey was created. Nothing changed.', true); return; }
     const v = await authCall('POST', '/api/auth/passkey/register/verify', { challenge_id: opts.challenge_id, label, credential: credentialJSON(cred) });
     if (v.status === 201 || v.status === 200) {
-      applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}), passkeys: Object.assign({}, { enabled: true, origin: AUTH.passkeys.origin, rp_id: AUTH.passkeys.rpId }, { any_registered: true }) });
+      applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}), passkeys: Object.assign({}, { enabled: true, origin: AUTH.passkeys.origin, rp_id: AUTH.passkeys.rpId }, { any_registered: true }) }, true);
       $('passkeyLabel').value = '';
       // Decided (contract 8.10, 2): once this device has a passkey it no longer keeps the token, the one
       // long-lived secret a script could read. The session cookie carries on; the passkey gets it back if lost.
@@ -6733,10 +6762,11 @@ async function operatorPost(path, payload, opts = {}) {
     if (!opts.quiet) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
     throw new Error('missing token');
   }
-  let sentWith = null;   // the sign-in the last request went out with: the stored token, and how many sign-ins the page had seen
+  let sentWith = null;   // the sign-in the last request went out with: the stored token, and the number of the session in force (0: none)
+  let unsent = false;    // the second send was due and was not made, because the sign-in changed again first
   const send = () => {
     const tok = getOperatorToken();
-    sentWith = { tok, signIns: AUTH.signIns };
+    sentWith = { tok, signIn: AUTH.session ? AUTH.signIn : 0 };
     const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
     if (tok) headers['X-Operator-Token'] = tok;   // also sent while it is stored, so a pre-session server still accepts the write
     return fetch(path, { method: opts.method || 'POST', keepalive: true, credentials: 'same-origin', headers, body: JSON.stringify(payload || {}) });
@@ -6744,8 +6774,16 @@ async function operatorPost(path, payload, opts = {}) {
   let res;
   try {
     res = await send();
-    // The session may have been revoked or never minted: make one from the token and try once more.
-    if (!opts.once && res.status === 401 && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) res = await send();
+    // The session may have been revoked or never minted: make one from the token and send once more. Two sends at
+    // most, and the second only when all of this holds: the server refused the first at its sign-in gate (code
+    // auth_required: that gate comes before every handler, so nothing was done with the request); the token stored
+    // now has passed its check; and that token and the session its check made are still the ones in force at the
+    // moment of sending. send() reads the token in the same step as that comparison, so the second send cannot go
+    // out as anyone else. No answer, a time-out or any other answer never leads to a second send.
+    if (!opts.once && res.status === 401 && getOperatorToken() && AUTH.legacy !== true && await refusedAtGate(res)) {
+      const c = await sessionChecked(true);
+      if (c.ok) { if (c.same() && AUTH.session && AUTH.signIn === c.signIn) res = await send(); else unsent = true; }
+    }
   } catch (e) {
     if (!opts.quiet) toast('Not sent: no connection. Your text is kept.', { error: true, ms: 6000 });
     throw e;
@@ -6754,22 +6792,33 @@ async function operatorPost(path, payload, opts = {}) {
   let data = {};
   try { data = JSON.parse(txt); } catch { data = { error: txt }; }
   if (!res.ok) {
-    // A 401 is about the sign-in the request was sent with. If the device has signed in since (a passkey, a new
-    // token, the server confirming a session), this answer says nothing about the sign-in there is now: it ends no
-    // session and asks for nothing. That also holds for an answer that comes long after its caller stopped waiting.
-    const stale = res.status === 401 && !!sentWith && (getOperatorToken() !== sentWith.tok || AUTH.signIns !== sentWith.signIns);
-    if (res.status === 401) {
+    // A 401 is about the sign-in the request was sent with. If the device has another one by now, this answer says
+    // nothing about the sign-in there is: it ends no session and asks for nothing. That also holds for an answer
+    // that comes long after its caller stopped waiting. "Another one" is: a session in force now that is not the one
+    // the request was sent under (AUTH.signIn: a later sign-in by this page, or a session made elsewhere), or a
+    // different token stored now. Not: the same session read again, a sign-out, or a token that is simply gone
+    // (rejected and removed, or cleared). It is said only of the gate's own 401, which proves nothing was saved.
+    const tokNow = getOperatorToken();
+    const stale = res.status === 401 && data.code === 'auth_required' && !!sentWith && ((AUTH.session && AUTH.signIn !== sentWith.signIn) || (!!tokNow && tokNow !== sentWith.tok));
+    if (res.status === 401 && unsent) {
+      // The first send was refused at the gate and the stored token then passed its check, but the sign-in changed
+      // again before the second send. It was not sent as someone else, and no token is removed for it.
+      if (!opts.quiet) toast('The server refused this, so nothing was saved, and this device’s sign-in changed again before it could be sent a second time. Try again.', { error: true, ms: 7000 });
+    } else if (res.status === 401) {
       if (getOperatorToken() && !opts.once) tokenRejected(opts.ownPrompt);
-      else if (stale) { if (!opts.quiet) toast('Not sent: this device signed in again while it was on its way. Try again.', { error: true, ms: 6000 }); }
+      else if (stale) { if (!opts.quiet) toast('The server refused this, so nothing was saved: this device’s sign-in changed while it was on its way. Try again.', { error: true, ms: 7000 }); }
       else { AUTH.session = false; updateAuthBar(); if (!opts.quiet && !opts.ownPrompt) openSettings('This device is signed out. Unlock again to continue.', true); }
     } else if (res.status === 403 && (data.code === 'foreign_origin' || data.code === 'session_header_required')) {
       noteForbidden(new Response(JSON.stringify(data), { status: 403 }), opts.ownPrompt);
     } else if (!opts.quiet) toast(data.error || `HTTP ${res.status}`, { error: true, ms: 6000 });
-    const err = new Error(data.error || `HTTP ${res.status}`); err.status = res.status; err.code = data.code; err.data = data; err.stale = stale;
+    const err = new Error(data.error || `HTTP ${res.status}`); err.status = res.status; err.code = data.code; err.data = data; err.stale = stale; err.unsent = res.status === 401 && unsent;
     throw err;
   }
   return data;
 }
+// Whether a 401 is the server's sign-in gate speaking. That gate comes before every handler of a write, so its 401
+// proves the request was not acted on. Any other 401 proves nothing of the kind.
+async function refusedAtGate(res) { try { return (await res.clone().json()).code === 'auth_required'; } catch { return false; } }
 function fromSwCache(res) { return res.headers.get('X-PeerSwarm-Cached') === '1'; }
 // The slim shape (contract §6): long text fields are cut to 300 chars and the chart series are left out.
 // A server from before §6 ignores the parameter and sends everything, which the page handles the same way.
