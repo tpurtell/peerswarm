@@ -13,10 +13,12 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -2338,6 +2340,102 @@ fn terminate_child_pgid(child: &mut Child, pgid: i32, timeout: Duration) {
     let _ = child.wait();
 }
 
+/// Drain `child`'s piped stdout and stderr concurrently on background reader threads while
+/// polling `child.try_wait()` against `deadline`.
+///
+/// Without concurrent pipe draining, commands whose output exceeds the 64 KiB OS pipe buffer
+/// (e.g. `git ls-tree -r --full-tree` on large repositories) block forever in `write(2)` while
+/// the parent sits in `try_wait()`, causing a guaranteed deadlock until the deadline kills them.
+/// Using `mpsc::recv_timeout` also ensures timeout returns promptly even if a detached grandchild
+/// outside `pgid` inherited a pipe FD.
+fn wait_child_with_output_bounded(
+    mut child: Child,
+    pgid: i32,
+    deadline: Instant,
+    kill_grace: Duration,
+    poll_interval: Duration,
+) -> Option<std::process::Output> {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+
+    if let Some(mut out) = stdout_pipe {
+        let _ = thread::Builder::new()
+            .name("ps-pipe-out".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = out.read_to_end(&mut buf);
+                let _ = out_tx.send(buf);
+            });
+    } else {
+        let _ = out_tx.send(Vec::new());
+    }
+
+    if let Some(mut err) = stderr_pipe {
+        let _ = thread::Builder::new()
+            .name("ps-pipe-err".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = err.read_to_end(&mut buf);
+                let _ = err_tx.send(buf);
+            });
+    } else {
+        let _ = err_tx.send(Vec::new());
+    }
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Allow reader threads to finish draining remaining kernel pipe bytes up to
+                // the remaining deadline (with a 500ms floor for just-exited fast commands),
+                // without blocking forever if a detached grandchild kept an FD open.
+                let drain_deadline = Instant::now()
+                    + deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(500));
+                let stdout = out_rx
+                    .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_default();
+                let stderr = err_rx
+                    .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_default();
+                return Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            Ok(None) => {}
+            Err(_) => {
+                signal_process_group(pgid, libc::SIGKILL);
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+        if Instant::now() >= deadline {
+            signal_process_group(pgid, libc::SIGTERM);
+            thread::sleep(kill_grace);
+            signal_process_group(pgid, libc::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            // Bounded reap of reader channels so timeout ALWAYS returns promptly even if a
+            // detached grandchild inherited stdout/stderr.
+            let _ = out_rx.recv_timeout(Duration::from_millis(50));
+            let _ = err_rx.recv_timeout(Duration::from_millis(50));
+            return None;
+        }
+        let sleep_dur = deadline
+            .saturating_duration_since(Instant::now())
+            .min(poll_interval);
+        if !sleep_dur.is_zero() {
+            thread::sleep(sleep_dur);
+        }
+    }
+}
+
 fn run_ssh_bounded(host: &str, remote_cmd: &str, deadline: Instant) -> Option<std::process::Output> {
     if Instant::now() >= deadline {
         return None;
@@ -2366,24 +2464,15 @@ fn run_ssh_bounded(host: &str, remote_cmd: &str, deadline: Instant) -> Option<st
             Ok(())
         });
     }
-    let mut child = cmd.spawn().ok()?;
+    let child = cmd.spawn().ok()?;
     let pgid = child.id() as i32;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-        if Instant::now() >= deadline {
-            signal_process_group(pgid, libc::SIGTERM);
-            thread::sleep(Duration::from_millis(100));
-            signal_process_group(pgid, libc::SIGKILL);
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    wait_child_with_output_bounded(
+        child,
+        pgid,
+        deadline,
+        Duration::from_millis(100),
+        Duration::from_millis(50),
+    )
 }
 
 fn parse_systemctl_show_properties(stdout: &str) -> HashMap<String, String> {
@@ -3691,27 +3780,18 @@ fn run_local_cmd_bounded(
             Ok(())
         });
     }
-    let mut child = cmd.spawn().ok()?;
+    let child = cmd.spawn().ok()?;
     let pgid = child.id() as i32;
     let Some(dl) = deadline else {
         return child.wait_with_output().ok();
     };
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-        if Instant::now() >= dl {
-            signal_process_group(pgid, libc::SIGTERM);
-            thread::sleep(Duration::from_millis(50));
-            signal_process_group(pgid, libc::SIGKILL);
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+    wait_child_with_output_bounded(
+        child,
+        pgid,
+        dl,
+        Duration::from_millis(50),
+        Duration::from_millis(25),
+    )
 }
 
 fn stop_local_supervisor_unit(job: &JobRecord, deadline: Instant) -> Result<()> {
@@ -4385,24 +4465,15 @@ fn run_ssh_stdin_bounded(
             Ok(())
         });
     }
-    let mut child = cmd.spawn().ok()?;
+    let child = cmd.spawn().ok()?;
     let pgid = child.id() as i32;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-        if Instant::now() >= deadline {
-            signal_process_group(pgid, libc::SIGTERM);
-            thread::sleep(Duration::from_millis(100));
-            signal_process_group(pgid, libc::SIGKILL);
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    wait_child_with_output_bounded(
+        child,
+        pgid,
+        deadline,
+        Duration::from_millis(100),
+        Duration::from_millis(50),
+    )
 }
 
 /// Recursively derive the COMPLETE gitlink manifest from committed git trees (`git ls-tree -r`
@@ -6194,5 +6265,121 @@ mod tests {
             assert_eq!(j.superseded_by_job_id, None);
             assert_eq!(j.effective_state, "failed");
         }
+    }
+
+    #[test]
+    fn test_run_local_cmd_bounded_drains_large_stdout_and_stderr_without_deadlock() {
+        // Emit 300 KiB on stdout AND 300 KiB on stderr (>4x the 64 KiB Linux pipe buffer).
+        // Previously deadlocked in write(2) until deadline expiry.
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(5);
+        let out = run_local_cmd_bounded(
+            "bash",
+            &[
+                "-c",
+                "head -c 307200 /dev/zero | tr '\\0' 'A' & \
+                 head -c 307200 /dev/zero | tr '\\0' 'B' >&2 & \
+                 wait",
+            ],
+            Some(deadline),
+        )
+        .expect("bounded command emitting >256 KiB on stdout & stderr must not deadlock");
+        assert!(out.status.success(), "unexpected status: {:?}", out.status);
+        assert_eq!(out.stdout.len(), 307_200);
+        assert_eq!(out.stderr.len(), 307_200);
+        assert!(out.stdout.iter().all(|&b| b == b'A'));
+        assert!(out.stderr.iter().all(|&b| b == b'B'));
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "should complete well under 5s deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_run_local_cmd_bounded_times_out_promptly_after_output() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(250);
+        let res = run_local_cmd_bounded(
+            "bash",
+            &["-c", "echo partial-before-sleep; echo err-before-sleep >&2; sleep 30"],
+            Some(deadline),
+        );
+        assert!(res.is_none(), "sleeping child must time out and return None");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must return promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_collect_recursive_gitlinks_exceeds_pipe_buffer_without_deadlock() {
+        // Create a git tree with 1,500 committed entries whose `git ls-tree -r --full-tree`
+        // output exceeds 120 KiB (>64 KiB pipe buffer) — mirrors cuteafd's ~956 KiB listing.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success());
+        let blob_out = Command::new("git")
+            .args(["hash-object", "-w", "--stdin"])
+            .current_dir(repo)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(blob_out.status.success());
+        let blob_sha = String::from_utf8_lossy(&blob_out.stdout).trim().to_string();
+
+        let mut index_input = String::with_capacity(1500 * 90);
+        for i in 0..1500 {
+            index_input.push_str(&format!(
+                "100644 {blob_sha}\tsubdir_{:02}/component_file_with_long_path_{:04}.rs\n",
+                i % 20,
+                i
+            ));
+        }
+        let mut child = Command::new("git")
+            .args(["update-index", "--index-info"])
+            .current_dir(repo)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(index_input.as_bytes())
+                .unwrap();
+        }
+        assert!(child.wait().unwrap().success());
+
+        let tree_out = Command::new("git")
+            .args(["write-tree"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(tree_out.status.success());
+        let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let listing =
+            run_git_capture_bounded(repo, &["ls-tree", "-r", "--full-tree", &tree_sha], deadline)
+                .expect("ls-tree >64 KiB must succeed without pipe deadlock");
+        assert!(
+            listing.len() > 120_000,
+            "expected >120 KiB ls-tree output to exercise pipe buffer, got {} bytes",
+            listing.len()
+        );
+
+        let mut links = Vec::new();
+        collect_recursive_gitlinks(repo, &tree_sha, "", &mut links, deadline)
+            .expect("collect_recursive_gitlinks must succeed on >64 KiB tree");
+        assert!(links.is_empty());
     }
 }
