@@ -4376,6 +4376,8 @@ pub fn resolve_local_log_path(ws: &Workspace, job: &JobRecord) -> Option<PathBuf
 struct LocalSubmoduleSpec {
     rel_path: String,
     sha: String,
+    gitmodules_name: Option<String>,
+    gitmodules_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -4476,6 +4478,69 @@ fn run_ssh_stdin_bounded(
     )
 }
 
+/// Parse `git config --null --get-regexp '^submodule\..*\.(path|url)$'` output into a map from
+/// normalized relative submodule path -> `(submodule_name, declared_url)`. Matches by `.path`
+/// rather than assuming `name == path` (submodule section names in `.gitmodules` may differ).
+fn parse_gitmodules_nul_entries(raw: &[u8]) -> HashMap<String, (String, String)> {
+    let mut name_to_path: HashMap<String, String> = HashMap::new();
+    let mut name_to_url: HashMap<String, String> = HashMap::new();
+    for chunk in raw.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let entry = String::from_utf8_lossy(chunk);
+        let Some((key, val)) = entry.split_once('\n') else {
+            continue;
+        };
+        let Some(rest) = key.strip_prefix("submodule.") else {
+            continue;
+        };
+        if let Some(name) = rest.strip_suffix(".path") {
+            let norm_path = val.trim().trim_end_matches('/').to_string();
+            if !name.is_empty() && !norm_path.is_empty() {
+                name_to_path.insert(name.to_string(), norm_path);
+            }
+        } else if let Some(name) = rest.strip_suffix(".url") {
+            let url = val.trim().to_string();
+            if !name.is_empty() && !url.is_empty() {
+                name_to_url.insert(name.to_string(), url);
+            }
+        }
+    }
+    let mut by_path = HashMap::new();
+    for (name, path) in name_to_path {
+        if let Some(url) = name_to_url.get(&name) {
+            by_path.insert(path, (name, url.clone()));
+        }
+    }
+    by_path
+}
+
+fn read_gitmodules_urls_for_tree(
+    repo_dir: &Path,
+    tree_sha: &str,
+    deadline: Instant,
+) -> Result<HashMap<String, (String, String)>> {
+    let blob_spec = format!("{tree_sha}:.gitmodules");
+    let out = run_git_bounded(
+        repo_dir,
+        &[
+            "config",
+            "--blob",
+            &blob_spec,
+            "--null",
+            "--get-regexp",
+            r"^submodule\..*\.(path|url)$",
+        ],
+        deadline,
+    )?;
+    if out.status.success() {
+        return Ok(parse_gitmodules_nul_entries(&out.stdout));
+    }
+    // Exit code 1 means no matching keys; exit 128 can mean no `.gitmodules` in this tree.
+    Ok(HashMap::new())
+}
+
 /// Recursively derive the COMPLETE gitlink manifest from committed git trees (`git ls-tree -r`
 /// mode `160000` entries), descending into each submodule's exact committed tree SHA.
 /// Fails closed if ANY required recursive submodule is uninitialized locally, dirty, missing its
@@ -4490,6 +4555,7 @@ fn collect_recursive_gitlinks(
 ) -> Result<()> {
     let listing =
         run_git_capture_bounded(repo_dir, &["ls-tree", "-r", "--full-tree", tree_sha], deadline)?;
+    let mut gitmodules_cache: Option<HashMap<String, (String, String)>> = None;
     for raw_line in listing.lines() {
         if raw_line.trim().is_empty() {
             continue;
@@ -4570,9 +4636,21 @@ fn collect_recursive_gitlinks(
             );
         }
 
+        if gitmodules_cache.is_none() {
+            gitmodules_cache = Some(read_gitmodules_urls_for_tree(repo_dir, tree_sha, deadline)?);
+        }
+        let norm_rel = rel_in_repo.trim_end_matches('/');
+        let (gitmodules_name, gitmodules_url) = gitmodules_cache
+            .as_ref()
+            .and_then(|m| m.get(norm_rel))
+            .map(|(n, u)| (Some(n.clone()), Some(u.clone())))
+            .unwrap_or((None, None));
+
         out.push(LocalSubmoduleSpec {
             rel_path: full_rel_path.clone(),
             sha: gitlink_sha.to_string(),
+            gitmodules_name,
+            gitmodules_url,
         });
         // Descend recursively into this submodule's exact committed tree SHA
         collect_recursive_gitlinks(&sub_abs, gitlink_sha, &full_rel_path, out, deadline)?;
@@ -5085,6 +5163,27 @@ fn materialize_remote_worktree(
             ref_q = ref_q,
             sha_q = sha_q,
         ));
+        if let (Some(gm_name), Some(gm_url)) = (&sub.gitmodules_name, &sub.gitmodules_url) {
+            let gm_key_q = shell_quote(&format!("submodule.{gm_name}.url"));
+            let gm_url_q = shell_quote(gm_url);
+            if gm_url.starts_with("./") || gm_url.starts_with("../") {
+                script.push_str(&format!(
+                    "if ! git -C \"$PARENT_REPO\" submodule sync -- \"$REL_IN_PARENT\" >/dev/null 2>&1; then\n\
+                       git -C \"$PARENT_REPO\" config {gm_key_q} {gm_url_q}\n\
+                       git -C \"$WT_SUB\" remote set-url origin {gm_url_q}\n\
+                     fi\n",
+                    gm_key_q = gm_key_q,
+                    gm_url_q = gm_url_q,
+                ));
+            } else {
+                script.push_str(&format!(
+                    "git -C \"$PARENT_REPO\" config {gm_key_q} {gm_url_q}\n\
+                     git -C \"$WT_SUB\" remote set-url origin {gm_url_q}\n",
+                    gm_key_q = gm_key_q,
+                    gm_url_q = gm_url_q,
+                ));
+            }
+        }
     }
 
     // Strict post-sync verification across superproject + every recursive submodule
@@ -5114,6 +5213,20 @@ fn materialize_remote_worktree(
             rel_q = rel_q,
             sha_q = sha_q,
         ));
+        if let Some(gm_url) = &sub.gitmodules_url {
+            if !gm_url.starts_with("./") && !gm_url.starts_with("../") {
+                let gm_url_q = shell_quote(gm_url);
+                script.push_str(&format!(
+                    "GOT_SUB_URL=\"$(git -C \"$WT/\"{rel_q} remote get-url origin)\"\n\
+                     if [ \"$GOT_SUB_URL\" != {gm_url_q} ]; then\n\
+                       echo \"remote submodule \"{rel_q}\" origin URL mismatch: got $GOT_SUB_URL expected \"{gm_url_q} >&2\n\
+                       exit 1\n\
+                     fi\n",
+                    rel_q = rel_q,
+                    gm_url_q = gm_url_q,
+                ));
+            }
+        }
     }
     script.push_str(&format!(
         "DIRTY=\"$(git -C \"$WT\" status --porcelain --untracked-files=no --ignore-submodules=none)\"\n\
@@ -6381,5 +6494,34 @@ mod tests {
         collect_recursive_gitlinks(repo, &tree_sha, "", &mut links, deadline)
             .expect("collect_recursive_gitlinks must succeed on >64 KiB tree");
         assert!(links.is_empty());
+    }
+
+    #[test]
+    fn test_parse_gitmodules_nul_entries_handles_custom_names_and_paths() {
+        let raw = concat!(
+            "submodule.sparkinfer_custom.path\nthird_party/sparkinfer/\0",
+            "submodule.sparkinfer_custom.url\nhttps://github.com/tpurtell/sparkinfer-glmrt.git\0",
+            "submodule.My.Nested Sub/v2.path\ndeps/inner\0",
+            "submodule.My.Nested Sub/v2.url\nhttps://github.com/example/nested-inner.git\0",
+            "submodule.orphan.path\nthird_party/no-url\0"
+        )
+        .as_bytes();
+        let map = parse_gitmodules_nul_entries(raw);
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map.get("third_party/sparkinfer"),
+            Some(&(
+                "sparkinfer_custom".to_string(),
+                "https://github.com/tpurtell/sparkinfer-glmrt.git".to_string()
+            ))
+        );
+        assert_eq!(
+            map.get("deps/inner"),
+            Some(&(
+                "My.Nested Sub/v2".to_string(),
+                "https://github.com/example/nested-inner.git".to_string()
+            ))
+        );
+        assert!(!map.contains_key("third_party/no-url"));
     }
 }

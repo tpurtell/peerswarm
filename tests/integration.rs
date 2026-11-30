@@ -10337,6 +10337,8 @@ fn test_council_36_git_native_sync_multilevel_submodules_immutable_generations_a
             "protocol.file.allow=always",
             "submodule",
             "add",
+            "--name",
+            "custom_inner_sub",
             inner_upstream.to_str().unwrap(),
             "deps/inner",
         ],
@@ -10384,6 +10386,8 @@ capacity = 2
             "protocol.file.allow=always",
             "submodule",
             "add",
+            "--name",
+            "custom_outer_sub",
             outer_upstream.to_str().unwrap(),
             "third_party/outer",
         ],
@@ -10553,23 +10557,64 @@ capacity = 2
         run_git(&wt1.join("third_party/outer/deps/inner"), &["rev-parse", "HEAD"]),
         expected_inner_v2
     );
+    // Verify BOTH top-level and nested submodules restored their `.gitmodules` origin URLs
+    // (NOT the local `.git/peerswarm-submodules/...` transfer store!), even with custom names != paths!
+    let expected_outer_url_v2 = outer_upstream.to_str().unwrap();
+    let expected_inner_url_v2 = inner_upstream.to_str().unwrap();
+    assert_eq!(
+        run_git(&wt1.join("third_party/outer"), &["remote", "get-url", "origin"]),
+        expected_outer_url_v2,
+        "gen 1 top-level submodule origin must match .gitmodules URL"
+    );
+    assert_eq!(
+        run_git(
+            &wt1.join("third_party/outer/deps/inner"),
+            &["remote", "get-url", "origin"]
+        ),
+        expected_inner_url_v2,
+        "gen 1 nested submodule origin must match .gitmodules URL"
+    );
     assert!(run_git(&wt1, &["status", "--short"]).is_empty());
     assert!(!remote_state.join("work/peerswarm.db").exists());
 
-    // 6. B2: Commit v3 at both levels and submit job #2 with the EXACT SAME `--sync-slug sync-demo`!
-    //    Job #2 MUST materialize an immutable new generation `j<id2>` WITHOUT clobbering `j<id1>`!
+    // 6. B2: Commit v3 at both levels (updating .gitmodules to realistic HTTPS upstream URLs!)
+    //    and submit job #2 with the EXACT SAME `--sync-slug sync-demo`!
+    //    Job #2 MUST materialize an immutable new generation `j<id2>` WITHOUT clobbering `j<id1>`,
+    //    and restore the exact HTTPS `.gitmodules` origin URLs offline without touching the network!
+    let expected_outer_url_v3 = "https://github.com/tpurtell/sparkinfer-glmrt.git";
+    let expected_inner_url_v3 = "https://github.com/example/nested-inner.git";
     std::fs::write(local_inner.join("leaf.h"), "#define LEAF_VER 300\n").unwrap();
     run_git(&local_inner, &["add", "."]);
     run_git(&local_inner, &["commit", "-m", "inner v3"]);
     let expected_inner_v3 = run_git(&local_inner, &["rev-parse", "HEAD"]);
 
+    run_git(
+        &local_outer,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.custom_inner_sub.url",
+            expected_inner_url_v3,
+        ],
+    );
     std::fs::write(local_outer.join("kernel.cu"), "// outer v3\n").unwrap();
-    run_git(&local_outer, &["add", "kernel.cu", "deps/inner"]);
+    run_git(&local_outer, &["add", ".gitmodules", "kernel.cu", "deps/inner"]);
     run_git(&local_outer, &["commit", "-m", "outer v3"]);
     let expected_outer_v3 = run_git(&local_outer, &["rev-parse", "HEAD"]);
 
+    run_git(
+        &local_repo,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.custom_outer_sub.url",
+            expected_outer_url_v3,
+        ],
+    );
     std::fs::write(local_repo.join("app.txt"), "super-v3\n").unwrap();
-    run_git(&local_repo, &["add", "app.txt", "third_party/outer"]);
+    run_git(&local_repo, &["add", ".gitmodules", "app.txt", "third_party/outer"]);
     run_git(&local_repo, &["commit", "-m", "super v3"]);
     let expected_super_v3 = run_git(&local_repo, &["rev-parse", "HEAD"]);
 
@@ -10619,12 +10664,26 @@ capacity = 2
     let log2 = jobs::read_job_logs(&ws, &conn, &rec2.id.to_string(), 100).unwrap();
     assert!(log2.contains("#define LEAF_VER 300"));
 
-    // Verify generation 2 has v3 AND generation 1 STILL has v2 untouched!
+    // Verify generation 2 has v3 + restored HTTPS .gitmodules origin URLs, AND generation 1
+    // STILL has v2 HEADs + v2 origin URLs untouched!
     assert_eq!(run_git(&wt2, &["rev-parse", "HEAD"]), expected_super_v3);
     assert_eq!(run_git(&wt2.join("third_party/outer"), &["rev-parse", "HEAD"]), expected_outer_v3);
     assert_eq!(
         run_git(&wt2.join("third_party/outer/deps/inner"), &["rev-parse", "HEAD"]),
         expected_inner_v3
+    );
+    assert_eq!(
+        run_git(&wt2.join("third_party/outer"), &["remote", "get-url", "origin"]),
+        expected_outer_url_v3,
+        "gen 2 top-level submodule origin must match v3 HTTPS .gitmodules URL"
+    );
+    assert_eq!(
+        run_git(
+            &wt2.join("third_party/outer/deps/inner"),
+            &["remote", "get-url", "origin"]
+        ),
+        expected_inner_url_v3,
+        "gen 2 nested submodule origin must match v3 HTTPS .gitmodules URL"
     );
     assert_eq!(
         run_git(&wt1, &["rev-parse", "HEAD"]),
@@ -10634,6 +10693,17 @@ capacity = 2
     assert_eq!(
         run_git(&wt1.join("third_party/outer/deps/inner"), &["rev-parse", "HEAD"]),
         expected_inner_v2
+    );
+    assert_eq!(
+        run_git(&wt1.join("third_party/outer"), &["remote", "get-url", "origin"]),
+        expected_outer_url_v2
+    );
+    assert_eq!(
+        run_git(
+            &wt1.join("third_party/outer/deps/inner"),
+            &["remote", "get-url", "origin"]
+        ),
+        expected_inner_url_v2
     );
 
     // 7. B2: Existing unowned file/worktree at `tasks/<slug>` is refused (never deleted) and records failed durable job!
