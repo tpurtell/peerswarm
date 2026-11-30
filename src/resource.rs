@@ -6,8 +6,8 @@ use crate::proc_util::{
 };
 pub use crate::server_fence_schema::{get_server_fence, LockEnforcementMode, ServerFenceRecord};
 use crate::server_fence_schema::{
-    is_ticket_enforced_server_in_db, validate_server_lock_enforcement, ResourceInvocationMode,
-    V25_GRANT_PROTOCOL,
+    is_ticket_enforced_server_in_db, validate_locks_in_catalog, validate_server_lock_enforcement,
+    ResourceInvocationMode, V25_GRANT_PROTOCOL,
 };
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -1373,6 +1373,9 @@ pub fn acquire_ticket_with_runner(
     // Enqueue atomically after checking nesting
     let (seq, enclosing_gate_seq) = {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Review #370 `[IMPORTANT 5]`: fail closed with a clear user-facing error before INSERT
+        // if any lock name is not registered in `resource_lock_catalog`.
+        validate_locks_in_catalog(&tx, &canonical)?;
         reap_dead_in_tx(&tx)?;
         let gate_seq = match check_nesting_in_tx(&tx, &canonical)? {
             NestCheck::Clean => None,
@@ -2300,17 +2303,44 @@ pub fn release_ticket_with_reason(conn: &mut Connection, seq: i64, reason: &str)
     Ok(())
 }
 
-/// Unfence and release a coordinator ticket inside an active SQLite write transaction.
-/// Callers MUST invoke this ONLY after remote lifecycle termination is authoritatively confirmed.
-pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) -> Result<()> {
-    let row: Option<(Option<i64>, i64)> = conn
+/// Outcome of attempting to unfence and release a coordinator ticket inside a job finalization
+/// transaction (Review #370 `[IMPORTANT 1]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnfenceOutcome {
+    /// Allocations deleted and ticket transitioned to `'released'`.
+    Released,
+    /// Ticket is an enforced server ticket whose teardown cleanup is not yet confirmed
+    /// (`arming`, `armed`, `cleaning`, `host_contacted = 1`, or missing fence record).
+    /// Ticket and allocations remain HELD/FENCED without rolling back job finalization.
+    HeldPendingConfirmedCleanup { fence_state: Option<String> },
+}
+
+/// Unfence and release a coordinator ticket inside an active SQLite write transaction, returning
+/// an explicit `UnfenceOutcome`.
+///
+/// For `enforced_server` tickets:
+/// - `queued` (never allocated/armed): releases cleanly.
+/// - `pending_check` with `ever_armed == 0 && !host_contacted`: atomically transitions fence to
+///   `'pre_arm_cancelled'` and releases.
+/// - `confirmed_clean` with `cleanup_confirmed_at IS NOT NULL`: releases cleanly.
+/// - `arming` / `armed` / `cleaning` / `host_contacted = 1` / missing fence: keeps ticket and
+///   allocations HELD (clearing `release_by_epoch = NULL` and logging a `resource.fence_held`
+///   event) instead of tripping a trigger ABORT that would roll back `finalize_fenced_remote_job_atomic`!
+pub fn unfence_and_release_ticket_raw_checked(
+    conn: &Connection,
+    seq: i64,
+    job_id: i64,
+) -> Result<UnfenceOutcome> {
+    let row: Option<(String, Option<i64>, i64)> = conn
         .query_row(
-            "SELECT fenced_job_id, ever_armed FROM resource_tickets WHERE seq = ?1",
+            "SELECT state, fenced_job_id, ever_armed FROM resource_tickets WHERE seq = ?1",
             params![seq],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let (fenced, ever_armed) = row.unwrap_or((None, 0));
+    let Some((state, fenced, ever_armed)) = row else {
+        return Ok(UnfenceOutcome::Released);
+    };
     if let Some(owner_job) = fenced {
         if owner_job != job_id {
             bail!(
@@ -2318,9 +2348,29 @@ pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) 
             );
         }
     }
-    if is_ticket_enforced_server_in_db(conn, seq)? && ever_armed == 0 {
-        if let Some(fence) = get_server_fence(conn, seq)? {
-            if fence.fence_state == "pending_check" && !fence.host_contacted {
+    if state == "released" {
+        return Ok(UnfenceOutcome::Released);
+    }
+
+    if is_ticket_enforced_server_in_db(conn, seq)? {
+        if state == "queued" {
+            conn.execute(
+                "UPDATE resource_tickets
+                    SET fenced_job_id = NULL,
+                        state = 'released',
+                        released_at = COALESCE(released_at, ?1),
+                        release_by_epoch = NULL
+                  WHERE seq = ?2 AND state = 'queued'",
+                params![now_iso(), seq],
+            )?;
+            return Ok(UnfenceOutcome::Released);
+        }
+
+        let fence = get_server_fence(conn, seq)?;
+        match fence {
+            Some(ref f)
+                if f.fence_state == "pending_check" && ever_armed == 0 && !f.host_contacted =>
+            {
                 conn.execute(
                     "UPDATE server_fences
                         SET fence_state = 'pre_arm_cancelled',
@@ -2331,8 +2381,27 @@ pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) 
                     params![now_iso(), seq],
                 )?;
             }
+            Some(ref f)
+                if f.fence_state == "confirmed_clean" && f.cleanup_confirmed_at.is_some() => {}
+            other => {
+                let fence_state = other.map(|f| f.fence_state);
+                conn.execute(
+                    "UPDATE resource_tickets
+                        SET release_by_epoch = NULL
+                      WHERE seq = ?1 AND release_by_epoch IS NOT NULL",
+                    params![seq],
+                )?;
+                let state_desc = fence_state.as_deref().unwrap_or("<missing>");
+                let summary = format!(
+                    "Keeping enforced server ticket #{seq} (job #{job_id}) held in fence_state={state_desc} pending confirmed cleanup"
+                );
+                eprintln!("peerswarm resource: {summary}");
+                let _ = log_event(conn, "resource.fence_held", "system", &summary, None);
+                return Ok(UnfenceOutcome::HeldPendingConfirmedCleanup { fence_state });
+            }
         }
     }
+
     conn.execute(
         "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
         params![seq],
@@ -2346,6 +2415,15 @@ pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) 
           WHERE seq = ?2 AND state != 'released'",
         params![now_iso(), seq],
     )?;
+    Ok(UnfenceOutcome::Released)
+}
+
+/// Unfence and release a coordinator ticket inside an active SQLite write transaction.
+/// Callers MUST invoke this ONLY after remote lifecycle termination is authoritatively confirmed.
+/// If the ticket is an armed/cleaning enforced server ticket whose server cleanup is not yet
+/// confirmed, keeps the ticket and allocations held rather than aborting job finalization.
+pub fn unfence_and_release_ticket_raw(conn: &Connection, seq: i64, job_id: i64) -> Result<()> {
+    let _ = unfence_and_release_ticket_raw_checked(conn, seq, job_id)?;
     Ok(())
 }
 

@@ -48,6 +48,16 @@ pub const DEFAULT_SERVER_CAPABLE_LOCKS: &[&str] =
 /// Explicitly distinct from unknown lock names; keep normal build-slot and full-host GPU rules.
 pub const DEFAULT_UNENFORCED_HOST_LOCKS: &[&str] = &["kakapo", "cassowary"];
 
+/// Return `true` iff `lock_name` (ignoring optional `.lock` suffix) is one of the built-in v25
+/// catalog locks (`DEFAULT_CPU_ONLY_LOCKS`, `DEFAULT_SERVER_CAPABLE_LOCKS`, or
+/// `DEFAULT_UNENFORCED_HOST_LOCKS`).
+pub fn is_builtin_lock(lock_name: &str) -> bool {
+    let clean = lock_name.trim().trim_end_matches(".lock");
+    DEFAULT_CPU_ONLY_LOCKS.contains(&clean)
+        || DEFAULT_SERVER_CAPABLE_LOCKS.contains(&clean)
+        || DEFAULT_UNENFORCED_HOST_LOCKS.contains(&clean)
+}
+
 /// Built-in v1 registered runners named in enforcement refusals when config leaves
 /// `[resources] registered_runners` empty.
 pub const DEFAULT_REGISTERED_RUNNERS: &[&str] = &["golden-run"];
@@ -193,6 +203,10 @@ pub fn is_lock_server_capable(ws: &Workspace, lock_name: &str) -> bool {
 
 /// Resolve whether per-lock enforcement is active in config OR in the DB `resource_lock_catalog`
 /// (DEFAULT OFF for all locks at v25!).
+///
+/// Review #370 `[IMPORTANT 2]`: Fails closed if `peerswarm.toml` sets `server_fence_enforced = true`
+/// while the DB `resource_lock_catalog` row is NOT `'enforced_server'`, so config and DB can never
+/// silently disagree and let a registered runner execute unfenced.
 pub fn is_lock_enforced(ws: &Workspace, conn: &Connection, lock_name: &str) -> Result<bool> {
     let clean = lock_name.trim().trim_end_matches(".lock");
     let config_enforced = is_lock_server_capable(ws, clean)
@@ -203,9 +217,6 @@ pub fn is_lock_enforced(ws: &Workspace, conn: &Connection, lock_name: &str) -> R
             .get(clean)
             .map(|d| d.server_fence_enforced)
             .unwrap_or(false);
-    if config_enforced {
-        return Ok(true);
-    }
     let db_mode: Option<String> = conn
         .query_row(
             "SELECT enforcement_mode FROM resource_lock_catalog WHERE resource = ?1",
@@ -213,7 +224,44 @@ pub fn is_lock_enforced(ws: &Workspace, conn: &Connection, lock_name: &str) -> R
             |r| r.get(0),
         )
         .optional()?;
-    Ok(db_mode.as_deref() == Some(LockEnforcementMode::EnforcedServer.as_str()))
+    let db_enforced = db_mode.as_deref() == Some(LockEnforcementMode::EnforcedServer.as_str());
+    if config_enforced && !db_enforced {
+        bail!(
+            "refused lock '{}' due to config/DB enforcement mismatch: peerswarm.toml sets \
+             server_fence_enforced = true, but resource_lock_catalog currently records \
+             enforcement_mode = {:?} (expected 'enforced_server'). Run the reviewed catalog \
+             migration before enabling server_fence_enforced in peerswarm.toml so no runner \
+             can execute unfenced.",
+            clean,
+            db_mode.as_deref().unwrap_or("<missing>")
+        );
+    }
+    Ok(db_enforced)
+}
+
+/// Fail-closed pre-enqueue validation verifying every canonical lock name exists in
+/// `resource_lock_catalog` with a clear user-facing error (Review #370 `[IMPORTANT 5]`,
+/// Supplement 1 & 2: unknown lock names are NEVER treated as `'cpu_only'` or `'unenforced_legacy'`).
+pub fn validate_locks_in_catalog(conn: &Connection, canonical_locks: &[String]) -> Result<()> {
+    for lock in canonical_locks {
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM resource_lock_catalog WHERE resource = ?1 LIMIT 1",
+                params![lock],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            bail!(
+                "unknown resource lock '{}' is not registered in resource_lock_catalog \
+                 (define it under [resources.definitions] in peerswarm.toml; unknown lock names \
+                 are strictly refused under v25 and are never treated as cpu_only or unenforced_legacy)",
+                lock
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Effective list of registered runners allowed on enforced server-capable locks.
@@ -1040,8 +1088,88 @@ pub fn apply_v25_schema(conn: &Connection) -> Result<()> {
     // Seed default built-in locks only if any default lock is missing (avoids unnecessary DDL on
     // subsequent opens once already seeded).
     seed_default_lock_catalog_if_missing(conn)?;
+    // Review #370 `[BLOCKER]`: Backfill pre-v25 `resource_tickets` rows (`enforcement_mode`,
+    // `catalog_version`, and `ever_allocated`) BEFORE installing v25 immutability triggers so
+    // any open `queued` or `held` tickets from a pre-v25 DB can still be granted/released cleanly!
+    backfill_legacy_tickets_before_triggers(conn)?;
     conn.execute_batch(V25_NON_CATALOG_TRIGGERS_SQL)?;
     conn.execute_batch(V25_LOCK_CATALOG_IMMUTABILITY_TRIGGERS_SQL)?;
+    Ok(())
+}
+
+/// Backfill pre-v25 `resource_tickets` rows that still have `enforcement_mode = ''` or
+/// `catalog_version = 0` (and `ever_allocated = 0` on already-allocated/granted tickets)
+/// BEFORE v25 immutability triggers are installed (Review #370 `[BLOCKER]`).
+fn backfill_legacy_tickets_before_triggers(conn: &Connection) -> Result<()> {
+    let needs_backfill: bool = conn
+        .query_row(
+            "SELECT 1 FROM resource_tickets
+              WHERE enforcement_mode = ''
+                 OR catalog_version = 0
+                 OR (
+                     ever_allocated = 0
+                     AND (
+                         granted_at IS NOT NULL
+                         OR EXISTS (
+                             SELECT 1 FROM resource_allocations WHERE ticket_seq = resource_tickets.seq
+                         )
+                     )
+                 )
+              LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !needs_backfill {
+        return Ok(());
+    }
+
+    conn.execute_batch(
+        "UPDATE resource_tickets
+            SET enforcement_mode = CASE
+                    WHEN enforcement_mode != '' THEN enforcement_mode
+                    WHEN resources_json IS NOT NULL
+                     AND json_valid(resources_json) = 1
+                     AND json_type(resources_json) = 'array'
+                     AND json_array_length(resources_json) > 0
+                     AND NOT EXISTS (
+                         SELECT 1
+                         FROM json_each(resources_json) AS j
+                         WHERE j.type != 'text'
+                            OR NOT EXISTS (
+                                SELECT 1
+                                FROM resource_lock_catalog AS c
+                                WHERE c.resource = j.value
+                                  AND c.enforcement_mode = 'cpu_only'
+                            )
+                     ) THEN 'cpu_only'
+                    ELSE 'unenforced_legacy'
+                END,
+                catalog_version = CASE
+                    WHEN catalog_version != 0 THEN catalog_version
+                    ELSE (SELECT catalog_version FROM resource_lock_catalog_meta WHERE id = 1)
+                END,
+                ever_allocated = CASE
+                    WHEN ever_allocated != 0 THEN ever_allocated
+                    WHEN granted_at IS NOT NULL
+                      OR EXISTS (
+                          SELECT 1 FROM resource_allocations WHERE ticket_seq = resource_tickets.seq
+                      ) THEN 1
+                    ELSE 0
+                END
+          WHERE enforcement_mode = ''
+             OR catalog_version = 0
+             OR (
+                 ever_allocated = 0
+                 AND (
+                     granted_at IS NOT NULL
+                     OR EXISTS (
+                         SELECT 1 FROM resource_allocations WHERE ticket_seq = resource_tickets.seq
+                     )
+                 )
+             );",
+    )?;
     Ok(())
 }
 
@@ -1213,6 +1341,7 @@ pub fn sync_resource_lock_catalog(conn: &mut Connection, ws: &Workspace) -> Resu
 
     // Resource pools (strictest mode across members + fallback) + pool membership tracking
     let mut pool_edges: Vec<(String, String)> = Vec::new();
+    let mut pool_upgrades: Vec<(String, LockEnforcementMode)> = Vec::new();
     for (pool_raw, pool_def) in &ws.config.resources.pools {
         let pool = pool_raw.trim().trim_end_matches(".lock").to_string();
         if pool.is_empty() || canonical_modes.contains_key(&pool) {
@@ -1231,9 +1360,20 @@ pub fn sync_resource_lock_catalog(conn: &mut Connection, ws: &Workspace) -> Resu
             strictest = strictest.strictest(m_mode);
             pool_edges.push((pool.clone(), clean_m));
         }
-        let mode = existing_modes.get(&pool).copied().unwrap_or(strictest);
-        desired.insert(pool.clone(), (pool.clone(), mode));
-        desired.insert(format!("{pool}.lock"), (pool.clone(), mode));
+        if let Some(existing) = existing_modes.get(&pool).copied() {
+            // Review #370 `[IMPORTANT 6]`: if a stricter member (e.g., an already-migrated
+            // `enforced_server` lock) was added to an existing pool, upgrade the pool's mode to
+            // `max(current, new_strictest)` atomically in the same transaction (never downgrade!).
+            let upgraded = existing.strictest(strictest);
+            if upgraded != existing {
+                pool_upgrades.push((pool.clone(), upgraded));
+            }
+            desired.insert(pool.clone(), (pool.clone(), upgraded));
+            desired.insert(format!("{pool}.lock"), (pool.clone(), upgraded));
+        } else {
+            desired.insert(pool.clone(), (pool.clone(), strictest));
+            desired.insert(format!("{pool}.lock"), (pool.clone(), strictest));
+        }
     }
 
     let missing_rows: Vec<(String, String, LockEnforcementMode)> = desired
@@ -1256,13 +1396,20 @@ pub fn sync_resource_lock_catalog(conn: &mut Connection, ws: &Workspace) -> Resu
         .filter(|e| !existing_edges.contains(e))
         .collect();
 
-    if missing_rows.is_empty() && missing_edges.is_empty() {
+    if missing_rows.is_empty() && missing_edges.is_empty() && pool_upgrades.is_empty() {
         return Ok(());
     }
 
     let now = now_iso();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if !missing_rows.is_empty() {
+    for (pool, member) in missing_edges {
+        tx.execute(
+            "INSERT OR IGNORE INTO resource_lock_catalog_pools (pool_name, member_canonical)
+             VALUES (?1, ?2)",
+            params![pool, member],
+        )?;
+    }
+    if !missing_rows.is_empty() || !pool_upgrades.is_empty() {
         tx.execute_batch(V25_DROP_LOCK_CATALOG_IMMUTABILITY_TRIGGERS_SQL)?;
         for (name, canon, mode) in missing_rows {
             tx.execute(
@@ -1270,6 +1417,15 @@ pub fn sync_resource_lock_catalog(conn: &mut Connection, ws: &Workspace) -> Resu
                     (resource, canonical_resource, enforcement_mode, updated_at)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![name, canon, mode.as_str(), now],
+            )?;
+        }
+        for (pool, upgraded_mode) in pool_upgrades {
+            tx.execute(
+                "UPDATE resource_lock_catalog
+                    SET enforcement_mode = ?1,
+                        updated_at = ?2
+                  WHERE canonical_resource = ?3",
+                params![upgraded_mode.as_str(), now, pool],
             )?;
         }
         tx.execute(
@@ -1280,13 +1436,6 @@ pub fn sync_resource_lock_catalog(conn: &mut Connection, ws: &Workspace) -> Resu
             params![now],
         )?;
         tx.execute_batch(V25_LOCK_CATALOG_IMMUTABILITY_TRIGGERS_SQL)?;
-    }
-    for (pool, member) in missing_edges {
-        tx.execute(
-            "INSERT OR IGNORE INTO resource_lock_catalog_pools (pool_name, member_canonical)
-             VALUES (?1, ?2)",
-            params![pool, member],
-        )?;
     }
     tx.commit()?;
     Ok(())
@@ -1338,6 +1487,8 @@ pub fn migrate_lock_enforcement_mode(
     if cur_mode == LockEnforcementMode::EnforcedServer
         && new_mode != LockEnforcementMode::EnforcedServer
     {
+        // Review #370 `[IMPORTANT 3]`: count active enforced_server tickets referencing EITHER
+        // `clean` (or its aliases) OR any pool in `resource_lock_catalog_pools` containing `clean`!
         let active_enforced: i64 = tx.query_row(
             "SELECT COUNT(*)
                FROM resource_tickets AS t
@@ -1348,13 +1499,18 @@ pub fn migrate_lock_enforcement_mode(
                     FROM json_each(t.resources_json) AS j
                     JOIN resource_lock_catalog AS c ON c.resource = j.value
                     WHERE c.canonical_resource = ?1
+                       OR c.canonical_resource IN (
+                           SELECT p.pool_name
+                           FROM resource_lock_catalog_pools AS p
+                           WHERE p.member_canonical = ?1
+                       )
                 )",
             params![clean],
             |r| r.get(0),
         )?;
         if active_enforced > 0 {
             bail!(
-                "refusing to downgrade lock '{}' from 'enforced_server' to '{}': {} active enforced_server ticket(s) still reference it",
+                "refusing to downgrade lock '{}' from 'enforced_server' to '{}': {} active enforced_server ticket(s) still reference it (directly or via a pool)",
                 clean,
                 new_mode.as_str(),
                 active_enforced

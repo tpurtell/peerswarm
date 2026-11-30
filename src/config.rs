@@ -1723,11 +1723,17 @@ impl Workspace {
             if clean.is_empty() {
                 continue;
             }
-            if !self.config.resources.definitions.is_empty()
-                && !self.config.resources.definitions.contains_key(&clean)
+            if !self.config.resources.definitions.contains_key(&clean)
                 && !self.config.resources.order.contains(&clean)
+                && !self.config.resources.pools.contains_key(&clean)
+                && !(self.config.resources.definitions.is_empty()
+                    && crate::server_fence_schema::is_builtin_lock(&clean))
             {
-                bail!("unknown resource '{}' (check [resources] in {})", clean, CONFIG_FILENAME);
+                bail!(
+                    "unknown resource '{}' (define it under [resources.definitions] in {}; unknown lock names are refused under v25)",
+                    clean,
+                    CONFIG_FILENAME
+                );
             }
             if !unique.contains(&clean) {
                 unique.push(clean);

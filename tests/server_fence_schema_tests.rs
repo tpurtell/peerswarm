@@ -18,10 +18,12 @@ use peerswarm::resource::{
     begin_cleanup_server_ticket, confirm_clean_and_release_server_ticket, exec_with_locks,
     get_server_fence, hold_locks, manual_release, mark_armed_server_ticket,
     mark_server_ticket_host_contacted, pre_arm_cancel_server_ticket, reap_dead_tickets,
-    release_ticket, ExecOptions, HoldOptions, LockEnforcementMode, TicketMeta, EXIT_WAIT_TIMEOUT,
+    release_ticket, unfence_and_release_ticket_raw_checked, ExecOptions, HoldOptions,
+    LockEnforcementMode, TicketMeta, UnfenceOutcome, EXIT_WAIT_TIMEOUT,
 };
 use peerswarm::server_fence_schema::{
-    current_catalog_version, migrate_lock_enforcement_mode, ALL_V25_TRIGGERS,
+    current_catalog_version, migrate_lock_enforcement_mode, sync_resource_lock_catalog,
+    ALL_V25_TRIGGERS,
     DEFAULT_CPU_ONLY_LOCKS, DEFAULT_SERVER_CAPABLE_LOCKS, DEFAULT_UNENFORCED_HOST_LOCKS,
     TRG_ALLOC_AFTER_INSERT_EVER_ALLOCATED, TRG_ALLOC_DELETE_GUARD, TRG_ALLOC_INSERT_GUARD,
     TRG_LOCK_CATALOG_META_MONOTONE, TRG_LOCK_CATALOG_META_NO_DELETE, TRG_LOCK_CATALOG_NO_DELETE,
@@ -1764,4 +1766,470 @@ fn test_check_removal_mutation_suite_all_23_v25_triggers() {
 
     // Confirm EVERY SINGLE trigger in ALL_V25_TRIGGERS (23/23) was mutation-tested!
     assert_eq!(ALL_V25_TRIGGERS.len(), 23);
+}
+
+/// Review #370 `[BLOCKER]`: Upgrading a pre-v25 (v24) DB that already contains open `held` and
+/// `queued` tickets MUST backfill `enforcement_mode`, `catalog_version`, and `ever_allocated`
+/// before installing v25 triggers so those tickets can still be granted and released cleanly!
+#[test]
+fn test_review370_blocker_v24_upgrade_backfills_open_held_and_queued_tickets() {
+    let (_tmp, ws) = make_workspace("");
+    let (my_pid, my_ticks) = current_pid_and_ticks();
+
+    // Seed a v24 DB with open held `gpu0`, open held `build`, and open queued `gpu0` tickets.
+    let (held_gpu_seq, held_cpu_seq, queued_gpu_seq) = {
+        let v24 = create_legacy_db_and_open_conn(&ws, 24);
+        v24.execute(
+            "INSERT INTO resource_tickets (
+                resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, created_at, granted_at
+             ) VALUES ('[\"gpu0\"]', 1, 0, 'held', ?1, ?2, 'v24-holder', 'bench', '2026-12-01T00:00:00Z', '2026-12-01T00:00:01Z')",
+            params![my_pid, my_ticks],
+        )
+        .unwrap();
+        let hg = v24.last_insert_rowid();
+        v24.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'gpu0', 0)",
+            params![hg],
+        )
+        .unwrap();
+
+        v24.execute(
+            "INSERT INTO resource_tickets (
+                resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, created_at, granted_at
+             ) VALUES ('[\"build\"]', 0, 0, 'held', ?1, ?2, 'v24-cpu', 'cargo', '2026-12-01T00:00:00Z', '2026-12-01T00:00:01Z')",
+            params![my_pid, my_ticks],
+        )
+        .unwrap();
+        let hc = v24.last_insert_rowid();
+        v24.execute(
+            "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'build', 0)",
+            params![hc],
+        )
+        .unwrap();
+
+        v24.execute(
+            "INSERT INTO resource_tickets (
+                resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, created_at
+             ) VALUES ('[\"gpu0\"]', 0, 0, 'queued', ?1, ?2, 'v24-waiter', 'next-bench', '2026-12-01T00:00:02Z')",
+            params![my_pid, my_ticks],
+        )
+        .unwrap();
+        let qg = v24.last_insert_rowid();
+        (hg, hc, qg)
+    };
+
+    // Upgrade to v25!
+    let mut conn = open_workspace_db(&ws).unwrap();
+    assert_eq!(get_meta(&conn, "version").as_deref(), Some("25"));
+
+    // Verify backfilled columns BEFORE any further updates.
+    let (st_hg, _, ea_hg, earm_hg, _, mode_hg, cver_hg) = ticket_row_info(&conn, held_gpu_seq);
+    assert_eq!(st_hg, "held");
+    assert_eq!(ea_hg, 1);
+    assert_eq!(earm_hg, 0);
+    assert_eq!(mode_hg, "unenforced_legacy");
+    assert!(cver_hg >= 1);
+
+    let (st_hc, _, ea_hc, _, _, mode_hc, cver_hc) = ticket_row_info(&conn, held_cpu_seq);
+    assert_eq!(st_hc, "held");
+    assert_eq!(ea_hc, 1);
+    assert_eq!(mode_hc, "cpu_only");
+    assert!(cver_hc >= 1);
+
+    let (st_qg, _, ea_qg, _, _, mode_qg, cver_qg) = ticket_row_info(&conn, queued_gpu_seq);
+    assert_eq!(st_qg, "queued");
+    assert_eq!(ea_qg, 0);
+    assert_eq!(mode_qg, "unenforced_legacy");
+    assert!(cver_qg >= 1);
+
+    // Release both pre-existing held tickets -> MUST succeed cleanly without trigger ABORT!
+    release_ticket(&mut conn, held_gpu_seq).unwrap();
+    release_ticket(&mut conn, held_cpu_seq).unwrap();
+    assert_eq!(ticket_row_info(&conn, held_gpu_seq).0, "released");
+    assert_eq!(ticket_row_info(&conn, held_cpu_seq).0, "released");
+
+    // Pre-existing queued ticket can now grant (`queued` -> `held`) AND release cleanly!
+    conn.execute(
+        "INSERT INTO resource_allocations (ticket_seq, resource, slot_index) VALUES (?1, 'gpu0', 0)",
+        params![queued_gpu_seq],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE resource_tickets SET state = 'held', granted_at = '2026-12-01T00:00:05Z' WHERE seq = ?1",
+        params![queued_gpu_seq],
+    )
+    .unwrap();
+    assert_eq!(ticket_row_info(&conn, queued_gpu_seq).2, 1);
+    release_ticket(&mut conn, queued_gpu_seq).unwrap();
+    assert_eq!(ticket_row_info(&conn, queued_gpu_seq).0, "released");
+    assert_eq!(table_count(&conn, "resource_allocations"), 0);
+}
+
+/// Review #370 `[IMPORTANT 1]`: `unfence_and_release_ticket_raw` on an armed/cleaning enforced
+/// server ticket MUST keep the ticket & allocations held without tripping a trigger ABORT that
+/// rolls back job finalization, and MUST release cleanly once `confirmed_clean`!
+#[test]
+fn test_review370_i1_unfence_armed_server_ticket_keeps_lock_held_without_aborting_job_tx() {
+    let (_tmp, ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+    migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
+
+    // Seed a remote job linked to an enforced `gpu0` ticket.
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+         VALUES ('armed-job', 'peerswarm-armed-job.service', 'local', 'agy', '.', '[\"gpu0\"]', 'golden-run', 'data/a.log', 'data/a.exit', 'running', '2026-12-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let job_id = conn.last_insert_rowid();
+    let seq = grant_ticket_for_test(&ws, &mut conn, &["gpu0"]);
+    conn.execute(
+        "UPDATE resource_tickets SET fenced_job_id = ?1, release_by_epoch = 9999999.0 WHERE seq = ?2",
+        params![job_id, seq],
+    )
+    .unwrap();
+
+    begin_arming_server_ticket(&mut conn, seq, Some("golden-run")).unwrap();
+    mark_armed_server_ticket(&mut conn, seq).unwrap();
+
+    // Simulate `finalize_fenced_remote_job_atomic`: unfence + publish job terminal status in ONE tx.
+    {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let outcome = unfence_and_release_ticket_raw_checked(&tx, seq, job_id).unwrap();
+        assert_eq!(
+            outcome,
+            UnfenceOutcome::HeldPendingConfirmedCleanup {
+                fence_state: Some("armed".to_string())
+            }
+        );
+        tx.execute(
+            "UPDATE jobs SET status = 'succeeded', exit_code = 0, remote_phase = 'terminal' WHERE id = ?1",
+            params![job_id],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    // Job terminal status published cleanly (NOT rolled back!), while ticket & allocation stay HELD!
+    let job_status: String = conn
+        .query_row("SELECT status FROM jobs WHERE id = ?1", params![job_id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(job_status, "succeeded");
+    assert_eq!(ticket_row_info(&conn, seq).0, "held");
+    assert_eq!(table_count(&conn, "resource_allocations"), 1);
+    let release_by: Option<f64> = conn
+        .query_row(
+            "SELECT release_by_epoch FROM resource_tickets WHERE seq = ?1",
+            params![seq],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(release_by, None, "release_by_epoch must be cleared while cleanup is pending");
+    let held_events: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'resource.fence_held'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(held_events, 1);
+
+    // Same behavior during `cleaning` (still not confirmed clean).
+    begin_cleanup_server_ticket(&mut conn, seq).unwrap();
+    {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let outcome = unfence_and_release_ticket_raw_checked(&tx, seq, job_id).unwrap();
+        assert_eq!(
+            outcome,
+            UnfenceOutcome::HeldPendingConfirmedCleanup {
+                fence_state: Some("cleaning".to_string())
+            }
+        );
+        tx.commit().unwrap();
+    }
+    assert_eq!(table_count(&conn, "resource_allocations"), 1);
+
+    // Once `confirmed_clean` with `cleanup_confirmed_at`, unfence releases cleanly!
+    {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "UPDATE server_fences
+                SET fence_state = 'confirmed_clean',
+                    cleanup_confirmed_at = '2026-12-01T00:05:00Z',
+                    updated_at = '2026-12-01T00:05:00Z'
+              WHERE ticket_seq = ?1",
+            params![seq],
+        )
+        .unwrap();
+        let outcome = unfence_and_release_ticket_raw_checked(&tx, seq, job_id).unwrap();
+        assert_eq!(outcome, UnfenceOutcome::Released);
+        tx.commit().unwrap();
+    }
+    assert_eq!(ticket_row_info(&conn, seq).0, "released");
+    assert_eq!(table_count(&conn, "resource_allocations"), 0);
+}
+
+/// Review #370 `[IMPORTANT 2]`: If `peerswarm.toml` sets `server_fence_enforced = true` while the
+/// DB catalog row is NOT `'enforced_server'`, fail closed even for registered runners so no job
+/// can ever silently execute unfenced while config claims enforcement is active!
+#[test]
+fn test_review370_i2_config_db_enforcement_mismatch_fails_closed() {
+    let (_tmp, mut ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+    // Simulate config flipping `server_fence_enforced = true` BEFORE DB catalog migration ran.
+    ws.config
+        .resources
+        .definitions
+        .get_mut("gpu0")
+        .unwrap()
+        .server_fence_enforced = true;
+    assert_eq!(catalog_mode(&conn, "gpu0"), "unenforced_legacy");
+
+    // Registered runner `exec` MUST fail closed on config/DB mismatch!
+    let err = exec_with_locks(
+        &ws,
+        &mut conn,
+        ExecOptions {
+            locks: vec!["gpu0".to_string()],
+            exclusive: false,
+            wait_secs: 1,
+            max_run_secs: Some(30),
+            no_backfill: false,
+            stop_grace_secs: 5,
+            is_gate: false,
+            preflight: None,
+            preflight_at_grant: false,
+            preflight_timeout_secs: 10,
+            owner: "agy",
+            task: None,
+            branch: None,
+            sha: None,
+            runner_id: Some("golden-run"),
+            nice: None,
+            command: vec!["true".to_string()],
+        },
+    )
+    .expect_err("registered runner MUST fail closed when config says enforced but DB does not");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("config/DB enforcement mismatch"),
+        "unexpected error: {msg}"
+    );
+    assert_eq!(table_count(&conn, "resource_tickets"), 0);
+
+    // Once DB catalog is properly migrated to `enforced_server`, registered runner succeeds AND is fenced!
+    migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
+    let rc = exec_with_locks(
+        &ws,
+        &mut conn,
+        ExecOptions {
+            locks: vec!["gpu0".to_string()],
+            exclusive: false,
+            wait_secs: 2,
+            max_run_secs: Some(30),
+            no_backfill: false,
+            stop_grace_secs: 5,
+            is_gate: false,
+            preflight: None,
+            preflight_at_grant: false,
+            preflight_timeout_secs: 10,
+            owner: "agy",
+            task: None,
+            branch: None,
+            sha: None,
+            runner_id: Some("golden-run"),
+            nice: None,
+            command: vec!["true".to_string()],
+        },
+    )
+    .unwrap();
+    assert_eq!(rc, 0);
+    let seq: i64 = conn
+        .query_row("SELECT MAX(seq) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ticket_row_info(&conn, seq).5, "enforced_server");
+    assert!(get_server_fence(&conn, seq).unwrap().is_some());
+}
+
+/// Review #370 `[IMPORTANT 3]`: `migrate_lock_enforcement_mode` MUST refuse downgrading a member
+/// lock while an active `'enforced_server'` ticket references a pool containing that member!
+#[test]
+fn test_review370_i3_downgrade_member_blocked_by_active_enforced_pool_ticket() {
+    let (_tmp, ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let (my_pid, my_ticks) = current_pid_and_ticks();
+
+    // Promote `gpu0` -> upgrades `gpu_pool` to `'enforced_server'` too!
+    migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
+    assert_eq!(catalog_mode(&conn, "gpu_pool"), "enforced_server");
+
+    // Enqueue an active `'enforced_server'` ticket referencing the pool `["gpu_pool"]`!
+    let pool_seq = insert_v25_queued_ticket(&conn, r#"["gpu_pool"]"#, my_pid, my_ticks, 0);
+    assert_eq!(ticket_row_info(&conn, pool_seq).5, "enforced_server");
+
+    // Attempting to downgrade `gpu0` MUST fail while `gpu_pool` has an active enforced ticket!
+    let err = migrate_lock_enforcement_mode(
+        &mut conn,
+        "gpu0",
+        LockEnforcementMode::UnenforcedLegacy,
+    )
+    .expect_err("downgrading member lock must be refused while pool has active enforced ticket");
+    assert!(
+        format!("{err:#}").contains("active enforced_server ticket"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(catalog_mode(&conn, "gpu0"), "enforced_server");
+    assert_eq!(catalog_mode(&conn, "gpu_pool"), "enforced_server");
+
+    // Release pool ticket -> downgrade now succeeds cleanly!
+    manual_release(&mut conn, pool_seq, true).unwrap();
+    migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::UnenforcedLegacy)
+        .unwrap();
+    assert_eq!(catalog_mode(&conn, "gpu0"), "unenforced_legacy");
+    assert_eq!(catalog_mode(&conn, "gpu_pool"), "unenforced_legacy");
+}
+
+/// Review #370 `[IMPORTANT 5]`: Even when `[resources.definitions]` is empty, unknown lock names
+/// are cleanly refused with a user-facing error (never treated as cpu_only or unenforced_legacy),
+/// while built-in locks (`build`, `gpu0`, `kakapo`) continue working cleanly!
+#[test]
+fn test_review370_i5_empty_definitions_refuses_unknown_lock_cleanly_while_accepting_builtins() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+    std::fs::write(
+        repo.join("peerswarm.toml"),
+        r#"
+[project]
+name = "empty-defs-test"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+"#,
+    )
+    .unwrap();
+    let ws = Workspace::load_from_root(repo).unwrap();
+    assert!(ws.config.resources.definitions.is_empty());
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    // Unknown lock name is refused cleanly BEFORE hitting SQLite triggers!
+    let err = acquire_ticket_with_meta(
+        &ws,
+        &mut conn,
+        &["unknown-mystery-lock".to_string()],
+        false,
+        false,
+        0,
+        Some(30),
+        false,
+        5,
+        "agy",
+        "cmd",
+        &TicketMeta::default(),
+    )
+    .expect_err("unknown lock must be refused even when [resources.definitions] is empty");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("unknown resource 'unknown-mystery-lock'"),
+        "expected clear user-facing error, got: {msg}"
+    );
+    assert_eq!(table_count(&conn, "resource_tickets"), 0);
+
+    // Built-in locks (`build`, `gpu0`, `kakapo`) still work cleanly with empty definitions!
+    for builtin in ["build", "gpu0", "kakapo"] {
+        let g = acquire_ticket_with_meta(
+            &ws,
+            &mut conn,
+            &[builtin.to_string()],
+            false,
+            false,
+            0,
+            Some(30),
+            false,
+            5,
+            "agy",
+            "cmd",
+            &TicketMeta::default(),
+        )
+        .unwrap()
+        .expect("built-in lock should grant cleanly with empty definitions");
+        release_ticket(&mut conn, g.ticket_seq).unwrap();
+    }
+}
+
+/// Review #370 `[IMPORTANT 6]`: Adding an already-`enforced_server` member to an existing
+/// `unenforced_legacy` pool MUST upgrade the pool's catalog mode to `enforced_server` inside
+/// `sync_resource_lock_catalog` and bump `catalog_version` atomically!
+#[test]
+fn test_review370_i6_adding_enforced_member_to_existing_pool_upgrades_pool_atomically() {
+    let (_tmp, mut ws) = make_workspace("");
+    let open_legacy = create_legacy_db_and_open_conn(&ws, 23);
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let (my_pid, my_ticks) = current_pid_and_ticks();
+
+    // Initially `seed_pool` has members ["kakapo", "cassowary"] -> 'unenforced_legacy'.
+    assert_eq!(catalog_mode(&conn, "seed_pool"), "unenforced_legacy");
+    assert_eq!(catalog_mode(&conn, "seed_pool.lock"), "unenforced_legacy");
+
+    // Promote `gpu0` to `'enforced_server'`.
+    let ver_after_gpu0 =
+        migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer)
+            .unwrap();
+    assert_eq!(catalog_mode(&conn, "seed_pool"), "unenforced_legacy");
+
+    // Now add `gpu0` as a new member of existing `seed_pool` and re-sync catalog!
+    ws.config
+        .resources
+        .pools
+        .get_mut("seed_pool")
+        .unwrap()
+        .members
+        .push("gpu0".to_string());
+    sync_resource_lock_catalog(&mut conn, &ws).unwrap();
+
+    // `seed_pool` AND `seed_pool.lock` MUST now be `'enforced_server'`, with bumped `catalog_version`!
+    assert_eq!(catalog_mode(&conn, "seed_pool"), "enforced_server");
+    assert_eq!(catalog_mode(&conn, "seed_pool.lock"), "enforced_server");
+    assert_eq!(current_catalog_version(&conn).unwrap(), ver_after_gpu0 + 1);
+
+    // Immutability triggers remain armed after upgrade!
+    assert!(conn
+        .execute(
+            "UPDATE resource_lock_catalog SET enforcement_mode = 'unenforced_legacy' WHERE resource = 'seed_pool'",
+            [],
+        )
+        .is_err());
+
+    // Old connection inserting `["seed_pool"]` is NOW refused at BEFORE INSERT!
+    assert!(open_legacy
+        .execute(
+            "INSERT INTO resource_tickets (
+                resources_json, exclusive, is_gate, state, pid, pid_start_ticks,
+                owner, command, created_at
+             ) VALUES ('[\"seed_pool\"]', 0, 0, 'queued', ?1, ?2, 'old', 'cmd', '2026-12-01T00:00:00Z')",
+            params![my_pid, my_ticks],
+        )
+        .is_err());
+
+    // v25 ticket on `["seed_pool"]` is stamped `'enforced_server'` at the new `catalog_version`!
+    let pool_seq = insert_v25_queued_ticket(&conn, r#"["seed_pool"]"#, my_pid, my_ticks, 0);
+    let (_, _, _, _, _, mode, cver) = ticket_row_info(&conn, pool_seq);
+    assert_eq!(mode, "enforced_server");
+    assert_eq!(cver, ver_after_gpu0 + 1);
 }
