@@ -1188,8 +1188,19 @@ fn default_colab_monitor_poll_secs() -> u64 {
     30
 }
 
+/// Minimum allowed `colab.absent_recheck_delay_secs` in production config (Review #241 NIT 1).
+pub const MIN_COLAB_ABSENT_RECHECK_DELAY_SECS: u64 = 15;
+
 fn default_colab_absent_recheck_delay_secs() -> u64 {
-    15
+    MIN_COLAB_ABSENT_RECHECK_DELAY_SECS
+}
+
+impl ColabConfig {
+    /// Effective minimum-clamped delay between the two absence checks (never below 15s in production).
+    pub fn effective_absent_recheck_delay_secs(&self) -> u64 {
+        self.absent_recheck_delay_secs
+            .max(MIN_COLAB_ABSENT_RECHECK_DELAY_SECS)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1606,6 +1617,13 @@ fn validate_config(cfg: &Config) -> Result<()> {
                 peer.cli
             );
         }
+    }
+    if cfg.colab.absent_recheck_delay_secs < MIN_COLAB_ABSENT_RECHECK_DELAY_SECS {
+        bail!(
+            "colab.absent_recheck_delay_secs ({}) must be at least {} seconds to lower late-start race risk",
+            cfg.colab.absent_recheck_delay_secs,
+            MIN_COLAB_ABSENT_RECHECK_DELAY_SECS
+        );
     }
     Ok(())
 }

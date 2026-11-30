@@ -277,7 +277,9 @@ pub fn send_mail_with_attachments_and_context(
         if recipient == "operator" && input.from_peer != "operator" {
             if input.kind == "chat" {
                 if input.allow_nudge {
-                    let preview = if input.body.trim().is_empty() {
+                    let preview = if input.subject.starts_with("[Colab Watchdog") {
+                        input.subject
+                    } else if input.body.trim().is_empty() {
                         input.subject
                     } else {
                         input.body

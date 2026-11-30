@@ -2962,20 +2962,33 @@ pub fn run(cli: Cli) -> Result<i32> {
                         .usage_rate_cu_hr
                         .map(|r| format!("{r:.2} CU/hr"))
                         .unwrap_or_else(|| "unknown".to_string());
-                    let mut spent_24h_note = String::new();
-                    if overview.unknown_spend_jobs_24h > 0 || overview.unverified_spend_jobs_24h > 0 {
-                        spent_24h_note = format!(
-                            " (+{} unknown, {} unverified)",
-                            overview.unknown_spend_jobs_24h, overview.unverified_spend_jobs_24h
-                        );
-                    }
-                    let mut spent_30d_note = String::new();
-                    if overview.unknown_spend_jobs_30d > 0 || overview.unverified_spend_jobs_30d > 0 {
-                        spent_30d_note = format!(
-                            " (+{} unknown, {} unverified)",
-                            overview.unknown_spend_jobs_30d, overview.unverified_spend_jobs_30d
-                        );
-                    }
+                    let fmt_window_note = |unknown: usize, unverified: usize, running: usize| -> String {
+                        let mut parts = Vec::new();
+                        if unknown > 0 {
+                            parts.push(format!("+{unknown} unknown"));
+                        }
+                        if unverified > 0 {
+                            parts.push(format!("{unverified} teardown unverified"));
+                        }
+                        if running > 0 {
+                            parts.push(format!("{running} still running est"));
+                        }
+                        if parts.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", parts.join(", "))
+                        }
+                    };
+                    let spent_24h_note = fmt_window_note(
+                        overview.unknown_spend_jobs_24h,
+                        overview.unverified_spend_jobs_24h,
+                        overview.running_estimate_jobs_24h,
+                    );
+                    let spent_30d_note = fmt_window_note(
+                        overview.unknown_spend_jobs_30d,
+                        overview.unverified_spend_jobs_30d,
+                        overview.running_estimate_jobs_30d,
+                    );
                     println!(
                         "Balance: {bal_str}{} | Rate: {rate_str} | Active assignments: {} | Spent 24h: {:.2} CU{} | 30d: {:.2} CU{}",
                         if overview.low_balance { " [LOW BALANCE]" } else { "" },
@@ -3007,15 +3020,22 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                     }
                     let fmt_job_cu = |j: &colab::ColabJobView| -> String {
-                        match j.cu_spent {
-                            None => format!("cu=unknown/{:.2}", j.cu_cap),
-                            Some(v) if j.state == "running" => {
-                                format!("cu~={:.2}/{:.2} (account est)", v, j.cu_cap)
+                        if j.cu_spent_is_running_estimate {
+                            match j.cu_spent {
+                                Some(v) => format!("cu~={:.2}/{:.2} (account estimate, still running)", v, j.cu_cap),
+                                None => format!("cu=pending/{:.2} (account estimate, still running)", j.cu_cap),
                             }
-                            Some(v) if j.cu_spent_unverified || !j.teardown_verified => {
-                                format!("cu~={:.2}/{:.2} (unverified)", v, j.cu_cap)
+                        } else {
+                            match j.cu_spent {
+                                None if j.cu_spent_unverified => {
+                                    format!("cu=unknown/{:.2} (teardown unverified)", j.cu_cap)
+                                }
+                                None => format!("cu=unknown/{:.2}", j.cu_cap),
+                                Some(v) if j.cu_spent_unverified => {
+                                    format!("cu~={:.2}/{:.2} (teardown unverified)", v, j.cu_cap)
+                                }
+                                Some(v) => format!("cu={:.2}/{:.2}", v, j.cu_cap),
                             }
-                            Some(v) => format!("cu={:.2}/{:.2}", v, j.cu_cap),
                         }
                     };
                     if !overview.active_jobs.is_empty() {

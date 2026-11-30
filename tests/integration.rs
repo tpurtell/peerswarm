@@ -15255,7 +15255,6 @@ warn_low_balance_cu = 250.0
 orphan_grace_secs = {}
 session_prefix = "ps-j"
 monitor_poll_secs = {}
-absent_recheck_delay_secs = 0
 "#,
         colab_bin.display(),
         max_concurrent,
@@ -16209,15 +16208,29 @@ fn test_colab_review147_fail_closed_billing_sync_out_and_unverified_capacity() {
         assert!(alerts >= 1, "expected high-priority unverified-teardown alert mail");
     }
 
-    // Clear the unknown server session manually and reconcile via `peerswarm colab reap --force` -> slot releases!
+    // Clear the unknown server session manually and reconcile via two clean `peerswarm colab reap`
+    // polls separated by >= 15s (Review #241 I2: single empty check / --force never skips check 2) -> slot releases!
     set_mock_fields(serde_json::json!({ "sessions": {} }));
+    let reap_clear_1 = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "colab", "reap", "--force"])
+        .output()
+        .unwrap();
+    assert!(reap_clear_1.status.success());
+    let (_, _, ver_after_1, _) = fetch_row(jid_leak);
+    assert!(!ver_after_1, "Review #241 I2: single empty poll (--force) must NOT verify endpointless job yet");
+    {
+        let ws_r = Workspace::discover(Some(&root)).unwrap();
+        let conn_r = open_workspace_db(&ws_r).unwrap();
+        let backdated = (chrono::Utc::now() - chrono::Duration::seconds(20)).to_rfc3339();
+        peerswarm::db::set_meta(&conn_r, &format!("colab_absent_check1:{jid_leak}"), &backdated).unwrap();
+    }
     let reap_clear = Command::new(&bin)
         .args(["--root", root.to_str().unwrap(), "colab", "reap", "--force"])
         .output()
         .unwrap();
     assert!(reap_clear.status.success());
     let (_, _, ver_after_clear, _) = fetch_row(jid_leak);
-    assert!(ver_after_clear, "reconcile should verify absence once server sessions are empty");
+    assert!(ver_after_clear, "reconcile should verify absence after second clean check past recheck delay");
 
     // 5. [IMPORTANT 2] `peerswarm job stop` with failing `colab stop` (`refuse_stop = true`) MUST
     //    return non-zero error AND hold concurrency slot until resolved!
@@ -20870,7 +20883,6 @@ default_max_run_secs = 60
 provision_timeout_secs = 5
 orphan_grace_secs = 120
 monitor_poll_secs = 1
-absent_recheck_delay_secs = 1
 "#,
     );
     std::fs::write(&cfg_path, cfg_txt).unwrap();
@@ -21058,7 +21070,7 @@ sys.exit(0)
             "wait",
             &jid_503.to_string(),
             "--timeout",
-            "20",
+            "40",
         ])
         .output()
         .unwrap();
@@ -21126,7 +21138,7 @@ sys.exit(0)
             "wait",
             &jid_to.to_string(),
             "--timeout",
-            "20",
+            "40",
         ])
         .output()
         .unwrap();
@@ -21217,9 +21229,29 @@ sys.exit(0)
         String::from_utf8_lossy(&reap_out.stderr)
     );
     let rep1: colab::ColabPollReport = serde_json::from_slice(&reap_out.stdout).unwrap();
+    // Review #241 I2: Poll 1 records check 1 for endpointless dead job and keeps teardown_verified=0!
     assert!(
-        rep1.reconciled_absent_jobs.contains(&jid_leak),
-        "Fix 1: colab reap must clear stale teardown_unverified once new endpoint is gone: {rep1:?}"
+        !rep1.reconciled_absent_jobs.contains(&jid_leak),
+        "Review #241 I2: single clean poll must NOT reconcile endpointless job yet: {rep1:?}"
+    );
+    let (_, _, ver_leak_after_1, _) = fetch_colab_row(jid_leak);
+    assert!(!ver_leak_after_1, "teardown_verified must stay false after only 1 clean poll");
+
+    // Advance check-1 timestamp past the 15s recheck delay, then run poll 2 -> now confirms!
+    let past_ts = (chrono::Utc::now() - chrono::Duration::seconds(20)).to_rfc3339();
+    peerswarm::db::set_meta(&conn, &format!("colab_absent_check1:{jid_leak}"), &past_ts).unwrap();
+    let reap_out_confirm = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "--json", "colab", "reap"])
+        .output()
+        .unwrap();
+    assert!(reap_out_confirm.status.success());
+    let rep1_confirm: colab::ColabPollReport =
+        serde_json::from_slice(&reap_out_confirm.stdout).unwrap();
+    assert!(
+        rep1_confirm.reconciled_absent_jobs.contains(&jid_leak),
+        "Fix 1 + Review #241 I2: second clean poll after delay must reconcile stale teardown_unverified: {rep1_confirm:?}"
     );
     let (_, _, ver_leak_after, _) = fetch_colab_row(jid_leak);
     assert!(ver_leak_after, "teardown_verified should now be true");
@@ -21315,7 +21347,6 @@ default_max_run_secs = 60
 provision_timeout_secs = 5
 orphan_grace_secs = 120
 monitor_poll_secs = 1
-absent_recheck_delay_secs = 1
 "#,
         mock_colab_path.display()
     ));
@@ -21494,7 +21525,7 @@ sys.exit(0)
                 "wait",
                 &jid.to_string(),
                 "--timeout",
-                "20",
+                "40",
             ])
             .output()
             .unwrap();
@@ -21530,21 +21561,21 @@ sys.exit(0)
     assert!(ov_i1a.unverified_spend_jobs_24h >= 1);
     assert!(ov_i1a.active_jobs.iter().any(|j| j.job_id == jid_i1a && j.cu_spent_unverified));
 
-    // Supervisor must have alerted BOTH master (alert) AND operator (chat, NOT decision card)!
+    // Supervisor must have alerted BOTH master (alert) AND operator (visible master chat, NOT decision card)!
     let op_chat_i1a: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM messages WHERE to_peer = 'operator' AND kind = 'chat' AND subject LIKE ?1",
-            rusqlite::params![format!("Colab teardown NOT verified for job #{jid_i1a} %")],
+            "SELECT COUNT(*) FROM messages WHERE from_peer = 'agy' AND to_peer = 'operator' AND kind = 'chat' AND subject LIKE ?1",
+            rusqlite::params![format!("[Colab Watchdog — automated] Colab teardown NOT verified for job #{jid_i1a} %")],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(op_chat_i1a, 1, "I2: unverified teardown must send --kind chat to operator");
+    assert_eq!(op_chat_i1a, 1, "I2+R241-I1: unverified teardown must send visible --kind chat to operator");
     let ask_cnt: i64 = conn
         .query_row("SELECT COUNT(*) FROM operator_asks", [], |r| r.get(0))
         .unwrap();
     assert_eq!(ask_cnt, 0, "I2: Colab alerts must NOT create operator decision cards");
 
-    // Reconcile once the leaked session is manually removed -> cu_spent MUST NOT be zeroed!
+    // Reconcile once the leaked session is manually removed -> two clean polls required (R241 I2) and cu_spent MUST NOT be zeroed!
     write_state(serde_json::json!({
         "balance_cu": 495.0,
         "balance_drop_per_usage": 0.0,
@@ -21554,7 +21585,9 @@ sys.exit(0)
             { "name": "ext-pre", "endpoint": "m-s-ext-pre", "hardware": "G4" }
         ]
     }));
-    let rep_reconcile = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    let rep_reconcile_1 = colab::poll_and_reap_once_with_recheck_delay(&ws, &conn, false, false, 0).unwrap();
+    assert!(!rep_reconcile_1.reconciled_absent_jobs.contains(&jid_i1a));
+    let rep_reconcile = colab::poll_and_reap_once_with_recheck_delay(&ws, &conn, false, false, 0).unwrap();
     assert!(rep_reconcile.reconciled_absent_jobs.contains(&jid_i1a));
     let cu_i1a_after: Option<f64> = conn
         .query_row(
@@ -21639,8 +21672,8 @@ sys.exit(0)
     assert!(cu_late.unwrap_or(0.0) >= 0.99, "I1+I4: late-leaked unverified job must keep balance delta");
     let late_msg_body: String = conn
         .query_row(
-            "SELECT body FROM messages WHERE to_peer = 'operator' AND kind = 'chat' AND subject LIKE ?1 LIMIT 1",
-            rusqlite::params![format!("Colab teardown NOT verified for job #{jid_i4_late} %")],
+            "SELECT body FROM messages WHERE from_peer = 'agy' AND to_peer = 'operator' AND kind = 'chat' AND subject LIKE ?1 LIMIT 1",
+            rusqlite::params![format!("[Colab Watchdog — automated] Colab teardown NOT verified for job #{jid_i4_late} %")],
             |r| r.get(0),
         )
         .unwrap();
@@ -21727,7 +21760,7 @@ sys.exit(0)
     // And since recent endpointless 503 job exists, the external alert for `a1b2c3d4` must warn it might be ours!
     let ext_op_body: String = conn
         .query_row(
-            "SELECT body FROM messages WHERE to_peer = 'operator' AND kind = 'chat' AND subject LIKE 'External/unmanaged Colab session detected:%a1b2c3d4%' LIMIT 1",
+            "SELECT body FROM messages WHERE from_peer = 'agy' AND to_peer = 'operator' AND kind = 'chat' AND subject LIKE '[Colab Watchdog — automated] External/unmanaged Colab session detected:%a1b2c3d4%' LIMIT 1",
             [],
             |r| r.get(0),
         )
@@ -21834,7 +21867,7 @@ sys.exit(0)
         "NIT 2: rising count of indistinguishable unidentifiable sessions must re-alert"
     );
 
-    // === NIT 3: Running job spend in `colab status` is labeled `(account est)` ===
+    // === NIT 3 + R241 NIT 2: Running job spend in `colab status` is labeled `(account estimate, still running)` ===
     conn.execute(
         "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, command, log_path, exit_file, status, started_at, last_checked_at)
          VALUES (99998, 'running-est', 'unit-run-99998', 'colab', 'agy', '/tmp', 'true', '/tmp/r.log', '/tmp/r.exit', 'running', ?1, ?1)",
@@ -21856,7 +21889,382 @@ sys.exit(0)
     assert!(status_run.status.success());
     let status_run_txt = String::from_utf8_lossy(&status_run.stdout);
     assert!(
-        status_run_txt.contains("(account est)"),
-        "NIT 3: running job spend must be labeled as an account estimate: {status_run_txt}"
+        status_run_txt.contains("(account estimate, still running)"),
+        "NIT 3 + R241 NIT 2: running job spend must be labeled as an account estimate while still running: {status_run_txt}"
     );
+}
+
+#[test]
+fn test_colab_review241_r3_dashboard_visibility_push_two_poll_reconcile_and_min_delay() {
+    use peerswarm::{colab, db, operator, push};
+    use std::sync::{Arc, Mutex};
+
+    // === NIT 1: Production config MUST reject `absent_recheck_delay_secs < 15` ===
+    {
+        let (_tmp_bad, bad_root) = setup_temp_repo();
+        let bad_cfg = bad_root.join("peerswarm.toml");
+        let mut txt = std::fs::read_to_string(&bad_cfg).unwrap();
+        txt.push_str("\n[colab]\nenabled = true\nabsent_recheck_delay_secs = 0\n");
+        std::fs::write(&bad_cfg, txt).unwrap();
+        let err = Workspace::discover(Some(&bad_root)).unwrap_err();
+        assert!(
+            err.to_string().contains("at least 15 seconds"),
+            "NIT 1: absent_recheck_delay_secs=0 must be rejected by config validation, got: {err:#}"
+        );
+    }
+
+    let (_tmp, root) = setup_temp_repo();
+    let mock_dir = root.join("mock-colab-r241");
+    let mock_bin = mock_dir.join("bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let mock_colab_path = mock_bin.join("colab");
+    let state_file = mock_dir.join("state.json");
+    let write_state = |val: serde_json::Value| {
+        std::fs::write(&state_file, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+    };
+
+    let cfg_path = root.join("peerswarm.toml");
+    let mut cfg_txt = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg_txt.push_str(&format!(
+        r#"
+[colab]
+enabled = true
+colab_bin = "{}"
+default_gpu = "T4"
+max_concurrent_jobs = 1
+default_cu_cap = 5.0
+default_max_run_secs = 60
+provision_timeout_secs = 5
+orphan_grace_secs = 120
+monitor_poll_secs = 1
+"#,
+        mock_colab_path.display()
+    ));
+    std::fs::write(&cfg_path, cfg_txt).unwrap();
+
+    let mock_colab = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+STATE_PATH = {state_path}
+with open(STATE_PATH) as f:
+    st = json.load(f)
+
+args = sys.argv[1:]
+rest = []
+i = 0
+while i < len(args):
+    if args[i] == "--config" and i + 1 < len(args):
+        i += 2
+    else:
+        rest.append(args[i])
+        i += 1
+sub = rest[0] if rest else ""
+
+if sub == "usage":
+    bal = float(st.get("balance_cu", 500.0))
+    rate = float(st.get("usage_rate_cu_hr", 0.0))
+    n = len(st.get("sessions", []))
+    print(f"Current balance: {{bal:.2f}} compute units")
+    print(f"Usage rate: {{rate:.2f}}/hr")
+    print(f"Active assignments: {{n}}")
+    sys.exit(0)
+
+if sub == "sessions":
+    if st.get("fail_sessions", False):
+        sys.stderr.write("simulated sessions query failure\n")
+        sys.exit(1)
+    sess = st.get("sessions", [])
+    if not sess:
+        print("[colab] No active sessions found on server.")
+        sys.exit(0)
+    for info in sess:
+        print(f"[{{info['name']}}] {{info['endpoint']}} | Hardware: {{info.get('hardware','T4')}} | Shape: STANDARD | Variant: GPU")
+    sys.exit(0)
+
+sys.exit(0)
+"#,
+        state_path = serde_json::to_string(state_file.to_str().unwrap()).unwrap(),
+    );
+    std::fs::write(&mock_colab_path, mock_colab).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_colab_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // === I1: Dashboard chat visibility (`load_operator_chat_overview` + `load_chat_history`) + fake push sender ===
+    let captured_pushes: Arc<Mutex<Vec<push::CapturedPush>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_push = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cap_clone = Arc::clone(&captured_pushes);
+    let fail_clone = Arc::clone(&fail_push);
+    let root_clone = ws.repo_root.clone();
+    let _push_guard = push::install_test_push_hook(move |p| {
+        if p.repo_root != root_clone {
+            return Ok(());
+        }
+        cap_clone.lock().unwrap().push(p);
+        if fail_clone.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("simulated 502 push gateway failure");
+        }
+        Ok(())
+    });
+
+    // Seed an unverified teardown job (#77001) PLUS an older invisible `op-watchdog` chat row to prove
+    // the poll does NOT treat an invisible `from_peer='watchdog'` row as delivered to TJ!
+    let now_ts = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, command, log_path, exit_file, status, started_at, last_checked_at)
+         VALUES (77001, 'unver-vis', 'unit-77001', 'colab', 'agy', '/tmp', 'true', '/tmp/u.log', '/tmp/u.exit', 'failed', ?1, ?1)",
+        rusqlite::params![now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO colab_jobs (job_id, session_name, endpoint, config_path, gpu_type, high_mem, cu_cap, max_run_secs, state, created_at, teardown_verified)
+         VALUES (77001, 'ps-j77001-unver', NULL, '/tmp/nonexistent-77001/sessions.json', 'T4', 0, 5.0, 60, 'teardown_unverified', ?1, 0)",
+        rusqlite::params![now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages (thread_id, from_peer, to_peer, kind, priority, subject, body, created_at)
+         VALUES ('op-watchdog', 'watchdog', 'operator', 'chat', 'high', 'Colab teardown NOT verified for job #77001 (ps-j77001-unver)', 'old invisible row', ?1)",
+        rusqlite::params![now_ts],
+    )
+    .unwrap();
+
+    // Poll with 1 plain external session + 1 `[?]` unproven session + 1 unverified teardown job (#77001)
+    write_state(serde_json::json!({
+        "balance_cu": 490.0,
+        "usage_rate_cu_hr": 11.2,
+        "sessions": [
+            { "name": "ext-human", "endpoint": "m-s-ext-vis", "hardware": "G4" },
+            { "name": "?", "endpoint": "m-s-unproven-vis", "hardware": "T4" }
+        ]
+    }));
+    let _ = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+
+    // Verify through the EXACT dashboard path: `load_operator_chat_overview` + `load_chat_history`!
+    let chat_ov = operator::load_operator_chat_overview(&ws, &conn).unwrap();
+    let agy_thread = chat_ov
+        .threads
+        .get("agy")
+        .expect("master peer 'agy' thread must exist in operator chat overview");
+    assert_eq!(agy_thread.thread_id, "op-agy");
+    assert_eq!(
+        agy_thread.unread, 3,
+        "I1: TJ must see all 3 alerts (external, [?] unproven, unverified teardown #77001) as unread in agy's chat thread: {agy_thread:?}"
+    );
+    assert_eq!(chat_ov.unread_total, 3);
+    assert!(
+        agy_thread
+            .last_preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("Colab Watchdog"),
+        "I1: preview must clearly label automated Colab Watchdog: {:?}",
+        agy_thread.last_preview
+    );
+
+    let hist = operator::load_chat_history(&ws, &conn, "agy", 50, None).unwrap();
+    assert_eq!(hist.messages.len(), 3);
+    for msg in &hist.messages {
+        assert!(msg.subject.starts_with("[Colab Watchdog — automated]"));
+        assert!(msg.body.contains("[Automated alert from PeerSwarm Colab Watchdog"));
+    }
+    let ask_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM operator_asks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ask_cnt, 0, "I1: must NEVER create decision cards");
+
+    // Fake push sender captured EXACTLY 3 pushes, all deep-linked to `/#chat/agy` with automated Watchdog title!
+    {
+        let pushes = captured_pushes.lock().unwrap();
+        assert_eq!(pushes.len(), 3, "I1: expected 1 push per due alert, got: {pushes:?}");
+        for p in pushes.iter() {
+            assert_eq!(p.url, "/#chat/agy", "I1: push link must target TJ's visible agy chat thread");
+            assert_eq!(p.title, "Colab Watchdog (automated)", "I1: push title must NOT say 'agy replied'");
+            assert!(p.ask_id.is_none());
+        }
+    }
+
+    // Subsequent poll with unchanged state -> ZERO new pushes and ZERO duplicate chat rows!
+    let _ = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert_eq!(captured_pushes.lock().unwrap().len(), 3);
+    assert_eq!(operator::load_operator_chat_overview(&ws, &conn).unwrap().unread_total, 3);
+
+    // Unproven session cooldown elapsed -> fires 1 more push + 1 more visible chat row for `[?]` only!
+    let old_cd = (chrono::Utc::now() - chrono::Duration::seconds(2400)).to_rfc3339();
+    conn.execute(
+        "UPDATE colab_orphan_seen SET reaped_at = ?1 WHERE session_key LIKE 'op:unproven:%'",
+        rusqlite::params![old_cd],
+    )
+    .unwrap();
+    let _ = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert_eq!(captured_pushes.lock().unwrap().len(), 4, "I1: unproven session must push again after cooldown");
+    assert_eq!(operator::load_operator_chat_overview(&ws, &conn).unwrap().unread_total, 4);
+
+    // Simulated Web Push failure -> DB chat row MUST stay saved & visible, push error logged, no duplicate spam next poll!
+    fail_push.store(true, std::sync::atomic::Ordering::SeqCst);
+    write_state(serde_json::json!({
+        "balance_cu": 490.0,
+        "usage_rate_cu_hr": 11.2,
+        "sessions": [
+            { "name": "ext-human", "endpoint": "m-s-ext-vis", "hardware": "G4" },
+            { "name": "?", "endpoint": "m-s-unproven-vis", "hardware": "T4" },
+            { "name": "ext-push-fail", "endpoint": "m-s-ext-pf", "hardware": "T4" }
+        ]
+    }));
+    let _ = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert_eq!(captured_pushes.lock().unwrap().len(), 5);
+    assert_eq!(
+        operator::load_operator_chat_overview(&ws, &conn).unwrap().unread_total,
+        5,
+        "I1: saved chat message must remain visible even when push fails"
+    );
+    let log_txt = std::fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+    assert!(log_txt.contains("simulated 502 push gateway failure"));
+    // Next poll does NOT spam a duplicate DB chat row after push failure
+    let _ = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert_eq!(operator::load_operator_chat_overview(&ws, &conn).unwrap().unread_total, 5);
+    fail_push.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // Mark #77001 verified to clear it before I2 tests
+    conn.execute("UPDATE colab_jobs SET state='orphaned', teardown_verified=1 WHERE job_id=77001", []).unwrap();
+
+    // === I2: Two-check non-sleeping confirmation in `poll_and_reap_once` ===
+    // 1. Supervisor dies during `colab new`: dead PID (99999999), state='provisioning', endpoint=NULL, teardown_verified=0.
+    let job77_cfg = ws.work_dir.join("colab/job-77002/sessions.json");
+    std::fs::create_dir_all(job77_cfg.parent().unwrap()).unwrap();
+    let pre_eps: std::collections::HashSet<String> = ["m-s-pre-only".to_string()].into_iter().collect();
+    colab::save_pre_endpoints(&job77_cfg, &pre_eps).unwrap();
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, command, log_path, exit_file, status, pid, pid_start_ticks, started_at, last_checked_at)
+         VALUES (77002, 'died-during-new', 'unit-77002', 'colab', 'agy', '/tmp', 'true', '/tmp/d.log', '/tmp/d.exit', 'running', 99999999, 1, ?1, ?1)",
+        rusqlite::params![now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO colab_jobs (job_id, session_name, endpoint, config_path, gpu_type, high_mem, cu_cap, max_run_secs, state, created_at, teardown_verified)
+         VALUES (77002, 'ps-j77002-died', NULL, ?1, 'T4', 0, 5.0, 60, 'provisioning', ?2, 0)",
+        rusqlite::params![job77_cfg.to_string_lossy().to_string(), now_ts],
+    )
+    .unwrap();
+
+    // 2. First clean poll (empty session list AND even with `force_reap = true`!):
+    //    MUST NOT mark teardown_verified=1, MUST keep concurrency slot held, MUST persist check1 timestamp!
+    write_state(serde_json::json!({ "balance_cu": 490.0, "usage_rate_cu_hr": 0.0, "sessions": [] }));
+    let rep_c1 = colab::poll_and_reap_once(&ws, &conn, false, true).unwrap();
+    assert!(!rep_c1.reconciled_absent_jobs.contains(&77002), "I2: single clean poll (even empty + --force) must NOT verify");
+    let tv_c1: i64 = conn.query_row("SELECT teardown_verified FROM colab_jobs WHERE job_id = 77002", [], |r| r.get(0)).unwrap();
+    assert_eq!(tv_c1, 0);
+    assert!(
+        db::get_meta(&conn, "colab_absent_check1:77002").is_some(),
+        "I2: first clean check timestamp must be persisted in schema_meta"
+    );
+    // Concurrency slot (`max_concurrent_jobs = 1`) must still be held!
+    let blocked_out = Command::new(bin_path())
+        .args(["--root", root.to_str().unwrap(), "job", "run", "--name", "slot-blocked", "--peer", "agy", "--lane", "colab", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!blocked_out.status.success(), "I2: slot must stay held after only 1 clean check");
+    assert!(
+        String::from_utf8_lossy(&blocked_out.stderr).contains("concurrency cap reached"),
+        "expected concurrency cap error, got: {}",
+        String::from_utf8_lossy(&blocked_out.stderr)
+    );
+
+    // 3. Session appearing between two polls resets check-1 state and catches it!
+    write_state(serde_json::json!({
+        "balance_cu": 490.0,
+        "usage_rate_cu_hr": 11.2,
+        "sessions": [
+            { "name": "late-appear", "endpoint": "m-s-late-between-polls", "hardware": "T4" }
+        ]
+    }));
+    let rep_late = colab::poll_and_reap_once(&ws, &conn, false, true).unwrap();
+    assert!(!rep_late.reconciled_absent_jobs.contains(&77002));
+    assert!(
+        db::get_meta(&conn, "colab_absent_check1:77002").is_none(),
+        "I2: unexplained session appearing between polls MUST reset saved check-1 timestamp"
+    );
+
+    // 4. Failed second check resets check-1 state!
+    write_state(serde_json::json!({
+        "balance_cu": 490.0,
+        "usage_rate_cu_hr": 0.0,
+        "sessions": [
+            { "name": "pre-only", "endpoint": "m-s-pre-only", "hardware": "G4" }
+        ]
+    }));
+    let _ = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert!(db::get_meta(&conn, "colab_absent_check1:77002").is_some());
+    write_state(serde_json::json!({ "balance_cu": 490.0, "fail_sessions": true, "sessions": [] }));
+    let _ = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert!(
+        db::get_meta(&conn, "colab_absent_check1:77002").is_none(),
+        "I2: failed second check MUST reset saved check-1 timestamp"
+    );
+
+    // 5. Restart between check 1 and check 2 preserves timestamp & confirms only after >= 15s delay!
+    write_state(serde_json::json!({
+        "balance_cu": 490.0,
+        "usage_rate_cu_hr": 0.0,
+        "sessions": [
+            { "name": "pre-only", "endpoint": "m-s-pre-only", "hardware": "G4" }
+        ]
+    }));
+    let _ = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert!(db::get_meta(&conn, "colab_absent_check1:77002").is_some());
+    // Simulate fresh process restart (new Workspace + new DB connection)
+    drop(conn);
+    let ws2 = Workspace::discover(Some(&root)).unwrap();
+    let conn2 = open_workspace_db(&ws2).unwrap();
+    // Immediate poll before 15s elapsed -> still unverified!
+    let rep_early = colab::poll_and_reap_once(&ws2, &conn2, false, true).unwrap();
+    assert!(!rep_early.reconciled_absent_jobs.contains(&77002), "I2: must wait >= 15s even with --force");
+    assert!(db::get_meta(&conn2, "colab_absent_check1:77002").is_some());
+    // Backdate saved check-1 timestamp by 20s -> next poll confirms & frees slot!
+    let backdated = (chrono::Utc::now() - chrono::Duration::seconds(20)).to_rfc3339();
+    db::set_meta(&conn2, "colab_absent_check1:77002", &backdated).unwrap();
+    let rep_done = colab::poll_and_reap_once(&ws2, &conn2, false, false).unwrap();
+    assert!(rep_done.reconciled_absent_jobs.contains(&77002), "I2: 2nd clean poll after delay must confirm");
+    let tv_final: i64 = conn2.query_row("SELECT teardown_verified FROM colab_jobs WHERE job_id = 77002", [], |r| r.get(0)).unwrap();
+    assert_eq!(tv_final, 1);
+    assert!(db::get_meta(&conn2, "colab_absent_check1:77002").is_none());
+
+    // === NIT 1 helper + NIT 2 running vs finished unverified separation ===
+    let (v_fast, note_fast) = colab::verify_absent_without_endpoint_with_delay(
+        &ws2,
+        &conn2,
+        &job77_cfg,
+        "ps-j77002-died",
+        Some(&pre_eps),
+        Duration::from_millis(20),
+    );
+    assert!(v_fast);
+    assert!(note_fast.unwrap_or_default().contains("lowers late-start risk"));
+
+    // Running job must NOT inflate unverified_spend_jobs_24h or unknown_spend_jobs_24h!
+    conn2.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, command, log_path, exit_file, status, started_at, last_checked_at)
+         VALUES (77003, 'still-running', 'unit-77003', 'colab', 'agy', '/tmp', 'true', '/tmp/r3.log', '/tmp/r3.exit', 'running', ?1, ?1)",
+        rusqlite::params![now_ts],
+    )
+    .unwrap();
+    conn2.execute(
+        "INSERT INTO colab_jobs (job_id, session_name, endpoint, config_path, gpu_type, high_mem, cu_cap, max_run_secs, cu_spent, state, created_at, teardown_verified)
+         VALUES (77003, 'ps-j77003-run', 'm-s-live-r3', '/tmp/r3.json', 'G4', 0, 5.0, 60, 0.75, 'running', ?1, 0)",
+        rusqlite::params![now_ts],
+    )
+    .unwrap();
+    let ov_nit2 = colab::build_colab_overview(&ws2, &conn2).unwrap();
+    let run_view = ov_nit2.active_jobs.iter().find(|j| j.job_id == 77003).unwrap();
+    assert!(run_view.cu_spent_is_running_estimate, "NIT 2: running job must be flagged as running estimate");
+    assert!(!run_view.cu_spent_unverified, "NIT 2: running job must NOT be flagged as cu_spent_unverified");
+    assert_eq!(ov_nit2.unverified_spend_jobs_24h, 0, "NIT 2: running job must NOT count in unverified_spend_jobs_24h");
+    assert_eq!(ov_nit2.running_estimate_jobs_24h, 1, "NIT 2: running job must count in running_estimate_jobs_24h");
 }

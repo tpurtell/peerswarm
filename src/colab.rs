@@ -148,8 +148,12 @@ pub struct ColabJobView {
     /// Conservative account-wide balance delta over this job's lifetime (not isolated per-VM).
     /// `None` means spend is unknown (e.g. unverified teardown with no usable balance reading) — never treat as 0.
     pub cu_spent: Option<f64>,
+    /// True ONLY for finished/ended jobs whose teardown is NOT verified (never true for in-flight running jobs).
     #[serde(default)]
     pub cu_spent_unverified: bool,
+    /// True while the job is still in-flight (`provisioning`, `running`, `tearing_down`): spend is a live account estimate.
+    #[serde(default)]
+    pub cu_spent_is_running_estimate: bool,
     pub state: String,
     pub stop_reason: Option<String>,
     pub created_at: String,
@@ -184,6 +188,10 @@ pub struct ColabOverview {
     pub unverified_spend_jobs_24h: usize,
     #[serde(default)]
     pub unverified_spend_jobs_30d: usize,
+    #[serde(default)]
+    pub running_estimate_jobs_24h: usize,
+    #[serde(default)]
+    pub running_estimate_jobs_30d: usize,
     pub unmanaged_sessions_count: usize,
     pub unverified_teardown_count: usize,
 }
@@ -1173,6 +1181,7 @@ struct TargetAlertSpec<'a> {
     session_name: &'a str,
     endpoint: &'a str,
     sampled_at: &'a str,
+    from_peer: &'a str,
     to_target: &'a str,
     kind: &'a str,
     subject: &'a str,
@@ -1182,11 +1191,31 @@ struct TargetAlertSpec<'a> {
     existing_msg_subject_like: Option<&'a str>,
 }
 
+/// Format an operator-visible automated watchdog alert subject/body routed through the configured
+/// master peer's chat thread (`op-<master>`) so TJ sees it in `load_operator_chat_overview`,
+/// `load_chat_history`, unread count, and Web Push (`/ #chat/<master>`) while making unmistakably
+/// clear it was emitted automatically by Colab Watchdog (not hand-written by the peer).
+fn format_operator_watchdog_chat(master_peer: &str, subject: &str, body: &str) -> (String, String) {
+    let op_subj = format!("[Colab Watchdog — automated] {subject}");
+    let op_body = format!(
+        "[Automated alert from PeerSwarm Colab Watchdog — routed via {master_peer} chat thread for operator visibility; not hand-written by {master_peer}]\n\n{body}"
+    );
+    (op_subj, op_body)
+}
+
 /// Deliver a single Colab alert/chat to one target (`master` or `operator`), recording the send in
-/// `colab_orphan_seen.reaped_at` ONLY AFTER `mail::send_mail` succeeds (Review #234 I2).
-/// If `send_mail` fails, `reaped_at` remains unset so the next poll retries automatically.
-/// If recording `reaped_at` fails after a successful send, we log and proceed (a repeat is safer
-/// than a missed alert).
+/// `colab_orphan_seen.reaped_at` ONLY AFTER `mail::send_mail` succeeds (Review #234 I2, #241 I1).
+///
+/// Retry semantics:
+/// - **Retried:** If `mail::send_mail` fails before committing the DB row, `reaped_at` stays unset
+///   and the next poll retries both DB persistence and Web Push delivery.
+/// - **Not retried by duplicating DB rows:** Once `mail::send_mail` commits the visible operator
+///   chat message, `reaped_at` is recorded and the saved chat row stays in TJ's dashboard inbox &
+///   unread count even if fire-and-forget `push::notify_async` later fails HTTP delivery (push
+///   failures are logged to `swarm.log` and `push_subscriptions.last_error`).
+/// - **Visibility guard:** `existing_msg_subject_like` checks BOTH `from_peer` and `to_peer`, so a
+///   previously saved invisible `from_peer = 'watchdog'` row in `op-watchdog` is NEVER treated as
+///   delivered to TJ's visible chat thread.
 fn deliver_colab_alert_target(
     ws: &Workspace,
     conn: &Connection,
@@ -1229,8 +1258,8 @@ fn deliver_colab_alert_target(
             };
             let msg_exists = conn
                 .query_row(
-                    "SELECT 1 FROM messages WHERE to_peer = ?1 AND kind = ?2 AND subject LIKE ?3 LIMIT 1",
-                    params![recipient_peer, spec.kind, subj_like],
+                    "SELECT 1 FROM messages WHERE from_peer = ?1 AND to_peer = ?2 AND kind = ?3 AND subject LIKE ?4 LIMIT 1",
+                    params![spec.from_peer, recipient_peer, spec.kind, subj_like],
                     |_| Ok(true),
                 )
                 .optional()
@@ -1255,7 +1284,7 @@ fn deliver_colab_alert_target(
         ws,
         conn,
         mail::SendMailInput {
-            from_peer: "watchdog",
+            from_peer: spec.from_peer,
             to_target: spec.to_target,
             kind: spec.kind,
             priority: "high",
@@ -1409,7 +1438,7 @@ fn pre_endpoints_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name("pre_endpoints.json")
 }
 
-fn save_pre_endpoints(config_path: &Path, endpoints: &HashSet<String>) -> Result<()> {
+pub fn save_pre_endpoints(config_path: &Path, endpoints: &HashSet<String>) -> Result<()> {
     let path = pre_endpoints_path(config_path);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1550,11 +1579,11 @@ fn verify_absent_without_endpoint(
         config_path,
         session_name,
         pre_existing_endpoints,
-        Duration::from_secs(ws.config.colab.absent_recheck_delay_secs),
+        Duration::from_secs(ws.config.colab.effective_absent_recheck_delay_secs()),
     )
 }
 
-fn verify_absent_without_endpoint_with_delay(
+pub fn verify_absent_without_endpoint_with_delay(
     ws: &Workspace,
     conn: &Connection,
     config_path: &Path,
@@ -2683,22 +2712,26 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
                 allow_nudge: true,
             },
         );
-        // Review #234 I2: Also send one `--kind chat` message directly to `operator` (TJ) — NOT a decision card.
+        // Review #234 I2 + #241 I1: Also send one `--kind chat` message in TJ's visible master chat
+        // thread (`op-<master>`) with Web Push enabled (`allow_nudge: true`), clearly labeled as an
+        // automated Colab Watchdog alert (NOT hand-written by the peer, and NEVER a decision card).
+        let master_peer = ws.config.project.master.as_str();
+        let (op_subj, op_body) = format_operator_watchdog_chat(master_peer, &subj, &body);
         let _ = mail::send_mail(
             ws,
             &conn,
             mail::SendMailInput {
-                from_peer: "watchdog",
+                from_peer: master_peer,
                 to_target: "operator",
                 kind: "chat",
                 priority: "high",
-                subject: &subj,
-                body: &body,
+                subject: &op_subj,
+                body: &op_body,
                 item_id: None,
                 tier_hint: None,
                 thread_id: None,
                 artifact_path: None,
-                allow_nudge: false,
+                allow_nudge: true,
             },
         );
     }
@@ -2869,16 +2902,43 @@ fn parse_rfc3339_secs_ago(ts: &str) -> i64 {
         .unwrap_or(0)
 }
 
+fn colab_absent_check1_meta_key(job_id: i64) -> String {
+    format!("colab_absent_check1:{job_id}")
+}
+
+fn reset_all_pending_absent_check1(conn: &Connection) {
+    let _ = conn.execute(
+        "DELETE FROM schema_meta WHERE key LIKE 'colab_absent_check1:%'",
+        [],
+    );
+}
+
 /// Poll `colab usage` + `colab sessions`, persist telemetry, reconcile dead/unverified jobs whose
-/// proven endpoints are now absent, and run the orphan watchdog ONLY for sessions with exact
-/// durable endpoint proof (`colab_jobs.endpoint` or `<state_dir>/work/colab/job-*/sessions.json`).
-/// NEVER auto-stops human sessions or unproven `[?]` / prefix-only sessions (surfaces rate-limited
-/// alert mail for suspicious unproven sessions instead!).
+/// endpoints are absent (requiring two clean checks separated by at least
+/// `colab.effective_absent_recheck_delay_secs()` for endpointless jobs, persisted across restarts
+/// without sleeping inside the poll — Review #241 I2), and run the orphan watchdog ONLY for
+/// sessions with exact durable endpoint proof.
 pub fn poll_and_reap_once(
     ws: &Workspace,
     conn: &Connection,
     dry_run: bool,
     force_reap: bool,
+) -> Result<ColabPollReport> {
+    poll_and_reap_once_with_recheck_delay(
+        ws,
+        conn,
+        dry_run,
+        force_reap,
+        ws.config.colab.effective_absent_recheck_delay_secs(),
+    )
+}
+
+pub fn poll_and_reap_once_with_recheck_delay(
+    ws: &Workspace,
+    conn: &Connection,
+    dry_run: bool,
+    force_reap: bool,
+    recheck_delay_secs: u64,
 ) -> Result<ColabPollReport> {
     let sampled_at = now_iso();
     let timeout = Duration::from_secs(CLI_QUERY_TIMEOUT_SECS);
@@ -2918,6 +2978,10 @@ pub fn poll_and_reap_once(
             err_joined.as_deref(),
         )?;
     } else {
+        // Review #241 I2: a failed session check resets any pending first-clean-check timestamps!
+        if !dry_run {
+            reset_all_pending_absent_check1(conn);
+        }
         // Sessions probe failed: pass `None` so last known session list is NOT overwritten with []!
         record_telemetry(conn, &sampled_at, usage.as_ref(), None, err_joined.as_deref())?;
         return Ok(ColabPollReport {
@@ -2938,8 +3002,9 @@ pub fn poll_and_reap_once(
     //   1. SELECT candidate unverified `colab_jobs` rows (joining `jobs.status`/`pid`)
     //   2. Compute fresh post-SELECT `live_before_query` and confirm each candidate is dead
     //   3. Execute a FRESH authoritative `query_colab_sessions` AFTER confirming death
-    //   4. Recheck `live_after` and reconcile only candidates confirmed absent in that fresh query.
-    // This eliminates both the stale pre-allocation listing race AND the live_job_ids-before-SELECT race!
+    //   4. Recheck `live_after` and confirm absence. For endpointless dead jobs, require TWO clean
+    //      checks separated by `>= recheck_delay_secs` persisted in `schema_meta` (never sleeping
+    //      inside the poll, surviving restarts, and never bypassed by `--force` — Review #241 I2).
     let mut reconciled_absent_jobs = Vec::new();
     if !dry_run {
         let mut raw_candidates: Vec<(i64, Option<String>, String, String, String, Option<i64>, Option<i64>)> =
@@ -2971,6 +3036,7 @@ pub fn poll_and_reap_once(
         let mut dead_candidates: Vec<(i64, Option<String>, String, PathBuf)> = Vec::new();
         for (jid, ep, sname, cfg_str, jstatus, pid, ticks) in raw_candidates {
             if live_before_query.contains(&jid) {
+                let _ = db::delete_meta(conn, &colab_absent_check1_meta_key(jid));
                 continue;
             }
             let status_ended = !matches!(jstatus.as_str(), "running" | "staging" | "dispatching");
@@ -2979,6 +3045,7 @@ pub fn poll_and_reap_once(
                 _ => false,
             };
             if !status_ended && !pid_dead {
+                let _ = db::delete_meta(conn, &colab_absent_check1_meta_key(jid));
                 continue;
             }
             let cfg_p = PathBuf::from(&cfg_str);
@@ -2990,63 +3057,97 @@ pub fn poll_and_reap_once(
 
         if !dead_candidates.is_empty() {
             // Perform a fresh authoritative `colab sessions` check AFTER confirming candidates are dead!
-            if let Ok(mut fresh_sessions) = query_colab_sessions(ws, None, timeout) {
-                correlate_sessions(ws, conn, &mut fresh_sessions);
-                let fresh_endpoints: HashSet<String> = fresh_sessions
-                    .iter()
-                    .filter(|s| !s.endpoint.is_empty())
-                    .map(|s| s.endpoint.clone())
-                    .collect();
-                let (live_after, _) = live_colab_job_endpoints(conn);
+            match query_colab_sessions(ws, None, timeout) {
+                Ok(mut fresh_sessions) => {
+                    correlate_sessions(ws, conn, &mut fresh_sessions);
+                    let fresh_endpoints: HashSet<String> = fresh_sessions
+                        .iter()
+                        .filter(|s| !s.endpoint.is_empty())
+                        .map(|s| s.endpoint.clone())
+                        .collect();
+                    let (live_after, _) = live_colab_job_endpoints(conn);
 
-                for (jid, resolved_ep, sname, cfg_p) in dead_candidates {
-                    if live_after.contains(&jid) {
-                        continue;
-                    }
-                    // Review #234 I3: Strictly verify stale `teardown_unverified` rows without an
-                    // endpoint ONLY via persisted pre-provision snapshot (`pre_endpoints.json`) or
-                    // an empty server session list. NEVER ignore unexplained non-swarm sessions by
-                    // name under `--force` (plain hex names are not proof of non-ownership!).
-                    let positively_absent = match resolved_ep.as_deref() {
-                        Some(e) => !fresh_endpoints.contains(e),
-                        None => {
-                            let pre_eps = load_pre_endpoints(&cfg_p);
-                            fresh_sessions.is_empty()
-                                || !fresh_sessions.iter().any(|s| {
-                                    if s.swarm_owned {
-                                        return false;
-                                    }
-                                    if !sname.is_empty() && s.name == sname {
-                                        return true;
-                                    }
-                                    match pre_eps.as_ref() {
-                                        Some(pre) => {
-                                            s.endpoint.is_empty() || !pre.contains(&s.endpoint)
+                    for (jid, resolved_ep, sname, cfg_p) in dead_candidates {
+                        let meta_key = colab_absent_check1_meta_key(jid);
+                        if live_after.contains(&jid) {
+                            let _ = db::delete_meta(conn, &meta_key);
+                            continue;
+                        }
+                        let positively_absent = match resolved_ep.as_deref() {
+                            Some(e) => {
+                                let gone = !fresh_endpoints.contains(e);
+                                if gone {
+                                    let _ = db::delete_meta(conn, &meta_key);
+                                }
+                                gone
+                            }
+                            None => {
+                                // Review #234 I3 + #241 I2: use the EXACT same saved pre-endpoint
+                                // list & ownership rules as end-of-job verification, and require
+                                // TWO clean checks separated by `>= recheck_delay_secs` persisted
+                                // in `schema_meta` (empty list = 1 clean check; `--force` does NOT
+                                // skip check 2; never sleep inside the poll!).
+                                let pre_eps = load_pre_endpoints(&cfg_p);
+                                let unaccounted = find_unaccounted_sessions(
+                                    ws,
+                                    conn,
+                                    &mut fresh_sessions,
+                                    &sname,
+                                    pre_eps.as_ref(),
+                                );
+                                if !unaccounted.is_empty() {
+                                    let _ = db::delete_meta(conn, &meta_key);
+                                    false
+                                } else {
+                                    match db::get_meta(conn, &meta_key) {
+                                        Some(first_ts) => match DateTime::parse_from_rfc3339(&first_ts) {
+                                            Ok(dt) => {
+                                                let elapsed = (Utc::now() - dt.with_timezone(&Utc))
+                                                    .num_seconds();
+                                                if elapsed >= recheck_delay_secs as i64 {
+                                                    let _ = db::delete_meta(conn, &meta_key);
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                            Err(_) => {
+                                                let _ = db::set_meta(conn, &meta_key, &now_iso());
+                                                false
+                                            }
+                                        },
+                                        None => {
+                                            let _ = db::set_meta(conn, &meta_key, &now_iso());
+                                            false
                                         }
-                                        None => true,
                                     }
-                                })
-                        }
-                    };
-                    if positively_absent {
-                        let now = now_iso();
-                        // Review #234 I1: Reconciling absence does NOT alter `cu_spent` (never zeroes
-                        // out an earlier cautious balance delta without proof).
-                        let updated = conn
-                            .execute(
-                                "UPDATE colab_jobs
-                                    SET endpoint = COALESCE(?1, endpoint),
-                                        state = CASE WHEN state IN ('provisioning', 'running', 'tearing_down', 'teardown_unverified') THEN 'orphaned' ELSE state END,
-                                        ended_at = COALESCE(ended_at, ?2),
-                                        teardown_verified = 1
-                                  WHERE job_id = ?3 AND teardown_verified = 0",
-                                params![resolved_ep, now, jid],
-                            )
-                            .unwrap_or(0);
-                        if updated > 0 {
-                            reconciled_absent_jobs.push(jid);
+                                }
+                            }
+                        };
+                        if positively_absent {
+                            let now = now_iso();
+                            // Review #234 I1: Reconciling absence does NOT alter `cu_spent` (never zeroes
+                            // out an earlier cautious balance delta without proof).
+                            let updated = conn
+                                .execute(
+                                    "UPDATE colab_jobs
+                                        SET endpoint = COALESCE(?1, endpoint),
+                                            state = CASE WHEN state IN ('provisioning', 'running', 'tearing_down', 'teardown_unverified') THEN 'orphaned' ELSE state END,
+                                            ended_at = COALESCE(ended_at, ?2),
+                                            teardown_verified = 1
+                                      WHERE job_id = ?3 AND teardown_verified = 0",
+                                    params![resolved_ep, now, jid],
+                                )
+                                .unwrap_or(0);
+                            if updated > 0 {
+                                reconciled_absent_jobs.push(jid);
+                            }
                         }
                     }
+                }
+                Err(_) => {
+                    // Review #241 I2: failed second check resets saved first-check state!
+                    reset_all_pending_absent_check1(conn);
                 }
             }
         }
@@ -3147,8 +3248,12 @@ pub fn poll_and_reap_once(
                      via `colab stop` if this is a leaked assignment.",
                     sess.name, sess.endpoint, sess.hardware, might_be_ours_note
                 );
-                // Review #234 I2: Deliver to BOTH master (alert) and operator (chat, NOT decision card),
-                // recording each target as sent ONLY AFTER `send_mail` succeeds!
+                // Review #234 I2 + #241 I1: Deliver to BOTH master (alert) and TJ's visible master
+                // operator chat thread (`op-<master>`, `allow_nudge: true` for Web Push, clearly
+                // labeled automated Colab Watchdog, NEVER a decision card), recording each target
+                // ONLY AFTER `send_mail` succeeds!
+                let master_peer = ws.config.project.master.as_str();
+                let (op_subj, op_body) = format_operator_watchdog_chat(master_peer, &subj, &body);
                 let sent_master = deliver_colab_alert_target(
                     ws,
                     conn,
@@ -3157,6 +3262,7 @@ pub fn poll_and_reap_once(
                         session_name: &sess.name,
                         endpoint: &sess.endpoint,
                         sampled_at: &sampled_at,
+                        from_peer: "watchdog",
                         to_target: "master",
                         kind: "alert",
                         subject: &subj,
@@ -3175,11 +3281,12 @@ pub fn poll_and_reap_once(
                         session_name: &sess.name,
                         endpoint: &sess.endpoint,
                         sampled_at: &sampled_at,
+                        from_peer: master_peer,
                         to_target: "operator",
                         kind: "chat",
-                        subject: &subj,
-                        body: &body,
-                        allow_nudge: false,
+                        subject: &op_subj,
+                        body: &op_body,
+                        allow_nudge: true,
                         cooldown_secs: Some(UNPROVEN_ALERT_COOLDOWN_SECS),
                         existing_msg_subject_like: None,
                     },
@@ -3189,10 +3296,10 @@ pub fn poll_and_reap_once(
                     unproven_alerts.push(sess.clone());
                 }
             } else {
-                // Fix 3 + Review #234 I2/NIT 2: Immediately alert BOTH master (alert) and operator
-                // (`--kind chat`, NOT a decision card) within 1 poll whenever ANY new non-swarm
-                // (`swarm_owned == false`) external session appears, recording each target ONLY
-                // AFTER `send_mail` succeeds (and NEVER stopping external sessions).
+                // Fix 3 + Review #234 I2/NIT 2 + #241 I1: Immediately alert BOTH master (alert) and
+                // TJ's visible master operator chat thread (`--kind chat`, `allow_nudge: true` for
+                // Web Push, clearly labeled automated Colab Watchdog, NEVER a decision card) within
+                // 1 poll whenever ANY new non-swarm external session appears!
                 let master_key = format!("external:{key_suffix}");
                 let op_key = format!("op:{master_key}");
                 seen_keys.insert(master_key.clone());
@@ -3216,6 +3323,8 @@ pub fn poll_and_reap_once(
                      PeerSwarm NEVER auto-stops external sessions. Verify whether this assignment is intentional or stop it manually if unexpected.",
                     sess.name, sess.endpoint, sess.hardware, rate_line, might_be_ours_note
                 );
+                let master_peer = ws.config.project.master.as_str();
+                let (op_subj, op_body) = format_operator_watchdog_chat(master_peer, &subj, &body);
                 let sent_master = deliver_colab_alert_target(
                     ws,
                     conn,
@@ -3224,6 +3333,7 @@ pub fn poll_and_reap_once(
                         session_name: &sess.name,
                         endpoint: &sess.endpoint,
                         sampled_at: &sampled_at,
+                        from_peer: "watchdog",
                         to_target: "master",
                         kind: "alert",
                         subject: &subj,
@@ -3242,11 +3352,12 @@ pub fn poll_and_reap_once(
                         session_name: &sess.name,
                         endpoint: &sess.endpoint,
                         sampled_at: &sampled_at,
+                        from_peer: master_peer,
                         to_target: "operator",
                         kind: "chat",
-                        subject: &subj,
-                        body: &body,
-                        allow_nudge: false,
+                        subject: &op_subj,
+                        body: &op_body,
+                        allow_nudge: true,
                         cooldown_secs: None,
                         existing_msg_subject_like: None,
                     },
@@ -3469,6 +3580,9 @@ pub fn poll_and_reap_once(
                     ep.as_deref().unwrap_or("<not recorded>"),
                     might_be_ours,
                 );
+                let master_peer = ws.config.project.master.as_str();
+                let (op_subj, op_body) = format_operator_watchdog_chat(master_peer, &subj, &body);
+                let op_subj_like = format!("[Colab Watchdog — automated] Colab teardown NOT verified for job #{jid} %");
                 let _ = deliver_colab_alert_target(
                     ws,
                     conn,
@@ -3477,6 +3591,7 @@ pub fn poll_and_reap_once(
                         session_name: &sname,
                         endpoint: ep.as_deref().unwrap_or(""),
                         sampled_at: &sampled_at,
+                        from_peer: "watchdog",
                         to_target: "master",
                         kind: "alert",
                         subject: &subj,
@@ -3495,13 +3610,14 @@ pub fn poll_and_reap_once(
                         session_name: &sname,
                         endpoint: ep.as_deref().unwrap_or(""),
                         sampled_at: &sampled_at,
+                        from_peer: master_peer,
                         to_target: "operator",
                         kind: "chat",
-                        subject: &subj,
-                        body: &body,
-                        allow_nudge: false,
+                        subject: &op_subj,
+                        body: &op_body,
+                        allow_nudge: true,
                         cooldown_secs: None,
-                        existing_msg_subject_like: Some(&subj_like),
+                        existing_msg_subject_like: Some(&op_subj_like),
                     },
                     dry_run,
                 );
@@ -3665,7 +3781,12 @@ fn query_colab_jobs(conn: &Connection, active_only: bool, limit: i64) -> Result<
                 cu_spent_unverified: {
                     let st: String = r.get(14)?;
                     let tv: i64 = r.get(19)?;
-                    tv == 0 || st == "teardown_unverified"
+                    let in_flight = matches!(st.as_str(), "provisioning" | "running" | "tearing_down");
+                    st == "teardown_unverified" || (tv == 0 && !in_flight)
+                },
+                cu_spent_is_running_estimate: {
+                    let st: String = r.get(14)?;
+                    matches!(st.as_str(), "provisioning" | "running" | "tearing_down")
                 },
                 state: r.get(14)?,
                 stop_reason: r.get(15)?,
@@ -3784,7 +3905,10 @@ pub fn build_colab_overview(ws: &Workspace, conn: &Connection) -> Result<ColabOv
         .unwrap_or(0.0);
     let unknown_spend_jobs_24h: usize = conn
         .query_row(
-            "SELECT COUNT(*) FROM colab_jobs WHERE created_at >= ?1 AND cu_spent IS NULL",
+            "SELECT COUNT(*) FROM colab_jobs
+              WHERE created_at >= ?1
+                AND cu_spent IS NULL
+                AND state NOT IN ('provisioning', 'running', 'tearing_down')",
             params![cutoff_24h],
             |r| r.get::<_, i64>(0),
         )
@@ -3792,7 +3916,10 @@ pub fn build_colab_overview(ws: &Workspace, conn: &Connection) -> Result<ColabOv
         .max(0) as usize;
     let unknown_spend_jobs_30d: usize = conn
         .query_row(
-            "SELECT COUNT(*) FROM colab_jobs WHERE created_at >= ?1 AND cu_spent IS NULL",
+            "SELECT COUNT(*) FROM colab_jobs
+              WHERE created_at >= ?1
+                AND cu_spent IS NULL
+                AND state NOT IN ('provisioning', 'running', 'tearing_down')",
             params![cutoff_30d],
             |r| r.get::<_, i64>(0),
         )
@@ -3800,7 +3927,10 @@ pub fn build_colab_overview(ws: &Workspace, conn: &Connection) -> Result<ColabOv
         .max(0) as usize;
     let unverified_spend_jobs_24h: usize = conn
         .query_row(
-            "SELECT COUNT(*) FROM colab_jobs WHERE created_at >= ?1 AND (teardown_verified = 0 OR state = 'teardown_unverified')",
+            "SELECT COUNT(*) FROM colab_jobs
+              WHERE created_at >= ?1
+                AND (state = 'teardown_unverified'
+                     OR (teardown_verified = 0 AND state NOT IN ('provisioning', 'running', 'tearing_down')))",
             params![cutoff_24h],
             |r| r.get::<_, i64>(0),
         )
@@ -3808,7 +3938,30 @@ pub fn build_colab_overview(ws: &Workspace, conn: &Connection) -> Result<ColabOv
         .max(0) as usize;
     let unverified_spend_jobs_30d: usize = conn
         .query_row(
-            "SELECT COUNT(*) FROM colab_jobs WHERE created_at >= ?1 AND (teardown_verified = 0 OR state = 'teardown_unverified')",
+            "SELECT COUNT(*) FROM colab_jobs
+              WHERE created_at >= ?1
+                AND (state = 'teardown_unverified'
+                     OR (teardown_verified = 0 AND state NOT IN ('provisioning', 'running', 'tearing_down')))",
+            params![cutoff_30d],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+    let running_estimate_jobs_24h: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM colab_jobs
+              WHERE created_at >= ?1
+                AND state IN ('provisioning', 'running', 'tearing_down')",
+            params![cutoff_24h],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize;
+    let running_estimate_jobs_30d: usize = conn
+        .query_row(
+            "SELECT COUNT(*) FROM colab_jobs
+              WHERE created_at >= ?1
+                AND state IN ('provisioning', 'running', 'tearing_down')",
             params![cutoff_30d],
             |r| r.get::<_, i64>(0),
         )
@@ -3840,6 +3993,8 @@ pub fn build_colab_overview(ws: &Workspace, conn: &Connection) -> Result<ColabOv
         unknown_spend_jobs_30d,
         unverified_spend_jobs_24h,
         unverified_spend_jobs_30d,
+        running_estimate_jobs_24h,
+        running_estimate_jobs_30d,
         unmanaged_sessions_count,
         unverified_teardown_count,
     })

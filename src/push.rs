@@ -446,14 +446,21 @@ pub fn build_chat_push_payload(from_peer: &str, preview: &str) -> serde_json::Va
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    let is_colab_watchdog = clean.starts_with("[Colab Watchdog")
+        || clean.starts_with("[Automated alert from PeerSwarm Colab Watchdog");
     let body = if clean.chars().count() > 140 {
         let cut: String = clean.chars().take(139).collect();
         format!("{}…", cut.trim_end())
     } else {
         clean
     };
+    let title = if is_colab_watchdog {
+        "Colab Watchdog (automated)".to_string()
+    } else {
+        format!("{from_peer} replied")
+    };
     serde_json::json!({
-        "title": format!("{from_peer} replied"),
+        "title": title,
         "body": body,
         "url": format!("/#chat/{from_peer}"),
         "tag": format!("peerswarm-chat-{from_peer}"),
@@ -589,7 +596,55 @@ pub fn send_push_to_all(
     Ok(summary)
 }
 
+/// Captured Web Push payload used by test fake push senders (zero live HTTP pushes in tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedPush {
+    pub repo_root: std::path::PathBuf,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub tag: String,
+    pub ask_id: Option<i64>,
+}
+
+type PushHookFn = std::sync::Arc<dyn Fn(CapturedPush) -> Result<()> + Send + Sync>;
+
+fn test_push_hook_slot() -> &'static std::sync::Mutex<Option<PushHookFn>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<PushHookFn>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// RAII guard that installs a process-local fake Web Push sender for tests (zero live pushes)
+/// and automatically clears it on drop.
+pub struct TestPushHookGuard;
+
+impl Drop for TestPushHookGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = test_push_hook_slot().lock() {
+            *slot = None;
+        }
+    }
+}
+
+/// Install a fake Web Push sender callback for tests. While active, `notify_async` invokes the
+/// callback synchronously (logging errors to `swarm.log`) instead of spawning live network calls.
+pub fn install_test_push_hook<F>(f: F) -> TestPushHookGuard
+where
+    F: Fn(CapturedPush) -> Result<()> + Send + Sync + 'static,
+{
+    if let Ok(mut slot) = test_push_hook_slot().lock() {
+        *slot = Some(std::sync::Arc::new(f));
+    }
+    TestPushHookGuard
+}
+
 /// Fire-and-forget async Web Push delivery on a detached thread so CLI calls never stall.
+///
+/// Retry semantics (Review #241 I1): `notify_async` returns before HTTP delivery completes.
+/// The caller's saved DB message is NEVER rolled back or deleted if Web Push delivery fails;
+/// push failures are logged to `swarm.log` and recorded on `push_subscriptions.last_error`,
+/// and are NOT retried by duplicating the DB chat message on subsequent polls.
 pub fn notify_async(
     ws: &Workspace,
     title: String,
@@ -598,6 +653,29 @@ pub fn notify_async(
     tag: String,
     ask_id: Option<i64>,
 ) {
+    let hook = test_push_hook_slot()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(cb) = hook {
+        let cap = CapturedPush {
+            repo_root: ws.repo_root.clone(),
+            title: title.clone(),
+            body,
+            url,
+            tag,
+            ask_id,
+        };
+        if let Err(err) = cb(cap) {
+            append_swarm_log(
+                ws,
+                "WARN",
+                "push",
+                &format!("Web Push '{title}' failed (test hook): {err:#}"),
+            );
+        }
+        return;
+    }
     let ws_c = ws.clone();
     std::thread::spawn(move || {
         if let Ok(conn) = crate::db::open_workspace_db(&ws_c) {
