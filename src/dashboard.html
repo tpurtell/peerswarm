@@ -4772,6 +4772,7 @@ function uploadBlob(e, blob, type, retried) {
           uploadBlob(e, blob, type, true).then(resolve, reject); return;
         }
         if (c.ok) { reject(new Error('The server refused it, and this device’s sign-in changed again before it could be sent a second time. Attach it again.')); return; }
+        if (c.superseded && getOperatorToken()) { reject(new Error('The server refused it, and it was not sent again because this device’s sign-in kept changing. Attach it again.')); return; }
       }
       if ((xhr.status === 201 || xhr.status === 200) && data.id != null) resolve(data);
       else reject(new Error(attErrorText(xhr.status, data, e, xhr.getResponseHeader('Retry-After'))));
@@ -6763,7 +6764,7 @@ async function operatorPost(path, payload, opts = {}) {
     throw new Error('missing token');
   }
   let sentWith = null;   // the sign-in the last request went out with: the stored token, and the number of the session in force (0: none)
-  let unsent = false;    // the second send was due and was not made, because the sign-in changed again first
+  let unsent = '';       // why a second send that the gate's refusal allowed was not made: 'changed' (the sign-in changed again after the check passed) or 'kept' (the token was replaced during every check, so none of them was about the token stored now)
   const send = () => {
     const tok = getOperatorToken();
     sentWith = { tok, signIn: AUTH.session ? AUTH.signIn : 0 };
@@ -6782,7 +6783,8 @@ async function operatorPost(path, payload, opts = {}) {
     // out as anyone else. No answer, a time-out or any other answer never leads to a second send.
     if (!opts.once && res.status === 401 && getOperatorToken() && AUTH.legacy !== true && await refusedAtGate(res)) {
       const c = await sessionChecked(true);
-      if (c.ok) { if (c.same() && AUTH.session && AUTH.signIn === c.signIn) res = await send(); else unsent = true; }
+      if (c.ok) { if (c.same() && AUTH.session && AUTH.signIn === c.signIn) res = await send(); else unsent = 'changed'; }
+      else if (c.superseded && getOperatorToken()) unsent = 'kept';   // the checks ran out on replaced tokens: nobody has refused the token stored now
     }
   } catch (e) {
     if (!opts.quiet) toast('Not sent: no connection. Your text is kept.', { error: true, ms: 6000 });
@@ -6801,9 +6803,11 @@ async function operatorPost(path, payload, opts = {}) {
     const tokNow = getOperatorToken();
     const stale = res.status === 401 && data.code === 'auth_required' && !!sentWith && ((AUTH.session && AUTH.signIn !== sentWith.signIn) || (!!tokNow && tokNow !== sentWith.tok));
     if (res.status === 401 && unsent) {
-      // The first send was refused at the gate and the stored token then passed its check, but the sign-in changed
-      // again before the second send. It was not sent as someone else, and no token is removed for it.
-      if (!opts.quiet) toast('The server refused this, so nothing was saved, and this device’s sign-in changed again before it could be sent a second time. Try again.', { error: true, ms: 7000 });
+      // The first send was refused at the gate, and the second was not made: the stored token passed its check but
+      // the sign-in changed again before the send, or the token was replaced during every check. It was not sent
+      // as someone else, and no token is removed for it: nothing has refused the token stored now.
+      if (!opts.quiet) toast(unsent === 'kept' ? 'The server refused this, so nothing was saved, and it was not sent again because this device’s sign-in kept changing. Try again.'
+        : 'The server refused this, so nothing was saved, and this device’s sign-in changed again before it could be sent a second time. Try again.', { error: true, ms: 7000 });
     } else if (res.status === 401) {
       if (getOperatorToken() && !opts.once) tokenRejected(opts.ownPrompt);
       else if (stale) { if (!opts.quiet) toast('The server refused this, so nothing was saved: this device’s sign-in changed while it was on its way. Try again.', { error: true, ms: 7000 }); }
@@ -6811,7 +6815,7 @@ async function operatorPost(path, payload, opts = {}) {
     } else if (res.status === 403 && (data.code === 'foreign_origin' || data.code === 'session_header_required')) {
       noteForbidden(new Response(JSON.stringify(data), { status: 403 }), opts.ownPrompt);
     } else if (!opts.quiet) toast(data.error || `HTTP ${res.status}`, { error: true, ms: 6000 });
-    const err = new Error(data.error || `HTTP ${res.status}`); err.status = res.status; err.code = data.code; err.data = data; err.stale = stale; err.unsent = res.status === 401 && unsent;
+    const err = new Error(data.error || `HTTP ${res.status}`); err.status = res.status; err.code = data.code; err.data = data; err.stale = stale; err.unsent = res.status === 401 && !!unsent;
     throw err;
   }
   return data;
