@@ -984,12 +984,16 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             ws.repo_root.display().to_string()
         };
 
-        // Clean wrapper script:
+        // Clean wrapper script (Item #86):
         // - Propagates PEERSWARM_ROOT, PEERSWARM_STATE_DIR, PEERSWARM_CACHES, PEERSWARM_PEER
-        // - Preserves journald + local log file visibility via `tee` that ignores TERM/INT/HUP
-        //   (immune to KillMode=control-group SIGPIPE) and flushes deterministically on exit
+        // - Saves original systemd unit stdout on FD 3 for compact lifecycle lines ONLY
+        //   (`started`, `stopped before launch`, `finished`, `ERROR`) so verbose job output
+        //   NEVER duplicates into journald or triggers `user@1000.service` rate-limit drops
+        // - Routes 100% of job stdout/stderr directly to `{log_file}` (zero `tee` pipe buffer
+        //   loss or SIGPIPE risk on stop/crash; FD 3 closed in child)
         // - Quotes all diagnostic fields safely via printf
-        // - Traps TERM/INT/HUP so `peerswarm resource exec` / `_remote-exec` completes cleanup
+        // - Traps TERM/INT/HUP so `peerswarm resource exec` / `_remote-exec` / `_supervise`
+        //   completes cleanup
         let item_export = args
             .item_id
             .map(|iid| format!("export PEERSWARM_ITEM_ID={iid}"))
@@ -1021,10 +1025,18 @@ export PEERSWARM_JOB_UNIT={unit_q}
 {item_export}
 {build_jobs_export}
 {test_tmux_export}
-mkdir -p {log_dir}
-exec > >(trap '' TERM INT HUP; exec tee -a {log_file}) 2>&1
-TEE_PID=$!
-printf '[peerswarm-job #%s %s] started %s host=%s workdir=%s\n' {job_id} {unit_q} "$(date -Is)" {host_q} {wd_q}
+exec 3>&1
+if ! ( mkdir -p {log_dir} && : >>{log_file} ) 2>/dev/null; then
+    printf '[peerswarm-job #%s %s] ERROR: failed opening log file %s\n' {job_id} {unit_q} {log_file} >&3 2>/dev/null || true
+    ( printf '1\n' > {exit_file}.tmp && mv -f {exit_file}.tmp {exit_file} ) 2>/dev/null || true
+    {ps_exe} --root {root} job _finish {job_id} --exit-code 1 >/dev/null 2>&1 || true
+    exec 3>&-
+    exit 1
+fi
+exec >>{log_file} 2>&1
+_START_LINE="$(printf '[peerswarm-job #%s %s] started %s host=%s workdir=%s' {job_id} {unit_q} "$(date -Is)" {host_q} {wd_q})"
+printf '%s\n' "$_START_LINE"
+printf '%s\n' "$_START_LINE" >&3 2>/dev/null || true
 CHILD_PID=""
 SIGNALED=0
 on_signal() {{
@@ -1036,15 +1048,18 @@ on_signal() {{
 trap 'on_signal' TERM INT HUP
 if [ "$SIGNALED" -eq 1 ]; then
     STATUS=143
-    printf '[peerswarm-job #%s %s] stopped before launch %s exit=%s\n' {job_id} {unit_q} "$(date -Is)" "$STATUS"
-    exec 1>&- 2>&-
-    wait "$TEE_PID" 2>/dev/null || true
-    printf '%s\n' "$STATUS" > {exit_file}.tmp && mv {exit_file}.tmp {exit_file}
+    _STOP_LINE="$(printf '[peerswarm-job #%s %s] stopped before launch %s exit=%s' {job_id} {unit_q} "$(date -Is)" "$STATUS")"
+    printf '%s\n' "$_STOP_LINE"
+    printf '%s\n' "$_STOP_LINE" >&3 2>/dev/null || true
+    if ! ( printf '%s\n' "$STATUS" > {exit_file}.tmp && mv -f {exit_file}.tmp {exit_file} ); then
+        printf '[peerswarm-job #%s %s] ERROR: failed publishing exit file %s\n' {job_id} {unit_q} {exit_file} >&3 2>/dev/null || true
+    fi
     {ps_exe} --root {root} job _finish {job_id} --exit-code "$STATUS" >/dev/null 2>&1 || true
+    exec 3>&-
     exit "$STATUS"
 fi
 set +e
-{exec_line} &
+{exec_line} 3>&- &
 CHILD_PID=$!
 if [ "$SIGNALED" -eq 1 ]; then
     kill -TERM "$CHILD_PID" 2>/dev/null || true
@@ -1061,11 +1076,16 @@ while true; do
     break
 done
 set -e
-printf '[peerswarm-job #%s %s] finished %s exit=%s\n' {job_id} {unit_q} "$(date -Is)" "$STATUS"
-exec 1>&- 2>&-
-wait "$TEE_PID" 2>/dev/null || true
-printf '%s\n' "$STATUS" > {exit_file}.tmp && mv {exit_file}.tmp {exit_file}
+if ! ( printf '%s\n' "$STATUS" > {exit_file}.tmp && mv -f {exit_file}.tmp {exit_file} ); then
+    printf '[peerswarm-job #%s %s] ERROR: failed publishing exit file %s\n' {job_id} {unit_q} {exit_file} >&3 2>/dev/null || true
+    printf '[peerswarm-job #%s %s] ERROR: failed publishing exit file %s\n' {job_id} {unit_q} {exit_file} >&2 || true
+    STATUS=1
+fi
+_END_LINE="$(printf '[peerswarm-job #%s %s] finished %s exit=%s' {job_id} {unit_q} "$(date -Is)" "$STATUS")"
+printf '%s\n' "$_END_LINE"
+printf '%s\n' "$_END_LINE" >&3 2>/dev/null || true
 {ps_exe} --root {root} job _finish {job_id} --exit-code "$STATUS" >/dev/null 2>&1 || true
+exec 3>&-
 exit "$STATUS"
 "#,
             root = shell_quote(&ws.repo_root.display().to_string()),
@@ -1539,10 +1559,25 @@ fn build_remote_unit_command(
     let remote_log = format!("{rdir}/{unit_base}.log");
     let remote_exit = format!("{rdir}/{unit_base}.exit");
     let wait_flags = if wait_pipe { "--wait --pipe " } else { "" };
-    let body = format!(
-        "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; _PS=(\"${{PIPESTATUS[@]}}\"); ST=\"${{_PS[0]:-1}}\"; TEE_ST=\"${{_PS[1]:-1}}\"; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
-        cmd = cmd_str,
-    );
+    // Item #86:
+    // - When `wait_pipe` is true (`remote_supervised`), `systemd-run --wait --pipe` binds unit
+    //   stdout/stderr directly to the SSH pipe (bypassing remote journald), and the coordinator's
+    //   local runner script routes that SSH stream ONLY to the local job log file (not journald).
+    //   `tee -a "$PEERSWARM_REMOTE_LOG"` keeps both the remote copy and the live coordinator log.
+    // - When `wait_pipe` is false (`remote_direct`), `systemd-run` defaults unit stdout/stderr to
+    //   remote journald, so we save FD 3 for compact lifecycle lines ONLY and redirect all job
+    //   stdout/stderr directly to `"$PEERSWARM_REMOTE_LOG"` (closing FD 3 in the payload).
+    let body = if wait_pipe {
+        format!(
+            "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; _PS=(\"${{PIPESTATUS[@]}}\"); ST=\"${{_PS[0]:-1}}\"; TEE_ST=\"${{_PS[1]:-1}}\"; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
+            cmd = cmd_str,
+        )
+    } else {
+        format!(
+            "exec 3>&1; set +e; if ! ( : >>\"$PEERSWARM_REMOTE_LOG\" ) 2>/dev/null; then ST=1; printf '[peerswarm-remote #%s] ERROR: failed opening remote log %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_LOG\" >&3 2>/dev/null || true; ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ) 2>/dev/null || true; exec 3>&-; exit \"$ST\"; fi; exec >>\"$PEERSWARM_REMOTE_LOG\" 2>&1; printf '[peerswarm-remote #%s] started %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" >&3 2>/dev/null || true; ( {cmd} ) 3>&-; ST=$?; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then printf '[peerswarm-remote #%s] ERROR: failed publishing remote exit file %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_EXIT\" >&3 2>/dev/null || true; echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2 || true; exec 3>&-; exit 1; fi; printf '[peerswarm-remote #%s] finished %s exit=%s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" \"$ST\" >&3 2>/dev/null || true; exec 3>&-; exit \"$ST\"",
+            cmd = cmd_str,
+        )
+    };
     let mut extra_setenv = format!(
         " --setenv=PEERSWARM_HOST_ROLE=worker {} {}",
         shell_quote(&format!("--setenv=PEERSWARM_JOB_ID={job_id}")),
@@ -2093,6 +2128,10 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     }
 
     install_remote_signal_handlers();
+    // Record our parent (`peerswarm resource exec`) PID so if the local supervisor is SIGKILLed
+    // in non-systemd (`setsid`) environments, this child does not linger orphaned and race with
+    // `reconcile_fenced_remote_job` (matching systemd `KillMode=control-group` crash semantics).
+    let initial_ppid = unsafe { libc::getppid() };
 
     let conn = db::open_workspace_db(ws)?;
     let (pre_ticket_seq, existing_remote_units_dir) =
@@ -2260,6 +2299,15 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     // keep `'dispatching'` durable until remote exit/reconciliation resolves the flock claim.
 
     loop {
+        if unsafe { libc::getppid() } != initial_ppid {
+            // Parent `peerswarm resource exec` died abruptly (SIGKILL/OOM); mirror systemd
+            // `KillMode=control-group` by terminating our local ssh client and exiting without
+            // unfencing so `reconcile_fenced_remote_job` owns crash recovery deterministically.
+            signal_process_group(ssh_pgid, libc::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(137);
+        }
         let sig = REMOTE_RECEIVED_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
             return handle_remote_signal_stop(
@@ -2513,12 +2561,14 @@ fn resolve_remote_after_ssh_exit(
                 )
                 .map(|v| v != 0)
                 .unwrap_or(false);
-            let status = if cancel_req {
-                "stopped"
+            let (status, final_code) = if cancel_req {
+                ("stopped", final_code)
+            } else if final_code != 0 && check_max_run_elapsed(conn, ticket_seq) {
+                ("failed", resource::EXIT_MAX_RUN_OVERRAN)
             } else if final_code == 0 {
-                "succeeded"
+                ("succeeded", 0)
             } else {
-                "failed"
+                ("failed", final_code)
             };
             finalize_fenced_remote_job_atomic(
                 ws,

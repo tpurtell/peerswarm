@@ -20059,3 +20059,398 @@ exit 0
     }
     drop(lock_file);
 }
+
+#[test]
+fn test_item86_job_output_routed_only_to_log_file_not_journald_across_modes() {
+    use peerswarm::jobs;
+
+    let (_tmp, root) = setup_temp_repo();
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"[project]
+name = "item86-demo"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[github]
+enabled = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+yolo = true
+
+[resources]
+order = ["maxq", "build"]
+
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+
+[resources.definitions.build]
+capacity = 2
+"#,
+    )
+    .unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+
+    // Mock `systemctl`, `systemd-run`, and `ssh` that faithfully emulate systemd's default
+    // `StandardOutput=journal` / `StandardError=journal` (capturing unit stdout+stderr into a
+    // journald log file) vs `--wait --pipe` (streaming stdout+stderr to the caller pipe).
+    let mock_dir = root.join("mock-item86");
+    let mock_bin = mock_dir.join("bin");
+    let remote_units_dir = mock_dir.join("remote-units");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    std::fs::create_dir_all(&remote_units_dir).unwrap();
+
+    let mock_systemctl = format!(
+        r#"#!/usr/bin/env bash
+set -uo pipefail
+if [ "${{1:-}}" = "--user" ] && [ "${{2:-}}" = "is-system-running" ]; then
+    echo "running"
+    exit 0
+fi
+if [ "${{1:-}}" = "--user" ] && [ "${{2:-}}" = "show" ]; then
+    if [[ "$*" == *"MainPID"* ]]; then
+        echo "0"
+    else
+        printf 'LoadState=not-found\nActiveState=inactive\nSubState=dead\n'
+    fi
+    exit 0
+fi
+exit 0
+"#
+    );
+    std::fs::write(mock_bin.join("systemctl"), mock_systemctl).unwrap();
+
+    let mock_srun = format!(
+        r#"#!/usr/bin/env bash
+set -uo pipefail
+MOCK_DIR={mock_dir}
+WAIT_PIPE=0
+UNIT=""
+WORKDIR=""
+ENV_ARGS=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --user|--collect|--expand-environment=no) shift ;;
+        --wait|--pipe) WAIT_PIPE=1; shift ;;
+        --unit) UNIT="$2"; shift 2 ;;
+        --unit=*) UNIT="${{1#--unit=}}"; shift ;;
+        --working-directory) WORKDIR="$2"; shift 2 ;;
+        --working-directory=*) WORKDIR="${{1#--working-directory=}}"; shift ;;
+        --description) shift 2 ;;
+        --description=*) shift ;;
+        --property) shift 2 ;;
+        --property=*) shift ;;
+        --setenv=*) ENV_ARGS+=("${{1#--setenv=}}"); shift ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+[ -n "$WORKDIR" ] && cd "$WORKDIR"
+if [ "$WAIT_PIPE" -eq 1 ]; then
+    # `--wait --pipe`: passes stdout/stderr directly to caller pipe (bypasses journald)
+    exec env "${{ENV_ARGS[@]}}" "$@" 9>&-
+else
+    # Default systemd-run unit: stdout+stderr go to journald!
+    JOURNAL_FILE="${{PEERSWARM_MOCK_JOURNAL_FILE:-$MOCK_DIR/journald-${{UNIT:-default}}.log}}"
+    if [ "${{PEERSWARM_MOCK_SYNC_UNIT:-0}}" = "1" ]; then
+        env "${{ENV_ARGS[@]}}" "$@" 9>&- >>"$JOURNAL_FILE" 2>&1
+        exit $?
+    else
+        ( env "${{ENV_ARGS[@]}}" "$@" 9>&- ) >>"$JOURNAL_FILE" 2>&1 </dev/null &
+        exit 0
+    fi
+fi
+"#,
+        mock_dir = serde_json::to_string(mock_dir.to_str().unwrap()).unwrap(),
+    );
+    std::fs::write(mock_bin.join("systemd-run"), mock_srun).unwrap();
+
+    let mock_ssh = format!(
+        r#"#!/usr/bin/env bash
+set -uo pipefail
+MOCK_DIR={mock_dir}
+REMOTE_UNITS={remote_units}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -n|-T|-t|-q|-v|-f|-N) shift ;;
+        -o|-p|-i|-l|-F|-W|-J) shift 2 ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+HOST="${{1:-}}"
+shift || true
+REMOTE_CMD="$*"
+if [[ "$REMOTE_CMD" == *"PEERSWARM_LAYOUT_PROBE"* ]]; then
+    printf 'REMOTE_UNITS_DIR=%s\n' "$REMOTE_UNITS"
+    exit 0
+fi
+if [[ "$REMOTE_CMD" == *"systemctl --user show "* ]]; then
+    printf 'LoadState=not-found\nActiveState=inactive\nSubState=dead\n'
+    exit 0
+fi
+if [[ "$REMOTE_CMD" == *"FENCED_QUIESCENT"* ]]; then
+    echo "FENCED_QUIESCENT"
+    exit 0
+fi
+# Execute the exact generated remote command using our mock `systemd-run` on PATH!
+PEERSWARM_MOCK_JOURNAL_FILE="$MOCK_DIR/remote-journald.log" \
+PEERSWARM_MOCK_SYNC_UNIT=1 \
+    bash -c "$REMOTE_CMD"
+"#,
+        mock_dir = serde_json::to_string(mock_dir.to_str().unwrap()).unwrap(),
+        remote_units = serde_json::to_string(remote_units_dir.to_str().unwrap()).unwrap(),
+    );
+    std::fs::write(mock_bin.join("ssh"), mock_ssh).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in ["systemctl", "systemd-run", "ssh"] {
+            std::fs::set_permissions(mock_bin.join(f), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let mock_path = format!("{}:{sys_path}", mock_bin.display());
+
+    let wait_terminal = |conn: &rusqlite::Connection, jid: i64| -> peerswarm::models::JobRecord {
+        let dl = Instant::now() + Duration::from_secs(20);
+        loop {
+            let rec = jobs::get_job(conn, jid).unwrap();
+            if matches!(rec.status.as_str(), "succeeded" | "failed" | "stopped") {
+                return rec;
+            }
+            assert!(
+                Instant::now() < dl,
+                "timed out waiting for job #{jid} (status={})",
+                rec.status
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    // 1. LOCAL JOB emitting 12,000 lines (10,000 stdout + 2,000 stderr):
+    //    Log file MUST contain all 12,000 lines (zero lost/duplicated), while journald receives
+    //    ONLY compact start/finished lifecycle lines (<= 4 lines, ZERO payload lines)!
+    let local_journal = mock_dir.join("local-flood-journald.log");
+    let out_local = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_MOCK_JOURNAL_FILE", &local_journal)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "flood-local",
+            "--peer",
+            "agy",
+            "--",
+            "bash",
+            "-c",
+            "seq -f 'OUT-%05g' 1 10000; seq -f 'ERR-%05g' 1 2000 >&2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_local.status.success(),
+        "local flood job run failed: stderr={}",
+        String::from_utf8_lossy(&out_local.stderr)
+    );
+    let rec_local: peerswarm::models::JobRecord = serde_json::from_slice(&out_local.stdout).unwrap();
+    let done_local = wait_terminal(&conn, rec_local.id);
+    assert_eq!(done_local.status, "succeeded");
+    assert_eq!(done_local.exit_code, Some(0));
+
+    let local_log_path = jobs::resolve_local_log_path(&ws, &done_local).unwrap();
+    let local_log_txt = std::fs::read_to_string(&local_log_path).unwrap();
+    let out_count = local_log_txt.lines().filter(|l| l.starts_with("OUT-")).count();
+    let err_count = local_log_txt.lines().filter(|l| l.starts_with("ERR-")).count();
+    assert_eq!(out_count, 10_000, "local log must retain all 10,000 stdout lines");
+    assert_eq!(err_count, 2_000, "local log must retain all 2,000 stderr lines");
+    assert!(local_log_txt.contains("OUT-00001") && local_log_txt.contains("OUT-10000"));
+    assert!(local_log_txt.contains("ERR-00001") && local_log_txt.contains("ERR-02000"));
+
+    let local_j_txt = std::fs::read_to_string(&local_journal).unwrap();
+    let local_j_lines: Vec<&str> = local_j_txt.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        local_j_lines.len() <= 4,
+        "local journald must contain ONLY compact lifecycle lines (got {} lines):\n{local_j_txt}",
+        local_j_lines.len()
+    );
+    assert!(local_j_txt.contains("started "), "journald missing started line: {local_j_txt}");
+    assert!(local_j_txt.contains("finished ") && local_j_txt.contains("exit=0"), "journald missing finished line: {local_j_txt}");
+    assert!(!local_j_txt.contains("OUT-") && !local_j_txt.contains("ERR-"), "journald leaked verbose payload!");
+
+    // `peerswarm job logs` still serves the live log tail cleanly!
+    let logs_tail = jobs::read_job_logs(&ws, &conn, &done_local.id.to_string(), 5).unwrap();
+    assert!(logs_tail.contains("ERR-02000"), "read_job_logs missing tail: {logs_tail}");
+
+    // 2. LOCAL CRASH / NON-ZERO EXIT (exit 42): crash stderr stays in log file, exit code 42
+    //    preserved, journald gets only compact lifecycle lines (`exit=42`).
+    let crash_journal = mock_dir.join("local-crash-journald.log");
+    let out_crash = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_MOCK_JOURNAL_FILE", &crash_journal)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "crash-local",
+            "--peer",
+            "agy",
+            "--",
+            "bash",
+            "-c",
+            "echo CRASH_STDERR_DETAIL >&2; exit 42",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_crash.status.success());
+    let rec_crash: peerswarm::models::JobRecord = serde_json::from_slice(&out_crash.stdout).unwrap();
+    let done_crash = wait_terminal(&conn, rec_crash.id);
+    assert_eq!(done_crash.status, "failed");
+    assert_eq!(done_crash.exit_code, Some(42));
+    let crash_log = std::fs::read_to_string(jobs::resolve_local_log_path(&ws, &done_crash).unwrap()).unwrap();
+    assert!(crash_log.contains("CRASH_STDERR_DETAIL"), "crash stderr missing from log file");
+    let crash_j = std::fs::read_to_string(&crash_journal).unwrap();
+    assert!(crash_j.contains("exit=42"), "journald missing exit=42: {crash_j}");
+    assert!(!crash_j.contains("CRASH_STDERR_DETAIL"), "journald leaked stderr payload: {crash_j}");
+
+    // 3. REMOTE DIRECT JOB (`--host maxq`, no `--locks`) emitting 12,000 lines:
+    //    Remote log file has ALL 12,000 lines; remote journald has ONLY compact start/finished lines!
+    let remote_journal = mock_dir.join("remote-journald.log");
+    let _ = std::fs::remove_file(&remote_journal);
+    let out_rd = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "flood-remote-direct",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "bash",
+            "-c",
+            "seq -f 'RDIR-%05g' 1 12000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_rd.status.success(),
+        "remote_direct flood job failed: stderr={}",
+        String::from_utf8_lossy(&out_rd.stderr)
+    );
+    let rec_rd: peerswarm::models::JobRecord = serde_json::from_slice(&out_rd.stdout).unwrap();
+    let rd_log_path = rec_rd.log_path.split_once(':').unwrap().1;
+    let rd_log_txt = std::fs::read_to_string(rd_log_path).unwrap();
+    let rd_count = rd_log_txt.lines().filter(|l| l.starts_with("RDIR-")).count();
+    assert_eq!(rd_count, 12_000, "remote_direct log must retain all 12,000 lines");
+    let rd_j_txt = std::fs::read_to_string(&remote_journal).unwrap();
+    let rd_j_lines: Vec<&str> = rd_j_txt.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        rd_j_lines.len() <= 4,
+        "remote_direct journald must contain ONLY compact lifecycle lines (got {}):\n{rd_j_txt}",
+        rd_j_lines.len()
+    );
+    assert!(rd_j_txt.contains("started ") && rd_j_txt.contains("finished ") && rd_j_txt.contains("exit=0"));
+    assert!(!rd_j_txt.contains("RDIR-"), "remote_direct journald leaked verbose payload!");
+
+    // 4. REMOTE SUPERVISED JOB (`--host maxq --locks maxq`) emitting 12,000 lines:
+    //    Both coordinator log AND remote log contain all 12,000 lines; coordinator journald AND
+    //    remote journald receive ZERO payload lines; lease is cleanly released!
+    let rsup_journal = mock_dir.join("rsup-coord-journald.log");
+    let _ = std::fs::remove_file(&remote_journal);
+    let out_rsup = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env("PEERSWARM_MOCK_JOURNAL_FILE", &rsup_journal)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "flood-remote-sup",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--locks",
+            "maxq",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "bash",
+            "-c",
+            "seq -f 'RSUP-%05g' 1 12000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_rsup.status.success(),
+        "remote_supervised flood job failed: stderr={}",
+        String::from_utf8_lossy(&out_rsup.stderr)
+    );
+    let rec_rsup: peerswarm::models::JobRecord = serde_json::from_slice(&out_rsup.stdout).unwrap();
+    let done_rsup = wait_terminal(&conn, rec_rsup.id);
+    assert_eq!(done_rsup.status, "succeeded");
+
+    let rsup_local_log = std::fs::read_to_string(jobs::resolve_local_log_path(&ws, &done_rsup).unwrap()).unwrap();
+    assert_eq!(
+        rsup_local_log.lines().filter(|l| l.starts_with("RSUP-")).count(),
+        12_000,
+        "remote_supervised coordinator log must retain all 12,000 lines"
+    );
+    let rsup_remote_log_path = remote_units_dir.join(format!(
+        "{}.log",
+        done_rsup.unit_name.trim_end_matches(".service")
+    ));
+    let rsup_remote_log = std::fs::read_to_string(&rsup_remote_log_path).unwrap();
+    assert_eq!(
+        rsup_remote_log.lines().filter(|l| l.starts_with("RSUP-")).count(),
+        12_000,
+        "remote_supervised remote log must retain all 12,000 lines"
+    );
+    let rsup_j_txt = std::fs::read_to_string(&rsup_journal).unwrap();
+    let rsup_j_lines: Vec<&str> = rsup_j_txt.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        rsup_j_lines.len() <= 4,
+        "remote_supervised coordinator journald must contain ONLY compact lifecycle lines (got {}):\n{rsup_j_txt}",
+        rsup_j_lines.len()
+    );
+    assert!(!rsup_j_txt.contains("RSUP-"), "remote_supervised coordinator journald leaked verbose payload!");
+    assert!(
+        !remote_journal.exists(),
+        "remote_supervised (--wait --pipe) must NOT write to remote journald"
+    );
+    let dl_rel = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "maxq").held_slots != 0 {
+        assert!(Instant::now() < dl_rel, "maxq lease not released after remote_supervised flood");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
