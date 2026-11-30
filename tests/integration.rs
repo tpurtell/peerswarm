@@ -2049,6 +2049,10 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     // Real depletion + healthy standby still cannot kill an active subagent.
     usage::set_account_quota(&conn, "claude", "vimoin", Some(0.0), None, Some(future_reset.clone())).unwrap();
     usage::set_account_quota(&conn, "claude", "tpurtell", Some(80.0), None, Some(future_reset.clone())).unwrap();
+    for _ in 0..3 {
+        assert_eq!(accounts::reconcile_legacy_quota_flags(&conn).unwrap(), 0);
+        assert!(accounts::list_accounts(&conn, Some("claude")).unwrap().into_iter().find(|a| a.is_active).unwrap().exhausted);
+    }
     let mut guard = tmux::ScopedTestTmuxSocket::new().unwrap();
     guard.preflight_start_scratch_server("quota-sentinel").unwrap();
     let (session, window) = ws.tmux_session_for("claude");
@@ -2060,7 +2064,10 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     thread::sleep(Duration::from_millis(300));
     conn.execute("INSERT INTO subagents(id,peer_id,status,started_at,last_seen_at) VALUES('quota-fixture','claude','running',?1,?1)", [&flag_time]).unwrap();
     assert!(accounts::evaluate_auto_failover(&ws, &conn).unwrap().is_empty());
+    assert!(accounts::evaluate_auto_failover(&ws, &conn).unwrap().is_empty());
     assert_eq!(accounts::active_account_id(&conn, "claude").unwrap(), "vimoin");
+    let alerts: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
+    assert_eq!(alerts, 1);
 }
 
 #[test]

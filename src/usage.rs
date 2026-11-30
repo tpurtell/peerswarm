@@ -375,9 +375,11 @@ pub fn parse_status_bar_usage(cli: &str, raw: &str, _now: DateTime<Utc>) -> Opti
     }
     // Only a recognizable final Codex provider footer is passive evidence.
     // Do not parse arbitrary discussion or old /usage screenshots in prose.
-    let tail = *lines.last()?;
+    let last = &lines[lines.len().saturating_sub(4)..];
+    let start = last.iter().rposition(|line| line.to_ascii_lowercase().starts_with("gpt-"))?;
+    let tail = last[start..].join(" ");
     static FOOTER_RE: OnceLock<Regex> = OnceLock::new();
-    if !FOOTER_RE.get_or_init(|| Regex::new(r"(?i)^gpt-[^\n]*?·[^\n]*?\bcontext[ \t]+\d+(?:\.\d+)?%[ \t]+left\b[ \t]*·").unwrap()).is_match(tail) {
+    if !FOOTER_RE.get_or_init(|| Regex::new(r"(?i)^gpt-[^\n]*?·[^\n]*?\bcontext[ \t]+\d+(?:\.\d+)?%[ \t]+left\b[ \t]*·").unwrap()).is_match(&tail) {
         return None;
     }
     let mut out = ParsedUsage {
@@ -829,8 +831,7 @@ pub(crate) fn probe_peer_usage_locked(
     let screen_idle = tmux::classify_screen(&peer_cfg.cli, &initial_screen).0 == "idle";
     let safe_to_probe = matches!(health.status.as_str(), "idle" | "quota_exhausted")
         || (health.status == "waiting" && screen_idle);
-    if !force && (!safe_to_probe || !tmux::screen_has_empty_prompt(&peer_cfg.cli, &initial_screen)
-        || tmux::peer_has_background_work(conn, peer_id, &initial_screen)?) {
+    if !force && (!safe_to_probe || !tmux::peer_input_idle_proven(conn, peer_id, &peer_cfg.cli, &initial_screen)?) {
         return Ok(None);
     }
     if peer_cfg.cli == "codex" && force && !tmux::ensure_codex_main_view(&health.tmux_target) {
@@ -4447,6 +4448,25 @@ mod tests {
         }
         assert!(!tmux::screen_has_empty_prompt("codex", "› draft typed by a human\nContext 90% left\n"));
         assert!(tmux::screen_has_empty_prompt("claude", "❯ \n"));
+    }
+
+    #[test]
+    fn peer_idle_footer_requires_positive_work_free_evidence() {
+        let claude = "❯ \n────────────────\ntj@raptor:/home/tj/Developer/cuteafd\n⏵⏵ bypass permissions on · ⧉ 8";
+        assert!(tmux::idle_footer_proven("claude", claude));
+        for suffix in [" · 1 shell", " · 2 local agents", " · 1 monitor", " · 2 background tasks · 1 shell",
+            " · 1 unknown worker", " · …", " · esc to interrupt", " ·"] {
+            assert!(!tmux::idle_footer_proven("claude", &format!("{claude}{suffix}")), "{suffix}");
+        }
+        assert!(!tmux::idle_footer_proven("claude", "❯ \n"));
+        assert!(!tmux::idle_footer_proven("claude", ""));
+        assert!(!tmux::idle_footer_proven("claude", "❯ \n⏵⏵ bypass permi…"));
+        assert!(!tmux::idle_footer_proven("claude", &claude.replace("❯ ", "❯ unsent draft")));
+        assert!(tmux::idle_footer_proven("agy", ">\n? for shortcuts    Gemini 4 Neon · high"));
+        assert!(!tmux::idle_footer_proven("agy", ">\n? for shortcuts    Gemini 4 Neon · high · 1 subagent(s)"));
+        let codex = "› Ask Codex to do anything\nGPT-6.2-Sol high · ~/Developer/cuteafd ·\nContext 54% left · weekly 69% left · 6.31M used · 1.14M out · Main [default]\n← for agents · ? for shortcuts  ⚠ 1 warning · f2 to view";
+        assert!(tmux::idle_footer_proven("codex", codex));
+        assert!(!tmux::idle_footer_proven("codex", &format!("{codex} · 1 monitor")));
     }
 
     #[test]

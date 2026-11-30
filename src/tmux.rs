@@ -1738,6 +1738,15 @@ pub fn relaunch_peer_with_active_account(
     conn: &Connection,
     peer_id: &str,
 ) -> Result<bool> {
+    relaunch_peer_with_active_account_guarded(ws, conn, peer_id, None)
+}
+
+pub(crate) fn relaunch_peer_with_active_account_guarded(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    expected_screen: Option<&str>,
+) -> Result<bool> {
     if !tmux_available() {
         return Ok(false);
     }
@@ -1763,6 +1772,13 @@ pub fn relaunch_peer_with_active_account(
         &plan.worktree,
         &plan.argv,
     );
+
+    if let Some(expected) = expected_screen {
+        let Ok(current) = capture_pane(&target, 0) else { return Ok(false); };
+        if current != expected || !peer_input_idle_proven(conn, peer_id, &peer.cli, &current).unwrap_or(false) {
+            return Ok(false);
+        }
+    }
 
     let out = tmux_cmd(&[
         "respawn-pane",
@@ -2893,7 +2909,7 @@ pub(crate) fn peer_has_background_work(conn: &Connection, peer_id: &str, screen:
         params![peer_id], |r| r.get(0),
     )?;
     static BACKGROUND_RE: OnceLock<Regex> = OnceLock::new();
-    let marker = BACKGROUND_RE.get_or_init(|| Regex::new(r"(?i)\b[1-9]\d*[ \t]+(?:background[ \t]+tasks?|subagents?(?:\(s\))?)\b").unwrap());
+    let marker = BACKGROUND_RE.get_or_init(|| Regex::new(r"(?i)\b[1-9]\d*[ \t]+(?:background[ \t]+tasks?|subagents?(?:\(s\))?|(?:local[ \t]+)?agents?|shells?|monitors?)\b").unwrap());
     Ok(active > 0 || screen.lines().rev().take(12).any(|l| marker.is_match(l)))
 }
 
@@ -2902,6 +2918,72 @@ pub(crate) fn screen_has_empty_prompt(cli: &str, screen: &str) -> bool {
         .find(|l| l.trim_start().starts_with(['❯', '›', '>']))
         .is_some_and(|line| matches!(line.trim(), "❯" | "›" | ">")
             || (cli == "codex" && line.trim() == "› Ask Codex to do anything"))
+}
+
+/// A blank prompt is not proof that a peer has no active background work.
+/// Accept only recognized complete idle footers; unknown/cut-off UI fails
+/// closed rather than guessing whether an automatic action is safe.
+pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
+    if !screen_has_empty_prompt(cli, screen) { return false; }
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let Some(prompt) = lines.iter().rposition(|l| l.trim_start().starts_with(['❯', '›', '>'])) else { return false; };
+    let footer: Vec<&str> = lines[prompt + 1..].iter().map(|l| l.trim())
+        .filter(|l| !l.chars().all(|c| matches!(c, '─' | '━' | '┄' | '╌' | ' '))).collect();
+    if footer.is_empty() || footer.iter().any(|l| l.ends_with('…') || l.ends_with('·')) && cli != "codex" {
+        return false;
+    }
+    let footer = if cli == "codex" {
+        footer.into_iter().fold(String::new(), |mut out, line| {
+            if !out.is_empty() { out.push_str(if out.ends_with('·') { " " } else { " · " }); }
+            out.push_str(line);
+            out
+        })
+    } else { footer.join(" ") };
+    let pieces: Vec<&str> = footer.split('·').map(str::trim).collect();
+    match cli {
+        "claude" => {
+            // Optional cwd line precedes the permissions footer. Do not
+            // accept arbitrary suffixes/counters, including interrupt cues.
+            let mode = pieces[0].split_whitespace().collect::<Vec<_>>();
+            let first = mode.iter().position(|s| s.starts_with('⏵') || *s == "bypass" || *s == "accept" || *s == "plan" || *s == "?");
+            let Some(first) = first else { return false; };
+            if first > 1 || (first == 1 && !(mode[0].contains("@") && mode[0].contains(":/"))) { return false; }
+            let mode = mode[first..].join(" ");
+            let mode = mode.trim_start_matches('⏵').trim();
+            let known = ["bypass permissions on", "accept edits on", "plan mode on", "? for shortcuts"]
+                .iter().any(|m| mode == *m || mode == format!("{m} (shift+tab to cycle)"));
+            known && pieces[1..].iter().all(|piece| {
+                *piece == "shift+tab to cycle" || *piece == "? for shortcuts"
+                    || piece.strip_prefix('⧉').is_some_and(|n| n.trim().parse::<u32>().is_ok())
+            })
+        }
+        "agy" => {
+            static MODEL: OnceLock<Regex> = OnceLock::new();
+            MODEL.get_or_init(|| Regex::new(r"^\? for shortcuts\s+Gemini\s+\d+(?:\.\d+)?\s+(?:Neon|Carbon|Hydrogen)$").unwrap()).is_match(pieces[0])
+                && pieces[1..].iter().all(|piece| matches!(*piece, "low" | "medium" | "high" | "xhigh" | "0 subagent(s)"))
+        }
+        "codex" => {
+            static MODEL: OnceLock<Regex> = OnceLock::new();
+            if !MODEL.get_or_init(|| Regex::new(r"(?i)^gpt-[a-z0-9.-]+(?:\s+(?:low|medium|high|xhigh|max|ultra))?$").unwrap()).is_match(pieces[0]) || footer.contains('…') || footer.ends_with('·') {
+                return false;
+            }
+            let mut context = false;
+            static USAGE_PIECE: OnceLock<Regex> = OnceLock::new();
+            let usage = USAGE_PIECE.get_or_init(|| Regex::new(r"(?i)^(?:(?:context|weekly|5h|session)\s+\d+(?:\.\d+)?%\s+left|\d+(?:\.\d+)?[kmbt]?\s+(?:used|out)|⚠\s*\d+\s+warnings?(?:\s+.*)?|main\s+\[[^\]]+\])$").unwrap());
+            let safe = pieces[1..].iter().all(|piece| {
+                if piece.starts_with("Context ") { context = true; }
+                usage.is_match(piece) || piece.starts_with("~/") || piece.starts_with('/')
+                    || matches!(*piece, "← for agents" | "? for shortcuts" | "f2 to view")
+                    || piece.starts_with("? for shortcuts ") && piece.contains("⚠")
+            });
+            safe && context
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn peer_input_idle_proven(conn: &Connection, peer_id: &str, cli: &str, screen: &str) -> Result<bool> {
+    Ok(idle_footer_proven(cli, screen) && !peer_has_background_work(conn, peer_id, screen)?)
 }
 
 pub fn maybe_nudge_peer(

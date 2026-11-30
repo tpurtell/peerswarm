@@ -240,7 +240,7 @@ fn switch_account_impl(
     // Re-evaluate immediately before committing to an automatic relaunch.
     // A real quota diagnostic may block a peer while subagents are still
     // running; only a trusted depleted reading AND safe idle pane permit it.
-    if automatic {
+    let expected_screen = if automatic {
         let accounts = list_accounts(conn, Some(peer_id))?;
         let now = Utc::now();
         let Some(active) = accounts.iter().find(|a| a.is_active) else { return Ok(None); };
@@ -250,26 +250,27 @@ fn switch_account_impl(
                 ws.config.budget.failover_cooldown_secs, now).is_none_or(|a| a.account_id != chosen_id) {
             return Ok(None);
         }
-        let health = tmux::probe_peer_health(ws, conn, peer_id)?;
+        let Ok(health) = tmux::probe_peer_health(ws, conn, peer_id) else { return Ok(None); };
         if !health.pane_alive || health.waiter_alive || !matches!(health.status.as_str(), "idle" | "quota_exhausted") {
             return Ok(None);
         }
-        let screen = tmux::capture_pane(&health.tmux_target, 0)?;
+        let Ok(screen) = tmux::capture_pane(&health.tmux_target, 0) else { return Ok(None); };
         let screen_status = tmux::classify_screen(&peer_cfg.cli, &screen).0;
         if !matches!(screen_status, "idle" | "quota_exhausted")
-            || !tmux::screen_has_empty_prompt(&peer_cfg.cli, &screen)
-            || tmux::peer_has_background_work(conn, peer_id, &screen)? {
+            || !tmux::peer_input_idle_proven(conn, peer_id, &peer_cfg.cli, &screen).unwrap_or(false) {
             return Ok(None);
         }
-    }
+        Some(screen)
+    } else { None };
     let now = now_iso();
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "UPDATE accounts SET is_active = CASE WHEN account_id = ?2 THEN 1 ELSE 0 END,
                              last_switched_at = CASE WHEN account_id IN (?2, ?3) THEN ?4 ELSE last_switched_at END
          WHERE peer_id = ?1",
         params![peer_id, chosen_id, from_account, now],
     )?;
-    conn.execute(
+    tx.execute(
         "UPDATE peers SET active_account_id = ?1,
                           breaker_state = CASE WHEN breaker_reason LIKE '%quota%' OR breaker_reason LIKE '%limit%' THEN 'closed' ELSE breaker_state END,
                           breaker_reason = CASE WHEN breaker_reason LIKE '%quota%' OR breaker_reason LIKE '%limit%' THEN NULL ELSE breaker_reason END
@@ -277,7 +278,9 @@ fn switch_account_impl(
         params![chosen_id, peer_id],
     )?;
 
-    let relaunched = tmux::relaunch_peer_with_active_account(ws, conn, peer_id)?;
+    let relaunched = tmux::relaunch_peer_with_active_account_guarded(ws, &tx, peer_id, expected_screen.as_deref())?;
+    if automatic && !relaunched { return Ok(None); } // rollback the tentative account switch
+    tx.commit()?;
     drop(input_guard);
     let mut probed = false;
     if relaunched && probe_after {
@@ -434,8 +437,11 @@ fn confirmed_depleted(acc: &AccountRecord, threshold: f64, now: DateTime<Utc>) -
         && effective_remaining(acc, now).is_some_and(|remaining| remaining <= threshold)
 }
 
-/// Repair only legacy screen-derived flags contradicted by the last saved
-/// trusted usage snapshot. Restore the reading's actual timestamp, not now.
+/// One-time repair of legacy screen-derived flags contradicted by the last
+/// saved trusted usage snapshot. Unknown short-window quota is not proof of
+/// available capacity; this is safe only because old screen-derived marks
+/// were not quota evidence. Never repeat the repair for later real marks.
+/// Restore the reading's actual timestamp, not now.
 /// No session input, account switch, or quota override is performed.
 pub fn reconcile_legacy_quota_flags(conn: &Connection) -> Result<usize> {
     const KEY: &str = "quota.evidence_cleanup_v1";
@@ -486,7 +492,9 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
         let Some(active) = accounts.iter().find(|a| a.is_active) else {
             continue;
         };
+        let deferred_key = format!("account.failover_deferred.{peer_id}");
         if !confirmed_depleted(active, ws.config.budget.failover_below_pct, now) {
+            crate::db::delete_meta(conn, &deferred_key)?;
             continue;
         }
         let eff_rem = effective_remaining(active, now);
@@ -506,7 +514,7 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                     ws.config.budget.failover_below_pct
                 )
             };
-            let Some(sw) = switch_account_impl(
+            let result = switch_account_impl(
                 ws,
                 conn,
                 peer_id,
@@ -515,7 +523,24 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                 true,
                 true,
                 true,
-            )? else { continue; };
+            )?;
+            let Some(sw) = result else {
+                // One actionable alert per active account/depletion episode,
+                // not a stream on every collector tick. No auto-relaunch
+                // without positive proof that work will not be interrupted.
+                if crate::db::get_meta(conn, &deferred_key).as_deref() != Some(active.account_id.as_str()) {
+                    let message = format!("Automatic account failover deferred for {peer_id}[{}]: unable to confirm an idle, work-free terminal or another input operation is active. No session restarted; wait for work to finish or decide explicitly.", active.account_id);
+                    log_event(conn, "account.failover_deferred", "system", &message, None)?;
+                    mail::send_mail(ws, conn, mail::SendMailInput {
+                        from_peer: peer_id, to_target: "operator", subject: "Account failover deferred; active work protected",
+                        body: &message, kind: "alert", priority: "high", item_id: None,
+                        tier_hint: None, thread_id: None, artifact_path: None, allow_nudge: false,
+                    })?;
+                    crate::db::set_meta(conn, &deferred_key, &active.account_id)?;
+                }
+                continue;
+            };
+            crate::db::delete_meta(conn, &deferred_key)?;
             let _ = crate::usage::emit_failover_notice(ws, conn, &sw);
             switches.push(sw);
         }
