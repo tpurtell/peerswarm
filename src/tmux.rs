@@ -55,6 +55,7 @@ impl Drop for ScopedTmuxSocket {
     fn drop(&mut self) {
         let _ = Command::new("tmux")
             .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
             .arg("-S")
             .arg(&self.socket)
             .arg("kill-server")
@@ -70,7 +71,10 @@ impl Drop for ScopedTmuxSocket {
 fn build_tmux_command() -> Command {
     let mut cmd = Command::new("tmux");
     if let Some(sock) = tmux_socket_override() {
-        cmd.env_remove("TMUX").arg("-S").arg(sock);
+        cmd.env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .arg("-S")
+            .arg(sock);
     }
     cmd
 }
@@ -1356,9 +1360,10 @@ pub fn attach_peer(ws: &Workspace, peer_id: Option<&str>) -> Result<()> {
     if let Some(w) = &win {
         let _ = tmux_cmd(&["select-window", "-t", &format!("{sess}:{w}")]);
     }
-    let inside_tmux = std::env::var("TMUX")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
+    let inside_tmux = tmux_socket_override().is_none()
+        && std::env::var("TMUX")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
     let (subcmd, target) = if inside_tmux {
         let t = win
             .as_ref()

@@ -126,7 +126,15 @@ fallback = ["gpu1"]
         .unwrap()
         .success());
     assert!(Command::new("git")
-        .args(["commit", "-m", "initial"])
+        .args([
+            "-c",
+            "user.name=PeerSwarm Test",
+            "-c",
+            "user.email=test@peerswarm.local",
+            "commit",
+            "-m",
+            "initial",
+        ])
         .current_dir(&root)
         .status()
         .unwrap()
@@ -995,8 +1003,10 @@ yolo = true
     std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
 
     // Isolate onto a dedicated scratch tmux socket (`-S <temp_dir>/tmux.sock`) so tests NEVER
-    // touch or leak sessions into the host's default tmux server!
-    let _tmux_sock = tmux::ScopedTmuxSocket::new(root.join("tmux.sock"));
+    // touch or leak sessions into the host's default tmux server (even if TMUX/TMUX_TMPDIR are set)!
+    let scratch_sock = root.join("tmux.sock");
+    let _tmux_sock = tmux::ScopedTmuxSocket::new(&scratch_sock);
+    assert_eq!(tmux::tmux_socket_override().as_deref(), Some(scratch_sock.as_path()));
 
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
@@ -1012,6 +1022,7 @@ yolo = true
     // Confirm the host default tmux server (if any) did NOT receive our test session!
     if let Ok(def_ls) = Command::new("tmux")
         .env_remove("TMUX")
+        .env_remove("TMUX_TMPDIR")
         .args(["list-sessions", "-F", "#{session_name}"])
         .output()
     {
@@ -1108,7 +1119,9 @@ yolo = true
     std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
 
     // Isolate onto a dedicated scratch tmux socket (`-S <temp_dir>/tmux-wdog.sock`)
-    let _tmux_sock = tmux::ScopedTmuxSocket::new(root.join("tmux-wdog.sock"));
+    let scratch_sock = root.join("tmux-wdog.sock");
+    let _tmux_sock = tmux::ScopedTmuxSocket::new(&scratch_sock);
+    assert_eq!(tmux::tmux_socket_override().as_deref(), Some(scratch_sock.as_path()));
 
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
@@ -1117,6 +1130,23 @@ yolo = true
     // 1. Launch with auto-activate ON -> receives kickoff prompt once idle
     let plans = tmux::launch_peers(&ws, &conn, None, true, false, true, true).unwrap();
     assert_eq!(plans.len(), 1);
+    assert!(
+        scratch_sock.exists(),
+        "expected scratch tmux socket at {}",
+        scratch_sock.display()
+    );
+    if let Ok(def_ls) = Command::new("tmux")
+        .env_remove("TMUX")
+        .env_remove("TMUX_TMPDIR")
+        .args(["list-sessions", "-F", "#{session_name}"])
+        .output()
+    {
+        let names = String::from_utf8_lossy(&def_ls.stdout);
+        assert!(
+            !names.lines().any(|l| l.trim() == sess_name),
+            "watchdog test session '{sess_name}' leaked onto host default tmux server!"
+        );
+    }
     thread::sleep(Duration::from_millis(600));
     let screen1 = tmux::capture_pane(&ws.tmux_target_for("agy"), 50).unwrap();
     assert!(screen1.contains("RX:activate peerswarm"), "expected auto-kickoff, got:\n{screen1}");
@@ -9215,7 +9245,15 @@ watch_paths = ["~/Developer/demo/peerswarm.state"]
         .unwrap()
         .success());
     assert!(Command::new("git")
-        .args(["commit", "-m", "initial"])
+        .args([
+            "-c",
+            "user.name=PeerSwarm Test",
+            "-c",
+            "user.email=test@peerswarm.local",
+            "commit",
+            "-m",
+            "initial",
+        ])
         .current_dir(&root)
         .status()
         .unwrap()
@@ -10314,6 +10352,10 @@ fn test_council_36_git_native_sync_multilevel_submodules_immutable_generations_a
 
     let run_git = |dir: &Path, args: &[&str]| -> String {
         let out = Command::new("git")
+            .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+            .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+            .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+            .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
             .args(args)
             .current_dir(dir)
             .output()
@@ -10977,7 +11019,15 @@ fn test_council_36_review_39_staging_cas_hostname_db_guard_tee_failure_and_sync_
     let remote_git = sync_tmp.path().join("remote-sync");
     std::fs::create_dir_all(&local_git).unwrap();
     let run_git = |dir: &Path, args: &[&str]| {
-        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        let out = Command::new("git")
+            .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+            .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+            .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+            .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
     };
     run_git(&local_git, &["init", "-b", "dev"]);
