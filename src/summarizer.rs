@@ -774,9 +774,10 @@ fn summary_payload(
         } else {
             payload["reasoning"] = serde_json::json!({ "enabled": false });
         }
-        // Account-level provider/BYOK preferences still select the endpoint; don't
-        // route private swarm summaries to providers that collect their content.
-        payload["provider"] = serde_json::json!({ "data_collection": "deny" });
+        // The operator configures provider/BYOK and data-policy guardrails on
+        // the dedicated OpenRouter key. Do not override those preferences in
+        // the request (an extra data_collection constraint can exclude the
+        // operator's explicitly selected BYOK provider).
     } else if is_deepseek_api(api_base) || model.contains("deepseek") {
         payload["thinking"] = serde_json::json!({ "type": "disabled" });
     }
@@ -2851,7 +2852,7 @@ mod tests {
                 let payload = summary_payload(base, model, effort, system, user);
                 if base.contains("openrouter.ai") {
                     assert_eq!(key, "test-primary-key");
-                    assert_eq!(payload["provider"]["data_collection"], "deny");
+                    assert!(payload.get("provider").is_none(), "defer provider routing to the operator key");
                     if model.starts_with("openai/") || model.starts_with("anthropic/") {
                         assert_eq!(payload["reasoning"]["effort"], "high");
                         assert_eq!(payload["max_tokens"], 8192);
