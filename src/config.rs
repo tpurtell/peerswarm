@@ -388,7 +388,7 @@ pub struct SummarizerConfig {
     /// OpenAI-compatible API base URL (default: https://api.deepseek.com)
     #[serde(default = "default_summarizer_api_base")]
     pub api_base: String,
-    /// Fast model ID (default: deepseek-flash)
+    /// Fast model ID (default: deepseek-v4-flash)
     #[serde(default = "default_summarizer_model")]
     pub model: String,
     /// Environment variable holding API key (checked first)
@@ -396,8 +396,11 @@ pub struct SummarizerConfig {
     pub api_key_env: String,
     /// Optional 0600 secret file holding the API key (e.g. ~/.config/cuteafd/secrets/deepseek.key)
     pub api_key_file: Option<String>,
-    /// Optional secondary endpoint, used only when the primary cannot complete a summary.
-    pub fallback: Option<SummarizerFallbackConfig>,
+    /// Optional OpenRouter reasoning effort (e.g. high); absent uses fast non-thinking mode.
+    pub reasoning_effort: Option<String>,
+    /// Ordered alternate routes, attempted only on availability failures or missing credentials.
+    #[serde(default)]
+    pub fallbacks: Vec<SummarizerFallbackConfig>,
     /// Max entities summarized per background sweep (default 4)
     #[serde(default = "default_summarizer_batch")]
     pub batch_per_tick: usize,
@@ -415,6 +418,7 @@ pub struct SummarizerFallbackConfig {
     pub api_base: String,
     pub model: String,
     pub api_key_file: String,
+    pub reasoning_effort: Option<String>,
 }
 
 impl Default for SummarizerConfig {
@@ -425,7 +429,8 @@ impl Default for SummarizerConfig {
             model: default_summarizer_model(),
             api_key_env: default_summarizer_key_env(),
             api_key_file: None,
-            fallback: None,
+            reasoning_effort: None,
+            fallbacks: Vec::new(),
             batch_per_tick: default_summarizer_batch(),
             pulse_interval_secs: default_summarizer_pulse_secs(),
             max_calls_per_min: default_summarizer_max_calls_per_min(),
@@ -437,7 +442,7 @@ fn default_summarizer_api_base() -> String {
     "https://api.deepseek.com".to_string()
 }
 fn default_summarizer_model() -> String {
-    "deepseek-flash".to_string()
+    "deepseek-v4-flash".to_string()
 }
 fn default_summarizer_key_env() -> String {
     "DEEPSEEK_API_KEY".to_string()

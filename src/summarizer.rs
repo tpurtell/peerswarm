@@ -105,14 +105,6 @@ pub fn resolve_api_key(ws: &Workspace) -> Option<String> {
     cfg.api_key_file.as_deref().and_then(read_api_key_file)
 }
 
-pub fn resolve_fallback_api_key(ws: &Workspace) -> Option<String> {
-    let cfg = &ws.config.summarizer;
-    if !cfg.enabled {
-        return None;
-    }
-    read_api_key_file(&cfg.fallback.as_ref()?.api_key_file)
-}
-
 fn read_api_key_file(raw_path: &str) -> Option<String> {
     let content = std::fs::read_to_string(expand_env_value(raw_path)).ok()?;
     for line in content.lines() {
@@ -131,14 +123,44 @@ fn read_api_key_file(raw_path: &str) -> Option<String> {
     None
 }
 
-fn available_routes(ws: &Workspace) -> Vec<(&str, &str, String)> {
+struct SummaryRoute<'a> {
+    api_base: &'a str,
+    model: &'a str,
+    api_key: String,
+    reasoning_effort: Option<&'a str>,
+}
+
+impl SummaryRoute<'_> {
+    fn cooldown_key(&self) -> String {
+        format!(
+            "summarizer_retry_at_{}",
+            content_hash(&format!("{}|{}", self.api_base, self.model))
+        )
+    }
+}
+
+fn available_routes(ws: &Workspace) -> Vec<SummaryRoute<'_>> {
     let cfg = &ws.config.summarizer;
     let mut routes = Vec::new();
-    if let Some(key) = resolve_api_key(ws) {
-        routes.push((cfg.api_base.as_str(), cfg.model.as_str(), key));
+    if let Some(api_key) = resolve_api_key(ws) {
+        routes.push(SummaryRoute {
+            api_base: &cfg.api_base,
+            model: &cfg.model,
+            api_key,
+            reasoning_effort: cfg.reasoning_effort.as_deref(),
+        });
     }
-    if let (Some(fallback), Some(key)) = (&cfg.fallback, resolve_fallback_api_key(ws)) {
-        routes.push((fallback.api_base.as_str(), fallback.model.as_str(), key));
+    if cfg.enabled {
+        for fallback in &cfg.fallbacks {
+            if let Some(api_key) = read_api_key_file(&fallback.api_key_file) {
+                routes.push(SummaryRoute {
+                    api_base: &fallback.api_base,
+                    model: &fallback.model,
+                    api_key,
+                    reasoning_effort: fallback.reasoning_effort.as_deref(),
+                });
+            }
+        }
     }
     routes
 }
@@ -603,15 +625,38 @@ fn age_secs(iso_ts: &str) -> Option<i64> {
         .map(|dt| (Utc::now() - dt.with_timezone(&Utc)).num_seconds().max(0))
 }
 
-/// Call DeepSeek / OpenAI-compatible chat completions endpoint with thinking disabled + JSON mode.
-pub fn call_fast_llm(
+/// Availability failure: safe to retry the same redacted summary on the opted-in fallback.
+/// Configuration/authentication errors and invalid completions intentionally do not qualify.
+#[derive(Debug)]
+struct RetryableLlmError(String);
+impl std::fmt::Display for RetryableLlmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RetryableLlmError {}
+
+fn retryable_http_status(status: u16) -> bool {
+    status == 429 || (500..=599).contains(&status)
+}
+
+fn retryable_request_failure(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Status(status, _) => retryable_http_status(*status),
+        ureq::Error::Transport(transport) => matches!(
+            transport.kind(),
+            ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io
+        ),
+    }
+}
+
+fn summary_payload(
     api_base: &str,
     model: &str,
-    api_key: &str,
+    reasoning_effort: Option<&str>,
     system_prompt: &str,
     user_prompt: &str,
-) -> Result<ParsedLlmSummary> {
-    let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
+) -> serde_json::Value {
     let mut payload = serde_json::json!({
         "model": model,
         "messages": [
@@ -623,14 +668,49 @@ pub fn call_fast_llm(
         "temperature": 0.1
     });
     if api_base == "https://openrouter.ai/api/v1" || api_base == "https://openrouter.ai/api/v1/" {
-        payload["reasoning"] = serde_json::json!({ "enabled": false });
+        if let Some(effort) = reasoning_effort {
+            payload["reasoning"] = serde_json::json!({ "effort": effort, "exclude": true });
+            payload["max_tokens"] = serde_json::json!(8192);
+            // Reasoning models may reject temperature; omit it rather than rely on routing translation.
+            payload.as_object_mut().unwrap().remove("temperature");
+        } else {
+            payload["reasoning"] = serde_json::json!({ "enabled": false });
+        }
+        // Account-level provider/BYOK preferences still select the endpoint; don't
+        // route private swarm summaries to providers that collect their content.
+        payload["provider"] = serde_json::json!({ "data_collection": "deny" });
     } else if api_base.contains("deepseek.com") || model.contains("deepseek") {
         payload["thinking"] = serde_json::json!({ "type": "disabled" });
     }
 
+    payload
+}
+
+/// Call the chosen chat-completions route in JSON mode; high-effort models receive
+/// a larger reasoning budget and read timeout than fast summary models.
+pub fn call_fast_llm(
+    api_base: &str,
+    model: &str,
+    api_key: &str,
+    reasoning_effort: Option<&str>,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> Result<ParsedLlmSummary> {
+    let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
+    let payload = summary_payload(
+        api_base,
+        model,
+        reasoning_effort,
+        system_prompt,
+        user_prompt,
+    );
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(if reasoning_effort.is_some() {
+            120
+        } else {
+            20
+        }))
         .timeout_write(Duration::from_secs(10))
         .build();
 
@@ -640,13 +720,31 @@ pub fn call_fast_llm(
         .set("Content-Type", "application/json")
         .send_string(&payload.to_string())
         .map_err(|e| {
-            anyhow::anyhow!(
+            let message = format!(
                 "LLM summarizer request failed ({url}): {}",
                 sanitize_err(&e.to_string(), api_key)
-            )
+            );
+            if retryable_request_failure(&e) {
+                anyhow::Error::new(RetryableLlmError(message))
+            } else {
+                anyhow::anyhow!(message)
+            }
         })?;
 
-    let body = resp.into_string()?;
+    let body = resp.into_string().map_err(|e| {
+        let message = sanitize_err(&e.to_string(), api_key);
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::UnexpectedEof
+        ) {
+            anyhow::Error::new(RetryableLlmError(message))
+        } else {
+            anyhow::anyhow!(message)
+        }
+    })?;
     parse_llm_json_response_v2(&body)
 }
 
@@ -2074,7 +2172,7 @@ fn run_summarizer_pass_with(
     ws: &Workspace,
     conn: &Connection,
     include_pulse: bool,
-    mut call: impl FnMut(&str, &str, &str, &str, &str) -> Result<ParsedLlmSummary>,
+    mut call: impl FnMut(&str, &str, &str, Option<&str>, &str, &str) -> Result<ParsedLlmSummary>,
 ) -> Result<usize> {
     let routes = available_routes(ws);
     if routes.is_empty() {
@@ -2092,20 +2190,32 @@ fn run_summarizer_pass_with(
     let max_per_min = cfg.max_calls_per_min.max(1) as i64;
     let batch_cap = cfg.batch_per_tick.max(1);
     let mut saved = 0usize;
+    let has_alternates = routes.len() > 1;
 
     for job in all_pending.into_iter().take(batch_cap) {
         if calls_in_last_secs(conn, 60) >= max_per_min {
             break;
         }
         let mut completed = false;
-        for (api_base, model, api_key) in &routes {
+        for route in &routes {
+            let retry_at = if has_alternates {
+                db::get_meta(conn, &route.cooldown_key())
+                    .and_then(|value| value.parse::<i64>().ok())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            if Utc::now().timestamp() < retry_at {
+                continue;
+            }
             if calls_in_last_secs(conn, 60) >= max_per_min {
                 break;
             }
             let result = call(
-                api_base,
-                model,
-                api_key,
+                route.api_base,
+                route.model,
+                &route.api_key,
+                route.reasoning_effort,
                 &job.system_prompt,
                 &job.user_prompt,
             );
@@ -2126,7 +2236,7 @@ fn run_summarizer_pass_with(
                         parsed.next.as_deref(),
                         Some(&job.source_label),
                         false,
-                        model,
+                        route.model,
                     )
                     .is_ok()
                     {
@@ -2137,8 +2247,8 @@ fn run_summarizer_pass_with(
                 }
                 Err(err) => {
                     let mut safe = err.to_string();
-                    for (_, _, key) in &routes {
-                        safe = sanitize_err(&safe, key);
+                    for known in &routes {
+                        safe = sanitize_err(&safe, &known.api_key);
                     }
                     append_swarm_log(
                         ws,
@@ -2146,9 +2256,17 @@ fn run_summarizer_pass_with(
                         "summarizer",
                         &format!(
                             "LLM summary failed for {}:{} (model={}): {}",
-                            job.entity_type, job.entity_id, model, safe
+                            job.entity_type, job.entity_id, route.model, safe
                         ),
                     );
+                    if !has_alternates || err.downcast_ref::<RetryableLlmError>().is_none() {
+                        // Do not transfer a rejected request or hide bad credentials/configuration.
+                        break;
+                    }
+                    // One cooldown per route, persisted across sweeps: avoid repeatedly
+                    // probing unavailable rich models while keeping exact priority on recovery.
+                    let retry_at = Utc::now().timestamp() + 90;
+                    db::set_meta(conn, &route.cooldown_key(), &retry_at.to_string())?;
                 }
             }
         }
@@ -2238,57 +2356,222 @@ mod tests {
         (tmp, ws, conn)
     }
 
+    fn fallback_test_workspace(
+        primary_available: bool,
+        cap: usize,
+    ) -> (tempfile::TempDir, Workspace, Connection) {
+        let (tmp, mut ws, conn) = temp_workspace();
+        let primary_file = ws.repo_root.join("primary.key");
+        let fallback_file = ws.repo_root.join("fallback.key");
+        if primary_available {
+            std::fs::write(&primary_file, "test-primary-key").unwrap();
+        }
+        std::fs::write(&fallback_file, "test-fallback-key").unwrap();
+        let cfg = &mut ws.config.summarizer;
+        cfg.enabled = true;
+        cfg.api_key_env.clear();
+        cfg.api_key_file = Some(primary_file.display().to_string());
+        cfg.api_base = "https://primary.example".into();
+        cfg.model = "primary".into();
+        cfg.max_calls_per_min = cap;
+        cfg.batch_per_tick = 1;
+        cfg.fallbacks = vec![crate::config::SummarizerFallbackConfig {
+            api_base: "https://fallback.example".into(),
+            model: "fallback".into(),
+            api_key_file: fallback_file.display().to_string(),
+            reasoning_effort: None,
+        }];
+        (tmp, ws, conn)
+    }
+
+    fn mock_summary() -> Result<ParsedLlmSummary> {
+        parse_llm_json_response_v2(
+            r#"{"choices":[{"message":{"content":"{\"short_title\":\"Test title\",\"summary\":\"Test summary\"}"}}]}"#,
+        )
+    }
+
     #[test]
     fn summarizer_fallback_uses_separate_credentials_and_counts_each_attempt() {
-        for (primary_available, primary_ok, cap, expected_models, expected_saved) in [
-            (true, true, 2, vec!["primary"], 1),
-            (true, false, 2, vec!["primary", "fallback"], 1),
-            (true, false, 1, vec!["primary"], 0),
-            (false, false, 2, vec!["fallback"], 1),
+        for (
+            primary_available,
+            primary_result,
+            fallback_ok,
+            cap,
+            expected_models,
+            expected_saved,
+        ) in [
+            (true, "ok", true, 2, vec!["primary"], 1),
+            (true, "retryable", true, 2, vec!["primary", "fallback"], 1),
+            (true, "retryable", true, 1, vec!["primary"], 0),
+            (true, "permanent", true, 2, vec!["primary"], 0),
+            (true, "retryable", false, 2, vec!["primary", "fallback"], 0),
+            (false, "permanent", true, 2, vec!["fallback"], 1),
         ] {
-            let (_tmp, mut ws, conn) = temp_workspace();
-            let primary_file = ws.repo_root.join("primary.key");
-            let fallback_file = ws.repo_root.join("fallback.key");
-            if primary_available {
-                std::fs::write(&primary_file, "test-primary-key").unwrap();
-            }
-            std::fs::write(&fallback_file, "test-fallback-key").unwrap();
-            let cfg = &mut ws.config.summarizer;
-            cfg.enabled = true;
-            cfg.api_key_env.clear();
-            cfg.api_key_file = Some(primary_file.display().to_string());
-            cfg.api_base = "https://primary.example".into();
-            cfg.model = "primary".into();
-            cfg.max_calls_per_min = cap;
-            cfg.batch_per_tick = 1;
-            cfg.fallback = Some(crate::config::SummarizerFallbackConfig {
-                api_base: "https://fallback.example".into(),
-                model: "fallback".into(),
-                api_key_file: fallback_file.display().to_string(),
-            });
+            let (_tmp, ws, conn) = fallback_test_workspace(primary_available, cap);
+            let or_marker =
+                "sk-or-v1-INVALID_TEST_FIXTURE_NOT_A_REAL_API_KEY";
+            db::log_event(
+                &conn,
+                "test",
+                "test",
+                &format!("redaction-marker test-fallback-key {or_marker}"),
+                None,
+            )
+            .unwrap();
+            let pending = collect_all_pending_jobs(&ws, &conn, &BTreeMap::new(), true).unwrap();
+            assert!(pending
+                .iter()
+                .any(|job| job.user_prompt.contains("redaction-marker")));
             let mut attempted = Vec::new();
-            let saved = run_summarizer_pass_with(&ws, &conn, true, |base, model, key, _, _| {
-                attempted.push(model.to_string());
-                assert_eq!(base, format!("https://{model}.example"));
-                assert_eq!(key, format!("test-{model}-key"));
-                if model == "primary" && !primary_ok {
-                    bail!("test failure: {key}");
-                }
-                parse_llm_json_response_v2(r#"{"choices":[{"message":{"content":"{\"short_title\":\"Test title\",\"summary\":\"Test summary\"}"}}]}"#)
-            }).unwrap();
+            let saved =
+                run_summarizer_pass_with(&ws, &conn, true, |base, model, key, _, system, user| {
+                    attempted.push(model.to_string());
+                    assert_eq!(base, format!("https://{model}.example"));
+                    assert_eq!(key, format!("test-{model}-key"));
+                    assert!(user.contains("redaction-marker"));
+                    for prompt in [system, user] {
+                        assert!(!prompt.contains("test-fallback-key"));
+                        assert!(!prompt.contains(or_marker));
+                    }
+                    if model == "primary" {
+                        match primary_result {
+                            "retryable" => {
+                                return Err(
+                                    RetryableLlmError(format!("temporary failure: {key}")).into()
+                                )
+                            }
+                            "permanent" => bail!("permanent failure: {key}"),
+                            _ => {}
+                        }
+                    } else if !fallback_ok {
+                        bail!("fallback failure: {key}");
+                    }
+                    mock_summary()
+                })
+                .unwrap();
             assert_eq!(saved, expected_saved);
             assert_eq!(attempted, expected_models);
             assert_eq!(calls_in_last_secs(&conn, 60), attempted.len() as i64);
             if saved == 1 {
-                let model: String = conn.query_row(
-                    "SELECT model FROM llm_summaries LIMIT 1", [], |r| r.get(0)
-                ).unwrap();
+                let model: String = conn
+                    .query_row("SELECT model FROM llm_summaries LIMIT 1", [], |r| r.get(0))
+                    .unwrap();
                 assert_eq!(&model, attempted.last().unwrap());
             }
             let log = std::fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
             assert!(!log.contains("test-primary-key"));
             assert!(!log.contains("test-fallback-key"));
         }
+    }
+
+    #[test]
+    fn summarizer_cooldown_skips_primary_until_expiry() {
+        let (_tmp, ws, conn) = fallback_test_workspace(true, 20);
+        let mut attempted = Vec::new();
+        let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
+            attempted.push(model.to_string());
+            if model == "primary" {
+                return Err(RetryableLlmError("temporary failure".into()).into());
+            }
+            bail!("permanent fallback failure")
+        })
+        .unwrap();
+        assert_eq!(saved, 0);
+        assert_eq!(attempted, ["primary", "fallback"]);
+        attempted.clear();
+        let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
+            attempted.push(model.to_string());
+            Err(RetryableLlmError("temporary failure".into()).into())
+        })
+        .unwrap();
+        assert_eq!(saved, 0);
+        assert_eq!(attempted, ["fallback"]);
+        for route in available_routes(&ws) {
+            db::set_meta(&conn, &route.cooldown_key(), "0").unwrap();
+        }
+        attempted.clear();
+        let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
+            attempted.push(model.to_string());
+            mock_summary()
+        })
+        .unwrap();
+        assert_eq!(saved, 1);
+        assert_eq!(attempted, ["primary"]);
+        for status in [400, 401, 403, 404, 422] {
+            assert!(!retryable_http_status(status));
+        }
+        for status in [429, 500, 503, 599] {
+            assert!(retryable_http_status(status));
+        }
+    }
+
+    #[test]
+    fn summarizer_four_route_order_and_high_reasoning_payload() {
+        let (_tmp, mut ws, conn) = fallback_test_workspace(true, 20);
+        let cfg = &mut ws.config.summarizer;
+        cfg.api_base = "https://openrouter.ai/api/v1".into();
+        cfg.model = "openai/gpt-6.2-astra".into();
+        cfg.reasoning_effort = Some("high".into());
+        let shared_key = cfg.api_key_file.clone().unwrap();
+        let direct_key = cfg.fallbacks[0].api_key_file.clone();
+        cfg.fallbacks = vec![
+            crate::config::SummarizerFallbackConfig {
+                api_base: cfg.api_base.clone(),
+                model: "anthropic/claude-opus-5.5".into(),
+                api_key_file: shared_key.clone(),
+                reasoning_effort: Some("high".into()),
+            },
+            crate::config::SummarizerFallbackConfig {
+                api_base: cfg.api_base.clone(),
+                model: "deepseek/deepseek-v4.1-flash-1017".into(),
+                api_key_file: shared_key,
+                reasoning_effort: None,
+            },
+            crate::config::SummarizerFallbackConfig {
+                api_base: "https://api.deepseek.com".into(),
+                model: "deepseek-flash".into(),
+                api_key_file: direct_key,
+                reasoning_effort: None,
+            },
+        ];
+        let mut attempted = Vec::new();
+        let saved = run_summarizer_pass_with(
+            &ws,
+            &conn,
+            true,
+            |base, model, key, effort, system, user| {
+                attempted.push(model.to_string());
+                let payload = summary_payload(base, model, effort, system, user);
+                if base.contains("openrouter.ai") {
+                    assert_eq!(key, "test-primary-key");
+                    assert_eq!(payload["provider"]["data_collection"], "deny");
+                    if model.starts_with("openai/") || model.starts_with("anthropic/") {
+                        assert_eq!(payload["reasoning"]["effort"], "high");
+                        assert_eq!(payload["max_tokens"], 8192);
+                        assert!(payload.get("temperature").is_none());
+                    } else {
+                        assert_eq!(payload["reasoning"]["enabled"], false);
+                    }
+                    return Err(RetryableLlmError("upstream unavailable".into()).into());
+                }
+                assert_eq!(key, "test-fallback-key");
+                assert_eq!(payload["thinking"]["type"], "disabled");
+                assert!(payload.get("provider").is_none());
+                mock_summary()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved, 1);
+        assert_eq!(
+            attempted,
+            [
+                "openai/gpt-6.2-astra",
+                "anthropic/claude-opus-5.5",
+                "deepseek/deepseek-v4.1-flash-1017",
+                "deepseek-flash"
+            ]
+        );
+        assert_eq!(calls_in_last_secs(&conn, 60), 4);
     }
 
     #[test]

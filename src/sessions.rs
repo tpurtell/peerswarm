@@ -382,10 +382,7 @@ pub fn collect_known_secret_literals(ws: &Workspace) -> Vec<String> {
         harvest_secrets_from_file(&mut set, Path::new(&expanded));
     }
 
-    if let Some(api_key) = summarizer::resolve_fallback_api_key(ws) {
-        push_secret_literal(&mut set, &api_key);
-    }
-    if let Some(fallback) = &ws.config.summarizer.fallback {
+    for fallback in &ws.config.summarizer.fallbacks {
         let expanded = crate::config::expand_env_value(&fallback.api_key_file);
         harvest_secrets_from_file(&mut set, Path::new(&expanded));
     }
