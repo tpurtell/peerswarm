@@ -592,10 +592,23 @@
   .ghband { border-left: 4px solid var(--line2); padding: 10px 12px; border-radius: 10px; background: var(--surf2); }
   .ghband.owner { border-left-color: var(--viol); }
   .exthost { color: var(--tx3); font-size: 0.86em; white-space: nowrap; }
-  .ghtile { position: relative; border-bottom: 1px solid var(--line); }
-  .ghtile > .xp-h { padding-bottom: 14px; }
-  .ghtile .xp-main { gap: 9px; }
-  .ghtile > .btn { position: absolute; right: 14px; bottom: 11px; min-height: 32px; }
+  .ghtile { border-bottom: 1px solid var(--line); padding: 4px 14px 12px; display: flex; flex-direction: column; gap: 2px; }
+  .ghtile > .xp-h { padding: 8px 0; min-height: 44px; align-items: center; }
+  .ghtile-r { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ghtile-r .btn { min-height: 44px; }
+  /* Inbound filters: three questions as segmented controls (whose activity, read or not, open or closed) and small
+     menus for the rest. Everything fits a phone's width; nothing scrolls sideways. */
+  .ghf { display: flex; flex-direction: column; gap: 8px; }
+  .ghf-r { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .ghseg { display: flex; flex: 1 1 0; min-width: 0; padding: 3px; gap: 2px; border-radius: 12px; background: var(--surf2); border: 1px solid var(--line); }
+  .ghseg button { flex: 1 1 0; min-width: 0; min-height: 44px; padding: 0 4px; border-radius: 9px; font-size: 14px; font-weight: 650; color: var(--tx2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ghseg button[aria-pressed="true"] { background: var(--surf); color: var(--tx); box-shadow: 0 1px 4px rgba(0,0,0,0.22); }
+  .ghseg button .ct { margin-left: 5px; font-size: 12.5px; font-weight: 700; color: var(--tx3); font-variant-numeric: tabular-nums; }
+  .ghsel { min-height: 44px; max-width: 100%; padding: 0 30px 0 12px; border-radius: 999px; border: 1px solid var(--line2); background-color: var(--surf); color: var(--tx); font: inherit; font-size: 14px; font-weight: 600; -webkit-appearance: none; appearance: none;
+    background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%); background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%; background-size: 5px 5px; background-repeat: no-repeat; }
+  .ghsel.on { border-color: var(--accent-line); background-color: var(--accent-bg); }
+  .ghsum { display: flex; align-items: center; gap: 10px; }
+  .ghsum > span { flex: 1; min-width: 0; font-size: 14px; color: var(--tx2); }
   .segbar.more-r { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 34px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 34px), transparent); }
   #modalMeta:empty, #modalTools:empty, #modalAfter:empty { display: none; }
   /* The controls of a thread: the way back, where you are in the list, and what can be done. Above the text (and
@@ -3615,8 +3628,34 @@ async function openItem(id) { // the item page
 // after "Done" is where you are: the message offers the way back. "Clear" on Now only quiets Now's count; it marks
 // nothing read. The one action on the swarm, "Propose applying to swarm", is on an owner comment only when the server
 // says it may be (can_propose), and it asks the master to prepare a decision.
-const GH = { rows: [], polls: [], more: false, role: '', only: 'new', loading: false, error: '', sort: '', home: '', from: 'sheet', last: null, listTop: 0, through: null, at: 0, stale: false };
+// The filters (TJ #1509, #1123). The first question on a phone is "who else needs something from me", so the list opens
+// on activity from others, new, on open threads; everything else is one tap away and nothing is hidden for good.
+//   who       others | me | anyone    whose activity. "me" is the owner's GitHub account, which the swarm also writes as.
+//   activity  new | seen | all        new = activity you have not opened
+//   state     open | closed | all     of the issue or pull request itself. Open includes a thread whose state is not cached.
+//   kind      all | issue | pr        repo: '' or owner/name
+//   now       '' | others | mine_only | all   only when opened from the Now tile: the tile's own list, which follows Clear
+// What the server can do decides what is offered: with "github.intake.filters" all of it, with counts; with threads but
+// not filters only who, new/all and the order; nothing is filtered in the page, so no control ever only seems to work.
+const GH_DEF = { who: 'others', activity: 'new', state: 'open', kind: 'all', repo: '', now: '' };
+const GH = { f: Object.assign({}, GH_DEF), rows: [], polls: [], more: false, total: null, facets: null, repos: [], good: null, keep: null, note: '', loading: false, error: '', sort: '', home: '', from: 'sheet', last: null, listTop: 0, through: null, at: 0, stale: false };
 const ghThreads = () => cap('github.intake.threads');
+const ghFilters = () => cap('github.intake.filters');
+function ghSavedFilters() { // what this device last chose under Work, Inbound; anything unusable falls back to the defaults
+  const v = UI.inbound, ok = (k, list) => v && typeof v[k] === 'string' && list.includes(v[k]) ? v[k] : GH_DEF[k];
+  const f = { who: ok('who', ['others', 'me', 'anyone']), activity: ok('activity', ['new', 'seen', 'all']), state: ok('state', ['open', 'closed', 'all']), kind: ok('kind', ['all', 'issue', 'pr']),
+    repo: v && typeof v.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(v.repo) ? v.repo : '', now: '' };
+  if ('inboundOnly' in UI || 'inboundState' in UI) {       // the two-way switch this replaces: its saved choice would hide other people's activity. Replaced once, and said.
+    delete UI.inboundOnly; delete UI.inboundState; Object.assign(f, GH_DEF); UI.inbound = ghToSave(f); saveUI();
+    GH.note = 'The Inbound filters are new. An older saved setting was replaced with: from others, new, open.';
+  }
+  return f;
+}
+function ghToSave(f) { return { who: f.who, activity: f.activity, state: f.state, kind: f.kind, repo: f.repo }; }
+function ghUsable(f) { // the same choice, limited to what this server can filter by
+  if (ghFilters()) return f;
+  return Object.assign({}, f, { activity: f.activity === 'seen' ? 'all' : f.activity, state: 'all', kind: 'all', repo: '', now: '' });
+}
 // The cached role is for display. A comment recorded as the owner's that the server will not let be proposed comes from an
 // account whose id is not (or is no longer) a configured owner id, so it is not presented as the owner's word.
 function ghUnverified(e, can) { return e.author_role === 'owner' && (e.kind === 'comment' || e.kind === 'review_comment') && can === false; }
@@ -3637,16 +3676,23 @@ function renderGhInbound() { // the entry at the top of Needs you
   if (!g) { put('ghInboundBox', ''); return; }
   const th = ghThreads(), n = Number(g.unread) || 0;
   if (th && GH.at && g.through != null && GH.through != null && g.through !== GH.through && !GH.loading && !GH.stale) { GH.stale = true; ghPaint(); }   // something arrived after the list was loaded
-  put('ghInboundBox', `<div class="ghtile"><div class="xp-h" role="button" tabindex="0" data-act="gh-open"><div class="xp-main">
-      <div class="meta nowrap"><b class="t1" style="font-size:15.5px">GitHub Inbound</b><span class="spacer"></span>${n ? pill('info', th ? `${n} new` : `${n} unread`) : '<span>nothing new</span>'}</div>
-      <div class="meta"><span class="ghrole owner">TJ · owner ${Number(g.owner_unread) || 0}</span><span class="ghrole contrib">contributors ${Number(g.contributor_unread) || 0}</span></div></div>${CHEV}</div>
-    ${th && n && g.through != null ? '<button class="btn sm" data-act="gh-clear" title="Take these off Now. Nothing is marked read: each thread keeps its own mark in the list.">Clear</button>' : ''}</div>`);
+  // Two numbers when the server sends them: threads with new activity from someone else (the ones that may need an
+  // answer), and threads where only the owner's account has new activity. They do not overlap, and each opens its own list.
+  const split = typeof g.others_unread === 'number' && typeof g.mine_only_unread === 'number';
+  const clear = th && n && g.through != null ? '<span class="spacer"></span><button class="btn sm" data-act="gh-clear" title="Take these off Now. Nothing is marked read: each thread keeps its own mark in the list.">Clear</button>' : '';
+  const row = split
+    ? `${g.others_unread ? `<button class="btn sm primary" data-act="gh-open" data-now="others" aria-label="${g.others_unread} threads with new activity from others">${g.others_unread} from others</button>` : '<span class="t2">Nothing new from others</span>'}
+       ${g.mine_only_unread ? `<button class="btn sm" data-act="gh-open" data-now="mine_only" aria-label="${g.mine_only_unread} threads with new activity only from your account">${g.mine_only_unread} yours</button>` : ''}`
+    : `<span class="ghrole owner">TJ · owner ${Number(g.owner_unread) || 0}</span><span class="ghrole contrib">contributors ${Number(g.contributor_unread) || 0}</span>`;
+  put('ghInboundBox', `<div class="ghtile"><div class="xp-h" role="button" tabindex="0" data-act="gh-open" data-now="all">
+      <div class="xp-main"><div class="meta nowrap"><b class="t1" style="font-size:15.5px">GitHub Inbound</b><span class="spacer"></span>${split ? '' : n ? pill('info', th ? `${n} new` : `${n} unread`) : '<span>nothing new</span>'}</div></div>${CHEV}</div>
+    <div class="ghtile-r">${row}${clear}</div></div>`);
 }
 async function ghClear() { // Now only: the tile forgets what it has shown so far. No thread's own mark is touched.
   const g = SNAP.github_intake; if (!g || g.through == null) return;
   try {
     await operatorPost('/api/operator/github-intake/clear', { through: g.through });
-    Object.assign(g, { unread: 0, owner_unread: 0, contributor_unread: 0 }); renderGhInbound();
+    Object.assign(g, { unread: 0, owner_unread: 0, contributor_unread: 0 }, 'others_unread' in g ? { others_unread: 0, mine_only_unread: 0 } : {}); renderGhInbound();
     toast('Cleared from Now. Nothing was marked read: each thread keeps its own mark under Work, Inbound.', { ms: 6000 });
     refreshSnapshot();
   } catch { /* operatorPost has said why */ }
@@ -3661,14 +3707,18 @@ function ghFromEntry(e) {
     entry_count: 1, unread_count: e.unread ? 1 : 0, owner_unread: e.unread && own ? 1 : 0, contributor_unread: e.unread && !own ? 1 : 0, unread: !!e.unread, through: e.revision, proposal: e.proposal || null };
 }
 function ghHttp(r) { return Object.assign(new Error(r.status === 401 ? 'This device is locked. Unlock to read this.' : r.status === 404 ? 'This is no longer in the cache.' : `HTTP ${r.status}`), { status: r.status }); }
-async function ghFetchList(q) { // -> { rows, more, polls }
-  const th = ghThreads(), p = new URLSearchParams({ unread: String(q.only === 'new'), limit: '50', offset: String(q.offset) });
-  if (q.role) p.set('role', q.role);
+async function ghFetchList(q) { // -> { rows, more, polls, total, facets, repos }. q.f is the filter choice the request is made for.
+  const th = ghThreads(), fl = ghFilters(), f = q.f, role = f.who === 'others' ? 'contributor' : f.who === 'me' ? 'owner' : '';
+  const p = new URLSearchParams({ limit: '50', offset: String(q.offset) });
   if (th) p.set('sort', q.sort);
+  if (fl && f.now) { p.set('now', f.now); p.set('activity', 'new'); p.set('state', 'all'); }     // the Now tile's own list: nothing else may narrow it, or it would not match the tile's number
+  else if (fl) { p.set('activity', f.activity); p.set('state', f.state); if (role) p.set('role', role); if (f.kind !== 'all') p.set('kind', f.kind); if (f.repo) p.set('repo', f.repo); }
+  else { p.set('unread', String(f.activity === 'new')); if (role) p.set('role', role); }
   const r = await api((th ? '/api/github-intake/threads?' : '/api/github-intake?') + p);
-  if (!r.ok) throw ghHttp(r);
+  if (!r.ok) { const e = ghHttp(r); if (r.status === 400) e.detail = String((await r.json().catch(() => ({}))).error || ''); throw e; }
   const d = await r.json();
-  return { rows: th ? (d.threads || []).map(t => Object.assign({ key: t.repo + '#' + t.number }, t)) : (d.entries || []).map(ghFromEntry), more: !!d.more, polls: d.polls || [] };
+  return { rows: th ? (d.threads || []).map(t => Object.assign({ key: t.repo + '#' + t.number }, t)) : (d.entries || []).map(ghFromEntry), more: !!d.more, polls: d.polls || [],
+    total: fl && typeof d.total === 'number' ? d.total : null, facets: fl && d.facets && typeof d.facets === 'object' ? d.facets : null, repos: Array.isArray(d.repositories) ? d.repositories.filter(x => typeof x === 'string') : [] };
 }
 async function ghFetchThread(row, offset) { // -> { thread, entries (oldest first), through, more }
   if (row.entry_id != null) {
@@ -3689,32 +3739,85 @@ function ghPostSeen(row, through) { // "seen up to what was shown": never anythi
 function ghScroller() { return $('modalContent').parentElement; }
 function ghPollLine() {
   const ok = GH.polls.map(p => ms(p.last_success) || 0).filter(Boolean), errs = GH.polls.filter(p => p.last_error);
-  return `<div class="t3">${ok.length ? 'Last read from GitHub ' + agoWords(new Date(Math.max(...ok)).toISOString()) + '.' : 'Waiting for the first poll of GitHub.'} This is the server's cached copy.</div>` +
+  return `<div class="meta"><span class="t3" style="flex:1;min-width:0">${ok.length ? 'Last read from GitHub ' + agoWords(new Date(Math.max(...ok)).toISOString()) + '.' : 'Waiting for the first poll of GitHub.'} This is the server's cached copy.</span><button class="btn sm ghost" data-act="gh-refresh" style="flex:none">Refresh</button></div>` +
     errs.map(p => `<div class="banner" style="border-radius:10px;font-weight:500">${esc(p.repo)} ${esc(p.feed)}: the last poll failed (${esc(String(p.last_error).slice(0, 200))}). What is cached is still shown.</div>`).join('');
 }
 function ghRowHtml(t) {
   const th = t.entry_id == null;
-  const who = `${t.owner_unread ? `<span class="ghrole owner">TJ · owner${th ? ' ' + t.owner_unread + ' new' : ''}</span>` : ''}${t.contributor_unread ? `<span class="ghrole contrib">${th ? 'contributors ' + t.contributor_unread + ' new' : 'contributor'}</span>` : ''}`;
+  const who = `${t.contributor_unread ? `<span class="ghrole contrib">${th ? 'others ' + t.contributor_unread + ' new' : 'from someone else'}</span>` : ''}${t.owner_unread ? `<span class="ghrole owner">${th ? 'you ' + t.owner_unread + ' new' : 'from your account'}</span>` : ''}`;
   return `<div class="xp-h${t.unread ? '' : ' ghread'}${GH.last === t.key ? ' flash' : ''}" role="button" tabindex="0" data-act="gh-thread" data-key="${esc(t.key)}"><div class="xp-main">
       <div class="meta nowrap">${t.unread ? '<i title="New activity" style="width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none"></i>' : ''}${tag(ghWhere(t))}<span class="mono clamp1" style="min-width:0">${esc(t.repo || '')}</span><span class="spacer"></span><span style="flex:none">${ago(t.latest_at)}</span></div>
       <div class="t1 clamp2" style="font-size:15px">${esc(ghTitle(t))}</div>
       ${t.preview ? `<div class="t2 clamp2">${esc(t.preview)}</div>` : ''}
-      <div class="meta">${who}${th ? `<span>${Number(t.entry_count) || 0} ${t.entry_count === 1 ? 'entry' : 'entries'}</span>` : ''}${t.state ? tag(t.state) : ''}${ghProposal(t.proposal)}</div></div>${CHEV}</div>`;
+      <div class="meta">${who}${th ? `<span>${Number(t.entry_count) || 0} ${t.entry_count === 1 ? 'entry' : 'entries'}</span>` : ''}${t.state ? tag(t.state) : th ? tag('state unknown') : ''}${ghProposal(t.proposal)}</div></div>${CHEV}</div>`;
+}
+// What the list is showing, in words that claim no more than the filter does: a role filter means "someone with that
+// role has activity here", not "started by".
+function ghWords(f) {
+  if (f.now) return f.now === 'others' ? 'with new activity from someone else, from the Now tile' : f.now === 'mine_only' ? 'where only your account has new activity, from the Now tile' : 'with new activity, from the Now tile';
+  const fl = ghFilters(), act = fl ? f.activity : (f.activity === 'new' ? 'new' : 'all');
+  const who = f.who === 'others' ? (act === 'new' ? 'with new activity from someone else' : act === 'seen' ? 'you have read, where someone else took part' : 'where someone else took part')
+    : f.who === 'me' ? (act === 'new' ? 'with new activity from your account' : act === 'seen' ? 'you have read, where your account took part' : 'where your account took part')
+    : (act === 'new' ? 'with activity you have not opened' : act === 'seen' ? 'you have read' : 'of any kind');
+  const unknown = fl && GH.facets && GH.facets.state && f.state === 'open' ? Number(GH.facets.state.unknown) || 0 : 0;
+  return who + (fl ? (f.state === 'open' ? ' · open' + (unknown ? ` (${unknown} with state unknown)` : '') : f.state === 'closed' ? ' · closed' : '') + (f.kind === 'issue' ? ' · issues' : f.kind === 'pr' ? ' · pull requests' : '') + (f.repo ? ' · ' + f.repo : '') : '');
+}
+function ghHomeFilters() { return GH.home === 'tab' ? GH_DEF : GH.opened || GH_DEF; }     // what Reset goes back to
+function ghSame(a, b) { return ['who', 'activity', 'state', 'kind', 'repo', 'now'].every(k => (a[k] || '') === (b[k] || '')); }
+function ghEmptyHtml(f) { // nothing matches: say exactly what, and offer the nearest lists that have something
+  const fl = ghFilters(), F = fl ? GH.facets : null, n = (group, k) => F && F[group] && typeof F[group][k] === 'number' ? F[group][k] : null;
+  const act = fl ? f.activity : (f.activity === 'new' ? 'new' : 'all');
+  const what = `Nothing ${act === 'new' ? 'new ' : act === 'seen' ? 'read ' : ''}${f.who === 'others' ? 'from others ' : f.who === 'me' ? 'from your account ' : ''}${fl && f.state !== 'all' ? `on ${f.state} threads` : 'here'}${fl && f.kind !== 'all' ? (f.kind === 'pr' ? ', pull requests only' : ', issues only') : ''}${fl && f.repo ? ' in ' + esc(f.repo) : ''}.`;
+  if (f.now) return `Nothing left from the Now tile.<div class="ghf-r" style="justify-content:center;margin-top:10px"><button class="btn sm" data-act="gh-set" data-k="who" data-v="others">Show Inbound</button></div>`;
+  // A button is offered when the same answer counted results for it, or when there is no count to go by. One with a
+  // count of zero is left out. The number is the server's, for exactly the list the button opens.
+  const btn = (label, k, v, count) => count === 0 ? '' : `<button class="btn sm" data-act="gh-set" data-k="${k}" data-v="${v}">${label}${count != null ? ` (${count})` : ''}</button>`;
+  const same = [   // one filter changed, the same people
+    fl && f.state === 'open' ? btn('Show closed', 'state', 'closed', n('state', 'closed')) : fl && f.state === 'closed' ? btn('Show open', 'state', 'open', n('state', 'open')) : '',
+    act === 'new' ? (fl ? btn('Show seen', 'activity', 'seen', n('activity', 'seen')) : btn('Show all', 'activity', 'all', null)) : act === 'seen' ? btn('Show new', 'activity', 'new', n('activity', 'new')) : '',
+  ].filter(Boolean);
+  // Neither of those is known to find anything (closed threads that are already read are found by neither): the wider
+  // list changes both filters at once. No answer has counted that combination, so it carries no number.
+  const wide = !same.length && fl && (f.activity !== 'all' && f.state !== 'all') ? `<button class="btn sm" data-act="gh-wide">${f.who === 'others' ? 'Show all from others' : f.who === 'me' ? 'Show all from your account' : 'Show everything'}</button>` : '';
+  const other = [
+    f.who === 'others' ? btn('Show my activity', 'who', 'me', n('who', 'me')) : f.who === 'me' ? btn('Show others', 'who', 'others', n('who', 'others')) : '',
+    fl && f.kind !== 'all' ? btn('Any type', 'kind', 'all', null) : '', fl && f.repo ? btn('All repositories', 'repo', '', null) : '',
+  ].filter(Boolean);
+  const all = same.concat(wide ? [wide] : [], other);
+  const reset = !all.length && !ghSame(f, ghHomeFilters()) ? '<button class="btn sm" data-act="gh-reset">Reset filters</button>' : '';
+  return `${what}${all.length || reset ? `<div class="ghf-r" style="justify-content:center;margin-top:10px">${all.join('')}${reset}</div>` : ''}`;
+}
+function ghControlsHtml() {
+  const f = GH.f, fl = ghFilters(), th = ghThreads(), F = fl && !f.now ? GH.facets : null;
+  const ct = (group, k) => F && F[group] && typeof F[group][k] === 'number' ? F[group][k] : null;
+  const seg = (label, k, opts) => `<div class="ghseg" role="group" aria-label="${label}">${opts.map(([v, l, c, say]) => `<button aria-pressed="${f[k] === v}" data-act="gh-set" data-k="${k}" data-v="${v}" aria-label="${esc(say || l)}${c != null ? ', ' + c + (c === 1 ? ' thread' : ' threads') : ''}">${l}${c != null ? `<span class="ct">${c}</span>` : ''}</button>`).join('')}</div>`;
+  const who = f.now === 'mine_only' ? 'me' : f.now === 'others' ? 'others' : f.who;
+  const shown = Object.assign({}, f, { who });
+  const segW = `<div class="ghseg" role="group" aria-label="Whose activity">${[['others', 'Others', ct('who', 'others'), 'Activity from others'], ['me', 'Me', ct('who', 'me'), 'Activity from your account'], ['anyone', 'Anyone', ct('who', 'anyone'), 'Activity from anyone']].map(([v, l, c, say]) => `<button aria-pressed="${shown.who === v}" data-act="gh-set" data-k="who" data-v="${v}" aria-label="${say}${c != null ? ', ' + c + (c === 1 ? ' thread' : ' threads') : ''}">${l}${c != null ? `<span class="ct">${c}</span>` : ''}</button>`).join('')}</div>`;
+  const acts = fl ? [['new', 'New', null, 'New: activity you have not opened'], ['seen', 'Seen', null, 'Seen: threads you have read'], ['all', 'All', null, 'All, read or not']] : [['new', 'New', null, 'New: activity you have not opened'], ['all', 'All', null, 'All, read or not']];
+  const fa = fl ? f : Object.assign({}, f, { activity: f.activity === 'new' ? 'new' : 'all' });
+  const segA = `<div class="ghseg" role="group" aria-label="Read or not">${acts.map(([v, l, c, say]) => `<button aria-pressed="${fa.activity === v}" data-act="gh-set" data-k="activity" data-v="${v}" aria-label="${say}">${l}</button>`).join('')}</div>`;
+  const segS = fl ? seg('State of the issue or pull request', 'state', [['open', 'Open', null, 'Open threads'], ['closed', 'Closed', null, 'Closed and merged threads'], ['all', 'All', null, 'Open and closed']]) : '';
+  const sel = (k, label, opts) => `<select class="ghsel${f[k] && f[k] !== 'all' ? ' on' : ''}" data-gh-sel="${k}" aria-label="${label}">${opts.map(([v, l]) => `<option value="${esc(v)}"${(f[k] || (k === 'kind' ? 'all' : '')) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
+  const repos = fl ? [...new Set(GH.repos.concat(f.repo ? [f.repo] : []))] : [];
+  const menus = `${fl ? sel('kind', 'Type', [['all', 'Any type'], ['issue', 'Issues'], ['pr', 'Pull requests']]) : ''}${repos.length > 1 ? sel('repo', 'Repository', [['', 'All repositories']].concat(repos.map(r => [r, r]))) : ''}${th ? sortChip('inbound') : ''}`;
+  const count = fl && GH.total != null && !GH.loading ? `${GH.total} ${GH.total === 1 ? 'thread' : 'threads'} ` : GH.total != null ? '' : 'Threads ';
+  const changed = !ghSame(f, ghHomeFilters());
+  return `<div class="ghf">${segW}<div class="ghf-r">${segA}${segS}</div>${menus ? `<div class="ghf-r">${menus}</div>` : ''}
+    <div class="ghsum"><span id="ghSummary" aria-live="polite">${GH.loading && !GH.rows.length ? 'Loading…' : esc((count + ghWords(f)).replace(/^./, c => c.toUpperCase()))}</span>${changed ? '<button class="btn sm" data-act="gh-reset">Reset</button>' : ''}</div></div>`;
 }
 function ghListHtml() {
-  const chipF = (k, l, on) => `<button class="chip" aria-pressed="${on}" data-act="gh-filter" data-k="${k}">${l}</button>`;
-  const anyPoll = GH.polls.some(p => p.last_success), isNew = GH.only === 'new';
+  const f = GH.f, anyPoll = GH.polls.some(p => p.last_success), isNew = !!f.now || f.activity === 'new';
   const done = isNew && GH.rows.length && !GH.rows.some(t => t.unread) && !GH.loading && !GH.more;
-  const empty = GH.loading ? 'Loading…' : GH.error ? '' : !anyPoll ? 'Waiting for the first poll. Nothing has been read from GitHub yet.'
-    : isNew ? 'All caught up. Nothing has new activity.<div style="margin-top:10px"><button class="btn sm" data-act="gh-filter" data-k="everything">Show everything</button></div>' : 'Nothing here.';
-  return `<div class="chips">${chipF('new', 'New activity', isNew)}${chipF('everything', 'Everything', !isNew)}${ghThreads() ? sortChip('inbound') : ''}<button class="chip" data-act="gh-refresh">Refresh</button></div>
-    <div class="chips">${chipF('all', 'Anyone', !GH.role)}${chipF('owner', 'TJ · owner', GH.role === 'owner')}${chipF('contributor', 'Contributors', GH.role === 'contributor')}</div>
+  const empty = GH.loading ? 'Loading…' : GH.error ? '' : !anyPoll && !GH.rows.length && !(GH.facets && GH.facets.who && GH.facets.who.anyone) ? 'Waiting for the first poll. Nothing has been read from GitHub yet.' : ghEmptyHtml(f);
+  return `${ghControlsHtml()}
+    ${GH.note ? `<div class="ghnote"><span>${esc(GH.note)}</span><button class="btn sm" data-act="gh-note-ok">OK</button></div>` : ''}
     ${GH.stale ? '<div class="ghnote"><span>New activity has arrived since this list was loaded.</span><button class="btn sm" data-act="gh-refresh">Refresh</button></div>' : ''}
     ${done ? '<div class="ghnote"><span>All caught up. These had new activity when the list was loaded.</span></div>' : ''}
-    ${ghPollLine()}
     ${GH.error ? `<div class="banner crit" style="border-radius:10px">${esc(GH.error)}</div>` : ''}
     <section class="card"><div class="list">${GH.rows.map(ghRowHtml).join('') || (empty ? `<div class="empty">${empty}</div>` : '')}</div></section>
-    ${GH.more ? `<button class="btn" data-act="gh-more"${GH.loading ? ' disabled' : ''}>${GH.loading ? 'Loading…' : 'Show more'}</button>` : ''}`;
+    ${GH.more ? `<button class="btn" data-act="gh-more"${GH.loading ? ' disabled' : ''}>${GH.loading ? 'Loading…' : 'Show more'}</button>` : ''}
+    ${ghPollLine()}`;
 }
 function ghListDoc() { return { title: 'GitHub Inbound', kind: 'log', text: '', meta: '', html: ghListHtml(), gh: 'list' }; }
 function ghTabOn() { return UI.tab === 'work' && UI.seg.work === 'inbound' && cap('github.intake'); }
@@ -3738,16 +3841,20 @@ function ghLoad(more) {
   return GH.inflight = ghLoadRun(more);
 }
 async function ghLoadRun(more) {
-  const gen = ++GH_GEN, q = { role: GH.role, only: GH.only, sort: sortOpt('inbound')[0], offset: 0 };
-  const through = SNAP.github_intake ? SNAP.github_intake.through : null;
+  const gen = ++GH_GEN, f = Object.assign({}, GH.f), q = { f, sort: sortOpt('inbound')[0], offset: 0 };
+  const through = SNAP.github_intake ? SNAP.github_intake.through : null, isNew = !!f.now || f.activity === 'new';
   GH.loading = true; GH.error = ''; GH.sort = q.sort;
-  if (!more) { GH.rows = []; GH.more = false; GH.stale = false; GH.last = null; }
-  else q.offset = Math.max(0, (q.only === 'new' ? GH.rows.filter(t => t.unread).length : GH.rows.length) - GH_OVERLAP);
+  if (!more) {
+    // The list on screen, when it is one the server answered, is put aside until this request is answered. A request
+    // that replaces one still on its way has nothing on screen to put aside, and leaves what is already aside alone.
+    if (GH.good) GH.keep = { f: GH.good.f, home: GH.good.home, sort: GH.good.sort, rows: GH.rows, more: GH.more, total: GH.total, facets: GH.facets, polls: GH.polls, through: GH.through, at: GH.at, last: GH.last, stale: GH.stale };
+    GH.good = null; GH.rows = []; GH.more = false; GH.stale = false; GH.last = null; GH.total = null;
+  } else q.offset = Math.max(0, (isNew ? GH.rows.filter(t => t.unread) : f.activity === 'seen' ? GH.rows.filter(t => !t.unread) : GH.rows).length - GH_OVERLAP);
   ghPaint();                                              // the emptied list and "Loading…" show at once
   const have = new Set(GH.rows.map(t => t.key));
-  let d = null, err = '', rows = [], walked = false;
+  let d = null, err = null, rows = [], walked = false;
   for (let tries = 0; tries < 10; tries++) {
-    try { d = await ghFetchList(q); } catch (e) { d = null; err = String(e.message || e); }
+    try { d = await ghFetchList(q); } catch (e) { d = null; err = e; }
     if (gen !== GH_GEN) return;                           // a newer request owns the list now
     if (!d) break;
     rows = d.rows.filter(t => !have.has(t.key));
@@ -3755,12 +3862,38 @@ async function ghLoadRun(more) {
     if (rows.length || !d.more) break;
     q.offset += 50;                                       // a whole page of rows already here: the ones wanted are further on
   }
+  GH.loading = false;
   if (d) {
     rows.forEach(t => { const upTo = GH_SEEN.get(t.key); if (upTo !== undefined && t.unread && ghSeenCovers(t, upTo)) ghSeenLocal(t); });   // read here, with nothing newer on it: read
     GH.rows = GH.rows.concat(rows); GH.polls = d.polls; GH.more = d.more;
-    if (!more) { GH.through = through == null ? null : through; GH.at = Date.now(); }
-  } else GH.error = err;
-  GH.loading = false;
+    GH.total = d.total; GH.facets = d.facets; if (d.repos.length) GH.repos = d.repos;      // each answer's counts are for that moment: the latest are shown
+    if (!more) { GH.through = through == null ? null : through; GH.at = Date.now(); GH.good = { f, home: GH.home, sort: q.sort }; GH.keep = null; }
+  } else if (more) GH.error = String(err && err.message || err || 'More could not be loaded.');   // the rows already loaded stay, and "Show more" with them
+  else {
+    // No answer for this list. Rows and counts are only ever shown under the filters, place and order they were loaded
+    // for, so what happens next depends on the list put aside:
+    //   the same filters and order (a refresh): that list comes back as it was, with its own load time, and says so;
+    //   other filters, which the server refused (400): back to those filters and that list, and says so;
+    //   no such list, and the server refused a choice (a saved one, say): the filters are reset and loaded once;
+    //   anything else: an empty list, the error, and no counts.
+    const keep = GH.keep && GH.keep.home === GH.home && GH.keep.sort === q.sort ? GH.keep : null, refused = !!err && err.status === 400;
+    const why = refused ? `The server did not accept that filter${err.detail ? ' (' + err.detail.slice(0, 120) + ')' : ''}.` : String(err && err.message || err || 'The list could not be loaded.');
+    if (keep && (refused || ghSame(keep.f, f))) {
+      const same = ghSame(keep.f, f);
+      keep.rows.forEach(t => { const upTo = GH_SEEN.get(t.key); if (upTo !== undefined && t.unread && ghSeenCovers(t, upTo)) ghSeenLocal(t); });   // read while the request was on its way: read, unless the row holds something newer
+      Object.assign(GH, { f: Object.assign({}, keep.f), rows: keep.rows, more: keep.more, total: keep.total, facets: keep.facets, polls: keep.polls, through: keep.through, at: keep.at, last: keep.last, stale: keep.stale,
+        good: { f: keep.f, home: keep.home, sort: keep.sort }, keep: null });
+      if (!same && GH.home === 'tab') { UI.inbound = ghToSave(GH.f); saveUI(); }
+      const at = clock(new Date(keep.at).toISOString());
+      GH.error = same ? `The refresh failed (${why.replace(/\.$/, '')}). This is the list as it was loaded at ${at}.` : `${why} Showing the list from before, loaded at ${at}.`;
+    } else if (refused && !ghSame(f, ghHomeFilters())) {
+      GH.f = Object.assign({}, ghHomeFilters()); if (GH.home === 'tab') { UI.inbound = ghToSave(GH.f); saveUI(); }
+      GH.facets = null;
+      await ghLoadRun(false);                             // once: a request for these filters that fails ends in one of the other branches
+      if (gen + 1 === GH_GEN) { GH.error = GH.good ? `${why} The filters were reset.` : `${why} The filters were reset, and that list could not be loaded either: ${GH.error}`; ghPaint(); }
+      return;
+    } else { GH.facets = null; GH.error = why; }
+  }
   ghPaint();
 }
 // Whether a thread as the server last described it holds nothing newer than what was marked read. Before threads the
@@ -3773,14 +3906,13 @@ function ghSeenApply(key, upTo, legacy) { // a "seen" the server accepted, for e
   const open = DOC && DOC.gh === 'thread' && DOC.ghData && DOC.ghData.thread.key === key ? DOC.ghData.thread : null;
   let changed = false;
   new Set([open, GH.rows.find(t => t.key === key)]).forEach(t => { if (t && t.unread && ghSeenCovers(t, now)) { ghSeenLocal(t); changed = true; } });   // a row that has since been told of newer activity stays new
-  if (changed && GH_BADGE.n > 0 && !GH_BADGE.more) GH_BADGE.n--;
-  GH_BADGE.dirty = true;
+  GH_BADGE.dirty = true;                                  // the count beside Work, Inbound is asked for again
 }
 // The number beside Work, Inbound: threads that are themselves unread. Not Now's count, which Clear empties while the
 // threads stay unread. The snapshot does not carry it, so it is asked for when the activity sequence moves or a thread
 // has been read here, and at most every few seconds.
 const GH_BADGE = { n: null, more: false, through: undefined, dirty: false, busy: false, at: 0 };
-function ghBadge() {
+function ghBadge() { // with filters: what the tab opens on by default, new activity from others on open threads
   const g = SNAP.github_intake; if (!cap('github.intake') || !g) return 0;
   if (!ghThreads()) return Number(g.unread) || 0;          // before threads the snapshot's count was the list's own
   if (!GH_BADGE.busy && (GH_BADGE.through !== g.through || GH_BADGE.dirty) && Date.now() - GH_BADGE.at > 4000) ghBadgeLoad(g.through);
@@ -3789,30 +3921,47 @@ function ghBadge() {
 async function ghBadgeLoad(through) {
   GH_BADGE.busy = true; GH_BADGE.at = Date.now(); GH_BADGE.dirty = false;
   try {
-    const r = await api('/api/github-intake/threads?unread=true&sort=activity_desc&limit=100&offset=0');
-    if (r.ok) { const d = await r.json(); GH_BADGE.n = (d.threads || []).length; GH_BADGE.more = !!d.more; GH_BADGE.through = through; }
+    const fl = ghFilters();
+    const r = await api(fl ? '/api/github-intake/threads?activity=new&state=open&role=contributor&sort=activity_desc&limit=1&offset=0' : '/api/github-intake/threads?unread=true&role=contributor&sort=activity_desc&limit=100&offset=0');
+    if (r.ok) { const d = await r.json(); const exact = fl && typeof d.total === 'number'; GH_BADGE.n = exact ? d.total : (d.threads || []).length; GH_BADGE.more = !exact && !!d.more; GH_BADGE.through = through; }
     else GH_BADGE.dirty = true;                             // not answered: a later draw asks again
   } catch { GH_BADGE.dirty = true; }
   GH_BADGE.busy = false;
   if (SNAP && UI.tab === 'work') renderSegbar('work');
 }
 function ghSeenLocal(t) { Object.assign(t, { unread: false, unread_count: 0, owner_unread: 0, contributor_unread: 0 }); }
-function ghFilter(k) {
-  if (k === 'new' || k === 'everything') { GH.only = k === 'new' ? 'new' : 'all'; if (GH.home === 'tab') { UI.inboundOnly = GH.only; saveUI(); } }
-  else GH.role = k === 'all' ? '' : k;
+function ghSet(k, v) { // one filter changed by hand
+  const f = Object.assign({}, GH.f);
+  if (f.now) { f.who = f.now === 'mine_only' ? 'me' : f.now === 'others' ? 'others' : 'anyone'; f.now = ''; }   // no longer the Now tile's own list: an ordinary filtered one from here on
+  if (!(k in GH_DEF) || k === 'now') return;
+  f[k] = v;
+  GH.f = ghUsable(f);
+  if (GH.home === 'tab') { UI.inbound = ghToSave(GH.f); saveUI(); }   // remembered on this device; if storage fails the choice still holds until the page is closed
   ghLoad(false);
 }
-function openGhInbound() { // from Now: what is new, whatever Work, Inbound was last set to
-  GH.home = 'sheet'; GH.only = 'new'; GH.role = '';
+function ghReset() { GH.f = ghUsable(Object.assign({}, ghHomeFilters())); if (GH.home === 'tab') { UI.inbound = ghToSave(GH.f); saveUI(); } ghLoad(false); }
+function ghWide() { const f = Object.assign({}, GH.f, { activity: 'all', state: 'all', now: '' }); GH.f = ghUsable(f); if (GH.home === 'tab') { UI.inbound = ghToSave(GH.f); saveUI(); } ghLoad(false); }
+function openGhInbound(now) { // from Now: the tile's own list, so the list and the number agree. Not remembered.
+  const fl = ghFilters(), g = SNAP.github_intake || {}, split = typeof g.others_unread === 'number' && typeof g.mine_only_unread === 'number';
+  GH.home = 'sheet';
+  GH.f = fl ? Object.assign({}, GH_DEF, { who: 'anyone', activity: 'new', state: 'all', now: split && (now === 'others' || now === 'mine_only') ? now : 'all' })
+    : ghUsable(Object.assign({}, GH_DEF, { who: 'anyone', activity: 'new' }));
+  GH.opened = Object.assign({}, GH.f); GH.good = null; GH.keep = null;
   openDoc(ghListDoc()); history.replaceState(history.state, '', '#github'); ghLoad(false);
 }
 function ghSync() { // called whenever the page is drawn: load what is on screen if it is not loaded, or was loaded for another order
   if (!cap('github.intake')) return;
   const sheet = docLive(DOC) && DOC.gh === 'list', tab = ghTabOn() && !(docLive(DOC) && DOC.gh);
-  if (tab && GH.home !== 'tab') { GH.home = 'tab'; GH.only = UI.inboundOnly === 'all' ? 'all' : 'new'; GH.role = ''; ghLoad(false); return; }
+  if (tab && GH.home !== 'tab') { GH.home = 'tab'; GH.good = null; GH.keep = null; GH.f = ghUsable(ghSavedFilters()); ghLoad(false); return; }
   if ((sheet || tab) && !GH.loading && GH.sort !== sortOpt('inbound')[0]) { ghLoad(false); return; }
   if (ghTabOn()) put('inboundBox', ghListHtml());
 }
+// The two menus are native selects: the phone's own picker, with its own large targets.
+document.addEventListener('change', (e) => {
+  const el = e.target instanceof Element ? e.target.closest('select[data-gh-sel]') : null; if (!el) return;
+  const k = el.dataset.ghSel, v = el.value; el.blur();    // let the list redraw: a focused control holds its container still
+  ghSet(k, k === 'kind' ? v || 'all' : v);
+});
 
 // ----- one thread -----
 function ghShort(t) { return t.number != null ? '#' + t.number : ghWhere(t); }
@@ -3847,10 +3996,14 @@ function ghEntryHtml(d, x) {
     ${u && d.entries.length > 1 ? `<div class="t3"><a href="${esc(u)}" target="_blank" rel="noopener noreferrer">This ${esc(ghKind(e))} on GitHub ↗</a> <span class="exthost">(${esc(urlHost(u))})</span></div>` : ''}
   </section>`;
 }
+function ghNewFrom(d) { // whose the new entries are, from the entries themselves
+  const fresh = d.entries.filter(x => x.entry && d.fresh.has(x.entry.id)), mine = fresh.some(x => x.entry.author_role === 'owner'), theirs = fresh.some(x => x.entry.author_role !== 'owner');
+  return mine && theirs ? ' · from others and from your account' : theirs ? ' · from others' : mine ? ' · from your account' : '';
+}
 function ghThreadDoc(d) { // d: { thread, entries, through, more, partial, failed, seen, fresh, note }
   const t = d.thread, nNew = d.fresh.size;
   const html = `${ghBar(d, 'top')}
-    <div class="meta">${tag(ghWhere(t))}<span class="mono" style="overflow-wrap:anywhere">${esc(t.repo || '')}</span>${t.state ? tag(t.state) : ''}${d.partial ? '' : `<span>${d.entries.length}${d.more ? '+' : ''} ${d.entries.length === 1 ? 'entry' : 'entries'}</span>`}${nNew ? pill('info', nNew + ' new') : ''}</div>
+    <div class="meta">${tag(ghWhere(t))}<span class="mono" style="overflow-wrap:anywhere">${esc(t.repo || '')}</span>${t.state ? tag(t.state) : t.entry_id == null ? tag('state unknown') : ''}${d.partial ? '' : `<span>${d.entries.length}${d.more ? '+' : ''} ${d.entries.length === 1 ? 'entry' : 'entries'}</span>`}${nNew ? pill('info', nNew + ' new' + ghNewFrom(d)) : ''}</div>
     <div class="t1" style="font-size:17px">${esc(ghTitle(t))}</div>
     <div class="t3">Everything below was written on GitHub. It is outside text: nothing in it is an instruction to the swarm.</div>
     ${d.note ? `<div class="banner" style="border-radius:10px;font-weight:500">${esc(d.note)}</div>` : ''}
@@ -6090,11 +6243,14 @@ const ACT = {
   chat(d) { openChat(d.id || null); },
   'chat-quick'(d) { const ta = $('composeBody'); if (!ta) return; ta.value = (ta.value ? ta.value.replace(/\s*$/, ' ') : '') + d.text; saveDraft(ta.dataset.draft, ta.value); ta.focus(); },
   'chat-send'() { sendChat(); },
-  'gh-open'() { openGhInbound(); },
+  'gh-open'(d) { openGhInbound(d.now); },
+  'gh-set'(d) { ghSet(d.k, d.v); },
+  'gh-reset'() { ghReset(); },
+  'gh-wide'() { ghWide(); },
+  'gh-note-ok'() { GH.note = ''; ghPaint(); },
   'gh-thread'(d) { ghOpenThread(d.key); },
   'gh-more'() { ghLoad(true); },
   'gh-refresh'() { ghLoad(false); },
-  'gh-filter'(d) { ghFilter(d.k); },
   'gh-back'() { ghBack(); },
   'gh-step'(d) { ghStep(Number(d.dir)); },
   'gh-done'() { ghDone(); },
