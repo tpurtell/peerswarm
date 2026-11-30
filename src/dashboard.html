@@ -1199,12 +1199,17 @@ function openThread(tid) {
   const ms = (SNAP?.mail || []).filter(m => m.thread_id === tid).sort((a, b) => ms2(a.created_at) - ms2(b.created_at));
   if (!ms.length) { openSearch(tid, 'all'); return; }
   const tn = smNorm(getSummary('thread', tid));
-  openDoc({ title: tn?.title || ms[ms.length - 1].subject || 'Thread', kind: 'log', text: ms.map(m => `${m.from_peer} -> ${m.to_peer}  ${m.created_at}\n${m.subject}\n\n${FULL['mail:' + m.id]?.body ?? m.body ?? ''}`).join('\n\n----\n\n'),
-    meta: `<div class="meta">${tag(ms.length + ' message' + (ms.length === 1 ? '' : 's'))}<span class="mono" data-copy="${esc(tid)}">${esc(tid)}</span></div>${tn && tn.line ? `<div class="ai">${mdLine(tn.line)} ${aiMark(tn)}</div>` : ''}`,
+  const full = (m) => FULL['mail:' + m.id]?.body, cut = (m) => !!m.body_truncated && full(m) == null;
+  const build = () => ({
+    text: ms.map(m => `${m.from_peer} -> ${m.to_peer}  ${m.created_at}\n${m.subject}\n\n${full(m) ?? m.body ?? ''}`).join('\n\n----\n\n'),
     html: ms.map(m => `<div class="card" style="padding:10px 12px;display:flex;flex-direction:column;gap:6px">
       <div class="meta">${pn(m.from_peer)}<span>→</span>${pn(m.to_peer)}${tag(m.kind)}<span class="spacer"></span><span>${clock(m.created_at)} · ${agoWords(m.created_at)}</span></div>
-      <div class="t1" style="font-size:15px">${fmtRefs(m.subject)}</div>${m.body ? mdBody(FULL['mail:' + m.id]?.body ?? m.body) : ''}
+      <div class="t1" style="font-size:15px">${fmtRefs(m.subject)}</div>${m.body ? mdBody(cut(m) ? mdCut(m.body) : (full(m) ?? m.body)) : ''}${cut(m) ? '<div class="t3">Loading the rest…</div>' : ''}
       <div class="meta">${chip('mail', m.id)}${m.item_id ? chip('item', m.item_id) : ''}${m.artifact_path ? chip('artifact', m.artifact_path) : ''}</div></div>`).join('') });
+  openDoc(Object.assign({ title: tn?.title || ms[ms.length - 1].subject || 'Thread', kind: 'log',
+    meta: `<div class="meta">${tag(ms.length + ' message' + (ms.length === 1 ? '' : 's'))}<span class="mono" data-copy="${esc(tid)}">${esc(tid)}</span></div>${tn && tn.line ? `<div class="ai">${mdLine(tn.line)} ${aiMark(tn)}</div>` : ''}` }, build()));
+  const doc = DOC, need = ms.filter(cut);
+  if (need.length) Promise.all(need.map(m => loadFull('mail', m.id))).then(() => { if (docLive(doc)) { Object.assign(doc, build()); renderDoc(); } });   // the snapshot held only the start of these
 }
 async function lookupRef(type, id) { // a reference to something the snapshot does not hold
   if ((type === 'item' || type === 'mail') && cap('stream.slim')) {
@@ -2345,7 +2350,7 @@ function mailRow(m) {
       ${n?.line ? `<div class="t2 clamp2">${mdLine(n.line, C1)} ${aiMark(n)}</div>` : (m.body ? `<div class="t2 clamp2">${mdPreview(m.body, C1)}</div>` : '')}
     </div>`;
   const inThread = m.thread_id ? (SNAP.mail || []).filter(x => x.thread_id === m.thread_id).length : 0;
-  const raw = `<div class="t1" style="font-size:15px">${fmtRefs(m.subject)}</div>${m.body ? mdBody(m.body, null, 'scrolly') : ''}${m.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
+  const raw = `<div class="t1" style="font-size:15px">${fmtRefs(m.subject)}</div>${m.body ? mdBody(m.body_truncated ? mdCut(m.body) : m.body, null, 'scrolly') : ''}${m.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
   const body = `${tn && tn.line ? `<div class="threadsum"><div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">The thread so far</div><div class="ai">${mdLine(tn.line)} ${aiMark(tn)}</div>${tn.bullets.length ? `<ul class="sm-b">${tn.bullets.map(b => `<li>${mdLine(b)}</li>`).join('')}</ul>` : ''}</div>` : ''}
     ${smDetail('mail:' + m.id, n, raw, 'Original message')}
     <div class="meta"><span class="tag mono" data-copy="mail #${m.id}">mail #${m.id}</span>${m.priority && m.priority !== 'normal' ? tag(m.priority, m.priority === 'urgent' ? 'blocked' : 'p1') : ''}${m.tier_hint ? tag(m.tier_hint, 'viol') : ''}
@@ -2429,7 +2434,7 @@ function itemRow(it, noOwner) {
   const mine = (list) => (list || []).filter(x => x.item_id === it.id);
   const rvs = mine(SNAP.reviews), mgs = mine(SNAP.merges), aks = mine(SNAP.operator_asks), arts = mine(SNAP.artifacts);
   const jbs = mine(SNAP.jobs).sort((a, b) => b.id - a.id);
-  const raw = `<div class="t1" style="font-size:15px">${fmtRefs(it.title, CI)}</div>${it.body ? mdBody(it.body, CI, 'scrolly') : ''}${it.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
+  const raw = `<div class="t1" style="font-size:15px">${fmtRefs(it.title, CI)}</div>${it.body ? mdBody(it.body_truncated ? mdCut(it.body) : it.body, CI, 'scrolly') : ''}${it.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
   const body = `${smDetail('item:' + it.id, n ? Object.assign({}, n, { next: '' }) : null, raw, 'Original description')}
     <dl class="kvs">
       <dt>Status</dt><dd>${esc(it.status.replace('_', ' '))} · updated ${agoWords(it.updated_at)}</dd>
@@ -4350,11 +4355,26 @@ const C1 = { compact: true }, CI = { item: true }, CI1 = { item: true, compact: 
 //   mdLine     one line of prose inside a row: bold, code, links and chips. No blocks, and no italics, because a line
 //              of engineering text is full of single asterisks and underscores that are not emphasis ("tests/*.py").
 // Titles and subjects are not Markdown and stay as they are (fmtRefs).
-let MD_CTX = null, MD_LITE = false;
+// In a message, emphasis is narrower than in a document. Messages here are engineering text: "compile_{a,b}_aot and
+// muse compile_{c}" and "lambda *args, **kw" are not emphasis. So in messages underscores never mark anything, and a
+// pair of single asterisks is italic only when it wraps whole words (space or "(" before, space or punctuation after).
+let MD_CTX = null, MD_LITE = false, MD_MSG = false;
 function mdBody(text, ctx, cls) {
   if (text == null || text === '') return '';
-  const prev = MD_CTX; MD_CTX = ctx || null;
-  try { return `<div class="doc msg${cls ? ' ' + cls : ''}">${mdDoc(String(text), null)}</div>`; } finally { MD_CTX = prev; }
+  const prev = [MD_CTX, MD_MSG]; MD_CTX = ctx || null; MD_MSG = true;
+  try { return `<div class="doc msg${cls ? ' ' + cls : ''}">${mdDoc(String(text), null)}</div>`; } finally { MD_CTX = prev[0]; MD_MSG = prev[1]; }
+}
+function mdCut(text) { // a text the server cut short (the slim snapshot keeps 300 characters): drop the stump of a table or an open code block, so no half-drawn block shows while the rest loads
+  let lines = String(text || '').replace(/\r\n?/g, '\n').split('\n'), open = -1;
+  lines.forEach((l, i) => { if (/^\s{0,3}(`{3,}|~{3,})/.test(l)) open = open < 0 ? i : -1; });
+  if (open >= 0) lines = lines.slice(0, open);
+  while (lines.length && (!lines[lines.length - 1].trim() || /^\s*\|/.test(lines[lines.length - 1]) || /^\s{0,3}#{1,6}\s*$/.test(lines[lines.length - 1]))) lines.pop();
+  if (!lines.length) return '';
+  let last = lines[lines.length - 1];
+  if ((last.match(/\*\*/g) || []).length % 2) last = last.replace(/\*\*(?!.*\*\*)/, '');
+  if ((last.match(/`/g) || []).length % 2) last = last.replace(/`(?!.*`)/, '');
+  lines[lines.length - 1] = last.replace(/\s+$/, '') + ' …';
+  return lines.join('\n');
 }
 function mdLine(text, ctx) {
   const prev = [MD_CTX, MD_LITE]; MD_CTX = ctx || null; MD_LITE = true;
@@ -4425,7 +4445,10 @@ function mdEmph(raw) {
   const held = [];
   let t = fmtDecor(raw, (html) => { held.push(html); return `\u0001${held.length - 1}\u0001`; }, MD_CTX || {})
     .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
-  if (!MD_LITE) t = t
+  if (!MD_LITE && MD_MSG) t = t
+    .replace(/(^|[\s(])\*([^*\s](?:[^*\n]*?[^*\s])?)\*(?=$|[\s.,;:!?)])/g, '$1<i>$2</i>')
+    .replace(/~~([^~\n]+)~~/g, '<s>$1</s>');
+  else if (!MD_LITE) t = t
     .replace(/(^|[^\w_])__([^_\n]+)__(?![\w])/g, '$1<b>$2</b>')
     .replace(/(^|[^\w*\\])\*([^*\s][^*\n]*?)\*(?![\w*])/g, '$1<i>$2</i>')
     .replace(/(^|[^\w_\\])_([^_\s][^_\n]*?)_(?![\w_])/g, '$1<i>$2</i>')
