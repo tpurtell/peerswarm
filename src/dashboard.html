@@ -1503,6 +1503,7 @@ let SNAP = null;
 let PANES = {};
 let SNAP_AT = 0;            // when the last snapshot arrived (ms)
 let SNAP_FROM_CACHE = false;
+let SNAP_EDITS = 0;         // how many times this page has changed SNAP in place after an action of its own (the OCR switch, Clear on the Inbound tile, the digest marked seen). A snapshot replaces SNAP; these do not, so a reply asked for before one of them cannot be told from fresh data by looking at SNAP alone (see budgetReread)
 let CONN = 'connecting';    // connecting | live | reconnecting | offline
 const TABS = ['now', 'swarm', 'work', 'hw', 'budget'];
 const SEGS = {
@@ -1790,6 +1791,7 @@ async function toggleOcr() {
     const res = await operatorPost('/api/operator/ocr', { enabled: next });
     if (res && res.ocr) SNAP.ocr = res.ocr;
     else SNAP.ocr.enabled = next;
+    SNAP_EDITS++;
     toast(next ? 'OpenCodeReview is ON for code reviews.' : 'OpenCodeReview is OFF (using peer agents).');
   } catch { /* operatorPost already notified */ }
   OCR_BUSY = false;
@@ -2982,12 +2984,15 @@ function budgetDraw() { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview
 // in its usual way. A good reply is applied like any other snapshot, and proves nothing about being signed in.
 // An older reply never replaces newer data: it is used only if nothing else arrived while it was out, or its server
 // time is later than what is shown. (applySnapshot and the stream do not check this themselves.)
+// It is not used at all if this page changed SNAP in place while it was out (SNAP_EDITS): the reply was asked for
+// before that change, so it would put the old value back, for example an OCR switch that was just saved. The next
+// stream data, which is newer than the change, still replaces it as usual.
 async function budgetReread() {
-  const had = SNAP;
+  const had = SNAP, edits = SNAP_EDITS;
   try {
     const r = await fetch(SNAPSHOT_URL, { credentials: 'same-origin' });
     if (!r.ok) return;
-    await snapshotIn(r, (snap) => SNAP !== had && !(Date.parse(snap && snap.server_time) > Date.parse(SNAP && SNAP.server_time)));
+    await snapshotIn(r, (snap) => SNAP_EDITS !== edits || (SNAP !== had && !(Date.parse(snap && snap.server_time) > Date.parse(SNAP && SNAP.server_time))));
   } catch {}
 }
 async function budgetRefresh(peer) {
@@ -3022,12 +3027,14 @@ async function budgetSignIn(peer) {
   if (BUDGET_SIGNIN.busy || !s || s.ask !== 'again') return;
   const tok = getOperatorToken();                          // the token this tap is about
   Object.assign(BUDGET_SIGNIN, { busy: true, peer }); budgetDraw();
-  try { await ensureSession(true, true); } catch {}        // quiet: where a rejection is shown is decided below, when the answer is in
+  let c = null;
+  try { c = await sessionCheck(true, true); } catch {}     // quiet: where a rejection is shown is decided below, when the answer is in
   Object.assign(BUDGET_SIGNIN, { busy: false, peer: null });
-  // What is said is what the check of that token found (AUTH.checked), never a guess from what is stored now:
-  // "rejected" only when the server answered 401 for it while it was still the stored token; an address refusal only
-  // when this check met it. If the token was replaced or cleared meanwhile, or no check of it ran, nothing is claimed.
-  const c = AUTH.checked, kind = tok && c && c.tok === tok ? c.kind : 'changed', has = !!getOperatorToken();
+  // What is said is what the check of that token found (the result handed back to this call), never a guess from
+  // what is stored now: "rejected" only when the server answered 401 for it while it was still the stored token; an
+  // address refusal only when this check met it. If the token was replaced or cleared meanwhile, or there was no
+  // token to check, nothing is claimed.
+  const kind = tok && c && c.kind !== 'none' ? c.kind : 'changed', has = !!getOperatorToken();
   const said = kind === 'ok' ? { note: 'Signed in. Press Refresh to read the usage.', bad: false, ask: '' }
     : kind === 'rejected' ? { note: 'The token saved on this device was rejected, so it has been removed. Sign in, then press Refresh again.', bad: true, ask: 'open' }
     : kind === 'refused' ? { note: `${c.text} The saved token is kept.`, bad: true, ask: 'again' }
@@ -3926,7 +3933,7 @@ async function ghClear() { // Now only: the tile forgets what it has shown so fa
   const g = SNAP.github_intake; if (!g || g.through == null) return;
   try {
     await operatorPost('/api/operator/github-intake/clear', { through: g.through });
-    Object.assign(g, { unread: 0, owner_unread: 0, contributor_unread: 0 }, 'others_unread' in g ? { others_unread: 0, mine_only_unread: 0 } : {}); renderGhInbound();
+    Object.assign(g, { unread: 0, owner_unread: 0, contributor_unread: 0 }, 'others_unread' in g ? { others_unread: 0, mine_only_unread: 0 } : {}); SNAP_EDITS++; renderGhInbound();
     toast('Cleared from Now. Nothing was marked read: each thread keeps its own mark under Work, Inbound.', { ms: 6000 });
     refreshSnapshot();
   } catch { /* operatorPost has said why */ }
@@ -6230,7 +6237,7 @@ const AUTH = {
   minting: null, lastMint: 0,
   mintTok: null,       // the token the check in `minting` is for: its answer belongs to that token and to no other
   mintSilent: false,   // that check opens no sheet and shows no message: true only while every caller waiting on it asked for that
-  checked: null,       // the last finished check: { tok, kind: 'ok' | 'rejected' | 'refused' | 'unchecked' | 'changed', text }
+  mintSeq: 0,          // a number for each check, carried in its result
 };
 function isUnlocked() { return !!getOperatorToken() || AUTH.session; }
 function applySessionInfo(d) {
@@ -6254,48 +6261,63 @@ async function loadAuthStatus() {
   renderLock();
 }
 // Turn the stored token into a session cookie. Single-flight; safe to call often.
-// A check belongs to the token it was sent with. Its answer is used only while that token is still the stored one: a
-// 401 never removes a token saved since, and a late success never signs a newer token in. A call made while a check
-// of another token is running waits for that one, then checks the token stored by then, so the newest save wins and
-// no token is ever answered for by another's check.
+// A check belongs to the token it was sent with. When its answer comes back, this page looks at the stored token
+// again and uses the answer only if it is still that token: a 401 does not remove a token this page finds replaced,
+// and a late success does not sign a replaced token in. A call made while a check of another token is running waits
+// for that one, then checks the token stored by then, so each token gets its own check and the newest save wins.
+// (These are this page's own looks at localStorage, one at a time. Looking and removing are separate steps, so a
+// change made by another tab between them is not excluded.)
 // silent: a caller that says the result itself, where it belongs (budgetSignIn). A rejected token is still removed
 // and a refused address still noted, but no sheet opens and no message shows. Any ordinary caller that joins the
-// check makes it an ordinary one again, so it is never left without its message.
-// AUTH.checked says what the last finished check found, for that one caller; everyone else gets true or false as before.
-function ensureSession(force, silent) {
+// check makes it an ordinary one again, so it is never left without its message; that is looked at when the answer
+// is applied, not when the check starts.
+// sessionCheck resolves to what its check found, for the callers waiting on it and nobody else:
+//   { id, ok, kind: 'ok' | 'rejected' | 'refused' | 'unchecked' | 'changed' | 'none', text }
+// about the token that was stored when it was called ('changed': that token was replaced or cleared meanwhile, so
+// nothing is claimed about it; 'none': no token was stored). Nothing about a check, and no token, is kept after it.
+// ensureSession is the same check for everyone else: true or false, as before.
+function ensureSession(force, silent) { return sessionCheck(force, silent).then(o => o.ok); }
+function sessionCheck(force, silent) {
   const tok = getOperatorToken();
-  if (!tok || AUTH.legacy === true) return Promise.resolve(false);
-  if (AUTH.session && !force) return Promise.resolve(true);
+  if (!tok || AUTH.legacy === true) return Promise.resolve({ id: 0, ok: false, kind: tok ? 'unchecked' : 'none', text: '' });
+  if (AUTH.session && !force) return Promise.resolve({ id: 0, ok: true, kind: 'ok', text: '' });
   if (AUTH.minting) {
     if (AUTH.mintTok === tok) { if (!silent) AUTH.mintSilent = false; return AUTH.minting; }
-    const again = () => ensureSession(force, silent);   // another token's check: not this token's answer, whatever it says
+    // Another token's check is running: not this token's answer, whatever it says. Wait for it, then check what is
+    // stored by then. If that is no longer the token this call was about, the caller is told so.
+    const again = () => getOperatorToken() === tok ? sessionCheck(force, silent) : sessionCheck(force, silent).then(o => ({ id: o.id, ok: o.ok, kind: 'changed', text: '' }));
     return AUTH.minting.then(again, again);
   }
+  const id = ++AUTH.mintSeq;
   AUTH.mintTok = tok; AUTH.mintSilent = !!silent;
   AUTH.minting = (async () => {
-    let kind = 'unchecked', text = '';
+    let ok = false, kind = 'unchecked', text = '';
     try {
       const r = await fetch('/api/operator/session', {
         method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', 'X-Operator-Token': tok, 'X-PeerSwarm-Session': '1' }, body: '{}',
       });
-      if (r.status === 404 || r.status === 405) { AUTH.legacy = true; return false; }
-      AUTH.legacy = false;                       // the endpoint exists, whatever it answers next
-      if (r.status === 401) {
-        if (getOperatorToken() === tok) { tokenRejected(AUTH.mintSilent); kind = 'rejected'; }   // only the token that was refused is removed
-        return false;
+      if (r.status === 404 || r.status === 405) AUTH.legacy = true;
+      else {
+        AUTH.legacy = false;                     // the endpoint exists, whatever it answers next
+        if (r.status === 401) {
+          if (getOperatorToken() === tok) { tokenRejected(AUTH.mintSilent); kind = 'rejected'; }   // only the token that was refused is removed
+        } else if (r.status === 403 || r.status === 409) {
+          // A refused address is about this page, not about one token: it is noted whichever token is stored by now.
+          // Whether to say it aloud is decided when the answer's body has been read, so a caller that joined meanwhile is counted.
+          if (await noteForbidden(r, () => AUTH.mintSilent)) { kind = 'refused'; text = AUTH.forbidden; }
+        } else if (r.ok) {
+          const d = await r.json().catch(() => ({}));
+          if (getOperatorToken() === tok) {      // replaced or cleared meanwhile: this answer signs nothing in
+            applySessionInfo({ session: Object.assign({ active: true, via: 'token' }, d.session || {}) });
+            ok = true; kind = 'ok';
+          }
+        }
       }
-      if (r.status === 403 || r.status === 409) { if (await noteForbidden(r, AUTH.mintSilent)) { kind = 'refused'; text = AUTH.forbidden; } return false; }
-      if (!r.ok) return false;
-      const d = await r.json().catch(() => ({}));
-      if (getOperatorToken() !== tok) return false;   // replaced or cleared meanwhile: this answer signs nothing in
-      applySessionInfo({ session: Object.assign({ active: true, via: 'token' }, d.session || {}) });
-      kind = 'ok';
-      return true;
-    } catch { return false; } finally {
-      if (kind !== 'rejected' && getOperatorToken() !== tok) kind = 'changed';   // whatever came back, it is no longer about the stored token
-      AUTH.checked = { tok, kind, text }; AUTH.minting = null; AUTH.mintTok = null; AUTH.lastMint = Date.now(); renderLock();
-    }
+    } catch {}
+    if (kind !== 'rejected' && getOperatorToken() !== tok) { kind = 'changed'; text = ''; }   // whatever came back, it is no longer about the stored token
+    AUTH.minting = null; AUTH.mintTok = null; AUTH.lastMint = Date.now(); renderLock();
+    return { id, ok, kind, text };
   })();
   return AUTH.minting;
 }
@@ -6305,7 +6327,7 @@ function tokenRejected(silent) { // silent: the caller offers the unlock sheet i
   updateAuthBar();
   if (!silent) openSettings('That token was rejected. Paste a fresh one from `peerswarm ask token`.', true);
 }
-async function noteForbidden(res, silent) {
+async function noteForbidden(res, silent) { // silent: true or false, or a function asked only when the refusal is applied (after the body has been read)
   let d = {}; try { d = await res.json(); } catch {}
   const aboutOrigin = ['foreign_origin', 'session_header_required', 'insecure_origin'].includes(d.code) || (!d.code && /\b(host|origin)\b/i.test(String(d.error || '')));
   if (!aboutOrigin) return false;   // e.g. an artifact path outside the store: not an address problem
@@ -6314,7 +6336,7 @@ async function noteForbidden(res, silent) {
     : d.code === 'insecure_origin' ? `The server will not start a session over this address. Open the dashboard at ${where}.`
     : `The server refused this address (${location.origin}). Open the dashboard at ${where}.`;
   renderLock();
-  if (!silent) toast(AUTH.forbidden, { error: true, ms: 8000 });
+  if (!(typeof silent === 'function' ? silent() : silent)) toast(AUTH.forbidden, { error: true, ms: 8000 });
   return true;
 }
 async function purgeLocalData() { // nothing readable may stay on a device that is no longer signed in
@@ -6765,7 +6787,7 @@ function markDigestSeen() {
   DIGEST_SHOWN_AT = 0; HAS_DIGEST = false;
   if (cap('digest') && cap('read_marks') && SNAP.last_event_id != null && isUnlocked()) {
     operatorPost('/api/operator/read', { scope: 'digest', up_to_event_id: SNAP.last_event_id }, { quiet: true }).then(refreshSnapshot).catch(() => {});
-    if (SNAP.digest) { SNAP.digest.counts = {}; SNAP.digest.summary = null; SNAP.digest.highlights = []; }
+    if (SNAP.digest) { SNAP.digest.counts = {}; SNAP.digest.summary = null; SNAP.digest.highlights = []; SNAP_EDITS++; }
   }
   LS.set('ps_seen', Date.now());
   renderNeeds();
