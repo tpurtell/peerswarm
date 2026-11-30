@@ -465,26 +465,166 @@ fn build_colab_args<'a>(config_path: Option<&'a Path>, sub_args: &[&'a str]) -> 
     args
 }
 
-/// Build the exact `colab ssh` argument vector including the isolated `-i <identity>` key
-/// before `--` so `colab ssh` never depends on `~/.ssh/id_ed25519.pub` or `~/.ssh/id_ecdsa.pub`.
-fn build_colab_ssh_args(
+/// OpenSSH target host used by `colab_cli` (`colab_cli/commands/ssh.py:_SSH_HOST`).
+const COLAB_SSH_TARGET: &str = "root@colab-runtime";
+
+/// Build the provider-supported `colab ssh --proxy-mode` OpenSSH `ProxyCommand` string with
+/// every argument shell-quoted cleanly.
+fn build_colab_proxy_command(
+    colab_bin: &str,
+    cfg_path: &Path,
+    session_name: &str,
+    identity_path: &Path,
+) -> String {
+    [
+        colab_bin.to_string(),
+        "--config".to_string(),
+        cfg_path.display().to_string(),
+        "ssh".to_string(),
+        "--proxy-mode".to_string(),
+        "-s".to_string(),
+        session_name.to_string(),
+        "-i".to_string(),
+        identity_path.display().to_string(),
+    ]
+    .into_iter()
+    .map(|arg| crate::tmux::shell_quote(&arg))
+    .collect::<Vec<_>>()
+    .join(" ")
+}
+
+/// Build the strict, hermetic OpenSSH policy flags for Colab execution (Item #51 / Review #203):
+/// - `-F /dev/null` prevents inheriting `~/.ssh/config` or `/etc/ssh/ssh_config`
+/// - `IdentitiesOnly=yes` + `IdentityAgent=none` + `-i <dedicated_key>` ensure ONLY the dedicated
+///   Colab Ed25519 key is ever offered
+/// - `ForwardAgent=no` + `ForwardX11=no` + `ClearAllForwardings=yes` block all forwarding
+/// - `BatchMode=yes`, `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`,
+///   `GlobalKnownHostsFile=/dev/null`, `LogLevel=ERROR` keep non-interactive execution hermetic
+/// - `ProxyCommand=<colab --config <cfg> ssh --proxy-mode -s <sess> -i <key>>` bridges stdio over
+///   the official `colab_cli` WebSocket proxy.
+fn build_colab_openssh_policy_args(proxy_command: &str, identity_path: &Path) -> Vec<String> {
+    vec![
+        "-F".into(),
+        "/dev/null".into(),
+        "-o".into(),
+        "IdentitiesOnly=yes".into(),
+        "-o".into(),
+        "IdentityAgent=none".into(),
+        "-o".into(),
+        "ForwardAgent=no".into(),
+        "-o".into(),
+        "ForwardX11=no".into(),
+        "-o".into(),
+        "ClearAllForwardings=yes".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=no".into(),
+        "-o".into(),
+        "UserKnownHostsFile=/dev/null".into(),
+        "-o".into(),
+        "GlobalKnownHostsFile=/dev/null".into(),
+        "-o".into(),
+        "LogLevel=ERROR".into(),
+        "-o".into(),
+        format!("ProxyCommand={}", proxy_command.replace('%', "%%")),
+        "-i".into(),
+        identity_path.display().to_string(),
+    ]
+}
+
+/// Build the complete direct OpenSSH `ssh` invocation for executing a command inside `/content`
+/// on a provisioned Colab runtime over `colab ssh --proxy-mode`.
+fn build_colab_openssh_args(
+    colab_bin: &str,
     cfg_path: &Path,
     session_name: &str,
     identity_path: &Path,
     command: &[String],
 ) -> Vec<String> {
-    let mut exec_args: Vec<String> = vec![
-        "--config".into(),
-        cfg_path.display().to_string(),
-        "ssh".into(),
-        "-s".into(),
-        session_name.to_string(),
-        "-i".into(),
-        identity_path.display().to_string(),
-        "--".into(),
-    ];
-    exec_args.extend(command.iter().cloned());
+    let proxy_cmd = build_colab_proxy_command(colab_bin, cfg_path, session_name, identity_path);
+    let mut exec_args = build_colab_openssh_policy_args(&proxy_cmd, identity_path);
+    exec_args.push("-T".into());
+    exec_args.push(COLAB_SSH_TARGET.into());
+    let remote_line = if command.len() == 1 {
+        command[0].clone()
+    } else {
+        command
+            .iter()
+            .map(|a| crate::tmux::shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    exec_args.push(format!("cd /content 2>/dev/null; {remote_line}"));
     exec_args
+}
+
+/// Cryptographically verify that `key_path` is a usable, unencrypted Ed25519 private key whose
+/// derived public key matches `pub_path` (type + key blob), without logging any key material
+/// (Review #203 `[IMPORTANT]`).
+fn verify_ed25519_keypair_crypto(key_path: &Path, pub_path: &Path) -> Result<()> {
+    let out = Command::new("ssh-keygen")
+        .args(["-y", "-P", "", "-f"])
+        .arg(key_path)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| {
+            format!(
+                "failed executing `ssh-keygen -y` to validate Colab SSH keypair at {}",
+                key_path.display()
+            )
+        })?;
+    if !out.status.success() {
+        bail!(
+            "dedicated Colab SSH private key at {} is corrupted, unusable, or passphrase-encrypted (ssh-keygen -y exited {:?})",
+            key_path.display(),
+            out.status.code()
+        );
+    }
+    let derived_str = std::str::from_utf8(&out.stdout).map_err(|_| {
+        anyhow::anyhow!(
+            "dedicated Colab SSH private key at {} produced non-UTF-8 public key output",
+            key_path.display()
+        )
+    })?;
+    let mut derived_parts = derived_str.trim().split_whitespace();
+    let derived_type = derived_parts.next().unwrap_or("");
+    let derived_blob = derived_parts.next().unwrap_or("");
+    if derived_type != "ssh-ed25519" || derived_blob.is_empty() {
+        bail!(
+            "dedicated Colab SSH private key at {} is not a valid Ed25519 key (expected ssh-ed25519)",
+            key_path.display()
+        );
+    }
+
+    let pub_raw = std::fs::read_to_string(pub_path).with_context(|| {
+        format!(
+            "failed reading dedicated Colab SSH public key at {}",
+            pub_path.display()
+        )
+    })?;
+    let pub_line = pub_raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let mut pub_parts = pub_line.split_whitespace();
+    let pub_type = pub_parts.next().unwrap_or("");
+    let pub_blob = pub_parts.next().unwrap_or("");
+    if pub_type != "ssh-ed25519" || pub_blob.is_empty() {
+        bail!(
+            "dedicated Colab SSH public key at {} is not a valid ssh-ed25519 public key",
+            pub_path.display()
+        );
+    }
+    if pub_blob != derived_blob {
+        bail!(
+            "dedicated Colab SSH public key at {} does not match private key at {}",
+            pub_path.display(),
+            key_path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Ensure a dedicated, workspace-isolated Ed25519 SSH keypair exists OUTSIDE `work/` at
@@ -560,6 +700,7 @@ pub fn ensure_colab_ssh_identity(ws: &Workspace) -> Result<PathBuf> {
 
     match (key_state, pub_state) {
         (KeyFileState::ValidNonEmpty, KeyFileState::ValidNonEmpty) => {
+            verify_ed25519_keypair_crypto(&key_path, &pub_path)?;
             return Ok(key_path);
         }
         (KeyFileState::Missing, KeyFileState::Missing) => {}
@@ -657,7 +798,7 @@ pub fn ensure_colab_ssh_identity(ws: &Workspace) -> Result<PathBuf> {
         });
     }
 
-    // Final verification of installed keypair permissions/ownership before returning.
+    // Final structural + cryptographic verification of installed keypair before returning.
     if inspect_key_file_strict(&key_path, 0o077, "Colab SSH private key")?
         != KeyFileState::ValidNonEmpty
         || inspect_key_file_strict(&pub_path, 0o022, "Colab SSH public key")?
@@ -668,6 +809,7 @@ pub fn ensure_colab_ssh_identity(ws: &Workspace) -> Result<PathBuf> {
             key_path.display()
         );
     }
+    verify_ed25519_keypair_crypto(&key_path, &pub_path)?;
 
     Ok(key_path)
 }
@@ -1530,9 +1672,9 @@ fn spawn_and_wait_billed(
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());
     if strip_ssh_agent {
-        // Item #51 / `#1701`: strip host SSH agent env vars on `colab ssh` so OpenSSH invoked by
-        // `colab_cli` (which does not pass `IdentitiesOnly=yes` / `IdentityAgent=none`) can never
-        // offer host agent keys to a Colab VM.
+        // Item #51 / Review #203: defense-in-depth alongside OpenSSH `-F /dev/null` +
+        // `IdentitiesOnly=yes` + `IdentityAgent=none` + `ForwardAgent=no` — also strip host agent
+        // env vars on the isolated `ssh` subprocess and its `colab ssh --proxy-mode` child.
         cmd.env_remove("SSH_AUTH_SOCK").env_remove("SSH_AGENT_PID");
     }
     if inherit_stdio {
@@ -1953,9 +2095,14 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
             }
         }
 
-        // 4. Execute command on the Colab VM via `colab --config <cfg> ssh -s <session> -i <key> -- <cmd...>`
+        // 4. Execute command on the Colab VM via direct hermetic OpenSSH `ssh` (`-F /dev/null`,
+        //    `IdentitiesOnly=yes`, `IdentityAgent=none`, `ForwardAgent=no`, `ForwardX11=no`,
+        //    `ClearAllForwardings=yes`, `BatchMode=yes`, `UserKnownHostsFile=/dev/null`,
+        //    `GlobalKnownHostsFile=/dev/null`, `-i <isolated_key>`) bridged through the official
+        //    `colab --config <cfg> ssh --proxy-mode -s <session> -i <isolated_key>` ProxyCommand.
         if sync_in_ok {
-            let exec_args = build_colab_ssh_args(
+            let exec_args = build_colab_openssh_args(
+                ws.config.colab.colab_bin.trim(),
                 &cfg_path,
                 &session_name,
                 &ssh_identity_path,
@@ -1967,7 +2114,7 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
                 ws,
                 &conn,
                 &mut guard,
-                ws.config.colab.colab_bin.trim(),
+                "ssh",
                 &exec_refs,
                 true,
                 true,
@@ -3447,7 +3594,10 @@ model = "gemini-4-neon-high"
         // 2. Idempotent on repeat calls (identical keypair bytes, never regenerated)
         let key_path_2 = ensure_colab_ssh_identity(&ws).unwrap();
         assert_eq!(key_path_2, key_path);
-        assert_eq!(std::fs::read(&key_path).unwrap(), priv_bytes_1);
+        assert!(
+            std::fs::read(&key_path).unwrap() == priv_bytes_1,
+            "dedicated Colab private key bytes unexpectedly changed across idempotent call"
+        );
         assert_eq!(std::fs::read_to_string(&pub_path).unwrap(), pub_text_1);
 
         // 3. Artifact path resolver refuses traversal AND symlinks to `secrets/colab/ssh_ed25519`!
@@ -3473,26 +3623,30 @@ model = "gemini-4-neon-high"
             );
         }
 
-        // 4. `colab ssh` args include `-i <state_dir>/secrets/colab/ssh_ed25519` before `--`
+        // 4. Direct hermetic OpenSSH `ssh` args include strict isolation options + `--proxy-mode` ProxyCommand
         let cfg_path = ws.work_dir.join("colab/job-1/sessions.json");
         let cmd = vec!["python3".to_string(), "-c".to_string(), "print(1)".to_string()];
-        let ssh_args = build_colab_ssh_args(&cfg_path, "ps-j1-smoke", &key_path, &cmd);
-        assert_eq!(
-            ssh_args,
-            vec![
-                "--config".to_string(),
-                cfg_path.display().to_string(),
-                "ssh".to_string(),
-                "-s".to_string(),
-                "ps-j1-smoke".to_string(),
-                "-i".to_string(),
-                key_path.display().to_string(),
-                "--".to_string(),
-                "python3".to_string(),
-                "-c".to_string(),
-                "print(1)".to_string(),
-            ]
-        );
+        let ssh_args = build_colab_openssh_args("colab", &cfg_path, "ps-j1-smoke", &key_path, &cmd);
+        assert!(ssh_args.windows(2).any(|w| w == ["-F", "/dev/null"]));
+        assert!(ssh_args.windows(2).any(|w| w == ["-o", "IdentitiesOnly=yes"]));
+        assert!(ssh_args.windows(2).any(|w| w == ["-o", "IdentityAgent=none"]));
+        assert!(ssh_args.windows(2).any(|w| w == ["-o", "ForwardAgent=no"]));
+        assert!(ssh_args.windows(2).any(|w| w == ["-o", "ForwardX11=no"]));
+        assert!(ssh_args.windows(2).any(|w| w == ["-o", "ClearAllForwardings=yes"]));
+        assert!(ssh_args.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+        assert!(ssh_args.windows(2).any(|w| w == ["-o", "UserKnownHostsFile=/dev/null"]));
+        assert!(ssh_args.windows(2).any(|w| w == ["-o", "GlobalKnownHostsFile=/dev/null"]));
+        assert!(ssh_args.windows(2).any(|w| w == ["-i", key_path.to_str().unwrap()]));
+        let proxy_opt = ssh_args
+            .iter()
+            .find(|a| a.starts_with("ProxyCommand="))
+            .expect("expected ProxyCommand option");
+        assert!(proxy_opt.contains("--proxy-mode"), "got: {proxy_opt}");
+        assert!(proxy_opt.contains("ps-j1-smoke"), "got: {proxy_opt}");
+        assert!(proxy_opt.contains(key_path.to_str().unwrap()), "got: {proxy_opt}");
+        assert_eq!(ssh_args[ssh_args.len() - 3], "-T");
+        assert_eq!(ssh_args[ssh_args.len() - 2], COLAB_SSH_TARGET);
+        assert!(ssh_args[ssh_args.len() - 1].starts_with("cd /content 2>/dev/null; "));
 
         // 5. Security fail-closed checks: bad permissions, symlinks, and partial keypair MUST fail!
         #[cfg(unix)]
@@ -3525,9 +3679,8 @@ model = "gemini-4-neon-high"
                 format!("{err_partial:#}").contains("incomplete/empty"),
                 "got: {err_partial:#}"
             );
-            assert_eq!(
-                std::fs::read(&key_path).unwrap(),
-                priv_bytes_1,
+            assert!(
+                std::fs::read(&key_path).unwrap() == priv_bytes_1,
                 "existing private key must NEVER be overwritten on partial keypair error"
             );
             std::fs::write(&pub_path, &saved_pub).unwrap();
@@ -3553,5 +3706,172 @@ model = "gemini-4-neon-high"
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_colab_openssh_policy_hermetic_ssh_g_overrides_hostile_ssh_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            "[project]\nname = \"colab-ssh-g\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        let key_path = ensure_colab_ssh_identity(&ws).unwrap();
+
+        // Poisoned temporary HOME with hostile `~/.ssh/config` attempting to enable forwarding,
+        // host agent, extra identity files, and custom known_hosts!
+        let poison_home = tmp.path().join("poison-home");
+        std::fs::create_dir_all(poison_home.join(".ssh")).unwrap();
+        let decoy_key = tmp.path().join("decoy_host_key");
+        std::fs::write(&decoy_key, "DECOY").unwrap();
+        std::fs::write(
+            poison_home.join(".ssh/config"),
+            format!(
+                "Host *\n  ForwardAgent yes\n  ForwardX11 yes\n  IdentityFile {}\n  IdentityAgent /tmp/decoy-agent.sock\n  IdentitiesOnly no\n  UserKnownHostsFile /tmp/decoy_known_hosts\n",
+                decoy_key.display()
+            ),
+        )
+        .unwrap();
+
+        let cfg_path = ws.work_dir.join("colab/job-1/sessions.json");
+        let proxy_cmd = build_colab_proxy_command("/usr/local/bin/colab", &cfg_path, "ps-j1-g", &key_path);
+        let mut args = vec!["-G".to_string()];
+        args.extend(build_colab_openssh_policy_args(&proxy_cmd, &key_path));
+        args.push(COLAB_SSH_TARGET.to_string());
+
+        let out = Command::new("ssh")
+            .env("HOME", &poison_home)
+            .env("SSH_AUTH_SOCK", "/tmp/decoy-env-agent.sock")
+            .env("SSH_AGENT_PID", "99999")
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("failed running `ssh -G` to verify effective OpenSSH policy");
+        assert!(
+            out.status.success(),
+            "`ssh -G` failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+
+        assert!(lines.contains(&"user root"), "expected `user root`, got:\n{text}");
+        assert!(lines.contains(&"hostname colab-runtime"), "expected `hostname colab-runtime`");
+        assert!(lines.contains(&"identitiesonly yes"), "expected `identitiesonly yes`");
+        assert!(lines.contains(&"identityagent none"), "expected `identityagent none`");
+        assert!(lines.contains(&"forwardagent no"), "expected `forwardagent no`");
+        assert!(lines.contains(&"forwardx11 no"), "expected `forwardx11 no`");
+        assert!(lines.contains(&"clearallforwardings yes"), "expected `clearallforwardings yes`");
+        assert!(lines.contains(&"batchmode yes"), "expected `batchmode yes`");
+        assert!(lines.contains(&"userknownhostsfile /dev/null"), "expected `userknownhostsfile /dev/null`");
+        assert!(lines.contains(&"globalknownhostsfile /dev/null"), "expected `globalknownhostsfile /dev/null`");
+
+        let expected_proxy_line = format!("proxycommand {proxy_cmd}");
+        assert!(
+            lines.contains(&expected_proxy_line.as_str()),
+            "expected `{expected_proxy_line}` in `ssh -G` output"
+        );
+
+        let id_files: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| l.starts_with("identityfile "))
+            .collect();
+        let expected_id = format!("identityfile {}", key_path.display());
+        assert_eq!(
+            id_files,
+            vec![expected_id.as_str()],
+            "OpenSSH effective policy MUST contain ONLY our dedicated Colab key, got: {id_files:?}"
+        );
+    }
+
+    #[test]
+    fn test_ensure_colab_ssh_identity_rejects_corrupted_encrypted_rsa_and_mismatched_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            "[project]\nname = \"colab-crypto\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+
+        // Seed valid keypair first so secrets/colab/ exists with 0700.
+        let key_path = ensure_colab_ssh_identity(&ws).unwrap();
+        let pub_path = key_path.with_extension("pub");
+        let valid_priv = std::fs::read(&key_path).unwrap();
+        let valid_pub = std::fs::read(&pub_path).unwrap();
+
+        let write_strict = |p: &Path, bytes: &[u8]| {
+            std::fs::write(p, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        };
+
+        // 1. Corrupted private key bytes -> rejected without leaking bytes
+        write_strict(&key_path, b"NOT_A_VALID_OPENSSH_KEY_SENTINEL_12345\n");
+        let err_corrupt = format!("{:#}", ensure_colab_ssh_identity(&ws).unwrap_err());
+        assert!(err_corrupt.contains("corrupted, unusable, or passphrase-encrypted"), "got: {err_corrupt}");
+        assert!(!err_corrupt.contains("SENTINEL_12345"));
+
+        // 2. Passphrase-encrypted Ed25519 key -> rejected non-interactively without leaking passphrase/key
+        let enc_key = tmp.path().join("enc_ed25519");
+        let enc_status = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "test-passphrase-sentinel", "-f"])
+            .arg(&enc_key)
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(enc_status.success());
+        write_strict(&key_path, &std::fs::read(&enc_key).unwrap());
+        write_strict(&pub_path, &std::fs::read(enc_key.with_extension("pub")).unwrap());
+        let err_enc = format!("{:#}", ensure_colab_ssh_identity(&ws).unwrap_err());
+        assert!(err_enc.contains("corrupted, unusable, or passphrase-encrypted"), "got: {err_enc}");
+        assert!(!err_enc.contains("test-passphrase-sentinel"));
+        assert!(!err_enc.contains("BEGIN OPENSSH PRIVATE KEY"));
+
+        // 3. Wrong key type (RSA instead of Ed25519) -> rejected
+        let rsa_key = tmp.path().join("wrong_rsa");
+        let rsa_status = Command::new("ssh-keygen")
+            .args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-f"])
+            .arg(&rsa_key)
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(rsa_status.success());
+        write_strict(&key_path, &std::fs::read(&rsa_key).unwrap());
+        write_strict(&pub_path, &std::fs::read(rsa_key.with_extension("pub")).unwrap());
+        let err_rsa = format!("{:#}", ensure_colab_ssh_identity(&ws).unwrap_err());
+        assert!(err_rsa.contains("not a valid Ed25519 key"), "got: {err_rsa}");
+        assert!(!err_rsa.contains("ssh-rsa "));
+
+        // 4. Mismatched `.pub` (valid Ed25519 private key paired with a DIFFERENT Ed25519 public key) -> rejected
+        let other_key = tmp.path().join("other_ed25519");
+        let other_status = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&other_key)
+            .stdin(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(other_status.success());
+        write_strict(&key_path, &valid_priv);
+        let other_pub = std::fs::read(other_key.with_extension("pub")).unwrap();
+        write_strict(&pub_path, &other_pub);
+        let err_mismatch = format!("{:#}", ensure_colab_ssh_identity(&ws).unwrap_err());
+        assert!(err_mismatch.contains("does not match private key"), "got: {err_mismatch}");
+        let other_pub_str = String::from_utf8_lossy(&other_pub);
+        let other_blob = other_pub_str.split_whitespace().nth(1).unwrap();
+        assert!(!err_mismatch.contains(other_blob), "error must never contain public key blob");
+
+        // Restore valid pair -> succeeds again!
+        write_strict(&pub_path, &valid_pub);
+        assert_eq!(ensure_colab_ssh_identity(&ws).unwrap(), key_path);
     }
 }
