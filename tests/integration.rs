@@ -4019,6 +4019,56 @@ fn test_remote_durable_job_supervisor_sigkill_preserves_fence_through_reap_and_r
             libc::kill(-(pid as i32), libc::SIGKILL);
             libc::kill(pid as i32, libc::SIGKILL);
         }
+        // Without a user systemd bus (e.g., `setsid` fallback inside sandboxed test runs),
+        // `resource exec` and `_remote-exec` place descendants in child process groups within the
+        // supervisor's private `setsid` session (`sid == rec.pid`). Kill the entire private session
+        // to match `KillMode=control-group` so orphaned mock `ssh` does not keep holding `launch.lock`.
+        #[cfg(target_os = "linux")]
+        {
+            let target_sid = pid as i32;
+            let my_pid = std::process::id() as i32;
+            let my_sid = unsafe { libc::getsid(0) };
+            if target_sid > 0 && target_sid != my_pid && target_sid != my_sid {
+                let kill_dl = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < kill_dl {
+                    let mut found_alive = false;
+                    if let Ok(entries) = std::fs::read_dir("/proc") {
+                        for entry in entries.flatten() {
+                            let Ok(p) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                                continue;
+                            };
+                            if p <= 0 || p == my_pid {
+                                continue;
+                            }
+                            let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat")) else {
+                                continue;
+                            };
+                            let Some(close) = stat.rfind(')') else {
+                                continue;
+                            };
+                            let Some(rest) = stat.get(close + 2..) else {
+                                continue;
+                            };
+                            let mut fields = rest.split_whitespace();
+                            let state = fields.next().and_then(|s| s.chars().next()).unwrap_or('?');
+                            let _ppid = fields.next();
+                            let _pgrp = fields.next();
+                            let sid = fields.next().and_then(|s| s.parse::<i32>().ok());
+                            if sid == Some(target_sid) && state != 'Z' && state != 'X' {
+                                found_alive = true;
+                                unsafe {
+                                    libc::kill(p, libc::SIGKILL);
+                                }
+                            }
+                        }
+                    }
+                    if !found_alive {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
     }
     let holder_pid = before.holders[0].pid;
     let dead_dl = Instant::now() + Duration::from_secs(10);
@@ -4978,10 +5028,39 @@ fn test_remote_durable_job_collector_auto_recovery_timeout_intent_backfill_and_s
     )
     .unwrap();
     let cs_id = conn.last_insert_rowid();
-    let recovered_start = jobs::refresh_single_job(&ws, &conn, cs_id, false, Some(Instant::now() + Duration::from_secs(3))).unwrap();
-    assert!(recovered_start, "crashed `starting` row must recover to terminal failed");
+    // Run the crashed-`starting` refresh via a child CLI with a test-local `systemctl` shim so this
+    // check remains deterministic even in sandboxes without a live user systemd bus (where a
+    // `starting` row with `pid = NULL` otherwise stays fail-closed `Unknown`).
+    let fake_systemd_bin = root.join("fake-systemd-bin");
+    std::fs::create_dir_all(&fake_systemd_bin).unwrap();
+    let fake_systemctl = fake_systemd_bin.join("systemctl");
+    std::fs::write(
+        &fake_systemctl,
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"--user\" ] && [ \"${2:-}\" = \"is-system-running\" ]; then\n  echo running\n  exit 0\nfi\nif [ \"${1:-}\" = \"--user\" ] && [ \"${2:-}\" = \"show\" ]; then\n  printf 'LoadState=not-found\\nActiveState=inactive\\nMainPID=0\\nExecMainStatus=0\\n'\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let fake_systemd_path = format!("{}:{mock_path}", fake_systemd_bin.display());
+    let refresh_cs = Command::new(&bin)
+        .env("PATH", &fake_systemd_path)
+        .args(["--root", root.to_str().unwrap(), "job", "list", "--all"])
+        .output()
+        .unwrap();
+    assert!(
+        refresh_cs.status.success(),
+        "job list refresh for crashed `starting` row failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&refresh_cs.stdout),
+        String::from_utf8_lossy(&refresh_cs.stderr)
+    );
     let cs_rec = jobs::get_job(&conn, cs_id).unwrap();
-    assert_eq!(cs_rec.status, "failed");
+    assert_eq!(
+        cs_rec.status, "failed",
+        "crashed `starting` row must recover to terminal failed"
+    );
     assert_eq!(cs_rec.exit_code, Some(1));
     assert_eq!(cs_rec.remote_phase.as_deref(), Some("terminal"));
 
