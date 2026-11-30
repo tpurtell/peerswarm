@@ -2424,8 +2424,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                     gc::human_bytes(rep.total_reclaimable_bytes),
                     gc::human_bytes(rep.total_reclaimed_bytes)
                 );
-                if rep.dry_run && rep.total_reclaimable_bytes > 0 {
-                    println!("Re-run with `--apply` to execute deletions.");
+                if rep.dry_run {
+                    println!(
+                        "Dry-run preview only: destructive `peerswarm gc --apply` is disabled pending the tracked-GC redesign (Item #57)."
+                    );
                 }
             }
             Ok(0)
