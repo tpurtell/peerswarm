@@ -15799,18 +15799,30 @@ fn test_item62_first_submodule_sync_empty_cache_with_live_history_and_sync_error
     let local_repo = tmp_canon.join("local-repo");
     let remote_repo = tmp_canon.join("remote-repo");
     let local_state_dir = local_repo.join("peerswarm.state");
+    let fixture_home = tmp_canon.join("fixture-home");
+    let fixture_xdg_config = fixture_home.join(".config");
+    std::fs::create_dir_all(&fixture_xdg_config).unwrap();
 
     // [I2] Assert every fixture path is strictly inside the temp dir before mutating anything.
     assert!(local_repo.starts_with(&tmp_canon));
     assert!(remote_repo.starts_with(&tmp_canon));
     assert!(local_state_dir.starts_with(&tmp_canon));
+    assert!(fixture_home.starts_with(&tmp_canon));
 
     let run_git = |dir: &Path, args: &[&str]| -> String {
         let out = Command::new("git")
+            .env("HOME", &fixture_home)
+            .env("XDG_CONFIG_HOME", &fixture_xdg_config)
             .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
             .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
             .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
             .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+            .env_remove("DEEPSEEK_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
             .args(args)
             .current_dir(dir)
             .output()
@@ -15925,10 +15937,15 @@ remote_repo = "{}"
     let mock_tmp = TempDir::new().unwrap();
     let (_mock_bin, mock_path) = setup_real_exec_mock_ssh(mock_tmp.path());
 
-    // [I2] Pin PEERSWARM_STATE_DIR and clear all inherited live env vars on every CLI invocation!
+    // [I2/Review #166] Pin HOME/XDG_CONFIG_HOME/PEERSWARM_SESSION_HOME/PEERSWARM_STATE_DIR and
+    // strip live & credential env vars on every CLI invocation so normal `cargo test` never reads
+    // host credential sources via `redact_secrets_for_workspace`!
     let ps_cmd = |path_env: &str| -> Command {
         let mut c = Command::new(&bin);
         c.env("PATH", path_env)
+            .env("HOME", &fixture_home)
+            .env("PEERSWARM_SESSION_HOME", &fixture_home)
+            .env("XDG_CONFIG_HOME", &fixture_xdg_config)
             .env("PEERSWARM_STATE_DIR", &local_state_dir)
             .env_remove("PEERSWARM_ROOT")
             .env_remove("PEERSWARM_PEER")
@@ -15936,7 +15953,13 @@ remote_repo = "{}"
             .env_remove("PEERSWARM_HOST_ROLE")
             .env_remove("PEERSWARM_LOCKS_HELD")
             .env_remove("PEERSWARM_REMOTE_FENCE_ID")
-            .env_remove("PEERSWARM_REMOTE_HOST");
+            .env_remove("PEERSWARM_REMOTE_HOST")
+            .env_remove("DEEPSEEK_API_KEY")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN");
         c
     };
 
