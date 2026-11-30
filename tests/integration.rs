@@ -14402,6 +14402,77 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
     let _ = handle.join();
 }
 
+#[test]
+fn test_budget_refresh_guarded_fake_cli() {
+    use peerswarm::{accounts, usage};
+    use usage::BudgetRefreshOutcome::*;
+    use sha2::{Digest, Sha256};
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let mut scratch = tmux::ScopedTestTmuxSocket::new().unwrap();
+    scratch.preflight_start_scratch_server("budget-refresh-sentinel").unwrap();
+    let (session, window) = ws.tmux_session_for("codex");
+    scratch.track_session(&session);
+    let script = root.join("fake-status.sh");
+    std::fs::write(&script, r#"#!/bin/bash
+n=0
+printf 'Fake CLI ready\n› '
+while IFS= read -r line; do
+    if [[ "$line" == /status ]]; then
+        n=$((n+1))
+        if [[ "$n" == 1 ]]; then
+            printf 'Account: fixture\nWeekly limit: 79%% left\n'
+        else
+            printf 'No new usage data available\n'
+        fi
+    fi
+    printf '› '
+done
+"#).unwrap();
+    let mut launch = Command::new("tmux");
+    launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-s", &session]);
+    if let Some(window) = &window { launch.args(["-n", window]); }
+    assert!(launch.arg(format!("bash {}", script.display())).status().unwrap().success());
+    thread::sleep(Duration::from_millis(300));
+    let target = ws.tmux_target_for("codex");
+    let input = |keys: &[&str]| {
+        assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path())
+            .args(["send-keys", "-t", &target]).args(keys).status().unwrap().success());
+        thread::sleep(Duration::from_millis(100));
+    };
+    let account = accounts::active_account_id(&conn, "codex").unwrap();
+    usage::set_account_quota(&conn, "codex", &account, Some(67.0), None, None).unwrap();
+    let lock_dir = ws.state_dir.join("work/peer-input-locks");
+    std::fs::create_dir_all(&lock_dir).unwrap();
+    let lease = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(lock_dir.join(format!("{:x}.lock", Sha256::digest(b"codex")))).unwrap();
+    lease.try_lock().unwrap();
+    assert!(matches!(usage::refresh_peer_budget(&ws, &conn, "codex").unwrap(), AlreadyRunning));
+    assert!(!tmux::maybe_nudge_peer(&ws, &conn, "codex", Some("unexpected"), false).unwrap().nudged);
+    drop(lease);
+    input(&["-l", "unsent draft"]);
+    assert!(matches!(usage::refresh_peer_budget(&ws, &conn, "codex").unwrap(), Busy));
+    input(&["C-u"]);
+    let observed = match usage::refresh_peer_budget(&ws, &conn, "codex").unwrap() {
+        Refreshed { account_id, observed_at, reading, exhausted } => {
+            assert_eq!(account_id, account);
+            assert_eq!(reading.weekly_remaining_pct, Some(79.0));
+            assert!(!exhausted);
+            observed_at
+        }
+        other => panic!("expected fresh reading, got {other:?}"),
+    };
+    assert!(matches!(usage::refresh_peer_budget(&ws, &conn, "codex").unwrap(), RateLimited { retry_after_secs: 1..=30 }));
+    peerswarm::db::delete_meta(&conn, "budget.refresh.codex").unwrap();
+    assert!(matches!(usage::refresh_peer_budget(&ws, &conn, "codex").unwrap(), NoReading));
+    let current = accounts::list_accounts(&conn, Some("codex")).unwrap().into_iter().find(|a| a.is_active).unwrap();
+    assert_eq!(current.last_checked_at.as_deref(), Some(observed.as_str()));
+    assert_eq!(current.weekly_remaining_pct, Some(79.0));
+    assert_eq!(current.source.as_deref(), Some("usage_cmd"));
+}
+
 // Isolated read-only GH intake: no collector, no resource/job/tmux startup, no GH calls.
 // All writes go to a unique fixture DB and proposal mail is local to that fixture.
 #[test]
@@ -14455,6 +14526,12 @@ fn test_github_intake_isolated_http_and_cached_cli() {
 
     let request=|addr,method:&str,path:&str,auth,body|request_raw(addr,method,path,auth,body,"");
     let (addr,stop,handle)=launch(false);
+    let budget_refresh = "/api/operator/budget-refresh";
+    assert_eq!(request(addr,"POST",budget_refresh,false,Some(json!({"peer_id":"codex"}))).0,401);
+    assert_eq!(request(addr,"POST",budget_refresh,true,Some(json!({}))).0,400);
+    let (status, payload) = request(addr,"POST",budget_refresh,true,Some(json!({"peer_id":"codex"})));
+    assert_eq!(status,404);
+    assert_eq!(payload["code"],"unknown_peer");
     assert_eq!(request(addr,"GET","/api/github-intake",true,None).0,404);
     assert_eq!(request(addr,"GET","/api/github-intake/threads",true,None).0,404);
     assert_eq!(request(addr,"GET","/api/github-intake/thread?repo=demo%2Fproject&number=12",true,None).0,404);
@@ -14464,6 +14541,7 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     assert_eq!(request(addr,"POST","/api/operator/github-intake/work-item",true,Some(json!({"repo":"demo/project","number":12,"through":1,"action":"create","title":"Fixture"}))).0,404);
     let (status,snap)=request(addr,"GET","/api/snapshot",true,None);
     assert_eq!(status,200);
+    assert!(snap["capabilities"].as_array().unwrap().iter().any(|v|v=="budget.refresh"));
     assert!(snap["github_intake"].is_null());
     assert!(!snap["capabilities"].as_array().unwrap().iter().any(|v|v=="github.intake"));
     stop.store(true,Ordering::Relaxed);handle.join().unwrap();

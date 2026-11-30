@@ -736,6 +736,7 @@ fn handle_connection(
                     | "/api/operator/chat"
                     | "/api/operator/attachments"
                     | "/api/operator/read"
+                    | "/api/operator/budget-refresh"
                     | "/api/operator/github-intake/read"
                     | "/api/operator/github-intake/propose"
                     | "/api/operator/github-intake/work-item"
@@ -2438,6 +2439,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "search",
         "auth.session",
         "budget.notices",
+        "budget.refresh",
         "lease.holder",
         "peer.health_dismiss",
         "job.retry_chain",
@@ -2549,6 +2551,46 @@ fn handle_operator_post(
     };
 
     match path {
+        "/api/operator/budget-refresh" => {
+            use usage::BudgetRefreshOutcome::*;
+            let Some(peer_id) = v.get("peer_id").and_then(|x| x.as_str()) else {
+                return write_json_error(stream, 400, "missing or invalid peer_id");
+            };
+            let (status, reason, payload) = match usage::refresh_peer_budget(ws, &conn, peer_id) {
+                Ok(Refreshed { account_id, observed_at, reading, exhausted }) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    (200, "OK", serde_json::json!({
+                        "ok": true, "code": "refreshed", "peer_id": peer_id,
+                        "account_id": account_id, "observed_at": observed_at,
+                        "source": reading.source, "weekly_remaining_pct": reading.weekly_remaining_pct,
+                        "five_hour_remaining_pct": reading.five_hour_remaining_pct,
+                        "exhausted": exhausted,
+                    }))
+                }
+                Ok(RateLimited { retry_after_secs }) => (429, "Too Many Requests", serde_json::json!({
+                    "ok": false, "code": "refresh_rate_limited", "error": "Wait before another refresh attempt",
+                    "retry_after_secs": retry_after_secs,
+                })),
+                other => {
+                    let (status, reason, code, message) = match other {
+                        Ok(UnknownPeer) => (404, "Not Found", "unknown_peer", "Unknown peer"),
+                        Ok(Unsupported) => (422, "Unprocessable Entity", "unsupported_peer", "This peer does not support usage refresh"),
+                        Ok(Unavailable) => (409, "Conflict", "peer_unavailable", "Peer is not running; no new reading"),
+                        Ok(Busy) => (409, "Conflict", "peer_busy", "Peer is not at an empty prompt; try again when idle"),
+                        Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "A peer input action is already running"),
+                        Ok(NoReading) => (504, "Gateway Timeout", "no_reading", "No new usage reading received; existing data kept"),
+                        Err(err) => {
+                            db::append_swarm_log(ws, "WARN", "budget-refresh", &format!("Refresh failed for {peer_id}: {err}"));
+                            (500, "Internal Server Error", "refresh_failed", "Usage refresh failed; existing data kept")
+                        }
+                        Ok(Refreshed { .. } | RateLimited { .. }) => unreachable!(),
+                    };
+                    (status, reason, serde_json::json!({"ok": false, "code": code, "error": message}))
+                }
+            };
+            let body = payload.to_string();
+            write_response_with_opt_cookie(stream, status, reason, "application/json", body.as_bytes(), accept_gzip, renew_cookie)
+        }
         "/api/operator/github-intake/work-item" => {
             if !ws.config.github.intake_enabled {
                 return write_json_error(stream, 404, "GitHub intake disabled");

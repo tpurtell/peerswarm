@@ -893,6 +893,82 @@ pub(crate) fn probe_peer_usage_locked(
     Ok(parsed)
 }
 
+/// An explicit dashboard refresh is not a forced account recheck: it must not
+/// discard exhaustion/usage evidence, switch accounts or type into a draft.
+#[derive(Debug)]
+pub enum BudgetRefreshOutcome {
+    Refreshed { account_id: String, observed_at: String, reading: ParsedUsage, exhausted: bool },
+    UnknownPeer,
+    Unsupported,
+    Unavailable,
+    Busy,
+    AlreadyRunning,
+    RateLimited { retry_after_secs: i64 },
+    NoReading,
+}
+
+/// Operator-only, idle-gated live read, with a cross-process input lease and
+/// a 30s minimum interval per peer between actual command attempts. No
+/// provider model prompt is sent; only the CLI's local usage/status command.
+pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<BudgetRefreshOutcome> {
+    use BudgetRefreshOutcome::*;
+    let Some(peer) = ws.config.peers.get(peer_id) else { return Ok(UnknownPeer); };
+    let cmd = match peer.cli.as_str() {
+        "agy" | "claude" => "/usage",
+        "codex" => "/status",
+        _ => return Ok(Unsupported),
+    };
+    let Some(_input_guard) = tmux::try_peer_input_lock(ws, peer_id)? else { return Ok(AlreadyRunning); };
+    let health = tmux::probe_peer_health(ws, conn, peer_id)?;
+    if !health.pane_alive { return Ok(Unavailable); }
+    if !matches!(health.status.as_str(), "idle" | "waiting") { return Ok(Busy); }
+    // Visible screen only: never treat old scrollback /usage as a new reading.
+    let before = tmux::capture_pane(&health.tmux_target, 0)?;
+    if (peer.cli == "codex" && tmux::is_codex_subagent_view(&before)) || tmux::classify_screen(&peer.cli, &before).0 != "idle" || !tmux::screen_has_empty_prompt(&peer.cli, &before)
+        || tmux::peer_has_background_work(conn, peer_id, &before)? {
+        return Ok(Busy);
+    }
+    let account_id = crate::accounts::active_account_id(conn, peer_id)?;
+    let cooldown_key = format!("budget.refresh.{peer_id}");
+    if let Some(last) = get_meta(conn, &cooldown_key).as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()) {
+        let remaining = 30 - (Utc::now() - last.with_timezone(&Utc)).num_seconds();
+        if remaining > 0 { return Ok(RateLimited { retry_after_secs: remaining.min(30) }); }
+    }
+    set_meta(conn, &cooldown_key, &now_iso())?;
+    // Confirm the prompt just before the command; a human can still type
+    // directly in tmux, so do not try to cancel/edit unfamiliar screens.
+    if tmux::capture_pane(&health.tmux_target, 0)? != before { return Ok(Busy); }
+    tmux::send_tmux_line(&health.tmux_target, cmd)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(7);
+    while std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(600));
+        let current = tmux::capture_pane(&health.tmux_target, 0)?;
+        if tmux::classify_screen(&peer.cli, &current).0 == "asking" { return Ok(NoReading); }
+        let Some(reading) = new_usage_reading(&peer.cli, &before, &current, Utc::now()) else { continue; };
+        // Dismiss only the exact known usage overlay we just read. Never
+        // press Escape on an unknown screen or a timeout/approval prompt.
+        if matches!(peer.cli.as_str(), "agy" | "claude") {
+            let confirm = tmux::capture_pane(&health.tmux_target, 0)?;
+            if confirm != current || !usage_overlay(&peer.cli, &confirm)
+                || tmux::peer_has_background_work(conn, peer_id, &confirm)? {
+                return Ok(NoReading);
+            }
+            tmux::send_tmux_key(&health.tmux_target, "Escape")?;
+        }
+        if crate::accounts::active_account_id(conn, peer_id)? != account_id { return Ok(NoReading); }
+        let tx = conn.unchecked_transaction()?;
+        record_usage_snapshot(&tx, peer_id, &account_id, &reading)?;
+        let (observed_at, exhausted): (String, bool) = tx.query_row(
+            "SELECT last_checked_at, exhausted FROM accounts WHERE peer_id=?1 AND account_id=?2",
+            params![peer_id, account_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+        )?;
+        log_event(&tx, "usage.refresh", "operator", &format!("Refreshed usage for {peer_id}[{account_id}]"), None)?;
+        tx.commit()?;
+        return Ok(Refreshed { account_id, observed_at, reading, exhausted });
+    }
+    Ok(NoReading)
+}
+
 /// Incrementally tail local CLI session JSONL files for all configured peers.
 /// Uses byte-offset cursors in `token_cursors` so each poll takes <5ms with zero CLI interruption.
 pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncStats> {
