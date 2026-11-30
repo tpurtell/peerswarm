@@ -1673,7 +1673,7 @@ function statusPill(p) {
 }
 
 // ---------- Why a coordinator is flagged (TJ, ask #16) ----------
-// A health alert shows the exact line that set it off, and can be dismissed for that line only. The dismissal is tied
+// A status alert shows the exact line behind it, and can be dismissed for that line only. The dismissal is tied
 // to the coordinator, the state and a hash of the diagnostic, so a new error shows again, and the state itself is never
 // hidden: a dismissed alert stays in Needs-you as one quiet line, and every status pill keeps saying what the state is.
 // The server owns this when it sends the fields (contract 9.5): peers[].status_evidence (the line), status_evidence_hash
@@ -1686,21 +1686,29 @@ const ST_DISMISSED = LS.get('ps_status_dismissed', {});   // "peer|state|hash" -
 const ST_PENDING = {};                                    // the same key -> the value just sent to the server, until a snapshot agrees
 const HEALTH_WIRE = ['rate_limited', 'quota_exhausted', 'error', 'asking'];
 function hash32(str) { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0; return h.toString(16).padStart(8, '0'); }
-function peerHealth(p) { // the state an alert is raised for, in the order the alerts use
-  if (!p) return null;
-  if (!p.pane_alive || p.status === 'dead') return { status: 'down', label: 'down', sev: 'crit', text: `${p.id} is down`, fallback: p.diagnostic || 'Its tmux pane is not running.' };
-  if (p.status === 'quota_exhausted') return { status: 'quota_exhausted', label: 'out of quota', sev: 'crit', text: `${p.id} is out of quota`, fallback: p.breaker_reason || p.diagnostic || 'Waiting for a reset or an account switch.' };
-  if (p.breaker_state === 'open') return { status: 'breaker_open', label: 'breaker open', sev: 'crit', text: `${p.id}: circuit breaker open`, fallback: p.breaker_reason || p.diagnostic || '' };
-  if (p.status === 'asking') return { status: 'asking', label: 'needs approval', sev: 'warn', text: `${p.id} is waiting for approval`, fallback: p.diagnostic || 'Interactive trust or permission prompt in terminal.' };
-  if (p.status === 'rate_limited') return { status: 'rate_limited', label: 'rate limited', sev: 'warn', text: `${p.id} is rate limited`, fallback: p.diagnostic || p.breaker_reason || '' };
-  if (p.status === 'error') return { status: 'error', label: 'error', sev: 'warn', text: `${p.id} reports an error`, fallback: p.diagnostic || p.breaker_reason || '' };
-  return null;
+// A coordinator can be flagged for two different things at once: its status (needs approval, rate limited, an error,
+// out of quota) and its circuit breaker being open. They have different causes and different evidence. The server's
+// matched line, its hash and its dismissal (status_evidence, status_evidence_hash, status_dismissed) are about the
+// STATUS and nothing else. An open breaker has its own reason (breaker_reason) and the server keeps no dismissal for it.
+// So each is a fact of its own here, with its own reason, its own alert and its own dismissal, and neither is ever
+// shown as the cause of the other.
+function peerFacts(p) { // what is flagged, in the order the alerts use
+  if (!p) return [];
+  if (!p.pane_alive || p.status === 'dead') return [{ status: 'down', label: 'down', sev: 'crit', text: `${p.id} is down`, fallback: p.diagnostic || 'Its tmux pane is not running.' }];
+  const open = p.breaker_state === 'open', own = p.diagnostic || (open ? '' : p.breaker_reason) || '';   // while the breaker is open, its reason is the breaker's, not the status's
+  const out = [];
+  if (p.status === 'quota_exhausted') out.push({ status: 'quota_exhausted', label: 'out of quota', sev: 'crit', text: `${p.id} is out of quota`, fallback: own || 'Waiting for a reset or an account switch.' });
+  if (open) out.push({ status: 'breaker_open', label: 'breaker open', sev: 'crit', text: `${p.id}: circuit breaker open`, fallback: p.breaker_reason || '', breaker: true });
+  if (p.status === 'asking') out.push({ status: 'asking', label: 'needs approval', sev: 'warn', text: `${p.id} is waiting for approval`, fallback: p.diagnostic || 'Interactive trust or permission prompt in terminal.' });
+  if (p.status === 'rate_limited') out.push({ status: 'rate_limited', label: 'rate limited', sev: 'warn', text: `${p.id} is rate limited`, fallback: own });
+  if (p.status === 'error') out.push({ status: 'error', label: 'error', sev: 'warn', text: `${p.id} reports an error`, fallback: own });
+  return out;
 }
-function statusEvidence(p) {
-  const h = peerHealth(p); if (!h) return null;
-  const wire = HEALTH_WIRE.includes(p.status) ? p.status : null;                        // the state the server keeps evidence for
+function peerHealth(p) { return peerFacts(p)[0] || null; }   // the first of them: what the pill and the sheet's title name
+function factEvidence(p, h) {
   const hasFields = 'status_evidence_hash' in p || 'status_dismissed' in p;              // this server sends the fields at all
-  const server = !!(hasFields && wire && p.status_evidence_hash);                        // and covers this alert
+  const wire = !h.breaker && HEALTH_WIRE.includes(h.status) && p.status === h.status ? h.status : null;   // the server's evidence is for the status, never for the breaker
+  const server = !!(hasFields && wire && p.status_evidence_hash);                        // and covers this fact
   const line = server && typeof p.status_evidence === 'string' && p.status_evidence.trim() ? p.status_evidence : h.fallback;
   const e = Object.assign({ peer: p.id, server, wire, line: String(line || ''),
     exact: server && !!p.status_evidence && p.status_evidence !== p.diagnostic }, h);     // the matched line itself, not only the recorded reason
@@ -1720,14 +1728,16 @@ function statusEvidence(p) {
   }
   return e;
 }
+function peerEvidence(p) { return p ? peerFacts(p).map(h => factEvidence(p, h)) : []; }   // every fact, each with its own reason and dismissal
+function statusEvidence(p, state) { const all = peerEvidence(p); return (state ? all.find(e => e.status === state) : all[0]) || null; }
 function pruneDismissed() { // a dismissal on this device ends when the coordinator recovers or moves to another state, as it does on the server
   let changed = false;
   for (const k of Object.keys(ST_DISMISSED)) {
-    const [peer, state] = k.split('|'), p = peerOf(peer), h = p ? peerHealth(p) : null;
+    const [peer, state] = k.split('|'), p = peerOf(peer), has = peerFacts(p).some(h => h.status === state);
     const serverOwns = p && ('status_evidence_hash' in p || 'status_dismissed' in p);
-    if (!p || !h || h.status !== state || serverOwns || !(ST_DISMISSED[k] > 0)) { delete ST_DISMISSED[k]; changed = true; }
+    if (!p || !has || serverOwns || !(ST_DISMISSED[k] > 0)) { delete ST_DISMISSED[k]; changed = true; }
   }
-  for (const k of Object.keys(ST_PENDING)) { const [peer, state] = k.split('|'), h = peerHealth(peerOf(peer)); if (!h || h.status !== state) delete ST_PENDING[k]; }
+  for (const k of Object.keys(ST_PENDING)) { const [peer, state] = k.split('|'); if (!peerFacts(peerOf(peer)).some(h => h.status === state)) delete ST_PENDING[k]; }
   if (changed) LS.set('ps_status_dismissed', ST_DISMISSED);
 }
 function afterDismissChange(peer) {
@@ -1735,8 +1745,8 @@ function afterDismissChange(peer) {
   renderChrome(); renderNeeds();
   if (DOC && DOC.statusPeer === peer) { Object.assign(DOC, statusDoc(peer)); renderDoc(); }
 }
-function dismissStatus(peer, undo) {
-  const e = statusEvidence(peerOf(peer)); if (!e || !e.canDismiss) return;
+function dismissStatus(peer, undo, state) { // one fact: the status, or (only where the server keeps no dismissals) the breaker
+  const e = statusEvidence(peerOf(peer), state); if (!e || !e.canDismiss) return;
   if (e.server) {
     if (!isUnlocked()) { openSettings('Unlock this device to dismiss.', true); return; }
     if (undo && !e.canUndo) return;
@@ -1752,7 +1762,7 @@ function dismissStatus(peer, undo) {
     LS.set('ps_status_dismissed', ST_DISMISSED);
   }
   afterDismissChange(peer);
-  if (!undo) toast('Dismissed for this diagnostic. A new one shows again.', e.canUndo ? { action: 'Undo', ms: 6000, onAction: () => dismissStatus(peer, true) } : { ms: 4500 });
+  if (!undo) toast('Dismissed for this diagnostic. A new one shows again.', e.canUndo ? { action: 'Undo', ms: 6000, onAction: () => dismissStatus(peer, true, e.status) } : { ms: 4500 });
 }
 function terminalMatches(peer, e) { // when all there is is a recorded reason: lines in the terminal now that carry its last phrase
   const needle = (/:\s*([^:]{4,})$/.exec(e.line) || [])[1];
@@ -1762,30 +1772,39 @@ function terminalMatches(peer, e) { // when all there is is a recorded reason: l
   return { needle: needle.trim(), lines: readerText(text).split('\n').filter(l => l.toLowerCase().includes(n)).slice(-3) };
 }
 function statusDoc(peer) {
-  const p = peerOf(peer), e = statusEvidence(p);
-  if (!e) return { title: `${peer} is fine`, statusPeer: peer, text: '', html: `<div class="card" style="padding:14px"><div class="meta">${pn(peer)}${statusPill(p)}</div><div class="t2" style="margin-top:8px">Nothing is flagged for ${esc(peer)} now.</div></div>` };
-  const tm = e.exact ? { needle: '', lines: [] } : terminalMatches(peer, e);
-  const html = `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+  const p = peerOf(peer), all = peerEvidence(p);
+  if (!all.length) return { title: `${peer} is fine`, statusPeer: peer, text: '', html: `<div class="card" style="padding:14px"><div class="meta">${pn(peer)}${statusPill(p)}</div><div class="t2" style="margin-top:8px">Nothing is flagged for ${esc(peer)} now.</div></div>` };
+  const two = all.length > 1, others = (e) => all.filter(x => x !== e).map(x => x.label).join(' and ');
+  const card = (e) => {
+    const tm = e.exact ? { needle: '', lines: [] } : terminalMatches(peer, e);
+    // What the text below is, said for this fact and no other: the breaker's own reason, or the line or reason behind this status.
+    const head = e.breaker ? 'What opened the breaker' : e.exact ? `The line behind “${e.label}”` : `The reason on record for “${e.label}”`;
+    const src = e.breaker ? 'The breaker’s own reason, as the server recorded it. It is not a line from the terminal.'
+      : e.server ? `Matched in ${esc(peer)}'s terminal output · diagnostic <span class="mono" data-copy="${esc(e.hash)}" title="${esc(e.hash)}">${esc(e.hash.slice(0, 10))}</span>`
+      : 'The server keeps no matched line for this state. This is the reason it recorded.';
+    const about = !e.canDismiss ? (e.breaker ? `An open breaker cannot be dismissed. It clears when the breaker closes.` : `The server keeps no diagnostic for this state, so there is nothing to dismiss. It clears when ${esc(peer)} recovers.`)
+      : e.dismissed ? `Dismissed${e.dismissedAt ? ' ' + agoWords(e.dismissedAt) : ''} for this diagnostic. It stays out of your way until the diagnostic changes or ${esc(peer)} recovers. ${esc(peer)} still shows as ${esc(e.label)} everywhere else.`
+      : `If this is a false alarm, dismiss it for this diagnostic. A different error, or the same state for a new reason, shows again. ${esc(peer)} keeps showing as ${esc(e.label)} everywhere else until it clears.`;
+    const scope = two && e.canDismiss ? ` This is about “${esc(e.label)}” only: ${esc(others(e))} ${all.length > 2 ? 'are' : 'is'} separate and stay${all.length > 2 ? '' : 's'} shown.` : '';
+    return `<div class="card" data-fact="${esc(e.status)}" style="padding:14px;display:flex;flex-direction:column;gap:10px">
       <div class="meta" style="font-size:14px">${pn(peer)}${pill(e.sev === 'crit' ? 'crit' : 'warn', e.label)}${e.dismissed ? tag('dismissed') : ''}</div>
-      <div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">${e.exact ? 'The line that set it off' : 'The reason on record'}</div>
+      <div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">${esc(head)}</div>
       ${e.line ? `<pre class="md-code" style="white-space:pre-wrap;overflow-wrap:anywhere" data-copy="${esc(e.line)}" tabindex="0"><mark>${esc(e.line)}</mark></pre>
-        <button class="btn sm ghost" style="align-self:flex-start;padding:0" data-act="copy" data-text="${esc(e.line)}">${e.exact ? 'Copy the line' : 'Copy this text'}</button>` : '<div class="t2">Nothing was recorded.</div>'}
-      ${e.server ? `<div class="t3">Matched in ${esc(peer)}'s terminal output · diagnostic <span class="mono" data-copy="${esc(e.hash)}" title="${esc(e.hash)}">${esc(e.hash.slice(0, 10))}</span></div>`
-        : `<div class="t3">The server keeps no matched line for this state. This is the reason it recorded.</div>`}
+        <button class="btn sm ghost" style="align-self:flex-start;padding:0" data-act="copy" data-text="${esc(e.line)}">${e.exact ? 'Copy the line' : 'Copy this text'}</button>` : `<div class="t2">${e.breaker ? 'The server recorded no reason for the breaker.' : 'Nothing was recorded.'}</div>`}
+      <div class="t3">${src}</div>
       ${tm.lines.length ? `<div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">In the terminal now, lines with “${esc(tm.needle)}”</div><pre class="md-code" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(tm.lines.join('\n'))}</pre>` : ''}
-    </div>
-    <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
-      <div class="t2">${!e.canDismiss ? `The server keeps no diagnostic for this state, so there is nothing to dismiss. It clears when ${esc(peer)} recovers.` : e.dismissed
-        ? `Dismissed${e.dismissedAt ? ' ' + agoWords(e.dismissedAt) : ''} for this diagnostic. It stays out of your way until the diagnostic changes or ${esc(peer)} recovers. ${esc(peer)} still shows as ${esc(e.label)} everywhere else.`
-        : `If this is a false alarm, dismiss it for this diagnostic. A different error, or the same state for a new reason, shows again. ${esc(peer)} keeps showing as ${esc(e.label)} everywhere else until it clears.`}</div>
-      <div class="acts">${!e.canDismiss ? '' : e.dismissed
-        ? (e.canUndo ? `<button class="btn" data-act="status-dismiss" data-peer="${esc(peer)}" data-undo="1">Show it again</button>` : '')
-        : `<button class="btn primary" data-act="status-dismiss" data-peer="${esc(peer)}">Dismiss this one</button>`}
-        <button class="btn" data-act="peer" data-id="${esc(peer)}">Open ${esc(peer)}</button><button class="btn" data-act="peer-console" data-id="${esc(peer)}">Console</button></div>
+      <div class="t2">${about}${scope}</div>
+      ${!e.canDismiss ? '' : `<div class="acts">${e.dismissed
+        ? (e.canUndo ? `<button class="btn" data-act="status-dismiss" data-peer="${esc(peer)}" data-state="${esc(e.status)}" data-undo="1">Show it again</button>` : '')
+        : `<button class="btn primary" data-act="status-dismiss" data-peer="${esc(peer)}" data-state="${esc(e.status)}">${two ? `Dismiss “${esc(e.label)}”` : 'Dismiss this one'}</button>`}</div>`}
       ${e.server ? (e.dismissed && !e.canUndo ? '<div class="t3">This server cannot take a dismissal back yet. It ends by itself when the diagnostic changes or the coordinator recovers.</div>' : '')
         : (e.canDismiss ? '<div class="t3">This dismissal stays on this device.</div>' : '')}
     </div>`;
-  return { title: `${peer} · ${e.label}`, statusPeer: peer, html, text: '', kind: 'log', meta: '' };
+  };
+  const html = `${two ? `<div class="t2">${esc(peer)} is flagged for ${all.length === 2 ? 'two' : 'several'} separate things. Each has its own reason below.</div>` : ''}
+    ${all.map(card).join('')}
+    <div class="acts"><button class="btn" data-act="peer" data-id="${esc(peer)}">Open ${esc(peer)}</button><button class="btn" data-act="peer-console" data-id="${esc(peer)}">Console</button></div>`;
+  return { title: `${peer} · ${all.map(e => e.label).join(' · ')}`, statusPeer: peer, html, text: '', kind: 'log', meta: '' };
 }
 function openStatusEvidence(peer) { // #status/<peer>
   if (!SNAP || !peerOf(peer)) { toast(`No coordinator named ${peer}`, { error: true }); return; }
@@ -1801,8 +1820,7 @@ function computeAlerts() {
   const cl = SNAP.budget?.cluster || {};
   for (const p of (SNAP.peers || [])) {
     const nav = { act: 'peer', id: p.id, tab: 'swarm' };
-    const ev = statusEvidence(p);
-    if (ev) add(ev.sev, ev.text, ev.line, { act: 'peer-status', id: p.id, tab: 'swarm' }, null, ev);
+    for (const ev of peerEvidence(p)) add(ev.sev, ev.text, ev.line, { act: 'peer-status', id: p.id, tab: 'swarm' }, null, ev);   // one alert per fact: a dismissed status does not hide an open breaker, nor the other way round
     if (p.schedule_state === 'paused' || p.schedule_state === 'draining') add('info', `${p.id} is ${p.schedule_state}`, p.schedule_note || 'Out of new task scheduling.', nav);
     if ((p.oldest_unacked_age_secs || 0) > 900) add('warn', `${p.id} has ${p.unacked_count} unread mail`, `Oldest is ${fmtSecs(p.oldest_unacked_age_secs)} old.`, nav);
   }
@@ -2076,7 +2094,7 @@ function renderNeeds() {
   const alerts = ALERTS.map((a, i) => `
     <div class="alert ${a.sev}" role="button" tabindex="0" data-act="alert" data-i="${i}" style="cursor:pointer">
       <span class="sev" aria-hidden="true">${a.sev === 'info' ? 'i' : '!'}</span>
-      <span class="xp-main"><span class="t1" style="font-size:15.5px">${esc(a.text)}</span>${a.sub ? (a.ev ? `<span class="t2 clamp2 mono" style="font-size:13px">${esc(a.sub)}</span><span class="t3">${a.ev.exact ? 'Tap for the line that set it off' : 'Tap for the detail'}</span>` : `<span class="t2 clamp2">${mdLine(a.sub, C1)}</span>`) : ''}${a.refs && a.refs.length ? `<span class="meta" style="margin-top:3px">${a.refs.map(([t, id, o]) => chip(t, id, o)).join('')}</span>` : ''}</span>
+      <span class="xp-main"><span class="t1" style="font-size:15.5px">${esc(a.text)}</span>${a.sub ? (a.ev ? `<span class="t2 clamp2 mono" style="font-size:13px">${esc(a.sub)}</span><span class="t3">${a.ev.breaker ? 'Tap for what opened it' : a.ev.exact ? 'Tap for the line behind it' : 'Tap for the detail'}</span>` : `<span class="t2 clamp2">${mdLine(a.sub, C1)}</span>`) : ''}${a.refs && a.refs.length ? `<span class="meta" style="margin-top:3px">${a.refs.map(([t, id, o]) => chip(t, id, o)).join('')}</span>` : ''}</span>
       ${CHEV}
     </div>`).join('');
   const quiet = DISMISSED_ALERTS.map(a => `<div class="xp-h" role="button" tabindex="0" data-act="peer-status" data-id="${esc(a.ev.peer)}" style="min-height:44px;padding:8px 14px">
@@ -6148,7 +6166,7 @@ const ACT = {
   ask(d) { closeAllSheets(); const a = (SNAP.operator_asks || []).find(x => String(x.id) === String(d.id)); if (a && a.status !== 'open') { X.add('decisions'); X.add('ask:' + a.id); HTML_CACHE.decisionsBox = null; } focusAsk(a && a.status === 'open' ? d.id : null); renderNeeds(); },
   alert(d) { const a = ALERTS[Number(d.i)]; if (!a) return; if (a.nav.act === 'peer-status') openStatusEvidence(a.nav.id); else if (a.nav.act === 'peer') openPeer(a.nav.id); else ACT.go(a.nav); },
   'peer-status'(d) { openStatusEvidence(d.id); },
-  'status-dismiss'(d) { dismissStatus(d.peer, !!d.undo); },
+  'status-dismiss'(d) { dismissStatus(d.peer, !!d.undo, d.state || undefined); },
   'digest-seen'() { markDigestSeen(); },
   'notice-seen'(d) { dismissBudgetNotice(d.id); },
   'notice-open'(d) { openNotice(d.id); },
