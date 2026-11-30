@@ -27,6 +27,7 @@ pub mod state;
 pub mod summarizer;
 pub mod tmux;
 pub mod usage;
+pub mod worker_compat;
 
 use anyhow::{bail, Result};
 use cli::*;
@@ -253,10 +254,27 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
             ws.ensure_coordinator("gc")?;
             unreachable!()
         }
+        Commands::WorkerCompat { .. } => {
+            unreachable!("worker-compat is handled before Workspace::discover")
+        }
     }
 }
 
 pub fn run(cli: Cli) -> Result<i32> {
+    // Council #36 Pre-B1: `worker-compat` is 100% read-only and must NEVER open, touch, or create
+    // `peerswarm.db` (works on coordinators, workers, and standalone directories outside a repo).
+    if let Commands::WorkerCompat {
+        verify_protocol,
+        require_features,
+    } = cli.command
+    {
+        return worker_compat::run_worker_compat_cli(
+            cli.root.as_deref(),
+            verify_protocol,
+            &require_features,
+        );
+    }
+
     let ws = Workspace::discover(cli.root.as_deref())?;
     let json_mode = cli.json;
 
@@ -2589,6 +2607,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                 }
             }
             Ok(0)
+        }
+
+        Commands::WorkerCompat { .. } => {
+            unreachable!("worker-compat is handled before Workspace::discover")
         }
 
         Commands::Gc {

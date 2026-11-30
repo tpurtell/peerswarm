@@ -120,6 +120,17 @@ peerswarm worktree create --peer codex --task k8-fuse-fork --repo ~/Developer/sp
 peerswarm resource exec --locks build --nice 19 -- cargo test --workspace
 peerswarm resource exec --locks sparks,gpu1 --max-run 1800 -- ./run-benchmark.sh
 
+# Launch a remote durable job on a worker host (runs fail-closed `peerswarm worker-compat` pre-check before leases/--sync/launch and re-verifies at remote unit startup):
+peerswarm job run --name v8-gate --peer agy --host maxq --locks maxq-build --sync -- ./run-gate.sh
+
+# Inspect local/worker protocol & feature compatibility (100% read-only; never touches peerswarm.db):
+peerswarm worker-compat
+
+# Safe rollout order for protocol/binary upgrades across coordinator + workers:
+# 1. Deploy the new `peerswarm` binary to worker hosts (e.g. `maxq`) FIRST (exposes `worker-compat`, zero disruption to running jobs).
+# 2. Deploy the new `peerswarm` binary to the coordinator host (e.g. `raptor`) SECOND.
+# Failed compat checks refuse only NEW remote dispatches — they never block `job logs`, `job stop`, or reconciliation of already-running jobs.
+
 # Safely clean up worktree after merge (recursively checks submodules, stashes, local commits, mounts, active jobs/tickets, and same-UID PIDs)
 peerswarm worktree remove k8-fuse
 ```

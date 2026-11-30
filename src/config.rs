@@ -1393,6 +1393,10 @@ pub struct RemoteHostConfig {
     /// (defaults to `$HOME/Developer/<project.name>` on the remote host)
     #[serde(default)]
     pub remote_repo: Option<String>,
+    /// Optional explicit path to the `peerswarm` worker executable on this remote host
+    /// (used by the coordinator's `worker-compat` pre-check and remote unit startup verification).
+    #[serde(default)]
+    pub peerswarm_bin: Option<String>,
 }
 
 #[derive(Debug, Clone)]

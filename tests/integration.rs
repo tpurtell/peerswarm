@@ -3090,6 +3090,24 @@ held_slots() {{
     "$PS_BIN" --root "$PS_ROOT" --json resource status 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); rs=[r['held_slots'] for r in d['resources'] if r['name']=='$RES_NAME']; print(rs[0] if rs else -1)" 2>/dev/null || echo -1
 }}
 
+if [[ "$REMOTE_CMD" == *"PEERSWARM_WORKER_COMPAT_PROBE"* ]]; then
+    printf 'COMPAT host=%s\n' "$HOST" >> "$MOCK_DIR/compat_calls.log"
+    if [ -f "$MOCK_DIR/partitioned" ] || [ -f "$MOCK_DIR/partitioned_$HOST" ]; then
+        echo "ssh: connect to host $HOST: Connection timed out" >&2
+        exit 255
+    fi
+    if [ -f "$MOCK_DIR/worker_compat_fail" ]; then
+        echo "error: unrecognized subcommand 'worker-compat'" >&2
+        exit 2
+    fi
+    if [ -f "$MOCK_DIR/worker_compat_json" ]; then
+        cat "$MOCK_DIR/worker_compat_json"
+        exit 0
+    fi
+    echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.1.0","git_sha":"mock-compat"}}'
+    exit 0
+fi
+
 printf 'CALL host=%s cmd=%s\n' "$HOST" "$REMOTE_CMD" >> "$MOCK_DIR/ssh_calls.log"
 
 if [ -f "$MOCK_DIR/hang_host_$HOST" ]; then
@@ -10039,6 +10057,11 @@ fi
         for p in [&sr_path, &sc_path, &ssh_path] {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // Expose the compiled `peerswarm` binary in MOCK_BIN so real-exec mock SSH executes
+        // `peerswarm worker-compat` for both coordinator pre-checks and worker-side startup checks.
+        let ps_link = mock_bin.join("peerswarm");
+        let _ = std::fs::remove_file(&ps_link);
+        std::os::unix::fs::symlink(bin_path(), &ps_link).unwrap();
     }
 
     let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
@@ -17041,7 +17064,7 @@ remote_repo = "{}"
     std::fs::write(
         &fail_ssh,
         format!(
-            "#!/bin/sh\necho 'SIMULATED_REMOTE_SYNC_BOOM key={fake_key} Authorization: Bearer {fake_bearer}' >&2\nexit 42\n"
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    *PEERSWARM_WORKER_COMPAT_PROBE*)\n      echo '{{\"remote_protocol_version\":1,\"features\":[\"remote_unit_v1\",\"worker_startup_verify_v1\"],\"arch\":\"x86_64\",\"host_role\":\"worker\",\"pkg_version\":\"0.1.0\",\"git_sha\":\"mock\"}}'\n      exit 0\n      ;;\n  esac\ndone\necho 'SIMULATED_REMOTE_SYNC_BOOM key={fake_key} Authorization: Bearer {fake_bearer}' >&2\nexit 42\n"
         ),
     )
     .unwrap();
@@ -18960,6 +18983,24 @@ HOST="${{1:-}}"
 shift || true
 REMOTE_CMD="$*"
 
+if [[ "$REMOTE_CMD" == *"PEERSWARM_WORKER_COMPAT_PROBE"* ]]; then
+    printf 'COMPAT host=%s\n' "$HOST" >> "$MOCK_DIR/compat_calls.log"
+    if [ -f "$MOCK_DIR/partitioned" ] || [ -f "$MOCK_DIR/partitioned_$HOST" ]; then
+        echo "ssh: connect to host $HOST: Connection timed out" >&2
+        exit 255
+    fi
+    if [ -f "$MOCK_DIR/worker_compat_fail" ]; then
+        echo "error: unrecognized subcommand 'worker-compat'" >&2
+        exit 2
+    fi
+    if [ -f "$MOCK_DIR/worker_compat_json" ]; then
+        cat "$MOCK_DIR/worker_compat_json"
+        exit 0
+    fi
+    echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.1.0","git_sha":"mock-compat"}}'
+    exit 0
+fi
+
 printf 'CALL host=%s cmd=%s\n' "$HOST" "$REMOTE_CMD" >> "$MOCK_DIR/ssh_calls.log"
 
 if [[ "$REMOTE_CMD" == *"PEERSWARM_PSI_PROBE"* ]]; then
@@ -19811,6 +19852,10 @@ if [[ "$REMOTE_CMD" == *"PEERSWARM_PSI_PROBE"* ]]; then
             ;;
     esac
 fi
+if [[ "$REMOTE_CMD" == *"PEERSWARM_WORKER_COMPAT_PROBE"* ]]; then
+    echo '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.1.0","git_sha":"mock-i85r2"}}'
+    exit 0
+fi
 exit 0
 "#,
         mock_dir = serde_json::to_string(mock_dir.to_str().unwrap()).unwrap(),
@@ -20268,6 +20313,7 @@ PEERSWARM_MOCK_SYNC_UNIT=1 \
             std::fs::set_permissions(mock_bin.join(f), std::fs::Permissions::from_mode(0o755))
                 .unwrap();
         }
+        std::os::unix::fs::symlink(&bin, mock_bin.join("peerswarm")).unwrap();
     }
     let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     let mock_path = format!("{}:{sys_path}", mock_bin.display());
@@ -22868,4 +22914,383 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
     assert_eq!(on_v["ocr"]["enabled"], true);
 
     stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn test_council_36_worker_compat_precheck_startup_swap_and_nonblocking_ops() {
+    use peerswarm::{jobs, worker_compat};
+
+    let bin = bin_path();
+
+    // 1. Standalone `peerswarm worker-compat` in an empty scratch dir:
+    //    prints valid JSON matching REMOTE_PROTOCOL_VERSION + REQUIRED_WORKER_FEATURES
+    //    and MUST NEVER create `peerswarm.db` or `peerswarm.state`!
+    let standalone_dir = tempfile::tempdir().unwrap();
+    let wc_out = Command::new(&bin)
+        .current_dir(standalone_dir.path())
+        .arg("worker-compat")
+        .output()
+        .unwrap();
+    assert!(
+        wc_out.status.success(),
+        "worker-compat failed: stderr={}",
+        String::from_utf8_lossy(&wc_out.stderr)
+    );
+    let local_info: worker_compat::WorkerCompatInfo =
+        serde_json::from_slice(&wc_out.stdout).expect("valid worker-compat JSON");
+    assert_eq!(
+        local_info.remote_protocol_version,
+        worker_compat::REMOTE_PROTOCOL_VERSION
+    );
+    for feat in worker_compat::REQUIRED_WORKER_FEATURES {
+        assert!(
+            local_info.features.iter().any(|f| f == feat),
+            "local worker-compat missing feature {feat}: {local_info:?}"
+        );
+    }
+    assert_eq!(local_info.arch, std::env::consts::ARCH);
+    assert_eq!(local_info.pkg_version, env!("CARGO_PKG_VERSION"));
+    assert!(!local_info.git_sha.is_empty());
+    assert!(
+        !standalone_dir.path().join("peerswarm.state").exists(),
+        "worker-compat must never create peerswarm.state or peerswarm.db"
+    );
+
+    // Local self-verification flags: matching succeeds (exit 0); mismatch exits 78!
+    let ok_verify = Command::new(&bin)
+        .current_dir(standalone_dir.path())
+        .args([
+            "worker-compat",
+            "--verify-protocol",
+            &worker_compat::REMOTE_PROTOCOL_VERSION.to_string(),
+            "--require-feature",
+            "remote_unit_v1",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok_verify.status.success());
+
+    let bad_verify = Command::new(&bin)
+        .current_dir(standalone_dir.path())
+        .args(["worker-compat", "--verify-protocol", "99"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_verify.status.code(),
+        Some(worker_compat::EXIT_WORKER_COMPAT_MISMATCH)
+    );
+
+    // 2. Coordinator-to-worker pre-check matrix (same-arch, cross-arch, older/missing, mismatch,
+    //    missing feature, malformed, oversized, unreachable) with ZERO lease/sync/unit leaks!
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    // Configure mock SSH using `setup_mock_ssh` for `seed-a`
+    let (mock_dir, mock_path) = setup_mock_ssh(&root, &bin, "seed-a");
+
+    // 2a. Compatible cross-arch worker (`aarch64`, different `git_sha`) -> dispatch proceeds!
+    std::fs::write(
+        mock_dir.join("worker_compat_json"),
+        r#"{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"aarch64","host_role":"worker","pkg_version":"0.1.0","git_sha":"cross-arch-sha"}"#,
+    )
+    .unwrap();
+    let ok_cross = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "cross-arch-ok",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "echo",
+            "CROSS_ARCH_OK",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_cross.status.success(),
+        "compatible cross-arch worker must be accepted: stderr={}",
+        String::from_utf8_lossy(&ok_cross.stderr)
+    );
+    let cross_rec: peerswarm::models::JobRecord = serde_json::from_slice(&ok_cross.stdout).unwrap();
+    wait_for_file(&mock_dir.join("remote_running"), 10);
+
+    // 2b. NEVER block read/stop/reconcile of already-running jobs when worker compat later fails!
+    std::fs::write(mock_dir.join("worker_compat_fail"), "1").unwrap();
+    let logs_while_broken = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "logs",
+            &cross_rec.id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        logs_while_broken.status.success(),
+        "job logs must NOT be blocked when worker-compat fails: stderr={}",
+        String::from_utf8_lossy(&logs_while_broken.stderr)
+    );
+    let list_while_broken = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "job", "list", "--all"])
+        .output()
+        .unwrap();
+    assert!(
+        list_while_broken.status.success(),
+        "job list / reconcile must NOT be blocked when worker-compat fails"
+    );
+    let stop_while_broken = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "stop",
+            &cross_rec.id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        stop_while_broken.status.success(),
+        "job stop must NOT be blocked when worker-compat fails: stderr={}",
+        String::from_utf8_lossy(&stop_while_broken.stderr)
+    );
+    let rel_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(Instant::now() < rel_dl, "lease not released after stopping running job");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // 2c. Negative matrix: EVERY incompatible/offline worker fails closed BEFORE any job row,
+    //     lease, `--sync` transfer, or remote unit launch!
+    let _ = std::fs::remove_file(mock_dir.join("ssh_calls.log"));
+    let _ = std::fs::remove_file(mock_dir.join("worker_compat_fail"));
+    let _ = std::fs::remove_file(mock_dir.join("worker_compat_json"));
+
+    let jobs_before: i64 = conn
+        .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+
+    enum CompatFailMode<'a> {
+        OlderExit2,
+        Json(&'a str),
+        Oversized,
+        Offline,
+    }
+    let cases = [
+        ("older-worker", CompatFailMode::OlderExit2, "missing `peerswarm worker-compat`"),
+        (
+            "proto-mismatch",
+            CompatFailMode::Json(
+                r#"{"remote_protocol_version":2,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.2.0","git_sha":"abc"}"#,
+            ),
+            "expected 1, got 2",
+        ),
+        (
+            "missing-feature",
+            CompatFailMode::Json(
+                r#"{"remote_protocol_version":1,"features":["remote_unit_v1"],"arch":"x86_64","host_role":"worker","pkg_version":"0.1.0","git_sha":"abc"}"#,
+            ),
+            "worker_startup_verify_v1",
+        ),
+        (
+            "malformed-json",
+            CompatFailMode::Json("not valid json"),
+            "invalid JSON reply",
+        ),
+        ("oversized-reply", CompatFailMode::Oversized, "oversized reply"),
+        ("offline-host", CompatFailMode::Offline, "unreachable/offline"),
+    ];
+
+    for (label, mode, expected_err) in cases {
+        let _ = std::fs::remove_file(mock_dir.join("worker_compat_fail"));
+        let _ = std::fs::remove_file(mock_dir.join("worker_compat_json"));
+        let _ = std::fs::remove_file(mock_dir.join("partitioned"));
+        match mode {
+            CompatFailMode::OlderExit2 => {
+                std::fs::write(mock_dir.join("worker_compat_fail"), "1").unwrap();
+            }
+            CompatFailMode::Json(j) => {
+                std::fs::write(mock_dir.join("worker_compat_json"), j).unwrap();
+            }
+            CompatFailMode::Oversized => {
+                std::fs::write(
+                    mock_dir.join("worker_compat_json"),
+                    "A".repeat(worker_compat::WORKER_COMPAT_MAX_OUTPUT_BYTES + 256),
+                )
+                .unwrap();
+            }
+            CompatFailMode::Offline => {
+                std::fs::write(mock_dir.join("partitioned"), "1").unwrap();
+            }
+        }
+        // Test BOTH locked (`remote_supervised`) and unlocked (`remote_direct`) + `--sync`!
+        for (suffix, extra) in [
+            ("locked", vec!["--locks", "seed-a"]),
+            ("direct-sync", vec!["--sync", "--workdir", root.to_str().unwrap()]),
+        ] {
+            let mut cmd = Command::new(&bin);
+            cmd.env("PATH", &mock_path).args([
+                "--root",
+                root.to_str().unwrap(),
+                "job",
+                "run",
+                "--name",
+                &format!("fail-{label}-{suffix}"),
+                "--peer",
+                "agy",
+                "--host",
+                "seed-a",
+            ]);
+            for a in extra {
+                cmd.arg(a);
+            }
+            cmd.args(["--", "echo", "SHOULD_NEVER_RUN"]);
+            let out = cmd.output().unwrap();
+            assert!(
+                !out.status.success(),
+                "case {label}/{suffix} must fail closed!"
+            );
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err_txt.contains("seed-a") && err_txt.contains(expected_err),
+                "case {label}/{suffix} expected '{expected_err}' naming 'seed-a', got:\n{err_txt}"
+            );
+        }
+    }
+    // Zero new job rows, zero held leases, zero non-compat SSH calls (no sync/layout/unit launch)!
+    let jobs_after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(jobs_after, jobs_before, "rejected compat dispatches must create 0 job rows");
+    assert_eq!(query_resource_entry(&ws, &mut conn, "seed-a").held_slots, 0);
+    assert!(
+        !mock_dir.join("ssh_calls.log").exists(),
+        "rejected compat dispatches must make ZERO layout/sync/launch SSH calls: {}",
+        std::fs::read_to_string(mock_dir.join("ssh_calls.log")).unwrap_or_default()
+    );
+
+    // 3. Binary swap BETWEEN coordinator pre-check and worker unit launch:
+    //    Use a real-executing mock SSH + dynamic worker `peerswarm` wrapper that succeeds on the
+    //    coordinator pre-check, then flips to an incompatible worker binary before remote unit startup!
+    let swap_tmp = tempfile::tempdir().unwrap();
+    let (swap_mock_bin, swap_mock_path) = setup_real_exec_mock_ssh(swap_tmp.path());
+    let swap_flag = swap_tmp.path().join("swap_now");
+    let payload_ran = swap_tmp.path().join("payload_should_not_exist");
+    let worker_db_dir = swap_tmp.path().join("worker-wd");
+    std::fs::create_dir_all(&worker_db_dir).unwrap();
+
+    // Replace `$swap_mock_bin/peerswarm` with a wrapper:
+    // - On plain `worker-compat` (coordinator pre-check): delegate to real `bin`, then touch `swap_flag`!
+    // - Once `swap_flag` exists AND `--verify-protocol` is passed (worker-side startup check):
+    //   simulate binary swapped to incompatible v2 (exit 78)!
+    let swap_ps = swap_mock_bin.join("peerswarm");
+    let _ = std::fs::remove_file(&swap_ps);
+    std::fs::write(
+        &swap_ps,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+REAL_BIN={real_bin}
+SWAP_FLAG={swap_flag}
+if [ "${{1:-}}" = "worker-compat" ]; then
+    for a in "$@"; do
+        if [ "$a" = "--verify-protocol" ] && [ -f "$SWAP_FLAG" ]; then
+            echo "[peerswarm-worker-compat] simulated binary swap: worker upgraded to incompatible protocol v2" >&2
+            exit 78
+        fi
+    done
+    touch "$SWAP_FLAG"
+    exec "$REAL_BIN" "$@"
+fi
+exec "$REAL_BIN" "$@"
+"#,
+            real_bin = peerswarm::tmux::shell_quote(&bin.display().to_string()),
+            swap_flag = peerswarm::tmux::shell_quote(&swap_flag.display().to_string()),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&swap_ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let swap_out = Command::new(&bin)
+        .env("PATH", &swap_mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "binary-swap-caught",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--workdir",
+            worker_db_dir.to_str().unwrap(),
+            "--",
+            "touch",
+            payload_ran.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        swap_out.status.success(),
+        "coordinator pre-check succeeded before swap; job should start and fail at worker startup check: {}",
+        String::from_utf8_lossy(&swap_out.stderr)
+    );
+    let swap_rec: peerswarm::models::JobRecord = serde_json::from_slice(&swap_out.stdout).unwrap();
+    let swap_dl = Instant::now() + Duration::from_secs(15);
+    loop {
+        let cur = jobs::get_job(&conn, swap_rec.id).unwrap();
+        if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(
+                cur.status, "failed",
+                "binary swap at worker startup MUST fail the remote job (got {:?})",
+                cur
+            );
+            assert_eq!(cur.exit_code, Some(78));
+            break;
+        }
+        assert!(Instant::now() < swap_dl, "timed out waiting for binary-swap job to fail");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !payload_ran.exists(),
+        "payload command MUST NOT execute when worker-side startup compat check fails!"
+    );
+    assert!(
+        !worker_db_dir.join("peerswarm.state").exists(),
+        "worker-side startup compat check must NEVER create peerswarm.db on worker"
+    );
+    let lease_dl = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(Instant::now() < lease_dl, "coordinator lease must release cleanly after worker startup compat failure");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let swap_log = jobs::read_job_logs(&ws, &conn, &swap_rec.id.to_string(), 50).unwrap();
+    assert!(
+        swap_log.contains("simulated binary swap"),
+        "job log should record worker-side startup compat failure: {swap_log}"
+    );
 }

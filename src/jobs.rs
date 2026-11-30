@@ -572,6 +572,17 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         crate::resource::validate_pressure_lock_combination(ws, &canonical_locks)?;
     }
 
+    // Council #36 Pre-B1: Fail-closed coordinator-to-worker protocol/feature compatibility check
+    // on EVERY remote SSH dispatch (never cached; runs BEFORE any job row, lease, `--sync`,
+    // worker write, or remote unit creation). Never blocks read/stop/reconcile of running jobs!
+    if !is_local && !is_colab {
+        crate::worker_compat::probe_remote_worker_compat(
+            ws,
+            &host,
+            Duration::from_secs(crate::worker_compat::WORKER_COMPAT_PROBE_TIMEOUT_SECS),
+        )?;
+    }
+
     let capped_build_jobs =
         crate::resource::effective_default_build_jobs(ws, &canonical_locks).map(|max_jobs| {
             let existing = std::env::var("CARGO_BUILD_JOBS").ok();
@@ -1268,6 +1279,8 @@ exit "$STATUS"
             );
         }
         let remote_cmd = build_remote_unit_command(
+            ws,
+            &host,
             &layout,
             &workdir,
             &unit_base,
@@ -1545,6 +1558,8 @@ fn probe_remote_layout(
 /// artifact-write failures never report exit 0.
 #[allow(clippy::too_many_arguments)]
 fn build_remote_unit_command(
+    ws: &Workspace,
+    host: &str,
     layout: &RemoteLayout,
     workdir: &str,
     unit_base: &str,
@@ -1559,6 +1574,12 @@ fn build_remote_unit_command(
     let remote_log = format!("{rdir}/{unit_base}.log");
     let remote_exit = format!("{rdir}/{unit_base}.exit");
     let wait_flags = if wait_pipe { "--wait --pipe " } else { "" };
+    // Council #36 Pre-B1: Re-verify worker binary compatibility at remote unit startup BEFORE
+    // executing the user's command (guards against binary swaps between coordinator pre-check and
+    // remote unit launch).
+    let startup_compat =
+        crate::worker_compat::build_worker_startup_compat_check_snippet(ws, host);
+    let guarded_cmd = format!("{startup_compat} && ( {cmd_str} )");
     // Item #86:
     // - When `wait_pipe` is true (`remote_supervised`), `systemd-run --wait --pipe` binds unit
     //   stdout/stderr directly to the SSH pipe (bypassing remote journald), and the coordinator's
@@ -1570,12 +1591,12 @@ fn build_remote_unit_command(
     let body = if wait_pipe {
         format!(
             "set +e; ( {cmd} ) 2>&1 | tee -a \"$PEERSWARM_REMOTE_LOG\"; _PS=(\"${{PIPESTATUS[@]}}\"); ST=\"${{_PS[0]:-1}}\"; TEE_ST=\"${{_PS[1]:-1}}\"; if [ \"$ST\" -eq 0 ] && [ \"$TEE_ST\" -ne 0 ]; then ST=\"$TEE_ST\"; fi; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2; exit 1; fi; exit \"$ST\"",
-            cmd = cmd_str,
+            cmd = guarded_cmd,
         )
     } else {
         format!(
             "exec 3>&1; set +e; if ! ( : >>\"$PEERSWARM_REMOTE_LOG\" ) 2>/dev/null; then ST=1; printf '[peerswarm-remote #%s] ERROR: failed opening remote log %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_LOG\" >&3 2>/dev/null || true; ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ) 2>/dev/null || true; exec 3>&-; exit \"$ST\"; fi; exec >>\"$PEERSWARM_REMOTE_LOG\" 2>&1; printf '[peerswarm-remote #%s] started %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" >&3 2>/dev/null || true; ( {cmd} ) 3>&-; ST=$?; if ! ( printf '%s\\n' \"$ST\" > \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" && mv -f \"${{PEERSWARM_REMOTE_EXIT}}.tmp\" \"$PEERSWARM_REMOTE_EXIT\" ); then printf '[peerswarm-remote #%s] ERROR: failed publishing remote exit file %s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$PEERSWARM_REMOTE_EXIT\" >&3 2>/dev/null || true; echo \"[peerswarm-remote] ERROR: failed publishing remote exit file $PEERSWARM_REMOTE_EXIT\" >&2 || true; exec 3>&-; exit 1; fi; printf '[peerswarm-remote #%s] finished %s exit=%s\\n' \"${{PEERSWARM_JOB_ID:-?}}\" \"$(date -Is)\" \"$ST\" >&3 2>/dev/null || true; exec 3>&-; exit \"$ST\"",
-            cmd = cmd_str,
+            cmd = guarded_cmd,
         )
     };
     let mut extra_setenv = format!(
@@ -2149,6 +2170,18 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
             } => (ticket_seq, existing_remote_units_dir),
         };
 
+    // Council #36 Pre-B1: Re-verify remote worker compatibility immediately after lease grant and
+    // BEFORE fencing or launching the remote unit (never cached; catches worker binary changes
+    // while queued; fails closed without fencing so the coordinator lease releases cleanly!).
+    if let Err(err) = crate::worker_compat::probe_remote_worker_compat(
+        ws,
+        &args.host,
+        Duration::from_secs(crate::worker_compat::WORKER_COMPAT_PROBE_TIMEOUT_SECS),
+    ) {
+        let _ = finalize_fenced_remote_job_atomic(ws, &conn, args.job_id, None, "failed", 1);
+        return Err(err);
+    }
+
     // Resolve the remote units directory ONCE before fencing/launching so the exact path is
     // durably persisted in `jobs.remote_units_dir` and never re-guessed during recovery!
     let layout = match existing_remote_units_dir {
@@ -2240,6 +2273,8 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     };
     let job_item_id = get_job(&conn, args.job_id).ok().and_then(|j| j.item_id);
     let remote_cmd = build_remote_unit_command(
+        ws,
+        &args.host,
         &layout,
         &args.workdir,
         &args.unit_base,
