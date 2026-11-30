@@ -1900,14 +1900,42 @@ fn build_background_context(
     if let Some(b) = &rv.branch {
         header.push_str(&format!("- Branch: `{b}`\n"));
     }
+    // Review #312 [IMPORTANT 1]: strictly validate 40-hex commit SHAs for the fixed header slots
+    // (`Head SHA:`, `Commit:`, and SHA endpoints of `Commit Range:`). Valid 40-hex SHAs omit
+    // backticks so `sessions::is_git_or_sha_context` preserves them through both header and final
+    // redaction passes; shortened/invalid/secret-shaped values in SHA slots are explicitly redacted,
+    // and branch names / non-SHA refs / user & peer text remain fully redacted.
+    let is_strict_commit_sha40 = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
     if let Some(s) = &rv.head_sha {
-        header.push_str(&format!("- Head SHA: `{s}`\n"));
+        let st = s.trim();
+        if is_strict_commit_sha40(st) {
+            header.push_str(&format!("- Head SHA: {st}\n"));
+        } else {
+            header.push_str("- Head SHA: [REDACTED:invalid_sha]\n");
+        }
     }
     if let Some(gt) = git_target {
         if let Some(c) = &gt.single_commit {
-            header.push_str(&format!("- Commit: `{c}`\n"));
+            let ct = c.trim();
+            if is_strict_commit_sha40(ct) {
+                header.push_str(&format!("- Commit: {ct}\n"));
+            } else {
+                header.push_str("- Commit: [REDACTED:invalid_sha]\n");
+            }
         } else if let Some(base) = &gt.base_ref {
-            header.push_str(&format!("- Commit Range: `{base}..{}`\n", gt.head_ref));
+            let bt = base.trim();
+            let ht = gt.head_ref.trim();
+            let base_s = if is_strict_commit_sha40(bt) {
+                bt.to_string()
+            } else {
+                sessions::redact_secrets_for_workspace(ws, bt)
+            };
+            let head_s = if is_strict_commit_sha40(ht) {
+                ht.to_string()
+            } else {
+                sessions::redact_secrets_for_workspace(ws, ht)
+            };
+            header.push_str(&format!("- Commit Range: {base_s}..{head_s}\n"));
         }
     }
 
@@ -2057,29 +2085,138 @@ fn strip_ansi_control_bidi_and_zero_width(raw: &str) -> String {
     out
 }
 
+fn is_plain_english_error_word(val: &str) -> bool {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    matches!(
+        val,
+        "token"
+            | "tokens"
+            | "header"
+            | "headers"
+            | "failed"
+            | "failure"
+            | "error"
+            | "errors"
+            | "denied"
+            | "invalid"
+            | "missing"
+            | "expired"
+            | "rejected"
+            | "required"
+            | "forbidden"
+            | "unauthorized"
+            | "unauthenticated"
+            | "refused"
+            | "timeout"
+            | "timed"
+            | "none"
+            | "null"
+            | "empty"
+            | "unknown"
+            | "ok"
+            | "true"
+            | "false"
+            | "pending"
+            | "skipped"
+            | "disabled"
+            | "enabled"
+            | "scheme"
+            | "prefix"
+            | "format"
+            | "value"
+            | "string"
+            | "param"
+            | "field"
+            | "type"
+            | "auth"
+            | "mode"
+            | "status"
+            | "state"
+            | "check"
+            | "retrying"
+            | "retry"
+            | "upstream"
+            | "downstream"
+            | "request"
+            | "response"
+            | "connection"
+            | "closed"
+            | "server"
+            | "client"
+            | "please"
+            | "warning"
+            | "info"
+            | "debug"
+            | "trace"
+            | "line"
+            | "next"
+            | "done"
+            | "stderr"
+            | "stdout"
+            | "credential"
+            | "credentials"
+    )
+}
+
+fn looks_like_secret_token_value(val: &str) -> bool {
+    if val.len() < 6 || val.starts_with("[REDACTED") || is_plain_english_error_word(val) {
+        return false;
+    }
+    // Redact any non-English token-shaped or ambiguous credential value (including short or
+    // letters-only tokens >= 6 chars that are not plain English error words).
+    true
+}
+
 fn redact_ocr_secret_pass(ws: &Workspace, input: &str, extra_secrets: &[String]) -> String {
     let mut s = sessions::redact_secrets_for_workspace(ws, input);
     if !extra_secrets.is_empty() {
         s = sessions::redact_secrets_with_literals(&s, extra_secrets);
     }
     // Redact Authorization headers and Bearer tokens explicitly (including multi-word schemes and
-    // header values split by whitespace/newline after `Authorization:` or `Bearer`).
+    // header values split by whitespace/newline after `Authorization:` or `Bearer`), while
+    // skipping already-redacted placeholders and ordinary English error words such as
+    // `Error: invalid Bearer token` or `authorization=failed` (Review #312 [IMPORTANT 2]).
     static AUTH_HEADER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let auth_re = AUTH_HEADER_RE.get_or_init(|| {
-        regex::Regex::new(r#"(?i)\b(authorization\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?)([^\s"',;\]}>]+)"#)
-            .unwrap()
+        regex::Regex::new(
+            r#"(?i)\b(authorization[ \t]*[:=][ \t]*(?:(?:bearer|basic|token)[ \t\n]+)?)([A-Za-z0-9_\-./+=~]{6,})"#,
+        )
+        .unwrap()
     });
-    s = auth_re.replace_all(&s, "${1}[REDACTED]").into_owned();
+    s = auth_re
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if looks_like_secret_token_value(val) {
+                format!("{prefix}[REDACTED]")
+            } else {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            }
+        })
+        .into_owned();
 
     static BEARER_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let bearer_re = BEARER_RE
-        .get_or_init(|| regex::Regex::new(r#"(?i)\b(bearer\s+)([^\s"',;\]}>]+)"#).unwrap());
-    s = bearer_re.replace_all(&s, "${1}[REDACTED]").into_owned();
+        .get_or_init(|| regex::Regex::new(r#"(?i)\b(bearer[ \t\n]+)([A-Za-z0-9_\-./+=~]{6,})"#).unwrap());
+    s = bearer_re
+        .replace_all(&s, |caps: &regex::Captures<'_>| {
+            let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            if looks_like_secret_token_value(val) {
+                format!("{prefix}[REDACTED]")
+            } else {
+                caps.get(0).map(|m| m.as_str()).unwrap_or("").to_string()
+            }
+        })
+        .into_owned();
     s
 }
 
 /// Catch secrets (literal API keys, `sk-...`, `Bearer ...`, `Authorization: ...`) split across
-/// newlines (`\n`) without destroying normal multi-line stderr readability (Review #302 I2).
+/// newlines (`\n`) without destroying normal multi-line stderr readability (Review #302 I2,
+/// Review #308 I3, Review #312 I2). Always emits per-line spans so `\n` boundaries are preserved.
 fn redact_newline_split_secrets(ws: &Workspace, input: &str, extra_secrets: &[String]) -> String {
     if !input.contains('\n') {
         return input.to_string();
@@ -2106,15 +2243,34 @@ fn redact_newline_split_secrets(ws: &Workspace, input: &str, extra_secrets: &[St
     }
 
     let mut orig_spans: Vec<(usize, usize)> = Vec::new();
+    // Push a byte span in `input` split at every `\n` so line breaks are ALWAYS preserved.
+    let push_per_line_span = |spans: &mut Vec<(usize, usize)>, start: usize, end: usize| {
+        if start >= end || end > input.len() {
+            return;
+        }
+        let mut seg_start = start;
+        for (rel, ch) in input[start..end].char_indices() {
+            if ch == '\n' {
+                let seg_end = start + rel;
+                if seg_start < seg_end {
+                    spans.push((seg_start, seg_end));
+                }
+                seg_start = seg_end + 1;
+            }
+        }
+        if seg_start < end {
+            spans.push((seg_start, end));
+        }
+    };
     let mut push_no_nl_byte_span = |start_b: usize, end_b: usize| {
         if start_b < end_b && end_b <= no_nl_byte_to_idx.len() {
             let s_ci = no_nl_byte_to_idx[start_b];
             let e_ci = no_nl_byte_to_idx[end_b - 1];
-            orig_spans.push((orig_starts[s_ci], orig_ends[e_ci]));
+            push_per_line_span(&mut orig_spans, orig_starts[s_ci], orig_ends[e_ci]);
         }
     };
 
-    // 1. Literal secrets (live API keys + workspace-configured secrets) split across `\n` anywhere.
+    // 1. Literal secrets (live API keys + workspace-configured secrets) split across `\n` at any position.
     let ws_literals = sessions::collect_known_secret_literals(ws);
     for sec in extra_secrets.iter().chain(ws_literals.iter()) {
         let t = sec.trim();
@@ -2129,30 +2285,67 @@ fn redact_newline_split_secrets(ws: &Workspace, input: &str, extra_secrets: &[St
         }
     }
 
-    // 2. Generic API key / Bearer / Authorization patterns split across `\n` matched directly on
-    //    `input` (limiting continuation to a token-only segment before a delimiter/EOL so an
-    //    unrelated next line like `\nline4: Error:` is NEVER swallowed!).
-    static NL_SECRET_RES: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
-    let res = NL_SECRET_RES.get_or_init(|| {
+    // 2. Generic API key patterns split across `\n` at any position after prefix, preserving `\n`.
+    static NL_API_KEY_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let api_key_re = NL_API_KEY_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"\b((?:sk-(?:or-v1-|ant-|proj-)?|gh[pousr]_|AIza|xox[baprs]-)[A-Za-z0-9_\-]*)\n([A-Za-z0-9_\-]+)(?:[ \t\n"',;\]}>]|$)"#,
+        )
+        .unwrap()
+    });
+    for caps in api_key_re.captures_iter(input) {
+        let (Some(p1), Some(p2)) = (caps.get(1), caps.get(2)) else {
+            continue;
+        };
+        if p1.as_str().contains("[REDACTED") || p2.as_str().contains("[REDACTED") {
+            continue;
+        }
+        if p1.as_str().len() + p2.as_str().len() >= 14 {
+            orig_spans.push((p1.start(), p1.end()));
+            orig_spans.push((p2.start(), p2.end()));
+        }
+    }
+
+    // 3. Bearer / Authorization patterns split across `\n` at any position (including short >=6-char
+    //    or letters-only tokens and mixed-case `Bearer`/`Authorization`). Preserve ordinary English
+    //    error prose (`Error: invalid Bearer token\nretrying request`, `authorization=failed\nupstream timeout`);
+    //    when a payload is token-like or ambiguous, redact each half separately so `\n` is ALWAYS preserved.
+    static NL_AUTH_TOKEN_RES: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let auth_res = NL_AUTH_TOKEN_RES.get_or_init(|| {
         vec![
-            regex::Regex::new(r#"\b(?:sk-(?:or-v1-|ant-|proj-)?|gh[pousr]_|AIza|xox[baprs]-)[A-Za-z0-9_\-]{2,}\n[A-Za-z0-9_\-]{6,}(?:[ \t\n"',;\]}>]|$)"#).unwrap(),
-            regex::Regex::new(r#"(?i)\bbearer[ \t]+[A-Za-z0-9_\-./+=]{4,}\n[A-Za-z0-9_\-./+=]{6,}(?:[ \t\n"',;\]}>]|$)"#).unwrap(),
-            regex::Regex::new(r#"(?i)\bauthorization[ \t]*[:=][ \t]*(?:(?:bearer|basic|token)[ \t]+)?[A-Za-z0-9_\-./+=]{4,}\n[A-Za-z0-9_\-./+=]{6,}(?:[ \t\n"',;\]}>]|$)"#).unwrap(),
+            regex::Regex::new(
+                r#"(?i)\bbearer[ \t]+([A-Za-z0-9_\-./+=~]+)\n([A-Za-z0-9_\-./+=~]+)(?:[ \t\n"',;\]}>]|$)"#,
+            )
+            .unwrap(),
+            regex::Regex::new(
+                r#"(?i)\bauthorization[ \t]*[:=][ \t]*(?:(?:bearer|basic|token)[ \t]+)?([A-Za-z0-9_\-./+=~]+)\n([A-Za-z0-9_\-./+=~]+)(?:[ \t\n"',;\]}>]|$)"#,
+            )
+            .unwrap(),
         ]
     });
-    for re in res {
-        for m in re.find_iter(input) {
-            if !m.as_str().contains("[REDACTED]") {
-                let mut end = m.end();
-                // Do not eat the trailing delimiter or newline after the wrapped token!
-                if let Some(last_ch) = input[m.start()..end].chars().next_back() {
-                    if matches!(last_ch, ' ' | '\t' | '\n' | '"' | '\'' | ',' | ';' | ']' | '}' | '>') {
-                        end -= last_ch.len_utf8();
-                    }
-                }
-                if m.start() < end {
-                    orig_spans.push((m.start(), end));
-                }
+    for re in auth_res {
+        for caps in re.captures_iter(input) {
+            let (Some(p1), Some(p2)) = (caps.get(1), caps.get(2)) else {
+                continue;
+            };
+            let s1 = p1.as_str();
+            let s2 = p2.as_str();
+            if s1.starts_with("[REDACTED") || s2.starts_with("[REDACTED") {
+                continue;
+            }
+            let e1 = is_plain_english_error_word(s1);
+            let e2 = is_plain_english_error_word(s2);
+            if e1 && e2 {
+                continue;
+            }
+            if s1.len() + s2.len() < 6 {
+                continue;
+            }
+            if !e1 {
+                orig_spans.push((p1.start(), p1.end()));
+            }
+            if !e2 {
+                orig_spans.push((p2.start(), p2.end()));
             }
         }
     }
@@ -4488,6 +4681,281 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             assert!(
                 !tail.contains(forbidden),
                 "Review #308 NIT 1: secret fragment {forbidden:?} survived bounded stderr tail"
+            );
+        }
+    }
+
+    #[test]
+    fn test_review312_i1_i2_background_header_shas_preserved_and_english_words_not_redacted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+        let db_path = root.join("peerswarm.state/work/peerswarm.db");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let conn = db::open_db(&db_path).unwrap();
+
+        // === Review #312 [IMPORTANT 1] + #2788 Commit SHA tests ===
+        // 1. Real 40-hex SHAs in fixed header slots (`Head SHA:` and `Commit:`) MUST appear
+        //    verbatim even under the 7,500-char cap and after the final redaction pass, while
+        //    a SHA-like 40-hex token in user text (not in the fixed header slot) IS redacted!
+        let head_sha_40 = "eed4389c91404629a5dc92f17237a6e08fd7424c";
+        let commit_sha_40 = "cf685e4bc81dfa559d94a6dba280946f9dc89c01";
+        let secret_sha_like_40 = "deadbeefcafebabe0123456789abcdef01234567";
+        let big_artifact_rel = "data/2026/12/01/huge-artifact.md";
+        let big_artifact_full = ws.work_dir.join(big_artifact_rel);
+        fs::create_dir_all(big_artifact_full.parent().unwrap()).unwrap();
+        fs::write(&big_artifact_full, format!("{}\nsecret={secret_sha_like_40}\n", "A".repeat(12_000))).unwrap();
+
+        let rv_valid = ReviewRecord {
+            id: 312,
+            round: 4,
+            kind: "code".into(),
+            status: "in_progress".into(),
+            requested_tier: "standard".into(),
+            actual_tier: None,
+            author_peer: "agy".into(),
+            reviewer_peer: "claude".into(),
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/ocr-diagnostics-and-fixes-103".into()),
+            head_sha: Some(head_sha_40.into()),
+            summary: format!("Verify SHA preservation; token={secret_sha_like_40}; {}", "S".repeat(9_000)),
+            artifact_path: Some(big_artifact_rel.into()),
+            report_path: None,
+            blockers_count: 0,
+            important_count: 0,
+            nits_count: 0,
+            waived_by: None,
+            waive_reason: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            review_engine: "ocr".into(),
+            ocr_model: None,
+            ocr_effort: None,
+            ocr_status: None,
+            ocr_error: None,
+            ocr_started_at: None,
+            ocr_finished_at: None,
+            ocr_tokens: None,
+        };
+        let gt_single = GitReviewTarget {
+            repo_dir: root.to_path_buf(),
+            base_ref: None,
+            head_ref: commit_sha_40.into(),
+            single_commit: Some(commit_sha_40.into()),
+        };
+        let bg = build_background_context(&ws, &conn, &rv_valid, Some(&gt_single));
+        assert!(
+            bg.chars().count() <= MAX_OCR_BACKGROUND_CHARS,
+            "background context must respect 7,500-char cap (got {})",
+            bg.chars().count()
+        );
+        assert!(
+            bg.contains(&format!("- Head SHA: {head_sha_40}")),
+            "Review #312 I1: 40-hex Head SHA must stay verbatim under 7,500-char cap & final pass:\n{bg}"
+        );
+        assert!(
+            bg.contains(&format!("- Commit: {commit_sha_40}")),
+            "Review #312 I1: 40-hex single-commit SHA must stay verbatim under 7,500-char cap & final pass:\n{bg}"
+        );
+        assert!(
+            !bg.contains(secret_sha_like_40),
+            "Review #312 I1: SHA-like 40-hex token outside fixed header slot MUST be redacted:\n{bg}"
+        );
+
+        // 2. Token inside a branch name AND shortened/invalid/64-hex SHAs MUST all be redacted!
+        let branch_api_tok = format!("{}{}{}", "sk-or", "-v1-", "aa11bb22cc33dd44ee55ff6600112233");
+        let branch_hex_tok = "11223344556677889900aabbccddeeff11223344";
+        let secret_64_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let mut rv_bad = rv_valid.clone();
+        rv_bad.branch = Some(format!("work/agy/{branch_api_tok}-{branch_hex_tok}"));
+        rv_bad.head_sha = Some("deadbeef1234".into()); // shortened 12-hex SHA -> MUST be redacted!
+        rv_bad.summary = "bad sha & secret branch check".into();
+        rv_bad.artifact_path = None;
+        let gt_bad_single = GitReviewTarget {
+            repo_dir: root.to_path_buf(),
+            base_ref: None,
+            head_ref: secret_64_hex.into(),
+            single_commit: Some(secret_64_hex.into()), // 64-hex secret-shaped -> MUST be redacted!
+        };
+        let bg_bad = build_background_context(&ws, &conn, &rv_bad, Some(&gt_bad_single));
+        assert!(
+            !bg_bad.contains(&branch_api_tok) && !bg_bad.contains(branch_hex_tok),
+            "Review #312 I1: tokens inside branch name MUST be redacted:\n{bg_bad}"
+        );
+        assert!(
+            !bg_bad.contains("deadbeef1234") && bg_bad.contains("- Head SHA: [REDACTED:invalid_sha]"),
+            "Review #312 I1: shortened SHA in Head SHA slot MUST be redacted:\n{bg_bad}"
+        );
+        assert!(
+            !bg_bad.contains(secret_64_hex) && bg_bad.contains("- Commit: [REDACTED:invalid_sha]"),
+            "Review #312 I1: invalid/64-hex value in Commit slot MUST be redacted:\n{bg_bad}"
+        );
+
+        // Also check invalid Commit Range endpoints (64-hex secret before `..` must NOT be exempted by `..`!).
+        let gt_bad_range = GitReviewTarget {
+            repo_dir: root.to_path_buf(),
+            base_ref: Some(secret_64_hex.into()),
+            head_ref: head_sha_40.into(),
+            single_commit: None,
+        };
+        let bg_range = build_background_context(&ws, &conn, &rv_bad, Some(&gt_bad_range));
+        assert!(
+            !bg_range.contains(secret_64_hex) && bg_range.contains(head_sha_40),
+            "Review #312 I1: 64-hex secret in base_ref must be redacted while valid 40-hex head_ref stays:\n{bg_range}"
+        );
+
+        // === Review #312 [IMPORTANT 2] + #2788 Normal errors & split-token redaction tests ===
+        // 1. Both exact Review #312 ordinary English error examples stay 100% verbatim intact.
+        let english_bearer = "Error: invalid Bearer token\nretrying request";
+        let scrubbed_eb = scrub_ocr_diagnostic_text(&ws, english_bearer, &[]);
+        assert_eq!(
+            scrubbed_eb, english_bearer,
+            "Review #312 I2: ordinary English after Bearer across newline must stay intact: {scrubbed_eb:?}"
+        );
+
+        let english_auth = "authorization=failed\nupstream timeout";
+        let scrubbed_ea = scrub_ocr_diagnostic_text(&ws, english_auth, &[]);
+        assert_eq!(
+            scrubbed_ea, english_auth,
+            "Review #312 I2: ordinary English after authorization= across newline must stay intact: {scrubbed_ea:?}"
+        );
+
+        // 2. Short & letters-only tokens, different split positions (pos 1, middle, len-1, right
+        //    after scheme), and mixed-case `bEaReR` / `aUtHoRiZaTiOn` MUST all be redacted while
+        //    preserving the `\n` boundary and surrounding log lines!
+        let split_cases: [(&str, &str, &[&str], &str, usize); 8] = [
+            (
+                "jwt_mid",
+                "Header: Bearer eyJhbGciOiJIUzI1NiJ9\n.eyJzdWIiOiIxMjM0NTY3ODkwIn0\nNext: ok",
+                &["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0"],
+                "\nNext: ok",
+                3,
+            ),
+            (
+                "basic_mid",
+                "Authorization: Basic dXNlcjpwYXNz\nd29yZDEyMzQ1Ng==\nDone: 1",
+                &["dXNlcjpwYXNz", "d29yZDEyMzQ1Ng=="],
+                "\nDone: 1",
+                3,
+            ),
+            (
+                "sk_prefix_split",
+                "key=sk-or-v1-\na1b2c3d4e5f60718\nDone: 2",
+                &["a1b2c3d4e5f60718", "sk-or-v1-"],
+                "\nDone: 2",
+                3,
+            ),
+            (
+                "short_letters_only_bearer",
+                "Bearer mysecret\nparttwo\nNext: ok",
+                &["mysecret", "parttwo"],
+                "\nNext: ok",
+                3,
+            ),
+            (
+                "mixed_case_bearer_split_pos1",
+                "bEaReR q\nwertyuiopasdf\nNext: ok",
+                &["wertyuiopasdf"],
+                "\nNext: ok",
+                3,
+            ),
+            (
+                "mixed_case_auth_split_len_minus1",
+                "aUtHoRiZaTiOn: Basic zxcvbnmasdfg\nh\nDone: 3",
+                &["zxcvbnmasdfg"],
+                "\nDone: 3",
+                3,
+            ),
+            (
+                "bearer_split_right_after_scheme",
+                "Header: bEaReR\nSecretLettersOnlyToken\nNext: ok",
+                &["SecretLettersOnlyToken"],
+                "\nNext: ok",
+                3,
+            ),
+            (
+                "short_6char_letters_only",
+                "Authorization: abc\ndef\nDone: 4",
+                &["abc\n", "\ndef"],
+                "\nDone: 4",
+                3,
+            ),
+        ];
+
+        let mut all_scrubbed_outputs = Vec::new();
+        for (label, raw, forbidden_frags, must_keep_tail, expected_lines) in split_cases {
+            let scrubbed = scrub_ocr_diagnostic_text(&ws, raw, &[]);
+            assert_eq!(
+                scrubbed.lines().count(),
+                expected_lines,
+                "Review #312 I2 ({label}): must preserve newline boundary: {scrubbed:?}"
+            );
+            assert!(
+                !scrubbed.contains("[REDACTED]]"),
+                "Review #312 I2 ({label}): idempotency bug produced double bracket: {scrubbed:?}"
+            );
+            assert!(
+                scrubbed.contains(must_keep_tail),
+                "Review #312 I2 ({label}): surrounding line must stay intact: {scrubbed:?}"
+            );
+            for frag in forbidden_frags {
+                assert!(
+                    !scrubbed.contains(frag),
+                    "Review #312 I2 ({label}): secret fragment {frag:?} leaked in {scrubbed:?}"
+                );
+            }
+            all_scrubbed_outputs.push(scrubbed);
+        }
+
+        // 3. Both sides of a line/chunk cut (`scrub_bounded_stderr_tail`): split tokens straddling
+        //    BOTH the inner 4,096-char cut AND the outer (4,096 + 1,024)-char raw cut!
+        let inner_p1 = "InnerSecretAlpha9911";
+        let inner_p2 = "InnerSecretBeta2233";
+        let outer_p1 = "OuterSecretGamma4455";
+        let outer_p2 = "OuterSecretDelta6677";
+        let chunk_stderr = format!(
+            "{}\nAuthorization: Bearer {outer_p1}\n{outer_p2}\n{}\nbEaReR {inner_p1}\n{inner_p2}\n{}",
+            "P".repeat(16_000),
+            "M".repeat(MAX_OCR_DIAG_STDERR_RAW_MARGIN_CHARS - 48),
+            "T".repeat(MAX_OCR_DIAG_STDERR_TAIL_CHARS - 24),
+        );
+        let (bounded_tail, was_trunc) = scrub_bounded_stderr_tail(
+            &ws,
+            &chunk_stderr,
+            &[format!("{outer_p1}{outer_p2}"), format!("{inner_p1}{inner_p2}")],
+            MAX_OCR_DIAG_STDERR_TAIL_CHARS,
+        );
+        assert!(was_trunc);
+        assert!(bounded_tail.chars().count() <= MAX_OCR_DIAG_STDERR_TAIL_CHARS);
+        all_scrubbed_outputs.push(bounded_tail);
+
+        // 4. Final secret-leak sweep across EVERY output produced above!
+        let combined = all_scrubbed_outputs.join("\n---\n");
+        for secret_frag in [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "dXNlcjpwYXNz",
+            "d29yZDEyMzQ1Ng==",
+            "a1b2c3d4e5f60718",
+            "mysecret",
+            "parttwo",
+            "wertyuiopasdf",
+            "zxcvbnmasdfg",
+            "SecretLettersOnlyToken",
+            inner_p1,
+            inner_p2,
+            outer_p1,
+            outer_p2,
+        ] {
+            assert!(
+                !combined.contains(secret_frag),
+                "Final secret-leak check failed: {secret_frag:?} leaked!"
             );
         }
     }
