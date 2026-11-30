@@ -3530,20 +3530,25 @@ fn print_resource_table(rep: &resource::ResourceStatusReport) {
     }
 }
 
-/// Item #72 (`[N1]`): Runs single-threaded BEFORE `main()` and BEFORE `cargo test --lib` spawns
-/// any worker threads (`libc::unsetenv` requires single-threaded execution). Strips ALL inherited
-/// `PEERSWARM_*` env vars (so a unit test running inside a durable job can never inherit
-/// `PEERSWARM_STATE_DIR` and mutate the live `peerswarm.db`) and activates test DB path isolation.
-/// Uses `.init_array` on Linux and `__DATA,__mod_init_func` on macOS; on other targets, pre-`main`
-/// env stripping is unsupported and `cfg!(test)` path confinement in `Workspace`/`db::open_db`
-/// provides defense-in-depth fail-closed protection.
+/// Item #72 (`[N1]` / Review #182 `[N2]`): Runs single-threaded BEFORE `main()` and BEFORE
+/// `cargo test --lib` spawns any worker threads (`libc::unsetenv` requires single-threaded
+/// execution). Strips ALL inherited `PEERSWARM_*` env vars (so a unit test running inside a
+/// durable job can never inherit `PEERSWARM_STATE_DIR` and mutate the live `peerswarm.db`) and
+/// activates test DB path isolation. Uses `.init_array` on Linux and `__DATA,__mod_init_func`
+/// on macOS; on other targets, `cfg!(test)` path confinement in `Workspace` and `db::open_db`
+/// remains active while integration tests fail closed at compile time.
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[used]
 #[cfg_attr(target_os = "linux", link_section = ".init_array")]
 #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
 static INIT_LIB_TEST_ENV_ISOLATION: extern "C" fn() = {
     extern "C" fn init_lib_test_env_isolation() {
-        crate::config::strip_inherited_peerswarm_env_vars();
+        // SAFETY: Runs as a dynamic-loader pre-`main` constructor before `main()` or the Rust
+        // test harness starts any worker threads, so mutating `environ` via `unsetenv` is
+        // strictly single-threaded.
+        unsafe {
+            crate::config::strip_inherited_peerswarm_env_vars();
+        }
     }
     init_lib_test_env_isolation
 };
@@ -3551,8 +3556,10 @@ static INIT_LIB_TEST_ENV_ISOLATION: extern "C" fn() = {
 #[cfg(test)]
 mod test_env_isolation_tests {
     use super::*;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::process::Command;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     #[ignore = "invoked in isolated subprocess by test_item72_lib_pre_main_strips_peerswarm_env_and_protects_decoy_dir"]
     fn test_item72_lib_child_workspace_load_ignores_poisoned_env() {
@@ -3590,6 +3597,7 @@ mod test_env_isolation_tests {
         assert!(db::get_meta(&conn, "version").is_some());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn test_item72_lib_pre_main_strips_peerswarm_env_and_protects_decoy_dir() {
         // Guard against recursive invocation if someone runs the whole module as a subprocess.
@@ -3844,6 +3852,23 @@ mod test_env_isolation_tests {
         assert!(
             !bad_parent.exists(),
             "low-level db::open_db must NOT create parent directories before failing confinement!"
+        );
+
+        // Case 7 (Review #182 [N1]): `path == std::env::temp_dir()` (and direct children of shared
+        // TMPDIR without a per-test private root) MUST be unconditionally refused even when TMPDIR
+        // itself is a `0700` directory inside `/tmp`!
+        let env_tmp = std::env::temp_dir();
+        let err7a = config::ensure_test_db_path_is_isolated(&env_tmp)
+            .expect_err("path == std::env::temp_dir() must be unconditionally refused");
+        assert!(
+            format!("{err7a:#}").contains("outside a temporary test directory"),
+            "unexpected error for path == TMPDIR: {err7a:#}"
+        );
+        let err7b = db::open_db(&env_tmp.join("shared-tmpdir-direct.db"))
+            .expect_err("DB directly inside shared TMPDIR without per-test private root must be refused");
+        assert!(
+            format!("{err7b:#}").contains("outside a temporary test directory"),
+            "unexpected error for DB directly inside shared TMPDIR: {err7b:#}"
         );
     }
 }

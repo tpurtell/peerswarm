@@ -95,19 +95,32 @@ impl Drop for ChildGroupGuard {
     }
 }
 
-/// Item #72 (`[N1]`): Runs single-threaded BEFORE `main()` and BEFORE `cargo test --test integration`
-/// spawns any worker threads (`libc::unsetenv` requires single-threaded execution). Strips ALL
-/// inherited `PEERSWARM_*` env vars (preserving only `PEERSWARM_TEST_TMUX_*`) and activates test
-/// DB path isolation so NO integration test can ever inherit `PEERSWARM_STATE_DIR` / `PEERSWARM_ROOT`
-/// from a parent durable job and mutate live state. Uses `.init_array` on Linux and
-/// `__DATA,__mod_init_func` on macOS.
+/// Item #72 (Review #182 `[I1]`/`[N2]`): Runs single-threaded BEFORE `main()` and BEFORE
+/// `cargo test --test integration` spawns any worker threads (`libc::unsetenv` requires
+/// single-threaded execution). Strips ALL inherited `PEERSWARM_*` env vars (preserving only
+/// `PEERSWARM_TEST_TMUX_*`) and activates test DB path isolation so NO integration test can ever
+/// inherit `PEERSWARM_STATE_DIR` / `PEERSWARM_ROOT` from a parent durable job and mutate live
+/// state. Uses `.init_array` on Linux and `__DATA,__mod_init_func` on macOS.
+///
+/// Integration tests link against the non-`cfg(test)` library, so unsupported targets fail closed
+/// at compile time rather than silently running without `TEST_ENV_ISOLATION_ACTIVE`.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!(
+    "peerswarm integration test env sanitizer requires a Linux (.init_array) or macOS (__DATA,__mod_init_func) pre-main constructor; unsupported target would run without test-env isolation"
+);
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[used]
 #[cfg_attr(target_os = "linux", link_section = ".init_array")]
 #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
 static INIT_INTEGRATION_TEST_ENV_ISOLATION: extern "C" fn() = {
     extern "C" fn init_integration_test_env_isolation() {
-        peerswarm::config::strip_inherited_peerswarm_env_vars();
+        // SAFETY: Runs as a dynamic-loader pre-`main` constructor before `main()` or the Rust
+        // test harness starts any worker threads, so mutating `environ` via `unsetenv` is
+        // strictly single-threaded.
+        unsafe {
+            peerswarm::config::strip_inherited_peerswarm_env_vars();
+        }
     }
     init_integration_test_env_isolation
 };

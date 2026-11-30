@@ -17,15 +17,16 @@ pub fn is_test_env_isolation_active() -> bool {
 /// Strip ALL inherited `PEERSWARM_*` environment variables (preserving only `PEERSWARM_TEST_TMUX_*`
 /// for tmux test isolation compatibility) and mark process-wide test env isolation active.
 ///
-/// # Safety / Single-thread Precondition (`[N1]`)
+/// # Safety
 /// `libc::unsetenv` mutates the process `environ` table and is NOT thread-safe. Callers MUST
 /// invoke this single-threaded before `main()` (e.g., via `.init_array` on Linux or
 /// `__DATA,__mod_init_func` on macOS) before the Rust test harness spawns any worker threads so
 /// no test can inherit `PEERSWARM_STATE_DIR` / `PEERSWARM_ROOT` / `PEERSWARM_CACHES` /
-/// `PEERSWARM_HOST_ROLE` from a parent durable job (Item #72 / #765). On targets without a
-/// pre-`main` constructor hook, the `cfg!(test)` path-confinement guards in `Workspace` and
-/// `db::open_db` still enforce fail-closed test isolation.
-pub fn strip_inherited_peerswarm_env_vars() {
+/// `PEERSWARM_HOST_ROLE` from a parent durable job (Item #72 / #765). Integration tests compile
+/// against the non-`cfg(test)` library and therefore fail closed at compile time on targets
+/// without a supported pre-`main` constructor; library unit tests still run with `cfg!(test)`
+/// path-confinement active on all targets.
+pub unsafe fn strip_inherited_peerswarm_env_vars() {
     #[cfg(unix)]
     unsafe {
         extern "C" {
@@ -203,11 +204,16 @@ fn verified_private_test_root(path: &Path) -> Result<(PathBuf, PathBuf)> {
     let my_uid = unsafe { libc::geteuid() };
 
     for base in &candidate_bases {
-        if !resolved.starts_with(base) || resolved == *base {
+        if !resolved.starts_with(base) {
             continue;
         }
+        if resolved == *base {
+            // Review #182 `[N1]`: Unconditionally refuse `path == base` (including
+            // `path == std::env::temp_dir()`) rather than falling through to a less-specific base!
+            break;
+        }
         let Ok(rel) = resolved.strip_prefix(base) else {
-            continue;
+            break;
         };
         let mut cur = base.clone();
         for (depth, comp) in rel.components().enumerate() {
