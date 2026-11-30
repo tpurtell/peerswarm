@@ -7,10 +7,73 @@ use anyhow::{bail, Context, Result};
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
+
+thread_local! {
+    static THREAD_TMUX_SOCKET: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Resolve an optional isolated tmux socket path (`-S <socket>`).
+/// Checks thread-local override first (safe for parallel tests), then `PEERSWARM_TMUX_SOCKET`.
+pub fn tmux_socket_override() -> Option<PathBuf> {
+    if let Some(p) = THREAD_TMUX_SOCKET.with(|cell| cell.borrow().clone()) {
+        return Some(p);
+    }
+    std::env::var("PEERSWARM_TMUX_SOCKET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// RAII guard binding all `tmux` invocations on the current thread to a dedicated scratch
+/// `-S <socket>` server. On `Drop`, kills ONLY that scratch socket's server and removes the
+/// socket file — NEVER touches the host's default tmux server!
+pub struct ScopedTmuxSocket {
+    prev: Option<PathBuf>,
+    socket: PathBuf,
+}
+
+impl ScopedTmuxSocket {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        let socket = socket.into();
+        let prev = THREAD_TMUX_SOCKET.with(|cell| cell.borrow_mut().replace(socket.clone()));
+        Self { prev, socket }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.socket
+    }
+}
+
+impl Drop for ScopedTmuxSocket {
+    fn drop(&mut self) {
+        let _ = Command::new("tmux")
+            .env_remove("TMUX")
+            .arg("-S")
+            .arg(&self.socket)
+            .arg("kill-server")
+            .output();
+        let _ = std::fs::remove_file(&self.socket);
+        let prev = self.prev.take();
+        THREAD_TMUX_SOCKET.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+fn build_tmux_command() -> Command {
+    let mut cmd = Command::new("tmux");
+    if let Some(sock) = tmux_socket_override() {
+        cmd.env_remove("TMUX").arg("-S").arg(sock);
+    }
+    cmd
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerHealth {
@@ -72,7 +135,7 @@ pub struct NudgeOutcome {
 }
 
 fn tmux_cmd(args: &[&str]) -> Result<std::process::Output> {
-    Command::new("tmux")
+    build_tmux_command()
         .args(args)
         .output()
         .with_context(|| format!("failed executing tmux {:?}", args))
@@ -1046,7 +1109,13 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
         let bg_cli = plan.cli.clone();
         let bg_post = peer_cfg.post_start_commands.clone();
         let bg_timeout = ws.config.watchdog.ready_timeout_secs.max(5);
+        let bg_sock = tmux_socket_override();
         thread::spawn(move || {
+            if let Some(sock) = bg_sock {
+                THREAD_TMUX_SOCKET.with(|cell| {
+                    *cell.borrow_mut() = Some(sock);
+                });
+            }
             let _ = wait_until_pane_ready(&bg_target, &bg_cli, bg_timeout);
             for cmd in &bg_post {
                 let _ = send_tmux_line(&bg_target, cmd);
@@ -1299,7 +1368,7 @@ pub fn attach_peer(ws: &Workspace, peer_id: Option<&str>) -> Result<()> {
     } else {
         ("attach-session", sess.clone())
     };
-    let status = Command::new("tmux")
+    let status = build_tmux_command()
         .args([subcmd, "-t", &target])
         .status()
         .with_context(|| format!("failed running tmux {subcmd}"))?;

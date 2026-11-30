@@ -433,6 +433,7 @@ fn test_mail_broadcast_breaker_warnings_and_reactive_wait() {
     });
 
     thread::sleep(Duration::from_millis(350));
+    let _tmux_sock = tmux::ScopedTmuxSocket::new(root.join("tmux-wait.sock"));
     // Verify waiter_pid was registered and peer shows status=waiting
     let health = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
     assert!(health.waiter_alive);
@@ -993,15 +994,9 @@ yolo = true
     );
     std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
 
-    struct TmuxCleanup(String);
-    impl Drop for TmuxCleanup {
-        fn drop(&mut self) {
-            let _ = Command::new("tmux")
-                .args(["kill-session", "-t", &self.0])
-                .output();
-        }
-    }
-    let _cleanup = TmuxCleanup(sess_name.clone());
+    // Isolate onto a dedicated scratch tmux socket (`-S <temp_dir>/tmux.sock`) so tests NEVER
+    // touch or leak sessions into the host's default tmux server!
+    let _tmux_sock = tmux::ScopedTmuxSocket::new(root.join("tmux.sock"));
 
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
@@ -1009,6 +1004,23 @@ yolo = true
 
     let plans = tmux::launch_peers(&ws, &conn, None, true, false, false, true).unwrap();
     assert_eq!(plans.len(), 2);
+    assert!(
+        _tmux_sock.path().exists(),
+        "expected scratch tmux socket at {}",
+        _tmux_sock.path().display()
+    );
+    // Confirm the host default tmux server (if any) did NOT receive our test session!
+    if let Ok(def_ls) = Command::new("tmux")
+        .env_remove("TMUX")
+        .args(["list-sessions", "-F", "#{session_name}"])
+        .output()
+    {
+        let names = String::from_utf8_lossy(&def_ls.stdout);
+        assert!(
+            !names.lines().any(|l| l.trim() == sess_name),
+            "test session '{sess_name}' leaked onto host default tmux server!"
+        );
+    }
     thread::sleep(Duration::from_millis(700));
 
     // agy should be detected as idle, codex as quota_exhausted with OPEN circuit breaker!
@@ -1095,15 +1107,8 @@ yolo = true
     );
     std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
 
-    struct TmuxCleanup(String);
-    impl Drop for TmuxCleanup {
-        fn drop(&mut self) {
-            let _ = Command::new("tmux")
-                .args(["kill-session", "-t", &self.0])
-                .output();
-        }
-    }
-    let _cleanup = TmuxCleanup(sess_name);
+    // Isolate onto a dedicated scratch tmux socket (`-S <temp_dir>/tmux-wdog.sock`)
+    let _tmux_sock = tmux::ScopedTmuxSocket::new(root.join("tmux-wdog.sock"));
 
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
@@ -11627,6 +11632,7 @@ fn test_review56_remote_holder_validation_and_dismissal_clear_on_recovery() {
     assert_eq!(rec_before.status_dismissed_status.as_deref(), Some("rate_limited"));
 
     // Probe transitions claude (with live waiter_pid and no tmux pane) to status="waiting" -> clears dismissal!
+    let _tmux_sock = tmux::ScopedTmuxSocket::new(root.join("tmux-health.sock"));
     let health = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
     assert_eq!(health.status, "waiting");
     assert!(!health.status_dismissed);
