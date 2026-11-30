@@ -387,6 +387,12 @@ pub fn collect_known_secret_literals(ws: &Workspace) -> Vec<String> {
         harvest_secrets_from_file(&mut set, Path::new(&expanded));
     }
 
+    // 2b. OpenCodeReview API key file (if distinct from summarizer)
+    if let Some(ref raw_path) = ws.config.ocr.api_key_file {
+        let expanded = crate::config::expand_env_value(raw_path);
+        harvest_secrets_from_file(&mut set, Path::new(&expanded));
+    }
+
     // 3. Common secret env vars
     for var in [
         "DEEPSEEK_API_KEY",

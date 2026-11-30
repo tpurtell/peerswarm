@@ -133,6 +133,9 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
     // Spawn non-blocking fast-LLM summarizer thread (DeepSeek / OpenAI-compatible) if configured
     summarizer::spawn_summarizer_thread(ws.clone(), Arc::clone(&stop), Arc::clone(&version));
 
+    // Spawn background OpenCodeReview worker thread if [ocr] has configured vendor/peer models
+    crate::ocr::spawn_ocr_worker_thread(ws.clone(), Arc::clone(&stop), Arc::clone(&version));
+
     let host = hostname_string();
     let start_msg = format!(
         "PeerSwarm Mission Control (read-only) listening on http://{local_addr} (LAN: http://{host}:{}) | project={} master={} usage_probe={} auto_failover={} watchdog={} gh_watch={} ext_gpu_db={}",
@@ -746,6 +749,7 @@ fn handle_connection(
                     | "/api/operator/attachments"
                     | "/api/operator/read"
                     | "/api/operator/budget-refresh"
+                    | "/api/operator/ocr"
                     | "/api/operator/github-intake/read"
                     | "/api/operator/github-intake/propose"
                     | "/api/operator/github-intake/work-item"
@@ -2476,10 +2480,14 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     if ws.config.colab.enabled {
         capabilities.push("colab");
     }
+    if ws.config.ocr.is_configured() {
+        capabilities.push("reviews.ocr");
+    }
     let github_intake=if ws.config.github.intake_enabled{
         Some(crate::github_intake::tile_counts(&conn)?)
     }else{None};
     let colab = crate::colab::build_colab_overview(ws, &conn)?;
+    let ocr_overview = crate::ocr::build_ocr_overview(ws, &conn)?;
 
     let mut payload = serde_json::json!({
         "capabilities": capabilities,
@@ -2520,6 +2528,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "push_subscription_count": push_subscription_count,
         "summaries": summaries,
         "summarizer": summarizer_health,
+        "ocr": ocr_overview,
     });
     if slim {
         apply_slim_transform(&mut payload, include_series);
@@ -2568,6 +2577,27 @@ fn handle_operator_post(
     };
 
     match path {
+        "/api/operator/ocr" => {
+            let Some(enabled) = v.get("enabled").and_then(|x| x.as_bool()) else {
+                return write_json_error(stream, 400, "missing or invalid boolean 'enabled'");
+            };
+            match crate::ocr::set_ocr_enabled(ws, &conn, enabled, "operator") {
+                Ok(ov) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::json!({ "ok": true, "ocr": ov }).to_string();
+                    write_response_with_opt_cookie(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    )
+                }
+                Err(e) => write_json_error(stream, 400, &e.to_string()),
+            }
+        }
         "/api/operator/budget-refresh" => {
             use usage::BudgetRefreshOutcome::*;
             let Some(peer_id) = v.get("peer_id").and_then(|x| x.as_str()) else {

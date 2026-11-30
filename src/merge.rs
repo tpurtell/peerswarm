@@ -448,7 +448,7 @@ mod tests {
 
         // Open via open_db -> migrates 21 -> 22 additively, defaulting existing rows to closes_item = false.
         let conn = open_db(&db_path).unwrap();
-        assert_eq!(db::get_meta(&conn, "version").as_deref(), Some("22"));
+        assert_eq!(db::get_meta(&conn, "version").as_deref(), Some(db::SCHEMA_VERSION));
         let legacy = get_merge(&conn, 45).unwrap();
         assert!(!legacy.closes_item);
 

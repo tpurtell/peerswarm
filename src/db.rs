@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "22";
+pub const SCHEMA_VERSION: &str = "23";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -574,6 +574,15 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "artifacts", "height", "INTEGER")?;
     ensure_column(&conn, "artifacts", "bytes", "INTEGER")?;
     ensure_column(&conn, "artifacts", "sha256", "TEXT")?;
+    ensure_column(&conn, "reviews", "review_engine", "TEXT NOT NULL DEFAULT 'peer'")?;
+    ensure_column(&conn, "reviews", "ocr_status", "TEXT")?;
+    ensure_column(&conn, "reviews", "ocr_model", "TEXT")?;
+    ensure_column(&conn, "reviews", "ocr_effort", "TEXT")?;
+    ensure_column(&conn, "reviews", "ocr_error", "TEXT")?;
+    ensure_column(&conn, "reviews", "ocr_worker_pid", "INTEGER")?;
+    ensure_column(&conn, "reviews", "ocr_started_at", "TEXT")?;
+    ensure_column(&conn, "reviews", "ocr_finished_at", "TEXT")?;
+    ensure_column(&conn, "reviews", "ocr_tokens", "INTEGER")?;
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_jobs_retried_from ON jobs(retried_from_job_id) WHERE retried_from_job_id IS NOT NULL;

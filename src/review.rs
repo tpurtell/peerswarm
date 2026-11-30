@@ -10,6 +10,7 @@ use serde::Serialize;
 
 pub const VALID_REVIEW_KINDS: &[&str] = &["code", "design"];
 pub const VALID_REVIEW_TIERS: &[&str] = &["fast", "standard", "premium"];
+pub const VALID_REVIEW_ENGINES: &[&str] = &["auto", "ocr", "peer"];
 pub const VALID_REVIEW_STATUSES: &[&str] = &[
     "pending",
     "in_progress",
@@ -46,6 +47,7 @@ pub struct RequestReviewInput<'a> {
     pub head_sha: Option<&'a str>,
     pub artifact_path: Option<&'a str>,
     pub summary: &'a str,
+    pub engine: &'a str, // "auto" | "ocr" | "peer"
     pub send_mail: bool,
     pub no_probe: bool,
 }
@@ -133,6 +135,18 @@ pub fn request_review(
             "invalid review tier '{}' (expected: {})",
             input.requested_tier,
             VALID_REVIEW_TIERS.join(", ")
+        );
+    }
+    let engine_pref = if input.engine.trim().is_empty() {
+        "auto"
+    } else {
+        input.engine.trim()
+    };
+    if !VALID_REVIEW_ENGINES.contains(&engine_pref) {
+        bail!(
+            "invalid review engine '{}' (expected: {})",
+            engine_pref,
+            VALID_REVIEW_ENGINES.join(", ")
         );
     }
 
@@ -263,12 +277,58 @@ pub fn request_review(
     let now = now_iso();
     let mut created = Vec::new();
     for reviewer in &reviewers {
+        let routing = crate::ocr::evaluate_ocr_routing(
+            ws,
+            conn,
+            input.kind,
+            engine_pref,
+            reviewer,
+            input.requested_tier,
+            branch.as_deref(),
+            head_sha.as_deref(),
+        )?;
+
+        let (review_engine, ocr_status, ocr_model, ocr_effort, ocr_error, fallback_note) =
+            match routing {
+                crate::ocr::OcrRoutingDecision::UseOcr {
+                    model,
+                    reasoning_effort,
+                    ocr_effort,
+                    ..
+                } => {
+                    let eff_label = reasoning_effort
+                        .as_deref()
+                        .map(|r| format!("{ocr_effort}/{r}"))
+                        .unwrap_or(ocr_effort);
+                    (
+                        "ocr",
+                        Some("queued"),
+                        Some(model),
+                        Some(eff_label),
+                        None,
+                        None,
+                    )
+                }
+                crate::ocr::OcrRoutingDecision::UsePeer {
+                    fallback_reason,
+                    mark_fallback,
+                } => (
+                    "peer",
+                    if mark_fallback { Some("fallback") } else { None },
+                    None,
+                    None,
+                    fallback_reason.clone(),
+                    if mark_fallback { fallback_reason } else { None },
+                ),
+            };
+
         conn.execute(
             "INSERT INTO reviews (
                 kind, merge_id, item_id, author_peer, reviewer_peer, requested_tier,
                 branch, head_sha, artifact_path, round, status, summary,
+                review_engine, ocr_status, ocr_model, ocr_effort, ocr_error,
                 created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?12)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)",
             params![
                 input.kind,
                 input.merge_id,
@@ -281,6 +341,11 @@ pub fn request_review(
                 input.artifact_path,
                 round,
                 input.summary,
+                review_engine,
+                ocr_status,
+                ocr_model,
+                ocr_effort,
+                ocr_error,
                 now,
             ],
         )?;
@@ -299,11 +364,12 @@ pub fn request_review(
             "review.request",
             input.author_peer,
             &format!(
-                "Requested {} review #{} (R{}, tier={}) from {}{}{}",
+                "Requested {} review #{} (R{}, tier={}, engine={}) from {}{}{}",
                 rec.kind,
                 rec.id,
                 rec.round,
                 rec.requested_tier,
+                rec.review_engine,
                 rec.reviewer_peer,
                 rec.branch
                     .as_deref()
@@ -322,97 +388,23 @@ pub fn request_review(
                 "reviewer": rec.reviewer_peer,
                 "tier": rec.requested_tier,
                 "round": rec.round,
+                "engine": rec.review_engine,
+                "ocr_model": rec.ocr_model,
+                "ocr_status": rec.ocr_status,
             })),
         )?;
 
-        if input.send_mail {
-            let mail_kind = if input.kind == "design" {
-                "proposal"
-            } else {
-                "review"
-            };
-            let priority = if input.kind == "code" { "high" } else { "normal" };
-            let subj = if input.kind == "design" {
-                format!(
-                    "Design RFC review #{} (R{}): {}",
-                    rec.id,
-                    rec.round,
-                    if !input.summary.is_empty() {
-                        input.summary
-                    } else {
-                        "1-page design critique"
-                    }
-                )
-            } else {
-                format!(
-                    "Code review #{} (R{}) for {}{}",
-                    rec.id,
-                    rec.round,
-                    rec.branch.as_deref().unwrap_or("branch"),
-                    rec.merge_id
-                        .map(|m| format!(" [merge #{m}]"))
-                        .unwrap_or_default()
-                )
-            };
-            let body = if input.kind == "design" {
-                format!(
-                    "Cross-vendor design review requested by {} (suggested tier: {}).\n{}{}\n\nGuidance: Delegate the core RFC critique to a fresh read-only subagent (tier at your discretion; {} suggested), then inspect/synthesize before replying in one pass: (1) top 1-3 risks/blind spots, (2) simpler/faster alternative if any, (3) verdict.\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested|commented --blockers 0 --important <N> --nits <N> --summary \"...\"`",
-                    rec.author_peer,
-                    rec.requested_tier,
-                    rec.artifact_path
-                        .as_deref()
-                        .map(|a| format!("RFC artifact: {a}\n"))
-                        .unwrap_or_default(),
-                    if !input.summary.is_empty() {
-                        format!("Context: {}\n", input.summary)
-                    } else {
-                        String::new()
-                    },
-                    rec.requested_tier,
-                    rec.id,
-                    rec.reviewer_peer
-                )
-            } else {
-                format!(
-                    "Cross-vendor code review requested by {} (suggested tier: {}, round R{}).\nBranch: {} (sha: {})\n{}{}\nGuidance: Prioritize ahead of new feature work. Delegate the core diff audit to a fresh read-only subagent (choose fast/standard/premium at your discretion; {} suggested) to keep coordinator context clean; inspect code directly as needed when synthesizing findings.\nTag findings [BLOCKER], [IMPORTANT], or [NIT].\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
-                    rec.author_peer,
-                    rec.requested_tier,
-                    rec.round,
-                    rec.branch.as_deref().unwrap_or("-"),
-                    rec.head_sha.as_deref().unwrap_or("-"),
-                    rec.artifact_path
-                        .as_deref()
-                        .map(|a| format!("Report/brief artifact: {a}\n"))
-                        .unwrap_or_default(),
-                    if !input.summary.is_empty() {
-                        format!("Summary: {}\n", input.summary)
-                    } else {
-                        String::new()
-                    },
-                    rec.requested_tier,
-                    rec.id,
-                    rec.reviewer_peer
-                )
-            };
+        if let Some(ref reason) = fallback_note {
+            warnings.push(format!(
+                "Review #{} ({}) fell back to peer agent: {}",
+                rec.id, reviewer, reason
+            ));
+        }
 
-            let send_res = mail::send_mail(
-                ws,
-                conn,
-                SendMailInput {
-                    from_peer: input.author_peer,
-                    to_target: reviewer,
-                    kind: mail_kind,
-                    priority,
-                    subject: &subj,
-                    body: &body,
-                    item_id,
-                    tier_hint: Some(input.requested_tier),
-                    thread_id: None,
-                    artifact_path: input.artifact_path,
-                    allow_nudge: true,
-                },
-            )?;
-            warnings.extend(send_res.warnings);
+        if input.send_mail && rec.review_engine != "ocr" {
+            let mail_warnings =
+                dispatch_review_mail(ws, conn, &rec, fallback_note.as_deref())?;
+            warnings.extend(mail_warnings);
         }
 
         created.push(rec);
@@ -422,6 +414,107 @@ pub fn request_review(
         reviews: created,
         warnings,
     })
+}
+
+pub fn dispatch_review_mail(
+    ws: &Workspace,
+    conn: &Connection,
+    rec: &ReviewRecord,
+    fallback_note: Option<&str>,
+) -> Result<Vec<String>> {
+    let mail_kind = if rec.kind == "design" {
+        "proposal"
+    } else {
+        "review"
+    };
+    let priority = if rec.kind == "code" { "high" } else { "normal" };
+    let subj = if rec.kind == "design" {
+        format!(
+            "Design RFC review #{} (R{}): {}",
+            rec.id,
+            rec.round,
+            if !rec.summary.is_empty() {
+                rec.summary.as_str()
+            } else {
+                "1-page design critique"
+            }
+        )
+    } else {
+        format!(
+            "Code review #{} (R{}) for {}{}",
+            rec.id,
+            rec.round,
+            rec.branch.as_deref().unwrap_or("branch"),
+            rec.merge_id
+                .map(|m| format!(" [merge #{m}]"))
+                .unwrap_or_default()
+        )
+    };
+    let fallback_banner = fallback_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|note| format!("Note: OpenCodeReview fell back to normal peer review ({note}).\n\n"))
+        .unwrap_or_default();
+    let body = if rec.kind == "design" {
+        format!(
+            "Cross-vendor design review requested by {} (suggested tier: {}).\n{}{}\n\nGuidance: Delegate the core RFC critique to a fresh read-only subagent (tier at your discretion; {} suggested), then inspect/synthesize before replying in one pass: (1) top 1-3 risks/blind spots, (2) simpler/faster alternative if any, (3) verdict.\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested|commented --blockers 0 --important <N> --nits <N> --summary \"...\"`",
+            rec.author_peer,
+            rec.requested_tier,
+            rec.artifact_path
+                .as_deref()
+                .map(|a| format!("RFC artifact: {a}\n"))
+                .unwrap_or_default(),
+            if !rec.summary.is_empty() {
+                format!("Context: {}\n", rec.summary)
+            } else {
+                String::new()
+            },
+            rec.requested_tier,
+            rec.id,
+            rec.reviewer_peer
+        )
+    } else {
+        format!(
+            "{}Cross-vendor code review requested by {} (suggested tier: {}, round R{}).\nBranch: {} (sha: {})\n{}{}\nGuidance: Prioritize ahead of new feature work. Delegate the core diff audit to a fresh read-only subagent (choose fast/standard/premium at your discretion; {} suggested) to keep coordinator context clean; inspect code directly as needed when synthesizing findings.\nTag findings [BLOCKER], [IMPORTANT], or [NIT].\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
+            fallback_banner,
+            rec.author_peer,
+            rec.requested_tier,
+            rec.round,
+            rec.branch.as_deref().unwrap_or("-"),
+            rec.head_sha.as_deref().unwrap_or("-"),
+            rec.artifact_path
+                .as_deref()
+                .map(|a| format!("Report/brief artifact: {a}\n"))
+                .unwrap_or_default(),
+            if !rec.summary.is_empty() {
+                format!("Summary: {}\n", rec.summary)
+            } else {
+                String::new()
+            },
+            rec.requested_tier,
+            rec.id,
+            rec.reviewer_peer
+        )
+    };
+
+    let send_res = mail::send_mail(
+        ws,
+        conn,
+        SendMailInput {
+            from_peer: &rec.author_peer,
+            to_target: &rec.reviewer_peer,
+            kind: mail_kind,
+            priority,
+            subject: &subj,
+            body: &body,
+            item_id: rec.item_id,
+            tier_hint: Some(&rec.requested_tier),
+            thread_id: None,
+            artifact_path: rec.artifact_path.as_deref(),
+            allow_nudge: true,
+        },
+    )?;
+    Ok(send_res.warnings)
 }
 
 pub fn claim_review(conn: &Connection, id: i64, actor: &str) -> Result<ReviewRecord> {
@@ -880,10 +973,64 @@ pub fn reroute_review(
         }
     };
 
+    let routing = crate::ocr::evaluate_ocr_routing(
+        ws,
+        conn,
+        &existing.kind,
+        "auto",
+        &target,
+        &existing.requested_tier,
+        existing.branch.as_deref(),
+        existing.head_sha.as_deref(),
+    )?;
+    let (review_engine, ocr_status, ocr_model, ocr_effort, ocr_error) = match routing {
+        crate::ocr::OcrRoutingDecision::UseOcr {
+            model,
+            reasoning_effort,
+            ocr_effort,
+            ..
+        } => {
+            let eff_label = reasoning_effort
+                .as_deref()
+                .map(|r| format!("{ocr_effort}/{r}"))
+                .unwrap_or(ocr_effort);
+            ("ocr", Some("queued"), Some(model), Some(eff_label), None)
+        }
+        crate::ocr::OcrRoutingDecision::UsePeer {
+            fallback_reason,
+            mark_fallback,
+        } => (
+            "peer",
+            if mark_fallback { Some("fallback") } else { None },
+            None,
+            None,
+            fallback_reason,
+        ),
+    };
+
     let now = now_iso();
     conn.execute(
-        "UPDATE reviews SET reviewer_peer = ?1, status = 'pending', updated_at = ?2 WHERE id = ?3",
-        params![target, now, id],
+        "UPDATE reviews SET
+            reviewer_peer = ?1,
+            status = 'pending',
+            review_engine = ?2,
+            ocr_status = ?3,
+            ocr_model = ?4,
+            ocr_effort = ?5,
+            ocr_error = ?6,
+            ocr_worker_pid = NULL,
+            updated_at = ?7
+         WHERE id = ?8",
+        params![
+            target,
+            review_engine,
+            ocr_status,
+            ocr_model,
+            ocr_effort,
+            ocr_error,
+            now,
+            id
+        ],
     )?;
     if let Some(mid) = existing.merge_id {
         let _ = conn.execute(
@@ -898,52 +1045,55 @@ pub fn reroute_review(
         "review.reroute",
         actor,
         &format!(
-            "Rerouted review #{} from {} -> {}{}",
+            "Rerouted review #{} from {} -> {} (engine={}){}",
             id,
             existing.reviewer_peer,
             target,
+            updated.review_engine,
             reason.map(|r| format!(" ({r})")).unwrap_or_default()
         ),
         None,
     )?;
 
-    let _ = mail::send_mail(
-        ws,
-        conn,
-        SendMailInput {
-            from_peer: actor,
-            to_target: &target,
-            kind: if updated.kind == "design" {
-                "proposal"
-            } else {
-                "review"
+    if updated.review_engine != "ocr" {
+        let _ = mail::send_mail(
+            ws,
+            conn,
+            SendMailInput {
+                from_peer: actor,
+                to_target: &target,
+                kind: if updated.kind == "design" {
+                    "proposal"
+                } else {
+                    "review"
+                },
+                priority: "high",
+                subject: &format!(
+                    "Rerouted {} review #{} (R{}) for {}",
+                    updated.kind,
+                    updated.id,
+                    updated.round,
+                    updated.branch.as_deref().unwrap_or("design RFC")
+                ),
+                body: &format!(
+                    "Rerouted from {} to {} by {}{}.\nAuthor: {} | Tier: {}\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
+                    existing.reviewer_peer,
+                    target,
+                    actor,
+                    reason.map(|r| format!(" ({r})")).unwrap_or_default(),
+                    updated.author_peer,
+                    updated.requested_tier,
+                    updated.id,
+                    target
+                ),
+                item_id: updated.item_id,
+                tier_hint: Some(&updated.requested_tier),
+                thread_id: None,
+                artifact_path: updated.artifact_path.as_deref(),
+                allow_nudge: true,
             },
-            priority: "high",
-            subject: &format!(
-                "Rerouted {} review #{} (R{}) for {}",
-                updated.kind,
-                updated.id,
-                updated.round,
-                updated.branch.as_deref().unwrap_or("design RFC")
-            ),
-            body: &format!(
-                "Rerouted from {} to {} by {}{}.\nAuthor: {} | Tier: {}\nSubmit via: `peerswarm review submit {} --peer {} --verdict approved|changes_requested --blockers <N> --important <N> --nits <N> --summary \"...\"`",
-                existing.reviewer_peer,
-                target,
-                actor,
-                reason.map(|r| format!(" ({r})")).unwrap_or_default(),
-                updated.author_peer,
-                updated.requested_tier,
-                updated.id,
-                target
-            ),
-            item_id: updated.item_id,
-            tier_hint: Some(&updated.requested_tier),
-            thread_id: None,
-            artifact_path: updated.artifact_path.as_deref(),
-            allow_nudge: true,
-        },
-    );
+        );
+    }
 
     Ok(updated)
 }
@@ -957,7 +1107,13 @@ pub fn cancel_review(
     let existing = get_review(conn, id)?;
     let now = now_iso();
     conn.execute(
-        "UPDATE reviews SET status = 'cancelled', waive_reason = COALESCE(?1, waive_reason), updated_at = ?2 WHERE id = ?3",
+        "UPDATE reviews SET
+            status = 'cancelled',
+            waive_reason = COALESCE(?1, waive_reason),
+            ocr_status = CASE WHEN ocr_status IN ('queued', 'running') THEN 'cancelled' ELSE ocr_status END,
+            ocr_worker_pid = NULL,
+            updated_at = ?2
+         WHERE id = ?3",
         params![reason, now, id],
     )?;
     log_event(
@@ -989,7 +1145,10 @@ pub fn get_review(conn: &Connection, id: i64) -> Result<ReviewRecord> {
         "SELECT id, kind, merge_id, item_id, author_peer, reviewer_peer, requested_tier,
                 actual_tier, branch, head_sha, artifact_path, round, status,
                 blockers_count, important_count, nits_count, summary, report_path,
-                waived_by, waive_reason, created_at, updated_at
+                waived_by, waive_reason,
+                COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
+                ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
+                created_at, updated_at
          FROM reviews WHERE id = ?1",
         params![id],
         map_review,
@@ -1047,7 +1206,10 @@ pub fn list_reviews(conn: &Connection, filter: &ReviewFilter<'_>) -> Result<Vec<
         "SELECT id, kind, merge_id, item_id, author_peer, reviewer_peer, requested_tier,
                 actual_tier, branch, head_sha, artifact_path, round, status,
                 blockers_count, important_count, nits_count, summary, report_path,
-                waived_by, waive_reason, created_at, updated_at
+                waived_by, waive_reason,
+                COALESCE(review_engine, 'peer'), ocr_status, ocr_model, ocr_effort,
+                ocr_error, ocr_started_at, ocr_finished_at, ocr_tokens,
+                created_at, updated_at
          FROM reviews {where_sql} ORDER BY id DESC LIMIT ?{}",
         values.len() + 1
     );
@@ -1083,7 +1245,15 @@ fn map_review(r: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewRecord> {
         report_path: r.get(17)?,
         waived_by: r.get(18)?,
         waive_reason: r.get(19)?,
-        created_at: r.get(20)?,
-        updated_at: r.get(21)?,
+        review_engine: r.get(20)?,
+        ocr_status: r.get(21)?,
+        ocr_model: r.get(22)?,
+        ocr_effort: r.get(23)?,
+        ocr_error: r.get(24)?,
+        ocr_started_at: r.get(25)?,
+        ocr_finished_at: r.get(26)?,
+        ocr_tokens: r.get(27)?,
+        created_at: r.get(28)?,
+        updated_at: r.get(29)?,
     })
 }

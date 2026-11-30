@@ -13,6 +13,7 @@ pub mod jobs;
 pub mod mail;
 pub mod merge;
 pub mod models;
+pub mod ocr;
 pub mod operator;
 pub mod pm;
 pub mod proc_util;
@@ -424,8 +425,18 @@ pub fn run(cli: Cli) -> Result<i32> {
                     println!("  (none)");
                 } else {
                     for rv in &my_reviews {
+                        let ocr_tag = if rv.review_engine == "ocr" {
+                            format!(
+                                " [OCR {} — automated]",
+                                rv.ocr_status.as_deref().unwrap_or("queued")
+                            )
+                        } else if rv.ocr_status.as_deref() == Some("fallback") {
+                            " [OCR fallback]".to_string()
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "  #{} [{}|{}|R{}|tier={}] from={} {}{}",
+                            "  #{} [{}|{}|R{}|tier={}] from={} {}{}{}",
                             rv.id,
                             rv.kind,
                             rv.status,
@@ -433,7 +444,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                             rv.requested_tier,
                             rv.author_peer,
                             rv.branch.as_deref().unwrap_or(rv.artifact_path.as_deref().unwrap_or("-")),
-                            rv.merge_id.map(|m| format!(" merge=#{m}")).unwrap_or_default()
+                            rv.merge_id.map(|m| format!(" merge=#{m}")).unwrap_or_default(),
+                            ocr_tag
                         );
                     }
                 }
@@ -1552,6 +1564,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 head_sha: sha.as_deref(),
                                 artifact_path: artifact.as_deref(),
                                 summary: &summary,
+                                engine: "auto",
                                 send_mail: !no_mail,
                                 no_probe: false,
                             },
@@ -1576,9 +1589,17 @@ pub fn run(cli: Cli) -> Result<i32> {
                             m.id, m.review_tier, m.branch, m.base_branch, item_str, m.closes_item
                         );
                         if let Some(rv) = created_review {
+                            let eng = if rv.review_engine == "ocr" {
+                                format!(
+                                    ", engine=ocr/{}",
+                                    rv.ocr_model.as_deref().unwrap_or("default")
+                                )
+                            } else {
+                                String::new()
+                            };
                             println!(
-                                "  requested cross-vendor code review #{} -> {} (tier={}, R{})",
-                                rv.id, rv.reviewer_peer, rv.requested_tier, rv.round
+                                "  requested cross-vendor code review #{} -> {} (tier={}, R{}{})",
+                                rv.id, rv.reviewer_peer, rv.requested_tier, rv.round, eng
                             );
                         }
                         for w in &warnings {
@@ -1739,6 +1760,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     sha,
                     artifact,
                     summary,
+                    engine,
                     no_mail,
                     no_probe,
                 } => {
@@ -1757,6 +1779,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             head_sha: sha.as_deref(),
                             artifact_path: artifact.as_deref(),
                             summary: &summary,
+                            engine: &engine,
                             send_mail: !no_mail,
                             no_probe,
                         },
@@ -1765,8 +1788,19 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("{}", serde_json::to_string_pretty(&res)?);
                     } else {
                         for rv in &res.reviews {
+                            let eng = if rv.review_engine == "ocr" {
+                                format!(
+                                    " [ocr:{} {}]",
+                                    rv.ocr_status.as_deref().unwrap_or("queued"),
+                                    rv.ocr_model.as_deref().unwrap_or("-")
+                                )
+                            } else if rv.ocr_status.as_deref() == Some("fallback") {
+                                " [peer fallback]".to_string()
+                            } else {
+                                String::new()
+                            };
                             println!(
-                                "Requested {} review #{} (R{}, tier={}): {} -> {}{}",
+                                "Requested {} review #{} (R{}, tier={}): {} -> {}{}{}",
                                 rv.kind,
                                 rv.id,
                                 rv.round,
@@ -1775,7 +1809,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 rv.reviewer_peer,
                                 rv.merge_id
                                     .map(|m| format!(" [merge #{m}]"))
-                                    .unwrap_or_default()
+                                    .unwrap_or_default(),
+                                eng
                             );
                         }
                         for w in &res.warnings {
@@ -1921,12 +1956,26 @@ pub fn run(cli: Cli) -> Result<i32> {
                             rv.id, rv.kind, rv.status, rv.round, rv.author_peer, rv.reviewer_peer
                         );
                         println!(
-                            "  tier: requested={} actual={} | merge={:?} item={:?}",
+                            "  tier: requested={} actual={} | engine={} | merge={:?} item={:?}",
                             rv.requested_tier,
                             rv.actual_tier.as_deref().unwrap_or("-"),
+                            rv.review_engine,
                             rv.merge_id,
                             rv.item_id
                         );
+                        if rv.ocr_status.is_some() || rv.ocr_model.is_some() {
+                            println!(
+                                "  ocr: status={} model={} effort={} tokens={}{}",
+                                rv.ocr_status.as_deref().unwrap_or("-"),
+                                rv.ocr_model.as_deref().unwrap_or("-"),
+                                rv.ocr_effort.as_deref().unwrap_or("-"),
+                                rv.ocr_tokens.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+                                rv.ocr_error
+                                    .as_deref()
+                                    .map(|e| format!(" | note: {e}"))
+                                    .unwrap_or_default()
+                            );
+                        }
                         if let Some(b) = &rv.branch {
                             println!(
                                 "  branch: {} (sha: {})",
@@ -1985,8 +2034,18 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("No matching reviews.");
                     } else {
                         for rv in &list {
+                            let eng = if rv.review_engine == "ocr" {
+                                format!(
+                                    " [ocr:{}]",
+                                    rv.ocr_status.as_deref().unwrap_or("queued")
+                                )
+                            } else if rv.ocr_status.as_deref() == Some("fallback") {
+                                " [ocr:fallback]".to_string()
+                            } else {
+                                String::new()
+                            };
                             println!(
-                                "#{} [{}|{}|R{}|tier={}] {} -> {} B={} I={} N={}{} {}",
+                                "#{} [{}|{}|R{}|tier={}] {} -> {} B={} I={} N={}{}{} {}",
                                 rv.id,
                                 rv.kind,
                                 rv.status,
@@ -1999,6 +2058,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 rv.blockers_count,
                                 rv.important_count,
                                 rv.nits_count,
+                                eng,
                                 rv.merge_id
                                     .map(|m| format!(" merge=#{m}"))
                                     .unwrap_or_default(),
@@ -2009,6 +2069,90 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                     }
                 }
+                ReviewCmd::Ocr { cmd } => match cmd {
+                    OcrCmd::Status => {
+                        let ov = ocr::build_ocr_overview(&ws, &conn)?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&ov)?);
+                        } else {
+                            println!(
+                                "OpenCodeReview: configured={} enabled={} (default={}) | binary={} ({}) | key={} | worker={}",
+                                ov.configured,
+                                ov.enabled,
+                                ov.default_enabled,
+                                ov.binary,
+                                if ov.binary_found { "found" } else { "MISSING" },
+                                if ov.key_configured { "ok" } else { "MISSING" },
+                                if ov.worker_alive { "alive" } else { "stopped" }
+                            );
+                            println!(
+                                "  queue: queued={} running={} | last 24h: completed={} fallback={}",
+                                ov.queued_count, ov.running_count, ov.completed_24h, ov.fallback_24h
+                            );
+                            if ov.cooldowns.is_empty() {
+                                println!("  vendor cooldowns: none");
+                            } else {
+                                for cd in &ov.cooldowns {
+                                    println!(
+                                        "  cooldown [{}]: {}s remaining — {}",
+                                        cd.vendor, cd.remaining_secs, cd.reason
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    OcrCmd::On => {
+                        let ov = ocr::set_ocr_enabled(&ws, &conn, true, "operator")?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&ov)?);
+                        } else {
+                            println!("OpenCodeReview enabled (preferential for --kind code reviews).");
+                        }
+                    }
+                    OcrCmd::Off => {
+                        let ov = ocr::set_ocr_enabled(&ws, &conn, false, "operator")?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&ov)?);
+                        } else {
+                            println!("OpenCodeReview disabled (code reviews route to normal peer agents).");
+                        }
+                    }
+                    OcrCmd::Run { id } => {
+                        drop(conn);
+                        let rv = ocr::execute_ocr_review(&ws, id, None, None)?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&rv)?);
+                        } else {
+                            println!(
+                                "Review #{} -> {} (engine={}, ocr_status={}, B={} I={} N={})",
+                                rv.id,
+                                rv.status,
+                                rv.review_engine,
+                                rv.ocr_status.as_deref().unwrap_or("-"),
+                                rv.blockers_count,
+                                rv.important_count,
+                                rv.nits_count
+                            );
+                        }
+                    }
+                    OcrCmd::ClearCooldown { vendor } => {
+                        if let Some(v) = vendor {
+                            ocr::clear_vendor_cooldown(&conn, &v);
+                            if json_mode {
+                                println!("{}", serde_json::json!({"cleared_vendor": v}));
+                            } else {
+                                println!("Cleared OCR cooldown for vendor '{v}'.");
+                            }
+                        } else {
+                            let n = ocr::clear_all_cooldowns(&conn)?;
+                            if json_mode {
+                                println!("{}", serde_json::json!({"cleared_all": true, "count": n}));
+                            } else {
+                                println!("Cleared all OCR vendor cooldowns ({n} vendor(s)).");
+                            }
+                        }
+                    }
+                },
             }
             Ok(0)
         }

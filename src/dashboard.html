@@ -224,6 +224,26 @@
   .tag.blocked { background: var(--crit-bg); color: var(--crit); }
   .tag.viol { background: var(--viol-bg); color: var(--viol); } .tag.info { background: var(--accent-bg); color: var(--accent); }
   a.tag { text-decoration: none; background: var(--accent-bg); color: var(--accent); }
+  .sw {
+    display: inline-flex; align-items: center; gap: 7px; padding: 3px 4px 3px 10px;
+    border-radius: 999px; border: 1px solid var(--line); background: var(--surf2);
+    color: var(--tx2); font-size: 12.5px; font-weight: 600; cursor: pointer;
+    min-height: 30px; white-space: nowrap; flex: none; transition: background .15s, border-color .15s, color .15s;
+  }
+  .sw:hover { border-color: var(--line2); color: var(--tx); }
+  .sw[aria-checked="true"] { background: var(--accent-bg); border-color: var(--accent-line); color: var(--tx); }
+  .sw:disabled { opacity: .6; cursor: progress; }
+  .sw .sw-tr {
+    width: 32px; height: 18px; border-radius: 999px; background: var(--line2);
+    position: relative; flex: none; transition: background .15s;
+  }
+  .sw[aria-checked="true"] .sw-tr { background: var(--accent); }
+  .sw .sw-tr::after {
+    content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px;
+    border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25);
+    transition: transform .15s;
+  }
+  .sw[aria-checked="true"] .sw-tr::after { transform: translateX(14px); }
   /* ---------- Chips: every reference to something in the swarm. Colour is the state, the dot is the owner. ---------- */
   .ref { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border-radius: 8px; font-size: 12.5px; font-weight: 600; line-height: 1; white-space: nowrap; flex: none; max-width: 100%; min-width: 0;
     cursor: pointer; position: relative; background: var(--mute-bg); color: var(--tx2); font-variant-numeric: tabular-nums; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
@@ -1748,6 +1768,23 @@ function pruneDismissed() { // a dismissal on this device ends when the coordina
   for (const k of Object.keys(ST_PENDING)) { const [peer, state] = k.split('|'), h = peerHealth(peerOf(peer)); if (!h || h.status !== state) delete ST_PENDING[k]; }
   if (changed) LS.set('ps_status_dismissed', ST_DISMISSED);
 }
+let OCR_BUSY = false;
+async function toggleOcr() {
+  if (OCR_BUSY || !SNAP?.ocr?.configured) return;
+  if (!isUnlocked()) { openSettings('Unlock this device to switch OpenCodeReview.', true); return; }
+  const next = !SNAP.ocr.enabled;
+  OCR_BUSY = true;
+  renderWork();
+  try {
+    const res = await operatorPost('/api/operator/ocr', { enabled: next });
+    if (res && res.ocr) SNAP.ocr = res.ocr;
+    else SNAP.ocr.enabled = next;
+    toast(next ? 'OpenCodeReview is ON for code reviews.' : 'OpenCodeReview is OFF (using peer agents).');
+  } catch { /* operatorPost already notified */ }
+  OCR_BUSY = false;
+  renderWork();
+  if ($('statusSheet')?.classList.contains('open')) renderStatus();
+}
 function afterDismissChange(peer) {
   HTML_CACHE.alertList = null;
   renderChrome(); renderNeeds();
@@ -2505,19 +2542,28 @@ function reviewRow(rv) {
   // Level 1: verdict, the one or two things that matter, what happens next.
   const own = String(rv.summary || '').replace(/\[(BLOCKER|IMPORTANT|NIT)\]\s*/g, '');
   const line = n?.line || (/^[\s\S]*?[.;](?=\s|$)/.exec(own) || [own])[0];
+  const ocrTag = rv.review_engine === 'ocr'
+    ? tag(rv.ocr_status === 'running' ? 'OCR · running' : rv.ocr_status === 'queued' ? 'OCR · queued' : 'OCR', 'info')
+    : (rv.ocr_status === 'fallback' ? tag('OCR fallback', 'p1') : '');
   const head = `<div class="xp-main">
-      <div class="meta nowrap">${stPill('review', verdict)}<span class="tag mono" data-copy="review #${rv.id}">#${rv.id}</span>${rv.kind === 'design' ? tag('design', 'viol') : ''}<span class="tag mono">R${rv.round}</span>
+      <div class="meta nowrap">${stPill('review', verdict)}<span class="tag mono" data-copy="review #${rv.id}">#${rv.id}</span>${rv.kind === 'design' ? tag('design', 'viol') : ''}<span class="tag mono">R${rv.round}</span>${ocrTag}
         <span class="spacer"></span><span style="flex:none">${ago(rv.updated_at)}</span></div>
       <div class="meta nowrap" style="font-size:15px;color:var(--tx)">${pn(rv.author_peer)}<span class="t3" style="white-space:nowrap;flex:none">reviewed by</span>${pn(rv.reviewer_peer)}
         ${rv.blockers_count ? tag(rv.blockers_count + ' blocker' + (rv.blockers_count > 1 ? 's' : ''), 'p0') : ''}${rv.important_count ? tag(rv.important_count + ' important', 'p1') : ''}${rv.nits_count ? tag(rv.nits_count + ' nit' + (rv.nits_count > 1 ? 's' : '')) : ''}</div>
       ${line ? `<div class="t2 clamp2">${fmtRefs(line, C1)}${n?.next ? ' <b>Next:</b> ' + fmtRefs(n.next, C1) : ''} ${n ? aiMark(n) : ''}</div>` : ''}
     </div>`;
   const raw = `${rv.summary ? fmtRaw(rv.summary) : '<div class="t3">No reviewer note.</div>'}`;
+  const engDd = rv.review_engine === 'ocr'
+    ? `OpenCodeReview · <span class="mono">${esc(rv.ocr_model || 'default')}</span>${rv.ocr_effort ? ` · ${esc(rv.ocr_effort)}` : ''}${rv.ocr_tokens ? ` · ${fmtTok(rv.ocr_tokens)} tok` : ''}`
+    : (rv.ocr_status === 'fallback'
+      ? `Peer agent (OCR fallback${rv.ocr_error ? ': ' + esc(rv.ocr_error) : ''})`
+      : '');
   const body = `${smDetail('review:' + rv.id, n ? Object.assign({}, n, { next: '' }) : null, raw, 'Reviewer\'s own text')}
     <dl class="kvs">${rv.branch ? `<dt>Branch</dt><dd>${chip('branch', rv.branch + (ownBranch && rv.head_sha ? '@' + rv.head_sha : ''), { copy: ownBranch })}</dd>` : ''}
       ${rounds.length ? `<dt>Other rounds</dt><dd class="meta">${chips('review', rounds.sort((a, b) => a.round - b.round || a.id - b.id).map(r => r.id), { kind: false })}</dd>` : ''}
       <dt>Findings</dt><dd>${rv.blockers_count} blockers · ${rv.important_count} important · ${rv.nits_count} nits</dd>
       <dt>Tier</dt><dd>${esc(rv.actual_tier || rv.requested_tier || 'standard')}</dd>
+      ${engDd ? `<dt>Engine</dt><dd>${engDd}</dd>` : ''}
       ${rv.waived_by ? `<dt>Waived by</dt><dd>${esc(rv.waived_by)}: ${esc(rv.waive_reason || '')}</dd>` : ''}</dl>
     <div class="meta">${rv.merge_id ? chip('merge', rv.merge_id) : ''}${rv.item_id ? chip('item', rv.item_id) : ''}
       ${art ? `<button class="btn sm" data-act="artifact" data-path="${esc(art)}">Read the report</button>` : ''}${ctxActions('review', rv.id)}</div>`;
@@ -2567,7 +2613,29 @@ function renderWork() {
     const rv = openReviewList();
     const closedCur = rv.all.filter(r => rv.cur.has(r.id) && !rv.isOpen(r));
     const old = rv.all.filter(r => !rv.cur.has(r.id));
-    put('reviewsBox', `<div class="card-h"><div class="card-t">Open reviews</div><span class="spacer"></span><span class="t3">${rv.open.length}</span></div>
+    const ocr = SNAP.ocr;
+    const ocrOn = !!(ocr && ocr.enabled);
+    const cds = (ocr && Array.isArray(ocr.cooldowns)) ? ocr.cooldowns : [];
+    const ocrTip = ocr
+      ? (ocrOn
+        ? `OpenCodeReview is ON (${ocr.running_count || 0} running, ${ocr.queued_count || 0} queued${cds.length ? '; cooldown: ' + cds.map(c => c.vendor).join(', ') : ''}). Tap to switch off and use peer agents.`
+        : 'OpenCodeReview is OFF (code reviews use normal peer agents). Tap to switch on.')
+      : '';
+    const ocrSwitch = (ocr && ocr.configured)
+      ? `<button class="sw" role="switch" aria-checked="${ocrOn}" data-act="ocr-toggle" ${OCR_BUSY ? 'disabled' : ''} title="${esc(ocrTip)}"><span>OpenReview</span><span class="sw-tr" aria-hidden="true"></span></button>`
+      : '';
+    const ocrNotes = [];
+    if (ocr && ocr.configured && ocrOn) {
+      if (!ocr.binary_found) ocrNotes.push(tag('ocr binary missing', 'p1'));
+      else if (!ocr.key_configured) ocrNotes.push(tag('API key missing', 'p1'));
+      if (ocr.running_count) ocrNotes.push(tag(`${ocr.running_count} OCR running`, 'info'));
+      if (ocr.queued_count) ocrNotes.push(tag(`${ocr.queued_count} OCR queued`, 'info'));
+      for (const cd of cds) {
+        ocrNotes.push(tag(`${cd.vendor} cooldown ${fmtSecs(cd.remaining_secs)}`, 'p1'));
+      }
+    }
+    put('reviewsBox', `<div class="card-h"><div class="card-t">Open reviews <span class="t3" style="font-weight:700">${rv.open.length}</span></div><span class="spacer"></span>${ocrSwitch}</div>
+      ${ocrNotes.length ? `<div class="card-b meta" style="padding-bottom:8px">${ocrNotes.join('')}</div>` : ''}
       <div class="chips sortrow">${sortChip('reviews')}</div>
       <div class="list" style="border-top:1px solid var(--line)">${sorted('reviews', rv.open).map(reviewRow).join('') || '<div class="empty">No review is waiting.</div>'}</div>
       ${closedCur.length ? `<div style="border-top:1px solid var(--line)">${grpInline('rv-closed', 'Settled', closedCur.length, sorted('reviews', closedCur).map(reviewRow).join(''))}</div>` : ''}
@@ -4712,6 +4780,10 @@ function renderStatus() {
   const wip = Object.entries(cl.active_wip_by_peer || {}).map(([k, v]) => `${k} ${v}`).join(' · ');
   const act = (SNAP.milestones || []).find(m => m.is_active);
   const sz = SNAP.summarizer;
+  const ocr = SNAP.ocr;
+  const ocrLine = ocr && ocr.configured
+    ? `${ocr.enabled ? 'on' : 'off'}${ocr.running_count ? ` · ${ocr.running_count} running` : ''}${ocr.queued_count ? ` · ${ocr.queued_count} queued` : ''} · 24h: ${ocr.completed_24h || 0} OCR, ${ocr.fallback_24h || 0} fallback${(ocr.cooldowns || []).length ? ` · cooldown: ${ocr.cooldowns.map(c => `${c.vendor} (${fmtSecs(c.remaining_secs)})`).join(', ')}` : ''}`
+    : null;
   put('statusBody', `<div class="tiles" style="grid-template-columns:repeat(2,minmax(0,1fr))">
       ${tile('GPU now', pct(cl.gpu_avg_util_pct), `${(cl.gpus || []).length} GPUs · 1 h avg ${pct(cl.gpu_1h_avg_util_pct)}`, ['hw', 'gpus'])}
       ${tile('Hardware queue', String(cl.queued_hw_tickets || 0), cl.oldest_queued_hw_mins != null ? `oldest ${fmtSecs(cl.oldest_queued_hw_mins * 60)} · ${cl.busy_hw_resources}/${cl.total_hw_resources} busy` : `${cl.busy_hw_resources || 0}/${cl.total_hw_resources || 0} busy`, ['hw', 'leases'], cl.hw_queue_pressure === 'high' ? 'crit' : cl.hw_queue_pressure === 'elevated' ? 'warn' : '')}
@@ -4728,6 +4800,7 @@ function renderStatus() {
       <dt>Link</dt><dd>${CONN === 'live' ? 'live stream' : esc(CONN)} · data ${agoWords(SNAP.server_time)}</dd>
       <dt>Push</dt><dd>${SNAP.push_subscription_count || 0} device${SNAP.push_subscription_count === 1 ? '' : 's'} subscribed</dd>
       <dt>AI summaries</dt><dd>${sz ? `${sz.enabled ? 'on' : 'off'} · ${esc(sz.model || '')}${sz.calls_1h != null ? ` · ${sz.calls_1h} calls in the last hour` : ''}${sz.backlog ? ` · ${sz.backlog} queued` : ''}` : (getSummary('pulse', 'live') ? `on · ${esc(getSummary('pulse', 'live').model)}` : 'none yet')}</dd>
+      ${ocrLine ? `<dt>OpenCodeReview</dt><dd>${esc(ocrLine)}</dd>` : ''}
     </dl></div></div>`);
 }
 
@@ -6665,6 +6738,7 @@ const ACT = {
   'mail-filter'(d) { UI.mailFilter = d.f; MAIL_LIMIT = 25; saveUI(); renderSwarm(); },
   'job-filter'(d) { UI.jobFilter = d.f; JOB_LIMIT = 40; saveUI(); renderHw(); },
   'item-kind'(d) { UI.itemKind = d.kind; saveUI(); renderWork(); },
+  'ocr-toggle'() { toggleOcr(); },
   'item-group'() { UI.itemGroup = UI.itemGroup === 'owner' ? 'status' : 'owner'; saveUI(); ['agy', 'claude', 'codex', 'none', ...(SNAP.peers || []).map(p => p.id)].forEach(k => X.add('grp:owner:' + k)); renderWork(); },
   'more-jobs'() { JOB_LIMIT += 40; renderHw(); },
   tag(d) { openSearch(d.q, 'all'); },

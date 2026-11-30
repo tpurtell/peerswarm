@@ -385,6 +385,8 @@ pub struct Config {
     #[serde(default)]
     pub summarizer: SummarizerConfig,
     #[serde(default)]
+    pub ocr: OcrConfig,
+    #[serde(default)]
     pub github: GithubConfig,
     #[serde(default)]
     pub worktrees: WorktreeConfig,
@@ -791,6 +793,176 @@ fn default_summarizer_max_calls_per_min() -> usize {
 }
 fn default_summarizer_reasoning_calls_per_hour() -> usize {
     60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrModelRoute {
+    /// Model ID sent to the configured provider (e.g. `google/gemini-4-neon`, `anthropic/claude-fable-5.2`).
+    pub model: String,
+    /// Optional OpenRouter reasoning effort (`extra_body.reasoning.effort`: low|medium|high|xhigh).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Optional OCR CLI `--effort` preset (`low` | `medium` | `high`) controlling review rounds.
+    #[serde(default)]
+    pub ocr_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OcrVendorTiers {
+    #[serde(default)]
+    pub fast: Option<OcrModelRoute>,
+    #[serde(default)]
+    pub standard: Option<OcrModelRoute>,
+    #[serde(default)]
+    pub premium: Option<OcrModelRoute>,
+}
+
+impl OcrVendorTiers {
+    pub fn route_for_tier(&self, tier: &str) -> Option<&OcrModelRoute> {
+        match tier {
+            "fast" => self.fast.as_ref().or(self.standard.as_ref()),
+            "premium" => self.premium.as_ref().or(self.standard.as_ref()),
+            _ => self.standard.as_ref().or(self.premium.as_ref()).or(self.fast.as_ref()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrConfig {
+    /// Enable Alibaba OpenCodeReview (`ocr`) preferentially for `--kind code` reviews (default toggle state).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path or binary name for Alibaba OpenCodeReview CLI (default: `"ocr"`).
+    #[serde(default = "default_ocr_binary")]
+    pub binary: String,
+    /// API base URL for OpenCodeReview (default: `"https://openrouter.ai/api/v1"`).
+    #[serde(default = "default_ocr_api_base")]
+    pub api_base: String,
+    /// OCR provider protocol: `"openai"` (default for OpenRouter), `"anthropic"`, or `"openai-responses"`.
+    #[serde(default = "default_ocr_protocol")]
+    pub protocol: String,
+    /// Optional explicit environment variable holding the API key.
+    /// Empty string disables env lookup and reads strictly from `api_key_file`.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Secret file holding the API key (e.g. `"~/.ssh/open-router-peerswarm.apikey"`).
+    #[serde(default)]
+    pub api_key_file: Option<String>,
+    /// Default OCR `--effort` preset (`low` | `medium` | `high`) when route omits `ocr_effort`.
+    #[serde(default = "default_ocr_effort")]
+    pub default_effort: String,
+    /// Max concurrent OCR reviews running inside `peerswarm serve` (default: 2).
+    #[serde(default = "default_ocr_max_concurrent")]
+    pub max_concurrent: usize,
+    /// Per-subtask concurrency passed to `ocr review --concurrency` (default: 4).
+    #[serde(default = "default_ocr_subtask_concurrency")]
+    pub subtask_concurrency: usize,
+    /// Per-review timeout in minutes passed to `ocr review --timeout` (default: 12).
+    #[serde(default = "default_ocr_timeout_mins")]
+    pub timeout_mins: u64,
+    /// Per-HTTP-request timeout in seconds written to OCR provider config (default: 300).
+    #[serde(default = "default_ocr_http_timeout_secs")]
+    pub http_timeout_secs: u64,
+    /// Optional total token budget cap passed to `ocr review --max-tokens-budget` (0 = unlimited).
+    #[serde(default)]
+    pub max_tokens_budget: u64,
+    /// Include OCR `--analysis` (Behavior/Impact/Maintainer report) in the saved Markdown report.
+    #[serde(default)]
+    pub include_analysis: bool,
+    /// Optional comma-separated exclude globs passed to `ocr review --exclude`.
+    #[serde(default)]
+    pub exclude: Option<String>,
+    /// Per-vendor cooldown (seconds) when API credits/billing/auth fail (default: 1800 = 30m).
+    #[serde(default = "default_ocr_billing_cooldown_secs")]
+    pub billing_cooldown_secs: u64,
+    /// Per-vendor cooldown (seconds) on transient 429/5xx rate-limit errors (default: 300 = 5m).
+    #[serde(default = "default_ocr_transient_cooldown_secs")]
+    pub transient_cooldown_secs: u64,
+    /// Additional git repositories (relative to repo root or absolute) searched for review branches/SHAs
+    /// in addition to the main repo and discovered `.gitmodules` submodules.
+    #[serde(default)]
+    pub extra_repos: Vec<String>,
+    /// Per-vendor (`google`, `anthropic`, `openai`, ...) model mapping by tier (`fast`, `standard`, `premium`).
+    #[serde(default)]
+    pub vendors: BTreeMap<String, OcrVendorTiers>,
+    /// Optional per-peer overrides (`agy`, `claude`, `codex`) taking precedence over `vendors[peer.vendor]`.
+    #[serde(default)]
+    pub peers: BTreeMap<String, OcrVendorTiers>,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            binary: default_ocr_binary(),
+            api_base: default_ocr_api_base(),
+            protocol: default_ocr_protocol(),
+            api_key_env: None,
+            api_key_file: None,
+            default_effort: default_ocr_effort(),
+            max_concurrent: default_ocr_max_concurrent(),
+            subtask_concurrency: default_ocr_subtask_concurrency(),
+            timeout_mins: default_ocr_timeout_mins(),
+            http_timeout_secs: default_ocr_http_timeout_secs(),
+            max_tokens_budget: 0,
+            include_analysis: false,
+            exclude: None,
+            billing_cooldown_secs: default_ocr_billing_cooldown_secs(),
+            transient_cooldown_secs: default_ocr_transient_cooldown_secs(),
+            extra_repos: Vec::new(),
+            vendors: BTreeMap::new(),
+            peers: BTreeMap::new(),
+        }
+    }
+}
+
+impl OcrConfig {
+    /// Resolve the configured OCR route for a target reviewer peer and tier without swapping vendors.
+    pub fn route_for_peer<'a>(&'a self, peer_id: &str, vendor: &str, tier: &str) -> Option<&'a OcrModelRoute> {
+        if let Some(p_tiers) = self.peers.get(peer_id) {
+            if let Some(r) = p_tiers.route_for_tier(tier) {
+                return Some(r);
+            }
+        }
+        self.vendors
+            .get(vendor)
+            .and_then(|v_tiers| v_tiers.route_for_tier(tier))
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.vendors.is_empty() || !self.peers.is_empty()
+    }
+}
+
+fn default_ocr_binary() -> String {
+    "ocr".to_string()
+}
+fn default_ocr_api_base() -> String {
+    "https://openrouter.ai/api/v1".to_string()
+}
+fn default_ocr_protocol() -> String {
+    "openai".to_string()
+}
+fn default_ocr_effort() -> String {
+    "medium".to_string()
+}
+fn default_ocr_max_concurrent() -> usize {
+    2
+}
+fn default_ocr_subtask_concurrency() -> usize {
+    4
+}
+fn default_ocr_timeout_mins() -> u64 {
+    12
+}
+fn default_ocr_http_timeout_secs() -> u64 {
+    300
+}
+fn default_ocr_billing_cooldown_secs() -> u64 {
+    1800
+}
+fn default_ocr_transient_cooldown_secs() -> u64 {
+    300
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

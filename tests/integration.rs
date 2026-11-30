@@ -2523,6 +2523,7 @@ fn test_cross_vendor_code_review_merge_and_waiver_governance() {
             head_sha: None,
             artifact_path: None,
             summary: "Self check",
+            engine: "auto",
             send_mail: false,
             no_probe: true,
         },
@@ -2544,6 +2545,7 @@ fn test_cross_vendor_code_review_merge_and_waiver_governance() {
             head_sha: None,
             artifact_path: None,
             summary: "Please audit arena bounds",
+            engine: "auto",
             send_mail: true,
             no_probe: true,
         },
@@ -2630,6 +2632,7 @@ fn test_cross_vendor_code_review_merge_and_waiver_governance() {
             head_sha: Some("3333333"),
             artifact_path: None,
             summary: "Fixed tail page overflow",
+            engine: "auto",
             send_mail: false,
             no_probe: true,
         },
@@ -2692,6 +2695,7 @@ fn test_cross_vendor_code_review_merge_and_waiver_governance() {
             head_sha: None,
             artifact_path: None,
             summary: "MLA fuse audit",
+            engine: "auto",
             send_mail: false,
             no_probe: true,
         },
@@ -2810,6 +2814,7 @@ fn test_design_rfc_broadcast_reroute_and_dashboard_snapshot() {
             head_sha: None,
             artifact_path: Some(&rfc_art.rel_path),
             summary: "RDMA zero-copy ring RFC",
+            engine: "auto",
             send_mail: true,
             no_probe: true,
         },
@@ -5740,6 +5745,7 @@ fn test_dashboard_v2_summaries_health_and_priority_queue() {
             head_sha: Some("deadbeef"),
             artifact_path: Some("rev-report.md"),
             summary: "Audit K2 patch",
+            engine: "auto",
             send_mail: false,
             no_probe: true,
         },
@@ -5921,6 +5927,7 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
             head_sha: Some("20a3b9a"),
             artifact_path: None,
             summary: "Review F1",
+            engine: "auto",
             send_mail: false,
             no_probe: true,
         },
@@ -7406,6 +7413,7 @@ fn test_r2_summarizer_redaction_lazy_artifact_review_bullets_and_tags() {
             head_sha: None,
             artifact_path: Some(&art.rel_path),
             summary: "Audit KV RFC with GH_TOKEN=abc12",
+            engine: "auto",
             send_mail: false,
             no_probe: true,
         },
@@ -8265,6 +8273,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
             merge_id: None,
             artifact_path: None,
             summary: "Looks clean",
+            engine: "auto",
             send_mail: false,
             no_probe: true,
         },
@@ -13759,6 +13768,7 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
                 head_sha: Some("deadbeef"),
                 artifact_path: Some(&art.rel_path),
                 summary: "Review phase 1 server",
+                engine: "auto",
                 send_mail: false,
                 no_probe: true,
             },
@@ -20515,7 +20525,7 @@ fn test_item91_merge_closes_item_cli_migration_and_multi_merge() {
     let conn = open_workspace_db(&ws).unwrap();
     assert_eq!(
         peerswarm::db::get_meta(&conn, "version").as_deref(),
-        Some("22")
+        Some(peerswarm::db::SCHEMA_VERSION)
     );
     let it = pm::create_item(
         &conn,
@@ -22267,4 +22277,595 @@ sys.exit(0)
     assert!(!run_view.cu_spent_unverified, "NIT 2: running job must NOT be flagged as cu_spent_unverified");
     assert_eq!(ov_nit2.unverified_spend_jobs_24h, 0, "NIT 2: running job must NOT count in unverified_spend_jobs_24h");
     assert_eq!(ov_nit2.running_estimate_jobs_24h, 1, "NIT 2: running job must count in running_estimate_jobs_24h");
+}
+
+#[test]
+fn test_ocr_code_review_routing_fallback_vendor_cooldown_and_ui_toggle() {
+    use peerswarm::{ocr, push, review, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+
+    // Create a real feature branch with a code diff so resolve_git_review_target resolves cleanly.
+    assert!(Command::new("git")
+        .args(["checkout", "-b", "work/codex/ocr-demo"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/demo.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "src/demo.rs"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+        .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+        .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+        .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+        .args(["commit", "-m", "add demo helper"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    let sha_out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let head_sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+    assert!(Command::new("git")
+        .args(["checkout", "dev"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+
+    // Fake API key file inside the isolated temp root (must never leak to config.json, DB, or artifacts!)
+    let secret_key = "sk-or-v1-test-ocr-secret-999988887777";
+    let key_file = root.join("ocr-test.apikey");
+    std::fs::write(&key_file, format!("{secret_key}\n")).unwrap();
+    let _ = std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600));
+
+    // Mock OCR binary controlled via mode file; also asserts hermetic OCR_HOME/config.json has NO secret!
+    let mode_file = root.join("mock-ocr-mode.txt");
+    let seen_models_log = root.join("mock-ocr-models.log");
+    let mock_ocr = root.join("mock-ocr");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+OUT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --output) OUT="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+# Hermetic secret check: config.json on disk must NEVER contain the API key; env must carry OPENROUTER_API_KEY
+if [[ -z "${{OCR_HOME:-}}" || ! -f "$OCR_HOME/config.json" ]]; then
+  echo "missing OCR_HOME/config.json" >&2
+  exit 2
+fi
+if grep -q "{secret_key}" "$OCR_HOME/config.json"; then
+  echo "LEAKED_API_KEY_IN_CONFIG_JSON" >&2
+  exit 3
+fi
+if [[ "${{OPENROUTER_API_KEY:-}}" != "{secret_key}" ]]; then
+  echo "MISSING_OPENROUTER_API_KEY_ENV" >&2
+  exit 4
+fi
+
+MODEL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("model",""))' "$OCR_HOME/config.json")
+echo "$MODEL" >> "{seen_log}"
+MODE=$(cat "{mode_file}" 2>/dev/null || echo "findings")
+
+case "$MODE" in
+  findings)
+    cat > "$OUT" <<'JSON'
+{{
+  "status": "complete",
+  "message": "Found issues",
+  "analysis": "Checked src/demo.rs arithmetic bounds.",
+  "summary": {{ "files_reviewed": 2, "comments": 3, "total_tokens": 42000, "input_tokens": 38000, "output_tokens": 4000, "cache_read_tokens": 20000, "elapsed": "3.2s" }},
+  "manifest": {{ "terminal_state": "complete", "coverage": {{ "failed": [] }} }},
+  "comments": [
+    {{ "path": "src/demo.rs", "start_line": 1, "end_line": 1, "severity": "critical", "category": "bug", "content": "Unchecked overflow on i32::MAX", "suggestion_code": "a.checked_add(b)" }},
+    {{ "path": "src/demo.rs", "start_line": 1, "end_line": 1, "severity": "high", "category": "bug", "content": "Missing unit test for negative inputs" }},
+    {{ "path": "src/demo.rs", "start_line": 1, "end_line": 1, "severity": "low", "category": "style", "content": "Add doc comment" }}
+  ]
+}}
+JSON
+    exit 0
+    ;;
+  clean)
+    cat > "$OUT" <<'JSON'
+{{
+  "status": "complete",
+  "message": "No comments generated.",
+  "summary": {{ "files_reviewed": 2, "comments": 0, "total_tokens": 18000, "input_tokens": 16000, "output_tokens": 2000, "cache_read_tokens": 10000, "elapsed": "1.8s" }},
+  "manifest": {{ "terminal_state": "complete", "coverage": {{ "failed": [] }} }},
+  "comments": []
+}}
+JSON
+    exit 0
+    ;;
+  partial_fail)
+    cat > "$OUT" <<'JSON'
+{{
+  "status": "partial",
+  "message": "One subtask failed",
+  "summary": {{ "files_reviewed": 1, "comments": 0, "total_tokens": 5000 }},
+  "manifest": {{
+    "terminal_state": "partial",
+    "failure_class": "provider",
+    "coverage": {{ "failed": [{{ "classification": "provider", "summary": "upstream timeout" }}] }}
+  }},
+  "comments": []
+}}
+JSON
+    exit 0
+    ;;
+  vendor_402)
+    echo "Error: HTTP 402 Payment Required: insufficient credits for key {secret_key}" >&2
+    exit 1
+    ;;
+  *)
+    echo "unknown mock mode: $MODE" >&2
+    exit 1
+    ;;
+esac
+"#,
+        secret_key = secret_key,
+        seen_log = seen_models_log.display(),
+        mode_file = mode_file.display(),
+    );
+    std::fs::write(&mock_ocr, script).unwrap();
+    std::fs::set_permissions(&mock_ocr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Append [ocr] configuration to peerswarm.toml
+    let ocr_toml = format!(
+        r#"
+[ocr]
+enabled = true
+binary = "{bin}"
+api_base = "https://openrouter.ai/api/v1"
+protocol = "openai"
+api_key_env = ""
+api_key_file = "{key}"
+default_effort = "medium"
+max_concurrent = 2
+subtask_concurrency = 2
+timeout_mins = 5
+billing_cooldown_secs = 1800
+transient_cooldown_secs = 300
+
+[ocr.vendors.google]
+fast = {{ model = "google/gemini-4-neon", reasoning_effort = "medium", ocr_effort = "low" }}
+standard = {{ model = "google/gemini-4-neon", reasoning_effort = "high", ocr_effort = "medium" }}
+premium = {{ model = "google/gemini-4-neon", reasoning_effort = "xhigh", ocr_effort = "high" }}
+
+[ocr.vendors.anthropic]
+fast = {{ model = "anthropic/claude-sonnet-5.5", reasoning_effort = "medium", ocr_effort = "low" }}
+standard = {{ model = "anthropic/claude-opus-5.5", reasoning_effort = "high", ocr_effort = "medium" }}
+premium = {{ model = "anthropic/claude-fable-5.2", reasoning_effort = "high", ocr_effort = "high" }}
+
+[ocr.vendors.openai]
+fast = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_effort = "low" }}
+standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effort = "medium" }}
+premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effort = "high" }}
+"#,
+        bin = mock_ocr.display(),
+        key = key_file.display(),
+    );
+    let mut cfg_txt = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg_txt.push_str(&ocr_toml);
+    std::fs::write(root.join("peerswarm.toml"), cfg_txt).unwrap();
+
+    let ws = Workspace::load_from_root(root.clone()).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    // Simulate active background worker heartbeat (as `peerswarm serve` maintains)
+    ocr::record_worker_heartbeat(&conn);
+
+    let mg = merge::enqueue_merge_with_review(
+        &conn,
+        None,
+        "work/codex/ocr-demo",
+        "dev",
+        Some(&head_sha),
+        "codex",
+        "standard",
+        None,
+        "Add demo helper",
+        None,
+    )
+    .unwrap();
+
+    // 1. Happy path with findings: routes to OCR on claude's Anthropic standard model (no peer mail sent!)
+    std::fs::write(&mode_file, "findings").unwrap();
+    let req1 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: Some(mg.id),
+            item_id: None,
+            branch: Some("work/codex/ocr-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Audit demo helper",
+            engine: "auto",
+            send_mail: true,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r1 = &req1.reviews[0];
+    assert_eq!(r1.review_engine, "ocr");
+    assert_eq!(r1.ocr_status.as_deref(), Some("queued"));
+    assert_eq!(r1.ocr_model.as_deref(), Some("anthropic/claude-opus-5.5"));
+    assert_eq!(r1.ocr_effort.as_deref(), Some("medium/high"));
+    // Reviewer peer must NOT have been emailed while OCR owns the review
+    assert!(
+        mail::inbox(&conn, "claude", false, 20).unwrap().is_empty(),
+        "claude should not receive peer review mail while OCR is queued"
+    );
+
+    let r1_done = ocr::execute_ocr_review(&ws, r1.id, None, None).unwrap();
+    assert_eq!(r1_done.status, "changes_requested");
+    assert_eq!(r1_done.blockers_count, 1);
+    assert_eq!(r1_done.important_count, 1);
+    assert_eq!(r1_done.nits_count, 1);
+    assert_eq!(r1_done.ocr_status.as_deref(), Some("completed"));
+    assert_eq!(r1_done.ocr_tokens, Some(42000));
+    let report_rel = r1_done.report_path.as_deref().expect("OCR report artifact path");
+    let report_txt = std::fs::read_to_string(ws.work_dir.join(report_rel)).unwrap();
+    assert!(report_txt.contains("Unchecked overflow on i32::MAX"));
+    assert!(!report_txt.contains(secret_key));
+    // Author codex should have received the review verdict mail
+    let codex_mail = mail::inbox(&conn, "codex", false, 20).unwrap();
+    assert!(
+        codex_mail.iter().any(|m| m.subject.contains("changes_requested")),
+        "author codex should receive OCR findings reply mail: {codex_mail:?}"
+    );
+
+    // 2. Clean R2 review approves & syncs linked merge entry to approved
+    std::fs::write(&mode_file, "clean").unwrap();
+    let req2 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "premium",
+            merge_id: Some(mg.id),
+            item_id: None,
+            branch: Some("work/codex/ocr-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Fixed overflow check",
+            engine: "auto",
+            send_mail: true,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        req2.reviews[0].ocr_model.as_deref(),
+        Some("anthropic/claude-fable-5.2")
+    );
+    let r2_done = ocr::execute_ocr_review(&ws, req2.reviews[0].id, None, None).unwrap();
+    assert_eq!(r2_done.status, "approved");
+    assert_eq!(r2_done.ocr_status.as_deref(), Some("completed"));
+    assert_eq!(merge::get_merge(&conn, mg.id).unwrap().status, "approved");
+
+    // 3. Partial/failed coverage JSON must NEVER auto-approve — falls back cleanly to peer review!
+    std::fs::write(&mode_file, "partial_fail").unwrap();
+    let req3 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "fast",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/ocr-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Partial coverage guard test",
+            engine: "auto",
+            send_mail: true,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r3_done = ocr::execute_ocr_review(&ws, req3.reviews[0].id, None, None).unwrap();
+    assert_eq!(r3_done.status, "pending");
+    assert_eq!(r3_done.review_engine, "peer");
+    assert_eq!(r3_done.ocr_status.as_deref(), Some("fallback"));
+    let claude_mail_after_partial = mail::inbox(&conn, "claude", false, 20).unwrap();
+    assert!(
+        claude_mail_after_partial
+            .iter()
+            .any(|m| m.body.contains("OpenCodeReview fell back")),
+        "claude must receive fallback review mail on partial coverage"
+    );
+
+    // 4. Per-vendor billing failure (HTTP 402 on Google/agy):
+    //    - Falls back agy's review to agy peer mail (redacting API key from ocr_error!)
+    //    - Puts ONLY google in cooldown; anthropic & openai remain unaffected!
+    //    - Next agy review immediately falls back to agy peer (never swaps models!)
+    //    - Next claude review STILL routes to OCR immediately!
+    ocr::clear_all_cooldowns(&conn).unwrap();
+    std::fs::write(&mode_file, "vendor_402").unwrap();
+    let req4 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "agy",
+            requested_tier: "premium",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/ocr-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Test google 402 fallback",
+            engine: "auto",
+            send_mail: true,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(req4.reviews[0].ocr_model.as_deref(), Some("google/gemini-4-neon"));
+    assert_eq!(req4.reviews[0].ocr_effort.as_deref(), Some("high/xhigh"));
+    let r4_fb = ocr::execute_ocr_review(&ws, req4.reviews[0].id, None, None).unwrap();
+    assert_eq!(r4_fb.review_engine, "peer");
+    assert_eq!(r4_fb.ocr_status.as_deref(), Some("fallback"));
+    assert_eq!(r4_fb.status, "pending");
+    let err_txt = r4_fb.ocr_error.as_deref().unwrap_or("");
+    assert!(err_txt.contains("402"), "expected 402 in ocr_error: {err_txt}");
+    assert!(
+        !err_txt.contains(secret_key),
+        "secret key MUST be redacted from ocr_error: {err_txt}"
+    );
+    assert!(ocr::vendor_cooldown_remaining(&conn, "google").is_some());
+    assert!(ocr::vendor_cooldown_remaining(&conn, "anthropic").is_none());
+    assert!(ocr::vendor_cooldown_remaining(&conn, "openai").is_none());
+    assert!(
+        mail::inbox(&conn, "agy", false, 20)
+            .unwrap()
+            .iter()
+            .any(|m| m.body.contains("OpenCodeReview fell back")),
+        "agy must receive fallback peer review mail"
+    );
+
+    // Subsequent agy review immediately falls back to agy peer (no model swap!)
+    let req5_agy = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "agy",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/ocr-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Second agy review during google cooldown",
+            engine: "auto",
+            send_mail: true,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(req5_agy.reviews[0].reviewer_peer, "agy");
+    assert_eq!(req5_agy.reviews[0].review_engine, "peer");
+    assert_eq!(req5_agy.reviews[0].ocr_status.as_deref(), Some("fallback"));
+
+    // Simultaneously, claude (anthropic) STILL routes to OCR cleanly!
+    let req6_claude = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/ocr-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Claude still uses OCR while google is in cooldown",
+            engine: "auto",
+            send_mail: true,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let queued_claude_id = req6_claude.reviews[0].id;
+    assert_eq!(req6_claude.reviews[0].review_engine, "ocr");
+    assert_eq!(req6_claude.reviews[0].ocr_status.as_deref(), Some("queued"));
+
+    // 5. Design RFC reviews ALWAYS stay on peer agents, never OCR
+    let req_design = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "design",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "premium",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/ocr-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "1-page design RFC",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(req_design.reviews[0].review_engine, "peer");
+    assert_eq!(req_design.reviews[0].ocr_status, None);
+
+    // 6. Dashboard HTTP API: snapshot exposes `ocr` + capability `reviews.ocr`, and POST /api/operator/ocr
+    //    enforces operator auth, toggles runtime on/off, and immediately drains queued OCR reviews!
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let version = Arc::new(AtomicU64::new(1));
+    let _srv = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&version);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_bytes = |head: &str, body: &[u8]| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(head.as_bytes()).unwrap();
+        if !body.is_empty() {
+            s.write_all(body).unwrap();
+        }
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(buf.len());
+        let h = String::from_utf8_lossy(&buf[..split]).to_string();
+        let b = if split + 4 <= buf.len() {
+            buf[split + 4..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (h, b)
+    };
+
+    let (snap_h, snap_b) = http_bytes(
+        &format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(snap_h.starts_with("HTTP/1.1 200 OK"), "{snap_h}");
+    let snap: serde_json::Value = serde_json::from_slice(&snap_b).unwrap();
+    assert!(
+        snap["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_str() == Some("reviews.ocr")),
+        "missing reviews.ocr capability"
+    );
+    assert_eq!(snap["ocr"]["configured"], true);
+    assert_eq!(snap["ocr"]["enabled"], true);
+    assert_eq!(snap["ocr"]["queued_count"], 1);
+    assert_eq!(snap["ocr"]["cooldowns"].as_array().unwrap().len(), 1);
+    assert_eq!(snap["ocr"]["cooldowns"][0]["vendor"], "google");
+
+    // Unauthenticated POST must fail with 401
+    let off_body = r#"{"enabled":false}"#;
+    let (unauth_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/ocr HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            off_body.len()
+        ),
+        off_body.as_bytes(),
+    );
+    assert!(
+        unauth_h.starts_with("HTTP/1.1 401 "),
+        "unauthenticated /api/operator/ocr must be rejected: {unauth_h}"
+    );
+
+    // Authenticated toggle OFF drains the queued claude OCR review to peer mail immediately!
+    let (off_h, off_b) = http_bytes(
+        &format!(
+            "POST /api/operator/ocr HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            off_body.len()
+        ),
+        off_body.as_bytes(),
+    );
+    assert!(off_h.starts_with("HTTP/1.1 200 OK"), "{off_h}");
+    let off_v: serde_json::Value = serde_json::from_slice(&off_b).unwrap();
+    assert_eq!(off_v["ok"], true);
+    assert_eq!(off_v["ocr"]["enabled"], false);
+    assert_eq!(off_v["ocr"]["queued_count"], 0);
+
+    let drained = review::get_review(&conn, queued_claude_id).unwrap();
+    assert_eq!(drained.review_engine, "peer");
+    assert_eq!(drained.ocr_status.as_deref(), Some("fallback"));
+
+    // New code review while toggled OFF routes cleanly to peer without fallback marker
+    let req_off = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/ocr-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Review while OCR is toggled off",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(req_off.reviews[0].review_engine, "peer");
+    assert_eq!(req_off.reviews[0].ocr_status, None);
+
+    // Toggle back ON
+    let on_body = r#"{"enabled":true}"#;
+    let (on_h, on_b) = http_bytes(
+        &format!(
+            "POST /api/operator/ocr HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            on_body.len()
+        ),
+        on_body.as_bytes(),
+    );
+    assert!(on_h.starts_with("HTTP/1.1 200 OK"), "{on_h}");
+    let on_v: serde_json::Value = serde_json::from_slice(&on_b).unwrap();
+    assert_eq!(on_v["ocr"]["enabled"], true);
+
+    stop.store(true, Ordering::Relaxed);
 }

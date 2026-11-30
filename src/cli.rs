@@ -821,6 +821,9 @@ pub enum ReviewCmd {
         /// Short review context/scope summary
         #[arg(long, default_value = "")]
         summary: String,
+        /// Review engine: auto (prefer OpenCodeReview when enabled, fallback to peer), ocr (force OCR), or peer (normal coordinator review)
+        #[arg(long, default_value = "auto")]
+        engine: String,
         /// Do not send automatic peer mail notification
         #[arg(long)]
         no_mail: bool,
@@ -935,6 +938,31 @@ pub enum ReviewCmd {
         all: bool,
         #[arg(long, default_value_t = 40)]
         limit: i64,
+    },
+    /// Manage Alibaba OpenCodeReview (`ocr`) integration (status, runtime on/off toggle, manual run, vendor cooldowns)
+    Ocr {
+        #[command(subcommand)]
+        cmd: OcrCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum OcrCmd {
+    /// Show OpenCodeReview status, binary/API key readiness, worker health, and per-vendor cooldowns
+    Status,
+    /// Enable preferential OpenCodeReview for `--kind code` reviews at runtime
+    On,
+    /// Disable OpenCodeReview at runtime (drains queued OCR reviews to normal peer-agent mail)
+    Off,
+    /// Execute OpenCodeReview synchronously on a specific review ID
+    Run {
+        id: i64,
+    },
+    /// Clear active API/billing cooldown(s) so vendor(s) retry OpenCodeReview immediately
+    ClearCooldown {
+        /// Optional vendor name (e.g. google, anthropic, openai); omit to clear all vendors
+        #[arg(long)]
+        vendor: Option<String>,
     },
 }
 

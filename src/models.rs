@@ -358,8 +358,28 @@ pub struct ReviewRecord {
     pub report_path: Option<String>,
     pub waived_by: Option<String>,
     pub waive_reason: Option<String>,
+    #[serde(default = "default_review_engine")]
+    pub review_engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_tokens: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_review_engine() -> String {
+    "peer".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
