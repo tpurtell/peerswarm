@@ -576,6 +576,15 @@
   .imgbar .iconbtn { color: #f1f5f9; }
   .imgstage { flex: 1; min-height: 0; overflow: hidden; touch-action: none; display: flex; align-items: center; justify-content: center; cursor: zoom-in; }
   .imgstage img { max-width: 100%; max-height: 100%; transform-origin: center; will-change: transform; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  /* Context: what a message is about (contract 9.8) */
+  .ctxchip { display: inline-flex; align-items: center; gap: 2px; min-width: 0; max-width: 100%; }
+  .ctxchip .ref { max-width: calc(100% - 34px); }
+  .ctxchip .iconbtn { width: 32px; height: 32px; color: var(--tx2); }
+  .ctxchip .iconbtn .ic { width: 15px; height: 15px; }
+  .bub .ctxrow { margin-top: 6px; }
+  .disc { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .disc .bub { max-width: 92%; }
+  .secth { font-size: 12.5px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--tx3); padding: 2px 2px 0; }
   .chatbar { flex: none; padding: 8px 12px calc(10px + var(--sab)); background: var(--surf); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 
   /* ---------- Wider screens: same information architecture, more columns ---------- */
@@ -854,7 +863,7 @@
 <div class="sheet-bg top2" id="artifactModal" data-sheet="detail">
   <div class="sheet full" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="sheet-h"><h2 id="modalTitle">Detail</h2><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
-    <div class="sheet-b"><div class="cols" id="modalMeta"></div><div class="chips" id="modalTools"></div><div class="doc" id="modalView" hidden></div><pre class="sheet-pre" id="modalContent"></pre></div>
+    <div class="sheet-b"><div class="cols" id="modalMeta"></div><div class="chips" id="modalTools"></div><div class="doc" id="modalView" hidden></div><pre class="sheet-pre" id="modalContent"></pre><div class="cols" id="modalAfter"></div></div>
   </div>
 </div>
 
@@ -1177,7 +1186,7 @@ function openRef(type, id) {
   if (type === 'thread') return openThread(id);
   if (type === 'branch') { const t = branchTarget(id); if (t) return openRef(t[0], t[1]); return copyText(id); }
   if (!refInfo(type, id).found) return lookupRef(type, id);
-  if (type === 'item') return showItem(id);
+  if (type === 'item') return openItem(id);
   if (type === 'ask') return ACT.ask({ id });
   if (type === 'mail') { UI.mailFilter = 'all'; MAIL_LIMIT = 200; saveUI(); return showRow('swarm', 'mail', 'mail:' + id); }
   if (type === 'merge') { PIN.merge = id; return showRow('work', 'merges', 'merge:' + id); }
@@ -1453,6 +1462,7 @@ function applyRoute() {
   else if (a === 'ask') { setTab('now', null, { keepHash: true }); focusAsk(b); }
   else if (a === 'settings') { setTab(UI.tab, null, { keepHash: true }); openSettingsAt(b); }
   else if (a === 'status' && b) { setTab('now', null, { keepHash: true }); openStatusEvidence(b); }
+  else if (a === 'item' && b) { setTab('work', 'board', { keepHash: true }); openItem(b); }
   else setTab(UI.tab);
 }
 function focusAsk(id) {
@@ -1870,7 +1880,7 @@ function askCard(a) {
       <button class="btn primary" data-act="ask-send" data-id="${a.id}" aria-label="Send decision"><svg class="ic"><use href="#i-send"/></svg></button>
     </div>
     <div class="meta">
-      <button class="btn sm ghost" data-act="chat" data-id="${esc(a.from_peer)}">Discuss with ${esc(a.from_peer)}</button>
+      <button class="btn sm ghost" ${cap('chat.context') ? `data-act="chat-about" data-kind="ask" data-id="${a.id}"` : `data-act="chat" data-id="${esc(a.from_peer)}"`}>Discuss with ${esc(a.from_peer)}</button>
       ${a.artifact_path ? chip('artifact', a.artifact_path) : ''}
       <span class="spacer"></span>
       <button class="btn sm ghost danger" data-act="ask-dismiss" data-id="${a.id}">Dismiss</button>
@@ -2377,6 +2387,7 @@ function itemRow(it, noOwner) {
       ${arts.length ? `<dt>Artifacts</dt><dd class="meta">${chips('artifact', arts.map(x => x.rel_path))}</dd>` : ''}
     </dl>
     <div class="meta">
+      ${cap('item.detail') ? `<button class="btn sm" data-act="item-page" data-id="${it.id}">Open the full page</button>` : ''}${aboutBtn('item', it.id)}
       ${it.gh_issue_number && ghRepo ? `<a class="tag mono" target="_blank" rel="noopener" href="https://github.com/${esc(ghRepo)}/issues/${it.gh_issue_number}">GH #${it.gh_issue_number}</a>` : ''}
       ${it.gh_pr_number && ghRepo ? `<a class="tag mono" target="_blank" rel="noopener" href="https://github.com/${esc(ghRepo)}/pull/${it.gh_pr_number}">PR #${it.gh_pr_number}</a>` : ''}
     </div>`;
@@ -2397,7 +2408,7 @@ function mergeRow(mg) {
       <dt>Review</dt><dd>${mg.review_tier === 'fast' ? 'tier 0, fast' : 'tier 1, standard'}${mg.reviewer_peer ? ' · reviewer ' + pn(mg.reviewer_peer) : ''}</dd>
       ${mg.claimed_by ? `<dt>Claimed by</dt><dd>${pn(mg.claimed_by)}</dd>` : ''}
       <dt>Queued</dt><dd>${agoWords(mg.created_at)}</dd></dl>
-    <div class="meta">${mg.item_id ? chip('item', mg.item_id) : ''}
+    <div class="meta">${ctxActions('merge', mg.id)}${mg.item_id ? chip('item', mg.item_id) : ''}
       ${mg.gh_pr_number && ghRepo ? `<a class="tag mono" target="_blank" rel="noopener" href="https://github.com/${esc(ghRepo)}/pull/${mg.gh_pr_number}">PR #${mg.gh_pr_number}</a>` : ''}</div>`;
   return xp('merge:' + mg.id, head, body);
 }
@@ -2425,7 +2436,7 @@ function reviewRow(rv) {
       <dt>Tier</dt><dd>${esc(rv.actual_tier || rv.requested_tier || 'standard')}</dd>
       ${rv.waived_by ? `<dt>Waived by</dt><dd>${esc(rv.waived_by)}: ${esc(rv.waive_reason || '')}</dd>` : ''}</dl>
     <div class="meta">${rv.merge_id ? chip('merge', rv.merge_id) : ''}${rv.item_id ? chip('item', rv.item_id) : ''}
-      ${art ? `<button class="btn sm" data-act="artifact" data-path="${esc(art)}">Read the report</button>` : ''}</div>`;
+      ${art ? `<button class="btn sm" data-act="artifact" data-path="${esc(art)}">Read the report</button>` : ''}${ctxActions('review', rv.id)}</div>`;
   return xp('review:' + rv.id, head, body);
 }
 function renderWork() {
@@ -3242,7 +3253,7 @@ function chatThread(peer) {
     ? (m.from_peer === 'operator' && m.to_peer === 'all')
     : ((m.from_peer === 'operator' && (m.to_peer === peer || m.to_peer === 'all')) || (m.from_peer === peer && m.to_peer === 'operator')));
   return {
-    messages: mails.map(m => ({ attachments: m.attachments, id: m.id, from: m.from_peer, to: m.to_peer, kind: m.kind, subject: m.subject, body: m.body, created_at: m.created_at, read_at: m.read_at || m.acked_at, item_id: m.item_id })).sort((a, b) => ms2(a.created_at) - ms2(b.created_at)),
+    messages: mails.map(m => ({ context_refs: m.context_refs, attachments: m.attachments, id: m.id, from: m.from_peer, to: m.to_peer, kind: m.kind, subject: m.subject, body: m.body, created_at: m.created_at, read_at: m.read_at || m.acked_at, item_id: m.item_id })).sort((a, b) => ms2(a.created_at) - ms2(b.created_at)),
     asks: peer === 'all' ? [] : (SNAP.operator_asks || []).filter(a => a.from_peer === peer), summary: null, partial: true, hasMore: false,
   };
 }
@@ -3323,13 +3334,13 @@ function renderChat(toEnd) {
     }
     const m = r.m, me = m.from === 'operator';
     const state = me ? (m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent') : '';
-    const body = attBody(m);
+    const body = ctxBody(m, attBody(m));
     const hasAtt = Array.isArray(m.attachments) && m.attachments.length > 0;
-    const showSubj = m.subject && m.body && !m.body.startsWith(m.subject.slice(0, 40)) && !/^re:/i.test(m.subject) && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(m.subject));
-    return sep + `<div class="bub ${me ? 'me' : 'them'}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
+    const showSubj = m.subject && body && !body.startsWith(m.subject.slice(0, 40)) && !/^re:/i.test(m.subject) && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(m.subject));
+    return sep + `<div class="bub ${me ? 'me' : 'them'}" data-mid="${esc(m.id ?? '')}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
       ${!me ? `<div class="bub-w">${esc(m.from)}${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}</div>` : (m.to === 'all' && peer !== 'all' ? '<div class="bub-w">to everyone</div>' : '')}
       ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? `<div class="bub-t">${fmtRefs(body)}</div>` : ''}${attStrip(m.attachments)}
-      ${m.item_id ? `<div class="meta">${chip('item', m.item_id)}</div>` : ''}
+      ${Array.isArray(m.context_refs) && m.context_refs.length ? ctxRow(m.context_refs) : (m.item_id ? `<div class="meta">${chip('item', m.item_id)}</div>` : '')}
       <div class="bub-m">${clock(m.created_at)}${state ? ' · ' + state : ''}</div></div>`;
   }).join('');
   const awaiting = threads[peer]?.awaiting_reply;
@@ -3353,6 +3364,165 @@ function renderChat(toEnd) {
     ${isUnlocked() ? '' : `<div class="t3">This device is locked. <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings">Unlock to send</button></div>`}`);
   renderTray();
   chatPin(null);   // the composer and the tray above may have changed the space the thread has
+}
+// ---------- Context: what a message is about (contract 9.8, "chat.context" and "item.detail") ----------
+// A message can say what it is about: up to four references to an item, a review, a merge, a job, an artifact or an ask.
+// "Chat about this" on any of those puts its chip at the front of the message box; the chip can be removed; the message
+// goes to the ordinary thread with the reference attached. The same references give every entity a Discussion: the
+// messages that were sent about it. An item has a full page of its own (#item/<id>).
+const CTX_KINDS = ['item', 'review', 'merge', 'job', 'artifact', 'ask'];
+let CHAT_CTX = [];             // what the next message will be about: [{ kind, id, label }]
+function ctxArtifact(id) { // an artifact is referred to by its registered path; a link artifact by its registered number
+  const a = artifactByPath(id) || (SNAP?.artifacts || []).find(x => String(x.id) === String(id));
+  if (!a) return { id: String(id), chipId: String(id), label: String(id).split('/').pop() };
+  return { id: isLinkArtifact(a) ? String(a.id) : String(a.rel_path), chipId: a.rel_path || a.path, label: a.title || String(a.rel_path || '').split('/').pop() };
+}
+function ctxRef(kind, id, label) { // the reference as it is sent and as it is shown
+  if (!CTX_KINDS.includes(kind) || id == null || id === '') return null;
+  if (kind === 'artifact') { const a = ctxArtifact(id); return { kind, id: a.id, chipId: a.chipId, label: label || a.label }; }
+  return { kind, id: String(id), chipId: String(id), label: label || '' };
+}
+function ctxChipHtml(r) { // a reference as a chip: the live one when the snapshot holds the thing, else what the server said about it
+  const kind = r.kind, known = kind === 'artifact' ? !!artifactByPath(r.path || r.chipId || r.id) || (SNAP?.artifacts || []).some(a => String(a.id) === String(r.id)) : refInfo(kind, r.id).found;
+  if (kind === 'artifact') { const a = ctxArtifact(r.path || r.chipId || r.id); return chip('artifact', a.chipId, r.label && !known ? { label: r.label } : {}); }
+  if (known || !r.label) return chip(kind, r.id);
+  const [cls, word] = r.status ? st(kind, r.status) : ['neu', ''];
+  return `<span class="ref ${cls}" role="button" tabindex="0" data-act="ref" data-type="${esc(kind)}" data-id="${esc(r.id)}" data-copy="${esc(kind + ' #' + r.id)}" title="${esc(r.label)}"><span class="rk">${esc(kind)}</span><span class="ri">#${esc(r.id)}</span><span class="rn">· ${esc(r.label)}</span>${word ? `<span class="rs">${stIcon(cls)}${esc(word)}</span>` : ''}</span>`;
+}
+function ctxRow(refs) { // the references on a message
+  const list = (Array.isArray(refs) ? refs : []).filter(r => r && CTX_KINDS.includes(r.kind) && r.id != null).slice(0, 4);
+  return list.length ? `<div class="meta ctxrow">${list.map(ctxChipHtml).join('')}</div>` : '';
+}
+function ctxBody(m, body) { // the one-line "Context: …" header is for the coordinator's mail; here the chips say it
+  return Array.isArray(m.context_refs) && m.context_refs.length ? String(body).replace(/^Context: [^\n]*\n*/, '') : body;
+}
+function chatAbout(kind, id, label, peer) { // "Chat about this"
+  if (!cap('chat.context')) return;
+  const r = ctxRef(kind, id, label); if (!r) return;
+  if (!CHAT_CTX.some(x => x.kind === r.kind && x.id === r.id)) {
+    if (CHAT_CTX.length >= 4) { toast('A message can be about four things at most. Remove one first.', { error: true }); }
+    else CHAT_CTX.push(r);
+  }
+  const to = peer && peerOf(peer) ? peer : (CHAT_PEER || SNAP.master);
+  closeAllSheets();              // Messages sits under the sheet this came from
+  openChat(to);
+  requestAnimationFrame(() => { const ta = $('composeBody'); if (ta) ta.focus({ preventScroll: true }); });
+}
+function ctxOwner(kind, id) { // who to talk to about a thing, when the snapshot knows
+  const by = (list, f) => { const x = (list || []).find(y => String(y.id) === String(id)); return x ? f(x) : ''; };
+  return kind === 'item' ? by(SNAP.items, x => x.owner_peer) : kind === 'job' ? by(SNAP.jobs, x => x.peer_id) : kind === 'review' ? by(SNAP.reviews, x => x.author_peer)
+    : kind === 'merge' ? by(SNAP.merges, x => x.submitted_by) : kind === 'ask' ? by(SNAP.operator_asks, x => x.from_peer) : (artifactByPath(id) || {}).peer_id || '';
+}
+function aboutBtn(kind, id, cls = 'btn sm') { // the button, where the server takes context
+  return cap('chat.context') && id != null && id !== '' ? `<button class="${cls}" data-act="chat-about" data-kind="${esc(kind)}" data-id="${esc(id)}"><svg class="ic" style="width:16px;height:16px"><use href="#i-mail"/></svg>Chat about this</button>` : '';
+}
+function ctxActions(kind, id) { return cap('chat.context') ? `${aboutBtn(kind, id)}<button class="btn sm" data-act="discussion" data-kind="${esc(kind)}" data-id="${esc(id)}">Discussion</button>` : ''; }
+function discKey(r) { return r.id != null ? String(r.origin || 'chat') + ':' + r.id : [r.origin, r.created_at, r.actor].join('|'); }   // a row's own id (the server sends one), else what identifies it
+function discPeer(r) { // the thread a chat row lives in
+  const t = String(r.thread || '').replace(/^op-/, '');
+  return t === 'all' || peerOf(t) ? t : (r.actor && r.actor !== 'operator' && peerOf(r.actor) ? r.actor : (peerOf(r.to) ? r.to : ''));
+}
+function openChatAt(peer, mid) { // Messages, at one message: the thread opens there and is not pinned to the newest
+  closeAllSheets(); openChat(peer);
+  let tries = 0;
+  const find = () => {
+    if (cap('chat') && CHAT_LOAD[peer] && CHAT_LOAD[peer].busy && ++tries < 20) { setTimeout(find, 200); return; }   // look in the thread as the server has it now, not in a cached one
+    const el = [...document.querySelectorAll('#chatInner .bub')].find(b => b.dataset.mid === String(mid));
+    if (el) { const cb = $('chatBody'); chatPin(false); el.scrollIntoView({ block: 'center' }); setScroll(cb, cb.scrollTop); streamState(chatKey()).top = cb.scrollTop; el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 2000); return; }
+    if (++tries < 12 && CHAT_PEER === peer) setTimeout(find, 300);
+    else if (CHAT_PEER === peer) toast('That message is further back than the thread shown here.');
+  };
+  setTimeout(find, 120);
+}
+function discHtml(rows, empty) { // a Discussion: the messages (and, for an item, the comments) about one thing, oldest first
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return `<div class="t2">${esc(empty || 'Nothing has been said about this yet.')}</div>`;
+  return `<div class="disc">${list.map(r => {
+    const actor = r.actor || r.from || r.from_peer || r.author || '', me = actor === 'operator', comment = r.origin === 'comment';
+    const body = ctxBody(r, attBody(r));
+    const mid = r.message_id ?? (comment ? null : r.id), jump = mid != null && discPeer(r) ? ` role="button" tabindex="0" data-act="disc-jump" data-mid="${esc(mid)}" data-peer="${esc(discPeer(r))}" title="Open this message in its thread"` : '';
+    return `<div class="bub ${me ? 'me' : 'them'}" data-key="${esc(discKey(r))}"${jump} ${me ? '' : `style="--pc:${pvar(actor)}"`}>
+      <div class="bub-w">${esc(me ? 'you' : actor || 'someone')}${r.to && r.to !== 'operator' ? ' → ' + esc(r.to) : ''}${comment ? ' · comment on the item' : r.kind && r.kind !== 'chat' ? ' · ' + esc(r.kind) : ''}</div>
+      ${r.subject && body && !String(body).startsWith(String(r.subject).slice(0, 40)) ? `<div style="font-weight:700">${fmtRefs(r.subject)}</div>` : ''}${body ? `<div class="bub-t">${fmtRefs(body)}</div>` : ''}${attStrip(r.attachments)}
+      <div class="bub-m">${clock(r.created_at)} · ${agoWords(r.created_at)}</div></div>`;
+  }).join('')}</div>`;
+}
+async function loadDiscussion(kind, id) {
+  try {
+    const r = await api(`/api/context/discussion?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}&limit=100`);
+    if (!r.ok) return null;
+    const d = await r.json(); return Array.isArray(d.discussion) ? d.discussion : (d.messages || []);
+  } catch { return null; }
+}
+function discSection(kind, id, rows) { // the block under a sheet
+  return `<section class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px"><div class="meta"><span class="secth">Discussion${rows && rows.length ? ' · ' + rows.length : ''}</span><span class="spacer"></span>${aboutBtn(kind, id)}</div>
+    ${rows == null ? '<div class="t3">Loading…</div>' : discHtml(rows)}</section>`;
+}
+function docDiscussion(doc, kind, id) { // give an open sheet its Discussion (job, artifact)
+  if (!cap('chat.context') || id == null) return;
+  doc.ctx = { kind, id }; doc.after = discSection(kind, id, null);
+  if (DOC === doc && !doc.loading) renderDoc();          // a sheet that is already drawn gets its button and the section now
+  loadDiscussion(kind, id).then(rows => { if (DOC !== doc) return; doc.after = discSection(kind, id, rows || []); $('modalAfter').innerHTML = doc.after; });
+}
+async function openDiscussion(kind, id) { // for things that are rows, not sheets (a review, a merge, an ask)
+  const r = ctxRef(kind, id); if (!r) return;
+  openDoc({ title: 'Discussion', kind: 'log', text: '', meta: '', html: `<div class="meta">${ctxChipHtml(r)}</div>`, ctx: { kind, id: r.id }, after: discSection(kind, r.id, null) });
+  const doc = DOC, rows = await loadDiscussion(kind, r.id);
+  if (DOC === doc) { doc.after = discSection(kind, r.id, rows || []); $('modalAfter').innerHTML = doc.after; }
+}
+// ---------- The item page (#item/<id>) ----------
+function artifactRowHtml(a) {
+  return isLinkArtifact(a) ? linkArtifactRow(a) : `<div class="xp-h" role="button" tabindex="0" data-act="artifact" data-path="${esc(a.rel_path)}"><div class="xp-main">
+    <div class="meta nowrap">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}<span class="spacer"></span><span class="num">${fmtTok(a.size_bytes)}B · ${ago(a.created_at)}</span></div>
+    <div class="t1 clamp2" style="font-size:15px">${esc(a.description || String(a.rel_path || '').split('/').pop())}</div><div class="t3 mono clamp1">${esc(a.rel_path)}</div></div>${CHEV}</div>`;
+}
+function itemDoc(id, d) { // d: GET /api/item (rich), or null while it loads / when the server has no item.detail
+  const snap = (SNAP.items || []).find(i => String(i.id) === String(id)) || {};
+  const it = Object.assign({}, snap, d && d.item ? d.item : d || {});
+  const titleOf = (x) => { const y = (SNAP.items || []).find(i => String(i.id) === String(x)); return y ? (getSummary('item', y.id)?.short_title || y.title) : ''; };
+  const depIds = (k, fallback) => (d && Array.isArray(d[k]) ? d[k] : fallback.map(x => x.id));
+  const waits = depIds('blocked_by', blockersOf(Number(id))), blocks = depIds('blocks', blocksOf(Number(id)));
+  const lines = (ids) => `<div class="reflist">${ids.map(x => `<div>${chip('item', x, { kind: false })}<span class="rt">${esc(titleOf(x))}</span></div>`).join('')}</div>`;
+  const sect = (title, n, inner) => n ? `<section class="card"><div class="card-h"><div class="card-t">${esc(title)}</div><span class="spacer"></span><span class="t3">${n}</span></div><div class="list" style="border-top:1px solid var(--line)">${inner}</div></section>` : '';
+  const sm = smNorm(getSummary('item', id)), gh = SNAP.github_repo;
+  const rich = !!d, hist = rich ? [...(d.events || []).map(e => ({ t: e.created_at, html: `<div class="xp-h" style="cursor:default"><div class="xp-main"><div class="meta nowrap">${tag(e.kind, 'mono')}${e.actor ? pn(e.actor) : ''}<span class="spacer"></span><span>${agoWords(e.created_at)}</span></div><div class="t2">${fmtRefs(e.summary || '', C1)}</div></div></div>` })),
+      ...(d.comments || []).map(c => ({ t: c.created_at, html: `<div class="xp-h" style="cursor:default"><div class="xp-main"><div class="meta nowrap">${tag('comment')}${c.author_peer || c.author || c.actor ? pn(c.author_peer || c.author || c.actor) : ''}<span class="spacer"></span><span>${agoWords(c.created_at)}</span></div><div class="t2">${fmtRefs(c.body || '', CI)}</div></div></div>` }))]
+      .sort((a, b) => (ms(b.t) || 0) - (ms(a.t) || 0)) : [];
+  const html = `<section class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+      <div class="meta"><span class="tag mono" data-copy="item #${esc(id)}">#${esc(id)}</span>${it.status ? stPill('item', it.status) : ''}${it.priority ? tag(it.priority, it.priority) : ''}${it.kind ? tag(it.kind) : ''}<span class="spacer"></span>${it.owner_peer ? pn(it.owner_peer) : (it.status && !['done', 'cancelled'].includes(it.status) ? tag('unassigned', 'unassigned') : '')}</div>
+      ${sm && sm.line ? `<div class="ai">${fmtRefs(sm.line, CI)} ${aiMark(sm)}</div>` : ''}
+      ${it.body ? fmtRaw(it.body, CI) : (rich ? '' : '<div class="t3">Loading the description…</div>')}
+      <dl class="kvs">${it.updated_at ? `<dt>Updated</dt><dd>${agoWords(it.updated_at)}</dd>` : ''}
+        ${it.milestone_title ? `<dt>Milestone</dt><dd>${esc(it.milestone_title)}</dd>` : ''}
+        ${it.branch ? `<dt>Branch</dt><dd>${chip('branch', it.branch)}</dd>` : ''}
+        ${it.parent_id ? `<dt>Parent</dt><dd>${lines([it.parent_id])}</dd>` : ''}
+        ${waits.length ? `<dt>Waits on</dt><dd>${lines(waits)}</dd>` : ''}
+        ${blocks.length ? `<dt>Blocks</dt><dd>${lines(blocks)}</dd>` : ''}</dl>
+      <div class="meta">${aboutBtn('item', id, 'btn sm primary')}${it.gh_issue_number && gh ? `<a class="tag mono" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(gh)}/issues/${it.gh_issue_number}">GH #${it.gh_issue_number}</a>` : ''}${it.gh_pr_number && gh ? `<a class="tag mono" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(gh)}/pull/${it.gh_pr_number}">PR #${it.gh_pr_number}</a>` : ''}
+        <button class="btn sm" data-act="item" data-id="${esc(id)}">Show on the board</button></div>
+    </section>
+    ${!rich ? (cap('item.detail') ? '<div class="empty">Loading reviews, merges, jobs and the discussion…</div>' : '') : `
+    ${sect('Reviews', (d.reviews || []).length, (d.reviews || []).map(reviewRow).join(''))}
+    ${sect('Merges', (d.merges || []).length, (d.merges || []).map(mergeRow).join(''))}
+    ${sect('Jobs', (d.jobs || []).length, (d.jobs || []).map(j => jobRow(j)).join(''))}
+    ${sect('Artifacts', (d.artifacts || []).length, (d.artifacts || []).map(artifactRowHtml).join(''))}
+    ${discSection('item', id, d.discussion || [])}
+    ${sect('History', hist.length, hist.map(h => h.html).join(''))}`}`;
+  return { title: `Item #${id}${it.title ? ' · ' + (sm?.title || it.title) : ''}`, kind: 'log', text: '', meta: '', html, itemId: String(id), ctx: { kind: 'item', id: String(id) } };
+}
+async function openItem(id) { // the item page
+  if (!SNAP) return;
+  if (!cap('item.detail')) { showItem(id); return; }           // an older server: the board row is the item's page
+  openDoc(itemDoc(id, null));
+  history.replaceState(history.state, '', '#item/' + encodeURIComponent(id));
+  const doc = DOC;
+  try {
+    const r = await api('/api/item?id=' + encodeURIComponent(id));
+    if (DOC !== doc) return;
+    if (!r.ok) { Object.assign(doc, itemDoc(id, {}), { html: doc.html.replace(/<div class="empty">Loading[^<]*<\/div>/, `<div class="empty">${r.status === 404 ? 'There is no item with this number.' : 'The rest of this item could not be loaded.'}</div>`) }); renderDoc(); return; }
+    const d = await r.json();
+    doc.itemData = d; Object.assign(doc, itemDoc(id, d)); renderDoc();
+  } catch { /* the header from the snapshot stays */ }
 }
 // ---------- Attachments in chat (contract 9.7, "chat.attachments") ----------
 // Photos and files go up as raw bytes, one request each, so the progress shown is the real one. The server re-encodes
@@ -3473,7 +3643,8 @@ function scheduleTray() { if (!TRAY_RAF) TRAY_RAF = requestAnimationFrame(() => 
 function renderTray() {
   const tray = $('chatTray'); if (!tray) return;
   const list = cap('chat.attachments') && CHAT_PEER ? attList() : [];
-  put('chatTray', list.map(e => {
+  const ctx = cap('chat.context') && CHAT_PEER ? CHAT_CTX.map((r, i) => `<span class="ctxchip">${ctxChipHtml(r)}<button class="iconbtn" data-act="ctx-remove" data-i="${i}" aria-label="Remove ${esc(r.kind)} ${esc(r.label || r.id)} from this message"><svg class="ic"><use href="#i-x"/></svg></button></span>`).join('') : '';
+  put('chatTray', ctx + list.map(e => {
     const state = e.status === 'converting' ? 'Converting to JPEG…' : e.status === 'uploading' ? `Uploading ${e.pct}%` : e.status === 'error' ? e.err : fmtBytes(e.att?.bytes ?? e.size);
     return `<div class="attp ${e.status}" data-key="${e.key}">${e.preview ? `<img src="${esc(e.preview)}" alt="">` : attBadge(e)}
       <span class="attn"><b>${esc(e.name)}</b><small${e.status === 'error' ? ' role="alert"' : ''}>${esc(state)}</small></span>
@@ -3582,6 +3753,8 @@ async function sendChat() {
     ? { to: peer, kind: 'chat', priority: 'high', subject: '', body, thread_id: CHAT[peer]?.thread_id || ('op-' + peer), client_id: 'c-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) }
     : { to: peer, kind: 'request', priority: $('composePriority')?.value || 'high', subject: '', body };
   if (ready.length) payload.attachments = ready.map(a => a.att.id);
+  const ctxSent = cap('chat.context') ? CHAT_CTX.slice(0, 4) : [];
+  if (ctxSent.length) payload.context_refs = ctxSent.map(r => ({ kind: r.kind, id: String(r.id) }));
   try {
     const res = await operatorPost('/api/operator/send', payload);
     const nudged = (res.nudges || []).filter(n => n.nudged).map(n => n.peer_id);
@@ -3589,6 +3762,7 @@ async function sendChat() {
     saveDraft('chat:' + peer, ''); if (ta) ta.value = '';
     ready.forEach(a => { if (a.preview) { try { URL.revokeObjectURL(a.preview); } catch {} } });
     ATT[peer] = atts.filter(a => !ready.includes(a));      // one that failed stays, with its reason
+    CHAT_CTX = CHAT_CTX.filter(r => !ctxSent.includes(r));   // the message was about these; the next one starts clean
     HTML_CACHE.chatBar = null;
     if (chat) await loadChat(peer, true);
     await refreshSnapshot();
@@ -3925,7 +4099,9 @@ function renderDoc(reset) {
   $('modalTools').innerHTML = d.loading ? '' :
     (canRender ? `<button class="chip" aria-pressed="${!raw}" data-act="doc-mode" data-mode="rendered">${d.kind === 'json' ? 'Tree' : d.kind === 'image' ? 'Image' : 'Formatted'}</button><button class="chip" aria-pressed="${raw}" data-act="doc-mode" data-mode="raw">Raw</button>` : '') +
     (raw && d.kind !== 'image' && d.html == null ? `<button class="chip" aria-pressed="${d.wrap}" data-act="doc-wrap">Wrap lines</button>` : '') +
-    (d.text ? `<button class="chip" data-act="doc-copy">Copy</button>` : '');
+    (d.text ? `<button class="chip" data-act="doc-copy">Copy</button>` : '') +
+    (d.ctx && !d.itemId && cap('chat.context') ? `<button class="chip" data-act="chat-about" data-kind="${esc(d.ctx.kind)}" data-id="${esc(d.ctx.id)}">Chat about this</button>` : '');
+  $('modalAfter').innerHTML = d.loading ? '' : (d.after || '');
   const view = $('modalView'), pre = $('modalContent');
   pre.textContent = d.text;                                  // always holds the exact text; shown in Raw
   pre.classList.toggle('nowrap', !d.wrap);
@@ -3965,7 +4141,11 @@ async function loadSummary(kind, id) { // GET /api/summary: 200 row, 202 pending
 }
 async function openArtifact(path) {
   const known = artifactByPath(path);
-  if (isLinkPath(path) || isLinkArtifact(known)) { openDoc(linkArtifactDoc(isLinkArtifact(known) ? known : null, path)); return; }   // a link is never fetched as a file
+  if (isLinkPath(path) || isLinkArtifact(known)) { // a link is never fetched as a file
+    openDoc(linkArtifactDoc(isLinkArtifact(known) ? known : null, path));
+    if (isLinkArtifact(known)) docDiscussion(DOC, 'artifact', String(known.id));
+    return;
+  }
   const relPath = relArtifact(path);
   if (!relPath) { // an absolute path outside work/data: the artifact endpoint will not serve it
     openDoc({ title: String(path || '').split('/').pop() || 'Artifact', meta: `<div class="t3 mono">${esc(path)}</div>`, text: 'This file is outside the artifact store (work/data), so the dashboard cannot show it. The path is above.', kind: 'log' });
@@ -3975,6 +4155,7 @@ async function openArtifact(path) {
   const meta = `<div class="t3 mono" style="overflow-wrap:anywhere" data-copy="${esc(relPath)}">${esc(relPath)}</div>${a ? `<div class="meta">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}${a.item_id ? chip('item', a.item_id) : ''}<span>${fmtTok(a.size_bytes)}B · ${agoWords(a.created_at)}</span></div>` : ''}`;
   const kind = docKind(relPath, '');
   openDoc({ title: relPath.split('/').pop(), path: relPath, kind, meta, loading: kind !== 'image', sumState: 'pending' });
+  if (known) docDiscussion(DOC, 'artifact', ctxArtifact(relPath).id);
   const doc = DOC;
   loadSummary('artifact', relPath).then(s => { if (DOC === doc) { doc.sum = s.row || null; doc.sumState = s.state; renderDoc(); } });
   if (kind === 'image') { doc.sumState = 'none'; return; }
@@ -4000,6 +4181,7 @@ async function openJobLog(jobId) {
     <dt>Command</dt><dd class="mono" style="font-size:12.5px">${esc(j.command || '–')}${j.command_truncated ? '…' : ''}</dd>
     <dt>Log</dt><dd class="mono" style="font-size:12.5px">${esc(j.log_path || '–')}</dd></dl>`;
   openDoc({ title: `Job #${jobId} · ${j.name}`, kind: 'log', meta: meta(), loading: true, sum: getSummary('job', j.id), tail: true });
+  docDiscussion(DOC, 'job', jobId);
   const doc = DOC;
   try {
     const r = await api(`/api/job-log?id=${encodeURIComponent(jobId)}&lines=250`);
@@ -5327,6 +5509,11 @@ const ACT = {
   chat(d) { openChat(d.id || null); },
   'chat-quick'(d) { const ta = $('composeBody'); if (!ta) return; ta.value = (ta.value ? ta.value.replace(/\s*$/, ' ') : '') + d.text; saveDraft(ta.dataset.draft, ta.value); ta.focus(); },
   'chat-send'() { sendChat(); },
+  'chat-about'(d) { chatAbout(d.kind, d.id, '', ctxOwner(d.kind, d.id)); },
+  'ctx-remove'(d) { CHAT_CTX.splice(Number(d.i), 1); renderTray(); },
+  discussion(d) { openDiscussion(d.kind, d.id); },
+  'disc-jump'(d) { openChatAt(d.peer, d.mid); },
+  'item-page'(d) { openItem(d.id); },
   'chat-attach'() { if (!isUnlocked()) { openSettings('Unlock this device to attach.', true); return; } $('chatFile').click(); },
   'att-remove'(d) { removeAttachment(d.key); },
   'att-view'(d) { openImage(d.id); },
