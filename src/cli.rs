@@ -1153,6 +1153,20 @@ pub enum ArtifactCmd {
 pub enum GhCmd {
     /// Check GitHub CLI auth & connectivity (non-blocking)
     Status,
+    /// List cached read-only GitHub intake (does not call GitHub)
+    Intake {
+        #[arg(long)]
+        role: Option<String>,
+        #[arg(long)]
+        unread: bool,
+        #[arg(long, default_value_t=50)]
+        limit: usize,
+    },
+    /// Read a cached intake entry as attributed external data
+    IntakeShow { id:i64 },
+    /// Read the frozen source of an explicit owner-comment decision proposal
+    IntakeProposal { id:i64 },
+
     /// Replicate configured local milestones & feature items to GitHub
     Sync {
         #[arg(long)]

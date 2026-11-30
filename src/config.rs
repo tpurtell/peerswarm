@@ -510,6 +510,15 @@ pub struct GithubConfig {
     /// GitHub logins to ignore in `watch_repos` alerts (e.g. your own operator/bot logins).
     #[serde(default)]
     pub watch_ignore_authors: Vec<String>,
+    /// Read-only contribution-inbox worker, independent of outbound GitHub mirroring.
+    #[serde(default)]
+    pub intake_enabled: bool,
+    /// Account IDs for owner attribution in the inbox (no command authority).
+    #[serde(default)]
+    pub intake_owner_ids: Vec<i64>,
+    /// Optional display-only login classification when no owner IDs are configured.
+    #[serde(default)]
+    pub intake_owner_logins: Vec<String>,
 }
 
 fn default_gh_watch_interval_secs() -> u64 {

@@ -69,6 +69,11 @@ pr_on_merge = true
 watch_repos = []
 watch_interval_secs = 1800
 watch_ignore_authors = []
+# Read-only contribution intake (enable when the intake UI is installed).
+intake_enabled = false
+# Prefer immutable GitHub account IDs; these classify display provenance only.
+intake_owner_ids = []
+intake_owner_logins = []
 
 [worktrees]
 # Optional shell command run inside each newly created worktree (e.g. local submodule init)
