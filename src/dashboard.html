@@ -4304,8 +4304,13 @@ function smDetail(key, n, rawHtml, rawLabel) { // levels 2 and 3, for the body o
 // processed (so no later pattern can match inside an attribute) and put back at the end. `hold` lets a caller keep them
 // out for longer (the markdown renderer does, until emphasis is done).
 // A reference becomes a chip only when its type is written: "review #38", "merge #10", "item #33", "ask #15", "job #238",
-// "mail #422", and what follows in a list ("jobs #94/#95"). A bare "#12" is an item only in text that belongs to an
-// item (ctx.item). ctx.compact draws the state as an icon only, for one-line previews.
+// "mail #422", and what follows in a list ("jobs #94/#95"); or in the form the swarm can write anywhere without GitHub
+// taking it for an issue: "PS:item/36", "PS:merge/37". A bare "#12" is an item only in text that belongs to an item
+// (ctx.item). ctx.compact draws the state as an icon only, for one-line previews.
+// A number is a link to GitHub only when the text says GitHub: "GH #12", "GitHub #12", "GitHub issue #12", "GitHub PR #12"
+// (to /pull/), "gh:#12", or "owner/repo#12" (to that repository, never ours). "issue #12", "PR #12" and a bare "#2942"
+// do not say where they point, and the same number is an item, a review, a merge and an old GitHub issue at once, so
+// they stay text: nothing is guessed from the number.
 let MD_EXTERNAL = false;   // while text from outside the swarm is being drawn: nothing in it becomes a chip or a file link
 function fmtDecor(raw, hold, ctx = {}) {
   const held = hold ? null : [];
@@ -4313,7 +4318,8 @@ function fmtDecor(raw, hold, ctx = {}) {
   if (MD_EXTERNAL) { const t = esc(raw).replace(/`([^`\n]+)`/g, (m, c) => h(`<code>${c}</code>`)); return held ? t.replace(/\u0002(\d+)\u0002/g, (m, k) => held[Number(k)] ?? '') : t; }
   const inl = { inline: true, word: !ctx.compact }, inlB = { inline: true, word: false };   // a branch name is long enough: its state is the icon
   const code = (c) => codeRef(c, inl, inlB) || `<code>${c}</code>`;
-  const gh = (n, text) => SNAP?.github_repo ? h(`<a href="https://github.com/${esc(SNAP.github_repo)}/issues/${n}" target="_blank" rel="noopener noreferrer">${text}</a>`) : text;
+  const ghA = (href, text) => h(`<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>`);
+  const gh = (n, text, pr) => SNAP?.github_repo ? ghA(`https://github.com/${esc(SNAP.github_repo)}/${pr ? 'pull' : 'issues'}/${n}`, text) : h(text);   // held either way, so no later rule can claim the number
   let t = esc(raw)
     .replace(/`([^`\n]+)`/g, (m, c) => h(code(c)))
     .replace(/\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]/g, (m, k) => h(findingChip(k)))
@@ -4321,13 +4327,15 @@ function fmtDecor(raw, hold, ctx = {}) {
     .replace(/(^|[\s(])(data\/20\d\d\/[\w.@+\/-]+\.[a-z0-9]{1,6})(?![\w\/])/g, (m, pre, rel) => pre + h(chip('artifact', rel, inl)))
     .replace(/(^|[\s(])((?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}:\d+(?:[-,]\d+)*)/g, (m, pre, f) => pre + h(`<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="${f}" title="Copy path">${f}</span>`))
     .replace(/(^|[\s(\[]|&#39;|&quot;)(work\/([a-z0-9_-]+)\/[\w.\/-]*[\w-])(?:@([0-9a-f]{7,40})\b)?/g, (m, pre, br, peer, sha) => peerOf(peer) ? pre + h(chip('branch', br + (sha ? '@' + sha : ''), inlB)) : m)
-    .replace(/\b(?:GH|GitHub|PR|issue|pull request)(?:\s*:\s*|\s+)#(\d{1,6})\b/gi, (m, n) => gh(n, m))
-    .replace(/\bgh:#(\d{1,6})\b/g, (m, n) => gh(n, m))
+    .replace(/(^|[\s(\[])([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})#(\d{1,7})\b/g, (m, pre, repo, n) => /^\.+$/.test(repo.split('/')[1]) ? m : pre + ghA(`https://github.com/${repo}/issues/${n}`, `${repo}#${n}`))
+    .replace(/\b(?:GH|GitHub)(?:\s+(issue|PR|pull request|pull))?(?:\s*:\s*|\s+)#(\d{1,7})\b/gi, (m, kind, n) => gh(n, m, !!kind && /^p/i.test(kind)))
+    .replace(/\bgh:#(\d{1,7})\b/gi, (m, n) => gh(n, m, false))
+    .replace(/\b(?:PR|issue|pull request)s?(?:\s*:\s*|\s+)#\d{1,7}\b/gi, (m) => h(m))        // does not say where: text. Held, so the item rule below cannot claim the number either.
+    .replace(/(^|[\s(\[])PS:(item|review|merge|ask|job|mail)\/([1-9]\d{0,5})(?![\w\/#-]|\.\d)/g, (m, pre, ty, n) => pre + h(chip(ty, n, inl)))
     .replace(/\b(item|review|merge|ask|job|mail)s?\s+#(\d{1,6})((?:(?:\s*(?:[\/,+]|&amp;)\s*|\s+and\s+)#\d{1,6})*)(?![\w-])/gi, (m, ty, n, rest) => {
       ty = ty.toLowerCase();
       return h(chip(ty, n, inl)) + rest.replace(/#(\d{1,6})/g, (mm, k) => h(chip(ty, k, inl)));
-    })
-    .replace(/(^|[\s(])#(\d{4,6})\b/g, (m, pre, n) => pre + gh(n, '#' + n));
+    });
   if (ctx.item) t = t.replace(/(^|[\s(,\/])#(\d{1,3})\b/g, (m, pre, n) => (SNAP?.items || []).some(x => String(x.id) === n) ? pre + h(chip('item', n, inl)) : m);
   return held ? t.replace(/\u0002(\d+)\u0002/g, (m, k) => held[Number(k)] ?? '') : t;
 }
