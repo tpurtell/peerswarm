@@ -17384,7 +17384,7 @@ fn test_intake_mappings_prevent_duplicate_gh_import_and_sync() {
     std::fs::write(&cfg_path, cfg).unwrap();
     let ws = Workspace::discover(Some(&root)).unwrap();
     let mut conn = open_workspace_db(&ws).unwrap();
-    for (repo, num) in [("DEMO/PROJECT", 12), ("demo/project", 13), ("other/repo", 14)] {
+    for (repo, num) in [("DEMO/PROJECT", 12), ("demo/project", 13), ("other/repo", 14), ("other/repo", 16)] {
         conn.execute(
             "INSERT INTO gh_intake(repo,feed,remote_id,number,kind,author_role,title,body,url,state,
              created_at,updated_at,observed_at,revision)
@@ -17415,7 +17415,14 @@ fn test_intake_mappings_prevent_duplicate_gh_import_and_sync() {
     }).work_item.id;
     request("demo/project", 13, ThreadWorkItemAction::Link { item_id: linked });
     request("other/repo", 14, ThreadWorkItemAction::Link { item_id: foreign });
+    // A foreign-repo creation has no primary-repo mapping and therefore
+    // independently exercises the created_local automatic mirror exclusion.
+    let local_foreign = request("other/repo", 16, ThreadWorkItemAction::Create {
+        title: "Foreign local-only".into(), body: "Private foreign-thread task".into(),
+        kind: Some("feature".into()), priority: None, owner_peer: None,
+    }).work_item.id;
     conn.execute("UPDATE items SET title='Updated local-only', status='in_progress' WHERE id=?1", [local]).unwrap();
+    conn.execute("UPDATE items SET title='Updated foreign local-only', status='in_progress' WHERE id=?1", [local_foreign]).unwrap();
 
     let fake_bin = root.join("fake-bin");
     std::fs::create_dir(&fake_bin).unwrap();
@@ -17447,12 +17454,14 @@ esac
     let calls = std::fs::read_to_string(&log).unwrap();
     assert_eq!(calls.lines().filter(|s| s.starts_with("issue create ")).count(), 2);
     assert!(!calls.contains("Updated local-only") && !calls.contains("Primary-linked"));
+    assert!(!calls.contains("Updated foreign local-only"));
     assert_eq!(pm::get_item(&conn, local).unwrap().gh_issue_number, None);
+    assert_eq!(pm::get_item(&conn, local_foreign).unwrap().gh_issue_number, None);
     assert_eq!(pm::get_item(&conn, linked).unwrap().gh_issue_number, None);
     assert_eq!(pm::get_item(&conn, control).unwrap().gh_issue_number, Some(900));
     assert_eq!(pm::get_item(&conn, foreign).unwrap().gh_issue_number, Some(901));
     cli("import");
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM items WHERE gh_issue_number IN (12,13)", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM items WHERE gh_issue_number=15", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
-    assert_eq!(conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
 }
