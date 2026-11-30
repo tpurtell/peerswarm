@@ -2601,3 +2601,183 @@ fn test_review375_nit3_confirmed_clean_released_ticket_delete_cascades_cleanly()
     assert_eq!(table_count(&conn, "resource_tickets"), 0);
     assert_eq!(table_count(&conn, "server_fences"), 0);
 }
+
+/// Review #378 `[IMPORTANT 2]`: Dead-owner `resource.fence_held` deduplication MUST be driven by
+/// `server_fences.fence_held_alerted_at` (O(1) PK lookup) rather than scanning the `events` table.
+#[test]
+fn test_review378_i2_fence_held_alert_dedup_uses_server_fences_column() {
+    let (_tmp, ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+    migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
+
+    let seq = grant_ticket_for_test(&ws, &mut conn, &["gpu0"]);
+    begin_arming_server_ticket(&mut conn, seq, Some("golden-run")).unwrap();
+    mark_armed_server_ticket(&mut conn, seq).unwrap();
+    assert!(
+        get_server_fence(&conn, seq)
+            .unwrap()
+            .unwrap()
+            .fence_held_alerted_at
+            .is_none()
+    );
+
+    conn.execute(
+        "UPDATE resource_tickets
+            SET pid = 999999994, pid_start_ticks = 1, release_by_epoch = NULL
+          WHERE seq = ?1",
+        params![seq],
+    )
+    .unwrap();
+
+    // First reap emits one event AND stamps `server_fences.fence_held_alerted_at`.
+    assert_eq!(reap_dead_tickets(&mut conn).unwrap(), 0);
+    let fence_after = get_server_fence(&conn, seq).unwrap().unwrap();
+    assert!(
+        fence_after.fence_held_alerted_at.is_some(),
+        "reap_dead_tickets must stamp server_fences.fence_held_alerted_at"
+    );
+    let count_first: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'resource.fence_held'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count_first, 1);
+
+    // Manually delete ALL rows from `events`: a subsequent reap MUST STILL NOT re-emit
+    // `resource.fence_held`, proving deduplication uses `server_fences.fence_held_alerted_at`!
+    conn.execute("DELETE FROM events", []).unwrap();
+    assert_eq!(reap_dead_tickets(&mut conn).unwrap(), 0);
+    let count_after_clear: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'resource.fence_held'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        count_after_clear, 0,
+        "dedup must rely on server_fences.fence_held_alerted_at, not scanning events"
+    );
+
+    // Cleanup & release.
+    begin_cleanup_server_ticket(&mut conn, seq).unwrap();
+    confirm_clean_and_release_server_ticket(&mut conn, seq).unwrap();
+}
+
+/// Review #378 `[IMPORTANT 3]`: Direct `migrate_lock_enforcement_mode` on a pool name MUST be
+/// refused (pool enforcement mode is always derived solely from its member locks' strictest mode).
+#[test]
+fn test_review378_i3_direct_pool_migration_refused() {
+    let (_tmp, ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let ver_before = current_catalog_version(&conn).unwrap();
+
+    for pool in ["gpu_pool", "seed_pool", "gpu_pool.lock"] {
+        let err = migrate_lock_enforcement_mode(&mut conn, pool, LockEnforcementMode::EnforcedServer)
+            .expect_err("direct pool migration must be refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("is derived automatically from its member locks"),
+            "unexpected error for {pool}: {msg}"
+        );
+    }
+    assert_eq!(catalog_mode(&conn, "gpu_pool"), "unenforced_legacy");
+    assert_eq!(catalog_mode(&conn, "seed_pool"), "unenforced_legacy");
+    assert_eq!(current_catalog_version(&conn).unwrap(), ver_before);
+}
+
+/// Review #378 `[IMPORTANT 5]`: Passing a resource pool name directly to `--locks` MUST be
+/// refused by `canonicalize_resources` / `acquire_ticket_with_meta` with guidance to use
+/// `peerswarm resource pick --pool <name>` instead of silently creating a pool-named ticket.
+#[test]
+fn test_review378_i5_pool_name_refused_as_direct_lock() {
+    let (_tmp, ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    let canon_err = ws
+        .canonicalize_resources(&["gpu_pool".to_string()])
+        .expect_err("pool name must be refused by canonicalize_resources");
+    let canon_msg = format!("{canon_err:#}");
+    assert!(
+        canon_msg.contains("is a resource pool, not a lock")
+            && canon_msg.contains("peerswarm resource pick --pool gpu_pool"),
+        "unexpected canonicalize error: {canon_msg}"
+    );
+
+    let acq_err = acquire_ticket_with_meta(
+        &ws,
+        &mut conn,
+        &["seed_pool".to_string()],
+        false,
+        false,
+        0,
+        Some(30),
+        false,
+        5,
+        "agy",
+        "cmd",
+        &TicketMeta::default(),
+    )
+    .expect_err("pool name must be refused by acquire_ticket_with_meta");
+    let acq_msg = format!("{acq_err:#}");
+    assert!(
+        acq_msg.contains("is a resource pool, not a lock")
+            && acq_msg.contains("peerswarm resource pick --pool seed_pool"),
+        "unexpected acquire error: {acq_msg}"
+    );
+    assert_eq!(table_count(&conn, "resource_tickets"), 0);
+}
+
+/// Review #378 `[NIT 2]`: `unfence_and_release_ticket_raw_checked` on a never-armed
+/// `pending_check` enforced server ticket MUST transition the fence to `pre_arm_cancelled`,
+/// stamp `cancel_reason = 'job_finalized'`, clear `fenced_job_id`, and release allocations.
+#[test]
+fn test_review378_nit2_unfence_never_armed_pending_check_sets_cancel_reason() {
+    let (_tmp, ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+    migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
+
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+         VALUES ('never-armed-job', 'peerswarm-never-armed.service', 'local', 'agy', '.', '[\"gpu0\"]', 'golden-run', 'data/n.log', 'data/n.exit', 'running', '2026-12-01T00:00:00Z')",
+        [],
+    )
+    .unwrap();
+    let job_id = conn.last_insert_rowid();
+    let seq = grant_ticket_for_test(&ws, &mut conn, &["gpu0"]);
+    conn.execute(
+        "UPDATE resource_tickets SET fenced_job_id = ?1 WHERE seq = ?2",
+        params![job_id, seq],
+    )
+    .unwrap();
+
+    {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        let outcome = unfence_and_release_ticket_raw_checked(&tx, seq, job_id).unwrap();
+        assert_eq!(outcome, UnfenceOutcome::Released);
+        tx.commit().unwrap();
+    }
+
+    let (state, _, _, ever_armed, cancel_reason, mode, _) = ticket_row_info(&conn, seq);
+    assert_eq!(state, "released");
+    assert_eq!(ever_armed, 0);
+    assert_eq!(mode, "enforced_server");
+    assert_eq!(cancel_reason.as_deref(), Some("job_finalized"));
+    let fenced_after: Option<i64> = conn
+        .query_row(
+            "SELECT fenced_job_id FROM resource_tickets WHERE seq = ?1",
+            params![seq],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fenced_after, None);
+    assert_eq!(
+        get_server_fence(&conn, seq).unwrap().unwrap().fence_state,
+        "pre_arm_cancelled"
+    );
+    assert_eq!(table_count(&conn, "resource_allocations"), 0);
+}

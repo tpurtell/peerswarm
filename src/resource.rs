@@ -736,30 +736,67 @@ fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
                 }
                 // Armed, cleaning, host-contacted, or missing fence row: hold allocations, clear
                 // `release_by_epoch` so backfill never assumes a bogus deadline, and emit a
-                // deduplicated `resource.fence_held` alert event once per ticket (Review #375 I1).
-                tx.execute(
+                // deduplicated `resource.fence_held` alert ONCE via O(1) PK update on
+                // `server_fences.fence_held_alerted_at` (Review #378 I2: zero full-table scan of
+                // `events` while holding the SQLite write lock!).
+                let cleared_deadline = tx.execute(
                     "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1 AND release_by_epoch IS NOT NULL",
                     params![seq],
                 )?;
-                let details = serde_json::json!({
-                    "ticket_seq": seq,
-                    "source": "reap_dead_owner",
-                    "pid": pid,
-                });
-                let details_str = details.to_string();
-                let already_logged: bool = tx
-                    .query_row(
-                        "SELECT 1 FROM events
-                          WHERE kind = 'resource.fence_held'
-                            AND details_json = ?1
-                          LIMIT 1",
-                        params![details_str],
-                        |_| Ok(true),
-                    )
-                    .optional()?
-                    .unwrap_or(false);
-                if !already_logged {
-                    let fence_state_desc = get_server_fence(tx, seq)?
+                let fence_opt = get_server_fence(tx, seq)?;
+                if let Some(ref f) = fence_opt {
+                    if (f.fence_state == "confirmed_clean" && f.cleanup_confirmed_at.is_some())
+                        || (f.fence_state == "pre_arm_cancelled"
+                            && ever_armed == 0
+                            && !f.host_contacted)
+                    {
+                        tx.execute(
+                            "DELETE FROM resource_allocations WHERE ticket_seq = ?1",
+                            params![seq],
+                        )?;
+                        tx.execute(
+                            "UPDATE resource_tickets
+                                SET state = 'released',
+                                    released_at = ?1,
+                                    release_by_epoch = NULL,
+                                    fenced_job_id = NULL
+                              WHERE seq = ?2",
+                            params![now, seq],
+                        )?;
+                        reaped += 1;
+                        continue;
+                    }
+                }
+                let should_alert = match fence_opt {
+                    Some(ref f) => {
+                        if f.fence_held_alerted_at.is_none()
+                            && !matches!(
+                                f.fence_state.as_str(),
+                                "confirmed_clean" | "pre_arm_cancelled"
+                            )
+                        {
+                            tx.execute(
+                                "UPDATE server_fences
+                                    SET fence_held_alerted_at = ?1,
+                                        updated_at = ?1
+                                  WHERE ticket_seq = ?2
+                                    AND fence_held_alerted_at IS NULL",
+                                params![now, seq],
+                            )? == 1
+                        } else {
+                            false
+                        }
+                    }
+                    // Missing fence row fallback: alert only when clearing release_by_epoch (O(1) PK).
+                    None => cleared_deadline == 1,
+                };
+                if should_alert {
+                    let details = serde_json::json!({
+                        "ticket_seq": seq,
+                        "source": "reap_dead_owner",
+                        "pid": pid,
+                    });
+                    let fence_state_desc = fence_opt
                         .map(|f| f.fence_state)
                         .unwrap_or_else(|| "<missing>".to_string());
                     let summary = format!(
@@ -2412,6 +2449,7 @@ pub fn unfence_and_release_ticket_raw_checked(
         return Ok(UnfenceOutcome::Released);
     }
 
+    let mut pre_arm_cancel_reason: Option<&'static str> = None;
     if is_ticket_enforced_server_in_db(conn, seq)? {
         if state == "queued" {
             conn.execute(
@@ -2419,7 +2457,8 @@ pub fn unfence_and_release_ticket_raw_checked(
                     SET fenced_job_id = NULL,
                         state = 'released',
                         released_at = COALESCE(released_at, ?1),
-                        release_by_epoch = NULL
+                        release_by_epoch = NULL,
+                        cancel_reason = COALESCE(cancel_reason, 'job_finalized')
                   WHERE seq = ?2 AND state = 'queued'",
                 params![now_iso(), seq],
             )?;
@@ -2431,7 +2470,7 @@ pub fn unfence_and_release_ticket_raw_checked(
             Some(ref f)
                 if f.fence_state == "pending_check" && ever_armed == 0 && !f.host_contacted =>
             {
-                conn.execute(
+                let updated = conn.execute(
                     "UPDATE server_fences
                         SET fence_state = 'pre_arm_cancelled',
                             updated_at = ?1
@@ -2440,6 +2479,13 @@ pub fn unfence_and_release_ticket_raw_checked(
                         AND host_contacted = 0",
                     params![now_iso(), seq],
                 )?;
+                if updated != 1 {
+                    bail!(
+                        "cannot pre_arm_cancel enforced server ticket #{seq} during job #{job_id} \
+                         finalization: concurrent state transition prevented pre-arm cancel"
+                    );
+                }
+                pre_arm_cancel_reason = Some("job_finalized");
             }
             Some(ref f)
                 if f.fence_state == "confirmed_clean" && f.cleanup_confirmed_at.is_some() => {}
@@ -2471,9 +2517,10 @@ pub fn unfence_and_release_ticket_raw_checked(
             SET fenced_job_id = NULL,
                 state = 'released',
                 released_at = COALESCE(released_at, ?1),
-                release_by_epoch = NULL
-          WHERE seq = ?2 AND state != 'released'",
-        params![now_iso(), seq],
+                release_by_epoch = NULL,
+                cancel_reason = COALESCE(cancel_reason, ?2)
+          WHERE seq = ?3 AND state != 'released'",
+        params![now_iso(), pre_arm_cancel_reason, seq],
     )?;
     Ok(UnfenceOutcome::Released)
 }

@@ -1725,10 +1725,16 @@ impl Workspace {
             }
             if !self.config.resources.definitions.contains_key(&clean)
                 && !self.config.resources.order.contains(&clean)
-                && !self.config.resources.pools.contains_key(&clean)
                 && !(self.config.resources.definitions.is_empty()
                     && crate::server_fence_schema::is_builtin_lock(&clean))
             {
+                if self.config.resources.pools.contains_key(&clean) {
+                    bail!(
+                        "'{}' is a resource pool, not a lock; use `peerswarm resource pick --pool {}` to select a member lock",
+                        clean,
+                        clean
+                    );
+                }
                 bail!(
                     "unknown resource '{}' (define it under [resources.definitions] in {}; unknown lock names are refused under v25)",
                     clean,

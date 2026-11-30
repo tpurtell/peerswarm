@@ -163,6 +163,7 @@ pub struct ServerFenceRecord {
     pub runner_id: Option<String>,
     pub cleanup_started_at: Option<String>,
     pub cleanup_confirmed_at: Option<String>,
+    pub fence_held_alerted_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -463,6 +464,7 @@ CREATE TABLE IF NOT EXISTS server_fences (
     runner_id TEXT,
     cleanup_started_at TEXT,
     cleanup_confirmed_at TEXT,
+    fence_held_alerted_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -1084,6 +1086,7 @@ pub fn apply_v25_schema(conn: &Connection) -> Result<()> {
     )?;
 
     conn.execute_batch(V25_TABLES_SQL)?;
+    ensure_column(conn, "server_fences", "fence_held_alerted_at", "TEXT")?;
     let now = now_iso();
     conn.execute(
         "INSERT OR IGNORE INTO resource_lock_catalog_meta (id, catalog_version, updated_at)
@@ -1252,13 +1255,21 @@ fn seed_default_lock_catalog_if_missing(conn: &Connection) -> Result<()> {
     }
 }
 
-/// Synchronize any not-yet-cataloged workspace lock names, `.lock` aliases, host aliases, and
-/// pool names from `ws.config` into `resource_lock_catalog` inside a single `BEGIN IMMEDIATE`
-/// transaction.
-///
-/// Never overwrites an already-migrated lock's `enforcement_mode` and performs ZERO DDL/writes
-/// once all workspace entries are present.
-pub fn sync_resource_lock_catalog(conn: &mut Connection, ws: &Workspace) -> Result<()> {
+struct CatalogSyncPlan {
+    missing_rows: Vec<(String, String, LockEnforcementMode)>,
+    missing_edges: Vec<(String, String)>,
+    pool_upgrades: Vec<(String, LockEnforcementMode)>,
+}
+
+impl CatalogSyncPlan {
+    fn is_noop(&self) -> bool {
+        self.missing_rows.is_empty()
+            && self.missing_edges.is_empty()
+            && self.pool_upgrades.is_empty()
+    }
+}
+
+fn compute_catalog_sync_plan(conn: &Connection, ws: &Workspace) -> Result<CatalogSyncPlan> {
     let mut existing_modes: BTreeMap<String, LockEnforcementMode> = BTreeMap::new();
     {
         let mut stmt =
@@ -1402,22 +1413,42 @@ pub fn sync_resource_lock_catalog(conn: &mut Connection, ws: &Workspace) -> Resu
         .filter(|e| !existing_edges.contains(e))
         .collect();
 
-    if missing_rows.is_empty() && missing_edges.is_empty() && pool_upgrades.is_empty() {
+    Ok(CatalogSyncPlan {
+        missing_rows,
+        missing_edges,
+        pool_upgrades,
+    })
+}
+
+/// Synchronize any not-yet-cataloged workspace lock names, `.lock` aliases, host aliases, and
+/// pool names from `ws.config` into `resource_lock_catalog` inside a single `BEGIN IMMEDIATE`
+/// transaction.
+///
+/// Review #378 `[IMPORTANT 4]`: Fast-path checks read-only first to avoid acquiring a write lock
+/// when already in sync, then opens `BEGIN IMMEDIATE` and recomputes ALL `SELECT`s and diffs
+/// strictly inside `tx` before any write to eliminate TOCTOU races against concurrent migrations.
+pub fn sync_resource_lock_catalog(conn: &mut Connection, ws: &Workspace) -> Result<()> {
+    if compute_catalog_sync_plan(conn, ws)?.is_noop() {
         return Ok(());
     }
 
     let now = now_iso();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for (pool, member) in missing_edges {
+    let plan = compute_catalog_sync_plan(&tx, ws)?;
+    if plan.is_noop() {
+        tx.commit()?;
+        return Ok(());
+    }
+    for (pool, member) in plan.missing_edges {
         tx.execute(
             "INSERT OR IGNORE INTO resource_lock_catalog_pools (pool_name, member_canonical)
              VALUES (?1, ?2)",
             params![pool, member],
         )?;
     }
-    if !missing_rows.is_empty() || !pool_upgrades.is_empty() {
+    if !plan.missing_rows.is_empty() || !plan.pool_upgrades.is_empty() {
         tx.execute_batch(V25_DROP_LOCK_CATALOG_IMMUTABILITY_TRIGGERS_SQL)?;
-        for (name, canon, mode) in missing_rows {
+        for (name, canon, mode) in plan.missing_rows {
             tx.execute(
                 "INSERT OR IGNORE INTO resource_lock_catalog
                     (resource, canonical_resource, enforcement_mode, updated_at)
@@ -1425,7 +1456,7 @@ pub fn sync_resource_lock_catalog(conn: &mut Connection, ws: &Workspace) -> Resu
                 params![name, canon, mode.as_str(), now],
             )?;
         }
-        for (pool, upgraded_mode) in pool_upgrades {
+        for (pool, upgraded_mode) in plan.pool_upgrades {
             tx.execute(
                 "UPDATE resource_lock_catalog
                     SET enforcement_mode = ?1,
@@ -1476,6 +1507,23 @@ pub fn migrate_lock_enforcement_mode(
 
     let now = now_iso();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Review #378 `[IMPORTANT 3]`: pool enforcement modes are ALWAYS derived solely from their
+    // member locks' strictest mode — refuse direct migration on pool names!
+    let is_pool: bool = tx
+        .query_row(
+            "SELECT 1 FROM resource_lock_catalog_pools WHERE pool_name = ?1 LIMIT 1",
+            params![clean],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if is_pool {
+        bail!(
+            "refusing to migrate resource pool '{}' directly: pool enforcement_mode is derived \
+             automatically from its member locks' strictest mode (migrate a member lock instead)",
+            clean
+        );
+    }
     let cur_mode_str: Option<String> = tx
         .query_row(
             "SELECT enforcement_mode FROM resource_lock_catalog WHERE resource = ?1 AND canonical_resource = ?1",
@@ -1641,7 +1689,8 @@ pub fn get_server_fence(conn: &Connection, seq: i64) -> Result<Option<ServerFenc
     let row = conn
         .query_row(
             "SELECT ticket_seq, fence_state, host_contacted, runner_id,
-                    cleanup_started_at, cleanup_confirmed_at, created_at, updated_at
+                    cleanup_started_at, cleanup_confirmed_at, fence_held_alerted_at,
+                    created_at, updated_at
                FROM server_fences
               WHERE ticket_seq = ?1",
             params![seq],
@@ -1653,8 +1702,9 @@ pub fn get_server_fence(conn: &Connection, seq: i64) -> Result<Option<ServerFenc
                     runner_id: r.get(3)?,
                     cleanup_started_at: r.get(4)?,
                     cleanup_confirmed_at: r.get(5)?,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
+                    fence_held_alerted_at: r.get(6)?,
+                    created_at: r.get(7)?,
+                    updated_at: r.get(8)?,
                 })
             },
         )
