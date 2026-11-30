@@ -24586,6 +24586,7 @@ esac
         assert!(Instant::now() < q_dl2);
         thread::sleep(Duration::from_millis(50));
     }
+    let c2_tseq = query_resource_entry(&ws, &mut conn, "seed-a").queued[0].seq;
     // Flip mock worker to incompatible protocol v2 BEFORE releasing lock!
     std::fs::write(
         mock_dir.join("worker_compat_json"),
@@ -24621,14 +24622,32 @@ esac
         assert!(Instant::now() < rel_c2_dl, "I4: lease not released after C2 failure");
         thread::sleep(Duration::from_millis(50));
     }
+    // Review #283 NIT 9: check the job's exact queued ticket is `released`, job wasn't fenced,
+    // AND no `queued` or `held` ticket remains!
+    let job_after_c2 = jobs::get_job(&conn, rec_c2.id).unwrap();
+    assert!(
+        job_after_c2.ticket_seq.is_none(),
+        "I4: C2 failure happens before fencing, so job.ticket_seq must remain None"
+    );
+    let c2_ticket_state: String = conn
+        .query_row(
+            "SELECT state FROM resource_tickets WHERE seq = ?1",
+            [c2_tseq],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        c2_ticket_state, "released",
+        "I4/NIT 9: C2 job ticket #{c2_tseq} must be 'released', got {c2_ticket_state:?}"
+    );
     let active_tix: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM resource_tickets WHERE state IN ('queued','granted','active')",
+            "SELECT COUNT(*) FROM resource_tickets WHERE state IN ('queued','held')",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(active_tix, 0, "I4: ticket and allocation must be completely released");
+    assert_eq!(active_tix, 0, "I4/NIT 9: no queued or held ticket may remain");
 
     // B2 (I4 with `--sync`): real-exec mock SSH syncing into a remote repo, then flipping worker
     //     incompatible while queued behind a lock -> C2 catches it; verify ZERO layout/claim/unit
@@ -24766,5 +24785,437 @@ exec {real_bin} "$@"
     assert!(
         leftover_unit_entries.is_empty(),
         "I4 --sync: C2 failure must leave ZERO remote unit/claim/log/exit files, found: {leftover_unit_entries:?}"
+    );
+}
+
+#[test]
+fn test_worker_compat_review283_nits_2_3_7_hard_bounds_c1_stop_and_redaction() {
+    use peerswarm::{jobs, resource};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let bin = bin_path();
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+
+    // =========================================================================
+    // 1. NIT 2 (REQUIRED): Locked job where worker binary swaps after C2 to a
+    //    rogue script spawning `sleep 60` holding stdout & stderr open!
+    //    Must terminate promptly (<< 60s), kill the child, refuse payload (exit 78),
+    //    and release the lease & ticket (`released`, zero `queued`/`held`).
+    // =========================================================================
+    let nit2_tmp = tempfile::tempdir().unwrap();
+    let (nit2_mock_bin, _) = setup_real_exec_mock_ssh(nit2_tmp.path());
+    let nit2_path = format!("{}:/usr/bin:/bin", nit2_mock_bin.display());
+    let nit2_child_pid_file = nit2_tmp.path().join("rogue_child.pid");
+    let nit2_payload_marker = nit2_tmp.path().join("payload_ran");
+    let nit2_ps = nit2_mock_bin.join("peerswarm");
+    let _ = std::fs::remove_file(&nit2_ps);
+    // Pass plain `worker-compat` (C1 & C2), then misbehave on `--verify-line` (unit check U)!
+    std::fs::write(
+        &nit2_ps,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+  if [ "$arg" = "--verify-line" ]; then
+    sleep 60 &
+    echo $! > {child_pid}
+    echo "rogue worker keeping stderr open" >&2
+    exit 1
+  fi
+done
+exec {real_bin} "$@"
+"#,
+            child_pid = tmux::shell_quote(&nit2_child_pid_file.display().to_string()),
+            real_bin = tmux::shell_quote(&bin.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&nit2_ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let nit2_t0 = Instant::now();
+    let nit2_out = Command::new(&bin)
+        .env("PATH", &nit2_path)
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "nit2-locked-child-stdio",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "touch",
+            nit2_payload_marker.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        nit2_out.status.success(),
+        "NIT 2 enqueue failed: {}",
+        String::from_utf8_lossy(&nit2_out.stderr)
+    );
+    let rec_nit2: peerswarm::models::JobRecord = serde_json::from_slice(&nit2_out.stdout).unwrap();
+    let nit2_dl = Instant::now() + Duration::from_secs(12);
+    loop {
+        let cur = jobs::get_job(&conn, rec_nit2.id).unwrap();
+        if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(cur.status, "failed", "NIT 2: locked unit check must fail job");
+            assert_eq!(cur.exit_code, Some(peerswarm::worker_compat::EXIT_WORKER_COMPAT_MISMATCH as i64));
+            break;
+        }
+        assert!(Instant::now() < nit2_dl, "NIT 2: locked job stalled waiting for child holding stderr open!");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let nit2_elapsed = nit2_t0.elapsed();
+    assert!(
+        nit2_elapsed < Duration::from_secs(12),
+        "NIT 2: locked job took {nit2_elapsed:?} (should not wait on 60s child)"
+    );
+    assert!(
+        !nit2_payload_marker.exists(),
+        "NIT 2: payload MUST NOT run after rogue unit check"
+    );
+    // Lease & ticket must be released promptly!
+    let nit2_rel_dl = Instant::now() + Duration::from_secs(5);
+    while query_resource_entry(&ws, &mut conn, "seed-a").held_slots != 0 {
+        assert!(Instant::now() < nit2_rel_dl, "NIT 2: lease not released promptly");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let nit2_job_final = jobs::get_job(&conn, rec_nit2.id).unwrap();
+    let nit2_tseq = nit2_job_final.ticket_seq.unwrap();
+    let nit2_tstate: String = conn
+        .query_row("SELECT state FROM resource_tickets WHERE seq = ?1", [nit2_tseq], |r| r.get(0))
+        .unwrap();
+    assert_eq!(nit2_tstate, "released");
+    let active_after_nit2: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource_tickets WHERE state IN ('queued','held')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(active_after_nit2, 0);
+    // Rogue background `sleep 60` child must be DEAD (no leak)!
+    let rogue_pid: i32 = std::fs::read_to_string(&nit2_child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        unsafe { libc::kill(rogue_pid, 0) },
+        -1,
+        "NIT 2: rogue background child pid {rogue_pid} leaked after unit check!"
+    );
+
+    // =========================================================================
+    // 2. NIT 3 (REQUIRED):
+    //    (a) Stopping `peerswarm job run` via SIGTERM during C1 must terminate
+    //        promptly, kill & reap the SSH process (NO orphan SSH!), and create
+    //        ZERO new job rows and ZERO resource tickets.
+    //    (b) Missing `timeout` on worker fails closed cleanly with exit 78.
+    // =========================================================================
+    let jobs_before_c1: i64 = conn
+        .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    let tix_before_c1: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+
+    let nit3_tmp = tempfile::tempdir().unwrap();
+    let nit3_bin = nit3_tmp.path().join("bin");
+    std::fs::create_dir_all(&nit3_bin).unwrap();
+    let ssh_pid_file = nit3_tmp.path().join("c1_ssh.pid");
+    let ssh_script = nit3_bin.join("ssh");
+    std::fs::write(
+        &ssh_script,
+        format!(
+            "#!/usr/bin/env bash\n\
+             echo $$ > {}\n\
+             exec sleep 60\n",
+            tmux::shell_quote(&ssh_pid_file.display().to_string())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let c1_child = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit3_bin.display()))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "nit3-c1-stop",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "echo",
+            "NEVER",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait for mock SSH to start during C1
+    let wait_ssh_dl = Instant::now() + Duration::from_secs(5);
+    while !ssh_pid_file.exists()
+        || std::fs::read_to_string(&ssh_pid_file)
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+    {
+        assert!(Instant::now() < wait_ssh_dl, "NIT 3a: mock SSH never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let c1_ssh_pid: i32 = std::fs::read_to_string(&ssh_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(c1_ssh_pid, 0) }, 0, "NIT 3a: mock SSH should be alive");
+
+    // Send SIGTERM to `peerswarm job run` while blocked inside C1!
+    let stop_t0 = Instant::now();
+    unsafe {
+        libc::kill(c1_child.id() as i32, libc::SIGTERM);
+    }
+    let c1_out = c1_child.wait_with_output().unwrap();
+    let stop_elapsed = stop_t0.elapsed();
+    assert!(!c1_out.status.success(), "NIT 3a: interrupted job run must fail");
+    assert!(
+        stop_elapsed < Duration::from_secs(3),
+        "NIT 3a: stopping job run during C1 took too long ({stop_elapsed:?})"
+    );
+    let c1_stderr = String::from_utf8_lossy(&c1_out.stderr);
+    assert!(
+        c1_stderr.contains("interrupted by signal"),
+        "NIT 3a: expected clean C1 signal interrupt message, got: {c1_stderr}"
+    );
+    // Mock SSH PID must be DEAD (no orphan SSH process left behind!)
+    let dead_dl = Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::kill(c1_ssh_pid, 0) } == 0 {
+        assert!(
+            Instant::now() < dead_dl,
+            "NIT 3a: orphan mock SSH pid {c1_ssh_pid} still running after stopping job run during C1!"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let jobs_after_c1: i64 = conn
+        .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+        .unwrap();
+    let tix_after_c1: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(jobs_after_c1, jobs_before_c1, "NIT 3a: stopped C1 must create zero job rows");
+    assert_eq!(tix_after_c1, tix_before_c1, "NIT 3a: stopped C1 must create zero tickets");
+
+    // NIT 3b: Real remote probe executes `timeout -k 2 8` — verify missing `timeout` fails closed with exit 78!
+    let nit3b_bin = nit3_tmp.path().join("bin_no_timeout");
+    std::fs::create_dir_all(&nit3b_bin).unwrap();
+    // Mock SSH runs the remote probe script in a restricted PATH that omits `timeout`!
+    let ssh_no_timeout = nit3b_bin.join("ssh");
+    std::fs::write(
+        &ssh_no_timeout,
+        "#!/usr/bin/env bash\n\
+         remote_cmd=\"${!#}\"\n\
+         env -i PATH=/nonexistent /bin/bash -c \"$remote_cmd\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh_no_timeout, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let no_to_out = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit3b_bin.display()))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "nit3b-no-timeout",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "NEVER",
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_to_out.status.success());
+    let no_to_err = String::from_utf8_lossy(&no_to_out.stderr);
+    assert!(
+        no_to_err.contains("timeout"),
+        "NIT 3b: missing remote timeout must report clear error, got: {no_to_err}"
+    );
+
+    // =========================================================================
+    // 3. NIT 7: Valid JSON with long secret-like token in numeric field ->
+    //    redacted & length-bounded in BOTH C1 CLI stderr AND C2 job log/event!
+    // =========================================================================
+    let nit7_secret_buf = format!(
+        "{}{}{}",
+        "sk-or",
+        "-v1-",
+        "99887766554433221100aabbccddeeff99887766554433221100aabbccddeeff"
+    );
+    let nit7_secret: &str = &nit7_secret_buf;
+    let nit7_tmp = tempfile::tempdir().unwrap();
+    let nit7_bin = nit7_tmp.path().join("bin");
+    std::fs::create_dir_all(&nit7_bin).unwrap();
+    let nit7_flip = nit7_tmp.path().join("flip_secret_json");
+    let nit7_ssh = nit7_bin.join("ssh");
+    std::fs::write(
+        &nit7_ssh,
+        format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ -f {flip} ]; then
+  printf '{{"remote_protocol_version":"Bearer {secret} %0300d","features":[],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"x"}}\n' 0
+  exit 0
+fi
+printf '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_startup_verify_v1"],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"ok"}}\n'
+"#,
+            flip = tmux::shell_quote(&nit7_flip.display().to_string()),
+            secret = nit7_secret,
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&nit7_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // C1 CLI stderr redaction check
+    std::fs::write(&nit7_flip, "1").unwrap();
+    let c1_sec_out = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit7_bin.display()))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "nit7-c1-secret",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--",
+            "echo",
+            "NEVER",
+        ])
+        .output()
+        .unwrap();
+    assert!(!c1_sec_out.status.success());
+    let c1_sec_err = String::from_utf8_lossy(&c1_sec_out.stderr);
+    assert!(
+        !c1_sec_err.contains(nit7_secret),
+        "NIT 7: secret leaked in C1 CLI stderr: {c1_sec_err}"
+    );
+    assert!(
+        c1_sec_err.len() < 800,
+        "NIT 7: C1 CLI stderr not length-bounded ({} bytes)",
+        c1_sec_err.len()
+    );
+
+    let nit7_sc = nit7_bin.join("systemctl");
+    std::fs::write(
+        &nit7_sc,
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"--user\" ] && [ \"${2:-}\" = \"is-system-running\" ]; then echo offline; exit 1; fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&nit7_sc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // C2 job log & event redaction check (C1 passes, then flip before lock release!)
+    let _ = std::fs::remove_file(&nit7_flip);
+    let h_nit7 = resource::acquire_ticket(
+        &ws,
+        &mut conn,
+        &["seed-a".to_string()],
+        true,
+        false,
+        10,
+        None,
+        false,
+        10,
+        "test-holder-nit7",
+        "hold",
+    )
+    .unwrap()
+    .expect("expected immediate ticket grant")
+    .ticket_seq;
+    let c2_sec_out = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit7_bin.display()))
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "nit7-c2-secret",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--",
+            "echo",
+            "NEVER",
+        ])
+        .output()
+        .unwrap();
+    assert!(c2_sec_out.status.success());
+    let rec_nit7: peerswarm::models::JobRecord = serde_json::from_slice(&c2_sec_out.stdout).unwrap();
+    let q_dl_n7 = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "seed-a").queued.is_empty() {
+        assert!(Instant::now() < q_dl_n7);
+        thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::write(&nit7_flip, "1").unwrap();
+    resource::release_ticket(&mut conn, h_nit7).unwrap();
+    let c2_dl_n7 = Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur = jobs::get_job(&conn, rec_nit7.id).unwrap();
+        if matches!(cur.status.as_str(), "failed" | "succeeded" | "stopped") {
+            assert_eq!(cur.status, "failed");
+            break;
+        }
+        assert!(Instant::now() < c2_dl_n7);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let nit7_log = std::fs::read_to_string(ws.work_dir.join(&rec_nit7.log_path)).unwrap_or_default();
+    assert!(
+        !nit7_log.contains(nit7_secret),
+        "NIT 7: secret leaked in C2 job log: {nit7_log}"
+    );
+    assert!(
+        nit7_log.contains("invalid JSON reply"),
+        "NIT 7: expected sanitized JSON parse error in C2 job log, got: {nit7_log}"
+    );
+    let nit7_ev: String = conn
+        .query_row(
+            "SELECT summary || ' ' || COALESCE(details_json, '') FROM events WHERE kind = 'job.worker_compat_refused' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !nit7_ev.contains(nit7_secret),
+        "NIT 7: secret leaked in C2 refusal event: {nit7_ev}"
     );
 }

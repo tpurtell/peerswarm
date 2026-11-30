@@ -30,10 +30,79 @@ const JOB_SELECT_COLS: &str = "id, name, unit_name, host, peer_id, item_id, work
 
 const EXIT_REMOTE_CLAIM_FENCED: i32 = 85;
 static REMOTE_RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+static C1_COMPAT_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static COLLECTOR_ROTATE_IDX: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn handle_remote_signal(sig: libc::c_int) {
     REMOTE_RECEIVED_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+extern "C" fn handle_c1_compat_signal(sig: libc::c_int) {
+    C1_COMPAT_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+struct C1SigState {
+    depth: usize,
+    old_term: libc::sigaction,
+    old_int: libc::sigaction,
+    old_hup: libc::sigaction,
+}
+
+// SAFETY: `C1SigState` is only accessed while holding `C1_SIG_LOCK`.
+unsafe impl Send for C1SigState {}
+
+static C1_SIG_LOCK: std::sync::OnceLock<std::sync::Mutex<C1SigState>> = std::sync::OnceLock::new();
+
+/// Scoped RAII signal handler for C1 pre-dispatch `worker-compat` SSH checks (Review #283 NIT 3).
+/// Ensures stopping `peerswarm job run` (`SIGTERM`/`SIGINT`/`SIGHUP`) during C1 interrupts the
+/// SSH probe, kills & reaps its entire process group, and restores prior signal handlers on drop.
+struct ScopedC1SignalGuard;
+
+impl ScopedC1SignalGuard {
+    fn install() -> Self {
+        let lock = C1_SIG_LOCK.get_or_init(|| {
+            std::sync::Mutex::new(C1SigState {
+                depth: 0,
+                old_term: unsafe { std::mem::zeroed() },
+                old_int: unsafe { std::mem::zeroed() },
+                old_hup: unsafe { std::mem::zeroed() },
+            })
+        });
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.depth == 0 {
+            C1_COMPAT_SIGNAL.store(0, Ordering::SeqCst);
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = handle_c1_compat_signal as *const () as usize;
+                libc::sigemptyset(&mut sa.sa_mask);
+                sa.sa_flags = 0;
+                libc::sigaction(libc::SIGTERM, &sa, &mut st.old_term);
+                libc::sigaction(libc::SIGINT, &sa, &mut st.old_int);
+                libc::sigaction(libc::SIGHUP, &sa, &mut st.old_hup);
+            }
+        }
+        st.depth += 1;
+        Self
+    }
+}
+
+impl Drop for ScopedC1SignalGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = C1_SIG_LOCK.get() {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.depth > 0 {
+                st.depth -= 1;
+                if st.depth == 0 {
+                    unsafe {
+                        libc::sigaction(libc::SIGTERM, &st.old_term, std::ptr::null_mut());
+                        libc::sigaction(libc::SIGINT, &st.old_int, std::ptr::null_mut());
+                        libc::sigaction(libc::SIGHUP, &st.old_hup, std::ptr::null_mut());
+                    }
+                    C1_COMPAT_SIGNAL.store(0, Ordering::SeqCst);
+                }
+            }
+        }
+    }
 }
 
 fn install_remote_signal_handlers() {
@@ -624,11 +693,26 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         let policy = crate::worker_compat::remote_worker_compat_policy(ws, &host);
         match policy {
             WorkerCompatPolicy::Required => {
-                crate::worker_compat::probe_remote_worker_compat(
+                // Review #283 NIT 3: catch SIGTERM/SIGINT/SIGHUP during C1 so stopping `job run`
+                // immediately kills & reaps the SSH process group without leaving an orphan SSH.
+                let _c1_sig_guard = ScopedC1SignalGuard::install();
+                match crate::worker_compat::probe_remote_worker_compat_with_interrupt(
                     ws,
                     &host,
                     Duration::from_secs(crate::worker_compat::WORKER_COMPAT_PROBE_TIMEOUT_SECS),
-                )?;
+                    Some(&C1_COMPAT_SIGNAL),
+                ) {
+                    Ok(_) => {}
+                    Err(crate::worker_compat::WorkerCompatProbeError::Interrupted(sig)) => {
+                        bail!(
+                            "[peerswarm-worker-compat] compatibility check for host '{host}' interrupted by signal {sig}; \
+                             SSH probe cleaned up before creating any job row, lease, or sync"
+                        );
+                    }
+                    Err(crate::worker_compat::WorkerCompatProbeError::Failed(err)) => {
+                        return Err(err);
+                    }
+                }
             }
             WorkerCompatPolicy::Legacy => {
                 eprintln!(
@@ -2334,7 +2418,9 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
                         "failed",
                         1,
                     );
-                    return Err(err);
+                    // Review #283 NIT 7: return the already-redacted, length-bounded message so
+                    // raw unredacted parser details never reach the job log.
+                    return Err(anyhow::anyhow!("{safe_msg}"));
                 }
             }
         }
@@ -2997,6 +3083,26 @@ fn read_pipe_bounded(
 /// - When `abort_on_overflow` is true and either stream reaches `max_bytes` (passed as `MAX + 1`),
 ///   immediately kills `-pgid`, reaps `child`, and returns `BoundedSshOutcome::OutputExceeded`.
 #[allow(clippy::too_many_arguments)]
+/// Non-reaping child exit probe on Linux (`waitid(..., WNOWAIT)`) so strict process-group cleanup
+/// can signal `-pgid` BEFORE reaping the leader PID, eliminating any PID-reuse window (Review #283 NIT 4).
+#[cfg(target_os = "linux")]
+fn child_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let si_pid = unsafe { info.si_pid() };
+    Ok(si_pid == pid as libc::pid_t)
+}
+
 fn wait_child_with_output_bounded_inner(
     mut child: Child,
     pgid: i32,
@@ -3080,11 +3186,19 @@ fn wait_child_with_output_bounded_inner(
             let _ = err_rx.recv_timeout(Duration::from_millis(50));
             return BoundedSshOutcome::OutputExceeded { stream };
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if strict_cleanup_pgid {
-                    // Normal exit: bound pipe drain tightly (<= 200ms) so a leftover SSH child
-                    // holding stdout/stderr open can NEVER stall up to the full probe deadline.
+        if strict_cleanup_pgid {
+            #[cfg(target_os = "linux")]
+            let exited_state = child_exited_without_reaping(child.id());
+            #[cfg(not(target_os = "linux"))]
+            let exited_state: std::io::Result<bool> = match child.try_wait() {
+                Ok(Some(_)) => Ok(true),
+                Ok(None) => Ok(false),
+                Err(e) => Err(e),
+            };
+            match exited_state {
+                Ok(true) => {
+                    // Normal exit detected BEFORE reaping the leader PID (on Linux via WNOWAIT),
+                    // so `pgid` cannot be recycled by the OS while we drain pipes & clean up `-pgid`!
                     let short_wait = deadline
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_millis(200));
@@ -3109,8 +3223,12 @@ fn wait_child_with_output_bounded_inner(
                         }
                     }
                     // Unconditionally clean up any remaining child in `ssh`'s own process group
-                    // (e.g. background ProxyCommand or helper that closed stdio and kept running).
+                    // BEFORE reaping the leader zombie PID (zero PID-reuse window).
                     signal_process_group(pgid, libc::SIGKILL);
+                    let status = match child.wait() {
+                        Ok(s) => s,
+                        Err(_) => return BoundedSshOutcome::TimedOut,
+                    };
                     if let Some(stream) = check_overflow() {
                         return BoundedSshOutcome::OutputExceeded { stream };
                     }
@@ -3120,29 +3238,42 @@ fn wait_child_with_output_bounded_inner(
                         stderr: err_val.unwrap_or_default(),
                     });
                 }
-                // Legacy non-strict callers (e.g. remote_direct launch under mock tests):
-                let drain_deadline = Instant::now()
-                    + deadline
-                        .saturating_duration_since(Instant::now())
-                        .max(Duration::from_millis(500));
-                let stdout = out_rx
-                    .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-                    .unwrap_or_default();
-                let stderr = err_rx
-                    .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-                    .unwrap_or_default();
-                return BoundedSshOutcome::Output(std::process::Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
+                Ok(false) => {}
+                Err(_) => {
+                    signal_process_group(pgid, libc::SIGKILL);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return BoundedSshOutcome::TimedOut;
+                }
             }
-            Ok(None) => {}
-            Err(_) => {
-                signal_process_group(pgid, libc::SIGKILL);
-                let _ = child.kill();
-                let _ = child.wait();
-                return BoundedSshOutcome::TimedOut;
+        } else {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // Non-strict callers (e.g. `maxq-build` pressure checks, remote_direct launch):
+                    // keep full drain budget so delayed output readers never miss pressure readings (NIT 4).
+                    let drain_deadline = Instant::now()
+                        + deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(500));
+                    let stdout = out_rx
+                        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_default();
+                    let stderr = err_rx
+                        .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or_default();
+                    return BoundedSshOutcome::Output(std::process::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    });
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    signal_process_group(pgid, libc::SIGKILL);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return BoundedSshOutcome::TimedOut;
+                }
             }
         }
         if Instant::now() >= deadline {
@@ -3228,9 +3359,19 @@ fn run_ssh_bounded_capped_impl(
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+    let parent_pid = std::process::id() as libc::pid_t;
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             libc::setpgid(0, 0);
+            // Review #283 NIT 3: even if the coordinator process is hard-killed (`SIGKILL`)
+            // mid-probe, deliver SIGTERM to the SSH child immediately on Linux.
+            #[cfg(target_os = "linux")]
+            if abort_on_overflow {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if libc::getppid() != parent_pid {
+                    libc::_exit(143);
+                }
+            }
             Ok(())
         });
     }
@@ -3252,7 +3393,7 @@ fn run_ssh_bounded_capped_impl(
         Duration::from_millis(25),
         Some(cap),
         interrupt_flag,
-        true,
+        abort_on_overflow,
         abort_on_overflow,
     )
 }

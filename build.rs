@@ -1,37 +1,35 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Resolve the `.git` directory for the current crate (handling normal checkouts, linked worktrees,
-/// and submodules where `.git` is a file containing `gitdir: <path>`).
-fn resolve_git_dir(start: &Path) -> Option<PathBuf> {
-    let mut cur = start;
-    loop {
-        let dot_git = cur.join(".git");
-        if dot_git.is_dir() {
-            return Some(dot_git);
-        }
-        if dot_git.is_file() {
-            if let Ok(contents) = std::fs::read_to_string(&dot_git) {
-                if let Some(rest) = contents
-                    .lines()
-                    .find_map(|l| l.trim().strip_prefix("gitdir:"))
-                {
-                    let rel = PathBuf::from(rest.trim());
-                    return Some(if rel.is_absolute() {
-                        rel
-                    } else {
-                        cur.join(rel)
-                    });
-                }
-            }
-            return None;
-        }
-        cur = cur.parent()?;
+/// Resolve the `.git` directory strictly for THIS crate's own `manifest_dir` (handling normal
+/// checkouts, linked worktrees, and submodules where `manifest_dir/.git` is a `gitdir:` file).
+/// Never climbs into enclosing parent repositories (NIT 5): an unpacked `git archive` inside another
+/// repository has no local `.git` and cleanly reports `"unknown"`.
+fn resolve_local_git_dir(manifest_dir: &Path) -> Option<PathBuf> {
+    let dot_git = manifest_dir.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
     }
+    if dot_git.is_file() {
+        if let Ok(contents) = std::fs::read_to_string(&dot_git) {
+            if let Some(rest) = contents
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("gitdir:"))
+            {
+                let rel = PathBuf::from(rest.trim());
+                return Some(if rel.is_absolute() {
+                    rel
+                } else {
+                    manifest_dir.join(rel)
+                });
+            }
+        }
+    }
+    None
 }
 
 fn emit_git_rerun_hints(manifest_dir: &Path) {
-    let Some(git_dir) = resolve_git_dir(manifest_dir) else {
+    let Some(git_dir) = resolve_local_git_dir(manifest_dir) else {
         return;
     };
     let head = git_dir.join("HEAD");
@@ -44,6 +42,11 @@ fn emit_git_rerun_hints(manifest_dir: &Path) {
             let direct_ref = git_dir.join(ref_rel);
             if direct_ref.exists() {
                 println!("cargo:rerun-if-changed={}", direct_ref.display());
+            } else if let Some(parent) = direct_ref.parent() {
+                // Watch parent ref dir so creating a new loose ref for a previously packed ref rebuilds (NIT 5).
+                if parent.exists() {
+                    println!("cargo:rerun-if-changed={}", parent.display());
+                }
             }
             // Linked worktrees store shared refs & packed-refs in `commondir`.
             let commondir_file = git_dir.join("commondir");
@@ -57,6 +60,10 @@ fn emit_git_rerun_hints(manifest_dir: &Path) {
                 let common_ref = common.join(ref_rel);
                 if common_ref.exists() {
                     println!("cargo:rerun-if-changed={}", common_ref.display());
+                } else if let Some(parent) = common_ref.parent() {
+                    if parent.exists() {
+                        println!("cargo:rerun-if-changed={}", parent.display());
+                    }
                 }
                 let common_packed = common.join("packed-refs");
                 if common_packed.exists() {
@@ -87,11 +94,9 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("."));
     emit_git_rerun_hints(&manifest_dir);
 
-    // Only query git when the crate itself is inside a git repo (never climb out of an archive
-    // unpacked under another repo — check for a local `.git` in `manifest_dir` or its repo root
-    // via `--git-dir` only when `resolve_git_dir(&manifest_dir)` matches the crate or parent repo).
-    // If no `.git` exists (e.g. `git archive` unpacked under `/var/tmp`), report `"unknown"`.
-    let sha = if let Some(git_dir) = resolve_git_dir(&manifest_dir) {
+    // Only query git when the crate's own `manifest_dir` has a `.git` dir/file.
+    // Unpacked source archives (even inside another git repo) cleanly report `"unknown"`.
+    let sha = if let Some(git_dir) = resolve_local_git_dir(&manifest_dir) {
         Command::new("git")
             .arg("--git-dir")
             .arg(&git_dir)

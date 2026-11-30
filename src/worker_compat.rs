@@ -26,7 +26,7 @@
 use crate::config::{WorkerCompatPolicy, Workspace};
 use crate::jobs::{run_ssh_bounded_strict_capped, BoundedSshOutcome};
 use crate::tmux::shell_quote;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::AtomicI32;
 use std::time::{Duration, Instant};
@@ -42,6 +42,10 @@ pub const REQUIRED_WORKER_FEATURES: &[&str] = &["remote_unit_v1", "worker_startu
 
 /// Bounded timeout for the coordinator's SSH `worker-compat` pre-check (C1 & C2).
 pub const WORKER_COMPAT_PROBE_TIMEOUT_SECS: u64 = 10;
+
+/// Remote worker-side hard timeout (`timeout -k 2 8`) inside C1/C2 SSH probes so a hanging
+/// worker binary can never linger on the worker host even if local SSH exits/drops (Review #283 NIT 3).
+pub const WORKER_COMPAT_REMOTE_TIMEOUT_SECS: u64 = 8;
 
 /// Bounded timeout for the worker-side startup compatibility self-check inside the remote unit (U).
 pub const WORKER_COMPAT_STARTUP_TIMEOUT_SECS: u64 = 10;
@@ -256,7 +260,53 @@ pub fn validate_worker_compat_info(
 }
 
 /// Strictly parse and validate raw stdout JSON from a remote `worker-compat` invocation.
+/// Redacts secrets and clamps error length (including `serde_json` parser details) into a single
+/// safe error message with no raw unredacted inner cause chain (Review #283 NIT 7).
 pub fn parse_and_validate_worker_compat_reply(
+    host: &str,
+    stdout: &str,
+    expected_protocol: u32,
+    required_features: &[&str],
+) -> Result<WorkerCompatInfo> {
+    parse_and_validate_worker_compat_reply_impl(
+        None,
+        host,
+        stdout,
+        expected_protocol,
+        required_features,
+    )
+}
+
+/// Workspace-aware variant that also redacts workspace-configured secrets before returning any
+/// parser or validation error (Review #283 NIT 7).
+pub fn parse_and_validate_worker_compat_reply_for_workspace(
+    ws: &Workspace,
+    host: &str,
+    stdout: &str,
+    expected_protocol: u32,
+    required_features: &[&str],
+) -> Result<WorkerCompatInfo> {
+    parse_and_validate_worker_compat_reply_impl(
+        Some(ws),
+        host,
+        stdout,
+        expected_protocol,
+        required_features,
+    )
+}
+
+fn sanitize_reply_text(ws: Option<&Workspace>, raw: &str, max_chars: usize) -> String {
+    match ws {
+        Some(w) => sanitize_stderr_for_error(w, raw, max_chars),
+        None => {
+            let redacted = crate::sessions::redact_secrets(raw.trim(), None);
+            sanitize_for_error(&redacted, max_chars)
+        }
+    }
+}
+
+fn parse_and_validate_worker_compat_reply_impl(
+    ws: Option<&Workspace>,
     host: &str,
     stdout: &str,
     expected_protocol: u32,
@@ -278,19 +328,24 @@ pub fn parse_and_validate_worker_compat_reply(
              Verify the `peerswarm` worker binary on '{host}'."
         );
     }
-    let info: WorkerCompatInfo = serde_json::from_str(trimmed).with_context(|| {
-        let snippet = sanitize_for_error(trimmed, 160);
-        let extra_hint = if trimmed.contains('{') && trimmed.contains('}') {
-            " Extra SSH login banner or shell rc output on stdout blocks compatibility checks safely; \
-              silence non-interactive shell stdout (e.g. ~/.bashrc / ~/.profile / MOTD) on the remote host."
-        } else {
-            " Check for SSH login banners on stdout or an outdated/corrupt `peerswarm` binary on the remote host."
-        };
-        format!(
-            "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
-             invalid JSON reply from `peerswarm worker-compat` (expected protocol v{expected_protocol}, got {snippet:?}).{extra_hint}"
-        )
-    })?;
+    let info: WorkerCompatInfo = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(parse_err) => {
+            let snippet = sanitize_reply_text(ws, trimmed, 160);
+            let parse_detail = sanitize_reply_text(ws, &parse_err.to_string(), 160);
+            let extra_hint = if trimmed.contains('{') && trimmed.contains('}') {
+                " Extra SSH login banner or shell rc output on stdout blocks compatibility checks safely; \
+                  silence non-interactive shell stdout (e.g. ~/.bashrc / ~/.profile / MOTD) on the remote host."
+            } else {
+                " Check for SSH login banners on stdout or an outdated/corrupt `peerswarm` binary on the remote host."
+            };
+            bail!(
+                "[peerswarm-worker-compat] compatibility check failed for host '{host}': \
+                 invalid JSON reply from `peerswarm worker-compat` (expected protocol v{expected_protocol}, \
+                 parse={parse_detail:?}, got={snippet:?}).{extra_hint}"
+            );
+        }
+    };
     validate_worker_compat_info(host, &info, expected_protocol, required_features)?;
     Ok(info)
 }
@@ -421,23 +476,52 @@ pub fn build_remote_peerswarm_resolve_snippet(ws: &Workspace, host: &str) -> Str
 }
 
 /// Build the remote SSH script for the coordinator's non-cached `worker-compat` pre-check (C1 & C2).
+/// Wraps the remote worker invocation in `timeout -k 2 8` (failing closed with exit 78 if `timeout`
+/// is missing) so a hung remote `peerswarm` cannot linger on the worker even if SSH drops (NIT 3).
 pub fn build_remote_compat_probe_script(ws: &Workspace, host: &str) -> String {
     let resolve = build_remote_peerswarm_resolve_snippet(ws, host);
-    format!("# PEERSWARM_WORKER_COMPAT_PROBE\n{resolve}; exec \"$_ps_bin\" worker-compat")
+    let host_q = shell_quote(host);
+    format!(
+        "# PEERSWARM_WORKER_COMPAT_PROBE\n\
+         if ! command -v timeout >/dev/null 2>&1; then \
+           printf '[peerswarm-worker-compat] ERROR: required timeout utility missing on %s\\n' {host_q} >&2; \
+           exit {mismatch_rc}; \
+         fi; \
+         {resolve}; \
+         exec timeout -k 2 {remote_timeout} \"$_ps_bin\" worker-compat",
+        host_q = host_q,
+        mismatch_rc = EXIT_WORKER_COMPAT_MISMATCH,
+        resolve = resolve,
+        remote_timeout = WORKER_COMPAT_REMOTE_TIMEOUT_SECS,
+    )
 }
 
 /// Build the worker-side startup compatibility self-check executed inside the launched remote unit
-/// immediately BEFORE running the user's job payload (Review #267 I2 & I3).
+/// immediately BEFORE running the user's job payload (Review #267 I2/I3 & Review #283 NIT 2).
 ///
-/// Fails closed unless ALL of the following hold within `WORKER_COMPAT_STARTUP_TIMEOUT_SECS`:
+/// Fails closed unless ALL of the following hold within a hard wall-clock ceiling (`timeout_secs`):
 /// 1. `timeout` is available and `_ps_bin` resolves to an executable file (else exit 127/78).
-/// 2. `"$_ps_bin" worker-compat --verify-protocol <P> --require-feature <F>... --verify-line`
-///    exits `0` (not timed out / crashed / non-zero).
-/// 3. Captured stdout (bounded to `VERIFY_LINE_MAX_BYTES + 1` bytes with NUL bytes neutralized)
+/// 2. The checked binary runs in an isolated process group (`set -m`) with stdout/stderr redirected
+///    to private bounded FIFOs (`head -c 513`), NEVER inheriting the unit's `tee` log pipe (`</dev/null >/dev/null 2>&1`).
+/// 3. Immediately after the worker binary exits (or on timeout/signal trap), its entire process
+///    group is killed (`SIGTERM` -> 50ms -> `SIGKILL`), AND an outer `timeout -k 2 <timeout_secs>`
+///    hard-caps the entire check + readers so even a session-detached child (`setsid sleep 60 >&2 &`)
+///    holding stdout or stderr open cannot delay refusal, exit-file publication, or lease release.
+/// 4. Captured stdout (bounded to `VERIFY_LINE_MAX_BYTES + 1` bytes with NUL bytes neutralized)
 ///    equals the EXACT positive verification token followed by a single newline and nothing else.
-///    An empty executable file, silent exit-0 script, wrong token, extra newline, extra output,
-///    hang, crash, or missing binary ALL fail closed before the payload can run!
 pub fn build_worker_startup_compat_check_snippet(ws: &Workspace, host: &str) -> String {
+    build_worker_startup_compat_check_snippet_with_timeout(
+        ws,
+        host,
+        WORKER_COMPAT_STARTUP_TIMEOUT_SECS,
+    )
+}
+
+pub(crate) fn build_worker_startup_compat_check_snippet_with_timeout(
+    ws: &Workspace,
+    host: &str,
+    timeout_secs: u64,
+) -> String {
     let resolve = build_remote_peerswarm_resolve_snippet(ws, host);
     let mut feat_args = String::new();
     for feat in REQUIRED_WORKER_FEATURES {
@@ -447,8 +531,39 @@ pub fn build_worker_startup_compat_check_snippet(ws: &Workspace, host: &str) -> 
     let expected_line = expected_verify_ok_line(REMOTE_PROTOCOL_VERSION, REQUIRED_WORKER_FEATURES);
     let expected_q = shell_quote(&expected_line);
     let host_q = shell_quote(host);
-    let timeout_secs = WORKER_COMPAT_STARTUP_TIMEOUT_SECS;
     let max_plus_one = WORKER_COMPAT_VERIFY_LINE_MAX_BYTES + 1;
+    let helper_script = "\
+_d=\"$1\"; _bin=\"$2\"; _proto=\"$3\"; _max=\"$4\"; shift 4; \
+_p=\"\"; _ho=\"\"; _he=\"\"; \
+_cleanup() { \
+  if [ -n \"$_p\" ]; then \
+    kill -TERM -- \"-$_p\" 2>/dev/null || true; \
+    sleep 0.05; \
+    kill -KILL -- \"-$_p\" 2>/dev/null || true; \
+  fi; \
+  [ -n \"$_ho\" ] && kill -KILL \"$_ho\" 2>/dev/null || true; \
+  [ -n \"$_he\" ] && kill -KILL \"$_he\" 2>/dev/null || true; \
+}; \
+_on_sig() { _cleanup; trap - EXIT; exit 143; }; \
+trap _on_sig TERM INT HUP; \
+trap _cleanup EXIT; \
+mkfifo \"$_d/out.fifo\" \"$_d/err.fifo\" || exit 1; \
+head -c \"$_max\" < \"$_d/out.fifo\" > \"$_d/out\" & _ho=$!; \
+head -c \"$_max\" < \"$_d/err.fifo\" > \"$_d/err\" & _he=$!; \
+set -m; \
+\"$_bin\" worker-compat --verify-protocol \"$_proto\" \"$@\" --verify-line </dev/null > \"$_d/out.fifo\" 2> \"$_d/err.fifo\" & _p=$!; \
+set +m; \
+wait \"$_p\"; _rc=$?; \
+kill -TERM -- \"-$_p\" 2>/dev/null || true; \
+sleep 0.05; \
+kill -KILL -- \"-$_p\" 2>/dev/null || true; \
+_p=\"\"; \
+wait \"$_ho\" 2>/dev/null || true; \
+wait \"$_he\" 2>/dev/null || true; \
+_ho=\"\"; _he=\"\"; \
+trap - TERM INT HUP EXIT; \
+exit \"$_rc\"";
+    let helper_q = shell_quote(helper_script);
     format!(
         "( \
            if ! command -v timeout >/dev/null 2>&1; then \
@@ -456,22 +571,31 @@ pub fn build_worker_startup_compat_check_snippet(ws: &Workspace, host: &str) -> 
              exit {mismatch_rc}; \
            fi; \
            {resolve}; \
-           _ps_exp=\"$(printf '%s\\n:0:0:0' {expected_q})\"; \
-           _ps_cap=\"$( {{ timeout -k 2 {timeout_secs} \"$_ps_bin\" worker-compat --verify-protocol {proto}{feat_args} --verify-line | timeout -k 2 {timeout_secs} head -c {max_plus_one} | tr '\\0' '?'; _ps_ps=(\"${{PIPESTATUS[@]}}\"); printf ':%s:%s:%s' \"${{_ps_ps[0]:-1}}\" \"${{_ps_ps[1]:-1}}\" \"${{_ps_ps[2]:-1}}\"; }} )\"; \
-           if [ \"$_ps_cap\" != \"$_ps_exp\" ]; then \
-             _ps_stat=\"${{_ps_cap##*$'\n'}}\"; \
-             printf '[peerswarm-worker-compat] ERROR: worker startup compatibility self-check failed on %s (bin=%s status=%s); refusing to run job payload\\n' {host_q} \"$_ps_bin\" \"$_ps_stat\" >&2; \
+           _ps_d=\"$(mktemp -d \"${{TMPDIR:-/tmp}}/ps-compat.XXXXXX\" 2>/dev/null || true)\"; \
+           if [ -z \"$_ps_d\" ] || [ ! -d \"$_ps_d\" ]; then \
+             printf '[peerswarm-worker-compat] ERROR: failed creating temp dir for startup compat check on %s; refusing to run payload\\n' {host_q} >&2; \
+             exit {mismatch_rc}; \
+           fi; \
+           _ps_rc=0; \
+           timeout -k 2 {timeout_secs} bash -c {helper_q} _ \"$_ps_d\" \"$_ps_bin\" {proto} {max_plus_one}{feat_args} </dev/null >/dev/null 2>&1 || _ps_rc=$?; \
+           _ps_exp=\"$(printf '%s\\n:' {expected_q})\"; \
+           _ps_cap=\"$(tr '\\0' '?' < \"$_ps_d/out\" 2>/dev/null || true; printf ':')\"; \
+           _ps_err=\"$(head -c 256 \"$_ps_d/err\" 2>/dev/null | tr '\\0\\r\\n' '   ' || true)\"; \
+           rm -rf \"$_ps_d\" 2>/dev/null || true; \
+           if [ \"$_ps_rc\" -ne 0 ] || [ \"$_ps_cap\" != \"$_ps_exp\" ]; then \
+             printf '[peerswarm-worker-compat] ERROR: worker startup compatibility self-check failed on %s (bin=%s rc=%s err=%s); refusing to run job payload\\n' {host_q} \"$_ps_bin\" \"$_ps_rc\" \"$_ps_err\" >&2; \
              exit {mismatch_rc}; \
            fi \
          )",
         host_q = host_q,
         mismatch_rc = EXIT_WORKER_COMPAT_MISMATCH,
         resolve = resolve,
-        expected_q = expected_q,
         timeout_secs = timeout_secs,
+        helper_q = helper_q,
         proto = REMOTE_PROTOCOL_VERSION,
-        feat_args = feat_args,
         max_plus_one = max_plus_one,
+        feat_args = feat_args,
+        expected_q = expected_q,
     )
 }
 
@@ -553,6 +677,12 @@ pub fn probe_remote_worker_compat_with_interrupt(
             Some(127) => format!(
                 "`peerswarm` worker binary not found on '{host}' (checked configured peerswarm_bin / PATH / ~/.local/bin/peerswarm)."
             ),
+            Some(124) => format!(
+                "Remote `peerswarm worker-compat` timed out on '{host}' after {WORKER_COMPAT_REMOTE_TIMEOUT_SECS}s (terminated by remote timeout)."
+            ),
+            Some(78) if stderr_low.contains("timeout utility missing") => format!(
+                "Required `timeout` utility is missing on '{host}'; refusing remote dispatch."
+            ),
             Some(126) => format!(
                 "`peerswarm` worker binary on '{host}' is not executable, wrong architecture, or permission denied."
             ),
@@ -581,7 +711,8 @@ pub fn probe_remote_worker_compat_with_interrupt(
         )));
     }
 
-    parse_and_validate_worker_compat_reply(
+    parse_and_validate_worker_compat_reply_for_workspace(
+        ws,
         host,
         &stdout_str,
         REMOTE_PROTOCOL_VERSION,
@@ -854,5 +985,185 @@ worker_compat = "legacy"
         );
         assert!(!cmd_leg.contains("--verify-line"));
         assert!(cmd_leg.contains("worker_compat=legacy"));
+
+        // Review #283 NIT 3: remote C1/C2 probe wraps worker-compat in `timeout -k 2 8` and fails closed if missing.
+        let probe_script = build_remote_compat_probe_script(&ws, "maxq");
+        assert!(
+            probe_script.contains("command -v timeout")
+                && probe_script.contains("exec timeout -k 2 8 \"$_ps_bin\" worker-compat"),
+            "remote probe script must hard-bound worker-compat with timeout -k 2 8: {probe_script}"
+        );
+    }
+
+    #[test]
+    fn test_worker_compat_review283_nit7_json_parse_error_redacted_and_bounded() {
+        // Review #283 NIT 7: valid JSON syntax with a long secret-like string in a numeric field
+        // must produce ONE redacted, shortened error message (never leaking the raw token via
+        // an unredacted `serde_json::Error` cause chain).
+        let secret_buf = format!(
+            "{}{}{}",
+            "sk-or",
+            "-v1-",
+            "deadbeefcafebabe0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+        let secret: &str = &secret_buf;
+        let padding = "A".repeat(400);
+        let hostile_json = format!(
+            r#"{{"remote_protocol_version":"Bearer {secret} {padding}","features":[],"arch":"x86_64","pkg_version":"0.1.0","git_sha":"abc"}}"#
+        );
+        let err = parse_and_validate_worker_compat_reply(
+            "maxq",
+            &hostile_json,
+            REMOTE_PROTOCOL_VERSION,
+            REQUIRED_WORKER_FEATURES,
+        )
+        .unwrap_err();
+        let full_chain = format!("{err:#}");
+        assert!(
+            !full_chain.contains(secret),
+            "NIT 7: secret leaked in JSON parse error chain: {full_chain}"
+        );
+        assert!(
+            full_chain.len() < 750,
+            "NIT 7: JSON parse error chain not length-bounded ({} bytes): {full_chain}",
+            full_chain.len()
+        );
+        assert!(
+            err.chain().count() == 1,
+            "NIT 7: expected single pre-sanitized error with no raw inner serde_json cause"
+        );
+    }
+
+    #[test]
+    fn test_worker_compat_review283_nit2_unit_check_hard_bounds_background_child_holding_stdio() {
+        // Review #283 NIT 2: verify the generated unit startup check terminates promptly (NEVER
+        // waiting 60s on `tee`!) when a rogue worker binary spawns a background `sleep 60` holding
+        // stdout & stderr open (both same-PGID child and setsid-detached child), and cleans up
+        // same-PGID children immediately.
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            r#"[project]
+name = "demo"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[[remote_hosts]]
+host = "maxq"
+worker_compat = "required"
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+        let snippet = build_worker_startup_compat_check_snippet_with_timeout(&ws, "maxq", 2);
+
+        // Case A: rogue worker spawns same-PGID `sleep 60` holding stdout+stderr open and exits 1.
+        // Must kill `sleep 60` immediately, exit 78 in << 2s, and never block `tee`!
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let pid_file_a = tmp.path().join("child_a.pid");
+        let fake_a = bin_dir.join("peerswarm");
+        std::fs::write(
+            &fake_a,
+            format!(
+                "#!/usr/bin/env bash\n\
+                 sleep 60 &\n\
+                 echo $! > {}\n\
+                 echo 'bad worker' >&2\n\
+                 exit 1\n",
+                shell_quote(&pid_file_a.display().to_string())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let log_a = tmp.path().join("unit_a.log");
+        let unit_a = format!(
+            "set +e; ( {snippet} && echo PAYLOAD_MUST_NOT_RUN ) 2>&1 | tee -a {}; exit \"${{PIPESTATUS[0]}}\"",
+            shell_quote(&log_a.display().to_string())
+        );
+        let t0 = Instant::now();
+        let out_a = Command::new("bash")
+            .args(["-c", &unit_a])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .output()
+            .unwrap();
+        let elapsed_a = t0.elapsed();
+        assert_eq!(out_a.status.code(), Some(EXIT_WORKER_COMPAT_MISMATCH));
+        assert!(
+            elapsed_a < Duration::from_secs(5),
+            "NIT 2 Case A: unit check + tee stalled for {elapsed_a:?}"
+        );
+        assert!(!String::from_utf8_lossy(&out_a.stdout).contains("PAYLOAD_MUST_NOT_RUN"));
+        let child_pid_a: i32 = std::fs::read_to_string(&pid_file_a)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Verify the background `sleep 60` was actually killed (not leaked!)
+        assert_eq!(
+            unsafe { libc::kill(child_pid_a, 0) },
+            -1,
+            "NIT 2 Case A: background child pid {child_pid_a} leaked!"
+        );
+
+        // Case B: rogue worker spawns a `setsid` session-detached child holding stderr open AND
+        // prints the valid line! Outer `timeout -k 2 2` must still refuse (exit 78) at ~2s and
+        // `tee` must finish immediately without waiting 60s!
+        let pid_file_b = tmp.path().join("child_b.pid");
+        let expected_ok = expected_verify_ok_line(REMOTE_PROTOCOL_VERSION, REQUIRED_WORKER_FEATURES);
+        std::fs::write(
+            &fake_a,
+            format!(
+                "#!/usr/bin/env bash\n\
+                 setsid sleep 60 </dev/null >/dev/null &\n\
+                 echo $! > {}\n\
+                 sleep 0.2\n\
+                 printf '%s\\n' {}\n\
+                 exit 0\n",
+                shell_quote(&pid_file_b.display().to_string()),
+                shell_quote(&expected_ok),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let log_b = tmp.path().join("unit_b.log");
+        let unit_b = format!(
+            "set +e; ( {snippet} && echo PAYLOAD_MUST_NOT_RUN ) 2>&1 | tee -a {}; exit \"${{PIPESTATUS[0]}}\"",
+            shell_quote(&log_b.display().to_string())
+        );
+        let t1 = Instant::now();
+        let out_b = Command::new("bash")
+            .args(["-c", &unit_b])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+            .output()
+            .unwrap();
+        let elapsed_b = t1.elapsed();
+        // Clean up the test's setsid sleep immediately so the test leaves zero background procs!
+        if let Ok(raw) = std::fs::read_to_string(&pid_file_b) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        assert_eq!(out_b.status.code(), Some(EXIT_WORKER_COMPAT_MISMATCH));
+        assert!(
+            elapsed_b < Duration::from_secs(7),
+            "NIT 2 Case B: unit check + tee waited past hard timeout ({elapsed_b:?})"
+        );
+        assert!(!String::from_utf8_lossy(&out_b.stdout).contains("PAYLOAD_MUST_NOT_RUN"));
     }
 }
