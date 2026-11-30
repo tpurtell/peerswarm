@@ -1114,6 +1114,9 @@ pub struct ColabConfig {
     /// Interval in seconds between in-job CU usage cap checks inside the Colab supervisor (default: 30s).
     #[serde(default = "default_colab_monitor_poll_secs")]
     pub monitor_poll_secs: u64,
+    /// Delay in seconds between the two `colab sessions` absence checks when provisioning ends without an endpoint (default: 15s).
+    #[serde(default = "default_colab_absent_recheck_delay_secs")]
+    pub absent_recheck_delay_secs: u64,
 }
 
 impl Default for ColabConfig {
@@ -1132,6 +1135,7 @@ impl Default for ColabConfig {
             orphan_grace_secs: default_colab_orphan_grace_secs(),
             session_prefix: default_colab_session_prefix(),
             monitor_poll_secs: default_colab_monitor_poll_secs(),
+            absent_recheck_delay_secs: default_colab_absent_recheck_delay_secs(),
         }
     }
 }
@@ -1182,6 +1186,10 @@ fn default_colab_session_prefix() -> String {
 
 fn default_colab_monitor_poll_secs() -> u64 {
     30
+}
+
+fn default_colab_absent_recheck_delay_secs() -> u64 {
+    15
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

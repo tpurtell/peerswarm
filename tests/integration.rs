@@ -15255,6 +15255,7 @@ warn_low_balance_cu = 250.0
 orphan_grace_secs = {}
 session_prefix = "ps-j"
 monitor_poll_secs = {}
+absent_recheck_delay_secs = 0
 "#,
         colab_bin.display(),
         max_concurrent,
@@ -20869,6 +20870,7 @@ default_max_run_secs = 60
 provision_timeout_secs = 5
 orphan_grace_secs = 120
 monitor_poll_secs = 1
+absent_recheck_delay_secs = 1
 "#,
     );
     std::fs::write(&cfg_path, cfg_txt).unwrap();
@@ -21285,4 +21287,576 @@ sys.exit(0)
     let ov = colab::build_colab_overview(&ws, &conn).unwrap();
     assert_eq!(ov.unmanaged_sessions_count, 2);
     assert_eq!(ov.unverified_teardown_count, 0);
+}
+
+#[test]
+fn test_colab_review234_r2_i1_i2_i3_i4_and_nits() {
+    use peerswarm::colab;
+
+    let (_tmp, root) = setup_temp_repo();
+    let scratch_home = root.join("scratch-home");
+    std::fs::create_dir_all(&scratch_home).unwrap();
+    let mock_dir = root.join("mock-colab-r234");
+    let mock_bin = mock_dir.join("bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let mock_colab_path = mock_bin.join("colab");
+
+    let cfg_path = root.join("peerswarm.toml");
+    let mut cfg_txt = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg_txt.push_str(&format!(
+        r#"
+[colab]
+enabled = true
+colab_bin = "{}"
+default_gpu = "T4"
+max_concurrent_jobs = 2
+default_cu_cap = 10.0
+default_max_run_secs = 60
+provision_timeout_secs = 5
+orphan_grace_secs = 120
+monitor_poll_secs = 1
+absent_recheck_delay_secs = 1
+"#,
+        mock_colab_path.display()
+    ));
+    std::fs::write(&cfg_path, cfg_txt).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+
+    std::fs::write(
+        mock_bin.join("systemctl"),
+        "#!/usr/bin/env bash\necho offline\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mock_bin.join("systemd-run"),
+        "#!/usr/bin/env bash\necho 'mock systemd-run unavailable' >&2\nexit 1\n",
+    )
+    .unwrap();
+
+    let state_file = mock_dir.join("state.json");
+    let calls_file = mock_dir.join("calls.jsonl");
+    let write_state = |val: serde_json::Value| {
+        std::fs::write(&state_file, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+    };
+
+    let mock_colab = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+STATE_PATH = {state_path}
+LOG_PATH = {log_path}
+
+def load_state():
+    with open(STATE_PATH) as f:
+        return json.load(f)
+
+def save_state(st):
+    with open(STATE_PATH + ".tmp", "w") as f:
+        json.dump(st, f)
+    os.replace(STATE_PATH + ".tmp", STATE_PATH)
+
+args = sys.argv[1:]
+cfg = None
+rest = []
+i = 0
+while i < len(args):
+    if args[i] == "--config" and i + 1 < len(args):
+        cfg = args[i + 1]
+        i += 2
+    else:
+        rest.append(args[i])
+        i += 1
+
+sub = rest[0] if rest else ""
+with open(LOG_PATH, "a") as f:
+    f.write(json.dumps({{"sub": sub, "args": rest, "cfg": cfg}}) + "\n")
+
+st = load_state()
+
+if sub == "usage":
+    uc = int(st.get("usage_calls", 0)) + 1
+    st["usage_calls"] = uc
+    fail_after = st.get("fail_usage_after")
+    if fail_after is not None and uc > int(fail_after):
+        save_state(st)
+        sys.stderr.write("usage endpoint timeout\n")
+        sys.exit(1)
+    bal = float(st.get("balance_cu", 500.0))
+    drop = float(st.get("balance_drop_per_usage", 0.0))
+    if drop > 0.0:
+        st["balance_cu"] = max(0.0, bal - drop)
+    save_state(st)
+    rate = float(st.get("usage_rate_cu_hr", 0.0))
+    n = len(st.get("sessions", []))
+    print(f"Current balance: {{bal:.2f}} compute units")
+    print(f"Usage rate: {{rate:.2f}}/hr")
+    print(f"Active assignments: {{n}}")
+    sys.exit(0)
+
+if sub == "sessions":
+    sc = int(st.get("sessions_calls", 0)) + 1
+    st["sessions_calls"] = sc
+    # Optional late-appearing session injected on a specific `sessions` call number (tests I4!)
+    late = st.get("inject_session_on_call")
+    if late and sc == int(late["call"]):
+        st.setdefault("sessions", []).append(late["session"])
+    save_state(st)
+    sess = st.get("sessions", [])
+    if not sess:
+        print("[colab] No active sessions found on server.")
+        sys.exit(0)
+    for info in sess:
+        ep = info.get("endpoint", "")
+        hw = info.get("hardware", "T4")
+        print(f"[{{info['name']}}] {{ep}} | Hardware: {{hw}} | Shape: STANDARD | Variant: GPU")
+    sys.exit(0)
+
+if sub == "new":
+    mode = st.get("new_mode", "err_503")
+    if mode == "err_503":
+        sys.stderr.write("HTTPError: 503 Service Unavailable\n")
+        sys.exit(1)
+    elif mode == "leak_immediately":
+        st.setdefault("sessions", []).append({{"name": "hex99a", "endpoint": "m-s-leak-i1", "hardware": "G4"}})
+        save_state(st)
+        sys.stderr.write("HTTPError: 503 Service Unavailable\n")
+        sys.exit(1)
+    elif mode == "timeout_late_start":
+        time.sleep(10)
+        sys.exit(1)
+    sys.exit(1)
+
+if sub == "stop":
+    sys.stderr.write("unexpected stop called\n")
+    sys.exit(1)
+
+sys.exit(0)
+"#,
+        state_path = serde_json::to_string(state_file.to_str().unwrap()).unwrap(),
+        log_path = serde_json::to_string(calls_file.to_str().unwrap()).unwrap(),
+    );
+    std::fs::write(mock_bin.join("colab"), mock_colab).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in ["colab", "systemctl", "systemd-run"] {
+            std::fs::set_permissions(mock_bin.join(f), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let mock_path = format!("{}:{sys_path}", mock_bin.display());
+
+    let run_and_wait = |name: &str, prov_timeout: &str| -> i64 {
+        let out = Command::new(&bin)
+            .env("HOME", &scratch_home)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "--json",
+                "job",
+                "run",
+                "--name",
+                name,
+                "--peer",
+                "agy",
+                "--lane",
+                "colab",
+                "--cu-cap",
+                "10",
+                "--provision-timeout",
+                prov_timeout,
+                "--",
+                "true",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "job run {name} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let jid = serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let _ = Command::new(&bin)
+            .env("HOME", &scratch_home)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "job",
+                "wait",
+                &jid.to_string(),
+                "--timeout",
+                "20",
+            ])
+            .output()
+            .unwrap();
+        jid
+    };
+
+    // === I1 (a): Leaked new session + balance drop MUST NOT be recorded as 0.0 CU, and reaping later must NOT zero it ===
+    write_state(serde_json::json!({
+        "balance_cu": 500.0,
+        "balance_drop_per_usage": 2.5,
+        "usage_rate_cu_hr": 11.2,
+        "new_mode": "leak_immediately",
+        "sessions": [
+            { "name": "ext-pre", "endpoint": "m-s-ext-pre", "hardware": "G4" }
+        ]
+    }));
+    let jid_i1a = run_and_wait("r234-i1-leak-drop", "5");
+    let (st_i1a, ver_i1a, cu_i1a): (String, i64, Option<f64>) = conn
+        .query_row(
+            "SELECT state, teardown_verified, cu_spent FROM colab_jobs WHERE job_id = ?1",
+            rusqlite::params![jid_i1a],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(st_i1a, "teardown_unverified");
+    assert_eq!(ver_i1a, 0);
+    assert!(
+        cu_i1a.unwrap_or(0.0) >= 2.49,
+        "I1: unverified teardown with balance drop MUST keep cautious balance delta (got {cu_i1a:?})"
+    );
+    let ov_i1a = colab::build_colab_overview(&ws, &conn).unwrap();
+    assert!(ov_i1a.total_cu_spent_24h >= 2.49);
+    assert!(ov_i1a.unverified_spend_jobs_24h >= 1);
+    assert!(ov_i1a.active_jobs.iter().any(|j| j.job_id == jid_i1a && j.cu_spent_unverified));
+
+    // Supervisor must have alerted BOTH master (alert) AND operator (chat, NOT decision card)!
+    let op_chat_i1a: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_peer = 'operator' AND kind = 'chat' AND subject LIKE ?1",
+            rusqlite::params![format!("Colab teardown NOT verified for job #{jid_i1a} %")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(op_chat_i1a, 1, "I2: unverified teardown must send --kind chat to operator");
+    let ask_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM operator_asks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ask_cnt, 0, "I2: Colab alerts must NOT create operator decision cards");
+
+    // Reconcile once the leaked session is manually removed -> cu_spent MUST NOT be zeroed!
+    write_state(serde_json::json!({
+        "balance_cu": 495.0,
+        "balance_drop_per_usage": 0.0,
+        "usage_rate_cu_hr": 11.2,
+        "new_mode": "err_503",
+        "sessions": [
+            { "name": "ext-pre", "endpoint": "m-s-ext-pre", "hardware": "G4" }
+        ]
+    }));
+    let rep_reconcile = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert!(rep_reconcile.reconciled_absent_jobs.contains(&jid_i1a));
+    let cu_i1a_after: Option<f64> = conn
+        .query_row(
+            "SELECT cu_spent FROM colab_jobs WHERE job_id = ?1",
+            rusqlite::params![jid_i1a],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        cu_i1a_after, cu_i1a,
+        "I1: reconciling later must NOT zero cu_spent without proof"
+    );
+
+    // === I1 (b): Unverified teardown with NO usable final usage reading records NULL (unknown), NEVER 0.0 ===
+    write_state(serde_json::json!({
+        "balance_cu": 495.0,
+        "balance_drop_per_usage": 0.0,
+        "usage_rate_cu_hr": 11.2,
+        "fail_usage_after": 1,
+        "new_mode": "leak_immediately",
+        "sessions": [
+            { "name": "ext-pre", "endpoint": "m-s-ext-pre", "hardware": "G4" }
+        ]
+    }));
+    let jid_i1b = run_and_wait("r234-i1-unknown-cu", "5");
+    let (st_i1b, cu_i1b): (String, Option<f64>) = conn
+        .query_row(
+            "SELECT state, cu_spent FROM colab_jobs WHERE job_id = ?1",
+            rusqlite::params![jid_i1b],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(st_i1b, "teardown_unverified");
+    assert_eq!(cu_i1b, None, "I1: missing balance reading on unverified teardown must be None/unknown, NEVER 0.0");
+    let ov_i1b = colab::build_colab_overview(&ws, &conn).unwrap();
+    assert!(ov_i1b.unknown_spend_jobs_24h >= 1);
+    assert!(ov_i1b.unknown_spend_jobs_30d >= 1);
+    let status_out = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "colab", "status"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_txt = String::from_utf8_lossy(&status_out.stdout);
+    assert!(
+        status_txt.contains("cu=unknown/") && status_txt.contains("unknown"),
+        "I1: colab status must show unknown spend clearly: {status_txt}"
+    );
+    // Clear jid_i1b to free slot for subsequent checks
+    conn.execute(
+        "UPDATE colab_jobs SET state = 'orphaned', teardown_verified = 1 WHERE job_id = ?1",
+        rusqlite::params![jid_i1b],
+    )
+    .unwrap();
+
+    // === I4: Late-starting session appearing BETWEEN check 1 and check 2 fails closed into teardown_unverified ===
+    // Call 1 = pre-provision snapshot (only ext-pre); Call 2 = check 1 (only ext-pre); Call 3 = check 2 (late session appears!).
+    write_state(serde_json::json!({
+        "balance_cu": 495.0,
+        "balance_drop_per_usage": 1.0,
+        "usage_rate_cu_hr": 11.2,
+        "new_mode": "timeout_late_start",
+        "sessions": [
+            { "name": "ext-pre", "endpoint": "m-s-ext-pre", "hardware": "G4" }
+        ],
+        "inject_session_on_call": {
+            "call": 3,
+            "session": { "name": "late-hex9", "endpoint": "m-s-late-between", "hardware": "T4" }
+        }
+    }));
+    let jid_i4_late = run_and_wait("r234-i4-late-session", "1");
+    let (st_late, ver_late, cu_late): (String, i64, Option<f64>) = conn
+        .query_row(
+            "SELECT state, teardown_verified, cu_spent FROM colab_jobs WHERE job_id = ?1",
+            rusqlite::params![jid_i4_late],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(st_late, "teardown_unverified", "I4: session appearing between check 1 and check 2 MUST fail closed!");
+    assert_eq!(ver_late, 0);
+    assert!(cu_late.unwrap_or(0.0) >= 0.99, "I1+I4: late-leaked unverified job must keep balance delta");
+    let late_msg_body: String = conn
+        .query_row(
+            "SELECT body FROM messages WHERE to_peer = 'operator' AND kind = 'chat' AND subject LIKE ?1 LIMIT 1",
+            rusqlite::params![format!("Colab teardown NOT verified for job #{jid_i4_late} %")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        late_msg_body.contains("appeared late between check 1 and check 2")
+            && late_msg_body.contains("might be ours"),
+        "I4: alert body must report late appearance & might-be-ours caveat: {late_msg_body}"
+    );
+    conn.execute(
+        "UPDATE colab_jobs SET state = 'orphaned', teardown_verified = 1 WHERE job_id = ?1",
+        rusqlite::params![jid_i4_late],
+    )
+    .unwrap();
+
+    // === I4 + NIT 1: 503 rejection still performs BOTH absence checks and records the delay caveat ===
+    write_state(serde_json::json!({
+        "balance_cu": 490.0,
+        "balance_drop_per_usage": 0.0,
+        "usage_rate_cu_hr": 11.2,
+        "new_mode": "err_503",
+        "sessions": [
+            { "name": "ext-pre", "endpoint": "m-s-ext-pre", "hardware": "G4" }
+        ]
+    }));
+    let jid_i4_503 = run_and_wait("r234-i4-503-two-checks", "5");
+    let st_after_503: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(
+        st_after_503["sessions_calls"].as_i64(),
+        Some(3),
+        "I4+NIT1: 503 must run pre-snapshot (1) + check 1 (2) + check 2 (3) = 3 `colab sessions` calls!"
+    );
+    let ev_details: String = conn
+        .query_row(
+            "SELECT details_json FROM events WHERE kind = 'colab.job_ended' AND summary LIKE ?1 ORDER BY id DESC LIMIT 1",
+            rusqlite::params![format!("Colab job #{jid_i4_503} %")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        ev_details.contains("lowers late-start risk")
+            && ev_details.contains("does not prove no session can start later"),
+        "I4: result must record risk caveat: {ev_details}"
+    );
+
+    // === I3: `colab reap --force` MUST leave teardown_unverified unverified when no saved list exists & unexplained hex session remains ===
+    let legacy_cfg = ws.work_dir.join("colab/job-99999/sessions.json");
+    std::fs::create_dir_all(legacy_cfg.parent().unwrap()).unwrap();
+    let now_ts = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, command, log_path, exit_file, status, started_at, last_checked_at)
+         VALUES (99999, 'legacy-no-pre', 'unit-legacy-99999', 'colab', 'agy', '/tmp', 'true', '/tmp/l.log', '/tmp/l.exit', 'failed', ?1, ?1)",
+        rusqlite::params![now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO colab_jobs (job_id, session_name, endpoint, config_path, gpu_type, high_mem, cu_cap, max_run_secs, state, created_at, teardown_verified)
+         VALUES (99999, 'ps-j99999-legacy', NULL, ?1, 'T4', 0, 5.0, 60, 'teardown_unverified', ?2, 0)",
+        rusqlite::params![legacy_cfg.to_string_lossy().to_string(), now_ts],
+    )
+    .unwrap();
+    write_state(serde_json::json!({
+        "balance_cu": 490.0,
+        "balance_drop_per_usage": 0.0,
+        "usage_rate_cu_hr": 11.2,
+        "sessions": [
+            { "name": "a1b2c3d4", "endpoint": "m-s-plain-hex", "hardware": "G4" }
+        ]
+    }));
+    let rep_force = colab::poll_and_reap_once(&ws, &conn, false, true).unwrap();
+    assert!(
+        !rep_force.reconciled_absent_jobs.contains(&99999),
+        "I3: --force MUST NOT clear teardown_unverified when an unexplained plain-hex session remains without pre_endpoints.json"
+    );
+    let (st_99999, ver_99999): (String, i64) = conn
+        .query_row(
+            "SELECT state, teardown_verified FROM colab_jobs WHERE job_id = 99999",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(st_99999, "teardown_unverified");
+    assert_eq!(ver_99999, 0);
+    // And since recent endpointless 503 job exists, the external alert for `a1b2c3d4` must warn it might be ours!
+    let ext_op_body: String = conn
+        .query_row(
+            "SELECT body FROM messages WHERE to_peer = 'operator' AND kind = 'chat' AND subject LIKE 'External/unmanaged Colab session detected:%a1b2c3d4%' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        ext_op_body.contains("might be ours"),
+        "I4: new unknown session alert after recent 503/timeout must say it might be ours: {ext_op_body}"
+    );
+
+    // === I2: Failed first send -> retry succeeds -> zero repeats afterward (tested via real SQLite trigger!) ===
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER fail_op_once
+         BEFORE INSERT ON messages
+         WHEN NEW.to_peer = 'operator'
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated operator mail send failure');
+         END;",
+    )
+    .unwrap();
+    write_state(serde_json::json!({
+        "balance_cu": 490.0,
+        "balance_drop_per_usage": 0.0,
+        "usage_rate_cu_hr": 11.2,
+        "sessions": [
+            { "name": "a1b2c3d4", "endpoint": "m-s-plain-hex", "hardware": "G4" },
+            { "name": "retry-ext", "endpoint": "m-s-retry-ext", "hardware": "T4" },
+            { "name": "?", "endpoint": "m-s-retry-q", "hardware": "T4" }
+        ]
+    }));
+    // Poll 1: master alerts succeed & are recorded; operator chat sends FAIL & are NOT recorded!
+    let _ = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    let master_retry_1: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_peer = 'agy' AND kind = 'alert' AND (subject LIKE '%m-s-retry-ext%' OR subject LIKE '%m-s-retry-q%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let op_retry_1: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_peer = 'operator' AND kind = 'chat' AND (subject LIKE '%m-s-retry-ext%' OR subject LIKE '%m-s-retry-q%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(master_retry_1, 2, "I2: master alerts must succeed independently");
+    assert_eq!(op_retry_1, 0, "I2: simulated operator send failure must yield 0 operator messages");
+
+    // Drop the failure trigger -> Poll 2 retries ONLY operator (master MUST NOT repeat!)
+    conn.execute_batch("DROP TRIGGER fail_op_once;").unwrap();
+    let _ = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    let master_retry_2: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_peer = 'agy' AND kind = 'alert' AND (subject LIKE '%m-s-retry-ext%' OR subject LIKE '%m-s-retry-q%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let op_retry_2: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_peer = 'operator' AND kind = 'chat' AND (subject LIKE '%m-s-retry-ext%' OR subject LIKE '%m-s-retry-q%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(master_retry_2, 2, "I2: master must NOT repeat on retry poll");
+    assert_eq!(op_retry_2, 2, "I2: operator chat must retry and succeed for BOTH external and [?] unproven sessions");
+
+    // Poll 3: NEITHER master NOR operator repeats!
+    let _ = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    let op_retry_3: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_peer = 'operator' AND kind = 'chat' AND (subject LIKE '%m-s-retry-ext%' OR subject LIKE '%m-s-retry-q%')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(op_retry_3, 2, "I2: no repeats after retry succeeds");
+
+    // === NIT 2: Indistinguishable unidentifiable sessions alert again when count rises 1 -> 2 ===
+    write_state(serde_json::json!({
+        "balance_cu": 490.0,
+        "balance_drop_per_usage": 0.0,
+        "usage_rate_cu_hr": 11.2,
+        "sessions": [
+            { "name": "noep-nb", "endpoint": "?", "hardware": "T4" }
+        ]
+    }));
+    let rep_noep1 = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert_eq!(rep_noep1.external_alerts.len(), 1);
+    write_state(serde_json::json!({
+        "balance_cu": 490.0,
+        "balance_drop_per_usage": 0.0,
+        "usage_rate_cu_hr": 11.2,
+        "sessions": [
+            { "name": "noep-nb", "endpoint": "?", "hardware": "T4" },
+            { "name": "noep-nb", "endpoint": "?", "hardware": "T4" }
+        ]
+    }));
+    let rep_noep2 = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert_eq!(
+        rep_noep2.external_alerts.len(),
+        1,
+        "NIT 2: rising count of indistinguishable unidentifiable sessions must re-alert"
+    );
+
+    // === NIT 3: Running job spend in `colab status` is labeled `(account est)` ===
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, command, log_path, exit_file, status, started_at, last_checked_at)
+         VALUES (99998, 'running-est', 'unit-run-99998', 'colab', 'agy', '/tmp', 'true', '/tmp/r.log', '/tmp/r.exit', 'running', ?1, ?1)",
+        rusqlite::params![now_ts],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO colab_jobs (job_id, session_name, endpoint, config_path, gpu_type, high_mem, cu_cap, max_run_secs, cu_spent, state, created_at, teardown_verified)
+         VALUES (99998, 'ps-j99998-run', 'm-s-run-est', '/tmp/r.json', 'G4', 0, 10.0, 60, 1.25, 'running', ?1, 0)",
+        rusqlite::params![now_ts],
+    )
+    .unwrap();
+    let status_run = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "colab", "status"])
+        .output()
+        .unwrap();
+    assert!(status_run.status.success());
+    let status_run_txt = String::from_utf8_lossy(&status_run.stdout);
+    assert!(
+        status_run_txt.contains("(account est)"),
+        "NIT 3: running job spend must be labeled as an account estimate: {status_run_txt}"
+    );
 }
