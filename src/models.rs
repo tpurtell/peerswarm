@@ -323,6 +323,8 @@ pub struct MergeEntry {
     pub review_tier: String,
     #[serde(default)]
     pub reviewer_peer: Option<String>,
+    #[serde(default)]
+    pub closes_item: bool,
     pub summary: String,
     pub note: Option<String>,
     pub gh_pr_number: Option<i64>,

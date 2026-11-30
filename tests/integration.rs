@@ -488,13 +488,36 @@ fn test_pm_milestones_items_deps_merges_and_artifacts() {
         None,
     )
     .unwrap();
+    assert!(!mg.closes_item);
     assert_eq!(pm::get_item(&conn, it1.id).unwrap().status, "review");
 
     merge::claim_merge(&conn, mg.id, "agy").unwrap();
     merge::set_merge_status(&conn, mg.id, "merged", "agy", Some("clean ff"), None, Some(42)).unwrap();
+    let partial_item = pm::get_item(&conn, it1.id).unwrap();
+    assert_eq!(partial_item.status, "in_progress");
+    assert_eq!(partial_item.gh_pr_number, Some(42));
+
+    let closing_mg = merge::enqueue_merge_with_options(
+        &conn,
+        Some(it1.id),
+        "work/codex/mla-decode-final",
+        "dev",
+        Some("feedface"),
+        "codex",
+        "standard",
+        None,
+        true,
+        "final MLA decode landing",
+        None,
+    )
+    .unwrap();
+    assert!(closing_mg.closes_item);
+    assert_eq!(pm::get_item(&conn, it1.id).unwrap().status, "review");
+    merge::claim_merge(&conn, closing_mg.id, "agy").unwrap();
+    merge::set_merge_status(&conn, closing_mg.id, "merged", "agy", Some("final ff"), None, Some(43)).unwrap();
     let done_item = pm::get_item(&conn, it1.id).unwrap();
     assert_eq!(done_item.status, "done");
-    assert_eq!(done_item.gh_pr_number, Some(42));
+    assert_eq!(done_item.gh_pr_number, Some(43));
 }
 
 #[test]
@@ -20453,4 +20476,377 @@ PEERSWARM_MOCK_SYNC_UNIT=1 \
         assert!(Instant::now() < dl_rel, "maxq lease not released after remote_supervised flood");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn test_item91_merge_closes_item_cli_migration_and_multi_merge() {
+    use std::process::Command;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let bin = env!("CARGO_BIN_EXE_peerswarm");
+
+    let run_cli = |args: &[&str]| -> std::process::Output {
+        Command::new(bin)
+            .arg("--root")
+            .arg(&root)
+            .args(args)
+            .env("PEERSWARM_PEER", "agy")
+            .output()
+            .expect("spawn peerswarm")
+    };
+
+    // 1. Create an active item and move it to in_progress.
+    let conn = open_workspace_db(&ws).unwrap();
+    assert_eq!(
+        peerswarm::db::get_meta(&conn, "version").as_deref(),
+        Some("22")
+    );
+    let it = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Multi-PR MLA serving",
+            body: "Multiple PRs belong to this item",
+            kind: "feature",
+            priority: "p1",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("claude"),
+            created_by: "claude",
+            branch: None,
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    pm::update_item(
+        &conn,
+        it.id,
+        pm::UpdateItemInput {
+            status: Some("in_progress"),
+            actor: "claude",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 2. CLI: --closes-item without --item fails closed.
+    let bad = run_cli(&[
+        "merge",
+        "enqueue",
+        "--branch",
+        "work/claude/no-item",
+        "--closes-item",
+    ]);
+    assert!(
+        !bad.status.success(),
+        "--closes-item without --item must fail"
+    );
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_err.contains("--closes-item requires --item"),
+        "unexpected stderr: {bad_err}"
+    );
+
+    // 3. CLI: default enqueue (no --closes-item) persists closes_item=false and prints it.
+    let item_str = it.id.to_string();
+    let enq1 = run_cli(&[
+        "merge",
+        "enqueue",
+        "--item",
+        &item_str,
+        "--branch",
+        "work/claude/kv-names",
+        "--peer",
+        "claude",
+        "--review-tier",
+        "fast",
+        "--summary",
+        "Part 1: KV names",
+    ]);
+    assert!(
+        enq1.status.success(),
+        "enqueue 1 failed: {}",
+        String::from_utf8_lossy(&enq1.stderr)
+    );
+    let enq1_out = String::from_utf8_lossy(&enq1.stdout);
+    assert!(
+        enq1_out.contains(&format!("item=#{}", it.id)) && enq1_out.contains("closes_item=false"),
+        "enqueue output must show linked item and closes_item=false: {enq1_out}"
+    );
+    assert_eq!(pm::get_item(&conn, it.id).unwrap().status, "review");
+
+    // merge show + merge list (human & JSON) expose closes_item=false.
+    let list_json = run_cli(&["--json", "merge", "list"]);
+    assert!(list_json.status.success());
+    let list_val: serde_json::Value =
+        serde_json::from_slice(&list_json.stdout).expect("parse merge list json");
+    let m1_id = list_val[0]["id"].as_i64().unwrap();
+    assert_eq!(list_val[0]["closes_item"], serde_json::json!(false));
+
+    let show_human = run_cli(&["merge", "show", &m1_id.to_string()]);
+    assert!(show_human.status.success());
+    let show_out = String::from_utf8_lossy(&show_human.stdout);
+    assert!(
+        show_out.contains(&format!("item=#{}", it.id)) && show_out.contains("closes_item=false"),
+        "merge show output must display item and closes_item: {show_out}"
+    );
+
+    let list_human = run_cli(&["merge", "list"]);
+    assert!(list_human.status.success());
+    let list_out = String::from_utf8_lossy(&list_human.stdout);
+    assert!(
+        list_out.contains(&format!("item=#{}", it.id)) && list_out.contains("closes_item=false"),
+        "merge list output must display item and closes_item: {list_out}"
+    );
+
+    // 4. Landing partial merge #1 must NOT close the item (returns review -> in_progress).
+    let land1 = run_cli(&[
+        "merge",
+        "set-status",
+        &m1_id.to_string(),
+        "--status",
+        "merged",
+        "--actor",
+        "agy",
+        "--note",
+        "partial landed",
+    ]);
+    assert!(
+        land1.status.success(),
+        "set-status merged failed: {}",
+        String::from_utf8_lossy(&land1.stderr)
+    );
+    let land1_out = String::from_utf8_lossy(&land1.stdout);
+    assert!(
+        land1_out.contains(&format!("item=#{}", it.id))
+            && land1_out.contains("closes_item=false")
+            && land1_out.contains("remains in_progress"),
+        "land output must show linked item stays open: {land1_out}"
+    );
+    assert_eq!(pm::get_item(&conn, it.id).unwrap().status, "in_progress");
+
+    // 5. Multi-merge item: enqueue M2 (partial), M3 (extra rejected), and M4 (--closes-item).
+    let enq2 = run_cli(&[
+        "--json",
+        "merge",
+        "enqueue",
+        "--item",
+        &item_str,
+        "--branch",
+        "work/claude/mla-part2",
+        "--peer",
+        "claude",
+        "--review-tier",
+        "fast",
+        "--summary",
+        "Part 2",
+    ]);
+    assert!(enq2.status.success());
+    let m2_id = serde_json::from_slice::<serde_json::Value>(&enq2.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let enq3 = run_cli(&[
+        "--json",
+        "merge",
+        "enqueue",
+        "--item",
+        &item_str,
+        "--branch",
+        "work/claude/mla-alt",
+        "--peer",
+        "claude",
+        "--review-tier",
+        "fast",
+        "--summary",
+        "Alt experiment",
+    ]);
+    assert!(enq3.status.success());
+    let m3_id = serde_json::from_slice::<serde_json::Value>(&enq3.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let enq4 = run_cli(&[
+        "--json",
+        "merge",
+        "enqueue",
+        "--item",
+        &item_str,
+        "--branch",
+        "work/claude/mla-final",
+        "--peer",
+        "claude",
+        "--review-tier",
+        "fast",
+        "--closes-item",
+        "--summary",
+        "Final closing PR",
+    ]);
+    assert!(enq4.status.success());
+    let m4_val: serde_json::Value = serde_json::from_slice(&enq4.stdout).unwrap();
+    let m4_id = m4_val["id"].as_i64().unwrap();
+    assert_eq!(m4_val["closes_item"], serde_json::json!(true));
+    assert_eq!(pm::get_item(&conn, it.id).unwrap().status, "review");
+
+    // Landing M2 (closes_item=false) while M3/M4 are active keeps item in review (not done).
+    assert!(run_cli(&[
+        "merge",
+        "set-status",
+        &m2_id.to_string(),
+        "--status",
+        "merged",
+        "--actor",
+        "agy",
+    ])
+    .status
+    .success());
+    assert_eq!(pm::get_item(&conn, it.id).unwrap().status, "review");
+
+    // Rejecting M3 while M4 is still active keeps item in review.
+    assert!(run_cli(&[
+        "merge",
+        "set-status",
+        &m3_id.to_string(),
+        "--status",
+        "rejected",
+        "--actor",
+        "agy",
+    ])
+    .status
+    .success());
+    assert_eq!(pm::get_item(&conn, it.id).unwrap().status, "review");
+
+    // Landing M4 (--closes-item) closes item -> done and prints confirmation.
+    let land4 = run_cli(&[
+        "merge",
+        "set-status",
+        &m4_id.to_string(),
+        "--status",
+        "merged",
+        "--actor",
+        "agy",
+    ]);
+    assert!(land4.status.success());
+    let land4_out = String::from_utf8_lossy(&land4.stdout);
+    assert!(
+        land4_out.contains("closes_item=true")
+            && land4_out.contains(&format!("closed linked item #{} -> done", it.id)),
+        "closing land output must confirm item closed: {land4_out}"
+    );
+    assert_eq!(pm::get_item(&conn, it.id).unwrap().status, "done");
+
+    // 6. Rejecting a merge on an already-done or cancelled item leaves its status untouched.
+    let enq_late = run_cli(&[
+        "--json",
+        "merge",
+        "enqueue",
+        "--item",
+        &item_str,
+        "--branch",
+        "work/claude/late-dup",
+        "--peer",
+        "claude",
+        "--review-tier",
+        "fast",
+    ]);
+    assert!(enq_late.status.success());
+    let m_late_id = serde_json::from_slice::<serde_json::Value>(&enq_late.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(pm::get_item(&conn, it.id).unwrap().status, "done");
+    assert!(run_cli(&[
+        "merge",
+        "set-status",
+        &m_late_id.to_string(),
+        "--status",
+        "rejected",
+        "--actor",
+        "agy",
+    ])
+    .status
+    .success());
+    assert_eq!(pm::get_item(&conn, it.id).unwrap().status, "done");
+
+    let cancelled = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Cancelled item",
+            body: "",
+            kind: "task",
+            priority: "p3",
+            tier: "fast",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("codex"),
+            created_by: "codex",
+            branch: None,
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    pm::update_item(
+        &conn,
+        cancelled.id,
+        pm::UpdateItemInput {
+            status: Some("cancelled"),
+            actor: "agy",
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let m_canc = merge::enqueue_merge(
+        &conn,
+        Some(cancelled.id),
+        "work/codex/cancelled-br",
+        "dev",
+        None,
+        "codex",
+        "stale",
+        None,
+    )
+    .unwrap();
+    assert_eq!(pm::get_item(&conn, cancelled.id).unwrap().status, "cancelled");
+    merge::set_merge_status(&conn, m_canc.id, "rejected", "agy", None, None, None).unwrap();
+    assert_eq!(pm::get_item(&conn, cancelled.id).unwrap().status, "cancelled");
+
+    // 7. Rejecting the sole active merge on a review item returns it to in_progress.
+    let review_it = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Review item rejected",
+            body: "",
+            kind: "bug",
+            priority: "p2",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("agy"),
+            created_by: "agy",
+            branch: None,
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    let m_rev = merge::enqueue_merge(
+        &conn,
+        Some(review_it.id),
+        "work/agy/needs-fix",
+        "dev",
+        None,
+        "agy",
+        "try 1",
+        None,
+    )
+    .unwrap();
+    assert_eq!(pm::get_item(&conn, review_it.id).unwrap().status, "review");
+    merge::set_merge_status(&conn, m_rev.id, "rejected", "agy", Some("fix"), None, None).unwrap();
+    assert_eq!(pm::get_item(&conn, review_it.id).unwrap().status, "in_progress");
 }

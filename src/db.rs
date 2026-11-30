@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "21";
+pub const SCHEMA_VERSION: &str = "22";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS merges (
     status TEXT NOT NULL DEFAULT 'pending',
     review_tier TEXT NOT NULL DEFAULT 'standard',
     reviewer_peer TEXT,
+    closes_item INTEGER NOT NULL DEFAULT 0,
     summary TEXT NOT NULL DEFAULT '',
     note TEXT,
     gh_pr_number INTEGER,
@@ -528,6 +529,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "peers", "status_dismissed_at", "TEXT")?;
     ensure_column(&conn, "merges", "review_tier", "TEXT NOT NULL DEFAULT 'standard'")?;
     ensure_column(&conn, "merges", "reviewer_peer", "TEXT")?;
+    ensure_column(&conn, "merges", "closes_item", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(&conn, "resource_tickets", "fenced_job_id", "INTEGER")?;
     ensure_column(&conn, "resource_tickets", "job_id", "INTEGER")?;
     ensure_column(&conn, "resource_tickets", "task", "TEXT")?;

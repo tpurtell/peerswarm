@@ -1514,6 +1514,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     reviewer_tier,
                     artifact,
                     no_mail,
+                    closes_item,
                     summary,
                     pr,
                 } => {
@@ -1521,7 +1522,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
                     let base_branch = base.unwrap_or_else(|| ws.config.project.integration_branch.clone());
-                    let mut m = merge::enqueue_merge_with_review(
+                    let mut m = merge::enqueue_merge_with_options(
                         &conn,
                         item,
                         &branch,
@@ -1530,6 +1531,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                         &by,
                         &review_tier,
                         None,
+                        closes_item,
                         &summary,
                         pr,
                     )?;
@@ -1565,9 +1567,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                             println!("{}", serde_json::to_string_pretty(&m)?);
                         }
                     } else {
+                        let item_str = m
+                            .item_id
+                            .map(|iid| format!("#{iid}"))
+                            .unwrap_or_else(|| "-".to_string());
                         println!(
-                            "Enqueued merge #{} [tier={}] ({} -> {})",
-                            m.id, m.review_tier, m.branch, m.base_branch
+                            "Enqueued merge #{} [tier={}] ({} -> {}) item={} closes_item={}",
+                            m.id, m.review_tier, m.branch, m.base_branch, item_str, m.closes_item
                         );
                         if let Some(rv) = created_review {
                             println!(
@@ -1580,6 +1586,43 @@ pub fn run(cli: Cli) -> Result<i32> {
                         }
                     }
                 }
+                MergeCmd::Show { id } => {
+                    let m = merge::get_merge(&conn, id)?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&m)?);
+                    } else {
+                        let item_str = m
+                            .item_id
+                            .map(|iid| format!("#{iid}"))
+                            .unwrap_or_else(|| "-".to_string());
+                        println!(
+                            "Merge #{} [{}|{}|rev={}] {} -> {}",
+                            m.id,
+                            m.status,
+                            m.review_tier,
+                            m.reviewer_peer.as_deref().unwrap_or("-"),
+                            m.branch,
+                            m.base_branch
+                        );
+                        println!(
+                            "  item={} closes_item={} by={} claimed={} sha={} pr={:?}",
+                            item_str,
+                            m.closes_item,
+                            m.submitted_by,
+                            m.claimed_by.as_deref().unwrap_or("-"),
+                            m.head_sha.as_deref().unwrap_or("-"),
+                            m.gh_pr_number
+                        );
+                        if !m.summary.is_empty() {
+                            println!("  summary: {}", m.summary);
+                        }
+                        if let Some(ref note) = m.note {
+                            if !note.is_empty() {
+                                println!("  note: {}", note);
+                            }
+                        }
+                    }
+                }
                 MergeCmd::List { status } => {
                     let list = merge::list_merges(&conn, status.as_deref())?;
                     if json_mode {
@@ -1588,14 +1631,20 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("Merge queue is empty.");
                     } else {
                         for m in &list {
+                            let item_str = m
+                                .item_id
+                                .map(|iid| format!("#{iid}"))
+                                .unwrap_or_else(|| "-".to_string());
                             println!(
-                                "#{} [{}|{}|rev={}] {} -> {} by={} claimed={} sha={} pr={:?} {}",
+                                "#{} [{}|{}|rev={}] {} -> {} item={} closes_item={} by={} claimed={} sha={} pr={:?} {}",
                                 m.id,
                                 m.status,
                                 m.review_tier,
                                 m.reviewer_peer.as_deref().unwrap_or("-"),
                                 m.branch,
                                 m.base_branch,
+                                item_str,
+                                m.closes_item,
                                 m.submitted_by,
                                 m.claimed_by.as_deref().unwrap_or("-"),
                                 m.head_sha.as_deref().unwrap_or("-"),
@@ -1642,7 +1691,28 @@ pub fn run(cli: Cli) -> Result<i32> {
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&m)?);
                     } else {
-                        println!("Merge #{} ({}) -> {}", m.id, m.branch, m.status);
+                        let item_str = m
+                            .item_id
+                            .map(|iid| format!("#{iid}"))
+                            .unwrap_or_else(|| "-".to_string());
+                        println!(
+                            "Merge #{} ({}) -> {} (item={}, closes_item={})",
+                            m.id, m.branch, m.status, item_str, m.closes_item
+                        );
+                        if status == "merged" {
+                            if let Some(iid) = m.item_id {
+                                if let Ok(item_after) = pm::get_item(&conn, iid) {
+                                    if m.closes_item {
+                                        println!("  closed linked item #{} -> {}", iid, item_after.status);
+                                    } else {
+                                        println!(
+                                            "  linked item #{} remains {} (closes_item=false)",
+                                            iid, item_after.status
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         if unreviewed_std {
                             println!(
                                 "  NOTE: standard-tier merge #{} landed without an approved/waived cross-vendor review (use `--review-tier fast` for Tier 0 changes).",

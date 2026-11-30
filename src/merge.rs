@@ -43,6 +43,35 @@ pub fn enqueue_merge_with_review(
     summary: &str,
     gh_pr_number: Option<i64>,
 ) -> Result<MergeEntry> {
+    enqueue_merge_with_options(
+        conn,
+        item_id,
+        branch,
+        base_branch,
+        head_sha,
+        submitted_by,
+        review_tier,
+        reviewer_peer,
+        false,
+        summary,
+        gh_pr_number,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_merge_with_options(
+    conn: &Connection,
+    item_id: Option<i64>,
+    branch: &str,
+    base_branch: &str,
+    head_sha: Option<&str>,
+    submitted_by: &str,
+    review_tier: &str,
+    reviewer_peer: Option<&str>,
+    closes_item: bool,
+    summary: &str,
+    gh_pr_number: Option<i64>,
+) -> Result<MergeEntry> {
     if !VALID_MERGE_REVIEW_TIERS.contains(&review_tier) {
         bail!(
             "invalid review tier '{}' (expected one of: {})",
@@ -50,12 +79,15 @@ pub fn enqueue_merge_with_review(
             VALID_MERGE_REVIEW_TIERS.join(", ")
         );
     }
+    if closes_item && item_id.is_none() {
+        bail!("--closes-item requires --item <id>");
+    }
     let now = now_iso();
     conn.execute(
         "INSERT INTO merges (
             item_id, branch, base_branch, head_sha, submitted_by, status,
-            review_tier, reviewer_peer, summary, gh_pr_number, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?9, ?10, ?10)",
+            review_tier, reviewer_peer, closes_item, summary, gh_pr_number, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
         params![
             item_id,
             branch,
@@ -64,6 +96,7 @@ pub fn enqueue_merge_with_review(
             submitted_by,
             review_tier,
             reviewer_peer,
+            if closes_item { 1 } else { 0 },
             summary,
             gh_pr_number,
             now
@@ -72,21 +105,35 @@ pub fn enqueue_merge_with_review(
     let id = conn.last_insert_rowid();
     if let Some(iid) = item_id {
         let _ = conn.execute(
-            "UPDATE items SET status = 'review', branch = ?1, gh_pr_number = COALESCE(?2, gh_pr_number), updated_at = ?3 WHERE id = ?4",
+            "UPDATE items
+             SET status = CASE WHEN status IN ('done', 'cancelled') THEN status ELSE 'review' END,
+                 branch = ?1,
+                 gh_pr_number = COALESCE(?2, gh_pr_number),
+                 updated_at = ?3
+             WHERE id = ?4",
             params![branch, gh_pr_number, now, iid],
         );
     }
+    let item_tag = item_id
+        .map(|iid| format!(" item=#{iid}"))
+        .unwrap_or_default();
     log_event(
         conn,
         "merge.enqueue",
         submitted_by,
         &format!(
-            "Enqueued merge #{id} [{review_tier}{}] for branch '{branch}' -> '{base_branch}'",
+            "Enqueued merge #{id} [{review_tier}{}] for branch '{branch}' -> '{base_branch}'{item_tag} closes_item={closes_item}",
             reviewer_peer
                 .map(|r| format!(" rev={r}"))
                 .unwrap_or_default()
         ),
-        None,
+        Some(&serde_json::json!({
+            "merge_id": id,
+            "item_id": item_id,
+            "branch": branch,
+            "base_branch": base_branch,
+            "closes_item": closes_item,
+        })),
     )?;
     get_merge(conn, id)
 }
@@ -94,7 +141,7 @@ pub fn enqueue_merge_with_review(
 pub fn get_merge(conn: &Connection, id: i64) -> Result<MergeEntry> {
     conn.query_row(
         "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
-                status, review_tier, reviewer_peer, summary, note, gh_pr_number, created_at, updated_at
+                status, review_tier, reviewer_peer, closes_item, summary, note, gh_pr_number, created_at, updated_at
          FROM merges WHERE id = ?1",
         params![id],
         map_merge,
@@ -109,7 +156,7 @@ pub fn list_merges(conn: &Connection, status_filter: Option<&str>) -> Result<Vec
         Some("all") => {
             let mut stmt = conn.prepare(
                 "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
-                        status, review_tier, reviewer_peer, summary, note, gh_pr_number, created_at, updated_at
+                        status, review_tier, reviewer_peer, closes_item, summary, note, gh_pr_number, created_at, updated_at
                  FROM merges ORDER BY id DESC",
             )?;
             for r in stmt.query_map([], map_merge)? {
@@ -122,7 +169,7 @@ pub fn list_merges(conn: &Connection, status_filter: Option<&str>) -> Result<Vec
             }
             let mut stmt = conn.prepare(
                 "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
-                        status, review_tier, reviewer_peer, summary, note, gh_pr_number, created_at, updated_at
+                        status, review_tier, reviewer_peer, closes_item, summary, note, gh_pr_number, created_at, updated_at
                  FROM merges WHERE status = ?1 ORDER BY id ASC",
             )?;
             for r in stmt.query_map(params![s], map_merge)? {
@@ -132,7 +179,7 @@ pub fn list_merges(conn: &Connection, status_filter: Option<&str>) -> Result<Vec
         None => {
             let mut stmt = conn.prepare(
                 "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
-                        status, review_tier, reviewer_peer, summary, note, gh_pr_number, created_at, updated_at
+                        status, review_tier, reviewer_peer, closes_item, summary, note, gh_pr_number, created_at, updated_at
                  FROM merges WHERE status IN ('pending', 'testing', 'approved') ORDER BY id ASC",
             )?;
             for r in stmt.query_map([], map_merge)? {
@@ -146,7 +193,7 @@ pub fn list_merges(conn: &Connection, status_filter: Option<&str>) -> Result<Vec
 pub fn list_merges_for_item(conn: &Connection, item_id: i64, limit: i64) -> Result<Vec<MergeEntry>> {
     let mut stmt = conn.prepare(
         "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
-                status, review_tier, reviewer_peer, summary, note, gh_pr_number, created_at, updated_at
+                status, review_tier, reviewer_peer, closes_item, summary, note, gh_pr_number, created_at, updated_at
          FROM merges WHERE item_id = ?1 ORDER BY id DESC LIMIT ?2",
     )?;
     let mut out = Vec::new();
@@ -206,28 +253,78 @@ pub fn set_merge_status(
     )?;
     if let Some(iid) = existing.item_id {
         if status == "merged" {
-            let _ = conn.execute(
-                "UPDATE items SET status = 'done', gh_pr_number = COALESCE(?1, gh_pr_number), updated_at = ?2 WHERE id = ?3",
-                params![gh_pr_number, now, iid],
-            );
+            if existing.closes_item {
+                let _ = conn.execute(
+                    "UPDATE items SET status = 'done', gh_pr_number = COALESCE(?1, gh_pr_number), updated_at = ?2 WHERE id = ?3",
+                    params![gh_pr_number, now, iid],
+                );
+            } else {
+                let other_active: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM merges
+                         WHERE item_id = ?1 AND id != ?2 AND status IN ('pending', 'testing', 'approved')",
+                        params![iid, id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if other_active == 0 {
+                    let _ = conn.execute(
+                        "UPDATE items
+                         SET status = CASE WHEN status = 'review' THEN 'in_progress' ELSE status END,
+                             gh_pr_number = COALESCE(?1, gh_pr_number),
+                             updated_at = ?2
+                         WHERE id = ?3",
+                        params![gh_pr_number, now, iid],
+                    );
+                } else {
+                    let _ = conn.execute(
+                        "UPDATE items
+                         SET gh_pr_number = COALESCE(?1, gh_pr_number),
+                             updated_at = ?2
+                         WHERE id = ?3",
+                        params![gh_pr_number, now, iid],
+                    );
+                }
+            }
         } else if status == "rejected" {
-            let _ = conn.execute(
-                "UPDATE items SET status = 'in_progress', updated_at = ?1 WHERE id = ?2",
-                params![now, iid],
-            );
+            let other_active: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM merges
+                     WHERE item_id = ?1 AND id != ?2 AND status IN ('pending', 'testing', 'approved')",
+                    params![iid, id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if other_active == 0 {
+                let _ = conn.execute(
+                    "UPDATE items
+                     SET status = 'in_progress', updated_at = ?1
+                     WHERE id = ?2 AND status NOT IN ('done', 'cancelled')",
+                    params![now, iid],
+                );
+            }
         }
     }
     log_event(
         conn,
         "merge.status",
         actor,
-        &format!("Set merge #{id} ({}) -> {status}", existing.branch),
+        &format!(
+            "Set merge #{id} ({}) -> {status}{} closes_item={}",
+            existing.branch,
+            existing
+                .item_id
+                .map(|iid| format!(" item=#{iid}"))
+                .unwrap_or_default(),
+            existing.closes_item
+        ),
         Some(&serde_json::json!({
             "merge_id": id,
             "item_id": existing.item_id,
             "branch": existing.branch,
             "status": status,
             "head_sha": head_sha,
+            "closes_item": existing.closes_item,
         })),
     )?;
     get_merge(conn, id)
@@ -245,10 +342,233 @@ fn map_merge(r: &rusqlite::Row<'_>) -> rusqlite::Result<MergeEntry> {
         status: r.get(7)?,
         review_tier: r.get(8)?,
         reviewer_peer: r.get(9)?,
-        summary: r.get(10)?,
-        note: r.get(11)?,
-        gh_pr_number: r.get(12)?,
-        created_at: r.get(13)?,
-        updated_at: r.get(14)?,
+        closes_item: r.get::<_, i64>(10)? != 0,
+        summary: r.get(11)?,
+        note: r.get(12)?,
+        gh_pr_number: r.get(13)?,
+        created_at: r.get(14)?,
+        updated_at: r.get(15)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{self, open_db};
+    use crate::pm::{self, CreateItemInput, UpdateItemInput};
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_merge_closes_item_schema_v22_migration_and_status_transitions() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("peerswarm.db");
+
+        // Create a pre-v22 DB (schema version 21) where `merges` has no `closes_item` column.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO schema_meta(key, value) VALUES ('version', '21');
+                 CREATE TABLE items (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     title TEXT NOT NULL,
+                     body TEXT NOT NULL DEFAULT '',
+                     kind TEXT NOT NULL DEFAULT 'task',
+                     status TEXT NOT NULL DEFAULT 'open',
+                     priority TEXT NOT NULL DEFAULT 'p2',
+                     tier TEXT NOT NULL DEFAULT 'standard',
+                     milestone_id INTEGER,
+                     parent_id INTEGER,
+                     owner_peer TEXT,
+                     created_by TEXT NOT NULL DEFAULT 'operator',
+                     branch TEXT,
+                     worktree_path TEXT,
+                     labels TEXT NOT NULL DEFAULT '',
+                     gh_issue_number INTEGER,
+                     gh_pr_number INTEGER,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE merges (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     item_id INTEGER REFERENCES items(id) ON DELETE SET NULL,
+                     branch TEXT NOT NULL,
+                     base_branch TEXT NOT NULL DEFAULT 'dev',
+                     head_sha TEXT,
+                     submitted_by TEXT NOT NULL,
+                     claimed_by TEXT,
+                     status TEXT NOT NULL DEFAULT 'pending',
+                     review_tier TEXT NOT NULL DEFAULT 'standard',
+                     reviewer_peer TEXT,
+                     summary TEXT NOT NULL DEFAULT '',
+                     note TEXT,
+                     gh_pr_number INTEGER,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 INSERT INTO items (id, title, status, created_by, created_at, updated_at)
+                 VALUES (68, 'Integer MLA serving', 'in_progress', 'claude', '2026-11-30T10:00:00Z', '2026-11-30T10:00:00Z');
+                 INSERT INTO merges (id, item_id, branch, base_branch, submitted_by, status, summary, created_at, updated_at)
+                 VALUES (45, 68, 'work/claude/kv-names', 'dev', 'claude', 'approved', 'KV names partial PR', '2026-11-30T11:00:00Z', '2026-11-30T11:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        // Open via open_db -> migrates 21 -> 22 additively, defaulting existing rows to closes_item = false.
+        let conn = open_db(&db_path).unwrap();
+        assert_eq!(db::get_meta(&conn, "version").as_deref(), Some("22"));
+        let legacy = get_merge(&conn, 45).unwrap();
+        assert!(!legacy.closes_item);
+
+        // Landing legacy partial merge #45 must NOT close item #68 (stays in_progress).
+        let landed = set_merge_status(&conn, 45, "merged", "agy", Some("partial"), None, Some(101)).unwrap();
+        assert_eq!(landed.status, "merged");
+        assert!(!landed.closes_item);
+        let it68 = pm::get_item(&conn, 68).unwrap();
+        assert_eq!(it68.status, "in_progress");
+        assert_eq!(it68.gh_pr_number, Some(101));
+
+        // --closes-item without --item must fail closed.
+        let err = enqueue_merge_with_options(
+            &conn,
+            None,
+            "work/agy/orphan",
+            "dev",
+            None,
+            "agy",
+            "fast",
+            None,
+            true,
+            "invalid",
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--closes-item requires --item"));
+
+        // Closing merge (closes_item = true) transitions item #68 -> review -> done.
+        let closing = enqueue_merge_with_options(
+            &conn,
+            Some(68),
+            "work/claude/mla-final",
+            "dev",
+            Some("deadbeef"),
+            "claude",
+            "standard",
+            Some("codex"),
+            true,
+            "Final integer MLA landing",
+            None,
+        )
+        .unwrap();
+        assert!(closing.closes_item);
+        assert_eq!(pm::get_item(&conn, 68).unwrap().status, "review");
+        set_merge_status(&conn, closing.id, "merged", "agy", Some("landed"), None, Some(102)).unwrap();
+        let it68_done = pm::get_item(&conn, 68).unwrap();
+        assert_eq!(it68_done.status, "done");
+        assert_eq!(it68_done.gh_pr_number, Some(102));
+
+        // Rejecting a merge on an already-done or already-cancelled item must NOT reopen it.
+        let late_on_done = enqueue_merge_with_options(
+            &conn,
+            Some(68),
+            "work/claude/late-stale",
+            "dev",
+            None,
+            "claude",
+            "fast",
+            None,
+            false,
+            "stale branch",
+            None,
+        )
+        .unwrap();
+        assert_eq!(pm::get_item(&conn, 68).unwrap().status, "done");
+        set_merge_status(&conn, late_on_done.id, "rejected", "agy", Some("superseded"), None, None).unwrap();
+        assert_eq!(pm::get_item(&conn, 68).unwrap().status, "done");
+
+        let cancelled_it = pm::create_item(
+            &conn,
+            CreateItemInput {
+                title: "Cancelled experiment",
+                body: "",
+                kind: "task",
+                priority: "p3",
+                tier: "fast",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("codex"),
+                created_by: "codex",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        pm::update_item(
+            &conn,
+            cancelled_it.id,
+            UpdateItemInput {
+                status: Some("cancelled"),
+                actor: "agy",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let on_cancelled = enqueue_merge_with_options(
+            &conn,
+            Some(cancelled_it.id),
+            "work/codex/abandoned",
+            "dev",
+            None,
+            "codex",
+            "fast",
+            None,
+            false,
+            "abandoned",
+            None,
+        )
+        .unwrap();
+        assert_eq!(pm::get_item(&conn, cancelled_it.id).unwrap().status, "cancelled");
+        set_merge_status(&conn, on_cancelled.id, "rejected", "agy", Some("drop"), None, None).unwrap();
+        assert_eq!(pm::get_item(&conn, cancelled_it.id).unwrap().status, "cancelled");
+
+        // Rejecting a merge on a review item returns it to in_progress.
+        let active_it = pm::create_item(
+            &conn,
+            CreateItemInput {
+                title: "Needs rework",
+                body: "",
+                kind: "bug",
+                priority: "p2",
+                tier: "standard",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("agy"),
+                created_by: "agy",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        let active_mg = enqueue_merge_with_options(
+            &conn,
+            Some(active_it.id),
+            "work/agy/fix",
+            "dev",
+            None,
+            "agy",
+            "standard",
+            None,
+            false,
+            "attempt 1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(pm::get_item(&conn, active_it.id).unwrap().status, "review");
+        set_merge_status(&conn, active_mg.id, "rejected", "agy", Some("needs rework"), None, None).unwrap();
+        assert_eq!(pm::get_item(&conn, active_it.id).unwrap().status, "in_progress");
+    }
 }

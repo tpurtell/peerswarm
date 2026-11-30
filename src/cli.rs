@@ -747,10 +747,17 @@ pub enum MergeCmd {
         /// Suppress automatic review notification mail when --reviewer is set
         #[arg(long)]
         no_mail: bool,
+        /// Mark the linked --item as done when this merge lands (default: false; leave item open for partial/multi-PR work)
+        #[arg(long)]
+        closes_item: bool,
         #[arg(long, default_value = "")]
         summary: String,
         #[arg(long)]
         pr: Option<i64>,
+    },
+    /// Show details of a single merge queue entry
+    Show {
+        id: i64,
     },
     /// List merge queue entries (defaults to pending/testing/approved)
     List {
