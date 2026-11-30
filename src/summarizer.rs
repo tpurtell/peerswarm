@@ -88,17 +88,59 @@ pub fn content_hash(input: &str) -> String {
     d[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Resolve API key from configured env var first, then optional 0600 secret file.
+// Parse the URL, rather than trusting a provider name embedded in the path or
+// username. The default provider credential is never inherited by another host.
+fn official_api_host(api_base: &str, allowed_hosts: &[&str]) -> bool {
+    url::Url::parse(api_base).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port_or_known_default() == Some(443)
+            && url
+                .host_str()
+                .is_some_and(|host| allowed_hosts.contains(&host))
+    })
+}
+
+fn is_deepseek_api(api_base: &str) -> bool {
+    official_api_host(api_base, &["api.deepseek.com"])
+}
+
+fn is_openrouter_api(api_base: &str) -> bool {
+    official_api_host(api_base, &["openrouter.ai", "eu.openrouter.ai"])
+}
+
+/// Resolve the credential only for the configured route.
 pub fn resolve_api_key(ws: &Workspace) -> Option<String> {
-    let cfg = &ws.config.summarizer;
+    resolve_primary_key(&ws.config.summarizer, |name| std::env::var(name).ok())
+}
+
+fn resolve_primary_key(
+    cfg: &crate::config::SummarizerConfig,
+    mut read_env: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
     if !cfg.enabled {
         return None;
     }
-    if !cfg.api_key_env.trim().is_empty() {
-        if let Ok(v) = std::env::var(&cfg.api_key_env) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+    let env = cfg
+        .api_key_env
+        .as_deref()
+        .or_else(|| is_deepseek_api(&cfg.api_base).then_some("DEEPSEEK_API_KEY"))
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if let Some(name) = env {
+        // Even explicitly copied provider-specific env names cannot cross providers.
+        let matches_provider = match name {
+            "DEEPSEEK_API_KEY" => is_deepseek_api(&cfg.api_base),
+            "OPENROUTER_API_KEY" => is_openrouter_api(&cfg.api_base),
+            _ => true,
+        };
+        if matches_provider {
+            if let Some(value) = read_env(name) {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(value.to_string());
+                }
             }
         }
     }
@@ -568,6 +610,36 @@ pub fn record_summarizer_call(
     Ok(())
 }
 
+/// Reserve an expensive attempt before issuing the request, even if it later
+/// times out or the process exits. Store only timestamps, never prompts or keys.
+fn reserve_reasoning_attempt(conn: &Connection, limit: usize, now: i64) -> Result<bool> {
+    if limit == 0 {
+        return Ok(false);
+    }
+    const KEY: &str = "summarizer_reasoning_attempts";
+    let tx = conn.unchecked_transaction()?;
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = ?1",
+            [KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut attempts: Vec<i64> = raw
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    attempts.retain(|ts| *ts > now.saturating_sub(3600));
+    if attempts.len() >= limit {
+        return Ok(false);
+    }
+    attempts.push(now);
+    db::set_meta(&tx, KEY, &serde_json::to_string(&attempts)?)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 pub fn calls_in_last_secs(conn: &Connection, secs: i64) -> i64 {
     let since = (Utc::now() - ChronoDuration::seconds(secs))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -667,7 +739,7 @@ fn summary_payload(
         "max_tokens": 360,
         "temperature": 0.1
     });
-    if api_base == "https://openrouter.ai/api/v1" || api_base == "https://openrouter.ai/api/v1/" {
+    if is_openrouter_api(api_base) {
         if let Some(effort) = reasoning_effort {
             payload["reasoning"] = serde_json::json!({ "effort": effort, "exclude": true });
             payload["max_tokens"] = serde_json::json!(8192);
@@ -679,7 +751,7 @@ fn summary_payload(
         // Account-level provider/BYOK preferences still select the endpoint; don't
         // route private swarm summaries to providers that collect their content.
         payload["provider"] = serde_json::json!({ "data_collection": "deny" });
-    } else if api_base.contains("deepseek.com") || model.contains("deepseek") {
+    } else if is_deepseek_api(api_base) || model.contains("deepseek") {
         payload["thinking"] = serde_json::json!({ "type": "disabled" });
     }
 
@@ -705,6 +777,7 @@ pub fn call_fast_llm(
         user_prompt,
     );
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(if reasoning_effort.is_some() {
             120
@@ -2211,6 +2284,16 @@ fn run_summarizer_pass_with(
             if calls_in_last_secs(conn, 60) >= max_per_min {
                 break;
             }
+            if route.reasoning_effort.is_some()
+                && !reserve_reasoning_attempt(
+                    conn,
+                    cfg.max_reasoning_calls_per_hour,
+                    Utc::now().timestamp(),
+                )?
+            {
+                // Keep the background queue moving on the explicitly configured fast route.
+                continue;
+            }
             let result = call(
                 route.api_base,
                 route.model,
@@ -2265,7 +2348,7 @@ fn run_summarizer_pass_with(
                     }
                     // One cooldown per route, persisted across sweeps: avoid repeatedly
                     // probing unavailable rich models while keeping exact priority on recovery.
-                    let retry_at = Utc::now().timestamp() + 90;
+                    let retry_at = Utc::now().timestamp() + 300;
                     db::set_meta(conn, &route.cooldown_key(), &retry_at.to_string())?;
                 }
             }
@@ -2369,7 +2452,7 @@ mod tests {
         std::fs::write(&fallback_file, "test-fallback-key").unwrap();
         let cfg = &mut ws.config.summarizer;
         cfg.enabled = true;
-        cfg.api_key_env.clear();
+        cfg.api_key_env = Some(String::new());
         cfg.api_key_file = Some(primary_file.display().to_string());
         cfg.api_base = "https://primary.example".into();
         cfg.model = "primary".into();
@@ -2391,6 +2474,113 @@ mod tests {
     }
 
     #[test]
+    fn provider_credentials_are_not_inherited_across_hosts() {
+        let (_tmp, ws, _) = fallback_test_workspace(true, 20);
+        let cfg = &mut ws.config.summarizer.clone();
+        cfg.api_key_env = None;
+        cfg.api_base = "https://openrouter.ai/api/v1".into();
+        // A missing env config must not consult any ambient paid DeepSeek key.
+        assert_eq!(
+            resolve_primary_key(cfg, |_| panic!("unexpected environment lookup")),
+            Some("test-primary-key".into())
+        );
+        cfg.api_key_env = Some("DEEPSEEK_API_KEY".into());
+        assert_eq!(
+            resolve_primary_key(cfg, |_| panic!("wrong provider lookup")),
+            Some("test-primary-key".into())
+        );
+        cfg.api_key_file = None;
+        assert_eq!(
+            resolve_primary_key(cfg, |_| panic!("wrong provider lookup")),
+            None
+        );
+        cfg.api_key_env = Some("OPENROUTER_API_KEY".into());
+        assert_eq!(
+            resolve_primary_key(cfg, |name| {
+                assert_eq!(name, "OPENROUTER_API_KEY");
+                Some("test-openrouter-env".into())
+            }),
+            Some("test-openrouter-env".into())
+        );
+        cfg.api_base = "https://api.deepseek.com".into();
+        cfg.api_key_env = None;
+        assert_eq!(
+            resolve_primary_key(cfg, |name| {
+                assert_eq!(name, "DEEPSEEK_API_KEY");
+                Some("test-deepseek-env".into())
+            }),
+            Some("test-deepseek-env".into())
+        );
+        cfg.api_key_env = Some("OPENROUTER_API_KEY".into());
+        assert_eq!(
+            resolve_primary_key(cfg, |_| panic!("wrong provider lookup")),
+            None
+        );
+        cfg.api_key_env = Some(String::new());
+        assert_eq!(
+            resolve_primary_key(cfg, |_| panic!("disabled environment lookup")),
+            None
+        );
+        cfg.api_key_env = None;
+        for base in [
+            "https://api.deepseek.com.invalid",
+            "https://api.deepseek.com@invalid.example",
+            "http://api.deepseek.com",
+            "https://api.deepseek.com:8443",
+        ] {
+            cfg.api_base = base.into();
+            assert_eq!(
+                resolve_primary_key(cfg, |_| panic!("non-official host lookup")),
+                None
+            );
+        }
+        assert!(is_openrouter_api("https://OPENROUTER.AI/api/v1/"));
+        assert!(!is_openrouter_api("https://openrouter.ai.invalid/api/v1"));
+    }
+
+    #[test]
+    fn reasoning_attempt_budget_is_rolling_persistent_and_pre_reserved() {
+        let (_tmp, mut ws, conn) = fallback_test_workspace(true, 20);
+        let now = Utc::now().timestamp();
+        assert!(reserve_reasoning_attempt(&conn, 2, now).unwrap());
+        assert!(reserve_reasoning_attempt(&conn, 2, now + 1).unwrap());
+        assert!(!reserve_reasoning_attempt(&conn, 2, now + 2).unwrap());
+        assert!(reserve_reasoning_attempt(&conn, 2, now + 3600).unwrap());
+        assert!(!reserve_reasoning_attempt(&conn, 0, now + 3601).unwrap());
+        // A historic/capped budget is still shared after restarting a pass.
+        db::set_meta(
+            &conn,
+            "summarizer_reasoning_attempts",
+            &serde_json::to_string(&vec![now]).unwrap(),
+        )
+        .unwrap();
+        ws.config.summarizer.reasoning_effort = Some("high".into());
+        ws.config.summarizer.max_reasoning_calls_per_hour = 1;
+        let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, effort, _, _| {
+            assert_eq!(model, "fallback");
+            assert!(effort.is_none());
+            mock_summary()
+        })
+        .unwrap();
+        assert_eq!(saved, 1);
+        assert_eq!(calls_in_last_secs(&conn, 60), 1);
+        // An outbound attempt observes its own reservation before any response.
+        let (_tmp, mut ws, conn) = fallback_test_workspace(true, 20);
+        ws.config.summarizer.reasoning_effort = Some("high".into());
+        ws.config.summarizer.max_reasoning_calls_per_hour = 1;
+        let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
+            if model == "primary" {
+                assert!(!reserve_reasoning_attempt(&conn, 1, Utc::now().timestamp()).unwrap());
+                return Err(RetryableLlmError("timeout".into()).into());
+            }
+            mock_summary()
+        })
+        .unwrap();
+        assert_eq!(saved, 1);
+        assert_eq!(calls_in_last_secs(&conn, 60), 2);
+    }
+
+    #[test]
     fn summarizer_fallback_uses_separate_credentials_and_counts_each_attempt() {
         for (
             primary_available,
@@ -2408,8 +2598,7 @@ mod tests {
             (false, "permanent", true, 2, vec!["fallback"], 1),
         ] {
             let (_tmp, ws, conn) = fallback_test_workspace(primary_available, cap);
-            let or_marker =
-                "sk-or-v1-INVALID_TEST_FIXTURE_NOT_A_REAL_API_KEY";
+            let or_marker = "sk-or-v1-INVALID_TEST_FIXTURE_NOT_A_REAL_API_KEY";
             db::log_event(
                 &conn,
                 "test",
@@ -2534,6 +2723,15 @@ mod tests {
                 reasoning_effort: None,
             },
         ];
+        let or_marker = "sk-or-v1-INVALID_FOUR_ROUTE_TEST_FIXTURE";
+        db::log_event(
+            &conn,
+            "test",
+            "test",
+            &format!("four-route-marker test-primary-key test-fallback-key {or_marker}"),
+            None,
+        )
+        .unwrap();
         let mut attempted = Vec::new();
         let saved = run_summarizer_pass_with(
             &ws,
@@ -2541,6 +2739,12 @@ mod tests {
             true,
             |base, model, key, effort, system, user| {
                 attempted.push(model.to_string());
+                assert!(user.contains("four-route-marker"));
+                for prompt in [system, user] {
+                    assert!(!prompt.contains("test-primary-key"));
+                    assert!(!prompt.contains("test-fallback-key"));
+                    assert!(!prompt.contains(or_marker));
+                }
                 let payload = summary_payload(base, model, effort, system, user);
                 if base.contains("openrouter.ai") {
                     assert_eq!(key, "test-primary-key");

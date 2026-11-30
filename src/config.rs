@@ -391,9 +391,9 @@ pub struct SummarizerConfig {
     /// Fast model ID (default: deepseek-v4-flash)
     #[serde(default = "default_summarizer_model")]
     pub model: String,
-    /// Environment variable holding API key (checked first)
-    #[serde(default = "default_summarizer_key_env")]
-    pub api_key_env: String,
+    /// Explicit environment override; omitted means DEEPSEEK_API_KEY only for
+    /// the official DeepSeek HTTPS API, otherwise file-only. An empty value disables it.
+    pub api_key_env: Option<String>,
     /// Optional 0600 secret file holding the API key (e.g. ~/.config/cuteafd/secrets/deepseek.key)
     pub api_key_file: Option<String>,
     /// Optional OpenRouter reasoning effort (e.g. high); absent uses fast non-thinking mode.
@@ -410,6 +410,10 @@ pub struct SummarizerConfig {
     /// Global maximum LLM summarizer API calls per minute (default 20)
     #[serde(default = "default_summarizer_max_calls_per_min")]
     pub max_calls_per_min: usize,
+    /// Rolling hourly maximum of reasoning-route attempts, reserved before sending.
+    /// At the limit, skip reasoning routes and use the configured fast routes.
+    #[serde(default = "default_summarizer_reasoning_calls_per_hour")]
+    pub max_reasoning_calls_per_hour: usize,
 }
 
 /// Independent credentials and pinned model for a secondary endpoint.
@@ -427,13 +431,14 @@ impl Default for SummarizerConfig {
             enabled: false,
             api_base: default_summarizer_api_base(),
             model: default_summarizer_model(),
-            api_key_env: default_summarizer_key_env(),
+            api_key_env: None,
             api_key_file: None,
             reasoning_effort: None,
             fallbacks: Vec::new(),
             batch_per_tick: default_summarizer_batch(),
             pulse_interval_secs: default_summarizer_pulse_secs(),
             max_calls_per_min: default_summarizer_max_calls_per_min(),
+            max_reasoning_calls_per_hour: default_summarizer_reasoning_calls_per_hour(),
         }
     }
 }
@@ -444,9 +449,6 @@ fn default_summarizer_api_base() -> String {
 fn default_summarizer_model() -> String {
     "deepseek-v4-flash".to_string()
 }
-fn default_summarizer_key_env() -> String {
-    "DEEPSEEK_API_KEY".to_string()
-}
 fn default_summarizer_batch() -> usize {
     4
 }
@@ -455,6 +457,9 @@ fn default_summarizer_pulse_secs() -> u64 {
 }
 fn default_summarizer_max_calls_per_min() -> usize {
     20
+}
+fn default_summarizer_reasoning_calls_per_hour() -> usize {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

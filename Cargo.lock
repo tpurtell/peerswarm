@@ -950,6 +950,7 @@ dependencies = [
  "tempfile",
  "toml",
  "ureq",
+ "url",
  "uuid",
 ]
 
