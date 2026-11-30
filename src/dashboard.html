@@ -2885,7 +2885,7 @@ function budgetRefreshSaid(peer, res, e) { // what one answer means, in the page
     refresh_failed: 'The refresh failed on the server. The last reading is kept.',
   };
   if (by[code]) return [by[code], true];
-  if (e.status === 401) return ['This device is locked or signed out, so nothing was read. Unlock it and try again.', true];   // refused before the handler
+  if (e.status === 401) return ['This device is signed out, so nothing was read. Unlock it, then press Refresh again.', true];   // refused before the handler. Whether the stored token or only the session was refused is not known from one request: the unlock settles it.
   if (e.status === 403) return [`This device was not allowed to do that (${String(e.message || 'forbidden').slice(0, 120)}), so nothing was read.`, true];
   if (e.status === 400) return [`The server did not accept the request (${String(e.message || 'invalid').slice(0, 120)}), so nothing was read.`, true];
   if (e.status) return unknown(`The server answered ${e.status}${e.message ? ' (' + String(e.message).slice(0, 120) + ')' : ''}`);
@@ -2902,7 +2902,7 @@ async function budgetRefresh(peer) {
   const draw = () => { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); };
   Object.assign(s, { busy: true, note: '', bad: false }); draw();
   let res = null, err = null, late = false;
-  const sent = operatorPost('/api/operator/budget-refresh', { peer_id: peer }, { quiet: true }).then((r) => { res = r; }, (e) => { err = e; });
+  const sent = operatorPost('/api/operator/budget-refresh', { peer_id: peer }, { quiet: true, once: true, ownPrompt: true }).then((r) => { res = r; }, (e) => { err = e; });   // one press, one request; only budgetShowing decides about the unlock sheet
   await Promise.race([sent, new Promise(r => setTimeout(() => { late = res === null && err === null; r(); }, BUDGET_RF_LIMIT_MS))]);
   if (late) { sent.then(() => refreshSnapshot()); err = 'late'; res = null; }   // its answer, when it comes, changes no words here: only the snapshot is read again
   const [note, bad] = budgetRefreshSaid(peer, res, err);
@@ -2911,7 +2911,7 @@ async function budgetRefresh(peer) {
   // the tile it is about. If the operator has gone elsewhere the note waits on the tile. Nothing is asked again after
   // unlocking. (A locked device is refused before anything is sent, in the same turn as the press, so its tile is
   // still on screen; a 401 can arrive later.)
-  const locked = !!err && (err.message === 'missing token' || err.status === 401);
+  const locked = !!err && (err.message === 'missing token' || err.status === 401);   // a 401 that comes after the time limit is not here: err is 'late' by then, and that answer is not used
   if (locked) { if (budgetShowing(peer)) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host). Then press Refresh again.', true); }
   else refreshSnapshot();                                 // whatever came back, the tile's reading is the next snapshot's
 }
@@ -6137,13 +6137,13 @@ function ensureSession(force) {
   })();
   return AUTH.minting;
 }
-function tokenRejected() {
+function tokenRejected(silent) { // silent: the caller offers the unlock sheet itself, where it belongs
   try { localStorage.removeItem('peerswarm_op_token'); } catch {}
   AUTH.session = false;
   updateAuthBar();
-  openSettings('That token was rejected. Paste a fresh one from `peerswarm ask token`.', true);
+  if (!silent) openSettings('That token was rejected. Paste a fresh one from `peerswarm ask token`.', true);
 }
-async function noteForbidden(res) {
+async function noteForbidden(res, silent) {
   let d = {}; try { d = await res.json(); } catch {}
   const aboutOrigin = ['foreign_origin', 'session_header_required', 'insecure_origin'].includes(d.code) || (!d.code && /\b(host|origin)\b/i.test(String(d.error || '')));
   if (!aboutOrigin) return;   // e.g. an artifact path outside the store: not an address problem
@@ -6152,7 +6152,7 @@ async function noteForbidden(res) {
     : d.code === 'insecure_origin' ? `The server will not start a session over this address. Open the dashboard at ${where}.`
     : `The server refused this address (${location.origin}). Open the dashboard at ${where}.`;
   renderLock();
-  toast(AUTH.forbidden, { error: true, ms: 8000 });
+  if (!silent) toast(AUTH.forbidden, { error: true, ms: 8000 });
 }
 async function purgeLocalData() { // nothing readable may stay on a device that is no longer signed in
   if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
@@ -6473,6 +6473,13 @@ function openSettingsAt(section) { // #settings/passkeys: where a "new sign-in" 
   openSettings();
   if (section === 'passkeys') setTimeout(() => { const c = $('passkeyCard'); if (c && !c.hidden) c.scrollIntoView({ block: 'start' }); }, 250);
 }
+// Two options change what happens on a 401, for a caller that must stay in charge of both. Without them nothing here
+// is different from before.
+//   once       one request, whatever it answers: no session is renewed and nothing is sent a second time. A 401 then
+//              cannot tell a rejected token from a session that has ended, so the stored token is kept: the session is
+//              marked ended, and the ordinary unlock (or the next read) settles which it was.
+//   ownPrompt  the caller decides whether to offer the unlock sheet. The sign-in state is cleared as usual, but this
+//              function opens no sheet and shows no message about it, on any path it can take.
 async function operatorPost(path, payload, opts = {}) {
   if (!isUnlocked()) {
     if (!opts.quiet) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
@@ -6488,7 +6495,7 @@ async function operatorPost(path, payload, opts = {}) {
   try {
     res = await send();
     // The session may have been revoked or never minted: make one from the token and try once more.
-    if (res.status === 401 && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) res = await send();
+    if (!opts.once && res.status === 401 && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) res = await send();
   } catch (e) {
     if (!opts.quiet) toast('Not sent: no connection. Your text is kept.', { error: true, ms: 6000 });
     throw e;
@@ -6498,10 +6505,10 @@ async function operatorPost(path, payload, opts = {}) {
   try { data = JSON.parse(txt); } catch { data = { error: txt }; }
   if (!res.ok) {
     if (res.status === 401) {
-      if (getOperatorToken()) tokenRejected();
-      else { AUTH.session = false; updateAuthBar(); if (!opts.quiet) openSettings('This device is signed out. Unlock again to continue.', true); }
+      if (getOperatorToken() && !opts.once) tokenRejected(opts.ownPrompt);
+      else { AUTH.session = false; updateAuthBar(); if (!opts.quiet && !opts.ownPrompt) openSettings('This device is signed out. Unlock again to continue.', true); }
     } else if (res.status === 403 && (data.code === 'foreign_origin' || data.code === 'session_header_required')) {
-      noteForbidden(new Response(JSON.stringify(data), { status: 403 }));
+      noteForbidden(new Response(JSON.stringify(data), { status: 403 }), opts.ownPrompt);
     } else if (!opts.quiet) toast(data.error || `HTTP ${res.status}`, { error: true, ms: 6000 });
     const err = new Error(data.error || `HTTP ${res.status}`); err.status = res.status; err.code = data.code; err.data = data;
     throw err;
