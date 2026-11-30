@@ -1486,11 +1486,12 @@ fn handle_connection(
                         renew_cookie.as_deref(),
                     )
                 }
-                Ok(summarizer::SummaryLookupOutcome::Pending { kind, id }) => {
+                Ok(summarizer::SummaryLookupOutcome::Pending { kind, id, last_failure_at }) => {
                     let body = serde_json::json!({
                         "pending": true,
                         "kind": kind,
                         "id": id,
+                        "last_failure_at": last_failure_at,
                     })
                     .to_string();
                     write_response_maybe_gzip(
@@ -2413,6 +2414,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "summaries.v2",
         "summaries.bullets",
         "summaries.artifact",
+        "summaries.queue_idempotent",
         "artifact.raw",
         "artifact.link",
         "digest",

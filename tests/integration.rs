@@ -6857,6 +6857,16 @@ fn test_r2_summarizer_redaction_lazy_artifact_review_bullets_and_tags() {
     let pend_v: serde_json::Value = serde_json::from_str(&pend_b).unwrap();
     assert_eq!(pend_v["pending"], true);
     assert_eq!(pend_v["kind"], "artifact");
+    assert!(pend_v["last_failure_at"].is_null());
+    conn.execute("UPDATE summary_requests SET requested_at='2000-01-01T00:00:00Z' WHERE entity_id=?1",
+        [&art.rel_path]).unwrap();
+    summarizer::record_summarizer_call(&conn, "artifact", &art.rel_path, false).unwrap();
+    let (retry_h, retry_b) = http_get(&format!("/api/summary?kind=artifact&id={}", art.rel_path));
+    assert!(retry_h.starts_with("HTTP/1.1 202 Accepted"));
+    let retry_v: serde_json::Value = serde_json::from_str(&retry_b).unwrap();
+    assert!(retry_v["last_failure_at"].as_str().is_some());
+    assert_eq!(conn.query_row("SELECT requested_at FROM summary_requests WHERE entity_id=?1",
+        [&art.rel_path], |r| r.get::<_, String>(0)).unwrap(), "2000-01-01T00:00:00Z");
 
     let existing = summarizer::load_summary_map(&conn).unwrap();
     let jobs = summarizer::collect_all_pending_jobs(&ws, &conn, &existing, false).unwrap();

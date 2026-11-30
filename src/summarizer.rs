@@ -75,7 +75,7 @@ pub struct PendingSummaryJob {
 #[derive(Debug, Clone)]
 pub enum SummaryLookupOutcome {
     Ready(LlmSummary),
-    Pending { kind: String, id: String },
+    Pending { kind: String, id: String, last_failure_at: Option<String> },
     Disabled { kind: String, id: String },
     NotFound(String),
     BadRequest(String),
@@ -413,11 +413,29 @@ pub fn enqueue_summary_request(conn: &Connection, entity_type: &str, entity_id: 
         "INSERT INTO summary_requests (entity_type, entity_id, priority, requested_at)
          VALUES (?1, ?2, 0, ?3)
          ON CONFLICT(entity_type, entity_id) DO UPDATE SET
-           priority = 0,
-           requested_at = excluded.requested_at",
+           priority = 0",
         params![entity_type, entity_id, now_iso()],
     )?;
     Ok(())
+}
+
+/// Last actual attempt, not the last failure followed by a successful fallback.
+pub fn last_failed_attempt_at(conn: &Connection, entity_type: &str, entity_id: &str) -> Result<Option<String>> {
+    let attempt: Option<(bool, String)> = conn.query_row(
+        "SELECT ok, created_at FROM summarizer_calls
+         WHERE entity_type=?1 AND entity_id=?2 ORDER BY id DESC LIMIT 1",
+        params![entity_type, entity_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    Ok(attempt.and_then(|(ok, at)| (!ok).then_some(at)))
+}
+
+const SUMMARY_FAILURE_BACKOFF_SECS: i64 = 60;
+
+fn summary_failure_in_backoff(conn: &Connection, kind: &str, id: &str) -> Result<bool> {
+    Ok(last_failed_attempt_at(conn, kind, id)?
+        .as_deref().and_then(age_secs)
+        .is_some_and(|age| age < SUMMARY_FAILURE_BACKOFF_SECS))
 }
 
 pub fn mark_summary_stale(
@@ -712,9 +730,17 @@ fn retryable_http_status(status: u16) -> bool {
     status == 429 || (500..=599).contains(&status)
 }
 
-fn retryable_request_failure(err: &ureq::Error) -> bool {
+fn retryable_http_status_for_api(api_base: &str, status: u16) -> bool {
+    // OpenRouter returns 404 when the requested model has no endpoint under
+    // the configured provider/key selection. This is route availability,
+    // not authorization to change that provider policy. Only try separately
+    // configured fallback routes; 400/401/403/422 remain permanent.
+    retryable_http_status(status) || (status == 404 && is_openrouter_api(api_base))
+}
+
+fn retryable_request_failure(api_base: &str, err: &ureq::Error) -> bool {
     match err {
-        ureq::Error::Status(status, _) => retryable_http_status(*status),
+        ureq::Error::Status(status, _) => retryable_http_status_for_api(api_base, *status),
         ureq::Error::Transport(transport) => matches!(
             transport.kind(),
             ureq::ErrorKind::Dns | ureq::ErrorKind::ConnectionFailed | ureq::ErrorKind::Io
@@ -797,7 +823,7 @@ pub fn call_fast_llm(
                 "LLM summarizer request failed ({url}): {}",
                 sanitize_err(&e.to_string(), api_key)
             );
-            if retryable_request_failure(&e) {
+            if retryable_request_failure(api_base, &e) {
                 anyhow::Error::new(RetryableLlmError(message))
             } else {
                 anyhow::anyhow!(message)
@@ -1339,6 +1365,7 @@ pub fn lookup_or_request_summary(
         Ok(SummaryLookupOutcome::Pending {
             kind: kind_clean.to_string(),
             id: id_clean.to_string(),
+            last_failure_at: last_failed_attempt_at(conn, kind_clean, id_clean)?,
         })
     } else {
         Ok(SummaryLookupOutcome::Disabled {
@@ -1409,10 +1436,15 @@ pub fn collect_all_pending_jobs(
     // --- Priority 0a: On-demand lazy summary_requests (e.g. `artifact` from GET /api/summary) ---
     {
         let mut stmt = conn.prepare(
-            "SELECT entity_type, entity_id FROM summary_requests ORDER BY priority ASC, requested_at ASC LIMIT 20",
+            "SELECT r.entity_type, r.entity_id FROM summary_requests r
+             ORDER BY COALESCE((SELECT c.ok=0 AND c.created_at>=?1 FROM summarizer_calls c
+                 WHERE c.entity_type=r.entity_type AND c.entity_id=r.entity_id ORDER BY c.id DESC LIMIT 1), 0),
+                 r.priority ASC, r.requested_at ASC LIMIT 20",
         )?;
+        let cutoff = (Utc::now() - ChronoDuration::seconds(SUMMARY_FAILURE_BACKOFF_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let reqs: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
             .flatten()
             .collect();
         for (et, eid) in reqs {
@@ -2265,11 +2297,17 @@ fn run_summarizer_pass_with(
     let mut saved = 0usize;
     let has_alternates = routes.len() > 1;
 
-    for job in all_pending.into_iter().take(batch_cap) {
-        if calls_in_last_secs(conn, 60) >= max_per_min {
+    let mut attempted_jobs = 0usize;
+    for job in all_pending {
+        if attempted_jobs >= batch_cap || calls_in_last_secs(conn, 60) >= max_per_min {
             break;
         }
-        let mut completed = false;
+        // A failing entity must not monopolize the first queue position or
+        // retry every sweep. A successful fallback clears this backoff.
+        if summary_failure_in_backoff(conn, &job.entity_type, &job.entity_id)? {
+            continue;
+        }
+        let mut attempted = false;
         for route in &routes {
             let retry_at = if has_alternates {
                 db::get_meta(conn, &route.cooldown_key())
@@ -2293,6 +2331,10 @@ fn run_summarizer_pass_with(
             {
                 // Keep the background queue moving on the explicitly configured fast route.
                 continue;
+            }
+            if !attempted {
+                attempted = true;
+                attempted_jobs += 1;
             }
             let result = call(
                 route.api_base,
@@ -2325,7 +2367,6 @@ fn run_summarizer_pass_with(
                     {
                         saved += 1;
                     }
-                    completed = true;
                     break;
                 }
                 Err(err) => {
@@ -2353,7 +2394,9 @@ fn run_summarizer_pass_with(
                 }
             }
         }
-        if !completed {
+        // All routes are cooling down or outside their budgets: no other
+        // entity can proceed on this sweep. Otherwise skip failed entities.
+        if !attempted {
             break;
         }
     }
@@ -2668,6 +2711,11 @@ mod tests {
         assert_eq!(saved, 0);
         assert_eq!(attempted, ["primary", "fallback"]);
         attempted.clear();
+        // No calls at all while the entity is in backoff.
+        assert_eq!(run_summarizer_pass_with(&ws, &conn, true, |_, _, _, _, _, _| {
+            panic!("recently failed entity was retried")
+        }).unwrap(), 0);
+        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z'", []).unwrap();
         let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
             attempted.push(model.to_string());
             Err(RetryableLlmError("temporary failure".into()).into())
@@ -2679,6 +2727,7 @@ mod tests {
             db::set_meta(&conn, &route.cooldown_key(), "0").unwrap();
         }
         attempted.clear();
+        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z'", []).unwrap();
         let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
             attempted.push(model.to_string());
             mock_summary()
@@ -2692,6 +2741,60 @@ mod tests {
         for status in [429, 500, 503, 599] {
             assert!(retryable_http_status(status));
         }
+        assert!(retryable_http_status_for_api("https://openrouter.ai/api/v1", 404));
+        assert!(!retryable_http_status_for_api("https://api.deepseek.com", 404));
+        for status in [400, 401, 403, 422] {
+            assert!(!retryable_http_status_for_api("https://openrouter.ai/api/v1", status));
+        }
+    }
+
+    #[test]
+    fn failed_summary_does_not_block_other_requests_or_move_fifo() {
+        let (_tmp, mut ws, conn) = fallback_test_workspace(true, 20);
+        ws.config.summarizer.batch_per_tick = 2;
+        let a = "data/first.md";
+        let b = "data/second.md";
+        std::fs::write(ws.data_dir.join("first.md"), "Fixture first artifact").unwrap();
+        std::fs::write(ws.data_dir.join("second.md"), "Fixture second artifact").unwrap();
+        enqueue_summary_request(&conn, "artifact", a).unwrap();
+        conn.execute("UPDATE summary_requests SET requested_at='2000-01-01T00:00:00Z'", []).unwrap();
+        enqueue_summary_request(&conn, "artifact", b).unwrap();
+        // The repeated GET preserves the old queue position.
+        let pending = lookup_or_request_summary(&ws, &conn, "artifact", a).unwrap();
+        assert!(matches!(pending, SummaryLookupOutcome::Pending { last_failure_at: None, .. }));
+        assert_eq!(conn.query_row("SELECT requested_at FROM summary_requests WHERE entity_id=?1", [a],
+            |r| r.get::<_, String>(0)).unwrap(), "2000-01-01T00:00:00Z");
+
+        let mut attempts = Vec::new();
+        let saved = run_summarizer_pass_with(&ws, &conn, false, |_, model, _, _, _, user| {
+            assert_eq!(model, "primary", "permanent errors do not transfer to fallback");
+            if user.contains("Fixture first artifact") {
+                attempts.push(a);
+                bail!("fixture permanent rejection")
+            }
+            assert!(user.contains("Fixture second artifact"));
+            attempts.push(b);
+            mock_summary()
+        }).unwrap();
+        assert_eq!(attempts, [a,b]);
+        assert_eq!(saved, 1);
+        assert!(get_summary(&conn, "artifact", a).unwrap().is_none());
+        assert!(get_summary(&conn, "artifact", b).unwrap().is_some());
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "artifact", a).unwrap(),
+            SummaryLookupOutcome::Pending { last_failure_at: Some(_), .. }));
+        assert!(last_failed_attempt_at(&conn, "artifact", b).unwrap().is_none());
+        assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, _| {
+            panic!("failed artifact retried inside backoff")
+        }).unwrap(), 0);
+
+        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z' WHERE entity_id=?1", [a]).unwrap();
+        assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, model, _, _, _, user| {
+            assert_eq!(model, "primary");
+            assert!(user.contains("Fixture first artifact"));
+            mock_summary()
+        }).unwrap(), 1);
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "artifact", a).unwrap(), SummaryLookupOutcome::Ready(_)));
+        assert!(last_failed_attempt_at(&conn, "artifact", a).unwrap().is_none());
     }
 
     #[test]

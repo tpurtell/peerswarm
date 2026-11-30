@@ -448,6 +448,7 @@ CREATE TABLE IF NOT EXISTS summarizer_calls (
 );
 
 CREATE INDEX IF NOT EXISTS idx_summarizer_calls_time ON summarizer_calls(created_at);
+CREATE INDEX IF NOT EXISTS idx_summarizer_calls_entity ON summarizer_calls(entity_type, entity_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS operator_read_marks (
     scope TEXT NOT NULL,
