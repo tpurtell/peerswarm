@@ -922,11 +922,10 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     let Some(_input_guard) = tmux::try_peer_input_lock(ws, peer_id)? else { return Ok(AlreadyRunning); };
     let health = tmux::probe_peer_health(ws, conn, peer_id)?;
     if !health.pane_alive { return Ok(Unavailable); }
-    if !matches!(health.status.as_str(), "idle" | "waiting") { return Ok(Busy); }
+    if !matches!(health.status.as_str(), "idle" | "waiting" | "quota_exhausted") { return Ok(Busy); }
     // Visible screen only: never treat old scrollback /usage as a new reading.
     let before = tmux::capture_pane(&health.tmux_target, 0)?;
-    if (peer.cli == "codex" && tmux::is_codex_subagent_view(&before)) || tmux::classify_screen(&peer.cli, &before).0 != "idle"
-        || !tmux::peer_input_idle_proven(conn, peer_id, &peer.cli, &before)? {
+    if !tmux::peer_input_idle_proven(conn, peer_id, &peer.cli, &before)? {
         return Ok(Busy);
     }
     let account_id = crate::accounts::active_account_id(conn, peer_id)?;
@@ -944,7 +943,7 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     while std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(600));
         let current = tmux::capture_pane(&health.tmux_target, 0)?;
-        if tmux::classify_screen(&peer.cli, &current).0 == "asking" { return Ok(ScreenChanged); }
+        if tmux::screen_has_approval_modal(&current) { return Ok(ScreenChanged); }
         let Some(reading) = new_usage_reading(&peer.cli, &before, &current, Utc::now()) else { continue; };
         // Dismiss only the exact known usage overlay we just read. Never
         // press Escape on an unknown screen or a timeout/approval prompt.

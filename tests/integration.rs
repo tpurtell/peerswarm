@@ -14419,7 +14419,7 @@ fn test_budget_refresh_guarded_fake_cli() {
     std::fs::write(&script, r#"#!/bin/bash
 n=0
 prompt() { printf '› \nGPT-6.2-Sol high · /tmp/fixture · Context 99%% left · weekly 67%% left · 0 out · Main [default]\n'; }
-printf 'Fake CLI ready\n'
+printf 'You have reached your weekly limit.\n'
 prompt
 while IFS= read -r line; do
     if [[ "$line" == /status ]]; then
