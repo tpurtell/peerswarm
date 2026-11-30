@@ -17840,4 +17840,54 @@ model = "opus"
         .expect("(h) `--force` must remove dirty nested-submodule worktree");
     assert!(!Path::new(&removed_force).exists());
     assert!(!wt_force.exists());
+
+    // (i - Review #176 I3) Offline submodule (no `refs/remotes/*`) whose commit object exists ONLY
+    // as an unreachable/unreferenced loose object in `<owner_repo>/.git/modules/third_party/outer`
+    // MUST STILL BE REFUSED without `--force` (mere `cat-file -e` is NOT durable retention)!
+    let wt_offline = make_wt("sub-offline");
+    let off_outer = wt_offline.join("third_party/outer");
+    let off_orig = run_git(&off_outer, &["rev-parse", "HEAD"]);
+    run_git(&off_outer, &["remote", "remove", "origin"]);
+    run_git(&off_outer, &["checkout", "-b", "offline-loose-branch"]);
+    std::fs::write(off_outer.join("loose.txt"), "unreachable-in-owner\n").unwrap();
+    run_git(&off_outer, &["add", "loose.txt"]);
+    run_git(&off_outer, &["commit", "-m", "loose commit only"]);
+    let loose_sha = run_git(&off_outer, &["rev-parse", "HEAD"]);
+    run_git(&off_outer, &["checkout", "--detach", &off_orig]);
+
+    // Copy the commit object into owner's `.git/modules/third_party/outer` WITHOUT creating any
+    // durable branch/remote/tag ref (FETCH_HEAD only -> unreachable/GC-able loose object!).
+    let owner_mod = root.join(".git/modules/third_party/outer");
+    run_git(
+        &root,
+        &[
+            "--git-dir",
+            owner_mod.to_str().unwrap(),
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "--no-tags",
+            off_outer.to_str().unwrap(),
+            "offline-loose-branch",
+        ],
+    );
+    // Confirm the object physically exists in `owner_mod` (would fool `cat-file -e`!), yet removal MUST refuse!
+    run_git(
+        &root,
+        &[
+            "--git-dir",
+            owner_mod.to_str().unwrap(),
+            "cat-file",
+            "-e",
+            &format!("{loose_sha}^{{commit}}"),
+        ],
+    );
+    let err_off = state::remove_worktree(&ws, &conn, "sub-offline", false)
+        .expect_err("(i) offline unreachable loose object in owner module store MUST still be refused");
+    let msg_off = format!("{err_off:#}");
+    assert!(
+        msg_off.contains("not durably reachable") && msg_off.contains(&loose_sha),
+        "(i) expected durable-reachability refusal naming {loose_sha}, got: {msg_off}"
+    );
+    state::remove_worktree(&ws, &conn, "sub-offline", true).unwrap();
 }

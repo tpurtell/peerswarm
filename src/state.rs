@@ -509,7 +509,7 @@ fn run_git_readonly(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     Ok(out)
 }
 
-/// Recursively discover declared/tracked submodule relative paths inside `dir` (fail-closed).
+/// Direct submodule descriptor discovered in a checkout (`rel_path`, optional `.gitmodules` name).
 fn discover_direct_submodules(dir: &Path) -> Result<Vec<(String, Option<String>)>> {
     let mut subs: std::collections::BTreeMap<String, Option<String>> =
         std::collections::BTreeMap::new();
@@ -526,20 +526,19 @@ fn discover_direct_submodules(dir: &Path) -> Result<Vec<(String, Option<String>)
         let meta_str = std::str::from_utf8(&entry[..tab_pos]).unwrap_or("");
         let mut parts = meta_str.split_whitespace();
         let mode = parts.next().unwrap_or("");
-        let sha = parts.next().unwrap_or("");
         if mode == "160000" {
             let rel = std::str::from_utf8(&entry[tab_pos + 1..])
                 .with_context(|| format!("non-UTF8 submodule path in {}", dir.display()))?
                 .trim_end_matches('/')
                 .to_string();
             if !rel.is_empty() {
-                subs.insert(rel, Some(sha.to_string()));
+                subs.entry(rel).or_insert(None);
             }
         }
     }
 
-    // 2. Also parse `.gitmodules` if present so any declared submodule path is never missed.
-    //    Distinguish genuine absence (`NotFound`) from I/O errors or symlinks (Review #175 I3).
+    // 2. Also parse `.gitmodules` if present so any declared submodule path & exact module name
+    //    is captured. Distinguish genuine absence (`NotFound`) from I/O errors or symlinks (I3).
     let gm_path = dir.join(".gitmodules");
     match std::fs::symlink_metadata(&gm_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -584,13 +583,18 @@ fn discover_direct_submodules(dir: &Path) -> Result<Vec<(String, Option<String>)
                     continue;
                 }
                 if let Some(nl) = rec.iter().position(|&b| b == b'\n') {
+                    let key = std::str::from_utf8(&rec[..nl]).unwrap_or("");
+                    let mod_name = key
+                        .strip_prefix("submodule.")
+                        .and_then(|s| s.strip_suffix(".path"))
+                        .map(str::to_string);
                     let rel = std::str::from_utf8(&rec[nl + 1..])
                         .with_context(|| format!("non-UTF8 .gitmodules path in {}", dir.display()))?
                         .trim()
                         .trim_end_matches('/')
                         .to_string();
                     if !rel.is_empty() {
-                        subs.entry(rel).or_insert(None);
+                        subs.insert(rel, mod_name);
                     }
                 }
             }
@@ -681,14 +685,25 @@ fn recorded_submodule_sha_in_head(dir: &Path, sub_rel: &str) -> Result<Option<St
     Ok(None)
 }
 
-/// Verify a submodule checkout directory and its gitdir are strictly confined inside the worktree
-/// and owning repository's `.git` store (refusing symlink escapes or crafted `gitdir:` paths, I3).
+/// Verify exact submodule checkout root (`--show-toplevel`) and exact gitdir identity
+/// (`--absolute-git-dir`) inside the parent checkout / owning repo's module tree (Review #176 I2).
+/// Returns the canonicalized submodule gitdir.
 fn verify_submodule_confinement(
     parent_dir: &Path,
     sub_dir: &Path,
     owner_repo: &Path,
+    sub_rel: &str,
+    sub_mod_name: &str,
     full_rel: &str,
-) -> Result<()> {
+) -> Result<PathBuf> {
+    if Path::new(sub_mod_name)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        bail!(
+            "refusing removal: submodule '{full_rel}' has unsafe module name '{sub_mod_name}'"
+        );
+    }
     let canon_parent = parent_dir.canonicalize().with_context(|| {
         format!(
             "failed canonicalizing parent '{}' for submodule '{full_rel}'",
@@ -709,6 +724,35 @@ fn verify_submodule_confinement(
         );
     }
 
+    // Exact checkout root check: `git rev-parse --show-toplevel` MUST equal `canon_sub` exactly!
+    let top_out = run_git_readonly(&canon_sub, &["rev-parse", "--show-toplevel"])?;
+    let top_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    let canon_top = Path::new(&top_raw).canonicalize().with_context(|| {
+        format!(
+            "failed canonicalizing --show-toplevel '{}' for submodule '{full_rel}'",
+            top_raw
+        )
+    })?;
+    if canon_top != canon_sub {
+        bail!(
+            "refusing removal: submodule '{full_rel}' --show-toplevel ({}) does not match exact checkout path ({})",
+            canon_top.display(),
+            canon_sub.display()
+        );
+    }
+
+    // Exact gitdir identity check: must be either embedded `<canon_sub>/.git`, or the exact
+    // expected module dir `<parent_gitdir>/modules/<sub_mod_name>` (or `<sub_rel>`), or
+    // `<owner_git>/modules/<full_rel>` (when git shares top-level modules).
+    let parent_gitdir_out = run_git_readonly(&canon_parent, &["rev-parse", "--absolute-git-dir"])?;
+    let canon_parent_gitdir = Path::new(String::from_utf8_lossy(&parent_gitdir_out.stdout).trim())
+        .canonicalize()
+        .with_context(|| {
+            format!(
+                "failed canonicalizing parent gitdir for submodule '{full_rel}'"
+            )
+        })?;
+
     let gitdir_out = run_git_readonly(&canon_sub, &["rev-parse", "--absolute-git-dir"])?;
     let gitdir_raw = String::from_utf8_lossy(&gitdir_out.stdout).trim().to_string();
     if gitdir_raw.is_empty() {
@@ -726,24 +770,70 @@ fn verify_submodule_confinement(
             owner_repo.display()
         )
     })?;
-    let allowed_worktrees = canon_owner_git.join("worktrees");
-    let allowed_modules = canon_owner_git.join("modules");
-    let confined_gitdir = canon_gitdir.starts_with(&canon_sub)
-        || canon_gitdir.starts_with(&allowed_worktrees)
-        || canon_gitdir.starts_with(&allowed_modules);
-    if !confined_gitdir {
+
+    let expected_embedded = canon_sub.join(".git");
+    let expected_in_parent_by_name = canon_parent_gitdir.join("modules").join(sub_mod_name);
+    let expected_in_parent_by_rel = canon_parent_gitdir.join("modules").join(sub_rel);
+    let expected_in_owner_by_full = canon_owner_git.join("modules").join(full_rel);
+    let expected_in_owner_by_name = canon_owner_git.join("modules").join(sub_mod_name);
+
+    let exact_match = canon_gitdir == expected_embedded
+        || canon_gitdir == expected_in_parent_by_name
+        || canon_gitdir == expected_in_parent_by_rel
+        || canon_gitdir == expected_in_owner_by_full
+        || canon_gitdir == expected_in_owner_by_name;
+    if !exact_match {
         bail!(
-            "refusing removal: submodule '{full_rel}' gitdir ({}) escapes outside worktree/owning repo .git store",
-            canon_gitdir.display()
+            "refusing removal: submodule '{full_rel}' gitdir ({}) does not match exact expected module gitdir (parent modules: {}, embedded: {})",
+            canon_gitdir.display(),
+            expected_in_parent_by_name.display(),
+            expected_embedded.display()
         );
     }
-    Ok(())
+    Ok(canon_gitdir)
+}
+
+/// Resolve and independently verify confinement of the external owning repo's submodule gitdir
+/// candidate for offline durable-retention checks (Review #176 I2 + I3).
+fn resolve_external_owner_module_gitdir(
+    owner_repo: &Path,
+    sub_mod_chain: &[String],
+    current_sub_gitdir: &Path,
+) -> Option<PathBuf> {
+    let canon_owner_git = owner_repo.join(".git").canonicalize().ok()?;
+    let canon_modules_root = canon_owner_git.join("modules").canonicalize().ok()?;
+    let mut candidate = canon_modules_root.clone();
+    for (idx, seg) in sub_mod_chain.iter().enumerate() {
+        if Path::new(seg)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        {
+            return None;
+        }
+        if idx > 0 {
+            candidate = candidate.join("modules");
+        }
+        candidate = candidate.join(seg);
+    }
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let canon_cand = candidate.canonicalize().ok()?;
+    // Must stay strictly inside `<owner_repo>/.git/modules` AND be distinct from this worktree's
+    // own submodule gitdir (otherwise it is NOT an external backup!).
+    if !canon_cand.starts_with(&canon_modules_root) || canon_cand == current_sub_gitdir {
+        return None;
+    }
+    Some(canon_cand)
 }
 
 fn verify_checkout_tree_recursive(
     dir: &Path,
     owner_repo: &Path,
     rel_prefix: Option<&str>,
+    mod_chain: &[String],
+    current_sub_gitdir: Option<&Path>,
     parent_recorded_sha: Option<&str>,
     found_submodules: &mut bool,
 ) -> Result<()> {
@@ -758,11 +848,15 @@ fn verify_checkout_tree_recursive(
     if !direct_subs.is_empty() {
         *found_submodules = true;
     }
-    for (sub_rel, _index_sha) in direct_subs {
+    for (sub_rel, sub_mod_opt) in direct_subs {
+        let sub_mod_name = sub_mod_opt.unwrap_or_else(|| sub_rel.clone());
         let full_rel = match rel_prefix {
             None => sub_rel.clone(),
             Some(p) => format!("{p}/{sub_rel}"),
         };
+        let mut child_chain = mod_chain.to_vec();
+        child_chain.push(sub_mod_name.clone());
+
         let sub_dir = dir.join(&sub_rel);
         // Distinguish genuine absence (`NotFound`) from I/O errors or symlinked submodule dirs (I3)
         let sub_meta = match std::fs::symlink_metadata(&sub_dir) {
@@ -797,12 +891,21 @@ fn verify_checkout_tree_recursive(
                         sub_git.display()
                     );
                 }
-                verify_submodule_confinement(dir, &sub_dir, owner_repo, &full_rel)?;
+                let sub_canon_gitdir = verify_submodule_confinement(
+                    dir,
+                    &sub_dir,
+                    owner_repo,
+                    &sub_rel,
+                    &sub_mod_name,
+                    &full_rel,
+                )?;
                 let recorded_sha = recorded_submodule_sha_in_head(dir, &sub_rel)?;
                 verify_checkout_tree_recursive(
                     &sub_dir,
                     owner_repo,
                     Some(&full_rel),
+                    &child_chain,
+                    Some(&sub_canon_gitdir),
                     recorded_sha.as_deref(),
                     found_submodules,
                 )?;
@@ -852,19 +955,26 @@ fn verify_checkout_tree_recursive(
         );
     }
 
-    // 3. Check stashes (`git stash list` non-empty)
+    // 3. Check stashes (`git stash list` non-empty). Note [N1]: linked superproject worktrees
+    //    share the owning repo's `refs/stash`, whereas initialized submodules store worktree-private
+    //    `refs/stash` entries that would be permanently deleted on worktree removal.
     let stash_out = run_git_readonly(dir, &["stash", "list"])?;
     let stash_count = String::from_utf8_lossy(&stash_out.stdout)
         .lines()
         .filter(|l| !l.trim().is_empty())
         .count();
     if stash_count > 0 {
+        let scope_note = if rel_prefix.is_some() {
+            "worktree-private submodule `refs/stash` entry(ies) that would be permanently lost"
+        } else {
+            "shared superproject `refs/stash` entry(ies)"
+        };
         bail!(
-            "refusing removal: {label} has {stash_count} stash entry(ies) that would be lost (drop/apply stashes or pass --force)"
+            "refusing removal: {label} has {stash_count} {scope_note} (drop/apply stashes or pass --force)"
         );
     }
 
-    // 4. Check local-only / externally-unretained commits & refs (Review #175 B1)
+    // 4. Check local-only / externally-unretained commits & refs (Review #175 B1 + Review #176 I3)
     let head_sha = String::from_utf8_lossy(&run_git_readonly(dir, &["rev-parse", "HEAD"])?.stdout)
         .trim()
         .to_string();
@@ -872,7 +982,7 @@ fn verify_checkout_tree_recursive(
         bail!("refusing removal: {label} has empty HEAD");
     }
 
-    if let Some(sub_rel) = rel_prefix {
+    if rel_prefix.is_some() {
         // Submodule gitdir lives privately inside this worktree and is deleted on removal!
         if let Some(expected_sha) = parent_recorded_sha {
             if head_sha != expected_sha {
@@ -884,8 +994,8 @@ fn verify_checkout_tree_recursive(
 
         // B1: NEVER treat checkout-local `--tags` as external retention!
         // Check EVERY local branch tip (`--branches`), EVERY local tag tip (`--tags`), AND `HEAD`
-        // against genuine external retention (`--remotes`, or external owning repo's submodule
-        // object store when offline with no remote-tracking refs).
+        // against genuine external retention (`--remotes`, or durable external ref reachability
+        // in the owning repo's independent `.git/modules/...` store when offline).
         let remotes_out = run_git_readonly(dir, &["for-each-ref", "refs/remotes"])?;
         let has_remote_refs = !String::from_utf8_lossy(&remotes_out.stdout).trim().is_empty();
         if has_remote_refs {
@@ -907,9 +1017,21 @@ fn verify_checkout_tree_recursive(
                 );
             }
         } else {
-            // No remote-tracking refs in submodule: verify HEAD and EVERY local branch/tag commit
-            // exists in the external owning repo's submodule store (`<owner_repo>/.git/modules/<sub_rel>`).
-            let owner_mod = owner_repo.join(".git/modules").join(sub_rel);
+            // Review #176 (I3): Offline submodule with no remote-tracking refs. Mere `cat-file -e`
+            // object existence does NOT prove durable retention (loose/unreachable objects can be
+            // GC'd). Require every local commit (HEAD, branches, tags) to be durably REACHABLE
+            // from an external branch/remote/tag ref in the independent owning module store!
+            let cur_gitdir = current_sub_gitdir.ok_or_else(|| {
+                anyhow::anyhow!("internal error: missing canonical gitdir for {label}")
+            })?;
+            let owner_mod = resolve_external_owner_module_gitdir(owner_repo, mod_chain, cur_gitdir)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "refusing removal: {label} has no remote-tracking refs and no independent external module store in {} (pass --force to discard)",
+                        owner_repo.join(".git/modules").display()
+                    )
+                })?;
+
             let refs_out = run_git_readonly(
                 dir,
                 &[
@@ -932,18 +1054,34 @@ fn verify_checkout_tree_recursive(
                 }
             }
             for (sha, refname) in to_check {
-                let exists_in_owner = owner_mod.exists()
-                    && Command::new("git")
-                        .env("GIT_OPTIONAL_LOCKS", "0")
-                        .arg("--git-dir")
-                        .arg(&owner_mod)
-                        .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-                if !exists_in_owner {
+                // Verify `<sha>` is a commit in `owner_mod` AND is durably reachable from at least
+                // one external branch/remote/tag ref in `owner_mod` (`rev-list --max-count=1 <sha>
+                // --not --branches --remotes --tags` must succeed AND output 0 lines!).
+                let reach_out = Command::new("git")
+                    .env("GIT_OPTIONAL_LOCKS", "0")
+                    .arg("--git-dir")
+                    .arg(&owner_mod)
+                    .args([
+                        "rev-list",
+                        "--max-count=1",
+                        &sha,
+                        "--not",
+                        "--branches",
+                        "--remotes",
+                        "--tags",
+                    ])
+                    .output()
+                    .with_context(|| {
+                        format!(
+                            "failed checking durable external reachability in {}",
+                            owner_mod.display()
+                        )
+                    })?;
+                let durably_retained = reach_out.status.success()
+                    && String::from_utf8_lossy(&reach_out.stdout).trim().is_empty();
+                if !durably_retained {
                     bail!(
-                        "refusing removal: {label} ref '{refname}' ({sha}) has no remote-tracking refs and is not backed externally by {} (pass --force to discard)",
+                        "refusing removal: {label} ref '{refname}' ({sha}) has no remote-tracking refs and is not durably reachable from any external ref in {} (pass --force to discard)",
                         owner_mod.display()
                     );
                 }
@@ -981,7 +1119,15 @@ fn verify_checkout_tree_recursive(
 /// before `git worktree remove`, Review #175 I4).
 fn verify_worktree_safe_to_remove(resolved: &Path, owner_repo: &Path) -> Result<bool> {
     let mut found_submodules = false;
-    verify_checkout_tree_recursive(resolved, owner_repo, None, None, &mut found_submodules)?;
+    verify_checkout_tree_recursive(
+        resolved,
+        owner_repo,
+        None,
+        &[],
+        None,
+        None,
+        &mut found_submodules,
+    )?;
     let active = pids_using_path_strict(resolved).with_context(|| {
         format!(
             "refusing removal: failed active-process /proc check for worktree {}",
