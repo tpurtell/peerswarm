@@ -80,11 +80,23 @@ impl Drop for ImmediateTx<'_> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ColabRunOptions {
+    pub gpu: Option<String>,
+    pub high_mem: bool,
+    pub cu_cap: Option<f64>,
+    pub provision_timeout: Option<u64>,
+    pub sync_in: Vec<String>,
+    pub sync_out: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunJobArgs {
     pub name: String,
     pub peer_id: Option<String>,
     pub host: Option<String>,
+    pub lane: Option<String>,
+    pub colab: Option<ColabRunOptions>,
     pub item_id: Option<i64>,
     pub workdir: Option<PathBuf>,
     pub locks: Vec<String>,
@@ -164,11 +176,14 @@ pub struct PruneJobsReport {
 pub fn effective_exec_mode(job: &JobRecord) -> &'static str {
     match job.exec_mode.as_str() {
         "local" => "local",
+        "colab" => "colab",
         "remote_supervised" => "remote_supervised",
         "remote_direct" => "remote_direct",
         _ => {
             if job.host == "local" {
                 "local"
+            } else if job.host == "colab" {
+                "colab"
             } else {
                 "remote_direct"
             }
@@ -177,7 +192,10 @@ pub fn effective_exec_mode(job: &JobRecord) -> &'static str {
 }
 
 fn is_locally_supervised(job: &JobRecord) -> bool {
-    matches!(effective_exec_mode(job), "local" | "remote_supervised")
+    matches!(
+        effective_exec_mode(job),
+        "local" | "colab" | "remote_supervised"
+    )
 }
 
 fn resolve_local_exit_path(ws: &Workspace, job: &JobRecord) -> Option<PathBuf> {
@@ -245,6 +263,14 @@ fn mark_launch_failed(conn: &Connection, job_id: i64, is_remote_sup: bool) {
                 last_checked_at = ?2
           WHERE id = ?3 AND status IN ('running', 'staging', 'dispatching')",
         params![phase, now, job_id],
+    );
+    let _ = conn.execute(
+        "UPDATE colab_jobs
+            SET state = 'failed',
+                stop_reason = COALESCE(stop_reason, 'launch_failed'),
+                ended_at = COALESCE(ended_at, ?1)
+          WHERE job_id = ?2 AND state IN ('provisioning', 'running', 'tearing_down')",
+        params![now, job_id],
     );
 }
 
@@ -364,14 +390,146 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             bail!("--retries job #{prev_id} is already explicitly retried by job #{existing_succ}");
         }
     }
-    let host = args
+    let raw_host = args
         .host
         .as_deref()
         .map(str::trim)
         .filter(|h| !h.is_empty() && *h != "local" && *h != "localhost")
-        .map(str::to_string)
-        .unwrap_or_else(|| "local".to_string());
-    let is_local = host == "local";
+        .map(str::to_string);
+
+    let lane = match args
+        .lane
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        Some(l) if l == "local" => {
+            if raw_host.is_some() {
+                bail!("--lane local cannot be combined with remote --host");
+            }
+            "local"
+        }
+        Some(l) if l == "remote" => {
+            if raw_host.is_none() {
+                bail!("--lane remote requires --host <ssh_host>");
+            }
+            "remote"
+        }
+        Some(l) if l == "colab" => {
+            if let Some(ref h) = raw_host {
+                if h != "colab" {
+                    bail!("--lane colab cannot be combined with --host '{h}'");
+                }
+            }
+            "colab"
+        }
+        Some(other) => {
+            bail!("unsupported --lane '{other}' (expected local, remote, or colab)");
+        }
+        None => {
+            if raw_host.is_some() {
+                "remote"
+            } else {
+                "local"
+            }
+        }
+    };
+
+    let is_colab = lane == "colab";
+    let is_local = lane == "local";
+    let host = if is_colab {
+        "colab".to_string()
+    } else {
+        raw_host.unwrap_or_else(|| "local".to_string())
+    };
+
+    let colab_opts = args.colab.clone().unwrap_or_default();
+    if !is_colab {
+        if colab_opts.gpu.is_some()
+            || colab_opts.high_mem
+            || colab_opts.cu_cap.is_some()
+            || colab_opts.provision_timeout.is_some()
+            || !colab_opts.sync_in.is_empty()
+            || !colab_opts.sync_out.is_empty()
+        {
+            bail!("--gpu, --high-mem, --cu-cap, --provision-timeout, --sync-in, and --sync-out require --lane colab");
+        }
+    }
+
+    struct ResolvedColabSpec {
+        gpu_type: String,
+        high_mem: bool,
+        cu_cap: f64,
+        max_run_secs: u64,
+        provision_timeout_secs: u64,
+        sync_in: Vec<String>,
+        sync_out: Vec<String>,
+    }
+
+    let colab_spec = if is_colab {
+        if !ws.config.colab.enabled {
+            bail!("Colab overflow lane is disabled; set `[colab] enabled = true` in peerswarm.toml to enable --lane colab");
+        }
+        if args.sync || args.sync_slug.is_some() {
+            bail!("--sync / --sync-slug are for SSH remote hosts; use --sync-in / --sync-out with --lane colab");
+        }
+        let gpu_type = colab_opts
+            .gpu
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ws.config.colab.default_gpu.trim())
+            .to_ascii_uppercase();
+        if gpu_type.is_empty() {
+            bail!("Colab --gpu cannot be empty");
+        }
+        let cu_cap = colab_opts.cu_cap.unwrap_or(ws.config.colab.default_cu_cap);
+        if !cu_cap.is_finite() || cu_cap <= 0.0 {
+            bail!("--cu-cap must be a finite positive number (got {cu_cap})");
+        }
+        let max_run_secs = args.max_run.unwrap_or(ws.config.colab.default_max_run_secs);
+        if max_run_secs == 0 {
+            bail!("--max-run must be > 0 for --lane colab");
+        }
+        let provision_timeout_secs = colab_opts
+            .provision_timeout
+            .unwrap_or(ws.config.colab.provision_timeout_secs);
+        if provision_timeout_secs == 0 {
+            bail!("--provision-timeout must be > 0");
+        }
+        let base_wd = args
+            .workdir
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ws.repo_root.clone()));
+        for spec in &colab_opts.sync_in {
+            let (local_p, _) = crate::colab::parse_sync_spec(spec, "--sync-in")?;
+            let resolved = if Path::new(&local_p).is_absolute() {
+                PathBuf::from(&local_p)
+            } else {
+                base_wd.join(&local_p)
+            };
+            if !resolved.exists() {
+                bail!(
+                    "--sync-in local source '{}' does not exist",
+                    resolved.display()
+                );
+            }
+        }
+        for spec in &colab_opts.sync_out {
+            let _ = crate::colab::parse_sync_spec(spec, "--sync-out")?;
+        }
+        Some(ResolvedColabSpec {
+            gpu_type,
+            high_mem: colab_opts.high_mem,
+            cu_cap,
+            max_run_secs,
+            provision_timeout_secs,
+            sync_in: colab_opts.sync_in,
+            sync_out: colab_opts.sync_out,
+        })
+    } else {
+        None
+    };
 
     if args.sync_slug.is_some() && !args.sync {
         bail!("--sync-slug requires --sync");
@@ -391,7 +549,9 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         Vec::new()
     };
 
-    let exec_mode = if is_local {
+    let exec_mode = if is_colab {
+        "colab"
+    } else if is_local {
         "local"
     } else if !canonical_locks.is_empty() {
         "remote_supervised"
@@ -430,7 +590,7 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         .workdir
         .clone()
         .unwrap_or_else(|| {
-            if is_local {
+            if is_local || is_colab {
                 std::env::current_dir().unwrap_or_else(|_| ws.repo_root.clone())
             } else {
                 PathBuf::from(".")
@@ -519,6 +679,37 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
                 );
             }
         }
+        if let Some(ref cspec) = colab_spec {
+            let max_conc = ws.config.colab.max_concurrent_jobs.max(1) as usize;
+            let mut active_count: usize = 0;
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT j.pid, j.pid_start_ticks
+                       FROM colab_jobs cj
+                       JOIN jobs j ON j.id = cj.job_id
+                      WHERE cj.state IN ('provisioning', 'running', 'tearing_down')
+                        AND j.status IN ('running', 'staging', 'dispatching')",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
+                })?;
+                for row in rows.flatten() {
+                    let alive = match row.0 {
+                        Some(pid) if pid > 0 => is_process_alive(pid, row.1.unwrap_or(0)),
+                        _ => true,
+                    };
+                    if alive {
+                        active_count += 1;
+                    }
+                }
+            }
+            if active_count >= max_conc {
+                bail!(
+                    "Colab concurrency cap reached ({active_count}/{max_conc} active Colab jobs); wait for a running Colab job to finish or increase [colab].max_concurrent_jobs"
+                );
+            }
+            let _ = cspec;
+        }
         conn.execute(
             "INSERT INTO jobs
                 (name, unit_name, host, peer_id, item_id, workdir, locks_json, command,
@@ -549,6 +740,27 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             ],
         )?;
         let jid = conn.last_insert_rowid();
+        if let Some(ref cspec) = colab_spec {
+            let session_name =
+                crate::colab::make_session_name(&ws.config.colab.session_prefix, jid, &slug);
+            let config_path = crate::colab::job_colab_config_path(ws, jid);
+            conn.execute(
+                "INSERT INTO colab_jobs
+                    (job_id, session_name, endpoint, config_path, gpu_type, high_mem,
+                     cu_cap, max_run_secs, state, created_at, teardown_verified)
+                 VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, 'provisioning', ?8, 0)",
+                params![
+                    jid,
+                    session_name,
+                    config_path.display().to_string(),
+                    cspec.gpu_type,
+                    if cspec.high_mem { 1 } else { 0 },
+                    cspec.cu_cap,
+                    cspec.max_run_secs as i64,
+                    started_at,
+                ],
+            )?;
+        }
         tx.commit()?;
         jid
     };
@@ -622,7 +834,31 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         let exit_full = exit_full.unwrap();
         let runner_full = runner_full.unwrap();
 
-        let base_exec = if is_local {
+        let base_exec = if is_colab {
+            let cspec = colab_spec.as_ref().expect("colab_spec present for colab lane");
+            let mut inner = vec![
+                shell_quote(&ps_exe),
+                "--root".to_string(),
+                shell_quote(&ws.repo_root.display().to_string()),
+                "colab".to_string(),
+                "_supervise".to_string(),
+                "--job-id".to_string(),
+                job_id.to_string(),
+                "--provision-timeout".to_string(),
+                cspec.provision_timeout_secs.to_string(),
+            ];
+            for si in &cspec.sync_in {
+                inner.push("--sync-in".to_string());
+                inner.push(shell_quote(si));
+            }
+            for so in &cspec.sync_out {
+                inner.push("--sync-out".to_string());
+                inner.push(shell_quote(so));
+            }
+            inner.push("--".to_string());
+            inner.push(cmd_str.clone());
+            inner.join(" ")
+        } else if is_local {
             cmd_str.clone()
         } else {
             // Remote durable job with coordinator locks: run inside a local supervisor wrapped in
@@ -689,7 +925,7 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             exec_line = r_args.join(" ");
         }
 
-        let local_workdir = if is_local {
+        let local_workdir = if is_local || is_colab {
             workdir.clone()
         } else {
             ws.repo_root.display().to_string()
@@ -3400,7 +3636,7 @@ pub fn refresh_single_job(
     }
     let now = now_iso();
     match effective_exec_mode(&job) {
-        "local" => {
+        "local" | "colab" => {
             // 1. Check exit file first (most reliable even after systemd `--collect` unloads unit)
             if let Some(exit_p) = resolve_local_exit_path(ws, &job) {
                 if let Ok(raw) = std::fs::read_to_string(&exit_p) {
@@ -3759,7 +3995,7 @@ pub fn read_job_logs(ws: &Workspace, conn: &Connection, target: &str, lines: usi
     }
 }
 
-fn run_local_cmd_bounded(
+pub(crate) fn run_local_cmd_bounded(
     program: &str,
     args: &[&str],
     deadline: Option<Instant>,
@@ -3937,7 +4173,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                         StopPlan::StopDispatchedRemote { job }
                     }
                 }
-                "local" => {
+                "local" | "colab" => {
                     conn.execute(
                         "UPDATE jobs SET cancel_requested = 1, terminate_requested = 1, last_checked_at = ?1 WHERE id = ?2",
                         params![now, job.id],
@@ -4107,6 +4343,9 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
         }
         StopPlan::StopLocal { job } => {
             stop_local_supervisor_unit(&job, local_stop_deadline)?;
+            if effective_exec_mode(&job) == "colab" {
+                let _ = crate::colab::stop_and_verify_job_session(ws, conn, job.id);
+            }
             let now = now_iso();
             conn.execute(
                 "UPDATE jobs

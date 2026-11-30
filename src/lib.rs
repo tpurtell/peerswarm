@@ -2,6 +2,7 @@ pub mod accounts;
 pub mod artifact;
 pub mod auth;
 pub mod cli;
+pub mod colab;
 pub mod config;
 pub mod context;
 pub mod db;
@@ -229,6 +230,10 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
         }
         Commands::Job { .. } => {
             ws.ensure_coordinator("job")?;
+            unreachable!()
+        }
+        Commands::Colab { .. } => {
+            ws.ensure_coordinator("colab")?;
             unreachable!()
         }
         Commands::Serve { .. } => {
@@ -2629,6 +2634,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                     name,
                     peer,
                     host,
+                    lane,
+                    gpu,
+                    high_mem,
+                    cu_cap,
+                    provision_timeout,
+                    sync_in,
+                    sync_out,
                     item,
                     workdir,
                     locks,
@@ -2642,6 +2654,24 @@ pub fn run(cli: Cli) -> Result<i32> {
                     command,
                 } => {
                     let peer_id = peer.or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()));
+                    let colab_opts = if gpu.is_some()
+                        || high_mem
+                        || cu_cap.is_some()
+                        || provision_timeout.is_some()
+                        || !sync_in.is_empty()
+                        || !sync_out.is_empty()
+                    {
+                        Some(jobs::ColabRunOptions {
+                            gpu,
+                            high_mem,
+                            cu_cap,
+                            provision_timeout,
+                            sync_in,
+                            sync_out,
+                        })
+                    } else {
+                        None
+                    };
                     let rec = jobs::run_job(
                         &ws,
                         &conn,
@@ -2649,6 +2679,8 @@ pub fn run(cli: Cli) -> Result<i32> {
                             name,
                             peer_id,
                             host,
+                            lane,
+                            colab: colab_opts,
                             item_id: item,
                             workdir,
                             locks,
@@ -2813,6 +2845,147 @@ pub fn run(cli: Cli) -> Result<i32> {
                 JobCmd::RemoteExec { .. } => unreachable!(),
             }
         }
+
+        Commands::Colab { cmd } => match cmd {
+            ColabCmd::Supervise {
+                job_id,
+                provision_timeout,
+                sync_in,
+                sync_out,
+                command,
+            } => colab::supervise_colab_job(
+                &ws,
+                colab::SuperviseColabArgs {
+                    job_id,
+                    provision_timeout_secs: provision_timeout,
+                    sync_in,
+                    sync_out,
+                    command,
+                },
+            ),
+            ColabCmd::Status { live } => {
+                let conn = db::open_workspace_db(&ws)?;
+                if live {
+                    let _ = colab::poll_and_reap_once(&ws, &conn, true, false)?;
+                }
+                let overview = colab::build_colab_overview(&ws, &conn)?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&overview)?);
+                } else {
+                    println!(
+                        "Colab overflow lane: {} | default_gpu={} | max_concurrent={} | warn_low={:.1} CU",
+                        if overview.enabled { "ENABLED" } else { "DISABLED" },
+                        overview.default_gpu,
+                        overview.max_concurrent_jobs,
+                        overview.warn_low_balance_cu
+                    );
+                    let bal_str = overview
+                        .balance_cu
+                        .map(|b| format!("{b:.2} CU"))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    let rate_str = overview
+                        .usage_rate_cu_hr
+                        .map(|r| format!("{r:.2} CU/hr"))
+                        .unwrap_or_else(|| "unknown".to_string());
+                    println!(
+                        "Balance: {bal_str}{} | Rate: {rate_str} | Active assignments: {} | Spent 24h: {:.2} CU | 30d: {:.2} CU",
+                        if overview.low_balance { " [LOW BALANCE]" } else { "" },
+                        overview.active_assignments,
+                        overview.total_cu_spent_24h,
+                        overview.total_cu_spent_30d
+                    );
+                    if let Some(ref ts) = overview.last_sampled_at {
+                        println!("Last sampled: {ts}");
+                    }
+                    if let Some(ref err) = overview.error {
+                        println!("Last error: {err}");
+                    }
+                    if !overview.active_sessions.is_empty() {
+                        println!("Active sessions ({}):", overview.active_sessions.len());
+                        for s in &overview.active_sessions {
+                            println!(
+                                "  [{}] {} | hw={} | swarm_owned={} | job={}",
+                                s.name,
+                                s.endpoint,
+                                s.hardware,
+                                s.swarm_owned,
+                                s.owned_job_id
+                                    .map(|j| format!("#{j}"))
+                                    .unwrap_or_else(|| "-".to_string())
+                            );
+                        }
+                    }
+                    if !overview.active_jobs.is_empty() {
+                        println!("Active Colab jobs ({}):", overview.active_jobs.len());
+                        for j in &overview.active_jobs {
+                            println!(
+                                "  #{} {} [{}] gpu={} session={} cu={:.2}/{:.2}",
+                                j.job_id,
+                                j.job_name,
+                                j.state,
+                                j.gpu_type,
+                                j.session_name,
+                                j.cu_spent.unwrap_or(0.0),
+                                j.cu_cap
+                            );
+                        }
+                    }
+                    if !overview.recent_jobs.is_empty() {
+                        println!("Recent Colab jobs ({}):", overview.recent_jobs.len());
+                        for j in overview.recent_jobs.iter().take(10) {
+                            println!(
+                                "  #{} {} [{}] gpu={} cu={:.2}/{:.2} verified={} reason={}",
+                                j.job_id,
+                                j.job_name,
+                                j.state,
+                                j.gpu_type,
+                                j.cu_spent.unwrap_or(0.0),
+                                j.cu_cap,
+                                j.teardown_verified,
+                                j.stop_reason.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                }
+                Ok(0)
+            }
+            ColabCmd::Reap { dry_run, force } => {
+                let conn = db::open_workspace_db(&ws)?;
+                let report = colab::poll_and_reap_once(&ws, &conn, dry_run, force)?;
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "Colab reap (dry_run={dry_run}, force={force}): reaped={} pending_grace={} unmanaged={}",
+                        report.reaped.len(),
+                        report.pending_orphans.len(),
+                        report.unmanaged_sessions.len()
+                    );
+                    for r in &report.reaped {
+                        println!(
+                            "  [{}] {} ({}) age={}s verified={}",
+                            r.action, r.session_name, r.endpoint, r.age_secs, r.verified
+                        );
+                    }
+                    for p in &report.pending_orphans {
+                        println!(
+                            "  [grace_wait] {} ({}) age={}s (pass --force to reap immediately)",
+                            p.session_name, p.endpoint, p.age_secs
+                        );
+                    }
+                    for u in &report.unmanaged_sessions {
+                        println!(
+                            "  [untouched-external] [{}] {} (non-swarm session, never stopped)",
+                            u.name, u.endpoint
+                        );
+                    }
+                    if let Some(ref err) = report.error {
+                        println!("Warning: {err}");
+                    }
+                }
+                Ok(0)
+            }
+        },
 
         Commands::Ask { cmd } => {
             let conn = db::open_workspace_db(&ws)?;

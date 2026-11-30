@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "16";
+pub const SCHEMA_VERSION: &str = "17";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -498,6 +498,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
     conn.execute_batch(crate::github_intake::SCHEMA)?;
+    conn.execute_batch(crate::colab::SCHEMA)?;
     ensure_column(&conn, "peers", "active_account_id", "TEXT")?;
     ensure_column(&conn, "peers", "desired_state", "TEXT NOT NULL DEFAULT 'stopped'")?;
     ensure_column(&conn, "peers", "schedule_state", "TEXT NOT NULL DEFAULT 'active'")?;

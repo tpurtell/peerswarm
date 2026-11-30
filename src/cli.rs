@@ -245,6 +245,12 @@ pub enum Commands {
         cmd: JobCmd,
     },
 
+    /// Google Colab overflow compute lane telemetry, status, and orphan session reaper
+    Colab {
+        #[command(subcommand)]
+        cmd: ColabCmd,
+    },
+
     /// Manage operator dashboard sessions, passkeys, and token rotation
     Auth {
         #[command(subcommand)]
@@ -1254,6 +1260,27 @@ pub enum JobCmd {
         /// Target SSH host (omit or "local" to run on this host)
         #[arg(long)]
         host: Option<String>,
+        /// Execution lane: local, remote, or colab (default: auto based on --host)
+        #[arg(long)]
+        lane: Option<String>,
+        /// Colab GPU SKU (e.g. G4, A100, L4, T4, H100; requires --lane colab; defaults to [colab].default_gpu)
+        #[arg(long)]
+        gpu: Option<String>,
+        /// Request high-RAM machine shape on Colab (requires --lane colab)
+        #[arg(long)]
+        high_mem: bool,
+        /// Per-job Colab compute-unit safety cap (requires --lane colab; defaults to [colab].default_cu_cap)
+        #[arg(long)]
+        cu_cap: Option<f64>,
+        /// Colab session provisioning timeout in seconds (requires --lane colab; defaults to [colab].provision_timeout_secs)
+        #[arg(long)]
+        provision_timeout: Option<u64>,
+        /// Upload local file to Colab session before execution as LOCAL:REMOTE (repeatable; requires --lane colab)
+        #[arg(long)]
+        sync_in: Vec<String>,
+        /// Download file from Colab session after execution as REMOTE:LOCAL (repeatable; requires --lane colab)
+        #[arg(long)]
+        sync_out: Vec<String>,
         /// Related local work item ID
         #[arg(long)]
         item: Option<i64>,
@@ -1374,6 +1401,39 @@ pub enum JobCmd {
         exclusive: bool,
         #[arg(long, default_value_t = 70)]
         stop_grace: u64,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ColabCmd {
+    /// Inspect Colab credit balance, burn rate, active sessions, and recent Colab jobs
+    Status {
+        /// Probe live `colab usage` + `colab sessions` now instead of reading cached DB telemetry only
+        #[arg(long)]
+        live: bool,
+    },
+    /// Scan active Colab sessions and stop stale/orphaned swarm-owned (`ps-j*`) sessions
+    Reap {
+        /// Preview which orphaned swarm sessions would be stopped without stopping them
+        #[arg(long)]
+        dry_run: bool,
+        /// Reap orphaned swarm-owned sessions immediately without waiting for orphan_grace_secs
+        #[arg(long)]
+        force: bool,
+    },
+    /// Internal durable Colab job supervisor run inside `peerswarm job run --lane colab`
+    #[command(name = "_supervise", hide = true)]
+    Supervise {
+        #[arg(long)]
+        job_id: i64,
+        #[arg(long, default_value_t = 90)]
+        provision_timeout: u64,
+        #[arg(long)]
+        sync_in: Vec<String>,
+        #[arg(long)]
+        sync_out: Vec<String>,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },

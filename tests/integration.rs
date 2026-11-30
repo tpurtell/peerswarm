@@ -1205,6 +1205,8 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
         &ws,
         &conn,
         jobs::RunJobArgs {
+            lane: None,
+            colab: None,
             name: "smoke-ok".into(),
             peer_id: Some("codex".into()),
             host: None,
@@ -1234,6 +1236,8 @@ fn test_durable_jobs_logs_wait_and_failure_alert() {
         &ws,
         &conn,
         jobs::RunJobArgs {
+            lane: None,
+            colab: None,
             name: "smoke-fail".into(),
             peer_id: Some("codex".into()),
             host: None,
@@ -2720,6 +2724,8 @@ fn test_remote_durable_job_exclusive_validation_fails_closed() {
         &ws,
         &conn,
         jobs::RunJobArgs {
+            lane: None,
+            colab: None,
             name: "bad-excl-remote".into(),
             peer_id: Some("claude".into()),
             host: Some("seed-a".into()),
@@ -2746,6 +2752,8 @@ fn test_remote_durable_job_exclusive_validation_fails_closed() {
         &ws,
         &conn,
         jobs::RunJobArgs {
+            lane: None,
+            colab: None,
             name: "bad-excl-blank".into(),
             peer_id: Some("claude".into()),
             host: Some("seed-a".into()),
@@ -11657,6 +11665,8 @@ fn test_job_retry_chain_explicit_link_inference_and_snapshot_api() {
         &ws,
         &conn,
         jobs::RunJobArgs {
+            lane: None,
+            colab: None,
             name: "bad-retry".into(),
             peer_id: Some("claude".into()),
             host: None,
@@ -11684,6 +11694,8 @@ fn test_job_retry_chain_explicit_link_inference_and_snapshot_api() {
         &ws,
         &conn,
         jobs::RunJobArgs {
+            lane: None,
+            colab: None,
             name: "explicit-orig".into(),
             peer_id: Some("claude".into()),
             host: None,
@@ -11708,6 +11720,8 @@ fn test_job_retry_chain_explicit_link_inference_and_snapshot_api() {
         &ws,
         &conn,
         jobs::RunJobArgs {
+            lane: None,
+            colab: None,
             name: "completely-different-retry-name".into(),
             peer_id: Some("claude".into()),
             host: None,
@@ -12046,6 +12060,8 @@ fn test_review77_retry_chain_cross_peer_beyond_100_window_and_duplicate_rejectio
         &ws,
         &conn,
         jobs::RunJobArgs {
+            lane: None,
+            colab: None,
             name: "dup-retries-flag".into(),
             peer_id: Some("claude".into()),
             host: None,
@@ -14008,3 +14024,908 @@ fn test_council_36_worker_scratch_caches_allows_isolated_roots_and_preserves_fai
     );
     assert!(!state.join("work/peerswarm.db").exists());
 }
+
+fn write_mock_colab_cli(mock_dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(mock_dir.join("remote")).unwrap();
+    let state_file = mock_dir.join("server_state.json");
+    let init_state = serde_json::json!({
+        "balance_cu": 5000.0,
+        "usage_rate": 0.0,
+        "drop_per_usage_call": 0.0,
+        "drop_on_stop": 0.0,
+        "provision_hang_secs": 0.0,
+        "sessions": {}
+    });
+    std::fs::write(&state_file, serde_json::to_string_pretty(&init_state).unwrap()).unwrap();
+
+    let script_path = mock_dir.join("mock-colab");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import fcntl, json, os, shutil, subprocess, sys, time
+from pathlib import Path
+
+MOCK_DIR = Path({mock_dir:?})
+STATE_FILE = MOCK_DIR / "server_state.json"
+LOCK_FILE = MOCK_DIR / "server_state.lock"
+CALLS_LOG = MOCK_DIR / "calls.log"
+REMOTE_DIR = MOCK_DIR / "remote"
+
+def with_state(fn):
+    with open(LOCK_FILE, "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        st = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {{"balance_cu": 5000.0, "usage_rate": 0.0, "sessions": {{}}}}
+        res = fn(st)
+        STATE_FILE.write_text(json.dumps(st, indent=2))
+        return res
+
+def load_local_cfg(cfg_path):
+    if cfg_path and Path(cfg_path).is_file():
+        try:
+            return json.loads(Path(cfg_path).read_text())
+        except Exception:
+            return {{}}
+    return {{}}
+
+def save_local_cfg(cfg_path, data):
+    if not cfg_path:
+        return
+    p = Path(cfg_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, indent=2))
+
+args = sys.argv[1:]
+with open(CALLS_LOG, "a") as cl:
+    cl.write(" ".join(args) + "\n")
+
+cfg_path = None
+i = 0
+while i < len(args) and args[i].startswith("--"):
+    if args[i] == "--config" and i + 1 < len(args):
+        cfg_path = args[i + 1]
+        i += 2
+    else:
+        i += 1
+
+if i >= len(args):
+    sys.exit(2)
+
+sub = args[i]
+rest = args[i + 1:]
+
+if sub == "usage":
+    def do_usage(st):
+        drop = float(st.get("drop_per_usage_call", 0.0))
+        if drop > 0.0 and len(st.get("sessions", {{}})) > 0:
+            st["balance_cu"] = max(0.0, float(st["balance_cu"]) - drop)
+        bal = float(st["balance_cu"])
+        active = len(st.get("sessions", {{}}))
+        rate = float(st.get("usage_rate", 11.20 if active > 0 else 0.0))
+        return bal, rate, active
+    bal, rate, active = with_state(do_usage)
+    print(f"Current balance: {{bal:.2f}} compute units")
+    print(f"Usage rate: {{rate:.2f}}/hr")
+    print(f"Active assignments: {{active}}")
+    sys.exit(0)
+
+elif sub == "sessions":
+    local_cfg = load_local_cfg(cfg_path)
+    ep_to_local = {{v.get("endpoint"): k for k, v in local_cfg.items() if isinstance(v, dict) and v.get("endpoint")}}
+    def do_list(st):
+        return dict(st.get("sessions", {{}}))
+    sessions = with_state(do_list)
+    if not sessions:
+        print("[colab] No active sessions found on server.")
+        sys.exit(0)
+    for ep, info in sessions.items():
+        if cfg_path is not None:
+            name = ep_to_local.get(ep, "?")
+        else:
+            # Default config sees direct_visible names (e.g. human/default sessions) or "?" for isolated job sessions
+            name = info.get("default_visible_name", "?")
+        hw = info.get("hardware", "G4")
+        shape = info.get("shape", "STANDARD")
+        variant = info.get("variant", "GPU")
+        print(f"[{{name}}] {{ep}} | Hardware: {{hw}} | Shape: {{shape}} | Variant: {{variant}}")
+    sys.exit(0)
+
+elif sub == "new":
+    sess = "anon"
+    gpu = "NONE"
+    high_mem = False
+    j = 0
+    while j < len(rest):
+        if rest[j] in ("-s", "--session") and j + 1 < len(rest):
+            sess = rest[j + 1]
+            j += 2
+        elif rest[j] == "--gpu" and j + 1 < len(rest):
+            gpu = rest[j + 1]
+            j += 2
+        elif rest[j] == "--high-mem":
+            high_mem = True
+            j += 1
+        else:
+            j += 1
+    ep = f"m-s-{{sess}}"
+    def do_new(st):
+        st.setdefault("sessions", {{}})[ep] = {{
+            "name": sess,
+            "hardware": "CPU" if gpu == "NONE" else gpu,
+            "shape": "HIGH_RAM" if high_mem else "STANDARD",
+            "variant": "DEFAULT" if gpu == "NONE" else "GPU",
+            "default_visible_name": "?"
+        }}
+        return float(st.get("provision_hang_secs", 0.0))
+    hang = with_state(do_new)
+    local_cfg = load_local_cfg(cfg_path)
+    local_cfg[sess] = {{"name": sess, "endpoint": ep, "accelerator": gpu}}
+    save_local_cfg(cfg_path, local_cfg)
+    if hang > 0.0:
+        time.sleep(hang)
+    print(f"[colab] Creating session '{{sess}}'...")
+    print("[colab] Session READY.")
+    sys.exit(0)
+
+elif sub == "upload":
+    j = 0
+    pos = []
+    while j < len(rest):
+        if rest[j] in ("-s", "--session") and j + 1 < len(rest):
+            j += 2
+        else:
+            pos.append(rest[j])
+            j += 1
+    src, dst = pos[0], pos[1]
+    rel = dst.lstrip("/")
+    target = REMOTE_DIR / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, target)
+    sys.exit(0)
+
+elif sub == "download":
+    j = 0
+    pos = []
+    while j < len(rest):
+        if rest[j] in ("-s", "--session") and j + 1 < len(rest):
+            j += 2
+        else:
+            pos.append(rest[j])
+            j += 1
+    src, dst = pos[0], pos[1]
+    rel = src.lstrip("/")
+    origin = REMOTE_DIR / rel
+    Path(dst).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(origin, dst)
+    sys.exit(0)
+
+elif sub == "ssh":
+    if "--" not in rest:
+        sys.exit(2)
+    idx = rest.index("--")
+    cmd = rest[idx + 1:]
+    env = os.environ.copy()
+    env["MOCK_COLAB_REMOTE_DIR"] = str(REMOTE_DIR)
+    rc = subprocess.call(cmd, env=env)
+    sys.exit(rc)
+
+elif sub == "stop":
+    sess = None
+    j = 0
+    while j < len(rest):
+        if rest[j] in ("-s", "--session") and j + 1 < len(rest):
+            sess = rest[j + 1]
+            j += 2
+        else:
+            j += 1
+    local_cfg = load_local_cfg(cfg_path)
+    ep = None
+    if sess and sess in local_cfg:
+        ep = local_cfg[sess].get("endpoint")
+        del local_cfg[sess]
+        save_local_cfg(cfg_path, local_cfg)
+    def do_stop(st):
+        sessions = st.get("sessions", {{}})
+        removed = False
+        if ep and ep in sessions:
+            del sessions[ep]
+            removed = True
+        else:
+            for k in list(sessions.keys()):
+                if sessions[k].get("name") == sess or sessions[k].get("default_visible_name") == sess:
+                    del sessions[k]
+                    removed = True
+        drop = float(st.get("drop_on_stop", 0.0))
+        if removed and drop > 0.0:
+            st["balance_cu"] = max(0.0, float(st["balance_cu"]) - drop)
+    with_state(do_stop)
+    print(f"[colab] Stopping session '{{sess}}'...")
+    print("[colab] Session terminated.")
+    sys.exit(0)
+
+sys.exit(1)
+"#,
+        mock_dir = mock_dir.display().to_string()
+    );
+    std::fs::write(&script_path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    script_path
+}
+
+fn enable_colab_in_repo(
+    root: &Path,
+    colab_bin: &Path,
+    max_concurrent: u32,
+    monitor_poll_secs: u64,
+    orphan_grace_secs: u64,
+) {
+    let cfg_path = root.join("peerswarm.toml");
+    let mut raw = std::fs::read_to_string(&cfg_path).unwrap();
+    raw.push_str(&format!(
+        r#"
+[colab]
+enabled = true
+colab_bin = "{}"
+default_gpu = "G4"
+max_concurrent_jobs = {}
+default_cu_cap = 30.0
+default_max_run_secs = 60
+provision_timeout_secs = 30
+idle_poll_secs = 300
+active_poll_secs = 60
+warn_low_balance_cu = 250.0
+orphan_grace_secs = {}
+session_prefix = "ps-j"
+monitor_poll_secs = {}
+"#,
+        colab_bin.display(),
+        max_concurrent,
+        orphan_grace_secs,
+        monitor_poll_secs
+    ));
+    std::fs::write(&cfg_path, raw).unwrap();
+}
+
+#[test]
+fn test_colab_lane_happy_path_sync_and_verified_teardown() {
+    let (_tmp, root) = setup_temp_repo();
+    let mock_dir = root.join("mock_colab_env");
+    let mock_bin = write_mock_colab_cli(&mock_dir);
+    // Simulate 2.5 CU spent on stop
+    {
+        let sf = mock_dir.join("server_state.json");
+        let mut st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sf).unwrap()).unwrap();
+        st["drop_on_stop"] = serde_json::json!(2.5);
+        st["usage_rate"] = serde_json::json!(11.2);
+        std::fs::write(&sf, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    }
+    enable_colab_in_repo(&root, &mock_bin, 2, 1, 120);
+
+    let input_file = root.join("input.txt");
+    std::fs::write(&input_file, "hello-colab-oracle\n").unwrap();
+    let output_file = root.join("out/result.txt");
+
+    let bin = bin_path();
+    let run_out = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "oracle-check",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--gpu",
+            "G4",
+            "--cu-cap",
+            "15",
+            "--max-run",
+            "30",
+            "--sync-in",
+            &format!("{}:/content/input.txt", input_file.display()),
+            "--sync-out",
+            &format!("/content/result.txt:{}", output_file.display()),
+            "--",
+            "bash",
+            "-lc",
+            "cat \"$MOCK_COLAB_REMOTE_DIR/content/input.txt\" | tr a-z A-Z > \"$MOCK_COLAB_REMOTE_DIR/content/result.txt\" && echo ORACLE_OK",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "job run --lane colab failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let job_json: serde_json::Value = serde_json::from_slice(&run_out.stdout).unwrap();
+    let job_id = job_json["id"].as_i64().unwrap();
+    assert_eq!(job_json["host"].as_str(), Some("colab"));
+    assert_eq!(job_json["exec_mode"].as_str(), Some("colab"));
+
+    let wait_out = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "wait",
+            &job_id.to_string(),
+            "--timeout",
+            "30",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        wait_out.status.success(),
+        "job wait failed: stderr={}",
+        String::from_utf8_lossy(&wait_out.stderr)
+    );
+
+    // Sync-in + remote exec + sync-out all succeeded!
+    let downloaded = std::fs::read_to_string(&output_file).unwrap();
+    assert_eq!(downloaded, "HELLO-COLAB-ORACLE\n");
+
+    // Verify server has ZERO active sessions remaining and colab_jobs recorded verified teardown + CU delta
+    let st: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(mock_dir.join("server_state.json")).unwrap())
+            .unwrap();
+    assert!(
+        st["sessions"].as_object().unwrap().is_empty(),
+        "server sessions must be empty after verified teardown: {st}"
+    );
+
+    let status_out = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "--json", "colab", "status"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let ov: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(ov["enabled"].as_bool(), Some(true));
+    assert_eq!(ov["default_gpu"].as_str(), Some("G4"));
+    assert_eq!(ov["balance_cu"].as_f64(), Some(4997.5));
+    assert!(ov["active_jobs"].as_array().unwrap().is_empty());
+    let recent = ov["recent_jobs"].as_array().unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0]["job_id"].as_i64(), Some(job_id));
+    assert_eq!(recent[0]["state"].as_str(), Some("stopped"));
+    assert_eq!(recent[0]["stop_reason"].as_str(), Some("completed"));
+    assert_eq!(recent[0]["teardown_verified"].as_bool(), Some(true));
+    assert_eq!(recent[0]["cu_start"].as_f64(), Some(5000.0));
+    assert_eq!(recent[0]["cu_end"].as_f64(), Some(4997.5));
+    assert_eq!(recent[0]["cu_spent"].as_f64(), Some(2.5));
+
+    // Verify isolated per-job --config path was passed to colab new
+    let calls = std::fs::read_to_string(mock_dir.join("calls.log")).unwrap();
+    assert!(
+        calls.contains(&format!("work/colab/job-{job_id}/sessions.json new -s ps-j{job_id}-oracle-check --gpu G4")),
+        "expected isolated --config + G4 in calls.log:\n{calls}"
+    );
+}
+
+#[test]
+fn test_colab_lane_max_run_cu_cap_sigterm_provision_timeout_and_concurrency_cap() {
+    let (_tmp, root) = setup_temp_repo();
+    let mock_dir = root.join("mock_colab_guards");
+    let mock_bin = write_mock_colab_cli(&mock_dir);
+    // max_concurrent_jobs = 1, monitor_poll_secs = 1
+    enable_colab_in_repo(&root, &mock_bin, 1, 1, 120);
+    let bin = bin_path();
+
+    let wait_job = |jid: i64, expected_rc: i32| {
+        let out = Command::new(&bin)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "job",
+                "wait",
+                &jid.to_string(),
+                "--timeout",
+                "30",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected_rc),
+            "job wait #{jid} exit mismatch: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let fetch_colab_row = |jid: i64| -> (String, Option<String>, bool, i64) {
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let conn = open_workspace_db(&ws).unwrap();
+        conn.query_row(
+            "SELECT cj.state, cj.stop_reason, cj.teardown_verified, COALESCE(j.exit_code, -1)
+               FROM colab_jobs cj JOIN jobs j ON j.id = cj.job_id WHERE cj.job_id = ?1",
+            rusqlite::params![jid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)),
+        )
+        .unwrap()
+    };
+
+    let assert_server_empty = |label: &str| {
+        let st: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(mock_dir.join("server_state.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            st["sessions"].as_object().unwrap().is_empty(),
+            "{label}: server sessions not empty: {st}"
+        );
+    };
+
+    // 0. Reject invalid --cu-cap <= 0
+    let bad_cap = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "bad-cap",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "0",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_cap.status.success(), "--cu-cap 0 must fail");
+
+    // 1. --max-run timeout teardown
+    let out1 = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "maxrun-test",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "20",
+            "--max-run",
+            "2",
+            "--",
+            "sleep",
+            "20",
+        ])
+        .output()
+        .unwrap();
+    assert!(out1.status.success(), "stderr={}", String::from_utf8_lossy(&out1.stderr));
+    let jid1 = serde_json::from_slice::<serde_json::Value>(&out1.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    wait_job(jid1, 124);
+    let (st1, reason1, ver1, rc1) = fetch_colab_row(jid1);
+    assert_eq!(st1, "stopped");
+    assert_eq!(reason1.as_deref(), Some("max_run_exceeded"));
+    assert!(ver1, "max-run teardown must be verified");
+    assert_eq!(rc1, 124);
+    assert_server_empty("after max_run");
+
+    // 2. --cu-cap enforcement teardown (balance drops 12 CU on usage poll > cap 10)
+    {
+        let sf = mock_dir.join("server_state.json");
+        let mut st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sf).unwrap()).unwrap();
+        st["drop_per_usage_call"] = serde_json::json!(12.0);
+        std::fs::write(&sf, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    }
+    let out2 = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "cucap-test",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "10",
+            "--max-run",
+            "30",
+            "--",
+            "sleep",
+            "20",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success(), "stderr={}", String::from_utf8_lossy(&out2.stderr));
+    let jid2 = serde_json::from_slice::<serde_json::Value>(&out2.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    wait_job(jid2, 125);
+    let (st2, reason2, ver2, rc2) = fetch_colab_row(jid2);
+    assert_eq!(st2, "stopped");
+    assert_eq!(reason2.as_deref(), Some("cu_cap_exceeded"));
+    assert!(ver2, "cu-cap teardown must be verified");
+    assert_eq!(rc2, 125);
+    assert_server_empty("after cu_cap");
+
+    // Reset drop_per_usage_call
+    {
+        let sf = mock_dir.join("server_state.json");
+        let mut st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sf).unwrap()).unwrap();
+        st["drop_per_usage_call"] = serde_json::json!(0.0);
+        std::fs::write(&sf, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    }
+
+    // 3. Concurrency cap (max_concurrent_jobs = 1) + SIGTERM (`peerswarm job stop`) teardown
+    let out3 = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "sigterm-test",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "20",
+            "--max-run",
+            "30",
+            "--",
+            "sleep",
+            "25",
+        ])
+        .output()
+        .unwrap();
+    assert!(out3.status.success(), "stderr={}", String::from_utf8_lossy(&out3.stderr));
+    let jid3 = serde_json::from_slice::<serde_json::Value>(&out3.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Wait briefly until session is provisioned & running
+    for _ in 0..40 {
+        let st_cur: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(mock_dir.join("server_state.json")).unwrap(),
+        )
+        .unwrap();
+        if !st_cur["sessions"].as_object().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    // Second concurrent Colab job MUST be rejected while jid3 is active!
+    let conc_reject = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "second-blocked",
+            "--peer",
+            "claude",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "10",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !conc_reject.status.success(),
+        "second concurrent colab job must be rejected when max_concurrent_jobs=1"
+    );
+    let conc_err = String::from_utf8_lossy(&conc_reject.stderr);
+    assert!(
+        conc_err.contains("concurrency cap"),
+        "expected concurrency cap message, got: {conc_err}"
+    );
+
+    // Stop jid3 cleanly via `peerswarm job stop` (SIGTERM -> verified teardown)
+    let stop_out = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "job", "stop", &jid3.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        stop_out.status.success(),
+        "job stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let (st3, _reason3, ver3, _rc3) = fetch_colab_row(jid3);
+    assert_eq!(st3, "stopped");
+    assert!(ver3, "SIGTERM job stop teardown must be verified");
+    assert_server_empty("after sigterm stop");
+
+    // 4. Provisioning timeout cleanup (colab new writes sessions.json then hangs 20s, timeout=2s)
+    {
+        let sf = mock_dir.join("server_state.json");
+        let mut st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sf).unwrap()).unwrap();
+        st["provision_hang_secs"] = serde_json::json!(20.0);
+        std::fs::write(&sf, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    }
+    let out4 = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "prov-timeout",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "10",
+            "--provision-timeout",
+            "2",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(out4.status.success(), "stderr={}", String::from_utf8_lossy(&out4.stderr));
+    let jid4 = serde_json::from_slice::<serde_json::Value>(&out4.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    wait_job(jid4, 124);
+    let (st4, reason4, ver4, rc4) = fetch_colab_row(jid4);
+    assert_eq!(st4, "failed");
+    assert_eq!(reason4.as_deref(), Some("provision_timeout"));
+    assert!(ver4, "provision timeout must STILL stop and verify session gone");
+    assert_eq!(rc4, 124);
+    assert_server_empty("after provision_timeout");
+}
+
+#[test]
+fn test_colab_orphan_watchdog_and_dashboard_api_contract() {
+    use peerswarm::{colab, push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let (_tmp, root) = setup_temp_repo();
+    let mock_dir = root.join("mock_colab_watchdog");
+    let mock_bin = write_mock_colab_cli(&mock_dir);
+    enable_colab_in_repo(&root, &mock_bin, 2, 1, 120);
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Seed 2 DB jobs:
+    // - job #1: terminal ('failed') whose Colab session leaked on server as `[?] m-s-leaked1`
+    // - job #2: live ('running', PID = current process) whose Colab session is active
+    let now = chrono::Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, finished_at, last_checked_at, exec_mode)
+         VALUES ('leaked-job', 'u1.service', 'colab', 'claude', '.', '[]', 'true', 'a.log', 'a.exit', 'failed', ?1, ?1, ?1, 'colab')",
+        rusqlite::params![now],
+    )
+    .unwrap();
+    let leaked_jid = conn.last_insert_rowid();
+    let leaked_cfg = colab::job_colab_config_path(&ws, leaked_jid);
+    std::fs::create_dir_all(leaked_cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &leaked_cfg,
+        serde_json::json!({
+            format!("ps-j{leaked_jid}-leaked"): {
+                "name": format!("ps-j{leaked_jid}-leaked"),
+                "endpoint": "m-s-leaked1"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO colab_jobs (job_id, session_name, endpoint, config_path, gpu_type, high_mem, cu_cap, max_run_secs, state, created_at, teardown_verified)
+         VALUES (?1, ?2, 'm-s-leaked1', ?3, 'G4', 0, 20.0, 3600, 'failed', ?4, 0)",
+        rusqlite::params![leaked_jid, format!("ps-j{leaked_jid}-leaked"), leaked_cfg.display().to_string(), now],
+    )
+    .unwrap();
+
+    let my_pid = std::process::id() as i64;
+    let my_ticks = peerswarm::proc_util::read_proc_stat(my_pid)
+        .map(|s| s.start_ticks)
+        .unwrap_or(0);
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, pid, pid_start_ticks, started_at, last_checked_at, exec_mode)
+         VALUES ('live-job', 'u2.service', 'colab', 'agy', '.', '[]', 'sleep 60', 'b.log', 'b.exit', 'running', ?1, ?2, ?3, ?3, 'colab')",
+        rusqlite::params![my_pid, my_ticks, now],
+    )
+    .unwrap();
+    let live_jid = conn.last_insert_rowid();
+    let live_cfg = colab::job_colab_config_path(&ws, live_jid);
+    std::fs::create_dir_all(live_cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &live_cfg,
+        serde_json::json!({
+            format!("ps-j{live_jid}-live"): {
+                "name": format!("ps-j{live_jid}-live"),
+                "endpoint": "m-s-live2"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO colab_jobs (job_id, session_name, endpoint, config_path, gpu_type, high_mem, cu_cap, max_run_secs, state, created_at, started_at, teardown_verified)
+         VALUES (?1, ?2, 'm-s-live2', ?3, 'G4', 0, 30.0, 7200, 'running', ?4, ?4, 0)",
+        rusqlite::params![live_jid, format!("ps-j{live_jid}-live"), live_cfg.display().to_string(), now],
+    )
+    .unwrap();
+
+    // Seed mock server with 4 sessions:
+    // 1. leaked swarm session (shows as "?" in default `colab sessions`, correlated via isolated sessions.json!)
+    // 2. ghost swarm session directly named `ps-j999-ghost`
+    // 3. live active swarm session (`m-s-live2`)
+    // 4. human interactive session (`tj-interactive`) — MUST NEVER BE TOUCHED!
+    std::fs::write(
+        mock_dir.join("server_state.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "balance_cu": 4820.5,
+            "usage_rate": 22.4,
+            "drop_per_usage_call": 0.0,
+            "drop_on_stop": 0.0,
+            "provision_hang_secs": 0.0,
+            "sessions": {
+                "m-s-leaked1": { "name": format!("ps-j{leaked_jid}-leaked"), "hardware": "G4", "shape": "STANDARD", "variant": "GPU", "default_visible_name": "?" },
+                "m-s-ghost999": { "name": "ps-j999-ghost", "hardware": "G4", "shape": "STANDARD", "variant": "GPU", "default_visible_name": "ps-j999-ghost" },
+                "m-s-live2": { "name": format!("ps-j{live_jid}-live"), "hardware": "G4", "shape": "STANDARD", "variant": "GPU", "default_visible_name": "?" },
+                "m-s-human42": { "name": "tj-interactive", "hardware": "A100", "shape": "HIGH_RAM", "variant": "GPU", "default_visible_name": "tj-interactive" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Tick 1 (within 120s grace window): both orphans wait in grace, nothing stopped!
+    let rep1 = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert!(rep1.reaped.is_empty(), "must wait for orphan_grace_secs before reaping");
+    assert_eq!(rep1.pending_orphans.len(), 2, "expected 2 pending orphans: {rep1:?}");
+    assert_eq!(rep1.unmanaged_sessions.len(), 1);
+    assert_eq!(rep1.unmanaged_sessions[0].name, "tj-interactive");
+
+    // Age `colab_orphan_seen.first_seen_at` past the 120s grace window
+    let old_ts = (chrono::Utc::now() - chrono::Duration::seconds(300)).to_rfc3339();
+    conn.execute("UPDATE colab_orphan_seen SET first_seen_at = ?1", rusqlite::params![old_ts])
+        .unwrap();
+
+    // Tick 2 (past grace window): BOTH swarm orphans reaped + verified, live & human untouched!
+    let rep2 = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert_eq!(rep2.reaped.len(), 2, "expected 2 reaped orphans: {rep2:?}");
+    assert!(rep2.reaped.iter().all(|r| r.action == "reaped" && r.verified));
+    assert_eq!(rep2.unmanaged_sessions.len(), 1);
+    assert_eq!(rep2.unmanaged_sessions[0].name, "tj-interactive");
+
+    let st_after: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(mock_dir.join("server_state.json")).unwrap(),
+    )
+    .unwrap();
+    let sess_map = st_after["sessions"].as_object().unwrap();
+    assert!(!sess_map.contains_key("m-s-leaked1"), "leaked1 must be reaped");
+    assert!(!sess_map.contains_key("m-s-ghost999"), "ghost999 must be reaped");
+    assert!(sess_map.contains_key("m-s-live2"), "live swarm session must remain");
+    assert!(sess_map.contains_key("m-s-human42"), "human session MUST NEVER be stopped!");
+
+    // Verify high-priority alert mail sent to master ('agy')
+    let alert_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_peer = 'agy' AND kind = 'alert' AND priority = 'high' AND subject LIKE 'Colab orphan session reaped:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(alert_count, 2, "expected 2 high-priority orphan reap alert mails to master");
+
+    // Verify leaked job row transitioned to state='orphaned' with teardown_verified=1
+    let (leaked_state, leaked_ver): (String, i64) = conn
+        .query_row(
+            "SELECT state, teardown_verified FROM colab_jobs WHERE job_id = ?1",
+            rusqlite::params![leaked_jid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(leaked_state, "orphaned");
+    assert_eq!(leaked_ver, 1);
+
+    // Start dashboard HTTP server on ephemeral port and verify §9.11 API contract
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let ws_srv = ws.clone();
+    let stop_srv = Arc::clone(&stop);
+    let ver_srv = Arc::clone(&ver);
+    let handle = thread::spawn(move || {
+        let _ = server::serve_listener(listener, ws_srv, stop_srv, ver_srv);
+    });
+    thread::sleep(Duration::from_millis(80));
+
+    let http_get = |path: &str, token: Option<&str>| -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let auth_hdr = token
+            .map(|t| format!("X-Operator-Token: {t}\r\n"))
+            .unwrap_or_default();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_hdr}Connection: close\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = String::new();
+        let _ = s.read_to_string(&mut buf);
+        let status = buf
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = buf.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+        (status, body)
+    };
+
+    // Unauthenticated GET /api/colab MUST fail closed (401)
+    let (unauth_st, _) = http_get("/api/colab", None);
+    assert_eq!(unauth_st, 401, "/api/colab must require operator auth");
+
+    // Authenticated GET /api/colab
+    let (st_colab, body_colab) = http_get("/api/colab", Some(&keys.operator_token));
+    assert_eq!(st_colab, 200, "GET /api/colab failed: {body_colab}");
+    let colab_json: serde_json::Value = serde_json::from_str(&body_colab).unwrap();
+    assert_eq!(colab_json["enabled"].as_bool(), Some(true));
+    assert_eq!(colab_json["balance_cu"].as_f64(), Some(4820.5));
+    assert_eq!(colab_json["usage_rate_cu_hr"].as_f64(), Some(22.4));
+    assert_eq!(colab_json["max_concurrent_jobs"].as_u64(), Some(2));
+    assert_eq!(colab_json["warn_low_balance_cu"].as_f64(), Some(250.0));
+    assert_eq!(colab_json["low_balance"].as_bool(), Some(false));
+    assert_eq!(colab_json["default_gpu"].as_str(), Some("G4"));
+    assert!(colab_json["last_sampled_at"].as_str().is_some());
+    assert!(colab_json["error"].is_null());
+    assert_eq!(colab_json["unmanaged_sessions_count"].as_u64(), Some(1));
+    assert_eq!(colab_json["active_jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(colab_json["recent_jobs"].as_array().unwrap().len(), 1);
+
+    // Authenticated GET /api/snapshot and GET /api/overview include `colab` and capability `"colab"`
+    for ep in ["/api/snapshot", "/api/overview"] {
+        let (st_ep, body_ep) = http_get(ep, Some(&keys.operator_token));
+        assert_eq!(st_ep, 200, "GET {ep} failed");
+        let snap: serde_json::Value = serde_json::from_str(&body_ep).unwrap();
+        let caps = snap["capabilities"].as_array().unwrap();
+        assert!(
+            caps.iter().any(|c| c.as_str() == Some("colab")),
+            "{ep} missing 'colab' capability"
+        );
+        assert_eq!(snap["colab"]["balance_cu"].as_f64(), Some(4820.5));
+        assert_eq!(snap["colab"]["default_gpu"].as_str(), Some("G4"));
+        assert_eq!(snap["colab"]["active_jobs"].as_array().unwrap().len(), 1);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+

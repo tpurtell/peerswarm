@@ -244,3 +244,14 @@ peerswarm gc --targets --merged-worktrees --apply  # live-checked deletion
 ```
 
 `peerswarm gc` refuses to delete anything with active PIDs, running Docker mounts, uncommitted changes, or open work items.
+
+## 9. Google Colab Overflow Compute Lane (`--lane colab`)
+
+Configure `[colab]` in `peerswarm.toml` (`enabled = true`, `default_gpu = "G4"`, `max_concurrent_jobs = 2`, `default_cu_cap = 30.0`, `warn_low_balance_cu = 250.0`). There is **no artificial daily CU cap** (use monthly compute units intelligently and efficiently, guarded by per-job `--cu-cap`, concurrency caps, and zero-idle-burn teardown).
+
+- **Local-first rule:** Always prefer immediately available local GPUs (`raptor`, `maxq`, `kakapo`, `cassowary`). Use `--lane colab` for overflow public-HF quantization, offline PyTorch/NumPy numerics/oracles, or single-GPU SM120 (`G4`) correctness/`compute-sanitizer` runs.
+- **Hard exclusions:** Never use Colab for serving benchmarks, release cards, matched A/B runs, multi-GPU TP2/RDMA/SparkNest jobs, merge gates, or private >20 GB checkpoints.
+- **Mandatory supervisor:** Always launch Colab jobs via `peerswarm job run --lane colab --name <slug> --cu-cap <N> [--gpu G4] [--max-run <secs>] [--sync-in local:remote] [--sync-out remote:local] -- <cmd>` — never call raw `colab new` / `colab run` from agents.
+- **Zero-idle-burn & orphan safety:** Every Colab job runs in an isolated per-job `--config <state_dir>/work/colab/job-<id>/sessions.json` under a durable supervisor that unconditionally runs `colab stop -s <session>` and verifies disappearance in `colab sessions` on exit, error, timeout, CU-cap hit, or `peerswarm job stop`. `peerswarm serve` polls `colab usage` + `colab sessions` and auto-reaps stale swarm-owned (`ps-j*`) orphans after `orphan_grace_secs` while **never** touching non-swarm human sessions.
+- **Secret hygiene & resumability:** Treat Colab VMs as untrusted — never copy `$HOME`, SSH keys, PeerSwarm tokens, or LLM API keys. Write resumable per-shard checkpoints and inspect status/cleanup with `peerswarm colab status [--live]` and `peerswarm colab reap [--dry-run] [--force]`.
+

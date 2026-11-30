@@ -113,6 +113,14 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
         thread::spawn(move || crate::github_intake::run_loop(&intake_ws, &intake_stop, poll_enabled));
     }
 
+    // Google Colab overflow telemetry poller + swarm-owned (`ps-j*`) orphan watchdog.
+    if ws.config.colab.enabled {
+        let colab_ws = ws.clone();
+        let colab_stop = Arc::clone(&stop);
+        let colab_ver = Arc::clone(&version);
+        thread::spawn(move || crate::colab::run_poller_loop(&colab_ws, &colab_stop, &colab_ver));
+    }
+
     // Spawn non-blocking fast-LLM summarizer thread (DeepSeek / OpenAI-compatible) if configured
     summarizer::spawn_summarizer_thread(ws.clone(), Arc::clone(&stop), Arc::clone(&version));
 
@@ -1531,7 +1539,7 @@ fn handle_connection(
                 }
             }
         }
-        "/api/snapshot" => {
+        "/api/snapshot" | "/api/overview" => {
             let slim = parse_bool_param(query, "slim");
             let include_series = !slim || parse_bool_param(query, "series");
             match build_snapshot_json_opts(&ws, slim, include_series) {
@@ -1547,6 +1555,21 @@ fn handle_connection(
                 Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
             }
         }
+        "/api/colab" => match db::open_workspace_db(&ws)
+            .and_then(|conn| crate::colab::build_colab_overview(&ws, &conn))
+            .and_then(|ov| Ok(serde_json::to_string(&ov)?))
+        {
+            Ok(body) => write_response_with_opt_cookie(
+                &mut stream,
+                200,
+                "OK",
+                "application/json",
+                body.as_bytes(),
+                accept_gzip,
+                renew_cookie.as_deref(),
+            ),
+            Err(e) => write_json_error(&mut stream, 500, &e.to_string()),
+        },
         "/api/panes" => match build_panes_json(&ws) {
             Ok(body) => write_response_with_opt_cookie(
                 &mut stream,
@@ -2375,9 +2398,13 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         capabilities.push("github.intake");
         capabilities.push("github.intake.threads");
     }
+    if ws.config.colab.enabled {
+        capabilities.push("colab");
+    }
     let github_intake=if ws.config.github.intake_enabled{
         Some(crate::github_intake::tile_counts(&conn)?)
     }else{None};
+    let colab = crate::colab::build_colab_overview(ws, &conn)?;
 
     let mut payload = serde_json::json!({
         "capabilities": capabilities,
@@ -2390,6 +2417,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "peers": peers,
         "tiers": tier_map,
         "budget": budget,
+        "colab": colab,
         "milestones": milestones,
         "items": items,
         "item_deps": deps,

@@ -66,6 +66,8 @@ pub struct Config {
     #[serde(default)]
     pub resources: ResourcesConfig,
     #[serde(default)]
+    pub colab: ColabConfig,
+    #[serde(default)]
     pub remote_hosts: Vec<RemoteHostConfig>,
 }
 
@@ -721,6 +723,117 @@ pub struct ResourcePoolDef {
     pub members: Vec<String>,
     #[serde(default)]
     pub fallback: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColabConfig {
+    /// Enable the Google Colab overflow compute lane, background telemetry poller, and orphan watchdog.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Path or executable name for the Google Colab CLI (default: "colab").
+    #[serde(default = "default_colab_bin")]
+    pub colab_bin: String,
+    /// Default GPU accelerator SKU (default: "G4" — RTX PRO 6000 Blackwell SM120, 96 GB VRAM, 11.20 CU/hr).
+    #[serde(default = "default_colab_gpu")]
+    pub default_gpu: String,
+    /// Maximum concurrent Colab jobs across the swarm (default: 2).
+    #[serde(default = "default_colab_max_concurrent_jobs")]
+    pub max_concurrent_jobs: u32,
+    /// Default per-job CU safety cap (default: 30.0 CU). No daily pacing cap per Ask #24.
+    #[serde(default = "default_colab_cu_cap")]
+    pub default_cu_cap: f64,
+    /// Default per-job wall-clock timeout in seconds (default: 7200s = 2h).
+    #[serde(default = "default_colab_max_run_secs")]
+    pub default_max_run_secs: u64,
+    /// Provisioning timeout in seconds for `colab new` (default: 90s).
+    #[serde(default = "default_colab_provision_timeout_secs")]
+    pub provision_timeout_secs: u64,
+    /// Background telemetry poll cadence in seconds when 0 Colab jobs/assignments are active (default: 300s).
+    #[serde(default = "default_colab_idle_poll_secs")]
+    pub idle_poll_secs: u64,
+    /// Background telemetry poll cadence in seconds when >=1 Colab job/assignment is active (default: 60s).
+    #[serde(default = "default_colab_active_poll_secs")]
+    pub active_poll_secs: u64,
+    /// Low-balance warning threshold in CU surfaced in status & dashboard (default: 250.0 CU).
+    #[serde(default = "default_colab_warn_low_balance_cu")]
+    pub warn_low_balance_cu: f64,
+    /// Grace window in seconds before auto-reaping an orphaned swarm-owned (`<session_prefix>*`) session (default: 120s).
+    #[serde(default = "default_colab_orphan_grace_secs")]
+    pub orphan_grace_secs: u64,
+    /// Prefix identifying swarm-owned Colab sessions (default: "ps-j"). Non-matching sessions are never stopped.
+    #[serde(default = "default_colab_session_prefix")]
+    pub session_prefix: String,
+    /// Interval in seconds between in-job CU usage cap checks inside the Colab supervisor (default: 30s).
+    #[serde(default = "default_colab_monitor_poll_secs")]
+    pub monitor_poll_secs: u64,
+}
+
+impl Default for ColabConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            colab_bin: default_colab_bin(),
+            default_gpu: default_colab_gpu(),
+            max_concurrent_jobs: default_colab_max_concurrent_jobs(),
+            default_cu_cap: default_colab_cu_cap(),
+            default_max_run_secs: default_colab_max_run_secs(),
+            provision_timeout_secs: default_colab_provision_timeout_secs(),
+            idle_poll_secs: default_colab_idle_poll_secs(),
+            active_poll_secs: default_colab_active_poll_secs(),
+            warn_low_balance_cu: default_colab_warn_low_balance_cu(),
+            orphan_grace_secs: default_colab_orphan_grace_secs(),
+            session_prefix: default_colab_session_prefix(),
+            monitor_poll_secs: default_colab_monitor_poll_secs(),
+        }
+    }
+}
+
+fn default_colab_bin() -> String {
+    "colab".to_string()
+}
+
+fn default_colab_gpu() -> String {
+    "G4".to_string()
+}
+
+fn default_colab_max_concurrent_jobs() -> u32 {
+    2
+}
+
+fn default_colab_cu_cap() -> f64 {
+    30.0
+}
+
+fn default_colab_max_run_secs() -> u64 {
+    7200
+}
+
+fn default_colab_provision_timeout_secs() -> u64 {
+    90
+}
+
+fn default_colab_idle_poll_secs() -> u64 {
+    300
+}
+
+fn default_colab_active_poll_secs() -> u64 {
+    60
+}
+
+fn default_colab_warn_low_balance_cu() -> f64 {
+    250.0
+}
+
+fn default_colab_orphan_grace_secs() -> u64 {
+    120
+}
+
+fn default_colab_session_prefix() -> String {
+    "ps-j".to_string()
+}
+
+fn default_colab_monitor_poll_secs() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
