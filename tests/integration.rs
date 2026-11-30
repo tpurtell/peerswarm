@@ -14366,16 +14366,17 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     // before paging and do not mutate read state or the Now badge.
     for (query, expected) in [
         ("activity=new&state=all&kind=pr&repo=DEMO%2FPROJECT",1),
-        ("activity=all&state=open",0), ("activity=all&state=closed",0),
+        ("activity=all&state=open",1), ("activity=all&state=closed",0),
         ("activity=seen",0), ("activity=all&kind=issue",0), ("activity=all&repo=other%2Frepo",0),
         ("activity=new&unread=false",1),
     ] {
         let (status, filtered)=request(addr,"GET",&format!("{threads}?{query}"),true,None);
         assert_eq!(status,200,"{query}");
         assert_eq!(filtered["threads"].as_array().unwrap().len(),expected,"{query}");
+        assert_eq!(filtered["total"], expected, "{query}");
         assert_eq!(filtered["repositories"],json!(["demo/project"]));
     }
-    for query in ["activity=bad","state=bad","kind=bad","repo=bad"] {
+    for query in ["activity=bad","state=bad","kind=bad","repo=bad","now=bad"] {
         assert_eq!(request(addr,"GET",&format!("{threads}?{query}"),true,None).0,400);
     }
     let (status,thread)=request(addr,"GET","/api/github-intake/thread?repo=demo%2Fproject&number=12",true,None);
@@ -14384,6 +14385,12 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     let through=thread["through"].as_i64().unwrap();
     let (_,snapshot)=request(addr,"GET","/api/snapshot",true,None);
     assert_eq!(snapshot["github_intake"]["unread"],1);
+    assert_eq!(snapshot["github_intake"]["others_unread"],1);
+    assert_eq!(snapshot["github_intake"]["mine_only_unread"],0);
+    let (_,now_others)=request(addr,"GET","/api/github-intake/threads?now=others",true,None);
+    assert_eq!(now_others["total"],1);
+    let (_,now_mine)=request(addr,"GET","/api/github-intake/threads?now=mine_only",true,None);
+    assert_eq!(now_mine["total"],0);
     assert!(snapshot["capabilities"].as_array().unwrap().iter().any(|x|x=="github.intake.threads"));
     assert!(snapshot["capabilities"].as_array().unwrap().iter().any(|x|x=="github.intake.filters"));
     let clear="/api/operator/github-intake/clear";
@@ -14398,6 +14405,7 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     assert_eq!(request(addr,"POST",clear,true,Some(json!({"through":through}))).0,200);
     let (_,snapshot)=request(addr,"GET","/api/snapshot",true,None);
     assert_eq!(snapshot["github_intake"]["unread"],0);
+    assert_eq!(request(addr,"GET","/api/github-intake/threads?now=all",true,None).1["total"],0);
     let (_,groups)=request(addr,"GET",threads,true,None);
     assert_eq!(groups["threads"][0]["unread_count"],4);
     let read="/api/operator/github-intake/read";

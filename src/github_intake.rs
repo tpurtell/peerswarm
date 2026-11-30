@@ -670,6 +670,9 @@ pub struct TileCounts {
     pub unread: usize,
     pub owner_unread: usize,
     pub contributor_unread: usize,
+    // Disjoint display buckets: mixed threads belong to Others.
+    pub others_unread: usize,
+    pub mine_only_unread: usize,
     pub through: i64,
 }
 
@@ -678,14 +681,65 @@ fn current_activity(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 /// Optional thread-list refinements; absence preserves the original `unread`
-/// and author filtering. State and kind are the canonical parent, not a comment.
+/// and author filtering. State and kind come from the canonical parent.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ThreadListFilters<'a> {
     pub activity: Option<&'a str>,
     pub state: Option<&'a str>,
     pub kind: Option<&'a str>,
     pub repo: Option<&'a str>,
+    /// Optional disjoint Now tile drill-down, newer than its clear watermark.
+    pub now: Option<&'a str>,
 }
+
+struct ThreadPage {
+    rows: Vec<ThreadSummary>,
+    stats: Option<Value>,
+}
+
+// Group once per query, without applying role/activity/state until after the
+// parent has been resolved. Facets use the same membership predicates as rows.
+const THREAD_GROUPS: &str = r#"WITH grouped AS (
+    SELECT e.repo,e.number,MAX(e.updated_at) latest_at,MAX(a.seq) through,
+      COUNT(*) entry_count,
+      SUM(e.read_revision IS NULL OR e.read_revision<>e.revision) unread_count,
+      SUM(e.author_role='owner' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)) owner_unread,
+      SUM(e.author_role='contributor' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)) contributor_unread,
+      SUM(e.author_role='owner') owner_entries,
+      SUM(e.author_role='contributor') contributor_entries,
+      MAX((e.read_revision IS NULL OR e.read_revision<>e.revision)
+          AND a.seq>(SELECT through FROM gh_intake_tile_ack WHERE singleton=1)) now_any,
+      MAX(e.author_role='contributor' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)
+          AND a.seq>(SELECT through FROM gh_intake_tile_ack WHERE singleton=1)) now_others
+    FROM gh_intake e JOIN gh_intake_activity a ON a.entry_id=e.id
+    WHERE e.number>0 AND (?3 IS NULL OR (e.repo=?3 AND e.number=?4))
+      AND (?9 IS NULL OR e.repo=?9 COLLATE NOCASE)
+    GROUP BY e.repo,e.number
+), base AS (
+    SELECT g.*, COALESCE(parent.kind,'thread') kind,
+      COALESCE(NULLIF(parent.title,''),NULLIF(latest.title,''),'#'||g.number) title,
+      parent.state state, COALESCE(NULLIF(parent.url,''),latest.url) url, latest.id latest_id,
+      CASE WHEN LOWER(parent.state) IN ('closed','merged') THEN 'closed'
+           WHEN LOWER(parent.state)='open' THEN 'open' ELSE 'unknown' END lifecycle,
+      CASE WHEN ?1 IS NULL THEN 1 WHEN ?1='owner' THEN owner_entries>0 ELSE contributor_entries>0 END role_any,
+      CASE WHEN ?1 IS NULL THEN unread_count>0 WHEN ?1='owner' THEN owner_unread>0 ELSE contributor_unread>0 END role_new
+    FROM grouped g
+    JOIN gh_intake latest ON latest.id=(
+        SELECT id FROM gh_intake WHERE repo=g.repo AND number=g.number
+        ORDER BY updated_at DESC,id DESC LIMIT 1)
+    LEFT JOIN gh_intake parent ON parent.id=(
+        SELECT id FROM gh_intake WHERE repo=g.repo AND number=g.number AND kind IN ('issue','pr')
+        ORDER BY CASE WHEN kind='pr' THEN 0 ELSE 1 END,updated_at DESC,id DESC LIMIT 1)
+    WHERE (?8 IS NULL OR parent.kind=?8)
+      AND (?10 IS NULL OR (?10='all' AND now_any=1)
+          OR (?10='others' AND now_others=1)
+          OR (?10='mine_only' AND now_any=1 AND now_others=0))
+), flags AS (
+    SELECT base.*,
+      CASE WHEN ?2='new' THEN role_new WHEN ?2='seen' THEN role_any AND unread_count=0 ELSE role_any END act_match,
+      (?7 IS NULL OR (?7='open' AND lifecycle<>'closed') OR (?7='closed' AND lifecycle='closed')) state_match
+    FROM base
+)"#;
 
 fn thread_summaries(
     conn: &Connection,
@@ -696,18 +750,17 @@ fn thread_summaries(
     limit: usize,
     offset: usize,
     filters: ThreadListFilters<'_>,
-) -> IntakeResult<Vec<ThreadSummary>> {
+    include_stats: bool,
+) -> IntakeResult<ThreadPage> {
     if role.is_some_and(|r| !matches!(r, "owner" | "contributor")) {
         return Err(IntakeError::Invalid("invalid author role"));
     }
     if offset > i64::MAX as usize {
         return Err(IntakeError::Invalid("invalid offset"));
     }
-    let (unread, seen) = match filters.activity {
-        None => (unread, false),
-        Some("new") => (true, false),
-        Some("seen") => (false, true),
-        Some("all") => (false, false),
+    let activity = match filters.activity {
+        None => if unread { "new" } else { "all" },
+        Some(value @ ("new" | "seen" | "all")) => value,
         _ => return Err(IntakeError::Invalid("invalid thread activity filter")),
     };
     let state = match filters.state {
@@ -725,6 +778,9 @@ fn thread_summaries(
             return Err(IntakeError::Invalid("invalid thread repository filter"));
         }
     }
+    if filters.now.is_some_and(|v| !matches!(v, "all" | "others" | "mine_only")) {
+        return Err(IntakeError::Invalid("invalid Now tile filter"));
+    }
     let order = match sort {
         "activity_desc" => "g.latest_at DESC,g.through DESC,g.repo,g.number",
         "activity_asc" => "g.latest_at ASC,g.through ASC,g.repo,g.number",
@@ -732,41 +788,15 @@ fn thread_summaries(
         "number_asc" => "g.number ASC,g.repo",
         _ => return Err(IntakeError::Invalid("invalid thread sort")),
     };
-    let sql = format!(
-        r#"WITH grouped AS (
-            SELECT e.repo,e.number,MAX(e.updated_at) latest_at,MAX(a.seq) through,
-              COUNT(*) entry_count,
-              SUM(e.read_revision IS NULL OR e.read_revision<>e.revision) unread_count,
-              SUM(e.author_role='owner' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)) owner_unread,
-              SUM(e.author_role='contributor' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)) contributor_unread,
-              MAX(CASE WHEN (?1 IS NULL OR e.author_role=?1) AND
-                (NOT ?2 OR e.read_revision IS NULL OR e.read_revision<>e.revision) THEN 1 ELSE 0 END) role_match
-            FROM gh_intake e JOIN gh_intake_activity a ON a.entry_id=e.id
-            WHERE e.number>0 AND (?3 IS NULL OR (e.repo=?3 AND e.number=?4))
-              AND (?9 IS NULL OR e.repo=?9 COLLATE NOCASE)
-            GROUP BY e.repo,e.number
-            HAVING role_match=1 AND (NOT ?10 OR unread_count=0)
-        )
-        SELECT g.repo,g.number,COALESCE(parent.kind,'thread'),
-          COALESCE(NULLIF(parent.title,''),NULLIF(latest.title,''),'#'||g.number),
-          parent.state,COALESCE(NULLIF(parent.url,''),latest.url),g.latest_at,latest.id,
+    let (repo, number) = key.map_or((None, None), |(r, n)| (Some(r), Some(n)));
+    let sql = format!(r#"{THREAD_GROUPS}
+        SELECT g.repo,g.number,g.kind,g.title,g.state,g.url,g.latest_at,g.latest_id,
           g.entry_count,g.unread_count,g.owner_unread,g.contributor_unread,g.through,
           (SELECT l.item_id FROM gh_intake_work_items l WHERE l.repo=g.repo AND l.number=g.number)
-        FROM grouped g
-        JOIN gh_intake latest ON latest.id=(
-            SELECT id FROM gh_intake WHERE repo=g.repo AND number=g.number
-            ORDER BY updated_at DESC,id DESC LIMIT 1)
-        LEFT JOIN gh_intake parent ON parent.id=(
-            SELECT id FROM gh_intake WHERE repo=g.repo AND number=g.number AND kind IN ('issue','pr')
-            ORDER BY CASE WHEN kind='pr' THEN 0 ELSE 1 END,updated_at DESC,id DESC LIMIT 1)
-        WHERE (?7 IS NULL OR (?7='open' AND LOWER(parent.state)='open')
-                    OR (?7='closed' AND LOWER(parent.state) IN ('closed','merged')))
-          AND (?8 IS NULL OR parent.kind=?8)
-        ORDER BY {order} LIMIT ?5 OFFSET ?6"#
-    );
-    let (repo, number) = key.map_or((None, None), |(r, n)| (Some(r), Some(n)));
+        FROM flags g WHERE act_match AND state_match
+        ORDER BY {order} LIMIT ?5 OFFSET ?6"#);
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![role, unread, repo, number, limit, offset, state, kind, filters.repo, seen], |r| {
+    let rows = stmt.query_map(params![role, activity, repo, number, limit, offset, state, kind, filters.repo, filters.now], |r| {
         let unread_count = r.get(9)?;
         Ok(ThreadSummary {
             repo: r.get(0)?, number: r.get(1)?, kind: r.get(2)?, title: r.get(3)?,
@@ -775,7 +805,36 @@ fn thread_summaries(
             contributor_unread: r.get(11)?, unread: unread_count > 0, through: r.get(12)?, work_item_id: r.get(13)?,
         })
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    let stats = if include_stats {
+        // Each facet drops ONLY its own dimension, keeping the other filters.
+        // Open includes unknown; Others and Me may overlap on mixed threads.
+        let sql = format!(r#"{THREAD_GROUPS}
+          SELECT COALESCE(SUM(act_match AND state_match),0),
+            COALESCE(SUM(state_match AND role_new),0),
+            COALESCE(SUM(state_match AND role_any AND unread_count=0),0),
+            COALESCE(SUM(state_match AND role_any),0),
+            COALESCE(SUM(act_match AND lifecycle<>'closed'),0),
+            COALESCE(SUM(act_match AND lifecycle='closed'),0),
+            COALESCE(SUM(act_match AND lifecycle='unknown'),0),
+            COALESCE(SUM(act_match),0),
+            COALESCE(SUM(state_match AND CASE WHEN ?2='new' THEN contributor_unread>0
+              WHEN ?2='seen' THEN contributor_entries>0 AND unread_count=0 ELSE contributor_entries>0 END),0),
+            COALESCE(SUM(state_match AND CASE WHEN ?2='new' THEN owner_unread>0
+              WHEN ?2='seen' THEN owner_entries>0 AND unread_count=0 ELSE owner_entries>0 END),0),
+            COALESCE(SUM(state_match AND CASE WHEN ?2='new' THEN unread_count>0
+              WHEN ?2='seen' THEN unread_count=0 ELSE 1 END),0)
+          FROM flags"#);
+        // Numbered placeholders ?5 and ?6 are unused by the count query but
+        // reserved; counts are intentionally independent of page bounds.
+        Some(conn.query_row(&sql, params![role, activity, repo, number, limit, offset, state, kind, filters.repo, filters.now], |r| {
+            Ok(serde_json::json!({ "total":r.get::<_,i64>(0)?, "facets": {
+                "activity": {"new":r.get::<_,i64>(1)?,"seen":r.get::<_,i64>(2)?,"all":r.get::<_,i64>(3)?},
+                "state": {"open":r.get::<_,i64>(4)?,"closed":r.get::<_,i64>(5)?,"unknown":r.get::<_,i64>(6)?,"all":r.get::<_,i64>(7)?},
+                "who": {"others":r.get::<_,i64>(8)?,"me":r.get::<_,i64>(9)?,"anyone":r.get::<_,i64>(10)?}
+            }}))
+        })?)
+    } else { None };
+    Ok(ThreadPage { rows, stats })
 }
 
 pub fn thread_list_payload(
@@ -783,18 +842,25 @@ pub fn thread_list_payload(
     filters: ThreadListFilters<'_>,
 ) -> IntakeResult<Value> {
     let limit = limit.clamp(1, 100);
-    let mut threads = thread_summaries(conn, None, unread, role, sort, limit + 1, offset, filters)?;
+    // Rows, totals, facets and menus describe the same SQLite read snapshot.
+    let tx = conn.unchecked_transaction()?;
+    let page = thread_summaries(&tx, None, unread, role, sort, limit + 1, offset, filters, true)?;
+    let mut threads = page.rows;
     let more = threads.len() > limit;
     threads.truncate(limit);
-    // The repository menu is independent of the active filter/page, including
-    // watched repositories with poll records but no matching cached threads.
-    let mut stmt = conn.prepare("SELECT MIN(repo) FROM (
-        SELECT repo FROM gh_intake UNION ALL SELECT repo FROM gh_intake_poll
-        ) GROUP BY repo COLLATE NOCASE ORDER BY repo COLLATE NOCASE")?;
-    let repositories = stmt.query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let repositories = {
+        let mut stmt = tx.prepare("SELECT MIN(repo) FROM (
+            SELECT repo FROM gh_intake UNION ALL SELECT repo FROM gh_intake_poll
+            ) GROUP BY repo COLLATE NOCASE ORDER BY repo COLLATE NOCASE")?;
+        let result = stmt.query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        result
+    };
+    let polls = poll_states(&tx)?;
+    let stats = page.stats.expect("list requests stats");
+    tx.commit()?;
     Ok(serde_json::json!({"threads":threads,"more":more,"limit":limit,"offset":offset,
-        "polls":poll_states(conn)?,"repositories":repositories}))
+        "total":stats["total"],"facets":stats["facets"],"polls":polls,"repositories":repositories}))
 }
 
 fn validate_thread_key(repo: &str, number: i64) -> IntakeResult<()> {
@@ -935,8 +1001,9 @@ pub fn request_thread_work_item(
         1,
         0,
         ThreadListFilters::default(),
+        false,
     )?
-    .pop()
+    .rows.pop()
     .ok_or(IntakeError::NotFound)?;
     // An HTTP retry after successful creation remains idempotent even if new
     // thread activity arrived. Never overwrite a conflicting existing link.
@@ -1077,8 +1144,8 @@ pub fn thread_payload(
     // Summary, through, and entries come from one consistent read snapshot.
     // Callers pass a connection outside any active transaction.
     let tx = conn.unchecked_transaction()?;
-    let thread = thread_summaries(&tx, Some((repo, number)), false, None, "activity_desc", 1, 0, ThreadListFilters::default())?
-        .pop().ok_or(IntakeError::NotFound)?;
+    let thread = thread_summaries(&tx, Some((repo, number)), false, None, "activity_desc", 1, 0, ThreadListFilters::default(), false)?
+        .rows.pop().ok_or(IntakeError::NotFound)?;
     let limit = limit.clamp(1, 100);
     let mut rows = {
         let mut stmt = tx.prepare(&format!("{SELECT} WHERE repo=?1 AND number=?2
@@ -1142,9 +1209,10 @@ pub fn tile_counts(conn: &Connection) -> IntakeResult<TileCounts> {
            WHERE e.number>0 AND (e.read_revision IS NULL OR e.read_revision<>e.revision)
              AND a.seq>(SELECT through FROM gh_intake_tile_ack WHERE singleton=1)
            GROUP BY e.repo,e.number
-         ) SELECT COUNT(*),COALESCE(SUM(owner),0),COALESCE(SUM(contributor),0) FROM pending",
+         ) SELECT COUNT(*),COALESCE(SUM(owner),0),COALESCE(SUM(contributor),0),
+              COALESCE(SUM(owner AND NOT contributor),0) FROM pending",
         [], |r| Ok(TileCounts { unread:r.get(0)?, owner_unread:r.get(1)?,
-            contributor_unread:r.get(2)?, through:0 }),
+            contributor_unread:r.get(2)?, others_unread:r.get(2)?, mine_only_unread:r.get(3)?, through:0 }),
     )?;
     counts.through = through;
     tx.commit()?;
@@ -1759,6 +1827,12 @@ mod tests {
         let page1 = query(None, true, filter, 1, 0);
         assert_eq!(numbers(&page1), vec![2]);
         assert_eq!(page1["more"], true);
+        assert_eq!(page1["total"], 3);
+        assert_eq!(page1["facets"], json!({
+            "activity":{"new":2,"seen":1,"all":3},
+            "state":{"open":4,"closed":3,"unknown":2,"all":7},
+            "who":{"others":2,"me":2,"anyone":3},
+        }));
         assert_eq!(page1["repositories"], json!(["demo/project","empty/repo","other/repo"]));
         let page2 = query(None, true, filter, 1, 1);
         assert_eq!(numbers(&page2), vec![3]);
@@ -1766,24 +1840,67 @@ mod tests {
         let page3 = query(None, true, filter, 1, 2);
         assert_eq!(numbers(&page3), vec![7]);
         assert_eq!(page3["more"], false);
+        let past_end = query(None, true, filter, 1, 3);
+        assert_eq!(past_end["total"], 3);
+        assert!(keys(&past_end).is_empty());
+        assert_eq!(past_end["more"], false);
         assert_eq!(numbers(&query(None, true, ThreadListFilters { kind:Some("pr"), ..filter }, 20,0)), vec![3]);
         assert_eq!(numbers(&query(None, true, ThreadListFilters { activity:Some("new"), ..filter }, 20,0)), vec![2,3]);
         assert_eq!(numbers(&query(None, true, ThreadListFilters { activity:Some("seen"), ..filter }, 20,0)), vec![7]);
         let opened = ThreadListFilters { state:Some("open"), activity:Some("all"), ..Default::default() };
-        assert_eq!(keys(&query(None, false, opened, 20,0)), vec![("demo/project".into(),1),("other/repo".into(),1),("demo/project".into(),4)]);
-        assert_eq!(numbers(&query(Some("owner"), false, ThreadListFilters { activity:Some("new"), ..opened },20,0)), vec![1]);
-        assert_eq!(numbers(&query(None, true, ThreadListFilters { activity:Some("seen"), ..opened },20,0)), vec![4]);
+        assert_eq!(keys(&query(None, false, opened, 20,0)), vec![("demo/project".into(),1),("other/repo".into(),1),("demo/project".into(),4),("demo/project".into(),5),("demo/project".into(),6)]);
+        assert_eq!(numbers(&query(Some("owner"), false, ThreadListFilters { activity:Some("new"), ..opened },20,0)), vec![1,5]);
+        assert_eq!(numbers(&query(None, true, ThreadListFilters { activity:Some("seen"), ..opened },20,0)), vec![4,6]);
+        // Both roles get the mixed closed issue in New; neither gets it in Seen.
+        assert_eq!(numbers(&query(Some("contributor"), false, ThreadListFilters { activity:Some("new"), ..filter },20,0)), vec![2,3]);
+        assert_eq!(numbers(&query(Some("owner"), false, ThreadListFilters { activity:Some("new"), ..filter },20,0)), vec![2]);
+        assert_eq!(numbers(&query(Some("contributor"), false, ThreadListFilters { activity:Some("seen"), ..filter },20,0)), Vec::<i64>::new());
         assert_eq!(keys(&query(None, false, ThreadListFilters { state:Some("all"), kind:Some("all"), ..Default::default() },20,0)).len(),8);
         assert_eq!(keys(&query(None, true, ThreadListFilters::default(),20,0)).len(),5); // legacy unread
         for bad in [ThreadListFilters { activity:Some("invalid"), ..Default::default() },
             ThreadListFilters { state:Some("invalid"), ..Default::default() },
             ThreadListFilters { kind:Some("invalid"), ..Default::default() },
-            ThreadListFilters { repo:Some("invalid"), ..Default::default() }] {
+            ThreadListFilters { repo:Some("invalid"), ..Default::default() },
+            ThreadListFilters { now:Some("invalid"), ..Default::default() }] {
             assert!(matches!(thread_list_payload(&c,None,false,"number_asc",10,0,bad), Err(IntakeError::Invalid(_))));
         }
         let after = tile_counts(&c).unwrap();
         assert_eq!((after.unread,after.owner_unread,after.contributor_unread,after.through),
             (before.unread,before.owner_unread,before.contributor_unread,before.through));
+        // Subsequent page requests describe a fresh snapshot, never stale counts.
+        let id = insert_activity(&c,"demo/project",8,"issue","owner", "2026-11-30T02:00:00Z");
+        c.execute("UPDATE gh_intake SET state='closed' WHERE id=?1",[id]).unwrap();
+        let page = query(None, true, filter, 1, 3);
+        assert_eq!(numbers(&page),vec![8]);
+        assert_eq!(page["total"],4);
+    }
+
+    #[test]
+    fn now_buckets_are_disjoint_and_reconcile_after_clear() {
+        let mut c = db();
+        let time = "2026-11-30T00:00:00Z";
+        for (number,kind,role) in [(1,"issue","owner"),(2,"issue","contributor"),
+            (3,"issue","owner"),(3,"comment","contributor")] {
+            insert_activity(&c,"demo/project",number,kind,role,time);
+        }
+        let counts = tile_counts(&c).unwrap();
+        assert_eq!((counts.unread,counts.owner_unread,counts.contributor_unread,
+            counts.others_unread,counts.mine_only_unread),(3,2,2,2,1));
+        let list = |c: &Connection, now| thread_list_payload(c,None,true,"number_asc",10,0,
+            ThreadListFilters { now:Some(now), ..Default::default() }).unwrap();
+        assert_eq!(list(&c,"all")["total"],3);
+        assert_eq!(list(&c,"others")["total"],2);
+        assert_eq!(list(&c,"mine_only")["total"],1);
+        assert_eq!(list(&c,"mine_only")["threads"][0]["number"],1);
+        clear_tile(&mut c,counts.through).unwrap();
+        assert_eq!(list(&c,"all")["total"],0);
+        assert_eq!(thread_list_payload(&c,None,true,"number_asc",10,0,ThreadListFilters::default()).unwrap()["total"],3);
+        // A mixed thread with only NEW owner activity since Clear now belongs to mine-only.
+        insert_activity(&c,"demo/project",3,"comment","owner","2026-11-30T01:00:00Z");
+        let counts=tile_counts(&c).unwrap();
+        assert_eq!((counts.unread,counts.others_unread,counts.mine_only_unread),(1,0,1));
+        assert_eq!(list(&c,"mine_only")["threads"][0]["number"],3);
+        assert_eq!(list(&c,"others")["total"],0);
     }
 
     #[test]
