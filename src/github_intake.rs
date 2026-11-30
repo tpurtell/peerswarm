@@ -808,6 +808,13 @@ fn existing_thread_item(
                     |r| r.get(0),
                 )
                 .optional()?,
+            "thread" => conn
+                .query_row(
+                    "SELECT id FROM items WHERE gh_issue_number=?1 OR gh_pr_number=?1 ORDER BY id LIMIT 1",
+                    [thread.number],
+                    |r| r.get(0),
+                )
+                .optional()?,
             _ => None,
         }
     } else {
@@ -817,7 +824,8 @@ fn existing_thread_item(
 }
 
 /// A local-only source-thread creation is deliberately excluded from automatic
-/// outbound mirroring (a link to an existing item's own policy is unaffected).
+/// outbound mirroring. Links to primary-repo threads also suppress duplicate
+/// issue creation in github::sync_to_github; foreign-repo links do not.
 pub fn is_intake_local_item(conn: &Connection, id: i64) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM gh_intake_work_items WHERE item_id=?1 AND created_local=1)",
@@ -1592,6 +1600,10 @@ mod tests {
         }
         let payload = thread_payload(&conn, &cfg, "demo/project", 7, 10, 0).unwrap();
         assert_eq!(payload["work_item"]["id"], native.id);
+        conn.execute("UPDATE gh_intake SET kind='comment' WHERE repo='demo/project' AND number=7", []).unwrap();
+        let comments_only = thread_payload(&conn, &cfg, "demo/project", 7, 10, 0).unwrap();
+        assert_eq!(comments_only["work_item"]["id"], native.id);
+        assert_eq!(comments_only["can_create_work_item"], false);
         let make = |repo: &str, number, through| ThreadWorkItemRequest {
             repo: repo.into(),
             number,

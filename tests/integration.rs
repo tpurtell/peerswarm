@@ -17369,3 +17369,90 @@ exit 0
         "I1 refusal must not spawn tmux; got:\n{calls_i1}"
     );
 }
+
+#[test]
+fn test_intake_mappings_prevent_duplicate_gh_import_and_sync() {
+    use peerswarm::github_intake::{self, ThreadWorkItemAction, ThreadWorkItemRequest};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+    let cfg_path = root.join("peerswarm.toml");
+    let cfg = std::fs::read_to_string(&cfg_path).unwrap().replace(
+        "[github]\nenabled = false",
+        "[github]\nenabled = true\nrepo = \"demo/project\"\nissue_kinds = [\"feature\"]",
+    );
+    std::fs::write(&cfg_path, cfg).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    for (repo, num) in [("DEMO/PROJECT", 12), ("demo/project", 13), ("other/repo", 14)] {
+        conn.execute(
+            "INSERT INTO gh_intake(repo,feed,remote_id,number,kind,author_role,title,body,url,state,
+             created_at,updated_at,observed_at,revision)
+             VALUES(?1,'issues',?2,?3,'issue','contributor','Remote fixture','Untrusted remote body',
+             'https://github.com/demo/project/issues/12','open','2026-11-30T00:00:00Z',
+             '2026-11-30T00:00:00Z','2026-11-30T00:00:00Z','r1')",
+            rusqlite::params![repo, format!("i{num}"), num],
+        ).unwrap();
+    }
+    let make_item = |title: &str| pm::create_item(&conn, pm::CreateItemInput {
+        title, body: "Local body", kind: "feature", priority: "p2", tier: "standard",
+        milestone: None, parent_id: None, owner_peer: None, created_by: "operator",
+        branch: None, labels: "", gh_issue_number: None, gh_pr_number: None,
+    }).unwrap().id;
+    let linked = make_item("Primary-linked");
+    let foreign = make_item("Foreign-linked");
+    let control = make_item("Ordinary control");
+    let mut request = |repo: &str, number: i64, action: ThreadWorkItemAction| {
+        let through = github_intake::thread_payload(&conn, &ws.config.github, repo, number, 10, 0)
+            .unwrap()["through"].as_i64().unwrap();
+        github_intake::request_thread_work_item(&mut conn, &ws.config.github, &[],
+            ThreadWorkItemRequest { repo: repo.into(), number, through, action })
+            .unwrap()
+    };
+    let local = request("DEMO/PROJECT", 12, ThreadWorkItemAction::Create {
+        title: "Local-only".into(), body: "Private local instructions".into(),
+        kind: Some("feature".into()), priority: None, owner_peer: None,
+    }).work_item.id;
+    request("demo/project", 13, ThreadWorkItemAction::Link { item_id: linked });
+    request("other/repo", 14, ThreadWorkItemAction::Link { item_id: foreign });
+    conn.execute("UPDATE items SET title='Updated local-only', status='in_progress' WHERE id=?1", [local]).unwrap();
+
+    let fake_bin = root.join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    let fake_gh = fake_bin.join("gh");
+    let log = root.join("fake-gh.log");
+    // PATH contains ONLY our fixture; no actual GitHub call is possible.
+    std::fs::write(&fake_gh, r#"#!/bin/sh
+printf '%s\n' "$*" >> "$GH_FIXTURE_LOG"
+case "$1 $2" in
+  'api repos/demo/project/milestones?state=all&per_page=100'|'api repos/demo/project/milestones?state=open&per_page=100') printf '[]\n';;
+  'issue create')
+    case "$*" in
+      *'Ordinary control'*) printf 'https://github.com/demo/project/issues/900\n';;
+      *'Foreign-linked'*) printf 'https://github.com/demo/project/issues/901\n';;
+      *) exit 7;;
+    esac;;
+  'issue list') printf '[{"number":12,"title":"Duplicate local","body":"Untrusted remote body"},{"number":13,"title":"Duplicate linked","body":"Untrusted remote body"},{"number":15,"title":"Unmapped control","body":"Imported normally"}]\n';;
+  *) exit 8;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cli = |action: &str| {
+        let out = Command::new(bin_path()).env_clear().env("HOME", &root)
+          .env("PATH", &fake_bin).env("GH_FIXTURE_LOG", &log)
+          .current_dir(&root).arg("--root").arg(&root).args(["gh",action]).output().unwrap();
+        assert!(out.status.success(), "{action}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    cli("sync");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.lines().filter(|s| s.starts_with("issue create ")).count(), 2);
+    assert!(!calls.contains("Updated local-only") && !calls.contains("Primary-linked"));
+    assert_eq!(pm::get_item(&conn, local).unwrap().gh_issue_number, None);
+    assert_eq!(pm::get_item(&conn, linked).unwrap().gh_issue_number, None);
+    assert_eq!(pm::get_item(&conn, control).unwrap().gh_issue_number, Some(900));
+    assert_eq!(pm::get_item(&conn, foreign).unwrap().gh_issue_number, Some(901));
+    cli("import");
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM items WHERE gh_issue_number IN (12,13)", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM items WHERE gh_issue_number=15", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+}

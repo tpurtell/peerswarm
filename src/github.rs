@@ -4,7 +4,7 @@ use crate::mail::{self, SendMailInput};
 use crate::models::now_iso;
 use crate::pm::{create_item, create_milestone, get_item, get_milestone, list_items, CreateItemInput, ItemFilter};
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::path::Path;
 use std::process::Command;
@@ -176,7 +176,16 @@ pub fn sync_to_github(
     )?;
 
     for item in items {
-        if item.gh_issue_number.is_some() || crate::github_intake::is_intake_local_item(conn, item.id)? {
+        // Do not publish local-only intake tasks or make a second issue for a
+        // task already explicitly associated with this primary repository.
+        if item.gh_issue_number.is_some()
+            || crate::github_intake::is_intake_local_item(conn, item.id)?
+            || conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM gh_intake_work_items WHERE item_id=?1 AND repo=?2)",
+                params![item.id, repo],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
             continue;
         }
         if !ws.config.github.issue_kinds.iter().any(|k| k == &item.kind) {
@@ -308,9 +317,13 @@ pub fn import_from_github(
     let iss_json: Vec<serde_json::Value> = serde_json::from_slice(&iss_out.stdout)?;
     for iss in &iss_json {
         let Some(num) = iss["number"].as_i64() else { continue };
-        let already: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM items WHERE gh_issue_number = ?1",
-            params![num],
+        // Serialize the existence check with the intake POST's IMMEDIATE
+        // transaction; both may be importing the same upstream issue.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let already: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE gh_issue_number = ?1)
+                 OR EXISTS(SELECT 1 FROM gh_intake_work_items WHERE repo=?2 AND number=?1)",
+            params![num, repo],
             |r| r.get(0),
         )?;
         if already > 0 {
@@ -329,7 +342,7 @@ pub fn import_from_github(
             })
             .unwrap_or_default();
         create_item(
-            conn,
+            &tx,
             CreateItemInput {
                 title,
                 body,
@@ -346,6 +359,7 @@ pub fn import_from_github(
                 gh_pr_number: None,
             },
         )?;
+        tx.commit()?;
         report.issues_imported += 1;
     }
 
