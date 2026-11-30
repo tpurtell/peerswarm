@@ -799,11 +799,15 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
                 resolved_remote_layout = Some(layout);
             }
             Err(err) => {
-                // Persist the exact sync failure diagnostic into the durable job's log file so
-                // `peerswarm job logs <id>` and Dashboard `/api/job-log` surface it immediately
-                // (never empty!) for both locked (`remote_supervised`) and unlocked (`remote_direct`) jobs.
+                // Redact any secrets/tokens before persisting sync failure diagnostics to the
+                // local job log file and event log, so `peerswarm job logs <id>` and Dashboard
+                // `/api/job-log` (or raw artifact preview) surface the redacted error for both
+                // locked (`remote_supervised`) and unlocked (`remote_direct`) jobs whenever the
+                // local log file can be written.
+                let raw_err = format!("{err:#}");
+                let safe_err = crate::sessions::redact_secrets_for_workspace(ws, &raw_err);
                 let diag = format!(
-                    "[peerswarm-job #{job_id} {unit_name}] sync_failed {} host={host}\nGit --sync failed: {err:#}\n",
+                    "[peerswarm-job #{job_id} {unit_name}] sync_failed {} host={host}\nGit --sync failed: {safe_err}\n",
                     now_iso()
                 );
                 let target_log = if let Some(ref lp) = log_full {
@@ -834,15 +838,15 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
                     conn,
                     "job.sync_failed",
                     args.peer_id.as_deref().unwrap_or("operator"),
-                    &format!("Git --sync failed for job #{job_id} '{slug}' on {host}: {err:#}"),
+                    &format!("Git --sync failed for job #{job_id} '{slug}' on {host}: {safe_err}"),
                     Some(&serde_json::json!({
                         "job_id": job_id,
                         "name": slug,
                         "host": host,
-                        "error": format!("{err:#}"),
+                        "error": safe_err,
                     })),
                 );
-                return Err(err);
+                return Err(anyhow::anyhow!("{safe_err}"));
             }
         }
     }
@@ -3972,34 +3976,31 @@ pub fn get_job(conn: &Connection, id: i64) -> Result<JobRecord> {
 
 pub fn read_job_logs(ws: &Workspace, conn: &Connection, target: &str, lines: usize) -> Result<String> {
     let job = resolve_job(conn, target)?;
-    let has_local_log_path = !job.log_path.is_empty() && !job.log_path.contains(':');
-    if is_locally_supervised(&job) || has_local_log_path {
-        if has_local_log_path {
-            let p = if job.log_path.starts_with('/') {
-                PathBuf::from(&job.log_path)
-            } else {
-                ws.work_dir.join(&job.log_path)
-            };
-            if let Ok(content) = std::fs::read_to_string(&p) {
-                let all: Vec<&str> = content.lines().collect();
-                let start = all.len().saturating_sub(lines);
-                return Ok(all[start..].join("\n"));
-            }
+    if let Some(local_path) = resolve_local_log_path(ws, &job) {
+        if let Ok(content) = std::fs::read_to_string(&local_path) {
+            let all: Vec<&str> = content.lines().collect();
+            let start = all.len().saturating_sub(lines);
+            return Ok(all[start..].join("\n"));
         }
-        if is_locally_supervised(&job) {
-            // Fallback to journalctl --user
-            let out = Command::new("journalctl")
-                .args(["--user", "-u", &job.unit_name, "-n", &lines.to_string(), "--no-pager"])
-                .output()?;
-            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
-        }
-        return Ok(String::new());
+    }
+    if is_locally_supervised(&job) {
+        // Fallback to journalctl --user
+        let out = Command::new("journalctl")
+            .args(["--user", "-u", &job.unit_name, "-n", &lines.to_string(), "--no-pager"])
+            .output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
-        let remote_path = job
-            .log_path
-            .split_once(':')
-            .map(|(_, p)| p)
-            .unwrap_or("");
+        let remote_prefix = format!("{}:", job.host);
+        let remote_path = if !job.host.is_empty() && job.log_path.starts_with(&remote_prefix) {
+            &job.log_path[remote_prefix.len()..]
+        } else if !job.log_path.is_empty() && !job.log_path.starts_with('/') && !job.log_path.starts_with("data/") {
+            job.log_path
+                .split_once(':')
+                .map(|(_, p)| p)
+                .unwrap_or("")
+        } else {
+            ""
+        };
         let cmd = if !remote_path.is_empty() {
             format!(
                 "tail -n {lines} {} 2>/dev/null || journalctl --user -u {} -n {lines} --no-pager",
@@ -4654,8 +4655,14 @@ fn map_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
 }
 
 pub fn resolve_local_log_path(ws: &Workspace, job: &JobRecord) -> Option<PathBuf> {
-    if job.log_path.is_empty() || (!is_locally_supervised(job) && job.log_path.contains(':')) {
+    if job.log_path.is_empty() {
         return None;
+    }
+    if !is_locally_supervised(job) && !job.host.is_empty() {
+        let remote_prefix = format!("{}:", job.host);
+        if job.log_path.starts_with(&remote_prefix) {
+            return None;
+        }
     }
     let p = if Path::new(&job.log_path).is_absolute() {
         PathBuf::from(&job.log_path)
@@ -6841,5 +6848,49 @@ mod tests {
             ))
         );
         assert!(!map.contains_key("third_party/no-url"));
+    }
+
+    #[test]
+    fn test_resolve_local_log_path_handles_colons_and_remote_prefixes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo:with:colons");
+        let work_dir = root.join("peerswarm.state/work");
+        let log_dir = work_dir.join("data/2026/11/30");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let colon_log = log_dir.join("job-sync:colon.log");
+        std::fs::write(&colon_log, "sync failed\n").unwrap();
+
+        let ws = Workspace {
+            repo_root: root.clone(),
+            config_path: root.join("peerswarm.toml"),
+            config: toml::from_str("[project]\nname = \"t\"\nmaster = \"agy\"\n").unwrap(),
+            host_role: crate::config::HostRole::Coordinator,
+            canonical_host_name: None,
+            coordinator_host: None,
+            state_dir: root.join("peerswarm.state"),
+            peers_dir: root.join("peerswarm.state/peers"),
+            caches_dir: root.join("peerswarm.state/caches"),
+            work_dir: work_dir.clone(),
+            data_dir: work_dir.join("data"),
+            db_path: work_dir.join("peerswarm.db"),
+            sessions_path: work_dir.join("sessions.json"),
+            swarm_log_path: work_dir.join("swarm.log"),
+        };
+
+        let mut job = mk_job(1, "sync-fail", Some("agy"), "/tmp", "failed", "2026-11-30T00:00:00Z", None, None);
+        job.host = "maxq".to_string();
+        job.exec_mode = "remote_direct".to_string();
+
+        // Relative local path containing colons resolves locally even for remote_direct
+        job.log_path = "data/2026/11/30/job-sync:colon.log".to_string();
+        assert_eq!(resolve_local_log_path(&ws, &job), Some(colon_log.clone()));
+
+        // Absolute local path containing colons resolves locally even for remote_direct
+        job.log_path = colon_log.display().to_string();
+        assert_eq!(resolve_local_log_path(&ws, &job), Some(colon_log));
+
+        // Host-prefixed remote log spec returns None (must fetch via SSH)
+        job.log_path = "maxq:/home/tj/remote.log".to_string();
+        assert_eq!(resolve_local_log_path(&ws, &job), None);
     }
 }

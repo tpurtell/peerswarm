@@ -15794,9 +15794,16 @@ fn test_colab_review154_post_alloc_telemetry_required_and_post_select_liveness()
 #[test]
 fn test_item62_first_submodule_sync_empty_cache_with_live_history_and_sync_error_in_job_log() {
     let tmp = TempDir::new().unwrap();
-    let sub_upstream = tmp.path().join("sub-upstream");
-    let local_repo = tmp.path().join("local-repo");
-    let remote_repo = tmp.path().join("remote-repo");
+    let tmp_canon = tmp.path().canonicalize().unwrap();
+    let sub_upstream = tmp_canon.join("sub-upstream");
+    let local_repo = tmp_canon.join("local-repo");
+    let remote_repo = tmp_canon.join("remote-repo");
+    let local_state_dir = local_repo.join("peerswarm.state");
+
+    // [I2] Assert every fixture path is strictly inside the temp dir before mutating anything.
+    assert!(local_repo.starts_with(&tmp_canon));
+    assert!(remote_repo.starts_with(&tmp_canon));
+    assert!(local_state_dir.starts_with(&tmp_canon));
 
     let run_git = |dir: &Path, args: &[&str]| -> String {
         let out = Command::new("git")
@@ -15878,7 +15885,7 @@ remote_repo = "{}"
     // 3. Clone to `remote_repo` WITH `--recurse-submodules` so the remote live submodule is
     //    populated with commit A while `.git/peerswarm-submodules/` does NOT exist yet!
     run_git(
-        tmp.path(),
+        &tmp_canon,
         &[
             "-c",
             "protocol.file.allow=always",
@@ -15914,21 +15921,41 @@ remote_repo = "{}"
     run_git(&local_repo, &["add", "third_party/sub"]);
     run_git(&local_repo, &["commit", "-m", "super B"]);
 
-    let ws = Workspace::discover(Some(&local_repo)).unwrap();
-    state::init_workspace(&ws, true).unwrap();
     let bin = bin_path();
-
     let mock_tmp = TempDir::new().unwrap();
     let (_mock_bin, mock_path) = setup_real_exec_mock_ssh(mock_tmp.path());
 
+    // [I2] Pin PEERSWARM_STATE_DIR and clear all inherited live env vars on every CLI invocation!
+    let ps_cmd = |path_env: &str| -> Command {
+        let mut c = Command::new(&bin);
+        c.env("PATH", path_env)
+            .env("PEERSWARM_STATE_DIR", &local_state_dir)
+            .env_remove("PEERSWARM_ROOT")
+            .env_remove("PEERSWARM_PEER")
+            .env_remove("PEERSWARM_REMOTE_REPO")
+            .env_remove("PEERSWARM_HOST_ROLE")
+            .env_remove("PEERSWARM_LOCKS_HELD")
+            .env_remove("PEERSWARM_REMOTE_FENCE_ID")
+            .env_remove("PEERSWARM_REMOTE_HOST");
+        c
+    };
+
+    let init_out = ps_cmd(&mock_path)
+        .args(["--root", local_repo.to_str().unwrap(), "init"])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "peerswarm init failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let db_path = local_state_dir.join("work/peerswarm.db");
+    assert!(db_path.canonicalize().unwrap().starts_with(&tmp_canon));
+
     // 5. FIRST `job run --sync` (attempt #1!) MUST succeed cleanly when live submodule has A
     //    and PeerSwarm submodule cache does not exist yet!
-    let run1 = Command::new(&bin)
-        .env("PATH", &mock_path)
-        .env_remove("PEERSWARM_HOST_ROLE")
-        .env_remove("PEERSWARM_LOCKS_HELD")
-        .env_remove("PEERSWARM_REMOTE_FENCE_ID")
-        .env_remove("PEERSWARM_REMOTE_HOST")
+    let run1 = ps_cmd(&mock_path)
         .args([
             "--root",
             local_repo.to_str().unwrap(),
@@ -15962,8 +15989,7 @@ remote_repo = "{}"
     let j1: serde_json::Value = serde_json::from_slice(&run1.stdout).unwrap();
     let j1_id = j1["id"].as_i64().unwrap();
 
-    let w1 = Command::new(&bin)
-        .env("PATH", &mock_path)
+    let w1 = ps_cmd(&mock_path)
         .args([
             "--root",
             local_repo.to_str().unwrap(),
@@ -15981,7 +16007,7 @@ remote_repo = "{}"
         String::from_utf8_lossy(&w1.stdout),
         String::from_utf8_lossy(&w1.stderr)
     );
-    let l1 = Command::new(&bin)
+    let l1 = ps_cmd(&mock_path)
         .args(["--root", local_repo.to_str().unwrap(), "job", "logs", &j1_id.to_string()])
         .output()
         .unwrap();
@@ -15997,9 +16023,10 @@ remote_repo = "{}"
         "submodule cache repo should now be populated"
     );
 
-    // 6. Add commit C, simulate a remote sync failure (for BOTH locked AND unlocked --sync),
-    //    verify `peerswarm job logs <id>` persists the exact error diagnostic (never empty!),
-    //    and verify retrying sync afterwards succeeds cleanly!
+    // 6. Add commit C, simulate remote sync failures (probe failure with synthetic secrets for
+    //    BOTH locked AND unlocked --sync, PLUS a bundle-transfer failure after probe succeeds!),
+    //    verify `peerswarm job logs <id>` and the raw persisted log file contain the exact
+    //    diagnostic with synthetic secrets REDACTED, and verify retry succeeds cleanly!
     std::fs::write(local_sub.join("v3.txt"), "commit-C\n").unwrap();
     run_git(&local_sub, &["add", "."]);
     run_git(&local_sub, &["commit", "-m", "commit C"]);
@@ -16007,12 +16034,17 @@ remote_repo = "{}"
     run_git(&local_repo, &["add", "third_party/sub"]);
     run_git(&local_repo, &["commit", "-m", "super C"]);
 
-    let fail_bin_dir = tmp.path().join("fail-ssh-bin");
+    let fake_key = "sk-ant-test-FAKE1234567890";
+    let fake_bearer = "fake-secret-token-xyz98765";
+
+    let fail_bin_dir = tmp_canon.join("fail-ssh-bin");
     std::fs::create_dir_all(&fail_bin_dir).unwrap();
     let fail_ssh = fail_bin_dir.join("ssh");
     std::fs::write(
         &fail_ssh,
-        "#!/bin/sh\necho 'SIMULATED_REMOTE_SYNC_BOOM' >&2\nexit 42\n",
+        format!(
+            "#!/bin/sh\necho 'SIMULATED_REMOTE_SYNC_BOOM key={fake_key} Authorization: Bearer {fake_bearer}' >&2\nexit 42\n"
+        ),
     )
     .unwrap();
     #[cfg(unix)]
@@ -16026,27 +16058,22 @@ remote_repo = "{}"
         ("sync-fail-locked", vec!["--locks", "maxq"]),
         ("sync-fail-unlocked", vec![]),
     ] {
-        let mut cmd = Command::new(&bin);
-        cmd.env("PATH", &fail_path)
-            .env_remove("PEERSWARM_HOST_ROLE")
-            .env_remove("PEERSWARM_LOCKS_HELD")
-            .env_remove("PEERSWARM_REMOTE_FENCE_ID")
-            .env_remove("PEERSWARM_REMOTE_HOST")
-            .args([
-                "--root",
-                local_repo.to_str().unwrap(),
-                "job",
-                "run",
-                "--name",
-                slug,
-                "--peer",
-                "agy",
-                "--host",
-                "maxq",
-                "--workdir",
-                local_repo.to_str().unwrap(),
-                "--sync",
-            ]);
+        let mut cmd = ps_cmd(&fail_path);
+        cmd.args([
+            "--root",
+            local_repo.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            slug,
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--workdir",
+            local_repo.to_str().unwrap(),
+            "--sync",
+        ]);
         for a in extra_args {
             cmd.arg(a);
         }
@@ -16054,19 +16081,51 @@ remote_repo = "{}"
         let out_fail = cmd.output().unwrap();
         assert!(!out_fail.status.success(), "{slug} should fail during simulated ssh boom");
 
-        // Look up the failed job row and verify `peerswarm job logs <id>` contains the exact sync error!
-        let conn = open_workspace_db(&ws).unwrap();
-        let (failed_jid, failed_status): (i64, String) = conn
+        // Look up the failed job row and verify BOTH raw log file AND `peerswarm job logs <id>`
+        // contain the exact sync error WITH synthetic secrets redacted!
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (failed_jid, failed_status, stored_log_path): (i64, String, String) = conn
             .query_row(
-                "SELECT id, status FROM jobs WHERE name = ?1 ORDER BY id DESC LIMIT 1",
+                "SELECT id, status, log_path FROM jobs WHERE name = ?1 ORDER BY id DESC LIMIT 1",
                 rusqlite::params![slug],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
         assert_eq!(failed_status, "failed");
+        assert!(!stored_log_path.is_empty(), "{slug} must record local log_path");
 
-        let logs_out = Command::new(&bin)
-            .env("PATH", &fail_path)
+        let raw_log_file = local_state_dir.join("work").join(&stored_log_path);
+        let raw_log_txt = std::fs::read_to_string(&raw_log_file).unwrap();
+        assert!(
+            raw_log_txt.contains("Git --sync failed")
+                && raw_log_txt.contains("SIMULATED_REMOTE_SYNC_BOOM")
+                && raw_log_txt.contains("42")
+                && raw_log_txt.contains("[REDACTED]"),
+            "{slug} raw log file must contain redacted diagnostic, got:\n{raw_log_txt}"
+        );
+        assert!(
+            !raw_log_txt.contains(fake_key) && !raw_log_txt.contains(fake_bearer),
+            "{slug} raw log file leaked synthetic secret!\n{raw_log_txt}"
+        );
+
+        let (ev_summary, ev_details): (String, String) = conn
+            .query_row(
+                "SELECT summary, COALESCE(details_json, '') FROM events WHERE kind = 'job.sync_failed' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            ev_summary.contains("[REDACTED]")
+                && !ev_summary.contains(fake_key)
+                && !ev_summary.contains(fake_bearer)
+                && ev_details.contains("[REDACTED]")
+                && !ev_details.contains(fake_key)
+                && !ev_details.contains(fake_bearer),
+            "{slug} job.sync_failed event leaked synthetic secret!\nsummary={ev_summary}\ndetails={ev_details}"
+        );
+
+        let logs_out = ps_cmd(&fail_path)
             .args([
                 "--root",
                 local_repo.to_str().unwrap(),
@@ -16081,18 +16140,90 @@ remote_repo = "{}"
         assert!(
             log_txt.contains("Git --sync failed")
                 && log_txt.contains("SIMULATED_REMOTE_SYNC_BOOM")
-                && log_txt.contains("42"),
-            "{slug} job #{failed_jid} log must persist exact sync failure diagnostic, got:\n{log_txt}"
+                && log_txt.contains("42")
+                && log_txt.contains("[REDACTED]")
+                && !log_txt.contains(fake_key)
+                && !log_txt.contains(fake_bearer),
+            "{slug} job #{failed_jid} log must persist exact redacted sync diagnostic, got:\n{log_txt}"
+        );
+    }
+
+    // [N2] Also verify bundle-transfer failure (probe succeeds, bundle fetch fails!) is persisted & redacted.
+    let fail_bundle_dir = tmp_canon.join("fail-bundle-ssh-bin");
+    std::fs::create_dir_all(&fail_bundle_dir).unwrap();
+    let fail_bundle_ssh = fail_bundle_dir.join("ssh");
+    let real_mock_ssh = mock_tmp.path().join("bin/ssh");
+    std::fs::write(
+        &fail_bundle_ssh,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    *ps-sync-XXXXXX.bundle*)\n      echo 'SIMULATED_BUNDLE_FETCH_FAIL key={fake_key}' >&2\n      exit 43\n      ;;\n  esac\ndone\nexec '{}' \"$@\"\n",
+            real_mock_ssh.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fail_bundle_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let fail_bundle_path = format!("{}:{}", fail_bundle_dir.display(), mock_path);
+    let out_bundle_fail = ps_cmd(&fail_bundle_path)
+        .args([
+            "--root",
+            local_repo.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "sync-fail-bundle",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--workdir",
+            local_repo.to_str().unwrap(),
+            "--sync",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_bundle_fail.status.success(),
+        "bundle fetch failure should fail job run --sync"
+    );
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let bundle_jid: i64 = conn
+            .query_row(
+                "SELECT id FROM jobs WHERE name = 'sync-fail-bundle' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let logs_out = ps_cmd(&fail_bundle_path)
+            .args([
+                "--root",
+                local_repo.to_str().unwrap(),
+                "job",
+                "logs",
+                &bundle_jid.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(logs_out.status.success());
+        let log_txt = String::from_utf8_lossy(&logs_out.stdout);
+        assert!(
+            log_txt.contains("remote bundle fetch failed")
+                && log_txt.contains("SIMULATED_BUNDLE_FETCH_FAIL")
+                && log_txt.contains("43")
+                && log_txt.contains("[REDACTED")
+                && !log_txt.contains(fake_key),
+            "bundle fetch failure must persist redacted diagnostic in job logs, got:\n{log_txt}"
         );
     }
 
     // 7. Retry sync with working SSH -> succeeds cleanly and checks out commit C!
-    let run_retry = Command::new(&bin)
-        .env("PATH", &mock_path)
-        .env_remove("PEERSWARM_HOST_ROLE")
-        .env_remove("PEERSWARM_LOCKS_HELD")
-        .env_remove("PEERSWARM_REMOTE_FENCE_ID")
-        .env_remove("PEERSWARM_REMOTE_HOST")
+    let run_retry = ps_cmd(&mock_path)
         .args([
             "--root",
             local_repo.to_str().unwrap(),
@@ -16125,8 +16256,7 @@ remote_repo = "{}"
     let jr_id = serde_json::from_slice::<serde_json::Value>(&run_retry.stdout).unwrap()["id"]
         .as_i64()
         .unwrap();
-    let wr = Command::new(&bin)
-        .env("PATH", &mock_path)
+    let wr = ps_cmd(&mock_path)
         .args([
             "--root",
             local_repo.to_str().unwrap(),
@@ -16139,7 +16269,7 @@ remote_repo = "{}"
         .output()
         .unwrap();
     assert!(wr.status.success());
-    let lr = Command::new(&bin)
+    let lr = ps_cmd(&mock_path)
         .args(["--root", local_repo.to_str().unwrap(), "job", "logs", &jr_id.to_string()])
         .output()
         .unwrap();
