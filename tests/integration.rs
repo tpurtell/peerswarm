@@ -14094,6 +14094,10 @@ rest = args[i + 1:]
 
 if sub == "usage":
     def do_usage(st):
+        st["usage_calls"] = int(st.get("usage_calls", 0)) + 1
+        fail_after = st.get("fail_usage_after")
+        if fail_after is not None and st["usage_calls"] > int(fail_after):
+            return None
         drop = float(st.get("drop_per_usage_call", 0.0))
         if drop > 0.0 and len(st.get("sessions", {{}})) > 0:
             st["balance_cu"] = max(0.0, float(st["balance_cu"]) - drop)
@@ -14101,7 +14105,11 @@ if sub == "usage":
         active = len(st.get("sessions", {{}}))
         rate = float(st.get("usage_rate", 11.20 if active > 0 else 0.0))
         return bal, rate, active
-    bal, rate, active = with_state(do_usage)
+    res = with_state(do_usage)
+    if res is None:
+        print("[colab] Warning: failed to fetch compute-unit info: simulated outage", file=sys.stderr)
+        sys.exit(1)
+    bal, rate, active = res
     print(f"Current balance: {{bal:.2f}} compute units")
     print(f"Usage rate: {{rate:.2f}}/hr")
     print(f"Active assignments: {{active}}")
@@ -14154,11 +14162,12 @@ elif sub == "new":
             "variant": "DEFAULT" if gpu == "NONE" else "GPU",
             "default_visible_name": "?"
         }}
-        return float(st.get("provision_hang_secs", 0.0))
-    hang = with_state(do_new)
-    local_cfg = load_local_cfg(cfg_path)
-    local_cfg[sess] = {{"name": sess, "endpoint": ep, "accelerator": gpu}}
-    save_local_cfg(cfg_path, local_cfg)
+        return float(st.get("provision_hang_secs", 0.0)), bool(st.get("provision_skip_local_cfg", False))
+    hang, skip_local_cfg = with_state(do_new)
+    if not skip_local_cfg:
+        local_cfg = load_local_cfg(cfg_path)
+        local_cfg[sess] = {{"name": sess, "endpoint": ep, "accelerator": gpu}}
+        save_local_cfg(cfg_path, local_cfg)
     if hang > 0.0:
         time.sleep(hang)
     print(f"[colab] Creating session '{{sess}}'...")
@@ -14166,6 +14175,9 @@ elif sub == "new":
     sys.exit(0)
 
 elif sub == "upload":
+    up_hang = with_state(lambda st: float(st.get("upload_hang_secs", 0.0)))
+    if up_hang > 0.0:
+        time.sleep(up_hang)
     j = 0
     pos = []
     while j < len(rest):
@@ -14182,6 +14194,10 @@ elif sub == "upload":
     sys.exit(0)
 
 elif sub == "download":
+    fail_dl = with_state(lambda st: bool(st.get("fail_download", False)))
+    if fail_dl:
+        print("[colab] Error: simulated download failure", file=sys.stderr)
+        sys.exit(1)
     j = 0
     pos = []
     while j < len(rest):
@@ -14208,6 +14224,10 @@ elif sub == "ssh":
     sys.exit(rc)
 
 elif sub == "stop":
+    refuse = with_state(lambda st: bool(st.get("refuse_stop", False)))
+    if refuse:
+        print("[colab] Error: simulated stop failure (backend unavailable)", file=sys.stderr)
+        sys.exit(1)
     sess = None
     j = 0
     while j < len(rest):
@@ -14228,11 +14248,6 @@ elif sub == "stop":
         if ep and ep in sessions:
             del sessions[ep]
             removed = True
-        else:
-            for k in list(sessions.keys()):
-                if sessions[k].get("name") == sess or sessions[k].get("default_visible_name") == sess:
-                    del sessions[k]
-                    removed = True
         drop = float(st.get("drop_on_stop", 0.0))
         if removed and drop > 0.0:
             st["balance_cu"] = max(0.0, float(st["balance_cu"]) - drop)
@@ -14782,11 +14797,12 @@ fn test_colab_orphan_watchdog_and_dashboard_api_contract() {
     )
     .unwrap();
 
-    // Seed mock server with 4 sessions:
-    // 1. leaked swarm session (shows as "?" in default `colab sessions`, correlated via isolated sessions.json!)
-    // 2. ghost swarm session directly named `ps-j999-ghost`
-    // 3. live active swarm session (`m-s-live2`)
-    // 4. human interactive session (`tj-interactive`) — MUST NEVER BE TOUCHED!
+    // Seed mock server with 5 sessions:
+    // 1. leaked swarm session (`m-s-leaked1`, proven via isolated sessions.json + colab_jobs!)
+    // 2. human session matching prefix `ps-j999-human` WITHOUT durable endpoint proof -> NEVER STOPPED!
+    // 3. human session with SAME NAME as leaked job (`ps-j<id>-leaked`) at DIFFERENT endpoint -> NEVER STOPPED!
+    // 4. live active swarm session (`m-s-live2`) -> NEVER STOPPED!
+    // 5. human interactive session (`tj-interactive`) -> NEVER STOPPED!
     std::fs::write(
         mock_dir.join("server_state.json"),
         serde_json::to_string_pretty(&serde_json::json!({
@@ -14797,7 +14813,8 @@ fn test_colab_orphan_watchdog_and_dashboard_api_contract() {
             "provision_hang_secs": 0.0,
             "sessions": {
                 "m-s-leaked1": { "name": format!("ps-j{leaked_jid}-leaked"), "hardware": "G4", "shape": "STANDARD", "variant": "GPU", "default_visible_name": "?" },
-                "m-s-ghost999": { "name": "ps-j999-ghost", "hardware": "G4", "shape": "STANDARD", "variant": "GPU", "default_visible_name": "ps-j999-ghost" },
+                "m-s-human-prefix": { "name": "ps-j999-human", "hardware": "G4", "shape": "STANDARD", "variant": "GPU", "default_visible_name": "ps-j999-human" },
+                "m-s-human-samename": { "name": format!("ps-j{leaked_jid}-leaked"), "hardware": "A100", "shape": "HIGH_RAM", "variant": "GPU", "default_visible_name": format!("ps-j{leaked_jid}-leaked") },
                 "m-s-live2": { "name": format!("ps-j{live_jid}-live"), "hardware": "G4", "shape": "STANDARD", "variant": "GPU", "default_visible_name": "?" },
                 "m-s-human42": { "name": "tj-interactive", "hardware": "A100", "shape": "HIGH_RAM", "variant": "GPU", "default_visible_name": "tj-interactive" }
             }
@@ -14806,44 +14823,74 @@ fn test_colab_orphan_watchdog_and_dashboard_api_contract() {
     )
     .unwrap();
 
-    // Tick 1 (within 120s grace window): both orphans wait in grace, nothing stopped!
+    // Tick 1 (within 120s grace window): ONLY proven `m-s-leaked1` enters grace_wait;
+    // unproven prefix/same-name sessions trigger manual-inspection alerts and are NEVER stopped!
     let rep1 = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
     assert!(rep1.reaped.is_empty(), "must wait for orphan_grace_secs before reaping");
-    assert_eq!(rep1.pending_orphans.len(), 2, "expected 2 pending orphans: {rep1:?}");
-    assert_eq!(rep1.unmanaged_sessions.len(), 1);
-    assert_eq!(rep1.unmanaged_sessions[0].name, "tj-interactive");
+    assert_eq!(rep1.pending_orphans.len(), 1, "only durable-endpoint orphan should be pending: {rep1:?}");
+    assert_eq!(rep1.pending_orphans[0].endpoint, "m-s-leaked1");
+    assert_eq!(rep1.unmanaged_sessions.len(), 3, "human + prefix-only + same-name-diff-ep are unmanaged");
+    assert_eq!(rep1.unproven_alerts.len(), 2, "prefix-only and same-name-diff-ep should alert master once");
 
-    // Age `colab_orphan_seen.first_seen_at` past the 120s grace window
+    // Age ONLY the proven orphan `ep:m-s-leaked1` past 120s grace window (keep unproven alert cooldown fresh!)
     let old_ts = (chrono::Utc::now() - chrono::Duration::seconds(300)).to_rfc3339();
-    conn.execute("UPDATE colab_orphan_seen SET first_seen_at = ?1", rusqlite::params![old_ts])
-        .unwrap();
+    conn.execute(
+        "UPDATE colab_orphan_seen SET first_seen_at = ?1 WHERE session_key = 'ep:m-s-leaked1'",
+        rusqlite::params![old_ts],
+    )
+    .unwrap();
 
-    // Tick 2 (past grace window): BOTH swarm orphans reaped + verified, live & human untouched!
+    // Tick 2 (past grace window): ONLY proven `m-s-leaked1` reaped + verified!
+    // Unproven `ps-j999-human`, same-name `m-s-human-samename`, live `m-s-live2`, and `tj-interactive` ALL untouched!
     let rep2 = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
-    assert_eq!(rep2.reaped.len(), 2, "expected 2 reaped orphans: {rep2:?}");
-    assert!(rep2.reaped.iter().all(|r| r.action == "reaped" && r.verified));
-    assert_eq!(rep2.unmanaged_sessions.len(), 1);
-    assert_eq!(rep2.unmanaged_sessions[0].name, "tj-interactive");
+    assert_eq!(rep2.reaped.len(), 1, "ONLY durable-endpoint orphan may be reaped: {rep2:?}");
+    assert_eq!(rep2.reaped[0].endpoint, "m-s-leaked1");
+    assert_eq!(rep2.reaped[0].action, "reaped");
+    assert!(rep2.reaped[0].verified);
+    assert!(rep2.unproven_alerts.is_empty(), "unproven inspection alerts must be rate-limited");
 
     let st_after: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(mock_dir.join("server_state.json")).unwrap(),
     )
     .unwrap();
     let sess_map = st_after["sessions"].as_object().unwrap();
-    assert!(!sess_map.contains_key("m-s-leaked1"), "leaked1 must be reaped");
-    assert!(!sess_map.contains_key("m-s-ghost999"), "ghost999 must be reaped");
+    assert!(!sess_map.contains_key("m-s-leaked1"), "proven leaked1 must be reaped");
+    assert!(sess_map.contains_key("m-s-human-prefix"), "prefix-only human session MUST NEVER be auto-stopped!");
+    assert!(sess_map.contains_key("m-s-human-samename"), "same-name different-endpoint session MUST NEVER be auto-stopped!");
     assert!(sess_map.contains_key("m-s-live2"), "live swarm session must remain");
     assert!(sess_map.contains_key("m-s-human42"), "human session MUST NEVER be stopped!");
 
-    // Verify high-priority alert mail sent to master ('agy')
-    let alert_count: i64 = conn
+    // Verify high-priority alert mails sent to master ('agy'): 1 reap alert + 2 unproven inspection alerts
+    let reap_alert_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM messages WHERE to_peer = 'agy' AND kind = 'alert' AND priority = 'high' AND subject LIKE 'Colab orphan session reaped:%'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(alert_count, 2, "expected 2 high-priority orphan reap alert mails to master");
+    assert_eq!(reap_alert_count, 1, "expected 1 orphan reap alert mail to master");
+    let unproven_alert_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_peer = 'agy' AND kind = 'alert' AND priority = 'high' AND subject LIKE 'Unproven Colab session requires manual inspection:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unproven_alert_count, 2, "expected 2 rate-limited unproven inspection alert mails to master");
+
+    // Verify usage-only telemetry snapshot (sessions = None) does NOT wipe active_sessions in API ([NIT])!
+    colab::record_telemetry(
+        &conn,
+        &chrono::Utc::now().to_rfc3339(),
+        Some(&colab::ColabUsage {
+            balance_cu: 4819.0,
+            usage_rate_cu_hr: 22.4,
+            active_assignments: 4,
+        }),
+        None,
+        None,
+    )
+    .unwrap();
 
     // Verify leaked job row transitioned to state='orphaned' with teardown_verified=1
     let (leaked_state, leaked_ver): (String, i64) = conn
@@ -14893,20 +14940,26 @@ fn test_colab_orphan_watchdog_and_dashboard_api_contract() {
     let (unauth_st, _) = http_get("/api/colab", None);
     assert_eq!(unauth_st, 401, "/api/colab must require operator auth");
 
-    // Authenticated GET /api/colab
+    // Authenticated GET /api/colab preserves balance from usage-only tick AND active_sessions from last full poll!
     let (st_colab, body_colab) = http_get("/api/colab", Some(&keys.operator_token));
     assert_eq!(st_colab, 200, "GET /api/colab failed: {body_colab}");
     let colab_json: serde_json::Value = serde_json::from_str(&body_colab).unwrap();
     assert_eq!(colab_json["enabled"].as_bool(), Some(true));
-    assert_eq!(colab_json["balance_cu"].as_f64(), Some(4820.5));
+    assert_eq!(colab_json["balance_cu"].as_f64(), Some(4819.0));
     assert_eq!(colab_json["usage_rate_cu_hr"].as_f64(), Some(22.4));
     assert_eq!(colab_json["max_concurrent_jobs"].as_u64(), Some(2));
     assert_eq!(colab_json["warn_low_balance_cu"].as_f64(), Some(250.0));
     assert_eq!(colab_json["low_balance"].as_bool(), Some(false));
     assert_eq!(colab_json["default_gpu"].as_str(), Some("G4"));
     assert!(colab_json["last_sampled_at"].as_str().is_some());
+    assert!(colab_json["sessions_sampled_at"].as_str().is_some());
     assert!(colab_json["error"].is_null());
-    assert_eq!(colab_json["unmanaged_sessions_count"].as_u64(), Some(1));
+    assert_eq!(
+        colab_json["active_sessions"].as_array().unwrap().len(),
+        4,
+        "usage-only telemetry tick must not wipe active_sessions"
+    );
+    assert_eq!(colab_json["unmanaged_sessions_count"].as_u64(), Some(3));
     assert_eq!(colab_json["active_jobs"].as_array().unwrap().len(), 1);
     assert_eq!(colab_json["recent_jobs"].as_array().unwrap().len(), 1);
 
@@ -14920,7 +14973,8 @@ fn test_colab_orphan_watchdog_and_dashboard_api_contract() {
             caps.iter().any(|c| c.as_str() == Some("colab")),
             "{ep} missing 'colab' capability"
         );
-        assert_eq!(snap["colab"]["balance_cu"].as_f64(), Some(4820.5));
+        assert_eq!(snap["colab"]["balance_cu"].as_f64(), Some(4819.0));
+        assert_eq!(snap["colab"]["active_sessions"].as_array().unwrap().len(), 4);
         assert_eq!(snap["colab"]["default_gpu"].as_str(), Some("G4"));
         assert_eq!(snap["colab"]["active_jobs"].as_array().unwrap().len(), 1);
     }
@@ -14928,4 +14982,360 @@ fn test_colab_orphan_watchdog_and_dashboard_api_contract() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn test_colab_review147_fail_closed_billing_sync_out_and_unverified_capacity() {
+    let (_tmp, root) = setup_temp_repo();
+    let mock_dir = root.join("mock_colab_r147");
+    let mock_bin = write_mock_colab_cli(&mock_dir);
+    // max_concurrent_jobs = 1, monitor_poll_secs = 1
+    enable_colab_in_repo(&root, &mock_bin, 1, 1, 120);
+    let bin = bin_path();
+
+    let set_mock_fields = |updates: serde_json::Value| {
+        let sf = mock_dir.join("server_state.json");
+        let mut st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sf).unwrap()).unwrap();
+        for (k, v) in updates.as_object().unwrap() {
+            st[k] = v.clone();
+        }
+        std::fs::write(&sf, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    };
+
+    let fetch_row = |jid: i64| -> (String, Option<String>, bool, i64) {
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let conn = open_workspace_db(&ws).unwrap();
+        conn.query_row(
+            "SELECT cj.state, cj.stop_reason, cj.teardown_verified, COALESCE(j.exit_code, -1)
+               FROM colab_jobs cj JOIN jobs j ON j.id = cj.job_id WHERE cj.job_id = ?1",
+            rusqlite::params![jid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)),
+        )
+        .unwrap()
+    };
+
+    let input_file = root.join("payload.txt");
+    std::fs::write(&input_file, "data").unwrap();
+    let out_file = root.join("downloads/out.txt");
+
+    // 1. [IMPORTANT 3] Requested --sync-out failure MUST fail the job even if remote command exits 0!
+    set_mock_fields(serde_json::json!({ "fail_download": true }));
+    let r_so = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "syncout-fail",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "15",
+            "--max-run",
+            "30",
+            "--sync-out",
+            &format!("/content/missing.txt:{}", out_file.display()),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_so.status.success(), "stderr={}", String::from_utf8_lossy(&r_so.stderr));
+    let jid_so = serde_json::from_slice::<serde_json::Value>(&r_so.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let w_so = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &jid_so.to_string(), "--timeout", "30"])
+        .output()
+        .unwrap();
+    assert_eq!(w_so.status.code(), Some(126), "sync-out failure must exit 126");
+    let (st_so, reason_so, ver_so, rc_so) = fetch_row(jid_so);
+    assert_eq!(st_so, "failed");
+    assert_eq!(reason_so.as_deref(), Some("sync_out_failed"));
+    assert!(ver_so);
+    assert_eq!(rc_so, 126);
+    set_mock_fields(serde_json::json!({ "fail_download": false }));
+
+    // 2. [IMPORTANT 1a] --max-run enforced during --sync-in AND skips --sync-out!
+    let _ = std::fs::remove_file(mock_dir.join("calls.log"));
+    set_mock_fields(serde_json::json!({ "upload_hang_secs": 20.0 }));
+    let r_up = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "syncin-maxrun",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "15",
+            "--max-run",
+            "2",
+            "--sync-in",
+            &format!("{}:/content/payload.txt", input_file.display()),
+            "--sync-out",
+            &format!("/content/out.txt:{}", out_file.display()),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_up.status.success(), "stderr={}", String::from_utf8_lossy(&r_up.stderr));
+    let jid_up = serde_json::from_slice::<serde_json::Value>(&r_up.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let w_up = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &jid_up.to_string(), "--timeout", "30"])
+        .output()
+        .unwrap();
+    assert_eq!(w_up.status.code(), Some(124));
+    let (st_up, reason_up, ver_up, _) = fetch_row(jid_up);
+    assert_eq!(st_up, "stopped");
+    assert_eq!(reason_up.as_deref(), Some("max_run_exceeded"));
+    assert!(ver_up);
+    let calls_up = std::fs::read_to_string(mock_dir.join("calls.log")).unwrap();
+    assert!(!calls_up.contains(" download "), "aborted job must skip --sync-out: {calls_up}");
+    set_mock_fields(serde_json::json!({ "upload_hang_secs": 0.0 }));
+
+    // 3. [IMPORTANT 1b] Repeated `colab usage` failure fails closed with `telemetry_unavailable` and skips --sync-out!
+    let _ = std::fs::remove_file(mock_dir.join("calls.log"));
+    set_mock_fields(serde_json::json!({ "usage_calls": 0, "fail_usage_after": 1 }));
+    let r_tel = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "telemetry-fail",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "15",
+            "--max-run",
+            "30",
+            "--sync-out",
+            &format!("/content/out.txt:{}", out_file.display()),
+            "--",
+            "sleep",
+            "20",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_tel.status.success(), "stderr={}", String::from_utf8_lossy(&r_tel.stderr));
+    let jid_tel = serde_json::from_slice::<serde_json::Value>(&r_tel.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let w_tel = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &jid_tel.to_string(), "--timeout", "30"])
+        .output()
+        .unwrap();
+    assert_eq!(w_tel.status.code(), Some(127), "telemetry outage must exit 127");
+    let (st_tel, reason_tel, ver_tel, _) = fetch_row(jid_tel);
+    assert_eq!(st_tel, "failed");
+    assert_eq!(reason_tel.as_deref(), Some("telemetry_unavailable"));
+    assert!(ver_tel);
+    let calls_tel = std::fs::read_to_string(mock_dir.join("calls.log")).unwrap();
+    assert!(!calls_tel.contains(" download "), "telemetry abort must skip --sync-out");
+    set_mock_fields(serde_json::json!({ "fail_usage_after": serde_json::Value::Null }));
+
+    // 4. [BLOCKER 2] Interrupted provisioning BEFORE endpoint is written to sessions.json while
+    //    unknown `[?]` assignment exists on server -> MUST stay `teardown_unverified`, hold capacity, and alert master!
+    set_mock_fields(serde_json::json!({
+        "provision_hang_secs": 20.0,
+        "provision_skip_local_cfg": true
+    }));
+    let r_leak = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "prov-leak",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "10",
+            "--provision-timeout",
+            "2",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_leak.status.success());
+    let jid_leak = serde_json::from_slice::<serde_json::Value>(&r_leak.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let _ = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &jid_leak.to_string(), "--timeout", "30"])
+        .output()
+        .unwrap();
+    let (st_leak, reason_leak, ver_leak, _) = fetch_row(jid_leak);
+    assert_eq!(st_leak, "teardown_unverified");
+    assert_eq!(reason_leak.as_deref(), Some("provision_timeout"));
+    assert!(!ver_leak, "unknown [?] server assignment must NOT verify teardown!");
+
+    // Concurrency slot MUST remain held while job #jid_leak is teardown_unverified!
+    set_mock_fields(serde_json::json!({
+        "provision_hang_secs": 0.0,
+        "provision_skip_local_cfg": false
+    }));
+    let blocked_by_unver = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "blocked-by-unverified",
+            "--peer",
+            "claude",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "10",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !blocked_by_unver.status.success(),
+        "teardown_unverified job MUST continue holding concurrency slot!"
+    );
+
+    // Master received high-priority alert about unverified teardown
+    {
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let conn = open_workspace_db(&ws).unwrap();
+        let alerts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE to_peer = 'agy' AND kind = 'alert' AND priority = 'high' AND subject LIKE 'Colab teardown NOT verified%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(alerts >= 1, "expected high-priority unverified-teardown alert mail");
+    }
+
+    // Clear the unknown server session manually and reconcile via `peerswarm colab reap --force` -> slot releases!
+    set_mock_fields(serde_json::json!({ "sessions": {} }));
+    let reap_clear = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "colab", "reap", "--force"])
+        .output()
+        .unwrap();
+    assert!(reap_clear.status.success());
+    let (_, _, ver_after_clear, _) = fetch_row(jid_leak);
+    assert!(ver_after_clear, "reconcile should verify absence once server sessions are empty");
+
+    // 5. [IMPORTANT 2] `peerswarm job stop` with failing `colab stop` (`refuse_stop = true`) MUST
+    //    return non-zero error AND hold concurrency slot until resolved!
+    set_mock_fields(serde_json::json!({ "refuse_stop": true }));
+    let r_unstop = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "refuse-stop-job",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "15",
+            "--max-run",
+            "30",
+            "--",
+            "sleep",
+            "25",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_unstop.status.success(), "stderr={}", String::from_utf8_lossy(&r_unstop.stderr));
+    let jid_unstop = serde_json::from_slice::<serde_json::Value>(&r_unstop.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    for _ in 0..40 {
+        let st_cur: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(mock_dir.join("server_state.json")).unwrap(),
+        )
+        .unwrap();
+        if !st_cur["sessions"].as_object().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    // `job stop` MUST fail non-zero because teardown could not be verified!
+    let bad_stop = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "job", "stop", &jid_unstop.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_stop.status.success(),
+        "peerswarm job stop MUST return non-zero when remote Colab teardown is unverified!"
+    );
+    let stop_err = String::from_utf8_lossy(&bad_stop.stderr);
+    assert!(
+        stop_err.contains("could NOT be verified"),
+        "expected honest unverified teardown error, got: {stop_err}"
+    );
+    let (st_un, _, ver_un, _) = fetch_row(jid_unstop);
+    assert_eq!(st_un, "teardown_unverified");
+    assert!(!ver_un);
+
+    // Concurrency slot is STILL held!
+    let blocked2 = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "blocked-after-bad-stop",
+            "--peer",
+            "claude",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "10",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!blocked2.status.success(), "unverified stopped job must still hold capacity");
+
+    // Once backend recovers (`refuse_stop = false`), `peerswarm colab reap --force` stops & verifies it
+    // and releases the concurrency slot!
+    set_mock_fields(serde_json::json!({ "refuse_stop": false }));
+    let reap_ok = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "colab", "reap", "--force"])
+        .output()
+        .unwrap();
+    assert!(reap_ok.status.success());
+    let (_, _, ver_reaped, _) = fetch_row(jid_unstop);
+    assert!(ver_reaped, "colab reap --force must verify teardown and release capacity");
+}
+
 

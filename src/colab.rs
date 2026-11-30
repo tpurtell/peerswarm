@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS colab_telemetry (
     balance_cu REAL,
     usage_rate_cu_hr REAL,
     active_assignments INTEGER NOT NULL DEFAULT 0,
-    sessions_json TEXT NOT NULL DEFAULT '[]',
+    sessions_json TEXT,
     error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_colab_telemetry_sampled
@@ -66,10 +66,15 @@ CREATE TABLE IF NOT EXISTS colab_orphan_seen (
 
 const MAX_TELEMETRY_ROWS: i64 = 2000;
 const TELEMETRY_RETENTION_DAYS: i64 = 7;
-const CLI_QUERY_TIMEOUT_SECS: u64 = 25;
-const CLI_STOP_TIMEOUT_SECS: u64 = 25;
-const CLI_TRANSFER_TIMEOUT_SECS: u64 = 300;
-const CLI_SYNC_OUT_TIMEOUT_SECS: u64 = 120;
+
+// Bounded so worst-case teardown (2 * (stop + verify) + final usage + child kill grace)
+// stays <= 65s, comfortably inside systemd's TimeoutStopSec=90s!
+const CLI_QUERY_TIMEOUT_SECS: u64 = 12;
+const CLI_STOP_TIMEOUT_SECS: u64 = 15;
+const CLI_FINAL_USAGE_TIMEOUT_SECS: u64 = 8;
+const STOP_VERIFY_MAX_ATTEMPTS: usize = 2;
+const MAX_CONSECUTIVE_USAGE_FAILURES: u32 = 3;
+const UNPROVEN_ALERT_COOLDOWN_SECS: i64 = 1800;
 
 static COLAB_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -111,6 +116,8 @@ pub struct ColabSessionInfo {
     pub variant: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// True ONLY when `endpoint` is positively proven via `colab_jobs.endpoint` or an isolated
+    /// `<state_dir>/work/colab/job-<id>/sessions.json` file. Never granted by name/prefix alone.
     #[serde(default)]
     pub swarm_owned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +126,10 @@ pub struct ColabSessionInfo {
     pub config_path: Option<String>,
 }
 
+/// Persisted Colab job view. Note: `cu_spent` is a conservative account-wide compute-unit balance
+/// delta (`max(0, cu_start - cu_end)`) bounded below by rate-estimated burn; when concurrent Colab
+/// jobs overlap on the same account, it reflects total account burn during the job's window rather
+/// than an isolated per-VM meter.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColabJobView {
     pub job_id: i64,
@@ -134,6 +145,7 @@ pub struct ColabJobView {
     pub max_run_secs: u64,
     pub cu_start: Option<f64>,
     pub cu_end: Option<f64>,
+    /// Conservative account-wide balance delta over this job's lifetime (not isolated per-VM).
     pub cu_spent: Option<f64>,
     pub state: String,
     pub stop_reason: Option<String>,
@@ -154,6 +166,7 @@ pub struct ColabOverview {
     pub low_balance: bool,
     pub default_gpu: String,
     pub last_sampled_at: Option<String>,
+    pub sessions_sampled_at: Option<String>,
     pub error: Option<String>,
     pub active_sessions: Vec<ColabSessionInfo>,
     pub active_jobs: Vec<ColabJobView>,
@@ -161,6 +174,7 @@ pub struct ColabOverview {
     pub total_cu_spent_24h: f64,
     pub total_cu_spent_30d: f64,
     pub unmanaged_sessions_count: usize,
+    pub unverified_teardown_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +196,8 @@ pub struct ColabPollReport {
     pub reaped: Vec<ColabReapEntry>,
     pub pending_orphans: Vec<ColabReapEntry>,
     pub unmanaged_sessions: Vec<ColabSessionInfo>,
+    pub unproven_alerts: Vec<ColabSessionInfo>,
+    pub reconciled_absent_jobs: Vec<i64>,
     pub error: Option<String>,
 }
 
@@ -327,8 +343,8 @@ pub fn parse_colab_usage(stdout: &str) -> Result<ColabUsage> {
         }
     }
 
-    let balance_cu =
-        balance_cu.ok_or_else(|| anyhow::anyhow!("missing 'Current balance:' in colab usage output"))?;
+    let balance_cu = balance_cu
+        .ok_or_else(|| anyhow::anyhow!("missing 'Current balance:' in colab usage output"))?;
     let usage_rate_cu_hr = usage_rate_cu_hr
         .ok_or_else(|| anyhow::anyhow!("missing 'Usage rate:' in colab usage output"))?;
     let active_assignments = active_assignments
@@ -345,52 +361,80 @@ pub fn parse_colab_usage(stdout: &str) -> Result<ColabUsage> {
     })
 }
 
-/// Parse stdout of `colab sessions`:
-/// - Empty or `[colab] No active sessions found on server.` -> `Ok(vec![])`
-/// - `[name] endpoint | Hardware: G4 | Shape: STANDARD | Variant: GPU[ | Status: IDLE]`
-/// - Also tolerates minimal `[name] endpoint` or `[name]` lines.
+fn is_known_empty_sessions_marker(line: &str) -> bool {
+    let norm = line.trim().to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "[colab] no active sessions found on server."
+            | "[colab] no active sessions."
+            | "no active sessions found on server."
+            | "no active sessions."
+    )
+}
+
+/// Fail-closed parser for `colab sessions` stdout:
+/// - Known empty marker (`[colab] No active sessions found on server.`) -> `Ok(vec![])`
+/// - Valid session lines: `[name] endpoint | Hardware: G4 | Shape: STANDARD | Variant: GPU[ | Status: IDLE]`
+///   (endpoint MUST be non-empty; every non-empty line MUST parse validly).
+/// - Empty stdout or ANY unrecognized/malformed line -> `Err(...)` (NEVER silently returns empty!).
 pub fn parse_colab_sessions(stdout: &str) -> Result<Vec<ColabSessionInfo>> {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    if lines.is_empty() {
+        bail!("colab sessions returned empty output (expected session lines or empty marker)");
+    }
+
+    if lines.iter().all(|l| is_known_empty_sessions_marker(l)) {
+        return Ok(Vec::new());
+    }
+
     let mut out = Vec::new();
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("no active sessions") {
-            continue;
-        }
-        if line.starts_with("[colab]") {
-            continue;
+    for line in lines {
+        if is_known_empty_sessions_marker(line) {
+            bail!(
+                "colab sessions output mixed empty marker with other output: '{}'",
+                line
+            );
         }
         if !line.starts_with('[') {
-            continue;
+            bail!("unrecognized colab sessions line (missing '[name]'): '{line}'");
         }
         let Some(close_idx) = line.find(']') else {
-            continue;
+            bail!("malformed colab sessions line (unclosed '['): '{line}'");
         };
         let name = line[1..close_idx].trim().to_string();
-        if name.is_empty() {
-            continue;
+        if name.is_empty() || name.eq_ignore_ascii_case("colab") {
+            bail!("unrecognized colab sessions banner/error line: '{line}'");
         }
         let rest = line[close_idx + 1..].trim();
         let mut segments = rest.split('|').map(str::trim);
-        let endpoint = segments.next().unwrap_or("").to_string();
+        let endpoint = segments.next().unwrap_or("").trim().to_string();
+        if endpoint.is_empty() || endpoint.contains(char::is_whitespace) {
+            bail!("malformed colab sessions line (invalid endpoint): '{line}'");
+        }
         let mut hardware = String::new();
         let mut shape = String::new();
         let mut variant = String::new();
         let mut status = None;
 
         for seg in segments {
-            if let Some((k, v)) = seg.split_once(':') {
-                let val = v.trim().to_string();
-                match k.trim().to_ascii_lowercase().as_str() {
-                    "hardware" => hardware = val,
-                    "shape" => shape = val,
-                    "variant" => variant = val,
-                    "status" => status = Some(val),
-                    _ => {}
-                }
+            if seg.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = seg.split_once(':') else {
+                bail!("malformed colab sessions metadata segment '{seg}' in line: '{line}'");
+            };
+            let val = v.trim().to_string();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "hardware" => hardware = val,
+                "shape" => shape = val,
+                "variant" => variant = val,
+                "status" => status = Some(val),
+                _ => {}
             }
         }
 
@@ -478,7 +522,7 @@ pub fn query_colab_usage(
     })
 }
 
-/// Query `colab sessions` using bounded pipe-safe execution.
+/// Query `colab sessions` using bounded pipe-safe execution (fail-closed parser).
 pub fn query_colab_sessions(
     ws: &Workspace,
     config_path: Option<&Path>,
@@ -506,7 +550,6 @@ pub fn read_endpoint_from_sessions_json(config_path: &Path, session_name: &str) 
     {
         return Some(ep.to_string());
     }
-    // Fallback if a single entry exists in this isolated per-job file
     if obj.len() == 1 {
         if let Some((_, entry)) = obj.iter().next() {
             if let Some(ep) = entry
@@ -522,23 +565,19 @@ pub fn read_endpoint_from_sessions_json(config_path: &Path, session_name: &str) 
     None
 }
 
-/// Correlate raw server `colab sessions` entries against `colab_jobs` and per-job
-/// `work/colab/job-*/sessions.json` files so swarm-owned sessions are recognized even when
-/// default `colab sessions` reports them as `[?] <endpoint>`.
-pub fn correlate_sessions(
+/// Build an authoritative map of durable swarm-owned endpoints -> `(session_name, job_id, config_path)`
+/// from `colab_jobs` and `<state_dir>/work/colab/job-*/sessions.json`.
+fn collect_durable_swarm_endpoints(
     ws: &Workspace,
     conn: &Connection,
-    sessions: &mut [ColabSessionInfo],
-) {
-    let prefix = ws.config.colab.session_prefix.trim();
-    let mut by_endpoint: HashMap<String, (String, Option<i64>, Option<String>)> = HashMap::new();
-    let mut by_name: HashMap<String, (Option<i64>, Option<String>)> = HashMap::new();
+) -> HashMap<String, (String, Option<i64>, String)> {
+    let mut by_endpoint: HashMap<String, (String, Option<i64>, String)> = HashMap::new();
 
     if let Ok(mut stmt) = conn.prepare(
         "SELECT job_id, session_name, endpoint, config_path
            FROM colab_jobs
           ORDER BY job_id DESC
-          LIMIT 500",
+          LIMIT 1000",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((
@@ -550,28 +589,23 @@ pub fn correlate_sessions(
         }) {
             for row in rows.flatten() {
                 let (job_id, sname, ep, cfg) = row;
-                by_name
-                    .entry(sname.clone())
-                    .or_insert((Some(job_id), Some(cfg.clone())));
                 if let Some(ep_str) = ep.filter(|s| !s.trim().is_empty()) {
                     by_endpoint
                         .entry(ep_str)
-                        .or_insert((sname.clone(), Some(job_id), Some(cfg.clone())));
+                        .or_insert((sname.clone(), Some(job_id), cfg.clone()));
                 }
-                // Also inspect the job's isolated sessions.json in case endpoint was written
-                // before the DB row was updated (e.g. crash/timeout during `colab new`).
                 let cfg_p = PathBuf::from(&cfg);
                 if let Some(ep_str) = read_endpoint_from_sessions_json(&cfg_p, &sname) {
                     by_endpoint
                         .entry(ep_str)
-                        .or_insert((sname, Some(job_id), Some(cfg)));
+                        .or_insert((sname, Some(job_id), cfg));
                 }
             }
         }
     }
 
-    // Also scan `<state_dir>/work/colab/job-*/sessions.json` on disk as a fallback for any
-    // session created by a crashed supervisor whose endpoint wasn't flushed to SQLite.
+    // Fallback scan of `<state_dir>/work/colab/job-*/sessions.json` on disk for any session
+    // created by a supervisor that crashed before persisting `endpoint` to SQLite.
     let colab_dir = ws.work_dir.join("colab");
     if let Ok(entries) = std::fs::read_dir(&colab_dir) {
         for ent in entries.flatten() {
@@ -588,19 +622,17 @@ pub fn correlate_sessions(
                 if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&raw) {
                     let cfg_str = p.display().to_string();
                     for (sname, val) in map {
-                        let ep = val
+                        if let Some(ep_str) = val
                             .get("endpoint")
                             .and_then(|v| v.as_str())
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        by_name
-                            .entry(sname.clone())
-                            .or_insert((dir_job_id, Some(cfg_str.clone())));
-                        if let Some(ep_str) = ep {
-                            by_endpoint
-                                .entry(ep_str)
-                                .or_insert((sname, dir_job_id, Some(cfg_str.clone())));
+                        {
+                            by_endpoint.entry(ep_str.to_string()).or_insert((
+                                sname,
+                                dir_job_id,
+                                cfg_str.clone(),
+                            ));
                         }
                     }
                 }
@@ -608,89 +640,87 @@ pub fn correlate_sessions(
         }
     }
 
+    by_endpoint
+}
+
+/// Correlate raw server `colab sessions` entries strictly by **durable endpoint proof**
+/// (`colab_jobs.endpoint` or isolated `<state_dir>/work/colab/job-*/sessions.json`).
+/// NEVER grants `swarm_owned = true` from `session_prefix` or session name alone!
+pub fn correlate_sessions(ws: &Workspace, conn: &Connection, sessions: &mut [ColabSessionInfo]) {
+    let by_endpoint = collect_durable_swarm_endpoints(ws, conn);
+
     for s in sessions.iter_mut() {
-        if (s.name == "?" || s.name.is_empty()) && !s.endpoint.is_empty() {
-            if let Some((sname, jid, cfg)) = by_endpoint.get(&s.endpoint) {
-                s.name = sname.clone();
-                s.owned_job_id = *jid;
-                s.config_path = cfg.clone();
-                s.swarm_owned = true;
-                continue;
-            }
-        }
-        if let Some((jid, cfg)) = by_name.get(&s.name) {
-            s.owned_job_id = *jid;
-            s.config_path = cfg.clone();
-            s.swarm_owned = true;
-            continue;
-        }
+        s.swarm_owned = false;
+        s.owned_job_id = None;
+        s.config_path = None;
+
         if !s.endpoint.is_empty() {
             if let Some((sname, jid, cfg)) = by_endpoint.get(&s.endpoint) {
-                if s.name == "?" || s.name == *sname {
+                if s.name == "?" || s.name.is_empty() {
                     s.name = sname.clone();
-                    s.owned_job_id = *jid;
-                    s.config_path = cfg.clone();
-                    s.swarm_owned = true;
-                    continue;
                 }
+                s.owned_job_id = *jid;
+                s.config_path = Some(cfg.clone());
+                s.swarm_owned = true;
             }
         }
-        if !prefix.is_empty() && s.name.starts_with(prefix) {
-            s.swarm_owned = true;
-        }
     }
 }
 
-fn session_matches(s: &ColabSessionInfo, session_name: &str, endpoint: Option<&str>) -> bool {
-    if !session_name.is_empty() && session_name != "?" && s.name == session_name {
-        return true;
+fn is_suspicious_unproven_session(ws: &Workspace, s: &ColabSessionInfo) -> bool {
+    if s.swarm_owned {
+        return false;
     }
-    if let Some(ep) = endpoint.map(str::trim).filter(|e| !e.is_empty()) {
-        if !s.endpoint.is_empty() && s.endpoint == ep {
-            return true;
-        }
-    }
-    false
+    let prefix = ws.config.colab.session_prefix.trim();
+    s.name == "?" || (!prefix.is_empty() && s.name.starts_with(prefix))
 }
 
-/// Stop a Colab session and VERIFY via `colab sessions` that it is no longer present on the server.
-/// Retries up to 3 times. Returns `Ok(true)` iff absence is verified.
-pub fn stop_and_verify_session(
+fn endpoint_present(sessions: &[ColabSessionInfo], endpoint: &str) -> bool {
+    sessions
+        .iter()
+        .any(|s| !s.endpoint.is_empty() && s.endpoint == endpoint)
+}
+
+/// Stop a proven swarm-owned Colab session using its isolated `--config` file and VERIFY
+/// via `colab sessions` that its exact `endpoint` is no longer present on the server.
+/// Bounded to <= 2 attempts (<= ~55s worst case) so teardown stays inside `TimeoutStopSec=90s`.
+pub fn stop_and_verify_proven_session(
     ws: &Workspace,
-    config_path: Option<&Path>,
+    config_path: &Path,
     session_name: &str,
-    endpoint: Option<&str>,
+    endpoint: &str,
 ) -> Result<bool> {
+    if endpoint.trim().is_empty() {
+        bail!("cannot verify teardown without a proven endpoint for session '{session_name}'");
+    }
     let mut last_err: Option<anyhow::Error> = None;
     let stop_timeout = Duration::from_secs(CLI_STOP_TIMEOUT_SECS);
     let query_timeout = Duration::from_secs(CLI_QUERY_TIMEOUT_SECS);
 
-    for attempt in 1..=3 {
-        // Attempt `colab [--config <cfg>] stop -s <session_name>`
-        let stop_err = match run_colab_cmd(ws, config_path, &["stop", "-s", session_name], stop_timeout)
-        {
+    for attempt in 1..=STOP_VERIFY_MAX_ATTEMPTS {
+        let stop_err = match run_colab_cmd(
+            ws,
+            Some(config_path),
+            &["stop", "-s", session_name],
+            stop_timeout,
+        ) {
             Ok(out) if out.status.success() => None,
             Ok(out) => Some(summarize_cmd_error("colab stop", &out)),
             Err(err) => Some(err),
         };
 
-        // Verify disappearance via `colab [--config <cfg>] sessions`
-        match query_colab_sessions(ws, config_path, query_timeout) {
+        // Verify disappearance strictly by exact endpoint on the server (fail-closed parser!)
+        match query_colab_sessions(ws, Some(config_path), query_timeout) {
             Ok(active) => {
-                let still_present = active
-                    .iter()
-                    .any(|s| session_matches(s, session_name, endpoint));
-                if !still_present {
+                if !endpoint_present(&active, endpoint) {
                     return Ok(true);
                 }
                 last_err = Some(match stop_err {
                     Some(e) => anyhow::anyhow!(
-                        "session '{}' still listed in colab sessions after stop attempt {attempt}/3 ({e:#})",
-                        session_name
+                        "endpoint '{endpoint}' (session '{session_name}') still active after stop attempt {attempt}/{STOP_VERIFY_MAX_ATTEMPTS} ({e:#})"
                     ),
                     None => anyhow::anyhow!(
-                        "session '{}' still listed in colab sessions after stop attempt {attempt}/3",
-                        session_name
+                        "endpoint '{endpoint}' (session '{session_name}') still active after stop attempt {attempt}/{STOP_VERIFY_MAX_ATTEMPTS}"
                     ),
                 });
             }
@@ -702,21 +732,84 @@ pub fn stop_and_verify_session(
             }
         }
 
-        if attempt < 3 {
-            thread::sleep(Duration::from_millis(500 * attempt as u64));
+        if attempt < STOP_VERIFY_MAX_ATTEMPTS {
+            thread::sleep(Duration::from_millis(300));
         }
     }
 
     if let Some(err) = last_err {
         eprintln!(
-            "[peerswarm-colab] WARNING: could not verify teardown of session '{session_name}': {err:#}"
+            "[peerswarm-colab] WARNING: could not verify teardown of session '{session_name}' ({endpoint}): {err:#}"
         );
     }
     Ok(false)
 }
 
-/// Stop and verify a Colab job's session directly from the DB record (used as a safety net by
-/// `peerswarm job stop` if the local supervisor died before completing teardown).
+/// Fail-closed verification when provisioning was interrupted/failed BEFORE `endpoint` was written
+/// to the isolated `sessions.json`. Never stops unrelated sessions; only returns `Ok(true)` if we
+/// can positively prove no unknown/unaccounted assignment could belong to this job!
+fn verify_absent_without_endpoint(
+    ws: &Workspace,
+    conn: &Connection,
+    config_path: &Path,
+    session_name: &str,
+) -> (bool, Option<String>) {
+    let query_timeout = Duration::from_secs(CLI_QUERY_TIMEOUT_SECS);
+    // First check if `sessions.json` actually acquired an endpoint right at the race boundary
+    if let Some(ep) = read_endpoint_from_sessions_json(config_path, session_name) {
+        let ok = stop_and_verify_proven_session(ws, config_path, session_name, &ep).unwrap_or(false);
+        return (
+            ok,
+            if ok {
+                None
+            } else {
+                Some(format!("failed verifying teardown of raced endpoint {ep}"))
+            },
+        );
+    }
+
+    // Query live server assignments; fail closed on ANY query/parse error!
+    let mut active = match query_colab_sessions(ws, Some(config_path), query_timeout) {
+        Ok(list) => list,
+        Err(err) => {
+            return (
+                false,
+                Some(format!(
+                    "cannot rule out provisioning leak: colab sessions failed ({err:#})"
+                )),
+            );
+        }
+    };
+
+    if active.is_empty() {
+        return (true, None);
+    }
+
+    // Correlate active assignments against known durable endpoints of OTHER jobs
+    correlate_sessions(ws, conn, &mut active);
+    let unaccounted: Vec<String> = active
+        .iter()
+        .filter(|s| !s.swarm_owned)
+        .map(|s| format!("[{}] {}", s.name, s.endpoint))
+        .collect();
+
+    if unaccounted.is_empty() {
+        // Every active assignment on the account belongs to another proven swarm job
+        (true, None)
+    } else {
+        (
+            false,
+            Some(format!(
+                "provisioning ended before endpoint was recorded and unaccounted assignment(s) remain active: {}",
+                unaccounted.join(", ")
+            )),
+        )
+    }
+}
+
+/// Stop and verify a Colab job's session directly from the DB record (used by `peerswarm job stop`).
+/// Returns `Ok(true)` iff remote absence is positively verified; `Ok(false)` marks the job
+/// `teardown_unverified` (holding its concurrency slot) so the caller can surface the error!
 pub fn stop_and_verify_job_session(ws: &Workspace, conn: &Connection, job_id: i64) -> Result<bool> {
     let row: Option<(String, Option<String>, String, i64)> = conn
         .query_row(
@@ -734,42 +827,65 @@ pub fn stop_and_verify_job_session(ws: &Workspace, conn: &Connection, job_id: i6
         return Ok(true);
     }
     let cfg_path = PathBuf::from(&config_path);
-    if endpoint.is_none() {
+    if endpoint.as_deref().map(str::trim).unwrap_or("").is_empty() {
         endpoint = read_endpoint_from_sessions_json(&cfg_path, &session_name);
     }
-    let cfg_opt = if cfg_path.exists() {
-        Some(cfg_path.as_path())
-    } else {
-        None
+
+    let (verified, _note) = match endpoint.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        Some(ep) => {
+            let ok = stop_and_verify_proven_session(ws, &cfg_path, &session_name, ep)?;
+            (ok, None)
+        }
+        None => verify_absent_without_endpoint(ws, conn, &cfg_path, &session_name),
     };
-    let verified = stop_and_verify_session(ws, cfg_opt, &session_name, endpoint.as_deref())?;
+
     let now = now_iso();
-    let _ = conn.execute(
-        "UPDATE colab_jobs
-            SET state = CASE WHEN state IN ('provisioning', 'running', 'tearing_down') THEN 'stopped' ELSE state END,
-                stop_reason = COALESCE(stop_reason, 'job_stop'),
-                ended_at = COALESCE(ended_at, ?1),
-                teardown_verified = CASE WHEN ?2 != 0 THEN 1 ELSE teardown_verified END
-          WHERE job_id = ?3",
-        params![now, if verified { 1 } else { 0 }, job_id],
-    );
+    if verified {
+        let _ = conn.execute(
+            "UPDATE colab_jobs
+                SET endpoint = COALESCE(?1, endpoint),
+                    state = CASE WHEN state IN ('provisioning', 'running', 'tearing_down', 'teardown_unverified') THEN 'stopped' ELSE state END,
+                    stop_reason = COALESCE(stop_reason, 'job_stop'),
+                    ended_at = COALESCE(ended_at, ?2),
+                    teardown_verified = 1
+              WHERE job_id = ?3",
+            params![endpoint, now, job_id],
+        );
+    } else {
+        let _ = conn.execute(
+            "UPDATE colab_jobs
+                SET endpoint = COALESCE(?1, endpoint),
+                    state = 'teardown_unverified',
+                    stop_reason = COALESCE(stop_reason, 'job_stop'),
+                    ended_at = COALESCE(ended_at, ?2),
+                    teardown_verified = 0
+              WHERE job_id = ?3",
+            params![endpoint, now, job_id],
+        );
+    }
     Ok(verified)
 }
 
 /// Persist a Colab telemetry snapshot and prune old history (>7 days or >2000 rows).
+/// Passing `sessions = None` records a usage-only snapshot (`sessions_json = NULL`) so the
+/// dashboard preserves the last full `colab sessions` list between full polls.
 pub fn record_telemetry(
     conn: &Connection,
     sampled_at: &str,
     usage: Option<&ColabUsage>,
-    sessions: &[ColabSessionInfo],
+    sessions: Option<&[ColabSessionInfo]>,
     error: Option<&str>,
 ) -> Result<i64> {
-    let sessions_json = serde_json::to_string(sessions)?;
+    let sessions_json: Option<String> = match sessions {
+        Some(s) => Some(serde_json::to_string(s)?),
+        None => None,
+    };
     let balance_cu = usage.map(|u| u.balance_cu);
     let usage_rate = usage.map(|u| u.usage_rate_cu_hr);
     let active_assignments = usage
         .map(|u| u.active_assignments)
-        .unwrap_or(sessions.len() as i64);
+        .or_else(|| sessions.map(|s| s.len() as i64))
+        .unwrap_or(0);
 
     conn.execute(
         "INSERT INTO colab_telemetry
@@ -786,7 +902,6 @@ pub fn record_telemetry(
     )?;
     let id = conn.last_insert_rowid();
 
-    // Prune older than 7 days and cap row count
     let cutoff = (Utc::now() - ChronoDuration::days(TELEMETRY_RETENTION_DAYS)).to_rfc3339();
     let _ = conn.execute(
         "DELETE FROM colab_telemetry WHERE sampled_at < ?1",
@@ -802,19 +917,174 @@ pub fn record_telemetry(
     Ok(id)
 }
 
-fn spawn_and_wait_cancellable(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardAbort {
+    Signal,
+    MaxRun,
+    CuCap,
+    TelemetryUnavailable,
+}
+
+impl GuardAbort {
+    fn exit_code(self) -> i32 {
+        match self {
+            GuardAbort::Signal => 143,
+            GuardAbort::MaxRun => 124,
+            GuardAbort::CuCap => 125,
+            GuardAbort::TelemetryUnavailable => 127,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            GuardAbort::Signal => "signal",
+            GuardAbort::MaxRun => "max_run_exceeded",
+            GuardAbort::CuCap => "cu_cap_exceeded",
+            GuardAbort::TelemetryUnavailable => "telemetry_unavailable",
+        }
+    }
+
+    fn final_state(self) -> &'static str {
+        match self {
+            GuardAbort::TelemetryUnavailable => "failed",
+            GuardAbort::Signal | GuardAbort::MaxRun | GuardAbort::CuCap => "stopped",
+        }
+    }
+}
+
+struct BilledGuardState {
+    job_id: i64,
+    session_name: String,
+    cfg_path: PathBuf,
+    cu_cap: f64,
+    cu_start: Option<f64>,
+    live_cu_spent: f64,
+    billed_started: Instant,
+    max_run_deadline: Instant,
+    monitor_interval: Duration,
+    stale_limit: Duration,
+    next_cu_check: Instant,
+    last_usage_ok: Instant,
+    consecutive_usage_failures: u32,
+}
+
+impl BilledGuardState {
+    fn new(
+        ws: &Workspace,
+        job_id: i64,
+        session_name: String,
+        cfg_path: PathBuf,
+        cu_cap: f64,
+        cu_start: Option<f64>,
+        max_run_secs: u64,
+    ) -> Self {
+        let now = Instant::now();
+        let monitor_secs = ws.config.colab.monitor_poll_secs.max(1);
+        let stale_secs = (monitor_secs.saturating_mul(2)).max(90);
+        Self {
+            job_id,
+            session_name,
+            cfg_path,
+            cu_cap,
+            cu_start,
+            live_cu_spent: 0.0,
+            billed_started: now,
+            max_run_deadline: now + Duration::from_secs(max_run_secs.max(1)),
+            monitor_interval: Duration::from_secs(monitor_secs),
+            stale_limit: Duration::from_secs(stale_secs),
+            next_cu_check: now + Duration::from_secs(monitor_secs),
+            last_usage_ok: now,
+            consecutive_usage_failures: 0,
+        }
+    }
+
+    fn check_now(&mut self, ws: &Workspace, conn: &Connection, force_usage_poll: bool) -> Option<GuardAbort> {
+        if COLAB_STOP_REQUESTED.load(Ordering::SeqCst) {
+            return Some(GuardAbort::Signal);
+        }
+        let now = Instant::now();
+        if now >= self.max_run_deadline {
+            return Some(GuardAbort::MaxRun);
+        }
+        if !force_usage_poll && now < self.next_cu_check {
+            return None;
+        }
+        self.next_cu_check = now + self.monitor_interval;
+
+        let remaining = self.max_run_deadline.saturating_duration_since(Instant::now());
+        let query_timeout = Duration::from_secs(CLI_QUERY_TIMEOUT_SECS)
+            .min(remaining.max(Duration::from_secs(1)));
+
+        match query_colab_usage(ws, Some(&self.cfg_path), query_timeout) {
+            Ok(u) => {
+                self.consecutive_usage_failures = 0;
+                self.last_usage_ok = Instant::now();
+                // Usage-only snapshot: sessions = None preserves last full `colab sessions` list!
+                let _ = record_telemetry(conn, &now_iso(), Some(&u), None, None);
+                if self.cu_start.is_none() {
+                    self.cu_start = Some(u.balance_cu);
+                    let _ = conn.execute(
+                        "UPDATE colab_jobs SET cu_start = ?1 WHERE job_id = ?2",
+                        params![u.balance_cu, self.job_id],
+                    );
+                }
+                let elapsed_hrs = self.billed_started.elapsed().as_secs_f64() / 3600.0;
+                let balance_drop = self
+                    .cu_start
+                    .map(|s| (s - u.balance_cu).max(0.0))
+                    .unwrap_or(0.0);
+                let rate_est = (u.usage_rate_cu_hr.max(0.0)
+                    / u.active_assignments.max(1) as f64)
+                    * elapsed_hrs;
+                self.live_cu_spent = self.live_cu_spent.max(balance_drop).max(rate_est);
+                let _ = conn.execute(
+                    "UPDATE colab_jobs SET cu_spent = ?1 WHERE job_id = ?2",
+                    params![self.live_cu_spent, self.job_id],
+                );
+                if self.live_cu_spent >= self.cu_cap {
+                    eprintln!(
+                        "[peerswarm-colab] CU cap exceeded (account_delta_est={:.2} >= cap={:.2}); terminating job and stopping session '{}'",
+                        self.live_cu_spent, self.cu_cap, self.session_name
+                    );
+                    return Some(GuardAbort::CuCap);
+                }
+                None
+            }
+            Err(err) => {
+                self.consecutive_usage_failures += 1;
+                let err_str = format!("usage: {err:#}");
+                let _ = record_telemetry(conn, &now_iso(), None, None, Some(&err_str));
+                eprintln!(
+                    "[peerswarm-colab] WARNING: colab usage poll failed ({}/{}) for job #{}: {err:#}",
+                    self.consecutive_usage_failures, MAX_CONSECUTIVE_USAGE_FAILURES, self.job_id
+                );
+                if self.consecutive_usage_failures >= MAX_CONSECUTIVE_USAGE_FAILURES
+                    || self.last_usage_ok.elapsed() >= self.stale_limit
+                {
+                    eprintln!(
+                        "[peerswarm-colab] telemetry unavailable (failures={}, stale={}s); failing closed and tearing down session '{}'",
+                        self.consecutive_usage_failures,
+                        self.last_usage_ok.elapsed().as_secs(),
+                        self.session_name
+                    );
+                    return Some(GuardAbort::TelemetryUnavailable);
+                }
+                None
+            }
+        }
+    }
+}
+
+fn spawn_and_wait_provision(
     program: &str,
     args: &[&str],
     deadline: Instant,
-    inherit_stdio: bool,
 ) -> Result<(Option<std::process::ExitStatus>, String, String, bool, bool)> {
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null());
-    if inherit_stdio {
-        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    } else {
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    }
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     unsafe {
         cmd.pre_exec(|| {
             libc::setpgid(0, 0);
@@ -872,6 +1142,78 @@ fn spawn_and_wait_cancellable(
     Ok((status, stdout, stderr, timed_out, signaled))
 }
 
+/// Run a billed Colab phase (`upload`, `ssh`, or `download`) while continuously enforcing
+/// `SIGTERM`, `--max-run` wall-clock deadline, `--cu-cap`, and usage telemetry availability.
+fn spawn_and_wait_billed(
+    ws: &Workspace,
+    conn: &Connection,
+    guard: &mut BilledGuardState,
+    program: &str,
+    args: &[&str],
+    inherit_stdio: bool,
+) -> Result<(Option<std::process::ExitStatus>, String, String, Option<GuardAbort>)> {
+    if let Some(abort) = guard.check_now(ws, conn, false) {
+        return Ok((None, String::new(), String::new(), Some(abort)));
+    }
+
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null());
+    if inherit_stdio {
+        cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    } else {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed spawning `{program}`"))?;
+    let pgid = child.id() as i32;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            buf
+        })
+    });
+
+    let mut aborted: Option<GuardAbort> = None;
+    let status = loop {
+        if let Ok(Some(st)) = child.try_wait() {
+            break Some(st);
+        }
+        if let Some(abort) = guard.check_now(ws, conn, false) {
+            aborted = Some(abort);
+            terminate_pgroup(pgid, &mut child, Duration::from_secs(3));
+            break child.try_wait().ok().flatten();
+        }
+        thread::sleep(Duration::from_millis(150));
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_default();
+
+    Ok((status, stdout, stderr, aborted))
+}
+
 fn terminate_pgroup(pgid: i32, child: &mut std::process::Child, grace: Duration) {
     if pgid > 0 {
         unsafe {
@@ -896,9 +1238,10 @@ fn terminate_pgroup(pgid: i32, child: &mut std::process::Child, grace: Duration)
 }
 
 /// Durable local supervisor for a `--lane colab` job (`peerswarm colab _supervise`).
-/// Guarantees unconditional `colab stop -s <session>` + `colab sessions` verification on every
-/// exit path: normal completion, child failure, `--max-run`, `--cu-cap`, provisioning timeout,
-/// upload/download error, or `SIGTERM`/`SIGINT` (`peerswarm job stop`).
+/// Enforces `--max-run`, `--cu-cap`, and telemetry fail-closed across ALL billed phases
+/// (`sync-in`, remote `ssh`, `sync-out`), fails the job if requested `--sync-out` fails,
+/// and guarantees bounded `colab stop -s <session>` + fail-closed `colab sessions` verification
+/// within systemd's `TimeoutStopSec=90s`.
 pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i32> {
     install_stop_signal_handlers();
 
@@ -956,7 +1299,7 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
         args.provision_timeout_secs
     );
 
-    // 1. Sample initial CU balance (best-effort)
+    // 1. Sample initial CU balance (usage-only snapshot: sessions = None preserves last full list!)
     let start_usage = query_colab_usage(
         ws,
         Some(&cfg_path),
@@ -969,7 +1312,7 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
             "UPDATE colab_jobs SET cu_start = ?1 WHERE job_id = ?2",
             params![u.balance_cu, args.job_id],
         );
-        let _ = record_telemetry(&conn, &now_iso(), Some(u), &[], None);
+        let _ = record_telemetry(&conn, &now_iso(), Some(u), None, None);
         if u.balance_cu < ws.config.colab.warn_low_balance_cu {
             eprintln!(
                 "[peerswarm-colab] WARNING: low Colab balance ({:.2} CU < warn threshold {:.2} CU)",
@@ -999,12 +1342,8 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
     let new_args = build_colab_args(Some(&cfg_path), &new_sub_refs);
     let new_arg_refs: Vec<&str> = new_args.iter().map(String::as_str).collect();
 
-    let prov_res = spawn_and_wait_cancellable(
-        ws.config.colab.colab_bin.trim(),
-        &new_arg_refs,
-        prov_deadline,
-        false,
-    );
+    let prov_res =
+        spawn_and_wait_provision(ws.config.colab.colab_bin.trim(), &new_arg_refs, prov_deadline);
 
     match prov_res {
         Ok((status, stdout, stderr, timed_out, signaled)) => {
@@ -1047,8 +1386,7 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
         }
     }
 
-    // Even if provision failed/timed out, check if an endpoint landed in sessions.json so teardown
-    // can clean it up cleanly!
+    // Read durable endpoint from isolated per-job sessions.json (even on timeout/failure!)
     let mut endpoint = read_endpoint_from_sessions_json(&cfg_path, &session_name);
 
     if provisioned {
@@ -1076,58 +1414,46 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
             params![endpoint, started_ts, args.job_id],
         );
 
-        let run_started = Instant::now();
-        let max_run_deadline = run_started + Duration::from_secs(max_run_secs);
+        let mut guard = BilledGuardState::new(
+            ws,
+            args.job_id,
+            session_name.clone(),
+            cfg_path.clone(),
+            cu_cap,
+            cu_start,
+            max_run_secs,
+        );
 
-        // 3. Upload --sync-in files
+        // 3. Upload --sync-in files (bounded by total --max-run + --cu-cap + telemetry guard!)
+        let mut guard_aborted: Option<GuardAbort> = None;
         let mut sync_in_ok = true;
         for (local_p, remote_p) in &sync_in_pairs {
-            if COLAB_STOP_REQUESTED.load(Ordering::SeqCst) {
-                stop_reason = Some("signal".to_string());
-                final_state = "stopped";
-                exit_code = 143;
-                sync_in_ok = false;
-                break;
-            }
-            if Instant::now() >= max_run_deadline {
-                stop_reason = Some("max_run_exceeded".to_string());
-                final_state = "stopped";
-                exit_code = 124;
-                sync_in_ok = false;
-                break;
-            }
             eprintln!("[peerswarm-colab] sync-in: {local_p} -> {remote_p}");
-            let up_dl = max_run_deadline
-                .min(Instant::now() + Duration::from_secs(CLI_TRANSFER_TIMEOUT_SECS));
             let up_args = build_colab_args(
                 Some(&cfg_path),
                 &["upload", "-s", &session_name, local_p, remote_p],
             );
             let up_refs: Vec<&str> = up_args.iter().map(String::as_str).collect();
-            match spawn_and_wait_cancellable(
+            match spawn_and_wait_billed(
+                ws,
+                &conn,
+                &mut guard,
                 ws.config.colab.colab_bin.trim(),
                 &up_refs,
-                up_dl,
                 false,
             ) {
-                Ok((st, out, err, timed_out, signaled)) => {
+                Ok((st, out, err, aborted)) => {
                     if !out.trim().is_empty() {
                         eprintln!("{}", out.trim());
                     }
                     if !err.trim().is_empty() {
                         eprintln!("{}", err.trim());
                     }
-                    if signaled {
-                        stop_reason = Some("signal".to_string());
-                        final_state = "stopped";
-                        exit_code = 143;
-                        sync_in_ok = false;
-                        break;
-                    }
-                    if timed_out {
-                        stop_reason = Some("sync_in_timeout".to_string());
-                        final_state = "failed";
-                        exit_code = 124;
+                    if let Some(ab) = aborted {
+                        guard_aborted = Some(ab);
+                        stop_reason = Some(ab.reason().to_string());
+                        final_state = ab.final_state();
+                        exit_code = ab.exit_code();
                         sync_in_ok = false;
                         break;
                     }
@@ -1162,90 +1488,34 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
                 "--".into(),
             ];
             exec_args.extend(args.command.iter().cloned());
+            let exec_refs: Vec<&str> = exec_args.iter().map(String::as_str).collect();
 
-            let mut cmd = Command::new(ws.config.colab.colab_bin.trim());
-            cmd.args(&exec_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::setpgid(0, 0);
-                    Ok(())
-                });
-            }
-
-            match cmd.spawn() {
-                Ok(mut child) => {
-                    let pgid = child.id() as i32;
-                    let monitor_interval =
-                        Duration::from_secs(ws.config.colab.monitor_poll_secs.max(1));
-                    let mut next_cu_check = Instant::now() + monitor_interval;
-
-                    loop {
-                        if let Ok(Some(st)) = child.try_wait() {
-                            exit_code = st.code().unwrap_or(1);
-                            final_state = if st.success() { "stopped" } else { "failed" };
-                            stop_reason = Some(if st.success() {
-                                "completed".to_string()
-                            } else {
-                                format!("exit_{exit_code}")
-                            });
-                            break;
-                        }
-                        if COLAB_STOP_REQUESTED.load(Ordering::SeqCst) {
-                            eprintln!(
-                                "[peerswarm-colab] received stop signal; terminating remote execution and stopping session '{session_name}'"
-                            );
-                            terminate_pgroup(pgid, &mut child, Duration::from_secs(5));
-                            exit_code = 143;
-                            final_state = "stopped";
-                            stop_reason = Some("signal".to_string());
-                            break;
-                        }
-                        if Instant::now() >= max_run_deadline {
-                            eprintln!(
-                                "[peerswarm-colab] max-run ({max_run_secs}s) exceeded; terminating job and stopping session '{session_name}'"
-                            );
-                            terminate_pgroup(pgid, &mut child, Duration::from_secs(5));
-                            exit_code = 124;
-                            final_state = "stopped";
-                            stop_reason = Some("max_run_exceeded".to_string());
-                            break;
-                        }
-                        if Instant::now() >= next_cu_check {
-                            next_cu_check = Instant::now() + monitor_interval;
-                            if let Ok(u) = query_colab_usage(
-                                ws,
-                                Some(&cfg_path),
-                                Duration::from_secs(CLI_QUERY_TIMEOUT_SECS),
-                            ) {
-                                let _ = record_telemetry(&conn, &now_iso(), Some(&u), &[], None);
-                                let elapsed_hrs = run_started.elapsed().as_secs_f64() / 3600.0;
-                                let balance_drop = cu_start
-                                    .map(|s| (s - u.balance_cu).max(0.0))
-                                    .unwrap_or(0.0);
-                                let rate_est = (u.usage_rate_cu_hr.max(0.0)
-                                    / u.active_assignments.max(1) as f64)
-                                    * elapsed_hrs;
-                                live_cu_spent = live_cu_spent.max(balance_drop).max(rate_est);
-                                let _ = conn.execute(
-                                    "UPDATE colab_jobs SET cu_spent = ?1 WHERE job_id = ?2",
-                                    params![live_cu_spent, args.job_id],
-                                );
-                                if live_cu_spent >= cu_cap {
-                                    eprintln!(
-                                        "[peerswarm-colab] CU cap exceeded (spent={live_cu_spent:.2} >= cap={cu_cap:.2}); terminating job and stopping session '{session_name}'"
-                                    );
-                                    terminate_pgroup(pgid, &mut child, Duration::from_secs(5));
-                                    exit_code = 125;
-                                    final_state = "stopped";
-                                    stop_reason = Some("cu_cap_exceeded".to_string());
-                                    break;
-                                }
-                            }
-                        }
-                        thread::sleep(Duration::from_millis(200));
+            match spawn_and_wait_billed(
+                ws,
+                &conn,
+                &mut guard,
+                ws.config.colab.colab_bin.trim(),
+                &exec_refs,
+                true,
+            ) {
+                Ok((st, _, _, aborted)) => {
+                    if let Some(ab) = aborted {
+                        guard_aborted = Some(ab);
+                        stop_reason = Some(ab.reason().to_string());
+                        final_state = ab.final_state();
+                        exit_code = ab.exit_code();
+                    } else if let Some(s) = st {
+                        exit_code = s.code().unwrap_or(1);
+                        final_state = if s.success() { "stopped" } else { "failed" };
+                        stop_reason = Some(if s.success() {
+                            "completed".to_string()
+                        } else {
+                            format!("exit_{exit_code}")
+                        });
+                    } else {
+                        exit_code = 1;
+                        final_state = "failed";
+                        stop_reason = Some("exec_no_status".to_string());
                     }
                 }
                 Err(e) => {
@@ -1257,8 +1527,11 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
             }
         }
 
-        // 5. Best-effort --sync-out downloads (skip only if interrupted by SIGTERM)
-        if !COLAB_STOP_REQUESTED.load(Ordering::SeqCst) {
+        // 5. Requested --sync-out downloads:
+        //    - SKIP immediately on SIGTERM, --max-run, --cu-cap, or telemetry_unavailable!
+        //    - Bounded by remaining --max-run + --cu-cap + telemetry guard!
+        //    - Any requested --sync-out failure MUST fail the job (exit 126 / stop_reason='sync_out_failed')!
+        if sync_in_ok && guard_aborted.is_none() && !sync_out_pairs.is_empty() {
             for (remote_p, local_p) in &sync_out_pairs {
                 if let Some(parent) = Path::new(local_p).parent() {
                     if !parent.as_os_str().is_empty() {
@@ -1266,56 +1539,92 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
                     }
                 }
                 eprintln!("[peerswarm-colab] sync-out: {remote_p} -> {local_p}");
-                let dl = Instant::now() + Duration::from_secs(CLI_SYNC_OUT_TIMEOUT_SECS);
                 let dl_args = build_colab_args(
                     Some(&cfg_path),
                     &["download", "-s", &session_name, remote_p, local_p],
                 );
                 let dl_refs: Vec<&str> = dl_args.iter().map(String::as_str).collect();
-                match spawn_and_wait_cancellable(
+                match spawn_and_wait_billed(
+                    ws,
+                    &conn,
+                    &mut guard,
                     ws.config.colab.colab_bin.trim(),
                     &dl_refs,
-                    dl,
                     false,
                 ) {
-                    Ok((st, out, err, timed_out, _)) => {
+                    Ok((st, out, err, aborted)) => {
                         if !out.trim().is_empty() {
                             eprintln!("{}", out.trim());
                         }
                         if !err.trim().is_empty() {
                             eprintln!("{}", err.trim());
                         }
-                        if timed_out || !st.map(|s| s.success()).unwrap_or(false) {
+                        if let Some(ab) = aborted {
+                            stop_reason = Some(ab.reason().to_string());
+                            final_state = ab.final_state();
+                            exit_code = ab.exit_code();
+                            break;
+                        }
+                        if !st.map(|s| s.success()).unwrap_or(false) {
                             eprintln!(
-                                "[peerswarm-colab] WARNING: sync-out failed for {remote_p} -> {local_p}"
+                                "[peerswarm-colab] ERROR: requested --sync-out failed for {remote_p} -> {local_p}"
                             );
+                            final_state = "failed";
+                            stop_reason = Some("sync_out_failed".to_string());
+                            if exit_code == 0 {
+                                exit_code = 126;
+                            }
+                            break;
                         }
                     }
                     Err(e) => {
                         eprintln!(
-                            "[peerswarm-colab] WARNING: sync-out spawn error for {remote_p} -> {local_p}: {e:#}"
+                            "[peerswarm-colab] ERROR: requested --sync-out spawn error for {remote_p} -> {local_p}: {e:#}"
                         );
+                        final_state = "failed";
+                        stop_reason = Some("sync_out_failed".to_string());
+                        if exit_code == 0 {
+                            exit_code = 126;
+                        }
+                        break;
                     }
                 }
             }
         }
+
+        live_cu_spent = guard.live_cu_spent;
     }
 
-    // 6. UNCONDITIONAL GUARANTEED TEARDOWN (`colab stop` + `colab sessions` verification)
+    // 6. UNCONDITIONAL BOUNDED TEARDOWN (`colab stop` + fail-closed `colab sessions` verification)
     let _ = conn.execute(
         "UPDATE colab_jobs SET state = 'tearing_down' WHERE job_id = ?1",
         params![args.job_id],
     );
-    let verified = stop_and_verify_session(
-        ws,
-        Some(&cfg_path),
-        &session_name,
-        endpoint.as_deref(),
-    )
-    .unwrap_or(false);
+
+    let (verified, unverified_detail) = match endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        Some(ep) => {
+            let ok =
+                stop_and_verify_proven_session(ws, &cfg_path, &session_name, ep).unwrap_or(false);
+            (
+                ok,
+                if ok {
+                    None
+                } else {
+                    Some(format!(
+                        "endpoint '{ep}' could not be verified absent in `colab sessions`"
+                    ))
+                },
+            )
+        }
+        None => verify_absent_without_endpoint(ws, &conn, &cfg_path, &session_name),
+    };
 
     if !verified {
-        final_state = "failed";
+        final_state = "teardown_unverified";
         if exit_code == 0 {
             exit_code = 1;
         }
@@ -1324,14 +1633,15 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
             args.job_id
         );
         let body = format!(
-            "Job #{} finished ({}) but `colab stop -s {session_name}` could NOT be verified absent in `colab sessions`.\n\
-             Session: {session_name}\nEndpoint: {}\nConfig: {}\n\n\
-             Run `peerswarm colab reap --force` or `colab --config {} stop -s {session_name}` immediately to prevent idle CU burn.",
+            "Job #{} ended ({}) but remote Colab absence could NOT be positively verified.\n\
+             Session: {session_name}\nEndpoint: {}\nConfig: {}\nDetail: {}\n\n\
+             Concurrency capacity remains held until remote absence is verified.\n\
+             Inspect `colab sessions` and stop any leaked assignment manually or via `peerswarm colab reap --force`.",
             args.job_id,
             stop_reason.as_deref().unwrap_or("unknown"),
-            endpoint.as_deref().unwrap_or("<unknown>"),
+            endpoint.as_deref().unwrap_or("<not recorded>"),
             cfg_path.display(),
-            cfg_path.display()
+            unverified_detail.as_deref().unwrap_or("teardown check failed"),
         );
         let _ = mail::send_mail(
             ws,
@@ -1352,16 +1662,16 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
         );
     }
 
-    // Final CU snapshot
+    // Final short-bounded CU snapshot (usage-only: sessions = None preserves last full session list!)
     let end_usage = query_colab_usage(
         ws,
         Some(&cfg_path),
-        Duration::from_secs(CLI_QUERY_TIMEOUT_SECS),
+        Duration::from_secs(CLI_FINAL_USAGE_TIMEOUT_SECS),
     )
     .ok();
     let cu_end = end_usage.as_ref().map(|u| u.balance_cu);
     if let Some(ref u) = end_usage {
-        let _ = record_telemetry(&conn, &now_iso(), Some(u), &[], None);
+        let _ = record_telemetry(&conn, &now_iso(), Some(u), None, None);
     }
     let final_cu_spent = match (cu_start, cu_end) {
         (Some(s), Some(e)) => ((s - e).max(0.0)).max(live_cu_spent),
@@ -1395,7 +1705,7 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
         "colab.job_ended",
         "colab",
         &format!(
-            "Colab job #{} session={} ended state={} reason={} cu_spent={:.2} teardown_verified={}",
+            "Colab job #{} session={} ended state={} reason={} cu_spent_acct_delta={:.2} teardown_verified={}",
             args.job_id,
             session_name,
             final_state,
@@ -1419,8 +1729,9 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
     );
 
     eprintln!(
-        "[peerswarm-colab] job #{} teardown_verified={} cu_spent={:.2} reason={} exit={}",
+        "[peerswarm-colab] job #{} state={} teardown_verified={} cu_spent={:.2} reason={} exit={}",
         args.job_id,
+        final_state,
         verified,
         final_cu_spent,
         stop_reason.as_deref().unwrap_or("none"),
@@ -1429,16 +1740,12 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
     Ok(exit_code)
 }
 
-fn live_colab_job_session_sets(
-    conn: &Connection,
-) -> (HashSet<String>, HashSet<String>, HashMap<String, i64>) {
-    let mut live_names = HashSet::new();
+fn live_colab_job_endpoints(conn: &Connection) -> (HashSet<i64>, HashSet<String>) {
+    let mut live_job_ids = HashSet::new();
     let mut live_endpoints = HashSet::new();
-    let mut session_to_job = HashMap::new();
 
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT cj.job_id, cj.session_name, cj.endpoint, cj.state,
-                j.status, j.pid, j.pid_start_ticks
+        "SELECT cj.job_id, cj.endpoint, j.pid, j.pid_start_ticks
            FROM colab_jobs cj
            JOIN jobs j ON j.id = cj.job_id
           WHERE cj.state IN ('provisioning', 'running', 'tearing_down')
@@ -1447,25 +1754,19 @@ fn live_colab_job_session_sets(
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
             ))
         }) {
             for row in rows.flatten() {
-                let (job_id, sname, ep, _cstate, _jstatus, pid, ticks) = row;
-                session_to_job.insert(sname.clone(), job_id);
-                // If we have a recorded local supervisor PID and that process is confirmed dead,
-                // do NOT consider this job live so the orphan watchdog can reap its leaked VM!
+                let (job_id, ep, pid, ticks) = row;
                 let alive = match pid {
                     Some(p) if p > 0 => is_process_alive(p, ticks.unwrap_or(0)),
                     _ => true,
                 };
                 if alive {
-                    live_names.insert(sname);
+                    live_job_ids.insert(job_id);
                     if let Some(e) = ep.filter(|s| !s.trim().is_empty()) {
                         live_endpoints.insert(e);
                     }
@@ -1473,7 +1774,7 @@ fn live_colab_job_session_sets(
             }
         }
     }
-    (live_names, live_endpoints, session_to_job)
+    (live_job_ids, live_endpoints)
 }
 
 fn parse_rfc3339_secs_ago(ts: &str) -> i64 {
@@ -1482,9 +1783,11 @@ fn parse_rfc3339_secs_ago(ts: &str) -> i64 {
         .unwrap_or(0)
 }
 
-/// Poll `colab usage` + `colab sessions`, persist telemetry, and run the orphan watchdog for
-/// swarm-owned (`<session_prefix>*`) sessions without live active jobs.
-/// NEVER stops non-swarm (human/interactive) sessions!
+/// Poll `colab usage` + `colab sessions`, persist telemetry, reconcile dead/unverified jobs whose
+/// proven endpoints are now absent, and run the orphan watchdog ONLY for sessions with exact
+/// durable endpoint proof (`colab_jobs.endpoint` or `<state_dir>/work/colab/job-*/sessions.json`).
+/// NEVER auto-stops human sessions or unproven `[?]` / prefix-only sessions (surfaces rate-limited
+/// alert mail for suspicious unproven sessions instead!).
 pub fn poll_and_reap_once(
     ws: &Workspace,
     conn: &Connection,
@@ -1505,11 +1808,11 @@ pub fn poll_and_reap_once(
             None
         }
     };
-    let mut sessions = match sessions_res {
-        Ok(s) => s,
+    let (sessions_ok, mut sessions) = match sessions_res {
+        Ok(s) => (true, s),
         Err(e) => {
             errors.push(format!("sessions: {e:#}"));
-            Vec::new()
+            (false, Vec::new())
         }
     };
 
@@ -1519,51 +1822,186 @@ pub fn poll_and_reap_once(
         Some(errors.join("; "))
     };
 
-    correlate_sessions(ws, conn, &mut sessions);
-    record_telemetry(conn, &sampled_at, usage.as_ref(), &sessions, err_joined.as_deref())?;
-
-    // If `colab sessions` itself failed, skip orphan reaping so we never make decisions on
-    // incomplete session data.
-    if err_joined
-        .as_deref()
-        .map(|e| e.contains("sessions:"))
-        .unwrap_or(false)
-    {
+    if sessions_ok {
+        correlate_sessions(ws, conn, &mut sessions);
+        record_telemetry(
+            conn,
+            &sampled_at,
+            usage.as_ref(),
+            Some(&sessions),
+            err_joined.as_deref(),
+        )?;
+    } else {
+        // Sessions probe failed: pass `None` so last known session list is NOT overwritten with []!
+        record_telemetry(conn, &sampled_at, usage.as_ref(), None, err_joined.as_deref())?;
         return Ok(ColabPollReport {
             sampled_at,
             usage,
-            sessions,
+            sessions: Vec::new(),
             reaped: Vec::new(),
             pending_orphans: Vec::new(),
             unmanaged_sessions: Vec::new(),
+            unproven_alerts: Vec::new(),
+            reconciled_absent_jobs: Vec::new(),
             error: err_joined,
         });
     }
 
-    let (live_names, live_endpoints, _) = live_colab_job_session_sets(conn);
+    let (live_job_ids, live_endpoints) = live_colab_job_endpoints(conn);
+    let active_server_endpoints: HashSet<String> = sessions
+        .iter()
+        .filter(|s| !s.endpoint.is_empty())
+        .map(|s| s.endpoint.clone())
+        .collect();
+
+    // Reconcile dead/unverified `colab_jobs` rows whose remote assignment is now positively absent
+    // on the server (releases concurrency slots cleanly after SIGKILL or VM preemption!).
+    let mut reconciled_absent_jobs = Vec::new();
+    if !dry_run {
+        let mut unverified_rows: Vec<(i64, Option<String>, String)> = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT cj.job_id, cj.endpoint, cj.session_name
+               FROM colab_jobs cj
+              WHERE cj.teardown_verified = 0",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                unverified_rows.extend(rows.flatten());
+            }
+        }
+        let has_unaccounted = sessions.iter().any(|s| !s.swarm_owned);
+        for (jid, ep, sname) in unverified_rows {
+            if live_job_ids.contains(&jid) {
+                continue;
+            }
+            let cfg_p = job_colab_config_path(ws, jid);
+            let resolved_ep = ep
+                .filter(|e| !e.trim().is_empty())
+                .or_else(|| read_endpoint_from_sessions_json(&cfg_p, &sname));
+            let positively_absent = match resolved_ep.as_deref() {
+                Some(e) => !active_server_endpoints.contains(e),
+                None => sessions.is_empty() || !has_unaccounted,
+            };
+            if positively_absent {
+                let now = now_iso();
+                let _ = conn.execute(
+                    "UPDATE colab_jobs
+                        SET endpoint = COALESCE(?1, endpoint),
+                            state = CASE WHEN state IN ('provisioning', 'running', 'tearing_down', 'teardown_unverified') THEN 'orphaned' ELSE state END,
+                            ended_at = COALESCE(ended_at, ?2),
+                            teardown_verified = 1
+                      WHERE job_id = ?3",
+                    params![resolved_ep, now, jid],
+                );
+                reconciled_absent_jobs.push(jid);
+            }
+        }
+    }
+
     let grace_secs = ws.config.colab.orphan_grace_secs as i64;
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut reaped = Vec::new();
     let mut pending_orphans = Vec::new();
     let mut unmanaged_sessions = Vec::new();
+    let mut unproven_alerts = Vec::new();
 
     for sess in &sessions {
         if !sess.swarm_owned {
-            // NEVER touch human/interactive sessions!
+            // NEVER auto-stop non-proven sessions (even if named `ps-j*` or `[?]`)!
             unmanaged_sessions.push(sess.clone());
+
+            if is_suspicious_unproven_session(ws, sess) {
+                let key = format!("unproven:{}", sess.endpoint);
+                seen_keys.insert(key.clone());
+                let prev_alert: Option<String> = conn
+                    .query_row(
+                        "SELECT reaped_at FROM colab_orphan_seen WHERE session_key = ?1",
+                        params![&key],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let should_alert = match prev_alert.as_deref() {
+                    None => true,
+                    Some(ts) => parse_rfc3339_secs_ago(ts) >= UNPROVEN_ALERT_COOLDOWN_SECS,
+                };
+                let _ = conn.execute(
+                    "INSERT INTO colab_orphan_seen (session_key, session_name, endpoint, first_seen_at, last_seen_at, reaped_at)
+                     VALUES (?1, ?2, ?3, ?4, ?4, NULL)
+                     ON CONFLICT(session_key) DO UPDATE SET
+                         session_name = excluded.session_name,
+                         endpoint = excluded.endpoint,
+                         last_seen_at = excluded.last_seen_at",
+                    params![&key, &sess.name, &sess.endpoint, &sampled_at],
+                );
+                if should_alert && !dry_run {
+                    let now = now_iso();
+                    let _ = conn.execute(
+                        "UPDATE colab_orphan_seen SET reaped_at = ?1 WHERE session_key = ?2",
+                        params![now, &key],
+                    );
+                    let subj = format!(
+                        "Unproven Colab session requires manual inspection: [{}] {}",
+                        sess.name, sess.endpoint
+                    );
+                    let body = format!(
+                        "PeerSwarm observed an active Colab session without durable swarm endpoint proof.\n\
+                         Session: {}\nEndpoint: {}\nHardware: {}\n\n\
+                         Per fail-closed safety policy, PeerSwarm will NEVER auto-stop unproven sessions \
+                         (even if named with the swarm prefix or shown as `[?]`). Inspect manually and stop \
+                         via `colab stop` if this is a leaked assignment.",
+                        sess.name, sess.endpoint, sess.hardware
+                    );
+                    let _ = mail::send_mail(
+                        ws,
+                        conn,
+                        mail::SendMailInput {
+                            from_peer: "watchdog",
+                            to_target: "master",
+                            kind: "alert",
+                            priority: "high",
+                            subject: &subj,
+                            body: &body,
+                            item_id: None,
+                            tier_hint: None,
+                            thread_id: None,
+                            artifact_path: None,
+                            allow_nudge: true,
+                        },
+                    );
+                    unproven_alerts.push(sess.clone());
+                }
+            }
             continue;
         }
-        let is_live = live_names.contains(&sess.name)
-            || (!sess.endpoint.is_empty() && live_endpoints.contains(&sess.endpoint));
+
+        // Proven swarm-owned session (matched exact durable endpoint + isolated config_path)
+        let is_live = sess
+            .owned_job_id
+            .map(|jid| live_job_ids.contains(&jid))
+            .unwrap_or(false)
+            || live_endpoints.contains(&sess.endpoint);
         if is_live {
             continue;
         }
 
-        let key = if !sess.endpoint.is_empty() {
-            format!("ep:{}", sess.endpoint)
-        } else {
-            format!("name:{}", sess.name)
+        let Some(ref cfg_str) = sess.config_path else {
+            // Defensive fail-closed: never reap without isolated config proof
+            unmanaged_sessions.push(sess.clone());
+            continue;
         };
+        let cfg_path = PathBuf::from(cfg_str);
+        if !cfg_path.is_file() {
+            unmanaged_sessions.push(sess.clone());
+            continue;
+        }
+
+        let key = format!("ep:{}", sess.endpoint);
         seen_keys.insert(key.clone());
 
         let first_seen: String = conn
@@ -1614,16 +2052,9 @@ pub fn poll_and_reap_once(
             continue;
         }
 
-        let cfg_buf = sess.config_path.as_ref().map(PathBuf::from);
-        let cfg_opt = cfg_buf.as_deref().filter(|p| p.exists());
-        let ep_opt = if sess.endpoint.is_empty() {
-            None
-        } else {
-            Some(sess.endpoint.as_str())
-        };
-
         let verified =
-            stop_and_verify_session(ws, cfg_opt, &sess.name, ep_opt).unwrap_or(false);
+            stop_and_verify_proven_session(ws, &cfg_path, &sess.name, &sess.endpoint)
+                .unwrap_or(false);
         let now = now_iso();
         if verified {
             let _ = conn.execute(
@@ -1647,7 +2078,7 @@ pub fn poll_and_reap_once(
         let err_msg = if verified {
             None
         } else {
-            Some("colab stop could not verify session disappearance".to_string())
+            Some("colab stop could not verify endpoint disappearance".to_string())
         };
 
         let _ = db::log_event(
@@ -1659,7 +2090,7 @@ pub fn poll_and_reap_once(
             },
             "watchdog",
             &format!(
-                "Colab orphan watchdog {action} session '{}' (endpoint='{}', job={:?}, age={}s)",
+                "Colab orphan watchdog {action} proven session '{}' (endpoint='{}', job={:?}, age={}s)",
                 sess.name, sess.endpoint, sess.owned_job_id, age_secs
             ),
             Some(&serde_json::json!({
@@ -1677,10 +2108,10 @@ pub fn poll_and_reap_once(
             format!("CRITICAL: Colab orphan session reap FAILED: {}", sess.name)
         };
         let body = format!(
-            "PeerSwarm Colab orphan watchdog detected a swarm-owned session with no live active job.\n\
+            "PeerSwarm Colab orphan watchdog detected a proven swarm-owned session with no live active job.\n\
              Session: {}\nEndpoint: {}\nJob ID: {}\nOrphan age: {}s (grace {}s)\nAction: {}\nVerified gone: {}",
             sess.name,
-            if sess.endpoint.is_empty() { "<unknown>" } else { &sess.endpoint },
+            sess.endpoint,
             sess.owned_job_id
                 .map(|j| format!("#{j}"))
                 .unwrap_or_else(|| "none".to_string()),
@@ -1744,7 +2175,7 @@ pub fn poll_and_reap_once(
                 conn,
                 &now_iso(),
                 refreshed_usage.as_ref(),
-                &refreshed,
+                Some(&refreshed),
                 None,
             );
             sessions = refreshed;
@@ -1758,48 +2189,49 @@ pub fn poll_and_reap_once(
         reaped,
         pending_orphans,
         unmanaged_sessions,
+        unproven_alerts,
+        reconciled_absent_jobs,
         error: err_joined,
     })
 }
 
 /// Background polling & orphan watchdog thread for `peerswarm serve`.
-/// Polls every `active_poll_secs` (default 60s) while any Colab job/assignment is active,
-/// and every `idle_poll_secs` (default 300s) when idle. Never panics or crashes `serve`.
+/// Polls every `active_poll_secs` (default 60s) while any Colab job/assignment is active or
+/// unverified, and every `idle_poll_secs` (default 300s) when idle. Never panics or crashes `serve`.
 pub fn run_poller_loop(ws: &Workspace, stop: &Arc<AtomicBool>, version: &Arc<AtomicU64>) {
     while !stop.load(Ordering::Relaxed) {
         let mut is_active = false;
         match db::open_workspace_db(ws) {
-            Ok(conn) => {
-                match poll_and_reap_once(ws, &conn, false, false) {
-                    Ok(report) => {
-                        version.fetch_add(1, Ordering::Relaxed);
-                        let active_assigns = report
-                            .usage
-                            .as_ref()
-                            .map(|u| u.active_assignments)
-                            .unwrap_or(0);
-                        let active_db_jobs: i64 = conn
-                            .query_row(
-                                "SELECT COUNT(*) FROM colab_jobs
-                                  WHERE state IN ('provisioning', 'running', 'tearing_down')",
-                                [],
-                                |r| r.get(0),
-                            )
-                            .unwrap_or(0);
-                        is_active = active_assigns > 0
-                            || active_db_jobs > 0
-                            || !report.sessions.is_empty();
-                    }
-                    Err(err) => {
-                        db::append_swarm_log(
-                            ws,
-                            "WARN",
-                            "colab",
-                            &format!("colab poller tick error: {err:#}"),
-                        );
-                    }
+            Ok(conn) => match poll_and_reap_once(ws, &conn, false, false) {
+                Ok(report) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let active_assigns = report
+                        .usage
+                        .as_ref()
+                        .map(|u| u.active_assignments)
+                        .unwrap_or(0);
+                    let active_or_unverified_db_jobs: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM colab_jobs
+                              WHERE teardown_verified = 0
+                                 OR state IN ('provisioning', 'running', 'tearing_down', 'teardown_unverified')",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    is_active = active_assigns > 0
+                        || active_or_unverified_db_jobs > 0
+                        || !report.sessions.is_empty();
                 }
-            }
+                Err(err) => {
+                    db::append_swarm_log(
+                        ws,
+                        "WARN",
+                        "colab",
+                        &format!("colab poller tick error: {err:#}"),
+                    );
+                }
+            },
             Err(err) => {
                 db::append_swarm_log(
                     ws,
@@ -1833,7 +2265,8 @@ fn query_colab_jobs(conn: &Connection, active_only: bool, limit: i64) -> Result<
                 cj.teardown_verified
            FROM colab_jobs cj
            JOIN jobs j ON j.id = cj.job_id
-          WHERE cj.state IN ('provisioning', 'running', 'tearing_down')
+          WHERE cj.state IN ('provisioning', 'running', 'tearing_down', 'teardown_unverified')
+             OR cj.teardown_verified = 0
           ORDER BY cj.job_id DESC
           LIMIT ?1"
     } else {
@@ -1844,7 +2277,8 @@ fn query_colab_jobs(conn: &Connection, active_only: bool, limit: i64) -> Result<
                 cj.teardown_verified
            FROM colab_jobs cj
            JOIN jobs j ON j.id = cj.job_id
-          WHERE cj.state NOT IN ('provisioning', 'running', 'tearing_down')
+          WHERE cj.state NOT IN ('provisioning', 'running', 'tearing_down', 'teardown_unverified')
+            AND cj.teardown_verified = 1
           ORDER BY cj.job_id DESC
           LIMIT ?1"
     };
@@ -1880,9 +2314,10 @@ fn query_colab_jobs(conn: &Connection, active_only: bool, limit: i64) -> Result<
 }
 
 /// Build the read-only `colab` overview payload from SQLite (never spawns `colab` subprocesses).
+/// Preserves the latest non-null `sessions_json` (and its timestamp) across usage-only snapshots!
 pub fn build_colab_overview(ws: &Workspace, conn: &Connection) -> Result<ColabOverview> {
-    let latest: Option<(String, Option<f64>, Option<f64>, i64, String, Option<String>)> = conn
-        .query_row(
+    let latest: Option<(String, Option<f64>, Option<f64>, i64, Option<String>, Option<String>)> =
+        conn.query_row(
             "SELECT sampled_at, balance_cu, usage_rate_cu_hr, active_assignments, sessions_json, error
                FROM colab_telemetry
               ORDER BY id DESC
@@ -1901,15 +2336,19 @@ pub fn build_colab_overview(ws: &Workspace, conn: &Connection) -> Result<ColabOv
         )
         .optional()?;
 
-    let (last_sampled_at, mut balance_cu, mut usage_rate_cu_hr, active_assignments, sessions_json, error) =
-        match latest {
-            Some((ts, bal, rate, assigns, sjson, err)) => {
-                (Some(ts), bal, rate, assigns, sjson, err)
-            }
-            None => (None, None, None, 0, "[]".to_string(), None),
-        };
+    let (
+        last_sampled_at,
+        mut balance_cu,
+        mut usage_rate_cu_hr,
+        active_assignments,
+        latest_sessions_json,
+        error,
+    ) = match latest {
+        Some((ts, bal, rate, assigns, sjson, err)) => (Some(ts), bal, rate, assigns, sjson, err),
+        None => (None, None, None, 0, None, None),
+    };
 
-    // If the latest tick errored with NULL balance, retain the most recent known balance for display
+    // Preserve most recent known balance if latest tick errored with NULL balance
     if balance_cu.is_none() {
         if let Ok(Some((bal, rate))) = conn
             .query_row(
@@ -1930,12 +2369,36 @@ pub fn build_colab_overview(ws: &Workspace, conn: &Connection) -> Result<ColabOv
         }
     }
 
-    let active_sessions: Vec<ColabSessionInfo> =
-        serde_json::from_str(&sessions_json).unwrap_or_default();
+    // Preserve latest non-null `sessions_json` (with its timestamp) across usage-only ticks!
+    let (sessions_sampled_at, sessions_json_str) = match latest_sessions_json {
+        Some(s) => (last_sampled_at.clone(), Some(s)),
+        None => conn
+            .query_row(
+                "SELECT sampled_at, sessions_json
+                   FROM colab_telemetry
+                  WHERE sessions_json IS NOT NULL
+                  ORDER BY id DESC
+                  LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(ts, s)| (Some(ts), Some(s)))
+            .unwrap_or((None, None)),
+    };
+
+    let active_sessions: Vec<ColabSessionInfo> = sessions_json_str
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
     let unmanaged_sessions_count = active_sessions.iter().filter(|s| !s.swarm_owned).count();
 
     let active_jobs = query_colab_jobs(conn, true, 50)?;
     let recent_jobs = query_colab_jobs(conn, false, 20)?;
+    let unverified_teardown_count = active_jobs
+        .iter()
+        .filter(|j| j.state == "teardown_unverified")
+        .count();
 
     let cutoff_24h = (Utc::now() - ChronoDuration::hours(24)).to_rfc3339();
     let cutoff_30d = (Utc::now() - ChronoDuration::days(30)).to_rfc3339();
@@ -1968,6 +2431,7 @@ pub fn build_colab_overview(ws: &Workspace, conn: &Connection) -> Result<ColabOv
         low_balance,
         default_gpu: ws.config.colab.default_gpu.clone(),
         last_sampled_at,
+        sessions_sampled_at,
         error,
         active_sessions,
         active_jobs,
@@ -1975,6 +2439,7 @@ pub fn build_colab_overview(ws: &Workspace, conn: &Connection) -> Result<ColabOv
         total_cu_spent_24h,
         total_cu_spent_30d,
         unmanaged_sessions_count,
+        unverified_teardown_count,
     })
 }
 
@@ -1996,11 +2461,14 @@ mod tests {
         assert!((u2.usage_rate_cu_hr - 11.20).abs() < 1e-6);
         assert_eq!(u2.active_assignments, 1);
 
-        assert!(parse_colab_usage("[colab] Warning: failed to fetch compute-unit info: token expired").is_err());
+        assert!(
+            parse_colab_usage("[colab] Warning: failed to fetch compute-unit info: token expired")
+                .is_err()
+        );
     }
 
     #[test]
-    fn test_parse_colab_sessions_empty_active_and_orphan() {
+    fn test_parse_colab_sessions_fail_closed_and_valid() {
         let empty = "[colab] No active sessions found on server.\n";
         assert!(parse_colab_sessions(empty).unwrap().is_empty());
 
@@ -2024,6 +2492,26 @@ mod tests {
 
         assert_eq!(parsed[2].name, "tj-notebook");
         assert_eq!(parsed[2].endpoint, "m-s-human77");
+
+        // Fail-closed on empty, banner/warning, malformed, or missing endpoint!
+        assert!(parse_colab_sessions("").is_err(), "blank output must fail closed");
+        assert!(parse_colab_sessions("   \n\t\n").is_err(), "whitespace must fail closed");
+        assert!(
+            parse_colab_sessions("[colab] Warning: OAuth token refresh failed").is_err(),
+            "warning banner must fail closed, never parse as empty"
+        );
+        assert!(
+            parse_colab_sessions("Traceback (most recent call last):").is_err(),
+            "traceback must fail closed"
+        );
+        assert!(
+            parse_colab_sessions("[ps-j1] ").is_err(),
+            "missing endpoint must fail closed"
+        );
+        assert!(
+            parse_colab_sessions("[ps-j1] m-s-abc | malformed-no-colon").is_err(),
+            "malformed metadata segment must fail closed"
+        );
     }
 
     #[test]
@@ -2043,7 +2531,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v16_to_v17_migration_idempotent_and_telemetry_error_fallback() {
+    fn test_v16_to_v17_migration_and_usage_only_preserves_sessions() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
@@ -2066,7 +2554,6 @@ model = "gemini-4-neon-high"
         .unwrap();
 
         let db_path = repo.join("peerswarm.state/work/peerswarm.db");
-        // Seed a legacy v16 DB without colab_* tables
         {
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -2076,7 +2563,6 @@ model = "gemini-4-neon-high"
             .unwrap();
         }
 
-        // Open twice via db::open_db to verify idempotent v16 -> v17 migration
         let conn = db::open_db(&db_path).unwrap();
         assert_eq!(db::get_meta(&conn, "version").as_deref(), Some("17"));
         drop(conn);
@@ -2084,21 +2570,136 @@ model = "gemini-4-neon-high"
         assert_eq!(db::get_meta(&conn, "version").as_deref(), Some("17"));
 
         let ws = Workspace::load_from_root(repo).unwrap();
-        // Record a good low-balance sample, then an auth-error sample
+        let sess = vec![ColabSessionInfo {
+            name: "ps-j1-run".to_string(),
+            endpoint: "m-s-ep1".to_string(),
+            hardware: "G4".to_string(),
+            shape: "STANDARD".to_string(),
+            variant: "GPU".to_string(),
+            status: None,
+            swarm_owned: true,
+            owned_job_id: Some(1),
+            config_path: None,
+        }];
         let good = ColabUsage {
             balance_cu: 210.5,
             usage_rate_cu_hr: 11.2,
             active_assignments: 1,
         };
-        record_telemetry(&conn, &now_iso(), Some(&good), &[], None).unwrap();
-        record_telemetry(&conn, &now_iso(), None, &[], Some("usage: oauth expired")).unwrap();
+        let ts_full = now_iso();
+        record_telemetry(&conn, &ts_full, Some(&good), Some(&sess), None).unwrap();
+
+        // Usage-only snapshot (sessions = None) MUST NOT wipe active_sessions!
+        let updated = ColabUsage {
+            balance_cu: 208.0,
+            usage_rate_cu_hr: 11.2,
+            active_assignments: 1,
+        };
+        record_telemetry(&conn, &now_iso(), Some(&updated), None, None).unwrap();
+        // Error snapshot also preserves last known balance AND sessions!
+        record_telemetry(&conn, &now_iso(), None, None, Some("usage: oauth expired")).unwrap();
 
         let ov = build_colab_overview(&ws, &conn).unwrap();
         assert!(ov.enabled);
-        assert_eq!(ov.balance_cu, Some(210.5));
-        assert!(ov.low_balance, "210.5 < 300.0 warn_low_balance_cu");
+        assert_eq!(ov.balance_cu, Some(208.0));
+        assert!(ov.low_balance, "208.0 < 300.0 warn_low_balance_cu");
         assert_eq!(ov.error.as_deref(), Some("usage: oauth expired"));
+        assert_eq!(ov.active_sessions.len(), 1, "usage-only telemetry must not wipe sessions");
+        assert_eq!(ov.active_sessions[0].endpoint, "m-s-ep1");
+        assert_eq!(ov.sessions_sampled_at.as_deref(), Some(ts_full.as_str()));
         assert_eq!(ov.default_gpu, "G4");
         assert_eq!(ov.max_concurrent_jobs, 2);
+    }
+
+    #[test]
+    fn test_correlate_sessions_requires_durable_endpoint_proof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"[project]
+name = "colab-proof-test"
+master = "agy"
+
+[colab]
+enabled = true
+session_prefix = "ps-j"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+"#,
+        )
+        .unwrap();
+
+        let ws = Workspace::load_from_root(repo).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at, exec_mode)
+             VALUES ('j1', 'u1.service', 'colab', 'agy', '.', '[]', 'true', 'a.log', 'a.exit', 'running', ?1, ?1, 'colab')",
+            params![now],
+        )
+        .unwrap();
+        let jid = conn.last_insert_rowid();
+        let cfg = job_colab_config_path(&ws, jid);
+        conn.execute(
+            "INSERT INTO colab_jobs (job_id, session_name, endpoint, config_path, gpu_type, high_mem, cu_cap, max_run_secs, state, created_at, teardown_verified)
+             VALUES (?1, 'ps-j1-j1', 'm-s-real-ep', ?2, 'G4', 0, 10.0, 600, 'running', ?3, 0)",
+            params![jid, cfg.display().to_string(), now],
+        )
+        .unwrap();
+
+        let mut sessions = vec![
+            // 1. Exact durable endpoint match (even shown as "?" in default colab sessions) -> PROVEN!
+            ColabSessionInfo {
+                name: "?".into(),
+                endpoint: "m-s-real-ep".into(),
+                hardware: "G4".into(),
+                shape: "STANDARD".into(),
+                variant: "GPU".into(),
+                status: None,
+                swarm_owned: false,
+                owned_job_id: None,
+                config_path: None,
+            },
+            // 2. Human session with SAME NAME as swarm job, DIFFERENT endpoint -> NOT PROVEN!
+            ColabSessionInfo {
+                name: "ps-j1-j1".into(),
+                endpoint: "m-s-human-other".into(),
+                hardware: "A100".into(),
+                shape: "HIGH_RAM".into(),
+                variant: "GPU".into(),
+                status: None,
+                swarm_owned: false,
+                owned_job_id: None,
+                config_path: None,
+            },
+            // 3. Human session matching prefix `ps-j999-mine` -> NOT PROVEN!
+            ColabSessionInfo {
+                name: "ps-j999-mine".into(),
+                endpoint: "m-s-human-prefix".into(),
+                hardware: "T4".into(),
+                shape: "STANDARD".into(),
+                variant: "GPU".into(),
+                status: None,
+                swarm_owned: false,
+                owned_job_id: None,
+                config_path: None,
+            },
+        ];
+
+        correlate_sessions(&ws, &conn, &mut sessions);
+        assert!(sessions[0].swarm_owned, "exact durable endpoint must be proven");
+        assert_eq!(sessions[0].name, "ps-j1-j1");
+        assert_eq!(sessions[0].owned_job_id, Some(jid));
+
+        assert!(!sessions[1].swarm_owned, "same name at different endpoint MUST NOT be swarm_owned");
+        assert!(sessions[1].owned_job_id.is_none());
+
+        assert!(!sessions[2].swarm_owned, "prefix-only match MUST NOT be swarm_owned");
+        assert!(sessions[2].owned_job_id.is_none());
     }
 }

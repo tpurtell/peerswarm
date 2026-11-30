@@ -268,8 +268,9 @@ fn mark_launch_failed(conn: &Connection, job_id: i64, is_remote_sup: bool) {
         "UPDATE colab_jobs
             SET state = 'failed',
                 stop_reason = COALESCE(stop_reason, 'launch_failed'),
-                ended_at = COALESCE(ended_at, ?1)
-          WHERE job_id = ?2 AND state IN ('provisioning', 'running', 'tearing_down')",
+                ended_at = COALESCE(ended_at, ?1),
+                teardown_verified = 1
+          WHERE job_id = ?2 AND state = 'provisioning' AND endpoint IS NULL",
         params![now, job_id],
     );
 }
@@ -680,32 +681,22 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             }
         }
         if let Some(ref cspec) = colab_spec {
-            let max_conc = ws.config.colab.max_concurrent_jobs.max(1) as usize;
-            let mut active_count: usize = 0;
-            {
-                let mut stmt = conn.prepare(
-                    "SELECT j.pid, j.pid_start_ticks
-                       FROM colab_jobs cj
-                       JOIN jobs j ON j.id = cj.job_id
-                      WHERE cj.state IN ('provisioning', 'running', 'tearing_down')
-                        AND j.status IN ('running', 'staging', 'dispatching')",
-                )?;
-                let rows = stmt.query_map([], |r| {
-                    Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?))
-                })?;
-                for row in rows.flatten() {
-                    let alive = match row.0 {
-                        Some(pid) if pid > 0 => is_process_alive(pid, row.1.unwrap_or(0)),
-                        _ => true,
-                    };
-                    if alive {
-                        active_count += 1;
-                    }
-                }
-            }
-            if active_count >= max_conc {
+            let max_conc = ws.config.colab.max_concurrent_jobs.max(1) as i64;
+            // Hold concurrency capacity until remote absence is POSITIVELY verified
+            // (`teardown_verified = 1`). Dead supervisors and `teardown_unverified` rows
+            // continue holding a slot until verified absent via `job stop`, `colab reap`,
+            // or the orphan watchdog!
+            let held_count: i64 = conn.query_row(
+                "SELECT COUNT(*)
+                   FROM colab_jobs
+                  WHERE teardown_verified = 0
+                     OR state IN ('provisioning', 'running', 'tearing_down', 'teardown_unverified')",
+                [],
+                |r| r.get(0),
+            )?;
+            if held_count >= max_conc {
                 bail!(
-                    "Colab concurrency cap reached ({active_count}/{max_conc} active Colab jobs); wait for a running Colab job to finish or increase [colab].max_concurrent_jobs"
+                    "Colab concurrency cap reached ({held_count}/{max_conc} active or teardown-unverified Colab jobs); wait for running jobs to finish or verify/reap unverified sessions via `peerswarm colab reap`"
                 );
             }
             let _ = cspec;
@@ -4109,6 +4100,17 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
         let job = resolve_job(conn, target)?;
         if !matches!(job.status.as_str(), "running" | "staging" | "dispatching") {
             tx.commit()?;
+            if effective_exec_mode(&job) == "colab" {
+                let verified = crate::colab::stop_and_verify_job_session(ws, conn, job.id)?;
+                if !verified {
+                    bail!(
+                        "Colab job #{} '{}' is locally ended ({}) but remote Colab teardown could NOT be verified; concurrency slot remains held until resolved via `peerswarm colab reap`",
+                        job.id,
+                        job.name,
+                        job.status
+                    );
+                }
+            }
             return Ok(job);
         }
         let now = now_iso();
@@ -4343,9 +4345,6 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
         }
         StopPlan::StopLocal { job } => {
             stop_local_supervisor_unit(&job, local_stop_deadline)?;
-            if effective_exec_mode(&job) == "colab" {
-                let _ = crate::colab::stop_and_verify_job_session(ws, conn, job.id);
-            }
             let now = now_iso();
             conn.execute(
                 "UPDATE jobs
@@ -4355,6 +4354,27 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                   WHERE id = ?2",
                 params![now, job.id],
             )?;
+            if effective_exec_mode(&job) == "colab" {
+                let verified = crate::colab::stop_and_verify_job_session(ws, conn, job.id)?;
+                if !verified {
+                    log_event(
+                        conn,
+                        "job.stop_unverified",
+                        "operator",
+                        &format!(
+                            "Stopped local supervisor for Colab job #{} '{}' ({}) but remote teardown is NOT verified",
+                            job.id, job.name, job.unit_name
+                        ),
+                        None,
+                    )?;
+                    bail!(
+                        "stopped local supervisor for Colab job #{} '{}' ({}), but remote Colab session teardown could NOT be verified absent; concurrency slot remains held until resolved via `peerswarm colab reap`",
+                        job.id,
+                        job.name,
+                        job.unit_name
+                    );
+                }
+            }
             log_event(
                 conn,
                 "job.stop",
