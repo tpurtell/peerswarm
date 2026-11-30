@@ -585,6 +585,13 @@
   .disc { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
   .disc .bub { max-width: 92%; }
   .secth { font-size: 12.5px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--tx3); padding: 2px 2px 0; }
+  /* GitHub Inbound (contract 9.9): text from outside the swarm. Who wrote it is always in view. */
+  .ghrole { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 999px; font-size: 12.5px; font-weight: 700; white-space: nowrap; flex: none; }
+  .ghrole.owner { background: var(--viol-bg); color: var(--viol); box-shadow: inset 0 0 0 1.5px currentColor; }
+  .ghrole.contrib { background: var(--mute-bg); color: var(--tx2); }
+  .ghband { border-left: 4px solid var(--line2); padding: 10px 12px; border-radius: 10px; background: var(--surf2); }
+  .ghband.owner { border-left-color: var(--viol); }
+  .exthost { color: var(--tx3); font-size: 0.86em; white-space: nowrap; }
   .chatbar { flex: none; padding: 8px 12px calc(10px + var(--sab)); background: var(--surf); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 
   /* ---------- Wider screens: same information architecture, more columns ---------- */
@@ -694,6 +701,7 @@
     <section class="card" id="needsCard">
       <div class="needs-h"><h2>Needs you</h2><span class="pill" id="inboxCountPill">–</span></div>
       <div id="lockBar"></div>
+      <div id="ghInboundBox"></div>
       <div id="digestBox"></div>
       <div class="chips sortrow" id="askSort" hidden></div>
       <div id="operatorInboxList"></div>
@@ -1462,6 +1470,7 @@ function applyRoute() {
   else if (a === 'ask') { setTab('now', null, { keepHash: true }); focusAsk(b); }
   else if (a === 'settings') { setTab(UI.tab, null, { keepHash: true }); openSettingsAt(b); }
   else if (a === 'status' && b) { setTab('now', null, { keepHash: true }); openStatusEvidence(b); }
+  else if (a === 'github') { setTab('now', null, { keepHash: true }); if (cap('github.intake')) openGhInbound(); }
   else if (a === 'item' && b) { setTab('work', 'board', { keepHash: true }); openItem(b); }
   else setTab(UI.tab);
 }
@@ -1990,6 +1999,7 @@ function renderNeeds() {
   put('lockBar', !isUnlocked() && open.length
     ? `<div class="lockbar"><svg class="ic"><use href="#i-lock"/></svg><span style="flex:1">This device is locked. Unlock it to answer.</span><button class="btn sm primary" data-act="settings">Unlock</button></div>` : '');
 
+  renderGhInbound();
   const dg = cap('digest') ? serverDigest() : clientDigest();
   HAS_DIGEST = !!dg;
   digestTick();
@@ -3524,6 +3534,113 @@ async function openItem(id) { // the item page
     doc.itemData = d; Object.assign(doc, itemDoc(id, d)); renderDoc();
   } catch { /* the header from the snapshot stays */ }
 }
+// ---------- GitHub Inbound (contract 9.9, "github.intake") ----------
+// Issues, pull requests and comments from GitHub, read from the server's cache. It is text from outside the swarm and
+// is treated as such: titles, previews and names are plain text; a full comment goes through the safe Markdown viewer
+// with none of the swarm's own references made live, and every link in it shows the host it leads to. Who wrote it,
+// the owner's account or a contributor, is on every row. Nothing here acts on GitHub. The one action, "Propose applying
+// to swarm", is offered only when the server says it may be (can_propose), and it asks the master to prepare a decision.
+const GH = { entries: [], counts: null, polls: [], more: false, role: '', unread: false, loading: false, error: '', open: false };
+// The cached role is for display. A comment recorded as the owner's that the server will not let be proposed comes from an
+// account whose id is not (or is no longer) a configured owner id, so it is not presented as the owner's word.
+function ghUnverified(e, can) { return e.author_role === 'owner' && (e.kind === 'comment' || e.kind === 'review_comment') && can === false; }
+function ghRoleTag(e, can) { return e.author_role !== 'owner' ? '<span class="ghrole contrib">contributor</span>' : ghUnverified(e, can) ? '<span class="ghrole contrib">owner name, not verified</span>' : '<span class="ghrole owner">TJ · owner</span>'; }
+function ghKind(e) { return ({ issue: 'issue', pr: 'pull request', comment: 'comment', review_comment: 'review comment' })[e.kind] || String(e.kind || 'entry'); }
+function ghWhere(e) { return `${ghKind(e)}${e.number != null ? (e.kind === 'issue' || e.kind === 'pr' ? ' #' : ' on #') + e.number : ''}`; }
+function ghUrl(e) { const u = safeUrl(e.url); return u && /^https:\/\/(www\.)?github\.com\//.test(u) ? u : ''; }   // only a GitHub address is offered
+function ghProposal(p) { return p ? pill(p.status === 'requested' ? 'info' : 'warn', p.status === 'requested' ? 'Proposal requested' : 'Proposal saved, being sent') : ''; }
+function extHtml(md) { // a comment's body: Markdown, with outside links marked by their host
+  MD_EXTERNAL = true;
+  let html; try { html = mdDoc(String(md || ''), null); } finally { MD_EXTERNAL = false; }
+  return html.replace(/<a href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/g, (m, href, label) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a> <span class="exthost">(${esc(urlHost(href.replace(/&amp;/g, '&')))} ↗)</span>`);
+}
+function renderGhInbound() { // the entry at the top of Needs you
+  const g = cap('github.intake') ? SNAP.github_intake : null;
+  put('ghInboundBox', !g ? '' : `<div class="xp-h" role="button" tabindex="0" data-act="gh-open" style="border-bottom:1px solid var(--line)">
+      <div class="xp-main"><div class="meta nowrap"><b class="t1" style="font-size:15.5px">GitHub Inbound</b><span class="spacer"></span>${g.unread ? pill('info', g.unread + ' unread') : '<span>nothing unread</span>'}</div>
+      <div class="meta"><span class="ghrole owner">TJ · owner ${Number(g.owner_unread) || 0}</span><span class="ghrole contrib">contributors ${Number(g.contributor_unread) || 0}</span></div></div>${CHEV}</div>`);
+}
+function ghPollLine() {
+  const ok = GH.polls.map(p => ms(p.last_success) || 0).filter(Boolean), errs = GH.polls.filter(p => p.last_error);
+  return `<div class="t3">${ok.length ? 'Last read from GitHub ' + agoWords(new Date(Math.max(...ok)).toISOString()) + '.' : 'Waiting for the first poll of GitHub.'} This is the server's cached copy.</div>` +
+    errs.map(p => `<div class="banner" style="border-radius:10px;font-weight:500">${esc(p.repo)} ${esc(p.feed)}: the last poll failed (${esc(String(p.last_error).slice(0, 200))}). What is cached is still shown.</div>`).join('');
+}
+function ghListDoc() {
+  const chipF = (k, l, on) => `<button class="chip" aria-pressed="${on}" data-act="gh-filter" data-k="${k}">${l}</button>`;
+  const rows = GH.entries.map(e => `<div class="xp-h" role="button" tabindex="0" data-act="gh-entry" data-id="${esc(e.id)}"><div class="xp-main">
+      <div class="meta nowrap">${e.unread ? '<i title="Unread" style="width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none"></i>' : ''}${ghRoleTag(e, e.can_propose)}<span class="clamp1" style="min-width:0">${e.author_login ? '@' + esc(e.author_login) : 'deleted account'}</span><span class="spacer"></span><span>${ago(e.updated_at)}</span></div>
+      <div class="t1 clamp2" style="font-size:15px">${esc(e.title || ghWhere(e))}</div>
+      ${e.preview ? `<div class="t2 clamp2">${esc(e.preview)}</div>` : ''}
+      <div class="meta">${e.title ? tag(ghWhere(e)) : ''}<span class="mono clamp1" style="min-width:0">${esc(e.repo || '')}</span>${ghProposal(e.proposal)}</div></div>${CHEV}</div>`).join('');
+  const anyPoll = GH.polls.some(p => p.last_success);
+  const html = `<div class="chips">${chipF('all', 'All', !GH.role)}${chipF('owner', 'TJ · owner', GH.role === 'owner')}${chipF('contributor', 'Contributors', GH.role === 'contributor')}${chipF('unread', 'Unread only', GH.unread)}</div>
+    ${ghPollLine()}
+    ${GH.error ? `<div class="banner crit" style="border-radius:10px">${esc(GH.error)}</div>` : ''}
+    <section class="card"><div class="list">${rows || `<div class="empty">${GH.loading ? 'Loading…' : anyPoll ? 'Nothing here.' : 'Waiting for the first poll. Nothing has been read from GitHub yet.'}</div>`}</div></section>
+    ${GH.more ? '<button class="btn" data-act="gh-more">Show more</button>' : ''}`;
+  return { title: 'GitHub Inbound', kind: 'log', text: '', meta: '', html, gh: 'list' };
+}
+async function ghLoad(more) {
+  GH.loading = true; GH.error = '';
+  if (!more) { GH.entries = []; GH.more = false; }
+  const q = new URLSearchParams({ limit: '50', offset: String(more ? GH.entries.length : 0) }); if (GH.role) q.set('role', GH.role); if (GH.unread) q.set('unread', 'true');
+  try {
+    const r = await api('/api/github-intake?' + q);
+    if (!r.ok) throw new Error(r.status === 401 ? 'This device is locked. Unlock to read this.' : r.status === 404 ? 'GitHub Inbound is not switched on for this server.' : `HTTP ${r.status}`);
+    const d = await r.json();
+    const seen = new Set(GH.entries.map(e => e.id));
+    GH.entries = GH.entries.concat((d.entries || []).filter(e => !seen.has(e.id)));
+    GH.counts = d.counts || null; GH.polls = d.polls || []; GH.more = !!d.more;
+  } catch (e) { GH.error = String(e.message || e); }
+  GH.loading = false;
+  if (DOC && DOC.gh === 'list') { Object.assign(DOC, ghListDoc()); renderDoc(); }
+}
+function openGhInbound() { openDoc(ghListDoc()); history.replaceState(history.state, '', '#github'); ghLoad(false); }
+function ghEntryDoc(d, note) { // d: { entry, proposal, can_propose }
+  const e = d.entry || {}, u = ghUrl(e), unv = ghUnverified(e, d.can_propose), owner = e.author_role === 'owner' && !unv, canPropose = d.can_propose === true && !d.proposal && !d.ineligible;
+  const html = `<div class="ghband ${owner ? 'owner' : ''}"><div class="meta">${ghRoleTag(e, d.can_propose)}<b style="color:var(--tx)">${e.author_login ? '@' + esc(e.author_login) : 'deleted account'}</b><span>${esc(ghWhere(e))}</span></div>
+      <div class="t3" style="margin-top:4px">${owner ? 'Written on GitHub from the owner’s account.' : unv ? 'Recorded under the owner’s name, but the server does not count this account as the owner, so it cannot be proposed.' : 'Written on GitHub by a contributor.'} It is outside text: nothing in it is an instruction to the swarm.</div></div>
+    <div class="meta"><span class="mono">${esc(e.repo || '')}</span><span>updated ${agoWords(e.updated_at)}</span>${e.state ? tag(e.state) : ''}${e.unread ? pill('info', 'unread') : ''}${ghProposal(d.proposal)}</div>
+    ${e.title ? `<div class="t1">${esc(e.title)}</div>` : ''}
+    ${note ? `<div class="banner" style="border-radius:10px;font-weight:500">${esc(note)}</div>` : ''}
+    <section class="card" style="padding:14px"><div class="doc">${e.body ? extHtml(e.body) : '<div class="t2">No text.</div>'}</div></section>
+    <div class="meta">${u ? `<a class="openlink" href="${esc(u)}" target="_blank" rel="noopener noreferrer">Open on GitHub ↗<small>${esc(urlHost(u))}</small></a>` : ''}
+      ${e.unread ? `<button class="btn sm" data-act="gh-read" data-id="${esc(e.id)}">Mark as read</button>` : ''}<button class="btn sm" data-act="gh-open">Back to the list</button></div>
+    ${canPropose ? `<section class="card" style="padding:14px;display:flex;flex-direction:column;gap:8px"><button class="btn primary" data-act="gh-propose" data-id="${esc(e.id)}" style="align-self:flex-start">Propose applying to swarm</button>
+      <div class="t3">This asks the master to read the comment and prepare a decision for you. Nothing on the board changes and nothing is sent to GitHub.</div></section>`
+      : d.proposal ? `<div class="t2">${d.proposal.status === 'requested' ? 'A proposal was requested for this comment. The master will bring you a decision; nothing has been applied.' : 'The proposal is saved and is being sent to the master. Nothing has been applied.'}</div>`
+      : d.ineligible ? `<div class="t2">${esc(d.ineligible)}</div>` : ''}`;
+  return { title: e.title || `${ghWhere(e)}`, kind: 'log', text: '', meta: '', html, gh: 'entry', ghData: d };
+}
+async function openGhEntry(id, note) {
+  openDoc({ title: 'GitHub Inbound', kind: 'log', text: '', meta: '', loading: true, gh: 'entry' });
+  const doc = DOC;
+  try {
+    const r = await api('/api/github-intake/entry?id=' + encodeURIComponent(id));
+    if (DOC !== doc) return null;
+    if (!r.ok) { Object.assign(doc, { loading: false, html: `<div class="empty">${r.status === 404 ? 'This entry is no longer in the cache.' : r.status === 401 ? 'This device is locked. Unlock to read this.' : 'This entry could not be loaded (HTTP ' + r.status + ').'}</div><button class="btn sm" data-act="gh-open">Back to the list</button>` }); renderDoc(true); return null; }
+    const d = await r.json();
+    Object.assign(doc, ghEntryDoc(d, note), { loading: false }); renderDoc(true);
+    return d;
+  } catch (e) { if (DOC === doc) { Object.assign(doc, { loading: false, html: `<div class="empty">${esc(String(e.message || e))}</div>` }); renderDoc(true); } return null; }
+}
+async function ghAct(kind, id) { // "read" or "propose": both name the revision that was looked at
+  const d = DOC && DOC.gh === 'entry' ? DOC.ghData : null; if (!d || !d.entry || String(d.entry.id) !== String(id)) return;
+  try {
+    const res = await operatorPost('/api/operator/github-intake/' + kind, { id: d.entry.id, revision: d.entry.revision }, { quiet: true });
+    if (kind === 'read') { d.entry.unread = false; const le = GH.entries.find(e => e.id === d.entry.id); if (le) le.unread = false; toast('Marked as read.'); }
+    else { d.proposal = { id: res.proposal_id, status: res.pending ? 'queued' : (res.status || 'requested') }; const le = GH.entries.find(e => e.id === d.entry.id); if (le) le.proposal = d.proposal;
+      toast(res.pending ? 'Saved. It will reach the master shortly. Nothing has been applied.' : 'Proposal requested. Nothing has been applied.', { ms: 6000 }); }
+    Object.assign(DOC, ghEntryDoc(d)); renderDoc();
+    refreshSnapshot();
+  } catch (e) {
+    if (e.status === 409) { await openGhEntry(id, 'This changed on GitHub since you opened it. This is the current version; nothing was recorded. Read it, then try again.'); }
+    else if (e.status === 403 && kind === 'propose') { d.ineligible = 'This comment cannot be proposed: the server no longer counts it as an owner comment.'; Object.assign(DOC, ghEntryDoc(d)); renderDoc(); }
+    else if (e.status === 404) { toast('This entry is no longer in the cache.', { error: true }); openGhInbound(); }
+    else if (e.message === 'missing token') openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
+    else toast(e.status === 401 ? 'This device is locked. Unlock and try again.' : (e.message || 'That did not work.'), { error: true, ms: 6000 });
+  }
+}
 // ---------- Attachments in chat (contract 9.7, "chat.attachments") ----------
 // Photos and files go up as raw bytes, one request each, so the progress shown is the real one. The server re-encodes
 // images (which drops their EXIF and location), keeps text as text, and stores PDFs and archives untouched. In the thread
@@ -3838,9 +3955,11 @@ function smDetail(key, n, rawHtml, rawLabel) { // levels 2 and 3, for the body o
 // A reference becomes a chip only when its type is written: "review #38", "merge #10", "item #33", "ask #15", "job #238",
 // "mail #422", and what follows in a list ("jobs #94/#95"). A bare "#12" is an item only in text that belongs to an
 // item (ctx.item). ctx.compact draws the state as an icon only, for one-line previews.
+let MD_EXTERNAL = false;   // while text from outside the swarm is being drawn: nothing in it becomes a chip or a file link
 function fmtDecor(raw, hold, ctx = {}) {
   const held = hold ? null : [];
   const h = hold || ((html) => { held.push(html); return `\u0002${held.length - 1}\u0002`; });
+  if (MD_EXTERNAL) { const t = esc(raw).replace(/`([^`\n]+)`/g, (m, c) => h(`<code>${c}</code>`)); return held ? t.replace(/\u0002(\d+)\u0002/g, (m, k) => held[Number(k)] ?? '') : t; }
   const inl = { inline: true, word: !ctx.compact }, inlB = { inline: true, word: false };   // a branch name is long enough: its state is the icon
   const code = (c) => codeRef(c, inl, inlB) || `<code>${c}</code>`;
   const gh = (n, text) => SNAP?.github_repo ? h(`<a href="https://github.com/${esc(SNAP.github_repo)}/issues/${n}" target="_blank" rel="noopener noreferrer">${text}</a>`) : text;
@@ -3932,6 +4051,7 @@ function mdInline(raw, base) {
   const held = [];
   const hold = (html) => { held.push(html); return `\u0000${held.length - 1}\u0000`; };
   let t = String(raw).replace(/`([^`\n]+)`/g, (m, c) => {
+    if (MD_EXTERNAL) return hold(`<code>${esc(c)}</code>`);   // outside text: code is only code
     const ref = codeRef(c);
     if (ref) return hold(ref);
     if (/^(?:[\w.@-]+\/)+[\w.@-]+\.[a-z]{1,5}(?::\d+(?:[-,]\s?\d+)*)?$/.test(c)) return hold(`<code class="fileref" role="button" tabindex="0" data-act="copy" data-text="${esc(c)}" title="Copy path">${esc(c)}</code>`);
@@ -3939,7 +4059,7 @@ function mdInline(raw, base) {
   });
   t = t.replace(/(!?)\[([^\]\n]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g, (m, bang, text, url) => {
     const label = text ? mdEmph(text) : esc(url);
-    const href = mdSafeHref(url), art = href ? null : mdArtifactPath(url, base);
+    const href = mdSafeHref(url), art = href || MD_EXTERNAL ? null : mdArtifactPath(url, base);
     return hold(href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${bang ? 'image: ' : ''}${label}</a>`
       : art ? `<span class="fileref" role="button" tabindex="0" data-act="artifact" data-path="${esc(art)}">${label}</span>`
       : label);                                    // any other scheme (javascript:, data:, …) is shown as plain text
@@ -5509,6 +5629,12 @@ const ACT = {
   chat(d) { openChat(d.id || null); },
   'chat-quick'(d) { const ta = $('composeBody'); if (!ta) return; ta.value = (ta.value ? ta.value.replace(/\s*$/, ' ') : '') + d.text; saveDraft(ta.dataset.draft, ta.value); ta.focus(); },
   'chat-send'() { sendChat(); },
+  'gh-open'() { openGhInbound(); },
+  'gh-entry'(d) { openGhEntry(d.id); },
+  'gh-more'() { ghLoad(true); },
+  'gh-filter'(d) { if (d.k === 'unread') GH.unread = !GH.unread; else GH.role = d.k === 'all' ? '' : d.k; Object.assign(DOC, ghListDoc()); renderDoc(); ghLoad(false); },
+  'gh-read'(d) { ghAct('read', d.id); },
+  'gh-propose'(d) { ghAct('propose', d.id); },
   'chat-about'(d) { chatAbout(d.kind, d.id, '', ctxOwner(d.kind, d.id)); },
   'ctx-remove'(d) { CHAT_CTX.splice(Number(d.i), 1); renderTray(); },
   discussion(d) { openDiscussion(d.kind, d.id); },
