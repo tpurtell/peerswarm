@@ -2068,6 +2068,10 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     assert_eq!(accounts::active_account_id(&conn, "claude").unwrap(), "vimoin");
     let alerts: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
     assert_eq!(alerts, 1);
+    let chat_alerts: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE kind='chat' AND to_peer='operator' AND subject='Account failover deferred; active work protected'", [], |r| r.get(0)).unwrap();
+    assert_eq!(chat_alerts, 1);
+    let duplicate_asks: i64 = conn.query_row("SELECT COUNT(*) FROM operator_asks WHERE subject='Account failover deferred; active work protected'", [], |r| r.get(0)).unwrap();
+    assert_eq!(duplicate_asks, 0);
 
     // Positive control: once the same real depletion is accompanied by a
     // complete work-free idle footer, automatic switching still works. Use

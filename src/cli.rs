@@ -501,7 +501,7 @@ pub enum MailCmd {
         body: Option<String>,
         #[arg(long)]
         body_file: Option<PathBuf>,
-        /// request|assign|status|proposal|review|decision|blocker|alert|reply
+        /// request|assign|status|proposal|review|decision|blocker|alert|reply|chat (operator status replies use chat)
         #[arg(long, default_value = "request")]
         kind: String,
         /// low|normal|high|urgent

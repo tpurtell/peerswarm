@@ -534,8 +534,8 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                     log_event(conn, "account.failover_deferred", "system", &message, None)?;
                     mail::send_mail(ws, conn, mail::SendMailInput {
                         from_peer: peer_id, to_target: "operator", subject: "Account failover deferred; active work protected",
-                        body: &message, kind: "alert", priority: "high", item_id: None,
-                        tier_hint: None, thread_id: None, artifact_path: None, allow_nudge: false,
+                        body: &message, kind: "chat", priority: "high", item_id: None,
+                        tier_hint: None, thread_id: None, artifact_path: None, allow_nudge: true,
                     })?;
                     crate::db::set_meta(conn, &deferred_key, &active.account_id)?;
                 }
