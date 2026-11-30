@@ -875,6 +875,10 @@ pub struct OcrConfig {
     /// Include OCR `--analysis` (Behavior/Impact/Maintainer report) in the saved Markdown report.
     #[serde(default)]
     pub include_analysis: bool,
+    /// On follow-on review rounds (R2+), automatically narrow OCR diffs to delta commits since the
+    /// prior completed review (or skip byte-identical files across rebases). Defaults to true.
+    #[serde(default = "default_true")]
+    pub delta_followups: bool,
     /// Optional comma-separated exclude globs passed to `ocr review --exclude`.
     #[serde(default)]
     pub exclude: Option<String>,
@@ -912,6 +916,7 @@ impl Default for OcrConfig {
             http_timeout_secs: default_ocr_http_timeout_secs(),
             max_tokens_budget: 0,
             include_analysis: false,
+            delta_followups: true,
             exclude: None,
             billing_cooldown_secs: default_ocr_billing_cooldown_secs(),
             transient_cooldown_secs: default_ocr_transient_cooldown_secs(),

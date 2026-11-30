@@ -18,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -131,9 +131,11 @@ pub struct OcrJsonWarning {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct OcrManifestFailedItem {
     #[serde(default)]
-    pub classification: String,
+    pub path: String,
     #[serde(default)]
-    pub summary: String,
+    pub classification: String,
+    #[serde(default, alias = "summary")]
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -187,6 +189,12 @@ pub struct GitReviewTarget {
     pub base_ref: Option<String>,
     pub head_ref: String,
     pub single_commit: Option<String>,
+    /// Prior completed review ID that this run is delta-narrowed against (R2+ follow-on review).
+    pub delta_from_review_id: Option<i64>,
+    /// Delta strategy applied: `"ancestor"` (`prev_sha..head_sha`) or `"rebase-exclude"` (rebased branch excluding byte-identical files).
+    pub delta_mode: Option<String>,
+    /// Additional exact relative paths excluded because they are byte-for-byte identical to the prior completed review.
+    pub extra_excludes: Vec<String>,
 }
 
 fn official_api_host(api_base: &str, allowed_hosts: &[&str]) -> bool {
@@ -578,10 +586,94 @@ pub fn evaluate_ocr_routing(
     })
 }
 
+fn contains_http_status(lower: &str, code: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = code.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = lower[start..].find(code) {
+        let abs = start + pos;
+        let end = abs + needle.len();
+        let prev_is_digit = abs > 0 && bytes[abs - 1].is_ascii_digit();
+        let next_is_digit = end < bytes.len() && bytes[end].is_ascii_digit();
+        if !prev_is_digit && !next_is_digit {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn is_echoed_json_metric_line(trimmed: &str) -> bool {
+    let t = trimmed.trim();
+    if matches!(t, "{" | "}" | "}," | "[" | "]" | "],") {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    let json_noise_prefixes = [
+        "\"cache_read_tokens\":",
+        "\"cache_write_tokens\":",
+        "\"input_tokens\":",
+        "\"output_tokens\":",
+        "\"total_tokens\":",
+        "\"elapsed\":",
+        "\"elapsed_ms\":",
+        "\"provider\":",
+        "\"model\":",
+        "\"session_id\":",
+        "\"files_reviewed\":",
+        "\"comments\":",
+        "\"status\":",
+        "\"total\":",
+        "\"failure\":",
+        "\"failure_by_tool\":",
+        "\"failure_details\":",
+        "\"by_tool\":",
+        "\"llm\":",
+        "\"summary\":",
+        "\"tool_calls\":",
+    ];
+    json_noise_prefixes.iter().any(|p| lower.starts_with(p))
+}
+
+fn strip_json_metric_lines(raw: &str) -> String {
+    raw.lines()
+        .filter(|l| !is_echoed_json_metric_line(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Classify failure output to determine whether this vendor should enter billing/rate-limit cooldown.
 pub fn classify_ocr_failure(stderr: &str, json_opt: Option<&OcrJsonOutput>) -> (OcrFailureKind, String) {
     let mut combined = String::new();
+    let mut manifest_reason: Option<String> = None;
     if let Some(j) = json_opt {
+        if let Some(m) = &j.manifest {
+            for f in &m.coverage.failed {
+                let r = f.reason.trim();
+                if !r.is_empty() && manifest_reason.is_none() {
+                    manifest_reason = Some(if f.path.trim().is_empty() {
+                        r.to_string()
+                    } else {
+                        format!("{}: {}", f.path.trim(), r)
+                    });
+                }
+                if !f.classification.trim().is_empty() {
+                    combined.push_str("classification=");
+                    combined.push_str(f.classification.trim());
+                    combined.push(' ');
+                }
+                combined.push_str(r);
+                combined.push('\n');
+            }
+            if !m.failure_class.is_empty() {
+                combined.push_str("failure_class=");
+                combined.push_str(&m.failure_class);
+                combined.push('\n');
+            }
+        }
         if !j.message.is_empty() {
             combined.push_str(&j.message);
             combined.push('\n');
@@ -592,25 +684,12 @@ pub fn classify_ocr_failure(stderr: &str, json_opt: Option<&OcrJsonOutput>) -> (
             combined.push_str(&w.message);
             combined.push('\n');
         }
-        if let Some(m) = &j.manifest {
-            if !m.failure_class.is_empty() {
-                combined.push_str("failure_class=");
-                combined.push_str(&m.failure_class);
-                combined.push('\n');
-            }
-            for f in &m.coverage.failed {
-                combined.push_str(&f.classification);
-                combined.push(' ');
-                combined.push_str(&f.summary);
-                combined.push('\n');
-            }
-        }
     }
-    combined.push_str(stderr);
+    let clean_stderr = strip_json_metric_lines(stderr);
+    combined.push_str(&clean_stderr);
     let lower = combined.to_ascii_lowercase();
 
-    let billing_markers = [
-        "402",
+    let billing_text_markers = [
         "payment required",
         "insufficient credits",
         "insufficient_quota",
@@ -620,7 +699,6 @@ pub fn classify_ocr_failure(stderr: &str, json_opt: Option<&OcrJsonOutput>) -> (
         "quota exceeded",
         "key limit exceeded",
         "spending limit",
-        "401",
         "unauthorized",
         "invalid api key",
         "invalid_api_key",
@@ -629,64 +707,79 @@ pub fn classify_ocr_failure(stderr: &str, json_opt: Option<&OcrJsonOutput>) -> (
         "no auth credentials",
         "byok",
     ];
-    if billing_markers.iter().any(|m| lower.contains(m)) {
+    let is_billing = contains_http_status(&lower, "402")
+        || contains_http_status(&lower, "401")
+        || billing_text_markers.iter().any(|m| lower.contains(m));
+    if is_billing {
         let short = extract_short_error(&combined, "API credits/auth rejected");
         return (OcrFailureKind::BillingOrAuth, short);
     }
 
-    let rate_markers = [
-        "429",
+    let rate_text_markers = [
         "too many requests",
         "rate limit",
         "rate_limit",
         "overloaded",
         "at capacity",
-        "502",
-        "503",
-        "504",
+        "high demand",
         "service unavailable",
-        "provider",
-        "upstream",
+        "provider returned error",
+        "provider error",
+        "classification=provider",
+        "failure_class=provider",
+        "upstream error",
+        "upstream timeout",
         "timeout",
         "deadline exceeded",
     ];
-    if rate_markers.iter().any(|m| lower.contains(m)) {
-        let short = extract_short_error(&combined, "provider rate-limited or unavailable");
+    let is_rate = contains_http_status(&lower, "429")
+        || contains_http_status(&lower, "502")
+        || contains_http_status(&lower, "503")
+        || contains_http_status(&lower, "504")
+        || rate_text_markers.iter().any(|m| lower.contains(m));
+    if is_rate {
+        let short = manifest_reason
+            .map(|r| truncate_line(&r, 200))
+            .unwrap_or_else(|| extract_short_error(&combined, "provider rate-limited or unavailable"));
         return (OcrFailureKind::RateLimited, short);
     }
 
-    let short = extract_short_error(&combined, "OCR execution failed");
+    let short = manifest_reason
+        .map(|r| truncate_line(&r, 200))
+        .unwrap_or_else(|| extract_short_error(&combined, "OCR execution failed"));
     (OcrFailureKind::LocalOrInput, short)
 }
 
 fn extract_short_error(raw: &str, fallback: &str) -> String {
-    let is_noisy = |lower: &str| {
-        lower.contains("analysis execution failed; see the analysis diagnostics")
+    let is_noisy = |trimmed: &str, lower: &str| {
+        is_echoed_json_metric_line(trimmed)
+            || lower.contains("analysis execution failed; see the analysis diagnostics")
     };
-    // Pass 1: prioritize concrete HTTP / provider / Error lines (skipping noisy analysis wrapper warnings)
+    // Pass 1: prioritize concrete HTTP / provider / Error lines (skipping echoed JSON metrics & wrapper warnings)
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
         let lower = t.to_ascii_lowercase();
-        if is_noisy(&lower) {
+        if is_noisy(t, &lower) {
             continue;
         }
-        if lower.contains("400")
-            || lower.contains("401")
-            || lower.contains("402")
-            || lower.contains("429")
-            || lower.contains("500")
-            || lower.contains("502")
-            || lower.contains("503")
-            || lower.contains("504")
+        if contains_http_status(&lower, "400")
+            || contains_http_status(&lower, "401")
+            || contains_http_status(&lower, "402")
+            || contains_http_status(&lower, "429")
+            || contains_http_status(&lower, "500")
+            || contains_http_status(&lower, "502")
+            || contains_http_status(&lower, "503")
+            || contains_http_status(&lower, "504")
             || lower.contains("credit")
             || lower.contains("quota")
             || lower.contains("service_tier")
             || lower.contains("unavailable")
             || lower.contains("high demand")
             || lower.contains("exceeding the hard limit")
+            || lower.contains("context compression")
             || lower.starts_with("error:")
             || lower.contains("timeout")
         {
@@ -700,7 +793,7 @@ fn extract_short_error(raw: &str, fallback: &str) -> String {
             continue;
         }
         let lower = t.to_ascii_lowercase();
-        if is_noisy(&lower) {
+        if is_noisy(t, &lower) {
             continue;
         }
         if lower.contains("error") || lower.contains("failed") {
@@ -709,7 +802,7 @@ fn extract_short_error(raw: &str, fallback: &str) -> String {
     }
     raw.lines()
         .map(str::trim)
-        .find(|l| !l.is_empty() && !is_noisy(&l.to_ascii_lowercase()))
+        .find(|l| !l.is_empty() && !is_noisy(l, &l.to_ascii_lowercase()))
         .or_else(|| raw.lines().map(str::trim).find(|l| !l.is_empty()))
         .map(|l| truncate_line(l, 200))
         .unwrap_or_else(|| fallback.to_string())
@@ -764,7 +857,7 @@ pub fn parse_and_validate_ocr_output(out: &OcrJsonOutput) -> Result<ParsedOcrVer
                 "OCR incomplete coverage: {} item(s) failed (first: {} - {})",
                 non_budget_failures.len(),
                 first.classification,
-                first.summary
+                first.reason
             );
         }
         if ts == "partial" && !m.coverage.failed.is_empty() {
@@ -824,11 +917,16 @@ fn short_model_label(model: &str) -> &str {
     model.rsplit('/').next().unwrap_or(model)
 }
 
+fn short_sha(sha: &str) -> &str {
+    if sha.len() > 10 { &sha[..10] } else { sha }
+}
+
 pub fn format_ocr_markdown_report(
     rv: &ReviewRecord,
     model: &str,
     reasoning_effort: Option<&str>,
     ocr_effort: &str,
+    target: Option<&GitReviewTarget>,
     parsed: &ParsedOcrVerdict,
 ) -> String {
     let mut md = String::new();
@@ -850,6 +948,33 @@ pub fn format_ocr_markdown_report(
                 .map(|s| format!(" (`{s}`)"))
                 .unwrap_or_default()
         ));
+    }
+    if let Some(t) = target {
+        let range_desc = match (t.delta_mode.as_deref(), t.delta_from_review_id) {
+            (Some("ancestor"), Some(prev_id)) => format!(
+                "delta `{}..{}` (commits since Review #{prev_id})",
+                short_sha(t.base_ref.as_deref().unwrap_or("?")),
+                short_sha(&t.head_ref)
+            ),
+            (Some("rebase-exclude"), Some(prev_id)) => format!(
+                "rebase-delta `{}..{}` (skipped {} byte-identical file(s) from Review #{prev_id})",
+                short_sha(t.base_ref.as_deref().unwrap_or("?")),
+                short_sha(&t.head_ref),
+                t.extra_excludes.len()
+            ),
+            _ => {
+                if let Some(c) = &t.single_commit {
+                    format!("commit `{}`", short_sha(c))
+                } else {
+                    format!(
+                        "full `{}..{}`",
+                        short_sha(t.base_ref.as_deref().unwrap_or("?")),
+                        short_sha(&t.head_ref)
+                    )
+                }
+            }
+        };
+        md.push_str(&format!("- **Diff Scope:** {range_desc}\n"));
     }
     md.push_str(&format!(
         "- **Engine:** Alibaba OpenCodeReview (`{}` · reasoning=`{}` · ocr_effort=`{}`)\n",
@@ -1079,9 +1204,314 @@ fn git_try_fetch_branch(repo: &Path, branch: &str) {
         .output();
 }
 
+fn git_is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "merge-base",
+            "--is-ancestor",
+            ancestor,
+            descendant,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn git_merge_base(repo: &Path, a: &str, b: &str) -> Option<String> {
+    let out = Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "merge-base", a, b])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mb = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!mb.is_empty()).then_some(mb)
+}
+
+fn git_diff_files(repo: &Path, from: &str, to: &str) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .args([
+            "-C",
+            &repo.to_string_lossy(),
+            "diff",
+            "--name-only",
+            "-z",
+            &format!("{from}..{to}"),
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    out.stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).to_string())
+        .collect()
+}
+
+/// Read blob object IDs for a bounded list of paths at `rev` using a single `git ls-tree -r -z` call.
+fn git_ls_tree_blobs(repo: &Path, rev: &str, paths: &[String]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if paths.is_empty() {
+        return map;
+    }
+    let mut cmd = Command::new("git");
+    cmd.args(["-C", &repo.to_string_lossy(), "ls-tree", "-r", "-z", rev, "--"]);
+    for p in paths {
+        cmd.arg(p);
+    }
+    let Ok(out) = cmd.output() else {
+        return map;
+    };
+    if !out.status.success() {
+        return map;
+    }
+    // Each entry: "<mode> <type> <sha>\t<path>\0"
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(entry);
+        let Some((meta, path)) = s.split_once('\t') else {
+            continue;
+        };
+        let mut parts = meta.split_whitespace();
+        let _mode = parts.next();
+        let _kind = parts.next();
+        if let Some(sha) = parts.next() {
+            map.insert(path.to_string(), sha.to_string());
+        }
+    }
+    map
+}
+
+fn is_safe_ocr_exclude_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains(',')
+        && !path.contains('*')
+        && !path.contains('?')
+        && !path.contains('[')
+        && !path.contains(']')
+        && !path.contains('\n')
+        && !path.contains('\r')
+}
+
+/// Find recent completed code reviews that precede `rv` on the same merge, branch, or item.
+/// Returns `(prior_review, same_merge_or_branch)` ordered most-recent first (merge/branch matches first).
+fn find_prior_completed_code_reviews(
+    conn: &Connection,
+    rv: &ReviewRecord,
+) -> Vec<(ReviewRecord, bool)> {
+    let Ok(all) = review::list_reviews(
+        conn,
+        &review::ReviewFilter {
+            kind: Some("code"),
+            include_closed: true,
+            limit: 80,
+            ..Default::default()
+        },
+    ) else {
+        return Vec::new();
+    };
+    let mut exact_matches = Vec::new();
+    let mut item_matches = Vec::new();
+    for r in all {
+        if r.id >= rv.id {
+            continue;
+        }
+        if !matches!(
+            r.status.as_str(),
+            "approved" | "changes_requested" | "commented"
+        ) {
+            continue;
+        }
+        if r.head_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            continue;
+        }
+        let same_merge = rv.merge_id.is_some() && r.merge_id == rv.merge_id;
+        let same_branch = rv.branch.is_some() && r.branch == rv.branch;
+        if same_merge || same_branch {
+            exact_matches.push((r, true));
+        } else if rv.item_id.is_some() && r.item_id == rv.item_id {
+            item_matches.push((r, false));
+        }
+    }
+    exact_matches.extend(item_matches);
+    exact_matches.truncate(12);
+    exact_matches
+}
+
+fn collect_flagged_text_for_prior(ws: &Workspace, prev: &ReviewRecord) -> String {
+    if prev.status != "changes_requested" {
+        return String::new();
+    }
+    let mut hay = prev.summary.clone();
+    if let Some(rel) = prev.report_path.as_deref() {
+        let full = ws.work_dir.join(rel);
+        if let Ok(raw) = fs::read_to_string(&full) {
+            hay.push('\n');
+            hay.push_str(&raw);
+        }
+    }
+    hay
+}
+
+/// Narrow a resolved R2+ `GitReviewTarget` to delta commits when a prior completed code review exists:
+/// 1. Direct ancestor (`base_mb <= prev_sha < head_sha`): narrow `--from` to `prev_sha` (`delta_mode = "ancestor"`).
+/// 2. Rebased branch (`prev_sha` not ancestor of `head_sha`): keep `--from base_mb --to head_sha` and exclude
+///    files whose `(base_blob, head_blob)` pair is byte-for-byte identical to the prior completed review
+///    (never excluding files flagged in a prior `changes_requested` report, and never excluding all files).
+fn apply_delta_followup(
+    ws: &Workspace,
+    conn: &Connection,
+    rv: &ReviewRecord,
+    base_branch_ref: &str,
+    target: &mut GitReviewTarget,
+) {
+    if !ws.config.ocr.delta_followups || rv.kind != "code" || target.single_commit.is_some() {
+        return;
+    }
+    let Some(curr_mb) = target.base_ref.clone() else {
+        return;
+    };
+    let head_sha = target.head_ref.clone();
+    let candidates = find_prior_completed_code_reviews(conn, rv);
+    if candidates.is_empty() {
+        return;
+    }
+
+    // Pass 1: clean linear ancestor delta (`curr_mb <= prev_sha < head_sha`)
+    for (prev, _exact) in &candidates {
+        let Some(prev_hint) = prev.head_sha.as_deref() else {
+            continue;
+        };
+        let Some(prev_sha) = git_rev_parse_commit(&target.repo_dir, prev_hint) else {
+            continue;
+        };
+        if prev_sha == head_sha {
+            continue;
+        }
+        if git_is_ancestor(&target.repo_dir, &prev_sha, &head_sha)
+            && git_is_ancestor(&target.repo_dir, &curr_mb, &prev_sha)
+        {
+            let delta_files = git_diff_files(&target.repo_dir, &prev_sha, &head_sha);
+            if !delta_files.is_empty() {
+                target.base_ref = Some(prev_sha);
+                target.delta_from_review_id = Some(prev.id);
+                target.delta_mode = Some("ancestor".to_string());
+                return;
+            }
+        }
+    }
+
+    // Pass 2: rebased branch — exclude files whose (base_blob, head_blob) is byte-for-byte identical
+    let curr_files = git_diff_files(&target.repo_dir, &curr_mb, &head_sha);
+    if curr_files.len() <= 1 || curr_files.len() > 400 {
+        return;
+    }
+    let curr_set: HashSet<&str> = curr_files.iter().map(String::as_str).collect();
+
+    for (prev, same_merge_or_branch) in &candidates {
+        let Some(prev_hint) = prev.head_sha.as_deref() else {
+            continue;
+        };
+        let Some(prev_sha) = git_rev_parse_commit(&target.repo_dir, prev_hint) else {
+            continue;
+        };
+        if prev_sha == head_sha {
+            continue;
+        }
+        let Some(prev_mb) = git_merge_base(&target.repo_dir, base_branch_ref, &prev_sha) else {
+            continue;
+        };
+        if prev_mb == prev_sha {
+            continue;
+        }
+        let prev_files = git_diff_files(&target.repo_dir, &prev_mb, &prev_sha);
+        if prev_files.is_empty() || prev_files.len() > 400 {
+            continue;
+        }
+        let shared: Vec<String> = prev_files
+            .iter()
+            .filter(|f| curr_set.contains(f.as_str()))
+            .cloned()
+            .collect();
+        // Guard against unrelated PRs under the same umbrella item
+        let min_len = curr_files.len().min(prev_files.len()).max(1);
+        if !same_merge_or_branch && shared.len() * 2 < min_len {
+            continue;
+        }
+        if shared.is_empty() {
+            continue;
+        }
+
+        let prev_mb_blobs = git_ls_tree_blobs(&target.repo_dir, &prev_mb, &shared);
+        let curr_mb_blobs = git_ls_tree_blobs(&target.repo_dir, &curr_mb, &shared);
+        let prev_head_blobs = git_ls_tree_blobs(&target.repo_dir, &prev_sha, &shared);
+        let curr_head_blobs = git_ls_tree_blobs(&target.repo_dir, &head_sha, &shared);
+        let flagged_text = collect_flagged_text_for_prior(ws, prev);
+
+        let mut unchanged: Vec<String> = Vec::new();
+        for f in &shared {
+            if !is_safe_ocr_exclude_path(f) {
+                continue;
+            }
+            if !flagged_text.is_empty() && flagged_text.contains(f.as_str()) {
+                // Never skip a file that the prior round flagged for changes
+                continue;
+            }
+            if prev_mb_blobs.get(f) == curr_mb_blobs.get(f)
+                && prev_head_blobs.get(f) == curr_head_blobs.get(f)
+            {
+                unchanged.push(f.clone());
+            }
+        }
+        unchanged.sort();
+        // Keep at least 1 changed/flagged file to review, and bound CLI argv length.
+        // Always stop after inspecting the most recent matching prior review so an older
+        // round can never bypass findings flagged by a newer round.
+        if !unchanged.is_empty() && unchanged.len() < curr_files.len() && unchanged.len() <= 200 {
+            target.delta_from_review_id = Some(prev.id);
+            target.delta_mode = Some("rebase-exclude".to_string());
+            target.extra_excludes = unchanged;
+        }
+        return;
+    }
+}
+
 /// Resolve which local git repository (main repo or submodule) contains the review's branch/SHA
 /// and determine the exact merge-base diff range for `ocr review`.
 pub fn resolve_git_review_target(ws: &Workspace, rv: &ReviewRecord) -> Result<GitReviewTarget> {
+    resolve_git_review_target_impl(ws, None, rv)
+}
+
+pub fn resolve_git_review_target_with_conn(
+    ws: &Workspace,
+    conn: &Connection,
+    rv: &ReviewRecord,
+) -> Result<GitReviewTarget> {
+    resolve_git_review_target_impl(ws, Some(conn), rv)
+}
+
+fn resolve_git_review_target_impl(
+    ws: &Workspace,
+    conn_opt: Option<&Connection>,
+    rv: &ReviewRecord,
+) -> Result<GitReviewTarget> {
     let repos = discover_candidate_repos(ws);
     let branch = rv.branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let sha_hint = rv.head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -1109,19 +1539,21 @@ pub fn resolve_git_review_target(ws: &Workspace, rv: &ReviewRecord) -> Result<Gi
             };
 
             if let Some(base_ref) = git_default_base_ref(repo_dir, base_hint.as_deref()) {
-                let mb_out = Command::new("git")
-                    .args(["-C", &repo_dir.to_string_lossy(), "merge-base", &base_ref, &head_sha])
-                    .output()
-                    .ok();
-                if let Some(out) = mb_out.filter(|o| o.status.success()) {
-                    let mb = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !mb.is_empty() && mb != head_sha {
-                        return Ok(GitReviewTarget {
+                if let Some(mb) = git_merge_base(repo_dir, &base_ref, &head_sha) {
+                    if mb != head_sha {
+                        let mut target = GitReviewTarget {
                             repo_dir: repo_dir.clone(),
                             base_ref: Some(mb),
                             head_ref: head_sha,
                             single_commit: None,
-                        });
+                            delta_from_review_id: None,
+                            delta_mode: None,
+                            extra_excludes: Vec::new(),
+                        };
+                        if let Some(conn) = conn_opt {
+                            apply_delta_followup(ws, conn, rv, &base_ref, &mut target);
+                        }
+                        return Ok(target);
                     }
                 }
             }
@@ -1133,6 +1565,9 @@ pub fn resolve_git_review_target(ws: &Workspace, rv: &ReviewRecord) -> Result<Gi
                     base_ref: None,
                     head_ref: head_sha.clone(),
                     single_commit: Some(head_sha),
+                    delta_from_review_id: None,
+                    delta_mode: None,
+                    extra_excludes: Vec::new(),
                 });
             }
         }
@@ -1147,7 +1582,12 @@ pub fn resolve_git_review_target(ws: &Workspace, rv: &ReviewRecord) -> Result<Gi
 
 const MAX_OCR_BACKGROUND_CHARS: usize = 7_500; // Alibaba ocr enforces a hard 8,000-char limit
 
-fn build_background_context(ws: &Workspace, conn: &Connection, rv: &ReviewRecord) -> String {
+fn build_background_context(
+    ws: &Workspace,
+    conn: &Connection,
+    rv: &ReviewRecord,
+    target: &GitReviewTarget,
+) -> String {
     let mut bg = String::new();
     bg.push_str(&format!(
         "# PeerSwarm Code Review Context (Review #{} R{})\n\n",
@@ -1162,6 +1602,23 @@ fn build_background_context(ws: &Workspace, conn: &Connection, rv: &ReviewRecord
     }
     if let Some(s) = &rv.head_sha {
         bg.push_str(&format!("- Head SHA: `{s}`\n"));
+    }
+    match (target.delta_mode.as_deref(), target.delta_from_review_id) {
+        (Some("ancestor"), Some(prev_id)) => {
+            bg.push_str(&format!(
+                "- **Delta Review:** Prior Review #{prev_id} already audited through `{}`. This diff covers ONLY the new delta commits `{}..{}`. Focus on verifying prior findings were properly fixed and catching regressions introduced by these delta commits.\n",
+                short_sha(target.base_ref.as_deref().unwrap_or("?")),
+                short_sha(target.base_ref.as_deref().unwrap_or("?")),
+                short_sha(&target.head_ref),
+            ));
+        }
+        (Some("rebase-exclude"), Some(prev_id)) => {
+            bg.push_str(&format!(
+                "- **Rebased Delta Review:** Prior Review #{prev_id} already audited this branch; {} byte-for-byte unchanged file(s) were skipped. Focus on the changed/flagged files and verify prior findings and rebase interactions.\n",
+                target.extra_excludes.len(),
+            ));
+        }
+        _ => {}
     }
     if !rv.summary.trim().is_empty() {
         bg.push_str(&format!(
@@ -1402,7 +1859,7 @@ pub fn execute_ocr_review(
         }
     };
 
-    let git_target = match resolve_git_review_target(ws, &rv) {
+    let git_target = match resolve_git_review_target_with_conn(ws, &conn, &rv) {
         Ok(t) => t,
         Err(e) => {
             return fallback_review_to_peer(
@@ -1448,13 +1905,25 @@ pub fn execute_ocr_review(
             review_id
         ],
     )?;
+    let delta_tag = match (git_target.delta_mode.as_deref(), git_target.delta_from_review_id) {
+        (Some("ancestor"), Some(pid)) => format!(
+            ", delta=ancestor(#{pid} {}..{})",
+            short_sha(git_target.base_ref.as_deref().unwrap_or("?")),
+            short_sha(&git_target.head_ref)
+        ),
+        (Some("rebase-exclude"), Some(pid)) => format!(
+            ", delta=rebase(#{pid} skipped={})",
+            git_target.extra_excludes.len()
+        ),
+        _ => String::new(),
+    };
     let _ = log_event(
         &conn,
         "review.ocr_start",
         &rv.reviewer_peer,
         &format!(
-            "Started OpenCodeReview for review #{} (R{}, model={}, effort={})",
-            rv.id, rv.round, route.model, ocr_effort
+            "Started OpenCodeReview for review #{} (R{}, model={}, effort={}{})",
+            rv.id, rv.round, route.model, ocr_effort, delta_tag
         ),
         Some(&serde_json::json!({
             "review_id": rv.id,
@@ -1462,6 +1931,9 @@ pub fn execute_ocr_review(
             "vendor": vendor,
             "ocr_effort": ocr_effort,
             "reasoning_effort": route.reasoning_effort,
+            "delta_mode": git_target.delta_mode,
+            "delta_from_review_id": git_target.delta_from_review_id,
+            "delta_skipped_files": git_target.extra_excludes.len(),
         })),
     );
     append_swarm_log(
@@ -1469,15 +1941,15 @@ pub fn execute_ocr_review(
         "INFO",
         "ocr",
         &format!(
-            "Started OCR review #{} (R{}, {} -> {}, model={})",
-            rv.id, rv.round, rv.author_peer, rv.reviewer_peer, route.model
+            "Started OCR review #{} (R{}, {} -> {}, model={}{})",
+            rv.id, rv.round, rv.author_peer, rv.reviewer_peer, route.model, delta_tag
         ),
     );
     if let Some(v) = version {
         v.fetch_add(1, Ordering::Relaxed);
     }
 
-    let bg_text = build_background_context(ws, &conn, &rv);
+    let bg_text = build_background_context(ws, &conn, &rv, &git_target);
     drop(conn); // Release DB connection before long-running subprocess
 
     // Private 0700 per-run scratch directory under state_dir/caches/ocr-runs/
@@ -1543,6 +2015,7 @@ pub fn execute_ocr_review(
     if ws.config.ocr.include_analysis {
         cmd.arg("--analysis");
     }
+    let mut exclude_parts: Vec<String> = Vec::new();
     if let Some(excl) = ws
         .config
         .ocr
@@ -1551,7 +2024,13 @@ pub fn execute_ocr_review(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        cmd.arg("--exclude").arg(excl);
+        exclude_parts.push(excl.to_string());
+    }
+    for p in &git_target.extra_excludes {
+        exclude_parts.push(p.clone());
+    }
+    if !exclude_parts.is_empty() {
+        cmd.arg("--exclude").arg(exclude_parts.join(","));
     }
 
     // Isolate OCR credentials strictly via env vars (never written to disk, never inherited from unrelated providers)
@@ -1749,6 +2228,7 @@ pub fn execute_ocr_review(
         &route.model,
         route.reasoning_effort.as_deref(),
         &ocr_effort,
+        Some(&git_target),
         &validated,
     );
     let art_name = format!("ocr-review-{}-r{}.md", current.id, current.round);
@@ -2120,6 +2600,46 @@ mod tests {
         );
         assert_eq!(k5, OcrFailureKind::RateLimited);
         assert!(msg5.contains("503"), "expected 503 error, got: {msg5}");
+
+        // Echoed JSON metrics ("cache_read_tokens": 340150, "provider": "openrouter") must NEVER
+        // false-match 401 or provider rate limits, and manifest.coverage.failed[].reason must win.
+        let echoed_stderr = r#"{
+  "llm": {
+    "provider": "openrouter",
+    "model": "anthropic/claude-opus-5.5"
+  },
+  "summary": {
+    "cache_read_tokens": 340150,
+    "input_tokens": 502429
+  }
+}
+Error: review failed: all 1 file review(s) failed — check your LLM configuration and API key"#;
+        let json_out = OcrJsonOutput {
+            status: "failed".into(),
+            message: "Review failed: 0 finding(s); 1 of 1 selected item(s) failed.".into(),
+            manifest: Some(OcrManifest {
+                terminal_state: "failed".into(),
+                coverage: OcrManifestCoverage {
+                    failed: vec![OcrManifestFailedItem {
+                        path: "rust/crates/cuteafd-daemon/src/families/step5/golden.rs".into(),
+                        classification: "unknown".into(),
+                        reason: "stopped because context compression exceeded its threshold".into(),
+                    }],
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (k6, msg6) = classify_ocr_failure(echoed_stderr, Some(&json_out));
+        assert_eq!(
+            k6,
+            OcrFailureKind::LocalOrInput,
+            "echoed JSON metrics must not trip vendor cooldown"
+        );
+        assert!(
+            msg6.contains("context compression exceeded its threshold"),
+            "expected real manifest failure reason, got: {msg6}"
+        );
     }
 
     #[test]
@@ -2200,8 +2720,9 @@ mod tests {
                 terminal_state: "partial".into(),
                 coverage: OcrManifestCoverage {
                     failed: vec![OcrManifestFailedItem {
+                        path: String::new(),
                         classification: "provider".into(),
-                        summary: "HTTP 402".into(),
+                        reason: "HTTP 402".into(),
                     }],
                 },
                 ..Default::default()
@@ -2236,5 +2757,175 @@ mod tests {
 
         clear_vendor_cooldown(&conn, "google");
         assert!(vendor_cooldown_remaining(&conn, "google").is_none());
+    }
+
+    #[test]
+    fn test_delta_followup_ancestor_and_rebase_exclude_and_flagged_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@local")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@local")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "dev"]);
+        fs::write(
+            root.join("peerswarm.toml"),
+            r#"
+[project]
+name = "delta-test"
+integration_branch = "dev"
+master = "agy"
+
+[ocr]
+enabled = true
+delta_followups = true
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+
+        // Feature branch R1 touches BOTH src/a.rs and src/b.rs
+        git(&["checkout", "-b", "work/agy/delta-feat"]);
+        fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n").unwrap();
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 20 }\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "r1 changes"]);
+        let sha_r1 = git(&["rev-parse", "HEAD"]);
+
+        // R2 adds a follow-on fix touching ONLY src/b.rs (linear ancestor!)
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 21 }\n").unwrap();
+        git(&["add", "src/b.rs"]);
+        git(&["commit", "-m", "r2 fix b"]);
+        let sha_r2 = git(&["rev-parse", "HEAD"]);
+
+        let ws = Workspace::load_from_root(root.clone()).unwrap();
+        let conn = db::open_workspace_db(&ws).unwrap();
+
+        // Insert completed R1 review
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/delta-feat', ?1, 1, 'changes_requested', 'Fix src/b.rs logic', '2026-12-01T00:00:00Z', '2026-12-01T00:01:00Z')",
+            params![sha_r1],
+        )
+        .unwrap();
+        let r1_id = conn.last_insert_rowid();
+
+        // Insert pending R2 review -> MUST resolve as ancestor delta sha_r1..sha_r2!
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/delta-feat', ?1, 2, 'pending', 'Fixed b.rs', '2026-12-01T00:02:00Z', '2026-12-01T00:02:00Z')",
+            params![sha_r2],
+        )
+        .unwrap();
+        let r2_id = conn.last_insert_rowid();
+        let r2 = review::get_review(&conn, r2_id).unwrap();
+        let t2 = resolve_git_review_target_with_conn(&ws, &conn, &r2).unwrap();
+        assert_eq!(t2.delta_mode.as_deref(), Some("ancestor"));
+        assert_eq!(t2.delta_from_review_id, Some(r1_id));
+        assert_eq!(t2.base_ref.as_deref(), Some(sha_r1.as_str()));
+        assert_eq!(t2.head_ref, sha_r2);
+        assert!(t2.extra_excludes.is_empty());
+
+        // Mark R2 completed (only mentioning src/b.rs)
+        conn.execute(
+            "UPDATE reviews SET status = 'changes_requested', summary = 'One more tweak in src/b.rs' WHERE id = ?1",
+            params![r2_id],
+        )
+        .unwrap();
+
+        // Advance dev with an unrelated file src/c.rs, then create a rebased R3 branch editing ONLY src/b.rs
+        git(&["checkout", "dev"]);
+        fs::write(root.join("src/c.rs"), "pub fn c() -> i32 { 3 }\n").unwrap();
+        git(&["add", "src/c.rs"]);
+        git(&["commit", "-m", "unrelated dev commit"]);
+        let dev_new = git(&["rev-parse", "HEAD"]);
+
+        git(&["checkout", "-b", "work/agy/delta-feat-rebased"]);
+        fs::write(root.join("src/a.rs"), "pub fn a() -> i32 { 10 }\n").unwrap(); // byte-identical to R2!
+        fs::write(root.join("src/b.rs"), "pub fn b() -> i32 { 22 }\n").unwrap(); // changed!
+        git(&["add", "src/a.rs", "src/b.rs"]);
+        git(&["commit", "-m", "rebased r3 touching b only"]);
+        let sha_r3 = git(&["rev-parse", "HEAD"]);
+
+        // Insert R3 on same item_id (even with renamed branch!) -> MUST use rebase-exclude skipping src/a.rs!
+        let item = pm::create_item(
+            &conn,
+            pm::CreateItemInput {
+                title: "Delta test item",
+                body: "",
+                kind: "feature",
+                priority: "p1",
+                tier: "standard",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("agy"),
+                created_by: "agy",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE reviews SET item_id = ?1 WHERE id IN (?2, ?3)",
+            params![item.id, r1_id, r2_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, item_id, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES ('code', ?1, 'agy', 'claude', 'standard', 'work/agy/delta-feat-rebased', ?2, 3, 'pending', 'Rebased + fixed b.rs', '2026-12-01T00:05:00Z', '2026-12-01T00:05:00Z')",
+            params![item.id, sha_r3],
+        )
+        .unwrap();
+        let r3_id = conn.last_insert_rowid();
+        let r3 = review::get_review(&conn, r3_id).unwrap();
+        let t3 = resolve_git_review_target_with_conn(&ws, &conn, &r3).unwrap();
+        assert_eq!(t3.delta_mode.as_deref(), Some("rebase-exclude"));
+        assert_eq!(t3.delta_from_review_id, Some(r2_id));
+        assert_eq!(t3.base_ref.as_deref(), Some(dev_new.as_str()));
+        assert_eq!(t3.extra_excludes, vec!["src/a.rs".to_string()]);
+
+        // Safety guard: if R2 flagged src/a.rs for changes, src/a.rs MUST NOT be excluded!
+        conn.execute(
+            "UPDATE reviews SET summary = 'Please also fix src/a.rs overflow' WHERE id = ?1",
+            params![r2_id],
+        )
+        .unwrap();
+        let t3_flagged = resolve_git_review_target_with_conn(&ws, &conn, &r3).unwrap();
+        assert!(
+            t3_flagged.extra_excludes.is_empty(),
+            "flagged src/a.rs must not be excluded on rebase: {:?}",
+            t3_flagged.extra_excludes
+        );
     }
 }
