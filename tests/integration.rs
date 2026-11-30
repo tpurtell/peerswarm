@@ -22869,3 +22869,593 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
 
     stop.store(true, Ordering::Relaxed);
 }
+
+#[test]
+fn test_item103_ocr_diagnostics_warning_handling_background_cap_and_secret_scrubbing() {
+    use peerswarm::{artifact, ocr, review};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+
+    // Create a feature branch with 1 changed file so git diff_file_count == 1!
+    assert!(Command::new("git")
+        .args(["checkout", "-b", "work/codex/item103-ocr-test"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(root.join("feature.rs"), "pub fn item103_demo() -> u32 { 7 }\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "feature.rs"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-m", "feat: item103 ocr fixture"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    let head_sha = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&root)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let fake_dir = tempfile::tempdir().unwrap();
+    let mode_file = fake_dir.path().join("mode");
+    let pid_file = fake_dir.path().join("bg_child.pid");
+    let bg_len_file = fake_dir.path().join("bg_chars.txt");
+    let fake_key_file = fake_dir.path().join("ocr.key");
+    let custom_secret_key = "ps_item103_literal_secret_key_9876543210";
+    std::fs::write(&fake_key_file, format!("{custom_secret_key}\n")).unwrap();
+    std::fs::set_permissions(&fake_key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let fake_ocr = fake_dir.path().join("fake-ocr");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+MODE="$(cat {mode_file})"
+OUT=""
+BG=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output|-o) OUT="$2"; shift 2 ;;
+    --background-file|-B) BG="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+# Enforce real OCR's 8,000-Unicode-character hard limit on --background-file!
+if [ -n "$BG" ] && [ -f "$BG" ]; then
+  BG_CHARS="$(python3 -c 'import sys; print(len(open(sys.argv[1], encoding="utf-8").read()))' "$BG")"
+  printf '%s' "$BG_CHARS" > {bg_len_file}
+  if [ "$BG_CHARS" -gt 8000 ]; then
+    echo "Error: background content is $BG_CHARS characters, exceeding the hard limit of 8000 (aborting)" >&2
+    exit 1
+  fi
+fi
+
+case "$MODE" in
+  normal_pass)
+    cat > "$OUT" <<'JSON'
+{{
+  "status": "complete",
+  "message": "Clean review.",
+  "summary": {{ "files_reviewed": 1, "comments": 0, "total_tokens": 1200, "elapsed": "1s" }},
+  "comments": [],
+  "manifest": {{ "terminal_state": "complete", "coverage": {{ "selected": [{{"path": "feature.rs"}}], "completed": [{{"path": "feature.rs"}}], "failed": [], "excluded": [] }} }}
+}}
+JSON
+    exit 0
+    ;;
+
+  analysis_warn_good_review)
+    echo "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result" >&2
+    cat > "$OUT" <<'JSON'
+{{
+  "schema_version": "ocr.review-with-analysis/v2",
+  "review_status": "complete",
+  "status": "complete",
+  "analysis": "",
+  "analysis_meta": {{
+    "execution_status": "failed",
+    "submission_status": "not_submitted",
+    "errors": ["analysis failed; inspect the local session for diagnostics"]
+  }},
+  "summary": {{ "files_reviewed": 1, "comments": 1, "total_tokens": 3400, "elapsed": "3s" }},
+  "comments": [{{
+    "path": "feature.rs",
+    "content": "Return value should be checked against overflow.",
+    "start_line": 1,
+    "end_line": 1,
+    "category": "bug",
+    "severity": "high"
+  }}],
+  "manifest": {{ "terminal_state": "complete", "coverage": {{ "selected": [{{"path": "feature.rs"}}], "completed": [{{"path": "feature.rs"}}], "failed": [], "excluded": [] }} }}
+}}
+JSON
+    exit 0
+    ;;
+
+  exit1_warn_plus_null_comments_json)
+    echo "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result" >&2
+    echo "[ocr] Results written to $OUT" >&2
+    printf '{{\n  "status": "failed",\n  "comments": null\n}}\n' >&2
+    echo "[ocr] Review session: deadbeef (--analysis requires a fresh run)" >&2
+    cat > "$OUT" <<'JSON'
+{{
+  "schema_version": "ocr.review-with-analysis/v2",
+  "review_status": "failed",
+  "status": "failed",
+  "message": "Review failed: 0 finding(s); 1 of 1 selected item(s) failed.",
+  "analysis": "",
+  "analysis_meta": {{
+    "execution_status": "failed",
+    "errors": ["analysis failed; inspect the local session for diagnostics"]
+  }},
+  "summary": {{ "files_reviewed": 1, "comments": 0, "total_tokens": 0, "elapsed": "304s" }},
+  "comments": null,
+  "warnings": null,
+  "manifest": {{
+    "terminal_state": "failed",
+    "coverage": {{
+      "selected": [{{"path": "feature.rs"}}],
+      "completed": [],
+      "failed": [{{
+        "path": "feature.rs",
+        "classification": "provider",
+        "reason": "upstream provider timeout after 300s"
+      }}],
+      "excluded": []
+    }}
+  }},
+  "retry_report": {{
+    "total_requests": 1,
+    "failed_requests": 1,
+    "total_retries": 2,
+    "requests": [{{
+      "model": "google/gemini-4-neon",
+      "file_path": "feature.rs",
+      "task_type": "main_task",
+      "outcome": "failed",
+      "attempts": [{{ "attempt": 1, "outcome": "error", "error_class": "timeout", "failure_phase": "transport", "status_code": 504 }}]
+    }}]
+  }}
+}}
+JSON
+    exit 1
+    ;;
+
+  exit1_warning_only)
+    echo "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result" >&2
+    exit 1
+    ;;
+
+  zero_files_skipped)
+    echo "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result" >&2
+    cat > "$OUT" <<'JSON'
+{{
+  "schema_version": "ocr.review-with-analysis/v2",
+  "review_status": "skipped",
+  "status": "skipped",
+  "message": "Review skipped: no items were selected.",
+  "analysis": "",
+  "analysis_meta": {{
+    "execution_status": "failed",
+    "errors": ["analysis failed"]
+  }},
+  "summary": {{ "files_reviewed": 0, "comments": 0, "total_tokens": 0, "elapsed": "0s" }},
+  "comments": [],
+  "manifest": {{
+    "terminal_state": "skipped",
+    "coverage": {{
+      "selected": [],
+      "completed": [],
+      "failed": [],
+      "excluded": [{{ "path": "scripts/tests/test_cpu_gate.py", "exclude_reason": "default_path" }}]
+    }}
+  }}
+}}
+JSON
+    exit 0
+    ;;
+
+  timeout_hang)
+    sleep 30 &
+    echo $! > {pid_file}
+    echo "[ocr] starting slow request..." >&2
+    sleep 30
+    ;;
+
+  secret_leak)
+    echo "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result" >&2
+    printf 'Error: HTTP 401 Unauthorized Authorization: Bearer sk-or-v1-liveleak99999999999999999999 X-Api-Key: custom-hdr-secret-777777 key=%s bidi=\xe2\x80\xaeTAIL\n' "${{OPENROUTER_API_KEY:-none}}" >&2
+    cat > "$OUT" <<JSON
+{{
+  "status": "failed",
+  "error": "Authorization: Bearer sk-or-v1-liveleak99999999999999999999 key=${{OPENROUTER_API_KEY:-none}}",
+  "comments": null
+}}
+JSON
+    exit 1
+    ;;
+esac
+"#,
+        mode_file = tmux::shell_quote(&mode_file.display().to_string()),
+        pid_file = tmux::shell_quote(&pid_file.display().to_string()),
+        bg_len_file = tmux::shell_quote(&bg_len_file.display().to_string()),
+    );
+    std::fs::write(&fake_ocr, script).unwrap();
+    std::fs::set_permissions(&fake_ocr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Configure `[ocr]` pointing at fake-ocr with dummy key file (zero network, zero real keys!)
+    let mut cfg = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg.push_str(&format!(
+        r#"
+[ocr]
+enabled = true
+binary = "{}"
+api_base = "https://openrouter.ai/api/v1"
+protocol = "openai"
+api_key_env = ""
+api_key_file = "{}"
+default_effort = "medium"
+include_analysis = true
+billing_cooldown_secs = 1800
+transient_cooldown_secs = 300
+
+[ocr.vendors.anthropic]
+standard = {{ model = "anthropic/claude-opus-5.5", reasoning_effort = "high", ocr_effort = "medium" }}
+
+[ocr.vendors.google]
+standard = {{ model = "google/gemini-4-neon", reasoning_effort = "high", ocr_effort = "medium" }}
+
+[ocr.vendors.openai]
+standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effort = "medium" }}
+"#,
+        fake_ocr.display(),
+        fake_key_file.display()
+    ));
+    std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    ocr::record_worker_heartbeat(&conn);
+
+    // Store a 50 KB gate-log artifact to verify the 8,000-char background cap end-to-end (#283)!
+    let big_log = (0..900)
+        .map(|i| format!("test suite_case_{i:04} ... ok (0.02s) [large 50KB gate log line]\n"))
+        .collect::<String>();
+    assert!(big_log.len() > 50_000);
+    let (big_art, _) = artifact::put_artifact(
+        &ws,
+        &conn,
+        "big-gate.log",
+        None,
+        Some(&big_log),
+        "log",
+        None,
+        Some("codex"),
+        "50KB gate log",
+    )
+    .unwrap();
+
+    let extract_diag_path = |ocr_err: &str| -> String {
+        let idx = ocr_err
+            .find("(diag: ")
+            .unwrap_or_else(|| panic!("expected '(diag: ...)' in ocr_error: {ocr_err}"));
+        let rest = &ocr_err[idx + 7..];
+        let end = rest.find(')').unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+
+    // 1. Normal OCR review passing WITH a 50 KB attached artifact -> background capped <= 8,000 chars, passes!
+    std::fs::write(&mode_file, "normal_pass").unwrap();
+    let req1 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: Some(&big_art.rel_path),
+            summary: "Normal review with 50KB gate log artifact",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r1 = ocr::execute_ocr_review(&ws, req1.reviews[0].id, None, None).unwrap();
+    assert_eq!(r1.status, "approved");
+    assert_eq!(r1.ocr_status.as_deref(), Some("completed"));
+    assert!(r1.ocr_error.is_none());
+    let bg_chars: usize = std::fs::read_to_string(&bg_len_file).unwrap().trim().parse().unwrap();
+    assert!(
+        bg_chars <= ocr::MAX_OCR_BACKGROUND_CHARS,
+        "50KB artifact background must be capped <= 8,000 chars, got {bg_chars}"
+    );
+
+    // 2. Failed analysis warning with a GOOD review -> MUST SUCCEED and NOT hide verdict!
+    std::fs::write(&mode_file, "analysis_warn_good_review").unwrap();
+    let req2 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Good review despite analysis warning",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r2 = ocr::execute_ocr_review(&ws, req2.reviews[0].id, None, None).unwrap();
+    assert_eq!(r2.status, "changes_requested");
+    assert_eq!(r2.ocr_status.as_deref(), Some("completed"));
+    assert_eq!(r2.important_count, 1);
+
+    // 3. Exit 1 with analysis warning + real error in result.json (`"comments": null`!) ->
+    //    real error surfaced in ocr_error (NOT warning!), bounded scrubbed diag persisted!
+    std::fs::write(&mode_file, "exit1_warn_plus_null_comments_json").unwrap();
+    let req3 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "agy",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Exit 1 with warning + real JSON error",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r3 = ocr::execute_ocr_review(&ws, req3.reviews[0].id, None, None).unwrap();
+    assert_eq!(r3.review_engine, "peer");
+    assert_eq!(r3.ocr_status.as_deref(), Some("fallback"));
+    assert_eq!(r3.status, "pending");
+    let r3_err = r3.ocr_error.as_deref().unwrap_or("");
+    assert!(
+        !r3_err.contains("analysis execution failed"),
+        "non-fatal warning must NEVER mask primary error in ocr_error: {r3_err}"
+    );
+    assert!(
+        r3_err.contains("timeout") || r3_err.contains("upstream"),
+        "expected real primary timeout/provider error in ocr_error: {r3_err}"
+    );
+    let diag3_rel = extract_diag_path(r3_err);
+    let diag3_full = ws.work_dir.join(&diag3_rel);
+    assert!(diag3_full.is_file(), "expected diag file {}", diag3_full.display());
+    assert_eq!(
+        std::fs::metadata(&diag3_full).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let diag3_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&diag3_full).unwrap()).unwrap();
+    assert_eq!(diag3_val["exit_code"], 1);
+    assert_eq!(diag3_val["git_target"]["diff_file_count"], 1);
+    assert_eq!(
+        diag3_val["result_summary"]["manifest"]["failed"][0]["reason"],
+        "upstream provider timeout after 300s"
+    );
+    assert_eq!(
+        diag3_val["result_summary"]["retry_report"]["requests"][0]["attempts"][0]["error_class"],
+        "timeout"
+    );
+    assert_eq!(
+        diag3_val["result_summary"]["analysis_diagnostics"]["execution_status"],
+        "failed"
+    );
+    assert!(diag3_val["retention_note"].as_str().unwrap().contains("14 days"));
+    ocr::clear_all_cooldowns(&conn).unwrap();
+
+    // 4. Exit 1 with ONLY `[ocr] warning: analysis execution failed` and NO result.json ->
+    //    explicit missing-primary-error note + diag saved!
+    std::fs::write(&mode_file, "exit1_warning_only").unwrap();
+    let req4 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Exit 1 warning only",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r4 = ocr::execute_ocr_review(&ws, req4.reviews[0].id, None, None).unwrap();
+    assert_eq!(r4.ocr_status.as_deref(), Some("fallback"));
+    let r4_err = r4.ocr_error.as_deref().unwrap_or("");
+    assert!(
+        r4_err.contains("no primary error reported"),
+        "expected missing-primary-error note: {r4_err}"
+    );
+    let diag4_rel = extract_diag_path(r4_err);
+    assert!(ws.work_dir.join(&diag4_rel).is_file());
+
+    // 5. 0 files reviewed (`status=skipped`, excluded by `default_path`) -> FAIL CLOSED, NEVER
+    //    auto-approved, clear exclusion reason in ocr_error, ZERO vendor cooldown, diag saved!
+    ocr::clear_all_cooldowns(&conn).unwrap();
+    std::fs::write(&mode_file, "zero_files_skipped").unwrap();
+    let req5 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "0 files reviewed test-only diff",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r5 = ocr::execute_ocr_review(&ws, req5.reviews[0].id, None, None).unwrap();
+    assert_eq!(r5.status, "pending", "0-file OCR review must NEVER auto-approve!");
+    assert_eq!(r5.review_engine, "peer");
+    assert_eq!(r5.ocr_status.as_deref(), Some("fallback"));
+    assert!(
+        ocr::vendor_cooldown_remaining(&conn, "anthropic").is_none(),
+        "default_path skipped review must NOT put vendor in cooldown"
+    );
+    let r5_err = r5.ocr_error.as_deref().unwrap_or("");
+    assert!(
+        r5_err.contains("default_path") && r5_err.contains("scripts/tests/test_cpu_gate.py"),
+        "expected clear default_path exclusion reason: {r5_err}"
+    );
+    assert!(
+        !r5_err.contains("analysis execution failed"),
+        "non-fatal analysis warning must not clutter empty-coverage reason: {r5_err}"
+    );
+    let diag5_rel = extract_diag_path(r5_err);
+    assert!(ws.work_dir.join(&diag5_rel).is_file());
+
+    // 6. Timeout -> clean process-group kill (background child dead!), fallback, diag retained!
+    let _ = std::fs::remove_file(&pid_file);
+    std::fs::write(&mode_file, "timeout_hang").unwrap();
+    let req6 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "agy",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Timeout test",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r6 = ocr::execute_ocr_review_with_wall_timeout(
+        &ws,
+        req6.reviews[0].id,
+        None,
+        None,
+        Some(Duration::from_millis(600)),
+    )
+    .unwrap();
+    assert_eq!(r6.review_engine, "peer");
+    assert_eq!(r6.ocr_status.as_deref(), Some("fallback"));
+    let r6_err = r6.ocr_error.as_deref().unwrap_or("");
+    assert!(r6_err.contains("timeout"), "expected timeout in ocr_error: {r6_err}");
+    let diag6_rel = extract_diag_path(r6_err);
+    let diag6_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(ws.work_dir.join(&diag6_rel)).unwrap()).unwrap();
+    assert_eq!(diag6_val["timed_out"], true);
+    assert_eq!(diag6_val["exit_code"], 124);
+    if let Ok(pid_txt) = std::fs::read_to_string(&pid_file) {
+        if let Ok(pid) = pid_txt.trim().parse::<i32>() {
+            let dl = Instant::now() + Duration::from_secs(2);
+            while unsafe { libc::kill(pid, 0) == 0 } {
+                assert!(Instant::now() < dl, "timed-out OCR grandchild PID {pid} leaked!");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    ocr::clear_all_cooldowns(&conn).unwrap();
+
+    // 7. Secret & bidi scrubbing end-to-end: NO Bearer token, X-Api-Key, literal API key, or bidi
+    //    override may appear in ocr_error, events, swarm.log, OR the persisted diagnostic file!
+    std::fs::write(&mode_file, "secret_leak").unwrap();
+    let req7 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "codex",
+            reviewer_spec: "claude",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/codex/item103-ocr-test"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Secret scrubbing test",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r7 = ocr::execute_ocr_review(&ws, req7.reviews[0].id, None, None).unwrap();
+    assert_eq!(r7.ocr_status.as_deref(), Some("fallback"));
+    let r7_err = r7.ocr_error.as_deref().unwrap_or("");
+    let diag7_rel = extract_diag_path(r7_err);
+    let diag7_txt = std::fs::read_to_string(ws.work_dir.join(&diag7_rel)).unwrap();
+    let swarm_log_txt = std::fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+
+    for forbidden in [
+        "sk-or-v1-liveleak99999999999999999999",
+        "custom-hdr-secret-777777",
+        custom_secret_key,
+        "\u{202E}",
+    ] {
+        assert!(!r7_err.contains(forbidden), "leaked {forbidden:?} in ocr_error: {r7_err}");
+        assert!(!diag7_txt.contains(forbidden), "leaked {forbidden:?} in diag JSON: {diag7_txt}");
+        assert!(!swarm_log_txt.contains(forbidden), "leaked {forbidden:?} in swarm.log");
+    }
+
+    // Confirm zero leftover per-run scratch directories under caches/ocr-runs/!
+    let runs_dir = ws.state_dir.join("caches/ocr-runs");
+    let leftover_runs: Vec<_> = std::fs::read_dir(&runs_dir)
+        .ok()
+        .map(|rd| rd.flatten().collect())
+        .unwrap_or_default();
+    assert!(
+        leftover_runs.is_empty(),
+        "temporary ocr-runs scratch dirs must be cleaned up: {leftover_runs:?}"
+    );
+}
