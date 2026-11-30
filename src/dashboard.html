@@ -593,7 +593,10 @@
   .ghband.owner { border-left-color: var(--viol); }
   .exthost { color: var(--tx3); font-size: 0.86em; white-space: nowrap; }
   .ghtile { border-bottom: 1px solid var(--line); padding: 4px 14px 12px; display: flex; flex-direction: column; gap: 2px; }
-  .ghtile > .xp-h { padding: 8px 0; min-height: 44px; align-items: center; }
+  .ghtile-h { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .ghtile-h > .xp-h { flex: 1; padding: 8px 0; min-height: 44px; align-items: center; }
+  .ghtile-h > .btn { min-height: 44px; flex: none; }
+  .ghtile-go { display: flex; align-items: center; justify-content: flex-end; min-width: 28px; min-height: 44px; cursor: pointer; flex: none; }
   .ghtile-r { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .ghtile-r .btn { min-height: 44px; }
   /* Inbound filters: three questions as segmented controls (whose activity, read or not, open or closed) and small
@@ -3682,14 +3685,17 @@ function renderGhInbound() { // the entry at the top of Needs you
   // Two numbers when the server sends them: threads with new activity from someone else (the ones that may need an
   // answer), and threads where only the owner's account has new activity. They do not overlap, and each opens its own list.
   const split = typeof g.others_unread === 'number' && typeof g.mine_only_unread === 'number';
-  const clear = th && n && g.through != null ? '<span class="spacer"></span><button class="btn sm" data-act="gh-clear" title="Take these off Now. Nothing is marked read: each thread keeps its own mark in the list.">Clear</button>' : '';
+  const clear = th && n && g.through != null ? '<button class="btn sm" data-act="gh-clear" title="Take these off Now. Nothing is marked read: each thread keeps its own mark in the list.">Clear</button>' : '';
   const row = split
     ? `${g.others_unread ? `<button class="btn sm primary" data-act="gh-open" data-now="others" aria-label="${g.others_unread} threads with new activity from others">${g.others_unread} from others</button>` : '<span class="t2">Nothing new from others</span>'}
        ${g.mine_only_unread ? `<button class="btn sm" data-act="gh-open" data-now="mine_only" aria-label="${g.mine_only_unread} threads with new activity only from your account">${g.mine_only_unread} yours</button>` : ''}`
     : `<span class="ghrole owner">TJ · owner ${Number(g.owner_unread) || 0}</span><span class="ghrole contrib">contributors ${Number(g.contributor_unread) || 0}</span>`;
-  put('ghInboundBox', `<div class="ghtile"><div class="xp-h" role="button" tabindex="0" data-act="gh-open" data-now="all">
-      <div class="xp-main"><div class="meta nowrap"><b class="t1" style="font-size:15.5px">GitHub Inbound</b><span class="spacer"></span>${split ? '' : n ? pill('info', th ? `${n} new` : `${n} unread`) : '<span>nothing new</span>'}</div></div>${CHEV}</div>
-    <div class="ghtile-r">${row}${clear}</div></div>`);
+  // The title row: the title is the tap area that opens the list; Clear, when the tile shows the two numbers, sits beside
+  // it and outside it, so a tap on Clear is never a tap on the title; the arrow is a second way to press the title, for
+  // a finger only. A server that sends one number keeps Clear on the second row, beside its two labels.
+  put('ghInboundBox', `<div class="ghtile"><div class="ghtile-h"><div class="xp-h" role="button" tabindex="0" data-act="gh-open" data-now="all">
+      <div class="xp-main"><div class="meta nowrap"><b class="t1" style="font-size:15.5px">GitHub Inbound</b><span class="spacer"></span>${split ? '' : n ? pill('info', th ? `${n} new` : `${n} unread`) : '<span>nothing new</span>'}</div></div></div>${split ? clear : ''}<span class="ghtile-go" data-act="gh-open" data-now="all" aria-hidden="true">${CHEV}</span></div>
+    <div class="ghtile-r">${row}${split || !clear ? '' : '<span class="spacer"></span>' + clear}</div></div>`);
 }
 async function ghClear() { // Now only: the tile forgets what it has shown so far. No thread's own mark is touched.
   const g = SNAP.github_intake; if (!g || g.through == null) return;
