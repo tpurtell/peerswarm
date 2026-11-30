@@ -321,6 +321,7 @@
   @keyframes bspin { to { transform: rotate(360deg); } }
   .bnote { font-size: 13px; color: var(--tx2); overflow-wrap: anywhere; }
   .bnote.bad { color: var(--crit); }
+  .bnote + .btools { margin-top: -2px; }
   /* The order a list is in: a chip that names it, and a short menu to change it. */
   .sortchip { gap: 6px; border-style: dashed; }
   .sortchip .ic { width: 15px; height: 15px; flex: none; }
@@ -2916,16 +2917,25 @@ function rateText(a) { // the long form, for the expanded account
 }
 // Reading a coordinator's usage now (contract: budget.refresh). One press asks the server to read the active account's
 // usage from that coordinator's own /usage or /status screen, when it can prove the coordinator is idle. The page only
-// asks and says what came back: it never asks again by itself, and every answer is followed by a fresh snapshot,
-// because the reading shown on the tile is the snapshot's, not the answer's.
-const BUDGET_RF = {};          // coordinator -> { busy, note, bad, seq }
+// asks and says what came back: it never asks again by itself, and every answer except a refusal to sign in is
+// followed by a read of the snapshot, because the reading shown on the tile is the snapshot's, not the answer's.
+const BUDGET_RF = {};          // coordinator -> { busy, note, bad, ask }. ask: 'again' = offer "Sign in again"; 'open' = offer the unlock sheet
+const BUDGET_SIGNIN = { busy: false, peer: null };   // one sign-in check at a time for the whole page, whichever tile asked for it
 let BUDGET_RF_LIMIT_MS = 20000;   // the server answers within about 8 s. A request with no answer by then is treated as lost: it is not withdrawn, and whatever it answers later is not shown.
 function budgetRefreshHtml(p) {
   if (!cap('budget.refresh')) return '';
   const s = BUDGET_RF[p.peer_id] || {}, who = esc(p.peer_id);
   return `<button class="bref" data-act="budget-refresh" data-id="${who}"${s.busy ? ' disabled aria-busy="true"' : ''} aria-label="${s.busy ? `Reading ${who}’s usage` : `Read ${who}’s usage now`}" title="Reads the active account’s usage from ${who}’s own usage screen, when ${who} is idle. Nothing else is typed, and no account is changed."><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span>${s.busy ? 'Reading…' : 'Refresh'}</span></button>`;
 }
-function budgetNoteHtml(p) { const s = BUDGET_RF[p.peer_id]; return s && s.note ? `<div class="bnote${s.bad ? ' bad' : ''}" role="status">${esc(s.note)}</div>` : ''; }
+function budgetNoteHtml(p) {
+  const s = BUDGET_RF[p.peer_id];
+  if (!s || !s.note) return '';
+  const who = esc(p.peer_id), mine = BUDGET_SIGNIN.busy && BUDGET_SIGNIN.peer === p.peer_id;
+  // The button sits under the note, outside it, so the note alone is what is read out when it changes.
+  const b = s.ask === 'again' ? `<button class="bref bsign" data-act="budget-signin" data-id="${who}"${BUDGET_SIGNIN.busy ? ' disabled' : ''}${mine ? ' aria-busy="true"' : ''}><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span>${mine ? 'Signing in…' : 'Sign in again'}</span></button>`
+    : s.ask === 'open' && !isUnlocked() ? `<button class="bref bsign" data-act="budget-unlock" data-id="${who}"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span>Sign in</span></button>` : '';
+  return `<div class="bnote${s.bad ? ' bad' : ''}" role="status">${esc(s.note)}</div>${b ? `<div class="btools">${b}</div>` : ''}`;
+}
 function budgetRefreshSaid(peer, res, e) { // what one answer means, in the page's words. -> [text, is it a failure]
   const n = (v) => typeof v === 'number' && isFinite(v);
   if (res && res.ok && res.code === 'refreshed') {
@@ -2953,7 +2963,9 @@ function budgetRefreshSaid(peer, res, e) { // what one answer means, in the page
     refresh_failed: 'The refresh failed on the server. The last reading is kept.',
   };
   if (by[code]) return [by[code], true];
-  if (e.status === 401) return ['This device is signed out, so nothing was read. Unlock it, then press Refresh again.', true];   // refused before the handler. Whether the stored token or only the session was refused is not known from one request: the unlock settles it.
+  // Refused before the handler. With a token stored on this device, one request cannot tell a rejected token from
+  // a session that has ended, and Settings would still say "Unlocked": the tile offers the check itself (budgetSignIn).
+  if (e.status === 401) return getOperatorToken() ? ['This device couldn’t sign in, so nothing was read.', true] : ['This device is signed out, so nothing was read. Unlock it, then press Refresh again.', true];
   if (e.status === 403) return [`This device was not allowed to do that (${String(e.message || 'forbidden').slice(0, 120)}), so nothing was read.`, true];
   if (e.status === 400) return [`The server did not accept the request (${String(e.message || 'invalid').slice(0, 120)}), so nothing was read.`, true];
   if (e.status) return unknown(`The server answered ${e.status}${e.message ? ' (' + String(e.message).slice(0, 120) + ')' : ''}`);
@@ -2963,25 +2975,73 @@ function budgetShowing(peer) { // the Budget screen with nothing over it, or tha
   const top = SHEETS[SHEETS.length - 1];
   return top ? top === 'peerSheet' && PEER_OPEN === peer && PEER_MODE === 'overview' : UI.tab === 'budget';
 }
+function budgetDraw() { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); }
+// The read that follows a Refresh belongs to the Refresh, not to the page: one plain GET of the snapshot, which
+// renews no session, repeats nothing and asks for nothing. If it is refused or fails, what is shown stays exactly as
+// it is and nothing is locked or unlocked on its account; the page's own next read, or the stream, deals with sign-in
+// in its usual way. A good reply is applied like any other snapshot, and proves nothing about being signed in.
+// An older reply never replaces newer data: it is used only if nothing else arrived while it was out, or its server
+// time is later than what is shown. (applySnapshot and the stream do not check this themselves.)
+async function budgetReread() {
+  const had = SNAP;
+  try {
+    const r = await fetch(SNAPSHOT_URL, { credentials: 'same-origin' });
+    if (!r.ok) return;
+    await snapshotIn(r, (snap) => SNAP !== had && !(Date.parse(snap && snap.server_time) > Date.parse(SNAP && SNAP.server_time)));
+  } catch {}
+}
 async function budgetRefresh(peer) {
   if (!cap('budget.refresh') || !(SNAP.budget && (SNAP.budget.peers || []).some(p => p.peer_id === peer))) return;
   const s = BUDGET_RF[peer] || (BUDGET_RF[peer] = {});
   if (s.busy) return;                                     // one request per coordinator at a time; the button is disabled as well
-  const draw = () => { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); };
-  Object.assign(s, { busy: true, note: '', bad: false }); draw();
+  Object.assign(s, { busy: true, note: '', bad: false, ask: '' }); budgetDraw();
   let res = null, err = null, late = false;
-  const sent = operatorPost('/api/operator/budget-refresh', { peer_id: peer }, { quiet: true, once: true, ownPrompt: true }).then((r) => { res = r; }, (e) => { err = e; });   // one press, one request; only budgetShowing decides about the unlock sheet
+  const refused = () => !!err && (err.message === 'missing token' || err.status === 401);   // nothing was read, and a snapshot read would be refused too
+  const sent = operatorPost('/api/operator/budget-refresh', { peer_id: peer }, { quiet: true, once: true, ownPrompt: true }).then((r) => { res = r; }, (e) => { err = e; });   // one press, one request; no prompt comes from the helper
   await Promise.race([sent, new Promise(r => setTimeout(() => { late = res === null && err === null; r(); }, BUDGET_RF_LIMIT_MS))]);
-  if (late) { sent.then(() => refreshSnapshot()); err = 'late'; res = null; }   // its answer, when it comes, changes no words here: only the snapshot is read again
-  const [note, bad] = budgetRefreshSaid(peer, res, err);
-  Object.assign(s, { busy: false, note, bad }); draw();
-  // A locked or signed-out device: the request was made quietly, so the way to unlock is offered here, and only over
-  // the tile it is about. If the operator has gone elsewhere the note waits on the tile. Nothing is asked again after
-  // unlocking. (A locked device is refused before anything is sent, in the same turn as the press, so its tile is
-  // still on screen; a 401 can arrive later.)
-  const locked = !!err && (err.message === 'missing token' || err.status === 401);   // a 401 that comes after the time limit is not here: err is 'late' by then, and that answer is not used
-  if (locked) { if (budgetShowing(peer)) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host). Then press Refresh again.', true); }
-  else refreshSnapshot();                                 // whatever came back, the tile's reading is the next snapshot's
+  if (late) sent.then(() => { if (!refused()) budgetReread(); });   // its answer, when it comes, changes no words here: only the snapshot is read again
+  const [note, bad] = late ? budgetRefreshSaid(peer, null, 'late') : budgetRefreshSaid(peer, res, err);
+  const signedOut = !late && !!err && err.status === 401, hasToken = !!getOperatorToken();
+  Object.assign(s, { busy: false, note, bad, ask: signedOut && hasToken ? 'again' : '' }); budgetDraw();
+  if (late || !refused()) { budgetReread(); return; }     // whatever came back, the tile's reading is the next snapshot's
+  // Locked or signed out: the request was made quietly, so the way back in is offered here, and only on the tile it
+  // is about. Nothing is asked again after signing in.
+  //  - A token is stored: Settings would say "Unlocked" and offer nothing, so the tile carries a "Sign in again"
+  //    button and no sheet opens. The token stays until that check, started by a tap, says it was rejected.
+  //  - No token: the unlock sheet (token field, and the passkey button where one is registered), opened only where
+  //    this tile is on screen. If the operator has gone elsewhere the note waits on the tile. (A locked device is
+  //    refused before anything is sent, in the same turn as the press, so its tile is still on screen.)
+  if (!(signedOut && hasToken) && budgetShowing(peer)) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host). Then press Refresh again.', true);
+}
+// "Sign in again" on a tile: the page's ordinary session check with the stored token, started only by this tap.
+// One check at a time for the whole page: every such button is disabled while it runs, and its result is written to
+// each tile that is still waiting for one (a tile that was refreshed again meanwhile keeps its newer note).
+// Nothing is refreshed afterwards: the operator presses Refresh again.
+async function budgetSignIn(peer) {
+  const s = BUDGET_RF[peer];
+  if (BUDGET_SIGNIN.busy || !s || s.ask !== 'again') return;
+  Object.assign(BUDGET_SIGNIN, { busy: true, peer }); budgetDraw();
+  let ok = false;
+  try { ok = await ensureSession(true, true); } catch {}   // quiet: where a rejection is shown is decided below, when the answer is in
+  Object.assign(BUDGET_SIGNIN, { busy: false, peer: null });
+  // ensureSession answers false for a rejected token (which it has removed), for a refused address (AUTH.forbidden
+  // says why) and for an answer that settles nothing (no connection, a server error). Only the first ends the token.
+  const rejected = !ok && !getOperatorToken();
+  const said = ok ? { note: 'Signed in. Press Refresh to read the usage.', bad: false, ask: '' }
+    : rejected ? { note: 'The token saved on this device was rejected, so it has been removed. Sign in, then press Refresh again.', bad: true, ask: 'open' }
+    : { note: AUTH.forbidden ? `${AUTH.forbidden} The saved token is kept.` : 'Sign-in couldn’t be checked: the server gave no answer. The saved token is kept.', bad: true, ask: 'again' };
+  for (const t of Object.values(BUDGET_RF)) if (t.ask === 'again' && !t.busy) Object.assign(t, said);
+  budgetDraw();
+  if (!budgetShowing(peer)) return;                        // the operator has gone elsewhere: the tile keeps the result, and nothing opens there
+  if (rejected) { tokenRejected(); return; }               // the usual words and the usual token and passkey screen, over the tile that asked
+  // The pressed button was drawn again, or is gone: the keyboard stays on this tile, on what can be pressed next.
+  const box = $(SHEETS.length ? 'peerBody' : 'budgetGrid'), mine = `.bref[data-id="${CSS.escape(peer)}"]:not([disabled])`;
+  const next = box.querySelector(mine + '[data-act="budget-signin"]') || box.querySelector(mine);
+  if (next && document.activeElement === document.body) next.focus({ preventScroll: true });
+}
+function budgetUnlock() { // "Sign in" on a tile whose saved token was rejected while the operator was elsewhere
+  if (isUnlocked()) { budgetDraw(); return; }
+  openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host). Then press Refresh again.', true);
 }
 function budgetRow(p, inSheet) {
   const col = pvar(p.peer_id);
@@ -6187,7 +6247,10 @@ async function loadAuthStatus() {
   renderLock();
 }
 // Turn the stored token into a session cookie. Single-flight; safe to call often.
-function ensureSession(force) {
+// silent: a caller that says the result itself, where it belongs (budgetSignIn). A rejected token is still removed
+// and a refused address still noted, but no sheet opens and no message shows. A check already running keeps the
+// rule it was started with.
+function ensureSession(force, silent) {
   const tok = getOperatorToken();
   if (!tok || AUTH.legacy === true) return Promise.resolve(false);
   if (AUTH.session && !force) return Promise.resolve(true);
@@ -6200,8 +6263,8 @@ function ensureSession(force) {
       });
       if (r.status === 404 || r.status === 405) { AUTH.legacy = true; return false; }
       AUTH.legacy = false;                       // the endpoint exists, whatever it answers next
-      if (r.status === 401) { tokenRejected(); return false; }
-      if (r.status === 403 || r.status === 409) { await noteForbidden(r); return false; }
+      if (r.status === 401) { tokenRejected(silent); return false; }
+      if (r.status === 403 || r.status === 409) { await noteForbidden(r, silent); return false; }
       if (!r.ok) return false;
       const d = await r.json().catch(() => ({}));
       applySessionInfo({ session: Object.assign({ active: true, via: 'token' }, d.session || {}) });
@@ -6551,8 +6614,10 @@ function openSettingsAt(section) { // #settings/passkeys: where a "new sign-in" 
 //   once       one request, whatever it answers: no session is renewed and nothing is sent a second time. A 401 then
 //              cannot tell a rejected token from a session that has ended, so the stored token is kept: the session is
 //              marked ended, and the ordinary unlock (or the next read) settles which it was.
-//   ownPrompt  the caller decides whether to offer the unlock sheet. The sign-in state is cleared as usual, but this
-//              function opens no sheet and shows no message about it, on any path it can take.
+//   ownPrompt  the caller decides whether to offer the unlock sheet. It only covers what `quiet` leaves: with it, a
+//              401 or a refused address still clears the sign-in state as usual but opens no sheet and shows no
+//              message. It silences nothing else by itself (a locked device, no connection and other HTTP errors
+//              are `quiet`'s), so it must be passed together with `quiet`.
 async function operatorPost(path, payload, opts = {}) {
   if (!isUnlocked()) {
     if (!opts.quiet) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
@@ -6603,18 +6668,24 @@ async function loadSeries() { // charts need the series the slim stream leaves o
   } catch {}
   SERIES.busy = false;
 }
+// A good snapshot reply, applied. keep(snap), when given, may say that what is shown should stay (budgetReread).
+async function snapshotIn(r, keep) {
+  if (fromSwCache(r)) {
+    // The network failed and the service worker answered from its cache. What is in memory is at least
+    // as new, so keep it and let the stale banner speak; only use the cached copy when there is nothing.
+    CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
+    if (!SNAP) applySnapshot(await r.json(), { cached: true }); else renderConn();
+    return;
+  }
+  const snap = await r.json();
+  if (keep && keep(snap)) return;
+  applySnapshot(snap);
+}
 async function refreshSnapshot() {
   try {
     const r = await api(SNAPSHOT_URL);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    if (fromSwCache(r)) {
-      // The network failed and the service worker answered from its cache. What is in memory is at least
-      // as new, so keep it and let the stale banner speak; only use the cached copy when there is nothing.
-      CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
-      if (!SNAP) applySnapshot(await r.json(), { cached: true }); else renderConn();
-      return;
-    }
-    applySnapshot(await r.json());
+    await snapshotIn(r);
   } catch (e) { console.warn('snapshot refresh failed', e); }
 }
 
@@ -6760,6 +6831,8 @@ const ACT = {
     paintFollow(key);
   },
   'budget-refresh'(d) { budgetRefresh(d.id); },
+  'budget-signin'(d) { budgetSignIn(d.id); },
+  'budget-unlock'() { budgetUnlock(); },
   peer(d) { if ($('chatSheet').classList.contains('open') && SHEETS[SHEETS.length - 1] === 'chatSheet') hideSheet('chatSheet'); openPeer(d.id); },
   'peer-mode'(d) { PEER_MODE = d.mode; renderPeer(); if (d.mode === 'session') sessOpen(PEER_OPEN); else { sessStop(); $('peerBody').scrollTop = 0; restoreStreams(); } },
   'peer-console'(d) { UI.pane = d.id; saveUI(); go('swarm', 'consoles'); },
