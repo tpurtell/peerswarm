@@ -18663,6 +18663,30 @@ sys.exit(0)
         std::fs::set_permissions(&expected_pub, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_pre_new_fail("mismatched-pub", &pub_b_blob);
 
+        // (f2) Multi-line `.pub` (valid matching first line + second line) -> fail-closed BEFORE `colab new`
+        let pub_a_str = String::from_utf8(std::fs::read(ed_a.with_extension("pub")).unwrap()).unwrap();
+        let pub_a_line = pub_a_str.trim_end_matches('\n');
+        let pub_a_blob = pub_a_line.split_whitespace().nth(1).unwrap().to_string();
+        std::fs::write(&expected_key, std::fs::read(&ed_a).unwrap()).unwrap();
+        std::fs::write(
+            &expected_pub,
+            format!("{pub_a_line}\nssh-ed25519 AAAA_SECOND_LINE_INJECTED extra\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&expected_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&expected_pub, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_pre_new_fail("multiline-pub", "AAAA_SECOND_LINE_INJECTED");
+
+        // (f3) Control-character `.pub` (CRLF / embedded CR / NUL / ESC) -> fail-closed BEFORE `colab new`
+        for (case_name, bad_pub) in [
+            ("crlf-pub", format!("{pub_a_line}\r\n")),
+            ("ctrl-pub", format!("{pub_a_line}\x1bCTL_INJECT_SENTINEL\n")),
+        ] {
+            std::fs::write(&expected_pub, bad_pub.as_bytes()).unwrap();
+            std::fs::set_permissions(&expected_pub, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_pre_new_fail(case_name, &pub_a_blob);
+        }
+
         // Clean bad fixtures so clean run auto-generates a genuine Ed25519 keypair!
         std::fs::remove_file(&expected_key).unwrap();
         std::fs::remove_file(&expected_pub).unwrap();

@@ -603,12 +603,21 @@ fn verify_ed25519_keypair_crypto(key_path: &Path, pub_path: &Path) -> Result<()>
             pub_path.display()
         )
     })?;
-    let pub_line = pub_raw
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
-    let mut pub_parts = pub_line.split_whitespace();
+    // `colab_cli._resolve_pubkey` reads the entire `.pub` file trimmed and transmits it verbatim.
+    // Enforce that the complete file is strictly ONE printable-ASCII (`0x20..=0x7e`) ssh-ed25519
+    // record (allowing at most a single trailing `\n`), rejecting multi-line files, CRLF, tabs,
+    // NUL/ESC, or any other control/non-ASCII characters before `colab new` can allocate a runtime.
+    let pub_line = pub_raw.strip_suffix('\n').unwrap_or(&pub_raw);
+    if pub_line.is_empty()
+        || pub_line != pub_line.trim()
+        || pub_line.bytes().any(|b| !(0x20..=0x7e).contains(&b))
+    {
+        bail!(
+            "dedicated Colab SSH public key at {} must be a single printable ASCII ssh-ed25519 line without internal line breaks or control characters",
+            pub_path.display()
+        );
+    }
+    let mut pub_parts = pub_line.split(' ').filter(|s| !s.is_empty());
     let pub_type = pub_parts.next().unwrap_or("");
     let pub_blob = pub_parts.next().unwrap_or("");
     if pub_type != "ssh-ed25519" || pub_blob.is_empty() {
@@ -3721,14 +3730,19 @@ model = "gemini-4-neon-high"
         let ws = Workspace::load_from_root(repo).unwrap();
         let key_path = ensure_colab_ssh_identity(&ws).unwrap();
 
-        // Poisoned temporary HOME with hostile `~/.ssh/config` attempting to enable forwarding,
-        // host agent, extra identity files, and custom known_hosts!
+        // Hostile SSH config fixture attempting to enable forwarding, host agent, extra identity
+        // files, and custom known_hosts. Note: OpenSSH resolves default `~/.ssh/config` via
+        // `getpwuid` rather than solely `$HOME`, so we first run an offline positive control
+        // (`ssh -G -F <hostile_cfg>`) proving the fixture genuinely enables hostile settings when
+        // loaded, and then verify our production policy args explicitly pass `-F /dev/null` plus
+        // isolated `-o` flags and produce a hermetic effective policy under `ssh -G`.
         let poison_home = tmp.path().join("poison-home");
         std::fs::create_dir_all(poison_home.join(".ssh")).unwrap();
         let decoy_key = tmp.path().join("decoy_host_key");
         std::fs::write(&decoy_key, "DECOY").unwrap();
+        let hostile_cfg = poison_home.join(".ssh/config");
         std::fs::write(
-            poison_home.join(".ssh/config"),
+            &hostile_cfg,
             format!(
                 "Host *\n  ForwardAgent yes\n  ForwardX11 yes\n  IdentityFile {}\n  IdentityAgent /tmp/decoy-agent.sock\n  IdentitiesOnly no\n  UserKnownHostsFile /tmp/decoy_known_hosts\n",
                 decoy_key.display()
@@ -3736,10 +3750,48 @@ model = "gemini-4-neon-high"
         )
         .unwrap();
 
+        // Offline positive control: verify the hostile fixture actually alters `ssh -G` policy.
+        let ctrl = Command::new("ssh")
+            .arg("-G")
+            .arg("-F")
+            .arg(&hostile_cfg)
+            .arg(COLAB_SSH_TARGET)
+            .stdin(Stdio::null())
+            .output()
+            .expect("failed running offline positive-control `ssh -G -F <hostile_cfg>`");
+        assert!(
+            ctrl.status.success(),
+            "positive-control `ssh -G` failed: stderr={}",
+            String::from_utf8_lossy(&ctrl.stderr)
+        );
+        let ctrl_text = String::from_utf8_lossy(&ctrl.stdout);
+        let ctrl_lines: Vec<&str> = ctrl_text.lines().collect();
+        assert!(ctrl_lines.contains(&"forwardagent yes"), "positive control missing `forwardagent yes`");
+        assert!(ctrl_lines.contains(&"forwardx11 yes"), "positive control missing `forwardx11 yes`");
+        assert!(ctrl_lines.contains(&"identitiesonly no"), "positive control missing `identitiesonly no`");
+        assert!(
+            ctrl_lines.contains(&"identityagent /tmp/decoy-agent.sock"),
+            "positive control missing `identityagent /tmp/decoy-agent.sock`"
+        );
+        let decoy_id_line = format!("identityfile {}", decoy_key.display());
+        assert!(
+            ctrl_lines.contains(&decoy_id_line.as_str()),
+            "positive control missing `{decoy_id_line}`"
+        );
+        assert!(
+            ctrl_lines.contains(&"userknownhostsfile /tmp/decoy_known_hosts"),
+            "positive control missing `userknownhostsfile /tmp/decoy_known_hosts`"
+        );
+
         let cfg_path = ws.work_dir.join("colab/job-1/sessions.json");
         let proxy_cmd = build_colab_proxy_command("/usr/local/bin/colab", &cfg_path, "ps-j1-g", &key_path);
+        let policy_args = build_colab_openssh_policy_args(&proxy_cmd, &key_path);
+        assert!(
+            policy_args.windows(2).any(|w| w == ["-F", "/dev/null"]),
+            "production OpenSSH policy args MUST include `-F /dev/null`: {policy_args:?}"
+        );
         let mut args = vec!["-G".to_string()];
-        args.extend(build_colab_openssh_policy_args(&proxy_cmd, &key_path));
+        args.extend(policy_args);
         args.push(COLAB_SSH_TARGET.to_string());
 
         let out = Command::new("ssh")
@@ -3869,6 +3921,41 @@ model = "gemini-4-neon-high"
         let other_pub_str = String::from_utf8_lossy(&other_pub);
         let other_blob = other_pub_str.split_whitespace().nth(1).unwrap();
         assert!(!err_mismatch.contains(other_blob), "error must never contain public key blob");
+
+        // 5. Multi-line `.pub` (valid matching first line + extra second line) -> rejected without leaking key/payload
+        let valid_pub_str = String::from_utf8(valid_pub.clone()).unwrap();
+        let valid_pub_line = valid_pub_str.trim_end_matches('\n');
+        let valid_pub_blob = valid_pub_line.split_whitespace().nth(1).unwrap().to_string();
+        let multiline_pub = format!("{valid_pub_line}\nssh-ed25519 AAAAEXTRASECONDLINE_SENTINEL extra\n");
+        write_strict(&pub_path, multiline_pub.as_bytes());
+        let err_multi = format!("{:#}", ensure_colab_ssh_identity(&ws).unwrap_err());
+        assert!(
+            err_multi.contains("single printable ASCII ssh-ed25519 line"),
+            "got: {err_multi}"
+        );
+        assert!(!err_multi.contains(&valid_pub_blob));
+        assert!(!err_multi.contains("AAAAEXTRASECONDLINE_SENTINEL"));
+
+        // 6. Control characters in `.pub` (`\r`, `\x00`, `\x1b`, `\t`, `\x0b`, trailing blank line) -> rejected
+        for (label, bad_pub) in [
+            ("crlf", format!("{valid_pub_line}\r\n")),
+            ("embedded-cr", format!("{valid_pub_line}\rEXTRA_CR_SENTINEL\n")),
+            ("embedded-nul", format!("{valid_pub_line}\0NUL_SENTINEL\n")),
+            ("embedded-esc", format!("{valid_pub_line}\x1b[31mESC_SENTINEL\n")),
+            ("embedded-tab", format!("{valid_pub_line}\tTAB_SENTINEL\n")),
+            ("embedded-vt", format!("{valid_pub_line}\x0bVT_SENTINEL\n")),
+            ("trailing-blank-line", format!("{valid_pub_line}\n\n")),
+            ("leading-blank-line", format!("\n{valid_pub_line}\n")),
+        ] {
+            write_strict(&pub_path, bad_pub.as_bytes());
+            let err_ctl = format!("{:#}", ensure_colab_ssh_identity(&ws).unwrap_err());
+            assert!(
+                err_ctl.contains("single printable ASCII ssh-ed25519 line"),
+                "case {label} should reject control/newline bytes, got: {err_ctl}"
+            );
+            assert!(!err_ctl.contains(&valid_pub_blob), "case {label} leaked pubkey blob");
+            assert!(!err_ctl.contains("SENTINEL"), "case {label} leaked payload sentinel");
+        }
 
         // Restore valid pair -> succeeds again!
         write_strict(&pub_path, &valid_pub);
