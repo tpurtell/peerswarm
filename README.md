@@ -126,7 +126,7 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | `peerswarm artifact put/path/list` | Date-partitioned `data/YYYY/MM/DD/` cross-agent file exchange |
 | `peerswarm peer health/capture/nudge/reset-breaker` | Tmux pane + process-tree spy and circuit-breaker control |
 | `peerswarm gh status/sync/import/pr-create` | Optional GitHub mirror (graceful offline operation) |
-| `peerswarm disk [--remotes]` / `peerswarm gc` | Disk visibility and live-checked cleanup of Rust targets & merged worktrees |
+| `peerswarm disk [--remotes]` / `peerswarm gc` | Disk visibility and list-only preview of Rust target & merged-worktree candidates (`--apply` disabled pending tracked-GC redesign) |
 
 ## Documentation
 

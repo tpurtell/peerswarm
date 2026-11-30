@@ -285,21 +285,21 @@ pub enum Commands {
         cmd: AskCmd,
     },
 
-    /// Safe garbage collection of Rust target dirs, merged worktrees, and stale builds (dry-run by default)
+    /// Read-only list-only preview of Rust target dirs, merged worktrees, and stale builds (`--apply` disabled pending tracked-GC redesign)
     Gc {
-        /// Actually delete matched items (omit for dry-run preview)
+        /// Currently disabled (refuses before opening DB, Docker, or SSH pending Item #57 tracked-GC redesign)
         #[arg(long)]
         apply: bool,
-        /// Clean idle Rust target* directories
+        /// List candidate Rust target* directories (preview only)
         #[arg(long)]
         targets: bool,
-        /// Remove clean, merged task worktrees
+        /// List clean, merged task worktree candidates (preview only)
         #[arg(long)]
         merged_worktrees: bool,
-        /// Remove stale build dirs under caches/builds older than N days
+        /// List stale build dirs under caches/builds older than N days (preview only)
         #[arg(long)]
         stale_builds_days: Option<u64>,
-        /// Also scan/clean configured remote hosts over SSH
+        /// List configured remote watch paths as safe-stop notices (no SSH executed)
         #[arg(long)]
         remotes: bool,
     },

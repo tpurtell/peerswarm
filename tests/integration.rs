@@ -928,27 +928,8 @@ fn test_worktree_lifecycle_and_safe_gc() {
     std::fs::write(fake_target.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
     std::fs::write(fake_target.join("debug/blob.bin"), vec![0u8; 4096]).unwrap();
 
-    // Dry-run GC sees both target and merged worktree but deletes nothing
-    let dry = gc::run_gc(
-        &ws,
-        &conn,
-        &gc::GcOptions {
-            apply: false,
-            clean_targets: true,
-            clean_merged_worktrees: true,
-            stale_builds_days: None,
-            include_remotes: false,
-        },
-    )
-    .unwrap();
-    assert!(dry.dry_run);
-    assert!(dry.actions.iter().any(|a| a.kind == "rust_target"));
-    assert!(dry.actions.iter().any(|a| a.kind == "merged_worktree"));
-    assert!(fake_target.exists());
-    assert!(wt_path.exists());
-
-    // Safe-stop (Item #57): destructive `gc --apply` MUST refuse for local & remote targets,
-    // merged worktrees, and stale builds BEFORE touching the filesystem or invoking SSH!
+    // Direct library refusal check: EVERY `--apply` form refuses BEFORE deleting, Docker, or SSH,
+    // and NEVER advises `worktree remove` (Review #167 B1).
     for opts in [
         gc::GcOptions {
             apply: true,
@@ -967,6 +948,13 @@ fn test_worktree_lifecycle_and_safe_gc() {
         gc::GcOptions {
             apply: true,
             clean_targets: false,
+            clean_merged_worktrees: false,
+            stale_builds_days: None,
+            include_remotes: true,
+        },
+        gc::GcOptions {
+            apply: true,
+            clean_targets: false,
             clean_merged_worktrees: true,
             stale_builds_days: None,
             include_remotes: false,
@@ -978,13 +966,22 @@ fn test_worktree_lifecycle_and_safe_gc() {
             stale_builds_days: Some(0),
             include_remotes: false,
         },
+        gc::GcOptions {
+            apply: true,
+            clean_targets: false,
+            clean_merged_worktrees: false,
+            stale_builds_days: None,
+            include_remotes: false,
+        },
     ] {
         let err = gc::run_gc(&ws, &conn, &opts)
             .expect_err("gc --apply must fail closed under Item #57 safe-stop");
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("disabled") && msg.contains("tracked-GC redesign"),
-            "unexpected safe-stop error message: {msg}"
+            msg.contains("disabled")
+                && msg.contains("tracked-GC redesign")
+                && !msg.contains("worktree remove"),
+            "unexpected safe-stop error message (B1 forbids recommending worktree remove): {msg}"
         );
     }
     assert!(fake_target.exists(), "safe-stop must leave target intact");
@@ -993,16 +990,26 @@ fn test_worktree_lifecycle_and_safe_gc() {
     assert!(ws.peer_main_worktree("claude").is_dir());
     assert!(ws.peer_main_worktree("codex").is_dir());
 
-    // CLI-level proof: `--targets --remotes --apply` refuses BEFORE spawning SSH, and dry-run
-    // `--remotes` is strictly list-only without spawning SSH or claiming remotes are empty.
+    // Review #167 (I4): Put recording fake `ssh` AND fake `docker` FIRST on PATH so CLI tests
+    // never touch real Docker or SSH and prove zero calls occur before refusal!
     let sentinel_dir = tempfile::TempDir::new().unwrap();
-    let ssh_marker = sentinel_dir.path().join("ssh-was-invoked");
+    let ssh_marker = sentinel_dir.path().join("ssh-calls.log");
+    let docker_marker = sentinel_dir.path().join("docker-calls.log");
     let fake_ssh = sentinel_dir.path().join("ssh");
+    let fake_docker = sentinel_dir.path().join("docker");
     std::fs::write(
         &fake_ssh,
         format!(
-            "#!/bin/sh\necho \"$*\" > '{}'\nexit 99\n",
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 99\n",
             ssh_marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &fake_docker,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\nexit 0\n",
+            docker_marker.display()
         ),
     )
     .unwrap();
@@ -1010,6 +1017,7 @@ fn test_worktree_lifecycle_and_safe_gc() {
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let sentinel_path = format!(
         "{}:{}",
@@ -1025,65 +1033,144 @@ fn test_worktree_lifecycle_and_safe_gc() {
     std::fs::write(&toml_path, toml_txt).unwrap();
 
     let bin = bin_path();
-    let cli_apply = Command::new(&bin)
-        .env("PATH", &sentinel_path)
-        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
-        .env_remove("PEERSWARM_ROOT")
-        .env_remove("PEERSWARM_HOST_ROLE")
-        .args([
-            "--root",
-            root.to_str().unwrap(),
-            "gc",
-            "--targets",
-            "--remotes",
-            "--apply",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        !cli_apply.status.success(),
-        "CLI `gc --targets --remotes --apply` must exit non-zero under safe-stop"
-    );
-    let stderr = String::from_utf8_lossy(&cli_apply.stderr);
-    assert!(
-        stderr.contains("tracked-GC redesign") && stderr.contains("no SSH commands were executed"),
-        "expected clear safe-stop error on stderr, got: {stderr}"
-    );
-    assert!(
-        !ssh_marker.exists(),
-        "safe-stop MUST refuse BEFORE invoking ssh!"
-    );
-    assert!(fake_target.exists(), "local target must remain untouched");
 
-    let cli_dry = Command::new(&bin)
+    // Test EVERY CLI `--apply` form: bare, `--targets`, `--merged-worktrees`, `--stale-builds-days`,
+    // `--remotes` alone, and `--targets --remotes` — ALL must refuse BEFORE Docker or SSH!
+    for gc_args in [
+        vec!["gc", "--apply"],
+        vec!["gc", "--targets", "--apply"],
+        vec!["gc", "--merged-worktrees", "--apply"],
+        vec!["gc", "--stale-builds-days", "0", "--apply"],
+        vec!["gc", "--remotes", "--apply"],
+        vec!["gc", "--targets", "--remotes", "--apply"],
+    ] {
+        let _ = std::fs::remove_file(&ssh_marker);
+        let _ = std::fs::remove_file(&docker_marker);
+        let cli_apply = Command::new(&bin)
+            .env("PATH", &sentinel_path)
+            .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+            .env_remove("PEERSWARM_ROOT")
+            .env_remove("PEERSWARM_HOST_ROLE")
+            .arg("--root")
+            .arg(&root)
+            .args(&gc_args)
+            .output()
+            .unwrap();
+        assert!(
+            !cli_apply.status.success(),
+            "CLI {:?} must exit non-zero under safe-stop",
+            gc_args
+        );
+        let stderr = String::from_utf8_lossy(&cli_apply.stderr);
+        assert!(
+            stderr.contains("tracked-GC redesign")
+                && stderr.contains("no Docker or SSH commands were executed")
+                && !stderr.contains("worktree remove"),
+            "CLI {:?} unexpected safe-stop stderr: {stderr}",
+            gc_args
+        );
+        assert!(
+            !ssh_marker.exists(),
+            "CLI {:?} MUST refuse BEFORE invoking ssh!",
+            gc_args
+        );
+        assert!(
+            !docker_marker.exists(),
+            "CLI {:?} MUST refuse BEFORE invoking docker!",
+            gc_args
+        );
+    }
+    assert!(fake_target.exists(), "local target must remain untouched");
+    assert!(wt_path.exists(), "merged worktree must remain untouched");
+
+    // Review #167 (I1): Refusal MUST happen BEFORE opening or creating `peerswarm.db`!
+    let (_fresh_tmp, fresh_root) = setup_temp_repo();
+    let fresh_db = fresh_root.join("peerswarm.state/work/peerswarm.db");
+    assert!(!fresh_db.exists());
+    let _ = std::fs::remove_file(&ssh_marker);
+    let _ = std::fs::remove_file(&docker_marker);
+    let fresh_apply = Command::new(&bin)
+        .env("PATH", &sentinel_path)
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_STATE_DIR")
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .args(["--root", fresh_root.to_str().unwrap(), "gc", "--apply"])
+        .output()
+        .unwrap();
+    assert!(!fresh_apply.status.success());
+    assert!(
+        !fresh_db.exists(),
+        "I1: `gc --apply` MUST refuse BEFORE creating peerswarm.db!"
+    );
+    assert!(!ssh_marker.exists() && !docker_marker.exists());
+
+    // Review #167 (I2 + I3): Bare dry-run preview uses `GIT_OPTIONAL_LOCKS=0` (never rewrites
+    // `.git/index`), uses fake docker on PATH, lists candidates with updated wording (never
+    // `WOULD DELETE`), and leaves all files untouched.
+    let index_path = root.join(".git/index");
+    let index_before = std::fs::read(&index_path).unwrap();
+    let index_mtime_before = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+    let _ = std::fs::remove_file(&ssh_marker);
+    let _ = std::fs::remove_file(&docker_marker);
+    let cli_dry_local = Command::new(&bin)
         .env("PATH", &sentinel_path)
         .env("PEERSWARM_STATE_DIR", &ws.state_dir)
         .env_remove("PEERSWARM_ROOT")
         .env_remove("PEERSWARM_HOST_ROLE")
-        .args([
-            "--root",
-            root.to_str().unwrap(),
-            "gc",
-            "--targets",
-            "--remotes",
-        ])
+        .args(["--root", root.to_str().unwrap(), "gc", "--targets", "--merged-worktrees"])
         .output()
         .unwrap();
     assert!(
-        cli_dry.status.success(),
-        "CLI dry-run `gc --targets --remotes` should succeed: {}",
-        String::from_utf8_lossy(&cli_dry.stderr)
+        cli_dry_local.status.success(),
+        "CLI dry-run `gc` should succeed: {}",
+        String::from_utf8_lossy(&cli_dry_local.stderr)
     );
-    let dry_stdout = String::from_utf8_lossy(&cli_dry.stdout);
+    let dry_local_out = String::from_utf8_lossy(&cli_dry_local.stdout);
     assert!(
-        dry_stdout.contains("remote not scanned, no SSH executed")
-            && !dry_stdout.contains("Re-run with `--apply`"),
-        "dry-run must report remote disabled honestly and not prompt --apply:\n{dry_stdout}"
+        dry_local_out.contains("CANDIDATE (dry-run only; --apply disabled)")
+            && dry_local_out.contains("rust_target")
+            && dry_local_out.contains("merged_worktree")
+            && !dry_local_out.contains("WOULD DELETE")
+            && !dry_local_out.contains("Re-run with `--apply`"),
+        "I3: dry-run output must use updated candidate wording and never prompt --apply:\n{dry_local_out}"
     );
+    assert_eq!(
+        std::fs::read(&index_path).unwrap(),
+        index_before,
+        "I2: dry-run GC must not rewrite .git/index"
+    );
+    assert_eq!(
+        std::fs::metadata(&index_path).unwrap().modified().unwrap(),
+        index_mtime_before,
+        "I2: dry-run GC must not touch .git/index mtime"
+    );
+    assert!(!ssh_marker.exists(), "local dry-run must not invoke ssh");
+    assert!(fake_target.exists() && wt_path.exists());
+
+    // `--remotes` dry-run alone makes ZERO ssh calls AND ZERO docker calls!
+    let _ = std::fs::remove_file(&ssh_marker);
+    let _ = std::fs::remove_file(&docker_marker);
+    let cli_dry_remotes = Command::new(&bin)
+        .env("PATH", &sentinel_path)
+        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .args(["--root", root.to_str().unwrap(), "gc", "--remotes"])
+        .output()
+        .unwrap();
     assert!(
-        !ssh_marker.exists(),
-        "dry-run `gc --remotes` must not invoke ssh"
+        cli_dry_remotes.status.success(),
+        "CLI dry-run `gc --remotes` should succeed: {}",
+        String::from_utf8_lossy(&cli_dry_remotes.stderr)
     );
+    let dry_rem_stdout = String::from_utf8_lossy(&cli_dry_remotes.stdout);
+    assert!(
+        dry_rem_stdout.contains("remote not scanned, no SSH executed")
+            && !dry_rem_stdout.contains("Re-run with `--apply`"),
+        "dry-run must report remote disabled honestly and not prompt --apply:\n{dry_rem_stdout}"
+    );
+    assert!(!ssh_marker.exists(), "dry-run `gc --remotes` must not invoke ssh");
+    assert!(!docker_marker.exists(), "dry-run `gc --remotes` alone must not invoke docker");
 
     // Verify CLI help works cleanly for root & key subcommands
     let parsed = Cli::try_parse_from(["peerswarm", "status", "--json"]).unwrap();

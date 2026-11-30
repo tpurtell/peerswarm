@@ -120,7 +120,7 @@ peerswarm worktree create --peer codex --task k8-fuse-fork --repo ~/Developer/sp
 peerswarm resource exec --locks build --nice 19 -- cargo test --workspace
 peerswarm resource exec --locks sparks,gpu1 --max-run 1800 -- ./run-benchmark.sh
 
-# Clean up worktree + target after merge
+# Clean up worktree after merge (WARNING — Item #71: check submodules manually for uncommitted edits before removing!)
 peerswarm worktree remove k8-fuse
 ```
 
@@ -239,11 +239,10 @@ All build caches, task worktrees, and artifacts belong inside `peerswarm.state/`
 
 ```bash
 peerswarm disk --remotes
-peerswarm gc --targets --merged-worktrees          # dry-run preview
-peerswarm gc --targets --merged-worktrees --apply  # live-checked deletion
+peerswarm gc --targets --merged-worktrees          # list-only dry-run candidate preview
 ```
 
-`peerswarm gc` refuses to delete anything with active PIDs, running Docker mounts, uncommitted changes, or open work items.
+> **Safe-stop (Item #57):** Destructive `peerswarm gc --apply` (local and remote targets, merged worktrees, and stale builds) is currently **disabled** pending the fail-closed tracked-GC redesign. `peerswarm gc` operates strictly in list-only preview mode, does not execute SSH on `--remotes`, and its preview checks do not prove a directory is safe to delete.
 
 ## 9. Google Colab Overflow Compute Lane (`--lane colab`)
 
