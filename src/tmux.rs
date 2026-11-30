@@ -2410,6 +2410,10 @@ pub fn classify_screen_with_evidence(
     cli: &str,
     raw_screen: &str,
 ) -> (&'static str, Option<String>, Option<String>) {
+    classify_screen_inner(cli, raw_screen, true)
+}
+
+fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&'static str, Option<String>, Option<String>) {
     let cleaned = strip_ansi(raw_screen);
     let lines: Vec<&str> = cleaned
         .lines()
@@ -2428,6 +2432,7 @@ pub fn classify_screen_with_evidence(
     let bottom4 = lines[lines.len().saturating_sub(4)..].join("\n");
     let bottom2 = lines[lines.len().saturating_sub(2)..].join("\n");
 
+    if detect_limits {
     static QUOTA_CODE_RE: OnceLock<Regex> = OnceLock::new();
     let quota_code_re = QUOTA_CODE_RE.get_or_init(|| {
         // A quota diagnosis can persist an exhausted account and trigger failover.
@@ -2499,6 +2504,7 @@ pub fn classify_screen_with_evidence(
             Some(format!("detected transient capacity/rate limit: {}", m.as_str())),
             Some(ev),
         );
+    }
     }
 
     // Check active interactive trust/approval dialogs BEFORE `busy_re`, because Claude's
@@ -2915,9 +2921,29 @@ pub(crate) fn peer_has_background_work(conn: &Connection, peer_id: &str, screen:
 
 pub(crate) fn screen_has_empty_prompt(cli: &str, screen: &str) -> bool {
     screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12)
-        .find(|l| l.trim_start().starts_with(['❯', '›', '>']))
-        .is_some_and(|line| matches!(line.trim(), "❯" | "›" | ">")
-            || (cli == "codex" && line.trim() == "› Ask Codex to do anything"))
+        .find(|l| cli_prompt_line(cli, l))
+        .is_some_and(|line| {
+            let line = line.trim();
+            match cli {
+                "claude" => line == "❯" || line.strip_prefix('❯').is_some_and(|s| {
+                    let s = s.trim();
+                    s.starts_with("Try \"") && s.ends_with('"')
+                }),
+                "codex" => line == "›" || line == "› Ask Codex to do anything",
+                "agy" => matches!(line, "❯" | ">"),
+                _ => false,
+            }
+        })
+}
+
+fn cli_prompt_line(cli: &str, line: &str) -> bool {
+    let line = line.trim_start();
+    match cli {
+        "claude" => line.starts_with('❯'),
+        "codex" => line.starts_with('›'),
+        "agy" => line.starts_with(['❯', '>']),
+        _ => false,
+    }
 }
 
 /// A blank prompt is not proof that a peer has no active background work.
@@ -2926,7 +2952,7 @@ pub(crate) fn screen_has_empty_prompt(cli: &str, screen: &str) -> bool {
 pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
     if !screen_has_empty_prompt(cli, screen) { return false; }
     let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
-    let Some(prompt) = lines.iter().rposition(|l| l.trim_start().starts_with(['❯', '›', '>'])) else { return false; };
+    let Some(prompt) = lines.iter().rposition(|l| cli_prompt_line(cli, l)) else { return false; };
     let footer: Vec<&str> = lines[prompt + 1..].iter().map(|l| l.trim())
         .filter(|l| !l.chars().all(|c| matches!(c, '─' | '━' | '┄' | '╌' | ' '))).collect();
     if footer.is_empty() || footer.iter().any(|l| l.ends_with('…') || l.ends_with('·')) && cli != "codex" {
@@ -2983,7 +3009,27 @@ pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
 }
 
 pub(crate) fn peer_input_idle_proven(conn: &Connection, peer_id: &str, cli: &str, screen: &str) -> Result<bool> {
-    Ok(idle_footer_proven(cli, screen) && !peer_has_background_work(conn, peer_id, screen)?)
+    // Do not let a quota diagnostic short-circuit independent activity and
+    // modal detection. This predicate governs terminal input/relaunch, not
+    // the informational health status returned to the dashboard.
+    static ACTIVE: OnceLock<Regex> = OnceLock::new();
+    let active = ACTIVE.get_or_init(|| Regex::new(r"(?i)esc(?:ape)? to (?:cancel|interrupt)|ctrl\+c to interrupt|\b[1-9]\d* queued\b|edit queued messages|↓ to manage|\b[1-9]\d* commands? still running\b|^\s*[⠁-⣿✶•●◯]+\s*(?:Working|Thinking|Considering|Running|Waiting|Generating|Agent\()|^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\].*\brunning$").unwrap());
+    let recent: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let recent = &recent[recent.len().saturating_sub(14)..];
+    Ok(classify_screen_inner(cli, screen, false).0 == "idle"
+        && !screen_has_approval_modal(screen)
+        && !recent.iter().any(|l| active.is_match(l))
+        && !(cli == "codex" && is_codex_subagent_view(screen))
+        && idle_footer_proven(cli, screen) && !peer_has_background_work(conn, peer_id, screen)?)
+}
+
+pub(crate) fn screen_has_approval_modal(screen: &str) -> bool {
+    let cleaned = strip_ansi(screen);
+    let lines: Vec<&str> = cleaned.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tail = &lines[lines.len().saturating_sub(14)..];
+    static TRUST: OnceLock<Regex> = OnceLock::new();
+    let trust = TRUST.get_or_init(|| Regex::new(r"(?i)permission required|allow this tool|approve\?|press enter to confirm").unwrap());
+    detect_active_approval_modal(tail).is_some() || tail.iter().any(|l| trust.is_match(l))
 }
 
 pub fn maybe_nudge_peer(

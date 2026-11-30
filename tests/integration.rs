@@ -2068,6 +2068,26 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     assert_eq!(accounts::active_account_id(&conn, "claude").unwrap(), "vimoin");
     let alerts: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
     assert_eq!(alerts, 1);
+
+    // Positive control: once the same real depletion is accompanied by a
+    // complete work-free idle footer, automatic switching still works. Use
+    // only a fixture executable on the isolated socket, never a real CLI.
+    conn.execute("DELETE FROM subagents WHERE id='quota-fixture'", []).unwrap();
+    let target = ws.tmux_target_for("claude");
+    assert!(Command::new("tmux").arg("-S").arg(guard.socket_path())
+        .args(["respawn-pane", "-k", "-t", &target, "printf '❯ \\n⏵⏵ bypass permissions on · ⧉ 8\\n'; sleep 30"])
+        .status().unwrap().success());
+    thread::sleep(Duration::from_millis(300));
+    let fake = root.join("quota-switch-fixture.sh");
+    std::fs::write(&fake, "#!/bin/bash\nprintf 'fixture account switch completed\\n'\nsleep 30\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut safe_ws = ws.clone();
+    safe_ws.config.peers.get_mut("claude").unwrap().executable=Some(fake.display().to_string());
+    let switched = accounts::evaluate_auto_failover(&safe_ws, &conn).unwrap();
+    assert_eq!(switched.len(), 1);
+    assert!(switched[0].relaunched);
+    assert_eq!(accounts::active_account_id(&conn, "claude").unwrap(), "tpurtell");
 }
 
 #[test]

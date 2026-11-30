@@ -446,7 +446,8 @@ fn confirmed_depleted(acc: &AccountRecord, threshold: f64, now: DateTime<Utc>) -
 pub fn reconcile_legacy_quota_flags(conn: &Connection) -> Result<usize> {
     const KEY: &str = "quota.evidence_cleanup_v1";
     if crate::db::get_meta(conn, KEY).is_some() { return Ok(0); }
-    let tx = conn.unchecked_transaction()?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if crate::db::get_meta(&tx, KEY).is_some() { return Ok(0); }
     let rows = {
         let mut stmt = tx.prepare(
             "SELECT a.peer_id,a.account_id,s.created_at,s.source FROM accounts a

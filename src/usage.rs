@@ -745,7 +745,7 @@ fn codex_status_blocks(screen: &str) -> Vec<&str> {
 }
 
 fn new_usage_reading(cli: &str, before: &str, current: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
-    if before == current || tmux::classify_screen(cli, current).0 == "asking" {
+    if before == current || tmux::screen_has_approval_modal(current) {
         return None;
     }
     match cli {
@@ -774,7 +774,7 @@ fn usage_overlay(cli: &str, screen: &str) -> bool {
             trimmed.starts_with(['❯', '›', '>']) || trimmed.starts_with('✶')
                 || l.to_ascii_lowercase().contains("esc to interrupt")
         })
-        || tmux::classify_screen(cli, screen).0 == "asking" {
+        || tmux::screen_has_approval_modal(screen) {
         return false;
     }
     match cli {
@@ -853,7 +853,7 @@ pub(crate) fn probe_peer_usage_locked(
     while std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(600));
         let cap = tmux::capture_pane(&health.tmux_target, 0)?;
-        if tmux::classify_screen(&peer_cfg.cli, &cap).0 == "asking" { return Ok(None); }
+        if tmux::screen_has_approval_modal(&cap) { return Ok(None); }
         if let Some(reading) = new_usage_reading(&peer_cfg.cli, &before, &cap, Utc::now()) {
             // No blind Escape on timeout or unfamiliar/changed screen.
             if matches!(peer_cfg.cli.as_str(), "agy" | "claude") {
@@ -4462,11 +4462,23 @@ mod tests {
         assert!(!tmux::idle_footer_proven("claude", ""));
         assert!(!tmux::idle_footer_proven("claude", "❯ \n⏵⏵ bypass permi…"));
         assert!(!tmux::idle_footer_proven("claude", &claude.replace("❯ ", "❯ unsent draft")));
+        assert!(tmux::idle_footer_proven("claude", &claude.replace("❯ ", "❯ Try \"write a test\"")));
+        assert!(!tmux::idle_footer_proven("claude", &claude.replace("❯ ", "> ")));
         assert!(tmux::idle_footer_proven("agy", ">\n? for shortcuts    Gemini 4 Neon · high"));
         assert!(!tmux::idle_footer_proven("agy", ">\n? for shortcuts    Gemini 4 Neon · high · 1 subagent(s)"));
         let codex = "› Ask Codex to do anything\nGPT-6.2-Sol high · ~/Developer/cuteafd ·\nContext 54% left · weekly 69% left · 6.31M used · 1.14M out · Main [default]\n← for agents · ? for shortcuts  ⚠ 1 warning · f2 to view";
         assert!(tmux::idle_footer_proven("codex", codex));
         assert!(!tmux::idle_footer_proven("codex", &format!("{codex} · 1 monitor")));
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let quota = "You have reached your weekly limit.";
+        assert!(tmux::peer_input_idle_proven(&conn, "claude", "claude", &format!("{quota}\n{claude}")).unwrap());
+        for activity in ["✶ Considering… (esc to interrupt)", "⠋ Thinking...", "Permission required: press enter to confirm", "↓ to manage"] {
+            let screen = format!("{quota}\n{activity}\n{claude}");
+            assert!(!tmux::peer_input_idle_proven(&conn, "claude", "claude", &screen).unwrap(), "{activity}");
+        }
+        assert!(!tmux::peer_input_idle_proven(&conn,"codex","codex",&format!("{quota}\n• Working (esc to interrupt)\n{codex}")).unwrap());
+        assert!(!tmux::peer_input_idle_proven(&conn,"agy","agy",&format!("{quota}\n● [09:32:53] sleep 30 running\n>\n? for shortcuts Gemini 4 Neon · high")).unwrap());
     }
 
     #[test]
