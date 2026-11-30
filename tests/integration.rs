@@ -6308,6 +6308,8 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
         keys.operator_token
     ));
     let full_v: serde_json::Value = serde_json::from_slice(&full_b).unwrap();
+    assert!(full_v.get("gpu_series").is_some());
+    assert!(full_v.get("gpu_history_series").is_some());
     let gpu0 = full_v["resources"]["resources"]
         .as_array()
         .unwrap()
@@ -6324,6 +6326,7 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
     ));
     let slim_v: serde_json::Value = serde_json::from_slice(&slim_b).unwrap();
     assert!(slim_v.get("gpu_series").is_none());
+    assert!(slim_v.get("gpu_history_series").is_none());
     assert!(slim_v.get("token_series").is_none());
     assert_eq!(slim_v["items"][0]["body"].as_str().unwrap().len(), 300);
     assert_eq!(slim_v["items"][0]["body_truncated"], true);
@@ -6341,6 +6344,7 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
     ));
     let slim_ser_v: serde_json::Value = serde_json::from_slice(&slim_ser_b).unwrap();
     assert!(slim_ser_v.get("gpu_series").is_some());
+    assert!(slim_ser_v.get("gpu_history_series").is_some());
     assert!(slim_ser_v.get("token_series").is_some());
 
     // 4. On-demand full-row getters: /api/mail, /api/subagent, /api/item, /api/job
@@ -6386,14 +6390,15 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
     assert_eq!(gz_v["project"], "demo");
     assert!(gz_b.len() < gunzipped.len(), "gzip payload should be smaller than uncompressed JSON");
 
-    // 6. GET /api/stream?slim=1 streams slim snapshot over SSE (requires auth)
-    {
+    // 6. All stream modes preserve the same raw/history chart contract.
+    for (path, has_series, slim) in [("/api/stream?slim=1", false, true),
+        ("/api/stream?slim=1&series=1", true, true), ("/api/stream", true, false)] {
         use std::io::{BufRead, BufReader};
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         s.write_all(
             format!(
-                "GET /api/stream?slim=1 HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
                 keys.operator_token
             )
             .as_bytes(),
@@ -6413,8 +6418,10 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
             }
         }
         let sse_snap: serde_json::Value = serde_json::from_str(&snap_data).unwrap();
-        assert!(sse_snap.get("gpu_series").is_none());
-        assert_eq!(sse_snap["items"][0]["body_truncated"], true);
+        assert_eq!(sse_snap.get("gpu_series").is_some(), has_series);
+        assert_eq!(sse_snap.get("gpu_history_series").is_some(), has_series);
+        assert_eq!(sse_snap.get("token_series").is_some(), has_series);
+        if slim { assert_eq!(sse_snap["items"][0]["body_truncated"], true); }
     }
 
     stop.store(true, Ordering::Relaxed);

@@ -2574,9 +2574,9 @@ function sparkline(vals, color) {
   const pts = vals.map((v, i) => `${(i / (vals.length - 1) * w).toFixed(1)},${(h - 2 - Math.min(100, Math.max(0, v)) / 100 * (h - 4)).toFixed(1)}`).join(' ');
   return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>`;
 }
-function gpuSeriesBy() {
+function gpuSeriesBy(name = 'gpu_series') {
   const by = {};
-  for (const g of series('gpu_series')) (by[gpuKey(g)] ||= []).push(g);
+  for (const g of series(name)) (by[gpuKey(g)] ||= []).push(g);
   for (const k in by) by[k].sort((a, b) => ms2(a.created_at) - ms2(b.created_at));
   return by;
 }
@@ -5569,7 +5569,7 @@ function chartSetup(id) {
   ctx.clearRect(0, 0, w, h);
   return { ctx, w, h, ink: cssVar('--tx3'), ink1: cssVar('--tx'), grid: cssVar('--line'), surf: cssVar('--surf') };
 }
-function chartFrame(g, pad, maxVal, fmt, t0, t1) {
+function chartFrame(g, pad, maxVal, fmt, t0, t1, timeTicks = 0) {
   const { ctx, w, h } = g;
   const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
   ctx.font = `12px ${SANS}`; ctx.textAlign = 'left'; ctx.lineWidth = 1;
@@ -5582,14 +5582,27 @@ function chartFrame(g, pad, maxVal, fmt, t0, t1) {
     ctx.fillStyle = g.ink;
     ctx.fillText(new Date(t0).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), pad.l, h - 6);
     ctx.textAlign = 'right'; ctx.fillText(new Date(t1).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), w - pad.r, h - 6); ctx.textAlign = 'left';
+    // Only the long GPU chart requests intermediate ticks; reduce them on
+    // narrow phones so local-time labels don't overlap.
+    const ticks = timeTicks > 0 && pw < 280 ? 2 : timeTicks;
+    ctx.textAlign = 'center';
+    for (let i = 1; i < ticks; i++) {
+      const f = i / ticks, x = pad.l + pw * f;
+      ctx.strokeStyle = g.grid; ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+      ctx.fillText(new Date(t0 + (t1 - t0) * f).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}), x, h - 6);
+    }
+    ctx.textAlign = 'left';
   }
   return { pw, ph };
 }
-function drawLine(g, pts, color) {
+function drawLine(g, pts, color, markEnd = true) {
   const { ctx } = g;
   if (!pts.length) return;
   ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = 'round';
   ctx.beginPath(); pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.stroke();
+  // Single samples must remain visible; multi-point historical segments do
+  // not need misleading endpoint markers at every gap.
+  if (!markEnd && pts.length > 1) return;
   const e = pts[pts.length - 1];
   ctx.fillStyle = g.surf; ctx.beginPath(); ctx.arc(e[0], e[1], 5, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = color; ctx.beginPath(); ctx.arc(e[0], e[1], 3.2, 0, Math.PI * 2); ctx.fill();
@@ -5633,7 +5646,9 @@ function drawGpuPeaks(g, segments, color) {
 function drawGpuChart() {
   const g = chartSetup('gpuChart'); if (!g) return;
   const t1 = ms2(SNAP && SNAP.server_time) || Date.now(), span = 4 * 60 * 60 * 1000, t0 = t1 - span;
-  const by = gpuSeriesBy();
+  const hasHistory = Array.isArray(SNAP && SNAP.gpu_history_series)
+    || (!Array.isArray(SNAP && SNAP.gpu_series) && Array.isArray(SERIES.gpu_history_series));
+  const by = gpuSeriesBy(hasHistory ? 'gpu_history_series' : 'gpu_series');
   for (const k of Object.keys(by)) { by[k] = by[k].filter(p => ms2(p.created_at) >= t0 && ms2(p.created_at) <= t1); if (!by[k].length) delete by[k]; }
   const keys = Object.keys(by);
   if (!keys.length) { g.ctx.fillStyle = g.ink; g.ctx.font = `14px ${SANS}`; g.ctx.fillText('No GPU samples in the last 4 hours.', 8, g.h / 2); put('gpuChartNote', ''); return; }
@@ -5644,7 +5659,7 @@ function drawGpuChart() {
   const local = keys.filter(k => isLocalGpu(by[k][0])).sort().slice(0, 2);
   const rest = keys.filter(k => !local.includes(k));
   const pad = { l: 40, r: 12, t: 10, b: 24 };
-  const { pw, ph } = chartFrame(g, pad, 100, v => `${Math.round(v)}%`, t0, t1);
+  const { pw, ph } = chartFrame(g, pad, 100, v => `${Math.round(v)}%`, t0, t1, 4);
   const xy = (t, v) => [pad.l + ((t - t0) / span) * pw, pad.t + ph * (1 - Math.min(100, v) / 100)];
   const lines = local.map((k, i) => ({ name: `${k.split(':')[0] || 'gpu'} #${k.split(':')[1]}`, color: palette[i], segments: gpuChartSegments(by[k].map(p => [ms2(p.created_at), p.util_pct]), t0, t1, xy), peaks: gpuChartSegments(by[k].map(p => [ms2(p.created_at), p.util_peak_pct]), t0, t1, xy) }));
   if (rest.length) {
@@ -5661,10 +5676,12 @@ function drawGpuChart() {
     lines.push({ name: `other GPUs (${rest.length}, observed)`, color: palette[Math.min(2, local.length)], segments: gpuChartSegments(samples, t0, t1, xy), peaks: gpuChartSegments(peaks, t0, t1, xy) });
   }
   lines.forEach(l => drawGpuPeaks(g, l.peaks, l.color));
-  lines.forEach(l => l.segments.forEach(pts => drawLine(g, pts, l.color)));
+  lines.forEach(l => l.segments.forEach((pts, i) => drawLine(g, pts, l.color, i === l.segments.length - 1)));
   const havePeaks = keys.some(k => by[k].some(p => Number.isFinite(p.util_peak_pct)));
-  const earliest = Math.min(...keys.map(k => ms2(by[k][0].created_at))), minutes = Math.ceil((t1 - earliest) / 60000);
-  const coverage = minutes < 239 ? ` · ${Math.floor(minutes / 60)}h ${minutes % 60}m observed span` : '';
+  const earliest = Math.min(...keys.map(k => ms2(by[k][0].created_at))), latest = Math.max(...keys.map(k => ms2(by[k][by[k].length - 1].created_at)));
+  const minutes = Math.floor((latest - earliest) / 60000), stale = Math.floor((t1 - latest) / 60000);
+  const partial = keys.some(k => ms2(by[k][0].created_at) > t0 + 90000 || ms2(by[k][by[k].length - 1].created_at) < t1 - 90000);
+  const coverage = (partial || minutes < 238 ? ` · first to last sample: ${Math.floor(minutes / 60)}h ${minutes % 60}m; partial device coverage` : '') + (stale >= 2 ? ` · newest sample ${stale}m ago` : '');
   const note = havePeaks ? 'Solid: 1-minute mean · dashed: observed peak' + (rest.length ? ' (other GPUs: highest individual peak)' : '') : 'Recent raw samples only (older server)';
   put('gpuChartNote', `<div>${esc(note + ' · gaps indicate missing samples' + coverage)}</div><div class="meta" style="margin-top:6px">${lines.map(l => `<span style="display:inline-flex;align-items:center;gap:5px"><i style="width:12px;height:3px;border-radius:2px;background:${l.color}"></i>${esc(l.name)}</span>`).join('')}</div>`);
 }
@@ -6107,14 +6124,14 @@ function fromSwCache(res) { return res.headers.get('X-PeerSwarm-Cached') === '1'
 // The slim shape (contract §6): long text fields are cut to 300 chars and the chart series are left out.
 // A server from before §6 ignores the parameter and sends everything, which the page handles the same way.
 const SNAPSHOT_URL = '/api/snapshot?slim=1';
-const SERIES = { token_series: null, gpu_series: null, at: 0, busy: false };
+const SERIES = { token_series: null, gpu_series: null, gpu_history_series: null, at: 0, busy: false };
 function series(name) { return (SNAP && SNAP[name]) || SERIES[name] || []; }
 async function loadSeries() { // charts need the series the slim stream leaves out; fetch them only while a chart is on screen
   if (!SNAP || SNAP.token_series !== undefined || SERIES.busy || Date.now() - SERIES.at < 60000) return;
   SERIES.busy = true;
   try {
     const r = await api('/api/snapshot?slim=1&series=1');
-    if (r.ok) { const d = await r.json(); SERIES.token_series = d.token_series || []; SERIES.gpu_series = d.gpu_series || []; SERIES.at = Date.now(); renderTab(); }
+    if (r.ok) { const d = await r.json(); SERIES.token_series = d.token_series || []; SERIES.gpu_series = d.gpu_series || []; SERIES.gpu_history_series = Array.isArray(d.gpu_history_series) ? d.gpu_history_series : null; SERIES.at = Date.now(); renderTab(); }
   } catch {}
   SERIES.busy = false;
 }
