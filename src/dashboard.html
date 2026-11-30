@@ -2851,7 +2851,7 @@ function rateText(a) { // the long form, for the expanded account
 // usage from that coordinator's own /usage or /status screen, when it can prove the coordinator is idle. The page only
 // asks and says what came back: it never asks again by itself, and every answer except a refusal to sign in is
 // followed by a read of the snapshot, because the reading shown on the tile is the snapshot's, not the answer's.
-const BUDGET_RF = {};          // coordinator -> { busy, note, bad, ask }. ask: 'again' = offer "Sign in again"; 'open' = offer the unlock sheet
+const BUDGET_RF = {};          // coordinator -> { busy, note, bad, ask }. ask: 'again' = offer "Sign in again" while a token is stored; 'open' = offer the unlock sheet. On a device with no token and no session either one offers the unlock sheet
 const BUDGET_SIGNIN = { busy: false, peer: null };   // one sign-in check at a time for the whole page, whichever tile asked for it
 let BUDGET_RF_LIMIT_MS = 20000;   // the server answers within about 8 s. A request with no answer by then is treated as lost: it is not withdrawn, and whatever it answers later is not shown.
 function budgetRefreshHtml(p) {
@@ -2864,8 +2864,8 @@ function budgetNoteHtml(p) {
   if (!s || !s.note) return '';
   const who = esc(p.peer_id), mine = BUDGET_SIGNIN.busy && BUDGET_SIGNIN.peer === p.peer_id;
   // The button sits under the note, outside it, so the note alone is what is read out when it changes.
-  const b = s.ask === 'again' ? `<button class="bref bsign" data-act="budget-signin" data-id="${who}"${BUDGET_SIGNIN.busy ? ' disabled' : ''}${mine ? ' aria-busy="true"' : ''}><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span>${mine ? 'Signing in…' : 'Sign in again'}</span></button>`
-    : s.ask === 'open' && !isUnlocked() ? `<button class="bref bsign" data-act="budget-unlock" data-id="${who}"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span>Sign in</span></button>` : '';
+  const b = s.ask === 'again' && getOperatorToken() ? `<button class="bref bsign" data-act="budget-signin" data-id="${who}"${BUDGET_SIGNIN.busy ? ' disabled' : ''}${mine ? ' aria-busy="true"' : ''}><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span>${mine ? 'Signing in…' : 'Sign in again'}</span></button>`
+    : s.ask && !isUnlocked() ? `<button class="bref bsign" data-act="budget-unlock" data-id="${who}"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span>Sign in</span></button>` : '';
   return `<div class="bnote${s.bad ? ' bad' : ''}" role="status">${esc(s.note)}</div>${b ? `<div class="btools">${b}</div>` : ''}`;
 }
 function budgetRefreshSaid(peer, res, e) { // what one answer means, in the page's words. -> [text, is it a failure]
@@ -2952,20 +2952,24 @@ async function budgetRefresh(peer) {
 async function budgetSignIn(peer) {
   const s = BUDGET_RF[peer];
   if (BUDGET_SIGNIN.busy || !s || s.ask !== 'again') return;
+  const tok = getOperatorToken();                          // the token this tap is about
   Object.assign(BUDGET_SIGNIN, { busy: true, peer }); budgetDraw();
-  let ok = false;
-  try { ok = await ensureSession(true, true); } catch {}   // quiet: where a rejection is shown is decided below, when the answer is in
+  try { await ensureSession(true, true); } catch {}        // quiet: where a rejection is shown is decided below, when the answer is in
   Object.assign(BUDGET_SIGNIN, { busy: false, peer: null });
-  // ensureSession answers false for a rejected token (which it has removed), for a refused address (AUTH.forbidden
-  // says why) and for an answer that settles nothing (no connection, a server error). Only the first ends the token.
-  const rejected = !ok && !getOperatorToken();
-  const said = ok ? { note: 'Signed in. Press Refresh to read the usage.', bad: false, ask: '' }
-    : rejected ? { note: 'The token saved on this device was rejected, so it has been removed. Sign in, then press Refresh again.', bad: true, ask: 'open' }
-    : { note: AUTH.forbidden ? `${AUTH.forbidden} The saved token is kept.` : 'Sign-in couldn’t be checked: the server gave no answer. The saved token is kept.', bad: true, ask: 'again' };
+  // What is said is what the check of that token found (AUTH.checked), never a guess from what is stored now:
+  // "rejected" only when the server answered 401 for it while it was still the stored token; an address refusal only
+  // when this check met it. If the token was replaced or cleared meanwhile, or no check of it ran, nothing is claimed.
+  const c = AUTH.checked, kind = tok && c && c.tok === tok ? c.kind : 'changed', has = !!getOperatorToken();
+  const said = kind === 'ok' ? { note: 'Signed in. Press Refresh to read the usage.', bad: false, ask: '' }
+    : kind === 'rejected' ? { note: 'The token saved on this device was rejected, so it has been removed. Sign in, then press Refresh again.', bad: true, ask: 'open' }
+    : kind === 'refused' ? { note: `${c.text} The saved token is kept.`, bad: true, ask: 'again' }
+    : kind === 'unchecked' ? { note: 'Sign-in couldn’t be checked: the server gave no answer. The saved token is kept.', bad: true, ask: 'again' }
+    : has ? { note: 'The saved token changed while this was being checked. Press Sign in again if you need to.', bad: false, ask: 'again' }
+    : { note: `The saved token was removed while this was being checked. ${isUnlocked() ? 'Press Refresh again.' : 'Sign in, then press Refresh again.'}`, bad: false, ask: 'open' };
   for (const t of Object.values(BUDGET_RF)) if (t.ask === 'again' && !t.busy) Object.assign(t, said);
   budgetDraw();
   if (!budgetShowing(peer)) return;                        // the operator has gone elsewhere: the tile keeps the result, and nothing opens there
-  if (rejected) { tokenRejected(); return; }               // the usual words and the usual token and passkey screen, over the tile that asked
+  if (kind === 'rejected') { if (!getOperatorToken()) tokenRejected(); return; }   // the usual words and the usual token and passkey screen, over the tile that asked (nothing is stored, so nothing is removed here)
   // The pressed button was drawn again, or is gone: the keyboard stays on this tile, on what can be pressed next.
   const box = $(SHEETS.length ? 'peerBody' : 'budgetGrid'), mine = `.bref[data-id="${CSS.escape(peer)}"]:not([disabled])`;
   const next = box.querySelector(mine + '[data-act="budget-signin"]') || box.querySelector(mine);
@@ -6151,6 +6155,9 @@ const AUTH = {
   locked: false,       // the server refused a read for lack of a credential
   forbidden: null,     // message when the server refused this origin
   minting: null, lastMint: 0,
+  mintTok: null,       // the token the check in `minting` is for: its answer belongs to that token and to no other
+  mintSilent: false,   // that check opens no sheet and shows no message: true only while every caller waiting on it asked for that
+  checked: null,       // the last finished check: { tok, kind: 'ok' | 'rejected' | 'refused' | 'unchecked' | 'changed', text }
 };
 function isUnlocked() { return !!getOperatorToken() || AUTH.session; }
 function applySessionInfo(d) {
@@ -6174,15 +6181,26 @@ async function loadAuthStatus() {
   renderLock();
 }
 // Turn the stored token into a session cookie. Single-flight; safe to call often.
+// A check belongs to the token it was sent with. Its answer is used only while that token is still the stored one: a
+// 401 never removes a token saved since, and a late success never signs a newer token in. A call made while a check
+// of another token is running waits for that one, then checks the token stored by then, so the newest save wins and
+// no token is ever answered for by another's check.
 // silent: a caller that says the result itself, where it belongs (budgetSignIn). A rejected token is still removed
-// and a refused address still noted, but no sheet opens and no message shows. A check already running keeps the
-// rule it was started with.
+// and a refused address still noted, but no sheet opens and no message shows. Any ordinary caller that joins the
+// check makes it an ordinary one again, so it is never left without its message.
+// AUTH.checked says what the last finished check found, for that one caller; everyone else gets true or false as before.
 function ensureSession(force, silent) {
   const tok = getOperatorToken();
   if (!tok || AUTH.legacy === true) return Promise.resolve(false);
   if (AUTH.session && !force) return Promise.resolve(true);
-  if (AUTH.minting) return AUTH.minting;
+  if (AUTH.minting) {
+    if (AUTH.mintTok === tok) { if (!silent) AUTH.mintSilent = false; return AUTH.minting; }
+    const again = () => ensureSession(force, silent);   // another token's check: not this token's answer, whatever it says
+    return AUTH.minting.then(again, again);
+  }
+  AUTH.mintTok = tok; AUTH.mintSilent = !!silent;
   AUTH.minting = (async () => {
+    let kind = 'unchecked', text = '';
     try {
       const r = await fetch('/api/operator/session', {
         method: 'POST', credentials: 'same-origin',
@@ -6190,13 +6208,21 @@ function ensureSession(force, silent) {
       });
       if (r.status === 404 || r.status === 405) { AUTH.legacy = true; return false; }
       AUTH.legacy = false;                       // the endpoint exists, whatever it answers next
-      if (r.status === 401) { tokenRejected(silent); return false; }
-      if (r.status === 403 || r.status === 409) { await noteForbidden(r, silent); return false; }
+      if (r.status === 401) {
+        if (getOperatorToken() === tok) { tokenRejected(AUTH.mintSilent); kind = 'rejected'; }   // only the token that was refused is removed
+        return false;
+      }
+      if (r.status === 403 || r.status === 409) { if (await noteForbidden(r, AUTH.mintSilent)) { kind = 'refused'; text = AUTH.forbidden; } return false; }
       if (!r.ok) return false;
       const d = await r.json().catch(() => ({}));
+      if (getOperatorToken() !== tok) return false;   // replaced or cleared meanwhile: this answer signs nothing in
       applySessionInfo({ session: Object.assign({ active: true, via: 'token' }, d.session || {}) });
+      kind = 'ok';
       return true;
-    } catch { return false; } finally { AUTH.minting = null; AUTH.lastMint = Date.now(); renderLock(); }
+    } catch { return false; } finally {
+      if (kind !== 'rejected' && getOperatorToken() !== tok) kind = 'changed';   // whatever came back, it is no longer about the stored token
+      AUTH.checked = { tok, kind, text }; AUTH.minting = null; AUTH.mintTok = null; AUTH.lastMint = Date.now(); renderLock();
+    }
   })();
   return AUTH.minting;
 }
@@ -6209,13 +6235,14 @@ function tokenRejected(silent) { // silent: the caller offers the unlock sheet i
 async function noteForbidden(res, silent) {
   let d = {}; try { d = await res.json(); } catch {}
   const aboutOrigin = ['foreign_origin', 'session_header_required', 'insecure_origin'].includes(d.code) || (!d.code && /\b(host|origin)\b/i.test(String(d.error || '')));
-  if (!aboutOrigin) return;   // e.g. an artifact path outside the store: not an address problem
+  if (!aboutOrigin) return false;   // e.g. an artifact path outside the store: not an address problem
   const where = AUTH.passkeys.origin || 'its HTTPS tailnet address';
   AUTH.forbidden = d.code === 'session_header_required' ? 'The server refused the request (missing session header). Reload the page.'
     : d.code === 'insecure_origin' ? `The server will not start a session over this address. Open the dashboard at ${where}.`
     : `The server refused this address (${location.origin}). Open the dashboard at ${where}.`;
   renderLock();
   if (!silent) toast(AUTH.forbidden, { error: true, ms: 8000 });
+  return true;
 }
 async function purgeLocalData() { // nothing readable may stay on a device that is no longer signed in
   if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
@@ -6482,8 +6509,8 @@ async function saveOperatorToken() {
   try { localStorage.setItem('peerswarm_op_token', val); } catch {}
   inp.value = '';
   updateAuthBar();
-  const ok = await ensureSession(true);
-  if (!getOperatorToken()) return;            // the server rejected it; tokenRejected() has said so
+  const ok = await ensureSession(true);       // this token's own check, after any check of an older token has finished
+  if (getOperatorToken() !== val) return;     // rejected and removed (tokenRejected() has said so), or replaced by a newer save, whose own call says how that went
   setInboxNotice(ok ? 'Unlocked. This device is signed in.' : 'Operator token saved on this device.', false);
   await unlocked();
 }
