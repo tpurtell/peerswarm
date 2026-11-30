@@ -1623,6 +1623,26 @@ fn test_drain_pause_resume_and_schedule_advisor() {
     usage::set_account_quota(&conn, "codex", "default", Some(90.0), None, None).unwrap();
     let adv3 = schedule::recommend_peer(&ws, &conn, "feature", "standard", None, true).unwrap();
     assert_eq!(adv3.recommended_peer.as_deref(), Some("codex"));
+
+    // Use a neutral task/standard context on Codex: no affinity/master/review
+    // penalty, zero WIP, and only the +6 ready-now health bonus outside budget.
+    let reset = (chrono::Utc::now() + chrono::Duration::days(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    usage::set_account_quota(&conn, "codex", "default", Some(65.0), None, Some(reset)).unwrap();
+    conn.execute("UPDATE peers SET status='idle', breaker_state='closed' WHERE id='codex'", []).unwrap();
+    let budget = usage::compute_budget_report(&ws, &conn).unwrap();
+    let b = budget.peers.iter().find(|b| b.peer_id == "codex").unwrap();
+    let bias = b.execution_bias;
+    assert_eq!(bias.routing_weight, b.routing_weight);
+    assert_eq!(bias.total_score, bias.base_score + bias.pace_bonus + bias.standby_bonus);
+    assert_eq!(bias.neutral_score, 50.0);
+    let advice = schedule::recommend_peer(&ws, &conn, "task", "standard", None, true).unwrap();
+    let candidate = advice.candidates.iter().find(|c| c.peer_id == "codex").unwrap();
+    assert!(candidate.eligible);
+    assert_eq!(candidate.active_wip, 0);
+    assert_eq!(candidate.score, ((bias.total_score + 6.0) * 10.0).round() / 10.0);
+    let snapshot = serde_json::to_value(&budget).unwrap();
+    let row = snapshot["peers"].as_array().unwrap().iter().find(|p| p["peer_id"] == "codex").unwrap();
+    assert_eq!(row["execution_bias"]["total_score"], bias.total_score);
 }
 
 #[test]
@@ -1976,6 +1996,7 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     let cl_a = rep_a.peers.iter().find(|p| p.peer_id == "claude").unwrap();
     assert_eq!(cl_a.routing_status, "FULL");
     assert_eq!(cl_a.standby_accounts_ready, 1);
+    assert_eq!(cl_a.execution_bias.standby_bonus, 8.0);
 
     // Scenario B: tpurtell drops to 2% -> FAILOVER_READY, candidate is vimoin
     usage::set_account_quota(&conn, "claude", "tpurtell", Some(2.0), None, Some(future_reset.clone())).unwrap();
@@ -6310,6 +6331,8 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
     let full_v: serde_json::Value = serde_json::from_slice(&full_b).unwrap();
     assert!(full_v.get("gpu_series").is_some());
     assert!(full_v.get("gpu_history_series").is_some());
+    assert!(full_v["capabilities"].as_array().unwrap().iter().any(|v| v == "budget.execution_bias"));
+    assert!(full_v["budget"]["peers"].as_array().unwrap().iter().all(|p| p["execution_bias"]["total_score"].is_number()));
     let gpu0 = full_v["resources"]["resources"]
         .as_array()
         .unwrap()
@@ -6325,6 +6348,8 @@ fn test_dashboard_v2_peer_detail_resource_owners_slim_getters_and_gzip() {
         keys.operator_token
     ));
     let slim_v: serde_json::Value = serde_json::from_slice(&slim_b).unwrap();
+    assert!(slim_v["capabilities"].as_array().unwrap().iter().any(|v| v == "budget.execution_bias"));
+    assert!(slim_v["budget"]["peers"].as_array().unwrap().iter().all(|p| p["execution_bias"]["total_score"].is_number()));
     assert!(slim_v.get("gpu_series").is_none());
     assert!(slim_v.get("gpu_history_series").is_none());
     assert!(slim_v.get("token_series").is_none());

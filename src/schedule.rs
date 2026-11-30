@@ -8,6 +8,29 @@ use serde::Serialize;
 
 pub const VALID_SCHEDULE_STATES: &[&str] = &["active", "draining", "paused"];
 
+/// Budget-only contribution to an otherwise eligible candidate's execution
+/// score. Higher is more favorable; 50 is neutral. Task, tier, workload,
+/// health and other eligibility/affinity adjustments are intentionally absent.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct BudgetExecutionBias {
+    pub routing_weight: f64,
+    pub base_score: f64,
+    pub pace_bonus: f64,
+    pub standby_bonus: f64,
+    pub total_score: f64,
+    pub neutral_score: f64,
+    pub delta: f64,
+}
+
+pub fn budget_execution_bias(routing_weight: f64, pace_delta_pct: Option<f64>, standby_accounts_ready: usize) -> BudgetExecutionBias {
+    let neutral_score = 50.0;
+    let base_score = neutral_score * routing_weight;
+    let pace_bonus = pace_delta_pct.map(|delta| (delta * 0.25).clamp(-12.0, 15.0)).unwrap_or(0.0);
+    let standby_bonus = if standby_accounts_ready > 0 { 8.0 } else { 0.0 };
+    let total_score = base_score + pace_bonus + standby_bonus;
+    BudgetExecutionBias { routing_weight, base_score, pace_bonus, standby_bonus, total_score, neutral_score, delta: total_score - neutral_score }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ScheduleCandidate {
     pub peer_id: String,
@@ -199,7 +222,9 @@ pub fn recommend_peer_with_excludes(
         }
 
         // Compute dynamic scheduling score (0..100+)
-        let mut score = if eligible { 50.0 * routing_weight } else { 0.0 };
+        let execution_bias = peer_budget.map(|b| b.execution_bias)
+            .unwrap_or_else(|| budget_execution_bias(1.0, None, 0));
+        let mut score = if eligible { execution_bias.base_score } else { 0.0 };
 
         if eligible {
             reasons.push(format!("budget={routing_status} (w={routing_weight:.2})"));
@@ -214,14 +239,14 @@ pub fn recommend_peer_with_excludes(
             if let Some(b) = peer_budget {
                 if let Some(active_acc) = b.accounts.iter().find(|a| a.is_active) {
                     if let Some(delta) = active_acc.pace_delta_pct {
-                        let pace_bonus = (delta * 0.25).clamp(-12.0, 15.0);
+                        let pace_bonus = execution_bias.pace_bonus;
                         score += pace_bonus;
                         reasons.push(format!("pace={delta:+.1}% ({pace_bonus:+.1})"));
                     }
                 }
                 // Extra capacity bonus when multi-account standby is still fresh
                 if b.standby_accounts_ready > 0 {
-                    score += 8.0;
+                    score += execution_bias.standby_bonus;
                     reasons.push(format!("+{} standby acct", b.standby_accounts_ready));
                 }
             }
@@ -381,5 +406,26 @@ fn default_kind_affinity(vendor: &str, kind: &str, tier: &str) -> bool {
         "openai" => matches!(kind, "feature" | "bug" | "infra" | "perf"),
         "anthropic" => matches!(kind, "feature" | "bug" | "task"),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_execution_bias_preserves_scheduler_terms() {
+        let neutral = budget_execution_bias(1.0, None, 0);
+        assert_eq!(neutral.total_score, 50.0);
+        assert_eq!(neutral.delta, 0.0);
+        let favorable = budget_execution_bias(1.0, Some(100.0), 2);
+        assert_eq!(favorable.pace_bonus, 15.0);
+        assert_eq!(favorable.standby_bonus, 8.0); // one capacity bonus, not per account
+        assert_eq!(favorable.total_score, 73.0);
+        let constrained = budget_execution_bias(0.5, Some(-100.0), 0);
+        assert_eq!(constrained.base_score, 25.0);
+        assert_eq!(constrained.pace_bonus, -12.0);
+        assert_eq!(constrained.total_score, 13.0);
+        assert_eq!(constrained.delta, -37.0);
     }
 }

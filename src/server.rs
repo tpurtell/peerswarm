@@ -2455,6 +2455,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "auth.session",
         "budget.notices",
         "budget.refresh",
+        "budget.execution_bias",
         "lease.holder",
         "peer.health_dismiss",
         "job.retry_chain",
