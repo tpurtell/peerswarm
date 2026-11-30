@@ -2618,8 +2618,11 @@ fn scrub_bounded_stderr_tail(
     let scrubbed: String = if raw_was_cut {
         if let Some(nl) = scrubbed_full.find('\n') {
             scrubbed_full[nl + 1..].to_string()
-        } else if let Some(ws_pos) = scrubbed_full.find(|c: char| c.is_whitespace()) {
-            scrubbed_full[ws_pos + 1..].to_string()
+        } else if let Some((ws_pos, ws_ch)) = scrubbed_full
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace())
+        {
+            scrubbed_full[ws_pos + ws_ch.len_utf8()..].to_string()
         } else {
             String::new()
         }
@@ -5226,5 +5229,54 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             bare_scheme,
             "Review #322 NIT 1: bare Authorization: Bearer must not redact scheme keyword"
         );
+    }
+
+    #[test]
+    fn test_review330_i1_multibyte_whitespace_tail_slice_no_panic() {
+        // Review #330 [IMPORTANT 1]: >5,120-char single-line stderr tail (no `\n`) whose first
+        // whitespace char is multi-byte UTF-8 (U+00A0 NBSP or U+3000 CJK ideographic space)
+        // previously panicked in `scrubbed_full[ws_pos + 1..]` on a non-char boundary.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+
+        let secret = format!("{}{}{}", "sk-or", "-v1-", "99887766554433221100aabbccddeeff");
+        for (label, ws_ch) in [("nbsp_u00a0", '\u{00A0}'), ("cjk_space_u3000", '\u{3000}')] {
+            // Total length > 4096 + 1024 = 5120 chars with ZERO `\n` and ZERO ASCII spaces before `ws_ch`.
+            let raw = format!(
+                "{}{}{ws_ch}key={secret}{ws_ch}tail_marker_{label}",
+                "A".repeat(2_000),
+                "B".repeat(MAX_OCR_DIAG_STDERR_TAIL_CHARS),
+            );
+            assert!(
+                raw.chars().count()
+                    > MAX_OCR_DIAG_STDERR_TAIL_CHARS + MAX_OCR_DIAG_STDERR_RAW_MARGIN_CHARS
+            );
+            assert!(!raw.contains('\n'));
+            let (tail, was_trunc) = scrub_bounded_stderr_tail(
+                &ws,
+                &raw,
+                std::slice::from_ref(&secret),
+                MAX_OCR_DIAG_STDERR_TAIL_CHARS,
+            );
+            assert!(was_trunc, "Review #330 I1 ({label}): expected truncated=true");
+            assert!(
+                tail.chars().count() <= MAX_OCR_DIAG_STDERR_TAIL_CHARS,
+                "Review #330 I1 ({label}): exceeded max_tail_chars"
+            );
+            assert!(
+                !tail.contains(&secret) && !tail.contains("99887766554433221100aabbccddeeff"),
+                "Review #330 I1 ({label}): secret leaked after multi-byte whitespace slice: {tail:?}"
+            );
+            assert!(
+                tail.contains(&format!("tail_marker_{label}")),
+                "Review #330 I1 ({label}): expected trailing marker intact: {tail:?}"
+            );
+        }
     }
 }
