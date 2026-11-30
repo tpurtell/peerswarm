@@ -1039,8 +1039,25 @@ pub struct ResourceDef {
     pub capacity: usize,
     #[serde(default)]
     pub description: String,
-    /// Optional SSH host for liveness/capacity probing in `resource pick --probe-ssh`
+    /// Optional SSH host owning this resource (None = local coordinator host, e.g. raptor).
+    /// Used for host-scoped lock validation, `resource pick --probe-ssh`, remote PSI gating,
+    /// and `resource status` host display.
     pub ssh_host: Option<String>,
+    /// Optional per-slot `CARGO_BUILD_JOBS` cap (e.g. `8` for `maxq-build`).
+    /// Applied when a job/command acquires this resource and does not already set a lower
+    /// positive `CARGO_BUILD_JOBS`.
+    #[serde(default)]
+    pub default_build_jobs: Option<u32>,
+    /// Optional PSI pressure gate checked before granting NEW slots on this resource.
+    /// Delays new grants when CPU/memory PSI exceeds threshold; never stops running jobs.
+    #[serde(default)]
+    pub pressure_check: Option<bool>,
+    /// Optional CPU PSI `some avg10` threshold (default: 10.0) when `pressure_check = true`.
+    #[serde(default)]
+    pub max_cpu_psi_avg10: Option<f64>,
+    /// Optional memory PSI `some avg10` threshold (default: 5.0) when `pressure_check = true`.
+    #[serde(default)]
+    pub max_mem_psi_avg10: Option<f64>,
 }
 
 fn default_one() -> usize {

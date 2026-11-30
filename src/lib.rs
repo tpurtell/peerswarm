@@ -3497,6 +3497,7 @@ fn print_peer_table(peers: &[tmux::PeerHealth]) {
 
 fn print_resource_table(rep: &resource::ResourceStatusReport) {
     for r in &rep.resources {
+        let host_tag = format!("[{}]", r.host);
         let holders: Vec<String> = r
             .holders
             .iter()
@@ -3505,10 +3506,12 @@ fn print_resource_table(rep: &resource::ResourceStatusReport) {
                     .release_by_epoch
                     .map(|e| format!(" rel_in={}s", (e - models::now_epoch()).max(0.0) as i64))
                     .unwrap_or_default();
+                let h_host = h.job_host.as_deref().unwrap_or(&r.host);
                 format!(
-                    "#{}({}:pid={}{})",
+                    "#{}({}@{}:pid={}{})",
                     h.seq,
                     h.owner,
+                    h_host,
                     h.pid,
                     if h.is_gate { ",gate" } else { &bound }
                 )
@@ -3517,11 +3520,15 @@ fn print_resource_table(rep: &resource::ResourceStatusReport) {
         let queued: Vec<String> = r
             .queued
             .iter()
-            .map(|q| format!("#{}({})", q.seq, q.owner))
+            .map(|q| {
+                let q_host = q.job_host.as_deref().unwrap_or(&r.host);
+                format!("#{}({}@{})", q.seq, q.owner, q_host)
+            })
             .collect();
         println!(
-            "  {:<12} {}/{} held=[{}] queued=[{}]",
+            "  {:<12} {:<11} {}/{} held=[{}] queued=[{}]",
             r.name,
+            host_tag,
             r.held_slots,
             r.capacity,
             holders.join(", "),

@@ -550,6 +550,19 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         Vec::new()
     };
 
+    // Fail-closed host-scoped lock validation (Item #85): remote jobs (--host <remote> or
+    // --lane colab) must never acquire coordinator-local locks (e.g. build, cpu-gate, gpu0,
+    // gpu1, sparks) or another remote host's locks.
+    if !is_local && !canonical_locks.is_empty() {
+        crate::resource::validate_locks_for_remote_host(ws, &host, &canonical_locks)?;
+    }
+
+    let capped_build_jobs =
+        crate::resource::effective_default_build_jobs(ws, &canonical_locks).map(|max_jobs| {
+            let existing = std::env::var("CARGO_BUILD_JOBS").ok();
+            crate::resource::clamp_build_jobs(existing.as_deref(), max_jobs)
+        });
+
     let exec_mode = if is_colab {
         "colab"
     } else if is_local {
@@ -966,6 +979,9 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             .item_id
             .map(|iid| format!("export PEERSWARM_ITEM_ID={iid}"))
             .unwrap_or_default();
+        let build_jobs_export = capped_build_jobs
+            .map(|n| format!("export CARGO_BUILD_JOBS={n}"))
+            .unwrap_or_default();
         // Review #168 (B1): Propagate test tmux isolation ONLY when test isolation is active
         // (empty in normal production runs -> zero change to production job scripts/units!).
         let test_tmux_env = crate::tmux::test_tmux_isolation_job_env();
@@ -988,6 +1004,7 @@ export PEERSWARM_JOB_ID={job_id}
 export PEERSWARM_JOB_UNIT={unit_q}
 {peer_export}
 {item_export}
+{build_jobs_export}
 {test_tmux_export}
 mkdir -p {log_dir}
 exec > >(trap '' TERM INT HUP; exec tee -a {log_file}) 2>&1
@@ -1045,6 +1062,7 @@ exit "$STATUS"
                 .map(|p| format!("export PEERSWARM_PEER={}", shell_quote(p)))
                 .unwrap_or_default(),
             item_export = item_export,
+            build_jobs_export = build_jobs_export,
             test_tmux_export = test_tmux_export,
             log_dir = shell_quote(&today.display().to_string()),
             log_file = shell_quote(&log_full.display().to_string()),
@@ -1115,6 +1133,9 @@ exit "$STATUS"
             ];
             if let Some(iid) = args.item_id {
                 srun_args.push(format!("--setenv=PEERSWARM_ITEM_ID={iid}"));
+            }
+            if let Some(bj) = capped_build_jobs {
+                srun_args.push(format!("--setenv=CARGO_BUILD_JOBS={bj}"));
             }
             for (k, v) in &test_tmux_env {
                 srun_args.push(format!("--setenv={k}={v}"));
@@ -1331,6 +1352,7 @@ struct RemoteLeaseEnv<'a> {
     parent_exclusive: bool,
     parent_release_by_epoch: Option<f64>,
     compat_prefix: Option<&'a str>,
+    default_build_jobs: Option<u32>,
 }
 
 fn state_dir_basename(ws: &Workspace) -> &str {
@@ -1568,6 +1590,10 @@ fn build_remote_unit_command(
                 "--setenv={}_LOCKS_HELD={}",
                 pfx, le.locks_csv
             )));
+        }
+        if let Some(bj) = le.default_build_jobs {
+            extra_setenv.push(' ');
+            extra_setenv.push_str(&shell_quote(&format!("--setenv=CARGO_BUILD_JOBS={bj}")));
         }
     }
     let launch_part = format!(
@@ -2142,6 +2168,11 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
     let fence_id = format!("{}:{}", args.job_id, ticket_seq);
     let claim_dir = format!("{}/{}.claim", layout.remote_units_dir, args.unit_base);
     let parent_alloc_slots_json = serde_json::to_string(&alloc_slots)?;
+    let default_build_jobs =
+        crate::resource::effective_default_build_jobs(ws, &fenced_locks).map(|max_jobs| {
+            let existing = std::env::var("CARGO_BUILD_JOBS").ok();
+            crate::resource::clamp_build_jobs(existing.as_deref(), max_jobs)
+        });
     let lease_env = RemoteLeaseEnv {
         locks_csv: &locks_csv,
         fence_id: &fence_id,
@@ -2151,6 +2182,7 @@ pub fn exec_remote_supervised(ws: &Workspace, args: RemoteExecArgs) -> Result<i3
         parent_exclusive,
         parent_release_by_epoch: parent_release_by,
         compat_prefix: ws.config.resources.compat_env_prefix.as_deref(),
+        default_build_jobs,
     };
     let job_item_id = get_job(&conn, args.job_id).ok().and_then(|j| j.item_id);
     let remote_cmd = build_remote_unit_command(

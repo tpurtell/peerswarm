@@ -41,9 +41,329 @@ fn install_signal_handlers() {
     }
 }
 
+pub const DEFAULT_MAX_CPU_PSI_AVG10: f64 = 10.0;
+pub const DEFAULT_MAX_MEM_PSI_AVG10: f64 = 5.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PsiSample {
+    pub cpu_avg10: Option<f64>,
+    pub mem_avg10: Option<f64>,
+}
+
+/// Human-readable host label for the local coordinator host (e.g., `"raptor"` when
+/// `telemetry.host_aliases` maps `local -> raptor`, else `coordinator_host`, else `"local"`).
+pub fn local_coordinator_host_label(ws: &Workspace) -> String {
+    let aliased = ws.canonicalize_host_name("local");
+    if !aliased.is_empty() && aliased != "local" {
+        return aliased;
+    }
+    if let Some(ref ch) = ws.coordinator_host {
+        let trimmed = ch.trim();
+        if !trimmed.is_empty() {
+            return ws.canonicalize_host_name(trimmed);
+        }
+    }
+    "local".to_string()
+}
+
+/// Canonical remote host owning a configured resource (`None` = local coordinator host).
+pub fn resource_owner_host(ws: &Workspace, res_name: &str) -> Option<String> {
+    ws.config
+        .resources
+        .definitions
+        .get(res_name)
+        .and_then(|d| d.ssh_host.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| ws.canonicalize_host_name(s))
+}
+
+fn is_reserved_local_resource(res_name: &str) -> bool {
+    matches!(res_name, "build" | "cpu-gate" | "gpu0" | "gpu1" | "sparks")
+}
+
+/// Return true if resource `res_name` belongs to remote `target_canon` (either via explicit
+/// `ssh_host`, or — for legacy minimal configs without `ssh_host` — matching resource name when
+/// not a reserved coordinator-local lock like `build`/`cpu-gate`/`gpu0`/`gpu1`/`sparks`).
+fn resource_belongs_to_remote_host(ws: &Workspace, res_name: &str, target_canon: &str) -> bool {
+    if let Some(owner) = resource_owner_host(ws, res_name) {
+        return owner == target_canon;
+    }
+    !is_reserved_local_resource(res_name) && ws.canonicalize_host_name(res_name) == target_canon
+}
+
+/// Return all configured resource lock names valid for `target_host`, in canonical order.
+pub fn valid_locks_for_host(ws: &Workspace, target_host: &str) -> Vec<String> {
+    let target_canon = ws.canonicalize_host_name(target_host);
+    let mut names: Vec<String> = ws.config.resources.order.clone();
+    for k in ws.config.resources.definitions.keys() {
+        if !names.contains(k) {
+            names.push(k.clone());
+        }
+    }
+    names
+        .into_iter()
+        .filter(|name| resource_belongs_to_remote_host(ws, name, &target_canon))
+        .collect()
+}
+
+/// Fail-closed host-scoped lock validation for `peerswarm job run --host <remote>` (Item #85).
+///
+/// Rejects coordinator-local locks (`ssh_host = None`, e.g. `build`, `cpu-gate`, `gpu0`, `gpu1`,
+/// `sparks`) and locks owned by a different remote host (e.g. `--host maxq --locks kakapo`) so
+/// remote jobs can never starve the coordinator's local build pool or lock another host's leases.
+pub fn validate_locks_for_remote_host(
+    ws: &Workspace,
+    target_host: &str,
+    canonical_locks: &[String],
+) -> Result<()> {
+    if canonical_locks.is_empty() {
+        return Ok(());
+    }
+    let local_label = local_coordinator_host_label(ws);
+    let target_canon = ws.canonicalize_host_name(target_host);
+    if target_canon.is_empty()
+        || target_canon == "local"
+        || target_canon == "localhost"
+        || target_canon == local_label
+    {
+        return Ok(());
+    }
+
+    let mut rejected: Vec<(&str, String)> = Vec::new();
+    for res in canonical_locks {
+        if !resource_belongs_to_remote_host(ws, res, &target_canon) {
+            let owner_desc = match resource_owner_host(ws, res) {
+                Some(h) => format!("'{h}'"),
+                None => {
+                    if local_label == "local" {
+                        "local coordinator".to_string()
+                    } else {
+                        format!("{local_label} (local coordinator)")
+                    }
+                }
+            };
+            rejected.push((res.as_str(), owner_desc));
+        }
+    }
+    if rejected.is_empty() {
+        return Ok(());
+    }
+
+    let bad_names: Vec<&str> = rejected.iter().map(|(n, _)| *n).collect();
+    let reasons: Vec<String> = rejected
+        .iter()
+        .map(|(n, owner)| format!("lock '{n}' belongs to {owner}"))
+        .collect();
+    let valid = valid_locks_for_host(ws, target_host);
+    let suggestion = if valid.is_empty() {
+        format!(
+            "No locks are configured for '{target_canon}' in peerswarm.toml (define a [resources.definitions.<name>] entry with ssh_host = \"{target_canon}\", or omit --locks)."
+        )
+    } else {
+        format!(
+            "Valid lock(s) for '{target_canon}': {} (or omit --locks if none apply).",
+            valid.join(", ")
+        )
+    };
+    bail!(
+        "refused --locks [{}] for remote --host {}: {}, not '{}'. {}",
+        bad_names.join(", "),
+        target_host,
+        reasons.join("; "),
+        target_canon,
+        suggestion
+    );
+}
+
+/// Compute the strictest configured `default_build_jobs` cap across all held resources.
+pub fn effective_default_build_jobs(ws: &Workspace, resources: &[String]) -> Option<u32> {
+    resources
+        .iter()
+        .filter_map(|r| ws.config.resources.definitions.get(r))
+        .filter_map(|d| d.default_build_jobs)
+        .filter(|&n| n > 0)
+        .min()
+}
+
+/// Clamp an optional existing `CARGO_BUILD_JOBS` value against `max_jobs`:
+/// preserves a lower positive caller value (`<= max_jobs`), otherwise applies `max_jobs`.
+pub fn clamp_build_jobs(existing: Option<&str>, max_jobs: u32) -> u32 {
+    match existing
+        .map(str::trim)
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+    {
+        Some(n) if n <= max_jobs => n,
+        _ => max_jobs,
+    }
+}
+
+/// Parse `avg10=<val>` from the `some` line of Linux `/proc/pressure/{cpu,memory}`.
+pub fn parse_psi_some_avg10(text: &str) -> Option<f64> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("some ") {
+            for tok in trimmed.split_whitespace().skip(1) {
+                if let Some(val) = tok.strip_prefix("avg10=") {
+                    if let Ok(n) = val.parse::<f64>() {
+                        if n.is_finite() && n >= 0.0 {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse stdout from `# PEERSWARM_PSI_PROBE` (`CPU:...` / `MEM:...` lines).
+pub fn parse_remote_psi_output(stdout: &str) -> PsiSample {
+    let mut cpu_avg10 = None;
+    let mut mem_avg10 = None;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("CPU:") {
+            cpu_avg10 = parse_psi_some_avg10(rest);
+        } else if let Some(rest) = line.strip_prefix("MEM:") {
+            mem_avg10 = parse_psi_some_avg10(rest);
+        }
+    }
+    PsiSample {
+        cpu_avg10,
+        mem_avg10,
+    }
+}
+
+fn probe_local_psi() -> PsiSample {
+    let cpu_avg10 = std::fs::read_to_string("/proc/pressure/cpu")
+        .ok()
+        .and_then(|s| parse_psi_some_avg10(&s));
+    let mem_avg10 = std::fs::read_to_string("/proc/pressure/memory")
+        .ok()
+        .and_then(|s| parse_psi_some_avg10(&s));
+    PsiSample {
+        cpu_avg10,
+        mem_avg10,
+    }
+}
+
+fn probe_remote_psi(host: &str, timeout: Duration) -> Result<PsiSample> {
+    let script = "# PEERSWARM_PSI_PROBE\nprintf 'CPU:'; head -n 1 /proc/pressure/cpu 2>/dev/null || true; printf '\\nMEM:'; head -n 1 /proc/pressure/memory 2>/dev/null || true; printf '\\n'";
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-n",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        host,
+        script,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed spawning ssh PSI probe for {host}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("ssh PSI probe on {host} interrupted by signal");
+        }
+        if child.try_wait()?.is_some() {
+            let out = child.wait_with_output()?;
+            if !out.status.success() {
+                bail!(
+                    "ssh PSI probe on {host} exited {:?}: {}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            return Ok(parse_remote_psi_output(&String::from_utf8_lossy(&out.stdout)));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("ssh PSI probe on {host} timed out after {}s", timeout.as_secs());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[derive(Debug)]
+enum PressureVerdict {
+    Clear,
+    Delayed {
+        resource: String,
+        host_label: String,
+        cpu_avg10: Option<f64>,
+        max_cpu: f64,
+        mem_avg10: Option<f64>,
+        max_mem: f64,
+    },
+}
+
+fn check_resources_pressure(ws: &Workspace, canonical: &[String]) -> PressureVerdict {
+    let local_label = local_coordinator_host_label(ws);
+    for res in canonical {
+        let Some(def) = ws.config.resources.definitions.get(res) else {
+            continue;
+        };
+        if !def.pressure_check.unwrap_or(false) {
+            continue;
+        }
+        let max_cpu = def
+            .max_cpu_psi_avg10
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(DEFAULT_MAX_CPU_PSI_AVG10);
+        let max_mem = def
+            .max_mem_psi_avg10
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(DEFAULT_MAX_MEM_PSI_AVG10);
+
+        let (host_label, sample) = match def.ssh_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ssh_host) => match probe_remote_psi(ssh_host, Duration::from_secs(6)) {
+                Ok(s) => (ws.canonicalize_host_name(ssh_host), s),
+                Err(err) => {
+                    eprintln!(
+                        "peerswarm resource: warning: PSI probe on {ssh_host} for '{res}' failed ({err}); proceeding without pressure delay"
+                    );
+                    continue;
+                }
+            },
+            None => (local_label.clone(), probe_local_psi()),
+        };
+
+        let cpu_over = sample.cpu_avg10.map(|v| v > max_cpu).unwrap_or(false);
+        let mem_over = sample.mem_avg10.map(|v| v > max_mem).unwrap_or(false);
+        if cpu_over || mem_over {
+            return PressureVerdict::Delayed {
+                resource: res.clone(),
+                host_label,
+                cpu_avg10: sample.cpu_avg10,
+                max_cpu,
+                mem_avg10: sample.mem_avg10,
+                max_mem,
+            };
+        }
+    }
+    PressureVerdict::Clear
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ResourceStatusEntry {
     pub name: String,
+    /// Host owning this resource (local coordinator host label e.g. `"raptor"` / `"local"`, or `ssh_host`).
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_build_jobs: Option<u32>,
+    #[serde(default)]
+    pub pressure_check: bool,
     pub capacity: usize,
     pub held_slots: usize,
     pub description: String,
@@ -59,6 +379,8 @@ pub struct LeaseHolderAttribution {
     pub kind: String,
     pub job_id: Option<i64>,
     pub job_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub item_id: Option<i64>,
     pub peer: Option<String>,
     pub task: Option<String>,
@@ -80,6 +402,8 @@ pub struct HolderSummary {
     pub owner_peer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_host: Option<String>,
     pub command: String,
     pub granted_at: Option<String>,
     pub release_by_epoch: Option<f64>,
@@ -99,6 +423,8 @@ pub struct QueueSummary {
     pub owner_peer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_host: Option<String>,
     pub max_run_secs: Option<i64>,
     pub created_at: String,
     pub holder: LeaseHolderAttribution,
@@ -381,7 +707,8 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
         None
     };
 
-    let resolve_holder = |t: &ResourceTicket| -> (Option<String>, Option<i64>, LeaseHolderAttribution) {
+    let local_host_label = local_coordinator_host_label(ws);
+    let resolve_holder = |t: &ResourceTicket| -> (Option<String>, Option<i64>, Option<String>, LeaseHolderAttribution) {
         // 1. Direct recorded job_id / fenced_job_id / jobs.ticket_seq match.
         // Only trust job_id / fenced_job_id when the referenced job row exists in jobs (Review #56 N2).
         let mut matched_job_id: Option<i64> = t
@@ -430,6 +757,14 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
             .and_then(|j| j.peer_id.clone())
             .or_else(|| infer_peer_from_owner(&t.owner));
         let job_name = job_row.map(|j| j.name.clone());
+        let job_host = job_row.map(|j| {
+            let trimmed = j.host.trim();
+            if trimmed.is_empty() || trimmed == "local" || trimmed == "localhost" {
+                local_host_label.clone()
+            } else {
+                ws.canonicalize_host_name(trimmed)
+            }
+        });
         let item_id = job_row.and_then(|j| j.item_id);
         let task = t.task.clone().or(wt_task);
         let branch = t.branch.clone().or(wt_branch);
@@ -456,6 +791,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
             kind: kind.to_string(),
             job_id: matched_job_id,
             job_name,
+            host: job_host.clone(),
             item_id,
             peer: peer.clone(),
             task,
@@ -463,7 +799,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
             sha,
             source: source.to_string(),
         };
-        (peer, matched_job_id, attr)
+        (peer, matched_job_id, job_host, attr)
     };
 
     let mut names: Vec<String> = ws.config.resources.order.clone();
@@ -483,13 +819,18 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
     let mut entries = Vec::new();
     for name in names {
         let cap = ws.resource_capacity(&name);
-        let desc = ws
-            .config
-            .resources
-            .definitions
-            .get(&name)
-            .map(|d| d.description.clone())
-            .unwrap_or_default();
+        let def = ws.config.resources.definitions.get(&name);
+        let desc = def.map(|d| d.description.clone()).unwrap_or_default();
+        let ssh_host = def
+            .and_then(|d| d.ssh_host.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| ws.canonicalize_host_name(s));
+        let host = ssh_host
+            .clone()
+            .unwrap_or_else(|| local_host_label.clone());
+        let default_build_jobs = def.and_then(|d| d.default_build_jobs).filter(|&n| n > 0);
+        let pressure_check = def.and_then(|d| d.pressure_check).unwrap_or(false);
 
         let mut holders = Vec::new();
         let mut queued = Vec::new();
@@ -499,7 +840,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
             if !t.resources.contains(&name) {
                 continue;
             }
-            let (owner_peer, job_id, holder) = resolve_holder(t);
+            let (owner_peer, job_id, job_host, holder) = resolve_holder(t);
             if t.state == "held" {
                 let slots: Vec<i64> = allocs
                     .get(&t.seq)
@@ -516,6 +857,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                     owner: t.owner.clone(),
                     owner_peer,
                     job_id,
+                    job_host,
                     command: t.command.clone(),
                     granted_at: t.granted_at.clone(),
                     release_by_epoch: t.release_by_epoch,
@@ -531,6 +873,7 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
                     owner: t.owner.clone(),
                     owner_peer,
                     job_id,
+                    job_host,
                     max_run_secs: t.max_run_secs,
                     created_at: t.created_at.clone(),
                     holder,
@@ -540,6 +883,10 @@ pub fn resource_status(ws: &Workspace, conn: &mut Connection) -> Result<Resource
 
         entries.push(ResourceStatusEntry {
             name,
+            host,
+            ssh_host,
+            default_build_jobs,
+            pressure_check,
             capacity: cap,
             held_slots,
             description: desc,
@@ -850,6 +1197,23 @@ pub fn acquire_ticket_with_meta(
         .chain(enclosing_gate_seq)
         .collect();
 
+    let needs_pressure_check = enclosing_gate_seq.is_none()
+        && canonical.iter().any(|r| {
+            ws.config
+                .resources
+                .definitions
+                .get(r)
+                .and_then(|d| d.pressure_check)
+                .unwrap_or(false)
+        });
+    let pressure_probe_interval = if wait_secs <= 15 {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(2)
+    };
+    let mut last_pressure_probe: Option<Instant> = None;
+    let mut last_pressure_log: Option<Instant> = None;
+
     loop {
         let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
         if sig != 0 {
@@ -857,21 +1221,79 @@ pub fn acquire_ticket_with_meta(
             return Ok(Err(128 + sig));
         }
 
-        let attempt = try_grant_ticket(
-            ws,
-            conn,
-            seq,
-            &canonical,
-            exclusive,
-            is_gate,
-            max_run_secs,
-            no_backfill,
-            stop_grace_secs,
-            &gate_ancestors,
-            enclosing_gate_seq,
-        )?;
-        if let Some(grant) = attempt {
-            return Ok(Ok(grant));
+        let mut pressure_delayed = false;
+        if needs_pressure_check {
+            // Only probe host PSI when slots are physically free & FIFO/backfill allows this
+            // ticket to grant right now (zero SSH traffic while queued behind held slots!).
+            let ready_for_grant = can_ticket_grant_now(
+                ws,
+                conn,
+                seq,
+                &canonical,
+                exclusive,
+                is_gate,
+                max_run_secs,
+                no_backfill,
+                stop_grace_secs,
+                &gate_ancestors,
+            )?;
+            if ready_for_grant {
+                let probe_due = last_pressure_probe
+                    .map(|t| t.elapsed() >= pressure_probe_interval)
+                    .unwrap_or(true);
+                if probe_due {
+                    last_pressure_probe = Some(Instant::now());
+                    if let PressureVerdict::Delayed {
+                        resource,
+                        host_label,
+                        cpu_avg10,
+                        max_cpu,
+                        mem_avg10,
+                        max_mem,
+                    } = check_resources_pressure(ws, &canonical)
+                    {
+                        pressure_delayed = true;
+                        let should_log = last_pressure_log
+                            .map(|t| t.elapsed() >= Duration::from_secs(15))
+                            .unwrap_or(true);
+                        if should_log {
+                            last_pressure_log = Some(Instant::now());
+                            eprintln!(
+                                "peerswarm resource: delaying new grant for '{}' on {} due to host PSI pressure (cpu_avg10={:.2}/{:.2}, mem_avg10={:.2}/{:.2})",
+                                resource,
+                                host_label,
+                                cpu_avg10.unwrap_or(0.0),
+                                max_cpu,
+                                mem_avg10.unwrap_or(0.0),
+                                max_mem,
+                            );
+                        }
+                    }
+                } else {
+                    pressure_delayed = true;
+                }
+            } else {
+                pressure_delayed = true;
+            }
+        }
+
+        if !pressure_delayed {
+            let attempt = try_grant_ticket(
+                ws,
+                conn,
+                seq,
+                &canonical,
+                exclusive,
+                is_gate,
+                max_run_secs,
+                no_backfill,
+                stop_grace_secs,
+                &gate_ancestors,
+                enclosing_gate_seq,
+            )?;
+            if let Some(grant) = attempt {
+                return Ok(Ok(grant));
+            }
         }
 
         if Instant::now() >= deadline {
@@ -884,6 +1306,74 @@ pub fn acquire_ticket_with_meta(
         }
         thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// Fast read-only eligibility check (mirrors `try_grant_ticket` without mutating SQLite) so
+/// pressure-checked tickets only probe local/remote PSI when a slot is actually ready to grant.
+#[allow(clippy::too_many_arguments)]
+fn can_ticket_grant_now(
+    ws: &Workspace,
+    conn: &mut Connection,
+    seq: i64,
+    canonical: &[String],
+    exclusive: bool,
+    is_gate: bool,
+    max_run_secs: Option<u64>,
+    no_backfill: bool,
+    stop_grace_secs: u64,
+    gate_ancestors: &HashSet<i64>,
+) -> Result<bool> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    reap_dead_in_tx(&tx)?;
+    let held = load_tickets_by_state_in_tx(&tx, "held")?;
+    let queued = load_tickets_by_state_in_tx(&tx, "queued")?;
+    let allocs = load_allocations_in_tx(&tx)?;
+    tx.commit()?;
+
+    for res in canonical {
+        let cap = ws.resource_capacity(res) as i64;
+        let used: HashSet<i64> = allocs
+            .values()
+            .filter_map(|m| m.get(res))
+            .flatten()
+            .copied()
+            .collect();
+        if exclusive {
+            if !used.is_empty() {
+                return Ok(false);
+            }
+        } else if (0..cap).all(|s| used.contains(&s)) {
+            return Ok(false);
+        }
+    }
+
+    let older_overlapping: Vec<&ResourceTicket> = queued
+        .iter()
+        .filter(|t| {
+            t.seq < seq
+                && !gate_ancestors.contains(&t.seq)
+                && t.resources.iter().any(|r| canonical.contains(r))
+        })
+        .collect();
+    if older_overlapping.is_empty() {
+        return Ok(true);
+    }
+    if is_gate || no_backfill {
+        return Ok(false);
+    }
+    let now_ep = now_epoch();
+    let hard_margin = stop_grace_secs as f64 + 5.0;
+    let Some(my_rel) = max_run_secs.map(|m| now_ep + m as f64 + hard_margin) else {
+        return Ok(false);
+    };
+    let w_map = compute_blocking_deadlines(ws, &held, &queued, &allocs, seq, now_ep);
+    for older in &older_overlapping {
+        match w_map.get(&older.seq).copied().flatten() {
+            Some(deadline) if my_rel <= deadline => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1265,6 +1755,11 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
     cmd.args(&opts.command[1..]);
     cmd.env("PEERSWARM_LOCKS_HELD", &held_csv);
     cmd.env("PEERSWARM_RESOURCE_TICKET", seq.to_string());
+    if let Some(max_jobs) = effective_default_build_jobs(ws, &grant.resources) {
+        let existing = std::env::var("CARGO_BUILD_JOBS").ok();
+        let eff = clamp_build_jobs(existing.as_deref(), max_jobs);
+        cmd.env("CARGO_BUILD_JOBS", eff.to_string());
+    }
     if !gate_env.is_empty() {
         cmd.env("PEERSWARM_GATE_TICKETS", &gate_env);
     }
@@ -2176,5 +2671,157 @@ mod tests {
         assert_ne!(bogus_ticks, real_ticks);
         // Mismatched start_ticks (recycled PID) MUST return None without trusting /proc/<pid>/cgroup (Review #56 N1).
         assert_eq!(cgroup_systemd_unit_for_pid(pid, bogus_ticks), None);
+    }
+
+    fn make_item85_test_workspace() -> (tempfile::TempDir, Workspace) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            r#"
+[project]
+name = "item85-unit"
+master = "agy"
+
+[telemetry]
+host_aliases = { local = "raptor", oliver = "maxq" }
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "kakapo", "maxq", "maxq-build", "seed-legacy", "build", "cpu-gate"]
+
+[resources.definitions.sparks]
+capacity = 1
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.kakapo]
+capacity = 3
+ssh_host = "kakapo"
+
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+
+[resources.definitions.maxq-build]
+capacity = 3
+ssh_host = "maxq"
+default_build_jobs = 8
+pressure_check = true
+max_cpu_psi_avg10 = 10.0
+max_mem_psi_avg10 = 5.0
+
+[resources.definitions.seed-legacy]
+capacity = 2
+
+[resources.definitions.build]
+capacity = 5
+default_build_jobs = 16
+
+[resources.definitions.cpu-gate]
+capacity = 3
+"#,
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+        (tmp, ws)
+    }
+
+    #[test]
+    fn test_validate_locks_for_remote_host_enforces_host_ownership() {
+        let (_tmp, ws) = make_item85_test_workspace();
+
+        // Coordinator-local locks MUST be rejected for remote --host maxq
+        for local_lock in ["build", "cpu-gate", "gpu0", "gpu1", "sparks"] {
+            let err = validate_locks_for_remote_host(&ws, "maxq", &[local_lock.to_string()])
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(local_lock), "error missing lock name: {msg}");
+            assert!(msg.contains("raptor"), "error missing local host name 'raptor': {msg}");
+            assert!(
+                msg.contains("maxq-build") && msg.contains("maxq"),
+                "error must list valid maxq locks: {msg}"
+            );
+        }
+
+        // Wrong remote host lock MUST be rejected
+        let err_wrong =
+            validate_locks_for_remote_host(&ws, "maxq", &["kakapo".to_string()]).unwrap_err();
+        let msg_wrong = format!("{err_wrong:#}");
+        assert!(msg_wrong.contains("kakapo"), "got: {msg_wrong}");
+        assert!(msg_wrong.contains("maxq-build"), "got: {msg_wrong}");
+
+        // Mixed valid + invalid locks MUST fail closed
+        let err_mixed = validate_locks_for_remote_host(
+            &ws,
+            "maxq",
+            &["maxq-build".to_string(), "build".to_string()],
+        )
+        .unwrap_err();
+        assert!(format!("{err_mixed:#}").contains("build"));
+
+        // Matching remote host locks (and host alias `oliver` -> `maxq`) MUST succeed
+        assert!(validate_locks_for_remote_host(&ws, "maxq", &["maxq-build".to_string()]).is_ok());
+        assert!(validate_locks_for_remote_host(&ws, "maxq", &["maxq".to_string()]).is_ok());
+        assert!(validate_locks_for_remote_host(&ws, "oliver", &["maxq-build".to_string()]).is_ok());
+
+        // Local host aliases (`local`, `raptor`) allow coordinator-local locks
+        assert!(validate_locks_for_remote_host(&ws, "local", &["build".to_string()]).is_ok());
+        assert!(validate_locks_for_remote_host(&ws, "raptor", &["build".to_string()]).is_ok());
+
+        // Legacy resource without ssh_host still matches when resource name == host name
+        assert!(
+            validate_locks_for_remote_host(&ws, "seed-legacy", &["seed-legacy".to_string()])
+                .is_ok()
+        );
+        // Reserved local lock names never match even if someone passed `--host build`
+        assert!(validate_locks_for_remote_host(&ws, "build", &["build".to_string()]).is_err());
+
+        // Unconfigured host gives actionable message suggesting peerswarm.toml or omitting --locks
+        let err_unknown =
+            validate_locks_for_remote_host(&ws, "unconfigured-box", &["build".to_string()])
+                .unwrap_err();
+        let msg_unknown = format!("{err_unknown:#}");
+        assert!(msg_unknown.contains("No locks are configured for 'unconfigured-box'"));
+    }
+
+    #[test]
+    fn test_default_build_jobs_and_psi_parsing() {
+        let (_tmp, ws) = make_item85_test_workspace();
+
+        assert_eq!(effective_default_build_jobs(&ws, &["maxq-build".into()]), Some(8));
+        assert_eq!(effective_default_build_jobs(&ws, &["build".into()]), Some(16));
+        assert_eq!(effective_default_build_jobs(&ws, &["maxq".into()]), None);
+        assert_eq!(
+            effective_default_build_jobs(&ws, &["build".into(), "maxq-build".into()]),
+            Some(8)
+        );
+
+        assert_eq!(clamp_build_jobs(None, 8), 8);
+        assert_eq!(clamp_build_jobs(Some(""), 8), 8);
+        assert_eq!(clamp_build_jobs(Some("0"), 8), 8);
+        assert_eq!(clamp_build_jobs(Some("not-a-num"), 8), 8);
+        assert_eq!(clamp_build_jobs(Some("4"), 8), 4);
+        assert_eq!(clamp_build_jobs(Some("8"), 8), 8);
+        assert_eq!(clamp_build_jobs(Some("24"), 8), 8);
+
+        let psi_cpu = "some avg10=12.34 avg60=5.67 avg300=1.23 total=999\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        assert_eq!(parse_psi_some_avg10(psi_cpu), Some(12.34));
+        assert_eq!(parse_psi_some_avg10("full avg10=99.0\n"), None);
+        assert_eq!(parse_psi_some_avg10(""), None);
+
+        let remote_out = "CPU:some avg10=18.50 avg60=2.00 avg300=0.50 total=10\nMEM:some avg10=3.25 avg60=1.00 avg300=0.25 total=5\n";
+        let sample = parse_remote_psi_output(remote_out);
+        assert_eq!(sample.cpu_avg10, Some(18.50));
+        assert_eq!(sample.mem_avg10, Some(3.25));
     }
 }
