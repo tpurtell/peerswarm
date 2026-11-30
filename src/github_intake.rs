@@ -1532,7 +1532,7 @@ mod tests {
         // Both the upgrade and a subsequent reopen must preserve existing rows.
         for _ in 0..2 {
             let conn = crate::db::open_db(&path).unwrap();
-            assert_eq!(crate::db::get_meta(&conn, "version").as_deref(), Some("20"));
+            assert_eq!(crate::db::get_meta(&conn, "version").as_deref(), Some(crate::db::SCHEMA_VERSION));
             let request: (i64, String, String) = conn.query_row(
                 "SELECT priority, requested_at, source_hash FROM summary_requests WHERE entity_id='fixture.md'",
                 [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

@@ -449,7 +449,7 @@ fn enqueue_summary_request_for_hash(
 /// Last actual attempt, not the last failure followed by a successful fallback.
 pub fn last_failed_attempt_at(conn: &Connection, entity_type: &str, entity_id: &str) -> Result<Option<String>> {
     let attempt: Option<(bool, String)> = conn.query_row(
-        "SELECT ok, created_at FROM summarizer_calls
+        "SELECT ok, COALESCE(finished_at, created_at) FROM summarizer_calls
          WHERE entity_type=?1 AND entity_id=?2 ORDER BY id DESC LIMIT 1",
         params![entity_type, entity_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -696,6 +696,7 @@ fn load_summary_map_with_literals(
     Ok(map)
 }
 
+/// Insert a completed historical call (used by fixtures and diagnostics).
 pub fn record_summarizer_call(
     conn: &Connection,
     entity_type: &str,
@@ -704,30 +705,79 @@ pub fn record_summarizer_call(
 ) -> Result<()> {
     let now = now_iso();
     conn.execute(
-        "INSERT INTO summarizer_calls (entity_type, entity_id, ok, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![entity_type, entity_id, if ok { 1 } else { 0 }, now],
+        "INSERT INTO summarizer_calls (entity_type, entity_id, ok, created_at, finished_at)
+         VALUES (?1, ?2, ?3, ?4, ?4)",
+        params![entity_type, entity_id, ok, now],
     )?;
     if !ok {
         let _ = db::set_meta(conn, "summarizer_last_error_at", &now);
     }
-    let cutoff = (Utc::now() - ChronoDuration::hours(24))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let _ = conn.execute(
-        "DELETE FROM summarizer_calls WHERE created_at < ?1",
-        params![cutoff],
-    );
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AttemptReservation {
+    Reserved(i64),
+    MinuteFull,
+    ReasoningFull,
+}
+
+/// Serialize count and reservation across all workers. A durable fail-closed
+/// row is charged before dispatch; never hold a SQLite transaction over I/O.
+fn reserve_summary_attempt(
+    conn: &Connection, job: &PendingSummaryJob, limit: i64,
+    reasoning_limit: Option<usize>, clock: impl FnOnce() -> DateTime<Utc>,
+) -> Result<AttemptReservation> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let now = clock();
+    let cutoff = (now - ChronoDuration::seconds(60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM summarizer_calls WHERE created_at >= ?1", [&cutoff], |r| r.get(0),
+    )?;
+    if count >= limit { return Ok(AttemptReservation::MinuteFull); }
+    if let Some(limit) = reasoning_limit {
+        if !reserve_reasoning_in_transaction(&tx, limit, now.timestamp())? {
+            return Ok(AttemptReservation::ReasoningFull);
+        }
+    }
+    let at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    tx.execute(
+        "INSERT INTO summarizer_calls (entity_type, entity_id, ok, created_at) VALUES (?1, ?2, 0, ?3)",
+        params![job.entity_type, job.entity_id, at],
+    )?;
+    let id = tx.last_insert_rowid();
+    let old = (now - ChronoDuration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    tx.execute("DELETE FROM summarizer_calls WHERE created_at < ?1", [&old])?;
+    tx.commit()?;
+    Ok(AttemptReservation::Reserved(id))
+}
+
+fn finish_summary_attempt(conn: &Connection, id: i64, ok: bool) -> Result<()> {
+    let now = now_iso();
+    let changed = conn.execute(
+        "UPDATE summarizer_calls SET ok=?1, finished_at=?2 WHERE id=?3 AND finished_at IS NULL",
+        params![ok, now, id],
+    )?;
+    anyhow::ensure!(changed == 1, "attempt reservation missing or already finalized");
+    if !ok { let _ = db::set_meta(conn, "summarizer_last_error_at", &now); }
     Ok(())
 }
 
 /// Reserve an expensive attempt before issuing the request, even if it later
 /// times out or the process exits. Store only timestamps, never prompts or keys.
+#[cfg(test)]
 fn reserve_reasoning_attempt(conn: &Connection, limit: usize, now: i64) -> Result<bool> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let allowed = reserve_reasoning_in_transaction(&tx, limit, now)?;
+    tx.commit()?;
+    Ok(allowed)
+}
+
+fn reserve_reasoning_in_transaction(tx: &Transaction<'_>, limit: usize, now: i64) -> Result<bool> {
     if limit == 0 {
         return Ok(false);
     }
     const KEY: &str = "summarizer_reasoning_attempts";
-    let tx = conn.unchecked_transaction()?;
     let raw: Option<String> = tx
         .query_row(
             "SELECT value FROM schema_meta WHERE key = ?1",
@@ -745,11 +795,11 @@ fn reserve_reasoning_attempt(conn: &Connection, limit: usize, now: i64) -> Resul
         return Ok(false);
     }
     attempts.push(now);
-    db::set_meta(&tx, KEY, &serde_json::to_string(&attempts)?)?;
-    tx.commit()?;
+    db::set_meta(tx, KEY, &serde_json::to_string(&attempts)?)?;
     Ok(true)
 }
 
+/// Best-effort health-display metric only. Dispatch uses the strict atomic reservation.
 pub fn calls_in_last_secs(conn: &Connection, secs: i64) -> i64 {
     let since = (Utc::now() - ChronoDuration::seconds(secs))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -1535,7 +1585,7 @@ pub fn collect_all_pending_jobs(
                  AND f.source_hash=r.source_hash
              WHERE r.entity_type='artifact'
              ORDER BY (COALESCE(f.retry_at>?1,0) OR COALESCE(
-                 (SELECT NOT c.ok AND c.created_at>?2 FROM summarizer_calls c
+                 (SELECT NOT c.ok AND COALESCE(c.finished_at,c.created_at)>?2 FROM summarizer_calls c
                   WHERE c.entity_type=r.entity_type AND c.entity_id=r.entity_id
                   ORDER BY c.id DESC LIMIT 1),0)), r.priority, r.requested_at LIMIT 20",
         )?;
@@ -2419,7 +2469,7 @@ fn run_summarizer_pass_with(
 
     let mut attempted_jobs = 0usize;
     for job in all_pending {
-        if attempted_jobs >= batch_cap || calls_in_last_secs(conn, 60) >= max_per_min {
+        if attempted_jobs >= batch_cap {
             break;
         }
         // A failing entity must not monopolize the first queue position or
@@ -2440,19 +2490,19 @@ fn run_summarizer_pass_with(
             if Utc::now().timestamp() < retry_at {
                 continue;
             }
-            if calls_in_last_secs(conn, 60) >= max_per_min {
-                break;
-            }
-            if route.reasoning_effort.is_some()
-                && !reserve_reasoning_attempt(
-                    conn,
-                    cfg.max_reasoning_calls_per_hour,
-                    Utc::now().timestamp(),
-                )?
-            {
-                // Keep the background queue moving on the explicitly configured fast route.
-                continue;
-            }
+            let id = match reserve_summary_attempt(conn, &job, max_per_min,
+                route.reasoning_effort.map(|_| cfg.max_reasoning_calls_per_hour), Utc::now)? {
+                AttemptReservation::Reserved(id) => id,
+                AttemptReservation::MinuteFull => break,
+                // Keep the queue moving on the explicitly configured fast route.
+                AttemptReservation::ReasoningFull => continue,
+            };
+            let finish = |ok| {
+                if finish_summary_attempt(conn, id, ok).is_err() {
+                    append_swarm_log(ws, "WARN", "summarizer", &format!(
+                        "Could not finalize summary attempt for {}:{}", job.entity_type, job.entity_id));
+                }
+            };
             if !attempted {
                 attempted = true;
                 attempted_jobs += 1;
@@ -2465,8 +2515,6 @@ fn run_summarizer_pass_with(
                 &job.system_prompt,
                 &job.user_prompt,
             );
-            // Count each actual provider attempt, not only each logical summary.
-            record_summarizer_call(conn, &job.entity_type, &job.entity_id, result.is_ok())?;
             match result {
                 Ok(parsed) => {
                     let persisted = upsert_summary_full_v2(
@@ -2484,6 +2532,7 @@ fn run_summarizer_pass_with(
                         false,
                         route.model,
                     );
+                    finish(persisted.is_ok());
                     if persisted.is_ok() {
                         saved += 1;
                         completed = true;
@@ -2497,6 +2546,7 @@ fn run_summarizer_pass_with(
                     break;
                 }
                 Err(err) => {
+                    finish(false);
                     let mut safe = err.to_string();
                     for known in &routes {
                         safe = sanitize_err(&safe, &known.api_key);
@@ -2527,7 +2577,12 @@ fn run_summarizer_pass_with(
             break;
         }
         if !completed {
-            record_summary_failure(conn, &job, Utc::now())?;
+            if record_summary_failure(conn, &job, Utc::now()).is_err() {
+                // The pre-dispatch charge and failed outcome remain durable.
+                // Do not strand unrelated jobs if exponential retry storage fails.
+                append_swarm_log(ws, "WARN", "summarizer", &format!(
+                    "Could not save summary retry for {}:{}", job.entity_type, job.entity_id));
+            }
         }
     }
     let remaining = total_pending.saturating_sub(saved);
@@ -2846,7 +2901,7 @@ mod tests {
             panic!("recently failed entity was retried")
         }).unwrap(), 0);
         conn.execute("UPDATE summarizer_retries SET retry_at='2000-01-01T00:00:00Z'", []).unwrap();
-        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z'", []).unwrap();
+        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z',finished_at='2000-01-01T00:00:00Z'", []).unwrap();
         let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
             attempted.push(model.to_string());
             Err(RetryableLlmError("temporary failure".into()).into())
@@ -2859,7 +2914,7 @@ mod tests {
         }
         attempted.clear();
         conn.execute("UPDATE summarizer_retries SET retry_at='2000-01-01T00:00:00Z'", []).unwrap();
-        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z'", []).unwrap();
+        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z',finished_at='2000-01-01T00:00:00Z'", []).unwrap();
         let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
             attempted.push(model.to_string());
             mock_summary()
@@ -2922,7 +2977,7 @@ mod tests {
         conn.execute("UPDATE summarizer_retries SET retry_at='2000-01-01T00:00:00Z' WHERE entity_id=?1", [a]).unwrap();
         let two_minutes_ago = (Utc::now() - ChronoDuration::minutes(2))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        conn.execute("UPDATE summarizer_calls SET created_at=?1 WHERE entity_id=?2",
+        conn.execute("UPDATE summarizer_calls SET created_at=?1,finished_at=?1 WHERE entity_id=?2",
             params![two_minutes_ago, a]).unwrap();
         assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, model, _, _, _, user| {
             assert_eq!(model, "primary");
@@ -2957,7 +3012,7 @@ mod tests {
             }).unwrap(), 0);
         }
         assert_eq!(calls_in_last_secs(&conn, 60), 1);
-        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z'", []).unwrap();
+        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z',finished_at='2000-01-01T00:00:00Z'", []).unwrap();
         assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, user| {
             assert!(user.contains("Changed content 10"));
             mock_summary()
@@ -2988,6 +3043,110 @@ mod tests {
         assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, _| {
             panic!("failed save retried without backoff")
         }).unwrap(), 0);
+    }
+
+    #[test]
+    fn minute_attempt_reservation_is_atomic_and_charged_before_dispatch() {
+        let (_tmp, ws, conn) = fallback_test_workspace(true, 1);
+        std::fs::write(ws.data_dir.join("atomic.md"), "Fixture atomic attempt").unwrap();
+        lookup_or_request_summary(&ws, &conn, "artifact", "data/atomic.md").unwrap();
+        let job = build_artifact_job(&ws, "data/atomic.md").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2).map(|_| {
+            let path = ws.db_path.clone();
+            let barrier = barrier.clone();
+            let job = job.clone();
+            std::thread::spawn(move || {
+                let c = Connection::open(&path).unwrap();
+                c.busy_timeout(Duration::from_secs(5)).unwrap();
+                barrier.wait();
+                reserve_summary_attempt(&c, &job, 1, Some(2), Utc::now).unwrap()
+            })
+        }).collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| matches!(r, AttemptReservation::Reserved(_))).count(), 1);
+        assert_eq!(results.iter().filter(|r| **r == AttemptReservation::MinuteFull).count(), 1);
+        assert_eq!(calls_in_last_secs(&conn, 60), 1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM summarizer_calls WHERE ok=0 AND finished_at IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        let reasoning: Vec<i64> = serde_json::from_str(&db::get_meta(&conn, "summarizer_reasoning_attempts").unwrap()).unwrap();
+        assert_eq!(reasoning.len(), 1, "a minute-denied route must not consume hourly reasoning budget");
+    }
+
+    #[test]
+    fn reservation_failure_never_dispatches_and_rolls_back_reasoning_budget() {
+        let (_tmp, mut ws, conn) = fallback_test_workspace(true, 3);
+        ws.config.summarizer.reasoning_effort = Some("high".into());
+        ws.config.summarizer.max_reasoning_calls_per_hour = 3;
+        std::fs::write(ws.data_dir.join("reserve.md"), "Fixture reserve attempt").unwrap();
+        lookup_or_request_summary(&ws, &conn, "artifact", "data/reserve.md").unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_attempt BEFORE INSERT ON summarizer_calls
+            BEGIN SELECT RAISE(ABORT,'fixture rejected reservation'); END;").unwrap();
+        assert!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, _| {
+            panic!("dispatched without durable reservation")
+        }).is_err());
+        assert_eq!(calls_in_last_secs(&conn, 60), 0);
+        assert!(db::get_meta(&conn, "summarizer_reasoning_attempts").is_none());
+        let job = build_artifact_job(&ws, "data/reserve.md").unwrap();
+        conn.execute_batch("DROP TRIGGER fail_attempt; DROP TABLE summarizer_calls;").unwrap();
+        assert!(reserve_summary_attempt(&conn, &job, 3, None, Utc::now).is_err());
+        assert!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, _| {
+            panic!("dispatched despite invalid call table")
+        }).is_err());
+    }
+
+    #[test]
+    fn failed_save_and_failed_retry_write_delay_only_the_failed_entities() {
+        let (_tmp, mut ws, conn) = fallback_test_workspace(true, 100);
+        ws.config.summarizer.batch_per_tick = 20;
+        for n in 0..20 {
+            let filename = format!("bad-{n:02}.md");
+            std::fs::write(ws.data_dir.join(&filename), "Fixture failing save").unwrap();
+            lookup_or_request_summary(&ws, &conn, "artifact", &format!("data/{filename}")).unwrap();
+        }
+        conn.execute("UPDATE summary_requests SET requested_at='2000-01-01T00:00:00Z'", []).unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_bad_summary BEFORE INSERT ON llm_summaries
+            WHEN NEW.entity_id LIKE 'data/bad-%' BEGIN SELECT RAISE(ABORT,'fixture rejected save'); END;
+            CREATE TRIGGER fail_retry BEFORE INSERT ON summarizer_retries
+            BEGIN SELECT RAISE(ABORT,'fixture rejected retry'); END;").unwrap();
+        let mut called = 0;
+        assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, _| {
+            called += 1;
+            // All calls are visible and pessimistically charged before I/O.
+            assert_eq!(calls_in_last_secs(&conn, 60), called);
+            mock_summary()
+        }).unwrap(), 0);
+        assert_eq!(called, 20);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM summarizer_calls WHERE ok=0 AND finished_at IS NOT NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 20);
+        std::fs::write(ws.data_dir.join("good.md"), "Fixture good save").unwrap();
+        lookup_or_request_summary(&ws, &conn, "artifact", "data/good.md").unwrap();
+        // Simulate long-running calls: reservation time is old, failure time recent.
+        let old_start = (Utc::now() - ChronoDuration::minutes(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute("UPDATE summarizer_calls SET created_at=?1", [&old_start]).unwrap();
+        assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, user| {
+            assert!(user.contains("Fixture good save"));
+            mock_summary()
+        }).unwrap(), 1);
+        assert!(get_summary(&conn, "artifact", "data/good.md").unwrap().is_some());
+        assert!(last_failed_attempt_at(&conn, "artifact", "data/bad-00.md").unwrap().unwrap() > summary_failure_cutoff());
+        assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, _| panic!("premature retry")).unwrap(), 0);
+    }
+
+    #[test]
+    fn schema_v20_preserves_legacy_call_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("old.db");
+        {
+            let c = db::open_db(&path).unwrap();
+            c.execute_batch("ALTER TABLE summarizer_calls DROP COLUMN finished_at;
+                UPDATE schema_meta SET value='20' WHERE key='version';
+                INSERT INTO summarizer_calls(entity_type,entity_id,ok,created_at)
+                VALUES('artifact','old.md',0,'2026-11-30T01:01:00Z');").unwrap();
+        }
+        for _ in 0..2 {
+            let c = db::open_db(&path).unwrap();
+            assert_eq!(last_failed_attempt_at(&c, "artifact", "old.md").unwrap().as_deref(), Some("2026-11-30T01:01:00Z"));
+            assert_eq!(db::get_meta(&c, "version").as_deref(), Some(db::SCHEMA_VERSION));
+        }
     }
 
     #[test]

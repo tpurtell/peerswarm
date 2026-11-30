@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "20";
+pub const SCHEMA_VERSION: &str = "21";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -455,7 +455,8 @@ CREATE TABLE IF NOT EXISTS summarizer_calls (
     entity_type TEXT NOT NULL,
     entity_id TEXT NOT NULL,
     ok INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    finished_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_summarizer_calls_time ON summarizer_calls(created_at);
@@ -542,6 +543,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "jobs", "remote_units_dir", "TEXT")?;
     ensure_column(&conn, "jobs", "retried_from_job_id", "INTEGER")?;
     ensure_column(&conn, "summary_requests", "source_hash", "TEXT")?;
+    ensure_column(&conn, "summarizer_calls", "finished_at", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "bullets_json", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "tags_json", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "verdict", "TEXT")?;
