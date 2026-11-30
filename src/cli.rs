@@ -1088,7 +1088,7 @@ pub enum WorktreeCmd {
         #[arg(long)]
         peer: Option<String>,
     },
-    /// Safely remove a task worktree by slug or path (checks active PIDs and dirty state)
+    /// Remove a task worktree by slug or path (WARNING: do not use on worktrees with submodules until #71 is fixed — can delete uncommitted submodule edits even without --force)
     Remove {
         target: String,
         #[arg(long)]
