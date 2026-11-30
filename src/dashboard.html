@@ -4631,8 +4631,11 @@ function renderDoc(reset) {
       <div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp"><div class="xp-main">
         ${n.title ? `<div class="t1">${esc(n.title)}</div>` : ''}<div class="ai">${mdLine(n.line)} ${aiMark(n)}</div></div>${CHEV}</div>
       <div class="xp-b">${smDetail(sumKey, n, '', '')}</div></div>`;
-  } else if (d.sumState === 'pending') {
-    top = `<div class="t3" style="padding:0 2px"><span class="ai-tag">✦ AI</span> Summary is being written…</div>`;
+  } else if (d.sumState === 'queued') {
+    // What the server said: the summary is waiting its turn. Not that anything is writing it. When the server also
+    // says its last attempt failed (an optional field), that is passed on; without the field nothing is claimed.
+    const failed = ms(d.sumFailedAt) ? ` — last attempt failed ${agoWords(d.sumFailedAt)}` : '';
+    top = `<div class="t3" style="padding:0 2px"><span class="ai-tag">✦ AI</span> Summary queued${failed}</div>`;
   }
   $('modalMeta').innerHTML = top + (d.meta || '');
   const canRender = d.kind === 'md' || d.kind === 'json' || d.kind === 'image';
@@ -4670,14 +4673,17 @@ function renderDoc(reset) {
   if (reset) { const b = pre.parentElement; b.scrollTop = d.tail ? b.scrollHeight : 0; }
 }
 function markTableOverflow() { document.querySelectorAll('#modalView .md-tablebox').forEach(b => b.classList.toggle('ovf', b.scrollWidth > b.clientWidth + 2)); }
-async function loadSummary(kind, id) { // GET /api/summary: 200 row, 202 pending (poll once), 404 none
+// GET /api/summary: 200 is the summary, 202 means it is queued, anything else means there is none. It is asked once per
+// opening. It is not asked again by itself: on servers without "summaries.queue_idempotent" a repeated request moves the
+// item back in the summarizer's queue, so asking again would delay the summary being waited for.
+async function loadSummary(kind, id) {
   if (!cap('summaries.artifact') && !cap('summaries.bullets')) return { state: 'none' };
-  const url = `/api/summary?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`;
   try {
-    let r = await api(url);
-    if (r.status === 202) { await new Promise(res => setTimeout(res, 3000)); r = await api(url); }
+    const r = await api(`/api/summary?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`);
     if (r.status === 200) return { state: 'ready', row: await r.json() };
-    return { state: r.status === 202 ? 'pending' : 'none' };
+    if (r.status !== 202) return { state: 'none' };
+    const d = await r.json().catch(() => ({}));
+    return { state: 'queued', failedAt: d && typeof d.last_failure_at === 'string' && ms(d.last_failure_at) ? d.last_failure_at : null };
   } catch { return { state: 'none' }; }
 }
 async function openArtifact(path) {
@@ -4696,14 +4702,14 @@ async function openArtifact(path) {
   const a = (SNAP?.artifacts || []).find(x => x.rel_path === relPath || 'data/' + x.rel_path === relPath);
   const meta = `<div class="t3 mono" style="overflow-wrap:anywhere" data-copy="${esc(relPath)}">${esc(relPath)}</div>${a ? `<div class="meta">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}${a.item_id ? chip('item', a.item_id) : ''}<span>${fmtTok(a.size_bytes)}B · ${agoWords(a.created_at)}</span></div>` : ''}`;
   const kind = docKind(relPath, '');
-  openDoc({ title: relPath.split('/').pop(), path: relPath, kind, meta, loading: kind !== 'image', sumState: 'pending' });
+  openDoc({ title: relPath.split('/').pop(), path: relPath, kind, meta, loading: kind !== 'image', sumState: 'none' });   // nothing is said about a summary until the server has answered
   // A registered artifact has a Discussion at once. So does any other file the artifact endpoint will show (anything under
   // work/data except raw operator uploads), once it has loaded: the server takes its path as the reference.
   const ctxId = known ? ctxArtifact(relPath).id : /^data\/.+/.test(relPath) && !/(^|\/)operator-uploads\//.test(relPath) && !/(^|\/)\.\.(\/|$)/.test(relPath) ? relPath : null;
   if (ctxId && (known || kind === 'image')) docDiscussion(DOC, 'artifact', ctxId);
   const doc = DOC;
-  loadSummary('artifact', relPath).then(s => { if (DOC === doc) { doc.sum = s.row || null; doc.sumState = s.state; renderDoc(); } });
-  if (kind === 'image') { doc.sumState = 'none'; return; }
+  loadSummary('artifact', relPath).then(s => { if (DOC === doc) { doc.sum = s.row || null; doc.sumState = s.state; doc.sumFailedAt = s.failedAt || null; renderDoc(); } });
+  if (kind === 'image') return;
   try {
     const r = await api('/api/artifact?path=' + encodeURIComponent(relPath));
     const d = await r.json().catch(() => ({}));
