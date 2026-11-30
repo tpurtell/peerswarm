@@ -28,6 +28,27 @@ fn resolve_local_git_dir(manifest_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn emit_rerun_for_ref_or_ancestor(ref_path: &Path, stop_at: &Path) {
+    if ref_path.exists() {
+        println!("cargo:rerun-if-changed={}", ref_path.display());
+        return;
+    }
+    // Review #307 NIT 2: walk up to the nearest existing ancestor directory (capped at
+    // `git_dir` / `common`) so creating a loose ref for a packed namespaced branch such as
+    // `refs/heads/feature/x` triggers a rebuild even when `refs/heads/feature/` didn't exist yet.
+    let mut dir = ref_path.parent();
+    while let Some(d) = dir {
+        if d.exists() {
+            println!("cargo:rerun-if-changed={}", d.display());
+            break;
+        }
+        if d == stop_at {
+            break;
+        }
+        dir = d.parent();
+    }
+}
+
 fn emit_git_rerun_hints(manifest_dir: &Path) {
     let Some(git_dir) = resolve_local_git_dir(manifest_dir) else {
         return;
@@ -39,15 +60,7 @@ fn emit_git_rerun_hints(manifest_dir: &Path) {
     if let Ok(head_txt) = std::fs::read_to_string(&head) {
         if let Some(ref_rel) = head_txt.trim().strip_prefix("ref:") {
             let ref_rel = ref_rel.trim();
-            let direct_ref = git_dir.join(ref_rel);
-            if direct_ref.exists() {
-                println!("cargo:rerun-if-changed={}", direct_ref.display());
-            } else if let Some(parent) = direct_ref.parent() {
-                // Watch parent ref dir so creating a new loose ref for a previously packed ref rebuilds (NIT 5).
-                if parent.exists() {
-                    println!("cargo:rerun-if-changed={}", parent.display());
-                }
-            }
+            emit_rerun_for_ref_or_ancestor(&git_dir.join(ref_rel), &git_dir);
             // Linked worktrees store shared refs & packed-refs in `commondir`.
             let commondir_file = git_dir.join("commondir");
             if let Ok(cd) = std::fs::read_to_string(&commondir_file) {
@@ -57,14 +70,7 @@ fn emit_git_rerun_hints(manifest_dir: &Path) {
                 } else {
                     git_dir.join(cd_path)
                 };
-                let common_ref = common.join(ref_rel);
-                if common_ref.exists() {
-                    println!("cargo:rerun-if-changed={}", common_ref.display());
-                } else if let Some(parent) = common_ref.parent() {
-                    if parent.exists() {
-                        println!("cargo:rerun-if-changed={}", parent.display());
-                    }
-                }
+                emit_rerun_for_ref_or_ancestor(&common.join(ref_rel), &common);
                 let common_packed = common.join("packed-refs");
                 if common_packed.exists() {
                     println!("cargo:rerun-if-changed={}", common_packed.display());
@@ -83,9 +89,17 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PEERSWARM_GIT_SHA");
     if let Ok(explicit) = std::env::var("PEERSWARM_GIT_SHA") {
         let t = explicit.trim();
-        if !t.is_empty() {
+        // Review #307 NIT 1: validate charset & length to prevent Cargo directive injection.
+        if !t.is_empty()
+            && t.len() <= 64
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+        {
             println!("cargo:rustc-env=PEERSWARM_GIT_SHA={t}");
             return;
+        }
+        if !t.is_empty() {
+            println!("cargo:warning=ignoring invalid PEERSWARM_GIT_SHA override");
         }
     }
 

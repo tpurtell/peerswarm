@@ -46,6 +46,9 @@ struct C1SigState {
     old_term: libc::sigaction,
     old_int: libc::sigaction,
     old_hup: libc::sigaction,
+    replaced_term: bool,
+    replaced_int: bool,
+    replaced_hup: bool,
 }
 
 // SAFETY: `C1SigState` is only accessed while holding `C1_SIG_LOCK`.
@@ -53,9 +56,11 @@ unsafe impl Send for C1SigState {}
 
 static C1_SIG_LOCK: std::sync::OnceLock<std::sync::Mutex<C1SigState>> = std::sync::OnceLock::new();
 
-/// Scoped RAII signal handler for C1 pre-dispatch `worker-compat` SSH checks (Review #283 NIT 3).
+/// Scoped RAII signal handler for C1 pre-dispatch `worker-compat` SSH checks (Review #283 NIT 3,
+/// Review #307 [IMPORTANT 2]).
 /// Ensures stopping `peerswarm job run` (`SIGTERM`/`SIGINT`/`SIGHUP`) during C1 interrupts the
 /// SSH probe, kills & reaps its entire process group, and restores prior signal handlers on drop.
+/// Preserves `SIG_IGN` dispositions (e.g. `nohup` SIGHUP, backgrounded script SIGINT) untouched.
 struct ScopedC1SignalGuard;
 
 impl ScopedC1SignalGuard {
@@ -66,19 +71,36 @@ impl ScopedC1SignalGuard {
                 old_term: unsafe { std::mem::zeroed() },
                 old_int: unsafe { std::mem::zeroed() },
                 old_hup: unsafe { std::mem::zeroed() },
+                replaced_term: false,
+                replaced_int: false,
+                replaced_hup: false,
             })
         });
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *guard;
         if st.depth == 0 {
             C1_COMPAT_SIGNAL.store(0, Ordering::SeqCst);
+            st.replaced_term = false;
+            st.replaced_int = false;
+            st.replaced_hup = false;
             unsafe {
                 let mut sa: libc::sigaction = std::mem::zeroed();
                 sa.sa_sigaction = handle_c1_compat_signal as *const () as usize;
                 libc::sigemptyset(&mut sa.sa_mask);
                 sa.sa_flags = 0;
-                libc::sigaction(libc::SIGTERM, &sa, &mut st.old_term);
-                libc::sigaction(libc::SIGINT, &sa, &mut st.old_int);
-                libc::sigaction(libc::SIGHUP, &sa, &mut st.old_hup);
+                for (sig, old, replaced) in [
+                    (libc::SIGTERM, &mut st.old_term, &mut st.replaced_term),
+                    (libc::SIGINT, &mut st.old_int, &mut st.replaced_int),
+                    (libc::SIGHUP, &mut st.old_hup, &mut st.replaced_hup),
+                ] {
+                    if libc::sigaction(sig, std::ptr::null(), old) == 0
+                        && old.sa_sigaction != libc::SIG_IGN
+                    {
+                        if libc::sigaction(sig, &sa, std::ptr::null_mut()) == 0 {
+                            *replaced = true;
+                        }
+                    }
+                }
             }
         }
         st.depth += 1;
@@ -94,15 +116,38 @@ impl Drop for ScopedC1SignalGuard {
                 st.depth -= 1;
                 if st.depth == 0 {
                     unsafe {
-                        libc::sigaction(libc::SIGTERM, &st.old_term, std::ptr::null_mut());
-                        libc::sigaction(libc::SIGINT, &st.old_int, std::ptr::null_mut());
-                        libc::sigaction(libc::SIGHUP, &st.old_hup, std::ptr::null_mut());
+                        if st.replaced_term {
+                            libc::sigaction(libc::SIGTERM, &st.old_term, std::ptr::null_mut());
+                        }
+                        if st.replaced_int {
+                            libc::sigaction(libc::SIGINT, &st.old_int, std::ptr::null_mut());
+                        }
+                        if st.replaced_hup {
+                            libc::sigaction(libc::SIGHUP, &st.old_hup, std::ptr::null_mut());
+                        }
                     }
+                    st.replaced_term = false;
+                    st.replaced_int = false;
+                    st.replaced_hup = false;
                     C1_COMPAT_SIGNAL.store(0, Ordering::SeqCst);
                 }
             }
         }
     }
+}
+
+fn check_c1_late_signal(host: &str) -> Result<()> {
+    // Review #307 NIT 4: if a stop signal arrived right after the C1 probe returned Ok
+    // (before `ScopedC1SignalGuard` drops and resets the flag), bail cleanly so we never
+    // ignore an operator stop request and never create a job row, lease, or sync.
+    let late_sig = C1_COMPAT_SIGNAL.load(Ordering::SeqCst);
+    if late_sig != 0 {
+        bail!(
+            "[peerswarm-worker-compat] compatibility check for host '{host}' interrupted by signal {late_sig}; \
+             aborted cleanly before creating any job row, lease, or sync"
+        );
+    }
+    Ok(())
 }
 
 fn install_remote_signal_handlers() {
@@ -702,7 +747,9 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
                     Duration::from_secs(crate::worker_compat::WORKER_COMPAT_PROBE_TIMEOUT_SECS),
                     Some(&C1_COMPAT_SIGNAL),
                 ) {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        check_c1_late_signal(&host)?;
+                    }
                     Err(crate::worker_compat::WorkerCompatProbeError::Interrupted(sig)) => {
                         bail!(
                             "[peerswarm-worker-compat] compatibility check for host '{host}' interrupted by signal {sig}; \
@@ -3072,17 +3119,6 @@ fn read_pipe_bounded(
     }
 }
 
-/// Drain `child`'s piped stdout and stderr concurrently on background reader threads while
-/// polling `child.try_wait()` against `deadline` (and optional signal `interrupt_flag`).
-///
-/// When `strict_cleanup_pgid` is true (used by `run_ssh_bounded_strict_capped` and
-/// `run_ssh_bounded_capped`):
-/// - On normal child exit, bounds pipe draining to `min(remaining, 200ms)`; if a leftover child
-///   in `pgid` still holds stdout/stderr open, kills the entire process group promptly AND always
-///   kills `-pgid` after normal exit so ZERO orphaned SSH child processes remain (Review #267 I3).
-/// - When `abort_on_overflow` is true and either stream reaches `max_bytes` (passed as `MAX + 1`),
-///   immediately kills `-pgid`, reaps `child`, and returns `BoundedSshOutcome::OutputExceeded`.
-#[allow(clippy::too_many_arguments)]
 /// Non-reaping child exit probe on Linux (`waitid(..., WNOWAIT)`) so strict process-group cleanup
 /// can signal `-pgid` BEFORE reaping the leader PID, eliminating any PID-reuse window (Review #283 NIT 4).
 #[cfg(target_os = "linux")]
@@ -3103,6 +3139,16 @@ fn child_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
     Ok(si_pid == pid as libc::pid_t)
 }
 
+/// Drain `child`'s piped stdout and stderr concurrently on background reader threads while
+/// polling `child.try_wait()` against `deadline` (and optional signal `interrupt_flag`).
+///
+/// When `strict_cleanup_pgid` is true (used by `run_ssh_bounded_strict_capped` for `worker-compat`):
+/// - On normal child exit, bounds pipe draining to `min(remaining, 200ms)`; if a leftover child
+///   in `pgid` still holds stdout/stderr open, kills the entire process group promptly AND always
+///   kills `-pgid` BEFORE reaping the leader PID so ZERO orphaned SSH child processes remain (Review #267 I3, #283 NIT 4).
+/// - When `abort_on_overflow` is true and either stream reaches `max_bytes` (passed as `MAX + 1`),
+///   immediately kills `-pgid`, reaps `child`, and returns `BoundedSshOutcome::OutputExceeded`.
+#[allow(clippy::too_many_arguments)]
 fn wait_child_with_output_bounded_inner(
     mut child: Child,
     pgid: i32,
@@ -3320,6 +3366,34 @@ fn wait_child_with_output_bounded(
     }
 }
 
+fn build_ssh_bounded_capped_args(
+    host: &str,
+    remote_cmd: &str,
+    connect_timeout_secs: u64,
+    strict_no_multiplex: bool,
+) -> Vec<String> {
+    let connect_timeout = format!("ConnectTimeout={connect_timeout_secs}");
+    let mut args = vec![
+        "-n".to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+    ];
+    // Review #307 [IMPORTANT 1]: only disable SSH ControlMaster multiplexing for strict
+    // `worker-compat` probes (`abort_on_overflow = true`), preserving multiplexing for non-strict
+    // callers like `resource.rs` PSI pressure probes.
+    if strict_no_multiplex {
+        args.push("-o".to_string());
+        args.push("ControlMaster=no".to_string());
+        args.push("-o".to_string());
+        args.push("ControlPath=none".to_string());
+    }
+    args.push("-o".to_string());
+    args.push(connect_timeout);
+    args.push(host.to_string());
+    args.push(remote_cmd.to_string());
+    args
+}
+
 fn run_ssh_bounded_capped_impl(
     host: &str,
     remote_cmd: &str,
@@ -3341,24 +3415,13 @@ fn run_ssh_bounded_capped_impl(
         .saturating_duration_since(Instant::now())
         .as_secs()
         .clamp(1, 10);
-    let connect_timeout = format!("ConnectTimeout={remaining_secs}");
+    let ssh_args =
+        build_ssh_bounded_capped_args(host, remote_cmd, remaining_secs, abort_on_overflow);
     let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-n",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ControlMaster=no",
-        "-o",
-        "ControlPath=none",
-        "-o",
-        &connect_timeout,
-        host,
-        remote_cmd,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.args(&ssh_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let parent_pid = std::process::id() as libc::pid_t;
     unsafe {
         cmd.pre_exec(move || {
@@ -7617,5 +7680,99 @@ mod tests {
         // Host-prefixed remote log spec returns None (must fetch via SSH)
         job.log_path = "maxq:/home/tj/remote.log".to_string();
         assert_eq!(resolve_local_log_path(&ws, &job), None);
+    }
+
+    #[test]
+    fn test_review307_i1_ssh_multiplexing_only_disabled_in_strict_mode() {
+        let strict = build_ssh_bounded_capped_args("maxq", "true", 8, true);
+        assert!(strict.iter().any(|a| a == "ControlMaster=no"));
+        assert!(strict.iter().any(|a| a == "ControlPath=none"));
+        assert!(strict.iter().any(|a| a == "ConnectTimeout=8"));
+
+        let non_strict = build_ssh_bounded_capped_args("maxq", "true", 8, false);
+        assert!(
+            !non_strict.iter().any(|a| a.contains("ControlMaster")),
+            "non-strict SSH probe (e.g. PSI check) must preserve ControlMaster multiplexing: {non_strict:?}"
+        );
+        assert!(
+            !non_strict.iter().any(|a| a.contains("ControlPath")),
+            "non-strict SSH probe must preserve ControlPath multiplexing: {non_strict:?}"
+        );
+        assert!(non_strict.iter().any(|a| a == "BatchMode=yes"));
+        assert!(non_strict.iter().any(|a| a == "ConnectTimeout=8"));
+    }
+
+    #[test]
+    fn test_review307_i2_and_nit4_scoped_c1_signal_guard_sig_ign_normal_nested_and_late_signal() {
+        // Save current SIGHUP & SIGTERM dispositions:
+        // - Set SIGHUP = SIG_IGN (simulating `nohup`)
+        // - Set SIGTERM = SIG_DFL (normal signal)
+        let mut orig_hup: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut orig_term: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut ign: libc::sigaction = unsafe { std::mem::zeroed() };
+        ign.sa_sigaction = libc::SIG_IGN;
+        let mut dfl: libc::sigaction = unsafe { std::mem::zeroed() };
+        dfl.sa_sigaction = libc::SIG_DFL;
+        unsafe {
+            libc::sigemptyset(&mut ign.sa_mask);
+            libc::sigemptyset(&mut dfl.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGHUP, &ign, &mut orig_hup), 0);
+            assert_eq!(libc::sigaction(libc::SIGTERM, &dfl, &mut orig_term), 0);
+        }
+
+        let read_disp = |sig: libc::c_int| -> usize {
+            let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
+            unsafe {
+                assert_eq!(libc::sigaction(sig, std::ptr::null(), &mut cur), 0);
+            }
+            cur.sa_sigaction
+        };
+        let handler_addr = handle_c1_compat_signal as *const () as usize;
+
+        {
+            let outer = ScopedC1SignalGuard::install();
+            // 1. Ignored signal (SIGHUP=SIG_IGN) is preserved untouched.
+            assert_eq!(read_disp(libc::SIGHUP), libc::SIG_IGN);
+            // 2. Normal signal (SIGTERM=SIG_DFL) installs our C1 handler.
+            assert_eq!(read_disp(libc::SIGTERM), handler_addr);
+
+            // 3. Nested guard: inner drop must NOT leave any gap (handler stays installed & flag intact!).
+            {
+                let _inner = ScopedC1SignalGuard::install();
+                assert_eq!(read_disp(libc::SIGHUP), libc::SIG_IGN);
+                assert_eq!(read_disp(libc::SIGTERM), handler_addr);
+                // Simulate a late stop signal arriving right after C1 probe returned Ok(_),
+                // BEFORE the guard drops!
+                handle_c1_compat_signal(libc::SIGTERM);
+                assert_eq!(C1_COMPAT_SIGNAL.load(Ordering::SeqCst), libc::SIGTERM);
+            }
+            // After inner guard drops, outer guard STILL holds handler AND late signal is NOT cleared!
+            assert_eq!(read_disp(libc::SIGTERM), handler_addr);
+            assert_eq!(read_disp(libc::SIGHUP), libc::SIG_IGN);
+            assert_eq!(C1_COMPAT_SIGNAL.load(Ordering::SeqCst), libc::SIGTERM);
+
+            // 4. Review #307 NIT 4: `check_c1_late_signal` catches the late signal before outer drops!
+            let late_err = check_c1_late_signal("maxq")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                late_err.contains("interrupted by signal") && late_err.contains("maxq"),
+                "expected late-signal abort before guard drop, got: {late_err}"
+            );
+            drop(outer);
+        }
+
+        let after_hup = read_disp(libc::SIGHUP);
+        let after_term = read_disp(libc::SIGTERM);
+        let flag_after_drop = C1_COMPAT_SIGNAL.load(Ordering::SeqCst);
+        // Restore original dispositions before asserting
+        unsafe {
+            let _ = libc::sigaction(libc::SIGHUP, &orig_hup, std::ptr::null_mut());
+            let _ = libc::sigaction(libc::SIGTERM, &orig_term, std::ptr::null_mut());
+        }
+        assert_eq!(after_hup, libc::SIG_IGN, "SIGHUP SIG_IGN must remain untouched after drop");
+        assert_eq!(after_term, libc::SIG_DFL, "SIGTERM must be restored to original SIG_DFL after drop");
+        assert_eq!(flag_after_drop, 0, "C1_COMPAT_SIGNAL must be cleared on outer guard drop");
+        assert!(check_c1_late_signal("maxq").is_ok(), "clean state must pass check_c1_late_signal");
     }
 }
