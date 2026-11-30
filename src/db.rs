@@ -666,6 +666,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 }
 
 pub fn open_workspace_db(ws: &Workspace) -> Result<Connection> {
+    crate::config::ensure_test_db_path_is_isolated(&ws.db_path)?;
     ws.ensure_coordinator("open workspace database")?;
     let conn = open_db(&ws.db_path)?;
     sync_configured_peers(&conn, ws)?;

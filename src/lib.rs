@@ -3529,3 +3529,126 @@ fn print_resource_table(rep: &resource::ResourceStatusReport) {
         );
     }
 }
+
+/// Item #72: Runs single-threaded BEFORE `main()` and BEFORE `cargo test --lib` spawns any worker
+/// threads. Strips ALL inherited `PEERSWARM_*` env vars (so a unit test running inside a durable
+/// job can never inherit `PEERSWARM_STATE_DIR` and mutate the live `peerswarm.db`) and activates
+/// test DB path isolation.
+#[cfg(all(test, target_os = "linux"))]
+#[used]
+#[link_section = ".init_array"]
+static INIT_LIB_TEST_ENV_ISOLATION: extern "C" fn() = {
+    extern "C" fn init_lib_test_env_isolation() {
+        crate::config::strip_inherited_peerswarm_env_vars();
+    }
+    init_lib_test_env_isolation
+};
+
+#[cfg(test)]
+mod test_env_isolation_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn test_item72_lib_child_workspace_load_ignores_poisoned_env() {
+        // Verify pre-main `.init_array` stripped inherited `PEERSWARM_*` vars before `main()`.
+        for key in [
+            "PEERSWARM_ROOT",
+            "PEERSWARM_STATE_DIR",
+            "PEERSWARM_CACHES",
+            "PEERSWARM_PEER",
+            "PEERSWARM_HOST_ROLE",
+            "PEERSWARM_JOB_ID",
+            "PEERSWARM_LOCKS_HELD",
+            "PEERSWARM_TMUX_SOCKET",
+        ] {
+            assert!(
+                std::env::var_os(key).is_none(),
+                "inherited {key} should have been stripped before main()"
+            );
+        }
+
+        // Open a real workspace via `Workspace::load_from_root` + `db::open_workspace_db`
+        // (the exact code path that hit live DB in #765 when `PEERSWARM_STATE_DIR` leaked!).
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            "[project]\nname = \"env72-lib\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n",
+        )
+        .unwrap();
+        let ws = config::Workspace::load_from_root(repo.clone()).unwrap();
+        assert_eq!(ws.state_dir, repo.join("peerswarm.state"));
+        assert!(ws.db_path.starts_with(tmp.path()));
+        let conn = db::open_workspace_db(&ws).unwrap();
+        assert!(db::get_meta(&conn, "version").is_some());
+    }
+
+    #[test]
+    fn test_item72_lib_pre_main_strips_peerswarm_env_and_protects_decoy_dir() {
+        // Guard against recursive invocation if someone runs the whole module as a subprocess.
+        if std::env::var_os("PS_ITEM72_DECOY_SUBPROC").is_some() {
+            return;
+        }
+        let decoy = tempfile::tempdir().unwrap();
+        let decoy_path = decoy.path().canonicalize().unwrap();
+        let mtime_before = std::fs::metadata(&decoy_path).unwrap().modified().unwrap();
+        let exe = std::env::current_exe().unwrap();
+
+        // Launch THIS lib test binary with poisoned `PEERSWARM_*` env vars pointing at `<decoy>`
+        // and execute BOTH the direct `Workspace::load_from_root` test AND the exact `colab` unit
+        // test that previously hit live DB in #765!
+        for target_test in [
+            "test_env_isolation_tests::test_item72_lib_child_workspace_load_ignores_poisoned_env",
+            "colab::tests::test_correlate_sessions_requires_durable_endpoint_proof",
+        ] {
+            let out = Command::new(&exe)
+                .env("PS_ITEM72_DECOY_SUBPROC", "1")
+                .env("PEERSWARM_ROOT", &decoy_path)
+                .env("PEERSWARM_STATE_DIR", decoy_path.join("state"))
+                .env("PEERSWARM_CACHES", decoy_path.join("caches"))
+                .env("PEERSWARM_PEER", "decoy-peer")
+                .env("PEERSWARM_HOST_ROLE", "worker")
+                .env("PEERSWARM_JOB_ID", "999999")
+                .env("PEERSWARM_LOCKS_HELD", "gpu0")
+                .env("PEERSWARM_TMUX_SOCKET", decoy_path.join("tmux.sock"))
+                .args(["--exact", target_test, "--nocapture"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "lib decoy subprocess for {target_test} failed:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Decoy directory MUST be 100% untouched (zero entries, identical mtime)!
+        let entries: Vec<_> = std::fs::read_dir(&decoy_path)
+            .unwrap()
+            .collect::<std::io::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            entries.is_empty(),
+            "Item #72: decoy directory was mutated! entries={entries:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&decoy_path).unwrap().modified().unwrap(),
+            mtime_before,
+            "Item #72: decoy directory mtime changed!"
+        );
+    }
+
+    #[test]
+    fn test_item72_defense_in_depth_refuses_non_temp_live_db_path() {
+        let non_temp = std::path::PathBuf::from("/var/lib/peerswarm-fake-live/peerswarm.state/work/peerswarm.db");
+        let err = config::ensure_test_db_path_is_isolated(&non_temp)
+            .expect_err("G1: must refuse DB path outside temporary test directory under tests");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("outside a temporary test directory"),
+            "unexpected G1 defense-in-depth error: {msg}"
+        );
+    }
+}

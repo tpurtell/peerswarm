@@ -2722,7 +2722,10 @@ model = "gemini-4-neon-high"
         let conn = db::open_db(&db_path).unwrap();
         assert_eq!(db::get_meta(&conn, "version").as_deref(), Some(db::SCHEMA_VERSION));
 
-        let ws = Workspace::load_from_root(repo).unwrap();
+        let expected_state = repo.join("peerswarm.state");
+        let ws = Workspace::load_from_root_with_state_dir(repo, Some(expected_state.clone())).unwrap();
+        assert_eq!(ws.state_dir, expected_state);
+        assert!(ws.db_path.starts_with(tmp.path()));
         let sess = vec![ColabSessionInfo {
             name: "ps-j1-run".to_string(),
             endpoint: "m-s-ep1".to_string(),
@@ -2787,7 +2790,10 @@ model = "gemini-4-neon-high"
         )
         .unwrap();
 
-        let ws = Workspace::load_from_root(repo).unwrap();
+        let expected_state = repo.join("peerswarm.state");
+        let ws = Workspace::load_from_root_with_state_dir(repo, Some(expected_state.clone())).unwrap();
+        assert_eq!(ws.state_dir, expected_state);
+        assert!(ws.db_path.starts_with(tmp.path()));
         let conn = db::open_workspace_db(&ws).unwrap();
         let now = now_iso();
         conn.execute(
@@ -2880,7 +2886,10 @@ model = "gemini-4-neon-high"
         )
         .unwrap();
 
-        let ws = Workspace::load_from_root(repo).unwrap();
+        let expected_state = repo.join("peerswarm.state");
+        let ws = Workspace::load_from_root_with_state_dir(repo, Some(expected_state.clone())).unwrap();
+        assert_eq!(ws.state_dir, expected_state);
+        assert!(ws.db_path.starts_with(tmp.path()));
         let conn = db::open_workspace_db(&ws).unwrap();
         let now = now_iso();
 

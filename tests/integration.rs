@@ -95,6 +95,19 @@ impl Drop for ChildGroupGuard {
     }
 }
 
+/// Item #72: Runs single-threaded BEFORE `main()` and BEFORE `cargo test --test integration`
+/// spawns any worker threads. Strips ALL inherited `PEERSWARM_*` env vars (preserving only
+/// `PEERSWARM_TEST_TMUX_*`) and activates test DB path isolation so NO integration test can ever
+/// inherit `PEERSWARM_STATE_DIR` / `PEERSWARM_ROOT` from a parent durable job and mutate live state.
+#[cfg(target_os = "linux")]
+#[used]
+#[link_section = ".init_array"]
+static INIT_INTEGRATION_TEST_ENV_ISOLATION: extern "C" fn() = {
+    extern "C" fn init_integration_test_env_isolation() {
+        peerswarm::config::strip_inherited_peerswarm_env_vars();
+    }
+    init_integration_test_env_isolation
+};
 fn setup_temp_repo() -> (TempDir, PathBuf) {
     tmux::enable_process_test_tmux_isolation();
     let tmp = TempDir::new().unwrap();
@@ -17890,4 +17903,81 @@ model = "opus"
         "(i) expected durable-reachability refusal naming {loose_sha}, got: {msg_off}"
     );
     state::remove_worktree(&ws, &conn, "sub-offline", true).unwrap();
+}
+
+#[test]
+fn test_item72_integration_child_discover_and_db_ignore_poisoned_env() {
+    for key in [
+        "PEERSWARM_ROOT",
+        "PEERSWARM_STATE_DIR",
+        "PEERSWARM_CACHES",
+        "PEERSWARM_PEER",
+        "PEERSWARM_HOST_ROLE",
+        "PEERSWARM_JOB_ID",
+        "PEERSWARM_LOCKS_HELD",
+        "PEERSWARM_TMUX_SOCKET",
+    ] {
+        assert!(
+            std::env::var_os(key).is_none(),
+            "inherited {key} must be stripped before integration test main()"
+        );
+    }
+    let (tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    assert!(ws.state_dir.starts_with(tmp.path()));
+    assert!(ws.db_path.starts_with(tmp.path()));
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    assert!(peerswarm::db::get_meta(&conn, "version").is_some());
+}
+
+#[test]
+fn test_item72_integration_pre_main_strips_peerswarm_env_and_protects_decoy_dir() {
+    if std::env::var_os("PS_ITEM72_DECOY_SUBPROC").is_some() {
+        return;
+    }
+    let decoy = TempDir::new().unwrap();
+    let decoy_path = decoy.path().canonicalize().unwrap();
+    let mtime_before = std::fs::metadata(&decoy_path).unwrap().modified().unwrap();
+    let exe = std::env::current_exe().unwrap();
+
+    // Re-exec THIS integration test binary with poisoned `PEERSWARM_*` env vars pointing at
+    // `<decoy>` and run the workspace-discover + DB-open test; prove `<decoy>` stays 100% untouched!
+    let out = Command::new(&exe)
+        .env("PS_ITEM72_DECOY_SUBPROC", "1")
+        .env("PEERSWARM_ROOT", &decoy_path)
+        .env("PEERSWARM_STATE_DIR", decoy_path.join("state"))
+        .env("PEERSWARM_CACHES", decoy_path.join("caches"))
+        .env("PEERSWARM_PEER", "decoy-peer")
+        .env("PEERSWARM_HOST_ROLE", "worker")
+        .env("PEERSWARM_JOB_ID", "999999")
+        .env("PEERSWARM_LOCKS_HELD", "gpu0")
+        .env("PEERSWARM_TMUX_SOCKET", decoy_path.join("tmux.sock"))
+        .args([
+            "--exact",
+            "test_item72_integration_child_discover_and_db_ignore_poisoned_env",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "integration decoy subprocess failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let entries: Vec<_> = std::fs::read_dir(&decoy_path)
+        .unwrap()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        entries.is_empty(),
+        "Item #72: integration decoy directory was mutated! entries={entries:?}"
+    );
+    assert_eq!(
+        std::fs::metadata(&decoy_path).unwrap().modified().unwrap(),
+        mtime_before,
+        "Item #72: integration decoy directory mtime changed!"
+    );
 }

@@ -2,6 +2,142 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static TEST_ENV_ISOLATION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn enable_test_env_isolation() {
+    TEST_ENV_ISOLATION_ACTIVE.store(true, Ordering::SeqCst);
+}
+
+pub fn is_test_env_isolation_active() -> bool {
+    cfg!(test) || TEST_ENV_ISOLATION_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Strip ALL inherited `PEERSWARM_*` environment variables (preserving only `PEERSWARM_TEST_TMUX_*`
+/// for tmux test isolation compatibility) and mark process-wide test env isolation active.
+///
+/// MUST be called single-threaded before `main()` (e.g. from `.init_array`) so no worker threads
+/// exist yet and no test can ever inherit `PEERSWARM_STATE_DIR` / `PEERSWARM_ROOT` / `PEERSWARM_CACHES`
+/// / `PEERSWARM_HOST_ROLE` from a parent durable job (Item #72 / #765).
+pub fn strip_inherited_peerswarm_env_vars() {
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            static environ: *const *const libc::c_char;
+        }
+        let mut to_unset: Vec<std::ffi::CString> = Vec::new();
+        let mut ptr = environ;
+        if !ptr.is_null() {
+            while !(*ptr).is_null() {
+                let cstr = std::ffi::CStr::from_ptr(*ptr);
+                let bytes = cstr.to_bytes();
+                if let Some(eq_pos) = bytes.iter().position(|&b| b == b'=') {
+                    let key = &bytes[..eq_pos];
+                    if key.starts_with(b"PEERSWARM_") && !key.starts_with(b"PEERSWARM_TEST_TMUX_") {
+                        if let Ok(ckey) = std::ffi::CString::new(key) {
+                            to_unset.push(ckey);
+                        }
+                    }
+                }
+                ptr = ptr.add(1);
+            }
+        }
+        for key in to_unset {
+            libc::unsetenv(key.as_ptr());
+        }
+    }
+    enable_test_env_isolation();
+}
+
+/// Defense-in-depth guard (`G1` / Item #72): when running under tests (`cfg!(test)` or after
+/// `enable_test_env_isolation()`), refuse any DB path that resolves outside a temporary test
+/// directory (e.g., a live repository's `peerswarm.state/work/peerswarm.db`).
+pub fn ensure_test_db_path_is_isolated(db_path: &Path) -> Result<()> {
+    if !is_test_env_isolation_active() {
+        return Ok(());
+    }
+    let mut bases: Vec<(PathBuf, bool)> = Vec::new();
+    for fixed in ["/tmp", "/var/tmp"] {
+        if let Ok(c) = Path::new(fixed).canonicalize() {
+            bases.push((c, true));
+        }
+    }
+    if let Ok(env_tmp) = std::env::temp_dir().canonicalize() {
+        if !bases.iter().any(|(b, _)| *b == env_tmp) {
+            bases.push((env_tmp, false));
+        }
+    }
+
+    let mut probe = db_path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            bail!(
+                "refusing to open test DB '{}' outside a temporary test directory",
+                db_path.display()
+            );
+        }
+    }
+    let canon = probe.canonicalize().with_context(|| {
+        format!(
+            "failed canonicalizing ancestor '{}' for test DB '{}'",
+            probe.display(),
+            db_path.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    let my_uid = unsafe { libc::geteuid() };
+
+    for (base, is_std_tmp) in &bases {
+        if !canon.starts_with(base) || canon == *base {
+            continue;
+        }
+        let Ok(rel) = canon.strip_prefix(base) else {
+            continue;
+        };
+        let mut cur = base.clone();
+        for comp in rel.components() {
+            cur.push(comp);
+            let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                break;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let mode = meta.mode() & 0o7777;
+                let name = cur.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let is_temp_name = name.starts_with(".tmp")
+                    || name.starts_with("tmp")
+                    || name.starts_with("ps-")
+                    || name.starts_with("pytest-");
+                if meta.uid() == my_uid && (mode & 0o002) == 0 {
+                    if *is_std_tmp && (mode == 0o700 || is_temp_name) {
+                        return Ok(());
+                    }
+                    if is_temp_name {
+                        return Ok(());
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = is_std_tmp;
+                return Ok(());
+            }
+        }
+    }
+
+    bail!(
+        "refusing to open test DB '{}' (resolved ancestor '{}') outside a temporary test directory; \
+         live repository/state_dir access is forbidden during tests (Item #72)",
+        db_path.display(),
+        canon.display()
+    )
+}
 
 pub const CONFIG_FILENAME: &str = "peerswarm.toml";
 pub const HOST_CONFIG_FILENAME: &str = "host.toml";
@@ -956,6 +1092,13 @@ impl Workspace {
     }
 
     pub fn load_from_root(repo_root: PathBuf) -> Result<Self> {
+        Self::load_from_root_with_state_dir(repo_root, None)
+    }
+
+    pub fn load_from_root_with_state_dir(
+        repo_root: PathBuf,
+        explicit_state_dir: Option<PathBuf>,
+    ) -> Result<Self> {
         let config_path = repo_root.join(CONFIG_FILENAME);
         let raw = std::fs::read_to_string(&config_path)
             .with_context(|| format!("failed reading {}", config_path.display()))?;
@@ -964,7 +1107,9 @@ impl Workspace {
         validate_config(&config)?;
 
         let canonical_state_dir = resolve_state_dir(&repo_root, &config.project.state_dir);
-        let state_dir = if let Ok(env_state) = std::env::var("PEERSWARM_STATE_DIR") {
+        let state_dir = if let Some(explicit) = explicit_state_dir {
+            explicit
+        } else if let Ok(env_state) = std::env::var("PEERSWARM_STATE_DIR") {
             if !env_state.trim().is_empty() {
                 resolve_state_dir(&repo_root, env_state.trim())
             } else {
@@ -982,6 +1127,10 @@ impl Workspace {
         let swarm_log_path = work_dir.join("swarm.log");
         let (host_role, canonical_host_name, coordinator_host) =
             resolve_host_role(&config, &canonical_state_dir, &state_dir, true)?;
+
+        // Defense-in-depth (Item #72 / G1): under test isolation, refuse any Workspace whose
+        // resolved DB path escapes outside a temporary test directory!
+        ensure_test_db_path_is_isolated(&db_path)?;
 
         Ok(Self {
             repo_root,
