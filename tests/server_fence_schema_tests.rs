@@ -2233,3 +2233,371 @@ fn test_review370_i6_adding_enforced_member_to_existing_pool_upgrades_pool_atomi
     assert_eq!(mode, "enforced_server");
     assert_eq!(cver, ver_after_gpu0 + 1);
 }
+
+/// Review #375 `[IMPORTANT 1]` + `[NIT 1]`:
+/// - `reap_dead_in_tx` emits a deduplicated `resource.fence_held` alert ONCE per dead-owner armed
+///   server ticket (even when `release_by_epoch` was already `NULL`).
+/// - `exec_with_locks` passes specific reasons (`exit`, `preflight_failed`, `spawn_failed`) instead
+///   of hardcoding `pre_arm_cancel`, and logs `resource.fence_held` if post-exit release is refused.
+#[test]
+fn test_review375_i1_dead_owner_armed_ticket_logs_once_and_exec_reasons_and_refusal_logged() {
+    let (_tmp, ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+    migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
+
+    // 1. Dead owner of an armed ticket with `release_by_epoch = NULL` (unbounded) -> logged ONCE
+    //    across repeated reap polls while lock remains held!
+    let seq_armed = grant_ticket_for_test(&ws, &mut conn, &["gpu0"]);
+    begin_arming_server_ticket(&mut conn, seq_armed, Some("golden-run")).unwrap();
+    mark_armed_server_ticket(&mut conn, seq_armed).unwrap();
+    conn.execute(
+        "UPDATE resource_tickets
+            SET pid = 999999995, pid_start_ticks = 1, release_by_epoch = NULL
+          WHERE seq = ?1",
+        params![seq_armed],
+    )
+    .unwrap();
+
+    for _ in 0..3 {
+        assert_eq!(reap_dead_tickets(&mut conn).unwrap(), 0);
+        assert_eq!(table_count(&conn, "resource_allocations"), 1);
+    }
+    let dead_alert_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events
+              WHERE kind = 'resource.fence_held'
+                AND summary LIKE '%died while holding enforced server ticket%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        dead_alert_count, 1,
+        "dead-owner armed fence alert must be emitted exactly once across repeated reaps"
+    );
+
+    begin_cleanup_server_ticket(&mut conn, seq_armed).unwrap();
+    confirm_clean_and_release_server_ticket(&mut conn, seq_armed).unwrap();
+
+    // 2. Specific release reasons in `exec_with_locks`: `exit`, `preflight_failed`, `spawn_failed`.
+    let rc_ok = exec_with_locks(
+        &ws,
+        &mut conn,
+        ExecOptions {
+            locks: vec!["gpu0".to_string()],
+            exclusive: false,
+            wait_secs: 2,
+            max_run_secs: Some(30),
+            no_backfill: false,
+            stop_grace_secs: 5,
+            is_gate: false,
+            preflight: None,
+            preflight_at_grant: false,
+            preflight_timeout_secs: 10,
+            owner: "agy",
+            task: None,
+            branch: None,
+            sha: None,
+            runner_id: Some("golden-run"),
+            nice: None,
+            command: vec!["true".to_string()],
+        },
+    )
+    .unwrap();
+    assert_eq!(rc_ok, 0);
+    let seq_exit: i64 = conn
+        .query_row("SELECT MAX(seq) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ticket_row_info(&conn, seq_exit).4.as_deref(), Some("exit"));
+
+    let rc_pf = exec_with_locks(
+        &ws,
+        &mut conn,
+        ExecOptions {
+            locks: vec!["gpu0".to_string()],
+            exclusive: false,
+            wait_secs: 2,
+            max_run_secs: Some(30),
+            no_backfill: false,
+            stop_grace_secs: 5,
+            is_gate: false,
+            preflight: Some("false"),
+            preflight_at_grant: true,
+            preflight_timeout_secs: 10,
+            owner: "agy",
+            task: None,
+            branch: None,
+            sha: None,
+            runner_id: Some("golden-run"),
+            nice: None,
+            command: vec!["true".to_string()],
+        },
+    )
+    .unwrap();
+    assert_eq!(rc_pf, peerswarm::resource::EXIT_PREFLIGHT_FAILED);
+    let seq_pf: i64 = conn
+        .query_row("SELECT MAX(seq) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        ticket_row_info(&conn, seq_pf).4.as_deref(),
+        Some("preflight_failed")
+    );
+
+    let spawn_err = exec_with_locks(
+        &ws,
+        &mut conn,
+        ExecOptions {
+            locks: vec!["gpu0".to_string()],
+            exclusive: false,
+            wait_secs: 2,
+            max_run_secs: Some(30),
+            no_backfill: false,
+            stop_grace_secs: 5,
+            is_gate: false,
+            preflight: None,
+            preflight_at_grant: false,
+            preflight_timeout_secs: 10,
+            owner: "agy",
+            task: None,
+            branch: None,
+            sha: None,
+            runner_id: Some("golden-run"),
+            nice: None,
+            command: vec!["/nonexistent/peerswarm-spawn-test-bin".to_string()],
+        },
+    );
+    assert!(spawn_err.is_err());
+    let seq_spawn: i64 = conn
+        .query_row("SELECT MAX(seq) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        ticket_row_info(&conn, seq_spawn).4.as_deref(),
+        Some("spawn_failed")
+    );
+
+    // 3. When a ticket is armed while the child is running and exits without confirming cleanup,
+    //    `exec_with_locks` logs `resource.fence_held` instead of silently swallowing the refusal!
+    let db_path_str = ws.db_path.to_str().unwrap().to_string();
+    let arm_py = "import sqlite3, sys, os; c=sqlite3.connect(sys.argv[1]); \
+                  seq=int(os.environ['PEERSWARM_RESOURCE_TICKET']); \
+                  c.execute(\"UPDATE server_fences SET fence_state='arming', updated_at='2026-12-01T00:00:00Z' WHERE ticket_seq=?\", (seq,)); \
+                  c.commit()";
+    let rc_armed_exit = exec_with_locks(
+        &ws,
+        &mut conn,
+        ExecOptions {
+            locks: vec!["gpu0".to_string()],
+            exclusive: false,
+            wait_secs: 2,
+            max_run_secs: Some(30),
+            no_backfill: false,
+            stop_grace_secs: 5,
+            is_gate: false,
+            preflight: None,
+            preflight_at_grant: false,
+            preflight_timeout_secs: 10,
+            owner: "agy",
+            task: None,
+            branch: None,
+            sha: None,
+            runner_id: Some("golden-run"),
+            nice: None,
+            command: vec![
+                "python3".to_string(),
+                "-c".to_string(),
+                arm_py.to_string(),
+                db_path_str,
+            ],
+        },
+    )
+    .unwrap();
+    assert_eq!(rc_armed_exit, 0);
+    let seq_armed_exit: i64 = conn
+        .query_row("SELECT MAX(seq) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+    // Ticket stayed HELD and refusal event was recorded!
+    assert_eq!(ticket_row_info(&conn, seq_armed_exit).0, "held");
+    assert_eq!(table_count(&conn, "resource_allocations"), 1);
+    let refused_events: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events
+              WHERE kind = 'resource.fence_held'
+                AND summary LIKE '%Refused releasing ticket%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(refused_events, 1);
+
+    begin_cleanup_server_ticket(&mut conn, seq_armed_exit).unwrap();
+    confirm_clean_and_release_server_ticket(&mut conn, seq_armed_exit).unwrap();
+}
+
+/// Review #375 `[IMPORTANT 2]`: Enclosing-gate nested acquisitions of `'enforced_server'` locks
+/// MUST fail closed early with `EXIT_NESTED_REFUSED` (never creating a nested ticket with 0
+/// allocations that can never be armed), while CPU-only gates continue nesting cleanly!
+#[test]
+fn test_review375_i2_nested_enclosing_gate_refuses_enforced_server_lock() {
+    let (_tmp, ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+    migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
+
+    // Acquire outer gate holding `gpu0`.
+    let gate_grant = acquire_ticket_with_runner(
+        &ws,
+        &mut conn,
+        &["gpu0".to_string()],
+        false,
+        true, // is_gate = true
+        0,
+        Some(300),
+        false,
+        10,
+        "agy",
+        "outer-gate",
+        &TicketMeta::default(),
+        Some("golden-run"),
+    )
+    .unwrap()
+    .expect("outer gate grant should succeed");
+    let before_tickets = table_count(&conn, "resource_tickets");
+
+    // Nested acquisition of enforced `gpu0` inside the gate MUST fail closed with EXIT_NESTED_REFUSED!
+    let nested_res = acquire_ticket_with_runner(
+        &ws,
+        &mut conn,
+        &["gpu0".to_string()],
+        false,
+        false,
+        0,
+        Some(60),
+        false,
+        10,
+        "agy",
+        "inner-job",
+        &TicketMeta::default(),
+        Some("golden-run"),
+    )
+    .unwrap();
+    assert_eq!(
+        nested_res.unwrap_err(),
+        peerswarm::resource::EXIT_NESTED_REFUSED
+    );
+    assert_eq!(
+        table_count(&conn, "resource_tickets"),
+        before_tickets,
+        "refused nested enforced_server ticket must leave zero rows"
+    );
+    release_ticket(&mut conn, gate_grant.ticket_seq).unwrap();
+
+    // CPU-only gate (`build`) still permits nested `build` acquisition cleanly!
+    let cpu_gate = acquire_ticket_with_meta(
+        &ws,
+        &mut conn,
+        &["build".to_string()],
+        false,
+        true,
+        0,
+        Some(300),
+        false,
+        10,
+        "agy",
+        "cpu-gate-outer",
+        &TicketMeta::default(),
+    )
+    .unwrap()
+    .expect("cpu gate grant should succeed");
+    let cpu_nested = acquire_ticket_with_meta(
+        &ws,
+        &mut conn,
+        &["build".to_string()],
+        false,
+        false,
+        0,
+        Some(60),
+        false,
+        10,
+        "agy",
+        "cpu-nested",
+        &TicketMeta::default(),
+    )
+    .unwrap()
+    .expect("nested CPU lock inside CPU gate must still succeed");
+    release_ticket(&mut conn, cpu_nested.ticket_seq).unwrap();
+    release_ticket(&mut conn, cpu_gate.ticket_seq).unwrap();
+}
+
+/// Review #375 `[NIT 2]`: `manual_release --force` on a fenced `pending_check` enforced ticket
+/// MUST clear `fenced_job_id = NULL` (consistent with queued and confirmed_clean branches).
+#[test]
+fn test_review375_nit2_manual_release_force_clears_fenced_job_id_on_pending_check() {
+    let (_tmp, ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+    migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
+
+    let seq = grant_ticket_for_test(&ws, &mut conn, &["gpu0"]);
+    conn.execute(
+        "UPDATE resource_tickets SET fenced_job_id = 42 WHERE seq = ?1",
+        params![seq],
+    )
+    .unwrap();
+
+    manual_release(&mut conn, seq, true).unwrap();
+    assert_eq!(ticket_row_info(&conn, seq).0, "released");
+    let fenced_after: Option<i64> = conn
+        .query_row(
+            "SELECT fenced_job_id FROM resource_tickets WHERE seq = ?1",
+            params![seq],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        fenced_after, None,
+        "manual_release --force on pending_check ticket must clear fenced_job_id"
+    );
+    assert_eq!(
+        get_server_fence(&conn, seq).unwrap().unwrap().fence_state,
+        "pre_arm_cancelled"
+    );
+    assert_eq!(table_count(&conn, "resource_allocations"), 0);
+}
+
+/// Review #375 `[NIT 3]`: Deleting a `confirmed_clean` (or `pre_arm_cancelled`) ALREADY-RELEASED
+/// ticket MUST succeed with `PRAGMA foreign_keys = ON` (cascading cleanly to `server_fences`),
+/// while active/unreleased fences remain strictly undeletable!
+#[test]
+fn test_review375_nit3_confirmed_clean_released_ticket_delete_cascades_cleanly() {
+    let (_tmp, ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+    migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
+
+    // 1. Active armed ticket: BOTH direct fence delete AND ticket delete MUST fail!
+    let seq = grant_ticket_for_test(&ws, &mut conn, &["gpu0"]);
+    begin_arming_server_ticket(&mut conn, seq, Some("golden-run")).unwrap();
+    mark_armed_server_ticket(&mut conn, seq).unwrap();
+    assert!(conn
+        .execute("DELETE FROM server_fences WHERE ticket_seq = ?1", params![seq])
+        .is_err());
+    assert!(conn
+        .execute("DELETE FROM resource_tickets WHERE seq = ?1", params![seq])
+        .is_err());
+
+    // 2. Confirmed-clean + released ticket: ticket DELETE succeeds and cascades to `server_fences`!
+    begin_cleanup_server_ticket(&mut conn, seq).unwrap();
+    confirm_clean_and_release_server_ticket(&mut conn, seq).unwrap();
+    conn.execute("DELETE FROM resource_tickets WHERE seq = ?1", params![seq])
+        .expect("deleting a confirmed_clean released ticket must cascade cleanly");
+    assert_eq!(table_count(&conn, "resource_tickets"), 0);
+    assert_eq!(table_count(&conn, "server_fences"), 0);
+
+    // 3. `pre_arm_cancelled` + released ticket also cascades cleanly!
+    let seq2 = grant_ticket_for_test(&ws, &mut conn, &["gpu0"]);
+    assert!(conn
+        .execute("DELETE FROM server_fences WHERE ticket_seq = ?1", params![seq2])
+        .is_err());
+    pre_arm_cancel_server_ticket(&mut conn, seq2, "pre_arm_cancel").unwrap();
+    conn.execute("DELETE FROM resource_tickets WHERE seq = ?1", params![seq2])
+        .expect("deleting a pre_arm_cancelled released ticket must cascade cleanly");
+    assert_eq!(table_count(&conn, "resource_tickets"), 0);
+    assert_eq!(table_count(&conn, "server_fences"), 0);
+}

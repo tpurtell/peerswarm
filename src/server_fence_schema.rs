@@ -1036,8 +1036,14 @@ END;
 
 CREATE TRIGGER IF NOT EXISTS trg_v25_server_fences_no_delete
 BEFORE DELETE ON server_fences
+WHEN OLD.fence_state NOT IN ('confirmed_clean', 'pre_arm_cancelled')
+  OR EXISTS (
+      SELECT 1 FROM resource_tickets
+      WHERE seq = OLD.ticket_seq
+        AND state != 'released'
+  )
 BEGIN
-    SELECT RAISE(ABORT, 'v25 server_fences rows cannot be deleted');
+    SELECT RAISE(ABORT, 'v25 active or unreleased server_fences rows cannot be deleted');
 END;
 "#;
 

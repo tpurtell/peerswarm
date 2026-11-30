@@ -734,12 +734,40 @@ fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
                         }
                     }
                 }
-                // Armed, cleaning, host-contacted, or missing fence row: hold allocations and
-                // clear `release_by_epoch` so backfill never assumes a bogus deadline.
+                // Armed, cleaning, host-contacted, or missing fence row: hold allocations, clear
+                // `release_by_epoch` so backfill never assumes a bogus deadline, and emit a
+                // deduplicated `resource.fence_held` alert event once per ticket (Review #375 I1).
                 tx.execute(
                     "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1 AND release_by_epoch IS NOT NULL",
                     params![seq],
                 )?;
+                let details = serde_json::json!({
+                    "ticket_seq": seq,
+                    "source": "reap_dead_owner",
+                    "pid": pid,
+                });
+                let details_str = details.to_string();
+                let already_logged: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM events
+                          WHERE kind = 'resource.fence_held'
+                            AND details_json = ?1
+                          LIMIT 1",
+                        params![details_str],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if !already_logged {
+                    let fence_state_desc = get_server_fence(tx, seq)?
+                        .map(|f| f.fence_state)
+                        .unwrap_or_else(|| "<missing>".to_string());
+                    let summary = format!(
+                        "Owner PID {pid} died while holding enforced server ticket #{seq} (fence_state={fence_state_desc}, ever_armed={ever_armed}); keeping lock held pending confirmed cleanup"
+                    );
+                    eprintln!("peerswarm resource: {summary}");
+                    log_event(tx, "resource.fence_held", "system", &summary, Some(&details))?;
+                }
                 continue;
             }
 
@@ -1256,12 +1284,29 @@ fn check_nesting_in_tx(
                 requested, t.pid, t.seq, t.resources
             )));
         }
-        // Enclosing gate: every requested resource must be declared by the enclosing gate
+        // Enclosing gate: every requested resource must be declared by the enclosing gate,
+        // and enforced_server locks cannot be nested inside a gate in v1 (Review #375 I2:
+        // nested gate tickets own zero resource_allocations rows and can never be armed).
         for req in requested {
             if !t.resources.contains(req) {
                 return Ok(NestCheck::Refused(format!(
                     "refusing nested lock '{}' inside enclosing gate ticket #{} which only declares {:?}",
                     req, t.seq, t.resources
+                )));
+            }
+            let req_mode: Option<String> = tx
+                .query_row(
+                    "SELECT enforcement_mode FROM resource_lock_catalog WHERE resource = ?1",
+                    params![req],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if req_mode.as_deref() == Some(LockEnforcementMode::EnforcedServer.as_str()) {
+                return Ok(NestCheck::Refused(format!(
+                    "refusing nested enforced_server lock '{}' inside enclosing gate ticket #{}: \
+                     enforced server locks cannot be nested inside a gate in v1 (acquire enforced \
+                     server locks directly in a top-level registered runner)",
+                    req, t.seq
                 )));
             }
         }
@@ -1694,6 +1739,12 @@ fn try_grant_ticket(
 
     // Inside an enclosing gate, the gate already holds our turn on the declared resources!
     if enclosing_gate_seq.is_some() {
+        if is_server_grant {
+            bail!(
+                "refusing nested enclosing-gate grant on enforced_server ticket #{seq}: \
+                 enforced server locks require direct allocation ownership and cannot be nested inside a gate"
+            );
+        }
         let granted_at = now_iso();
         let release_by = if no_backfill {
             None
@@ -1704,14 +1755,6 @@ fn try_grant_ticket(
             "UPDATE resource_tickets SET state = 'held', granted_at = ?1, release_by_epoch = ?2 WHERE seq = ?3",
             params![granted_at, release_by, seq],
         )?;
-        if is_server_grant {
-            tx.execute(
-                "INSERT INTO server_fences (
-                    ticket_seq, fence_state, host_contacted, runner_id, created_at, updated_at
-                 ) VALUES (?1, 'pending_check', 0, ?2, ?3, ?3)",
-                params![seq, runner_id, granted_at],
-            )?;
-        }
         tx.commit()?;
         return Ok(Some(GrantInfo {
             ticket_seq: seq,
@@ -2215,7 +2258,24 @@ pub fn confirm_clean_and_release_server_ticket(conn: &mut Connection, seq: i64) 
 }
 
 pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
-    release_ticket_with_reason(conn, seq, "pre_arm_cancel")
+    release_ticket_with_reason(conn, seq, "release")
+}
+
+/// Helper used by `exec_with_locks` / `hold_locks` to release a ticket with an explicit audit
+/// reason while surfacing/logging any refusal error instead of silently swallowing it (Review #375 I1).
+fn release_ticket_logged(conn: &mut Connection, seq: i64, reason: &str) {
+    if let Err(err) = release_ticket_with_reason(conn, seq, reason) {
+        let summary = format!(
+            "Refused releasing ticket #{seq} on '{reason}': {err} (lock remains held pending confirmed cleanup)"
+        );
+        eprintln!("peerswarm resource: {summary}");
+        let details = serde_json::json!({
+            "ticket_seq": seq,
+            "source": "release_ticket_logged",
+            "reason": reason,
+        });
+        let _ = log_event(conn, "resource.fence_held", "system", &summary, Some(&details));
+    }
 }
 
 pub fn release_ticket_with_reason(conn: &mut Connection, seq: i64, reason: &str) -> Result<()> {
@@ -2489,7 +2549,7 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
     if let Some(pf) = opts.preflight {
         if let Err(err) = run_preflight(pf, opts.preflight_timeout_secs) {
             eprintln!("peerswarm resource: at-grant preflight failed: {err}");
-            let _ = release_ticket(conn, seq);
+            release_ticket_logged(conn, seq, "preflight_failed");
             return Ok(EXIT_PREFLIGHT_FAILED);
         }
     }
@@ -2540,7 +2600,7 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            let _ = release_ticket(conn, seq);
+            release_ticket_logged(conn, seq, "spawn_failed");
             return Err(err).with_context(|| format!("failed spawning '{}'", opts.command[0]));
         }
     };
@@ -2553,7 +2613,12 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
         None,
     )?;
 
-    let _ = release_ticket(conn, seq);
+    let exit_reason = if RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0 {
+        "interrupted"
+    } else {
+        "exit"
+    };
+    release_ticket_logged(conn, seq, exit_reason);
     Ok(exit_code)
 }
 
@@ -2722,7 +2787,12 @@ pub fn hold_locks(ws: &Workspace, conn: &mut Connection, opts: HoldOptions<'_>) 
         stop_container_best_effort(container, ssh_host);
     }
 
-    let _ = release_ticket(conn, grant.ticket_seq);
+    let hold_reason = if RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0 {
+        "interrupted"
+    } else {
+        "exit"
+    };
+    release_ticket_logged(conn, grant.ticket_seq, hold_reason);
     Ok(exit_code)
 }
 
@@ -3312,6 +3382,12 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
                 .unwrap_or(false)
         {
             pre_arm_cancel_server_ticket_in_tx(&tx, seq, "manual_cancel")?;
+            tx.execute(
+                "UPDATE resource_tickets
+                    SET fenced_job_id = NULL
+                  WHERE seq = ?1 AND fenced_job_id IS NOT NULL",
+                params![seq],
+            )?;
         } else if get_server_fence(&tx, seq)?
             .map(|f| f.fence_state == "confirmed_clean" && f.cleanup_confirmed_at.is_some())
             .unwrap_or(false)
