@@ -986,9 +986,14 @@ function linkify(s, textFn = esc) { // textFn renders the text between links (it
   const parts = String(s ?? '').split(/(https?:\/\/[^\s<>"'`\u0000\u0001\u0002]+)/g);   // \u0000 and \u0001 delimit held fragments in the markdown renderer
   return parts.map((part, idx) => {
     if (idx % 2 === 0) return textFn(part);
-    let url = part, trail = '';
-    while (url.length > 0 && /[.,;:!?\]}]/.test(url[url.length - 1])) { trail = url[url.length - 1] + trail; url = url.slice(0, -1); }
-    while (url.endsWith(')') && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) { trail = ')' + trail; url = url.slice(0, -1); }
+    // Trailing punctuation, then closing brackets that have no opening one, are not part of the address. Found in one
+    // pass from the end: the brackets are counted once, not again for every bracket dropped.
+    let end = part.length;
+    while (end > 0 && '.,;:!?]}'.includes(part[end - 1])) end--;
+    let open = 0, close = 0;
+    for (let k = 0; k < end; k++) { const ch = part.charCodeAt(k); if (ch === 40) open++; else if (ch === 41) close++; }
+    while (end > 0 && part.charCodeAt(end - 1) === 41 && open < close) { end--; close--; }
+    const url = part.slice(0, end), trail = part.slice(end);
     if (!/^https?:\/\/[^/\s]+/.test(url)) return textFn(part);
     return `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>${textFn(trail)}`;
   }).join('');
@@ -4353,11 +4358,33 @@ function fmtRaw(text, ctx) { return `<div class="rawtext">${fmtRefs(text, ctx)}<
 // Documents are untrusted text. Everything is escaped; there is no raw HTML passthrough; links are http(s) or
 // artifacts in the store, never another scheme. Supported: headings, paragraphs, bold/italic/strike, code spans,
 // fenced code with light tinting, nested and task lists, GitHub tables, blockquotes, rules, links.
-const MD_LIST = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+// Every test below runs on text from outside the swarm (a GitHub comment), so each takes time in proportion to the
+// line's length, whatever the line holds. A pattern that can match the same run of spaces or markers in more than one
+// way does not: on a long line that almost matches it tries every split. Where the earlier patterns could, the test is
+// now a short prefix match followed by plain string steps.
+const MD_LSEP = /[\u2028\u2029]/;   // "." does not match these two, so the earlier patterns did not match text holding them
+function mdListMatch(l) { // a list item: [whole, indent, marker, text], or null
+  const m = /^(\s*)([-*+]|\d{1,9}[.)])\s+([\s\S]*)$/.exec(l);
+  return m && !MD_LSEP.test(m[3]) ? m : null;
+}
+function mdHeading(line) { // "# Title", "## Title ##": [level, text], or null
+  const m = /^\s{0,3}(#{1,6})(?=\s)/.exec(line);
+  if (!m) return null;
+  let t = line.slice(m[0].length).trim(), e = t.length;
+  while (e > 0 && t.charCodeAt(e - 1) === 35) e--;                    // closing hashes
+  if (e < t.length && (e === 0 || /\s/.test(t[e - 1]))) t = t.slice(0, e).trim();   // dropped when a space comes before them, or nothing else is there: "C#" keeps its hash
+  return MD_LSEP.test(t) ? null : [m[1].length, t];
+}
+function mdIsTableSep(l) { // the row under a table's header: cells of dashes, with optional colons, between pipes
+  let t = l.trim();
+  if (t.startsWith('|')) t = t.slice(1);
+  if (t.endsWith('|')) t = t.slice(0, -1);
+  return t.split('|').every(c => /^:?-+:?$/.test(c.trim()));
+}
 function mdIndent(l) { return /^\s*/.exec(l)[0].replace(/\t/g, '    ').length; }
 function mdStartsBlock(l, next) {
-  return /^\s{0,3}(#{1,6}\s|>|(`{3,}|~{3,}))/.test(l) || MD_LIST.test(l) || /^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(l)
-    || (l.includes('|') && next !== undefined && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(next) && next.includes('-'));
+  return /^\s{0,3}(#{1,6}\s|>|(`{3,}|~{3,}))/.test(l) || !!mdListMatch(l) || /^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(l)
+    || (l.includes('|') && next !== undefined && mdIsTableSep(next) && next.includes('-'));
 }
 function mdCells(line) {
   let t = line.trim();
@@ -4396,6 +4423,52 @@ function mdEmph(raw) {
     .replace(/~~([^~\n]+)~~/g, '<s>$1</s>');
   return t.replace(/\u0001(\d+)\u0001/g, (m, k) => held[Number(k)] ?? '');
 }
+// [text](address "title") and ![alt](address), replaced in one pass over the line. It finds exactly what the pattern
+//   (!?)\[([^\]\n]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)
+// finds, in the same order. The pattern itself is not used because on a line of many "[" or "](" with no end it starts
+// over at each one and reads to the end of the line every time. Here each "]" is looked at once: the text before it
+// starts at the first "[" since the last "]", and what follows "](" is read with the places already found remembered.
+function mdLinks(t, make) {
+  const n = t.length;
+  const ws = (i) => { const c = t.charCodeAt(i); return c === 32 || (c >= 9 && c <= 13) || (c > 127 && /\s/.test(t[i])); };
+  const hasNl = t.includes('\n');
+  let out = '', last = 0, lo = 0, openAt = -1, segEnd = -1, memoK = -1, memoEnd = -1;
+  for (;;) {
+    const c = t.indexOf(']', lo);
+    if (c < 0) break;
+    let from = lo;
+    if (hasNl) for (let k = lo; k < c; k++) if (t.charCodeAt(k) === 10) from = k + 1;   // the text cannot hold a line break
+    if (openAt < from) openAt = t.indexOf('[', from);
+    if (openAt < 0) break;                                   // no "[" from here on: no more links
+    const o = openAt;
+    lo = c + 1;
+    if (o > c || t.charCodeAt(c + 1) !== 40) continue;       // no "[" before this "]", or no "(" after it
+    let j = c + 2;
+    while (j < n && ws(j)) j++;
+    let k;
+    if (j < segEnd) k = segEnd;                              // this stretch was read for an earlier "](": it ends where that one did
+    else { k = j; while (k < n && t.charCodeAt(k) !== 41 && !ws(k)) k++; segEnd = k; }
+    if (k >= n) break;                                       // neither ")" nor a space to the end of the line: nothing later can close either
+    if (k === j) continue;                                   // no address
+    let end = -1;
+    if (t.charCodeAt(k) === 41) end = k + 1;
+    else if (k === memoK) end = memoEnd;                     // what follows the address depends only on where the address ends
+    else {
+      let m = k; while (m < n && ws(m)) m++;
+      if (m < n && t.charCodeAt(m) === 41) end = m + 1;
+      else if (m < n && t.charCodeAt(m) === 34) {            // a "title"
+        const q = t.indexOf('"', m + 1);
+        if (q >= 0) { let u = q + 1; while (u < n && ws(u)) u++; if (u < n && t.charCodeAt(u) === 41) end = u + 1; }
+      }
+      memoK = k; memoEnd = end;
+    }
+    if (end < 0) continue;
+    const bang = o > last && t.charCodeAt(o - 1) === 33 ? '!' : '';
+    out += t.slice(last, o - bang.length) + make(bang, t.slice(o + 1, c), t.slice(j, k));
+    last = lo = end;
+  }
+  return out + t.slice(last);
+}
 function mdInline(raw, base) {
   // Code spans and [links](…) are lifted out first and put back last, so emphasis can span them
   // ("**Leaked `EventSource` on close**") and nothing inside them is re-interpreted.
@@ -4408,7 +4481,7 @@ function mdInline(raw, base) {
     if (/^(?:[\w.@-]+\/)+[\w.@-]+\.[a-z]{1,5}(?::\d+(?:[-,]\s?\d+)*)?$/.test(c)) return hold(`<code class="fileref" role="button" tabindex="0" data-act="copy" data-text="${esc(c)}" title="Copy path">${esc(c)}</code>`);
     return hold(`<code>${esc(c)}</code>`);
   });
-  t = t.replace(/(!?)\[([^\]\n]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/g, (m, bang, text, url) => {
+  t = mdLinks(t, (bang, text, url) => {
     const label = text ? mdEmph(text) : esc(url);
     const href = mdSafeHref(url), art = href || MD_EXTERNAL ? null : mdArtifactPath(url, base);
     return hold(href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${bang ? 'image: ' : ''}${label}</a>`
@@ -4423,32 +4496,53 @@ function mdTint(code, lang) { // light tinting only: comments, strings, numbers,
   if (lang === 'diff') return code.split('\n').map(l => l.startsWith('+') ? `<span class="t-add">${esc(l)}</span>` : l.startsWith('-') ? `<span class="t-del">${esc(l)}</span>` : l.startsWith('@@') ? `<span class="t-c">${esc(l)}</span>` : esc(l)).join('\n');
   const hash = /^(python|py|sh|bash|shell|zsh|console|toml|yaml|yml)$/.test(lang);
   const chars = /^(rust|rs|c|cpp|c\+\+|go|java)$/.test(lang);   // there a single quote is a char or a lifetime, not a string
-  const re = new RegExp([
-    hash ? '#[^\\n]*' : '\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/',
-    '"(?:\\\\.|[^"\\\\\\n])*"' + (chars ? '' : "|'(?:\\\\.|[^'\\\\\\n])*'"),
-    '\\b\\d[\\d_.]*(?:[eE][+-]?\\d+)?\\b',
-    '\\b(?:fn|let|mut|pub|struct|enum|impl|trait|use|mod|match|if|else|for|while|loop|return|async|await|const|static|def|class|import|from|as|in|not|and|or|None|True|False|true|false|null|function|var|new|try|catch|except|finally|raise|throw|type|interface|export|default|switch|case|break|continue|self|Self|echo|then|fi|do|done|elif|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE|TABLE)\\b',
-  ].map(p => '(' + p + ')').join('|'), 'g');
-  let out = '', last = 0, m;
-  while ((m = re.exec(code))) {
-    if (m[0] === '') { re.lastIndex++; continue; }
-    out += esc(code.slice(last, m.index)) + `<span class="${m[1] ? 't-c' : m[2] ? 't-s' : m[3] ? 't-n' : 't-k'}">${esc(m[0])}</span>`;
-    last = re.lastIndex;
+  // One pass, position by position, trying in order: a comment, a string, a number, a keyword. It marks what this
+  // pattern marks:   #…  or  //…  or  /*…*/   |   "…" and, outside the languages above, '…'   |   a number   |   a keyword
+  // The pattern is not run over the whole text because an opening that never closes ("/*" with no "*/", a quote with no
+  // partner on its line) made it read on to the end from every such opening. Here a "/*" is looked for its "*/" once,
+  // and once a quote has failed to close, the later quotes that the same reading passed over are known to fail too.
+  const NUM = /\b\d[\d_.]*(?:[eE][+-]?\d+)?\b/y;
+  const KW = /\b(?:fn|let|mut|pub|struct|enum|impl|trait|use|mod|match|if|else|for|while|loop|return|async|await|const|static|def|class|import|from|as|in|not|and|or|None|True|False|true|false|null|function|var|new|try|catch|except|finally|raise|throw|type|interface|export|default|switch|case|break|continue|self|Self|echo|then|fi|do|done|elif|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE|TABLE)\b/y;
+  const n = code.length, dead = { 34: -1, 39: -1 };
+  let out = '', last = 0, p = 0, closeAt = -1, noClose = false;
+  const eol = (i) => { const e = code.indexOf('\n', i); return e < 0 ? n : e; };
+  while (p < n) {
+    const c = code.charCodeAt(p);
+    let end = -1, cls = '';
+    if (hash ? c === 35 : c === 47 && code.charCodeAt(p + 1) === 47) { end = eol(p); cls = 't-c'; }
+    else if (!hash && c === 47 && code.charCodeAt(p + 1) === 42 && !noClose) {
+      if (closeAt < p + 2) closeAt = code.indexOf('*/', p + 2);
+      if (closeAt < 0) noClose = true; else { end = closeAt + 2; cls = 't-c'; }
+    }
+    if (end < 0 && (c === 34 || (c === 39 && !chars)) && p >= dead[c]) {
+      let j = p + 1;
+      for (; j < n; j++) {
+        const d = code.charCodeAt(j);
+        if (d === c) { end = j + 1; cls = 't-s'; break; }
+        if (d === 10) break;
+        if (d === 92) { const e = code.charCodeAt(j + 1); if (j + 1 >= n || e === 10 || e === 13 || e === 0x2028 || e === 0x2029) break; j++; }
+      }
+      if (end < 0) dead[c] = j;                              // the quotes passed over on the way fail at the same place
+    }
+    if (end < 0 && c >= 48 && c <= 57) { NUM.lastIndex = p; if (NUM.test(code)) { end = NUM.lastIndex; cls = 't-n'; } }
+    if (end < 0 && ((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) { KW.lastIndex = p; if (KW.test(code)) { end = KW.lastIndex; cls = 't-k'; } }
+    if (end > p) { out += esc(code.slice(last, p)) + `<span class="${cls}">${esc(code.slice(p, end))}</span>`; last = p = end; }
+    else p++;
   }
   return out + esc(code.slice(last));
 }
 function mdList(lines, i, base) {
-  const first = MD_LIST.exec(lines[i]);
+  const first = mdListMatch(lines[i]);
   const indent = mdIndent(lines[i]), ordered = /\d/.test(first[2]);
   let html = ordered ? `<ol class="md-l" start="${parseInt(first[2], 10) || 1}">` : '<ul class="md-l">';
   while (i < lines.length) {
     if (!lines[i].trim()) { // a blank line between items of the same list does not end it
       let j = i; while (j < lines.length && !lines[j].trim()) j++;
-      const nm = j < lines.length ? MD_LIST.exec(lines[j]) : null;
+      const nm = j < lines.length ? mdListMatch(lines[j]) : null;
       if (nm && mdIndent(lines[j]) === indent && /\d/.test(nm[2]) === ordered) { i = j; continue; }
       break;
     }
-    const m = MD_LIST.exec(lines[i]);
+    const m = mdListMatch(lines[i]);
     if (!m || mdIndent(lines[i]) !== indent || /\d/.test(m[2]) !== ordered) break;
     const body = [m[3]]; let nested = ''; i++;
     while (i < lines.length) {
@@ -4458,7 +4552,7 @@ function mdList(lines, i, base) {
         if (nx !== undefined && nx.trim() && mdIndent(nx) > indent) { i++; continue; }
         break;
       }
-      const mm = MD_LIST.exec(l);
+      const mm = mdListMatch(l);
       if (mm && mdIndent(l) > indent + 1) { const r = mdList(lines, i, base); nested += r[0]; i = r[1]; continue; }
       if (mm) break;
       if (mdIndent(l) > indent || !mdStartsBlock(l, lines[i + 1])) { body.push(l.trim()); i++; continue; }
@@ -4484,10 +4578,10 @@ function mdDoc(src, base, depth = 0) {
       continue;
     }
     if (!line.trim()) { i++; continue; }
-    m = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
-    if (m) { const lv = m[1].length; out.push(`<h${Math.min(6, lv + 1)} class="md-h${lv}">${mdInline(m[2], base)}</h${Math.min(6, lv + 1)}>`); i++; continue; }
+    m = mdHeading(line);
+    if (m) { const lv = m[0]; out.push(`<h${Math.min(6, lv + 1)} class="md-h${lv}">${mdInline(m[1], base)}</h${Math.min(6, lv + 1)}>`); i++; continue; }
     if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) { out.push('<hr class="md-hr">'); i++; continue; }
-    if (line.includes('|') && lines[i + 1] !== undefined && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[i + 1]) && lines[i + 1].includes('-')) {
+    if (line.includes('|') && lines[i + 1] !== undefined && mdIsTableSep(lines[i + 1]) && lines[i + 1].includes('-')) {
       const head = mdCells(line);
       const align = mdCells(lines[i + 1]).map(c => (c.startsWith(':') && c.endsWith(':')) ? 'center' : c.endsWith(':') ? 'right' : '');
       i += 2;
@@ -4498,11 +4592,19 @@ function mdDoc(src, base, depth = 0) {
       // short cells (numbers): scrolls sideways with the first column pinned. More columns with long text: on a phone
       // each row becomes a card of "header: value" pairs, because a scrolled table would make every row as tall as
       // its longest off-screen cell. The card form can be switched back to the table.
-      const longest = rows.reduce((mx, r) => Math.max(mx, ...r.map(c => c.length)), 0);
+      let longest = 0, headLen = 0;
+      for (const r of rows) for (const c of r) if (c.length > longest) longest = c.length;
+      for (const h of head) headLen += h.length;
       const firstLen = rows.reduce((mx, r) => Math.max(mx, (r[0] || '').length), head[0].length);
-      const shape = head.length <= 3 ? 'fit' : longest > 48 ? 'wide cards' : 'wide';
-      const table = `<div class="md-tablebox${firstLen <= 26 ? ' stick' : ''}" tabindex="0" role="region" aria-label="Table${shape === 'fit' ? '' : ', scrolls sideways'}"><table><thead><tr>${head.map((c, k) => `<th${al(k)}>${mdInline(c, base)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${head.map((_, k) => `<td${al(k)}>${mdInline(r[k] ?? '', base)}</td>`).join('')}</tr>`).join('')}</tbody></table></div><div class="t3 md-tbl-hint">Scroll sideways for ${head.length} columns →</div>`;
-      const cards = shape !== 'wide cards' ? '' : `<div class="md-cards">${rows.map(r => `<div class="md-card"><div class="md-card-t">${mdInline(r[0] ?? '', base)}</div><dl>${head.slice(1).map((h, k) => (r[k + 1] ?? '').trim() ? `<dt>${mdInline(h, base)}</dt><dd>${mdInline(r[k + 1], base)}</dd>` : '').join('')}</dl></div>`).join('')}</div><button class="btn sm ghost md-tbl-sw" data-act="tbl-mode">Show as a table</button>`;
+      // Two things here grow with rows times columns rather than with the text: the empty cells that pad a short row to
+      // the header's width, and the header labels a card repeats on every row. For any table a person writes both are
+      // small. For one built to be huge (thousands of columns over thousands of one-cell rows) they would be nearly all
+      // of the output, so past a generous size a row gets only its own cells and the card form is not built.
+      const pad = rows.length * head.length <= 20000;
+      const shape = head.length <= 3 ? 'fit' : longest > 48 && rows.length * headLen <= 200000 ? 'wide cards' : 'wide';
+      const cardRow = (r) => { let h = ''; for (let k = 1, n = Math.min(head.length, r.length); k < n; k++) if (r[k].trim()) h += `<dt>${mdInline(head[k], base)}</dt><dd>${mdInline(r[k], base)}</dd>`; return h; };
+      const table = `<div class="md-tablebox${firstLen <= 26 ? ' stick' : ''}" tabindex="0" role="region" aria-label="Table${shape === 'fit' ? '' : ', scrolls sideways'}"><table><thead><tr>${head.map((c, k) => `<th${al(k)}>${mdInline(c, base)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => { let tr = '<tr>'; for (let k = 0, n = pad ? head.length : Math.min(head.length, r.length); k < n; k++) tr += `<td${al(k)}>${mdInline(r[k] ?? '', base)}</td>`; return tr + '</tr>'; }).join('')}</tbody></table></div><div class="t3 md-tbl-hint">Scroll sideways for ${head.length} columns →</div>`;
+      const cards = shape !== 'wide cards' ? '' : `<div class="md-cards">${rows.map(r => `<div class="md-card"><div class="md-card-t">${mdInline(r[0] ?? '', base)}</div><dl>${cardRow(r)}</dl></div>`).join('')}</div><button class="btn sm ghost md-tbl-sw" data-act="tbl-mode">Show as a table</button>`;
       out.push(`<div class="md-tbl ${shape}">${cards}${table}</div>`);
       continue;
     }
@@ -4512,7 +4614,7 @@ function mdDoc(src, base, depth = 0) {
       out.push(`<blockquote class="md-q">${depth < 4 ? mdDoc(buf.join('\n'), base, depth + 1) : esc(buf.join('\n'))}</blockquote>`);
       continue;
     }
-    if (MD_LIST.test(line)) { const r = mdList(lines, i, base); out.push(r[0]); i = r[1]; continue; }
+    if (mdListMatch(line)) { const r = mdList(lines, i, base); out.push(r[0]); i = r[1]; continue; }
     const buf = [line]; i++;
     while (i < lines.length && lines[i].trim() && !mdStartsBlock(lines[i], lines[i + 1])) buf.push(lines[i++]);
     out.push(`<p>${buf.map(l => mdInline(l.trim(), base)).join('<br>')}</p>`);
