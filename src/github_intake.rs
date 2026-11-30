@@ -33,6 +33,32 @@ CREATE TABLE IF NOT EXISTS gh_intake (
     UNIQUE(repo,feed,remote_id)
 );
 CREATE INDEX IF NOT EXISTS idx_gh_intake_recent ON gh_intake(updated_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS idx_gh_intake_thread ON gh_intake(repo,number,updated_at DESC,id DESC);
+-- Each current revision has a monotonic observation sequence. Re-polling an
+-- unchanged revision does not advance it. Used for independent acknowledgements.
+CREATE TABLE IF NOT EXISTS gh_intake_activity (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id INTEGER NOT NULL UNIQUE REFERENCES gh_intake(id) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS gh_intake_activity_insert AFTER INSERT ON gh_intake
+BEGIN
+    INSERT INTO gh_intake_activity(entry_id) VALUES (NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS gh_intake_activity_revision AFTER UPDATE OF revision ON gh_intake
+WHEN OLD.revision <> NEW.revision
+BEGIN
+    DELETE FROM gh_intake_activity WHERE entry_id=NEW.id;
+    INSERT INTO gh_intake_activity(entry_id) VALUES (NEW.id);
+END;
+-- Backfill already-imported rows without changing their per-entry read state.
+INSERT INTO gh_intake_activity(entry_id)
+SELECT id FROM gh_intake WHERE id NOT IN (SELECT entry_id FROM gh_intake_activity)
+ORDER BY id;
+CREATE TABLE IF NOT EXISTS gh_intake_tile_ack (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    through INTEGER NOT NULL CHECK(through>=0)
+);
+INSERT OR IGNORE INTO gh_intake_tile_ack(singleton,through) VALUES(1,0);
 CREATE TABLE IF NOT EXISTS gh_intake_poll (
     repo TEXT NOT NULL,
     feed TEXT NOT NULL,
@@ -600,6 +626,208 @@ pub fn mark_read(conn: &mut Connection, id: i64, revision: &str) -> IntakeResult
     tx.commit()?;
     Ok(())
 }
+/// A thread-level list row. GitHub issue and PR numbers are unique per repository;
+/// their comments are activity on the same thread, not separate inbox rows.
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreadSummary {
+    pub repo: String,
+    pub number: i64,
+    pub kind: String,
+    pub title: String,
+    pub state: Option<String>,
+    pub url: String,
+    pub latest_at: String,
+    pub latest_id: i64,
+    pub entry_count: usize,
+    pub unread_count: usize,
+    pub owner_unread: usize,
+    pub contributor_unread: usize,
+    pub unread: bool,
+    pub through: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TileCounts {
+    pub unread: usize,
+    pub owner_unread: usize,
+    pub contributor_unread: usize,
+    pub through: i64,
+}
+
+fn current_activity(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT COALESCE(MAX(seq),0) FROM gh_intake_activity", [], |r| r.get(0))
+}
+
+fn thread_summaries(
+    conn: &Connection,
+    key: Option<(&str, i64)>,
+    unread: bool,
+    role: Option<&str>,
+    sort: &str,
+    limit: usize,
+    offset: usize,
+) -> IntakeResult<Vec<ThreadSummary>> {
+    if role.is_some_and(|r| !matches!(r, "owner" | "contributor")) {
+        return Err(IntakeError::Invalid("invalid author role"));
+    }
+    if offset > i64::MAX as usize {
+        return Err(IntakeError::Invalid("invalid offset"));
+    }
+    let order = match sort {
+        "activity_desc" => "g.latest_at DESC,g.through DESC,g.repo,g.number",
+        "activity_asc" => "g.latest_at ASC,g.through ASC,g.repo,g.number",
+        "number_desc" => "g.number DESC,g.repo",
+        "number_asc" => "g.number ASC,g.repo",
+        _ => return Err(IntakeError::Invalid("invalid thread sort")),
+    };
+    let sql = format!(
+        r#"WITH grouped AS (
+            SELECT e.repo,e.number,MAX(e.updated_at) latest_at,MAX(a.seq) through,
+              COUNT(*) entry_count,
+              SUM(e.read_revision IS NULL OR e.read_revision<>e.revision) unread_count,
+              SUM(e.author_role='owner' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)) owner_unread,
+              SUM(e.author_role='contributor' AND (e.read_revision IS NULL OR e.read_revision<>e.revision)) contributor_unread,
+              MAX(CASE WHEN (?1 IS NULL OR e.author_role=?1) AND
+                (NOT ?2 OR e.read_revision IS NULL OR e.read_revision<>e.revision) THEN 1 ELSE 0 END) role_match
+            FROM gh_intake e JOIN gh_intake_activity a ON a.entry_id=e.id
+            WHERE e.number>0 AND (?3 IS NULL OR (e.repo=?3 AND e.number=?4))
+            GROUP BY e.repo,e.number
+            HAVING role_match=1
+        )
+        SELECT g.repo,g.number,COALESCE(parent.kind,'thread'),
+          COALESCE(NULLIF(parent.title,''),NULLIF(latest.title,''),'#'||g.number),
+          parent.state,COALESCE(parent.url,latest.url),g.latest_at,latest.id,
+          g.entry_count,g.unread_count,g.owner_unread,g.contributor_unread,g.through
+        FROM grouped g
+        JOIN gh_intake latest ON latest.id=(
+            SELECT id FROM gh_intake WHERE repo=g.repo AND number=g.number
+            ORDER BY updated_at DESC,id DESC LIMIT 1)
+        LEFT JOIN gh_intake parent ON parent.id=(
+            SELECT id FROM gh_intake WHERE repo=g.repo AND number=g.number AND kind IN ('issue','pr')
+            ORDER BY CASE WHEN kind='pr' THEN 0 ELSE 1 END,updated_at DESC,id DESC LIMIT 1)
+        ORDER BY {order} LIMIT ?5 OFFSET ?6"#
+    );
+    let (repo, number) = key.map_or((None, None), |(r, n)| (Some(r), Some(n)));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![role, unread, repo, number, limit, offset], |r| {
+        let unread_count = r.get(9)?;
+        Ok(ThreadSummary {
+            repo: r.get(0)?, number: r.get(1)?, kind: r.get(2)?, title: r.get(3)?,
+            state: r.get(4)?, url: r.get(5)?, latest_at: r.get(6)?, latest_id: r.get(7)?,
+            entry_count: r.get(8)?, unread_count, owner_unread: r.get(10)?,
+            contributor_unread: r.get(11)?, unread: unread_count > 0, through: r.get(12)?,
+        })
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn thread_list_payload(
+    conn: &Connection, role: Option<&str>, unread: bool, sort: &str, limit: usize, offset: usize,
+) -> IntakeResult<Value> {
+    let limit = limit.clamp(1, 100);
+    let mut threads = thread_summaries(conn, None, unread, role, sort, limit + 1, offset)?;
+    let more = threads.len() > limit;
+    threads.truncate(limit);
+    Ok(serde_json::json!({"threads":threads,"more":more,"limit":limit,"offset":offset,
+        "polls":poll_states(conn)?}))
+}
+
+fn validate_thread_key(repo: &str, number: i64) -> IntakeResult<()> {
+    if repo.is_empty() || repo.len() > 256 || number <= 0 {
+        return Err(IntakeError::Invalid("invalid thread key"));
+    }
+    Ok(())
+}
+
+pub fn thread_payload(
+    conn: &Connection, config: &GithubConfig, repo: &str, number: i64, limit: usize, offset: usize,
+) -> IntakeResult<Value> {
+    validate_thread_key(repo, number)?;
+    if offset > i64::MAX as usize {
+        return Err(IntakeError::Invalid("invalid offset"));
+    }
+    // Summary, through, and entries come from one consistent read snapshot.
+    let tx = conn.unchecked_transaction()?;
+    let thread = thread_summaries(&tx, Some((repo, number)), false, None, "activity_desc", 1, 0)?
+        .pop().ok_or(IntakeError::NotFound)?;
+    let limit = limit.clamp(1, 100);
+    let mut rows = {
+        let mut stmt = tx.prepare(&format!("{SELECT} WHERE repo=?1 AND number=?2
+            ORDER BY updated_at DESC,id DESC LIMIT ?3 OFFSET ?4"))?;
+        let result = stmt.query_map(params![repo, number, limit+1, offset], entry)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        result
+    };
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let proposal = proposal_summary(&tx, row.id, &row.revision)?
+            .map(|(id,status)| serde_json::json!({"id":id,"status":status}));
+        let eligible = can_propose(config, &row);
+        entries.push(serde_json::json!({"entry":row,"proposal":proposal,"can_propose":eligible}));
+    }
+    let through = thread.through;
+    tx.commit()?;
+    Ok(serde_json::json!({"thread":thread,"entries":entries,"through":through,
+        "more":more,"limit":limit,"offset":offset}))
+}
+
+/// Acknowledge thread activity through the displayed snapshot. Later revisions
+/// get a higher sequence and cannot be accidentally marked read by this request.
+pub fn mark_thread_seen(conn: &mut Connection, repo: &str, number: i64, through: i64) -> IntakeResult<usize> {
+    validate_thread_key(repo, number)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if through < 0 || through > current_activity(&tx)? {
+        return Err(IntakeError::Invalid("invalid activity sequence"));
+    }
+    let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM gh_intake WHERE repo=?1 AND number=?2)",
+        params![repo, number], |r| r.get(0))?;
+    if !exists {
+        return Err(IntakeError::NotFound);
+    }
+    let changed = tx.execute(
+        "UPDATE gh_intake SET read_revision=revision WHERE repo=?1 AND number=?2
+         AND (read_revision IS NULL OR read_revision<>revision)
+         AND id IN (SELECT entry_id FROM gh_intake_activity WHERE seq<=?3)",
+        params![repo, number, through],
+    )?;
+    tx.commit()?;
+    Ok(changed)
+}
+
+/// The Now tile counts threads having unread revisions newer than its separate
+/// acknowledgement watermark. The Work/Inbound list never uses this watermark.
+pub fn tile_counts(conn: &Connection) -> IntakeResult<TileCounts> {
+    let tx = conn.unchecked_transaction()?;
+    let through = current_activity(&tx)?;
+    let mut counts = tx.query_row(
+        "WITH pending AS (
+           SELECT e.repo,COALESCE(e.number,-e.id) thread_number,
+             MAX(e.author_role='owner') owner,MAX(e.author_role='contributor') contributor
+           FROM gh_intake e JOIN gh_intake_activity a ON a.entry_id=e.id
+           WHERE (e.read_revision IS NULL OR e.read_revision<>e.revision)
+             AND a.seq>(SELECT through FROM gh_intake_tile_ack WHERE singleton=1)
+           GROUP BY e.repo,thread_number
+         ) SELECT COUNT(*),COALESCE(SUM(owner),0),COALESCE(SUM(contributor),0) FROM pending",
+        [], |r| Ok(TileCounts { unread:r.get(0)?, owner_unread:r.get(1)?,
+            contributor_unread:r.get(2)?, through:0 }),
+    )?;
+    counts.through = through;
+    tx.commit()?;
+    Ok(counts)
+}
+
+pub fn clear_tile(conn: &mut Connection, through: i64) -> IntakeResult<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if through < 0 || through > current_activity(&tx)? {
+        return Err(IntakeError::Invalid("invalid activity sequence"));
+    }
+    tx.execute("UPDATE gh_intake_tile_ack SET through=MAX(through,?1) WHERE singleton=1", [through])?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn can_propose(config: &GithubConfig, entry: &Entry) -> bool {
     entry
         .author_id
@@ -866,6 +1094,86 @@ mod tests {
         "title":"Issue title","body":"Ordinary contribution text","html_url":format!("https://github.com/demo/project/issues/{id}"),
         "issue_url":format!("https://api.github.com/repos/demo/project/issues/{id}"),
         "state":"open","created_at":"2026-11-25T00:00:00Z","updated_at":time})
+    }
+
+    fn insert_activity(c: &Connection, repo: &str, number: i64, kind: &str, role: &str, time: &str) -> i64 {
+        // Distinct normal issue/comment observations, no live GitHub access.
+        let remote = format!("{repo}:{number}:{kind}:{time}");
+        c.execute(
+            "INSERT INTO gh_intake(repo,feed,remote_id,number,kind,author_role,title,body,url,state,
+             created_at,updated_at,observed_at,revision)
+             VALUES(?1,?2,?3,?4,?2,?5,'Fixture thread','Fixture activity','https://github.com/demo/project/issues/1',
+             'open',?6,?6,?6,'r1')",
+            params![repo,kind,remote,number,role,time],
+        ).unwrap();
+        c.last_insert_rowid()
+    }
+
+    #[test]
+    fn thread_seen_and_tile_clear_are_independent_revision_watermarks() {
+        let mut c = db();
+        let cfg = config();
+        let old = insert_activity(&c,"demo/project",1,"issue","owner","2026-11-28T00:00:00Z");
+        let edited = insert_activity(&c,"demo/project",1,"comment","contributor","2026-11-29T00:00:00Z");
+        let other = insert_activity(&c,"demo/project",2,"pr","contributor","2026-11-30T00:00:00Z");
+        let counts = tile_counts(&c).unwrap();
+        assert_eq!((counts.unread,counts.owner_unread,counts.contributor_unread),(2,1,2));
+        let payload = thread_list_payload(&c,None,true,"activity_desc",1,0).unwrap();
+        assert_eq!(payload["threads"][0]["number"],2);
+        assert_eq!(payload["more"],true);
+        let payload = thread_list_payload(&c,Some("owner"),true,"activity_asc",10,0).unwrap();
+        assert_eq!(payload["threads"].as_array().unwrap().len(),1);
+        assert_eq!(payload["threads"][0]["number"],1);
+        assert_eq!(payload["threads"][0]["unread_count"],2);
+        let snapshot = thread_payload(&c,&cfg,"demo/project",1,1,0).unwrap();
+        assert_eq!(snapshot["entries"][0]["entry"]["id"],edited);
+        assert_eq!(snapshot["more"],true);
+        let through = snapshot["through"].as_i64().unwrap();
+        clear_tile(&mut c,counts.through).unwrap();
+        assert_eq!(tile_counts(&c).unwrap().unread,0);
+        assert_eq!(counts_for_test(&c),3);
+
+        // A later revision of a previously observed comment gets new activity.
+        // Re-observation without a revision change does not.
+        c.execute("UPDATE gh_intake SET observed_at='later' WHERE id=?1",[edited]).unwrap();
+        assert_eq!(current_activity(&c).unwrap(),counts.through);
+        c.execute("UPDATE gh_intake SET revision='r2',read_revision=NULL WHERE id=?1",[edited]).unwrap();
+        assert!(current_activity(&c).unwrap()>counts.through);
+        assert_eq!(tile_counts(&c).unwrap().unread,1);
+        clear_tile(&mut c,counts.through).unwrap();
+        assert_eq!(tile_counts(&c).unwrap().unread,1);
+        assert_eq!(mark_thread_seen(&mut c,"demo/project",1,through).unwrap(),1);
+        assert!(!get(&c,old).unwrap().unwrap().unread);
+        assert!(get(&c,edited).unwrap().unwrap().unread);
+        assert!(get(&c,other).unwrap().unwrap().unread);
+        let new = thread_payload(&c,&cfg,"demo/project",1,100,0).unwrap();
+        assert_eq!(mark_thread_seen(&mut c,"demo/project",1,new["through"].as_i64().unwrap()).unwrap(),1);
+        assert_eq!(tile_counts(&c).unwrap().unread,0);
+        assert_eq!(counts_for_test(&c),1);
+        assert_eq!(thread_list_payload(&c,None,true,"number_asc",10,0).unwrap()["threads"].as_array().unwrap().len(),1);
+        assert_eq!(thread_list_payload(&c,None,false,"number_asc",10,0).unwrap()["threads"].as_array().unwrap().len(),2);
+        assert!(matches!(clear_tile(&mut c,i64::MAX),Err(IntakeError::Invalid(_))));
+        assert!(matches!(mark_thread_seen(&mut c,"demo/project",999,through),Err(IntakeError::NotFound)));
+    }
+
+    fn counts_for_test(c: &Connection) -> usize {
+        counts(c).unwrap().unread
+    }
+
+    #[test]
+    fn thread_activity_backfills_existing_read_state_once() {
+        let c=Connection::open_in_memory().unwrap();
+        let legacy_schema=SCHEMA.split("CREATE INDEX IF NOT EXISTS idx_gh_intake_thread").next().unwrap();
+        c.execute_batch(legacy_schema).unwrap();
+        let id=insert_activity(&c,"demo/project",3,"issue","owner","2026-11-28T00:00:00Z");
+        c.execute("UPDATE gh_intake SET read_revision=revision WHERE id=?1",[id]).unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        let max=current_activity(&c).unwrap();
+        assert!(max>0);
+        c.execute_batch(SCHEMA).unwrap();
+        assert_eq!(current_activity(&c).unwrap(),max);
+        assert_eq!(tile_counts(&c).unwrap().unread,0);
+        assert_eq!(counts(&c).unwrap().unread,0);
     }
 
     #[test]

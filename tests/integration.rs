@@ -13818,6 +13818,26 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     let (_,detail)=request(addr,"GET","/api/github-intake/entry?id=1",true,None);
     assert_eq!(detail["entry"]["body"],"ordinary external text");
     assert_eq!(detail["can_propose"],true);
+    let threads="/api/github-intake/threads";
+    assert_eq!(request(addr,"GET",threads,false,None).0,401);
+    let (status,groups)=request(addr,"GET",threads,true,None);
+    assert_eq!(status,200);
+    assert_eq!(groups["threads"].as_array().unwrap().len(),1);
+    assert_eq!(groups["threads"][0]["unread_count"],4);
+    let (status,thread)=request(addr,"GET","/api/github-intake/thread?repo=demo%2Fproject&number=12",true,None);
+    assert_eq!(status,200);
+    assert_eq!(thread["entries"].as_array().unwrap().len(),4);
+    let through=thread["through"].as_i64().unwrap();
+    let (_,snapshot)=request(addr,"GET","/api/snapshot",true,None);
+    assert_eq!(snapshot["github_intake"]["unread"],1);
+    assert!(snapshot["capabilities"].as_array().unwrap().iter().any(|x|x=="github.intake.threads"));
+    let clear="/api/operator/github-intake/clear";
+    assert_eq!(request(addr,"POST",clear,false,Some(json!({"through":through}))).0,401);
+    assert_eq!(request(addr,"POST",clear,true,Some(json!({"through":through}))).0,200);
+    let (_,snapshot)=request(addr,"GET","/api/snapshot",true,None);
+    assert_eq!(snapshot["github_intake"]["unread"],0);
+    let (_,groups)=request(addr,"GET",threads,true,None);
+    assert_eq!(groups["threads"][0]["unread_count"],4);
     let read="/api/operator/github-intake/read";
     let propose="/api/operator/github-intake/propose";
     assert_eq!(request(addr,"POST",propose,false,Some(json!({"id":1,"revision":"rev-1"}))).0,401);
@@ -13846,6 +13866,10 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM items",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM merges",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     assert_eq!(github_intake::proposal(&conn,pid).unwrap().unwrap().source.body,"ordinary external text");
+    let seen="/api/operator/github-intake/thread-seen";
+    assert_eq!(request(addr,"POST",seen,true,Some(json!({"repo":"demo/project","number":12,"through":through}))).0,200);
+    let (_,groups)=request(addr,"GET",threads,true,None);
+    assert!(groups["threads"].as_array().unwrap().is_empty());
     stop.store(true,Ordering::Relaxed);handle.join().unwrap();
 
     let cli=Command::new(bin_path()).current_dir(&root)

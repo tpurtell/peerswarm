@@ -687,6 +687,8 @@ fn handle_connection(
                     | "/api/operator/read"
                     | "/api/operator/github-intake/read"
                     | "/api/operator/github-intake/propose"
+                    | "/api/operator/github-intake/thread-seen"
+                    | "/api/operator/github-intake/clear"
                     | "/api/push/subscribe"
                     | "/api/push/unsubscribe"
                     | "/api/push/test"
@@ -1294,7 +1296,8 @@ fn handle_connection(
                 Err(e) => write_json_error(&mut stream, 404, &e.to_string()),
             }
         }
-        "/api/github-intake" | "/api/github-intake/entry" => {
+        "/api/github-intake" | "/api/github-intake/entry" |
+        "/api/github-intake/threads" | "/api/github-intake/thread" => {
             if !ws.config.github.intake_enabled {
                 return write_json_error(&mut stream, 404, "GitHub intake disabled");
             }
@@ -1302,18 +1305,31 @@ fn handle_connection(
                 Ok(c) => c,
                 Err(_) => return write_json_error(&mut stream, 500, "GitHub intake storage error"),
             };
+            let limit = parse_query_param(query, "limit").and_then(|x| x.parse::<usize>().ok());
+            let offset = parse_query_param(query, "offset").and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
             let result = if path.ends_with("/entry") {
                 let Some(id) = parse_query_param(query, "id").and_then(|x| x.parse::<i64>().ok()).filter(|n| *n > 0) else {
                     return write_json_error(&mut stream, 400, "missing or invalid intake id");
                 };
                 crate::github_intake::entry_payload(&conn, &ws.config.github, id)
                     .and_then(|p| p.ok_or(crate::github_intake::IntakeError::NotFound))
+            } else if path.ends_with("/thread") {
+                let Some(repo) = parse_query_param(query, "repo") else {
+                    return write_json_error(&mut stream, 400, "missing thread repository");
+                };
+                let Some(number) = parse_query_param(query, "number").and_then(|v| v.parse::<i64>().ok()) else {
+                    return write_json_error(&mut stream, 400, "missing or invalid thread number");
+                };
+                crate::github_intake::thread_payload(&conn, &ws.config.github, &repo, number, limit.unwrap_or(100), offset)
+            } else if path.ends_with("/threads") {
+                let role = parse_query_param(query, "role").filter(|s| !s.is_empty());
+                let unread = parse_query_param(query, "unread").is_none() || parse_bool_param(query, "unread");
+                let sort = parse_query_param(query, "sort").unwrap_or_else(|| "activity_desc".into());
+                crate::github_intake::thread_list_payload(&conn, role.as_deref(), unread, &sort, limit.unwrap_or(50), offset)
             } else {
-                let limit = parse_query_param(query, "limit").and_then(|x| x.parse::<usize>().ok()).unwrap_or(50).clamp(1,100);
-                let offset = parse_query_param(query, "offset").and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
                 let role = parse_query_param(query, "role").filter(|s| !s.is_empty());
                 let unread = parse_bool_param(query, "unread");
-                crate::github_intake::list_payload(&conn, &ws.config.github, role.as_deref(), unread, limit, offset)
+                crate::github_intake::list_payload(&conn, &ws.config.github, role.as_deref(), unread, limit.unwrap_or(50), offset)
             };
             match result {
                 Ok(payload) => write_response_with_opt_cookie(
@@ -2357,9 +2373,10 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     }
     if ws.config.github.intake_enabled {
         capabilities.push("github.intake");
+        capabilities.push("github.intake.threads");
     }
     let github_intake=if ws.config.github.intake_enabled{
-        Some(crate::github_intake::counts(&conn)?)
+        Some(crate::github_intake::tile_counts(&conn)?)
     }else{None};
 
     let mut payload = serde_json::json!({
@@ -2447,6 +2464,34 @@ fn handle_operator_post(
     };
 
     match path {
+        "/api/operator/github-intake/thread-seen" | "/api/operator/github-intake/clear" => {
+            if !ws.config.github.intake_enabled {
+                return write_json_error(stream, 404, "GitHub intake disabled");
+            }
+            let Some(through) = v.get("through").and_then(|x| x.as_i64()) else {
+                return write_json_error(stream, 400, "missing or invalid activity sequence");
+            };
+            let result = if path.ends_with("/clear") {
+                crate::github_intake::clear_tile(&mut conn, through)
+                    .map(|()| serde_json::json!({"ok":true}))
+            } else {
+                let Some(repo) = v.get("repo").and_then(|x| x.as_str()) else {
+                    return write_json_error(stream, 400, "missing thread repository");
+                };
+                let Some(number) = v.get("number").and_then(|x| x.as_i64()) else {
+                    return write_json_error(stream, 400, "missing or invalid thread number");
+                };
+                crate::github_intake::mark_thread_seen(&mut conn, repo, number, through)
+                    .map(|changed| serde_json::json!({"ok":true,"changed":changed}))
+            };
+            match result {
+                Ok(payload) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    write_response_with_opt_cookie(stream, 200, "OK", "application/json", payload.to_string().as_bytes(), accept_gzip, renew_cookie)
+                }
+                Err(e) => write_json_error(stream, e.status(), &e.to_string()),
+            }
+        }
         "/api/operator/github-intake/read" | "/api/operator/github-intake/propose" => {
             if !ws.config.github.intake_enabled {
                 return write_json_error(stream, 404, "GitHub intake disabled");
