@@ -12,7 +12,7 @@ const now = Date.parse('2026-11-30T12:00:30Z');
 const span = 4 * 60 * 60 * 1000, t0 = now - span;
 let notes = '', frame, mean = [], peak = [], noData = '', width = 360, theme = 'light';
 const sandbox = {
-  SNAP: {server_time: new Date(now).toISOString()}, SERIES: {gpu_history_series: null, gpu_series: null}, Date, Math, Number,
+  SNAP: {server_time: new Date(now).toISOString()}, SERIES: {gpu_history_series: null, gpu_series: null, server_time: null}, Date, Math, Number,
   ms2: x => Date.parse(x) || 0,
   series: name => sandbox.SNAP[name] || sandbox.SERIES[name] || [],
   gpuKey: p => `${p.host}:${p.gpu_index}`,
@@ -33,7 +33,7 @@ const flatten = by => Object.entries(by).flatMap(([key, points]) => points.map(p
 const raw = flatten({'raptor:0': [make('raptor', now - 45000, 87), make('raptor', now - 30000, 11), make('raptor', now - 15000, 92)]});
 function setSeries(recent, history, cached = false) {
   sandbox.SNAP = {server_time: new Date(now).toISOString()};
-  sandbox.SERIES = {gpu_series: null, gpu_history_series: null};
+  sandbox.SERIES = {gpu_series: null, gpu_history_series: null, server_time: cached ? new Date(now).toISOString() : null};
   const target = cached ? sandbox.SERIES : sandbox.SNAP;
   target.gpu_series = recent;
   if (history !== undefined) target.gpu_history_series = history;
@@ -81,7 +81,19 @@ render(); assert.match(notes, /older server/); assert.deepEqual(tileValues(), [8
 
 // A stopped collection reports stale history, even if it once covered four hours.
 setSeries(raw, flatten({'raptor:0': [make('raptor', t0, 20, 100), make('raptor', now - 600000, 50, 60)]}));
-render(); assert.match(notes, /newest sample 10m ago/);
+render(); assert.match(notes, /newest sample 10m before chart fetch/);
+
+// A normal history fetch cycle must not produce false partial/stale notes
+// while the independent live snapshot advances. A genuinely stale cache does.
+const complete = flatten(Object.fromEntries([0, 1].map(i => [`raptor:${i}`, Array.from({length: 240}, (_, j) => make('raptor', t0 + j*60000, 40+i, 80))])));
+setSeries(raw, complete, true);
+for (const age of [0, 30, 60, 90, 119, 130]) {
+  sandbox.SNAP.server_time = new Date(now + age*1000).toISOString();
+  render(); assert.deepEqual(frame, [t0, now, 4]);
+  assert.doesNotMatch(notes, /partial device coverage|newest sample|chart data fetched/);
+}
+sandbox.SNAP.server_time = new Date(now + 240000).toISOString();
+render(); assert.match(notes, /chart data fetched 4m ago/); assert.doesNotMatch(notes, /partial device coverage/);
 
 // Empty/too-old data clears stale legend instead of drawing zero utilization.
 setSeries(raw, []); render();
