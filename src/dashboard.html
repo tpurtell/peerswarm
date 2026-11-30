@@ -592,6 +592,24 @@
   .ghband { border-left: 4px solid var(--line2); padding: 10px 12px; border-radius: 10px; background: var(--surf2); }
   .ghband.owner { border-left-color: var(--viol); }
   .exthost { color: var(--tx3); font-size: 0.86em; white-space: nowrap; }
+  .ghtile { position: relative; border-bottom: 1px solid var(--line); }
+  .ghtile > .xp-h { padding-bottom: 14px; }
+  .ghtile .xp-main { gap: 9px; }
+  .ghtile > .btn { position: absolute; right: 14px; bottom: 11px; min-height: 32px; }
+  .segbar.more-r { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 34px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 34px), transparent); }
+  #modalMeta:empty, #modalTools:empty, #modalAfter:empty { display: none; }
+  /* The controls of a thread: the way back, where you are in the list, and what can be done. Above the text (and
+     staying there while it scrolls) and again below it. */
+  .ghbar { display: flex; flex-direction: column; gap: 8px; }
+  .ghbar.top { position: sticky; top: -12px; z-index: 3; margin: -12px -12px 0; padding: 10px 12px; background: var(--bg); border-bottom: 1px solid var(--line); }
+  .ghbar-r { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .ghbar .btn.sm { min-height: 44px; }
+  .ghstep { min-width: 48px; padding: 0; font-size: 20px; line-height: 1; }
+  .ghpos { min-width: 62px; text-align: center; font-size: 13.5px; font-weight: 700; color: var(--tx2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .ghentry { display: flex; flex-direction: column; gap: 8px; scroll-margin-top: 132px; }
+  .ghread .t1, .ghread .t2 { color: var(--tx3); }
+  .ghnote { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--accent-bg); color: var(--tx); font-size: 14px; }
+  .ghnote > span { flex: 1; min-width: 0; }
   .chatbar { flex: none; padding: 8px 12px calc(10px + var(--sab)); background: var(--surf); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 
   /* ---------- Wider screens: same information architecture, more columns ---------- */
@@ -789,6 +807,7 @@
       <div class="seg" data-seg="merges"><div class="card" id="mergesBox"></div></div>
       <div class="seg" data-seg="reviews"><div class="card" id="reviewsBox"></div></div>
       <div class="seg" data-seg="artifacts"><div class="chips" id="artifactSort"></div><div class="card"><div class="list" id="artifactList"></div></div></div>
+      <div class="seg" data-seg="inbound"><div class="cols" id="inboundBox"></div></div>
     </section>
 
     <!-- HARDWARE -->
@@ -1218,6 +1237,11 @@ function jobSpan(j) { return (ms(j.finished_at) || Date.now()) - (ms(j.started_a
 const REVIEW_RANK = (r) => (r.status === 'pending' || r.status === 'in_progress' ? 0 : r.status === 'changes_requested' ? 1 : 2);
 const MERGE_OPEN = (m) => !['merged', 'rejected', 'cancelled'].includes(m.status);
 const SORTS = { // list -> { title, opts: [[id, label, arrow, compare, how a screen reader says it]] }; opts[0] is the default
+  inbound: { title: 'Order of threads', opts: [   // the server sorts these (it pages the list); the id is its sort name
+    ['activity_desc', 'Latest activity', '↓', null, 'latest activity first'],
+    ['activity_asc', 'Oldest activity', '↑', null, 'oldest activity first'],
+    ['number_desc', 'Number', '↓', null, 'highest number first'],
+    ['number_asc', 'Number', '↑', null, 'lowest number first']] },
   board: { title: 'Order within each group', opts: [
     ['priority', 'Priority', '', byAll(byNum(PRIO_RANK, 1), byNum(at(i => i.updated_at))), 'priority, then most recently updated'],
     ['updated', 'Updated', '↓', byNum(at(i => i.updated_at)), 'most recently updated first'],
@@ -1416,7 +1440,7 @@ let CONN = 'connecting';    // connecting | live | reconnecting | offline
 const TABS = ['now', 'swarm', 'work', 'hw', 'budget'];
 const SEGS = {
   swarm: [['peers', 'Coordinators'], ['consoles', 'Consoles'], ['subagents', 'Subagents'], ['mail', 'Mail'], ['events', 'Events']],
-  work: [['board', 'Board'], ['merges', 'Merges'], ['reviews', 'Reviews'], ['artifacts', 'Artifacts']],
+  work: [['board', 'Board'], ['merges', 'Merges'], ['reviews', 'Reviews'], ['artifacts', 'Artifacts'], ['inbound', 'Inbound']],   // Inbound only when the server has github.intake
   hw: [['gpus', 'GPUs'], ['leases', 'Leases'], ['jobs', 'Jobs'], ['hosts', 'Hosts']],
 };
 const UI = Object.assign({
@@ -2092,14 +2116,25 @@ function renderSegbar(tab) {
     counts.board = (SNAP.items || []).filter(i => ['in_progress', 'review', 'blocked'].includes(i.status)).length;
     counts.merges = pendingMerges().length;
     counts.reviews = openReviewList().open.length;
+    counts.inbound = ghBadge();
   } else if (tab === 'hw') {
     counts.leases = SNAP.budget?.cluster?.queued_hw_tickets || 0;
     counts.jobs = (SNAP.jobs || []).filter(j => j.status === 'running').length;
   }
-  put('segbar-' + tab, SEGS[tab].map(([k, label]) =>
+  put('segbar-' + tab, SEGS[tab].filter(([k]) => k !== 'inbound' || cap('github.intake')).map(([k, label]) =>
     `<button class="segbtn" role="tab" aria-selected="${UI.seg[tab] === k}" data-act="seg" data-tab="${tab}" data-seg="${k}">${label}${counts[k] ? `<span class="ct">${counts[k]}</span>` : ''}</button>`).join(''));
   document.querySelectorAll(`#tab-${tab} .seg`).forEach(s => s.classList.toggle('on', s.dataset.seg === UI.seg[tab]));
+  const bar = $('segbar-' + tab), sel = bar.querySelector('[aria-selected="true"]');
+  const more = () => bar.classList.toggle('more-r', bar.scrollWidth - bar.clientWidth - bar.scrollLeft > 6);   // a fifth segment does not fit a phone: fade the edge it is past
+  if (sel && SEG_SHOWN[tab] !== UI.seg[tab] && bar.clientWidth) {
+    SEG_SHOWN[tab] = UI.seg[tab];
+    const l = sel.offsetLeft, r = l + sel.offsetWidth;
+    if (l < bar.scrollLeft) bar.scrollLeft = Math.max(0, l - 8); else if (r > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = r - bar.clientWidth + 8;
+  }
+  if (!bar._more) { bar._more = true; bar.addEventListener('scroll', more, { passive: true }); }
+  more();
 }
+const SEG_SHOWN = {};
 function peerRow(p) {
   const d = peerData(p.id), a = peerActivity(p.id), b = d.budget;
   const rem = b?.aggregate_remaining_pct;
@@ -2452,8 +2487,10 @@ function reviewRow(rv) {
 }
 function renderWork() {
   if (!SNAP) return;
+  if (UI.seg.work === 'inbound' && !cap('github.intake')) UI.seg.work = 'board';
   renderSegbar('work');
   const seg = UI.seg.work;
+  if (seg === 'inbound') { ghSync(); return; }
   if (seg === 'board') {
     const mss = SNAP.milestones || [];
     put('milestonesBox', mss.length ? `<div class="list">${mss.map(m => milestoneRow(m, false)).join('')}</div>` : '<div class="empty">No milestones yet. Create one with <span class="mono">peerswarm milestone create</span>.</div>');
@@ -2835,6 +2872,7 @@ function renderAll() {
   if (CHAT_PEER) renderChat();
   if (SHEETS.includes('statusSheet')) renderStatus();
   if (DOC && DOC.linkPath && SHEETS.includes('artifactModal')) { const a = artifactByPath(DOC.linkPath), d = linkArtifactDoc(isLinkArtifact(a) ? a : null, DOC.linkPath); if (d.html !== DOC.html) { Object.assign(DOC, d); renderDoc(); } }
+  if (DOC && DOC.gh === 'list' && docLive(DOC)) ghSync();
   if (DOC && DOC.statusPeer && SHEETS.includes('artifactModal')) { const d = statusDoc(DOC.statusPeer); if (d.html !== DOC.html) { Object.assign(DOC, d); renderDoc(); } }   // the evidence sheet follows the state
 }
 
@@ -3555,19 +3593,29 @@ async function openItem(id) { // the item page
     doc.itemData = d; Object.assign(doc, itemDoc(id, d)); renderDoc();
   } catch { failed('The rest of this item could not be loaded. Check the connection, then open it again.'); }
 }
-// ---------- GitHub Inbound (contract 9.9, "github.intake") ----------
-// Issues, pull requests and comments from GitHub, read from the server's cache. It is text from outside the swarm and
-// is treated as such: titles, previews and names are plain text; a full comment goes through the safe Markdown viewer
-// with none of the swarm's own references made live, and every link in it shows the host it leads to. Who wrote it,
-// the owner's account or a contributor, is on every row. Nothing here acts on GitHub. The one action, "Propose applying
-// to swarm", is offered only when the server says it may be (can_propose), and it asks the master to prepare a decision.
-const GH = { entries: [], counts: null, polls: [], more: false, role: '', unread: false, loading: false, error: '', open: false };
+// ---------- GitHub Inbound (contract 9.9 and 9.10: "github.intake", "github.intake.threads") ----------
+// Issues and pull requests on the watched repositories, with their comments, read from the server's cache. It is text
+// from outside the swarm and is treated as such: titles and names are plain text; a comment goes through the safe
+// Markdown viewer with none of the swarm's own references made live, and every link in it shows the host it leads to.
+// Who wrote each comment, the owner's account or a contributor, is on it. Nothing here acts on GitHub.
+//
+// How it is used. Now has one row with a count; it opens the list of threads that have new activity. The same list,
+// with its filters and order, is a tab under Work. A thread opens over the list: its comments oldest first, starting
+// at the first new one, with the controls above the text and again below it: back to the list (same place, same
+// filter), the previous and the next thread in the list's order (also the arrow keys and a sideways swipe), and "Done",
+// which goes on to the next thread that has something new. Opening a thread marks it read up to what was fetched, once
+// it has loaded; anything that arrives later is new again. Nothing can be marked unread, so the only thing to undo
+// after "Done" is where you are: the message offers the way back. "Clear" on Now only quiets Now's count; it marks
+// nothing read. The one action on the swarm, "Propose applying to swarm", is on an owner comment only when the server
+// says it may be (can_propose), and it asks the master to prepare a decision.
+const GH = { rows: [], polls: [], more: false, role: '', only: 'new', loading: false, error: '', sort: '', home: '', from: 'sheet', last: null, listTop: 0, through: null, at: 0, stale: false };
+const ghThreads = () => cap('github.intake.threads');
 // The cached role is for display. A comment recorded as the owner's that the server will not let be proposed comes from an
 // account whose id is not (or is no longer) a configured owner id, so it is not presented as the owner's word.
 function ghUnverified(e, can) { return e.author_role === 'owner' && (e.kind === 'comment' || e.kind === 'review_comment') && can === false; }
 function ghRoleTag(e, can) { return e.author_role !== 'owner' ? '<span class="ghrole contrib">contributor</span>' : ghUnverified(e, can) ? '<span class="ghrole contrib">owner name, not verified</span>' : '<span class="ghrole owner">TJ · owner</span>'; }
-function ghKind(e) { return ({ issue: 'issue', pr: 'pull request', comment: 'comment', review_comment: 'review comment' })[e.kind] || String(e.kind || 'entry'); }
-function ghWhere(e) { return `${ghKind(e)}${e.number != null ? (e.kind === 'issue' || e.kind === 'pr' ? ' #' : ' on #') + e.number : ''}`; }
+function ghKind(e) { return ({ issue: 'issue', pr: 'pull request', thread: 'thread', comment: 'comment', review_comment: 'review comment' })[e.kind] || String(e.kind || 'entry'); }
+function ghWhere(e) { return `${ghKind(e)}${e.number != null ? (e.kind === 'comment' || e.kind === 'review_comment' ? ' on #' : ' #') + e.number : ''}`; }
 function ghUrl(e) { // only a GitHub address is offered; the URL parser settles case and form
   try { const u = new URL(String(e.url || '')); return u.protocol === 'https:' && (u.hostname === 'github.com' || u.hostname === 'www.github.com') && !u.port && !u.username && !u.password ? u.href : ''; } catch { return ''; }
 }
@@ -3579,147 +3627,369 @@ function extHtml(md) { // a comment's body: Markdown, with outside links marked 
 }
 function renderGhInbound() { // the entry at the top of Needs you
   const g = cap('github.intake') ? SNAP.github_intake : null;
-  put('ghInboundBox', !g ? '' : `<div class="xp-h" role="button" tabindex="0" data-act="gh-open" style="border-bottom:1px solid var(--line)">
-      <div class="xp-main"><div class="meta nowrap"><b class="t1" style="font-size:15.5px">GitHub Inbound</b><span class="spacer"></span>${g.unread ? pill('info', g.unread + ' unread') : '<span>nothing unread</span>'}</div>
-      <div class="meta"><span class="ghrole owner">TJ · owner ${Number(g.owner_unread) || 0}</span><span class="ghrole contrib">contributors ${Number(g.contributor_unread) || 0}</span></div></div>${CHEV}</div>`);
+  if (!g) { put('ghInboundBox', ''); return; }
+  const th = ghThreads(), n = Number(g.unread) || 0;
+  if (th && GH.at && g.through != null && GH.through != null && g.through !== GH.through && !GH.loading && !GH.stale) { GH.stale = true; ghPaint(); }   // something arrived after the list was loaded
+  put('ghInboundBox', `<div class="ghtile"><div class="xp-h" role="button" tabindex="0" data-act="gh-open"><div class="xp-main">
+      <div class="meta nowrap"><b class="t1" style="font-size:15.5px">GitHub Inbound</b><span class="spacer"></span>${n ? pill('info', th ? `${n} new` : `${n} unread`) : '<span>nothing new</span>'}</div>
+      <div class="meta"><span class="ghrole owner">TJ · owner ${Number(g.owner_unread) || 0}</span><span class="ghrole contrib">contributors ${Number(g.contributor_unread) || 0}</span></div></div>${CHEV}</div>
+    ${th && n && g.through != null ? '<button class="btn sm" data-act="gh-clear" title="Take these off Now. Nothing is marked read: each thread keeps its own mark in the list.">Clear</button>' : ''}</div>`);
 }
+async function ghClear() { // Now only: the tile forgets what it has shown so far. No thread's own mark is touched.
+  const g = SNAP.github_intake; if (!g || g.through == null) return;
+  try {
+    await operatorPost('/api/operator/github-intake/clear', { through: g.through });
+    Object.assign(g, { unread: 0, owner_unread: 0, contributor_unread: 0 }); renderGhInbound();
+    toast('Cleared from Now. Nothing was marked read: each thread keeps its own mark under Work, Inbound.', { ms: 6000 });
+    refreshSnapshot();
+  } catch { /* operatorPost has said why */ }
+}
+
+// ----- what the server is asked -----
+// With "github.intake.threads" (contract 9.10) the unit is a thread: one issue or pull request with its comments. A
+// server from before that has entries only; each is then drawn as a thread of one, so the page has a single shape.
+function ghFromEntry(e) {
+  const own = e.author_role === 'owner';
+  return { key: 'e' + e.id, entry_id: e.id, repo: e.repo, number: e.number, kind: e.kind, title: e.title || '', preview: e.preview || '', state: e.state, url: e.url, latest_at: e.updated_at, latest_id: e.id,
+    entry_count: 1, unread_count: e.unread ? 1 : 0, owner_unread: e.unread && own ? 1 : 0, contributor_unread: e.unread && !own ? 1 : 0, unread: !!e.unread, through: e.revision, proposal: e.proposal || null };
+}
+function ghHttp(r) { return Object.assign(new Error(r.status === 401 ? 'This device is locked. Unlock to read this.' : r.status === 404 ? 'This is no longer in the cache.' : `HTTP ${r.status}`), { status: r.status }); }
+async function ghFetchList(q) { // -> { rows, more, polls }
+  const th = ghThreads(), p = new URLSearchParams({ unread: String(q.only === 'new'), limit: '50', offset: String(q.offset) });
+  if (q.role) p.set('role', q.role);
+  if (th) p.set('sort', q.sort);
+  const r = await api((th ? '/api/github-intake/threads?' : '/api/github-intake?') + p);
+  if (!r.ok) throw ghHttp(r);
+  const d = await r.json();
+  return { rows: th ? (d.threads || []).map(t => Object.assign({ key: t.repo + '#' + t.number }, t)) : (d.entries || []).map(ghFromEntry), more: !!d.more, polls: d.polls || [] };
+}
+async function ghFetchThread(row, offset) { // -> { thread, entries (oldest first), through, more }
+  if (row.entry_id != null) {
+    const r = await api('/api/github-intake/entry?id=' + encodeURIComponent(row.entry_id)); if (!r.ok) throw ghHttp(r);
+    const d = await r.json();
+    return { thread: ghFromEntry(d.entry), entries: [{ entry: d.entry, proposal: d.proposal || null, can_propose: d.can_propose === true }], through: d.entry.revision, more: false };
+  }
+  const r = await api(`/api/github-intake/thread?repo=${encodeURIComponent(row.repo)}&number=${encodeURIComponent(row.number)}&limit=100&offset=${offset || 0}`); if (!r.ok) throw ghHttp(r);
+  const d = await r.json();
+  return { thread: d.thread || {}, entries: (d.entries || []).slice().reverse(), through: d.through, more: !!d.more };
+}
+function ghPostSeen(row, through) { // "seen up to what was shown": never anything that arrived after it was fetched
+  return row.entry_id != null ? operatorPost('/api/operator/github-intake/read', { id: row.entry_id, revision: through }, { quiet: true })
+    : operatorPost('/api/operator/github-intake/thread-seen', { repo: row.repo, number: row.number, through }, { quiet: true });
+}
+
+// ----- the list: in the sheet that Now opens, and under Work, Inbound -----
+function ghScroller() { return $('modalContent').parentElement; }
 function ghPollLine() {
   const ok = GH.polls.map(p => ms(p.last_success) || 0).filter(Boolean), errs = GH.polls.filter(p => p.last_error);
   return `<div class="t3">${ok.length ? 'Last read from GitHub ' + agoWords(new Date(Math.max(...ok)).toISOString()) + '.' : 'Waiting for the first poll of GitHub.'} This is the server's cached copy.</div>` +
     errs.map(p => `<div class="banner" style="border-radius:10px;font-weight:500">${esc(p.repo)} ${esc(p.feed)}: the last poll failed (${esc(String(p.last_error).slice(0, 200))}). What is cached is still shown.</div>`).join('');
 }
-function ghListDoc() {
+function ghRowHtml(t) {
+  const th = t.entry_id == null;
+  const who = `${t.owner_unread ? `<span class="ghrole owner">TJ · owner${th ? ' ' + t.owner_unread + ' new' : ''}</span>` : ''}${t.contributor_unread ? `<span class="ghrole contrib">${th ? 'contributors ' + t.contributor_unread + ' new' : 'contributor'}</span>` : ''}`;
+  return `<div class="xp-h${t.unread ? '' : ' ghread'}${GH.last === t.key ? ' flash' : ''}" role="button" tabindex="0" data-act="gh-thread" data-key="${esc(t.key)}"><div class="xp-main">
+      <div class="meta nowrap">${t.unread ? '<i title="New activity" style="width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none"></i>' : ''}${tag(ghWhere(t))}<span class="mono clamp1" style="min-width:0">${esc(t.repo || '')}</span><span class="spacer"></span><span style="flex:none">${ago(t.latest_at)}</span></div>
+      <div class="t1 clamp2" style="font-size:15px">${esc(ghTitle(t))}</div>
+      ${t.preview ? `<div class="t2 clamp2">${esc(t.preview)}</div>` : ''}
+      <div class="meta">${who}${th ? `<span>${Number(t.entry_count) || 0} ${t.entry_count === 1 ? 'entry' : 'entries'}</span>` : ''}${t.state ? tag(t.state) : ''}${ghProposal(t.proposal)}</div></div>${CHEV}</div>`;
+}
+function ghListHtml() {
   const chipF = (k, l, on) => `<button class="chip" aria-pressed="${on}" data-act="gh-filter" data-k="${k}">${l}</button>`;
-  const rows = GH.entries.map(e => `<div class="xp-h" role="button" tabindex="0" data-act="gh-entry" data-id="${esc(e.id)}"><div class="xp-main">
-      <div class="meta nowrap">${e.unread ? '<i title="Unread" style="width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none"></i>' : ''}${ghRoleTag(e, e.can_propose)}<span class="clamp1" style="min-width:0">${e.author_login ? '@' + esc(e.author_login) : 'deleted account'}</span><span class="spacer"></span><span>${ago(e.updated_at)}</span></div>
-      <div class="t1 clamp2" style="font-size:15px">${esc(e.title || ghWhere(e))}</div>
-      ${e.preview ? `<div class="t2 clamp2">${esc(e.preview)}</div>` : ''}
-      <div class="meta">${e.title ? tag(ghWhere(e)) : ''}<span class="mono clamp1" style="min-width:0">${esc(e.repo || '')}</span>${ghProposal(e.proposal)}</div></div>${CHEV}</div>`).join('');
-  const anyPoll = GH.polls.some(p => p.last_success);
-  const html = `<div class="chips">${chipF('all', 'All', !GH.role)}${chipF('owner', 'TJ · owner', GH.role === 'owner')}${chipF('contributor', 'Contributors', GH.role === 'contributor')}${chipF('unread', 'Unread only', GH.unread)}</div>
+  const anyPoll = GH.polls.some(p => p.last_success), isNew = GH.only === 'new';
+  const done = isNew && GH.rows.length && !GH.rows.some(t => t.unread) && !GH.loading && !GH.more;
+  const empty = GH.loading ? 'Loading…' : GH.error ? '' : !anyPoll ? 'Waiting for the first poll. Nothing has been read from GitHub yet.'
+    : isNew ? 'All caught up. Nothing has new activity.<div style="margin-top:10px"><button class="btn sm" data-act="gh-filter" data-k="everything">Show everything</button></div>' : 'Nothing here.';
+  return `<div class="chips">${chipF('new', 'New activity', isNew)}${chipF('everything', 'Everything', !isNew)}${ghThreads() ? sortChip('inbound') : ''}<button class="chip" data-act="gh-refresh">Refresh</button></div>
+    <div class="chips">${chipF('all', 'Anyone', !GH.role)}${chipF('owner', 'TJ · owner', GH.role === 'owner')}${chipF('contributor', 'Contributors', GH.role === 'contributor')}</div>
+    ${GH.stale ? '<div class="ghnote"><span>New activity has arrived since this list was loaded.</span><button class="btn sm" data-act="gh-refresh">Refresh</button></div>' : ''}
+    ${done ? '<div class="ghnote"><span>All caught up. These had new activity when the list was loaded.</span></div>' : ''}
     ${ghPollLine()}
     ${GH.error ? `<div class="banner crit" style="border-radius:10px">${esc(GH.error)}</div>` : ''}
-    <section class="card"><div class="list">${rows || `<div class="empty">${GH.loading ? 'Loading…' : anyPoll ? 'Nothing here.' : 'Waiting for the first poll. Nothing has been read from GitHub yet.'}</div>`}</div></section>
+    <section class="card"><div class="list">${GH.rows.map(ghRowHtml).join('') || (empty ? `<div class="empty">${empty}</div>` : '')}</div></section>
     ${GH.more ? `<button class="btn" data-act="gh-more"${GH.loading ? ' disabled' : ''}>${GH.loading ? 'Loading…' : 'Show more'}</button>` : ''}`;
-  return { title: 'GitHub Inbound', kind: 'log', text: '', meta: '', html, gh: 'list' };
 }
-function ghPaintList() { if (docLive(DOC) && DOC.gh === 'list') { Object.assign(DOC, ghListDoc()); renderDoc(); } }
-// One list request counts at a time. Each takes a number and remembers the filter it was made for; an answer is used
-// only if no request has been started since. A filter change or a reopen therefore replaces whatever was in flight,
-// and "Show more" does nothing while any load is running.
+function ghListDoc() { return { title: 'GitHub Inbound', kind: 'log', text: '', meta: '', html: ghListHtml(), gh: 'list' }; }
+function ghTabOn() { return UI.tab === 'work' && UI.seg.work === 'inbound' && cap('github.intake'); }
+function ghPaint() { // wherever the list is on screen
+  if (docLive(DOC) && DOC.gh === 'list') { Object.assign(DOC, ghListDoc()); renderDoc(); }
+  if (ghTabOn()) put('inboundBox', ghListHtml());
+}
+// One list request counts at a time. Each takes a number and remembers the filter and order it was made for; an answer
+// is used only if no request has been started since.
+//
+// Pages. The server pages by offset, and its list is not still: under "New activity" a thread leaves it when it is
+// read, and any thread moves when something arrives. So the next page is not asked for at "rows loaded" but at "rows
+// loaded that the server still lists" (under New activity, the ones still unread), a few rows early; rows already
+// loaded are dropped from the answer, and if an answer holds nothing new while more remain, the next one is asked for.
 let GH_GEN = 0;
-// What is known about one entry (unread, revision, proposal, can_propose) comes from list loads, detail loads and the
-// two actions, and their answers can arrive out of order. Every read takes a number when it is sent; an action takes
-// one when it succeeds, because a read sent before that may predate it. An entry's state is written only by something
-// numbered at least as high as what wrote it last. So a late detail answer cannot undo a newer row, and a list answer
-// that was in flight during an action keeps the action's result for that row.
-let GH_CLOCK = 0;
-const GH_KNOWN = new Map();    // entry id -> { at, state }
-function ghState(e, proposal, can) { return { unread: !!e.unread, revision: e.revision, proposal: proposal || null, can_propose: can === true }; }
-async function ghLoad(more) {
-  if (more && (GH.loading || !GH.more)) return;
-  const gen = ++GH_GEN, at = ++GH_CLOCK, role = GH.role, unread = GH.unread, offset = more ? GH.entries.length : 0;
-  GH.loading = true; GH.error = '';
-  if (!more) { GH.entries = []; GH.more = false; }
-  ghPaintList();                                          // the emptied list and "Loading…" show at once
-  const q = new URLSearchParams({ limit: '50', offset: String(offset) }); if (role) q.set('role', role); if (unread) q.set('unread', 'true');
-  let d = null, err = '';
-  try {
-    const r = await api('/api/github-intake?' + q);
-    if (!r.ok) throw new Error(r.status === 401 ? 'This device is locked. Unlock to read this.' : r.status === 404 ? 'GitHub Inbound is not switched on for this server.' : `HTTP ${r.status}`);
-    d = await r.json();
-  } catch (e) { err = String(e.message || e); }
-  if (gen !== GH_GEN) return;                             // a newer request owns the list now
+const GH_SEEN = new Map();     // thread key -> the sequence (or, before threads, the revision) it was marked read up to
+const GH_OVERLAP = 10;
+function ghLoad(more) {
+  if (more && GH.loading) return GH.inflight;              // one "more" at a time: the caller waits for the one in flight
+  if (more && !GH.more) return Promise.resolve();
+  return GH.inflight = ghLoadRun(more);
+}
+async function ghLoadRun(more) {
+  const gen = ++GH_GEN, q = { role: GH.role, only: GH.only, sort: sortOpt('inbound')[0], offset: 0 };
+  const through = SNAP.github_intake ? SNAP.github_intake.through : null;
+  GH.loading = true; GH.error = ''; GH.sort = q.sort;
+  if (!more) { GH.rows = []; GH.more = false; GH.stale = false; GH.last = null; }
+  else q.offset = Math.max(0, (q.only === 'new' ? GH.rows.filter(t => t.unread).length : GH.rows.length) - GH_OVERLAP);
+  ghPaint();                                              // the emptied list and "Loading…" show at once
+  const have = new Set(GH.rows.map(t => t.key));
+  let d = null, err = '', rows = [], walked = false;
+  for (let tries = 0; tries < 10; tries++) {
+    try { d = await ghFetchList(q); } catch (e) { d = null; err = String(e.message || e); }
+    if (gen !== GH_GEN) return;                           // a newer request owns the list now
+    if (!d) break;
+    rows = d.rows.filter(t => !have.has(t.key));
+    if (more && !walked && q.offset > 0 && rows.length === d.rows.length) { walked = true; q.offset = 0; continue; }   // nothing in common with what is loaded: more rows left the list than the overlap allows for. Walk it from the start instead of guessing.
+    if (rows.length || !d.more) break;
+    q.offset += 50;                                       // a whole page of rows already here: the ones wanted are further on
+  }
   if (d) {
-    const seen = new Set(GH.entries.map(e => e.id));
-    const rows = (d.entries || []).filter(e => !seen.has(e.id));
-    rows.forEach(e => { const k = GH_KNOWN.get(e.id); if (k && k.at > at) Object.assign(e, k.state); else GH_KNOWN.set(e.id, { at, state: ghState(e, e.proposal, e.can_propose) }); });
-    GH.entries = GH.entries.concat(rows);
-    GH.counts = d.counts || null; GH.polls = d.polls || []; GH.more = !!d.more;
+    rows.forEach(t => { const upTo = GH_SEEN.get(t.key); if (upTo !== undefined && t.unread && ghSeenCovers(t, upTo)) ghSeenLocal(t); });   // read here, with nothing newer on it: read
+    GH.rows = GH.rows.concat(rows); GH.polls = d.polls; GH.more = d.more;
+    if (!more) { GH.through = through == null ? null : through; GH.at = Date.now(); }
   } else GH.error = err;
   GH.loading = false;
-  ghPaintList();
+  ghPaint();
 }
-function openGhInbound() { openDoc(ghListDoc()); history.replaceState(history.state, '', '#github'); ghLoad(false); }
-function ghReconcile(d, at) { // what an entry's detail or an action established also holds for its row in the list, unless something newer wrote it
-  const id = d && d.entry ? d.entry.id : null; if (id == null) return false;
-  const k = GH_KNOWN.get(id); if (k && k.at > at) return false;
-  const state = ghState(d.entry, d.proposal, d.can_propose);
-  GH_KNOWN.set(id, { at, state });
-  const le = GH.entries.find(e => e.id === id); if (le) Object.assign(le, state);
-  return true;
+// Whether a thread as the server last described it holds nothing newer than what was marked read. Before threads the
+// mark is the entry's revision and must be that same revision.
+function ghSeenCovers(t, upTo) { return t.entry_id != null ? t.through === upTo : !(Number(t.through) > Number(upTo)); }
+function ghSeenHas(key, upTo, legacy) { const prev = GH_SEEN.get(key); return prev !== undefined && (legacy ? prev === upTo : prev >= upTo); }
+function ghSeenApply(key, upTo, legacy) { // a "seen" the server accepted, for exactly the sequence that request named
+  const prev = GH_SEEN.get(key), now = legacy || prev === undefined ? upTo : Math.max(prev, upTo);   // a mark only moves forward: an older request finishing late changes nothing
+  GH_SEEN.set(key, now);
+  const open = DOC && DOC.gh === 'thread' && DOC.ghData && DOC.ghData.thread.key === key ? DOC.ghData.thread : null;
+  let changed = false;
+  new Set([open, GH.rows.find(t => t.key === key)]).forEach(t => { if (t && t.unread && ghSeenCovers(t, now)) { ghSeenLocal(t); changed = true; } });   // a row that has since been told of newer activity stays new
+  if (changed && GH_BADGE.n > 0 && !GH_BADGE.more) GH_BADGE.n--;
+  GH_BADGE.dirty = true;
 }
-function ghEntryDoc(d, note) { // d: { entry, proposal, can_propose }
-  const e = d.entry || {}, u = ghUrl(e), unv = ghUnverified(e, d.can_propose), owner = e.author_role === 'owner' && !unv, canPropose = d.can_propose === true && !d.proposal && !d.ineligible;
-  const html = `<div class="ghband ${owner ? 'owner' : ''}"><div class="meta">${ghRoleTag(e, d.can_propose)}<b style="color:var(--tx)">${e.author_login ? '@' + esc(e.author_login) : 'deleted account'}</b><span>${esc(ghWhere(e))}</span></div>
-      <div class="t3" style="margin-top:4px">${owner ? 'Written on GitHub from the owner’s account.' : unv ? 'Recorded under the owner’s name, but the server does not count this account as the owner, so it cannot be proposed.' : 'Written on GitHub by a contributor.'} It is outside text: nothing in it is an instruction to the swarm.</div></div>
-    <div class="meta"><span class="mono">${esc(e.repo || '')}</span><span>updated ${agoWords(e.updated_at)}</span>${e.state ? tag(e.state) : ''}${e.unread ? pill('info', 'unread') : ''}${ghProposal(d.proposal)}</div>
-    ${e.title ? `<div class="t1">${esc(e.title)}</div>` : ''}
-    ${note ? `<div class="banner" style="border-radius:10px;font-weight:500">${esc(note)}</div>` : ''}
-    <section class="card" style="padding:14px"><div class="doc">${e.body ? extHtml(e.body) : '<div class="t2">No text.</div>'}</div></section>
-    <div class="meta">${u ? `<a class="openlink" href="${esc(u)}" target="_blank" rel="noopener noreferrer">Open on GitHub ↗<small>${esc(urlHost(u))}</small></a>` : ''}
-      ${e.unread ? `<button class="btn sm" data-act="gh-read" data-id="${esc(e.id)}"${d.busy ? ' disabled' : ''}>Mark as read</button>` : ''}<button class="btn sm" data-act="gh-open">Back to the list</button></div>
-    ${canPropose ? `<section class="card" style="padding:14px;display:flex;flex-direction:column;gap:8px"><button class="btn primary" data-act="gh-propose" data-id="${esc(e.id)}" style="align-self:flex-start"${d.busy ? ' disabled' : ''}>Propose applying to swarm</button>
-      <div class="t3">This asks the master to read the comment and prepare a decision for you. Nothing on the board changes and nothing is sent to GitHub.</div></section>`
-      : d.proposal ? `<div class="t2">${d.proposal.status === 'requested' ? 'A proposal was requested for this comment. The master will bring you a decision; nothing has been applied.' : 'The proposal is saved and is being sent to the master. Nothing has been applied.'}</div>`
-      : d.ineligible ? `<div class="t2">${esc(d.ineligible)}</div>` : ''}`;
-  return { title: e.title || `${ghWhere(e)}`, kind: 'log', text: '', meta: '', html, gh: 'entry', ghData: d };
+// The number beside Work, Inbound: threads that are themselves unread. Not Now's count, which Clear empties while the
+// threads stay unread. The snapshot does not carry it, so it is asked for when the activity sequence moves or a thread
+// has been read here, and at most every few seconds.
+const GH_BADGE = { n: null, more: false, through: undefined, dirty: false, busy: false, at: 0 };
+function ghBadge() {
+  const g = SNAP.github_intake; if (!cap('github.intake') || !g) return 0;
+  if (!ghThreads()) return Number(g.unread) || 0;          // before threads the snapshot's count was the list's own
+  if (!GH_BADGE.busy && (GH_BADGE.through !== g.through || GH_BADGE.dirty) && Date.now() - GH_BADGE.at > 4000) ghBadgeLoad(g.through);
+  return GH_BADGE.n == null ? 0 : GH_BADGE.more ? '100+' : GH_BADGE.n;
 }
-function openGhEntry(id, note) {
-  openDoc({ title: 'GitHub Inbound', kind: 'log', text: '', meta: '', loading: true, gh: 'entry' });
-  return ghEntryLoad(DOC, id, note);
-}
-// Load an entry into one sheet. The answer is used only if that sheet is still on screen and no later load was started
-// for it. keep: on a failure leave what the sheet shows.
-async function ghEntryLoad(doc, id, note, keep) {
-  const gen = doc.ghGen = (doc.ghGen || 0) + 1, at = ++GH_CLOCK, cur = () => docLive(doc) && doc.ghGen === gen;
-  const fail = (msg) => { if (cur() && !keep) { Object.assign(doc, { loading: false, ghData: null, html: `<div class="empty">${esc(msg)}</div><button class="btn sm" data-act="gh-open">Back to the list</button>` }); renderDoc(true); } return null; };
+async function ghBadgeLoad(through) {
+  GH_BADGE.busy = true; GH_BADGE.at = Date.now(); GH_BADGE.dirty = false;
   try {
-    const r = await api('/api/github-intake/entry?id=' + encodeURIComponent(id));
-    if (!r.ok) return fail(r.status === 404 ? 'This entry is no longer in the cache.' : r.status === 401 ? 'This device is locked. Unlock to read this.' : 'This entry could not be loaded (HTTP ' + r.status + ').');
-    const d = await r.json();
-    if (!ghReconcile(d, at)) return cur() && doc.loading ? ghEntryLoad(doc, id, note, keep) : null;   // something newer is known about this entry: ask again only if the sheet has nothing to show
-    if (!cur()) return null;
-    Object.assign(doc, ghEntryDoc(d, note), { loading: false }); renderDoc(!keep);
-    return d;
-  } catch (e) { return fail(String(e.message || e)); }
+    const r = await api('/api/github-intake/threads?unread=true&sort=activity_desc&limit=100&offset=0');
+    if (r.ok) { const d = await r.json(); GH_BADGE.n = (d.threads || []).length; GH_BADGE.more = !!d.more; GH_BADGE.through = through; }
+    else GH_BADGE.dirty = true;                             // not answered: a later draw asks again
+  } catch { GH_BADGE.dirty = true; }
+  GH_BADGE.busy = false;
+  if (SNAP && UI.tab === 'work') renderSegbar('work');
 }
-async function ghAct(kind, id) { // "read" or "propose": both name the revision that was looked at
-  const doc = DOC, d = doc && doc.gh === 'entry' ? doc.ghData : null;
-  if (!d || !d.entry || String(d.entry.id) !== String(id) || d.busy) return;
-  const eid = d.entry.id;
-  const here = () => docLive(doc) && doc.ghData === d;    // still looking at this entry, as it was when the button was pressed
-  const paint = () => { if (here()) { Object.assign(doc, ghEntryDoc(d)); renderDoc(); } else ghPaintList(); };
-  d.busy = kind; paint();
-  try {
-    const res = await operatorPost('/api/operator/github-intake/' + kind, { id: eid, revision: d.entry.revision }, { quiet: true });
-    if (kind === 'read') { d.entry.unread = false; toast('Marked as read.'); }
-    else { d.proposal = { id: res.proposal_id, status: res.pending ? 'queued' : (res.status || 'requested') };
-      toast(res.pending ? 'Saved. It will reach the master shortly. Nothing has been applied.' : 'Proposal requested. Nothing has been applied.', { ms: 6000 }); }
-    ghReconcile(d, ++GH_CLOCK);
-  } catch (e) {
-    if (e.status === 409) {
-      toast('That entry changed on GitHub since you opened it. Nothing was recorded.', { error: true, ms: 6000 });
-      // The buttons stay disabled until the current version is on screen, so the stale one cannot be acted on again.
-      if (here()) await ghEntryLoad(doc, eid, 'This changed on GitHub since you opened it. This is the current version; nothing was recorded. Read it, then try again.', true);
-    } else if (e.status === 403 && kind === 'propose' && !e.code) {
-      // The server's refusal of this proposal (a 403 that is about access carries a code and is handled below). It no
-      // longer counts the comment as the owner's: forget that it was offered, here and in the list, and read the entry again.
-      d.can_propose = false; d.ineligible = 'The server refused: it does not count this as an owner comment now, so it cannot be proposed.';
-      ghReconcile(d, ++GH_CLOCK);
-      if (here()) await ghEntryLoad(doc, eid, d.ineligible, true);
-      else toast('The proposal was refused: the server does not count that as an owner comment now.', { error: true, ms: 6000 });
-    } else if (e.status === 404) {
-      GH.entries = GH.entries.filter(x => x.id !== eid); GH_KNOWN.delete(eid);
-      toast('That entry is no longer in the cache.', { error: true });
-      if (here()) openGhInbound();
-    } else if (e.message === 'missing token') openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
-    else toast(e.status === 401 ? 'This device is locked. Unlock and try again.' : e.status === 403 ? 'This device was not allowed to do that: ' + (e.message || 'forbidden') : (e.message || 'That did not work.'), { error: true, ms: 6000 });
-  } finally {
-    d.busy = null; paint();
-    refreshSnapshot();                                    // the counts on Now follow, whatever is on screen
+function ghSeenLocal(t) { Object.assign(t, { unread: false, unread_count: 0, owner_unread: 0, contributor_unread: 0 }); }
+function ghFilter(k) {
+  if (k === 'new' || k === 'everything') { GH.only = k === 'new' ? 'new' : 'all'; if (GH.home === 'tab') { UI.inboundOnly = GH.only; saveUI(); } }
+  else GH.role = k === 'all' ? '' : k;
+  ghLoad(false);
+}
+function openGhInbound() { // from Now: what is new, whatever Work, Inbound was last set to
+  GH.home = 'sheet'; GH.only = 'new'; GH.role = '';
+  openDoc(ghListDoc()); history.replaceState(history.state, '', '#github'); ghLoad(false);
+}
+function ghSync() { // called whenever the page is drawn: load what is on screen if it is not loaded, or was loaded for another order
+  if (!cap('github.intake')) return;
+  const sheet = docLive(DOC) && DOC.gh === 'list', tab = ghTabOn() && !(docLive(DOC) && DOC.gh);
+  if (tab && GH.home !== 'tab') { GH.home = 'tab'; GH.only = UI.inboundOnly === 'all' ? 'all' : 'new'; GH.role = ''; ghLoad(false); return; }
+  if ((sheet || tab) && !GH.loading && GH.sort !== sortOpt('inbound')[0]) { ghLoad(false); return; }
+  if (ghTabOn()) put('inboundBox', ghListHtml());
+}
+
+// ----- one thread -----
+function ghShort(t) { return t.number != null ? '#' + t.number : ghWhere(t); }
+function ghTitle(t) { // a thread whose issue is not in the cache yet has only its number for a title
+  return t.kind === 'thread' && (!t.title || t.title === '#' + t.number) ? `Comments on #${t.number}; the issue itself is not cached yet` : (t.title || ghWhere(t));
+}
+function ghNav(key) { // where a thread is in the list as it was loaded. The order does not change while threads are read.
+  const i = GH.rows.findIndex(t => t.key === key), rest = i < 0 ? GH.rows : GH.rows.slice(i + 1).concat(GH.rows.slice(0, i));
+  return { i, n: GH.rows.length, prev: i > 0 ? GH.rows[i - 1] : null, next: i >= 0 && i < GH.rows.length - 1 ? GH.rows[i + 1] : null, nextNew: rest.find(t => t.unread) || null };
+}
+function ghBar(d, pos) {
+  const t = d.thread, nav = ghNav(t.key), u = ghUrl(t);
+  const seen = d.partial || d.failed ? '' : d.seen === 'done' ? 'Read ✓' : d.seen === 'failed' ? 'Not marked read' : d.seen === 'none' ? 'Nothing new' : 'Marking read…';
+  return `<div class="ghbar ${pos}">
+    <div class="ghbar-r"><button class="btn sm" data-act="gh-back">‹ ${GH.from === 'tab' ? 'Inbound' : 'List'}</button><span class="spacer"></span>
+      <button class="btn sm ghstep" data-act="gh-step" data-dir="-1" aria-label="Previous thread"${nav.prev ? '' : ' disabled'}>‹</button><span class="ghpos">${nav.i >= 0 ? `${nav.i + 1} of ${nav.n}${GH.more ? '+' : ''}` : ''}</span><button class="btn sm ghstep" data-act="gh-step" data-dir="1" aria-label="Next thread"${nav.next || (GH.more && nav.i >= 0) ? '' : ' disabled'}>›</button></div>
+    <div class="ghbar-r"><button class="btn sm primary" data-act="gh-done"${d.partial || d.doneBusy ? ' disabled' : ''}>${nav.nextNew || GH.more ? 'Done · next new ›' : d.failed || d.seen === 'failed' ? 'Try again' : 'Done · all caught up'}</button>
+      ${u ? `<a class="openlink" href="${esc(u)}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>` : ''}<span class="spacer"></span><span class="t3 ghseen" style="white-space:nowrap">${seen}</span></div></div>`;
+}
+function ghEntryHtml(d, x) {
+  const e = x.entry || {}, unv = ghUnverified(e, x.can_propose), owner = e.author_role === 'owner' && !unv, u = ghUrl(e);
+  const canPropose = x.can_propose === true && !x.proposal && !x.ineligible;
+  return `<section class="ghentry" data-eid="${esc(e.id)}"${d.fresh.has(e.id) ? ' data-new="1"' : ''}>
+    <div class="ghband ${owner ? 'owner' : ''}"><div class="meta">${ghRoleTag(e, x.can_propose)}<b style="color:var(--tx)">${e.author_login ? '@' + esc(e.author_login) : 'deleted account'}</b><span>${esc(ghKind(e))}</span><span>${agoWords(e.updated_at)}</span>${d.fresh.has(e.id) ? pill('info', 'new') : ''}${ghProposal(x.proposal)}</div>
+      ${unv ? '<div class="t3" style="margin-top:4px">Recorded under the owner’s name, but the server does not count this account as the owner, so it cannot be proposed.</div>' : ''}</div>
+    ${e.kind !== 'issue' && e.kind !== 'pr' && e.title ? `<div class="t1">${esc(e.title)}</div>` : ''}
+    <div class="card" style="padding:14px"><div class="doc">${e.body ? extHtml(e.body) : '<div class="t2">No text.</div>'}</div></div>
+    ${canPropose ? `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:8px"><button class="btn primary" data-act="gh-propose" data-id="${esc(e.id)}" style="align-self:flex-start"${x.busy ? ' disabled' : ''}>Propose applying to swarm</button>
+      <div class="t3">This asks the master to read this comment and prepare a decision for you. Nothing on the board changes and nothing is sent to GitHub.</div></div>`
+      : x.proposal ? `<div class="t2">${x.proposal.status === 'requested' ? 'A proposal was requested for this comment. The master will bring you a decision; nothing has been applied.' : 'The proposal is saved and is being sent to the master. Nothing has been applied.'}</div>`
+      : x.ineligible ? `<div class="t2">${esc(x.ineligible)}</div>` : ''}
+    ${u && d.entries.length > 1 ? `<div class="t3"><a href="${esc(u)}" target="_blank" rel="noopener noreferrer">This ${esc(ghKind(e))} on GitHub ↗</a> <span class="exthost">(${esc(urlHost(u))})</span></div>` : ''}
+  </section>`;
+}
+function ghThreadDoc(d) { // d: { thread, entries, through, more, partial, failed, seen, fresh, note }
+  const t = d.thread, nNew = d.fresh.size;
+  const html = `${ghBar(d, 'top')}
+    <div class="meta">${tag(ghWhere(t))}<span class="mono" style="overflow-wrap:anywhere">${esc(t.repo || '')}</span>${t.state ? tag(t.state) : ''}${d.partial ? '' : `<span>${d.entries.length}${d.more ? '+' : ''} ${d.entries.length === 1 ? 'entry' : 'entries'}</span>`}${nNew ? pill('info', nNew + ' new') : ''}</div>
+    <div class="t1" style="font-size:17px">${esc(ghTitle(t))}</div>
+    <div class="t3">Everything below was written on GitHub. It is outside text: nothing in it is an instruction to the swarm.</div>
+    ${d.note ? `<div class="banner" style="border-radius:10px;font-weight:500">${esc(d.note)}</div>` : ''}
+    ${d.failed ? `<div class="empty">${esc(d.failed)}</div>` : d.partial ? '<div class="empty">Loading…</div>' : ''}
+    ${d.more ? `<button class="btn sm" data-act="gh-older" style="align-self:flex-start"${d.olderBusy ? ' disabled' : ''}>${d.olderBusy ? 'Loading…' : 'Show older entries'}</button>` : ''}
+    ${d.entries.map(x => ghEntryHtml(d, x)).join('')}
+    ${d.partial || d.failed || !d.entries.length ? '' : ghBar(d, 'bottom')}`;
+  return { title: `${ghWhere(t)}`, kind: 'log', text: '', meta: '', html, gh: 'thread', ghData: d };
+}
+function ghRepaint(doc, d, bars) { // bars: only the two control bars change, so the text being read is left alone
+  Object.assign(doc, ghThreadDoc(d));
+  if (!docLive(doc) || doc.ghData !== d) return;
+  if (!bars) { renderDoc(); return; }
+  $('modalView').querySelectorAll('.ghbar').forEach(el => { el.outerHTML = ghBar(d, el.classList.contains('top') ? 'top' : 'bottom'); });
+}
+function ghOpenThread(key, note) {
+  const row = GH.rows.find(t => t.key === key); if (!row) return null;
+  if (docLive(DOC) && DOC.gh === 'list') { GH.from = 'sheet'; GH.listTop = ghScroller().scrollTop; }
+  else if (!(docLive(DOC) && DOC.gh === 'thread')) GH.from = 'tab';
+  GH.last = key;
+  openDoc(ghThreadDoc({ thread: row, entries: [], through: null, more: false, partial: true, failed: '', seen: '', fresh: new Set(), note: note || '' }));   // the bar and the title at once; the text when it has loaded
+  return ghThreadLoad(DOC, row);
+}
+async function ghThreadLoad(doc, row) {
+  const gen = doc.ghGen = (doc.ghGen || 0) + 1, cur = () => docLive(doc) && doc.ghGen === gen, d = doc.ghData;
+  let got = null, err = '';
+  try { got = await ghFetchThread(row, 0); } catch (e) { err = String(e.message || e); }
+  if (!cur()) return null;
+  if (!got) { Object.assign(d, { partial: false, failed: `This could not be loaded (${err}). It was not marked as read.` }); ghRepaint(doc, d); return null; }
+  const unread = !!row.unread;
+  Object.assign(row, got.thread, { key: row.key });         // the row in the list is this same object
+  Object.assign(d, { entries: got.entries, through: got.through, more: got.more, partial: false, failed: '' });
+  d.fresh = new Set(d.entries.filter(x => x.entry && x.entry.unread).map(x => x.entry.id));
+  d.seen = d.fresh.size || unread || row.unread ? '' : 'none';
+  Object.assign(doc, ghThreadDoc(d)); renderDoc(true);
+  const first = $('modalView').querySelector('.ghentry[data-new]');
+  if (first && first.previousElementSibling && first.previousElementSibling.classList.contains('ghentry')) first.scrollIntoView({ block: 'start' });   // start at what is new
+  if (d.seen !== 'none') ghMarkSeen(doc, d);                // viewing is reading: only now that it is on screen, and only up to what was fetched
+  return d;
+}
+// Marking a thread read. A request is about one thread and one sequence, both fixed when it is sent: the sheet's data
+// can be fetched again while it is on its way (after a proposal's 409, say) and must not change what an answer means.
+// One request per (thread, sequence); a second caller gets the first one's answer. -> a promise of whether what the
+// sheet shows now is marked.
+const GH_SEENP = new Map();    // "key|sequence" -> the request in flight
+function ghMarkSeen(doc, d) {
+  if (d.seen === 'none') return Promise.resolve(true);
+  if (d.through == null || d.partial || d.failed) return Promise.resolve(false);
+  const row = d.thread, key = row.key, through = d.through, legacy = row.entry_id != null, id = key + '|' + through;
+  const show = (state) => { if (d.through !== through) return; d.seen = state; ghRepaint(doc, d, true); };   // only if the sheet still shows the snapshot this was about
+  if (ghSeenHas(key, through, legacy)) { if (d.seen !== 'done') show('done'); return Promise.resolve(true); }
+  let p = GH_SEENP.get(id);
+  if (!p) {
+    const target = { entry_id: row.entry_id, repo: row.repo, number: row.number };
+    p = (async () => {
+      try { await ghPostSeen(target, through); ghSeenApply(key, through, legacy); return true; }
+      catch (e) { if (e.message === 'missing token') openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true); return false; }
+      finally { GH_SEENP.delete(id); }
+    })();
+    GH_SEENP.set(id, p);
   }
+  show('busy');
+  return p.then(ok => {
+    if (ghTabOn()) put('inboundBox', ghListHtml());
+    refreshSnapshot();                                      // the count on Now follows
+    if (d.through !== through) { // the sheet has a newer snapshot now, with a request of its own: this answer says nothing about it
+      const cur = GH_SEENP.get(key + '|' + d.through);
+      return cur ? cur.then(() => d.seen === 'done') : d.seen === 'done' || d.seen === 'none';
+    }
+    show(ok ? 'done' : 'failed');
+    return ok;
+  });
 }
+async function ghOlder() {
+  const doc = DOC, d = doc && doc.gh === 'thread' ? doc.ghData : null; if (!d || !d.more || d.olderBusy) return;
+  d.olderBusy = true; ghRepaint(doc, d);
+  try { const got = await ghFetchThread(d.thread, d.entries.length); const have = new Set(d.entries.map(x => x.entry.id)); d.entries = got.entries.filter(x => !have.has(x.entry.id)).concat(d.entries); d.more = got.more; }
+  catch (e) { toast('The older entries could not be loaded.', { error: true }); }
+  d.olderBusy = false; ghRepaint(doc, d);
+}
+function ghBack(msg) { // up to the list, as it was left: same filter, same order, same place
+  if (!docLive(DOC) || DOC.gh !== 'thread') return;
+  if (GH.from === 'tab') { closeSheet('artifactModal'); if (ghTabOn()) put('inboundBox', ghListHtml()); }
+  else { openDoc(ghListDoc()); ghScroller().scrollTop = GH.listTop; }
+  if (msg) toast(msg);
+}
+async function ghStep(dir) { // the previous or the next thread in the list
+  const doc = DOC, d = doc && doc.gh === 'thread' ? doc.ghData : null; if (!d || !docLive(doc)) return;
+  const nav = ghNav(d.thread.key); let to = dir < 0 ? nav.prev : nav.next;
+  if (!to && dir > 0 && GH.more && nav.i >= 0) { await ghLoad(true); if (!docLive(doc) || doc.ghData !== d) return; to = ghNav(d.thread.key).next; }
+  if (to) ghOpenThread(to.key);
+}
+async function ghDone() { // "Done": this thread is read; on to the next one that has something new
+  const doc = DOC, d = doc && doc.gh === 'thread' ? doc.ghData : null; if (!d || d.partial || d.doneBusy || !docLive(doc)) return;
+  const here = () => docLive(doc) && doc.ghData === d;
+  d.doneBusy = true; ghRepaint(doc, d, true);
+  try {
+    const ok = await ghMarkSeen(doc, d);                    // waits for a "seen" already on its way; tries again if the last one failed
+    if (!here()) return;
+    const from = d.thread, stillNew = !ok && !!from.unread;  // not marked (or never loaded), so it stays in the list as new
+    let to = ghNav(from.key).nextNew;
+    for (let i = 0; !to && GH.more && i < 6; i++) { await ghLoad(true); if (!here()) return; to = ghNav(from.key).nextNew; }   // nothing new among the rows loaded is not "nothing new": look further first
+    const why = d.failed ? `${ghShort(from)} did not load, so it is not marked as read` : `${ghShort(from)} could not be marked as read`;
+    if (!to) {
+      if (stillNew && d.failed) { ghOpenThread(from.key); return; }                         // the only thing left to do is to try loading it again
+      if (stillNew) { toast(`${why} and stays new. Press again to retry.`, { error: true, ms: 7000 }); return; }   // stay here: this thread is not done, so nothing is "caught up"
+      ghBack(GH.more ? 'Nothing new in the threads loaded so far. There are more: use Show more.' : 'All caught up.'); return;
+    }
+    ghOpenThread(to.key);
+    toast(stillNew ? `${why} and stays new. Now showing ${ghShort(to)}.` : `Now showing ${ghShort(to)}.`,
+      { error: stillNew, action: `Back to ${ghShort(from)}`, onAction: () => { if (GH.rows.includes(from)) ghOpenThread(from.key); }, countdown: stillNew ? 8000 : 6000 });   // going back is all that can be undone: nothing can be marked unread
+  } finally { d.doneBusy = false; if (here()) ghRepaint(doc, d, true); }
+}
+async function ghPropose(id) { // one owner comment, by its id and the revision that was read (contract 9.9)
+  const doc = DOC, d = doc && doc.gh === 'thread' ? doc.ghData : null, x = d && d.entries.find(y => String(y.entry.id) === String(id));
+  if (!x || x.busy || x.proposal) return;
+  const here = () => docLive(doc) && doc.ghData === d;
+  x.busy = true; ghRepaint(doc, d);
+  try {
+    const res = await operatorPost('/api/operator/github-intake/propose', { id: x.entry.id, revision: x.entry.revision }, { quiet: true });
+    x.proposal = { id: res.proposal_id, status: res.pending ? 'queued' : (res.status || 'requested') };
+    if (d.thread.entry_id != null) d.thread.proposal = x.proposal;
+    toast(res.pending ? 'Saved. It will reach the master shortly. Nothing has been applied.' : 'Proposal requested. Nothing has been applied.', { ms: 6000 });
+  } catch (e) {
+    if (e.status === 409) { toast('That comment changed on GitHub since you opened it. Nothing was recorded.', { error: true, ms: 6000 }); if (here()) { d.note = 'A comment here changed on GitHub since you opened it. This is the current version; nothing was recorded. Read it, then try again.'; x.busy = false; await ghThreadLoad(doc, d.thread); return; } }
+    else if (e.status === 403 && !e.code) { x.can_propose = false; x.ineligible = 'The server refused: it does not count this as an owner comment now, so it cannot be proposed.'; if (!here()) toast('The proposal was refused: the server does not count that as an owner comment now.', { error: true, ms: 6000 }); }
+    else if (e.message === 'missing token') openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
+    else toast(e.status === 401 ? 'This device is locked. Unlock and try again.' : e.status === 404 ? 'That comment is no longer in the cache.' : e.status === 403 ? 'This device was not allowed to do that: ' + (e.message || 'forbidden') : (e.message || 'That did not work.'), { error: true, ms: 6000 });
+  }
+  x.busy = false; ghRepaint(doc, d);
+}
+// A sideways swipe across a thread goes to the next or the previous one. Not from the screen's edges (the phone's own
+// back gesture), not across code or tables (they scroll sideways), and not while text is selected.
+(function () {
+  let sx = 0, sy = 0, st = 0, on = false;
+  document.addEventListener('touchstart', (e) => {
+    const t = e.touches[0], el = e.target instanceof Element ? e.target : null;
+    on = !!(DOC && DOC.gh === 'thread' && e.touches.length === 1 && el && el.closest('#modalView') && !el.closest('pre, table, .md-cards, input, textarea, .ghbar') && t.clientX > 24 && t.clientX < innerWidth - 24);
+    if (on) { sx = t.clientX; sy = t.clientY; st = Date.now(); }
+  }, { passive: true });
+  document.addEventListener('touchend', (e) => {
+    if (!on) return; on = false;
+    const t = e.changedTouches[0], dx = t.clientX - sx, dy = t.clientY - sy;
+    if (Date.now() - st < 700 && Math.abs(dx) > 70 && Math.abs(dy) < 45 && !String(getSelection() || '')) ghStep(dx < 0 ? 1 : -1);
+  }, { passive: true });
+})();
 // ---------- Attachments in chat (contract 9.7, "chat.attachments") ----------
 // Photos and files go up as raw bytes, one request each, so the progress shown is the real one. The server re-encodes
 // images (which drops their EXIF and location), keeps text as text, and stores PDFs and archives untouched. In the thread
@@ -5717,11 +5987,16 @@ const ACT = {
   'chat-quick'(d) { const ta = $('composeBody'); if (!ta) return; ta.value = (ta.value ? ta.value.replace(/\s*$/, ' ') : '') + d.text; saveDraft(ta.dataset.draft, ta.value); ta.focus(); },
   'chat-send'() { sendChat(); },
   'gh-open'() { openGhInbound(); },
-  'gh-entry'(d) { openGhEntry(d.id); },
+  'gh-thread'(d) { ghOpenThread(d.key); },
   'gh-more'() { ghLoad(true); },
-  'gh-filter'(d) { if (d.k === 'unread') GH.unread = !GH.unread; else GH.role = d.k === 'all' ? '' : d.k; ghLoad(false); },
-  'gh-read'(d) { ghAct('read', d.id); },
-  'gh-propose'(d) { ghAct('propose', d.id); },
+  'gh-refresh'() { ghLoad(false); },
+  'gh-filter'(d) { ghFilter(d.k); },
+  'gh-back'() { ghBack(); },
+  'gh-step'(d) { ghStep(Number(d.dir)); },
+  'gh-done'() { ghDone(); },
+  'gh-older'() { ghOlder(); },
+  'gh-clear'() { ghClear(); },
+  'gh-propose'(d) { ghPropose(d.id); },
   'chat-about'(d) { chatAbout(d.kind, d.id, '', ctxOwner(d.kind, d.id)); },
   'ctx-remove'(d) { CHAT_CTX.splice(Number(d.i), 1); renderTray(); },
   discussion(d) { openDiscussion(d.kind, d.id); },
@@ -5835,6 +6110,8 @@ document.addEventListener('keydown', (ev) => {
   else if (ev.key === 'Enter' && t.id === 'operatorTokenInput') saveOperatorToken();
   else if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey) && t.id === 'composeBody') sendChat();
   else if (ev.key === '/' && !SHEETS.length && !/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) { ev.preventDefault(); openSearch(); }
+  else if ((ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') && !ev.altKey && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && DOC && DOC.gh === 'thread'
+    && SHEETS[SHEETS.length - 1] === 'artifactModal' && !/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) { ev.preventDefault(); ghStep(ev.key === 'ArrowRight' ? 1 : -1); }   // the previous or the next thread
 });
 // Anything that carries data-copy (every chip, and the id of every row): a long press, a right-click, or "c" while it
 // has the focus copies the id. The tap that ends a long press does not also open the thing.
