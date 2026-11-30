@@ -966,6 +966,18 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
             .item_id
             .map(|iid| format!("export PEERSWARM_ITEM_ID={iid}"))
             .unwrap_or_default();
+        // Review #168 (B1): Propagate test tmux isolation ONLY when test isolation is active
+        // (empty in normal production runs -> zero change to production job scripts/units!).
+        let test_tmux_env = crate::tmux::test_tmux_isolation_job_env();
+        let test_tmux_export = if test_tmux_env.is_empty() {
+            String::new()
+        } else {
+            let mut lines = vec!["unset TMUX TMUX_TMPDIR PEERSWARM_TMUX_SOCKET".to_string()];
+            for (k, v) in &test_tmux_env {
+                lines.push(format!("export {k}={}", shell_quote(v)));
+            }
+            lines.join("\n")
+        };
         let script = format!(
             r#"#!/usr/bin/env bash
 set -uo pipefail
@@ -976,6 +988,7 @@ export PEERSWARM_JOB_ID={job_id}
 export PEERSWARM_JOB_UNIT={unit_q}
 {peer_export}
 {item_export}
+{test_tmux_export}
 mkdir -p {log_dir}
 exec > >(trap '' TERM INT HUP; exec tee -a {log_file}) 2>&1
 TEE_PID=$!
@@ -1032,6 +1045,7 @@ exit "$STATUS"
                 .map(|p| format!("export PEERSWARM_PEER={}", shell_quote(p)))
                 .unwrap_or_default(),
             item_export = item_export,
+            test_tmux_export = test_tmux_export,
             log_dir = shell_quote(&today.display().to_string()),
             log_file = shell_quote(&log_full.display().to_string()),
             exit_file = shell_quote(&exit_full.display().to_string()),
@@ -1102,6 +1116,9 @@ exit "$STATUS"
             if let Some(iid) = args.item_id {
                 srun_args.push(format!("--setenv=PEERSWARM_ITEM_ID={iid}"));
             }
+            for (k, v) in &test_tmux_env {
+                srun_args.push(format!("--setenv={k}={v}"));
+            }
             srun_args.push(format!("--working-directory={local_workdir}"));
             srun_args.push("--description".into());
             srun_args.push(unit_desc.clone());
@@ -1131,6 +1148,9 @@ exit "$STATUS"
                 .env("PEERSWARM_JOB_UNIT", &unit_name);
             if let Some(iid) = args.item_id {
                 setsid_cmd.env("PEERSWARM_ITEM_ID", iid.to_string());
+            }
+            for (k, v) in &test_tmux_env {
+                setsid_cmd.env(k, v);
             }
             let child = match setsid_cmd
                 .stdin(Stdio::null())

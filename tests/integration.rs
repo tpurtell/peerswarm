@@ -9,6 +9,36 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+/// Review #168 (B1): Runs single-threaded BEFORE `main()` and BEFORE `cargo test` spawns any
+/// worker threads. Sets `PEERSWARM_TEST_TMUX_ISOLATION=1` in the test process environment (and
+/// clears inherited `TMUX`/`TMUX_TMPDIR`/socket vars) plus enables the in-process flag so EVERY
+/// child `peerswarm` process (all 135+ `Command::new(bin_path())` spawns) inherits fail-closed
+/// tmux isolation automatically and can NEVER contact the live default tmux server.
+#[cfg(target_os = "linux")]
+#[used]
+#[link_section = ".init_array"]
+static INIT_TEST_TMUX_ISOLATION: extern "C" fn() = {
+    extern "C" fn init_test_tmux_isolation() {
+        unsafe {
+            let set_key = std::ffi::CString::new(peerswarm::tmux::ENV_TEST_TMUX_ISOLATION).unwrap();
+            let set_val = std::ffi::CString::new("1").unwrap();
+            libc::setenv(set_key.as_ptr(), set_val.as_ptr(), 1);
+            for unset_name in [
+                "TMUX",
+                "TMUX_TMPDIR",
+                "PEERSWARM_TMUX_SOCKET",
+                peerswarm::tmux::ENV_TEST_TMUX_SOCKET,
+                peerswarm::tmux::ENV_TEST_TMUX_ROOT,
+            ] {
+                let k = std::ffi::CString::new(unset_name).unwrap();
+                libc::unsetenv(k.as_ptr());
+            }
+        }
+        peerswarm::tmux::enable_process_test_tmux_isolation();
+    }
+    init_test_tmux_isolation
+};
+
 /// RAII child-process guard that spawns the child in its own process group (`process_group(0)`
 /// on Unix) and terminates the entire process group (child + grandchildren like `mock-ssh` /
 /// `sleep`) deterministically on `Drop` (including unwinding panics).
@@ -16685,5 +16715,347 @@ exit 0
     assert!(
         !prod_log.trim().is_empty() && !prod_log.contains("-S "),
         "production binary MUST ignore PEERSWARM_TMUX_SOCKET and PEERSWARM_TEST_TMUX_SOCKET! got:\n{prod_log}"
+    );
+}
+
+#[test]
+fn test_tmux_isolation_ordinary_children_send_mail_and_generated_job_script_never_leak() {
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let bin = bin_path();
+
+    // Recording fake `tmux` + fake `systemctl` + clean-env (`env -i`) fake `systemd-run` on PATH.
+    let fake_tmp = TempDir::new().unwrap();
+    let fake_bin = fake_tmp.path().join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let tmux_log = fake_tmp.path().join("tmux-calls.log");
+    let srun_log = fake_tmp.path().join("systemd-run-args.log");
+
+    let fake_tmux = fake_bin.join("tmux");
+    std::fs::write(
+        &fake_tmux,
+        format!(
+            r#"#!/bin/sh
+LOG={log}
+printf 'TMUX=%s|TMUX_TMPDIR=%s|ISO=%s|ARGS=%s\n' "${{TMUX-}}" "${{TMUX_TMPDIR-}}" "${{PEERSWARM_TEST_TMUX_ISOLATION-}}" "$*" >> "$LOG"
+if [ "${{1-}}" = "-V" ]; then
+    echo "tmux 3.4-fake"
+    exit 0
+fi
+exit 0
+"#,
+            log = tmux::shell_quote(&tmux_log.display().to_string())
+        ),
+    )
+    .unwrap();
+
+    let fake_systemctl = fake_bin.join("systemctl");
+    std::fs::write(
+        &fake_systemctl,
+        r#"#!/bin/sh
+if [ "${1-}" = "--user" ] && [ "${2-}" = "is-system-running" ]; then
+    echo "running"
+    exit 0
+fi
+if [ "${1-}" = "--user" ] && [ "${2-}" = "show" ]; then
+    echo "0"
+    exit 0
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+
+    // Fake `systemd-run`: logs args, strips ALL inherited env (`env -i`) keeping ONLY explicit
+    // `--setenv=K=V` flags (matching real `systemd --user`!), and executes the runner script.
+    let fake_srun = fake_bin.join("systemd-run");
+    std::fs::write(
+        &fake_srun,
+        format!(
+            r#"#!/usr/bin/env bash
+set -uo pipefail
+printf '%s\n' "$*" >> {srun_log}
+ENV_ARGS=()
+WORKDIR=""
+SCRIPT=""
+for arg in "$@"; do
+    case "$arg" in
+        --setenv=*)
+            ENV_ARGS+=("${{arg#--setenv=}}")
+            ;;
+        --working-directory=*)
+            WORKDIR="${{arg#--working-directory=}}"
+            ;;
+        --*|-*)
+            ;;
+        *)
+            SCRIPT="$arg"
+            ;;
+    esac
+done
+if [ -n "$WORKDIR" ]; then
+    cd "$WORKDIR" || exit 1
+fi
+env -i "${{ENV_ARGS[@]}}" /usr/bin/env bash "$SCRIPT" >/dev/null 2>&1 || true
+exit 0
+"#,
+            srun_log = tmux::shell_quote(&srun_log.display().to_string())
+        ),
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in [&fake_tmux, &fake_systemctl, &fake_srun] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    let fake_path = format!("{}:{orig_path}", fake_bin.display());
+
+    // Part A (B1): Ordinary child CLI commands (`mail send` -> src/mail.rs:149, `status`) with NO
+    // explicit isolation helper MUST inherit `PEERSWARM_TEST_TMUX_ISOLATION=1` from `.init_array`
+    // and make ZERO calls to tmux!
+    let mail_out = Command::new(&bin)
+        .env("PATH", &fake_path)
+        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "mail",
+            "send",
+            "--from",
+            "agy",
+            "--to",
+            "claude",
+            "--subject",
+            "ordinary-child-check",
+            "--body",
+            "must not reach default tmux",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mail_out.status.success(),
+        "ordinary `mail send` failed: {}",
+        String::from_utf8_lossy(&mail_out.stderr)
+    );
+    let status_out = Command::new(&bin)
+        .env("PATH", &fake_path)
+        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .args(["--root", root.to_str().unwrap(), "status"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let calls_a = std::fs::read_to_string(&tmux_log).unwrap_or_default();
+    assert!(
+        calls_a.trim().is_empty(),
+        "B1: ordinary child commands without scratch socket MUST make 0 tmux calls! got:\n{calls_a}"
+    );
+
+    // Part B (B1 + I4): Ordinary `mail send` + `status` WITH a configured scratch socket AND
+    // poisoned `TMUX`/`TMUX_TMPDIR` set AFTER `configure_child_cmd` -> EVERY recorded tmux call
+    // MUST strip TMUX/TMUX_TMPDIR and pass `-S <exact_scratch_sock>`!
+    let scratch_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+    let expected_prefix = format!(
+        "TMUX=|TMUX_TMPDIR=|ISO=1|ARGS=-S {} ",
+        scratch_guard.socket_path().display()
+    );
+    let mut mail_scoped = Command::new(&bin);
+    mail_scoped
+        .env("PATH", &fake_path)
+        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_HOST_ROLE");
+    scratch_guard.configure_child_cmd(&mut mail_scoped);
+    // Intentionally inject poisoned TMUX/TMUX_TMPDIR AFTER `configure_child_cmd` so we prove
+    // `build_tmux_command()` strips them itself!
+    mail_scoped
+        .env("TMUX", "/tmp/tmux-9999/default,1234,0")
+        .env("TMUX_TMPDIR", "/tmp/poison-tmux-dir")
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "mail",
+            "send",
+            "--from",
+            "agy",
+            "--to",
+            "claude",
+            "--subject",
+            "scoped-mail-probe",
+            "--body",
+            "probe must hit scratch socket only",
+        ]);
+    let out_b = mail_scoped.output().unwrap();
+    assert!(
+        out_b.status.success(),
+        "scoped `mail send` failed: {}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+    let calls_b = std::fs::read_to_string(&tmux_log).unwrap_or_default();
+    let lines_b: Vec<&str> = calls_b.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        !lines_b.is_empty(),
+        "scoped `mail send` should invoke fake tmux via probe_peer_health (src/mail.rs:149)"
+    );
+    for line in &lines_b {
+        assert!(
+            line.starts_with(&expected_prefix),
+            "every tmux call from `mail send` must use `-S <scratch>` and strip TMUX/TMUX_TMPDIR!\nexpected: {expected_prefix}\ngot: {line}"
+        );
+    }
+
+    // Part C (B1 part 2): Generated systemd job failing (`false`) -> triggers `job _finish` ->
+    // sends failure alert mail to master (`src/mail.rs:149`) inside a clean `env -i` systemd unit!
+    // C1: Inherited block-only isolation (no scratch socket) -> 0 tmux calls!
+    let _ = std::fs::remove_file(&tmux_log);
+    let _ = std::fs::remove_file(&srun_log);
+    let job_c1 = Command::new(&bin)
+        .env("PATH", &fake_path)
+        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "fail-mail-block",
+            "--peer",
+            "claude",
+            "--",
+            "false",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        job_c1.status.success(),
+        "job run C1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&job_c1.stdout),
+        String::from_utf8_lossy(&job_c1.stderr)
+    );
+    let srun_c1 = std::fs::read_to_string(&srun_log).unwrap_or_default();
+    assert!(
+        srun_c1.contains("--setenv=PEERSWARM_TEST_TMUX_ISOLATION=1"),
+        "systemd-run must forward PEERSWARM_TEST_TMUX_ISOLATION=1 when isolation is active; got:\n{srun_c1}"
+    );
+    let calls_c1 = std::fs::read_to_string(&tmux_log).unwrap_or_default();
+    assert!(
+        calls_c1.trim().is_empty(),
+        "B1: failed generated job under block-only isolation MUST make 0 tmux calls! got:\n{calls_c1}"
+    );
+
+    // C2: Generated systemd job WITH configured scratch socket -> forwards ROOT/SOCKET too, and
+    // EVERY tmux call from `job _finish` alert mail uses `-S <exact_scratch_sock>`!
+    let _ = std::fs::remove_file(&tmux_log);
+    let _ = std::fs::remove_file(&srun_log);
+    let mut job_c2_cmd = Command::new(&bin);
+    job_c2_cmd
+        .env("PATH", &fake_path)
+        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_HOST_ROLE");
+    scratch_guard.configure_child_cmd(&mut job_c2_cmd);
+    job_c2_cmd.args([
+        "--root",
+        root.to_str().unwrap(),
+        "job",
+        "run",
+        "--name",
+        "fail-mail-scoped",
+        "--peer",
+        "claude",
+        "--",
+        "false",
+    ]);
+    let job_c2 = job_c2_cmd.output().unwrap();
+    assert!(
+        job_c2.status.success(),
+        "job run C2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&job_c2.stdout),
+        String::from_utf8_lossy(&job_c2.stderr)
+    );
+    let srun_c2 = std::fs::read_to_string(&srun_log).unwrap_or_default();
+    assert!(
+        srun_c2.contains("--setenv=PEERSWARM_TEST_TMUX_ISOLATION=1")
+            && srun_c2.contains(&format!(
+                "--setenv=PEERSWARM_TEST_TMUX_SOCKET={}",
+                scratch_guard.socket_path().display()
+            )),
+        "systemd-run must forward scratch socket env when active; got:\n{srun_c2}"
+    );
+    let calls_c2 = std::fs::read_to_string(&tmux_log).unwrap_or_default();
+    let lines_c2: Vec<&str> = calls_c2.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        !lines_c2.is_empty(),
+        "failed job `_finish` alert mail should invoke fake tmux via probe_peer_health"
+    );
+    for line in &lines_c2 {
+        assert!(
+            line.starts_with(&expected_prefix),
+            "every tmux call from generated job `_finish` must use `-S <scratch>`!\nexpected: {expected_prefix}\ngot: {line}"
+        );
+    }
+
+    // Part D (I1): Refuse `PEERSWARM_TEST_TMUX_ISOLATION=1` on a non-private (mode 0755) workspace
+    // BEFORE opening or creating `peerswarm.db`!
+    let non_private_dir = PathBuf::from(format!(
+        "/tmp/ps-i1-nonprivate-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup_np = CleanupDir(non_private_dir.clone());
+    std::fs::create_dir_all(&non_private_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&non_private_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        non_private_dir.join("peerswarm.toml"),
+        "[project]\nname = \"realish\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n",
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&tmux_log);
+    let out_i1 = Command::new(&bin)
+        .env("PATH", &fake_path)
+        .env(tmux::ENV_TEST_TMUX_ISOLATION, "1")
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_STATE_DIR")
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .args(["--root", non_private_dir.to_str().unwrap(), "stop"])
+        .output()
+        .unwrap();
+    assert!(
+        !out_i1.status.success(),
+        "I1: `stop` with PEERSWARM_TEST_TMUX_ISOLATION=1 on non-private workspace MUST fail!"
+    );
+    let err_i1 = String::from_utf8_lossy(&out_i1.stderr);
+    assert!(
+        err_i1.contains("non-test workspace") && err_i1.contains("PEERSWARM_TEST_TMUX_ISOLATION"),
+        "expected clear I1 refusal error, got:\n{err_i1}"
+    );
+    assert!(
+        !non_private_dir.join("peerswarm.state/work/peerswarm.db").exists(),
+        "I1: MUST fail closed BEFORE opening/creating peerswarm.db!"
+    );
+    let calls_i1 = std::fs::read_to_string(&tmux_log).unwrap_or_default();
+    assert!(
+        calls_i1.trim().is_empty(),
+        "I1 refusal must not spawn tmux; got:\n{calls_i1}"
     );
 }

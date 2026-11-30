@@ -259,6 +259,10 @@ pub fn run(cli: Cli) -> Result<i32> {
     let ws = Workspace::discover(cli.root.as_deref())?;
     let json_mode = cli.json;
 
+    // Review #168 (I1): If test tmux isolation is enabled, fail closed BEFORE opening
+    // `peerswarm.db` whenever the workspace or state_dir is outside a private 0700 test temp dir.
+    tmux::validate_workspace_for_test_tmux_isolation(&ws)?;
+
     // Hard Council #36 Phase B invariant: a worker host MUST NEVER create or open a local
     // `peerswarm.db`. Only worker-mode `resource exec`, `resource hold`, and pure `resource canonical`
     // are permitted on a worker; every coordinator command fails closed immediately.

@@ -326,6 +326,134 @@ fn resolve_active_test_tmux_socket() -> Result<Option<PathBuf>> {
     validate_test_tmux_socket(Path::new(&sock_raw), Path::new(&root_raw)).map(Some)
 }
 
+/// Returns `(KEY, VALUE)` environment pairs to propagate test tmux isolation into generated job
+/// scripts, `systemd-run --user` units, and `setsid` fallbacks ONLY when test isolation is active.
+/// Returns an empty `Vec` in normal production runs (zero change to production units).
+pub fn test_tmux_isolation_job_env() -> Vec<(String, String)> {
+    if !is_test_tmux_isolation_active() {
+        return Vec::new();
+    }
+    let mut vars = vec![(ENV_TEST_TMUX_ISOLATION.to_string(), "1".to_string())];
+    if let Some((root, sock)) = current_thread_test_tmux_socket() {
+        vars.push((ENV_TEST_TMUX_ROOT.to_string(), root.display().to_string()));
+        vars.push((ENV_TEST_TMUX_SOCKET.to_string(), sock.display().to_string()));
+    } else {
+        let root_raw = std::env::var(ENV_TEST_TMUX_ROOT).unwrap_or_default();
+        let sock_raw = std::env::var(ENV_TEST_TMUX_SOCKET).unwrap_or_default();
+        if !root_raw.trim().is_empty() && !sock_raw.trim().is_empty() {
+            vars.push((ENV_TEST_TMUX_ROOT.to_string(), root_raw));
+            vars.push((ENV_TEST_TMUX_SOCKET.to_string(), sock_raw));
+        }
+    }
+    vars
+}
+
+/// Find the private `0700` test temp directory (owned by the current user, strictly inside `/tmp`,
+/// `/var/tmp`, or `std::env::temp_dir()`) that encloses `path`, if any.
+fn enclosing_private_test_temp_dir(path: &Path) -> Option<PathBuf> {
+    let mut bases: Vec<(PathBuf, bool)> = Vec::new();
+    for fixed in ["/tmp", "/var/tmp"] {
+        let p = PathBuf::from(fixed);
+        if let Ok(c) = p.canonicalize() {
+            bases.push((c, true));
+        }
+    }
+    if let Ok(env_tmp) = std::env::temp_dir().canonicalize() {
+        if !bases.iter().any(|(b, _)| *b == env_tmp) {
+            bases.push((env_tmp, false));
+        }
+    }
+
+    // Resolve `path` or its nearest existing ancestor so paths whose leaf doesn't exist yet
+    // (like a not-yet-initialized `peerswarm.state/`) still resolve cleanly.
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            return None;
+        }
+    }
+    let canon = probe.canonicalize().ok()?;
+
+    #[cfg(unix)]
+    let my_uid = unsafe { libc::geteuid() };
+
+    for (base, is_std_tmp) in &bases {
+        if !canon.starts_with(base) || canon == *base {
+            continue;
+        }
+        // Walk components strictly below `base` looking for a private `0700` dir owned by us.
+        let Ok(rel) = canon.strip_prefix(base) else {
+            continue;
+        };
+        let mut cur = base.clone();
+        for comp in rel.components() {
+            cur.push(comp);
+            let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                break;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let mode = meta.mode() & 0o7777;
+                let name = cur.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let is_known_temp_prefix = name.starts_with(".tmp") || name.starts_with("pytest-");
+                let is_private_0700 = mode == 0o700;
+                if meta.uid() == my_uid && (mode & 0o002) == 0 {
+                    if *is_std_tmp && (is_private_0700 || is_known_temp_prefix) {
+                        return Some(cur);
+                    }
+                    // For a custom `TMPDIR`, require a recognized temp-dir prefix so a real
+                    // user checkout inside a `0700` home folder cannot accidentally pass.
+                    if is_known_temp_prefix
+                        || (is_private_0700
+                            && (name.starts_with("tmp") || name.starts_with("ps-")))
+                    {
+                        return Some(cur);
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = is_std_tmp;
+                return Some(cur);
+            }
+        }
+    }
+    None
+}
+
+/// Review #168 (`I1`): When `PEERSWARM_TEST_TMUX_ISOLATION=1` is active, refuse ANY workspace
+/// whose repo root or state directory is outside a private `0700` test temp directory BEFORE
+/// opening `peerswarm.db` or running any command. Prevents an inherited env var from silently
+/// disabling tmux calls on a real coordinator and reporting false success.
+pub fn validate_workspace_for_test_tmux_isolation(ws: &Workspace) -> Result<()> {
+    if !is_test_tmux_isolation_active() {
+        return Ok(());
+    }
+    let Some(repo_priv) = enclosing_private_test_temp_dir(&ws.repo_root) else {
+        bail!(
+            "refusing to run with {ENV_TEST_TMUX_ISOLATION}=1 on non-test workspace '{}' \
+             (must be inside a private 0700 test temp directory; unset {ENV_TEST_TMUX_ISOLATION} for real coordinators)",
+            ws.repo_root.display()
+        );
+    };
+    let Some(state_priv) = enclosing_private_test_temp_dir(&ws.state_dir) else {
+        bail!(
+            "refusing to run with {ENV_TEST_TMUX_ISOLATION}=1 when state_dir '{}' is outside a private 0700 test temp directory \
+             (unset {ENV_TEST_TMUX_ISOLATION} for real coordinators)",
+            ws.state_dir.display()
+        );
+    };
+    if repo_priv != state_priv {
+        // Both are private 0700 temp dirs (e.g. a test using separate TempDirs for repo and state_dir) — allowed.
+        let _ = (repo_priv, state_priv);
+    }
+    Ok(())
+}
+
 /// Non-`Send` RAII guard that creates its own private `0700` scratch directory and unique tmux
 /// socket path, installs thread-local test isolation, and cleans up ONLY tracked sessions and
 /// the scratch server it owns on `Drop`.
@@ -337,30 +465,75 @@ pub struct ScopedTestTmuxSocket {
     _not_send: PhantomData<Rc<()>>,
 }
 
+/// Conservative max byte length for Unix domain socket `sun_path` (Linux 108, macOS/BSD 104).
+const MAX_TMUX_SOCKET_PATH_BYTES: usize = 100;
+
+fn pick_short_scratch_base(base_hint: &Path) -> PathBuf {
+    // Allow ~24 bytes for `/ps-tx-XXXXXX/sNNNN.sock`
+    if let Ok(canon) = base_hint.canonicalize() {
+        if canon.is_dir() && canon.as_os_str().len() + 26 <= MAX_TMUX_SOCKET_PATH_BYTES {
+            return canon;
+        }
+    }
+    PathBuf::from("/tmp")
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
 impl ScopedTestTmuxSocket {
     pub fn new() -> Result<Self> {
+        Self::new_in_base(&std::env::temp_dir())
+    }
+
+    fn new_in_base(base_hint: &Path) -> Result<Self> {
         enable_process_test_tmux_isolation();
         let seq = TEST_TMUX_SOCKET_SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir_name = format!(
-            "ps-tmux-test-{}-{}-{}",
-            std::process::id(),
-            seq,
-            uuid::Uuid::new_v4().simple()
-        );
-        let owned_dir = std::env::temp_dir().join(dir_name);
-        std::fs::create_dir(&owned_dir).with_context(|| {
-            format!(
-                "failed creating private scratch tmux dir '{}'",
-                owned_dir.display()
-            )
-        })?;
+        let base = pick_short_scratch_base(base_hint);
+
+        let mut owned_dir = None;
+        for _ in 0..16 {
+            let rand_tag: u32 = rand::random();
+            let dir_name = format!("ps-tx-{:06x}", rand_tag & 0x00ff_ffff);
+            let candidate = base.join(dir_name);
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    owned_dir = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed creating private scratch tmux dir '{}'",
+                            candidate.display()
+                        )
+                    });
+                }
+            }
+        }
+        let owned_dir = owned_dir
+            .ok_or_else(|| anyhow::anyhow!("failed allocating unique short scratch tmux dir"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&owned_dir, std::fs::Permissions::from_mode(0o700))?;
         }
         let canon_owned = owned_dir.canonicalize()?;
-        let socket_path = canon_owned.join(format!("s-{}-{seq}.sock", std::process::id()));
+        let socket_path = canon_owned.join(format!("s{seq}.sock"));
+        if socket_path.as_os_str().len() > MAX_TMUX_SOCKET_PATH_BYTES {
+            let _ = std::fs::remove_dir_all(&canon_owned);
+            bail!(
+                "scratch tmux socket path '{}' is {} bytes (exceeds {MAX_TMUX_SOCKET_PATH_BYTES}-byte Unix sun_path limit)",
+                socket_path.display(),
+                socket_path.as_os_str().len()
+            );
+        }
         if socket_path.exists() {
             let _ = std::fs::remove_dir_all(&canon_owned);
             bail!(
@@ -410,6 +583,8 @@ impl ScopedTestTmuxSocket {
             .env_remove("TMUX")
             .env_remove("TMUX_TMPDIR")
             .args([
+                "-f",
+                "/dev/null",
                 "-S",
                 validated.to_str().unwrap(),
                 "new-session",
@@ -2951,11 +3126,51 @@ mod tests {
         assert!(root.is_dir());
         assert!(!sock.exists());
         assert!(sock.starts_with(&root));
+        assert!(
+            sock.as_os_str().len() <= MAX_TMUX_SOCKET_PATH_BYTES,
+            "socket path too long ({}): {}",
+            sock.as_os_str().len(),
+            sock.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let mode = std::fs::symlink_metadata(&root).unwrap().mode() & 0o7777;
+            assert_eq!(mode, 0o700, "scratch socket dir must be 0700");
+        }
         assert_eq!(
             resolve_active_test_tmux_socket().unwrap(),
             Some(sock.clone())
         );
         drop(guard);
         assert!(!root.exists(), "unused private scratch dir should be cleaned up on drop");
+    }
+
+    #[test]
+    fn test_scoped_test_tmux_socket_falls_back_to_short_tmp_when_tmpdir_is_long() {
+        let long_tmp = tempfile::TempDir::new().unwrap();
+        let long_nested = long_tmp
+            .path()
+            .join("peerswarm.state/caches/builds/very-long-task-name-1234567890/head/subdir/tmp");
+        std::fs::create_dir_all(&long_nested).unwrap();
+        assert!(
+            long_nested.as_os_str().len() > 80,
+            "expected >80-byte nested TMPDIR"
+        );
+        let guard = ScopedTestTmuxSocket::new_in_base(&long_nested).unwrap();
+        let sock = guard.socket_path().to_path_buf();
+        assert!(
+            sock.as_os_str().len() <= MAX_TMUX_SOCKET_PATH_BYTES,
+            "expected short fallback socket path, got {} bytes: {}",
+            sock.as_os_str().len(),
+            sock.display()
+        );
+        assert!(
+            sock.starts_with("/tmp/ps-tx-") || sock.starts_with(Path::new("/tmp").canonicalize().unwrap().join("ps-tx-").parent().unwrap()),
+            "expected fallback under /tmp, got {}",
+            sock.display()
+        );
+        drop(guard);
+        assert!(!sock.parent().unwrap().exists());
     }
 }
