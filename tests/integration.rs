@@ -17466,3 +17466,306 @@ esac
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM items WHERE gh_issue_number=15", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap(), 6);
 }
+
+#[test]
+fn test_item71_worktree_remove_submodule_and_nested_submodule_safety() {
+    let tmp = TempDir::new().unwrap();
+    let tmp_canon = tmp.path().canonicalize().unwrap();
+    let fixture_home = tmp_canon.join("fixture-home");
+    std::fs::create_dir_all(&fixture_home).unwrap();
+
+    let inner_upstream = tmp_canon.join("inner-upstream");
+    let outer_upstream = tmp_canon.join("outer-upstream");
+    let root = tmp_canon.join("super-repo");
+
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .env("HOME", &fixture_home)
+            .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+            .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+            .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+            .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} in {} failed:\nstdout={}\nstderr={}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // 1. Build nested inner submodule upstream
+    std::fs::create_dir_all(&inner_upstream).unwrap();
+    run_git(&inner_upstream, &["init", "-b", "main"]);
+    std::fs::write(inner_upstream.join("inner.txt"), "inner-v1\n").unwrap();
+    run_git(&inner_upstream, &["add", "."]);
+    run_git(&inner_upstream, &["commit", "-m", "inner v1"]);
+
+    // 2. Build outer submodule upstream containing nested submodule `inner`
+    std::fs::create_dir_all(&outer_upstream).unwrap();
+    run_git(&outer_upstream, &["init", "-b", "main"]);
+    std::fs::write(outer_upstream.join("outer.txt"), "outer-v1\n").unwrap();
+    run_git(
+        &outer_upstream,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            inner_upstream.to_str().unwrap(),
+            "inner",
+        ],
+    );
+    run_git(&outer_upstream, &["add", "."]);
+    run_git(&outer_upstream, &["commit", "-m", "outer v1 with nested inner"]);
+
+    // 3. Build superproject containing submodule `third_party/outer` (which contains nested `inner`)
+    std::fs::create_dir_all(&root).unwrap();
+    run_git(&root, &["init", "-b", "dev"]);
+    std::fs::write(root.join(".gitignore"), "peerswarm.state/\n").unwrap();
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"[project]
+name = "wt71"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+"#,
+    )
+    .unwrap();
+    run_git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            outer_upstream.to_str().unwrap(),
+            "third_party/outer",
+        ],
+    );
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-m", "super v1"]);
+    run_git(
+        &root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    );
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, false).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+
+    // Helper: create a managed task worktree with initialized submodule + nested submodule
+    let make_wt = |slug: &str| -> PathBuf {
+        let wt = state::create_task_worktree(&ws, &conn, "claude", slug, None, None, None, true)
+            .unwrap();
+        let wt_path = PathBuf::from(&wt.path);
+        run_git(
+            &wt_path,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+            ],
+        );
+        assert!(wt_path.join("third_party/outer/outer.txt").is_file());
+        assert!(wt_path.join("third_party/outer/inner/inner.txt").is_file());
+        wt_path
+    };
+
+    // Guard check: paths outside `peers/<peer>/tasks/<task>` MUST be refused even with `--force`!
+    for forbidden in [
+        root.display().to_string(),
+        ws.peer_main_worktree("agy").display().to_string(),
+        ws.peer_tasks_dir("claude").display().to_string(),
+        tmp_canon.join("outer-upstream").display().to_string(),
+    ] {
+        let err = state::remove_worktree(&ws, &conn, &forbidden, true)
+            .expect_err("must refuse removing path outside managed peers/<peer>/tasks/<task>");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("refusing to remove"),
+            "unexpected forbidden-path error for {forbidden}: {msg}"
+        );
+    }
+
+    let wt_path = make_wt("sub-guard");
+    let outer_dir = wt_path.join("third_party/outer");
+    let inner_dir = outer_dir.join("inner");
+
+    // (a) Modified tracked file inside submodule -> REFUSED, file preserved!
+    std::fs::write(outer_dir.join("outer.txt"), "edited-uncommitted\n").unwrap();
+    let err_a = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(a) modified tracked file inside submodule MUST be refused");
+    let msg_a = format!("{err_a:#}");
+    assert!(
+        msg_a.contains("third_party/outer") && msg_a.contains("modified"),
+        "(a) expected submodule name + modified in error, got: {msg_a}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outer_dir.join("outer.txt")).unwrap(),
+        "edited-uncommitted\n",
+        "(a) modified submodule file must be preserved"
+    );
+
+    // (b) Staged change inside submodule -> REFUSED!
+    run_git(&outer_dir, &["add", "outer.txt"]);
+    let err_b = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(b) staged change inside submodule MUST be refused");
+    let msg_b = format!("{err_b:#}");
+    assert!(
+        msg_b.contains("third_party/outer") && msg_b.contains("staged"),
+        "(b) expected submodule name + staged in error, got: {msg_b}"
+    );
+    run_git(&outer_dir, &["reset", "--hard", "HEAD"]);
+
+    // (c) Untracked file inside submodule -> REFUSED, file preserved!
+    let untracked = outer_dir.join("scratch-notes.txt");
+    std::fs::write(&untracked, "keep-me\n").unwrap();
+    let err_c = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(c) untracked file inside submodule MUST be refused");
+    let msg_c = format!("{err_c:#}");
+    assert!(
+        msg_c.contains("third_party/outer") && msg_c.contains("untracked"),
+        "(c) expected submodule name + untracked in error, got: {msg_c}"
+    );
+    assert!(untracked.is_file(), "(c) untracked file must be preserved");
+    std::fs::remove_file(&untracked).unwrap();
+
+    // (d) Stash inside submodule -> REFUSED, stash preserved!
+    std::fs::write(outer_dir.join("outer.txt"), "stashed-work\n").unwrap();
+    run_git(&outer_dir, &["stash", "push", "-m", "wip-sub-stash"]);
+    let err_d = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(d) stash inside submodule MUST be refused");
+    let msg_d = format!("{err_d:#}");
+    assert!(
+        msg_d.contains("third_party/outer") && msg_d.contains("stash"),
+        "(d) expected submodule name + stash in error, got: {msg_d}"
+    );
+    assert!(
+        !run_git(&outer_dir, &["stash", "list"]).is_empty(),
+        "(d) submodule stash must remain intact"
+    );
+    run_git(&outer_dir, &["stash", "drop"]);
+
+    // (e) Local-only commit inside submodule -> REFUSED (both before AND after superproject commit)!
+    let orig_outer_sha = run_git(&outer_dir, &["rev-parse", "HEAD"]);
+    std::fs::write(outer_dir.join("local_only.txt"), "unpushed-commit\n").unwrap();
+    run_git(&outer_dir, &["add", "local_only.txt"]);
+    run_git(&outer_dir, &["commit", "-m", "local-only submodule commit"]);
+    let err_e1 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(e1) local-only submodule commit MUST be refused");
+    let msg_e1 = format!("{err_e1:#}");
+    assert!(
+        msg_e1.contains("third_party/outer") && msg_e1.contains("commit"),
+        "(e1) expected submodule name + commit in error, got: {msg_e1}"
+    );
+    // Even if committed in the parent worktree (so HEAD == parent gitlink!), the submodule commit
+    // still exists ONLY in this worktree's private gitdir and MUST still be refused!
+    run_git(&wt_path, &["add", "third_party/outer"]);
+    run_git(&wt_path, &["commit", "-m", "record unpushed submodule commit"]);
+    let err_e2 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(e2) unpushed submodule commit even after parent commit MUST be refused");
+    let msg_e2 = format!("{err_e2:#}");
+    assert!(
+        msg_e2.contains("third_party/outer") && msg_e2.contains("local-only commit"),
+        "(e2) expected local-only commit error, got: {msg_e2}"
+    );
+    // Restore superproject + submodule back to clean upstream commit
+    run_git(&wt_path, &["reset", "--hard", "HEAD~1"]);
+    run_git(&outer_dir, &["checkout", "--detach", &orig_outer_sha]);
+
+    // (f) Modified AND untracked file inside NESTED submodule (`third_party/outer/inner`) -> REFUSED!
+    std::fs::write(inner_dir.join("inner.txt"), "nested-dirty\n").unwrap();
+    let err_f1 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(f1) modified file inside nested submodule MUST be refused");
+    let msg_f1 = format!("{err_f1:#}");
+    assert!(
+        msg_f1.contains("third_party/outer/inner") && msg_f1.contains("modified"),
+        "(f1) expected nested submodule path + modified in error, got: {msg_f1}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(inner_dir.join("inner.txt")).unwrap(),
+        "nested-dirty\n"
+    );
+    run_git(&inner_dir, &["checkout", "--", "inner.txt"]);
+
+    let nested_untracked = inner_dir.join("nested-new.txt");
+    std::fs::write(&nested_untracked, "nested-untracked\n").unwrap();
+    let err_f2 = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(f2) untracked file inside nested submodule MUST be refused");
+    let msg_f2 = format!("{err_f2:#}");
+    assert!(
+        msg_f2.contains("third_party/outer/inner") && msg_f2.contains("untracked"),
+        "(f2) expected nested submodule path + untracked in error, got: {msg_f2}"
+    );
+    assert!(nested_untracked.is_file());
+    std::fs::remove_file(&nested_untracked).unwrap();
+
+    // (f3) Stash in the main worktree -> REFUSED!
+    std::fs::write(wt_path.join("main-stash.txt"), "stash-in-main\n").unwrap();
+    run_git(&wt_path, &["add", "main-stash.txt"]);
+    run_git(&wt_path, &["stash", "push", "-m", "main-wt-stash"]);
+    let err_ms = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(f3) stash in main worktree MUST be refused");
+    assert!(
+        format!("{err_ms:#}").contains("stash"),
+        "(f3) expected stash refusal, got: {err_ms:#}"
+    );
+    run_git(&wt_path, &["stash", "drop"]);
+
+    // (f4) Local-only detached HEAD commit in the main worktree -> REFUSED!
+    let prev_branch = run_git(&wt_path, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    run_git(&wt_path, &["checkout", "--detach", "HEAD"]);
+    std::fs::write(wt_path.join("detached.txt"), "orphan-commit\n").unwrap();
+    run_git(&wt_path, &["add", "detached.txt"]);
+    run_git(&wt_path, &["commit", "-m", "detached local-only commit"]);
+    let err_det = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect_err("(f4) detached local-only commit in main worktree MUST be refused");
+    assert!(
+        format!("{err_det:#}").contains("local-only detached commit"),
+        "(f4) expected detached local-only commit refusal, got: {err_det:#}"
+    );
+    run_git(&wt_path, &["checkout", &prev_branch]);
+
+    // (g) Clean worktree with clean initialized submodule + nested submodule -> SUCCEEDS cleanly!
+    let removed_clean = state::remove_worktree(&ws, &conn, "sub-guard", false)
+        .expect("(g) clean worktree with clean initialized submodule + nested submodule must succeed");
+    assert!(!Path::new(&removed_clean).exists());
+    assert!(!wt_path.exists());
+
+    // (h) `--force` removes dirty submodule + nested-submodule worktree cleanly as documented!
+    let wt_force = make_wt("sub-force");
+    std::fs::write(wt_force.join("third_party/outer/outer.txt"), "force-discard\n").unwrap();
+    std::fs::write(wt_force.join("third_party/outer/inner/untracked.txt"), "force-discard\n").unwrap();
+    let removed_force = state::remove_worktree(&ws, &conn, "sub-force", true)
+        .expect("(h) `--force` must remove dirty nested-submodule worktree");
+    assert!(!Path::new(&removed_force).exists());
+    assert!(!wt_force.exists());
+}

@@ -374,35 +374,37 @@ pub fn remove_worktree(
     target: &str,
     force: bool,
 ) -> Result<String> {
-    let resolved = resolve_worktree_target(ws, conn, target)?;
-    if resolved == ws.repo_root {
-        bail!("refusing to remove main repository root {}", resolved.display());
-    }
-    let active = pids_using_path(&resolved);
-    if !active.is_empty() && !force {
-        bail!(
-            "worktree {} has active processes: {:?} (pass --force to override)",
-            resolved.display(),
-            active
-        );
-    }
-    if is_worktree_dirty(&resolved) && !force {
-        bail!(
-            "worktree {} has uncommitted changes (commit/stash or pass --force)",
-            resolved.display()
-        );
-    }
+    let raw_resolved = resolve_worktree_target(ws, conn, target)?;
+    let resolved = ensure_managed_task_worktree_path(ws, &raw_resolved)?;
+
     // Detect owning git repo (supports external fork worktrees created with `--repo`)
-    let owner_repo = owning_repo_for_worktree(&resolved).unwrap_or_else(|| ws.repo_root.clone());
+    let owner_repo = owning_repo_for_worktree(&resolved).ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot determine owning git repository for worktree {} (refusing removal)",
+            resolved.display()
+        )
+    })?;
+
+    let mut has_submodules = false;
+    if !force {
+        has_submodules = verify_worktree_safe_to_remove(&resolved, &owner_repo)?;
+        // Re-check immediately before invoking `git worktree remove` to narrow any race window
+        // and ensure every submodule/nested-submodule check still passes right before deletion.
+        has_submodules |= verify_worktree_safe_to_remove(&resolved, &owner_repo)?;
+    }
+
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(&owner_repo).args(["worktree", "remove"]);
     if force {
+        // Explicit user `--force`: pass `-f -f` so git also removes dirty/locked worktrees
+        // with initialized submodules/nested submodules as documented in `--help`.
+        cmd.args(["--force", "--force"]);
+    } else if has_submodules || resolved.join(".gitmodules").is_file() {
+        // Git itself refuses `git worktree remove` on ANY worktree containing initialized
+        // submodules without `--force`, even when 100% clean. We pass `--force` ONLY after
+        // our recursive fail-closed checks (status, untracked, stashes, local commits, PIDs)
+        // have passed across the worktree and every submodule/nested submodule.
         cmd.arg("--force");
-    } else {
-        // Git worktrees with submodules require --force even when clean
-        if resolved.join(".gitmodules").is_file() {
-            cmd.arg("--force");
-        }
     }
     cmd.arg(&resolved);
     let out = cmd.output().context("failed running git worktree remove")?;
@@ -413,7 +415,11 @@ pub fn remove_worktree(
         );
     }
     let path_str = resolved.display().to_string();
-    conn.execute("DELETE FROM worktrees WHERE path = ?1", params![path_str])?;
+    let raw_str = raw_resolved.display().to_string();
+    conn.execute(
+        "DELETE FROM worktrees WHERE path = ?1 OR path = ?2",
+        params![path_str, raw_str],
+    )?;
     log_event(
         conn,
         "worktree.remove",
@@ -424,8 +430,410 @@ pub fn remove_worktree(
     Ok(path_str)
 }
 
+/// Guard against removing arbitrary directories, `repo_root`, or `peers/<peer>/main`.
+/// Only managed task worktrees directly under `peers/<peer>/tasks/<task_slug>` may be removed.
+fn ensure_managed_task_worktree_path(ws: &Workspace, target: &Path) -> Result<PathBuf> {
+    let meta = std::fs::symlink_metadata(target).with_context(|| {
+        format!(
+            "worktree path {} does not exist or cannot be inspected",
+            target.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!(
+            "refusing to remove non-directory or symlinked path {}",
+            target.display()
+        );
+    }
+    let canon_target = target.canonicalize().with_context(|| {
+        format!(
+            "failed canonicalizing worktree path {}",
+            target.display()
+        )
+    })?;
+    if let Ok(canon_root) = ws.repo_root.canonicalize() {
+        if canon_target == canon_root {
+            bail!(
+                "refusing to remove main repository root {}",
+                canon_target.display()
+            );
+        }
+    }
+    let canon_peers = ws.peers_dir.canonicalize().with_context(|| {
+        format!(
+            "failed canonicalizing managed peers directory {}",
+            ws.peers_dir.display()
+        )
+    })?;
+    let Ok(rel) = canon_target.strip_prefix(&canon_peers) else {
+        bail!(
+            "refusing to remove path {} outside managed worktrees directory {}/<peer>/tasks/",
+            canon_target.display(),
+            canon_peers.display()
+        );
+    };
+    let comps: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    if comps.len() != 3 || comps[1] != "tasks" || comps[0].is_empty() || comps[2].is_empty() {
+        bail!(
+            "refusing to remove path {} (must be a managed task worktree directly under {}/<peer>/tasks/<task>)",
+            canon_target.display(),
+            canon_peers.display()
+        );
+    }
+    Ok(canon_target)
+}
+
+fn run_git_readonly(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed running git {:?} in {}", args, dir.display()))?;
+    if !out.status.success() {
+        bail!(
+            "git {:?} failed in {} (exit={:?}): {}",
+            args,
+            dir.display(),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out)
+}
+
+/// Recursively discover declared/tracked submodule relative paths inside `dir` (fail-closed).
+fn discover_direct_submodules(dir: &Path) -> Result<Vec<(String, Option<String>)>> {
+    let mut subs: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
+
+    // 1. Tracked gitlinks in the index (`160000 <sha> <stage>\t<path>\0`)
+    let stage_out = run_git_readonly(dir, &["ls-files", "--stage", "-z"])?;
+    for entry in stage_out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta_str = std::str::from_utf8(&entry[..tab_pos]).unwrap_or("");
+        let mut parts = meta_str.split_whitespace();
+        let mode = parts.next().unwrap_or("");
+        let sha = parts.next().unwrap_or("");
+        if mode == "160000" {
+            let rel = std::str::from_utf8(&entry[tab_pos + 1..])
+                .with_context(|| format!("non-UTF8 submodule path in {}", dir.display()))?
+                .trim_end_matches('/')
+                .to_string();
+            if !rel.is_empty() {
+                subs.insert(rel, Some(sha.to_string()));
+            }
+        }
+    }
+
+    // 2. Also parse `.gitmodules` if present so any declared submodule path is never missed
+    let gm_path = dir.join(".gitmodules");
+    if gm_path.exists() {
+        let out = Command::new("git")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "config",
+                "--file",
+                ".gitmodules",
+                "--null",
+                "--get-regexp",
+                r"^submodule\..*\.path$",
+            ])
+            .output()
+            .with_context(|| format!("failed reading .gitmodules in {}", dir.display()))?;
+        // Exit code 1 with empty stderr simply means `.gitmodules` has no matching path entries.
+        if !out.status.success() && out.status.code() != Some(1) {
+            bail!(
+                "failed parsing .gitmodules in {}: {}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        for rec in out.stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            if let Some(nl) = rec.iter().position(|&b| b == b'\n') {
+                let rel = std::str::from_utf8(&rec[nl + 1..])
+                    .with_context(|| format!("non-UTF8 .gitmodules path in {}", dir.display()))?
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_string();
+                if !rel.is_empty() {
+                    subs.entry(rel).or_insert(None);
+                }
+            }
+        }
+    }
+
+    Ok(subs.into_iter().collect())
+}
+
+fn summarize_porcelain_changes(stdout: &[u8]) -> String {
+    let mut staged = 0usize;
+    let mut modified = 0usize;
+    let mut untracked = 0usize;
+    let mut sample: Vec<String> = Vec::new();
+    for entry in stdout.split(|&b| b == 0) {
+        if entry.len() < 3 {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        let path_part = String::from_utf8_lossy(&entry[3..]).to_string();
+        if x == '?' && y == '?' {
+            untracked += 1;
+        } else {
+            if x != ' ' && x != '?' {
+                staged += 1;
+            }
+            if y != ' ' && y != '?' {
+                modified += 1;
+            }
+        }
+        if sample.len() < 4 {
+            sample.push(format!("{x}{y} {path_part}"));
+        }
+    }
+    let mut kinds = Vec::new();
+    if staged > 0 {
+        kinds.push(format!("{staged} staged"));
+    }
+    if modified > 0 {
+        kinds.push(format!("{modified} modified"));
+    }
+    if untracked > 0 {
+        kinds.push(format!("{untracked} untracked"));
+    }
+    if kinds.is_empty() {
+        kinds.push("uncommitted changes".to_string());
+    }
+    if sample.is_empty() {
+        kinds.join(", ")
+    } else {
+        format!("{} ({})", kinds.join(", "), sample.join("; "))
+    }
+}
+
+fn verify_checkout_tree_recursive(
+    dir: &Path,
+    owner_repo: &Path,
+    rel_prefix: Option<&str>,
+    parent_recorded_sha: Option<&str>,
+    found_submodules: &mut bool,
+) -> Result<()> {
+    let label = match rel_prefix {
+        None => format!("worktree {}", dir.display()),
+        Some(rel) => format!("submodule '{rel}'"),
+    };
+
+    // 1. Recurse into all direct submodules FIRST so any dirty/stash/local-commit inside a
+    //    nested submodule reports the exact deepest submodule path!
+    let direct_subs = discover_direct_submodules(dir)?;
+    if !direct_subs.is_empty() {
+        *found_submodules = true;
+    }
+    for (sub_rel, _index_sha) in direct_subs {
+        let full_rel = match rel_prefix {
+            None => sub_rel.clone(),
+            Some(p) => format!("{p}/{sub_rel}"),
+        };
+        let sub_dir = dir.join(&sub_rel);
+        let sub_git = sub_dir.join(".git");
+        if sub_git.exists() {
+            // Query exact commit recorded in parent HEAD for this submodule (if present in HEAD)
+            let head_spec = format!("HEAD:{sub_rel}");
+            let head_out = Command::new("git")
+                .env("GIT_OPTIONAL_LOCKS", "0")
+                .arg("-C")
+                .arg(dir)
+                .args(["rev-parse", "--verify", "--quiet", &head_spec])
+                .output()
+                .with_context(|| {
+                    format!(
+                        "failed checking parent recorded SHA for submodule '{full_rel}'"
+                    )
+                })?;
+            let recorded_sha = if head_out.status.success() {
+                let s = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            };
+            verify_checkout_tree_recursive(
+                &sub_dir,
+                owner_repo,
+                Some(&full_rel),
+                recorded_sha.as_deref(),
+                found_submodules,
+            )?;
+        } else if sub_dir.is_dir() {
+            // Uninitialized submodule dir must be empty; refuse if files exist inside it!
+            let mut entries = std::fs::read_dir(&sub_dir).with_context(|| {
+                format!(
+                    "failed inspecting uninitialized submodule directory '{}'",
+                    sub_dir.display()
+                )
+            })?;
+            if entries.next().transpose()?.is_some() {
+                bail!(
+                    "refusing removal: uninitialized submodule '{full_rel}' contains files in {} (pass --force to discard)",
+                    sub_dir.display()
+                );
+            }
+        }
+    }
+
+    // 2. Check modified, staged, and untracked files (fail-closed; NEVER ignores submodules!)
+    let status_out = run_git_readonly(
+        dir,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if !status_out.stdout.is_empty() {
+        let summary = summarize_porcelain_changes(&status_out.stdout);
+        bail!(
+            "refusing removal: {label} has uncommitted edits: {summary} (commit/clean or pass --force)"
+        );
+    }
+
+    // 3. Check stashes (`git stash list` non-empty)
+    let stash_out = run_git_readonly(dir, &["stash", "list"])?;
+    let stash_count = String::from_utf8_lossy(&stash_out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    if stash_count > 0 {
+        bail!(
+            "refusing removal: {label} has {stash_count} stash entry(ies) that would be lost (drop/apply stashes or pass --force)"
+        );
+    }
+
+    // 4. Check local-only / unreferenced commits
+    let head_sha = String::from_utf8_lossy(&run_git_readonly(dir, &["rev-parse", "HEAD"])?.stdout)
+        .trim()
+        .to_string();
+    if head_sha.is_empty() {
+        bail!("refusing removal: {label} has empty HEAD");
+    }
+
+    if let Some(sub_rel) = rel_prefix {
+        // Submodule gitdir lives privately inside this worktree and is deleted on removal!
+        if let Some(expected_sha) = parent_recorded_sha {
+            if head_sha != expected_sha {
+                bail!(
+                    "refusing removal: {label} HEAD ({head_sha}) differs from parent recorded commit ({expected_sha}); local-only submodule commit would be lost (push/commit or pass --force)"
+                );
+            }
+        }
+
+        // Check whether HEAD or ANY local branch in this submodule has commits not reachable from
+        // any remote-tracking ref or tag!
+        let remotes_out = run_git_readonly(dir, &["for-each-ref", "refs/remotes", "refs/tags"])?;
+        let has_remote_or_tag_refs = !String::from_utf8_lossy(&remotes_out.stdout).trim().is_empty();
+        if has_remote_or_tag_refs {
+            let unpushed_out = run_git_readonly(
+                dir,
+                &["rev-list", "--branches", "HEAD", "--not", "--remotes", "--tags"],
+            )?;
+            let unpushed: Vec<String> = String::from_utf8_lossy(&unpushed_out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !unpushed.is_empty() {
+                bail!(
+                    "refusing removal: {label} has {} local-only commit(s) not reachable from any remote/tag (e.g. {}) (push or pass --force)",
+                    unpushed.len(),
+                    unpushed[0]
+                );
+            }
+        } else {
+            // No remote-tracking refs or tags in submodule: verify HEAD exists in owner_repo's
+            // main submodule store (`<owner_repo>/.git/modules/<sub_rel>`), otherwise fail closed!
+            let owner_mod = owner_repo.join(".git/modules").join(sub_rel);
+            let exists_in_owner = owner_mod.exists()
+                && Command::new("git")
+                    .env("GIT_OPTIONAL_LOCKS", "0")
+                    .arg("--git-dir")
+                    .arg(&owner_mod)
+                    .args(["cat-file", "-e", &format!("{head_sha}^{{commit}}")])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+            if !exists_in_owner {
+                bail!(
+                    "refusing removal: {label} has no remote-tracking refs and HEAD ({head_sha}) is not backed by {} (pass --force to discard)",
+                    owner_mod.display()
+                );
+            }
+        }
+    } else {
+        // Main worktree: refuse detached HEAD commit unreachable from any branch, remote, or tag
+        // (such a commit exists ONLY in this checkout and becomes unreachable on removal).
+        let dangling_out = run_git_readonly(
+            dir,
+            &["rev-list", "HEAD", "--not", "--branches", "--remotes", "--tags"],
+        )?;
+        let dangling: Vec<String> = String::from_utf8_lossy(&dangling_out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !dangling.is_empty() {
+            bail!(
+                "refusing removal: {label} has {} local-only detached commit(s) not reachable from any branch, remote, or tag (e.g. {}) (create a branch or pass --force)",
+                dangling.len(),
+                dangling[0]
+            );
+        }
+    }
+
+    Ok(())
+}
+
+/// Fail-closed recursive pre-removal safety check for `remove_worktree` (without `--force`).
+/// Returns `Ok(has_submodules)` only when the worktree and every initialized submodule/nested
+/// submodule have no active PIDs, no modified/staged/untracked files, no stashes, and no
+/// local-only commits.
+fn verify_worktree_safe_to_remove(resolved: &Path, owner_repo: &Path) -> Result<bool> {
+    let active = pids_using_path(resolved);
+    if !active.is_empty() {
+        bail!(
+            "refusing removal: worktree {} has active processes: {:?} (pass --force to override)",
+            resolved.display(),
+            active
+        );
+    }
+    let mut found_submodules = false;
+    verify_checkout_tree_recursive(resolved, owner_repo, None, None, &mut found_submodules)?;
+    Ok(found_submodules)
+}
+
 fn owning_repo_for_worktree(wt: &Path) -> Option<PathBuf> {
     let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(wt)
         .args(["rev-parse", "--git-common-dir"])
@@ -538,10 +946,10 @@ pub fn is_worktree_dirty(dir: &Path) -> bool {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(dir)
-        .args(["status", "--porcelain", "--ignore-submodules=dirty"])
+        .args(["status", "--porcelain", "--ignore-submodules=none"])
         .output()
-        .map(|o| o.status.success() && !o.stdout.is_empty())
-        .unwrap_or(false)
+        .map(|o| !o.status.success() || !o.stdout.is_empty())
+        .unwrap_or(true)
 }
 
 pub fn is_ancestor(repo_root: &Path, commit: &str, target: &str) -> bool {
