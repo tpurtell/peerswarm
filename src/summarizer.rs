@@ -457,10 +457,16 @@ pub fn last_failed_attempt_at(conn: &Connection, entity_type: &str, entity_id: &
     Ok(attempt.and_then(|(ok, at)| (!ok).then_some(at)))
 }
 
+const SUMMARY_FAILURE_MIN_BACKOFF_SECS: i64 = 60;
 const SUMMARY_FAILURE_MAX_BACKOFF_SECS: i64 = 3600;
 
+fn summary_failure_cutoff() -> String {
+    (Utc::now() - ChronoDuration::seconds(SUMMARY_FAILURE_MIN_BACKOFF_SECS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
 fn retry_delay_secs(failures: u32) -> i64 {
-    (60i64 << failures.saturating_sub(1).min(6)).min(SUMMARY_FAILURE_MAX_BACKOFF_SECS)
+    (SUMMARY_FAILURE_MIN_BACKOFF_SECS << failures.saturating_sub(1).min(6)).min(SUMMARY_FAILURE_MAX_BACKOFF_SECS)
 }
 
 /// A retry is one logical summary attempt, regardless of how many configured
@@ -498,8 +504,14 @@ fn record_summary_failure(conn: &Connection, job: &PendingSummaryJob, now: DateT
 }
 
 fn summary_failure_in_backoff(conn: &Connection, job: &PendingSummaryJob) -> Result<bool> {
-    // A changed document/hash gets a fresh attempt, even if its old version
-    // is backing off. UTC timestamps are persisted over service restarts.
+    // Reset the exponential delay for new content, but retain the per-entity
+    // minimum after a failed provider attempt (e.g. rapidly changing terminal text).
+    if last_failed_attempt_at(conn, &job.entity_type, &job.entity_id)?
+        .is_some_and(|at| at > summary_failure_cutoff())
+    {
+        return Ok(true);
+    }
+    // UTC timestamps are persisted over service restarts.
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM summarizer_retries WHERE entity_type=?1
          AND entity_id=?2 AND source_hash=?3 AND retry_at>?4)",
@@ -1522,10 +1534,13 @@ pub fn collect_all_pending_jobs(
              LEFT JOIN summarizer_retries f ON f.entity_type=r.entity_type AND f.entity_id=r.entity_id
                  AND f.source_hash=r.source_hash
              WHERE r.entity_type='artifact'
-             ORDER BY COALESCE(f.retry_at>?1,0), r.priority, r.requested_at LIMIT 20",
+             ORDER BY (COALESCE(f.retry_at>?1,0) OR COALESCE(
+                 (SELECT NOT c.ok AND c.created_at>?2 FROM summarizer_calls c
+                  WHERE c.entity_type=r.entity_type AND c.entity_id=r.entity_id
+                  ORDER BY c.id DESC LIMIT 1),0)), r.priority, r.requested_at LIMIT 20",
         )?;
         let reqs: Vec<(String, Option<String>)> = stmt
-            .query_map([now_iso()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([now_iso(), summary_failure_cutoff()], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (eid, requested_hash) in reqs {
             // A request may be superseded by a GET for changed content while
@@ -2454,7 +2469,7 @@ fn run_summarizer_pass_with(
             record_summarizer_call(conn, &job.entity_type, &job.entity_id, result.is_ok())?;
             match result {
                 Ok(parsed) => {
-                    upsert_summary_full_v2(
+                    let persisted = upsert_summary_full_v2(
                         conn,
                         &job.entity_type,
                         &job.entity_id,
@@ -2468,9 +2483,17 @@ fn run_summarizer_pass_with(
                         Some(&job.source_label),
                         false,
                         route.model,
-                    )?;
-                    saved += 1;
-                    completed = true;
+                    );
+                    if persisted.is_ok() {
+                        saved += 1;
+                        completed = true;
+                    } else {
+                        // A successful provider call can still fail to persist.
+                        // Do not spend another route call or block unrelated jobs.
+                        append_swarm_log(ws, "WARN", "summarizer",
+                            &format!("Could not save LLM summary for {}:{} (model={})",
+                                job.entity_type, job.entity_id, route.model));
+                    }
                     break;
                 }
                 Err(err) => {
@@ -2823,6 +2846,7 @@ mod tests {
             panic!("recently failed entity was retried")
         }).unwrap(), 0);
         conn.execute("UPDATE summarizer_retries SET retry_at='2000-01-01T00:00:00Z'", []).unwrap();
+        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z'", []).unwrap();
         let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
             attempted.push(model.to_string());
             Err(RetryableLlmError("temporary failure".into()).into())
@@ -2835,6 +2859,7 @@ mod tests {
         }
         attempted.clear();
         conn.execute("UPDATE summarizer_retries SET retry_at='2000-01-01T00:00:00Z'", []).unwrap();
+        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z'", []).unwrap();
         let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
             attempted.push(model.to_string());
             mock_summary()
@@ -2911,6 +2936,58 @@ mod tests {
             [a], |r| r.get::<_, i64>(0)).unwrap(), 1);
         assert_eq!(conn.query_row("SELECT COUNT(*) FROM summarizer_retries WHERE entity_id=?1",
             [a], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn changing_content_does_not_bypass_entity_minimum_backoff() {
+        let (_tmp, ws, conn) = fallback_test_workspace(true, 20);
+        let path = "data/changing.md";
+        let file = ws.data_dir.join("changing.md");
+        std::fs::write(&file, "Initial content").unwrap();
+        lookup_or_request_summary(&ws, &conn, "artifact", path).unwrap();
+        let saved = run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, _| {
+            bail!("fixture permanent rejection")
+        }).unwrap();
+        assert_eq!(saved, 0);
+        for version in 1..=10 {
+            std::fs::write(&file, format!("Changed content {version}")).unwrap();
+            lookup_or_request_summary(&ws, &conn, "artifact", path).unwrap();
+            assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, _| {
+                panic!("changing content bypassed minimum delay")
+            }).unwrap(), 0);
+        }
+        assert_eq!(calls_in_last_secs(&conn, 60), 1);
+        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z'", []).unwrap();
+        assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, user| {
+            assert!(user.contains("Changed content 10"));
+            mock_summary()
+        }).unwrap(), 1);
+        assert!(get_summary(&conn, "artifact", path).unwrap().is_some());
+    }
+
+    #[test]
+    fn failed_save_does_not_block_another_artifact() {
+        let (_tmp, mut ws, conn) = fallback_test_workspace(true, 20);
+        ws.config.summarizer.batch_per_tick = 2;
+        for (path, content) in [("first.md", "First fixture"), ("second.md", "Second fixture")] {
+            std::fs::write(ws.data_dir.join(path), content).unwrap();
+            lookup_or_request_summary(&ws, &conn, "artifact", &format!("data/{path}")).unwrap();
+        }
+        conn.execute("UPDATE summary_requests SET requested_at='2000-01-01T00:00:00Z' WHERE entity_id='data/first.md'", []).unwrap();
+        conn.execute_batch("CREATE TRIGGER fail_first_summary BEFORE INSERT ON llm_summaries
+            WHEN NEW.entity_type='artifact' AND NEW.entity_id='data/first.md'
+            BEGIN SELECT RAISE(ABORT,'fixture rejected save'); END;").unwrap();
+        let mut calls = 0;
+        assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, _| {
+            calls += 1;
+            mock_summary()
+        }).unwrap(), 1);
+        assert_eq!(calls, 2);
+        assert!(get_summary(&conn, "artifact", "data/first.md").unwrap().is_none());
+        assert!(get_summary(&conn, "artifact", "data/second.md").unwrap().is_some());
+        assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, _| {
+            panic!("failed save retried without backoff")
+        }).unwrap(), 0);
     }
 
     #[test]
