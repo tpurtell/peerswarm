@@ -36,6 +36,15 @@ Rows read summary first. Reviews, mail, jobs, items and artifacts show a one-lin
   <img src="docs/screenshots/phone-chat.png" width="19%" alt="Messages: a question from the operator and the coordinator's reply">
   <img src="docs/screenshots/phone-settings.png" width="19%" alt="Settings: operator access, passkeys and the devices that are signed in">
 </p>
+
+Every board item has its own page: its status, what it waits on and blocks, its reviews, merges, jobs and artifacts, and a Discussion that gathers its comments and the chat messages about it. "Chat about this" on an item, job, review, merge or artifact opens Messages with that thing attached as a chip, so the coordinator knows what the question is about. GitHub Inbound lists the issues, pull requests and comments that arrive on the watched repositories, each marked as the owner's or a contributor's. It is read-only: nothing is written to GitHub, and the one action sends an owner comment to the master as a proposal for the operator to decide on.
+
+<p align="center">
+  <img src="docs/screenshots/phone-item.png" width="19%" alt="Item page: the item's artifacts and its Discussion, with a Chat about this button">
+  <img src="docs/screenshots/phone-chat-context.png" width="19%" alt="Messages: a draft with an item chip and a review chip attached above the message box">
+  <img src="docs/screenshots/phone-github.png" width="19%" alt="GitHub Inbound: cached pull requests from the watched repositories, each tagged with who wrote it">
+  <img src="docs/screenshots/phone-github-entry.png" width="19%" alt="GitHub Inbound entry: an owner comment shown as outside text, with Mark as read and Propose applying to swarm">
+</p>
 <p align="center">
   <img src="docs/screenshots/desktop-now.png" width="98%" alt="Desktop Now view with side rail and Needs-you column">
 </p>
