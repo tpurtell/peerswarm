@@ -3608,9 +3608,17 @@ function ghPaintList() { if (docLive(DOC) && DOC.gh === 'list') { Object.assign(
 // only if no request has been started since. A filter change or a reopen therefore replaces whatever was in flight,
 // and "Show more" does nothing while any load is running.
 let GH_GEN = 0;
+// What is known about one entry (unread, revision, proposal, can_propose) comes from list loads, detail loads and the
+// two actions, and their answers can arrive out of order. Every read takes a number when it is sent; an action takes
+// one when it succeeds, because a read sent before that may predate it. An entry's state is written only by something
+// numbered at least as high as what wrote it last. So a late detail answer cannot undo a newer row, and a list answer
+// that was in flight during an action keeps the action's result for that row.
+let GH_CLOCK = 0;
+const GH_KNOWN = new Map();    // entry id -> { at, state }
+function ghState(e, proposal, can) { return { unread: !!e.unread, revision: e.revision, proposal: proposal || null, can_propose: can === true }; }
 async function ghLoad(more) {
   if (more && (GH.loading || !GH.more)) return;
-  const gen = ++GH_GEN, role = GH.role, unread = GH.unread, offset = more ? GH.entries.length : 0;
+  const gen = ++GH_GEN, at = ++GH_CLOCK, role = GH.role, unread = GH.unread, offset = more ? GH.entries.length : 0;
   GH.loading = true; GH.error = '';
   if (!more) { GH.entries = []; GH.more = false; }
   ghPaintList();                                          // the emptied list and "Loading…" show at once
@@ -3624,16 +3632,22 @@ async function ghLoad(more) {
   if (gen !== GH_GEN) return;                             // a newer request owns the list now
   if (d) {
     const seen = new Set(GH.entries.map(e => e.id));
-    GH.entries = GH.entries.concat((d.entries || []).filter(e => !seen.has(e.id)));
+    const rows = (d.entries || []).filter(e => !seen.has(e.id));
+    rows.forEach(e => { const k = GH_KNOWN.get(e.id); if (k && k.at > at) Object.assign(e, k.state); else GH_KNOWN.set(e.id, { at, state: ghState(e, e.proposal, e.can_propose) }); });
+    GH.entries = GH.entries.concat(rows);
     GH.counts = d.counts || null; GH.polls = d.polls || []; GH.more = !!d.more;
   } else GH.error = err;
   GH.loading = false;
   ghPaintList();
 }
 function openGhInbound() { openDoc(ghListDoc()); history.replaceState(history.state, '', '#github'); ghLoad(false); }
-function ghReconcile(d) { // what an entry's detail or an action established also holds for its row in the list
-  const le = d && d.entry ? GH.entries.find(e => e.id === d.entry.id) : null;
-  if (le) Object.assign(le, { unread: !!d.entry.unread, revision: d.entry.revision, proposal: d.proposal || null, can_propose: d.can_propose === true });
+function ghReconcile(d, at) { // what an entry's detail or an action established also holds for its row in the list, unless something newer wrote it
+  const id = d && d.entry ? d.entry.id : null; if (id == null) return false;
+  const k = GH_KNOWN.get(id); if (k && k.at > at) return false;
+  const state = ghState(d.entry, d.proposal, d.can_propose);
+  GH_KNOWN.set(id, { at, state });
+  const le = GH.entries.find(e => e.id === id); if (le) Object.assign(le, state);
+  return true;
 }
 function ghEntryDoc(d, note) { // d: { entry, proposal, can_propose }
   const e = d.entry || {}, u = ghUrl(e), unv = ghUnverified(e, d.can_propose), owner = e.author_role === 'owner' && !unv, canPropose = d.can_propose === true && !d.proposal && !d.ineligible;
@@ -3658,13 +3672,13 @@ function openGhEntry(id, note) {
 // Load an entry into one sheet. The answer is used only if that sheet is still on screen and no later load was started
 // for it. keep: on a failure leave what the sheet shows.
 async function ghEntryLoad(doc, id, note, keep) {
-  const gen = doc.ghGen = (doc.ghGen || 0) + 1, cur = () => docLive(doc) && doc.ghGen === gen;
+  const gen = doc.ghGen = (doc.ghGen || 0) + 1, at = ++GH_CLOCK, cur = () => docLive(doc) && doc.ghGen === gen;
   const fail = (msg) => { if (cur() && !keep) { Object.assign(doc, { loading: false, ghData: null, html: `<div class="empty">${esc(msg)}</div><button class="btn sm" data-act="gh-open">Back to the list</button>` }); renderDoc(true); } return null; };
   try {
     const r = await api('/api/github-intake/entry?id=' + encodeURIComponent(id));
     if (!r.ok) return fail(r.status === 404 ? 'This entry is no longer in the cache.' : r.status === 401 ? 'This device is locked. Unlock to read this.' : 'This entry could not be loaded (HTTP ' + r.status + ').');
     const d = await r.json();
-    ghReconcile(d);
+    if (!ghReconcile(d, at)) return cur() && doc.loading ? ghEntryLoad(doc, id, note, keep) : null;   // something newer is known about this entry: ask again only if the sheet has nothing to show
     if (!cur()) return null;
     Object.assign(doc, ghEntryDoc(d, note), { loading: false }); renderDoc(!keep);
     return d;
@@ -3682,20 +3696,21 @@ async function ghAct(kind, id) { // "read" or "propose": both name the revision 
     if (kind === 'read') { d.entry.unread = false; toast('Marked as read.'); }
     else { d.proposal = { id: res.proposal_id, status: res.pending ? 'queued' : (res.status || 'requested') };
       toast(res.pending ? 'Saved. It will reach the master shortly. Nothing has been applied.' : 'Proposal requested. Nothing has been applied.', { ms: 6000 }); }
-    ghReconcile(d);
+    ghReconcile(d, ++GH_CLOCK);
   } catch (e) {
     if (e.status === 409) {
       toast('That entry changed on GitHub since you opened it. Nothing was recorded.', { error: true, ms: 6000 });
-      if (here()) ghEntryLoad(doc, eid, 'This changed on GitHub since you opened it. This is the current version; nothing was recorded. Read it, then try again.', true);
+      // The buttons stay disabled until the current version is on screen, so the stale one cannot be acted on again.
+      if (here()) await ghEntryLoad(doc, eid, 'This changed on GitHub since you opened it. This is the current version; nothing was recorded. Read it, then try again.', true);
     } else if (e.status === 403 && kind === 'propose' && !e.code) {
       // The server's refusal of this proposal (a 403 that is about access carries a code and is handled below). It no
       // longer counts the comment as the owner's: forget that it was offered, here and in the list, and read the entry again.
       d.can_propose = false; d.ineligible = 'The server refused: it does not count this as an owner comment now, so it cannot be proposed.';
-      ghReconcile(d);
-      if (here()) ghEntryLoad(doc, eid, d.ineligible, true);
+      ghReconcile(d, ++GH_CLOCK);
+      if (here()) await ghEntryLoad(doc, eid, d.ineligible, true);
       else toast('The proposal was refused: the server does not count that as an owner comment now.', { error: true, ms: 6000 });
     } else if (e.status === 404) {
-      GH.entries = GH.entries.filter(x => x.id !== eid);
+      GH.entries = GH.entries.filter(x => x.id !== eid); GH_KNOWN.delete(eid);
       toast('That entry is no longer in the cache.', { error: true });
       if (here()) openGhInbound();
     } else if (e.message === 'missing token') openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
