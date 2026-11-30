@@ -58,6 +58,13 @@ struct TokenBucket {
     subagent_tokens: i64,
 }
 
+#[derive(Debug, Serialize)]
+struct GpuSeriesBucket {
+    #[serde(flatten)]
+    sample: GpuSnapshotRecord,
+    util_peak_pct: f64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct MilestoneWithCounts {
     #[serde(flatten)]
@@ -2397,7 +2404,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         Vec::new()
     };
     let gpu_series = if include_series {
-        load_gpu_series(&conn, 120)?
+        load_gpu_series(&conn, Utc::now())?
     } else {
         Vec::new()
     };
@@ -3725,13 +3732,24 @@ fn load_token_series(conn: &Connection, hours: i64) -> Result<Vec<TokenBucket>> 
     Ok(out)
 }
 
-fn load_gpu_series(conn: &Connection, limit: i64) -> Result<Vec<GpuSnapshotRecord>> {
+/// The chart reports four hours of observed per-device minute averages and peaks. The
+/// live GPU cards still use the latest individual samples, not these buckets.
+fn load_gpu_series(conn: &Connection, now: DateTime<Utc>) -> Result<Vec<GpuSeriesBucket>> {
+    let cutoff = (now - ChronoDuration::hours(4)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let until = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut stmt = conn.prepare(
-        "SELECT id, host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at
-         FROM gpu_snapshots ORDER BY id DESC LIMIT ?1",
+        "WITH samples AS (
+           SELECT *, strftime('%Y-%m-%dT%H:%M:00Z', created_at) AS minute
+           FROM gpu_snapshots WHERE created_at >= ?1 AND created_at <= ?2
+         )
+         SELECT MAX(id), host, gpu_index, MAX(name), AVG(util_pct),
+                CAST(ROUND(AVG(mem_used_mb)) AS INTEGER), MAX(mem_total_mb),
+                AVG(temp_c), AVG(power_w), MAX(minute, ?1), MAX(util_pct)
+         FROM samples WHERE minute IS NOT NULL
+         GROUP BY host, gpu_index, minute ORDER BY minute, host, gpu_index",
     )?;
-    let rows = stmt.query_map(params![limit], |r| {
-        Ok(GpuSnapshotRecord {
+    let rows = stmt.query_map(params![cutoff, until], |r| {
+        Ok(GpuSeriesBucket { sample: GpuSnapshotRecord {
             id: r.get(0)?,
             host: r.get(1)?,
             gpu_index: r.get(2)?,
@@ -3742,13 +3760,12 @@ fn load_gpu_series(conn: &Connection, limit: i64) -> Result<Vec<GpuSnapshotRecor
             temp_c: r.get(7)?,
             power_w: r.get(8)?,
             created_at: r.get(9)?,
-        })
+        }, util_peak_pct: r.get(10)? })
     })?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);
     }
-    out.reverse();
     Ok(out)
 }
 
@@ -4384,6 +4401,45 @@ fn hostname_string() -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn gpu_series_covers_four_hours_per_device_without_filling_gaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open_db(&tmp.path().join("gpu-series.db")).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-30T12:00:30Z").unwrap().with_timezone(&Utc);
+        let add = |host: &str, gpu: i64, age_secs: i64, util: f64| {
+            let at = (now - ChronoDuration::seconds(age_secs)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            conn.execute("INSERT INTO gpu_snapshots(host,gpu_index,name,util_pct,mem_used_mb,mem_total_mb,temp_c,power_w,created_at)
+                VALUES(?1,?2,'fixture',?3,100,1000,50,75,?4)", params![host,gpu,util,at]).unwrap();
+        };
+        // Cutoff minute is partial; outside-window and future samples are excluded.
+        add("raptor", 0, 14401, 99.0);
+        add("raptor", 0, 14400, 20.0);
+        add("raptor", 0, 14385, 80.0);
+        add("spark", 0, 14390, 90.0);
+        add("raptor", 0, -1, 99.0);
+        for minute in 0..=239 {
+            add("raptor", 0, minute * 60, 50.0);
+            if minute != 100 { add("spark", 0, minute * 60, 25.0); }
+        }
+        let rows = load_gpu_series(&conn, now).unwrap();
+        assert_eq!(rows.len(), 481);
+        let oldest = rows.iter().filter(|r| r.sample.created_at == "2026-11-30T08:00:30Z").collect::<Vec<_>>();
+        assert_eq!(oldest.len(), 2);
+        assert_eq!(oldest[0].sample.util_pct, 50.0);
+        assert_eq!(oldest[0].util_peak_pct, 80.0);
+        assert_eq!(oldest[1].sample.util_pct, 90.0);
+        assert!(rows.iter().all(|r| r.sample.created_at.as_str() >= "2026-11-30T08:00:30Z" && r.sample.created_at.as_str() <= "2026-11-30T12:00:30Z"));
+        assert!(!rows.iter().any(|r| r.sample.host == "spark" && r.sample.created_at == "2026-11-30T10:20:00Z"));
+        assert!(rows.windows(2).all(|pair| pair[0].sample.created_at <= pair[1].sample.created_at));
+        let serialized = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(serialized["util_pct"], 50.0);
+        assert_eq!(serialized["util_peak_pct"], 80.0);
+        // A server restart reads persisted samples; no in-memory counter or
+        // fabricated zeros fill the earlier interval.
+        let reopened = db::open_db(&tmp.path().join("gpu-series.db")).unwrap();
+        assert_eq!(load_gpu_series(&reopened, now).unwrap().len(), rows.len());
+    }
 
     fn read_chunked(raw: &[u8], max_bytes: usize) -> std::result::Result<Vec<u8>, artifact::UploadError> {
         let mut reader = BufReader::new(Cursor::new(raw));

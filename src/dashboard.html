@@ -831,7 +831,7 @@
       <div class="segbar" role="tablist" id="segbar-hw"></div>
       <div class="seg" data-seg="gpus">
         <div class="gpus" id="gpuTiles"></div>
-        <div class="card"><div class="card-h"><div class="card-t">GPU utilisation, recent samples</div></div><div class="card-b"><canvas class="chart" id="gpuChart"></canvas><div class="t3" id="gpuChartNote"></div></div></div>
+        <div class="card"><div class="card-h"><div class="card-t">GPU utilisation, last 4 hours</div></div><div class="card-b"><canvas class="chart" id="gpuChart"></canvas><div class="t3" id="gpuChartNote"></div></div></div>
       </div>
       <div class="seg" data-seg="leases"><div class="chips" id="leaseSort"></div><div class="card"><div class="list" id="leasesList"></div></div></div>
       <div class="seg" data-seg="jobs">
@@ -5610,31 +5610,63 @@ function drawTokenChart() {
   }
   put('tokenLegend', peers.map(pid => `${pn(pid)}<span class="num">${fmtTok(map[buckets[buckets.length - 1] + '|' + pid] || 0)} in the last 10 min</span>`).join('<span>·</span>'));
 }
+// Split at missing minute buckets: no telemetry is not zero utilisation.
+function gpuChartSegments(samples, t0, t1, xy) {
+  const segments = []; let current = [], prev = null;
+  for (const [t, v] of samples) {
+    if (!Number.isFinite(t) || !Number.isFinite(v) || t < t0 || t > t1) continue;
+    if (prev !== null && (t - prev > 90000 || Math.floor(t / 60000) - Math.floor(prev / 60000) > 1)) { segments.push(current); current = []; }
+    current.push(xy(t, v)); prev = t;
+  }
+  if (current.length) segments.push(current);
+  return segments;
+}
+function drawGpuPeaks(g, segments, color) {
+  const { ctx } = g;
+  ctx.save(); ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 1; ctx.globalAlpha = 0.55; ctx.setLineDash([3, 3]);
+  for (const pts of segments) {
+    if (pts.length === 1) { ctx.fillRect(pts[0][0] - 1, pts[0][1] - 1, 2, 2); continue; }
+    ctx.beginPath(); pts.forEach((p, i) => i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])); ctx.stroke();
+  }
+  ctx.restore();
+}
 function drawGpuChart() {
   const g = chartSetup('gpuChart'); if (!g) return;
+  const t1 = ms2(SNAP && SNAP.server_time) || Date.now(), span = 4 * 60 * 60 * 1000, t0 = t1 - span;
   const by = gpuSeriesBy();
+  for (const k of Object.keys(by)) { by[k] = by[k].filter(p => ms2(p.created_at) >= t0 && ms2(p.created_at) <= t1); if (!by[k].length) delete by[k]; }
   const keys = Object.keys(by);
-  if (!keys.length) { g.ctx.fillStyle = g.ink; g.ctx.font = `14px ${SANS}`; g.ctx.fillText('No GPU samples yet.', 8, g.h / 2); return; }
+  if (!keys.length) { g.ctx.fillStyle = g.ink; g.ctx.font = `14px ${SANS}`; g.ctx.fillText('No GPU samples in the last 4 hours.', 8, g.h / 2); put('gpuChartNote', ''); return; }
   // More than a handful of lines is unreadable: chart this host's GPUs one by one and the rest as one average.
   // Every GPU still has its own sparkline in the tiles above.
   const dark = getComputedStyle(document.documentElement).colorScheme.includes('dark') || cssVar('--bg') === '#080c16';
   const palette = dark ? ['#338ced', '#e76624', '#00a888'] : ['#257de0', '#f47230', '#00b894'];
   const local = keys.filter(k => isLocalGpu(by[k][0])).sort().slice(0, 2);
   const rest = keys.filter(k => !local.includes(k));
-  const all = series('gpu_series').map(x => ms2(x.created_at));
-  const t0 = Math.min(...all), t1 = Math.max(...all), span = Math.max(1, t1 - t0);
   const pad = { l: 40, r: 12, t: 10, b: 24 };
   const { pw, ph } = chartFrame(g, pad, 100, v => `${Math.round(v)}%`, t0, t1);
   const xy = (t, v) => [pad.l + ((t - t0) / span) * pw, pad.t + ph * (1 - Math.min(100, v) / 100)];
-  const lines = local.map((k, i) => ({ name: `${k.split(':')[0] || 'gpu'} #${k.split(':')[1]}`, color: palette[i], pts: by[k].map(p => xy(ms2(p.created_at), p.util_pct)) }));
+  const lines = local.map((k, i) => ({ name: `${k.split(':')[0] || 'gpu'} #${k.split(':')[1]}`, color: palette[i], segments: gpuChartSegments(by[k].map(p => [ms2(p.created_at), p.util_pct]), t0, t1, xy), peaks: gpuChartSegments(by[k].map(p => [ms2(p.created_at), p.util_peak_pct]), t0, t1, xy) }));
   if (rest.length) {
     const slots = {};
-    for (const k of rest) for (const p of by[k]) { const s = Math.round(ms2(p.created_at) / 15000); (slots[s] ||= []).push(p.util_pct); }
-    const pts = Object.keys(slots).map(Number).sort((a, b) => a - b).map(s => xy(s * 15000, slots[s].reduce((a, b) => a + b, 0) / slots[s].length));
-    lines.push({ name: `average of the other ${rest.length}`, color: palette[Math.min(2, local.length)], pts });
+    for (const k of rest) for (const p of by[k]) {
+      const s = Math.floor(ms2(p.created_at) / 60000), slot = (slots[s] ||= {mean: [], peak: []});
+      slot.mean.push(p.util_pct); if (Number.isFinite(p.util_peak_pct)) slot.peak.push(p.util_peak_pct);
+    }
+    const ordered = Object.keys(slots).map(Number).sort((a, b) => a - b), time = s => Math.max(t0, s * 60000);
+    const samples = ordered.map(s => [time(s), slots[s].mean.reduce((a, b) => a + b, 0) / slots[s].mean.length]);
+    // These GPUs need not have sampled simultaneously. Mean is over observed
+    // device-minutes; peak is the highest observed GPU, not a fleet aggregate.
+    const peaks = ordered.filter(s => slots[s].peak.length).map(s => [time(s), Math.max(...slots[s].peak)]);
+    lines.push({ name: `other GPUs (${rest.length}, observed)`, color: palette[Math.min(2, local.length)], segments: gpuChartSegments(samples, t0, t1, xy), peaks: gpuChartSegments(peaks, t0, t1, xy) });
   }
-  lines.forEach(l => drawLine(g, l.pts, l.color));
-  put('gpuChartNote', `<div class="meta" style="margin-top:6px">${lines.map(l => `<span style="display:inline-flex;align-items:center;gap:5px"><i style="width:12px;height:3px;border-radius:2px;background:${l.color}"></i>${esc(l.name)}</span>`).join('')}</div>`);
+  lines.forEach(l => drawGpuPeaks(g, l.peaks, l.color));
+  lines.forEach(l => l.segments.forEach(pts => drawLine(g, pts, l.color)));
+  const havePeaks = keys.some(k => by[k].some(p => Number.isFinite(p.util_peak_pct)));
+  const earliest = Math.min(...keys.map(k => ms2(by[k][0].created_at))), minutes = Math.ceil((t1 - earliest) / 60000);
+  const coverage = minutes < 239 ? ` · ${Math.floor(minutes / 60)}h ${minutes % 60}m observed span` : '';
+  const note = havePeaks ? 'Solid: 1-minute mean · dashed: observed peak' + (rest.length ? ' (other GPUs: highest individual peak)' : '') : 'Recent raw samples only (older server)';
+  put('gpuChartNote', `<div>${esc(note + ' · gaps indicate missing samples' + coverage)}</div><div class="meta" style="margin-top:6px">${lines.map(l => `<span style="display:inline-flex;align-items:center;gap:5px"><i style="width:12px;height:3px;border-radius:2px;background:${l.color}"></i>${esc(l.name)}</span>`).join('')}</div>`);
 }
 
 // ---------- Operator access ----------
