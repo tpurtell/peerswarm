@@ -3506,12 +3506,18 @@ fn print_resource_table(rep: &resource::ResourceStatusReport) {
                     .release_by_epoch
                     .map(|e| format!(" rel_in={}s", (e - models::now_epoch()).max(0.0) as i64))
                     .unwrap_or_default();
-                let h_host = h.job_host.as_deref().unwrap_or(&r.host);
+                // N4: show `@host` only when the owning job's host is actually known; never
+                // attribute an ad-hoc coordinator-side holder to the remote resource's host.
+                let host_suffix = h
+                    .job_host
+                    .as_deref()
+                    .map(|jh| format!("@{jh}"))
+                    .unwrap_or_default();
                 format!(
-                    "#{}({}@{}:pid={}{})",
+                    "#{}({}{}:pid={}{})",
                     h.seq,
                     h.owner,
-                    h_host,
+                    host_suffix,
                     h.pid,
                     if h.is_gate { ",gate" } else { &bound }
                 )
@@ -3521,8 +3527,12 @@ fn print_resource_table(rep: &resource::ResourceStatusReport) {
             .queued
             .iter()
             .map(|q| {
-                let q_host = q.job_host.as_deref().unwrap_or(&r.host);
-                format!("#{}({}@{})", q.seq, q.owner, q_host)
+                let host_suffix = q
+                    .job_host
+                    .as_deref()
+                    .map(|jh| format!("@{jh}"))
+                    .unwrap_or_default();
+                format!("#{}({}{})", q.seq, q.owner, host_suffix)
             })
             .collect();
         println!(

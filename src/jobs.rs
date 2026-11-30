@@ -550,11 +550,26 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
         Vec::new()
     };
 
-    // Fail-closed host-scoped lock validation (Item #85): remote jobs (--host <remote> or
-    // --lane colab) must never acquire coordinator-local locks (e.g. build, cpu-gate, gpu0,
-    // gpu1, sparks) or another remote host's locks.
+    // Item #85 (N6): `--lane colab` manages its own concurrency via `[colab] max_concurrent_jobs`
+    // and does not accept local/SSH resource locks.
+    if is_colab && !canonical_locks.is_empty() {
+        bail!(
+            "--lane colab manages capacity via [colab] max_concurrent_jobs and does not accept --locks [{}] (omit --locks for Colab jobs)",
+            canonical_locks.join(", ")
+        );
+    }
+
+    // Fail-closed host-scoped lock validation (Item #85): remote jobs (--host <remote>) must
+    // never acquire coordinator-local locks (e.g. build, cpu-gate, gpu0, gpu1, sparks) or
+    // another remote host's locks.
     if !is_local && !canonical_locks.is_empty() {
         crate::resource::validate_locks_for_remote_host(ws, &host, &canonical_locks)?;
+    }
+
+    // Item #85 (I1): refuse multi-lock requests that combine a `pressure_check` resource with
+    // any other lock so pressure delays on one host can never stall unrelated resources.
+    if !canonical_locks.is_empty() {
+        crate::resource::validate_pressure_lock_combination(ws, &canonical_locks)?;
     }
 
     let capped_build_jobs =
@@ -2653,45 +2668,72 @@ fn terminate_child_pgid(child: &mut Child, pgid: i32, timeout: Duration) {
     let _ = child.wait();
 }
 
+pub(crate) enum BoundedSshOutcome {
+    Output(std::process::Output),
+    Interrupted(i32),
+    TimedOut,
+    SpawnFailed(String),
+}
+
+fn read_pipe_bounded(mut reader: impl Read, max_bytes: Option<usize>) -> Vec<u8> {
+    match max_bytes {
+        None => {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        }
+        Some(cap) => {
+            let mut buf = Vec::with_capacity(cap.min(4096));
+            let mut chunk = [0u8; 2048];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < cap {
+                            let take = (cap - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+            buf
+        }
+    }
+}
+
 /// Drain `child`'s piped stdout and stderr concurrently on background reader threads while
-/// polling `child.try_wait()` against `deadline`.
-///
-/// Without concurrent pipe draining, commands whose output exceeds the 64 KiB OS pipe buffer
-/// (e.g. `git ls-tree -r --full-tree` on large repositories) block forever in `write(2)` while
-/// the parent sits in `try_wait()`, causing a guaranteed deadlock until the deadline kills them.
-/// Using `mpsc::recv_timeout` also ensures timeout returns promptly even if a detached grandchild
-/// outside `pgid` inherited a pipe FD.
-fn wait_child_with_output_bounded(
+/// polling `child.try_wait()` against `deadline` (and optional signal `interrupt_flag`).
+fn wait_child_with_output_bounded_inner(
     mut child: Child,
     pgid: i32,
     deadline: Instant,
     kill_grace: Duration,
     poll_interval: Duration,
-) -> Option<std::process::Output> {
+    max_bytes: Option<usize>,
+    interrupt_flag: Option<&AtomicI32>,
+) -> BoundedSshOutcome {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
     let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
 
-    if let Some(mut out) = stdout_pipe {
+    if let Some(out) = stdout_pipe {
         let _ = thread::Builder::new()
             .name("ps-pipe-out".into())
             .spawn(move || {
-                let mut buf = Vec::new();
-                let _ = out.read_to_end(&mut buf);
+                let buf = read_pipe_bounded(out, max_bytes);
                 let _ = out_tx.send(buf);
             });
     } else {
         let _ = out_tx.send(Vec::new());
     }
 
-    if let Some(mut err) = stderr_pipe {
+    if let Some(err) = stderr_pipe {
         let _ = thread::Builder::new()
             .name("ps-pipe-err".into())
             .spawn(move || {
-                let mut buf = Vec::new();
-                let _ = err.read_to_end(&mut buf);
+                let buf = read_pipe_bounded(err, max_bytes);
                 let _ = err_tx.send(buf);
             });
     } else {
@@ -2699,6 +2741,19 @@ fn wait_child_with_output_bounded(
     }
 
     loop {
+        if let Some(flag) = interrupt_flag {
+            let sig = flag.load(Ordering::SeqCst);
+            if sig != 0 {
+                signal_process_group(pgid, libc::SIGTERM);
+                thread::sleep(kill_grace.min(Duration::from_millis(50)));
+                signal_process_group(pgid, libc::SIGKILL);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_rx.recv_timeout(Duration::from_millis(50));
+                let _ = err_rx.recv_timeout(Duration::from_millis(50));
+                return BoundedSshOutcome::Interrupted(sig);
+            }
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 // Allow reader threads to finish draining remaining kernel pipe bytes up to
@@ -2714,7 +2769,7 @@ fn wait_child_with_output_bounded(
                 let stderr = err_rx
                     .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
                     .unwrap_or_default();
-                return Some(std::process::Output {
+                return BoundedSshOutcome::Output(std::process::Output {
                     status,
                     stdout,
                     stderr,
@@ -2725,7 +2780,7 @@ fn wait_child_with_output_bounded(
                 signal_process_group(pgid, libc::SIGKILL);
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                return BoundedSshOutcome::TimedOut;
             }
         }
         if Instant::now() >= deadline {
@@ -2738,7 +2793,7 @@ fn wait_child_with_output_bounded(
             // detached grandchild inherited stdout/stderr.
             let _ = out_rx.recv_timeout(Duration::from_millis(50));
             let _ = err_rx.recv_timeout(Duration::from_millis(50));
-            return None;
+            return BoundedSshOutcome::TimedOut;
         }
         let sleep_dur = deadline
             .saturating_duration_since(Instant::now())
@@ -2747,6 +2802,83 @@ fn wait_child_with_output_bounded(
             thread::sleep(sleep_dur);
         }
     }
+}
+
+fn wait_child_with_output_bounded(
+    child: Child,
+    pgid: i32,
+    deadline: Instant,
+    kill_grace: Duration,
+    poll_interval: Duration,
+) -> Option<std::process::Output> {
+    match wait_child_with_output_bounded_inner(
+        child,
+        pgid,
+        deadline,
+        kill_grace,
+        poll_interval,
+        None,
+        None,
+    ) {
+        BoundedSshOutcome::Output(o) => Some(o),
+        _ => None,
+    }
+}
+
+pub(crate) fn run_ssh_bounded_capped(
+    host: &str,
+    remote_cmd: &str,
+    deadline: Instant,
+    max_bytes: usize,
+    interrupt_flag: Option<&AtomicI32>,
+) -> BoundedSshOutcome {
+    if let Some(flag) = interrupt_flag {
+        let sig = flag.load(Ordering::SeqCst);
+        if sig != 0 {
+            return BoundedSshOutcome::Interrupted(sig);
+        }
+    }
+    if Instant::now() >= deadline {
+        return BoundedSshOutcome::TimedOut;
+    }
+    let remaining_secs = deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs()
+        .clamp(1, 10);
+    let connect_timeout = format!("ConnectTimeout={remaining_secs}");
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-n",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        &connect_timeout,
+        host,
+        remote_cmd,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setpgid(0, 0);
+            Ok(())
+        });
+    }
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return BoundedSshOutcome::SpawnFailed(err.to_string()),
+    };
+    let pgid = child.id() as i32;
+    wait_child_with_output_bounded_inner(
+        child,
+        pgid,
+        deadline,
+        Duration::from_millis(100),
+        Duration::from_millis(25),
+        Some(max_bytes),
+        interrupt_flag,
+    )
 }
 
 fn run_ssh_bounded(host: &str, remote_cmd: &str, deadline: Instant) -> Option<std::process::Output> {

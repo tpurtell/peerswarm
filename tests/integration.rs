@@ -18878,12 +18878,22 @@ capacity = 1
     let mut conn = open_workspace_db(&ws).unwrap();
     let bin = bin_path();
 
-    // Hermetic mock `ssh` supporting layout probe, PSI probe (controlled by `$MOCK_DIR/psi_cpu`
-    // and `$MOCK_DIR/psi_mem`), command launch (recording full REMOTE_CMD including
-    // `--setenv=CARGO_BUILD_JOBS=...`), exit code override, partition/disconnect, and hold marker.
+    // Scratch HOME + fake `systemctl`/`systemd-run` so tests can NEVER touch real user systemd units.
+    let scratch_home = root.join("scratch-home");
+    std::fs::create_dir_all(&scratch_home).unwrap();
     let mock_dir = root.join("mock-ssh-item85");
     let mock_bin = mock_dir.join("bin");
     std::fs::create_dir_all(&mock_bin).unwrap();
+    std::fs::write(
+        mock_bin.join("systemctl"),
+        "#!/usr/bin/env bash\necho offline\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mock_bin.join("systemd-run"),
+        "#!/usr/bin/env bash\necho 'mock systemd-run unavailable' >&2\nexit 1\n",
+    )
+    .unwrap();
     let ssh_path = mock_bin.join("ssh");
     let mock_script = format!(
         r#"#!/usr/bin/env bash
@@ -18926,11 +18936,18 @@ if [[ "$REMOTE_CMD" == *"PEERSWARM_LAYOUT_PROBE"* ]]; then
 fi
 
 if [[ "$REMOTE_CMD" == *"systemctl --user show "* ]]; then
-    printf 'LoadState=not-found\nActiveState=inactive\nSubState=dead\n'
+    STATE="inactive"
+    [ -f "$MOCK_DIR/remote_state" ] && STATE="$(cat "$MOCK_DIR/remote_state")"
+    if [ "$STATE" = "active" ]; then
+        printf 'LoadState=loaded\nActiveState=active\nSubState=running\n'
+    else
+        printf 'LoadState=not-found\nActiveState=inactive\nSubState=dead\n'
+    fi
     exit 0
 fi
 
 if [[ "$REMOTE_CMD" == *"systemctl --user stop "* ]]; then
+    printf 'inactive\n' > "$MOCK_DIR/remote_state"
     exit 0
 fi
 
@@ -18941,6 +18958,12 @@ fi
 
 if [[ "$REMOTE_CMD" == *"systemd-run --user "* ]]; then
     printf '%s\n' "$REMOTE_CMD" >> "$MOCK_DIR/launches.log"
+    if [ -f "$MOCK_DIR/drop_mid_run" ]; then
+        printf 'active\n' > "$MOCK_DIR/remote_state"
+        touch "$MOCK_DIR/remote_started"
+        echo "ssh: client_loop: send disconnect: Broken pipe" >&2
+        exit 255
+    fi
     if [ -f "$MOCK_DIR/hold_remote" ]; then
         touch "$MOCK_DIR/remote_started"
         i=0
@@ -18962,23 +18985,27 @@ exit 0
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ssh_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for f in ["ssh", "systemctl", "systemd-run"] {
+            std::fs::set_permissions(mock_bin.join(f), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
     }
     let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
     let mock_path = format!("{}:{sys_path}", mock_bin.display());
 
     // 1. Reject coordinator-local locks (`build`, `cpu-gate`, `gpu0`, `gpu1`, `sparks`) and wrong
-    //    remote host (`kakapo`) on `--host maxq` with clear actionable error, 0 DB rows, 0 SSH calls.
-    for (bad_locks, expected_owner) in [
-        ("build", "raptor"),
-        ("cpu-gate", "raptor"),
-        ("gpu0", "raptor"),
-        ("gpu1", "raptor"),
-        ("sparks", "raptor"),
-        ("kakapo", "kakapo"),
-        ("build,maxq-build", "raptor"),
+    //    remote host (`kakapo`) on `--host maxq` with clear actionable error (N3), 0 DB rows, 0 SSH calls.
+    for (bad_locks, expected_owner, is_compile) in [
+        ("build", "raptor", true),
+        ("cpu-gate", "raptor", true),
+        ("gpu0", "raptor", false),
+        ("gpu1", "raptor", false),
+        ("sparks", "raptor", false),
+        ("kakapo", "kakapo", false),
+        ("build,maxq-build", "raptor", true),
     ] {
         let out = Command::new(&bin)
+            .env("HOME", &scratch_home)
             .env("PATH", &mock_path)
             .args([
                 "--root",
@@ -19008,13 +19035,50 @@ exit 0
             "--host maxq --locks {bad_locks} stderr missing owner '{expected_owner}': {stderr}"
         );
         assert!(
-            stderr.contains("maxq-build") && stderr.contains("maxq"),
-            "--host maxq --locks {bad_locks} stderr missing valid maxq locks: {stderr}"
+            stderr.contains("maxq-build"),
+            "--host maxq --locks {bad_locks} stderr missing maxq-build: {stderr}"
         );
+        assert!(
+            stderr.contains("omitting --locks provides no concurrency protection"),
+            "--host maxq --locks {bad_locks} stderr missing N3 warning: {stderr}"
+        );
+        if is_compile {
+            assert!(
+                stderr.contains("do not use exclusive/GPU locks for compiles"),
+                "--host maxq --locks {bad_locks} must warn against GPU locks for compiles: {stderr}"
+            );
+        }
     }
+    // N6: `--lane colab` with `--locks` is explicitly refused (0 DB rows)
+    let out_colab_lock = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "colab-bad-lock",
+            "--lane",
+            "colab",
+            "--locks",
+            "build",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_colab_lock.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_colab_lock.stderr)
+            .contains("Colab") || String::from_utf8_lossy(&out_colab_lock.stderr).contains("--lane colab"),
+        "unexpected colab refusal stderr: {}",
+        String::from_utf8_lossy(&out_colab_lock.stderr)
+    );
     assert!(
         jobs::list_jobs_raw(&conn, true, None, None).unwrap().is_empty(),
-        "rejected remote lock attempts must not insert any job rows"
+        "rejected remote/colab lock attempts must not insert any job rows"
     );
     assert!(
         !mock_dir.join("ssh_calls.log").exists(),
@@ -19046,7 +19110,8 @@ exit 0
     ] {
         let _ = std::fs::remove_file(mock_dir.join("launches.log"));
         let mut cmd = Command::new(&bin);
-        cmd.env("PATH", &mock_path)
+        cmd.env("HOME", &scratch_home)
+            .env("PATH", &mock_path)
             .env_remove("CARGO_BUILD_JOBS")
             .args([
                 "--root",
@@ -19090,9 +19155,11 @@ exit 0
         );
     }
 
-    // 3. Lease released cleanly on remote command failure (exit 7) AND SSH disconnect (exit 255)
+    // 3. Lease release on remote failure (exit 7), pre-launch SSH failure, AND mid-run SSH drop
+    //    (Review #216 N5: mid-run SSH drop keeps the lease fenced until remote unit is confirmed finished!).
     std::fs::write(mock_dir.join("exit_code"), "7").unwrap();
     let out_fail = Command::new(&bin)
+        .env("HOME", &scratch_home)
         .env("PATH", &mock_path)
         .args([
             "--root",
@@ -19123,8 +19190,10 @@ exit 0
         thread::sleep(Duration::from_millis(50));
     }
 
+    // (3b) Pre-launch SSH failure (layout probe exit 255): zero remote unit started -> releases immediately
     std::fs::write(mock_dir.join("disconnect_next"), "1").unwrap();
-    let out_disc = Command::new(&bin)
+    let out_pre = Command::new(&bin)
+        .env("HOME", &scratch_home)
         .env("PATH", &mock_path)
         .args([
             "--root",
@@ -19133,7 +19202,7 @@ exit 0
             "job",
             "run",
             "--name",
-            "maxq-ssh-disconnect",
+            "maxq-prelaunch-ssh-err",
             "--peer",
             "codex",
             "--host",
@@ -19145,13 +19214,82 @@ exit 0
         ])
         .output()
         .unwrap();
-    assert!(out_disc.status.success());
-    let rec_disc: peerswarm::models::JobRecord = serde_json::from_slice(&out_disc.stdout).unwrap();
-    assert_eq!(wait_job_terminal(&conn, rec_disc.id), "failed");
+    assert!(out_pre.status.success());
+    let rec_pre: peerswarm::models::JobRecord = serde_json::from_slice(&out_pre.stdout).unwrap();
+    assert_eq!(wait_job_terminal(&conn, rec_pre.id), "failed");
     std::fs::remove_file(mock_dir.join("disconnect_next")).unwrap();
-    let dl_disc = Instant::now() + Duration::from_secs(10);
+    let dl_pre = Instant::now() + Duration::from_secs(10);
     while query_resource_entry(&ws, &mut conn, "maxq-build").held_slots != 0 {
-        assert!(Instant::now() < dl_disc, "maxq-build lease not released after ssh disconnect");
+        assert!(Instant::now() < dl_pre, "maxq-build lease not released after pre-launch ssh error");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // (3c) Mid-run SSH disconnect (exit 255 after remote unit started): lease MUST remain fenced
+    //      while remote unit is still `active`, and release ONLY after confirmed `inactive`!
+    let _ = std::fs::remove_file(mock_dir.join("remote_started"));
+    std::fs::write(mock_dir.join("drop_mid_run"), "1").unwrap();
+    let out_mid = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "maxq-midrun-ssh-drop",
+            "--peer",
+            "codex",
+            "--host",
+            "maxq",
+            "--locks",
+            "maxq-build",
+            "--",
+            "sleep",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_mid.status.success());
+    let rec_mid: peerswarm::models::JobRecord = serde_json::from_slice(&out_mid.stdout).unwrap();
+    wait_for_file(&mock_dir.join("remote_started"), 10);
+    // Give local supervisor a moment to observe SSH exit 255 and enter reconciling
+    thread::sleep(Duration::from_millis(500));
+    let _ = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "job", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        query_resource_entry(&ws, &mut conn, "maxq-build").held_slots,
+        1,
+        "N5: mid-run SSH drop MUST keep lease fenced while remote unit is still active"
+    );
+    // Now mark remote unit confirmed finished (`inactive`) and trigger reconciliation via `job wait`
+    std::fs::remove_file(mock_dir.join("drop_mid_run")).unwrap();
+    std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
+    let _ = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "wait",
+            &rec_mid.id.to_string(),
+            "--timeout",
+            "10",
+        ])
+        .output()
+        .unwrap();
+    let dl_mid = Instant::now() + Duration::from_secs(10);
+    while query_resource_entry(&ws, &mut conn, "maxq-build").held_slots != 0 {
+        assert!(
+            Instant::now() < dl_mid,
+            "N5: maxq-build lease must release once remote unit is confirmed finished"
+        );
         thread::sleep(Duration::from_millis(50));
     }
 
@@ -19161,6 +19299,7 @@ exit 0
     std::fs::write(mock_dir.join("hold_remote"), "1").unwrap();
     std::fs::write(mock_dir.join("psi_cpu"), "1.00").unwrap();
     let out_j1 = Command::new(&bin)
+        .env("HOME", &scratch_home)
         .env("PATH", &mock_path)
         .args([
             "--root",
@@ -19190,6 +19329,7 @@ exit 0
     // Raise remote PSI above threshold (25.00 > 10.0) before launching job 2
     std::fs::write(mock_dir.join("psi_cpu"), "25.00").unwrap();
     let out_j2 = Command::new(&bin)
+        .env("HOME", &scratch_home)
         .env("PATH", &mock_path)
         .args([
             "--root",
@@ -19237,6 +19377,7 @@ exit 0
 
     // Verify human `peerswarm resource status` shows `[raptor]`, `[maxq]`, and `@maxq` on holder/waiter
     let status_out = Command::new(&bin)
+        .env("HOME", &scratch_home)
         .args(["--root", root.to_str().unwrap(), "resource", "status"])
         .output()
         .unwrap();
@@ -19272,35 +19413,46 @@ exit 0
     //    (a) Full raptor `build` (2/2 held) MUST NOT block `--host maxq --locks maxq-build`.
     let b1_ready = root.join("build-hold-1.json");
     let b2_ready = root.join("build-hold-2.json");
-    let mut b1 = ChildGroupGuard::spawn(Command::new(&bin).args([
-        "--root",
-        root.to_str().unwrap(),
-        "resource",
-        "hold",
-        "--locks",
-        "build",
-        "--owner",
-        "agy",
-        "--ready-file",
-        b1_ready.to_str().unwrap(),
-    ]));
-    let mut b2 = ChildGroupGuard::spawn(Command::new(&bin).args([
-        "--root",
-        root.to_str().unwrap(),
-        "resource",
-        "hold",
-        "--locks",
-        "build",
-        "--owner",
-        "agy",
-        "--ready-file",
-        b2_ready.to_str().unwrap(),
-    ]));
+    let mut b1 = ChildGroupGuard::spawn(
+        Command::new(&bin)
+            .env("HOME", &scratch_home)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "hold",
+                "--locks",
+                "build",
+                "--owner",
+                "agy",
+                "--ready-file",
+                b1_ready.to_str().unwrap(),
+            ]),
+    );
+    let mut b2 = ChildGroupGuard::spawn(
+        Command::new(&bin)
+            .env("HOME", &scratch_home)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "hold",
+                "--locks",
+                "build",
+                "--owner",
+                "agy",
+                "--ready-file",
+                b2_ready.to_str().unwrap(),
+            ]),
+    );
     wait_for_file(&b1_ready, 10);
     wait_for_file(&b2_ready, 10);
     assert_eq!(query_resource_entry(&ws, &mut conn, "build").held_slots, 2);
 
     let out_iso_maxq = Command::new(&bin)
+        .env("HOME", &scratch_home)
         .env("PATH", &mock_path)
         .args([
             "--root",
@@ -19336,35 +19488,47 @@ exit 0
     //    (b) Full `maxq-build` (2/2 held) MUST NOT block local raptor `build`.
     let m1_ready = root.join("maxq-hold-1.json");
     let m2_ready = root.join("maxq-hold-2.json");
-    let mut m1 = ChildGroupGuard::spawn(Command::new(&bin).env("PATH", &mock_path).args([
-        "--root",
-        root.to_str().unwrap(),
-        "resource",
-        "hold",
-        "--locks",
-        "maxq-build",
-        "--owner",
-        "codex",
-        "--ready-file",
-        m1_ready.to_str().unwrap(),
-    ]));
-    let mut m2 = ChildGroupGuard::spawn(Command::new(&bin).env("PATH", &mock_path).args([
-        "--root",
-        root.to_str().unwrap(),
-        "resource",
-        "hold",
-        "--locks",
-        "maxq-build",
-        "--owner",
-        "codex",
-        "--ready-file",
-        m2_ready.to_str().unwrap(),
-    ]));
+    let mut m1 = ChildGroupGuard::spawn(
+        Command::new(&bin)
+            .env("HOME", &scratch_home)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "hold",
+                "--locks",
+                "maxq-build",
+                "--owner",
+                "codex",
+                "--ready-file",
+                m1_ready.to_str().unwrap(),
+            ]),
+    );
+    let mut m2 = ChildGroupGuard::spawn(
+        Command::new(&bin)
+            .env("HOME", &scratch_home)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "hold",
+                "--locks",
+                "maxq-build",
+                "--owner",
+                "codex",
+                "--ready-file",
+                m2_ready.to_str().unwrap(),
+            ]),
+    );
     wait_for_file(&m1_ready, 10);
     wait_for_file(&m2_ready, 10);
     assert_eq!(query_resource_entry(&ws, &mut conn, "maxq-build").held_slots, 2);
 
     let out_iso_raptor = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
         .args([
             "--root",
             root.to_str().unwrap(),
@@ -19391,6 +19555,507 @@ exit 0
         2,
         "maxq-build slots must remain untouched"
     );
+    // N4: ad-hoc `resource hold` (no job) on `maxq-build` must NOT display `@maxq` on the holder!
+    let status_adhoc = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .args(["--root", root.to_str().unwrap(), "resource", "status"])
+        .output()
+        .unwrap();
+    assert!(status_adhoc.status.success());
+    let status_adhoc_txt = String::from_utf8_lossy(&status_adhoc.stdout);
+    assert!(
+        !status_adhoc_txt.contains("codex@maxq"),
+        "N4: ad-hoc hold without job must NOT fabricate @maxq on holder:\n{status_adhoc_txt}"
+    );
     m1.terminate_and_wait();
     m2.terminate_and_wait();
+
+    // 6. Extra Review #216 checks:
+    //    (a) Local multi-HW job `--locks sparks,gpu0,gpu1` runs locally exactly as before.
+    let out_hw_local = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "local-hw-sparks-gpus",
+            "--peer",
+            "agy",
+            "--locks",
+            "sparks,gpu0,gpu1",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_hw_local.status.success(),
+        "local sparks,gpu0,gpu1 job failed: stderr={}",
+        String::from_utf8_lossy(&out_hw_local.stderr)
+    );
+    let rec_hw_local: peerswarm::models::JobRecord =
+        serde_json::from_slice(&out_hw_local.stdout).unwrap();
+    assert_eq!(wait_job_terminal(&conn, rec_hw_local.id), "succeeded");
+
+    //    (b) `--host maxq` job with NO `--locks` still works cleanly.
+    let out_nolock = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "maxq-nolock-ok",
+            "--peer",
+            "codex",
+            "--host",
+            "maxq",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_nolock.status.success(),
+        "--host maxq without --locks failed: stderr={}",
+        String::from_utf8_lossy(&out_nolock.stderr)
+    );
+}
+
+#[test]
+fn test_item85_review216_multilock_signal_unreadable_psi_and_worker_cap() {
+    use peerswarm::jobs;
+    use std::os::fd::AsRawFd;
+
+    let (_tmp, root) = setup_temp_repo();
+    std::fs::write(
+        root.join("peerswarm.toml"),
+        r#"[project]
+name = "item85-r2"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[telemetry]
+host_aliases = { local = "raptor", oliver = "maxq" }
+
+[github]
+enabled = false
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+yolo = true
+
+[resources]
+order = ["sparks", "gpu0", "gpu1", "maxq", "maxq-build", "build"]
+compat_env_prefix = "CUTEAFD_HW"
+
+[resources.definitions.sparks]
+capacity = 1
+
+[resources.definitions.gpu0]
+capacity = 1
+
+[resources.definitions.gpu1]
+capacity = 1
+
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+
+[resources.definitions.maxq-build]
+capacity = 2
+ssh_host = "maxq"
+default_build_jobs = 8
+pressure_check = true
+max_cpu_psi_avg10 = 10.0
+max_mem_psi_avg10 = 5.0
+
+[resources.definitions.build]
+capacity = 2
+default_build_jobs = 16
+"#,
+    )
+    .unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+
+    let scratch_home = root.join("scratch-home");
+    std::fs::create_dir_all(&scratch_home).unwrap();
+    let mock_dir = root.join("mock-r2");
+    let mock_bin = mock_dir.join("bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    std::fs::write(
+        mock_bin.join("systemctl"),
+        "#!/usr/bin/env bash\necho offline\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mock_bin.join("systemd-run"),
+        "#!/usr/bin/env bash\necho 'mock systemd-run unavailable' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let ssh_script = format!(
+        r#"#!/usr/bin/env bash
+set -uo pipefail
+MOCK_DIR={mock_dir}
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -n|-T|-t|-q|-v|-f|-N) shift ;;
+        -o|-p|-i|-l|-F|-W|-J) shift 2 ;;
+        --) shift; break ;;
+        -*) shift ;;
+        *) break ;;
+    esac
+done
+HOST="${{1:-}}"
+shift || true
+REMOTE_CMD="$*"
+
+if [[ "$REMOTE_CMD" == *"PEERSWARM_PSI_PROBE"* ]]; then
+    MODE="ok"
+    [ -f "$MOCK_DIR/psi_mode" ] && MODE="$(cat "$MOCK_DIR/psi_mode")"
+    case "$MODE" in
+        high)
+            printf 'CPU:some avg10=25.00 avg60=0.00 avg300=0.00 total=1\n'
+            printf 'MEM:some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n'
+            exit 0
+            ;;
+        slow)
+            touch "$MOCK_DIR/probe_started"
+            sleep 5
+            printf 'CPU:some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n'
+            printf 'MEM:some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n'
+            exit 0
+            ;;
+        missing_cpu)
+            printf 'CPU:\nMEM:some avg10=0.50 avg60=0.00 avg300=0.00 total=1\n'
+            exit 0
+            ;;
+        missing_mem)
+            printf 'CPU:some avg10=0.50 avg60=0.00 avg300=0.00 total=1\nMEM:\n'
+            exit 0
+            ;;
+        nan)
+            printf 'CPU:some avg10=NaN avg60=0.00 avg300=0.00 total=1\n'
+            printf 'MEM:some avg10=0.50 avg60=0.00 avg300=0.00 total=1\n'
+            exit 0
+            ;;
+        ssh_err)
+            echo "ssh: connect to host $HOST: Connection refused" >&2
+            exit 255
+            ;;
+        *)
+            printf 'CPU:some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n'
+            printf 'MEM:some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n'
+            exit 0
+            ;;
+    esac
+fi
+exit 0
+"#,
+        mock_dir = serde_json::to_string(mock_dir.to_str().unwrap()).unwrap(),
+    );
+    std::fs::write(mock_bin.join("ssh"), ssh_script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in ["ssh", "systemctl", "systemd-run"] {
+            std::fs::set_permissions(mock_bin.join(f), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let mock_path = format!("{}:{sys_path}", mock_bin.display());
+
+    // 1. [I1] Multi-lock requests combining `pressure_check` resource with any other lock are
+    //    refused BEFORE job/ticket rows are written.
+    let out_combo_job = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "combo-refused",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--locks",
+            "maxq,maxq-build",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_combo_job.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_combo_job.stderr)
+            .contains("cannot be combined with other locks"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out_combo_job.stderr)
+    );
+    let out_combo_res = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "maxq-build,build",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_combo_res.status.success());
+    assert!(jobs::list_jobs_raw(&conn, true, None, None).unwrap().is_empty());
+    let ticket_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ticket_cnt, 0, "I1 refused multi-lock must write 0 ticket rows");
+
+    //    Also verify a pressure-delayed `maxq-build` ticket NEVER delays `maxq` or `build`!
+    std::fs::write(mock_dir.join("psi_mode"), "high").unwrap();
+    let mut delayed_mb = ChildGroupGuard::spawn(
+        Command::new(&bin)
+            .env("HOME", &scratch_home)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "exec",
+                "--locks",
+                "maxq-build",
+                "--wait",
+                "15",
+                "--",
+                "true",
+            ]),
+    );
+    let dl_q = Instant::now() + Duration::from_secs(5);
+    while query_resource_entry(&ws, &mut conn, "maxq-build").queued.is_empty() {
+        assert!(Instant::now() < dl_q, "expected maxq-build ticket to queue under high PSI");
+        thread::sleep(Duration::from_millis(50));
+    }
+    for unrelated in ["maxq", "build"] {
+        let t0 = Instant::now();
+        let out_u = Command::new(&bin)
+            .env("HOME", &scratch_home)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "exec",
+                "--locks",
+                unrelated,
+                "--wait",
+                "3",
+                "--",
+                "true",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_u.status.success() && t0.elapsed() < Duration::from_secs(2),
+            "I1: pressure-delayed maxq-build must NOT delay '{unrelated}' (elapsed={:?})",
+            t0.elapsed()
+        );
+    }
+    delayed_mb.terminate_and_wait();
+
+    // 2. [I2] Signal during slow PSI probe MUST release ticket without granting or starting CMD!
+    let _ = std::fs::remove_file(mock_dir.join("probe_started"));
+    let cmd_ran_marker = mock_dir.join("cmd_must_not_run");
+    let _ = std::fs::remove_file(&cmd_ran_marker);
+    std::fs::write(mock_dir.join("psi_mode"), "slow").unwrap();
+    let mut sig_child = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "maxq-build",
+            "--wait",
+            "15",
+            "--",
+            "touch",
+            cmd_ran_marker.to_str().unwrap(),
+        ])
+        .spawn()
+        .unwrap();
+    wait_for_file(&mock_dir.join("probe_started"), 5);
+    unsafe {
+        libc::kill(sig_child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let sig_status = sig_child.wait().unwrap();
+    assert_eq!(
+        sig_status.code(),
+        Some(143),
+        "I2: SIGTERM during slow PSI probe must exit 143, got {sig_status:?}"
+    );
+    assert!(
+        !cmd_ran_marker.exists(),
+        "I2: interrupted PSI probe MUST NEVER grant or start the command!"
+    );
+    assert_eq!(query_resource_entry(&ws, &mut conn, "maxq-build").held_slots, 0);
+
+    // 3. [I3] Unreadable PSI cases (missing CPU, missing mem, NaN, SSH error) warn with
+    //    resource/host/reason, retry 2 times within `--wait`, then grant with warning.
+    for (mode, expected_reason) in [
+        ("missing_cpu", "CPU PSI"),
+        ("missing_mem", "memory PSI"),
+        ("nan", "non-finite"),
+        ("ssh_err", "ssh exited"),
+    ] {
+        std::fs::write(mock_dir.join("psi_mode"), mode).unwrap();
+        let out_un = Command::new(&bin)
+            .env("HOME", &scratch_home)
+            .env("PATH", &mock_path)
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "resource",
+                "exec",
+                "--locks",
+                "maxq-build",
+                "--wait",
+                "12",
+                "--",
+                "true",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out_un.stderr);
+        assert!(
+            out_un.status.success(),
+            "I3 mode={mode} should grant after bounded retries within --wait, stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("maxq-build")
+                && stderr.contains("maxq")
+                && stderr.contains(expected_reason)
+                && stderr.contains("retry 1/2")
+                && stderr.contains("retry 2/2")
+                && stderr.contains("granting without pressure verification"),
+            "I3 mode={mode} missing expected retry/warning diagnostics:\n{stderr}"
+        );
+    }
+
+    //    [I3 + N2] Slow/timed-out probe under short `--wait 1`: bounded to remaining wait time,
+    //    rechecks deadline before grant, and returns EXIT_WAIT_TIMEOUT (75) without running CMD!
+    std::fs::write(mock_dir.join("psi_mode"), "slow").unwrap();
+    let t_to = Instant::now();
+    let out_to = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "resource",
+            "exec",
+            "--locks",
+            "maxq-build",
+            "--wait",
+            "1",
+            "--",
+            "touch",
+            cmd_ran_marker.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_to.status.code(),
+        Some(peerswarm::resource::EXIT_WAIT_TIMEOUT),
+        "N2: slow probe past --wait 1 must exit 75, stderr={}",
+        String::from_utf8_lossy(&out_to.stderr)
+    );
+    assert!(
+        t_to.elapsed() < Duration::from_secs(4),
+        "N2: probe must be bounded to remaining --wait time (elapsed={:?})",
+        t_to.elapsed()
+    );
+    assert!(!cmd_ran_marker.exists(), "N2: timed-out probe must NEVER run CMD");
+
+    // 4. [I4] Nested worker `resource exec --locks build` caps `CARGO_BUILD_JOBS` using the
+    //    PARENT's held locks (`maxq-build` -> 8), NOT the borrowed `build` lock (16) or caller 24!
+    let worker_root = root.join("worker-node-maxq");
+    std::fs::create_dir_all(worker_root.join("peerswarm.state")).unwrap();
+    std::fs::copy(root.join("peerswarm.toml"), worker_root.join("peerswarm.toml")).unwrap();
+    std::fs::write(
+        worker_root.join("peerswarm.state/host.toml"),
+        "host_role = \"worker\"\nhost_name = \"maxq\"\ncoordinator_host = \"raptor\"\n",
+    )
+    .unwrap();
+    let claim_dir = root.join("worker-claim");
+    std::fs::create_dir_all(&claim_dir).unwrap();
+    std::fs::write(claim_dir.join("active_fence"), "99:7\n").unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(claim_dir.join("launch.lock"))
+        .unwrap();
+    assert_eq!(unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+    for (input_jobs, expected_jobs) in [("24", "8"), ("4", "4")] {
+        let out_w = Command::new(&bin)
+            .env("HOME", &scratch_home)
+            .env("PEERSWARM_HOST_ROLE", "worker")
+            .env("PEERSWARM_REMOTE_HOST", "maxq")
+            .env("PEERSWARM_REMOTE_FENCE_ID", "99:7")
+            .env("PEERSWARM_REMOTE_CLAIM_DIR", &claim_dir)
+            .env("PEERSWARM_LOCKS_HELD", "maxq-build")
+            .env("PEERSWARM_PARENT_ALLOC_SLOTS", r#"{"maxq-build":[0]}"#)
+            .env("PEERSWARM_PARENT_EXCLUSIVE", "0")
+            .env("CARGO_BUILD_JOBS", input_jobs)
+            .args([
+                "--root",
+                worker_root.to_str().unwrap(),
+                "resource",
+                "exec",
+                "--locks",
+                "build",
+                "--",
+                "bash",
+                "-c",
+                "printf 'CBJ=%s\n' \"${CARGO_BUILD_JOBS:-unset}\"",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_w.status.success(),
+            "I4 worker exec failed (input={input_jobs}): stderr={}",
+            String::from_utf8_lossy(&out_w.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out_w.stdout);
+        assert_eq!(
+            stdout.trim(),
+            format!("CBJ={expected_jobs}"),
+            "I4 worker must cap CARGO_BUILD_JOBS using parent's maxq-build (8), not build (16) or {input_jobs}: stdout={stdout:?}"
+        );
+    }
+    drop(lock_file);
 }

@@ -1043,9 +1043,11 @@ pub struct ResourceDef {
     /// Used for host-scoped lock validation, `resource pick --probe-ssh`, remote PSI gating,
     /// and `resource status` host display.
     pub ssh_host: Option<String>,
-    /// Optional per-slot `CARGO_BUILD_JOBS` cap (e.g. `8` for `maxq-build`).
-    /// Applied when a job/command acquires this resource and does not already set a lower
-    /// positive `CARGO_BUILD_JOBS`.
+    /// Optional default `CARGO_BUILD_JOBS` environment cap per slot (e.g. `8` for `maxq-build`).
+    /// Applied as a default env cap across coordinator `resource exec`, durable jobs, and nested
+    /// worker `resource exec` (using the parent's held locks), preserving a lower positive caller
+    /// value. Note: this is a default env cap, not a hard limit — an explicit `cargo -j N` flag
+    /// or inner command overriding `CARGO_BUILD_JOBS` still wins.
     #[serde(default)]
     pub default_build_jobs: Option<u32>,
     /// Optional PSI pressure gate checked before granting NEW slots on this resource.

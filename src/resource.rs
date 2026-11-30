@@ -43,11 +43,19 @@ fn install_signal_handlers() {
 
 pub const DEFAULT_MAX_CPU_PSI_AVG10: f64 = 10.0;
 pub const DEFAULT_MAX_MEM_PSI_AVG10: f64 = 5.0;
+/// Single uniform interval between host PSI probes while waiting on pressure or unreadable PSI (N2).
+const PRESSURE_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+/// Max probe timeout per remote PSI check (further clamped to remaining `--wait` budget, N2).
+const PRESSURE_PROBE_MAX_TIMEOUT: Duration = Duration::from_secs(6);
+/// Hard cap on stdout/stderr bytes buffered from a remote PSI probe (N1).
+const PRESSURE_PROBE_MAX_BYTES: usize = 16 * 1024;
+/// Number of retries after an initial unreadable PSI probe before granting with a warning (I3).
+const MAX_UNREADABLE_PSI_RETRIES: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PsiSample {
-    pub cpu_avg10: Option<f64>,
-    pub mem_avg10: Option<f64>,
+    pub cpu_avg10: f64,
+    pub mem_avg10: f64,
 }
 
 /// Human-readable host label for the local coordinator host (e.g., `"raptor"` when
@@ -107,6 +115,50 @@ pub fn valid_locks_for_host(ws: &Workspace, target_host: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_build_capable_resource(ws: &Workspace, res_name: &str) -> bool {
+    if res_name.ends_with("-build") || res_name == "build" {
+        return true;
+    }
+    ws.config
+        .resources
+        .definitions
+        .get(res_name)
+        .map(|d| d.capacity > 1 || d.default_build_jobs.is_some())
+        .unwrap_or(false)
+}
+
+/// Fail-closed multi-lock check (Item #85 / Review #216 I1):
+/// Refuse any request combining a `pressure_check` resource with any other lock so pressure
+/// delays on one host can never hold up unrelated resources in FIFO order.
+pub fn validate_pressure_lock_combination(
+    ws: &Workspace,
+    canonical_locks: &[String],
+) -> Result<()> {
+    if canonical_locks.len() <= 1 {
+        return Ok(());
+    }
+    let pressure_locks: Vec<&str> = canonical_locks
+        .iter()
+        .filter(|r| {
+            ws.config
+                .resources
+                .definitions
+                .get(r.as_str())
+                .and_then(|d| d.pressure_check)
+                .unwrap_or(false)
+        })
+        .map(String::as_str)
+        .collect();
+    if pressure_locks.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "refused multi-lock request [{}]: pressure-checked resource(s) [{}] cannot be combined with other locks (pressure delays on one host must not hold up unrelated resources; request each lock separately)",
+        canonical_locks.join(", "),
+        pressure_locks.join(", ")
+    );
+}
+
 /// Fail-closed host-scoped lock validation for `peerswarm job run --host <remote>` (Item #85).
 ///
 /// Rejects coordinator-local locks (`ssh_host = None`, e.g. `build`, `cpu-gate`, `gpu0`, `gpu1`,
@@ -156,14 +208,49 @@ pub fn validate_locks_for_remote_host(
         .map(|(n, owner)| format!("lock '{n}' belongs to {owner}"))
         .collect();
     let valid = valid_locks_for_host(ws, target_host);
-    let suggestion = if valid.is_empty() {
+    let (build_locks, exclusive_locks): (Vec<String>, Vec<String>) = valid
+        .into_iter()
+        .partition(|name| is_build_capable_resource(ws, name));
+    let requested_compile_lock = rejected
+        .iter()
+        .any(|(n, _)| matches!(*n, "build" | "cpu-gate"));
+
+    // Review #216 N3: never suggest an exclusive/GPU lock for CPU compiles, tailor guidance for
+    // build hosts vs serving/exclusive hosts, and always note omitting `--locks` gives no protection.
+    let suggestion = if requested_compile_lock {
+        if !build_locks.is_empty() {
+            format!(
+                "For CPU/build work on '{target_canon}', use its build lock(s): {} (do not use exclusive/GPU locks for compiles; omitting --locks provides no concurrency protection).",
+                build_locks.join(", ")
+            )
+        } else if !exclusive_locks.is_empty() {
+            format!(
+                "No build lock is configured for '{target_canon}' (do not use exclusive/GPU lock(s) [{}] for CPU compiles; configure a dedicated counting build lock with ssh_host = \"{target_canon}\" in peerswarm.toml, noting that omitting --locks provides no concurrency protection).",
+                exclusive_locks.join(", ")
+            )
+        } else {
+            format!(
+                "No locks are configured for '{target_canon}' in peerswarm.toml (define a [resources.definitions.<name>] entry with ssh_host = \"{target_canon}\"; omitting --locks provides no concurrency protection)."
+            )
+        }
+    } else if !build_locks.is_empty() || !exclusive_locks.is_empty() {
+        let mut parts = Vec::new();
+        if !build_locks.is_empty() {
+            parts.push(format!("build lock(s): {}", build_locks.join(", ")));
+        }
+        if !exclusive_locks.is_empty() {
+            parts.push(format!(
+                "exclusive/GPU lock(s): {}",
+                exclusive_locks.join(", ")
+            ));
+        }
         format!(
-            "No locks are configured for '{target_canon}' in peerswarm.toml (define a [resources.definitions.<name>] entry with ssh_host = \"{target_canon}\", or omit --locks)."
+            "Configured lock(s) for '{target_canon}': {} (omitting --locks provides no concurrency protection).",
+            parts.join("; ")
         )
     } else {
         format!(
-            "Valid lock(s) for '{target_canon}': {} (or omit --locks if none apply).",
-            valid.join(", ")
+            "No locks are configured for '{target_canon}' in peerswarm.toml (define a [resources.definitions.<name>] entry with ssh_host = \"{target_canon}\"; omitting --locks provides no concurrency protection)."
         )
     };
     bail!(
@@ -176,7 +263,9 @@ pub fn validate_locks_for_remote_host(
     );
 }
 
-/// Compute the strictest configured `default_build_jobs` cap across all held resources.
+/// Compute the strictest configured default `CARGO_BUILD_JOBS` env cap across all held resources.
+/// Note: this sets a default env cap, not a hard limit (`cargo -j N` or an inner script setting
+/// `CARGO_BUILD_JOBS` still overrides it).
 pub fn effective_default_build_jobs(ws: &Workspace, resources: &[String]) -> Option<u32> {
     resources
         .iter()
@@ -200,113 +289,133 @@ pub fn clamp_build_jobs(existing: Option<&str>, max_jobs: u32) -> u32 {
 }
 
 /// Parse `avg10=<val>` from the `some` line of Linux `/proc/pressure/{cpu,memory}`.
-pub fn parse_psi_some_avg10(text: &str) -> Option<f64> {
+/// Returns an explicit error reason when missing, malformed, NaN, infinite, or negative (I3).
+pub fn parse_psi_some_avg10(text: &str) -> std::result::Result<f64, String> {
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("some ") {
             for tok in trimmed.split_whitespace().skip(1) {
                 if let Some(val) = tok.strip_prefix("avg10=") {
-                    if let Ok(n) = val.parse::<f64>() {
-                        if n.is_finite() && n >= 0.0 {
-                            return Some(n);
-                        }
+                    let parsed = val
+                        .parse::<f64>()
+                        .map_err(|_| format!("malformed avg10 value {:?}", val))?;
+                    if !parsed.is_finite() {
+                        return Err(format!("non-finite avg10 value {:?}", val));
                     }
+                    if parsed < 0.0 {
+                        return Err(format!("negative avg10 value {:?}", val));
+                    }
+                    return Ok(parsed);
                 }
             }
+            return Err("missing avg10= field on PSI 'some' line".to_string());
         }
     }
-    None
+    Err("missing PSI 'some' line".to_string())
 }
 
 /// Parse stdout from `# PEERSWARM_PSI_PROBE` (`CPU:...` / `MEM:...` lines).
-pub fn parse_remote_psi_output(stdout: &str) -> PsiSample {
-    let mut cpu_avg10 = None;
-    let mut mem_avg10 = None;
+/// Both CPU and memory `some avg10` values are required; missing or invalid values fail (I3).
+pub fn parse_remote_psi_output(stdout: &str) -> std::result::Result<PsiSample, String> {
+    let mut cpu_line: Option<&str> = None;
+    let mut mem_line: Option<&str> = None;
     for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix("CPU:") {
-            cpu_avg10 = parse_psi_some_avg10(rest);
+            cpu_line = Some(rest);
         } else if let Some(rest) = line.strip_prefix("MEM:") {
-            mem_avg10 = parse_psi_some_avg10(rest);
+            mem_line = Some(rest);
         }
     }
-    PsiSample {
+    let cpu_raw = cpu_line.ok_or_else(|| "missing CPU PSI line in probe output".to_string())?;
+    let mem_raw = mem_line.ok_or_else(|| "missing memory PSI line in probe output".to_string())?;
+    let cpu_avg10 =
+        parse_psi_some_avg10(cpu_raw).map_err(|e| format!("unreadable CPU PSI ({e})"))?;
+    let mem_avg10 =
+        parse_psi_some_avg10(mem_raw).map_err(|e| format!("unreadable memory PSI ({e})"))?;
+    Ok(PsiSample {
         cpu_avg10,
         mem_avg10,
-    }
+    })
 }
 
-fn probe_local_psi() -> PsiSample {
-    let cpu_avg10 = std::fs::read_to_string("/proc/pressure/cpu")
-        .ok()
-        .and_then(|s| parse_psi_some_avg10(&s));
-    let mem_avg10 = std::fs::read_to_string("/proc/pressure/memory")
-        .ok()
-        .and_then(|s| parse_psi_some_avg10(&s));
-    PsiSample {
+fn probe_local_psi() -> std::result::Result<PsiSample, String> {
+    let cpu_raw = std::fs::read_to_string("/proc/pressure/cpu")
+        .map_err(|e| format!("failed reading /proc/pressure/cpu: {e}"))?;
+    let mem_raw = std::fs::read_to_string("/proc/pressure/memory")
+        .map_err(|e| format!("failed reading /proc/pressure/memory: {e}"))?;
+    let cpu_avg10 =
+        parse_psi_some_avg10(&cpu_raw).map_err(|e| format!("unreadable CPU PSI ({e})"))?;
+    let mem_avg10 =
+        parse_psi_some_avg10(&mem_raw).map_err(|e| format!("unreadable memory PSI ({e})"))?;
+    Ok(PsiSample {
         cpu_avg10,
         mem_avg10,
-    }
+    })
 }
 
-fn probe_remote_psi(host: &str, timeout: Duration) -> Result<PsiSample> {
+#[derive(Debug)]
+enum PsiProbeError {
+    Interrupted(i32),
+    Unreadable(String),
+}
+
+fn probe_remote_psi(host: &str, probe_deadline: Instant) -> std::result::Result<PsiSample, PsiProbeError> {
     let script = "# PEERSWARM_PSI_PROBE\nprintf 'CPU:'; head -n 1 /proc/pressure/cpu 2>/dev/null || true; printf '\\nMEM:'; head -n 1 /proc/pressure/memory 2>/dev/null || true; printf '\\n'";
-    let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-n",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=5",
+    match crate::jobs::run_ssh_bounded_capped(
         host,
         script,
-    ])
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed spawning ssh PSI probe for {host}"))?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        if RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("ssh PSI probe on {host} interrupted by signal");
-        }
-        if child.try_wait()?.is_some() {
-            let out = child.wait_with_output()?;
+        probe_deadline,
+        PRESSURE_PROBE_MAX_BYTES,
+        Some(&RECEIVED_SIGNAL),
+    ) {
+        crate::jobs::BoundedSshOutcome::Interrupted(sig) => Err(PsiProbeError::Interrupted(sig)),
+        crate::jobs::BoundedSshOutcome::TimedOut => Err(PsiProbeError::Unreadable(
+            "ssh PSI probe timed out".to_string(),
+        )),
+        crate::jobs::BoundedSshOutcome::SpawnFailed(err) => Err(PsiProbeError::Unreadable(
+            format!("failed spawning ssh PSI probe: {err}"),
+        )),
+        crate::jobs::BoundedSshOutcome::Output(out) => {
             if !out.status.success() {
-                bail!(
-                    "ssh PSI probe on {host} exited {:?}: {}",
-                    out.status.code(),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
+                let err_txt = String::from_utf8_lossy(&out.stderr);
+                let detail = err_txt.trim();
+                let msg = if detail.is_empty() {
+                    format!("ssh exited {:?}", out.status.code())
+                } else {
+                    format!("ssh exited {:?}: {detail}", out.status.code())
+                };
+                return Err(PsiProbeError::Unreadable(msg));
             }
-            return Ok(parse_remote_psi_output(&String::from_utf8_lossy(&out.stdout)));
+            parse_remote_psi_output(&String::from_utf8_lossy(&out.stdout))
+                .map_err(PsiProbeError::Unreadable)
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("ssh PSI probe on {host} timed out after {}s", timeout.as_secs());
-        }
-        thread::sleep(Duration::from_millis(25));
     }
 }
 
 #[derive(Debug)]
 enum PressureVerdict {
     Clear,
+    Interrupted(i32),
     Delayed {
         resource: String,
         host_label: String,
-        cpu_avg10: Option<f64>,
+        cpu_avg10: f64,
         max_cpu: f64,
-        mem_avg10: Option<f64>,
+        mem_avg10: f64,
         max_mem: f64,
+    },
+    Unreadable {
+        resource: String,
+        host_label: String,
+        reason: String,
     },
 }
 
-fn check_resources_pressure(ws: &Workspace, canonical: &[String]) -> PressureVerdict {
+fn check_resources_pressure(
+    ws: &Workspace,
+    canonical: &[String],
+    wait_deadline: Instant,
+) -> PressureVerdict {
     let local_label = local_coordinator_host_label(ws);
     for res in canonical {
         let Some(def) = ws.config.resources.definitions.get(res) else {
@@ -324,22 +433,42 @@ fn check_resources_pressure(ws: &Workspace, canonical: &[String]) -> PressureVer
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(DEFAULT_MAX_MEM_PSI_AVG10);
 
-        let (host_label, sample) = match def.ssh_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(ssh_host) => match probe_remote_psi(ssh_host, Duration::from_secs(6)) {
-                Ok(s) => (ws.canonicalize_host_name(ssh_host), s),
-                Err(err) => {
-                    eprintln!(
-                        "peerswarm resource: warning: PSI probe on {ssh_host} for '{res}' failed ({err}); proceeding without pressure delay"
-                    );
-                    continue;
+        let (host_label, sample) = match def
+            .ssh_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ssh_host) => {
+                let label = ws.canonicalize_host_name(ssh_host);
+                let probe_deadline = wait_deadline.min(Instant::now() + PRESSURE_PROBE_MAX_TIMEOUT);
+                match probe_remote_psi(ssh_host, probe_deadline) {
+                    Ok(s) => (label, s),
+                    Err(PsiProbeError::Interrupted(sig)) => {
+                        return PressureVerdict::Interrupted(sig);
+                    }
+                    Err(PsiProbeError::Unreadable(reason)) => {
+                        return PressureVerdict::Unreadable {
+                            resource: res.clone(),
+                            host_label: label,
+                            reason,
+                        };
+                    }
+                }
+            }
+            None => match probe_local_psi() {
+                Ok(s) => (local_label.clone(), s),
+                Err(reason) => {
+                    return PressureVerdict::Unreadable {
+                        resource: res.clone(),
+                        host_label: local_label,
+                        reason,
+                    };
                 }
             },
-            None => (local_label.clone(), probe_local_psi()),
         };
 
-        let cpu_over = sample.cpu_avg10.map(|v| v > max_cpu).unwrap_or(false);
-        let mem_over = sample.mem_avg10.map(|v| v > max_mem).unwrap_or(false);
-        if cpu_over || mem_over {
+        if sample.cpu_avg10 > max_cpu || sample.mem_avg10 > max_mem {
             return PressureVerdict::Delayed {
                 resource: res.clone(),
                 host_label,
@@ -1116,6 +1245,9 @@ pub fn acquire_ticket_with_meta(
     meta: &TicketMeta<'_>,
 ) -> Result<std::result::Result<GrantInfo, i32>> {
     let canonical = ws.canonicalize_resources(locks)?;
+    // Item #85 / Review #216 (I1): refuse multi-lock requests combining a pressure-checked
+    // resource with any other lock BEFORE inserting any ticket row into SQLite.
+    validate_pressure_lock_combination(ws, &canonical)?;
     let (pid, ticks) = current_pid_and_ticks();
     let raw_job_id: Option<i64> = std::env::var("PEERSWARM_JOB_ID")
         .ok()
@@ -1206,13 +1338,9 @@ pub fn acquire_ticket_with_meta(
                 .and_then(|d| d.pressure_check)
                 .unwrap_or(false)
         });
-    let pressure_probe_interval = if wait_secs <= 15 {
-        Duration::from_millis(250)
-    } else {
-        Duration::from_secs(2)
-    };
     let mut last_pressure_probe: Option<Instant> = None;
     let mut last_pressure_log: Option<Instant> = None;
+    let mut unreadable_attempts: u32 = 0;
 
     loop {
         let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
@@ -1222,6 +1350,7 @@ pub fn acquire_ticket_with_meta(
         }
 
         let mut pressure_delayed = false;
+        let mut probed_this_iter = false;
         if needs_pressure_check {
             // Only probe host PSI when slots are physically free & FIFO/backfill allows this
             // ticket to grant right now (zero SSH traffic while queued behind held slots!).
@@ -1239,34 +1368,63 @@ pub fn acquire_ticket_with_meta(
             )?;
             if ready_for_grant {
                 let probe_due = last_pressure_probe
-                    .map(|t| t.elapsed() >= pressure_probe_interval)
+                    .map(|t| t.elapsed() >= PRESSURE_PROBE_INTERVAL)
                     .unwrap_or(true);
                 if probe_due {
                     last_pressure_probe = Some(Instant::now());
-                    if let PressureVerdict::Delayed {
-                        resource,
-                        host_label,
-                        cpu_avg10,
-                        max_cpu,
-                        mem_avg10,
-                        max_mem,
-                    } = check_resources_pressure(ws, &canonical)
-                    {
-                        pressure_delayed = true;
-                        let should_log = last_pressure_log
-                            .map(|t| t.elapsed() >= Duration::from_secs(15))
-                            .unwrap_or(true);
-                        if should_log {
-                            last_pressure_log = Some(Instant::now());
-                            eprintln!(
-                                "peerswarm resource: delaying new grant for '{}' on {} due to host PSI pressure (cpu_avg10={:.2}/{:.2}, mem_avg10={:.2}/{:.2})",
-                                resource,
-                                host_label,
-                                cpu_avg10.unwrap_or(0.0),
-                                max_cpu,
-                                mem_avg10.unwrap_or(0.0),
-                                max_mem,
-                            );
+                    probed_this_iter = true;
+                    match check_resources_pressure(ws, &canonical, deadline) {
+                        PressureVerdict::Clear => {
+                            unreadable_attempts = 0;
+                        }
+                        PressureVerdict::Interrupted(sig) => {
+                            let _ = release_ticket(conn, seq);
+                            return Ok(Err(128 + sig));
+                        }
+                        PressureVerdict::Delayed {
+                            resource,
+                            host_label,
+                            cpu_avg10,
+                            max_cpu,
+                            mem_avg10,
+                            max_mem,
+                        } => {
+                            unreadable_attempts = 0;
+                            pressure_delayed = true;
+                            let should_log = last_pressure_log
+                                .map(|t| t.elapsed() >= Duration::from_secs(15))
+                                .unwrap_or(true);
+                            if should_log {
+                                last_pressure_log = Some(Instant::now());
+                                eprintln!(
+                                    "peerswarm resource: delaying new grant for '{}' on {} due to host PSI pressure (cpu_avg10={:.2}/{:.2}, mem_avg10={:.2}/{:.2})",
+                                    resource,
+                                    host_label,
+                                    cpu_avg10,
+                                    max_cpu,
+                                    mem_avg10,
+                                    max_mem,
+                                );
+                            }
+                        }
+                        PressureVerdict::Unreadable {
+                            resource,
+                            host_label,
+                            reason,
+                        } => {
+                            unreadable_attempts = unreadable_attempts.saturating_add(1);
+                            if unreadable_attempts <= MAX_UNREADABLE_PSI_RETRIES {
+                                pressure_delayed = true;
+                                eprintln!(
+                                    "peerswarm resource: warning: PSI unreadable for '{}' on {} ({reason}); retry {unreadable_attempts}/{MAX_UNREADABLE_PSI_RETRIES} within --wait",
+                                    resource, host_label
+                                );
+                            } else {
+                                eprintln!(
+                                    "peerswarm resource: warning: PSI unreadable for '{}' on {} after {unreadable_attempts} attempts ({reason}); granting without pressure verification",
+                                    resource, host_label
+                                );
+                            }
                         }
                     }
                 } else {
@@ -1275,6 +1433,25 @@ pub fn acquire_ticket_with_meta(
             } else {
                 pressure_delayed = true;
             }
+        }
+
+        // Review #216 (I2): ALWAYS re-check interrupt signal AFTER any probe and BEFORE granting!
+        let sig_after_probe = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+        if sig_after_probe != 0 {
+            let _ = release_ticket(conn, seq);
+            return Ok(Err(128 + sig_after_probe));
+        }
+
+        // Review #216 (N2): ALWAYS re-check `--wait` deadline after a probe and BEFORE granting so
+        // a slow probe can never grant a lease after `--wait` has already expired (while preserving
+        // single-shot `--wait 0` semantics for non-probed locks).
+        if probed_this_iter && Instant::now() >= deadline {
+            let _ = release_ticket(conn, seq);
+            eprintln!(
+                "peerswarm resource: timed out after {}s waiting for {:?}",
+                wait_secs, canonical
+            );
+            return Ok(Err(EXIT_WAIT_TIMEOUT));
         }
 
         if !pressure_delayed {
@@ -1304,7 +1481,12 @@ pub fn acquire_ticket_with_meta(
             );
             return Ok(Err(EXIT_WAIT_TIMEOUT));
         }
-        thread::sleep(Duration::from_millis(250));
+        let sleep_dur = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(250));
+        if !sleep_dur.is_zero() {
+            thread::sleep(sleep_dur);
+        }
     }
 }
 
@@ -2360,6 +2542,14 @@ pub fn exec_with_locks_worker(ws: &Workspace, opts: ExecOptions<'_>) -> Result<i
     if let Some(prefix) = &ws.config.resources.compat_env_prefix {
         cmd.env(format!("{prefix}_LOCKS_HELD"), &parent_held_csv);
     }
+    // Review #216 (I4): apply default `CARGO_BUILD_JOBS` cap in nested worker `resource exec`
+    // using the PARENT's held locks (`lease.held_locks`, e.g. `maxq-build`), NOT the borrowed
+    // worker-local alias (`build`). Note: default env cap only (explicit `cargo -j N` still wins).
+    if let Some(max_jobs) = effective_default_build_jobs(ws, &lease.held_locks) {
+        let existing = std::env::var("CARGO_BUILD_JOBS").ok();
+        let eff = clamp_build_jobs(existing.as_deref(), max_jobs);
+        cmd.env("CARGO_BUILD_JOBS", eff.to_string());
+    }
     let nice_val = opts.nice;
     unsafe {
         cmd.pre_exec(move || {
@@ -2693,7 +2883,7 @@ vendor = "google"
 model = "gemini-4-neon-high"
 
 [resources]
-order = ["sparks", "gpu0", "gpu1", "kakapo", "maxq", "maxq-build", "seed-legacy", "build", "cpu-gate"]
+order = ["sparks", "gpu0", "gpu1", "rhea", "kakapo", "maxq", "maxq-build", "seed-legacy", "build", "cpu-gate"]
 
 [resources.definitions.sparks]
 capacity = 1
@@ -2703,6 +2893,10 @@ capacity = 1
 
 [resources.definitions.gpu1]
 capacity = 1
+
+[resources.definitions.rhea]
+capacity = 1
+ssh_host = "rhea"
 
 [resources.definitions.kakapo]
 capacity = 3
@@ -2740,17 +2934,47 @@ capacity = 3
     fn test_validate_locks_for_remote_host_enforces_host_ownership() {
         let (_tmp, ws) = make_item85_test_workspace();
 
-        // Coordinator-local locks MUST be rejected for remote --host maxq
-        for local_lock in ["build", "cpu-gate", "gpu0", "gpu1", "sparks"] {
-            let err = validate_locks_for_remote_host(&ws, "maxq", &[local_lock.to_string()])
+        // Coordinator-local locks MUST be rejected for remote --host maxq.
+        // Review #216 N3: compile locks (`build`, `cpu-gate`) must suggest ONLY build locks
+        // (`maxq-build`) — NEVER exclusive/GPU lock `maxq` — and warn omitting `--locks` gives no protection.
+        for compile_lock in ["build", "cpu-gate"] {
+            let err = validate_locks_for_remote_host(&ws, "maxq", &[compile_lock.to_string()])
                 .unwrap_err();
             let msg = format!("{err:#}");
-            assert!(msg.contains(local_lock), "error missing lock name: {msg}");
+            assert!(msg.contains(compile_lock), "error missing lock name: {msg}");
+            assert!(msg.contains("raptor"), "error missing local host name 'raptor': {msg}");
+            assert!(msg.contains("maxq-build"), "error must name maxq-build: {msg}");
+            assert!(
+                msg.contains("do not use exclusive/GPU locks for compiles"),
+                "compile refusal must warn against GPU locks: {msg}"
+            );
+            assert!(
+                msg.contains("omitting --locks provides no concurrency protection"),
+                "refusal must state omitting --locks gives no protection: {msg}"
+            );
+        }
+        // Serving Spark (`rhea`, cap=1 exclusive only) compile refusal must NOT suggest `rhea` for compiles
+        let err_rhea =
+            validate_locks_for_remote_host(&ws, "rhea", &["build".to_string()]).unwrap_err();
+        let msg_rhea = format!("{err_rhea:#}");
+        assert!(
+            msg_rhea.contains("No build lock is configured for 'rhea'")
+                && msg_rhea.contains("do not use exclusive/GPU lock(s) [rhea] for CPU compiles")
+                && msg_rhea.contains("omitting --locks provides no concurrency protection"),
+            "unexpected rhea compile refusal: {msg_rhea}"
+        );
+
+        for local_hw in ["gpu0", "gpu1", "sparks"] {
+            let err =
+                validate_locks_for_remote_host(&ws, "maxq", &[local_hw.to_string()]).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains(local_hw), "error missing lock name: {msg}");
             assert!(msg.contains("raptor"), "error missing local host name 'raptor': {msg}");
             assert!(
                 msg.contains("maxq-build") && msg.contains("maxq"),
-                "error must list valid maxq locks: {msg}"
+                "error must list configured maxq locks by role: {msg}"
             );
+            assert!(msg.contains("omitting --locks provides no concurrency protection"));
         }
 
         // Wrong remote host lock MUST be rejected
@@ -2786,12 +3010,32 @@ capacity = 3
         // Reserved local lock names never match even if someone passed `--host build`
         assert!(validate_locks_for_remote_host(&ws, "build", &["build".to_string()]).is_err());
 
-        // Unconfigured host gives actionable message suggesting peerswarm.toml or omitting --locks
+        // Unconfigured host gives actionable message suggesting peerswarm.toml & warning on omitting --locks
         let err_unknown =
             validate_locks_for_remote_host(&ws, "unconfigured-box", &["build".to_string()])
                 .unwrap_err();
         let msg_unknown = format!("{err_unknown:#}");
         assert!(msg_unknown.contains("No locks are configured for 'unconfigured-box'"));
+        assert!(msg_unknown.contains("omitting --locks provides no concurrency protection"));
+
+        // Review #216 (I1): multi-lock requests combining a pressure_check resource with any other
+        // lock MUST fail closed; single pressure lock and non-pressure multi-locks succeed.
+        assert!(validate_pressure_lock_combination(&ws, &["maxq-build".into()]).is_ok());
+        assert!(
+            validate_pressure_lock_combination(&ws, &["sparks".into(), "gpu0".into(), "gpu1".into()])
+                .is_ok()
+        );
+        let err_combo1 =
+            validate_pressure_lock_combination(&ws, &["maxq".into(), "maxq-build".into()])
+                .unwrap_err();
+        assert!(
+            format!("{err_combo1:#}").contains("cannot be combined with other locks"),
+            "got: {err_combo1:#}"
+        );
+        let err_combo2 =
+            validate_pressure_lock_combination(&ws, &["maxq-build".into(), "build".into()])
+                .unwrap_err();
+        assert!(format!("{err_combo2:#}").contains("maxq-build"));
     }
 
     #[test]
@@ -2815,13 +3059,25 @@ capacity = 3
         assert_eq!(clamp_build_jobs(Some("24"), 8), 8);
 
         let psi_cpu = "some avg10=12.34 avg60=5.67 avg300=1.23 total=999\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
-        assert_eq!(parse_psi_some_avg10(psi_cpu), Some(12.34));
-        assert_eq!(parse_psi_some_avg10("full avg10=99.0\n"), None);
-        assert_eq!(parse_psi_some_avg10(""), None);
+        assert_eq!(parse_psi_some_avg10(psi_cpu), Ok(12.34));
+        assert!(parse_psi_some_avg10("full avg10=99.0\n").is_err());
+        assert!(parse_psi_some_avg10("").is_err());
+        assert!(parse_psi_some_avg10("some avg10=NaN avg60=0.0\n").is_err());
+        assert!(parse_psi_some_avg10("some avg10=inf avg60=0.0\n").is_err());
+        assert!(parse_psi_some_avg10("some avg10=-1.5 avg60=0.0\n").is_err());
+        assert!(parse_psi_some_avg10("some avg10=oops avg60=0.0\n").is_err());
 
-        let remote_out = "CPU:some avg10=18.50 avg60=2.00 avg300=0.50 total=10\nMEM:some avg10=3.25 avg60=1.00 avg300=0.25 total=5\n";
-        let sample = parse_remote_psi_output(remote_out);
-        assert_eq!(sample.cpu_avg10, Some(18.50));
-        assert_eq!(sample.mem_avg10, Some(3.25));
+        // Review #216 (I3): BOTH CPU and memory PSI values are required and must be valid finite >= 0
+        let remote_ok = "CPU:some avg10=18.50 avg60=2.00 avg300=0.50 total=10\nMEM:some avg10=3.25 avg60=1.00 avg300=0.25 total=5\n";
+        let sample = parse_remote_psi_output(remote_ok).unwrap();
+        assert_eq!(sample.cpu_avg10, 18.50);
+        assert_eq!(sample.mem_avg10, 3.25);
+
+        assert!(parse_remote_psi_output("CPU:\nMEM:some avg10=1.00 total=1\n").is_err());
+        assert!(parse_remote_psi_output("CPU:some avg10=1.00 total=1\nMEM:\n").is_err());
+        assert!(parse_remote_psi_output("MEM:some avg10=1.00 total=1\n").is_err());
+        assert!(parse_remote_psi_output("CPU:some avg10=1.00 total=1\n").is_err());
+        assert!(parse_remote_psi_output("CPU:some avg10=NaN total=1\nMEM:some avg10=1.00 total=1\n").is_err());
+        assert!(parse_remote_psi_output("CPU:some avg10=1.00 total=1\nMEM:some avg10=-0.1 total=1\n").is_err());
     }
 }
