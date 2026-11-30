@@ -363,6 +363,7 @@ pub fn parse_codex_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
 
 /// Passive zero-keystroke scrape of bottom status lines (works great for Codex `weekly 88% left`).
 pub fn parse_status_bar_usage(cli: &str, raw: &str, _now: DateTime<Utc>) -> Option<ParsedUsage> {
+    if cli != "codex" { return None; }
     let text = tmux::strip_ansi(raw);
     let lines: Vec<&str> = text
         .lines()
@@ -372,7 +373,13 @@ pub fn parse_status_bar_usage(cli: &str, raw: &str, _now: DateTime<Utc>) -> Opti
     if lines.is_empty() {
         return None;
     }
-    let tail = lines[lines.len().saturating_sub(6)..].join("\n");
+    // Only a recognizable final Codex provider footer is passive evidence.
+    // Do not parse arbitrary discussion or old /usage screenshots in prose.
+    let tail = *lines.last()?;
+    static FOOTER_RE: OnceLock<Regex> = OnceLock::new();
+    if !FOOTER_RE.get_or_init(|| Regex::new(r"(?i)^gpt-[^\n]*?·[^\n]*?\bcontext[ \t]+\d+(?:\.\d+)?%[ \t]+left\b[ \t]*·").unwrap()).is_match(tail) {
+        return None;
+    }
     let mut out = ParsedUsage {
         source: "status_bar".to_string(),
         ..Default::default()
@@ -409,14 +416,7 @@ pub fn parse_status_bar_usage(cli: &str, raw: &str, _now: DateTime<Utc>) -> Opti
         }
     }
 
-    if out.weekly_remaining_pct.is_none() && out.five_hour_remaining_pct.is_none() {
-        // Check if screen already happens to have full /usage output open
-        return match cli {
-            "agy" => parse_agy_usage(&text, Utc::now()),
-            "claude" => parse_claude_usage(&text, Utc::now()),
-            _ => None,
-        };
-    }
+    if out.weekly_remaining_pct.is_none() && out.five_hour_remaining_pct.is_none() { return None; }
 
     out.exhausted = out.weekly_remaining_pct.map(|p| p <= 0.5).unwrap_or(false)
         || out.five_hour_remaining_pct.map(|p| p <= 0.5).unwrap_or(false);
@@ -728,8 +728,76 @@ pub fn record_usage_snapshot(
     Ok(())
 }
 
+fn codex_status_blocks(screen: &str) -> Vec<&str> {
+    let mut offsets = Vec::new();
+    let mut offset = 0;
+    for line in screen.split_inclusive('\n') {
+        let command = line.trim().trim_start_matches(['❯', '›', '>']).trim();
+        if command == "/status" { offsets.push(offset + line.len()); }
+        offset += line.len();
+    }
+    offsets.iter().enumerate().map(|(i, &start)| {
+        let end = offsets.get(i + 1).copied().unwrap_or(screen.len());
+        &screen[start..end]
+    }).collect()
+}
+
+fn new_usage_reading(cli: &str, before: &str, current: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
+    if before == current || tmux::classify_screen(cli, current).0 == "asking" {
+        return None;
+    }
+    match cli {
+        "agy" if usage_overlay("agy", current) && !usage_overlay("agy", before) => parse_agy_usage(current, now),
+        "claude" if usage_overlay("claude", current) && !usage_overlay("claude", before) => parse_claude_usage(current, now),
+        "codex" => {
+            // /status appears as a transcript block. Never reparse an old
+            // block still visible while the new command is loading.
+            let old = codex_status_blocks(before);
+            let new = codex_status_blocks(current);
+            let block = *new.last()?;
+            // If an earlier block scrolled off simultaneously, freshness is
+            // ambiguous. Fail closed instead of advancing the observation time.
+            if new.len() <= old.len() { return None; }
+            parse_codex_usage(block, now).filter(|p| p.source == "usage_cmd")
+        }
+        _ => None,
+    }
+}
+
+fn usage_overlay(cli: &str, screen: &str) -> bool {
+    // Refuse stale panel text above a new prompt/draft or an approval modal.
+    if screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12)
+        .any(|l| {
+            let trimmed = l.trim_start();
+            trimmed.starts_with(['❯', '›', '>']) || trimmed.starts_with('✶')
+                || l.to_ascii_lowercase().contains("esc to interrupt")
+        })
+        || tmux::classify_screen(cli, screen).0 == "asking" {
+        return false;
+    }
+    match cli {
+        "agy" => screen.lines().any(|l| l.trim().ends_with("Models & Quota")),
+        "claude" => screen.lines().any(|l| l.contains("Settings") && l.contains("Status") && l.contains("Usage")),
+        _ => false,
+    }
+}
+
+
 /// Idle-gated tmux `/usage` (or `/status` for codex) probe for a single peer.
 pub fn probe_peer_usage(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    force: bool,
+) -> Result<Option<ParsedUsage>> {
+    let Some(_input_guard) = tmux::try_peer_input_lock(ws, peer_id)? else {
+        return Ok(None);
+    };
+    probe_peer_usage_locked(ws, conn, peer_id, force)
+}
+
+/// Caller holds the peer input lock (also used by explicit CLI rechecks).
+pub(crate) fn probe_peer_usage_locked(
     ws: &Workspace,
     conn: &Connection,
     peer_id: &str,
@@ -747,7 +815,7 @@ pub fn probe_peer_usage(
     let account_id = crate::accounts::active_account_id(conn, peer_id)?;
 
     // First try passive status-bar scrape (zero keystrokes)
-    let initial_screen = tmux::capture_pane(&health.tmux_target, 120).unwrap_or_default();
+    let initial_screen = tmux::capture_pane(&health.tmux_target, 0).unwrap_or_default();
     if let Some(bar) = parse_status_bar_usage(&peer_cfg.cli, &initial_screen, Utc::now()) {
         record_usage_snapshot(conn, peer_id, &account_id, &bar)?;
     }
@@ -761,7 +829,8 @@ pub fn probe_peer_usage(
     let screen_idle = tmux::classify_screen(&peer_cfg.cli, &initial_screen).0 == "idle";
     let safe_to_probe = matches!(health.status.as_str(), "idle" | "quota_exhausted")
         || (health.status == "waiting" && screen_idle);
-    if !force && !safe_to_probe {
+    if !force && (!safe_to_probe || !tmux::screen_has_empty_prompt(&peer_cfg.cli, &initial_screen)
+        || tmux::peer_has_background_work(conn, peer_id, &initial_screen)?) {
         return Ok(None);
     }
     if peer_cfg.cli == "codex" && force && !tmux::ensure_codex_main_view(&health.tmux_target) {
@@ -774,36 +843,29 @@ pub fn probe_peer_usage(
         _ => return Ok(None),
     };
 
+    let before = tmux::capture_pane(&health.tmux_target, 0)?;
+    if !force && before != initial_screen { return Ok(None); }
     tmux::send_tmux_line(&health.tmux_target, cmd)?;
 
     let mut parsed: Option<ParsedUsage> = None;
     let deadline = std::time::Instant::now() + Duration::from_secs(7);
     while std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(600));
-        let cap = tmux::capture_pane(&health.tmux_target, 140).unwrap_or_default();
-        let now = Utc::now();
-        parsed = match peer_cfg.cli.as_str() {
-            "agy" => parse_agy_usage(&cap, now),
-            "claude" => parse_claude_usage(&cap, now),
-            "codex" => parse_codex_usage(&cap, now),
-            _ => None,
-        };
-        if parsed
-            .as_ref()
-            .map(|p| p.source == "usage_cmd")
-            .unwrap_or(false)
-        {
+        let cap = tmux::capture_pane(&health.tmux_target, 0)?;
+        if tmux::classify_screen(&peer_cfg.cli, &cap).0 == "asking" { return Ok(None); }
+        if let Some(reading) = new_usage_reading(&peer_cfg.cli, &before, &cap, Utc::now()) {
+            // No blind Escape on timeout or unfamiliar/changed screen.
+            if matches!(peer_cfg.cli.as_str(), "agy" | "claude") {
+                let confirm = tmux::capture_pane(&health.tmux_target, 0)?;
+                if confirm != cap || !usage_overlay(&peer_cfg.cli, &confirm) { return Ok(None); }
+                tmux::send_tmux_key(&health.tmux_target, "Escape")?;
+            }
+            parsed = Some(reading);
             break;
         }
     }
-
-    // Dismiss `/usage` overlay cleanly for agy and claude
-    if matches!(peer_cfg.cli.as_str(), "agy" | "claude") {
-        let _ = tmux::send_tmux_key(&health.tmux_target, "Escape");
-        thread::sleep(Duration::from_millis(250));
-    }
-
     if let Some(ref p) = parsed {
+        if crate::accounts::active_account_id(conn, peer_id)? != account_id { return Ok(None); }
         record_usage_snapshot(conn, peer_id, &account_id, p)?;
         let _ = log_event(
             conn,
@@ -2973,7 +3035,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
                 (
                     "EXHAUSTED".to_string(),
                     0.0,
-                    "all configured accounts exhausted; wait for reset or run `peerswarm account recheck`"
+                    "active quota exhausted and no standby account above reserve; wait for reset or run `peerswarm account recheck`"
                         .to_string(),
                 )
             }
@@ -4029,19 +4091,10 @@ pub fn evaluate_budget_notices(
             .and_then(|p| p.effective_accounts().first().map(|a| a.id.clone()))
             .unwrap_or_else(|| "default".to_string());
         let peer_title = title_case_peer(&peer.peer_id);
-
-        // Fetch peer's live status from `peers` table (for rate_limited / quota_exhausted signals)
-        let peer_status: String = conn
-            .query_row(
-                "SELECT status FROM peers WHERE id = ?1",
-                params![peer.peer_id],
-                |r| r.get(0),
-            )
-            .unwrap_or_default();
-        let peer_status_exhausted = matches!(
-            peer_status.as_str(),
-            "rate_limited" | "quota_exhausted"
-        );
+        // Include health status as notice context only; it must not decide
+        // whether a quota transition has occurred.
+        let peer_status: String = conn.query_row("SELECT status FROM peers WHERE id=?1",
+            params![peer.peer_id], |r| r.get(0)).unwrap_or_default();
 
         // Track peer-level active account for baseline seeding
         let mut peer_st = load_budget_notice_state(conn, &peer.peer_id, "__peer__")?.unwrap_or(
@@ -4077,9 +4130,8 @@ pub fn evaluate_budget_notices(
                 && acc.credits_balance.map(|c| c > 0.0).unwrap_or(false);
             let is_throttled_now = acc.is_active
                 && matches!(peer.routing_status.as_str(), "MODERATE" | "CONSERVE");
-            let is_exhausted_raw = acc.exhausted
-                || (acc.is_active && peer_status_exhausted)
-                || eff_rem.map(|r| r <= 0.0).unwrap_or(false);
+            // Pane classification is a health signal, not provider usage evidence.
+            let is_exhausted_raw = acc.exhausted || eff_rem.map(|r| r <= 0.0).unwrap_or(false);
 
             let Some(mut st) = load_budget_notice_state(conn, &peer.peer_id, &acc.account_id)? else {
                 // First-ever baseline observation: seed state silently, emit ZERO notices!
@@ -4376,6 +4428,26 @@ pub fn mark_notice_read(conn: &Connection, notice_id: i64) -> Result<(usize, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_probe_never_reuses_old_status_or_closes_changed_overlay() {
+        let old = "› /status\nAccount: fixture\nWeekly limit: 77% left\n› \n";
+        let no_read = "› /status\nAccount: fixture\nWeekly limit: 77% left\n› /status\nLoading...\n";
+        let fresh = "› /status\nAccount: fixture\nWeekly limit: 77% left\n› /status\nAccount: fixture\nWeekly limit: 79% left\n› \n";
+        assert!(new_usage_reading("codex", old, no_read, Utc::now()).is_none());
+        assert!(new_usage_reading("codex", old, old, Utc::now()).is_none());
+        assert!(new_usage_reading("codex", old, &format!("{old}unrelated log\n"), Utc::now()).is_none());
+        assert_eq!(new_usage_reading("codex", old, fresh, Utc::now()).unwrap().weekly_remaining_pct, Some(79.0));
+        let pane = "Settings  Status   Config   Usage   Stats\nCurrent week (all models)\n13% used\n";
+        assert!(usage_overlay("claude", pane));
+        assert_eq!(new_usage_reading("claude", "❯ \n", pane, Utc::now()).unwrap().weekly_remaining_pct, Some(87.0));
+        for tail in ["❯ draft typed by human", "✶ Considering… (esc to interrupt)",
+            "Quick safety check: Is this a project you created?\n❯ No, exit\nYes, I trust this folder"] {
+            assert!(!usage_overlay("claude", &format!("{pane}{tail}\n")));
+        }
+        assert!(!tmux::screen_has_empty_prompt("codex", "› draft typed by a human\nContext 90% left\n"));
+        assert!(tmux::screen_has_empty_prompt("claude", "❯ \n"));
+    }
 
     #[test]
     fn test_estimate_tokens_per_pct_full_weekly_cycle_jitter_and_reset() {

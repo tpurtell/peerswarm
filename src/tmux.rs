@@ -2869,6 +2869,41 @@ pub fn probe_all_peers(ws: &Workspace, conn: &Connection) -> Result<Vec<PeerHeal
     Ok(out)
 }
 
+/// Serialize cooperating PeerSwarm input actions across processes. Keep the
+/// file itself (never unlink a live lock); dropping the handle releases it.
+pub(crate) fn try_peer_input_lock(ws: &Workspace, peer_id: &str) -> Result<Option<std::fs::File>> {
+    use sha2::{Digest, Sha256};
+    if !ws.config.peers.contains_key(peer_id) {
+        bail!("unknown peer '{peer_id}'");
+    }
+    let dir = ws.state_dir.join("work").join("peer-input-locks");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{:x}.lock", Sha256::digest(peer_id.as_bytes())));
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+pub(crate) fn peer_has_background_work(conn: &Connection, peer_id: &str, screen: &str) -> Result<bool> {
+    let active: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM subagents WHERE peer_id=?1 AND status='running'",
+        params![peer_id], |r| r.get(0),
+    )?;
+    static BACKGROUND_RE: OnceLock<Regex> = OnceLock::new();
+    let marker = BACKGROUND_RE.get_or_init(|| Regex::new(r"(?i)\b[1-9]\d*[ \t]+(?:background[ \t]+tasks?|subagents?(?:\(s\))?)\b").unwrap());
+    Ok(active > 0 || screen.lines().rev().take(12).any(|l| marker.is_match(l)))
+}
+
+pub(crate) fn screen_has_empty_prompt(cli: &str, screen: &str) -> bool {
+    screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12)
+        .find(|l| l.trim_start().starts_with(['❯', '›', '>']))
+        .is_some_and(|line| matches!(line.trim(), "❯" | "›" | ">")
+            || (cli == "codex" && line.trim() == "› Ask Codex to do anything"))
+}
+
 pub fn maybe_nudge_peer(
     ws: &Workspace,
     conn: &Connection,
@@ -2876,6 +2911,13 @@ pub fn maybe_nudge_peer(
     message: Option<&str>,
     force: bool,
 ) -> Result<NudgeOutcome> {
+    let Some(_input_guard) = try_peer_input_lock(ws, peer_id)? else {
+        return Ok(NudgeOutcome {
+            peer_id: peer_id.to_string(),
+            nudged: false,
+            reason: "peer input action already in progress".to_string(),
+        });
+    };
     let health = probe_peer_health(ws, conn, peer_id)?;
 
     if !force {

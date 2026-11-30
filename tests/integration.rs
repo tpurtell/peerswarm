@@ -1899,6 +1899,8 @@ CLAUDE AND GPT MODELS
     let codex_bar = "› Ask Codex to do anything\n  GPT-6.2-Sol high · /tmp/x · Context 100% left · weekly 88% left · 0 out\n";
     let cx_bar = usage::parse_status_bar_usage("codex", codex_bar, now).expect("codex bar");
     assert!((cx_bar.weekly_remaining_pct.unwrap() - 88.0).abs() < 0.01);
+    assert!(usage::parse_status_bar_usage("codex", "Review: weekly 0% left\n› \n", now).is_none());
+    assert!(usage::parse_status_bar_usage("claude", claude_raw, now).is_none());
 
     // 5. Screen classifiers for real placeholder prompts & trust dialogs
     assert_eq!(tmux::classify_screen("codex", codex_bar).0, "idle");
@@ -2019,6 +2021,46 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     assert_eq!(re.len(), 1);
     let after_recheck = accounts::list_accounts(&conn, Some("claude")).unwrap();
     assert!(after_recheck.iter().all(|a| !a.exhausted));
+
+    // An arbitrary health diagnostic (even a correctly classified blocked
+    // pane) cannot authorize a persistent account flag, notice or switch.
+    usage::set_account_quota(&conn, "claude", "vimoin", Some(87.0), None, Some(future_reset.clone())).unwrap();
+    usage::set_account_quota(&conn, "claude", "tpurtell", Some(80.0), None, Some(future_reset.clone())).unwrap();
+    usage::evaluate_budget_notices(&ws, &conn).unwrap();
+    conn.execute("UPDATE peers SET status='quota_exhausted' WHERE id='claude'", []).unwrap();
+    assert!(accounts::evaluate_auto_failover(&ws, &conn).unwrap().is_empty());
+    assert!(usage::evaluate_budget_notices(&ws, &conn).unwrap().iter().all(|n| n.transition != "exhausted"));
+    assert!(!accounts::list_accounts(&conn, Some("claude")).unwrap().into_iter().find(|a| a.is_active).unwrap().exhausted);
+
+    // Legacy flag cleanup: trusted matching positive reading is retained,
+    // true numeric depletion is not cleared, metadata is not made newer.
+    let observed: String = conn.query_row("SELECT MAX(created_at) FROM usage_snapshots WHERE peer_id='claude' AND account_id='vimoin'", [], |r| r.get(0)).unwrap();
+    usage::set_account_quota(&conn, "claude", "tpurtell", Some(0.0), None, Some(future_reset.clone())).unwrap();
+    let flag_time = (Utc::now() + ChronoDuration::seconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    conn.execute("UPDATE accounts SET exhausted=1, exhausted_at=?1, last_checked_at=?1 WHERE peer_id='claude' AND account_id='vimoin'", [&flag_time]).unwrap();
+    assert_eq!(accounts::reconcile_legacy_quota_flags(&conn).unwrap(), 1);
+    assert_eq!(accounts::reconcile_legacy_quota_flags(&conn).unwrap(), 0);
+    let list = accounts::list_accounts(&conn, Some("claude")).unwrap();
+    let active = list.iter().find(|a| a.is_active).unwrap();
+    assert!(!active.exhausted);
+    assert_eq!(active.last_checked_at.as_deref(), Some(observed.as_str()));
+    assert!(list.iter().find(|a| !a.is_active).unwrap().exhausted);
+
+    // Real depletion + healthy standby still cannot kill an active subagent.
+    usage::set_account_quota(&conn, "claude", "vimoin", Some(0.0), None, Some(future_reset.clone())).unwrap();
+    usage::set_account_quota(&conn, "claude", "tpurtell", Some(80.0), None, Some(future_reset.clone())).unwrap();
+    let mut guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+    guard.preflight_start_scratch_server("quota-sentinel").unwrap();
+    let (session, window) = ws.tmux_session_for("claude");
+    guard.track_session(&session);
+    let mut launch = Command::new("tmux");
+    launch.arg("-S").arg(guard.socket_path()).args(["new-session", "-d", "-s", &session]);
+    if let Some(window) = &window { launch.args(["-n", window]); }
+    assert!(launch.arg("printf 'You have reached your weekly limit.\n2 background tasks\n❯ '; sleep 30").status().unwrap().success());
+    thread::sleep(Duration::from_millis(300));
+    conn.execute("INSERT INTO subagents(id,peer_id,status,started_at,last_seen_at) VALUES('quota-fixture','claude','running',?1,?1)", [&flag_time]).unwrap();
+    assert!(accounts::evaluate_auto_failover(&ws, &conn).unwrap().is_empty());
+    assert_eq!(accounts::active_account_id(&conn, "claude").unwrap(), "vimoin");
 }
 
 #[test]

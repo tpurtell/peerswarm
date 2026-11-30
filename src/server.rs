@@ -343,6 +343,9 @@ pub fn collect_once(
     }
 
     // 7. Automatic bidirectional multi-account failover
+    if let Err(err) = accounts::reconcile_legacy_quota_flags(conn) {
+        db::append_swarm_log(ws, "WARN", "quota-evidence", &format!("Legacy quota flag reconciliation failed: {err}"));
+    }
     if run_failover {
         match accounts::evaluate_auto_failover(ws, conn) {
             Ok(events) => {

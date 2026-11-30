@@ -170,6 +170,22 @@ pub fn switch_account(
     probe_after: bool,
     notify_master: bool,
 ) -> Result<AccountSwitchOutcome> {
+    switch_account_impl(ws, conn, peer_id, target_account, reason, probe_after, notify_master, false)?
+        .ok_or_else(|| anyhow::anyhow!("peer input action already in progress"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_account_impl(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    target_account: Option<&str>,
+    reason: &str,
+    probe_after: bool,
+    notify_master: bool,
+    automatic: bool,
+) -> Result<Option<AccountSwitchOutcome>> {
+    let Some(input_guard) = tmux::try_peer_input_lock(ws, peer_id)? else { return Ok(None); };
     let peer_cfg = ws
         .config
         .peers
@@ -221,6 +237,31 @@ pub fn switch_account(
         }
     };
 
+    // Re-evaluate immediately before committing to an automatic relaunch.
+    // A real quota diagnostic may block a peer while subagents are still
+    // running; only a trusted depleted reading AND safe idle pane permit it.
+    if automatic {
+        let accounts = list_accounts(conn, Some(peer_id))?;
+        let now = Utc::now();
+        let Some(active) = accounts.iter().find(|a| a.is_active) else { return Ok(None); };
+        if active.account_id != from_account
+            || !confirmed_depleted(active, ws.config.budget.failover_below_pct, now)
+            || pick_failover_candidate(&accounts, ws.config.budget.failover_below_pct,
+                ws.config.budget.failover_cooldown_secs, now).is_none_or(|a| a.account_id != chosen_id) {
+            return Ok(None);
+        }
+        let health = tmux::probe_peer_health(ws, conn, peer_id)?;
+        if !health.pane_alive || health.waiter_alive || !matches!(health.status.as_str(), "idle" | "quota_exhausted") {
+            return Ok(None);
+        }
+        let screen = tmux::capture_pane(&health.tmux_target, 0)?;
+        let screen_status = tmux::classify_screen(&peer_cfg.cli, &screen).0;
+        if !matches!(screen_status, "idle" | "quota_exhausted")
+            || !tmux::screen_has_empty_prompt(&peer_cfg.cli, &screen)
+            || tmux::peer_has_background_work(conn, peer_id, &screen)? {
+            return Ok(None);
+        }
+    }
     let now = now_iso();
     conn.execute(
         "UPDATE accounts SET is_active = CASE WHEN account_id = ?2 THEN 1 ELSE 0 END,
@@ -237,6 +278,7 @@ pub fn switch_account(
     )?;
 
     let relaunched = tmux::relaunch_peer_with_active_account(ws, conn, peer_id)?;
+    drop(input_guard);
     let mut probed = false;
     if relaunched && probe_after {
         std::thread::sleep(std::time::Duration::from_secs(7));
@@ -287,14 +329,14 @@ pub fn switch_account(
         );
     }
 
-    Ok(AccountSwitchOutcome {
+    Ok(Some(AccountSwitchOutcome {
         peer_id: peer_id.to_string(),
         from_account,
         to_account: chosen_id,
         relaunched,
         probed,
         reason: reason.to_string(),
-    })
+    }))
 }
 
 /// Clear exhaustion/cooldown flags (e.g., after operator redeems a reset or switches manually),
@@ -317,14 +359,17 @@ pub fn recheck_accounts(
 
     let mut outcomes = Vec::new();
     for peer_id in peer_ids {
+        let input_guard = tmux::try_peer_input_lock(ws, &peer_id)?
+            .ok_or_else(|| anyhow::anyhow!("peer input action already in progress"))?;
         let cleared = conn.execute(
             "UPDATE accounts SET exhausted = 0, exhausted_at = NULL, last_switched_at = NULL WHERE peer_id = ?1",
             params![peer_id],
         )?;
         let _ = tmux::reset_breaker(conn, &peer_id);
         let active = active_account_id(conn, &peer_id)?;
-        let probed_res = usage::probe_peer_usage(ws, conn, &peer_id, true)?;
+        let probed_res = usage::probe_peer_usage_locked(ws, conn, &peer_id, true)?;
         let probed = probed_res.is_some();
+        drop(input_guard);
 
         let mut switched_to = None;
         if auto_switch {
@@ -382,6 +427,49 @@ pub fn recheck_accounts(
     Ok(outcomes)
 }
 
+fn confirmed_depleted(acc: &AccountRecord, threshold: f64, now: DateTime<Utc>) -> bool {
+    // Only numerical provider readings or explicit operator calibration
+    // authorize automatic quota failover, never a pane-classifier flag.
+    matches!(acc.source.as_deref(), Some("usage_cmd" | "jsonl" | "manual"))
+        && effective_remaining(acc, now).is_some_and(|remaining| remaining <= threshold)
+}
+
+/// Repair only legacy screen-derived flags contradicted by the last saved
+/// trusted usage snapshot. Restore the reading's actual timestamp, not now.
+/// No session input, account switch, or quota override is performed.
+pub fn reconcile_legacy_quota_flags(conn: &Connection) -> Result<usize> {
+    const KEY: &str = "quota.evidence_cleanup_v1";
+    if crate::db::get_meta(conn, KEY).is_some() { return Ok(0); }
+    let tx = conn.unchecked_transaction()?;
+    let rows = {
+        let mut stmt = tx.prepare(
+            "SELECT a.peer_id,a.account_id,s.created_at,s.source FROM accounts a
+             JOIN usage_snapshots s ON s.id=(SELECT id FROM usage_snapshots
+                 WHERE peer_id=a.peer_id AND account_id=a.account_id ORDER BY id DESC LIMIT 1)
+             WHERE a.exhausted=1 AND a.exhausted_at IS NOT NULL AND a.last_checked_at=a.exhausted_at
+               AND s.created_at<=a.exhausted_at
+               AND a.source IN ('usage_cmd','jsonl','manual') AND s.source IN ('usage_cmd','jsonl','manual')
+               AND a.weekly_remaining_pct IS s.weekly_remaining_pct
+               AND a.five_hour_remaining_pct IS s.five_hour_remaining_pct
+               AND (a.weekly_remaining_pct IS NULL OR a.weekly_remaining_pct>0.5)
+               AND (a.five_hour_remaining_pct IS NULL OR a.five_hour_remaining_pct>0.5)
+               AND (a.weekly_remaining_pct>0.5 OR a.five_hour_remaining_pct>0.5)"
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?,
+            r.get::<_,String>(2)?, r.get::<_,String>(3)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (peer, account, observed, source) in &rows {
+        tx.execute("UPDATE accounts SET exhausted=0, exhausted_at=NULL, last_checked_at=?3, source=?4
+            WHERE peer_id=?1 AND account_id=?2", params![peer, account, observed, source])?;
+        log_event(&tx, "account.quota_reconciled", "system", &format!(
+            "Cleared contradictory legacy quota flag for {peer}[{account}] from saved usage reading"), None)?;
+    }
+    crate::db::set_meta(&tx, KEY, &now_iso())?;
+    tx.commit()?;
+    Ok(rows.len())
+}
+
 /// Called periodically by the background collector daemon to handle automatic bidirectional failover.
 pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<AccountSwitchOutcome>> {
     if !ws.config.budget.auto_failover {
@@ -395,54 +483,30 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
         if accounts.len() < 2 {
             continue;
         }
-        let health = tmux::probe_peer_health(ws, conn, peer_id)?;
         let Some(active) = accounts.iter().find(|a| a.is_active) else {
             continue;
         };
-
-        // Mark active account exhausted if screen shows quota_exhausted
-        if health.status == "quota_exhausted" && !active.exhausted {
-            conn.execute(
-                "UPDATE accounts SET exhausted = 1, exhausted_at = COALESCE(exhausted_at, ?1), last_checked_at = ?1
-                 WHERE peer_id = ?2 AND account_id = ?3",
-                params![now_iso(), peer_id, active.account_id],
-            )?;
-        }
-
-        let refreshed = list_accounts(conn, Some(peer_id))?;
-        let Some(active_now) = refreshed.iter().find(|a| a.is_active) else {
-            continue;
-        };
-        let eff_rem = effective_remaining(active_now, now);
-        let needs_failover = if health.status == "quota_exhausted" || active_now.exhausted {
-            true
-        } else if let Some(rem) = eff_rem {
-            rem <= ws.config.budget.failover_below_pct && health.status == "idle"
-        } else {
-            false
-        };
-
-        if !needs_failover {
+        if !confirmed_depleted(active, ws.config.budget.failover_below_pct, now) {
             continue;
         }
-
+        let eff_rem = effective_remaining(active, now);
         if let Some(cand) = pick_failover_candidate(
-            &refreshed,
+            &accounts,
             ws.config.budget.failover_below_pct,
             ws.config.budget.failover_cooldown_secs,
             now,
         ) {
-            let reason = if health.status == "quota_exhausted" || active_now.exhausted {
-                format!("auto-failover: {} exhausted", active_now.account_id)
+            let reason = if eff_rem.is_some_and(|rem| rem <= 0.5) {
+                format!("auto-failover: {} confirmed depleted", active.account_id)
             } else {
                 format!(
                     "auto-failover: {} at {:.1}% <= {:.0}% threshold (idle)",
-                    active_now.account_id,
+                    active.account_id,
                     eff_rem.unwrap_or(0.0),
                     ws.config.budget.failover_below_pct
                 )
             };
-            let sw = switch_account(
+            let Some(sw) = switch_account_impl(
                 ws,
                 conn,
                 peer_id,
@@ -450,7 +514,8 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                 &reason,
                 true,
                 true,
-            )?;
+                true,
+            )? else { continue; };
             let _ = crate::usage::emit_failover_notice(ws, conn, &sw);
             switches.push(sw);
         }
