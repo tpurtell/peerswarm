@@ -4,7 +4,7 @@ use crate::models::now_iso;
 use crate::sessions;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -339,7 +339,8 @@ pub fn upsert_summary_full_v2(
         .map(|s| clean_field(s, 60))
         .filter(|s| !s.is_empty());
     let now = now_iso();
-    conn.execute(
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute(
         "INSERT INTO llm_summaries
             (entity_type, entity_id, source_hash, short_title, summary, verdict, bullets_json, tags_json, next, source, stale, model, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
@@ -371,10 +372,18 @@ pub fn upsert_summary_full_v2(
             now
         ],
     )?;
-    let _ = conn.execute(
-        "DELETE FROM summary_requests WHERE entity_type = ?1 AND entity_id = ?2",
-        params![entity_type, entity_id],
-    );
+    tx.execute(
+        "DELETE FROM summary_requests WHERE entity_type=?1 AND entity_id=?2
+         AND (entity_type!='artifact' OR source_hash IS NULL OR source_hash=?3)",
+        params![entity_type, entity_id, source_hash],
+    )?;
+    tx.execute(
+        "DELETE FROM summarizer_retries WHERE entity_type=?1 AND entity_id=?2
+         AND (source_hash=?3 OR NOT EXISTS(SELECT 1 FROM summary_requests
+              WHERE entity_type=?1 AND entity_id=?2))",
+        params![entity_type, entity_id, source_hash],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -409,13 +418,31 @@ fn normalize_tags(raw: &[String]) -> Vec<String> {
 }
 
 pub fn enqueue_summary_request(conn: &Connection, entity_type: &str, entity_id: &str) -> Result<()> {
-    conn.execute(
-        "INSERT INTO summary_requests (entity_type, entity_id, priority, requested_at)
-         VALUES (?1, ?2, 0, ?3)
-         ON CONFLICT(entity_type, entity_id) DO UPDATE SET
-           priority = 0",
-        params![entity_type, entity_id, now_iso()],
+    enqueue_summary_request_for_hash(conn, entity_type, entity_id, None)
+}
+
+fn enqueue_summary_request_for_hash(
+    conn: &Connection, entity_type: &str, entity_id: &str, source_hash: Option<&str>,
+) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO summary_requests (entity_type, entity_id, priority, requested_at, source_hash)
+         VALUES (?1, ?2, 0, ?3, ?4)
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET priority=0,
+           requested_at=CASE WHEN summary_requests.source_hash IS NOT NULL
+               AND excluded.source_hash IS NOT NULL
+               AND summary_requests.source_hash!=excluded.source_hash
+               THEN excluded.requested_at ELSE summary_requests.requested_at END,
+           source_hash=COALESCE(excluded.source_hash, summary_requests.source_hash)",
+        params![entity_type, entity_id, now_iso(), source_hash],
     )?;
+    if let Some(hash) = source_hash {
+        tx.execute(
+            "DELETE FROM summarizer_retries WHERE entity_type=?1 AND entity_id=?2 AND source_hash!=?3",
+            params![entity_type,entity_id,hash],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -430,12 +457,65 @@ pub fn last_failed_attempt_at(conn: &Connection, entity_type: &str, entity_id: &
     Ok(attempt.and_then(|(ok, at)| (!ok).then_some(at)))
 }
 
-const SUMMARY_FAILURE_BACKOFF_SECS: i64 = 60;
+const SUMMARY_FAILURE_MAX_BACKOFF_SECS: i64 = 3600;
 
-fn summary_failure_in_backoff(conn: &Connection, kind: &str, id: &str) -> Result<bool> {
-    Ok(last_failed_attempt_at(conn, kind, id)?
-        .as_deref().and_then(age_secs)
-        .is_some_and(|age| age < SUMMARY_FAILURE_BACKOFF_SECS))
+fn retry_delay_secs(failures: u32) -> i64 {
+    (60i64 << failures.saturating_sub(1).min(6)).min(SUMMARY_FAILURE_MAX_BACKOFF_SECS)
+}
+
+/// A retry is one logical summary attempt, regardless of how many configured
+/// provider routes were tried. Persist exponential backoff by content hash.
+fn record_summary_failure(conn: &Connection, job: &PendingSummaryJob, now: DateTime<Utc>) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if job.entity_type == "artifact" {
+        let still_requested: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM summary_requests WHERE entity_type='artifact'
+             AND entity_id=?1 AND source_hash=?2)",
+            params![job.entity_id,job.source_hash], |r| r.get(0),
+        )?;
+        if !still_requested {
+            // An earlier in-flight attempt must not penalize a newer version.
+            return Ok(());
+        }
+    }
+    let previous: Option<u32> = tx.query_row(
+        "SELECT failures FROM summarizer_retries WHERE entity_type=?1 AND entity_id=?2 AND source_hash=?3",
+        params![job.entity_type, job.entity_id, job.source_hash], |r| r.get(0),
+    ).optional()?;
+    let failures = previous.unwrap_or(0).saturating_add(1).min(7);
+    let at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let retry = (now + ChronoDuration::seconds(retry_delay_secs(failures)))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    tx.execute(
+        "INSERT INTO summarizer_retries(entity_type,entity_id,source_hash,failures,last_failure_at,retry_at)
+         VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(entity_type,entity_id) DO UPDATE SET source_hash=excluded.source_hash,
+           failures=excluded.failures,last_failure_at=excluded.last_failure_at,retry_at=excluded.retry_at",
+        params![job.entity_type, job.entity_id, job.source_hash, failures, at, retry],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn summary_failure_in_backoff(conn: &Connection, job: &PendingSummaryJob) -> Result<bool> {
+    // A changed document/hash gets a fresh attempt, even if its old version
+    // is backing off. UTC timestamps are persisted over service restarts.
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM summarizer_retries WHERE entity_type=?1
+         AND entity_id=?2 AND source_hash=?3 AND retry_at>?4)",
+        params![job.entity_type, job.entity_id, job.source_hash, now_iso()], |r| r.get(0),
+    )?)
+}
+
+fn pending_failure_at(conn: &Connection, kind: &str, id: &str, hash: Option<&str>) -> Result<Option<String>> {
+    if let Some(hash) = hash {
+        return Ok(conn.query_row(
+            "SELECT last_failure_at FROM summarizer_retries
+             WHERE entity_type=?1 AND entity_id=?2 AND source_hash=?3",
+            params![kind,id,hash], |r| r.get(0),
+        ).optional()?);
+    }
+    last_failed_attempt_at(conn, kind, id)
 }
 
 pub fn mark_summary_stale(
@@ -884,7 +964,7 @@ pub fn parse_llm_json_response_v2(raw_http_body: &str) -> Result<ParsedLlmSummar
         .unwrap_or(content)
         .trim();
     let parsed: serde_json::Value = serde_json::from_str(stripped)
-        .with_context(|| format!("LLM content was not valid JSON: {stripped}"))?;
+        .with_context(|| format!("LLM content was not valid JSON ({} bytes)", stripped.len()))?;
     let short_title = parsed
         .get("short_title")
         .and_then(|x| x.as_str())
@@ -1362,11 +1442,11 @@ pub fn lookup_or_request_summary(
     }
 
     if !available_routes(ws).is_empty() {
-        enqueue_summary_request(conn, kind_clean, id_clean)?;
+        enqueue_summary_request_for_hash(conn, kind_clean, id_clean, current_hash.as_deref())?;
         Ok(SummaryLookupOutcome::Pending {
             kind: kind_clean.to_string(),
             id: id_clean.to_string(),
-            last_failure_at: last_failed_attempt_at(conn, kind_clean, id_clean)?,
+            last_failure_at: pending_failure_at(conn, kind_clean, id_clean, current_hash.as_deref())?,
         })
     } else {
         Ok(SummaryLookupOutcome::Disabled {
@@ -1434,53 +1514,77 @@ pub fn collect_all_pending_jobs(
         });
     };
 
-    // --- Priority 0a: On-demand lazy summary_requests (e.g. `artifact` from GET /api/summary) ---
+    // --- Priority 0a: On-demand artifact requests. Other entity kinds are
+    // collected by their own scans and must not take these 20 document slots.
     {
         let mut stmt = conn.prepare(
-            "SELECT r.entity_type, r.entity_id FROM summary_requests r
-             ORDER BY COALESCE((SELECT c.ok=0 AND c.created_at>=?1 FROM summarizer_calls c
-                 WHERE c.entity_type=r.entity_type AND c.entity_id=r.entity_id ORDER BY c.id DESC LIMIT 1), 0),
-                 r.priority ASC, r.requested_at ASC LIMIT 20",
+            "SELECT r.entity_id, r.source_hash FROM summary_requests r
+             LEFT JOIN summarizer_retries f ON f.entity_type=r.entity_type AND f.entity_id=r.entity_id
+                 AND f.source_hash=r.source_hash
+             WHERE r.entity_type='artifact'
+             ORDER BY COALESCE(f.retry_at>?1,0), r.priority, r.requested_at LIMIT 20",
         )?;
-        let cutoff = (Utc::now() - ChronoDuration::seconds(SUMMARY_FAILURE_BACKOFF_SECS))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let reqs: Vec<(String, String)> = stmt
-            .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .flatten()
-            .collect();
-        for (et, eid) in reqs {
-            if et == "artifact" {
-                // Never run DeepSeek on link/author-summarized artifacts (§9.3) or operator uploads (§9.7).
-                if let Ok(Some(art)) = crate::artifact::get_artifact_by_rel_path(conn, &eid) {
-                    if art.url.is_some()
-                        || art.author_summary.is_some()
-                        || is_operator_upload_artifact(&art)
-                    {
-                        let _ = conn.execute(
-                            "DELETE FROM summary_requests WHERE entity_type = 'artifact' AND entity_id = ?1",
-                            params![eid],
-                        );
-                        continue;
-                    }
-                }
-                if let Some(job) = build_artifact_job(ws, &eid) {
-                    maybe_enqueue(
-                        0,
-                        "artifact",
-                        job.entity_id,
-                        job.source_hash,
-                        job.source_label,
-                        &job.system_prompt,
-                        job.user_prompt,
-                        None,
-                    );
-                } else {
-                    let _ = conn.execute(
-                        "DELETE FROM summary_requests WHERE entity_type = 'artifact' AND entity_id = ?1",
-                        params![eid],
-                    );
+        let reqs: Vec<(String, Option<String>)> = stmt
+            .query_map([now_iso()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (eid, requested_hash) in reqs {
+            // A request may be superseded by a GET for changed content while
+            // we read the file. Compare against the selected hash before
+            // adopting or deleting its queue row.
+            let delete_selected = || conn.execute(
+                "DELETE FROM summary_requests WHERE entity_type='artifact' AND entity_id=?1
+                 AND source_hash IS ?2", params![eid, requested_hash],
+            );
+            if let Some(art) = crate::artifact::get_artifact_by_rel_path(conn, &eid)? {
+                if art.url.is_some() || art.author_summary.is_some() || is_operator_upload_artifact(&art) {
+                    delete_selected()?;
+                    continue;
                 }
             }
+            let Some(job) = build_artifact_job(ws, &eid) else {
+                delete_selected()?;
+                continue;
+            };
+            let adopted = conn.execute(
+                "UPDATE summary_requests SET source_hash=?1
+                 WHERE entity_type='artifact' AND entity_id=?2 AND source_hash IS ?3",
+                params![job.source_hash, eid, requested_hash],
+            )?;
+            if adopted == 0 {
+                continue;
+            }
+            conn.execute(
+                "DELETE FROM summarizer_retries WHERE entity_type='artifact' AND entity_id=?1
+                 AND source_hash!=?2 AND EXISTS(SELECT 1 FROM summary_requests
+                     WHERE entity_type='artifact' AND entity_id=?1 AND source_hash=?2)",
+                params![eid,job.source_hash],
+            )?;
+            // A concurrent successful save can leave a duplicate queue row.
+            // Remove it only if this exact document version is cached and the
+            // queue still names it; a newer GET cannot be erased.
+            let cached: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM llm_summaries WHERE entity_type='artifact'
+                 AND entity_id=?1 AND source_hash=?2)",
+                params![eid, job.source_hash], |r| r.get(0),
+            )?;
+            if cached {
+                conn.execute(
+                    "UPDATE llm_summaries SET stale=0 WHERE entity_type='artifact'
+                     AND entity_id=?1 AND source_hash=?2",
+                    params![eid, job.source_hash],
+                )?;
+                conn.execute(
+                    "DELETE FROM summary_requests WHERE entity_type='artifact' AND entity_id=?1
+                     AND source_hash=?2 AND EXISTS(SELECT 1 FROM llm_summaries
+                     WHERE entity_type='artifact' AND entity_id=?1 AND source_hash=?2 AND stale=0)",
+                    params![eid, job.source_hash],
+                )?;
+                continue;
+            }
+            maybe_enqueue(
+                0, "artifact", job.entity_id, job.source_hash, job.source_label,
+                &job.system_prompt, job.user_prompt, None,
+            );
         }
     }
 
@@ -2305,10 +2409,11 @@ fn run_summarizer_pass_with(
         }
         // A failing entity must not monopolize the first queue position or
         // retry every sweep. A successful fallback clears this backoff.
-        if summary_failure_in_backoff(conn, &job.entity_type, &job.entity_id)? {
+        if summary_failure_in_backoff(conn, &job)? {
             continue;
         }
         let mut attempted = false;
+        let mut completed = false;
         for route in &routes {
             let retry_at = if has_alternates {
                 db::get_meta(conn, &route.cooldown_key())
@@ -2349,7 +2454,7 @@ fn run_summarizer_pass_with(
             record_summarizer_call(conn, &job.entity_type, &job.entity_id, result.is_ok())?;
             match result {
                 Ok(parsed) => {
-                    if upsert_summary_full_v2(
+                    upsert_summary_full_v2(
                         conn,
                         &job.entity_type,
                         &job.entity_id,
@@ -2363,11 +2468,9 @@ fn run_summarizer_pass_with(
                         Some(&job.source_label),
                         false,
                         route.model,
-                    )
-                    .is_ok()
-                    {
-                        saved += 1;
-                    }
+                    )?;
+                    saved += 1;
+                    completed = true;
                     break;
                 }
                 Err(err) => {
@@ -2399,6 +2502,9 @@ fn run_summarizer_pass_with(
         // entity can proceed on this sweep. Otherwise skip failed entities.
         if !attempted {
             break;
+        }
+        if !completed {
+            record_summary_failure(conn, &job, Utc::now())?;
         }
     }
     let remaining = total_pending.saturating_sub(saved);
@@ -2716,7 +2822,7 @@ mod tests {
         assert_eq!(run_summarizer_pass_with(&ws, &conn, true, |_, _, _, _, _, _| {
             panic!("recently failed entity was retried")
         }).unwrap(), 0);
-        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z'", []).unwrap();
+        conn.execute("UPDATE summarizer_retries SET retry_at='2000-01-01T00:00:00Z'", []).unwrap();
         let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
             attempted.push(model.to_string());
             Err(RetryableLlmError("temporary failure".into()).into())
@@ -2728,7 +2834,7 @@ mod tests {
             db::set_meta(&conn, &route.cooldown_key(), "0").unwrap();
         }
         attempted.clear();
-        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z'", []).unwrap();
+        conn.execute("UPDATE summarizer_retries SET retry_at='2000-01-01T00:00:00Z'", []).unwrap();
         let saved = run_summarizer_pass_with(&ws, &conn, true, |_, model, _, _, _, _| {
             attempted.push(model.to_string());
             mock_summary()
@@ -2788,7 +2894,11 @@ mod tests {
             panic!("failed artifact retried inside backoff")
         }).unwrap(), 0);
 
-        conn.execute("UPDATE summarizer_calls SET created_at='2000-01-01T00:00:00Z' WHERE entity_id=?1", [a]).unwrap();
+        conn.execute("UPDATE summarizer_retries SET retry_at='2000-01-01T00:00:00Z' WHERE entity_id=?1", [a]).unwrap();
+        let two_minutes_ago = (Utc::now() - ChronoDuration::minutes(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute("UPDATE summarizer_calls SET created_at=?1 WHERE entity_id=?2",
+            params![two_minutes_ago, a]).unwrap();
         assert_eq!(run_summarizer_pass_with(&ws, &conn, false, |_, model, _, _, _, user| {
             assert_eq!(model, "primary");
             assert!(user.contains("Fixture first artifact"));
@@ -2796,6 +2906,148 @@ mod tests {
         }).unwrap(), 1);
         assert!(matches!(lookup_or_request_summary(&ws, &conn, "artifact", a).unwrap(), SummaryLookupOutcome::Ready(_)));
         assert!(last_failed_attempt_at(&conn, "artifact", a).unwrap().is_none());
+        // The previous failure is still retained in the 24-hour call history.
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM summarizer_calls WHERE entity_id=?1 AND ok=0",
+            [a], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM summarizer_retries WHERE entity_id=?1",
+            [a], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn artifact_queue_skips_other_kinds_and_cooling_documents() {
+        let (_tmp, mut ws, conn) = fallback_test_workspace(true, 20);
+        ws.config.summarizer.batch_per_tick = 2;
+        // Non-artifact rows can live forever; they must never occupy document slots.
+        for n in 0..20 {
+            enqueue_summary_request(&conn, "item", &n.to_string()).unwrap();
+        }
+        for n in 0..20 {
+            let path = format!("data/wait-{n:02}.md");
+            std::fs::write(ws.data_dir.join(format!("wait-{n:02}.md")), "Fixture waiting artifact").unwrap();
+            assert!(matches!(lookup_or_request_summary(&ws, &conn, "artifact", &path).unwrap(),
+                SummaryLookupOutcome::Pending { .. }));
+            let job = build_artifact_job(&ws, &path).unwrap();
+            record_summary_failure(&conn, &job, Utc::now()).unwrap();
+        }
+        conn.execute("UPDATE summary_requests SET requested_at='2000-01-01T00:00:00Z'", []).unwrap();
+        let good = "data/good.md";
+        std::fs::write(ws.data_dir.join("good.md"), "Fixture ready artifact").unwrap();
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "artifact", good).unwrap(),
+            SummaryLookupOutcome::Pending { .. }));
+        // The new request must be among the first 20 documents despite 20
+        // older requests waiting on retries and 20 permanently queued items.
+        let jobs = collect_all_pending_jobs(&ws, &conn, &BTreeMap::new(), false).unwrap();
+        assert!(jobs.iter().any(|j| j.entity_id == good));
+        let mut calls = 0;
+        let saved = run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, _, user| {
+            calls += 1;
+            assert!(user.contains("Fixture ready artifact"));
+            mock_summary()
+        }).unwrap();
+        assert_eq!((saved,calls), (1,1));
+        // Backoff is exponential and bounded for unchanged failed content.
+        let job = build_artifact_job(&ws, "data/wait-00.md").unwrap();
+        for count in 2..=8 {
+            let at = Utc::now();
+            record_summary_failure(&conn, &job, at).unwrap();
+            let (failures, last, next): (u32,String,String) = conn.query_row(
+                "SELECT failures,last_failure_at,retry_at FROM summarizer_retries WHERE entity_id=?1",
+                [&job.entity_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+            ).unwrap();
+            assert_eq!(failures,count.min(7));
+            let delta = DateTime::parse_from_rfc3339(&next).unwrap()
+                .signed_duration_since(DateTime::parse_from_rfc3339(&last).unwrap()).num_seconds();
+            assert_eq!(delta, retry_delay_secs(count));
+        }
+        assert_eq!(retry_delay_secs(1),60);
+        assert_eq!(retry_delay_secs(2),120);
+        assert_eq!(retry_delay_secs(8),3600);
+        // A changed artifact resets waiting and failure display immediately.
+        std::fs::write(ws.data_dir.join("wait-00.md"), "Fixture changed artifact").unwrap();
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "artifact", &job.entity_id).unwrap(),
+            SummaryLookupOutcome::Pending { last_failure_at: None, .. }));
+        let changed = build_artifact_job(&ws, &job.entity_id).unwrap();
+        assert_ne!(changed.source_hash,job.source_hash);
+        assert!(!summary_failure_in_backoff(&conn,&changed).unwrap());
+        record_summary_failure(&conn, &changed, Utc::now()).unwrap();
+        assert_eq!(conn.query_row("SELECT failures FROM summarizer_retries WHERE entity_id=?1",
+            [&job.entity_id], |r| r.get::<_,u32>(0)).unwrap(),1);
+    }
+
+    #[test]
+    fn artifact_cache_cleanup_preserves_newer_queued_hash() {
+        let (_tmp, ws, conn) = fallback_test_workspace(true, 20);
+        let path = "data/doc.md";
+        let file = ws.data_dir.join("doc.md");
+        std::fs::write(&file, "Version one").unwrap();
+        let old = build_artifact_job(&ws,path).unwrap();
+        let save = |job: &PendingSummaryJob| upsert_summary_full_v2(&conn,"artifact",path,
+            &job.source_hash, "Fixture", "Summary", None, &[], &[], None,None,false,"fixture");
+        save(&old).unwrap();
+        // Simulate a GET's insert after a matching summary was cached.
+        enqueue_summary_request_for_hash(&conn,"artifact",path,Some(&old.source_hash)).unwrap();
+        let existing = load_summary_map(&conn).unwrap();
+        assert!(!collect_all_pending_jobs(&ws,&conn,&existing,false).unwrap()
+            .iter().any(|j| j.entity_id==path));
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM summary_requests WHERE entity_id=?1",
+            [path], |r| r.get::<_,i64>(0)).unwrap(),0);
+        std::fs::write(&file,"Version two").unwrap();
+        assert!(matches!(lookup_or_request_summary(&ws,&conn,"artifact",path).unwrap(),
+            SummaryLookupOutcome::Pending { .. }));
+        let new = build_artifact_job(&ws,path).unwrap();
+        assert_ne!(new.source_hash,old.source_hash);
+        // An in-flight result for the older hash cannot clear the new request.
+        save(&old).unwrap();
+        assert_eq!(conn.query_row("SELECT source_hash FROM summary_requests WHERE entity_id=?1",
+            [path], |r| r.get::<_,String>(0)).unwrap(),new.source_hash);
+        let existing = load_summary_map(&conn).unwrap();
+        assert!(collect_all_pending_jobs(&ws,&conn,&existing,false).unwrap()
+            .iter().any(|j| j.entity_id==path && j.source_hash==new.source_hash));
+        save(&new).unwrap();
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM summary_requests WHERE entity_id=?1",
+            [path], |r| r.get::<_,i64>(0)).unwrap(),0);
+    }
+
+    #[test]
+    fn summary_request_error_classifier_and_index() {
+        let response = ureq::Response::new(404, "Not Found", "{}").unwrap();
+        let err = ureq::Error::Status(404,response);
+        assert!(retryable_request_failure("https://openrouter.ai/api/v1",&err));
+        assert!(!retryable_request_failure("https://api.deepseek.com",&err));
+        let (_tmp,_ws,conn)=temp_workspace();
+        let index: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_index_list('summarizer_calls') WHERE name='idx_summarizer_calls_entity'",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(index,1);
+        let bad = r#"{"choices":[{"message":{"content":"PRIVATE_FIXTURE_MARKER is not JSON"}}]}"#;
+        let message = parse_llm_json_response_v2(bad).unwrap_err().to_string();
+        assert!(message.contains("not valid JSON"));
+        assert!(!message.contains("PRIVATE_FIXTURE_MARKER"));
+    }
+
+    #[test]
+    fn retry_schema_upgrades_legacy_queue_without_losing_requests() {
+        let tmp=tempfile::tempdir().unwrap();
+        let path=tmp.path().join("legacy.db");
+        {
+            let conn=Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE summary_requests(entity_type TEXT NOT NULL, entity_id TEXT NOT NULL,
+                   priority INTEGER NOT NULL DEFAULT 0, requested_at TEXT NOT NULL,
+                   PRIMARY KEY(entity_type,entity_id));
+                 INSERT INTO summary_requests VALUES('artifact','data/legacy.md',0,'2026-11-30T00:00:00Z');"
+            ).unwrap();
+        }
+        let conn=db::open_db(&path).unwrap();
+        let (at,hash):(String,Option<String>)=conn.query_row(
+            "SELECT requested_at,source_hash FROM summary_requests WHERE entity_id='data/legacy.md'",
+            [], |r| Ok((r.get(0)?,r.get(1)?)),
+        ).unwrap();
+        assert_eq!(at,"2026-11-30T00:00:00Z");
+        assert!(hash.is_none());
+        assert_eq!(db::get_meta(&conn,"version").as_deref(),Some(db::SCHEMA_VERSION));
+        let retries:i64=conn.query_row("SELECT COUNT(*) FROM summarizer_retries",[],|r|r.get(0)).unwrap();
+        assert_eq!(retries,0);
     }
 
     #[test]

@@ -5258,6 +5258,7 @@ fn test_dashboard_v2_summaries_health_and_priority_queue() {
         .collect();
     for expected in [
         "summaries.v2",
+        "summaries.queue_idempotent",
         "digest",
         "read_marks",
         "chat",
@@ -6861,6 +6862,12 @@ fn test_r2_summarizer_redaction_lazy_artifact_review_bullets_and_tags() {
     conn.execute("UPDATE summary_requests SET requested_at='2000-01-01T00:00:00Z' WHERE entity_id=?1",
         [&art.rel_path]).unwrap();
     summarizer::record_summarizer_call(&conn, "artifact", &art.rel_path, false).unwrap();
+    conn.execute(
+        "INSERT INTO summarizer_retries(entity_type,entity_id,source_hash,failures,last_failure_at,retry_at)
+         SELECT entity_type,entity_id,source_hash,1,'2026-11-30T00:00:00Z','2026-11-30T00:01:00Z'
+         FROM summary_requests WHERE entity_type='artifact' AND entity_id=?1",
+        [&art.rel_path],
+    ).unwrap();
     let (retry_h, retry_b) = http_get(&format!("/api/summary?kind=artifact&id={}", art.rel_path));
     assert!(retry_h.starts_with("HTTP/1.1 202 Accepted"));
     let retry_v: serde_json::Value = serde_json::from_str(&retry_b).unwrap();
@@ -7242,6 +7249,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
         "summaries.v2",
         "summaries.bullets",
         "summaries.artifact",
+        "summaries.queue_idempotent",
         "artifact.raw",
         "auth.session",
         "auth.passkey",

@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "17";
+pub const SCHEMA_VERSION: &str = "19";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -436,6 +436,17 @@ CREATE TABLE IF NOT EXISTS summary_requests (
     entity_id TEXT NOT NULL,
     priority INTEGER NOT NULL DEFAULT 0,
     requested_at TEXT NOT NULL,
+    source_hash TEXT,
+    PRIMARY KEY (entity_type, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS summarizer_retries (
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    failures INTEGER NOT NULL CHECK (failures > 0),
+    last_failure_at TEXT NOT NULL,
+    retry_at TEXT NOT NULL,
     PRIMARY KEY (entity_type, entity_id)
 );
 
@@ -527,6 +538,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "jobs", "pid_start_ticks", "INTEGER")?;
     ensure_column(&conn, "jobs", "remote_units_dir", "TEXT")?;
     ensure_column(&conn, "jobs", "retried_from_job_id", "INTEGER")?;
+    ensure_column(&conn, "summary_requests", "source_hash", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "bullets_json", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "tags_json", "TEXT")?;
     ensure_column(&conn, "llm_summaries", "verdict", "TEXT")?;

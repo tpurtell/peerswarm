@@ -2717,10 +2717,10 @@ model = "gemini-4-neon-high"
         }
 
         let conn = db::open_db(&db_path).unwrap();
-        assert_eq!(db::get_meta(&conn, "version").as_deref(), Some("17"));
+        assert_eq!(db::get_meta(&conn, "version").as_deref(), Some(db::SCHEMA_VERSION));
         drop(conn);
         let conn = db::open_db(&db_path).unwrap();
-        assert_eq!(db::get_meta(&conn, "version").as_deref(), Some("17"));
+        assert_eq!(db::get_meta(&conn, "version").as_deref(), Some(db::SCHEMA_VERSION));
 
         let ws = Workspace::load_from_root(repo).unwrap();
         let sess = vec![ColabSessionInfo {
