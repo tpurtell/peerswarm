@@ -2774,11 +2774,11 @@ fn handle_operator_post(
                     );
                 }
             };
-            let resolved_ctx = match context::parse_and_validate_context_refs(&conn, &raw_context_refs)
-            {
-                Ok(v) => v,
-                Err(msg) => return write_json_error(stream, 400, &msg),
-            };
+            let resolved_ctx =
+                match context::parse_and_validate_context_refs(ws, &conn, &raw_context_refs) {
+                    Ok(v) => v,
+                    Err(msg) => return write_json_error(stream, 400, &msg),
+                };
             let canonical_ctx = context::to_canonical_refs(&resolved_ctx);
 
             if subject.is_empty() && body_txt.is_empty() && resolved_atts.is_empty() {
@@ -2849,13 +2849,23 @@ fn handle_operator_post(
                 .filter(|s| !s.is_empty());
             let reply_to = v.get("reply_to").and_then(|x| x.as_i64());
 
-            // I7 + §9.8: Atomic insert-first `client_id` claim inside BEGIN IMMEDIATE with payload
-            // hash check (including canonicalized `context_refs` so different context is never conflated).
+            // I7 + §9.8 + Review #109 I5: Atomic insert-first `client_id` claim inside BEGIN IMMEDIATE.
+            // Preserve the EXACT legacy pre-v15 hash when `context_refs` is empty so cached plain-send
+            // retries across a hot-swap never get a false 409; use structured v2 canonical hash when
+            // `context_refs` is non-empty so different contexts are never conflated.
             if let Some(cid) = client_id {
-                let ctx_key = context::canonical_context_dedupe_key(&resolved_ctx);
-                let req_hash = summarizer::content_hash(&format!(
-                    "{to}|{kind}|{priority}|{subject}|{body_txt}|{item_id:?}|{thread_id:?}|{reply_to:?}|{att_ids:?}|{ctx_key}"
-                ));
+                let req_hash = compute_operator_send_request_hash(
+                    to,
+                    kind,
+                    priority,
+                    subject,
+                    body_txt,
+                    item_id,
+                    thread_id,
+                    reply_to,
+                    &att_ids,
+                    &resolved_ctx,
+                );
                 match operator::claim_send_dedupe(&mut conn, cid, &req_hash) {
                     Ok(operator::SendDedupeClaim::Acquired) => {}
                     Ok(operator::SendDedupeClaim::Cached(cached)) => {
@@ -4041,6 +4051,30 @@ fn hash_str(s: &str) -> String {
     format!("{:016x}", h.finish())
 }
 
+fn compute_operator_send_request_hash(
+    to: &str,
+    kind: &str,
+    priority: &str,
+    subject: &str,
+    body_txt: &str,
+    item_id: Option<i64>,
+    thread_id: Option<&str>,
+    reply_to: Option<i64>,
+    att_ids: &[i64],
+    resolved_ctx: &[crate::models::ContextRefView],
+) -> String {
+    if resolved_ctx.is_empty() {
+        summarizer::content_hash(&format!(
+            "{to}|{kind}|{priority}|{subject}|{body_txt}|{thread_id:?}|{reply_to:?}|{att_ids:?}"
+        ))
+    } else {
+        let ctx_key = context::canonical_context_dedupe_key(resolved_ctx);
+        summarizer::content_hash(&format!(
+            "v2|{to}|{kind}|{priority}|{subject}|{body_txt}|{item_id:?}|{thread_id:?}|{reply_to:?}|{att_ids:?}|{ctx_key}"
+        ))
+    }
+}
+
 fn hostname_string() -> String {
     std::fs::read_to_string("/etc/hostname")
         .ok()
@@ -4112,5 +4146,42 @@ mod tests {
                 .status,
             413
         );
+    }
+
+    #[test]
+    fn test_operator_send_request_hash_legacy_compat_and_context_distinction() {
+        let legacy_expected = summarizer::content_hash(
+            "claude|chat|high||hello|None|None|[]",
+        );
+        let plain = compute_operator_send_request_hash(
+            "claude", "chat", "high", "", "hello", None, None, None, &[], &[],
+        );
+        assert_eq!(
+            plain, legacy_expected,
+            "plain no-context send MUST keep exact pre-v15 dedup hash"
+        );
+
+        let ctx_a = vec![crate::models::ContextRefView {
+            kind: "item".into(),
+            id: "1".into(),
+            label: None,
+            status: None,
+            path: None,
+        }];
+        let ctx_b = vec![crate::models::ContextRefView {
+            kind: "item".into(),
+            id: "2".into(),
+            label: None,
+            status: None,
+            path: None,
+        }];
+        let h_a = compute_operator_send_request_hash(
+            "claude", "chat", "high", "", "hello", Some(1), None, None, &[], &ctx_a,
+        );
+        let h_b = compute_operator_send_request_hash(
+            "claude", "chat", "high", "", "hello", Some(2), None, None, &[], &ctx_b,
+        );
+        assert_ne!(plain, h_a);
+        assert_ne!(h_a, h_b);
     }
 }

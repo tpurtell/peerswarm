@@ -13328,24 +13328,66 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
         .unwrap();
     assert_eq!(peer_m["context_refs"].as_array().unwrap().len(), 3);
 
-    // Send a broadcast (`to: "all"`) referencing main_item_id and verify it is deduped in Discussion!
-    let bcast = serde_json::json!({
-        "to": "all",
-        "body": "Heads up team on this item",
-        "context_refs": [{ "kind": "item", "id": main_item_id.to_string() }]
-    })
-    .to_string();
-    let (bc_h, _) = http_bytes(
-        &format!(
-            "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
-            addr.port(),
-            addr.port(),
-            keys.operator_token,
-            bcast.len()
-        ),
-        bcast.as_bytes(),
+    // Send TWO identical broadcasts (`to: "all"`) in the same second with different `client_id`s
+    // -> each broadcast's multi-peer fan-out dedupes to 1 row via `send_group_id`, AND BOTH
+    // separate sends survive in `discussion[]` and `GET /api/operator/chat?peer=all` (Review #109 I2)!
+    for cid in ["bcast-same-sec-1", "bcast-same-sec-2"] {
+        let bcast = serde_json::json!({
+            "client_id": cid,
+            "to": "all",
+            "body": "Heads up team on this item",
+            "context_refs": [{ "kind": "item", "id": main_item_id.to_string() }]
+        })
+        .to_string();
+        let (bc_h, _) = http_bytes(
+            &format!(
+                "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+                addr.port(),
+                addr.port(),
+                keys.operator_token,
+                bcast.len()
+            ),
+            bcast.as_bytes(),
+        );
+        assert!(bc_h.starts_with("HTTP/1.1 200 OK"), "{cid}: {bc_h}");
+    }
+
+    // Coordinator contextual reply via CLI `--reply-to <msg_id>` (Review #109 I4):
+    // explicitly inherits `context_refs` + `thread_id` + `item_id` and shows in Item & Review discussions!
+    let bin = bin_path();
+    let reply_out = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "mail",
+            "send",
+            "--from",
+            "claude",
+            "--to",
+            "operator",
+            "--kind",
+            "chat",
+            "--reply-to",
+            &msg_id.to_string(),
+            "--subject",
+            "Re: review and screenshot",
+            "--body",
+            "Checked both the review and screenshot, looks solid!",
+            "--no-nudge",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reply_out.status.success(),
+        "mail send --reply-to failed: stderr={}",
+        String::from_utf8_lossy(&reply_out.stderr)
     );
-    assert!(bc_h.starts_with("HTTP/1.1 200 OK"), "{bc_h}");
+    let reply_v: serde_json::Value = serde_json::from_slice(&reply_out.stdout).unwrap();
+    let reply_msg_id = reply_v["messages"][0]["id"].as_i64().unwrap();
+    assert_eq!(reply_v["messages"][0]["thread_id"], "op-claude");
+    assert_eq!(reply_v["messages"][0]["item_id"], main_item_id);
+    assert_eq!(reply_v["messages"][0]["context_refs"].as_array().unwrap().len(), 3);
 
     // 6. Rich on-demand item detail (`GET /api/item?id=<id>`)
     let (it_h, it_b) = http_bytes(
@@ -13386,18 +13428,54 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
     assert_eq!(j1_v["superseded_by_job_id"], job2_id);
     assert_eq!(j1_v["latest_job_id"], job2_id);
     assert_eq!(j1_v["latest_job_status"], "succeeded");
-    // Unified chronological `discussion`: 1 board comment + 1 direct chat + 1 deduped op-all broadcast = 3!
+    // Unified chronological `discussion`:
+    // 1 board comment + 1 operator chat + 2 distinct op-all broadcasts + 1 coordinator --reply-to = 5!
     let disc = it_v["discussion"].as_array().unwrap();
-    assert_eq!(disc.len(), 3, "expected 1 comment + 1 chat + 1 deduped broadcast, got: {disc:?}");
+    assert_eq!(
+        disc.len(),
+        5,
+        "expected 1 comment + 1 op chat + 2 distinct broadcasts + 1 coordinator reply, got: {disc:?}"
+    );
     let comment_entry = disc.iter().find(|d| d["origin"] == "comment").unwrap();
     assert_eq!(comment_entry["actor"], "claude");
+    assert_eq!(comment_entry["comment_id"], comment_entry["id"]);
+    assert!(comment_entry.get("message_id").is_none());
     let chat_entry = disc.iter().find(|d| d["origin"] == "chat" && d["id"].as_i64() == Some(msg_id)).unwrap();
     assert_eq!(chat_entry["actor"], "operator");
+    assert_eq!(chat_entry["message_id"], msg_id);
+    assert!(chat_entry.get("comment_id").is_none());
     assert_eq!(chat_entry["thread"], "op-claude");
     assert_eq!(chat_entry["attachments"][0]["id"], att_id);
     assert_eq!(chat_entry["context_refs"].as_array().unwrap().len(), 3);
-    let bcast_entry = disc.iter().find(|d| d["origin"] == "chat" && d["thread"] == "op-all").unwrap();
-    assert_eq!(bcast_entry["to"], "all");
+    let reply_entry = disc.iter().find(|d| d["origin"] == "chat" && d["id"].as_i64() == Some(reply_msg_id)).unwrap();
+    assert_eq!(reply_entry["actor"], "claude");
+    assert_eq!(reply_entry["message_id"], reply_msg_id);
+    let bcast_entries: Vec<_> = disc
+        .iter()
+        .filter(|d| d["origin"] == "chat" && d["thread"] == "op-all")
+        .collect();
+    assert_eq!(
+        bcast_entries.len(),
+        2,
+        "both identical same-second op-all broadcasts with distinct send_group_id must appear"
+    );
+    assert!(bcast_entries.iter().all(|e| e["to"] == "all"));
+
+    // Verify `GET /api/operator/chat?peer=all` also keeps both identical same-second broadcasts!
+    let (_, all_chat_b) = http_bytes(
+        &format!(
+            "GET /api/operator/chat?peer=all HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    let all_chat_v: serde_json::Value = serde_json::from_slice(&all_chat_b).unwrap();
+    assert_eq!(
+        all_chat_v["messages"].as_array().unwrap().len(),
+        2,
+        "op-all chat history must preserve both distinct sends"
+    );
 
     // Verify ZERO duplicate rows were inserted into item_comments (pure view!)
     {
@@ -13408,7 +13486,7 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
         assert_eq!(m.context_refs.len(), 3);
     }
 
-    // 7. On-demand entity discussion (`GET /api/context/discussion?kind=review&id=...` & artifact)
+    // 7. On-demand entity discussion (`GET /api/context/discussion?kind=review&id=...` & artifact forms)
     let (rd_h, rd_b) = http_bytes(
         &format!(
             "GET /api/context/discussion?kind=review&id={rev_id} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
@@ -13421,8 +13499,10 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
     let rd_v: serde_json::Value = serde_json::from_slice(&rd_b).unwrap();
     assert_eq!(rd_v["ref"]["kind"], "review");
     assert_eq!(rd_v["ref"]["id"], rev_id.to_string());
-    assert_eq!(rd_v["messages"].as_array().unwrap().len(), 1);
+    // Both original operator message AND coordinator --reply-to reply appear in review discussion!
+    assert_eq!(rd_v["messages"].as_array().unwrap().len(), 2);
     assert_eq!(rd_v["messages"][0]["id"], msg_id);
+    assert_eq!(rd_v["messages"][1]["id"], reply_msg_id);
 
     // Query artifact discussion by BOTH numeric ID and rel_path -> identical result!
     for qid in [art_id.to_string(), art_rel.clone()] {
@@ -13437,9 +13517,79 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
         assert!(ad_h.starts_with("HTTP/1.1 200 OK"), "qid={qid}: {ad_h}");
         let ad_v: serde_json::Value = serde_json::from_slice(&ad_b).unwrap();
         assert_eq!(ad_v["ref"]["id"], art_rel);
-        assert_eq!(ad_v["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(ad_v["messages"].as_array().unwrap().len(), 2);
         assert_eq!(ad_v["messages"][0]["id"], msg_id);
     }
+
+    // 7b. Verify `link:<id>` AND unregistered viewable `work/data/...` artifact refs over HTTP (Review #109 I3)
+    let link_key = {
+        let mut conn = open_workspace_db(&ws).unwrap();
+        let la = artifact::link_artifact(
+            &mut conn,
+            "https://example.com/demo",
+            "Demo Link",
+            "Demo summary",
+            None,
+            None,
+            "ui-increment",
+            Some(main_item_id),
+            Some("claude"),
+        )
+        .unwrap();
+        la.rel_path
+    };
+    let unreg_rel = "data/2026/11/30/unregistered-adhoc.md";
+    std::fs::create_dir_all(ws.work_dir.join("data/2026/11/30")).unwrap();
+    std::fs::write(ws.work_dir.join(unreg_rel), "# Unregistered adhoc note\n").unwrap();
+
+    let extra_ctx_payload = serde_json::json!({
+        "to": "claude",
+        "body": "Checking link artifact and unregistered report",
+        "context_refs": [
+            { "kind": "artifact", "id": link_key },
+            { "kind": "artifact", "id": unreg_rel }
+        ]
+    })
+    .to_string();
+    let (ex_h, ex_b) = http_bytes(
+        &format!(
+            "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            extra_ctx_payload.len()
+        ),
+        extra_ctx_payload.as_bytes(),
+    );
+    assert!(ex_h.starts_with("HTTP/1.1 200 OK"), "link+unreg artifact ref failed: {ex_h}");
+    let ex_msg_id = serde_json::from_slice::<serde_json::Value>(&ex_b).unwrap()["messages"][0]["id"]
+        .as_i64()
+        .unwrap();
+    for qid in [link_key.as_str(), unreg_rel] {
+        let (h, b) = http_bytes(
+            &format!(
+                "GET /api/context/discussion?kind=artifact&id={qid} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+                addr.port(),
+                keys.operator_token
+            ),
+            &[],
+        );
+        assert!(h.starts_with("HTTP/1.1 200 OK"), "discussion qid={qid}: {h}");
+        let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["ref"]["id"], qid);
+        assert_eq!(v["messages"][0]["id"], ex_msg_id);
+    }
+
+    // Traversal artifact ref -> 400
+    let (trav_h, _) = http_bytes(
+        &format!(
+            "GET /api/context/discussion?kind=artifact&id=../secrets/key HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(trav_h.starts_with("HTTP/1.1 400 Bad Request"), "{trav_h}");
 
     // Bad kind -> 400; missing entity -> 404
     let (bad_k_h, _) = http_bytes(

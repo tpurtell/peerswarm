@@ -135,6 +135,9 @@ pub fn send_mail_with_attachments_and_context(
         });
     let now = now_iso();
     let clean_client_id = client_id.map(str::trim).filter(|s| !s.is_empty());
+    let send_group_id = clean_client_id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("sg-{}", uuid::Uuid::new_v4()));
 
     let mut messages = Vec::new();
     let mut warnings = Vec::new();
@@ -183,49 +186,74 @@ pub fn send_mail_with_attachments_and_context(
             Some(serde_json::to_string(context_refs)?)
         };
 
-        conn.execute(
-            "INSERT INTO messages (
-                thread_id, from_peer, to_peer, kind, priority, subject, body,
-                item_id, tier_hint, artifact_path, created_at, delivered_at, reply_to, client_id,
-                attachments_json, context_refs_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                thread_id,
-                input.from_peer,
-                recipient,
-                input.kind,
-                input.priority,
-                input.subject,
-                input.body,
-                input.item_id,
-                input.tier_hint,
-                input.artifact_path,
-                now,
-                initial_delivered_at,
-                reply_to,
-                clean_client_id,
-                attachments_json,
-                context_refs_json
-            ],
-        )?;
-        let id = conn.last_insert_rowid();
-
-        for cref in context_refs {
-            let _ = conn.execute(
-                "INSERT OR IGNORE INTO message_context_refs (message_id, ref_kind, ref_id)
-                 VALUES (?1, ?2, ?3)",
-                params![id, cref.kind, cref.id],
-            );
-        }
+        // Atomic message + message_context_refs persistence (Review #109 I1):
+        // use a SAVEPOINT so both standalone and nested transactions remain atomic and any
+        // join-table insert failure rolls back the message row completely before nudges/response.
+        conn.execute_batch("SAVEPOINT ps_mail_insert")?;
+        let insert_res: Result<i64> = (|| {
+            conn.execute(
+                "INSERT INTO messages (
+                    thread_id, from_peer, to_peer, kind, priority, subject, body,
+                    item_id, tier_hint, artifact_path, created_at, delivered_at, reply_to, client_id,
+                    attachments_json, context_refs_json, send_group_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    thread_id,
+                    input.from_peer,
+                    recipient,
+                    input.kind,
+                    input.priority,
+                    input.subject,
+                    input.body,
+                    input.item_id,
+                    input.tier_hint,
+                    input.artifact_path,
+                    now,
+                    initial_delivered_at,
+                    reply_to,
+                    clean_client_id,
+                    attachments_json,
+                    context_refs_json,
+                    send_group_id
+                ],
+            )?;
+            let msg_id = conn.last_insert_rowid();
+            for cref in context_refs {
+                conn.execute(
+                    "INSERT OR IGNORE INTO message_context_refs (message_id, ref_kind, ref_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![msg_id, cref.kind, cref.id],
+                )?;
+            }
+            Ok(msg_id)
+        })();
+        let id = match insert_res {
+            Ok(msg_id) => {
+                conn.execute_batch("RELEASE SAVEPOINT ps_mail_insert")?;
+                msg_id
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT ps_mail_insert; RELEASE SAVEPOINT ps_mail_insert",
+                );
+                return Err(err);
+            }
+        };
 
         if input.allow_nudge
             && ws.config.health.auto_nudge_on_mail
             && ws.config.peers.contains_key(recipient)
         {
             let chat_prompt = if input.kind == "chat" && input.from_peer == "operator" {
-                Some(format!(
-                    "Operator sent a chat message (msg #{id}, thread {thread_id}). Run `peerswarm mail inbox --peer {recipient} --unread` and reply promptly in the same thread via `peerswarm mail send --from {recipient} --to operator --thread {thread_id} --kind chat`."
-                ))
+                if !context_refs.is_empty() {
+                    Some(format!(
+                        "Operator sent a contextual chat message (msg #{id}, thread {thread_id}). Run `peerswarm mail inbox --peer {recipient} --unread` and reply promptly via `peerswarm mail send --from {recipient} --to operator --thread {thread_id} --reply-to {id} --kind chat`."
+                    ))
+                } else {
+                    Some(format!(
+                        "Operator sent a chat message (msg #{id}, thread {thread_id}). Run `peerswarm mail inbox --peer {recipient} --unread` and reply promptly in the same thread via `peerswarm mail send --from {recipient} --to operator --thread {thread_id} --kind chat`."
+                    ))
+                }
             } else {
                 None
             };

@@ -537,6 +537,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "messages", "client_id", "TEXT")?;
     ensure_column(&conn, "messages", "attachments_json", "TEXT")?;
     ensure_column(&conn, "messages", "context_refs_json", "TEXT")?;
+    ensure_column(&conn, "messages", "send_group_id", "TEXT")?;
     ensure_column(&conn, "artifacts", "external_url", "TEXT")?;
     ensure_column(&conn, "artifacts", "title", "TEXT")?;
     ensure_column(&conn, "artifacts", "author_summary", "TEXT")?;
@@ -573,6 +574,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
              PRIMARY KEY (message_id, ref_kind, ref_id)
          );
          CREATE INDEX IF NOT EXISTS idx_mcr_ref ON message_context_refs(ref_kind, ref_id, message_id DESC);
+         CREATE INDEX IF NOT EXISTS idx_messages_send_group ON messages(send_group_id) WHERE send_group_id IS NOT NULL;
          CREATE TABLE IF NOT EXISTS operator_sessions (
              id TEXT PRIMARY KEY,
              token_hash TEXT NOT NULL UNIQUE,

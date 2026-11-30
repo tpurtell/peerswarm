@@ -46,9 +46,11 @@ fn parse_positive_id(raw: &str, kind: &str) -> std::result::Result<i64, (u16, St
     }
 }
 
-/// Validate and canonicalize a single `(kind, id)` context reference against SQLite (§9.8).
+/// Validate and canonicalize a single `(kind, id)` context reference against SQLite (and,
+/// when `ws` is provided, viewable `work/data/...` files for unregistered `artifact` refs) (§9.8).
 /// Returns `(400, msg)` on malformed kind/id and `(404, msg)` if the entity does not exist.
 pub fn resolve_context_ref(
+    ws: Option<&Workspace>,
     conn: &Connection,
     kind_raw: &str,
     id_raw: &str,
@@ -136,6 +138,7 @@ pub fn resolve_context_ref(
         "artifact" => {
             if clean_id.contains("..")
                 || clean_id.starts_with('/')
+                || clean_id.contains('\\')
                 || clean_id.chars().any(|c| c.is_control())
             {
                 return Err((
@@ -143,6 +146,7 @@ pub fn resolve_context_ref(
                     format!("invalid artifact context_ref id '{clean_id}'"),
                 ));
             }
+            // Form (a): registered numeric artifact ID (resolves to canonical rel_path, incl. `link:<id>`)
             let found = if clean_id.chars().all(|c| c.is_ascii_digit()) {
                 if let Ok(n) = clean_id.parse::<i64>() {
                     if n > 0 {
@@ -157,6 +161,7 @@ pub fn resolve_context_ref(
             } else {
                 None
             };
+            // Form (b): explicit `link:<id>` or registered canonical rel_path in `artifacts`
             let found = match found {
                 Some(a) => Some(a),
                 None => {
@@ -164,7 +169,18 @@ pub fn resolve_context_ref(
                         .map_err(|e| (500, e.to_string()))?;
                     if direct.is_some() {
                         direct
-                    } else if !clean_id.starts_with("data/") && !clean_id.starts_with("link:") {
+                    } else if let Some(link_num) = clean_id.strip_prefix("link:") {
+                        if link_num.chars().all(|c| c.is_ascii_digit()) {
+                            link_num
+                                .parse::<i64>()
+                                .ok()
+                                .filter(|&n| n > 0)
+                                .and_then(|n| artifact::get_artifact_by_id(conn, n).ok().flatten())
+                                .filter(|a| a.rel_path == clean_id)
+                        } else {
+                            None
+                        }
+                    } else if !clean_id.starts_with("data/") {
                         artifact::get_artifact_by_rel_path(conn, &format!("data/{clean_id}"))
                             .map_err(|e| (500, e.to_string()))?
                     } else {
@@ -172,39 +188,124 @@ pub fn resolve_context_ref(
                     }
                 }
             };
-            let Some(art) = found else {
+            if let Some(art) = found {
+                let label = art
+                    .title
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| art.original_name.clone().filter(|s| !s.trim().is_empty()))
+                    .or_else(|| {
+                        std::path::Path::new(&art.rel_path)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| art.rel_path.clone());
+                return Ok(ContextRefView {
+                    kind,
+                    id: art.rel_path.clone(),
+                    label: Some(truncate_label(&label, 80)),
+                    status: Some(art.kind),
+                    path: Some(art.rel_path),
+                });
+            }
+            // Form (c): unregistered viewable regular file strictly under `work/data/`
+            // (reusing the exact same canonical path containment check as `/api/artifact`,
+            // excluding raw unregistered `operator-uploads/` files).
+            if clean_id.starts_with("link:") {
                 return Err((
                     404,
-                    format!("referenced artifact '{clean_id}' not found"),
+                    format!("referenced link artifact '{clean_id}' not found"),
                 ));
-            };
-            let label = art
-                .title
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| art.original_name.clone().filter(|s| !s.trim().is_empty()))
-                .or_else(|| {
-                    std::path::Path::new(&art.rel_path)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .map(str::to_string)
-                })
-                .unwrap_or_else(|| art.rel_path.clone());
-            Ok(ContextRefView {
-                kind,
-                id: art.rel_path.clone(),
-                label: Some(truncate_label(&label, 80)),
-                status: Some(art.kind),
-                path: Some(art.rel_path),
-            })
+            }
+            if let Some(ws) = ws {
+                let Some(resolved) = crate::summarizer::resolve_safe_artifact_path(ws, clean_id)
+                else {
+                    return Err((
+                        404,
+                        format!("referenced artifact '{clean_id}' not found"),
+                    ));
+                };
+                if crate::summarizer::is_operator_upload_path(ws, &resolved) {
+                    return Err((
+                        400,
+                        format!(
+                            "raw operator upload '{clean_id}' cannot be referenced as an unregistered artifact"
+                        ),
+                    ));
+                }
+                let canon_work = ws
+                    .work_dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| ws.work_dir.clone());
+                let rel_path = resolved
+                    .strip_prefix(&canon_work)
+                    .or_else(|_| resolved.strip_prefix(&ws.work_dir))
+                    .map(|p| p.display().to_string())
+                    .map_err(|_| (400, format!("artifact '{clean_id}' outside workspace data")))?;
+                let label = std::path::Path::new(&rel_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&rel_path)
+                    .to_string();
+                return Ok(ContextRefView {
+                    kind,
+                    id: rel_path.clone(),
+                    label: Some(truncate_label(&label, 80)),
+                    status: Some("file".to_string()),
+                    path: Some(rel_path),
+                });
+            }
+            // DB-only hydration fallback for previously validated unregistered `data/...` files
+            if clean_id.starts_with("data/") {
+                let label = std::path::Path::new(clean_id)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(clean_id)
+                    .to_string();
+                return Ok(ContextRefView {
+                    kind,
+                    id: clean_id.to_string(),
+                    label: Some(truncate_label(&label, 80)),
+                    status: Some("file".to_string()),
+                    path: Some(clean_id.to_string()),
+                });
+            }
+            Err((
+                404,
+                format!("referenced artifact '{clean_id}' not found"),
+            ))
         }
         _ => unreachable!(),
     }
 }
 
+/// Parse a CLI `--context <kind>:<id>` argument (e.g. `item:26`, `artifact:link:29`,
+/// `artifact:data/2026/11/30/report.md`).
+pub fn parse_context_ref_cli_arg(raw: &str) -> std::result::Result<ContextRef, String> {
+    let clean = raw.trim();
+    let Some((k, id)) = clean.split_once(':') else {
+        return Err(format!(
+            "invalid --context '{raw}' (expected '<kind>:<id>', e.g. 'item:26' or 'review:106')"
+        ));
+    };
+    let kind = k.trim().to_ascii_lowercase();
+    let id = id.trim();
+    if kind.is_empty() || id.is_empty() {
+        return Err(format!(
+            "invalid --context '{raw}' (expected non-empty '<kind>:<id>')"
+        ));
+    }
+    Ok(ContextRef {
+        kind,
+        id: id.to_string(),
+    })
+}
+
 /// Validate an incoming chat send's `context_refs` list (max 4 unique valid existing entities).
 /// All validation failures map to HTTP `400 Bad Request` for `POST /api/operator/{send,chat}`.
 pub fn parse_and_validate_context_refs(
+    ws: &Workspace,
     conn: &Connection,
     raw_refs: &[ContextRef],
 ) -> std::result::Result<Vec<ContextRefView>, String> {
@@ -216,7 +317,7 @@ pub fn parse_and_validate_context_refs(
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut out = Vec::with_capacity(raw_refs.len());
     for r in raw_refs {
-        let view = resolve_context_ref(conn, &r.kind, &r.id).map_err(|(_, msg)| msg)?;
+        let view = resolve_context_ref(Some(ws), conn, &r.kind, &r.id).map_err(|(_, msg)| msg)?;
         if !seen.insert((view.kind.clone(), view.id.clone())) {
             return Err(format!(
                 "duplicate context_ref '{}:{}'",
@@ -245,7 +346,7 @@ pub fn parse_context_refs_json(raw: Option<&str>) -> Vec<ContextRef> {
 
 pub fn hydrate_context_refs(conn: &Connection, refs: &[ContextRef]) -> Vec<ContextRefView> {
     refs.iter()
-        .map(|r| match resolve_context_ref(conn, &r.kind, &r.id) {
+        .map(|r| match resolve_context_ref(None, conn, &r.kind, &r.id) {
             Ok(view) => view,
             Err(_) => ContextRefView {
                 kind: r.kind.clone(),
@@ -311,8 +412,12 @@ pub fn format_context_header(views: &[ContextRefView]) -> String {
     format!("Context: {}", parts.join(" | "))
 }
 
-/// Strip a leading `Context: ...` header line when building compact chat list previews.
-pub fn strip_context_header_for_preview(text: &str) -> String {
+/// Strip a generated leading `Context: ...` header line ONLY when the message actually
+/// carries stored `context_refs` (Review #109 N1: never strip user prose starting with "Context:").
+pub fn strip_context_header_for_preview(text: &str, has_context_refs: bool) -> String {
+    if !has_context_refs {
+        return text.to_string();
+    }
     let mut lines = text.lines();
     if let Some(first) = lines.next() {
         if first.trim_start().starts_with("Context: ") {
@@ -327,10 +432,15 @@ pub fn strip_context_header_for_preview(text: &str) -> String {
 }
 
 /// Unified chronological discussion entry (pure view over existing `messages` and `item_comments`).
+/// Includes stable `id` plus typed `message_id` / `comment_id` (Fable #835).
 #[derive(Debug, Clone, Serialize)]
 pub struct ContextDiscussionEntry {
     pub origin: String, // "chat" | "comment"
     pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment_id: Option<i64>,
     pub actor: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
@@ -356,7 +466,8 @@ pub struct ContextDiscussionResponse {
 }
 
 /// Fetch context-tagged chat messages referencing canonical `(ref_kind, ref_id)` via `idx_mcr_ref`
-/// (O(log N) lookup, deduplicating `op-all` broadcast copies, oldest-first).
+/// (O(log N) lookup, deduplicating `op-all` fan-out strictly by `send_group_id` when present,
+/// oldest-first).
 pub fn list_context_chat_entries_for_ref(
     ws: &Workspace,
     conn: &Connection,
@@ -369,7 +480,7 @@ pub fn list_context_chat_entries_for_ref(
     let fetch_lim = (lim * 4).min(800);
     let mut stmt = conn.prepare(
         "SELECT m.id, m.thread_id, m.from_peer, m.to_peer, m.kind, m.subject, m.body,
-                m.created_at, m.attachments_json, m.context_refs_json
+                m.created_at, m.attachments_json, m.context_refs_json, m.send_group_id
          FROM message_context_refs r
          JOIN messages m ON m.id = r.message_id
          WHERE r.ref_kind = ?1 AND r.ref_id = ?2
@@ -387,6 +498,7 @@ pub fn list_context_chat_entries_for_ref(
         created_at: String,
         attachments_json: Option<String>,
         context_refs_json: Option<String>,
+        send_group_id: Option<String>,
     }
     let mut rows = Vec::new();
     for r in stmt.query_map(params![ref_kind, ref_id, fetch_lim], |row| {
@@ -401,23 +513,27 @@ pub fn list_context_chat_entries_for_ref(
             created_at: row.get(7)?,
             attachments_json: row.get(8)?,
             context_refs_json: row.get(9)?,
+            send_group_id: row.get(10)?,
         })
     })? {
         rows.push(r?);
     }
 
-    // Deduplicate `op-all` broadcasts (keeping earliest message id per broadcast group)
+    // Deduplicate `op-all` fan-out strictly by `send_group_id` when present (Review #109 I2),
+    // falling back to `(thread_id, from_peer, created_at, body)` ONLY for legacy rows where
+    // `send_group_id IS NULL`. Two distinct logical sends with identical text never collapse!
     let mut deduped: Vec<RawRow> = Vec::with_capacity(rows.len());
-    let mut broadcast_idx: HashMap<(String, String, String, String), usize> = HashMap::new();
+    let mut broadcast_idx: HashMap<String, usize> = HashMap::new();
     for mut row in rows {
         if row.from_peer == "operator" && row.thread_id == "op-all" {
             row.to_peer = "all".to_string();
-            let key = (
-                row.thread_id.clone(),
-                row.from_peer.clone(),
-                row.created_at.clone(),
-                row.body.clone(),
-            );
+            let key = match row.send_group_id.as_deref().filter(|s| !s.is_empty()) {
+                Some(sg) => format!("sg:{sg}"),
+                None => format!(
+                    "legacy:{}|{}|{}|{}",
+                    row.thread_id, row.from_peer, row.created_at, row.body
+                ),
+            };
             if let Some(&idx) = broadcast_idx.get(&key) {
                 if row.id < deduped[idx].id {
                     deduped[idx] = row;
@@ -445,6 +561,8 @@ pub fn list_context_chat_entries_for_ref(
         out.push(ContextDiscussionEntry {
             origin: "chat".to_string(),
             id: row.id,
+            message_id: Some(row.id),
+            comment_id: None,
             actor: row.from_peer,
             to: Some(row.to_peer),
             thread: Some(row.thread_id),
@@ -473,6 +591,8 @@ fn merge_discussion_entries(
         combined.push(ContextDiscussionEntry {
             origin: "comment".to_string(),
             id: c.id,
+            message_id: None,
+            comment_id: Some(c.id),
             actor: c.author.clone(),
             to: None,
             thread: None,
@@ -501,7 +621,7 @@ pub fn build_context_discussion(
     id: &str,
     limit: usize,
 ) -> std::result::Result<ContextDiscussionResponse, (u16, String)> {
-    let entity_ref = resolve_context_ref(conn, kind, id)?;
+    let entity_ref = resolve_context_ref(Some(ws), conn, kind, id)?;
     let messages = list_context_chat_entries_for_ref(
         ws,
         conn,
@@ -707,7 +827,7 @@ mod tests {
 
     #[test]
     fn test_context_ref_validation_canonicalization_and_header() {
-        let (_tmp, ws, conn) = temp_workspace();
+        let (_tmp, ws, mut conn) = temp_workspace();
         let it = pm::create_item(
             &conn,
             pm::CreateItemInput {
@@ -742,6 +862,7 @@ mod tests {
 
         // Valid item + artifact (by numeric id)
         let views = parse_and_validate_context_refs(
+            &ws,
             &conn,
             &[
                 ContextRef {
@@ -770,8 +891,76 @@ mod tests {
             format!("item:{},artifact:{}", it.id, art.rel_path)
         );
 
+        // Link artifact accepted via BOTH numeric ID and `link:<id>` (Review #109 I3 / Fable #835 Q1)
+        let link_art = artifact::link_artifact(
+            &mut conn,
+            "https://example.com/increment",
+            "UI Increment",
+            "Before/after shots",
+            None,
+            None,
+            "ui-increment",
+            Some(it.id),
+            Some("claude"),
+        )
+        .unwrap();
+        let link_by_id = resolve_context_ref(Some(&ws), &conn, "artifact", &link_art.id.to_string()).unwrap();
+        let link_by_key = resolve_context_ref(Some(&ws), &conn, "artifact", &link_art.rel_path).unwrap();
+        assert_eq!(link_by_id.id, link_art.rel_path);
+        assert_eq!(link_by_key.id, link_art.rel_path);
+        assert_eq!(link_by_key.label.as_deref(), Some("UI Increment"));
+        assert!(resolve_context_ref(Some(&ws), &conn, "artifact", "link:99999").is_err());
+
+        // Unregistered viewable file under work/data/ accepted; traversal & raw operator-uploads rejected (I3)
+        let unreg_dir = ws.data_dir.join("2026/11/30");
+        std::fs::create_dir_all(&unreg_dir).unwrap();
+        let unreg_file = unreg_dir.join("adhoc-review-report.md");
+        std::fs::write(&unreg_file, "# adhoc report\n").unwrap();
+        let unreg_v = resolve_context_ref(
+            Some(&ws),
+            &conn,
+            "artifact",
+            "data/2026/11/30/adhoc-review-report.md",
+        )
+        .unwrap();
+        assert_eq!(unreg_v.id, "data/2026/11/30/adhoc-review-report.md");
+        assert_eq!(unreg_v.label.as_deref(), Some("adhoc-review-report.md"));
+        let unreg_short = resolve_context_ref(
+            Some(&ws),
+            &conn,
+            "artifact",
+            "2026/11/30/adhoc-review-report.md",
+        )
+        .unwrap();
+        assert_eq!(unreg_short.id, "data/2026/11/30/adhoc-review-report.md");
+        // Traversal & absolute path rejected with 400
+        assert_eq!(
+            resolve_context_ref(Some(&ws), &conn, "artifact", "../secrets/key").unwrap_err().0,
+            400
+        );
+        assert_eq!(
+            resolve_context_ref(Some(&ws), &conn, "artifact", "/etc/passwd").unwrap_err().0,
+            400
+        );
+        // Raw unregistered operator-uploads file rejected with 400
+        let raw_up_dir = unreg_dir.join("operator-uploads");
+        std::fs::create_dir_all(&raw_up_dir).unwrap();
+        std::fs::write(raw_up_dir.join("raw.png"), b"png").unwrap();
+        assert_eq!(
+            resolve_context_ref(
+                Some(&ws),
+                &conn,
+                "artifact",
+                "data/2026/11/30/operator-uploads/raw.png"
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+
         // Duplicate artifact by numeric id AND rel_path MUST be rejected as duplicate!
         let dup = parse_and_validate_context_refs(
+            &ws,
             &conn,
             &[
                 ContextRef {
@@ -788,6 +977,7 @@ mod tests {
 
         // Unknown kind -> error
         assert!(parse_and_validate_context_refs(
+            &ws,
             &conn,
             &[ContextRef {
                 kind: "pr".into(),
@@ -798,6 +988,7 @@ mod tests {
 
         // Missing entity -> error
         assert!(parse_and_validate_context_refs(
+            &ws,
             &conn,
             &[ContextRef {
                 kind: "item".into(),
@@ -808,6 +999,7 @@ mod tests {
 
         // Non-positive / non-integer id -> error
         assert!(parse_and_validate_context_refs(
+            &ws,
             &conn,
             &[ContextRef {
                 kind: "item".into(),
@@ -823,12 +1015,22 @@ mod tests {
                 id: (i + 1).to_string(),
             })
             .collect();
-        assert!(parse_and_validate_context_refs(&conn, &too_many).is_err());
+        assert!(parse_and_validate_context_refs(&ws, &conn, &too_many).is_err());
 
-        // Preview stripper removes Context: header cleanly
+        // CLI --context arg parsing (including colons inside `link:<id>`)
+        let cli_link = parse_context_ref_cli_arg("artifact:link:29").unwrap();
+        assert_eq!(cli_link.kind, "artifact");
+        assert_eq!(cli_link.id, "link:29");
+        assert!(parse_context_ref_cli_arg("invalid_no_colon").is_err());
+
+        // Preview stripper ONLY strips Context: header when message has stored context_refs (Review #109 N1)
         assert_eq!(
-            strip_context_header_for_preview("Context: Item #1 [open]\n\nLooks great!"),
+            strip_context_header_for_preview("Context: Item #1 [open]\n\nLooks great!", true),
             "Looks great!"
+        );
+        assert_eq!(
+            strip_context_header_for_preview("Context: my normal sentence\n\nSecond line", false),
+            "Context: my normal sentence\n\nSecond line"
         );
     }
 }

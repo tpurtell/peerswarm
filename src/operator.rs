@@ -1021,8 +1021,8 @@ pub struct OperatorChatOverview {
     pub threads: std::collections::BTreeMap<String, OperatorChatThreadSummary>,
 }
 
-fn preview_text(body: &str, subject: &str, max_chars: usize) -> String {
-    let no_ctx = crate::context::strip_context_header_for_preview(body);
+fn preview_text(body: &str, subject: &str, has_context_refs: bool, max_chars: usize) -> String {
+    let no_ctx = crate::context::strip_context_header_for_preview(body, has_context_refs);
     let stripped = crate::summarizer::strip_attachment_lines_for_summary(&no_ctx, 0);
     let raw = if stripped.trim().is_empty() {
         subject
@@ -1084,7 +1084,10 @@ pub fn load_chat_history(
                       SELECT thread_id FROM messages WHERE from_peer = 'operator'
                       GROUP BY thread_id HAVING COUNT(DISTINCT to_peer) > 1
                   ))
-               GROUP BY thread_id, from_peer, created_at, body
+               GROUP BY CASE
+                   WHEN send_group_id IS NOT NULL AND send_group_id != '' THEN 'sg:' || send_group_id
+                   ELSE 'legacy:' || thread_id || '|' || from_peer || '|' || created_at || '|' || body
+               END
              )
              {before_clause}
              ORDER BY m.id DESC
@@ -1311,9 +1314,9 @@ pub fn load_operator_chat_overview(
             .unwrap_or(0);
         unread_total += unread;
 
-        let last: Option<(i64, String, String, String, String)> = conn
+        let last: Option<(i64, String, String, String, String, Option<String>)> = conn
             .query_row(
-                "SELECT id, from_peer, created_at, subject, body
+                "SELECT id, from_peer, created_at, subject, body, context_refs_json
                  FROM messages
                  WHERE (from_peer = 'operator' AND to_peer = ?1)
                     OR (from_peer = ?1 AND to_peer = 'operator')
@@ -1326,19 +1329,21 @@ pub fn load_operator_chat_overview(
                         r.get(2)?,
                         r.get(3)?,
                         r.get(4)?,
+                        r.get(5)?,
                     ))
                 },
             )
             .optional()?;
 
-        let summary = if let Some((mid, from, created_at, subj, body)) = last {
+        let summary = if let Some((mid, from, created_at, subj, body, ctx_json)) = last {
             let awaiting_reply = from == "operator";
+            let has_ctx = !crate::context::parse_context_refs_json(ctx_json.as_deref()).is_empty();
             OperatorChatThreadSummary {
                 thread_id: format!("op-{peer_id}"),
                 last_message_id: Some(mid),
                 last_from: Some(from),
                 last_at: Some(created_at),
-                last_preview: Some(preview_text(&body, &subj, 120)),
+                last_preview: Some(preview_text(&body, &subj, has_ctx, 120)),
                 unread,
                 awaiting_reply,
             }

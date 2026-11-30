@@ -513,6 +513,12 @@ pub enum MailCmd {
         /// Related artifact path under peerswarm.state/work/data/...
         #[arg(long)]
         artifact: Option<String>,
+        /// Reply to an existing message ID (explicitly attaches its context_refs and defaults thread/item)
+        #[arg(long)]
+        reply_to: Option<i64>,
+        /// Attach explicit entity context ref in `<kind>:<id>` form (repeatable, max 4)
+        #[arg(long = "context")]
+        context: Vec<String>,
         /// Do not auto-nudge an idle recipient via tmux
         #[arg(long)]
         no_nudge: bool,

@@ -955,13 +955,58 @@ pub fn run(cli: Cli) -> Result<i32> {
                     tier,
                     thread,
                     artifact,
+                    reply_to,
+                    context: context_args,
                     no_nudge,
                 } => {
                     let from_peer = from
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
                     let body_text = read_text_arg(body, body_file.as_deref())?.unwrap_or_default();
-                    let res = mail::send_mail(
+
+                    let mut raw_ctx: Vec<models::ContextRef> = Vec::new();
+                    let mut effective_thread = thread;
+                    let mut effective_item = item;
+                    if let Some(parent_id) = reply_to {
+                        let parent = mail::get_message(&conn, parent_id)?;
+                        for r in parent.context_refs {
+                            raw_ctx.push(models::ContextRef {
+                                kind: r.kind,
+                                id: r.id,
+                            });
+                        }
+                        if effective_thread.is_none() && !parent.thread_id.trim().is_empty() {
+                            effective_thread = Some(parent.thread_id);
+                        }
+                        if effective_item.is_none() {
+                            effective_item = parent.item_id;
+                        }
+                    }
+                    for raw_arg in &context_args {
+                        let parsed = context::parse_context_ref_cli_arg(raw_arg)
+                            .map_err(anyhow::Error::msg)?;
+                        if !raw_ctx
+                            .iter()
+                            .any(|existing| existing.kind == parsed.kind && existing.id == parsed.id)
+                        {
+                            raw_ctx.push(parsed);
+                        }
+                    }
+                    let resolved_ctx = context::parse_and_validate_context_refs(&ws, &conn, &raw_ctx)
+                        .map_err(anyhow::Error::msg)?;
+                    let canonical_ctx = context::to_canonical_refs(&resolved_ctx);
+                    if effective_item.is_none() {
+                        let item_refs: Vec<i64> = resolved_ctx
+                            .iter()
+                            .filter(|r| r.kind == "item")
+                            .filter_map(|r| r.id.parse::<i64>().ok())
+                            .collect();
+                        if item_refs.len() == 1 {
+                            effective_item = Some(item_refs[0]);
+                        }
+                    }
+
+                    let res = mail::send_mail_with_attachments_and_context(
                         &ws,
                         &conn,
                         mail::SendMailInput {
@@ -971,12 +1016,16 @@ pub fn run(cli: Cli) -> Result<i32> {
                             priority: &priority,
                             subject: &subject,
                             body: &body_text,
-                            item_id: item,
+                            item_id: effective_item,
                             tier_hint: tier.as_deref(),
-                            thread_id: thread.as_deref(),
+                            thread_id: effective_thread.as_deref(),
                             artifact_path: artifact.as_deref(),
                             allow_nudge: !no_nudge,
                         },
+                        reply_to,
+                        None,
+                        &[],
+                        &canonical_ctx,
                     )?;
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&res)?);
