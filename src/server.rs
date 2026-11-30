@@ -2578,6 +2578,7 @@ fn handle_operator_post(
                         Ok(Unavailable) => (409, "Conflict", "peer_unavailable", "Peer is not running; no new reading"),
                         Ok(Busy) => (409, "Conflict", "peer_busy", "Peer is not at an empty prompt; try again when idle"),
                         Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "A peer input action is already running"),
+                        Ok(ScreenChanged) => (409, "Conflict", "screen_changed", "The terminal changed during refresh; no further keys sent, existing reading kept"),
                         Ok(NoReading) => (504, "Gateway Timeout", "no_reading", "No new usage reading received; existing data kept"),
                         Err(err) => {
                             db::append_swarm_log(ws, "WARN", "budget-refresh", &format!("Refresh failed for {peer_id}: {err}"));

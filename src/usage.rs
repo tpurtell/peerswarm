@@ -903,6 +903,7 @@ pub enum BudgetRefreshOutcome {
     Unavailable,
     Busy,
     AlreadyRunning,
+    ScreenChanged,
     RateLimited { retry_after_secs: i64 },
     NoReading,
 }
@@ -924,8 +925,8 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     if !matches!(health.status.as_str(), "idle" | "waiting") { return Ok(Busy); }
     // Visible screen only: never treat old scrollback /usage as a new reading.
     let before = tmux::capture_pane(&health.tmux_target, 0)?;
-    if (peer.cli == "codex" && tmux::is_codex_subagent_view(&before)) || tmux::classify_screen(&peer.cli, &before).0 != "idle" || !tmux::screen_has_empty_prompt(&peer.cli, &before)
-        || tmux::peer_has_background_work(conn, peer_id, &before)? {
+    if (peer.cli == "codex" && tmux::is_codex_subagent_view(&before)) || tmux::classify_screen(&peer.cli, &before).0 != "idle"
+        || !tmux::peer_input_idle_proven(conn, peer_id, &peer.cli, &before)? {
         return Ok(Busy);
     }
     let account_id = crate::accounts::active_account_id(conn, peer_id)?;
@@ -934,16 +935,16 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
         let remaining = 30 - (Utc::now() - last.with_timezone(&Utc)).num_seconds();
         if remaining > 0 { return Ok(RateLimited { retry_after_secs: remaining.min(30) }); }
     }
-    set_meta(conn, &cooldown_key, &now_iso())?;
     // Confirm the prompt just before the command; a human can still type
     // directly in tmux, so do not try to cancel/edit unfamiliar screens.
-    if tmux::capture_pane(&health.tmux_target, 0)? != before { return Ok(Busy); }
+    if tmux::capture_pane(&health.tmux_target, 0)? != before { return Ok(ScreenChanged); }
+    set_meta(conn, &cooldown_key, &now_iso())?;
     tmux::send_tmux_line(&health.tmux_target, cmd)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(7);
     while std::time::Instant::now() < deadline {
         thread::sleep(Duration::from_millis(600));
         let current = tmux::capture_pane(&health.tmux_target, 0)?;
-        if tmux::classify_screen(&peer.cli, &current).0 == "asking" { return Ok(NoReading); }
+        if tmux::classify_screen(&peer.cli, &current).0 == "asking" { return Ok(ScreenChanged); }
         let Some(reading) = new_usage_reading(&peer.cli, &before, &current, Utc::now()) else { continue; };
         // Dismiss only the exact known usage overlay we just read. Never
         // press Escape on an unknown screen or a timeout/approval prompt.
@@ -951,7 +952,7 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
             let confirm = tmux::capture_pane(&health.tmux_target, 0)?;
             if confirm != current || !usage_overlay(&peer.cli, &confirm)
                 || tmux::peer_has_background_work(conn, peer_id, &confirm)? {
-                return Ok(NoReading);
+                return Ok(ScreenChanged);
             }
             tmux::send_tmux_key(&health.tmux_target, "Escape")?;
         }

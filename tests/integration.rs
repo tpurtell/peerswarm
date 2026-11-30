@@ -14418,7 +14418,9 @@ fn test_budget_refresh_guarded_fake_cli() {
     let script = root.join("fake-status.sh");
     std::fs::write(&script, r#"#!/bin/bash
 n=0
-printf 'Fake CLI ready\n› '
+prompt() { printf '› \nGPT-6.2-Sol high · /tmp/fixture · Context 99%% left · weekly 67%% left · 0 out · Main [default]\n'; }
+printf 'Fake CLI ready\n'
+prompt
 while IFS= read -r line; do
     if [[ "$line" == /status ]]; then
         n=$((n+1))
@@ -14428,7 +14430,7 @@ while IFS= read -r line; do
             printf 'No new usage data available\n'
         fi
     fi
-    printf '› '
+    prompt
 done
 "#).unwrap();
     let mut launch = Command::new("tmux");
