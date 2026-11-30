@@ -600,10 +600,13 @@
      menus for the rest. Everything fits a phone's width; nothing scrolls sideways. */
   .ghf { display: flex; flex-direction: column; gap: 8px; }
   .ghf-r { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  .ghseg { display: flex; flex: 1 1 0; min-width: 0; padding: 3px; gap: 2px; border-radius: 12px; background: var(--surf2); border: 1px solid var(--line); }
-  .ghseg button { flex: 1 1 0; min-width: 0; min-height: 44px; padding: 0 4px; border-radius: 9px; font-size: 14px; font-weight: 650; color: var(--tx2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ghseg { display: flex; flex: 1 1 0; min-width: min-content; padding: 3px; gap: 2px; border-radius: 12px; background: var(--surf2); border: 1px solid var(--line); }
+  /* Equal widths while every label fits; a label that needs more than its share gets it, and is never cut. The label
+     and its count are centred as one group; a count that does not fit beside its label goes under it, still centred.
+     Two controls that do not fit side by side take a row each. */
+  .ghseg button { flex: 1 1 0; min-width: min-content; min-height: 44px; padding: 2px 4px; border-radius: 9px; font-size: 14px; font-weight: 650; line-height: 1.25; color: var(--tx2); text-align: center; }
   .ghseg button[aria-pressed="true"] { background: var(--surf); color: var(--tx); box-shadow: 0 1px 4px rgba(0,0,0,0.22); }
-  .ghseg button .ct { margin-left: 5px; font-size: 12.5px; font-weight: 700; color: var(--tx3); font-variant-numeric: tabular-nums; }
+  .ghseg button .ct { display: inline-block; font-size: 12.5px; font-weight: 700; color: var(--tx3); font-variant-numeric: tabular-nums; }   /* a space in the text separates it from the label: a line break swallows it, so both lines stay centred */
   .ghsel { min-height: 44px; max-width: 100%; padding: 0 30px 0 12px; border-radius: 999px; border: 1px solid var(--line2); background-color: var(--surf); color: var(--tx); font: inherit; font-size: 14px; font-weight: 600; -webkit-appearance: none; appearance: none;
     background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%); background-position: calc(100% - 16px) 50%, calc(100% - 11px) 50%; background-size: 5px 5px; background-repeat: no-repeat; }
   .ghsel.on { border-color: var(--accent-line); background-color: var(--accent-bg); }
@@ -3647,7 +3650,7 @@ function ghSavedFilters() { // what this device last chose under Work, Inbound; 
     repo: v && typeof v.repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(v.repo) ? v.repo : '', now: '' };
   if ('inboundOnly' in UI || 'inboundState' in UI) {       // the two-way switch this replaces: its saved choice would hide other people's activity. Replaced once, and said.
     delete UI.inboundOnly; delete UI.inboundState; Object.assign(f, GH_DEF); UI.inbound = ghToSave(f); saveUI();
-    GH.note = 'The Inbound filters are new. An older saved setting was replaced with: from others, new, open.';
+    GH.note = `The Inbound filters are new. An older saved setting was replaced with: from others, new${ghFilters() ? ', open' : ''}.`;
   }
   return f;
 }
@@ -3744,7 +3747,8 @@ function ghPollLine() {
 }
 function ghRowHtml(t) {
   const th = t.entry_id == null;
-  const who = `${t.contributor_unread ? `<span class="ghrole contrib">${th ? 'others ' + t.contributor_unread + ' new' : 'from someone else'}</span>` : ''}${t.owner_unread ? `<span class="ghrole owner">${th ? 'you ' + t.owner_unread + ' new' : 'from your account'}</span>` : ''}`;
+  const cu = Number(t.contributor_unread) || 0, ou = Number(t.owner_unread) || 0;
+  const who = `${cu ? `<span class="ghrole contrib">${th ? 'others ' + cu + ' new' : 'from someone else'}</span>` : ''}${ou ? `<span class="ghrole owner">${th ? 'you ' + ou + ' new' : 'from your account'}</span>` : ''}`;
   return `<div class="xp-h${t.unread ? '' : ' ghread'}${GH.last === t.key ? ' flash' : ''}" role="button" tabindex="0" data-act="gh-thread" data-key="${esc(t.key)}"><div class="xp-main">
       <div class="meta nowrap">${t.unread ? '<i title="New activity" style="width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none"></i>' : ''}${tag(ghWhere(t))}<span class="mono clamp1" style="min-width:0">${esc(t.repo || '')}</span><span class="spacer"></span><span style="flex:none">${ago(t.latest_at)}</span></div>
       <div class="t1 clamp2" style="font-size:15px">${esc(ghTitle(t))}</div>
@@ -3762,7 +3766,7 @@ function ghWords(f) {
   const unknown = fl && GH.facets && GH.facets.state && f.state === 'open' ? Number(GH.facets.state.unknown) || 0 : 0;
   return who + (fl ? (f.state === 'open' ? ' · open' + (unknown ? ` (${unknown} with state unknown)` : '') : f.state === 'closed' ? ' · closed' : '') + (f.kind === 'issue' ? ' · issues' : f.kind === 'pr' ? ' · pull requests' : '') + (f.repo ? ' · ' + f.repo : '') : '');
 }
-function ghHomeFilters() { return GH.home === 'tab' ? GH_DEF : GH.opened || GH_DEF; }     // what Reset goes back to
+function ghHomeFilters() { return ghUsable(GH.home === 'tab' ? GH_DEF : GH.opened || GH_DEF); }     // what Reset goes back to, limited to what this server can filter by: on an older server the defaults are already the whole choice
 function ghSame(a, b) { return ['who', 'activity', 'state', 'kind', 'repo', 'now'].every(k => (a[k] || '') === (b[k] || '')); }
 function ghEmptyHtml(f) { // nothing matches: say exactly what, and offer the nearest lists that have something
   const fl = ghFilters(), F = fl ? GH.facets : null, n = (group, k) => F && F[group] && typeof F[group][k] === 'number' ? F[group][k] : null;
@@ -3790,10 +3794,10 @@ function ghEmptyHtml(f) { // nothing matches: say exactly what, and offer the ne
 function ghControlsHtml() {
   const f = GH.f, fl = ghFilters(), th = ghThreads(), F = fl && !f.now ? GH.facets : null;
   const ct = (group, k) => F && F[group] && typeof F[group][k] === 'number' ? F[group][k] : null;
-  const seg = (label, k, opts) => `<div class="ghseg" role="group" aria-label="${label}">${opts.map(([v, l, c, say]) => `<button aria-pressed="${f[k] === v}" data-act="gh-set" data-k="${k}" data-v="${v}" aria-label="${esc(say || l)}${c != null ? ', ' + c + (c === 1 ? ' thread' : ' threads') : ''}">${l}${c != null ? `<span class="ct">${c}</span>` : ''}</button>`).join('')}</div>`;
+  const seg = (label, k, opts) => `<div class="ghseg" role="group" aria-label="${label}">${opts.map(([v, l, c, say]) => `<button aria-pressed="${f[k] === v}" data-act="gh-set" data-k="${k}" data-v="${v}" aria-label="${esc(say || l)}${c != null ? ', ' + c + (c === 1 ? ' thread' : ' threads') : ''}">${l}${c != null ? ` <span class="ct">${c}</span>` : ''}</button>`).join('')}</div>`;
   const who = f.now === 'mine_only' ? 'me' : f.now === 'others' ? 'others' : f.who;
   const shown = Object.assign({}, f, { who });
-  const segW = `<div class="ghseg" role="group" aria-label="Whose activity">${[['others', 'Others', ct('who', 'others'), 'Activity from others'], ['me', 'Me', ct('who', 'me'), 'Activity from your account'], ['anyone', 'Anyone', ct('who', 'anyone'), 'Activity from anyone']].map(([v, l, c, say]) => `<button aria-pressed="${shown.who === v}" data-act="gh-set" data-k="who" data-v="${v}" aria-label="${say}${c != null ? ', ' + c + (c === 1 ? ' thread' : ' threads') : ''}">${l}${c != null ? `<span class="ct">${c}</span>` : ''}</button>`).join('')}</div>`;
+  const segW = `<div class="ghseg" role="group" aria-label="Whose activity">${[['others', 'Others', ct('who', 'others'), 'Activity from others'], ['me', 'Me', ct('who', 'me'), 'Activity from your account'], ['anyone', 'Anyone', ct('who', 'anyone'), 'Activity from anyone']].map(([v, l, c, say]) => `<button aria-pressed="${shown.who === v}" data-act="gh-set" data-k="who" data-v="${v}" aria-label="${say}${c != null ? ', ' + c + (c === 1 ? ' thread' : ' threads') : ''}">${l}${c != null ? ` <span class="ct">${c}</span>` : ''}</button>`).join('')}</div>`;
   const acts = fl ? [['new', 'New', null, 'New: activity you have not opened'], ['seen', 'Seen', null, 'Seen: threads you have read'], ['all', 'All', null, 'All, read or not']] : [['new', 'New', null, 'New: activity you have not opened'], ['all', 'All', null, 'All, read or not']];
   const fa = fl ? f : Object.assign({}, f, { activity: f.activity === 'new' ? 'new' : 'all' });
   const segA = `<div class="ghseg" role="group" aria-label="Read or not">${acts.map(([v, l, c, say]) => `<button aria-pressed="${fa.activity === v}" data-act="gh-set" data-k="activity" data-v="${v}" aria-label="${say}">${l}</button>`).join('')}</div>`;
@@ -3801,7 +3805,7 @@ function ghControlsHtml() {
   const sel = (k, label, opts) => `<select class="ghsel${f[k] && f[k] !== 'all' ? ' on' : ''}" data-gh-sel="${k}" aria-label="${label}">${opts.map(([v, l]) => `<option value="${esc(v)}"${(f[k] || (k === 'kind' ? 'all' : '')) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
   const repos = fl ? [...new Set(GH.repos.concat(f.repo ? [f.repo] : []))] : [];
   const menus = `${fl ? sel('kind', 'Type', [['all', 'Any type'], ['issue', 'Issues'], ['pr', 'Pull requests']]) : ''}${repos.length > 1 ? sel('repo', 'Repository', [['', 'All repositories']].concat(repos.map(r => [r, r]))) : ''}${th ? sortChip('inbound') : ''}`;
-  const count = fl && GH.total != null && !GH.loading ? `${GH.total} ${GH.total === 1 ? 'thread' : 'threads'} ` : GH.total != null ? '' : 'Threads ';
+  const count = fl && GH.total != null ? `${GH.total} ${GH.total === 1 ? 'thread' : 'threads'} ` : 'Threads ';   // the total is cleared when a new list is asked for, so one that is here belongs to the rows on screen, "Show more" included
   const changed = !ghSame(f, ghHomeFilters());
   return `<div class="ghf">${segW}<div class="ghf-r">${segA}${segS}</div>${menus ? `<div class="ghf-r">${menus}</div>` : ''}
     <div class="ghsum"><span id="ghSummary" aria-live="polite">${GH.loading && !GH.rows.length ? 'Loading…' : esc((count + ghWords(f)).replace(/^./, c => c.toUpperCase()))}</span>${changed ? '<button class="btn sm" data-act="gh-reset">Reset</button>' : ''}</div></div>`;
@@ -3848,7 +3852,7 @@ async function ghLoadRun(more) {
     // The list on screen, when it is one the server answered, is put aside until this request is answered. A request
     // that replaces one still on its way has nothing on screen to put aside, and leaves what is already aside alone.
     if (GH.good) GH.keep = { f: GH.good.f, home: GH.good.home, sort: GH.good.sort, rows: GH.rows, more: GH.more, total: GH.total, facets: GH.facets, polls: GH.polls, through: GH.through, at: GH.at, last: GH.last, stale: GH.stale };
-    GH.good = null; GH.rows = []; GH.more = false; GH.stale = false; GH.last = null; GH.total = null;
+    GH.good = null; GH.rows = []; GH.more = false; GH.stale = false; GH.last = null; GH.total = null; GH.facets = null;   // no row and no count from the list before shows while this one loads
   } else q.offset = Math.max(0, (isNew ? GH.rows.filter(t => t.unread) : f.activity === 'seen' ? GH.rows.filter(t => !t.unread) : GH.rows).length - GH_OVERLAP);
   ghPaint();                                              // the emptied list and "Loading…" show at once
   const have = new Set(GH.rows.map(t => t.key));
@@ -3875,7 +3879,8 @@ async function ghLoadRun(more) {
     //   the same filters and order (a refresh): that list comes back as it was, with its own load time, and says so;
     //   other filters, which the server refused (400): back to those filters and that list, and says so;
     //   no such list, and the server refused a choice (a saved one, say): the filters are reset and loaded once;
-    //   anything else: an empty list, the error, and no counts.
+    //   anything else: an empty list, the error, and no counts. The list put aside is dropped then: the screen has
+    //   moved on to an empty, failed list, so no later failure may bring the older one back.
     const keep = GH.keep && GH.keep.home === GH.home && GH.keep.sort === q.sort ? GH.keep : null, refused = !!err && err.status === 400;
     const why = refused ? `The server did not accept that filter${err.detail ? ' (' + err.detail.slice(0, 120) + ')' : ''}.` : String(err && err.message || err || 'The list could not be loaded.');
     if (keep && (refused || ghSame(keep.f, f))) {
@@ -3892,7 +3897,7 @@ async function ghLoadRun(more) {
       await ghLoadRun(false);                             // once: a request for these filters that fails ends in one of the other branches
       if (gen + 1 === GH_GEN) { GH.error = GH.good ? `${why} The filters were reset.` : `${why} The filters were reset, and that list could not be loaded either: ${GH.error}`; ghPaint(); }
       return;
-    } else { GH.facets = null; GH.error = why; }
+    } else { GH.facets = null; GH.keep = null; GH.error = why; }
   }
   ghPaint();
 }
