@@ -2414,9 +2414,26 @@ pub fn classify_screen_with_evidence(
 
     static QUOTA_RE: OnceLock<Regex> = OnceLock::new();
     let quota_re = QUOTA_RE.get_or_init(|| {
-        Regex::new(r"(?i)usage_limit_reached|(?:reached|hit|exceeded|out of)\s+(?:your\s+)?weekly limit|weekly limit[^\n]{0,28}(?:reached|exceeded|exhausted|0%\s*left)|hit your (?:usage |)limit|quota exceeded|out of (?:usage|quota|credits)|insufficient_quota|credit balance|spending (?:cap|limit)|billing hard limit|authentication failed|not signed in|please (?:log ?in|sign in)|session expired|invalid_api_key").unwrap()
+        // A quota diagnosis can persist an exhausted account and trigger failover.
+        // Require an actual diagnostic, not an arbitrary mention in agent prose
+        // (e.g. "the per-job spending limit" while discussing Colab policy).
+        // Provider API errors may wrap the diagnostic in a JSON error envelope.
+        Regex::new(concat!(
+            r"(?im)^[ \t•●■✕✖⚠⎿!]*",
+            r"(?:(?:api[ \t]+error|error):[ \t]*[^\n]*?)?",
+            r"(?P<signal>\b(?:",
+            r"usage_limit_reached|insufficient_quota|invalid_api_key|",
+            r"(?:you(?:['’]ve|[ \t]+have)?[ \t]+)?(?:reached|hit|exceeded)[ \t]+(?:your[ \t]+(?:weekly[ \t]+|usage[ \t]+|spending[ \t]+)?(?:limit|cap)|(?:weekly|usage|spending)[ \t]+limit|spending[ \t]+cap)|",
+            r"(?:your[ \t]+)?(?:(?:weekly|usage)[ \t]+(?:quota[ \t]+)?limit|spending[ \t]+(?:cap|limit)|billing[ \t]+hard[ \t]+limit|quota)[ \t]+(?:(?:has[ \t]+been|is)[ \t]+)?(?:reached|exceeded|exhausted|0%[ \t]*left)|",
+            r"(?:you(?:['’]re|[ \t]+are)?[ \t]+)?out[ \t]+of[ \t]+(?:usage|quota|credits)|",
+            r"(?:your[ \t]+)?credit[ \t]+balance[ \t]+(?:is[ \t]+)?(?:too[ \t]+low|insufficient|exhausted|zero)|",
+            r"authentication[ \t]+failed|(?:you(?:['’]re|[ \t]+are)[ \t]+)?not[ \t]+signed[ \t]+in|",
+            r"please[ \t]+(?:log[ \t]*in|sign[ \t]+in)|(?:your[ \t]+)?session[ \t]+expired",
+            r")\b)"
+        )).unwrap()
     });
-    if let Some(m) = quota_re.find(&tail) {
+    if let Some(captures) = quota_re.captures(&tail) {
+        let m = captures.name("signal").expect("quota signal capture");
         let ev = matched_line_for_offset(&tail, m.start());
         return (
             "quota_exhausted",

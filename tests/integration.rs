@@ -633,6 +633,41 @@ fn test_tui_screen_classifier_patterns() {
         tmux::classify_screen("claude", "You've hit your weekly limit. Please try again later.\n").0,
         "quota_exhausted"
     );
+    // An ordinary answer must never mark a healthy account exhausted. This
+    // includes the live Colab discussion that tripped Claude's quota breaker.
+    for cli in ["claude", "agy", "codex"] {
+        for prose in [
+            "The live code has the per-job spending limit, the 2-hour time limit.",
+            "Credit balance and spending cap are shown in the dashboard.",
+            "The review covers authentication failed and invalid_api_key errors.",
+            "The API returns usage_limit_reached when the limit is reached.",
+            "❯ Please log in to test the new onboarding copy.",
+            "Error: Colab per-job spending limit configuration is missing.",
+            "Quoted provider message: You've hit your weekly limit.",
+        ] {
+            let screen = format!("{prose}\n❯ \n");
+            let (status, diag, evidence) = tmux::classify_screen_with_evidence(cli, &screen);
+            assert_eq!(status, "idle", "{screen:?}: {diag:?}");
+            assert!(evidence.is_none(), "{screen:?}: {evidence:?}");
+        }
+    }
+    // Preserve explicit provider failures, including structured API errors,
+    // and their exact diagnostic-line evidence.
+    for line in [
+        "You've hit your limit · resets 10pm",
+        "You have reached your weekly limit for this plan.",
+        "⚠ Spending limit exceeded",
+        "Your credit balance is too low to access the API.",
+        "Billing hard limit reached",
+        "API Error: {\"error\":{\"code\":\"insufficient_quota\"}}",
+        "API Error: 401 invalid_api_key",
+        "⎿  Authentication failed",
+        "Please sign in to continue",
+    ] {
+        let (status, diag, evidence) = tmux::classify_screen_with_evidence("claude", line);
+        assert_eq!(status, "quota_exhausted", "{line:?}: {diag:?}");
+        assert_eq!(evidence.as_deref(), Some(line));
+    }
     assert_eq!(
         tmux::classify_screen("claude", "⠋ Thinking... (esc to interrupt)\n").0,
         "busy"
