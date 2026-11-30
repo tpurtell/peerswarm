@@ -2116,7 +2116,7 @@ function renderSegbar(tab) {
     counts.board = (SNAP.items || []).filter(i => ['in_progress', 'review', 'blocked'].includes(i.status)).length;
     counts.merges = pendingMerges().length;
     counts.reviews = openReviewList().open.length;
-    counts.inbound = Number(SNAP.github_intake?.unread) || 0;
+    counts.inbound = ghBadge();
   } else if (tab === 'hw') {
     counts.leases = SNAP.budget?.cluster?.queued_hw_tickets || 0;
     counts.jobs = (SNAP.jobs || []).filter(j => j.status === 'running').length;
@@ -3697,7 +3697,7 @@ function ghRowHtml(t) {
 function ghListHtml() {
   const chipF = (k, l, on) => `<button class="chip" aria-pressed="${on}" data-act="gh-filter" data-k="${k}">${l}</button>`;
   const anyPoll = GH.polls.some(p => p.last_success), isNew = GH.only === 'new';
-  const done = isNew && GH.rows.length && !GH.rows.some(t => t.unread) && !GH.loading;
+  const done = isNew && GH.rows.length && !GH.rows.some(t => t.unread) && !GH.loading && !GH.more;
   const empty = GH.loading ? 'Loading…' : GH.error ? '' : !anyPoll ? 'Waiting for the first poll. Nothing has been read from GitHub yet.'
     : isNew ? 'All caught up. Nothing has new activity.<div style="margin-top:10px"><button class="btn sm" data-act="gh-filter" data-k="everything">Show everything</button></div>' : 'Nothing here.';
   return `<div class="chips">${chipF('new', 'New activity', isNew)}${chipF('everything', 'Everything', !isNew)}${ghThreads() ? sortChip('inbound') : ''}<button class="chip" data-act="gh-refresh">Refresh</button></div>
@@ -3716,28 +3716,75 @@ function ghPaint() { // wherever the list is on screen
   if (ghTabOn()) put('inboundBox', ghListHtml());
 }
 // One list request counts at a time. Each takes a number and remembers the filter and order it was made for; an answer
-// is used only if no request has been started since. A thread seen while a list answer was on its way stays seen.
-let GH_GEN = 0, GH_CLOCK = 0;
-const GH_SEEN = new Map();     // thread key -> when (on GH_CLOCK) this page learned it was seen
-async function ghLoad(more) {
-  if (more && (GH.loading || !GH.more)) return;
-  const gen = ++GH_GEN, at = ++GH_CLOCK, q = { role: GH.role, only: GH.only, sort: sortOpt('inbound')[0], offset: more ? GH.rows.length : 0 };
+// is used only if no request has been started since.
+//
+// Pages. The server pages by offset, and its list is not still: under "New activity" a thread leaves it when it is
+// read, and any thread moves when something arrives. So the next page is not asked for at "rows loaded" but at "rows
+// loaded that the server still lists" (under New activity, the ones still unread), a few rows early; rows already
+// loaded are dropped from the answer, and if an answer holds nothing new while more remain, the next one is asked for.
+let GH_GEN = 0;
+const GH_SEEN = new Map();     // thread key -> the sequence (or, before threads, the revision) it was marked read up to
+const GH_OVERLAP = 10;
+function ghLoad(more) {
+  if (more && GH.loading) return GH.inflight;              // one "more" at a time: the caller waits for the one in flight
+  if (more && !GH.more) return Promise.resolve();
+  return GH.inflight = ghLoadRun(more);
+}
+async function ghLoadRun(more) {
+  const gen = ++GH_GEN, q = { role: GH.role, only: GH.only, sort: sortOpt('inbound')[0], offset: 0 };
   const through = SNAP.github_intake ? SNAP.github_intake.through : null;
   GH.loading = true; GH.error = ''; GH.sort = q.sort;
   if (!more) { GH.rows = []; GH.more = false; GH.stale = false; GH.last = null; }
+  else q.offset = Math.max(0, (q.only === 'new' ? GH.rows.filter(t => t.unread).length : GH.rows.length) - GH_OVERLAP);
   ghPaint();                                              // the emptied list and "Loading…" show at once
-  let d = null, err = '';
-  try { d = await ghFetchList(q); } catch (e) { err = String(e.message || e); }
-  if (gen !== GH_GEN) return;                             // a newer request owns the list now
+  const have = new Set(GH.rows.map(t => t.key));
+  let d = null, err = '', rows = [];
+  for (let tries = 0; tries < 4; tries++) {
+    try { d = await ghFetchList(q); } catch (e) { d = null; err = String(e.message || e); }
+    if (gen !== GH_GEN) return;                           // a newer request owns the list now
+    if (!d) break;
+    rows = d.rows.filter(t => !have.has(t.key));
+    if (rows.length || !d.more) break;
+    q.offset += 50;                                       // a whole page of rows already here: the ones wanted are further on
+  }
   if (d) {
-    const have = new Set(GH.rows.map(t => t.key));
-    const rows = d.rows.filter(t => !have.has(t.key));
-    rows.forEach(t => { if ((GH_SEEN.get(t.key) || 0) > at) ghSeenLocal(t); });
+    rows.forEach(t => { const upTo = GH_SEEN.get(t.key); if (upTo !== undefined && t.unread && ghSeenCovers(t, upTo)) ghSeenLocal(t); });   // read here, with nothing newer on it: read
     GH.rows = GH.rows.concat(rows); GH.polls = d.polls; GH.more = d.more;
     if (!more) { GH.through = through == null ? null : through; GH.at = Date.now(); }
   } else GH.error = err;
   GH.loading = false;
   ghPaint();
+}
+// Whether a thread as the server last described it holds nothing newer than what was marked read. Before threads the
+// mark is the entry's revision and must be that same revision.
+function ghSeenCovers(t, upTo) { return t.entry_id != null ? t.through === upTo : !(Number(t.through) > Number(upTo)); }
+function ghSeenApply(row, upTo) { // a "seen" the server accepted: remember it, and mark the row, here and in the list as it is now
+  GH_SEEN.set(row.key, upTo);
+  new Set([row, GH.rows.find(t => t.key === row.key)]).forEach(t => {
+    if (!t || !t.unread || !ghSeenCovers(t, upTo)) return;
+    ghSeenLocal(t);
+    if (GH_BADGE.n > 0 && !GH_BADGE.more) GH_BADGE.n--;
+  });
+  GH_BADGE.dirty = true;
+}
+// The number beside Work, Inbound: threads that are themselves unread. Not Now's count, which Clear empties while the
+// threads stay unread. The snapshot does not carry it, so it is asked for when the activity sequence moves or a thread
+// has been read here, and at most every few seconds.
+const GH_BADGE = { n: null, more: false, through: undefined, dirty: false, busy: false, at: 0 };
+function ghBadge() {
+  const g = SNAP.github_intake; if (!cap('github.intake') || !g) return 0;
+  if (!ghThreads()) return Number(g.unread) || 0;          // before threads the snapshot's count was the list's own
+  if (!GH_BADGE.busy && (GH_BADGE.through !== g.through || GH_BADGE.dirty) && Date.now() - GH_BADGE.at > 4000) ghBadgeLoad(g.through);
+  return GH_BADGE.n == null ? 0 : GH_BADGE.more ? '100+' : GH_BADGE.n;
+}
+async function ghBadgeLoad(through) {
+  GH_BADGE.busy = true; GH_BADGE.at = Date.now(); GH_BADGE.dirty = false;
+  try {
+    const r = await api('/api/github-intake/threads?unread=true&sort=activity_desc&limit=100&offset=0');
+    if (r.ok) { const d = await r.json(); GH_BADGE.n = (d.threads || []).length; GH_BADGE.more = !!d.more; GH_BADGE.through = through; }
+  } catch { /* the next draw asks again */ }
+  GH_BADGE.busy = false;
+  if (SNAP && UI.tab === 'work') renderSegbar('work');
 }
 function ghSeenLocal(t) { Object.assign(t, { unread: false, unread_count: 0, owner_unread: 0, contributor_unread: 0 }); }
 function ghFilter(k) {
@@ -3772,7 +3819,7 @@ function ghBar(d, pos) {
   return `<div class="ghbar ${pos}">
     <div class="ghbar-r"><button class="btn sm" data-act="gh-back">‹ ${GH.from === 'tab' ? 'Inbound' : 'List'}</button><span class="spacer"></span>
       <button class="btn sm ghstep" data-act="gh-step" data-dir="-1" aria-label="Previous thread"${nav.prev ? '' : ' disabled'}>‹</button><span class="ghpos">${nav.i >= 0 ? `${nav.i + 1} of ${nav.n}${GH.more ? '+' : ''}` : ''}</span><button class="btn sm ghstep" data-act="gh-step" data-dir="1" aria-label="Next thread"${nav.next || (GH.more && nav.i >= 0) ? '' : ' disabled'}>›</button></div>
-    <div class="ghbar-r"><button class="btn sm primary" data-act="gh-done"${d.partial ? ' disabled' : ''}>${nav.nextNew ? 'Done · next new ›' : 'Done · all caught up'}</button>
+    <div class="ghbar-r"><button class="btn sm primary" data-act="gh-done"${d.partial || d.doneBusy ? ' disabled' : ''}>${nav.nextNew || GH.more ? 'Done · next new ›' : 'Done · all caught up'}</button>
       ${u ? `<a class="openlink" href="${esc(u)}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>` : ''}<span class="spacer"></span><span class="t3 ghseen" style="white-space:nowrap">${seen}</span></div></div>`;
 }
 function ghEntryHtml(d, x) {
@@ -3834,15 +3881,22 @@ async function ghThreadLoad(doc, row) {
   if (d.seen !== 'none') ghMarkSeen(doc, d);                // viewing is reading: only now that it is on screen, and only up to what was fetched
   return d;
 }
-async function ghMarkSeen(doc, d) {
-  if (d.seen === 'busy' || d.seen === 'done' || d.through == null) return d.seen === 'done';
+function ghMarkSeen(doc, d) { // -> a promise of whether it is marked. One request per fetched snapshot: a second caller gets the first one's answer.
+  if (d.seen === 'done' || d.seen === 'none') return Promise.resolve(true);
+  if (d.through == null) return Promise.resolve(false);
+  if (d.seenP) return d.seenP;
   d.seen = 'busy'; ghRepaint(doc, d, true);
-  try { await ghPostSeen(d.thread, d.through); d.seen = 'done'; GH_SEEN.set(d.thread.key, ++GH_CLOCK); ghSeenLocal(d.thread); }
-  catch (e) { d.seen = 'failed'; if (e.message === 'missing token') openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true); }
-  ghRepaint(doc, d, true);
-  if (ghTabOn()) put('inboundBox', ghListHtml());
-  refreshSnapshot();                                        // the count on Now follows
-  return d.seen === 'done';
+  return d.seenP = (async () => {
+    let ok = false;
+    try { await ghPostSeen(d.thread, d.through); ok = true; }
+    catch (e) { if (e.message === 'missing token') openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true); }
+    d.seenP = null; d.seen = ok ? 'done' : 'failed';
+    if (ok) ghSeenApply(d.thread, d.through);
+    ghRepaint(doc, d, true);
+    if (ghTabOn()) put('inboundBox', ghListHtml());
+    refreshSnapshot();                                      // the count on Now follows
+    return ok;
+  })();
 }
 async function ghOlder() {
   const doc = DOC, d = doc && doc.gh === 'thread' ? doc.ghData : null; if (!d || !d.more || d.olderBusy) return;
@@ -3864,13 +3918,18 @@ async function ghStep(dir) { // the previous or the next thread in the list
   if (to) ghOpenThread(to.key);
 }
 async function ghDone() { // "Done": this thread is read; on to the next one that has something new
-  const doc = DOC, d = doc && doc.gh === 'thread' ? doc.ghData : null; if (!d || d.partial || !docLive(doc)) return;
-  if (!d.failed && d.seen !== 'done' && d.seen !== 'none' && !(await ghMarkSeen(doc, d))) { toast('This could not be marked as read, so it stays in the list as new.', { error: true, ms: 6000 }); }
-  if (!docLive(doc) || doc.ghData !== d) return;
-  const from = d.thread, to = ghNav(from.key).nextNew;
-  if (!to) { ghBack('All caught up.'); return; }
-  ghOpenThread(to.key);
-  toast(`Now showing ${ghShort(to)}.`, { action: `Back to ${ghShort(from)}`, onAction: () => { if (GH.rows.includes(from)) ghOpenThread(from.key); }, countdown: 6000 });   // going back is all that can be undone: nothing can be marked unread
+  const doc = DOC, d = doc && doc.gh === 'thread' ? doc.ghData : null; if (!d || d.partial || d.doneBusy || !docLive(doc)) return;
+  const here = () => docLive(doc) && doc.ghData === d;
+  d.doneBusy = true; ghRepaint(doc, d, true);
+  try {
+    if (!d.failed && !(await ghMarkSeen(doc, d))) toast('This could not be marked as read, so it stays in the list as new.', { error: true, ms: 6000 });   // waits for a "seen" already on its way
+    if (!here()) return;
+    const from = d.thread; let to = ghNav(from.key).nextNew;
+    for (let i = 0; !to && GH.more && i < 6; i++) { await ghLoad(true); if (!here()) return; to = ghNav(from.key).nextNew; }   // nothing new among the rows loaded is not "nothing new": look further first
+    if (!to) { ghBack(GH.more ? 'Nothing new in the threads loaded so far. There are more: use Show more.' : 'All caught up.'); return; }
+    ghOpenThread(to.key);
+    toast(`Now showing ${ghShort(to)}.`, { action: `Back to ${ghShort(from)}`, onAction: () => { if (GH.rows.includes(from)) ghOpenThread(from.key); }, countdown: 6000 });   // going back is all that can be undone: nothing can be marked unread
+  } finally { d.doneBusy = false; if (here()) ghRepaint(doc, d, true); }
 }
 async function ghPropose(id) { // one owner comment, by its id and the revision that was read (contract 9.9)
   const doc = DOC, d = doc && doc.gh === 'thread' ? doc.ghData : null, x = d && d.entries.find(y => String(y.entry.id) === String(id));
