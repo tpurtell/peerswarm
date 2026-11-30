@@ -840,18 +840,14 @@ impl Workspace {
             canonical_state_dir.clone()
         };
         let peers_dir = state_dir.join("peers");
-        let caches_dir = if config.caches.subdir.starts_with('/') {
-            PathBuf::from(&config.caches.subdir)
-        } else {
-            state_dir.join(&config.caches.subdir)
-        };
+        let caches_dir = resolve_caches_dir(&state_dir, &config.caches.subdir);
         let work_dir = state_dir.join("work");
         let data_dir = work_dir.join("data");
         let db_path = work_dir.join("peerswarm.db");
         let sessions_path = work_dir.join("sessions.json");
         let swarm_log_path = work_dir.join("swarm.log");
         let (host_role, canonical_host_name, coordinator_host) =
-            resolve_host_role(&config, &canonical_state_dir, &state_dir)?;
+            resolve_host_role(&config, &canonical_state_dir, &state_dir, true)?;
 
         Ok(Self {
             repo_root,
@@ -1002,6 +998,74 @@ fn resolve_state_dir(repo_root: &Path, raw: &str) -> PathBuf {
     } else {
         repo_root.join(raw)
     }
+}
+
+fn resolve_caches_dir(state_dir: &Path, subdir: &str) -> PathBuf {
+    let trimmed = subdir.trim();
+    if trimmed.is_empty() {
+        state_dir.join("caches")
+    } else if trimmed.starts_with('/') {
+        PathBuf::from(trimmed)
+    } else {
+        state_dir.join(trimmed)
+    }
+}
+
+/// Normalize `path` by resolving `.` / `..` lexically and canonicalizing the deepest existing
+/// ancestor so both `..` traversal (`caches/../work/...`) and symlink escapes out of `caches/`
+/// are defeated even when leaf directories/files do not exist yet.
+fn canonicalize_deepest_existing(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    if let Ok(canon) = abs.canonicalize() {
+        return canon;
+    }
+    let mut lex = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => lex.push(p.as_os_str()),
+            std::path::Component::RootDir => lex.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                lex.pop();
+            }
+            std::path::Component::Normal(seg) => lex.push(seg),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = lex.as_path();
+    loop {
+        if cur.exists() {
+            if let Ok(mut base) = cur.canonicalize() {
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                return base;
+            }
+            break;
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    lex
+}
+
+/// Returns `true` iff `candidate` resolves strictly inside `caches_dir` (never equal to
+/// `caches_dir` itself, and never via `..` traversal or symlink escape).
+fn is_strictly_inside_caches_dir(candidate: &Path, caches_dir: &Path) -> bool {
+    let c_cand = canonicalize_deepest_existing(candidate);
+    let c_caches = canonicalize_deepest_existing(caches_dir);
+    c_cand != c_caches && c_cand.starts_with(&c_caches)
 }
 
 fn validate_config(cfg: &Config) -> Result<()> {
@@ -1163,25 +1227,41 @@ pub fn canonicalize_host_alias(config: &Config, raw: &str) -> String {
 }
 
 /// Resolve host-local role without ever storing `host_role` in tracked `peerswarm.toml`:
-/// 1. Establish canonical host-local identity from `<canonical_state_dir>/host.toml` (independent
-///    of any task-level `PEERSWARM_STATE_DIR` override) and `coordinator_host` vs canonical local
-///    host identity (`host.toml` `host_name` -> `telemetry.host_aliases` -> `gethostname()`).
-///    If a task-level `<state_dir>/host.toml` additionally declares `worker`, restrict further.
-/// 2. Apply `PEERSWARM_HOST_ROLE` env var:
+/// 1. If `allow_caches_scratch` is true and `effective_state_dir` resolves strictly inside
+///    `<canonical_state_dir>/caches/` (e.g. pytest / `cpu-gate` scratch roots under an asserted
+///    build-filesystem `TMPDIR`), treat it as an isolated scratch root: do NOT inherit the
+///    enclosing worker state dir's `host.toml` or `coordinator_host`, while still respecting any
+///    `host.toml` explicitly placed inside `effective_state_dir` itself and `PEERSWARM_HOST_ROLE`.
+/// 2. Otherwise establish canonical host-local identity from `<canonical_state_dir>/host.toml`
+///    (independent of any non-caches `PEERSWARM_STATE_DIR` override) and `coordinator_host` vs
+///    canonical local host identity (`host.toml` `host_name` -> `telemetry.host_aliases` ->
+///    `gethostname()`). If a task-level `<state_dir>/host.toml` additionally declares `worker`,
+///    restrict further.
+/// 3. Apply `PEERSWARM_HOST_ROLE` env var:
 ///    - `"worker"` may restrict a coordinator process into worker mode (e.g. remote jobs / tests).
 ///    - `"coordinator"` MUST NEVER escalate a host marked as `worker` by canonical host-local
 ///      configuration or `coordinator_host` mismatch (fails closed).
-/// 3. Default (no `host.toml`, no `coordinator_host`, no env): `Coordinator`.
+/// 4. Default (no `host.toml`, no `coordinator_host`, no env): `Coordinator`.
 fn resolve_host_role(
     config: &Config,
     canonical_state_dir: &Path,
     effective_state_dir: &Path,
+    allow_caches_scratch: bool,
 ) -> Result<(HostRole, Option<String>, Option<String>)> {
-    let canonical_local = load_host_local_config(canonical_state_dir)?;
-    let override_local = if effective_state_dir != canonical_state_dir {
-        load_host_local_config(effective_state_dir)?
+    let canonical_caches_dir = resolve_caches_dir(canonical_state_dir, &config.caches.subdir);
+    let is_scratch_in_caches = allow_caches_scratch
+        && is_strictly_inside_caches_dir(effective_state_dir, &canonical_caches_dir);
+
+    let (canonical_local, override_local) = if is_scratch_in_caches {
+        (load_host_local_config(effective_state_dir)?, None)
     } else {
-        None
+        let cl = load_host_local_config(canonical_state_dir)?;
+        let ol = if effective_state_dir != canonical_state_dir {
+            load_host_local_config(effective_state_dir)?
+        } else {
+            None
+        };
+        (cl, ol)
     };
 
     // Canonical local host identity comes ONLY from canonical host.toml `host_name` or OS
@@ -1197,21 +1277,27 @@ fn resolve_host_role(
                 .filter(|s| !s.is_empty())
         });
 
-    // Tracked repo `coordinator_host` takes precedence over any task-local override state_dir;
-    // only canonical `<canonical_state_dir>/host.toml` may refine it locally.
-    let coordinator_host = canonical_local
-        .as_ref()
-        .and_then(|(h, _)| h.coordinator_host.as_deref())
-        .or(config.swarm.coordinator_host.as_deref())
-        .or(config.project.coordinator_host.as_deref())
-        .or_else(|| {
-            override_local
-                .as_ref()
-                .and_then(|(h, _)| h.coordinator_host.as_deref())
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    // Tracked repo `coordinator_host` applies to the enclosing repo, NOT to isolated scratch
+    // state dirs under `<canonical_state_dir>/caches/`.
+    let coordinator_host = if is_scratch_in_caches {
+        canonical_local
+            .as_ref()
+            .and_then(|(h, _)| h.coordinator_host.as_deref())
+    } else {
+        canonical_local
+            .as_ref()
+            .and_then(|(h, _)| h.coordinator_host.as_deref())
+            .or(config.swarm.coordinator_host.as_deref())
+            .or(config.project.coordinator_host.as_deref())
+            .or_else(|| {
+                override_local
+                    .as_ref()
+                    .and_then(|(h, _)| h.coordinator_host.as_deref())
+            })
+    }
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(str::to_string);
 
     // 1. Canonical host-local identity (cannot be bypassed by PEERSWARM_STATE_DIR)
     let mut intrinsic_role = HostRole::Coordinator;
@@ -1292,7 +1378,9 @@ fn resolve_host_role(
 /// Enforce canonical worker DB refusal at ANY database-opening boundary (`db::open_db` and
 /// `db::open_workspace_db`), evaluating the exact same canonical host-local identity
 /// (`<canonical_state_dir>/host.toml`, tracked `peerswarm.toml` `coordinator_host` vs canonical
-/// local hostname/aliases, and `PEERSWARM_HOST_ROLE`).
+/// local hostname/aliases, and `PEERSWARM_HOST_ROLE`), while treating paths strictly inside an
+/// enclosing state dir's `caches/` subtree (after canonicalization / `..` normalization) as
+/// isolated scratch roots that do NOT inherit the enclosing worker's `host.toml`.
 pub fn ensure_not_worker_for_db_path(path: &Path) -> Result<()> {
     if let Ok(env_role) = std::env::var("PEERSWARM_HOST_ROLE") {
         if env_role.trim().eq_ignore_ascii_case("worker") {
@@ -1303,22 +1391,47 @@ pub fn ensure_not_worker_for_db_path(path: &Path) -> Result<()> {
         }
     }
 
-    // 1. Walk ancestors for owning `peerswarm.toml` and evaluate full canonical `resolve_host_role`
-    //    (covers hostname-derived worker status via `coordinator_host` even without `host.toml`,
-    //     and ensures task-local `PEERSWARM_STATE_DIR` cannot bypass canonical `host.toml`).
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    let mut cur = path.parent();
+    let norm_path = canonicalize_deepest_existing(path);
+
+    // 1. Walk ancestors of the normalized DB path for owning `peerswarm.toml` and evaluate full
+    //    canonical `resolve_host_role`, skipping any enclosing ancestor whose `caches/` subtree
+    //    strictly contains `norm_path` (isolated scratch roots under `<state_dir>/caches/`).
+    let mut raw_candidates: Vec<PathBuf> = Vec::new();
+    let mut cur = norm_path.parent();
     while let Some(dir) = cur {
         if dir.join(CONFIG_FILENAME).is_file() {
-            candidates.push(dir.to_path_buf());
+            raw_candidates.push(dir.to_path_buf());
         }
         cur = dir.parent();
     }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut excluded_enclosing_state_dirs: Vec<PathBuf> = Vec::new();
+    for root in raw_candidates {
+        let mut enclosed_in_caches = false;
+        if let Ok(text) = std::fs::read_to_string(root.join(CONFIG_FILENAME)) {
+            if let Ok(cfg) = toml::from_str::<Config>(&text) {
+                let sd = resolve_state_dir(&root, &cfg.project.state_dir);
+                let caches = resolve_caches_dir(&sd, &cfg.caches.subdir);
+                if is_strictly_inside_caches_dir(&norm_path, &caches) {
+                    enclosed_in_caches = true;
+                    excluded_enclosing_state_dirs.push(canonicalize_deepest_existing(&sd));
+                }
+            }
+        }
+        if !enclosed_in_caches {
+            candidates.push(root);
+        }
+    }
+
     let owning_root = if let Some(outer) = candidates.iter().rev().find(|root| {
         if let Ok(text) = std::fs::read_to_string(root.join(CONFIG_FILENAME)) {
             if let Ok(cfg) = toml::from_str::<Config>(&text) {
-                let sd = resolve_state_dir(root, &cfg.project.state_dir);
-                return path.starts_with(&sd);
+                let sd = canonicalize_deepest_existing(&resolve_state_dir(
+                    root,
+                    &cfg.project.state_dir,
+                ));
+                return norm_path.starts_with(&sd);
             }
         }
         false
@@ -1340,8 +1453,9 @@ pub fn ensure_not_worker_for_db_path(path: &Path) -> Result<()> {
             .filter(|s| !s.trim().is_empty())
             .map(|s| resolve_state_dir(&repo_root, s.trim()))
             .unwrap_or_else(|| canonical_state_dir.clone());
+        // Never allow `PEERSWARM_STATE_DIR=<caches>/...` to exempt a DB path outside `caches/`!
         let (role, _, coord) =
-            resolve_host_role(&config, &canonical_state_dir, &effective_state_dir)?;
+            resolve_host_role(&config, &canonical_state_dir, &effective_state_dir, false)?;
         if role == HostRole::Worker {
             bail!(
                 "this host is a PeerSwarm worker; run coordinator commands on {} (refusing to open or create {})",
@@ -1351,13 +1465,21 @@ pub fn ensure_not_worker_for_db_path(path: &Path) -> Result<()> {
         }
     }
 
-    // 2. Also inspect up to 3 parent directories of `path` directly for standalone `host.toml`
-    //    (covers raw `open_db` on paths outside any repo root, e.g. custom state dirs).
-    let mut dir_cur = path.parent();
+    // 2. Also inspect up to 3 parent directories of `norm_path` directly for standalone `host.toml`
+    //    (covers raw `open_db` on paths outside any repo root, e.g. custom state dirs or scratch
+    //     state dirs that explicitly declare their own `host.toml`), stopping before any enclosing
+    //    state dir whose `caches/` subtree strictly contains `norm_path`.
+    let mut dir_cur = norm_path.parent();
     for _ in 0..3 {
         let Some(dir) = dir_cur else {
             break;
         };
+        let norm_dir = canonicalize_deepest_existing(dir);
+        if is_strictly_inside_caches_dir(&norm_path, &norm_dir.join("caches"))
+            || excluded_enclosing_state_dirs.iter().any(|esd| *esd == norm_dir)
+        {
+            break;
+        }
         if let Some((cfg, host_path)) = load_host_local_config(dir)? {
             let coord = cfg
                 .coordinator_host
@@ -1397,4 +1519,139 @@ pub fn ensure_not_worker_for_db_path(path: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_worker_scratch_caches_exemption_and_fail_closed_invariants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("cuteafd");
+        let state = repo.join("peerswarm.state");
+        std::fs::create_dir_all(state.join("work")).unwrap();
+        std::fs::create_dir_all(state.join("caches/builds/task1/tmp/locks/work")).unwrap();
+        std::fs::create_dir_all(state.join("caches/builds/task1/tmp/root/peerswarm.state/work"))
+            .unwrap();
+        std::fs::create_dir_all(state.join("peers/claude/tasks/t1/j1/peerswarm.state/work"))
+            .unwrap();
+
+        let repo_toml = r#"[project]
+name = "cuteafd"
+master = "agy"
+coordinator_host = "definitely-remote-coord"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+"#;
+        std::fs::write(repo.join("peerswarm.toml"), repo_toml).unwrap();
+        std::fs::write(
+            state.join("host.toml"),
+            "host_role = \"worker\"\ncoordinator_host = \"raptor\"\n",
+        )
+        .unwrap();
+        // Isolated scratch repo under caches/ with its own peerswarm.toml
+        std::fs::write(
+            state.join("caches/builds/task1/tmp/root/peerswarm.toml"),
+            "[project]\nname = \"scratch\"\nmaster = \"agy\"\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini-4-neon-high\"\n",
+        )
+        .unwrap();
+        // Synced worktree under peers/ also contains tracked peerswarm.toml
+        std::fs::write(
+            state.join("peers/claude/tasks/t1/j1/peerswarm.toml"),
+            repo_toml,
+        )
+        .unwrap();
+
+        // (a) Scratch DBs strictly inside `<worker_state_dir>/caches/` are ALLOWED!
+        let scratch_locks_db = state.join("caches/builds/task1/tmp/locks/work/peerswarm.db");
+        ensure_not_worker_for_db_path(&scratch_locks_db)
+            .expect("scratch DB inside worker caches/ must be allowed");
+        let scratch_root_db =
+            state.join("caches/builds/task1/tmp/root/peerswarm.state/work/peerswarm.db");
+        ensure_not_worker_for_db_path(&scratch_root_db)
+            .expect("isolated scratch repo DB inside worker caches/ must be allowed");
+        // Shallow scratch DB inside caches/ (within 3 parents of worker host.toml!) also allowed
+        let shallow_scratch_db = state.join("caches/quick/peerswarm.db");
+        ensure_not_worker_for_db_path(&shallow_scratch_db)
+            .expect("shallow scratch DB inside worker caches/ must not hit enclosing host.toml");
+
+        // (a2) Explicit host.toml INSIDE a scratch dir itself is still respected!
+        let scratch_worker_dir = state.join("caches/builds/task1/tmp/explicit-worker");
+        std::fs::create_dir_all(scratch_worker_dir.join("work")).unwrap();
+        std::fs::write(
+            scratch_worker_dir.join("host.toml"),
+            "host_role = \"worker\"\ncoordinator_host = \"raptor\"\n",
+        )
+        .unwrap();
+        assert!(
+            ensure_not_worker_for_db_path(&scratch_worker_dir.join("work/peerswarm.db")).is_err(),
+            "explicit host.toml inside scratch dir itself must still be honored"
+        );
+
+        // (b) Worker's real DB MUST STILL BE REFUSED!
+        assert!(
+            ensure_not_worker_for_db_path(&state.join("work/peerswarm.db")).is_err(),
+            "worker state_dir/work/peerswarm.db must be refused"
+        );
+
+        // (c) `..` traversal escaping caches/ MUST STILL BE REFUSED!
+        assert!(
+            ensure_not_worker_for_db_path(&state.join("caches/../work/peerswarm.db")).is_err(),
+            "caches/../work/peerswarm.db traversal must be refused"
+        );
+
+        // (c2) Symlink escaping caches/ -> work MUST STILL BE REFUSED!
+        #[cfg(unix)]
+        {
+            let escape_link = state.join("caches/escape_to_work");
+            std::os::unix::fs::symlink(state.join("work"), &escape_link).unwrap();
+            assert!(
+                ensure_not_worker_for_db_path(&escape_link.join("peerswarm.db")).is_err(),
+                "symlink from caches/ into work/ must be refused"
+            );
+        }
+
+        // (d) Synced worktree under `<worker_state_dir>/peers/...` MUST STILL BE REFUSED!
+        assert!(
+            ensure_not_worker_for_db_path(
+                &state.join("peers/claude/tasks/t1/j1/peerswarm.state/work/peerswarm.db")
+            )
+            .is_err(),
+            "synced worktree under peers/ must still be refused as worker"
+        );
+
+        // (e) `resolve_host_role` treats scratch effective_state_dir inside caches/ as Coordinator,
+        //     but refuses `caches/../work` and real state_dir!
+        let cfg: Config = toml::from_str(repo_toml).unwrap();
+        let (r_scratch, _, _) = resolve_host_role(
+            &cfg,
+            &state,
+            &state.join("caches/builds/task1/tmp/locks"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(r_scratch, HostRole::Coordinator);
+
+        let (r_real, _, _) = resolve_host_role(&cfg, &state, &state, true).unwrap();
+        assert_eq!(r_real, HostRole::Worker);
+
+        let (r_trav, _, _) =
+            resolve_host_role(&cfg, &state, &state.join("caches/../work"), true).unwrap();
+        assert_eq!(r_trav, HostRole::Worker);
+
+        // And with `allow_caches_scratch = false` (used by `ensure_not_worker_for_db_path` for
+        // non-caches DB paths), a `caches/` effective_state_dir NEVER exempts the enclosing worker!
+        let (r_no_exempt, _, _) = resolve_host_role(
+            &cfg,
+            &state,
+            &state.join("caches/builds/task1/tmp/locks"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_no_exempt, HostRole::Worker);
+    }
 }

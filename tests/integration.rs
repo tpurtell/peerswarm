@@ -13856,3 +13856,115 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     let frozen:Value=serde_json::from_slice(&cli.stdout).unwrap();
     assert_eq!(frozen["source"]["body"],"ordinary external text");
 }
+
+#[test]
+fn test_council_36_worker_scratch_caches_allows_isolated_roots_and_preserves_fail_closed() {
+    let (_tmp, repo) = setup_temp_repo();
+    let state = repo.join("peerswarm.state");
+    std::fs::create_dir_all(state.join("work")).unwrap();
+    std::fs::write(
+        state.join("host.toml"),
+        "host_role = \"worker\"\ncoordinator_host = \"raptor\"\n",
+    )
+    .unwrap();
+
+    // Seed a synced task worktree under `<worker_state_dir>/peers/claude/tasks/t1/j1`
+    let synced_wt = state.join("peers/claude/tasks/t1/j1");
+    std::fs::create_dir_all(&synced_wt).unwrap();
+    std::fs::copy(repo.join("peerswarm.toml"), synced_wt.join("peerswarm.toml")).unwrap();
+
+    // Seed a scratch locks state dir AND an isolated scratch repo root inside `<worker_state_dir>/caches/`
+    let scratch_locks = state.join("caches/builds/task1/tmp/locks");
+    std::fs::create_dir_all(&scratch_locks).unwrap();
+    let scratch_root = state.join("caches/builds/task1/tmp/root");
+    std::fs::create_dir_all(&scratch_root).unwrap();
+    std::fs::copy(repo.join("peerswarm.toml"), scratch_root.join("peerswarm.toml")).unwrap();
+
+    let bin = bin_path();
+    let clean_cmd = |cwd: &Path| {
+        let mut c = Command::new(&bin);
+        c.current_dir(cwd)
+            .env_remove("PEERSWARM_ROOT")
+            .env_remove("PEERSWARM_STATE_DIR")
+            .env_remove("PEERSWARM_HOST_ROLE")
+            .env_remove("PEERSWARM_REMOTE_HOST")
+            .env_remove("PEERSWARM_REMOTE_FENCE_ID")
+            .env_remove("PEERSWARM_LOCKS_HELD")
+            .env_remove("PEERSWARM_PARENT_LEASE")
+            .env_remove("PEERSWARM_PARENT_UNIT");
+        c
+    };
+
+    // (a1) `PEERSWARM_STATE_DIR=<worker_state_dir>/caches/builds/task1/tmp/locks` from synced worktree CWD SUCCEEDS!
+    let ok_env_state = clean_cmd(&synced_wt)
+        .env("PEERSWARM_STATE_DIR", &scratch_locks)
+        .args(["resource", "exec", "--locks", "gpu0", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        ok_env_state.status.success(),
+        "scratch PEERSWARM_STATE_DIR under worker caches/ must succeed: rc={:?} stderr={}",
+        ok_env_state.status.code(),
+        String::from_utf8_lossy(&ok_env_state.stderr)
+    );
+    assert!(scratch_locks.join("work/peerswarm.db").is_file());
+    assert!(
+        !state.join("work/peerswarm.db").exists(),
+        "worker real DB must never be created by scratch run"
+    );
+
+    // (a2) `--root <worker_state_dir>/caches/builds/task1/tmp/root` SUCCEEDS!
+    let ok_root = clean_cmd(&synced_wt)
+        .arg("--root")
+        .arg(&scratch_root)
+        .args(["resource", "exec", "--locks", "gpu0", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        ok_root.status.success(),
+        "isolated --root under worker caches/ must succeed: rc={:?} stderr={}",
+        ok_root.status.code(),
+        String::from_utf8_lossy(&ok_root.stderr)
+    );
+    assert!(scratch_root.join("peerswarm.state/work/peerswarm.db").is_file());
+
+    // (b) Opening `<worker_state_dir>/work/peerswarm.db` directly is STILL REFUSED!
+    let err_real_db = peerswarm::db::open_db(&state.join("work/peerswarm.db"));
+    assert!(
+        err_real_db.is_err(),
+        "opening real worker DB must still fail closed"
+    );
+    assert!(!state.join("work/peerswarm.db").exists());
+
+    // (c) Path traversal `caches/../work` via BOTH open_db AND PEERSWARM_STATE_DIR is STILL REFUSED!
+    assert!(
+        peerswarm::db::open_db(&state.join("caches/../work/peerswarm.db")).is_err(),
+        "caches/../work/peerswarm.db traversal must fail closed"
+    );
+    let trav_cmd = clean_cmd(&repo)
+        .env("PEERSWARM_STATE_DIR", state.join("caches/../work"))
+        .args(["resource", "exec", "--locks", "gpu0", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        !trav_cmd.status.success(),
+        "PEERSWARM_STATE_DIR=caches/../work must still be refused as worker!"
+    );
+
+    // (d) Running directly from synced worktree `<worker_state_dir>/peers/claude/tasks/t1/j1`
+    //     WITHOUT a scratch `caches/` state dir is STILL REFUSED as a worker!
+    let worker_wt_cmd = clean_cmd(&synced_wt)
+        .args(["resource", "exec", "--locks", "gpu0", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        !worker_wt_cmd.status.success(),
+        "running from synced worktree under peers/ without scratch caches/ state dir must fail as worker!"
+    );
+    let wt_stderr = String::from_utf8_lossy(&worker_wt_cmd.stderr);
+    assert!(
+        wt_stderr.contains("worker"),
+        "expected worker refusal message, got: {wt_stderr}"
+    );
+    assert!(!state.join("work/peerswarm.db").exists());
+}
