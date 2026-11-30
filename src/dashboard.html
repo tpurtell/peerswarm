@@ -1546,6 +1546,7 @@ function hideSheet(id) {
   const i = SHEETS.indexOf(id); if (i >= 0) SHEETS.splice(i, 1);
   if (id === 'peerSheet') { PEER_OPEN = null; sessStop(); }
   if (id === 'chatSheet') CHAT_PEER = null;
+  if (id === 'artifactModal') sumStop(DOC);
   if (!SHEETS.length) {
     document.body.classList.remove('locked');
     if (LAST_FOCUS && document.contains(LAST_FOCUS)) { try { LAST_FOCUS.focus({ preventScroll: true }); } catch {} }
@@ -4611,6 +4612,7 @@ function docKind(path, text) {
   return /^\s*#{1,3}\s|\n#{1,3}\s|\n[-*] /.test(String(text || '').slice(0, 4000)) ? 'md' : 'log';
 }
 function openDoc(d) {
+  sumStop(DOC);                                             // another document: the one before stops asking
   DOC = Object.assign({ title: 'Detail', path: null, kind: 'log', text: '', mode: 'rendered', wrap: true, meta: '', sum: null, sumState: 'none', loading: false, tail: false }, d);
   openSheet('artifactModal');
   renderDoc(true);
@@ -4636,6 +4638,10 @@ function renderDoc(reset) {
     // says its last attempt failed (an optional field), that is passed on; without the field nothing is claimed.
     const failed = ms(d.sumFailedAt) ? ` — last attempt failed ${agoWords(d.sumFailedAt)}` : '';
     top = `<div class="t3" style="padding:0 2px"><span class="ai-tag">✦ AI</span> Summary queued${failed}</div>`;
+  } else if (d.sumState === 'notready') {
+    // The page has stopped asking by itself. One press asks once more.
+    const failed = ms(d.sumFailedAt) ? ` — last attempt failed ${agoWords(d.sumFailedAt)}` : '';
+    top = `<div class="meta" style="padding:0 2px"><span class="t3" style="flex:1;min-width:0"><span class="ai-tag">✦ AI</span> Summary not ready${failed}</span><button class="btn sm" data-act="sum-check"${d.sumPoll && d.sumPoll.busy ? ' disabled' : ''}>${d.sumPoll && d.sumPoll.busy ? 'Checking…' : 'Check again'}</button></div>`;
   }
   $('modalMeta').innerHTML = top + (d.meta || '');
   const canRender = d.kind === 'md' || d.kind === 'json' || d.kind === 'image';
@@ -4673,18 +4679,63 @@ function renderDoc(reset) {
   if (reset) { const b = pre.parentElement; b.scrollTop = d.tail ? b.scrollHeight : 0; }
 }
 function markTableOverflow() { document.querySelectorAll('#modalView .md-tablebox').forEach(b => b.classList.toggle('ovf', b.scrollWidth > b.clientWidth + 2)); }
-// GET /api/summary: 200 is the summary, 202 means it is queued, anything else means there is none. It is asked once per
-// opening. It is not asked again by itself: on servers without "summaries.queue_idempotent" a repeated request moves the
-// item back in the summarizer's queue, so asking again would delay the summary being waited for.
+// GET /api/summary: 200 is the summary, 202 means it is queued, anything else means there is none.
+// -> { state: ready | queued | none | denied | error, row, failedAt }
 async function loadSummary(kind, id) {
   if (!cap('summaries.artifact') && !cap('summaries.bullets')) return { state: 'none' };
   try {
     const r = await api(`/api/summary?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`);
-    if (r.status === 200) return { state: 'ready', row: await r.json() };
-    if (r.status !== 202) return { state: 'none' };
+    if (r.status === 200) { const row = await r.json(); return row && row.pending === false && row.summary == null ? { state: 'none' } : { state: 'ready', row }; }
+    if (r.status === 401 || r.status === 403) return { state: 'denied' };
+    if (r.status !== 202) return { state: r.status >= 500 || r.status === 429 ? 'error' : 'none' };
     const d = await r.json().catch(() => ({}));
     return { state: 'queued', failedAt: d && typeof d.last_failure_at === 'string' && ms(d.last_failure_at) ? d.last_failure_at : null };
-  } catch { return { state: 'none' }; }
+  } catch { return { state: 'error' }; }
+}
+// A queued summary, while its document stays open.
+// On a server with "summaries.queue_idempotent" asking again is free: it keeps the item's place in the queue, starts no
+// further model call, and respects the server's wait after a failure. Only then does the page ask again by itself, and
+// slowly: after 15 s, 30 s, then every 60 s, six times in all. Then it stops and says "Summary not ready", with a
+// button that asks once per press. On any other server the page asks once when the document opens and never again by
+// itself, because there a repeated request moves the item back in the queue.
+// It stops at once on a summary, on "no summary", on 401 or 403, and when the document is closed or another is opened.
+// It waits while the tab is hidden. One request at a time; an answer for a document that is no longer the one on
+// screen is dropped; a failed request doubles the wait before the next.
+const SUM_STEPS = [15000, 30000, 60000, 60000, 60000, 60000];
+function sumStart(doc, kind, id) { // id: the artifact's registered path, exactly
+  doc.sumPoll = { kind, id, n: 0, busy: false, timer: 0, due: 0, slow: 1, auto: cap('summaries.queue_idempotent') };
+  sumAsk(doc, true);
+}
+function sumStop(doc) { const p = doc && doc.sumPoll; if (p) { clearTimeout(p.timer); p.timer = 0; p.auto = false; } }
+function sumLive(doc, p) { return docLive(doc) && doc.sumPoll === p; }
+function sumPlan(doc, wait) {
+  const p = doc.sumPoll; clearTimeout(p.timer); p.timer = 0;
+  if (!p.auto || !sumLive(doc, p)) return;
+  if (p.n >= SUM_STEPS.length) { p.auto = false; doc.sumState = 'notready'; renderDoc(); return; }
+  p.due = Date.now() + (wait != null ? wait : SUM_STEPS[p.n] * p.slow);
+  if (!document.hidden) p.timer = setTimeout(() => { p.timer = 0; if (sumLive(doc, p) && p.auto && !document.hidden) { p.n++; sumAsk(doc, false); } }, Math.max(0, p.due - Date.now()));
+}
+async function sumAsk(doc, first) { // one request; never two at once
+  const p = doc.sumPoll; if (!p || p.busy) return;
+  p.busy = true; if (doc.sumState === 'notready') renderDoc();
+  const s = await loadSummary(p.kind, p.id);
+  p.busy = false;
+  if (!sumLive(doc, p)) return;                            // closed, or another document: this answer is not for what is on screen
+  if (s.state === 'ready') { sumStop(doc); doc.sum = s.row; doc.sumState = 'ready'; }
+  else if (s.state === 'none') { sumStop(doc); doc.sum = null; doc.sumState = 'none'; }
+  else if (s.state === 'denied') { sumStop(doc); if (!first) doc.sumState = 'notready'; }
+  else {
+    if (s.state === 'queued') { doc.sumFailedAt = s.failedAt || null; p.slow = 1; if (doc.sumState !== 'notready') doc.sumState = 'queued'; }
+    else p.slow = Math.min(4, p.slow * 2);                  // the request itself failed: wait longer before the next
+    if (s.state === 'error' && first) { doc.sumState = 'none'; sumStop(doc); }   // nothing is known: say nothing
+  }
+  renderDoc();
+  if (doc.sumState === 'queued') sumPlan(doc);
+}
+function sumVisibility() { // the tab was hidden or shown
+  const doc = DOC, p = doc && doc.sumPoll; if (!p || !p.auto || !sumLive(doc, p)) return;
+  if (document.hidden) { clearTimeout(p.timer); p.timer = 0; }
+  else if (!p.timer && !p.busy && doc.sumState === 'queued') sumPlan(doc, Math.max(2000, p.due - Date.now()));   // what was left of the wait, and never at once
 }
 async function openArtifact(path) {
   const known = artifactByPath(path);
@@ -4708,7 +4759,7 @@ async function openArtifact(path) {
   const ctxId = known ? ctxArtifact(relPath).id : /^data\/.+/.test(relPath) && !/(^|\/)operator-uploads\//.test(relPath) && !/(^|\/)\.\.(\/|$)/.test(relPath) ? relPath : null;
   if (ctxId && (known || kind === 'image')) docDiscussion(DOC, 'artifact', ctxId);
   const doc = DOC;
-  loadSummary('artifact', relPath).then(s => { if (DOC === doc) { doc.sum = s.row || null; doc.sumState = s.state; doc.sumFailedAt = s.failedAt || null; renderDoc(); } });
+  sumStart(doc, 'artifact', a ? a.rel_path : relPath);
   if (kind === 'image') return;
   try {
     const r = await api('/api/artifact?path=' + encodeURIComponent(relPath));
@@ -6061,6 +6112,7 @@ const ACT = {
   chat(d) { openChat(d.id || null); },
   'chat-quick'(d) { const ta = $('composeBody'); if (!ta) return; ta.value = (ta.value ? ta.value.replace(/\s*$/, ' ') : '') + d.text; saveDraft(ta.dataset.draft, ta.value); ta.focus(); },
   'chat-send'() { sendChat(); },
+  'sum-check'() { if (DOC && DOC.sumPoll && docLive(DOC)) sumAsk(DOC, false); },
   'gh-open'() { openGhInbound(); },
   'gh-thread'(d) { ghOpenThread(d.key); },
   'gh-more'() { ghLoad(true); },
@@ -6300,6 +6352,7 @@ function connectSse() {
 function disconnectSse() { if (ES) { ES.close(); ES = null; } clearTimeout(ES_RETRY); }
 // A backgrounded phone should not hold a stream open: close it, and catch up on return.
 document.addEventListener('visibilitychange', () => {
+  sumVisibility();
   if (document.hidden) {
     flushPending();
     if (HAS_DIGEST && DIGEST_SHOWN_AT && Date.now() - DIGEST_SHOWN_AT > 10000 && needsVisible()) markDigestSeen();
