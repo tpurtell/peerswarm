@@ -1555,7 +1555,7 @@ pub fn is_peer_status_dismissed(
     dismissed_status: Option<&str>,
     dismissed_hash: Option<&str>,
 ) -> bool {
-    if !matches!(status, "rate_limited" | "quota_exhausted" | "error") {
+    if !matches!(status, "rate_limited" | "quota_exhausted" | "error" | "asking") {
         return false;
     }
     let Some(eh) = evidence_hash.filter(|s| !s.is_empty()) else {
@@ -1617,8 +1617,115 @@ pub fn classify_screen(cli: &str, raw_screen: &str) -> (&'static str, Option<Str
     (status, diag)
 }
 
+fn clean_modal_line(line: &str) -> String {
+    line.trim()
+        .trim_start_matches(|c: char| matches!(c, '│' | '┃' | '|'))
+        .trim()
+        .to_string()
+}
+
+fn is_box_rule_line(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty() && t.chars().all(|c| matches!(c, '─' | '━' | '╌' | '╍' | '═' | '-' | '=' | '·'))
+}
+
+fn truncate_evidence(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= 240 {
+        trimmed.to_string()
+    } else {
+        let cut: String = trimmed.chars().take(239).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+/// Extract the most informative single-line summary of an interactive trust/approval dialog
+/// (e.g., `Adding a new directory: /path/...` or the warning block above `Do you want to proceed?`).
+fn extract_asking_evidence(bottom_lines: &[&str], fallback: &str) -> String {
+    // 1. Claude `--add-dir` prompt: "Adding a new directory:" followed by the path on the next line.
+    for (idx, line) in bottom_lines.iter().enumerate() {
+        let c = clean_modal_line(line);
+        if c.to_ascii_lowercase().starts_with("adding a new directory:") {
+            let rest = c["adding a new directory:".len()..].trim();
+            if !rest.is_empty() {
+                return truncate_evidence(&c);
+            }
+            if let Some(next) = bottom_lines.get(idx + 1).map(|l| clean_modal_line(l)) {
+                if !next.is_empty() && !is_box_rule_line(&next) {
+                    return truncate_evidence(&format!("Adding a new directory: {next}"));
+                }
+            }
+            return truncate_evidence(&c);
+        }
+    }
+
+    // 2. Claude Bash/tool safety prompt: capture the reason lines directly above "Do you want to proceed?".
+    if let Some(proceed_idx) = bottom_lines
+        .iter()
+        .rposition(|l| clean_modal_line(l).to_ascii_lowercase().contains("do you want to proceed?"))
+    {
+        let mut reason_parts: Vec<String> = Vec::new();
+        let mut i = proceed_idx;
+        while i > 0 && reason_parts.len() < 3 {
+            i -= 1;
+            let raw = bottom_lines[i];
+            if is_box_rule_line(raw) {
+                break;
+            }
+            let c = clean_modal_line(raw);
+            if c.is_empty() {
+                break;
+            }
+            reason_parts.push(c);
+        }
+        reason_parts.reverse();
+        if !reason_parts.is_empty() {
+            let joined = reason_parts.join(" ");
+            return truncate_evidence(&joined);
+        }
+    }
+
+    truncate_evidence(&clean_modal_line(fallback))
+}
+
+/// Detect active interactive trust/approval modals sitting at the bottom of the pane.
+/// Checked before `busy_re` because modal footers like `Enter to confirm · Esc to cancel`
+/// and `Esc to cancel · Tab to amend` contain `Esc to cancel`, which otherwise trips `busy_re`.
+fn detect_active_approval_modal(bottom_lines: &[&str]) -> Option<String> {
+    let bottom = bottom_lines.join("\n");
+    let lower_tail = bottom_lines[bottom_lines.len().saturating_sub(10)..].join("\n");
+
+    static STRONG_MODAL_RE: OnceLock<Regex> = OnceLock::new();
+    let strong_re = STRONG_MODAL_RE.get_or_init(|| {
+        Regex::new(r"(?i)do you trust the contents|quick safety check|yes,\s*i trust this folder|enter to confirm\s*[·|]\s*esc to cancel|esc to cancel\s*[·|]\s*tab to amend").unwrap()
+    });
+    if let Some(m) = strong_re.find(&bottom) {
+        let line = matched_line_for_offset(&bottom, m.start());
+        return Some(extract_asking_evidence(bottom_lines, &line));
+    }
+
+    static MENU_CHOICE_RE: OnceLock<Regex> = OnceLock::new();
+    let menu_re = MENU_CHOICE_RE.get_or_init(|| {
+        Regex::new(r"(?im)(?:^\s*[❯›>]\s*(?:1\.\s*yes\b|yes\b|no,\s*exit\b)|^\s*yes,\s*add it\b|^\s*1\.\s*yes\b.*\n\s*2\.\s*no\b|^\s*[❯›>]\s*1\.\s*yes\b|enter to confirm|tab to amend)").unwrap()
+    });
+    let has_menu = menu_re.is_match(&lower_tail);
+
+    static CONTEXT_MODAL_RE: OnceLock<Regex> = OnceLock::new();
+    let ctx_re = CONTEXT_MODAL_RE.get_or_init(|| {
+        Regex::new(r"(?i)do you want to proceed\?|adding a new directory:|is this a directory you created or one you trust\?|allow once|allow for this session|always allow").unwrap()
+    });
+    if has_menu {
+        if let Some(m) = ctx_re.find(&bottom) {
+            let line = matched_line_for_offset(&bottom, m.start());
+            return Some(extract_asking_evidence(bottom_lines, &line));
+        }
+    }
+
+    None
+}
+
 /// Same as `classify_screen`, also returning the exact matched diagnostic line (`status_evidence`)
-/// whenever status is `rate_limited`, `quota_exhausted`, or `error` (Ask #16).
+/// whenever status is `rate_limited`, `quota_exhausted`, `error`, or `asking` (Ask #16).
 pub fn classify_screen_with_evidence(
     cli: &str,
     raw_screen: &str,
@@ -1636,6 +1743,8 @@ pub fn classify_screen_with_evidence(
     let tail_n = lines.len().min(30);
     let tail_lines = &lines[lines.len() - tail_n..];
     let tail = tail_lines.join("\n");
+    let bottom14_lines = &lines[lines.len().saturating_sub(14)..];
+    let bottom14 = bottom14_lines.join("\n");
     let bottom4 = lines[lines.len().saturating_sub(4)..].join("\n");
     let bottom2 = lines[lines.len().saturating_sub(2)..].join("\n");
 
@@ -1664,6 +1773,17 @@ pub fn classify_screen_with_evidence(
         return (
             "rate_limited",
             Some(format!("detected transient capacity/rate limit: {}", m.as_str())),
+            Some(ev),
+        );
+    }
+
+    // Check active interactive trust/approval dialogs BEFORE `busy_re`, because Claude's
+    // confirmation footers (`Enter to confirm · Esc to cancel`, `Esc to cancel · Tab to amend`)
+    // contain `Esc to cancel` which would otherwise misclassify a blocked prompt as `busy`.
+    if let Some(ev) = detect_active_approval_modal(bottom14_lines) {
+        return (
+            "asking",
+            Some(format!("waiting on interactive trust/approval prompt: {ev}")),
             Some(ev),
         );
     }
@@ -1722,13 +1842,14 @@ pub fn classify_screen_with_evidence(
 
     static TRUST_RE: OnceLock<Regex> = OnceLock::new();
     let trust_re = TRUST_RE.get_or_init(|| {
-        Regex::new(r"(?i)do you trust the contents|quick safety check|yes,\s*i trust this folder|permission required|allow this tool|approve\?|press enter to confirm").unwrap()
+        Regex::new(r"(?i)permission required|allow this tool|approve\?|press enter to confirm").unwrap()
     });
-    if trust_re.is_match(&tail) {
+    if let Some(m) = trust_re.find(&bottom14) {
+        let ev = extract_asking_evidence(bottom14_lines, &matched_line_for_offset(&bottom14, m.start()));
         return (
             "asking",
-            Some("waiting on interactive trust/approval prompt".to_string()),
-            None,
+            Some(format!("waiting on interactive trust/approval prompt: {ev}")),
+            Some(ev),
         );
     }
 
@@ -1854,7 +1975,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
             )
         };
 
-    if waiter_alive && !matches!(status.as_str(), "quota_exhausted" | "rate_limited") {
+    if waiter_alive && !matches!(status.as_str(), "quota_exhausted" | "rate_limited" | "asking") {
         status = "waiting".to_string();
         status_evidence = None;
         if !pane_alive {
@@ -1865,7 +1986,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
 
     // Redact status_evidence before storing so DB & snapshot hashes always match and never leak secrets (Ask #16).
     let stored_evidence: Option<String> =
-        if matches!(status.as_str(), "rate_limited" | "quota_exhausted" | "error") {
+        if matches!(status.as_str(), "rate_limited" | "quota_exhausted" | "error" | "asking") {
             let raw_ev = status_evidence.or_else(|| diagnostic.clone());
             raw_ev.map(|s| crate::sessions::redact_secrets_for_workspace(ws, &s))
         } else if matches!(status.as_str(), "idle" | "busy" | "waiting") {

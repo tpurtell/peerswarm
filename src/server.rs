@@ -212,9 +212,49 @@ pub fn collect_once(
 
     // 3. Probe peer health + capture live ANSI panes + passive status-bar scrape
     for (peer_id, peer_cfg) in &ws.config.peers {
+        let prev_rec = tmux::get_peer_record(conn, peer_id).ok();
+        let prev_status = prev_rec.as_ref().map(|r| r.status.clone());
+        let prev_ev_hash = prev_rec
+            .as_ref()
+            .and_then(|r| tmux::compute_status_evidence_hash(r.status_evidence.as_deref()));
+
         let Ok(health) = tmux::probe_peer_health(ws, conn, peer_id) else {
             continue;
         };
+
+        // Alert operator via Web Push once per distinct interactive CLI approval/trust prompt.
+        if health.status == "asking"
+            && !health.status_dismissed
+            && (prev_status.as_deref() != Some("asking")
+                || health.status_evidence_hash != prev_ev_hash)
+        {
+            let detail = health
+                .status_evidence
+                .clone()
+                .or_else(|| health.diagnostic.clone())
+                .unwrap_or_else(|| "Interactive trust or approval prompt in terminal".to_string());
+            db::append_swarm_log(
+                ws,
+                "WARN",
+                "peer-asking",
+                &format!("Peer '{peer_id}' waiting on interactive prompt: {detail}"),
+            );
+            let _ = db::log_event(
+                conn,
+                "peer.asking",
+                peer_id,
+                &format!("{peer_id} waiting on interactive prompt: {detail}"),
+                None,
+            );
+            crate::push::notify_async(
+                ws,
+                format!("PeerSwarm: {peer_id} needs approval"),
+                detail,
+                format!("/#status/{peer_id}"),
+                format!("peerswarm-asking-{peer_id}"),
+                None,
+            );
+        }
         if health.pane_alive {
             if let Ok((ansi, plain, w, h)) = tmux::capture_pane_ansi(&health.tmux_target, 140) {
                 let hash = hash_str(&ansi);

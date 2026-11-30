@@ -515,6 +515,68 @@ fn test_tui_screen_classifier_patterns() {
         tmux::classify_screen("claude", "⠋ Thinking... (esc to interrupt)\n").0,
         "busy"
     );
+
+    // Claude built-in safety confirmation modal (contains "Esc to cancel" in footer, must classify as "asking", NOT "busy")
+    let claude_rm_prompt = "\
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ Dangerous rm operation on possibly-empty variable path: \"$S/$f\" in `rm --
+ │ \"$S/$f\"` (rewrite it as \"${S:?}/${f:?}\" or use a literal path)
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+ ↑ 11 more lines
+ Esc to cancel · Tab to amend · ctrl+x ctrl+k twice to stop background agents
+─────────────────────────────────────────────────────────────── cuteafd-claude ─
+";
+    let (st_rm, _, ev_rm) = tmux::classify_screen_with_evidence("claude", claude_rm_prompt);
+    assert_eq!(st_rm, "asking");
+    let ev_rm = ev_rm.expect("rm prompt should record status_evidence");
+    assert!(
+        ev_rm.contains("Dangerous rm operation"),
+        "expected warning reason in evidence, got: {ev_rm}"
+    );
+
+    // Claude `--add-dir` trust modal (contains "Enter to confirm · Esc to cancel", must classify as "asking", NOT "busy")
+    let claude_add_dir = "\
+────────────────────────────────────────────────────────────────────────────────
+ Adding a new directory:
+ /home/tj/Developer/GPTQModel
+ This session hasn't worked here before. Is this a directory you created or one
+ you trust?
+ Security guide
+ ❯ No, exit
+   Yes, add it
+ Enter to confirm · Esc to cancel
+";
+    let (st_dir, _, ev_dir) = tmux::classify_screen_with_evidence("claude", claude_add_dir);
+    assert_eq!(st_dir, "asking");
+    assert_eq!(
+        ev_dir.as_deref(),
+        Some("Adding a new directory: /home/tj/Developer/GPTQModel")
+    );
+
+    // Server-backed dismissal supports `asking` and hashes distinct prompts separately
+    let h_rm = tmux::compute_status_evidence_hash(Some(&ev_rm));
+    let h_dir = tmux::compute_status_evidence_hash(ev_dir.as_deref());
+    assert_ne!(h_rm, h_dir);
+    assert!(tmux::is_peer_status_dismissed(
+        "asking",
+        h_rm.as_deref(),
+        Some("asking"),
+        h_rm.as_deref()
+    ));
+    assert!(!tmux::is_peer_status_dismissed(
+        "asking",
+        h_dir.as_deref(),
+        Some("asking"),
+        h_rm.as_deref()
+    ));
+
+    // Anti-false-positive: prose mentioning "Do you want to proceed?" above normal idle or busy prompts
+    let agy_busy_prose = "Note: Claude asks 'Do you want to proceed?' on rm.\n⣟ Running command... 2s\n>\nesc to cancel   Gemini 4 Neon · high\n";
+    assert_eq!(tmux::classify_screen("agy", agy_busy_prose).0, "busy");
+    let claude_idle_prose = "Fixed classifier for 'Do you want to proceed?' prompts.\n❯ \nbypass permissions on (shift+tab to cycle)\n";
+    assert_eq!(tmux::classify_screen("claude", claude_idle_prose).0, "idle");
 }
 
 #[test]

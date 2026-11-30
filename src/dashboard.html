@@ -1649,8 +1649,9 @@ function statusPill(p) {
   if (p.breaker_state === 'open') return pill('crit', 'breaker open');
   if (p.schedule_state === 'paused') return pill('warn', 'paused');
   if (p.schedule_state === 'draining') return pill('warn', 'draining');
-  const map = { busy: 'good', idle: '', waiting: 'info', starting: 'info', rate_limited: 'warn', quota_exhausted: 'crit' };
-  return pill(map[p.status] ?? '', String(p.status || 'unknown').replace(/_/g, ' '));
+  const map = { busy: 'good', idle: '', waiting: 'info', starting: 'info', rate_limited: 'warn', asking: 'warn', quota_exhausted: 'crit' };
+  const label = p.status === 'asking' ? 'needs approval' : String(p.status || 'unknown').replace(/_/g, ' ');
+  return pill(map[p.status] ?? '', label);
 }
 
 // ---------- Why a coordinator is flagged (TJ, ask #16) ----------
@@ -1658,20 +1659,21 @@ function statusPill(p) {
 // to the coordinator, the state and a hash of the diagnostic, so a new error shows again, and the state itself is never
 // hidden: a dismissed alert stays in Needs-you as one quiet line, and every status pill keeps saying what the state is.
 // The server owns this when it sends the fields (contract 9.5): peers[].status_evidence (the line), status_evidence_hash
-// and status_dismissed, for the states rate_limited, quota_exhausted and error; a dismissal is
+// and status_dismissed, for the states rate_limited, quota_exhausted, error and asking; a dismissal is
 // POST /api/operator/read {scope:"peer_health", peer, status, evidence_hash}. Its status_dismissed is the truth, and it
 // clears a dismissal itself when the coordinator recovers. Only against a server that sends none of these fields does
 // the page keep dismissals itself (per device), and it ends them the same way. Where the server sends the fields but has
 // no diagnostic for a state (a coordinator that is down, a breaker with no evidence line), there is nothing to dismiss.
 const ST_DISMISSED = LS.get('ps_status_dismissed', {});   // "peer|state|hash" -> time dismissed on this device
 const ST_PENDING = {};                                    // the same key -> the value just sent to the server, until a snapshot agrees
-const HEALTH_WIRE = ['rate_limited', 'quota_exhausted', 'error'];
+const HEALTH_WIRE = ['rate_limited', 'quota_exhausted', 'error', 'asking'];
 function hash32(str) { let h = 5381; for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) >>> 0; return h.toString(16).padStart(8, '0'); }
 function peerHealth(p) { // the state an alert is raised for, in the order the alerts use
   if (!p) return null;
   if (!p.pane_alive || p.status === 'dead') return { status: 'down', label: 'down', sev: 'crit', text: `${p.id} is down`, fallback: p.diagnostic || 'Its tmux pane is not running.' };
   if (p.status === 'quota_exhausted') return { status: 'quota_exhausted', label: 'out of quota', sev: 'crit', text: `${p.id} is out of quota`, fallback: p.breaker_reason || p.diagnostic || 'Waiting for a reset or an account switch.' };
   if (p.breaker_state === 'open') return { status: 'breaker_open', label: 'breaker open', sev: 'crit', text: `${p.id}: circuit breaker open`, fallback: p.breaker_reason || p.diagnostic || '' };
+  if (p.status === 'asking') return { status: 'asking', label: 'needs approval', sev: 'warn', text: `${p.id} is waiting for approval`, fallback: p.diagnostic || 'Interactive trust or permission prompt in terminal.' };
   if (p.status === 'rate_limited') return { status: 'rate_limited', label: 'rate limited', sev: 'warn', text: `${p.id} is rate limited`, fallback: p.diagnostic || p.breaker_reason || '' };
   if (p.status === 'error') return { status: 'error', label: 'error', sev: 'warn', text: `${p.id} reports an error`, fallback: p.diagnostic || p.breaker_reason || '' };
   return null;
@@ -1994,7 +1996,7 @@ function dismissBudgetNotice(id) {
 }
 function openNotice(id) { // a notice's own link when it has one (/#budget/codex), else the Budget tab for its coordinator
   const n = budgetNotices().find(x => String(x.id) === String(id));
-  if (n && n.peer && peerOf(n.peer) && /rate.?limit|breaker|health|quota_exhausted|peer_down/.test(n.kind)) { openStatusEvidence(n.peer); return; }
+  if (n && n.peer && peerOf(n.peer) && /rate.?limit|breaker|health|quota_exhausted|peer_down|asking/.test(n.kind)) { openStatusEvidence(n.peer); return; }
   if (n && n.url) { closeAllSheets(); history.replaceState(null, '', n.url); applyRoute(); }
   else focusBudget(n ? n.peer : '');
 }
