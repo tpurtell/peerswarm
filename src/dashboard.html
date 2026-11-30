@@ -2891,6 +2891,10 @@ function budgetRefreshSaid(peer, res, e) { // what one answer means, in the page
   if (e.status) return unknown(`The server answered ${e.status}${e.message ? ' (' + String(e.message).slice(0, 120) + ')' : ''}`);
   return unknown('The connection was lost before an answer came back');
 }
+function budgetShowing(peer) { // the Budget screen with nothing over it, or that coordinator's own sheet on top: where its tile is on screen
+  const top = SHEETS[SHEETS.length - 1];
+  return top ? top === 'peerSheet' && PEER_OPEN === peer && PEER_MODE === 'overview' : UI.tab === 'budget';
+}
 async function budgetRefresh(peer) {
   if (!cap('budget.refresh') || !(SNAP.budget && (SNAP.budget.peers || []).some(p => p.peer_id === peer))) return;
   const s = BUDGET_RF[peer] || (BUDGET_RF[peer] = {});
@@ -2903,7 +2907,12 @@ async function budgetRefresh(peer) {
   if (late) { sent.then(() => refreshSnapshot()); err = 'late'; res = null; }   // its answer, when it comes, changes no words here: only the snapshot is read again
   const [note, bad] = budgetRefreshSaid(peer, res, err);
   Object.assign(s, { busy: false, note, bad }); draw();
-  if (err && err.message === 'missing token') openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
+  // A locked or signed-out device: the request was made quietly, so the way to unlock is offered here, and only over
+  // the tile it is about. If the operator has gone elsewhere the note waits on the tile. Nothing is asked again after
+  // unlocking. (A locked device is refused before anything is sent, in the same turn as the press, so its tile is
+  // still on screen; a 401 can arrive later.)
+  const locked = !!err && (err.message === 'missing token' || err.status === 401);
+  if (locked) { if (budgetShowing(peer)) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host). Then press Refresh again.', true); }
   else refreshSnapshot();                                 // whatever came back, the tile's reading is the next snapshot's
 }
 function budgetRow(p, inSheet) {
