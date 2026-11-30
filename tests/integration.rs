@@ -18268,3 +18268,282 @@ fn test_item72_integration_pre_main_strips_peerswarm_env_and_protects_decoy_dir(
         "Item #72: integration decoy directory mtime changed!"
     );
 }
+
+#[test]
+fn test_colab_item51_isolated_ssh_key_agent_strip_pre_new_fail_closed_and_teardown() {
+    let (_tmp, root) = setup_temp_repo();
+    let mock_dir = root.join("mock_colab_item51");
+    std::fs::create_dir_all(&mock_dir).unwrap();
+    let calls_log = mock_dir.join("colab_calls.jsonl");
+    let state_file = mock_dir.join("sessions_state.json");
+    std::fs::write(&state_file, "{}").unwrap();
+    let mock_bin = mock_dir.join("fake-colab");
+
+    // Self-contained recording fake `colab` CLI that logs subcommand, full argv, and
+    // SSH_AUTH_SOCK / SSH_AGENT_PID env vars on every invocation.
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+CALLS = Path({calls_log:?})
+STATE = Path({state_file:?})
+argv = sys.argv[1:]
+cfg = None
+i = 0
+while i < len(argv) and argv[i].startswith("--"):
+    if argv[i] == "--config" and i + 1 < len(argv):
+        cfg = Path(argv[i + 1])
+        i += 2
+    else:
+        i += 1
+sub = argv[i] if i < len(argv) else ""
+rest = argv[i + 1:]
+
+with CALLS.open("a") as f:
+    f.write(json.dumps({{
+        "sub": sub,
+        "argv": argv,
+        "ssh_auth_sock": os.environ.get("SSH_AUTH_SOCK"),
+        "ssh_agent_pid": os.environ.get("SSH_AGENT_PID"),
+    }}) + "\n")
+
+def load_state():
+    return json.loads(STATE.read_text()) if STATE.exists() else {{}}
+
+def save_state(d):
+    STATE.write_text(json.dumps(d))
+
+if sub == "usage":
+    print("Current balance: 50.00\nUsage rate: 1.00/hr\nActive assignments: 0")
+    sys.exit(0)
+elif sub == "new":
+    sess = rest[rest.index("-s") + 1]
+    ep = f"m-s-ep-{{sess}}"
+    st = load_state()
+    st[sess] = ep
+    save_state(st)
+    if cfg is not None:
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({{sess: {{"name": sess, "endpoint": ep}}}}))
+    print(f"[colab] Creating session '{{sess}}'...\n[colab] Session READY.")
+    sys.exit(0)
+elif sub == "sessions":
+    st = load_state()
+    if not st:
+        print("[colab] No active sessions found on server.")
+    else:
+        for name, ep in st.items():
+            print(f"[{{name}}] {{ep}} | Hardware: T4 | Shape: STANDARD | Variant: GPU")
+    sys.exit(0)
+elif sub == "stop":
+    sess = rest[rest.index("-s") + 1]
+    st = load_state()
+    st.pop(sess, None)
+    save_state(st)
+    print(f"Stopped {{sess}}")
+    sys.exit(0)
+elif sub == "ssh":
+    if "--" not in rest:
+        sys.exit(2)
+    cmd = rest[rest.index("--") + 1:]
+    if cmd == ["FAIL42"]:
+        sys.exit(42)
+    print("SSH_OK")
+    sys.exit(0)
+sys.exit(1)
+"#,
+        calls_log = calls_log.display().to_string(),
+        state_file = state_file.display().to_string(),
+    );
+    std::fs::write(&mock_bin, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    enable_colab_in_repo(&root, &mock_bin, 2, 1, 120);
+    let bin = bin_path();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let expected_key = ws.state_dir.join("secrets/colab/ssh_ed25519");
+
+    let insert_job = |name: &str| -> (i64, String) {
+        let sess = format!("ps-j-{name}");
+        let cfg = ws.work_dir.join(format!("colab/{name}/sessions.json"));
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, last_checked_at, exec_mode)
+             VALUES (?1, ?2, 'colab', 'agy', '.', '[]', 'true', 'data/c.log', 'data/c.exit', 'running', '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z', 'colab')",
+            rusqlite::params![name, format!("peerswarm-demo-{name}.service")],
+        )
+        .unwrap();
+        let jid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO colab_jobs (job_id, session_name, config_path, gpu_type, high_mem, cu_cap, max_run_secs, state, created_at)
+             VALUES (?1, ?2, ?3, 'T4', 0, 10.0, 60, 'queued', '2026-11-30T00:00:00Z')",
+            rusqlite::params![jid, sess, cfg.display().to_string()],
+        )
+        .unwrap();
+        (jid, sess)
+    };
+
+    let run_supervise = |jid: i64, cmd_arg: &str| -> std::process::Output {
+        Command::new(&bin)
+            .env("SSH_AUTH_SOCK", "/tmp/fake-host-agent.sock")
+            .env("SSH_AGENT_PID", "54321")
+            .args([
+                "--root",
+                root.to_str().unwrap(),
+                "colab",
+                "_supervise",
+                "--job-id",
+                &jid.to_string(),
+                "--provision-timeout",
+                "15",
+                "--",
+                cmd_arg,
+            ])
+            .output()
+            .unwrap()
+    };
+
+    let read_calls = || -> Vec<serde_json::Value> {
+        if !calls_log.exists() {
+            return Vec::new();
+        }
+        std::fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+
+    let fetch_colab = |jid: i64| -> (String, Option<String>, bool) {
+        conn.query_row(
+            "SELECT state, stop_reason, teardown_verified FROM colab_jobs WHERE job_id = ?1",
+            rusqlite::params![jid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+        )
+        .unwrap()
+    };
+
+    // (a) Unsafe 0644 private key MUST fail closed BEFORE `colab new` is ever called!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sec_dir = ws.state_dir.join("secrets");
+        let colab_sec = sec_dir.join("colab");
+        std::fs::create_dir_all(&colab_sec).unwrap();
+        std::fs::set_permissions(&sec_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&colab_sec, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&expected_key, "DUMMY_UNSAFE_KEY").unwrap();
+        std::fs::write(colab_sec.join("ssh_ed25519.pub"), "ssh-ed25519 AAAA peerswarm-colab\n").unwrap();
+        std::fs::set_permissions(&expected_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(colab_sec.join("ssh_ed25519.pub"), std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (jid_bad_mode, _) = insert_job("bad-mode");
+        let out_bad = run_supervise(jid_bad_mode, "OK");
+        assert_eq!(out_bad.status.code(), Some(1), "unsafe 0644 key must fail closed");
+        assert!(
+            read_calls().iter().all(|c| c["sub"] != "new"),
+            "unsafe 0644 key must fail BEFORE `colab new`: {:?}",
+            read_calls()
+        );
+        let (st, reason, verified) = fetch_colab(jid_bad_mode);
+        assert_eq!(st, "failed");
+        assert_eq!(reason.as_deref(), Some("ssh_identity_failed"));
+        assert!(verified);
+
+        // (b) Symlinked private key MUST also fail closed BEFORE `colab new`!
+        let outside_key = root.join("outside-priv-key");
+        std::fs::write(&outside_key, "OUTSIDE_KEY").unwrap();
+        std::fs::set_permissions(&outside_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&expected_key).unwrap();
+        std::os::unix::fs::symlink(&outside_key, &expected_key).unwrap();
+
+        let (jid_sym, _) = insert_job("sym-key");
+        let out_sym = run_supervise(jid_sym, "OK");
+        assert_eq!(out_sym.status.code(), Some(1), "symlinked key must fail closed");
+        assert!(
+            read_calls().iter().all(|c| c["sub"] != "new"),
+            "symlinked key must fail BEFORE `colab new`: {:?}",
+            read_calls()
+        );
+        let (st2, reason2, verified2) = fetch_colab(jid_sym);
+        assert_eq!(st2, "failed");
+        assert_eq!(reason2.as_deref(), Some("ssh_identity_failed"));
+        assert!(verified2);
+
+        // Clean bad test key so clean run auto-generates a genuine Ed25519 keypair!
+        std::fs::remove_file(&expected_key).unwrap();
+        std::fs::remove_file(colab_sec.join("ssh_ed25519.pub")).unwrap();
+    }
+
+    // (c) Clean run auto-generates `secrets/colab/ssh_ed25519`, passes exact `-i <path>` to
+    //     `colab ssh`, strips `SSH_AUTH_SOCK`/`SSH_AGENT_PID`, and completes verified teardown!
+    let _ = std::fs::remove_file(&calls_log);
+    let (jid_ok, sess_ok) = insert_job("clean-ok");
+    let out_ok = run_supervise(jid_ok, "OK");
+    assert!(
+        out_ok.status.success(),
+        "clean colab supervise failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let calls_ok = read_calls();
+    let ssh_call = calls_ok
+        .iter()
+        .find(|c| c["sub"] == "ssh")
+        .expect("expected `colab ssh` call");
+    let argv: Vec<String> = ssh_call["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let i_pos = argv.iter().position(|a| a == "-i").expect("expected `-i` flag on `colab ssh`");
+    assert_eq!(argv[i_pos + 1], expected_key.display().to_string());
+    let dd_pos = argv.iter().position(|a| a == "--").unwrap();
+    assert!(i_pos < dd_pos, "`-i` must appear before `--`: {argv:?}");
+    assert!(
+        ssh_call["ssh_auth_sock"].is_null(),
+        "SSH_AUTH_SOCK MUST be stripped on `colab ssh`: {ssh_call:?}"
+    );
+    assert!(
+        ssh_call["ssh_agent_pid"].is_null(),
+        "SSH_AGENT_PID MUST be stripped on `colab ssh`: {ssh_call:?}"
+    );
+    assert!(calls_ok.iter().any(|c| c["sub"] == "stop"));
+    let (st_ok, reason_ok, verified_ok) = fetch_colab(jid_ok);
+    assert_eq!(st_ok, "stopped");
+    assert_eq!(reason_ok.as_deref(), Some("completed"));
+    assert!(verified_ok);
+    assert!(
+        !String::from_utf8_lossy(&out_ok.stderr).contains("BEGIN OPENSSH PRIVATE KEY"),
+        "logs must never contain private key material"
+    );
+    let _ = sess_ok;
+
+    // (d) Non-zero `colab ssh` exit (`42`) STILL runs `colab stop` + verified teardown AND preserves exit code `42`!
+    let _ = std::fs::remove_file(&calls_log);
+    let (jid_fail, _) = insert_job("ssh-fail42");
+    let out_fail = run_supervise(jid_fail, "FAIL42");
+    assert_eq!(
+        out_fail.status.code(),
+        Some(42),
+        "non-zero `colab ssh` exit code 42 must be preserved: stderr={}",
+        String::from_utf8_lossy(&out_fail.stderr)
+    );
+    let calls_fail = read_calls();
+    assert!(
+        calls_fail.iter().any(|c| c["sub"] == "stop"),
+        "non-zero `colab ssh` exit MUST still run `colab stop`: {calls_fail:?}"
+    );
+    let (st_fail, reason_fail, verified_fail) = fetch_colab(jid_fail);
+    assert_eq!(st_fail, "failed");
+    assert_eq!(reason_fail.as_deref(), Some("exit_42"));
+    assert!(verified_fail, "non-zero `colab ssh` exit MUST still complete verified teardown");
+}

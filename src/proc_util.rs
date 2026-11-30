@@ -196,13 +196,17 @@ fn is_kernel_ptrace_restricted(proc_dir: &Path, proc_uid: u32, entry_path: &Path
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // Kernel `PR_SET_DUMPABLE=0` (e.g. `ssh-keygen`, `sshd-session`) re-owns `/proc/<pid>/fd`
+        // and links to `GLOBAL_ROOT_UID` (uid 0 on host, or `overflowuid` 65534 inside unprivileged
+        // user namespaces like `bwrap --unshare-all`) — in both cases `m.uid() != my_uid`, whereas
+        // ordinary unreadable same-UID processes keep `m.uid() == my_uid` and still fail closed.
         if let Ok(m) = std::fs::symlink_metadata(entry_path) {
-            if m.uid() == 0 {
+            if m.uid() != my_uid {
                 return true;
             }
         }
         if let Ok(m) = std::fs::symlink_metadata(proc_dir.join("fd")) {
-            if m.uid() == 0 {
+            if m.uid() != my_uid {
                 return true;
             }
         }

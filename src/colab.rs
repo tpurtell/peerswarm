@@ -465,6 +465,369 @@ fn build_colab_args<'a>(config_path: Option<&'a Path>, sub_args: &[&'a str]) -> 
     args
 }
 
+/// Build the exact `colab ssh` argument vector including the isolated `-i <identity>` key
+/// before `--` so `colab ssh` never depends on `~/.ssh/id_ed25519.pub` or `~/.ssh/id_ecdsa.pub`.
+fn build_colab_ssh_args(
+    cfg_path: &Path,
+    session_name: &str,
+    identity_path: &Path,
+    command: &[String],
+) -> Vec<String> {
+    let mut exec_args: Vec<String> = vec![
+        "--config".into(),
+        cfg_path.display().to_string(),
+        "ssh".into(),
+        "-s".into(),
+        session_name.to_string(),
+        "-i".into(),
+        identity_path.display().to_string(),
+        "--".into(),
+    ];
+    exec_args.extend(command.iter().cloned());
+    exec_args
+}
+
+/// Ensure a dedicated, workspace-isolated Ed25519 SSH keypair exists OUTSIDE `work/` at
+/// `<state_dir>/secrets/colab/ssh_ed25519` (and `.pub`) for `colab ssh -i <key_path>`
+/// (Item #51 / `#1701` security hardening).
+///
+/// Security invariants:
+/// - Stored under `<state_dir>/secrets/colab/` (never inside `work/` where artifacts/logs live).
+/// - Creates `secrets/` and `secrets/colab/` with `0700` permissions (never silently chmods
+///   pre-existing unsafe dirs/keys).
+/// - Fails closed if `secrets/`, `secrets/colab/`, `ssh_ed25519`, or `ssh_ed25519.pub` is a
+///   symlink, owned by another UID (`st_uid != geteuid()`), or has unsafe permissions
+///   (`mode & 0o077 != 0` on dirs/private key; `mode & 0o022 != 0` on `.pub`).
+/// - Serializes concurrent Colab job launches with an exclusive `flock` on `ssh_ed25519.lock`
+///   (`0600`) and runs child `ssh-keygen` under `umask(0o077)` into unique temp files before
+///   atomic rename; never overwrites an existing partial keypair.
+/// - NEVER reads or writes `~/.ssh/`, and never includes key material in errors or logs.
+pub fn ensure_colab_ssh_identity(ws: &Workspace) -> Result<PathBuf> {
+    let secrets_dir = ws.state_dir.join("secrets");
+    let colab_dir = secrets_dir.join("colab");
+
+    ensure_strict_private_dir(&secrets_dir, "Colab secrets dir")?;
+    ensure_strict_private_dir(&colab_dir, "Colab SSH secrets dir")?;
+
+    // Serialize concurrent Colab job launches creating the shared workspace Colab identity.
+    let lock_path = colab_dir.join("ssh_ed25519.lock");
+    let lock_file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(&lock_path)
+            .with_context(|| format!("failed opening Colab SSH key lock {}", lock_path.display()))?
+    };
+    verify_existing_file_strict(&lock_path, 0o077, "Colab SSH key lock")?;
+
+    #[cfg(unix)]
+    struct FlockGuard(std::fs::File);
+    #[cfg(unix)]
+    impl Drop for FlockGuard {
+        fn drop(&mut self) {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+    #[cfg(unix)]
+    let _lock_guard = {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            bail!(
+                "failed locking {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+        FlockGuard(lock_file)
+    };
+    #[cfg(not(unix))]
+    let _lock_guard = lock_file;
+
+    let key_path = colab_dir.join("ssh_ed25519");
+    let pub_path = colab_dir.join("ssh_ed25519.pub");
+
+    let key_state = inspect_key_file_strict(&key_path, 0o077, "Colab SSH private key")?;
+    let pub_state = inspect_key_file_strict(&pub_path, 0o022, "Colab SSH public key")?;
+
+    match (key_state, pub_state) {
+        (KeyFileState::ValidNonEmpty, KeyFileState::ValidNonEmpty) => {
+            return Ok(key_path);
+        }
+        (KeyFileState::Missing, KeyFileState::Missing) => {}
+        _ => {
+            bail!(
+                "refusing to overwrite incomplete/empty Colab SSH keypair at {} (remove incomplete files to regenerate)",
+                key_path.display()
+            );
+        }
+    }
+
+    // Generate into unique temporary paths inside `colab_dir` under `umask(0o077)` and rename
+    // atomically into place so concurrent readers never observe partial or world-readable files.
+    let tmp_name = format!(
+        "ssh_ed25519.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_key = colab_dir.join(&tmp_name);
+    let tmp_pub = colab_dir.join(format!("{tmp_name}.pub"));
+    struct TmpCleanup(PathBuf, PathBuf);
+    impl Drop for TmpCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+    let _cleanup = TmpCleanup(tmp_key.clone(), tmp_pub.clone());
+
+    let mut keygen_cmd = Command::new("ssh-keygen");
+    keygen_cmd
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "peerswarm-colab",
+            "-f",
+        ])
+        .arg(&tmp_key)
+        .stdin(Stdio::null());
+    #[cfg(unix)]
+    unsafe {
+        keygen_cmd.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
+    let out = keygen_cmd
+        .output()
+        .context("failed executing `ssh-keygen` to create isolated Colab Ed25519 SSH keypair")?;
+    if !out.status.success() {
+        bail!(
+            "`ssh-keygen` failed creating isolated Colab Ed25519 SSH keypair at {} (exit {:?})",
+            key_path.display(),
+            out.status.code()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed setting 0600 permissions on {}", tmp_key.display()))?;
+        std::fs::set_permissions(&tmp_pub, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed setting 0600 permissions on {}", tmp_pub.display()))?;
+    }
+
+    if inspect_key_file_strict(&tmp_key, 0o077, "generated Colab SSH private key")?
+        != KeyFileState::ValidNonEmpty
+        || inspect_key_file_strict(&tmp_pub, 0o022, "generated Colab SSH public key")?
+            != KeyFileState::ValidNonEmpty
+    {
+        bail!(
+            "`ssh-keygen` did not produce a valid non-empty keypair at {}",
+            key_path.display()
+        );
+    }
+
+    std::fs::rename(&tmp_pub, &pub_path).with_context(|| {
+        format!(
+            "failed installing Colab SSH public key at {}",
+            pub_path.display()
+        )
+    })?;
+    if let Err(err) = std::fs::rename(&tmp_key, &key_path) {
+        let _ = std::fs::remove_file(&pub_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed installing Colab SSH private key at {}",
+                key_path.display()
+            )
+        });
+    }
+
+    // Final verification of installed keypair permissions/ownership before returning.
+    if inspect_key_file_strict(&key_path, 0o077, "Colab SSH private key")?
+        != KeyFileState::ValidNonEmpty
+        || inspect_key_file_strict(&pub_path, 0o022, "Colab SSH public key")?
+            != KeyFileState::ValidNonEmpty
+    {
+        bail!(
+            "installed Colab SSH keypair failed post-install validation at {}",
+            key_path.display()
+        );
+    }
+
+    Ok(key_path)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyFileState {
+    Missing,
+    Empty,
+    ValidNonEmpty,
+}
+
+fn ensure_strict_private_dir(dir: &Path, label: &str) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!("refusing symlinked or non-directory {label}: {}", dir.display());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let my_uid = unsafe { libc::geteuid() };
+                if meta.uid() != my_uid {
+                    bail!(
+                        "refusing {label} {} owned by uid {} (expected {})",
+                        dir.display(),
+                        meta.uid(),
+                        my_uid
+                    );
+                }
+                let mode = meta.mode() & 0o7777;
+                if (mode & 0o077) != 0 {
+                    bail!(
+                        "refusing {label} {} with unsafe permissions {:04o} (expected 0700)",
+                        dir.display(),
+                        mode
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(ce) => {
+                    return Err(ce)
+                        .with_context(|| format!("failed creating {label} {}", dir.display()));
+                }
+            }
+            // Re-verify in case another process raced creation (or parent umask differed).
+            let meta = std::fs::symlink_metadata(dir)
+                .with_context(|| format!("failed inspecting {label} {}", dir.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!("refusing symlinked or non-directory {label}: {}", dir.display());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let my_uid = unsafe { libc::geteuid() };
+                if meta.uid() != my_uid {
+                    bail!(
+                        "refusing {label} {} owned by uid {} (expected {})",
+                        dir.display(),
+                        meta.uid(),
+                        my_uid
+                    );
+                }
+                if (meta.mode() & 0o077) != 0 {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                        .with_context(|| {
+                            format!("failed tightening permissions on {label} {}", dir.display())
+                        })?;
+                }
+            }
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("failed inspecting {label} {}", dir.display())),
+    }
+}
+
+fn verify_existing_file_strict(path: &Path, forbidden_mask: u32, label: &str) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed inspecting {label} {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("refusing symlinked or non-regular {label}: {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid {
+            bail!(
+                "refusing {label} {} owned by uid {} (expected {})",
+                path.display(),
+                meta.uid(),
+                my_uid
+            );
+        }
+        let mode = meta.mode() & 0o7777;
+        if (mode & forbidden_mask) != 0 {
+            bail!(
+                "refusing {label} {} with unsafe permissions {:04o} (disallowed mask {:04o})",
+                path.display(),
+                mode,
+                forbidden_mask
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = forbidden_mask;
+    Ok(())
+}
+
+fn inspect_key_file_strict(path: &Path, forbidden_mask: u32, label: &str) -> Result<KeyFileState> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                bail!("refusing symlinked or non-regular {label}: {}", path.display());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let my_uid = unsafe { libc::geteuid() };
+                if meta.uid() != my_uid {
+                    bail!(
+                        "refusing {label} {} owned by uid {} (expected {})",
+                        path.display(),
+                        meta.uid(),
+                        my_uid
+                    );
+                }
+                let mode = meta.mode() & 0o7777;
+                if (mode & forbidden_mask) != 0 {
+                    bail!(
+                        "refusing {label} {} with unsafe permissions {:04o} (disallowed mask {:04o})",
+                        path.display(),
+                        mode,
+                        forbidden_mask
+                    );
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = forbidden_mask;
+            if meta.len() == 0 {
+                Ok(KeyFileState::Empty)
+            } else {
+                Ok(KeyFileState::ValidNonEmpty)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KeyFileState::Missing),
+        Err(e) => Err(e).with_context(|| format!("failed inspecting {label} {}", path.display())),
+    }
+}
+
 fn run_colab_cmd(
     ws: &Workspace,
     config_path: Option<&Path>,
@@ -1158,6 +1521,7 @@ fn spawn_and_wait_billed(
     program: &str,
     args: &[&str],
     inherit_stdio: bool,
+    strip_ssh_agent: bool,
 ) -> Result<(Option<std::process::ExitStatus>, String, String, Option<GuardAbort>)> {
     if let Some(abort) = guard.check_now(ws, conn, false) {
         return Ok((None, String::new(), String::new(), Some(abort)));
@@ -1165,6 +1529,12 @@ fn spawn_and_wait_billed(
 
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null());
+    if strip_ssh_agent {
+        // Item #51 / `#1701`: strip host SSH agent env vars on `colab ssh` so OpenSSH invoked by
+        // `colab_cli` (which does not pass `IdentitiesOnly=yes` / `IdentityAgent=none`) can never
+        // offer host agent keys to a Colab VM.
+        cmd.env_remove("SSH_AUTH_SOCK").env_remove("SSH_AGENT_PID");
+    }
     if inherit_stdio {
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     } else {
@@ -1305,6 +1675,39 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
         max_run_secs,
         args.provision_timeout_secs
     );
+
+    // 0. Ensure & validate isolated Colab SSH keypair BEFORE baseline usage / `colab new` so any
+    //    symlink, bad permissions, wrong owner, or missing `ssh-keygen` fails closed with zero VMs
+    //    allocated and 0 CU spent (Item #51 / `#1701`).
+    let ssh_identity_path = match ensure_colab_ssh_identity(ws) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!(
+                "[peerswarm-colab] ERROR: isolated Colab SSH identity check failed before provisioning ({err:#}); refusing to allocate VM"
+            );
+            let ended_ts = now_iso();
+            let _ = conn.execute(
+                "UPDATE colab_jobs
+                    SET state = 'failed',
+                        stop_reason = 'ssh_identity_failed',
+                        ended_at = ?1,
+                        teardown_verified = 1
+                  WHERE job_id = ?2",
+                params![ended_ts, args.job_id],
+            );
+            let _ = db::log_event(
+                &conn,
+                "colab.job_ended",
+                "colab",
+                &format!(
+                    "Colab job #{} session={} aborted before allocation: ssh_identity_failed ({err:#})",
+                    args.job_id, session_name
+                ),
+                None,
+            );
+            return Ok(1);
+        }
+    };
 
     // 1. Fail-closed initial CU baseline BEFORE allocating any Colab VM!
     //    If baseline `colab usage` fails, exit 127 immediately without calling `colab new`.
@@ -1502,6 +1905,7 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
                     ws.config.colab.colab_bin.trim(),
                     &up_refs,
                     false,
+                    false,
                 ) {
                     Ok((st, out, err, aborted)) => {
                         if !out.trim().is_empty() {
@@ -1549,17 +1953,14 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
             }
         }
 
-        // 4. Execute command on the Colab VM via `colab --config <cfg> ssh -s <session> -- <cmd...>`
+        // 4. Execute command on the Colab VM via `colab --config <cfg> ssh -s <session> -i <key> -- <cmd...>`
         if sync_in_ok {
-            let mut exec_args: Vec<String> = vec![
-                "--config".into(),
-                cfg_path.display().to_string(),
-                "ssh".into(),
-                "-s".into(),
-                session_name.clone(),
-                "--".into(),
-            ];
-            exec_args.extend(args.command.iter().cloned());
+            let exec_args = build_colab_ssh_args(
+                &cfg_path,
+                &session_name,
+                &ssh_identity_path,
+                &args.command,
+            );
             let exec_refs: Vec<&str> = exec_args.iter().map(String::as_str).collect();
 
             match spawn_and_wait_billed(
@@ -1568,6 +1969,7 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
                 &mut guard,
                 ws.config.colab.colab_bin.trim(),
                 &exec_refs,
+                true,
                 true,
             ) {
                 Ok((st, _, _, aborted)) => {
@@ -1632,6 +2034,7 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
                     &mut guard,
                     ws.config.colab.colab_bin.trim(),
                     &dl_refs,
+                    false,
                     false,
                 ) {
                     Ok((st, out, err, aborted)) => {
@@ -2990,5 +3393,165 @@ model = "gemini-4-neon-high"
             err_missing.to_string().contains("refusing `colab stop`"),
             "expected missing key refusal, got: {err_missing}"
         );
+    }
+
+    #[test]
+    fn test_ensure_colab_ssh_identity_isolated_permissions_idempotent_and_ssh_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("peerswarm.state/work/data")).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            "[project]\nname = \"colab-ssh-key\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::load_from_root(repo).unwrap();
+
+        let home_ssh = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".ssh"));
+        let home_ssh_existed_before = home_ssh.as_ref().map(|p| p.exists()).unwrap_or(false);
+
+        // 1. First call creates 0700 secrets/ + secrets/colab/ (OUTSIDE work/) + 0600 Ed25519 keypair
+        let key_path = ensure_colab_ssh_identity(&ws).unwrap();
+        let secrets_dir = ws.state_dir.join("secrets");
+        let colab_dir = secrets_dir.join("colab");
+        let pub_path = colab_dir.join("ssh_ed25519.pub");
+        assert_eq!(key_path, colab_dir.join("ssh_ed25519"));
+        assert!(!key_path.starts_with(&ws.work_dir), "key must live OUTSIDE work/");
+        assert!(key_path.is_file());
+        assert!(pub_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sec_mode = std::fs::metadata(&secrets_dir).unwrap().permissions().mode() & 0o7777;
+            let dir_mode = std::fs::metadata(&colab_dir).unwrap().permissions().mode() & 0o7777;
+            let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o7777;
+            let pub_mode = std::fs::metadata(&pub_path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(sec_mode, 0o700, "secrets/ dir must have 0700 mode");
+            assert_eq!(dir_mode, 0o700, "secrets/colab/ dir must have 0700 mode");
+            assert_eq!(key_mode, 0o600, "ssh_ed25519 private key must have 0600 mode");
+            assert_eq!(pub_mode & 0o022, 0, "ssh_ed25519.pub must not be group/world writable");
+        }
+
+        let priv_bytes_1 = std::fs::read(&key_path).unwrap();
+        let pub_text_1 = std::fs::read_to_string(&pub_path).unwrap();
+        assert!(
+            pub_text_1.starts_with("ssh-ed25519 "),
+            "expected Ed25519 public key, got: {pub_text_1}"
+        );
+        assert!(
+            pub_text_1.contains("peerswarm-colab"),
+            "expected peerswarm-colab comment, got: {pub_text_1}"
+        );
+
+        // 2. Idempotent on repeat calls (identical keypair bytes, never regenerated)
+        let key_path_2 = ensure_colab_ssh_identity(&ws).unwrap();
+        assert_eq!(key_path_2, key_path);
+        assert_eq!(std::fs::read(&key_path).unwrap(), priv_bytes_1);
+        assert_eq!(std::fs::read_to_string(&pub_path).unwrap(), pub_text_1);
+
+        // 3. Artifact path resolver refuses traversal AND symlinks to `secrets/colab/ssh_ed25519`!
+        assert!(
+            crate::summarizer::resolve_safe_artifact_path(&ws, "../secrets/colab/ssh_ed25519").is_none(),
+            "artifact resolver must refuse ../secrets/colab/ssh_ed25519"
+        );
+        assert!(
+            crate::summarizer::resolve_safe_artifact_path(&ws, "../../secrets/colab/ssh_ed25519").is_none(),
+            "artifact resolver must refuse ../../secrets/colab/ssh_ed25519"
+        );
+        #[cfg(unix)]
+        {
+            let sym_in_data = ws.data_dir.join("leaked-key.txt");
+            std::os::unix::fs::symlink(&key_path, &sym_in_data).unwrap();
+            assert!(
+                crate::summarizer::resolve_safe_artifact_path(&ws, "leaked-key.txt").is_none(),
+                "artifact resolver must refuse symlink in work/data pointing to secrets/colab/ssh_ed25519"
+            );
+            assert!(
+                crate::summarizer::resolve_safe_artifact_path(&ws, "data/leaked-key.txt").is_none(),
+                "artifact resolver must refuse data/ symlink pointing to secrets/colab/ssh_ed25519"
+            );
+        }
+
+        // 4. `colab ssh` args include `-i <state_dir>/secrets/colab/ssh_ed25519` before `--`
+        let cfg_path = ws.work_dir.join("colab/job-1/sessions.json");
+        let cmd = vec!["python3".to_string(), "-c".to_string(), "print(1)".to_string()];
+        let ssh_args = build_colab_ssh_args(&cfg_path, "ps-j1-smoke", &key_path, &cmd);
+        assert_eq!(
+            ssh_args,
+            vec![
+                "--config".to_string(),
+                cfg_path.display().to_string(),
+                "ssh".to_string(),
+                "-s".to_string(),
+                "ps-j1-smoke".to_string(),
+                "-i".to_string(),
+                key_path.display().to_string(),
+                "--".to_string(),
+                "python3".to_string(),
+                "-c".to_string(),
+                "print(1)".to_string(),
+            ]
+        );
+
+        // 5. Security fail-closed checks: bad permissions, symlinks, and partial keypair MUST fail!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // (a) 0644 private key -> refused (and error leaks zero key bytes)
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err_priv = ensure_colab_ssh_identity(&ws).unwrap_err();
+            let err_priv_s = format!("{err_priv:#}");
+            assert!(err_priv_s.contains("unsafe permissions"), "got: {err_priv_s}");
+            assert!(!err_priv_s.contains("BEGIN OPENSSH PRIVATE KEY"));
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            // (b) 0664 .pub -> refused
+            std::fs::set_permissions(&pub_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+            assert!(ensure_colab_ssh_identity(&ws).is_err());
+            std::fs::set_permissions(&pub_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            // (c) 0755 secrets/colab dir -> refused
+            std::fs::set_permissions(&colab_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(ensure_colab_ssh_identity(&ws).is_err());
+            std::fs::set_permissions(&colab_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            // (d) Partial keypair (missing .pub) -> refuses rather than overwriting existing private key!
+            let saved_pub = std::fs::read(&pub_path).unwrap();
+            std::fs::remove_file(&pub_path).unwrap();
+            let err_partial = ensure_colab_ssh_identity(&ws).unwrap_err();
+            assert!(
+                format!("{err_partial:#}").contains("incomplete/empty"),
+                "got: {err_partial:#}"
+            );
+            assert_eq!(
+                std::fs::read(&key_path).unwrap(),
+                priv_bytes_1,
+                "existing private key must NEVER be overwritten on partial keypair error"
+            );
+            std::fs::write(&pub_path, &saved_pub).unwrap();
+            std::fs::set_permissions(&pub_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            // (e) Symlinked private key -> refused
+            let outside_key = tmp.path().join("outside-key");
+            std::fs::write(&outside_key, &priv_bytes_1).unwrap();
+            std::fs::set_permissions(&outside_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::remove_file(&key_path).unwrap();
+            std::os::unix::fs::symlink(&outside_key, &key_path).unwrap();
+            let err_sym = ensure_colab_ssh_identity(&ws).unwrap_err();
+            assert!(format!("{err_sym:#}").contains("symlink"), "got: {err_sym:#}");
+        }
+
+        // 6. Never creates or touches `$HOME/.ssh`
+        if !home_ssh_existed_before {
+            if let Some(p) = home_ssh {
+                assert!(
+                    !p.exists(),
+                    "ensure_colab_ssh_identity must NEVER touch ~/.ssh ({})",
+                    p.display()
+                );
+            }
+        }
     }
 }
