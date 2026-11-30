@@ -128,20 +128,26 @@ peerswarm worktree remove k8-fuse
 
 ```bash
 # Tier 0 — Fast Track (small, reversible, low-risk: <= ~150 LOC outside critical paths):
+# Merges default to partial (`closes_item=false`) so multi-PR items stay open until finished;
+# pass `--closes-item` ONLY when this merge completes the whole linked item!
 peerswarm merge enqueue --item 12 --branch work/codex/doc-fix --sha "$(git rev-parse HEAD)" \
-  --peer codex --review-tier fast --summary "Sync docs/options.md; tests green"
+  --peer codex --review-tier fast --closes-item --summary "Sync docs/options.md; tests green"
 
 # Tier 1 — Standard Cross-Vendor Review (default for features, > ~150 LOC, or any critical path):
 # `--reviewer auto` picks the best healthy cross-vendor peer, records the review, and sends high-priority mail!
+# Omit `--closes-item` for partial/incremental PRs (existing/migrated and unflagged merges leave the item open).
 REPORT=$(peerswarm artifact put --name k8-fuse-report.md --kind report --item 12 --from-file report.md)
 peerswarm merge enqueue --item 12 --branch work/codex/k8-fuse --sha "$(git rev-parse HEAD)" \
   --peer codex --review-tier standard --reviewer auto --artifact "$REPORT" \
   --summary "All gates green; C1 +8.2% on 2xRTX+6Sparks"
+
+# Inspect a queued merge entry (including linked item and closes_item):
+peerswarm merge show 4
 ```
 
 ### Draining the Merge Queue (Master)
 
-Master (`project.master`) is the single serialized lander for `project.integration_branch` (preventing concurrent push races, lockfile clashes, and broken atomic release/placement flips). Once a Tier 1 merge is cross-vendor `approved` (or `waived`), master does **not** redo a full line-by-line review—just check rebase cleanliness, gates, and land (while always welcome to inspect code directly if anything looks off):
+Master (`project.master`) is the single serialized lander for `project.integration_branch` (preventing concurrent push races, lockfile clashes, and broken atomic release/placement flips). Once a Tier 1 merge is cross-vendor `approved` (or `waived`), master does **not** redo a full line-by-line review—just check rebase cleanliness, gates, and land (while always welcome to inspect code directly if anything looks off). Landing a merge only marks its linked item `done` when the merge was enqueued with `--closes-item`; unflagged/partial merges leave the item open (returning `review` -> `in_progress` if no other active merges remain), or close explicitly via `peerswarm item update <id> --status done`:
 
 ```bash
 peerswarm merge claim 4 --peer agy

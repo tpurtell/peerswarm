@@ -3,6 +3,35 @@ use crate::models::{now_iso, MergeEntry};
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
+struct ImmediateTx<'a> {
+    conn: &'a Connection,
+    committed: bool,
+}
+
+impl<'a> ImmediateTx<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self> {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self {
+            conn,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for ImmediateTx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
 pub const VALID_MERGE_STATUSES: &[&str] = &["pending", "testing", "approved", "merged", "rejected"];
 pub const VALID_MERGE_REVIEW_TIERS: &[&str] = &["fast", "standard"];
 
@@ -83,37 +112,42 @@ pub fn enqueue_merge_with_options(
         bail!("--closes-item requires --item <id>");
     }
     let now = now_iso();
-    conn.execute(
-        "INSERT INTO merges (
-            item_id, branch, base_branch, head_sha, submitted_by, status,
-            review_tier, reviewer_peer, closes_item, summary, gh_pr_number, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
-        params![
-            item_id,
-            branch,
-            base_branch,
-            head_sha,
-            submitted_by,
-            review_tier,
-            reviewer_peer,
-            if closes_item { 1 } else { 0 },
-            summary,
-            gh_pr_number,
-            now
-        ],
-    )?;
-    let id = conn.last_insert_rowid();
-    if let Some(iid) = item_id {
-        let _ = conn.execute(
-            "UPDATE items
-             SET status = CASE WHEN status IN ('done', 'cancelled') THEN status ELSE 'review' END,
-                 branch = ?1,
-                 gh_pr_number = COALESCE(?2, gh_pr_number),
-                 updated_at = ?3
-             WHERE id = ?4",
-            params![branch, gh_pr_number, now, iid],
-        );
-    }
+    let id = {
+        let tx = ImmediateTx::begin(conn)?;
+        conn.execute(
+            "INSERT INTO merges (
+                item_id, branch, base_branch, head_sha, submitted_by, status,
+                review_tier, reviewer_peer, closes_item, summary, gh_pr_number, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                item_id,
+                branch,
+                base_branch,
+                head_sha,
+                submitted_by,
+                review_tier,
+                reviewer_peer,
+                if closes_item { 1 } else { 0 },
+                summary,
+                gh_pr_number,
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        if let Some(iid) = item_id {
+            conn.execute(
+                "UPDATE items
+                 SET status = CASE WHEN status IN ('done', 'cancelled') THEN status ELSE 'review' END,
+                     branch = ?1,
+                     gh_pr_number = COALESCE(?2, gh_pr_number),
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![branch, gh_pr_number, now, iid],
+            )?;
+        }
+        tx.commit()?;
+        id
+    };
     let item_tag = item_id
         .map(|iid| format!(" item=#{iid}"))
         .unwrap_or_default();
@@ -239,72 +273,70 @@ pub fn set_merge_status(
             VALID_MERGE_STATUSES.join(", ")
         );
     }
-    let existing = get_merge(conn, id)?;
     let now = now_iso();
-    conn.execute(
-        "UPDATE merges SET
-            status = ?1,
-            note = COALESCE(?2, note),
-            head_sha = COALESCE(?3, head_sha),
-            gh_pr_number = COALESCE(?4, gh_pr_number),
-            updated_at = ?5
-         WHERE id = ?6",
-        params![status, note, head_sha, gh_pr_number, now, id],
-    )?;
-    if let Some(iid) = existing.item_id {
-        if status == "merged" {
-            if existing.closes_item {
-                let _ = conn.execute(
-                    "UPDATE items SET status = 'done', gh_pr_number = COALESCE(?1, gh_pr_number), updated_at = ?2 WHERE id = ?3",
-                    params![gh_pr_number, now, iid],
-                );
-            } else {
-                let other_active: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM merges
-                         WHERE item_id = ?1 AND id != ?2 AND status IN ('pending', 'testing', 'approved')",
-                        params![iid, id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                if other_active == 0 {
-                    let _ = conn.execute(
+    // Review #240 I1 + I2: Wrap merge + linked-item mutations in one `BEGIN IMMEDIATE` transaction
+    // with a correlated `NOT EXISTS` predicate (propagating SQL errors, zero stale count window)
+    // and strictly guard rejection transitions to `status = 'review'` so `blocked`/`open`/`done`/`cancelled`
+    // items are never overwritten.
+    let existing = {
+        let tx = ImmediateTx::begin(conn)?;
+        let existing = get_merge(conn, id)?;
+        conn.execute(
+            "UPDATE merges SET
+                status = ?1,
+                note = COALESCE(?2, note),
+                head_sha = COALESCE(?3, head_sha),
+                gh_pr_number = COALESCE(?4, gh_pr_number),
+                updated_at = ?5
+             WHERE id = ?6",
+            params![status, note, head_sha, gh_pr_number, now, id],
+        )?;
+        if let Some(iid) = existing.item_id {
+            if status == "merged" {
+                if existing.closes_item {
+                    conn.execute(
                         "UPDATE items
-                         SET status = CASE WHEN status = 'review' THEN 'in_progress' ELSE status END,
+                         SET status = 'done',
                              gh_pr_number = COALESCE(?1, gh_pr_number),
                              updated_at = ?2
                          WHERE id = ?3",
                         params![gh_pr_number, now, iid],
-                    );
+                    )?;
                 } else {
-                    let _ = conn.execute(
+                    conn.execute(
                         "UPDATE items
-                         SET gh_pr_number = COALESCE(?1, gh_pr_number),
-                             updated_at = ?2
-                         WHERE id = ?3",
-                        params![gh_pr_number, now, iid],
-                    );
+                         SET status = CASE
+                                 WHEN status = 'review' AND NOT EXISTS (
+                                     SELECT 1 FROM merges
+                                     WHERE item_id = ?1 AND id != ?2
+                                       AND status IN ('pending', 'testing', 'approved')
+                                 ) THEN 'in_progress'
+                                 ELSE status
+                             END,
+                             gh_pr_number = COALESCE(?3, gh_pr_number),
+                             updated_at = ?4
+                         WHERE id = ?1",
+                        params![iid, id, gh_pr_number, now],
+                    )?;
                 }
-            }
-        } else if status == "rejected" {
-            let other_active: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM merges
-                     WHERE item_id = ?1 AND id != ?2 AND status IN ('pending', 'testing', 'approved')",
-                    params![iid, id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if other_active == 0 {
-                let _ = conn.execute(
+            } else if status == "rejected" {
+                conn.execute(
                     "UPDATE items
                      SET status = 'in_progress', updated_at = ?1
-                     WHERE id = ?2 AND status NOT IN ('done', 'cancelled')",
-                    params![now, iid],
-                );
+                     WHERE id = ?2
+                       AND status = 'review'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM merges
+                           WHERE item_id = ?2 AND id != ?3
+                             AND status IN ('pending', 'testing', 'approved')
+                       )",
+                    params![now, iid, id],
+                )?;
             }
         }
-    }
+        tx.commit()?;
+        existing
+    };
     log_event(
         conn,
         "merge.status",
@@ -570,5 +602,132 @@ mod tests {
         assert_eq!(pm::get_item(&conn, active_it.id).unwrap().status, "review");
         set_merge_status(&conn, active_mg.id, "rejected", "agy", Some("needs rework"), None, None).unwrap();
         assert_eq!(pm::get_item(&conn, active_it.id).unwrap().status, "in_progress");
+
+        // Review #240 I2: Rejecting a merge MUST NOT overwrite `blocked` or `open` items!
+        for preserved_status in ["blocked", "open"] {
+            let it_keep = pm::create_item(
+                &conn,
+                CreateItemInput {
+                    title: &format!("Keep {preserved_status} on reject"),
+                    body: "",
+                    kind: "bug",
+                    priority: "p2",
+                    tier: "standard",
+                    milestone: None,
+                    parent_id: None,
+                    owner_peer: Some("claude"),
+                    created_by: "claude",
+                    branch: None,
+                    labels: "",
+                    gh_issue_number: None,
+                    gh_pr_number: None,
+                },
+            )
+            .unwrap();
+            let mg_keep = enqueue_merge_with_options(
+                &conn,
+                Some(it_keep.id),
+                &format!("work/claude/keep-{preserved_status}"),
+                "dev",
+                None,
+                "claude",
+                "standard",
+                None,
+                false,
+                "partial",
+                None,
+            )
+            .unwrap();
+            assert_eq!(pm::get_item(&conn, it_keep.id).unwrap().status, "review");
+            // Operator/peer moves item to `blocked` or `open` before merge is rejected.
+            pm::update_item(
+                &conn,
+                it_keep.id,
+                UpdateItemInput {
+                    status: Some(preserved_status),
+                    actor: "agy",
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            set_merge_status(&conn, mg_keep.id, "rejected", "agy", Some("drop"), None, None).unwrap();
+            assert_eq!(
+                pm::get_item(&conn, it_keep.id).unwrap().status,
+                preserved_status,
+                "rejecting a merge must NOT overwrite `{preserved_status}` status"
+            );
+        }
+
+        // Review #240 I1: Two-connection concurrent interleaving proves `ImmediateTx` + correlated
+        // `NOT EXISTS` keeps the linked item in `review` whenever another merge is concurrently enqueued.
+        let conc_it = pm::create_item(
+            &conn,
+            CreateItemInput {
+                title: "Concurrent multi-merge item",
+                body: "",
+                kind: "feature",
+                priority: "p1",
+                tier: "standard",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("claude"),
+                created_by: "claude",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        let m1 = enqueue_merge_with_options(
+            &conn,
+            Some(conc_it.id),
+            "work/claude/conc-m1",
+            "dev",
+            None,
+            "claude",
+            "fast",
+            None,
+            false,
+            "part 1",
+            None,
+        )
+        .unwrap();
+        let db_path_c = db_path.clone();
+        let conc_item_id = conc_it.id;
+        let m1_id = m1.id;
+
+        // Connection 2 holds an IMMEDIATE write lock while inserting M2, while Connection 1 concurrently
+        // tries to land M1 (`closes_item = false`). Under `ImmediateTx` + correlated `NOT EXISTS`,
+        // Connection 1 serializes cleanly behind Connection 2, sees M2 active, and keeps item in `review`!
+        let conn2 = open_db(&db_path).unwrap();
+        let tx2 = ImmediateTx::begin(&conn2).unwrap();
+        let t1 = std::thread::spawn(move || {
+            let conn1 = open_db(&db_path_c).unwrap();
+            set_merge_status(&conn1, m1_id, "merged", "agy", Some("landed m1"), None, None).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        conn2
+            .execute(
+                "INSERT INTO merges (
+                    item_id, branch, base_branch, submitted_by, status,
+                    review_tier, closes_item, summary, created_at, updated_at
+                 ) VALUES (?1, 'work/claude/conc-m2', 'dev', 'claude', 'pending', 'fast', 0, 'part 2', ?2, ?2)",
+                params![conc_item_id, now_iso()],
+            )
+            .unwrap();
+        conn2
+            .execute(
+                "UPDATE items SET status = 'review', updated_at = ?1 WHERE id = ?2",
+                params![now_iso(), conc_item_id],
+            )
+            .unwrap();
+        tx2.commit().unwrap();
+        t1.join().unwrap();
+        assert_eq!(
+            pm::get_item(&conn, conc_item_id).unwrap().status,
+            "review",
+            "I1: concurrent enqueue of M2 during M1 landing MUST keep item in `review` (never clobbered to `in_progress`)"
+        );
     }
 }

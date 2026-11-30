@@ -120,7 +120,7 @@ Every command supports `--help` for self-discovery and `--json` for structured o
 | `peerswarm mail send/inbox/read/ack/thread` | Agent mail with health warnings and guarded idle nudging |
 | `peerswarm wait --peer <id>` | Zero-token blocking wake listener (registers waiter PID in SQLite) |
 | `peerswarm milestone ...` / `peerswarm item ...` | Local PM tracking with priority, model tier hints (`fast`/`standard`/`premium`), deps & comments |
-| `peerswarm merge enqueue/list/claim/set-status` | Master-serialized merge queue (`--review-tier fast\|standard`, optional `--reviewer auto`) |
+| `peerswarm merge enqueue/show/list/claim/set-status` | Master-serialized merge queue (`--review-tier fast\|standard`, optional `--reviewer auto`, `--closes-item` default `false` so partial merges keep items open) |
 | `peerswarm resource exec/hold/pick/status/reap` | Fair FIFO SQLite resource & build-slot scheduler with backfill and teardown grace |
 | `peerswarm worktree create [--repo <fork>] / list / remove` | Per-peer task & external-fork worktrees under `peerswarm.state/peers/<peer>/tasks/` |
 | `peerswarm artifact put/path/list` | Date-partitioned `data/YYYY/MM/DD/` cross-agent file exchange |
