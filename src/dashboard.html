@@ -189,6 +189,13 @@
   .xp-chev { flex: none; color: var(--tx3); margin-top: 2px; transition: transform 0.15s; }
   .xp-chev svg { width: 18px; height: 18px; }
   .xp.open > .xp-h .xp-chev { transform: rotate(90deg); }
+  /* Controls of a row's own, beside its header and not inside it (the header is one button). The right padding is the header's chevron column. */
+  .xp-m { display: flex; flex-direction: column; gap: 4px; min-width: 0; margin-top: -8px; padding: 0 42px 12px 14px; }
+  .btools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .bref { display: inline-flex; align-items: center; min-height: 44px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line2); background: var(--surf); color: var(--tx2); font-size: 13.5px; font-weight: 650; white-space: nowrap; }
+  .bref[aria-disabled="true"] { opacity: 0.75; cursor: default; }
+  .bnote { font-size: 13px; color: var(--tx2); overflow-wrap: anywhere; }
+  .bnote.bad { color: var(--crit); }
   .xp-b { display: none; padding: 0 14px 14px; min-width: 0; flex-direction: column; gap: 10px; }
   .xp.open > .xp-b { display: flex; }
   .t1 { font-size: 16px; font-weight: 600; color: var(--tx); line-height: 1.32; overflow-wrap: anywhere; }
@@ -1015,6 +1022,7 @@
   </div>
 </div>
 
+<div class="sr" id="budgetStatus" role="status" aria-live="polite"></div>
 <div class="toast" id="toast" role="status" aria-live="polite"><span id="toastText"></span><button class="btn sm" id="toastBtn" hidden>Undo</button><i class="bar" id="toastBar" hidden></i></div>
 <script>
 'use strict';
@@ -1403,9 +1411,9 @@ const CHEV = '<span class="xp-chev"><svg class="ic"><use href="#i-chev"/></svg><
 
 // Expandable row. Open state lives in X so a live re-render keeps what you opened.
 const X = new Set(LS.get('ps_open', ['grp:status:in_progress', 'grp:status:review', 'sec:items', 'sec:lanes', 'sec:jobs', 'sec:pane']));
-function xp(key, head, body, cls = '', needFull = '') { // needFull: "kind:id" of a row whose text the slim stream cut
+function xp(key, head, body, cls = '', needFull = '', beside = '') { // needFull: "kind:id" of a row whose text the slim stream cut. beside: controls of the row's own, drawn between the header and the details
   const open = X.has(key);
-  return `<div class="xp ${cls}${open ? ' open' : ''}" data-xk="${esc(key)}"${needFull ? ` data-full="${esc(needFull)}"` : ''}><div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp">${head}${CHEV}</div><div class="xp-b">${body}</div></div>`;
+  return `<div class="xp ${cls}${open ? ' open' : ''}" data-xk="${esc(key)}"${needFull ? ` data-full="${esc(needFull)}"` : ''}><div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp">${head}${CHEV}</div>${beside ? `<div class="xp-m">${beside}</div>` : ''}<div class="xp-b">${body}</div></div>`;
 }
 function grp(key, title, count, inner, cls = '') {
   const open = X.has(key);
@@ -1424,7 +1432,12 @@ function put(id, html) {
   const el = $(id); if (!el) return false;
   if (holdsFocus(el)) { PENDING_HTML[id] = html; return false; }
   delete PENDING_HTML[id];
-  HTML_CACHE[id] = html; el.innerHTML = html; return true;
+  // A Budget tile's button that has the keyboard is drawn again with everything else: the keyboard goes back to the
+  // same button, or to that tile's first one if it is gone. Only when the keyboard was on such a button here.
+  const a = document.activeElement, kept = a && el.contains(a) && a.classList.contains('bref') ? [a.dataset.act || '', a.dataset.id || ''] : null;
+  HTML_CACHE[id] = html; el.innerHTML = html;
+  if (kept) { const mine = `.bref[data-id="${CSS.escape(kept[1])}"]`, again = el.querySelector(`${mine}[data-act="${CSS.escape(kept[0])}"]`) || el.querySelector(mine); if (again) again.focus({ preventScroll: true }); }
+  return true;
 }
 function flushPendingHtml() {
   for (const id of Object.keys(PENDING_HTML)) {
@@ -2904,6 +2917,60 @@ function rateText(a) { // the long form, for the expanded account
   if (r.pctPerHour != null) return `${r.pctPerHour.toFixed(2)}% per hour (this week's average)${left ? ' · ' + left : ''}`;
   return 'no rate yet: waiting for the first usage reading';
 }
+// ---------- Budget: ask the server to read one coordinator's usage now ----------
+// One press sends one request, and the tile says what came back. Nothing is sent a second time. No sign-in state is
+// read or changed here: the request goes out with the stored token and the cookie, as they are, and a 401 only
+// offers the way to Settings. Nothing is read after the answer either: the figures on the tile are the stream's.
+// What the tile says is also put in #budgetStatus, which is never drawn again, so that it is read out.
+const BUDGET_RF = Object.create(null);   // coordinator -> { busy, note, bad, signIn, at }. No prototype: a coordinator's name is only ever a key of its own
+let BUDGET_RF_LIMIT_MS = 15000;          // no answer by then: the result is not known
+function budgetToolsHtml(p) {
+  if (!cap('budget.refresh')) return '';
+  const s = BUDGET_RF[p.peer_id] || {}, who = esc(p.peer_id);
+  // Busy is aria-disabled, not disabled: the button keeps the keyboard, and a second press does nothing (budgetRefresh).
+  return `<div class="btools"><button class="bref" data-act="budget-refresh" data-id="${who}"${s.busy ? ' aria-disabled="true" aria-busy="true"' : ''} aria-label="${s.busy ? 'Refreshing' : 'Refresh'} ${who}’s usage">${s.busy ? 'Refreshing…' : 'Refresh'}</button>${
+    s.signIn ? `<button class="bref" data-act="settings" data-id="${who}" aria-label="Sign in, then refresh ${who}’s usage">Sign in</button>` : ''}</div>${
+    s.note ? `<div class="bnote${s.bad ? ' bad' : ''}">${esc(s.note)}</div>` : ''}${
+    s.at ? `<div class="bnote">Your last refresh that finished: ${esc(new Date(s.at).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }))}.</div>` : ''}`;
+}
+function budgetRefreshSaid(peer, r, d) { // what one answer means, in the page's words -> { note, bad, signIn, at }
+  const code = (d && d.code) || '', last = ' The tile shows the last available reading.';
+  if (r.ok && d && d.ok === true && code === 'refreshed') return { note: 'Refresh finished. New figures will appear when the page updates.', bad: false, at: Date.now() };
+  if (r.ok) return { note: `The server’s answer could not be read, so the result is not known. It was not sent again.${last}`, bad: true };
+  if (r.status === 401) return { note: 'Sign in to refresh.', bad: true, signIn: true };
+  const said = d && d.error ? `: ${String(d.error).slice(0, 160)}` : '';
+  if (r.status === 429) {
+    const wait = Number(d && d.retry_after_secs != null ? d.retry_after_secs : r.headers.get('Retry-After'));
+    return { note: `The server is limiting refreshes${isFinite(wait) && wait > 0 ? `. Try again in ${fmtSecs(Math.ceil(wait))}` : ', and did not say for how long'}.${last}`, bad: true };
+  }
+  if (r.status === 403) return { note: `The server refused this request${said}.${last}`, bad: true };
+  const by = {
+    unknown_peer: `The server has no coordinator called ${peer}.`,
+    unsupported_peer: `${peer}’s CLI has no usage screen the server can read.`,
+    peer_unavailable: `${peer} is not running, so there is no new reading.`,
+    peer_busy: `${peer} is not at an empty prompt, or is working. Nothing was typed. Try again when it is idle.`,
+    refresh_in_progress: `Something else is using ${peer}’s terminal right now. Try again shortly.`,
+    screen_changed: `${peer}’s screen changed during the refresh, so no more keys were sent.`,
+    no_reading: 'No new reading came back in time.',
+    refresh_failed: 'The refresh failed on the server.',
+  };
+  return { note: (by[code] || `The server answered HTTP ${r.status}${said}.`) + last, bad: true };
+}
+function budgetDraw() { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); }
+async function budgetRefresh(peer) {
+  const s = BUDGET_RF[peer] || (BUDGET_RF[peer] = {});
+  if (s.busy) return;                                    // one request at a time for a tile; the next press starts afresh
+  const stop = new AbortController(), tok = getOperatorToken(), headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
+  if (tok) headers['X-Operator-Token'] = tok;
+  Object.assign(s, { busy: true, note: '', bad: false, signIn: false }); budgetDraw(); $('budgetStatus').textContent = '';
+  const answer = fetch('/api/operator/budget-refresh', { method: 'POST', credentials: 'same-origin', signal: stop.signal, headers, body: JSON.stringify({ peer_id: peer }) })
+    .then(async (r) => { let d = null; try { d = await r.json(); } catch {} return budgetRefreshSaid(peer, r, d); });
+  let timer = 0;
+  const out = await Promise.race([answer, new Promise((done) => { timer = setTimeout(done, BUDGET_RF_LIMIT_MS); })]).catch(() => null);
+  clearTimeout(timer); stop.abort();                     // whatever is still out is given up: a late answer changes nothing
+  Object.assign(s, { busy: false }, out || { note: 'No answer came back, so the result is not known. It was not sent again. The tile shows the last available reading.', bad: true });
+  budgetDraw(); $('budgetStatus').textContent = `${peer}: ${s.note}`;
+}
 function budgetRow(p, inSheet) {
   const col = pvar(p.peer_id);
   const h = peerOf(p.peer_id);
@@ -2928,7 +2995,8 @@ function budgetRow(p, inSheet) {
     ${(p.accounts || []).map(a => accountDetail(a, col)).join('')}
     <div class="meta"><span>${esc(p.vendor)}</span>${p.total_plan_usd > 0 ? `<span>· $${p.total_plan_usd}/mo total</span>` : ''}<span>· ${fmtTok(p.tokens_24h)} in 24 h</span>
       ${inSheet ? '' : `<span class="spacer"></span><button class="btn sm ghost" data-act="peer" data-id="${esc(p.peer_id)}">Open ${esc(p.peer_id)}</button>`}</div>`;
-  return inSheet ? xp('budget:' + p.peer_id, head, body) : `<div id="budget-${esc(p.peer_id)}">${xp('budget:' + p.peer_id, head, body)}</div>`;
+  const beside = budgetToolsHtml(p);   // beside the header, not in it: a button inside the header's button is not a control of its own
+  return inSheet ? xp('budget:' + p.peer_id, head, body, '', '', beside) : `<div id="budget-${esc(p.peer_id)}">${xp('budget:' + p.peer_id, head, body, '', '', beside)}</div>`;
 }
 function renderBudget() {
   if (!SNAP) return;
@@ -6703,6 +6771,7 @@ const ACT = {
   'att-view'(d) { openImage(d.id); },
   'att-open'(d) { openAttText(d.id); },
   settings() { openSettings(); },
+  'budget-refresh'(d) { budgetRefresh(d.id); },
   status() { renderStatus(); openSheet('statusSheet'); },
   'close-sheet'(d, el) { const bg = el.closest('.sheet-bg'); closeSheet(bg ? bg.id : undefined); },
   mode(d) { setMode(d.mode); },
