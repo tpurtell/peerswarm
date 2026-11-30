@@ -1099,6 +1099,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                         if let Some(a) = &m.artifact_path {
                             println!("Artifact: {a}");
                         }
+                        if !m.context_refs.is_empty() {
+                            println!("{}", context::format_context_header(&m.context_refs));
+                        }
                         println!("Subject: {}", m.subject);
                         if !m.body.is_empty() {
                             println!("\n{}", m.body);

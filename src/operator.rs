@@ -1021,8 +1021,13 @@ pub struct OperatorChatOverview {
     pub threads: std::collections::BTreeMap<String, OperatorChatThreadSummary>,
 }
 
-fn preview_text(body: &str, subject: &str, has_context_refs: bool, max_chars: usize) -> String {
-    let no_ctx = crate::context::strip_context_header_for_preview(body, has_context_refs);
+fn preview_text(
+    body: &str,
+    subject: &str,
+    stored_context_refs: &[crate::models::ContextRef],
+    max_chars: usize,
+) -> String {
+    let no_ctx = crate::context::strip_context_header_for_preview(body, stored_context_refs);
     let stripped = crate::summarizer::strip_attachment_lines_for_summary(&no_ctx, 0);
     let raw = if stripped.trim().is_empty() {
         subject
@@ -1337,13 +1342,13 @@ pub fn load_operator_chat_overview(
 
         let summary = if let Some((mid, from, created_at, subj, body, ctx_json)) = last {
             let awaiting_reply = from == "operator";
-            let has_ctx = !crate::context::parse_context_refs_json(ctx_json.as_deref()).is_empty();
+            let stored_ctx = crate::context::parse_context_refs_json(ctx_json.as_deref());
             OperatorChatThreadSummary {
                 thread_id: format!("op-{peer_id}"),
                 last_message_id: Some(mid),
                 last_from: Some(from),
                 last_at: Some(created_at),
-                last_preview: Some(preview_text(&body, &subj, has_ctx, 120)),
+                last_preview: Some(preview_text(&body, &subj, &stored_ctx, 120)),
                 unread,
                 awaiting_reply,
             }

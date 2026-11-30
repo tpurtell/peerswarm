@@ -412,19 +412,53 @@ pub fn format_context_header(views: &[ContextRefView]) -> String {
     format!("Context: {}", parts.join(" | "))
 }
 
-/// Strip a generated leading `Context: ...` header line ONLY when the message actually
-/// carries stored `context_refs` (Review #109 N1: never strip user prose starting with "Context:").
-pub fn strip_context_header_for_preview(text: &str, has_context_refs: bool) -> String {
-    if !has_context_refs {
+fn matches_generated_context_token(token: &str, r: &ContextRef) -> bool {
+    let prefix = match r.kind.as_str() {
+        "item" => format!("Item #{}", r.id),
+        "review" => format!("Review #{}", r.id),
+        "merge" => format!("Merge #{}", r.id),
+        "job" => format!("Job #{}", r.id),
+        "ask" => format!("Ask #{}", r.id),
+        "artifact" => format!("Artifact {}", r.id),
+        other => format!("{other} {}", r.id),
+    };
+    if token == prefix {
+        return true;
+    }
+    if r.kind == "artifact" {
+        return false;
+    }
+    let Some(rest) = token.strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some(bracketed) = rest.strip_prefix(" [").and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    !bracketed.is_empty() && !bracketed.contains(['[', ']', '|'])
+}
+
+/// Strip a server-generated leading `Context: ...` header line ONLY when the message carries
+/// stored `context_refs` AND the leading line matches the exact generated header shape for
+/// those refs (Review #109 N1 + Review #110 N1: caller-authored `Context:` lines are never stripped).
+pub fn strip_context_header_for_preview(text: &str, stored_refs: &[ContextRef]) -> String {
+    if stored_refs.is_empty() {
         return text.to_string();
     }
     let mut lines = text.lines();
     if let Some(first) = lines.next() {
-        if first.trim_start().starts_with("Context: ") {
-            let rest: String = lines.collect::<Vec<_>>().join("\n");
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
+        if let Some(body) = first.trim().strip_prefix("Context: ") {
+            let parts: Vec<&str> = body.split(" | ").collect();
+            let exact_generated = parts.len() == stored_refs.len()
+                && parts
+                    .iter()
+                    .zip(stored_refs.iter())
+                    .all(|(tok, r)| matches_generated_context_token(tok, r));
+            if exact_generated {
+                let rest: String = lines.collect::<Vec<_>>().join("\n");
+                let trimmed = rest.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
             }
         }
     }
@@ -1023,14 +1057,32 @@ mod tests {
         assert_eq!(cli_link.id, "link:29");
         assert!(parse_context_ref_cli_arg("invalid_no_colon").is_err());
 
-        // Preview stripper ONLY strips Context: header when message has stored context_refs (Review #109 N1)
+        // Preview stripper ONLY strips exact server-generated Context: header matching stored refs
+        // and NEVER strips caller-authored Context: lines even when context_refs exist (Review #110 N1)
+        let ref_item1 = vec![ContextRef {
+            kind: "item".into(),
+            id: "1".into(),
+        }];
         assert_eq!(
-            strip_context_header_for_preview("Context: Item #1 [open]\n\nLooks great!", true),
+            strip_context_header_for_preview(
+                "Context: Item #1 [open]\n\nLooks great!",
+                &ref_item1
+            ),
             "Looks great!"
         );
         assert_eq!(
-            strip_context_header_for_preview("Context: my normal sentence\n\nSecond line", false),
-            "Context: my normal sentence\n\nSecond line"
+            strip_context_header_for_preview(
+                "Context: caller authored summary\n\nSecond line",
+                &ref_item1
+            ),
+            "Context: caller authored summary\n\nSecond line"
+        );
+        assert_eq!(
+            strip_context_header_for_preview(
+                "Context: Item #1 [open]\n\nLooks great!",
+                &[]
+            ),
+            "Context: Item #1 [open]\n\nLooks great!"
         );
     }
 }

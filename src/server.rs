@@ -4064,14 +4064,43 @@ fn compute_operator_send_request_hash(
     resolved_ctx: &[crate::models::ContextRefView],
 ) -> String {
     if resolved_ctx.is_empty() {
+        // Exact legacy pre-v15 hash preserved byte-for-byte for plain no-context retries.
         summarizer::content_hash(&format!(
             "{to}|{kind}|{priority}|{subject}|{body_txt}|{thread_id:?}|{reply_to:?}|{att_ids:?}"
         ))
     } else {
-        let ctx_key = context::canonical_context_dedupe_key(resolved_ctx);
-        summarizer::content_hash(&format!(
-            "v2|{to}|{kind}|{priority}|{subject}|{body_txt}|{item_id:?}|{thread_id:?}|{reply_to:?}|{att_ids:?}|{ctx_key}"
-        ))
+        // Review #110 I1: Canonical typed JSON serialization with explicit "v2:" domain tag
+        // so free-form field boundaries (|, \0, \n, quotes) can never collide.
+        #[derive(Serialize)]
+        struct CanonicalSendPayloadV2<'a> {
+            to: &'a str,
+            kind: &'a str,
+            priority: &'a str,
+            subject: &'a str,
+            body: &'a str,
+            item_id: Option<i64>,
+            thread_id: Option<&'a str>,
+            reply_to: Option<i64>,
+            attachments: &'a [i64],
+            context_refs: Vec<(&'a str, &'a str)>,
+        }
+        let payload = CanonicalSendPayloadV2 {
+            to,
+            kind,
+            priority,
+            subject,
+            body: body_txt,
+            item_id,
+            thread_id,
+            reply_to,
+            attachments: att_ids,
+            context_refs: resolved_ctx
+                .iter()
+                .map(|r| (r.kind.as_str(), r.id.as_str()))
+                .collect(),
+        };
+        let encoded = serde_json::to_string(&payload).unwrap_or_default();
+        summarizer::content_hash(&format!("v2:{encoded}"))
     }
 }
 
@@ -4183,5 +4212,23 @@ mod tests {
         );
         assert_ne!(plain, h_a);
         assert_ne!(h_a, h_b);
+
+        // Delimiter boundary shifts across free-form subject/body MUST produce distinct v2 hashes (Review #110 I1)
+        for (s1, b1, s2, b2) in [
+            ("a|b", "c", "a", "b|c"),
+            ("a\0b", "c", "a", "b\0c"),
+            ("a\nb", "c", "a", "b\nc"),
+        ] {
+            let h1 = compute_operator_send_request_hash(
+                "claude", "chat", "high", s1, b1, Some(1), None, None, &[], &ctx_a,
+            );
+            let h2 = compute_operator_send_request_hash(
+                "claude", "chat", "high", s2, b2, Some(1), None, None, &[], &ctx_a,
+            );
+            assert_ne!(
+                h1, h2,
+                "boundary shift ({s1:?},{b1:?}) vs ({s2:?},{b2:?}) must not collide"
+            );
+        }
     }
 }

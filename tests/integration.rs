@@ -13231,6 +13231,49 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
         "different context_refs with same client_id must return 409 Conflict: {conf_h}"
     );
 
+    // 5b2. Canonical JSON v2 hash prevents delimiter-shift collisions between subject & body (Review #110 I1)
+    let delim_a = serde_json::json!({
+        "client_id": "ctx-delim-shift-1",
+        "to": "claude",
+        "subject": "a|b",
+        "body": "c",
+        "context_refs": [{ "kind": "item", "id": other_item_id.to_string() }]
+    })
+    .to_string();
+    let delim_b = serde_json::json!({
+        "client_id": "ctx-delim-shift-1",
+        "to": "claude",
+        "subject": "a",
+        "body": "b|c",
+        "context_refs": [{ "kind": "item", "id": other_item_id.to_string() }]
+    })
+    .to_string();
+    let (da_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            delim_a.len()
+        ),
+        delim_a.as_bytes(),
+    );
+    assert!(da_h.starts_with("HTTP/1.1 200 OK"), "{da_h}");
+    let (db_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            delim_b.len()
+        ),
+        delim_b.as_bytes(),
+    );
+    assert!(
+        db_h.starts_with("HTTP/1.1 409 Conflict"),
+        "delimiter-shifted subject/body with same client_id must trigger 409 Conflict: {db_h}"
+    );
+
     // 5c. Verify SSE `event: chat` carries hydrated `context_refs[]` + `attachments[]`!
     {
         let mut reader = std::io::BufReader::new(sse_stream);
@@ -13388,6 +13431,26 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
     assert_eq!(reply_v["messages"][0]["thread_id"], "op-claude");
     assert_eq!(reply_v["messages"][0]["item_id"], main_item_id);
     assert_eq!(reply_v["messages"][0]["context_refs"].as_array().unwrap().len(), 3);
+
+    // CLI `peerswarm mail read` displays structured `Context:` header cleanly (Review #110 N1)
+    let read_out = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "mail",
+            "read",
+            &reply_msg_id.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(read_out.status.success());
+    let read_stdout = String::from_utf8_lossy(&read_out.stdout);
+    assert!(
+        read_stdout.contains(&format!(
+            "Context: Item #{main_item_id} [review] | Review #{rev_id} [approved] | Artifact {art_rel}"
+        )),
+        "expected structured Context header in `mail read` output:\n{read_stdout}"
+    );
 
     // 6. Rich on-demand item detail (`GET /api/item?id=<id>`)
     let (it_h, it_b) = http_bytes(
