@@ -947,25 +947,143 @@ fn test_worktree_lifecycle_and_safe_gc() {
     assert!(fake_target.exists());
     assert!(wt_path.exists());
 
-    // Apply GC removes both cleanly while leaving peer main worktrees intact!
-    let applied = gc::run_gc(
-        &ws,
-        &conn,
-        &gc::GcOptions {
+    // Safe-stop (Item #57): destructive `gc --apply` MUST refuse for local & remote targets,
+    // merged worktrees, and stale builds BEFORE touching the filesystem or invoking SSH!
+    for opts in [
+        gc::GcOptions {
             apply: true,
             clean_targets: true,
+            clean_merged_worktrees: false,
+            stale_builds_days: None,
+            include_remotes: false,
+        },
+        gc::GcOptions {
+            apply: true,
+            clean_targets: true,
+            clean_merged_worktrees: false,
+            stale_builds_days: None,
+            include_remotes: true,
+        },
+        gc::GcOptions {
+            apply: true,
+            clean_targets: false,
             clean_merged_worktrees: true,
             stale_builds_days: None,
             include_remotes: false,
         },
-    )
-    .unwrap();
-    assert!(!applied.dry_run);
-    assert!(!fake_target.exists());
-    assert!(!wt_path.exists());
+        gc::GcOptions {
+            apply: true,
+            clean_targets: false,
+            clean_merged_worktrees: false,
+            stale_builds_days: Some(0),
+            include_remotes: false,
+        },
+    ] {
+        let err = gc::run_gc(&ws, &conn, &opts)
+            .expect_err("gc --apply must fail closed under Item #57 safe-stop");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("disabled") && msg.contains("tracked-GC redesign"),
+            "unexpected safe-stop error message: {msg}"
+        );
+    }
+    assert!(fake_target.exists(), "safe-stop must leave target intact");
+    assert!(wt_path.exists(), "safe-stop must leave worktree intact");
     assert!(ws.peer_main_worktree("agy").is_dir());
     assert!(ws.peer_main_worktree("claude").is_dir());
     assert!(ws.peer_main_worktree("codex").is_dir());
+
+    // CLI-level proof: `--targets --remotes --apply` refuses BEFORE spawning SSH, and dry-run
+    // `--remotes` is strictly list-only without spawning SSH or claiming remotes are empty.
+    let sentinel_dir = tempfile::TempDir::new().unwrap();
+    let ssh_marker = sentinel_dir.path().join("ssh-was-invoked");
+    let fake_ssh = sentinel_dir.path().join("ssh");
+    std::fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\necho \"$*\" > '{}'\nexit 99\n",
+            ssh_marker.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sentinel_path = format!(
+        "{}:{}",
+        sentinel_dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    // Append a configured remote host with watch_paths to peerswarm.toml
+    let toml_path = root.join("peerswarm.toml");
+    let mut toml_txt = std::fs::read_to_string(&toml_path).unwrap();
+    toml_txt.push_str(
+        "\n[[remote_hosts]]\nhost = \"maxq\"\nrole = \"worker\"\nwatch_paths = [\"~/.cache/cuteafd/builds\", \"~/Developer/cuteafd/peerswarm.state\"]\n",
+    );
+    std::fs::write(&toml_path, toml_txt).unwrap();
+
+    let bin = bin_path();
+    let cli_apply = Command::new(&bin)
+        .env("PATH", &sentinel_path)
+        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "gc",
+            "--targets",
+            "--remotes",
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !cli_apply.status.success(),
+        "CLI `gc --targets --remotes --apply` must exit non-zero under safe-stop"
+    );
+    let stderr = String::from_utf8_lossy(&cli_apply.stderr);
+    assert!(
+        stderr.contains("tracked-GC redesign") && stderr.contains("no SSH commands were executed"),
+        "expected clear safe-stop error on stderr, got: {stderr}"
+    );
+    assert!(
+        !ssh_marker.exists(),
+        "safe-stop MUST refuse BEFORE invoking ssh!"
+    );
+    assert!(fake_target.exists(), "local target must remain untouched");
+
+    let cli_dry = Command::new(&bin)
+        .env("PATH", &sentinel_path)
+        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "gc",
+            "--targets",
+            "--remotes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_dry.status.success(),
+        "CLI dry-run `gc --targets --remotes` should succeed: {}",
+        String::from_utf8_lossy(&cli_dry.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&cli_dry.stdout);
+    assert!(
+        dry_stdout.contains("remote not scanned, no SSH executed")
+            && !dry_stdout.contains("Re-run with `--apply`"),
+        "dry-run must report remote disabled honestly and not prompt --apply:\n{dry_stdout}"
+    );
+    assert!(
+        !ssh_marker.exists(),
+        "dry-run `gc --remotes` must not invoke ssh"
+    );
 
     // Verify CLI help works cleanly for root & key subcommands
     let parsed = Cli::try_parse_from(["peerswarm", "status", "--json"]).unwrap();

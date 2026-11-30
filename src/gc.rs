@@ -1,8 +1,7 @@
 use crate::config::Workspace;
-use crate::db::log_event;
 use crate::proc_util::pids_using_path;
-use crate::state::{list_worktrees, remove_worktree, WorktreeStatus};
-use anyhow::Result;
+use crate::state::{list_worktrees, WorktreeStatus};
+use anyhow::{bail, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -120,22 +119,56 @@ pub fn disk_report(
 }
 
 pub fn run_gc(ws: &Workspace, conn: &Connection, opts: &GcOptions) -> Result<GcReport> {
+    // Safe-stop (Item #57 / Review #157): refuse ALL destructive `gc --apply` paths (local and
+    // remote targets, merged worktrees, and stale builds) BEFORE touching the filesystem, Docker,
+    // or SSH, until the fail-closed tracked-GC redesign lands.
+    if opts.apply {
+        let mut requested = Vec::new();
+        if opts.clean_targets {
+            requested.push("--targets");
+        }
+        if opts.clean_merged_worktrees {
+            requested.push("--merged-worktrees");
+        }
+        if opts.stale_builds_days.is_some() {
+            requested.push("--stale-builds-days");
+        }
+        if opts.include_remotes {
+            requested.push("--remotes");
+        }
+        let scope = if requested.is_empty() {
+            "default GC scope".to_string()
+        } else {
+            requested.join(" ")
+        };
+        bail!(
+            "refusing `peerswarm gc --apply` ({scope}): destructive local and remote GC is disabled \
+             pending the fail-closed tracked-GC redesign (Item #57 / Review #157). \
+             No files were deleted and no SSH commands were executed. \
+             Re-run without `--apply` for a read-only dry-run preview, or use `peerswarm worktree remove <path>` \
+             for verified individual worktrees."
+        );
+    }
+
     let mut actions = Vec::new();
     let docker_mounts = live_docker_bind_sources();
 
-    // Active work items referencing worktree paths must never be removed
-    let mut active_item_paths: HashSet<String> = HashSet::new();
+    // Active work items referencing worktree paths (and any subdirectories beneath them) must
+    // never be candidates for deletion.
+    let mut active_item_paths: Vec<PathBuf> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
         "SELECT worktree_path FROM items WHERE worktree_path IS NOT NULL AND status NOT IN ('done', 'cancelled')",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
             for p in rows.flatten() {
-                active_item_paths.insert(p);
+                let pb = PathBuf::from(&p);
+                let canon = pb.canonicalize().unwrap_or(pb);
+                active_item_paths.push(canon);
             }
         }
     }
 
-    // 1. Clean Rust target directories (inside peerswarm.state/ and configured extra roots)
+    // 1. List-only preview of Rust target directories (inside peerswarm.state/ and configured extra roots)
     if opts.clean_targets {
         let mut roots = vec![ws.state_dir.clone()];
         for extra in &ws.config.worktrees.extra_roots {
@@ -143,32 +176,18 @@ pub fn run_gc(ws: &Workspace, conn: &Connection, opts: &GcOptions) -> Result<GcR
         }
         for entry in find_rust_target_dirs(&roots) {
             let path = PathBuf::from(&entry.path);
-            if let Some(reason) = safety_block_reason(&path, &docker_mounts, &active_item_paths) {
-                actions.push(GcAction {
-                    kind: "rust_target".to_string(),
-                    target: entry.path,
-                    bytes: entry.bytes,
-                    applied: false,
-                    skipped_reason: Some(reason),
-                });
-                continue;
-            }
-            let applied = if opts.apply {
-                std::fs::remove_dir_all(&path).is_ok()
-            } else {
-                false
-            };
+            let skipped_reason = safety_block_reason(&path, &docker_mounts, &active_item_paths);
             actions.push(GcAction {
                 kind: "rust_target".to_string(),
                 target: entry.path,
                 bytes: entry.bytes,
-                applied,
-                skipped_reason: None,
+                applied: false,
+                skipped_reason,
             });
         }
     }
 
-    // 2. Clean merged task worktrees (never removes main repo root or peers/<id>/main)
+    // 2. List-only preview of merged task worktrees (never includes main repo root or peers/<id>/main)
     if opts.clean_merged_worktrees {
         let protected_mains: HashSet<PathBuf> = ws
             .config
@@ -185,42 +204,22 @@ pub fn run_gc(ws: &Workspace, conn: &Connection, opts: &GcOptions) -> Result<GcR
                 continue;
             }
             let bytes = dir_size_bytes(&p);
-            if wt.dirty {
-                actions.push(GcAction {
-                    kind: "merged_worktree".to_string(),
-                    target: wt.path,
-                    bytes,
-                    applied: false,
-                    skipped_reason: Some("worktree has uncommitted changes".to_string()),
-                });
-                continue;
-            }
-            if let Some(reason) = safety_block_reason(&p, &docker_mounts, &active_item_paths) {
-                actions.push(GcAction {
-                    kind: "merged_worktree".to_string(),
-                    target: wt.path,
-                    bytes,
-                    applied: false,
-                    skipped_reason: Some(reason),
-                });
-                continue;
-            }
-            let applied = if opts.apply {
-                remove_worktree(ws, conn, &wt.path, false).is_ok()
+            let skipped_reason = if wt.dirty {
+                Some("worktree has uncommitted changes".to_string())
             } else {
-                false
+                safety_block_reason(&p, &docker_mounts, &active_item_paths)
             };
             actions.push(GcAction {
                 kind: "merged_worktree".to_string(),
                 target: wt.path,
                 bytes,
-                applied,
-                skipped_reason: None,
+                applied: false,
+                skipped_reason,
             });
         }
     }
 
-    // 3. Clean stale build directories under peerswarm.state/caches/builds older than N days
+    // 3. List-only preview of stale build directories under peerswarm.state/caches/builds older than N days
     if let Some(days) = opts.stale_builds_days {
         let builds_dir = ws.caches_dir.join("builds");
         let cutoff = SystemTime::now()
@@ -240,33 +239,19 @@ pub fn run_gc(ws: &Workspace, conn: &Connection, opts: &GcOptions) -> Result<GcR
                     continue;
                 }
                 let bytes = dir_size_bytes(&p);
-                if let Some(reason) = safety_block_reason(&p, &docker_mounts, &active_item_paths) {
-                    actions.push(GcAction {
-                        kind: "stale_build".to_string(),
-                        target: p.display().to_string(),
-                        bytes,
-                        applied: false,
-                        skipped_reason: Some(reason),
-                    });
-                    continue;
-                }
-                let applied = if opts.apply {
-                    std::fs::remove_dir_all(&p).is_ok()
-                } else {
-                    false
-                };
+                let skipped_reason = safety_block_reason(&p, &docker_mounts, &active_item_paths);
                 actions.push(GcAction {
                     kind: "stale_build".to_string(),
                     target: p.display().to_string(),
                     bytes,
-                    applied,
-                    skipped_reason: None,
+                    applied: false,
+                    skipped_reason,
                 });
             }
         }
     }
 
-    // 4. Optional remote host inspection/cleanup of target* dirs
+    // 4. Remote watch paths: list-only notice (no SSH executed; never falsely claims remote is empty)
     if opts.include_remotes {
         for r in &ws.config.remote_hosts {
             if r.watch_paths.is_empty() {
@@ -274,32 +259,16 @@ pub fn run_gc(ws: &Workspace, conn: &Connection, opts: &GcOptions) -> Result<GcR
             }
             for wp in &r.watch_paths {
                 let label = format!("{}:{wp}", r.host);
-                if !opts.apply {
-                    actions.push(GcAction {
-                        kind: "remote_scan".to_string(),
-                        target: label,
-                        bytes: 0,
-                        applied: false,
-                        skipped_reason: Some("pass --apply with --targets to prune idle target dirs on remote".to_string()),
-                    });
-                } else if opts.clean_targets {
-                    // Only remove target dirs under watch_path that have no open files (lsof/fuser check)
-                    let remote_cmd = format!(
-                        "find {wp} -maxdepth 4 -type d -name 'target' -exec sh -c 'fuser -s \"$1\" 2>/dev/null || rm -rf \"$1\"' _ {{}} \\;",
-                    );
-                    let ok = Command::new("ssh")
-                        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", &r.host, &remote_cmd])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-                    actions.push(GcAction {
-                        kind: "remote_targets".to_string(),
-                        target: label,
-                        bytes: 0,
-                        applied: ok,
-                        skipped_reason: (!ok).then(|| "ssh cleanup failed".to_string()),
-                    });
-                }
+                actions.push(GcAction {
+                    kind: "remote_scan".to_string(),
+                    target: label,
+                    bytes: 0,
+                    applied: false,
+                    skipped_reason: Some(
+                        "remote GC disabled (safe-stop pending tracked-GC redesign; remote not scanned, no SSH executed)"
+                            .to_string(),
+                    ),
+                });
             }
         }
     }
@@ -309,90 +278,107 @@ pub fn run_gc(ws: &Workspace, conn: &Connection, opts: &GcOptions) -> Result<GcR
         .filter(|a| a.skipped_reason.is_none())
         .map(|a| a.bytes)
         .sum();
-    let total_reclaimed_bytes: u64 = actions
-        .iter()
-        .filter(|a| a.applied)
-        .map(|a| a.bytes)
-        .sum();
-
-    if opts.apply {
-        let _ = log_event(
-            conn,
-            "gc.apply",
-            "operator",
-            &format!(
-                "GC reclaimed {} ({} actions)",
-                human_bytes(total_reclaimed_bytes),
-                actions.iter().filter(|a| a.applied).count()
-            ),
-            None,
-        );
-    }
 
     Ok(GcReport {
-        dry_run: !opts.apply,
+        dry_run: true,
         actions,
         total_reclaimable_bytes,
-        total_reclaimed_bytes,
+        total_reclaimed_bytes: 0,
     })
+}
+
+enum DockerMountState {
+    Mounts(Vec<PathBuf>),
+    Unavailable(String),
 }
 
 fn safety_block_reason(
     path: &Path,
-    docker_mounts: &[PathBuf],
-    active_item_paths: &HashSet<String>,
+    docker_mounts: &DockerMountState,
+    active_item_paths: &[PathBuf],
 ) -> Option<String> {
-    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let Ok(canon) = path.canonicalize() else {
+        return Some("path cannot be canonicalized (fail-closed)".to_string());
+    };
     let active_pids = pids_using_path(&canon);
     if !active_pids.is_empty() {
         return Some(format!("in use by live PIDs: {:?}", active_pids));
     }
-    for m in docker_mounts {
-        if m.starts_with(&canon) || canon.starts_with(m) {
-            return Some(format!("mounted by running Docker container ({})", m.display()));
+    match docker_mounts {
+        DockerMountState::Mounts(mounts) => {
+            for m in mounts {
+                if m.starts_with(&canon) || canon.starts_with(m) {
+                    return Some(format!("mounted by Docker container ({})", m.display()));
+                }
+            }
+        }
+        DockerMountState::Unavailable(reason) => {
+            return Some(format!("docker mount check unavailable (fail-closed: {reason})"));
         }
     }
-    let s = canon.display().to_string();
-    if active_item_paths.contains(&s) {
-        return Some("referenced by active peerswarm work item".to_string());
+    for active in active_item_paths {
+        if canon == *active || canon.starts_with(active) || active.starts_with(&canon) {
+            return Some(format!(
+                "overlaps active peerswarm work item ({})",
+                active.display()
+            ));
+        }
     }
     None
 }
 
-fn live_docker_bind_sources() -> Vec<PathBuf> {
-    let Ok(out) = Command::new("docker")
-        .args(["ps", "-q"])
-        .output()
-    else {
-        return Vec::new();
+fn live_docker_bind_sources() -> DockerMountState {
+    let out = match Command::new("docker").args(["ps", "-aq"]).output() {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return DockerMountState::Mounts(Vec::new());
+        }
+        Err(e) => {
+            return DockerMountState::Unavailable(format!("docker ps spawn error: {e}"));
+        }
     };
     if !out.status.success() {
-        return Vec::new();
+        return DockerMountState::Unavailable(format!(
+            "docker ps exited {:?}: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     let ids: Vec<&str> = std::str::from_utf8(&out.stdout)
         .unwrap_or("")
         .split_whitespace()
         .collect();
     if ids.is_empty() {
-        return Vec::new();
+        return DockerMountState::Mounts(Vec::new());
     }
-    let Ok(insp) = Command::new("docker")
+    let insp = match Command::new("docker")
         .arg("inspect")
         .args(["--format", "{{range .Mounts}}{{.Source}}\n{{end}}"])
         .args(&ids)
         .output()
-    else {
-        return Vec::new();
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return DockerMountState::Unavailable(format!("docker inspect spawn error: {e}"));
+        }
     };
     if !insp.status.success() {
-        return Vec::new();
+        return DockerMountState::Unavailable(format!(
+            "docker inspect exited {:?}: {}",
+            insp.status.code(),
+            String::from_utf8_lossy(&insp.stderr).trim()
+        ));
     }
-    String::from_utf8_lossy(&insp.stdout)
+    let mounts = String::from_utf8_lossy(&insp.stdout)
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(PathBuf::from)
-        .collect()
+        .map(|l| {
+            let p = PathBuf::from(l);
+            p.canonicalize().unwrap_or(p)
+        })
+        .collect();
+    DockerMountState::Mounts(mounts)
 }
 
 fn find_rust_target_dirs(roots: &[PathBuf]) -> Vec<DiskEntry> {
@@ -452,21 +438,49 @@ fn walk_for_targets(
     }
 }
 
+fn shell_quote_remote_path(raw: &str) -> String {
+    let quote_lit = |s: &str| -> String { format!("'{}'", s.replace('\'', "'\"'\"'")) };
+    if raw == "~" {
+        "\"$HOME\"".to_string()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", quote_lit(rest))
+    } else {
+        quote_lit(raw)
+    }
+}
+
+fn build_remote_disk_cmd(watch_paths: &[String]) -> String {
+    if watch_paths.is_empty() {
+        "df -h /".to_string()
+    } else {
+        let quoted: Vec<String> = watch_paths
+            .iter()
+            .map(|p| shell_quote_remote_path(p))
+            .collect();
+        format!("df -h /; du -sh -- {} 2>/dev/null || true", quoted.join(" "))
+    }
+}
+
 fn probe_remote_disks(ws: &Workspace) -> Vec<RemoteDiskEntry> {
     let mut out = Vec::new();
     for r in &ws.config.remote_hosts {
-        let paths_expr = if r.watch_paths.is_empty() {
-            "df -h /".to_string()
-        } else {
-            let quoted = r.watch_paths.join(" ");
-            format!("df -h /; du -sh {quoted} 2>/dev/null || true")
-        };
+        if r.host.starts_with('-') || r.host.trim().is_empty() {
+            out.push(RemoteDiskEntry {
+                host: r.host.clone(),
+                role: r.role.clone(),
+                reachable: false,
+                summary: "refused invalid remote host name".to_string(),
+            });
+            continue;
+        }
+        let paths_expr = build_remote_disk_cmd(&r.watch_paths);
         let res = Command::new("ssh")
             .args([
                 "-o",
                 "BatchMode=yes",
                 "-o",
                 "ConnectTimeout=5",
+                "--",
                 &r.host,
                 &paths_expr,
             ])
@@ -535,5 +549,59 @@ fn expand_path(repo_root: &Path, raw: &str) -> PathBuf {
         PathBuf::from(raw)
     } else {
         repo_root.join(raw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_remote_disk_cmd_quotes_watch_paths() {
+        let cmd = build_remote_disk_cmd(&[
+            "~/.cache/cuteafd/builds".to_string(),
+            "/tmp/weird dir/$(touch pwned)'quote".to_string(),
+        ]);
+        assert!(cmd.contains("\"$HOME\"/'.cache/cuteafd/builds'"), "cmd={cmd}");
+        assert!(
+            cmd.contains("'/tmp/weird dir/$(touch pwned)'\"'\"'quote'"),
+            "cmd={cmd}"
+        );
+        assert!(cmd.contains("du -sh -- "), "cmd={cmd}");
+    }
+
+    #[test]
+    fn test_safety_block_reason_protects_subdirs_of_active_items_and_fail_closed_docker() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let wt = tmp.path().join("wt-active");
+        let nested_target = wt.join("target");
+        std::fs::create_dir_all(&nested_target).unwrap();
+        let active_canon = wt.canonicalize().unwrap();
+
+        let reason = safety_block_reason(
+            &nested_target,
+            &DockerMountState::Mounts(Vec::new()),
+            &[active_canon],
+        );
+        assert!(
+            reason
+                .as_deref()
+                .map(|r| r.contains("overlaps active peerswarm work item"))
+                .unwrap_or(false),
+            "expected active-item overlap refusal for nested target, got: {reason:?}"
+        );
+
+        let docker_reason = safety_block_reason(
+            &nested_target,
+            &DockerMountState::Unavailable("docker ps exited Some(1)".to_string()),
+            &[],
+        );
+        assert!(
+            docker_reason
+                .as_deref()
+                .map(|r| r.contains("docker mount check unavailable"))
+                .unwrap_or(false),
+            "expected fail-closed docker refusal, got: {docker_reason:?}"
+        );
     }
 }
