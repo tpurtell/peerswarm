@@ -292,6 +292,18 @@
   }
   textarea.field { resize: vertical; line-height: 1.4; }
   ::placeholder { color: var(--tx3); opacity: 1; }
+  /* The order a list is in: a chip that names it, and a short menu to change it. */
+  .sortchip { gap: 6px; border-style: dashed; }
+  .sortchip .ic { width: 15px; height: 15px; flex: none; }
+  .sortchip .ar { font-weight: 700; }
+  .sortrow { padding: 0 14px 10px; }
+  .menu { position: fixed; z-index: 95; min-width: 210px; max-width: calc(100vw - 16px); background: var(--surf2); border: 1px solid var(--line2); border-radius: 14px; box-shadow: var(--shadow); padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+  .menu[hidden] { display: none; }
+  .menu-t { font-size: 12px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--tx3); padding: 6px 10px 4px; }
+  .menu button { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 12px; border-radius: 10px; font-size: 15px; font-weight: 600; color: var(--tx); text-align: left; white-space: nowrap; }
+  .menu button:hover { background: var(--mute-bg); }
+  .menu button[aria-checked="true"] { background: var(--accent-bg); }
+  .menu button .ck { margin-left: auto; padding-left: 14px; color: var(--accent); font-weight: 800; }
   select.chip { font-size: 16px; }   /* iOS zooms the page when a focused control is under 16 px */
   .meter { position: relative; height: 8px; border-radius: 999px; background: var(--mute-bg); min-width: 0; }
   .meter > i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; background: var(--mc, var(--accent)); max-width: 100%; }
@@ -636,6 +648,7 @@
     <symbol id="i-bang" viewBox="0 0 24 24"><path d="M12 4v10M12 19.5v.5"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5.5l3.5 2"/></symbol>
     <symbol id="i-clip" viewBox="0 0 24 24"><path d="M20 11.5l-8.1 8.1a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4l7.6-7.6"/></symbol>
+    <symbol id="i-sort" viewBox="0 0 24 24"><path d="M4 7h16M4 12h11M4 17h6"/></symbol>
     <symbol id="i-follow" viewBox="0 0 24 24"><path d="M12 4v11M6.5 10l5.5 5.5L17.5 10M5.5 20h13"/></symbol>
   </defs>
 </svg>
@@ -673,6 +686,7 @@
       <div class="needs-h"><h2>Needs you</h2><span class="pill" id="inboxCountPill">–</span></div>
       <div id="lockBar"></div>
       <div id="digestBox"></div>
+      <div class="chips sortrow" id="askSort" hidden></div>
       <div id="operatorInboxList"></div>
       <div class="list" id="noticeList"></div>
       <div class="list" id="alertList"></div>
@@ -744,7 +758,7 @@
         <div class="chips" id="mailFilters"></div>
         <div class="card"><div class="list" id="mailFeed"></div></div>
       </div>
-      <div class="seg" data-seg="events"><div class="card"><div class="list" id="eventFeed"></div></div></div>
+      <div class="seg" data-seg="events"><div class="chips" id="eventSort"></div><div class="card"><div class="list" id="eventFeed"></div></div></div>
     </section>
 
     <!-- WORK -->
@@ -757,7 +771,7 @@
       </div>
       <div class="seg" data-seg="merges"><div class="card" id="mergesBox"></div></div>
       <div class="seg" data-seg="reviews"><div class="card" id="reviewsBox"></div></div>
-      <div class="seg" data-seg="artifacts"><div class="card"><div class="list" id="artifactList"></div></div></div>
+      <div class="seg" data-seg="artifacts"><div class="chips" id="artifactSort"></div><div class="card"><div class="list" id="artifactList"></div></div></div>
     </section>
 
     <!-- HARDWARE -->
@@ -767,7 +781,7 @@
         <div class="gpus" id="gpuTiles"></div>
         <div class="card"><div class="card-h"><div class="card-t">GPU utilisation, recent samples</div></div><div class="card-b"><canvas class="chart" id="gpuChart"></canvas><div class="t3" id="gpuChartNote"></div></div></div>
       </div>
-      <div class="seg" data-seg="leases"><div class="card"><div class="list" id="leasesList"></div></div></div>
+      <div class="seg" data-seg="leases"><div class="chips" id="leaseSort"></div><div class="card"><div class="list" id="leasesList"></div></div></div>
       <div class="seg" data-seg="jobs">
         <div id="jobsSummary"></div>
         <div class="chips" id="jobFilters"></div>
@@ -802,6 +816,8 @@
 </div>
 
 <!-- Chat with a coordinator -->
+<div class="menu" id="sortMenu" role="menu" hidden></div>
+
 <!-- Full-screen image viewer (chat attachments) -->
 <div class="sheet-bg" id="imgSheet" data-sheet="img" style="background:#000;padding:0;align-items:stretch;z-index:70">
   <div class="imgview" role="dialog" aria-modal="true" aria-labelledby="imgTitle">
@@ -1170,6 +1186,119 @@ function openRef(type, id) {
     return showRow('work', 'reviews', 'review:' + id, rv.isOpen(r) ? [] : [rv.cur.has(r.id) ? 'rv-closed' : 'rv-old']);
   }
 }
+// ---------- The order of each list ----------
+// Every list says what order it is in, on a chip, and the chip changes it. Each list offers only the orders that mean
+// something for it; the first is its default. The choice is kept on the device per list. Sorting is done here, on what
+// the snapshot holds; the consoles, the session reader and Messages are streams and are not sorted.
+const byNum = (f, dir = -1) => (a, b) => dir * ((Number(f(a)) || 0) - (Number(f(b)) || 0));   // dir -1: largest or latest first
+const byStr = (f) => (a, b) => String(f(a) ?? '').localeCompare(String(f(b) ?? ''), undefined, { numeric: true, sensitivity: 'base' });
+const byAll = (...cs) => (a, b) => { for (const c of cs) { const r = c(a, b); if (r) return r; } return 0; };
+const at = (f) => (x) => ms(f(x)) || 0;
+const PRIO_RANK = (i) => ({ p0: 0, p1: 1, p2: 2 }[i.priority] ?? 3);
+function jobRank(j) { const rs = retryState(j); return (rs ? rs.unresolved : j.status === 'failed') ? 0 : j.status === 'running' ? 1 : 2; }
+function jobSpan(j) { return (ms(j.finished_at) || Date.now()) - (ms(j.started_at) || Date.now()); }
+const REVIEW_RANK = (r) => (r.status === 'pending' || r.status === 'in_progress' ? 0 : r.status === 'changes_requested' ? 1 : 2);
+const MERGE_OPEN = (m) => !['merged', 'rejected', 'cancelled'].includes(m.status);
+const SORTS = { // list -> { title, opts: [[id, label, arrow, compare, how a screen reader says it]] }; opts[0] is the default
+  board: { title: 'Order within each group', opts: [
+    ['priority', 'Priority', '', byAll(byNum(PRIO_RANK, 1), byNum(at(i => i.updated_at))), 'priority, then most recently updated'],
+    ['updated', 'Updated', '↓', byNum(at(i => i.updated_at)), 'most recently updated first'],
+    ['newest', 'Newest', '↓', byNum(i => i.id), 'newest first'],
+    ['oldest', 'Oldest', '↑', byNum(i => i.id, 1), 'oldest first']] },
+  jobs: { title: 'Order of jobs', opts: [
+    ['attention', 'Unresolved first', '', byAll(byNum(jobRank, 1), byNum(j => j.id)), 'unresolved failures, then running, then newest'],
+    ['newest', 'Newest', '↓', byNum(j => j.id), 'newest first'],
+    ['oldest', 'Oldest', '↑', byNum(j => j.id, 1), 'oldest first'],
+    ['longest', 'Longest', '↓', byNum(jobSpan), 'longest running first'],
+    ['name', 'Name', 'A–Z', byAll(byStr(j => j.name), byNum(j => j.id)), 'by name']] },
+  reviews: { title: 'Order of reviews', opts: [
+    ['pending', 'Pending first', '', byAll(byNum(REVIEW_RANK, 1), byNum(at(r => r.updated_at))), 'waiting on a reviewer first, then most recently updated'],
+    ['updated', 'Updated', '↓', byNum(at(r => r.updated_at)), 'most recently updated first'],
+    ['findings', 'Most findings', '↓', byAll(byNum(r => (r.blockers_count || 0) * 10000 + (r.important_count || 0) * 100 + (r.nits_count || 0)), byNum(r => r.id)), 'most blockers first'],
+    ['newest', 'Newest', '↓', byNum(r => r.id), 'newest first'],
+    ['oldest', 'Oldest', '↑', byNum(r => r.id, 1), 'oldest first']] },
+  merges: { title: 'Order of merges', opts: [
+    ['queue', 'Queue order', '', byAll(byNum(m => (MERGE_OPEN(m) ? 0 : 1), 1), (a, b) => (MERGE_OPEN(a) ? a.id - b.id : (ms(b.updated_at) || 0) - (ms(a.updated_at) || 0))), 'the queue in the order it lands, then finished merges, latest first'],
+    ['newest', 'Newest', '↓', byNum(m => m.id), 'newest first'],
+    ['updated', 'Updated', '↓', byNum(at(m => m.updated_at)), 'most recently updated first'],
+    ['status', 'Status', 'A–Z', byAll(byStr(m => m.status), byNum(m => m.id)), 'by status']] },
+  artifacts: { title: 'Order of artifacts', opts: [
+    ['newest', 'Newest', '↓', byAll(byNum(at(a => a.created_at)), byNum(a => a.id)), 'newest first'],
+    ['oldest', 'Oldest', '↑', byAll(byNum(at(a => a.created_at), 1), byNum(a => a.id, 1)), 'oldest first'],
+    ['kind', 'Kind', 'A–Z', byAll(byStr(a => a.kind), byNum(at(a => a.created_at))), 'by kind'],
+    ['author', 'Author', 'A–Z', byAll(byStr(a => a.peer_id), byNum(at(a => a.created_at))), 'by author'],
+    ['name', 'Name', 'A–Z', byStr(a => a.title || a.description || String(a.rel_path || '').split('/').pop()), 'by name'],
+    ['largest', 'Largest', '↓', byNum(a => a.size_bytes), 'largest first']] },
+  mail: { title: 'Order of mail', opts: [
+    ['newest', 'Newest', '↓', byNum(m => m.id), 'newest first'],
+    ['oldest', 'Oldest', '↑', byNum(m => m.id, 1), 'oldest first'],
+    ['unread', 'Unread first', '', byAll(byNum(m => (!m.acked_at && !m.read_at ? 0 : 1), 1), byNum(m => m.id)), 'unread first, then newest'],
+    ['sender', 'Sender', 'A–Z', byAll(byStr(m => m.from_peer), byNum(m => m.id)), 'by sender']] },
+  events: { title: 'Order of events', opts: [
+    ['newest', 'Newest', '↓', byNum(e => e.id), 'newest first'],
+    ['oldest', 'Oldest', '↑', byNum(e => e.id, 1), 'oldest first']] },
+  subs: { title: 'Order of subagents', opts: [
+    ['activity', 'Activity', '↓', byNum(at(x => x.last_seen_at || x.ended_at || x.started_at)), 'latest activity first'],
+    ['newest', 'Newest', '↓', byNum(at(x => x.started_at)), 'most recently started first'],
+    ['longest', 'Longest', '↓', byNum(x => (ms(x.ended_at) || Date.now()) - (ms(x.started_at) || Date.now())), 'longest running first'],
+    ['tokens', 'Tokens', '↓', byNum(x => x.total_tokens), 'most tokens first'],
+    ['peer', 'Coordinator', 'A–Z', byAll(byStr(x => x.peer_id), byNum(at(x => x.last_seen_at))), 'by coordinator']] },
+  leases: { title: 'Order of leases', opts: [
+    ['config', 'As configured', '', null, 'the order in the configuration'],
+    ['busy', 'Held first', '', byAll(byNum(r => (r.held_slots > 0 ? 0 : 1), 1), byNum(r => (r.queued || []).length)), 'held first, then the most waited for'],
+    ['waiting', 'Most waiting', '↓', byNum(r => (r.queued || []).length), 'most waiting first'],
+    ['name', 'Name', 'A–Z', byStr(r => r.name), 'by name']] },
+  asks: { title: 'Order of what needs you', opts: [
+    ['priority', 'Urgent first', '', byAll(byNum(a => ({ urgent: 0, high: 1 }[a.priority] ?? 2), 1), byNum(a => a.id)), 'urgent first, then newest'],
+    ['newest', 'Newest', '↓', byNum(a => a.id), 'newest first'],
+    ['oldest', 'Oldest', '↑', byNum(a => a.id, 1), 'longest waiting first']] },
+  decisions: { title: 'Order of decisions', opts: [
+    ['newest', 'Newest', '↓', byNum(at(a => a.answered_at || a.updated_at || a.created_at)), 'most recently decided first'],
+    ['oldest', 'Oldest', '↑', byNum(at(a => a.answered_at || a.updated_at || a.created_at), 1), 'oldest first']] },
+  search: { title: 'Order of results', opts: [
+    ['newest', 'Newest', '↓', byNum(at(h => h.ts)), 'newest first'],
+    ['oldest', 'Oldest', '↑', byNum(at(h => h.ts), 1), 'oldest first']] },
+};
+const SORT = LS.get('ps_sort', {});     // list -> option id; anything unknown falls back to the list's default
+function sortOpt(list) { const o = SORTS[list].opts; return o.find(x => x[0] === (SORT && SORT[list])) || o[0]; }
+function sorted(list, rows) { // a sorted copy; rows that compare equal keep the order they came in
+  const cmp = sortOpt(list)[3];
+  if (!cmp) return rows.slice();
+  return rows.map((r, i) => [r, i]).sort((a, b) => cmp(a[0], b[0]) || a[1] - b[1]).map(x => x[0]);
+}
+function sortChip(list) {
+  const o = sortOpt(list), cycles = SORTS[list].opts.length <= 2;
+  return `<button class="chip sortchip" data-act="sort" data-list="${list}" ${cycles ? '' : 'aria-haspopup="menu" aria-expanded="false"'} aria-label="Order: ${esc(o[4] || o[1])}. ${cycles ? 'Tap to switch.' : 'Tap to change.'}" title="${esc(SORTS[list].title)}"><svg class="ic" aria-hidden="true"><use href="#i-sort"/></svg>${esc(o[1])}${o[2] ? `<span class="ar" aria-hidden="true">${esc(o[2])}</span>` : ''}</button>`;
+}
+function setSort(list, id) {
+  if (!SORTS[list] || !SORTS[list].opts.some(o => o[0] === id)) return;
+  SORT[list] = id; LS.set('ps_sort', SORT);
+  closeSortMenu();
+  renderAll(); if (SHEETS.includes('searchSheet')) renderSearch();
+  const chipEl = [...document.querySelectorAll('.sortchip')].find(c => c.dataset.list === list && c.offsetParent); if (chipEl) chipEl.focus({ preventScroll: true });
+}
+let SORT_MENU = null;
+function closeSortMenu() { const m = $('sortMenu'); if (!m || m.hidden) return; m.hidden = true; SORT_MENU = null; document.querySelectorAll('.sortchip[aria-expanded="true"]').forEach(c => c.setAttribute('aria-expanded', 'false')); }
+function openSortMenu(list, anchor) {
+  const m = $('sortMenu'), cur = sortOpt(list)[0];
+  m.innerHTML = `<div class="menu-t" id="sortMenuT">${esc(SORTS[list].title)}</div>` + SORTS[list].opts.map(o =>
+    `<button role="menuitemradio" aria-checked="${o[0] === cur}" data-act="sort-pick" data-list="${list}" data-opt="${o[0]}" aria-label="${esc(o[4] || o[1])}">${esc(o[1])}${o[2] ? `<span class="ar" aria-hidden="true">${esc(o[2])}</span>` : ''}${o[0] === cur ? '<span class="ck" aria-hidden="true">✓</span>' : ''}</button>`).join('');
+  m.setAttribute('aria-labelledby', 'sortMenuT');
+  m.hidden = false; SORT_MENU = list; anchor.setAttribute('aria-expanded', 'true');
+  const r = anchor.getBoundingClientRect(), w = m.offsetWidth, h = m.offsetHeight;
+  m.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left)) + 'px';
+  m.style.top = (r.bottom + 6 + h > window.innerHeight - 8 ? Math.max(8, r.top - h - 6) : r.bottom + 6) + 'px';
+  (m.querySelector('[aria-checked="true"]') || m.querySelector('button')).focus({ preventScroll: true });
+}
+document.addEventListener('pointerdown', (e) => { if (SORT_MENU && !(e.target instanceof Element && e.target.closest('#sortMenu, .sortchip'))) closeSortMenu(); }, true);
+document.addEventListener('keydown', (e) => {
+  if (!SORT_MENU) return;
+  const items = [...$('sortMenu').querySelectorAll('button')], i = items.indexOf(document.activeElement);
+  if (e.key === 'Escape') { const list = SORT_MENU; closeSortMenu(); const c = [...document.querySelectorAll('.sortchip')].find(x => x.dataset.list === list && x.offsetParent); if (c) c.focus(); e.preventDefault(); e.stopPropagation(); }
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length].focus(); }
+}, true);
+window.addEventListener('resize', closeSortMenu);
+window.addEventListener('scroll', closeSortMenu, { passive: true });
 function pill(cls, text) { return `<span class="pill ${esc(cls)}">${esc(text)}</span>`; }
 function tag(text, cls = '') { return `<span class="tag ${esc(cls)}">${esc(text)}</span>`; }
 const CHEV = '<span class="xp-chev"><svg class="ic"><use href="#i-chev"/></svg></span>';
@@ -1840,8 +1969,9 @@ function digestTick() { // counts time only while the digest is actually on scre
 function renderNeeds() {
   if (!SNAP) return;
   const asks = SNAP.operator_asks || [];
-  const open = asks.filter(a => a.status === 'open').sort((a, b) => ({ urgent: 0, high: 1 }[a.priority] ?? 2) - ({ urgent: 0, high: 1 }[b.priority] ?? 2));
-  const closed = asks.filter(a => a.status !== 'open').slice(0, 15);
+  const open = sorted('asks', asks.filter(a => a.status === 'open'));
+  const closed = sorted('decisions', asks.filter(a => a.status !== 'open')).slice(0, 15);
+  $('askSort').hidden = open.length < 2; put('askSort', open.length < 2 ? '' : sortChip('asks'));   // one ask has no order
   const crit = ALERTS.filter(a => a.sev === 'crit').length;
   const pl = $('inboxCountPill');
   pl.className = 'pill ' + (open.length ? 'crit' : crit ? 'crit' : ALERTS.some(a => a.sev === 'warn') ? 'warn' : 'good');
@@ -1889,7 +2019,7 @@ function renderNeeds() {
   put('alertList', (alerts + quiet) || (open.length || notices.length ? '' : `<div class="allclear">Nothing needs you right now.</div>`));
 
   $('decisionsCard').hidden = !closed.length;
-  put('decisionsBox', closed.length ? grpInline('decisions', 'Recent decisions', closed.length, closed.map(decisionRow).join('')) : '');
+  put('decisionsBox', closed.length ? grpInline('decisions', 'Recent decisions', closed.length, `<div class="chips sortrow" style="padding-top:8px">${sortChip('decisions')}</div>` + closed.map(decisionRow).join('')) : '');
 }
 function grpInline(key, title, count, inner) {
   const open = X.has(key);
@@ -2162,9 +2292,10 @@ function renderSwarm() {
   else if (seg === 'consoles') renderConsoles();
   else if (seg === 'subagents') {
     const subs = SNAP.subagents || [];
-    const run = subs.filter(s => s.status === 'running'), done = subs.filter(s => s.status !== 'running');
+    const run = sorted('subs', subs.filter(s => s.status === 'running')), done = sorted('subs', subs.filter(s => s.status !== 'running'));
     put('subagentsCard',
       `<div class="card-h"><div class="card-t">Running</div><span class="spacer"></span><span class="t3">${run.length}</span></div>
+       <div class="chips sortrow">${sortChip('subs')}</div>
        <div class="list" style="border-top:1px solid var(--line)">${run.map(subRow).join('') || '<div class="empty">No subagents are running.</div>'}</div>` +
       (done.length ? `<div style="border-top:1px solid var(--line)">${grpInline('subs-done', 'Finished', done.length, done.slice(0, SUB_LIMIT).map(subRow).join('') + (done.length > SUB_LIMIT ? `<button class="btn ghost" data-act="more-subs">Show more</button>` : ''))}</div>` : ''));
   } else if (seg === 'mail') {
@@ -2172,11 +2303,12 @@ function renderSwarm() {
     const f = UI.mailFilter;
     const chips = [['all', 'All', mails.length], ['unread', 'Unread', mails.filter(m => !m.acked_at && !m.read_at).length], ['operator', 'From you', mails.filter(m => m.from_peer === 'operator').length],
       ...(SNAP.peers || []).map(p => [p.id, p.id, mails.filter(m => m.from_peer === p.id || m.to_peer === p.id).length])];
-    put('mailFilters', chips.map(([k, l, n]) => `<button class="chip" aria-pressed="${f === k}" data-act="mail-filter" data-f="${esc(k)}">${esc(l)}<span class="ct">${n}</span></button>`).join(''));
-    const list = mails.filter(m => f === 'all' ? true : f === 'unread' ? (!m.acked_at && !m.read_at) : f === 'operator' ? m.from_peer === 'operator' : (m.from_peer === f || m.to_peer === f));
+    put('mailFilters', sortChip('mail') + chips.map(([k, l, n]) => `<button class="chip" aria-pressed="${f === k}" data-act="mail-filter" data-f="${esc(k)}">${esc(l)}<span class="ct">${n}</span></button>`).join(''));
+    const list = sorted('mail', mails.filter(m => f === 'all' ? true : f === 'unread' ? (!m.acked_at && !m.read_at) : f === 'operator' ? m.from_peer === 'operator' : (m.from_peer === f || m.to_peer === f)));
     put('mailFeed', (list.slice(0, MAIL_LIMIT).map(mailRow).join('') + (list.length > MAIL_LIMIT ? `<button class="btn ghost" data-act="more-mail">Show ${Math.min(25, list.length - MAIL_LIMIT)} more</button>` : '')) || '<div class="empty">No mail matches.</div>');
   } else if (seg === 'events') {
-    const evs = SNAP.events || [];
+    const evs = sorted('events', SNAP.events || []);
+    put('eventSort', sortChip('events'));
     put('eventFeed', evs.slice(0, EVENT_LIMIT).map(e => xp('ev:' + e.id,
       `<div class="xp-main"><div class="meta nowrap">${tag(e.kind, 'mono' + (/fail/.test(e.kind) ? ' blocked' : ''))} ${pn(e.actor)}<span class="spacer"></span><span>${ago(e.created_at)}</span></div><div class="t2 clamp2">${fmtRefs(e.summary, C1)}</div></div>`,
       `<div class="t3">${new Date(e.created_at).toLocaleString()}</div>${eventRefs(e)}${e.details_json ? `<div class="raw mono" style="font-size:12.5px">${esc(e.details_json)}</div>` : ''}`)).join('') + (evs.length > EVENT_LIMIT ? `<button class="btn ghost" data-act="more-events">Show ${evs.length - EVENT_LIMIT} more</button>` : '') || '<div class="empty">No events yet.</div>');
@@ -2306,13 +2438,11 @@ function renderWork() {
     const all = SNAP.items || [];
     const kinds = [...new Set(all.map(i => i.kind))].sort();
     if (UI.itemKind !== 'all' && !kinds.includes(UI.itemKind)) UI.itemKind = 'all';
-    put('itemFilters',
+    put('itemFilters', sortChip('board') +
       `<button class="chip" aria-pressed="true" data-act="item-group" title="Change grouping">Group: ${UI.itemGroup === 'owner' ? 'owner' : 'status'}</button>` +
       [['all', 'All', all.length], ...kinds.map(k => [k, k, all.filter(i => i.kind === k).length])].map(([k, l, n]) =>
         `<button class="chip" aria-pressed="${UI.itemKind === k}" data-act="item-kind" data-kind="${esc(k)}">${esc(l)}<span class="ct">${n}</span></button>`).join(''));
     const list = all.filter(i => UI.itemKind === 'all' || i.kind === UI.itemKind);
-    const prio = (i) => ({ p0: 0, p1: 1, p2: 2 }[i.priority] ?? 3);
-    const sortFn = (a, b) => prio(a) - prio(b) || (ms2(b.updated_at) - ms2(a.updated_at));
     let groups;
     if (UI.itemGroup === 'owner') {
       const live = list.filter(i => !['done', 'cancelled'].includes(i.status));
@@ -2325,25 +2455,29 @@ function renderWork() {
         { key: 'done', title: 'Done', items: list.filter(i => i.status === 'done' || i.status === 'cancelled') }];
     }
     put('kanbanBoard', groups.map(g => grp(`grp:${UI.itemGroup}:${g.key}`, g.title, g.items.length,
-      withPinned(g.items.sort(sortFn), 40, PIN.item).map(i => itemRow(i)).join('') || '<div class="empty">None</div>')).join(''));
+      withPinned(sorted('board', g.items), 40, PIN.item).map(i => itemRow(i)).join('') || '<div class="empty">None</div>')).join(''));
   } else if (seg === 'merges') {
     const cl = SNAP.budget?.cluster || {};
-    const merges = withPinned(SNAP.merges || [], 30, PIN.merge);
+    const nOpen = pendingMerges().length;
+    const merges = withPinned(sorted('merges', SNAP.merges || []).filter((m, i) => i < 30 + nOpen || MERGE_OPEN(m)), 9999, PIN.merge);   // thirty finished ones, and always the whole queue, in the chosen order
     const pend = pendingMerges();
     const risk = cl.rebase_risk || 'low';
     put('mergesBox', `<div class="card-h"><div class="card-t">Merge queue</div><span class="spacer"></span>${pill(risk === 'high' ? 'crit' : risk === 'elevated' ? 'warn' : 'good', 'rebase risk ' + risk)}</div>
+      <div class="chips sortrow">${sortChip('merges')}</div>
       <div class="card-b t2">${pend.length ? `${pend.length} waiting to land on ${esc(SNAP.integration_branch || 'the integration branch')}.` : `Nothing is waiting to land on ${esc(SNAP.integration_branch || 'the integration branch')}.`}</div>
-      <div class="list" style="border-top:1px solid var(--line)">${[...pend, ...merges.filter(m => !pend.includes(m))].map(mergeRow).join('') || '<div class="empty">The merge queue is empty.</div>'}</div>`);
+      <div class="list" style="border-top:1px solid var(--line)">${merges.map(mergeRow).join('') || '<div class="empty">The merge queue is empty.</div>'}</div>`);
   } else if (seg === 'reviews') {
     const rv = openReviewList();
     const closedCur = rv.all.filter(r => rv.cur.has(r.id) && !rv.isOpen(r));
     const old = rv.all.filter(r => !rv.cur.has(r.id));
     put('reviewsBox', `<div class="card-h"><div class="card-t">Open reviews</div><span class="spacer"></span><span class="t3">${rv.open.length}</span></div>
-      <div class="list" style="border-top:1px solid var(--line)">${rv.open.map(reviewRow).join('') || '<div class="empty">No review is waiting.</div>'}</div>
-      ${closedCur.length ? `<div style="border-top:1px solid var(--line)">${grpInline('rv-closed', 'Settled', closedCur.length, closedCur.map(reviewRow).join(''))}</div>` : ''}
-      ${old.length ? `<div style="border-top:1px solid var(--line)">${grpInline('rv-old', 'Earlier rounds', old.length, old.map(reviewRow).join(''))}</div>` : ''}`);
+      <div class="chips sortrow">${sortChip('reviews')}</div>
+      <div class="list" style="border-top:1px solid var(--line)">${sorted('reviews', rv.open).map(reviewRow).join('') || '<div class="empty">No review is waiting.</div>'}</div>
+      ${closedCur.length ? `<div style="border-top:1px solid var(--line)">${grpInline('rv-closed', 'Settled', closedCur.length, sorted('reviews', closedCur).map(reviewRow).join(''))}</div>` : ''}
+      ${old.length ? `<div style="border-top:1px solid var(--line)">${grpInline('rv-old', 'Earlier rounds', old.length, sorted('reviews', old).map(reviewRow).join(''))}</div>` : ''}`);
   } else if (seg === 'artifacts') {
-    put('artifactList', (SNAP.artifacts || []).map(a => isLinkArtifact(a) ? linkArtifactRow(a) : `<div class="xp-h" role="button" tabindex="0" data-act="artifact" data-path="${esc(a.rel_path)}">
+    put('artifactSort', sortChip('artifacts'));
+    put('artifactList', sorted('artifacts', SNAP.artifacts || []).map(a => isLinkArtifact(a) ? linkArtifactRow(a) : `<div class="xp-h" role="button" tabindex="0" data-act="artifact" data-path="${esc(a.rel_path)}">
       <div class="xp-main"><div class="meta nowrap">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}<span class="spacer"></span><span class="num">${fmtTok(a.size_bytes)}B · ${ago(a.created_at)}</span></div>
       <div class="t1 clamp2" style="font-size:15px">${fmtRefs(a.description || a.rel_path, C1)}</div><div class="t3 mono clamp1" data-copy="${esc(a.rel_path)}">${esc(a.rel_path)}</div>
       ${a.item_id ? `<div class="meta">${chip('item', a.item_id)}</div>` : ''}</div>${CHEV}</div>`).join('') || '<div class="empty">No artifacts recorded yet.</div>');
@@ -2508,7 +2642,8 @@ function renderHw() {
     }).join('') || '<div class="empty">No GPU telemetry yet.</div>');
     if (UI.tab === 'hw') drawGpuChart();
   } else if (seg === 'leases') {
-    put('leasesList', (SNAP.resources?.resources || []).map(leaseRow).join('') || '<div class="empty">No resources configured.</div>');
+    put('leaseSort', sortChip('leases'));
+    put('leasesList', sorted('leases', SNAP.resources?.resources || []).map(leaseRow).join('') || '<div class="empty">No resources configured.</div>');
   } else if (seg === 'jobs') {
     const jobs = SNAP.jobs || [];
     const rc = cap('job.retry_chain'), c = rc ? retryCounts(jobs) : null;
@@ -2519,11 +2654,11 @@ function renderHw() {
     put('jobsSummary', !rc ? '' : `<div class="card" style="padding:12px 14px;display:flex;flex-direction:column;gap:4px">
         <div class="meta" style="font-size:15.5px;color:var(--tx);font-weight:700">${c.unresolved.length ? `${pill('crit', String(c.unresolved.length))}unresolved failure${c.unresolved.length === 1 ? '' : 's'}` : `${pill('good', '0')}unresolved failures`}</div>
         <div class="t2">${c.unresolved.length ? 'Failed, and no later attempt has passed or is running.' : 'Every failed job here was retried, or none failed.'}${c.chains ? ' ' + retriedText(c).replace(' other ', ' ') : ''}</div></div>`);
-    put('jobFilters', (rc
+    put('jobFilters', sortChip('jobs') + (rc
       ? [['running', 'Running', n('running')], ['failed', 'Unresolved', c.unresolved.length], ['retried', 'Retried', jobs.filter(isRetried).length], ['done', 'Finished', jobs.filter(j => (j.status === 'succeeded' || j.status === 'stopped') && !isRetried(j)).length], ['all', 'All', jobs.length]]
       : [['running', 'Running', n('running')], ['failed', 'Failed', n('failed')], ['done', 'Finished', n('succeeded') + n('stopped')], ['all', 'All', jobs.length]])
       .map(([k, l, c]) => `<button class="chip" aria-pressed="${f === k}" data-act="job-filter" data-f="${k}">${l}<span class="ct">${c}</span></button>`).join(''));
-    const list = jobs.filter(j => f === 'all' ? true : f === 'failed' ? isUnresolved(j) : f === 'retried' ? isRetried(j) : f === 'done' ? ((j.status === 'succeeded' || j.status === 'stopped') && !isRetried(j)) : j.status === f);
+    const list = sorted('jobs', jobs.filter(j => f === 'all' ? true : f === 'failed' ? isUnresolved(j) : f === 'retried' ? isRetried(j) : f === 'done' ? ((j.status === 'succeeded' || j.status === 'stopped') && !isRetried(j)) : j.status === f));
     put('jobsFeed', (list.slice(0, JOB_LIMIT).map(j => jobRow(j)).join('') + (list.length > JOB_LIMIT ? `<button class="btn ghost" data-act="more-jobs">Show ${Math.min(40, list.length - JOB_LIMIT)} more</button>` : ''))
       || `<div class="empty">${f === 'running' ? 'No durable jobs are running.' : 'No jobs match.'}</div>`);
   } else if (seg === 'hosts') {
@@ -3084,13 +3219,14 @@ async function runSearch(more) {
   SEARCH.busy = false; renderSearch();
 }
 function renderSearch() {
-  put('searchScope', [['all', 'Everyone'], ...(SNAP?.peers || []).map(p => [p.id, p.id])].map(([k, l]) =>
+  const hits = sorted('search', SEARCH.hits);   // of the results loaded so far
+  put('searchScope', (SEARCH.hits.length > 1 ? sortChip('search') : '') + [['all', 'Everyone'], ...(SNAP?.peers || []).map(p => [p.id, p.id])].map(([k, l]) =>
     `<button class="chip" aria-pressed="${SEARCH.peer === k}" data-act="search-scope" data-peer="${esc(k)}">${k !== 'all' ? `<i style="width:9px;height:9px;border-radius:50%;background:${pvar(k)}"></i>` : ''}${esc(l)}</button>`).join(''));
   const hl = (s) => esc(s).replace(/&lt;&lt;([\s\S]*?)&gt;&gt;/g, '<mark>$1</mark>');
-  window._HITS = SEARCH.hits;
+  window._HITS = hits;
   put('searchResults',
     (SEARCH.note ? `<div class="t3" style="padding:0 2px">${esc(SEARCH.note)}</div>` : '') +
-    (SEARCH.hits.length ? `<div class="card"><div class="list">${SEARCH.hits.map((h, i) => `<div class="xp-h" role="button" tabindex="0" data-act="hit" data-i="${i}"><div class="xp-main">
+    (hits.length ? `<div class="card"><div class="list">${hits.map((h, i) => `<div class="xp-h" role="button" tabindex="0" data-act="hit" data-i="${i}"><div class="xp-main">
         <div class="meta nowrap">${tag(String(h.type).replace('_', ' '))}${h.peer ? pn(h.peer) : ''}<span class="clamp1" style="min-width:0;color:var(--tx2)">${esc(h.title || '')}</span><span class="spacer"></span><span>${ago(h.ts)}</span></div>
         <div class="t2 clamp2 snip">${hl(h.snippet)}</div></div>${CHEV}</div>`).join('')}</div></div>` : (SEARCH.q.trim() && !SEARCH.busy ? '<div class="empty">No match.</div>' : (SEARCH.q.trim() ? '' : '<div class="empty">Type to search across the coordinators.</div>'))) +
     (SEARCH.busy ? '<div class="empty">Searching…</div>' : '') +
@@ -5213,6 +5349,12 @@ const ACT = {
   'digest-seen'() { markDigestSeen(); },
   'notice-seen'(d) { dismissBudgetNotice(d.id); },
   'notice-open'(d) { openNotice(d.id); },
+  sort(d, el) { // two orders: the chip switches between them. More: it opens the menu.
+    const o = SORTS[d.list].opts;
+    if (o.length <= 2) setSort(d.list, o[(o.indexOf(sortOpt(d.list)) + 1) % o.length][0]);
+    else if (SORT_MENU === d.list) closeSortMenu(); else openSortMenu(d.list, el);
+  },
+  'sort-pick'(d) { setSort(d.list, d.opt); },
   ref(d) { openRef(d.type, d.id); },
   item(d) { showItem(d.id); },
   lease(d) { showLease(d.name); },
