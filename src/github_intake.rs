@@ -51,7 +51,7 @@ BEGIN
     INSERT INTO gh_intake_activity(entry_id) VALUES (NEW.id);
 END;
 -- Backfill already-imported rows without changing their per-entry read state.
-INSERT INTO gh_intake_activity(entry_id)
+INSERT OR IGNORE INTO gh_intake_activity(entry_id)
 SELECT id FROM gh_intake WHERE id NOT IN (SELECT entry_id FROM gh_intake_activity)
 ORDER BY id;
 CREATE TABLE IF NOT EXISTS gh_intake_tile_ack (
@@ -696,7 +696,7 @@ fn thread_summaries(
         )
         SELECT g.repo,g.number,COALESCE(parent.kind,'thread'),
           COALESCE(NULLIF(parent.title,''),NULLIF(latest.title,''),'#'||g.number),
-          parent.state,COALESCE(parent.url,latest.url),g.latest_at,latest.id,
+          parent.state,COALESCE(NULLIF(parent.url,''),latest.url),g.latest_at,latest.id,
           g.entry_count,g.unread_count,g.owner_unread,g.contributor_unread,g.through
         FROM grouped g
         JOIN gh_intake latest ON latest.id=(
@@ -747,6 +747,7 @@ pub fn thread_payload(
         return Err(IntakeError::Invalid("invalid offset"));
     }
     // Summary, through, and entries come from one consistent read snapshot.
+    // Callers pass a connection outside any active transaction.
     let tx = conn.unchecked_transaction()?;
     let thread = thread_summaries(&tx, Some((repo, number)), false, None, "activity_desc", 1, 0)?
         .pop().ok_or(IntakeError::NotFound)?;
@@ -799,16 +800,17 @@ pub fn mark_thread_seen(conn: &mut Connection, repo: &str, number: i64, through:
 /// The Now tile counts threads having unread revisions newer than its separate
 /// acknowledgement watermark. The Work/Inbound list never uses this watermark.
 pub fn tile_counts(conn: &Connection) -> IntakeResult<TileCounts> {
+    // Snapshot callers pass a connection outside any active transaction.
     let tx = conn.unchecked_transaction()?;
     let through = current_activity(&tx)?;
     let mut counts = tx.query_row(
         "WITH pending AS (
-           SELECT e.repo,COALESCE(e.number,-e.id) thread_number,
+           SELECT e.repo,e.number,
              MAX(e.author_role='owner') owner,MAX(e.author_role='contributor') contributor
            FROM gh_intake e JOIN gh_intake_activity a ON a.entry_id=e.id
-           WHERE (e.read_revision IS NULL OR e.read_revision<>e.revision)
+           WHERE e.number>0 AND (e.read_revision IS NULL OR e.read_revision<>e.revision)
              AND a.seq>(SELECT through FROM gh_intake_tile_ack WHERE singleton=1)
-           GROUP BY e.repo,thread_number
+           GROUP BY e.repo,e.number
          ) SELECT COUNT(*),COALESCE(SUM(owner),0),COALESCE(SUM(contributor),0) FROM pending",
         [], |r| Ok(TileCounts { unread:r.get(0)?, owner_unread:r.get(1)?,
             contributor_unread:r.get(2)?, through:0 }),
@@ -1161,6 +1163,32 @@ mod tests {
     }
 
     #[test]
+    fn orphan_comment_is_openable_but_missing_number_is_not_counted() {
+        let c = db();
+        let cfg = config();
+        let orphan = insert_activity(&c,"demo/project",7,"comment","owner","2026-11-29T00:00:00Z");
+        let no_number = insert_activity(&c,"demo/project",8,"comment","contributor","2026-11-30T00:00:00Z");
+        c.execute("UPDATE gh_intake SET title='',state=NULL,url='https://github.com/demo/project/issues/7#issuecomment-7' WHERE id=?1",[orphan]).unwrap();
+        c.execute("UPDATE gh_intake SET number=NULL WHERE id=?1",[no_number]).unwrap();
+        assert_eq!(tile_counts(&c).unwrap().unread,1);
+        let list = thread_list_payload(&c,None,true,"activity_desc",100,0).unwrap();
+        let threads=list["threads"].as_array().unwrap();
+        assert_eq!(threads.len(),1);
+        assert_eq!(threads[0]["kind"],"thread");
+        assert_eq!(threads[0]["title"],"#7");
+        assert!(threads[0]["state"].is_null());
+        assert_eq!(threads[0]["url"],"https://github.com/demo/project/issues/7#issuecomment-7");
+        let detail=thread_payload(&c,&cfg,"demo/project",7,100,0).unwrap();
+        assert_eq!(detail["entries"][0]["entry"]["id"],orphan);
+        assert!(matches!(thread_payload(&c,&cfg,"demo/project",8,100,0),Err(IntakeError::NotFound)));
+        // An empty stripped parent URL must not hide a usable activity link.
+        let parent=insert_activity(&c,"demo/project",7,"issue","contributor","2026-11-28T00:00:00Z");
+        c.execute("UPDATE gh_intake SET url='' WHERE id=?1",[parent]).unwrap();
+        let detail=thread_payload(&c,&cfg,"demo/project",7,100,0).unwrap();
+        assert_eq!(detail["thread"]["url"],"https://github.com/demo/project/issues/7#issuecomment-7");
+    }
+
+    #[test]
     fn thread_activity_backfills_existing_read_state_once() {
         let c=Connection::open_in_memory().unwrap();
         let legacy_schema=SCHEMA.split("CREATE INDEX IF NOT EXISTS idx_gh_intake_thread").next().unwrap();
@@ -1252,7 +1280,15 @@ mod tests {
         })
         .unwrap();
         let old = list(&c, None, true, 10, 0).unwrap().pop().unwrap();
+        let before = current_activity(&c).unwrap();
         assert!(mark_read(&mut c, old.id, &old.revision).is_ok());
+        // Re-polling unchanged activity must not change the watermark.
+        poll_with(&mut c, &cfg, at("2026-11-30T00:00:30Z"), |e| {
+            if e.starts_with("repos/demo/project/issues?") { Ok(vec![issue.clone()]) }
+            else { Ok(vec![]) }
+        }).unwrap();
+        assert_eq!(current_activity(&c).unwrap(),before);
+        clear_tile(&mut c,before).unwrap();
         issue["body"] = json!("Updated contribution");
         poll_with(&mut c, &cfg, at("2026-11-30T00:01:00Z"), |e| {
             if e.starts_with("repos/demo/project/issues?") {
@@ -1264,6 +1300,9 @@ mod tests {
         .unwrap();
         let new = get(&c, old.id).unwrap().unwrap();
         assert_ne!(old.revision, new.revision);
+        assert!(current_activity(&c).unwrap()>before);
+        assert_eq!(tile_counts(&c).unwrap().unread,1);
+        assert_eq!(mark_thread_seen(&mut c,"demo/project",1,before).unwrap(),0);
         assert!(matches!(
             mark_read(&mut c, old.id, &old.revision),
             Err(IntakeError::Stale)

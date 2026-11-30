@@ -1324,7 +1324,7 @@ fn handle_connection(
             } else if path.ends_with("/threads") {
                 let role = parse_query_param(query, "role").filter(|s| !s.is_empty());
                 let unread = parse_query_param(query, "unread").is_none() || parse_bool_param(query, "unread");
-                let sort = parse_query_param(query, "sort").unwrap_or_else(|| "activity_desc".into());
+                let sort = parse_query_param(query, "sort").filter(|s| !s.is_empty()).unwrap_or_else(|| "activity_desc".into());
                 crate::github_intake::thread_list_payload(&conn, role.as_deref(), unread, &sort, limit.unwrap_or(50), offset)
             } else {
                 let role = parse_query_param(query, "role").filter(|s| !s.is_empty());
