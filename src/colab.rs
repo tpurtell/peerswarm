@@ -197,6 +197,8 @@ pub struct ColabPollReport {
     pub pending_orphans: Vec<ColabReapEntry>,
     pub unmanaged_sessions: Vec<ColabSessionInfo>,
     pub unproven_alerts: Vec<ColabSessionInfo>,
+    #[serde(default)]
+    pub external_alerts: Vec<ColabSessionInfo>,
     pub reconciled_absent_jobs: Vec<i64>,
     pub error: Option<String>,
 }
@@ -1248,14 +1250,87 @@ pub fn stop_and_verify_proven_session(
     Ok(false)
 }
 
+/// Sidecar snapshot of active Colab assignment endpoints captured immediately BEFORE `colab new`
+/// (stored next to `sessions.json` in `work/colab/job-<id>/pre_endpoints.json`; zero DB schema change).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PreProvisionEndpointsSnapshot {
+    sampled_at: String,
+    endpoints: Vec<String>,
+}
+
+fn pre_endpoints_path(config_path: &Path) -> PathBuf {
+    config_path.with_file_name("pre_endpoints.json")
+}
+
+fn save_pre_endpoints(config_path: &Path, endpoints: &HashSet<String>) -> Result<()> {
+    let path = pre_endpoints_path(config_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut sorted: Vec<String> = endpoints.iter().cloned().collect();
+    sorted.sort();
+    let snap = PreProvisionEndpointsSnapshot {
+        sampled_at: now_iso(),
+        endpoints: sorted,
+    };
+    let payload = serde_json::to_string_pretty(&snap)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, payload)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn load_pre_endpoints(config_path: &Path) -> Option<HashSet<String>> {
+    let path = pre_endpoints_path(config_path);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let snap: PreProvisionEndpointsSnapshot = serde_json::from_str(&raw).ok()?;
+    Some(
+        snap.endpoints
+            .into_iter()
+            .map(|e| e.trim().to_string())
+            .filter(|e| !e.is_empty())
+            .collect(),
+    )
+}
+
+/// Classify explicit HTTP `503` / `412` provisioning rejections from `colab new` output so callers
+/// see an actionable reason instead of an opaque `provision_failed` or `provision_timeout`.
+pub fn classify_provision_error(stdout: &str, stderr: &str) -> Option<&'static str> {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    if combined.contains("503")
+        || combined.contains("service unavailable")
+        || (combined.contains("unavailable") && combined.contains("capacity"))
+    {
+        return Some("provision_503_unavailable");
+    }
+    if combined.contains("412")
+        || combined.contains("precondition failed")
+        || combined.contains("cannot assign")
+    {
+        return Some("provision_412_precondition");
+    }
+    None
+}
+
 /// Fail-closed verification when provisioning was interrupted/failed BEFORE `endpoint` was written
-/// to the isolated `sessions.json`. Never stops unrelated sessions; only returns `Ok(true)` if we
-/// can positively prove no unknown/unaccounted assignment could belong to this job!
+/// to the isolated `sessions.json`. Never stops unrelated sessions; only returns `(true, None)` if
+/// we can positively prove no NEW or matching assignment could belong to this job!
+///
+/// When `pre_existing_endpoints` was captured immediately before `colab new` (Fix 1), pre-existing
+/// unrelated external notebooks already present before `colab new` do NOT falsely wedge this job
+/// into `teardown_unverified`, while ANY newly-appeared endpoint (or session named `session_name`)
+/// still fails closed into `teardown_unverified`!
 fn verify_absent_without_endpoint(
     ws: &Workspace,
     conn: &Connection,
     config_path: &Path,
     session_name: &str,
+    pre_existing_endpoints: Option<&HashSet<String>>,
 ) -> (bool, Option<String>) {
     let query_timeout = Duration::from_secs(CLI_QUERY_TIMEOUT_SECS);
     // First check if `sessions.json` actually acquired an endpoint right at the race boundary
@@ -1288,22 +1363,43 @@ fn verify_absent_without_endpoint(
         return (true, None);
     }
 
+    let loaded_pre = if pre_existing_endpoints.is_none() {
+        load_pre_endpoints(config_path)
+    } else {
+        None
+    };
+    let pre_ref = pre_existing_endpoints.or(loaded_pre.as_ref());
+
     // Correlate active assignments against known durable endpoints of OTHER jobs
     correlate_sessions(ws, conn, &mut active);
     let unaccounted: Vec<String> = active
         .iter()
         .filter(|s| !s.swarm_owned)
+        .filter(|s| {
+            // Any session carrying THIS job's exact session_name is always treated as potentially leaked.
+            if !session_name.is_empty() && s.name == session_name {
+                return true;
+            }
+            match pre_ref {
+                // With a pre-provision snapshot, only endpoints that did NOT exist before `colab new`
+                // can be a leak from this job's provisioning attempt (Fix 1).
+                Some(pre) => s.endpoint.is_empty() || !pre.contains(&s.endpoint),
+                // Without a pre-provision snapshot, fail closed on any unaccounted session.
+                None => true,
+            }
+        })
         .map(|s| format!("[{}] {}", s.name, s.endpoint))
         .collect();
 
     if unaccounted.is_empty() {
-        // Every active assignment on the account belongs to another proven swarm job
+        // Every active assignment either belongs to another proven swarm job OR was already
+        // present before this job's `colab new` started (and does not carry our session name).
         (true, None)
     } else {
         (
             false,
             Some(format!(
-                "provisioning ended before endpoint was recorded and unaccounted assignment(s) remain active: {}",
+                "provisioning ended before endpoint was recorded and new/unaccounted assignment(s) remain active: {}",
                 unaccounted.join(", ")
             )),
         )
@@ -1343,7 +1439,7 @@ pub fn stop_and_verify_job_session(ws: &Workspace, conn: &Connection, job_id: i6
                 (false, None)
             }
         },
-        None => verify_absent_without_endpoint(ws, conn, &cfg_path, &session_name),
+        None => verify_absent_without_endpoint(ws, conn, &cfg_path, &session_name, None),
     };
 
     let now = now_iso();
@@ -1544,6 +1640,12 @@ impl BilledGuardState {
                         "UPDATE colab_jobs SET cu_start = ?1 WHERE job_id = ?2",
                         params![u.balance_cu, self.job_id],
                     );
+                }
+                // Fix 2: Only attribute account-level CU burn once this job has actually acquired
+                // a runtime (`post_alloc == true`); never charge unrelated background CU/hr burn
+                // from pre-existing external sessions during provisioning before an endpoint exists!
+                if !self.post_alloc {
+                    return None;
                 }
                 let elapsed_hrs = self.billed_started.elapsed().as_secs_f64() / 3600.0;
                 let balance_drop = self
@@ -1902,8 +2004,39 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
         "UPDATE colab_jobs SET cu_start = ?1 WHERE job_id = ?2",
         params![start_usage.balance_cu, args.job_id],
     );
-    // Usage-only snapshot: sessions = None preserves last full `colab sessions` list!
-    let _ = record_telemetry(&conn, &now_iso(), Some(&start_usage), None, None);
+    // Fix 1: Snapshot pre-existing active assignment endpoints BEFORE `colab new` so if
+    // provisioning fails/times out without an endpoint, pre-existing unrelated external sessions
+    // never falsely wedge this job into `teardown_unverified` (while ANY new endpoint still fails closed!).
+    let pre_existing_endpoints: Option<HashSet<String>> = match query_colab_sessions(
+        ws,
+        Some(&cfg_path),
+        Duration::from_secs(CLI_QUERY_TIMEOUT_SECS),
+    ) {
+        Ok(mut pre_sessions) => {
+            let eps: HashSet<String> = pre_sessions
+                .iter()
+                .map(|s| s.endpoint.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+            if let Err(err) = save_pre_endpoints(&cfg_path, &eps) {
+                eprintln!(
+                    "[peerswarm-colab] WARNING: failed persisting pre-provision endpoints snapshot for job #{}: {err:#}",
+                    args.job_id
+                );
+            }
+            correlate_sessions(ws, &conn, &mut pre_sessions);
+            let _ = record_telemetry(&conn, &now_iso(), Some(&start_usage), Some(&pre_sessions), None);
+            Some(eps)
+        }
+        Err(err) => {
+            eprintln!(
+                "[peerswarm-colab] WARNING: pre-provision `colab sessions` snapshot failed ({err:#}); falling back to conservative teardown check"
+            );
+            // Usage-only snapshot: sessions = None preserves last full `colab sessions` list!
+            let _ = record_telemetry(&conn, &now_iso(), Some(&start_usage), None, None);
+            None
+        }
+    };
     if start_usage.balance_cu < ws.config.colab.warn_low_balance_cu {
         eprintln!(
             "[peerswarm-colab] WARNING: low Colab balance ({:.2} CU < warn threshold {:.2} CU)",
@@ -1968,27 +2101,29 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
                 exit_code = ab.exit_code();
             } else if timed_out {
                 let hit_max_run = Instant::now() >= guard.max_run_deadline;
-                eprintln!(
-                    "[peerswarm-colab] provisioning timed out ({}) for session '{}'",
-                    if hit_max_run { "max_run_exceeded" } else { "provision_timeout" },
-                    session_name
-                );
-                stop_reason = Some(if hit_max_run {
-                    "max_run_exceeded".to_string()
+                let classified = classify_provision_error(&stdout, &stderr);
+                let reason = if hit_max_run {
+                    "max_run_exceeded"
                 } else {
-                    "provision_timeout".to_string()
-                });
+                    classified.unwrap_or("provision_timeout")
+                };
+                eprintln!(
+                    "[peerswarm-colab] provisioning timed out ({reason}) for session '{session_name}'"
+                );
+                stop_reason = Some(reason.to_string());
                 final_state = "failed";
                 exit_code = 124;
             } else if status.map(|s| s.success()).unwrap_or(false) {
                 provisioned = true;
             } else {
+                let reason = classify_provision_error(&stdout, &stderr)
+                    .unwrap_or("provision_failed");
                 eprintln!(
-                    "[peerswarm-colab] `colab new` failed for session '{}' (status={:?})",
+                    "[peerswarm-colab] `colab new` failed ({reason}) for session '{}' (status={:?})",
                     session_name,
                     status.and_then(|s| s.code())
                 );
-                stop_reason = Some("provision_failed".to_string());
+                stop_reason = Some(reason.to_string());
                 final_state = "failed";
                 exit_code = status.and_then(|s| s.code()).unwrap_or(1);
             }
@@ -2257,7 +2392,13 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
             ),
             Err(err) => (false, Some(format!("{err:#}"))),
         },
-        None => verify_absent_without_endpoint(ws, &conn, &cfg_path, &session_name),
+        None => verify_absent_without_endpoint(
+            ws,
+            &conn,
+            &cfg_path,
+            &session_name,
+            pre_existing_endpoints.as_ref(),
+        ),
     };
 
     if !verified {
@@ -2311,9 +2452,16 @@ pub fn supervise_colab_job(ws: &Workspace, args: SuperviseColabArgs) -> Result<i
         guard.had_post_alloc_usage_sample = true;
         let _ = record_telemetry(&conn, &now_iso(), Some(u), None, None);
     }
-    let final_cu_spent = match (cu_start, cu_end) {
-        (Some(s), Some(e)) => ((s - e).max(0.0)).max(live_cu_spent),
-        _ => live_cu_spent,
+    // Fix 2: When provisioning never acquired an endpoint (e.g. 503/412 rejection, provision_timeout,
+    // or provision_failed with `endpoint == None`), do NOT attribute background account CU/hr burn
+    // from pre-existing unrelated external sessions to this job!
+    let final_cu_spent = if endpoint.is_none() && !provisioned {
+        0.0
+    } else {
+        match (cu_start, cu_end) {
+            (Some(s), Some(e)) => ((s - e).max(0.0)).max(live_cu_spent),
+            _ => live_cu_spent,
+        }
     };
 
     // Enforce `--cu-cap` on final sampled spend as well (never return 0 when final spend exceeded cap!)
@@ -2506,6 +2654,7 @@ pub fn poll_and_reap_once(
             pending_orphans: Vec::new(),
             unmanaged_sessions: Vec::new(),
             unproven_alerts: Vec::new(),
+            external_alerts: Vec::new(),
             reconciled_absent_jobs: Vec::new(),
             error: err_joined,
         });
@@ -2545,7 +2694,7 @@ pub fn poll_and_reap_once(
 
         // Compute liveness strictly AFTER the candidate SELECT!
         let (live_before_query, _) = live_colab_job_endpoints(conn);
-        let mut dead_candidates: Vec<(i64, Option<String>)> = Vec::new();
+        let mut dead_candidates: Vec<(i64, Option<String>, String, PathBuf)> = Vec::new();
         for (jid, ep, sname, cfg_str, jstatus, pid, ticks) in raw_candidates {
             if live_before_query.contains(&jid) {
                 continue;
@@ -2562,7 +2711,7 @@ pub fn poll_and_reap_once(
             let resolved_ep = ep
                 .filter(|e| !e.trim().is_empty())
                 .or_else(|| read_endpoint_from_sessions_json(&cfg_p, &sname));
-            dead_candidates.push((jid, resolved_ep));
+            dead_candidates.push((jid, resolved_ep, sname, cfg_p));
         }
 
         if !dead_candidates.is_empty() {
@@ -2574,16 +2723,42 @@ pub fn poll_and_reap_once(
                     .filter(|s| !s.endpoint.is_empty())
                     .map(|s| s.endpoint.clone())
                     .collect();
-                let fresh_has_unaccounted = fresh_sessions.iter().any(|s| !s.swarm_owned);
                 let (live_after, _) = live_colab_job_endpoints(conn);
 
-                for (jid, resolved_ep) in dead_candidates {
+                for (jid, resolved_ep, sname, cfg_p) in dead_candidates {
                     if live_after.contains(&jid) {
                         continue;
                     }
+                    // Fix 1: Verify stale `teardown_unverified` rows without an endpoint using
+                    // their persisted pre-provision snapshot (`pre_endpoints.json`) when present,
+                    // or under explicit `force_reap` when zero matching/suspicious swarm endpoints
+                    // exist on the server (leaving non-swarm external sessions 100% untouched!).
                     let positively_absent = match resolved_ep.as_deref() {
                         Some(e) => !fresh_endpoints.contains(e),
-                        None => fresh_sessions.is_empty() || !fresh_has_unaccounted,
+                        None => {
+                            let pre_eps = load_pre_endpoints(&cfg_p);
+                            fresh_sessions.is_empty()
+                                || !fresh_sessions.iter().any(|s| {
+                                    if s.swarm_owned {
+                                        return false;
+                                    }
+                                    if !sname.is_empty() && s.name == sname {
+                                        return true;
+                                    }
+                                    match pre_eps.as_ref() {
+                                        Some(pre) => {
+                                            s.endpoint.is_empty() || !pre.contains(&s.endpoint)
+                                        }
+                                        None => {
+                                            if force_reap {
+                                                is_suspicious_unproven_session(ws, s)
+                                            } else {
+                                                true
+                                            }
+                                        }
+                                    }
+                                })
+                        }
                     };
                     if positively_absent {
                         let now = now_iso();
@@ -2615,6 +2790,7 @@ pub fn poll_and_reap_once(
     let mut pending_orphans = Vec::new();
     let mut unmanaged_sessions = Vec::new();
     let mut unproven_alerts = Vec::new();
+    let mut external_alerts = Vec::new();
 
     for sess in &sessions {
         if !sess.swarm_owned {
@@ -2681,6 +2857,70 @@ pub fn poll_and_reap_once(
                         },
                     );
                     unproven_alerts.push(sess.clone());
+                }
+            } else {
+                // Fix 3: Immediately alert master/operator within 1 poll whenever ANY new
+                // non-swarm (`swarm_owned == false`) external session endpoint appears,
+                // deduplicated per endpoint while active (never spamming every minute and
+                // NEVER stopping external sessions).
+                let key = format!("external:{}", sess.endpoint);
+                seen_keys.insert(key.clone());
+                let prev_alert: Option<String> = conn
+                    .query_row(
+                        "SELECT reaped_at FROM colab_orphan_seen WHERE session_key = ?1",
+                        params![&key],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let should_alert = prev_alert.is_none();
+                let _ = conn.execute(
+                    "INSERT INTO colab_orphan_seen (session_key, session_name, endpoint, first_seen_at, last_seen_at, reaped_at)
+                     VALUES (?1, ?2, ?3, ?4, ?4, NULL)
+                     ON CONFLICT(session_key) DO UPDATE SET
+                         session_name = excluded.session_name,
+                         endpoint = excluded.endpoint,
+                         last_seen_at = excluded.last_seen_at",
+                    params![&key, &sess.name, &sess.endpoint, &sampled_at],
+                );
+                if should_alert && !dry_run {
+                    let now = now_iso();
+                    let _ = conn.execute(
+                        "UPDATE colab_orphan_seen SET reaped_at = ?1 WHERE session_key = ?2",
+                        params![now, &key],
+                    );
+                    let rate_line = usage
+                        .as_ref()
+                        .map(|u| format!("\nAccount burn rate: {:.2} CU/hr (balance {:.2} CU)", u.usage_rate_cu_hr, u.balance_cu))
+                        .unwrap_or_default();
+                    let subj = format!(
+                        "External/unmanaged Colab session detected: [{}] {}",
+                        sess.name, sess.endpoint
+                    );
+                    let body = format!(
+                        "PeerSwarm observed a new external/unmanaged Colab session (`swarm_owned=false`).\n\
+                         Session: {}\nEndpoint: {}\nHardware: {}{}\n\n\
+                         PeerSwarm NEVER auto-stops external sessions. Verify whether this assignment is intentional or stop it manually if unexpected.",
+                        sess.name, sess.endpoint, sess.hardware, rate_line
+                    );
+                    let _ = mail::send_mail(
+                        ws,
+                        conn,
+                        mail::SendMailInput {
+                            from_peer: "watchdog",
+                            to_target: "master",
+                            kind: "alert",
+                            priority: "high",
+                            subject: &subj,
+                            body: &body,
+                            item_id: None,
+                            tier_hint: None,
+                            thread_id: None,
+                            artifact_path: None,
+                            allow_nudge: true,
+                        },
+                    );
+                    external_alerts.push(sess.clone());
                 }
             }
             continue;
@@ -2861,6 +3101,87 @@ pub fn poll_and_reap_once(
         });
     }
 
+    // Fix 3 (unverified teardown): also ensure any remaining `teardown_unverified` job triggers
+    // at least one high-priority alert to master within 1 poll (deduplicated per job ID).
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT job_id, session_name, endpoint, stop_reason
+           FROM colab_jobs
+          WHERE state = 'teardown_unverified' AND teardown_verified = 0",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        }) {
+            for (jid, sname, ep, reason) in rows.flatten() {
+                let key = format!("unverified_job:{jid}");
+                seen_keys.insert(key.clone());
+                let already_alerted: bool = conn
+                    .query_row(
+                        "SELECT reaped_at FROM colab_orphan_seen WHERE session_key = ?1",
+                        params![&key],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .flatten()
+                    .is_some()
+                    || conn
+                        .query_row(
+                            "SELECT 1 FROM messages WHERE kind = 'alert' AND subject LIKE ?1 LIMIT 1",
+                            params![format!("Colab teardown NOT verified for job #{jid} %")],
+                            |_| Ok(true),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false);
+                let _ = conn.execute(
+                    "INSERT INTO colab_orphan_seen (session_key, session_name, endpoint, first_seen_at, last_seen_at, reaped_at)
+                     VALUES (?1, ?2, ?3, ?4, ?4, NULL)
+                     ON CONFLICT(session_key) DO UPDATE SET
+                         last_seen_at = excluded.last_seen_at",
+                    params![&key, &sname, ep.as_deref().unwrap_or(""), &sampled_at],
+                );
+                if !already_alerted && !dry_run {
+                    let now = now_iso();
+                    let _ = conn.execute(
+                        "UPDATE colab_orphan_seen SET reaped_at = ?1 WHERE session_key = ?2",
+                        params![now, &key],
+                    );
+                    let subj = format!("Colab teardown NOT verified for job #{jid} ({sname})");
+                    let body = format!(
+                        "Colab job #{jid} ({sname}) remains in `teardown_unverified` (reason={}, endpoint={}).\n\
+                         Inspect `colab sessions` and run `peerswarm colab reap --force` once verified clear.",
+                        reason.as_deref().unwrap_or("unknown"),
+                        ep.as_deref().unwrap_or("<not recorded>"),
+                    );
+                    let _ = mail::send_mail(
+                        ws,
+                        conn,
+                        mail::SendMailInput {
+                            from_peer: "watchdog",
+                            to_target: "master",
+                            kind: "alert",
+                            priority: "high",
+                            subject: &subj,
+                            body: &body,
+                            item_id: None,
+                            tier_hint: None,
+                            thread_id: None,
+                            artifact_path: None,
+                            allow_nudge: true,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     // Clear stale orphan_seen rows for sessions that have disappeared
     if let Ok(mut stmt) = conn.prepare("SELECT session_key FROM colab_orphan_seen") {
         if let Ok(keys) = stmt
@@ -2902,6 +3223,7 @@ pub fn poll_and_reap_once(
         pending_orphans,
         unmanaged_sessions,
         unproven_alerts,
+        external_alerts,
         reconciled_absent_jobs,
         error: err_joined,
     })
@@ -3960,5 +4282,27 @@ model = "gemini-4-neon-high"
         // Restore valid pair -> succeeds again!
         write_strict(&pub_path, &valid_pub);
         assert_eq!(ensure_colab_ssh_identity(&ws).unwrap(), key_path);
+    }
+
+    #[test]
+    fn test_classify_provision_error_and_pre_endpoints_roundtrip() {
+        assert_eq!(
+            classify_provision_error("", "HTTPError: 503 Service Unavailable"),
+            Some("provision_503_unavailable")
+        );
+        assert_eq!(
+            classify_provision_error("Error 412 Precondition Failed: cannot assign GPU", ""),
+            Some("provision_412_precondition")
+        );
+        assert_eq!(classify_provision_error("", "generic connection reset"), None);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("job-7/sessions.json");
+        let mut eps = HashSet::new();
+        eps.insert("m-s-ext-a".to_string());
+        eps.insert("m-s-ext-b".to_string());
+        save_pre_endpoints(&cfg, &eps).unwrap();
+        let loaded = load_pre_endpoints(&cfg).unwrap();
+        assert_eq!(loaded, eps);
     }
 }

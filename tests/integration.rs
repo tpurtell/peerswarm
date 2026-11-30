@@ -20850,3 +20850,439 @@ fn test_item91_merge_closes_item_cli_migration_and_multi_merge() {
     merge::set_merge_status(&conn, m_rev.id, "rejected", "agy", Some("fix"), None, None).unwrap();
     assert_eq!(pm::get_item(&conn, review_it.id).unwrap().status, "in_progress");
 }
+
+#[test]
+fn test_colab_item51_fixes_1_2_3_pre_snapshot_zero_cu_on_no_endpoint_and_external_alert() {
+    use peerswarm::colab;
+
+    let (_tmp, root) = setup_temp_repo();
+    let cfg_path = root.join("peerswarm.toml");
+    let mut cfg_txt = std::fs::read_to_string(&cfg_path).unwrap();
+    cfg_txt.push_str(
+        r#"
+[colab]
+enabled = true
+default_gpu = "T4"
+max_concurrent_jobs = 1
+default_cu_cap = 5.0
+default_max_run_secs = 60
+provision_timeout_secs = 5
+orphan_grace_secs = 120
+monitor_poll_secs = 1
+"#,
+    );
+    std::fs::write(&cfg_path, cfg_txt).unwrap();
+
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let bin = bin_path();
+
+    let scratch_home = root.join("scratch-home");
+    std::fs::create_dir_all(&scratch_home).unwrap();
+    let mock_dir = root.join("mock-colab-fixes123");
+    let mock_bin = mock_dir.join("bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    std::fs::write(
+        mock_bin.join("systemctl"),
+        "#!/usr/bin/env bash\necho offline\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mock_bin.join("systemd-run"),
+        "#!/usr/bin/env bash\necho 'mock systemd-run unavailable' >&2\nexit 1\n",
+    )
+    .unwrap();
+
+    // Pre-seed an unrelated external session burning 11.20 CU/hr
+    let state_file = mock_dir.join("state.json");
+    let write_state = |val: serde_json::Value| {
+        std::fs::write(&state_file, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+    };
+    write_state(serde_json::json!({
+        "balance_cu": 500.0,
+        "balance_drop_per_usage": 2.5,
+        "usage_rate_cu_hr": 11.20,
+        "new_mode": "err_503",
+        "sessions": {
+            "m-s-ext-pre": { "name": "ext-nb-1", "hardware": "G4 (96 GB)" }
+        }
+    }));
+
+    let mock_colab = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+STATE_PATH = {state_path}
+LOG_PATH = {log_path}
+
+def load_state():
+    with open(STATE_PATH) as f:
+        return json.load(f)
+
+def save_state(st):
+    with open(STATE_PATH + ".tmp", "w") as f:
+        json.dump(st, f)
+    os.replace(STATE_PATH + ".tmp", STATE_PATH)
+
+args = sys.argv[1:]
+cfg = None
+rest = []
+i = 0
+while i < len(args):
+    if args[i] == "--config" and i + 1 < len(args):
+        cfg = args[i + 1]
+        i += 2
+    else:
+        rest.append(args[i])
+        i += 1
+
+sub = rest[0] if rest else ""
+with open(LOG_PATH, "a") as f:
+    f.write(json.dumps({{"sub": sub, "args": rest, "cfg": cfg}}) + "\n")
+
+st = load_state()
+
+if sub == "usage":
+    bal = float(st.get("balance_cu", 500.0))
+    drop = float(st.get("balance_drop_per_usage", 0.0))
+    if drop > 0.0:
+        st["balance_cu"] = max(0.0, bal - drop)
+        save_state(st)
+    rate = float(st.get("usage_rate_cu_hr", 0.0))
+    n = len(st.get("sessions", {{}}))
+    print(f"Current balance: {{bal:.2f}} compute units")
+    print(f"Usage rate: {{rate:.2f}}/hr")
+    print(f"Active assignments: {{n}}")
+    sys.exit(0)
+
+if sub == "sessions":
+    sess = st.get("sessions", {{}})
+    if not sess:
+        print("[colab] No active sessions found on server.")
+        sys.exit(0)
+    for ep, info in sess.items():
+        print(f"[{{info['name']}}] {{ep}} | Hardware: {{info['hardware']}} | Shape: STANDARD | Variant: GPU")
+    sys.exit(0)
+
+if sub == "new":
+    mode = st.get("new_mode", "err_503")
+    if mode == "err_503":
+        sys.stderr.write("HTTPError: 503 Service Unavailable (no G4 capacity)\n")
+        sys.exit(1)
+    elif mode == "timeout_clean":
+        time.sleep(10)
+        sys.exit(1)
+    elif mode == "timeout_leak":
+        st.setdefault("sessions", {{}})["m-s-leaked-new"] = {{
+            "name": "?",
+            "hardware": "T4 (16 GB)"
+        }}
+        save_state(st)
+        time.sleep(10)
+        sys.exit(1)
+    sys.exit(1)
+
+if sub == "stop":
+    sys.stderr.write("unexpected stop called\n")
+    sys.exit(1)
+
+sys.exit(0)
+"#,
+        state_path = serde_json::to_string(state_file.to_str().unwrap()).unwrap(),
+        log_path = serde_json::to_string(mock_dir.join("calls.jsonl").to_str().unwrap()).unwrap(),
+    );
+    std::fs::write(mock_bin.join("colab"), mock_colab).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in ["colab", "systemctl", "systemd-run"] {
+            std::fs::set_permissions(mock_bin.join(f), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+    }
+    let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+    let mock_path = format!("{}:{sys_path}", mock_bin.display());
+
+    let fetch_colab_row = |jid: i64| -> (String, Option<String>, bool, Option<f64>) {
+        conn.query_row(
+            "SELECT state, stop_reason, teardown_verified, cu_spent FROM colab_jobs WHERE job_id = ?1",
+            rusqlite::params![jid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)),
+        )
+        .unwrap()
+    };
+
+    // 1. Fix 1 + Fix 2 (`503` rejection while pre-existing external session is burning CU):
+    //    MUST mark `failed` + `teardown_verified = true` (slot NOT wedged!), `stop_reason = provision_503_unavailable`,
+    //    `cu_spent == 0.0` (external balance drop NOT attributed to this job!), and external session untouched!
+    let r_503 = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "colab-503-ext-running",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "5",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r_503.status.success(),
+        "job run 503 failed to launch: stderr={}",
+        String::from_utf8_lossy(&r_503.stderr)
+    );
+    let jid_503 = serde_json::from_slice::<serde_json::Value>(&r_503.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let _ = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "wait",
+            &jid_503.to_string(),
+            "--timeout",
+            "20",
+        ])
+        .output()
+        .unwrap();
+    let (st_503, reason_503, ver_503, cu_503) = fetch_colab_row(jid_503);
+    assert_eq!(st_503, "failed", "503 with zero new endpoints must not wedge teardown_unverified");
+    assert!(ver_503, "Fix 1: pre-existing external session must not fail teardown verification");
+    assert_eq!(reason_503.as_deref(), Some("provision_503_unavailable"));
+    assert_eq!(
+        cu_503,
+        Some(0.0),
+        "Fix 2: background CU burn from external session must NOT be attributed when endpoint is None"
+    );
+
+    // 2. Fix 1 + Fix 2 (`provision_timeout` with zero new endpoints while external session burns CU):
+    //    Slot was freed by job 1 (`max_concurrent_jobs = 1`), so job 2 launches immediately,
+    //    times out cleanly with `teardown_verified = true` and `cu_spent == 0.0`!
+    write_state(serde_json::json!({
+        "balance_cu": 490.0,
+        "balance_drop_per_usage": 3.0,
+        "usage_rate_cu_hr": 11.20,
+        "new_mode": "timeout_clean",
+        "sessions": {
+            "m-s-ext-pre": { "name": "ext-nb-1", "hardware": "G4 (96 GB)" }
+        }
+    }));
+    let r_to = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "colab-timeout-clean",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "5",
+            "--provision-timeout",
+            "1",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        r_to.status.success(),
+        "job 2 should not be blocked by job 1: stderr={}",
+        String::from_utf8_lossy(&r_to.stderr)
+    );
+    let jid_to = serde_json::from_slice::<serde_json::Value>(&r_to.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let _ = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "wait",
+            &jid_to.to_string(),
+            "--timeout",
+            "20",
+        ])
+        .output()
+        .unwrap();
+    let (st_to, reason_to, ver_to, cu_to) = fetch_colab_row(jid_to);
+    assert_eq!(st_to, "failed");
+    assert!(ver_to, "Fix 1: clean provision_timeout with zero new endpoints must verify cleanly");
+    assert_eq!(reason_to.as_deref(), Some("provision_timeout"));
+    assert_eq!(cu_to, Some(0.0), "Fix 2: provision_timeout with endpoint=None must record 0.0 CU");
+
+    // 3. Fix 1b + 1c: When `colab new` DOES leak a NEW `[?]` endpoint alongside pre-existing `ext-nb-1`,
+    //    it MUST fail closed into `teardown_unverified`! Then once `m-s-leaked-new` is removed (while
+    //    `ext-nb-1` remains active!), `peerswarm colab reap` clears `teardown_unverified` cleanly and
+    //    leaves `ext-nb-1` 100% untouched!
+    write_state(serde_json::json!({
+        "balance_cu": 480.0,
+        "balance_drop_per_usage": 0.0,
+        "usage_rate_cu_hr": 11.20,
+        "new_mode": "timeout_leak",
+        "sessions": {
+            "m-s-ext-pre": { "name": "ext-nb-1", "hardware": "G4 (96 GB)" }
+        }
+    }));
+    let r_leak = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "colab-timeout-real-leak",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "5",
+            "--provision-timeout",
+            "1",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_leak.status.success());
+    let jid_leak = serde_json::from_slice::<serde_json::Value>(&r_leak.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let _ = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "wait",
+            &jid_leak.to_string(),
+            "--timeout",
+            "20",
+        ])
+        .output()
+        .unwrap();
+    let (st_leak, _, ver_leak, _) = fetch_colab_row(jid_leak);
+    assert_eq!(st_leak, "teardown_unverified", "NEW leaked endpoint MUST fail closed!");
+    assert!(!ver_leak);
+
+    // Clear ONLY the leaked endpoint (`ext-nb-1` stays active!), then run `peerswarm colab reap`
+    write_state(serde_json::json!({
+        "balance_cu": 480.0,
+        "balance_drop_per_usage": 0.0,
+        "usage_rate_cu_hr": 11.20,
+        "new_mode": "err_503",
+        "sessions": {
+            "m-s-ext-pre": { "name": "ext-nb-1", "hardware": "G4 (96 GB)" }
+        }
+    }));
+    let reap_out = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "--json", "colab", "reap"])
+        .output()
+        .unwrap();
+    assert!(
+        reap_out.status.success(),
+        "colab reap failed: stderr={}",
+        String::from_utf8_lossy(&reap_out.stderr)
+    );
+    let rep1: colab::ColabPollReport = serde_json::from_slice(&reap_out.stdout).unwrap();
+    assert!(
+        rep1.reconciled_absent_jobs.contains(&jid_leak),
+        "Fix 1: colab reap must clear stale teardown_unverified once new endpoint is gone: {rep1:?}"
+    );
+    let (_, _, ver_leak_after, _) = fetch_colab_row(jid_leak);
+    assert!(ver_leak_after, "teardown_verified should now be true");
+
+    // 4. Fix 3: Immediate unknown/external session alert within 1 poll, deduplicated per endpoint,
+    //    never stopping external sessions!
+    assert_eq!(
+        rep1.external_alerts.len(),
+        1,
+        "Fix 3: poll 1 must immediately alert on newly-seen external session: {rep1:?}"
+    );
+    assert_eq!(rep1.external_alerts[0].endpoint, "m-s-ext-pre");
+
+    let ext_alert_cnt_1: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_peer = 'agy' AND kind = 'alert' AND priority = 'high' AND subject LIKE 'External/unmanaged Colab session detected:%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ext_alert_cnt_1, 1, "expected 1 immediate high-priority external session alert");
+
+    // Poll 2 with the same external session -> deduplicated (0 new alerts)!
+    let reap_out2 = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "--json", "colab", "reap"])
+        .output()
+        .unwrap();
+    assert!(reap_out2.status.success());
+    let rep2: colab::ColabPollReport = serde_json::from_slice(&reap_out2.stdout).unwrap();
+    assert!(
+        rep2.external_alerts.is_empty(),
+        "Fix 3: same external endpoint must NOT spam every poll: {rep2:?}"
+    );
+
+    // Poll 3 after a SECOND new external session appears -> immediately alerts ONLY for the new one!
+    write_state(serde_json::json!({
+        "balance_cu": 479.0,
+        "balance_drop_per_usage": 0.0,
+        "usage_rate_cu_hr": 22.40,
+        "new_mode": "err_503",
+        "sessions": {
+            "m-s-ext-pre": { "name": "ext-nb-1", "hardware": "G4 (96 GB)" },
+            "m-s-ext-new2": { "name": "ext-nb-2", "hardware": "T4 (16 GB)" }
+        }
+    }));
+    let reap_out3 = Command::new(&bin)
+        .env("HOME", &scratch_home)
+        .env("PATH", &mock_path)
+        .args(["--root", root.to_str().unwrap(), "--json", "colab", "reap"])
+        .output()
+        .unwrap();
+    assert!(reap_out3.status.success());
+    let rep3: colab::ColabPollReport = serde_json::from_slice(&reap_out3.stdout).unwrap();
+    assert_eq!(rep3.external_alerts.len(), 1);
+    assert_eq!(rep3.external_alerts[0].endpoint, "m-s-ext-new2");
+
+    // External sessions were NEVER stopped (`stop` never called!) and overview reports both unmanaged
+    let calls_raw = std::fs::read_to_string(mock_dir.join("calls.jsonl")).unwrap();
+    assert!(
+        !calls_raw.contains(r#""sub": "stop""#),
+        "PeerSwarm must NEVER stop external sessions: {calls_raw}"
+    );
+    let ov = colab::build_colab_overview(&ws, &conn).unwrap();
+    assert_eq!(ov.unmanaged_sessions_count, 2);
+    assert_eq!(ov.unverified_teardown_count, 0);
+}

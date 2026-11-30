@@ -3031,10 +3031,12 @@ pub fn run(cli: Cli) -> Result<i32> {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
                     println!(
-                        "Colab reap (dry_run={dry_run}, force={force}): reaped={} pending_grace={} unmanaged={}",
+                        "Colab reap (dry_run={dry_run}, force={force}): reaped={} pending_grace={} reconciled_absent={} unmanaged={} external_alerts={}",
                         report.reaped.len(),
                         report.pending_orphans.len(),
-                        report.unmanaged_sessions.len()
+                        report.reconciled_absent_jobs.len(),
+                        report.unmanaged_sessions.len(),
+                        report.external_alerts.len()
                     );
                     for r in &report.reaped {
                         println!(
