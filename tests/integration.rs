@@ -648,6 +648,9 @@ fn test_tui_screen_classifier_patterns() {
             "● Authentication failed in test #4; fixed.",
             "The code returns a structured error:\n  insufficient_quota",
             "The current budget limit is displayed here.",
+            "  {\"error\":{\"type\":\"usage_limit_reached\"}},",
+            "  {\"error\":{\"code\":\"insufficient_quota\"}}) now misses the matcher",
+            "• {\"error\":{\"type\":\"usage_limit_reached\"}}",
         ] {
             let screen = format!("{prose}\n❯ \n");
             let (status, diag, evidence) = tmux::classify_screen_with_evidence(cli, &screen);

@@ -2418,9 +2418,8 @@ pub fn classify_screen_with_evidence(
         // Machine error tokens alone are also ordinary code/review prose;
         // require an explicit diagnostic envelope or structured JSON field.
         Regex::new(concat!(
-            r#"(?im)^[ \t│┃|•●■✕✖✗✘⚠⎿!]*(?:"#,
+            r"(?im)^[ \t│┃|•●■✕✖✗✘⚠⎿!]*",
             r"(?:(?:api[ \t]+)?error(?:[ \t]*\(\d{3}\))?|http(?:/\d(?:\.\d)?)?[ \t]+4\d\d|unexpected[ \t]+status[ \t]+4\d\d|429[ \t]+too[ \t]+many[ \t]+requests)[^\n]{0,80}:[^\n]*?",
-            r#"|\{[^\n]*?"(?:code|type|error|status)"[ \t]*:[ \t]*")"#,
             r"(?P<signal>\b(?:usage_limit_reached|insufficient_quota|invalid_api_key|resource_exhausted)\b)"
         )).unwrap()
     });
@@ -2450,6 +2449,24 @@ pub fn classify_screen_with_evidence(
             Some(format!("detected limit/auth error: {}", m.as_str())),
             Some(ev),
         );
+    }
+    // A standalone JSON error is a real supported provider form, but a
+    // source-code fragment ending in a comma/parenthesis is not. Validate the
+    // complete object instead of substring matching quoted example fields.
+    for line in tail_lines {
+        let raw = line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '│' | '┃' | '|'));
+        if !raw.starts_with('{') || !raw.ends_with('}') { continue; }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else { continue; };
+        let matches_code = |v: &serde_json::Value| v.as_str().is_some_and(|code| {
+            ["usage_limit_reached", "insufficient_quota", "invalid_api_key", "resource_exhausted"]
+                .iter().any(|expected| code.eq_ignore_ascii_case(expected))
+        });
+        if ["code", "type", "error", "status"].iter().any(|field| {
+            matches_code(&value[*field]) || matches_code(&value["error"][*field])
+        }) {
+            return ("quota_exhausted", Some("structured provider limit/auth error".into()),
+                Some(matched_line_for_offset(line, 0)));
+        }
     }
 
     static RATE_RE: OnceLock<Regex> = OnceLock::new();
