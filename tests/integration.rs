@@ -14305,6 +14305,7 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     assert_eq!(request(addr,"POST","/api/operator/github-intake/thread-seen",true,
         Some(json!({"repo":"demo/project","number":12,"through":0}))).0,404);
     assert_eq!(request(addr,"POST","/api/operator/github-intake/clear",true,Some(json!({"through":0}))).0,404);
+    assert_eq!(request(addr,"POST","/api/operator/github-intake/work-item",true,Some(json!({"repo":"demo/project","number":12,"through":1,"action":"create","title":"Fixture"}))).0,404);
     let (status,snap)=request(addr,"GET","/api/snapshot",true,None);
     assert_eq!(status,200);
     assert!(snap["github_intake"].is_null());
@@ -14381,6 +14382,31 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM items",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     assert_eq!(conn.query_row("SELECT COUNT(*) FROM merges",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     assert_eq!(github_intake::proposal(&conn,pid).unwrap().unwrap().source.body,"ordinary external text");
+    // Explicit local work-item actions use the same authenticated, origin-checked POST boundary.
+    let work_path = "/api/operator/github-intake/work-item";
+    let draft = json!({"repo":"demo/project","number":12,"through":through,"action":"create",
+        "title":"Operator fixture task","body":"Local instruction","kind":"feature","priority":"p1"});
+    assert_eq!(request(addr,"POST",work_path,false,Some(draft.clone())).0,401);
+    assert_eq!(request_raw(addr,"POST",work_path,true,Some(draft.clone()),"Sec-Fetch-Site: cross-site\r\n").0,403);
+    let mut stale = draft.clone(); stale["through"] = json!(through+1);
+    assert_eq!(request(addr,"POST",work_path,true,Some(stale)).0,409);
+    let (status,created)=request(addr,"POST",work_path,true,Some(draft.clone()));
+    assert_eq!(status,200,"{created}");
+    assert_eq!(created["created"],true);
+    let wid=created["work_item"]["id"].as_i64().unwrap();
+    let (_,retry)=request(addr,"POST",work_path,true,Some(draft));
+    assert_eq!(retry["work_item"]["id"],wid);
+    assert_eq!(retry["created"],false);
+    let (_,detail)=request(addr,"GET","/api/github-intake/thread?repo=demo%2Fproject&number=12",true,None);
+    assert_eq!(detail["work_item"]["id"],wid);
+    assert_eq!(detail["thread"]["work_item_id"],wid);
+    assert_eq!(detail["thread"]["unread_count"],3);
+    let item=peerswarm::pm::get_item(&conn,wid).unwrap();
+    assert!(item.body.contains("https://github.com/demo/project/pull/12"));
+    assert!(!item.body.contains("ordinary external text"));
+    assert!(github_intake::is_intake_local_item(&conn,wid).unwrap());
+    assert!(item.gh_issue_number.is_none() && item.gh_pr_number.is_none());
+
     assert_eq!(request(addr,"POST",seen,true,Some(json!({"repo":"demo/project","number":12,"through":through}))).0,200);
     let (_,groups)=request(addr,"GET",threads,true,None);
     assert!(groups["threads"].as_array().unwrap().is_empty());

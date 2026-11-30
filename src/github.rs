@@ -176,7 +176,7 @@ pub fn sync_to_github(
     )?;
 
     for item in items {
-        if item.gh_issue_number.is_some() {
+        if item.gh_issue_number.is_some() || crate::github_intake::is_intake_local_item(conn, item.id)? {
             continue;
         }
         if !ws.config.github.issue_kinds.iter().any(|k| k == &item.kind) {

@@ -735,6 +735,7 @@ fn handle_connection(
                     | "/api/operator/read"
                     | "/api/operator/github-intake/read"
                     | "/api/operator/github-intake/propose"
+                    | "/api/operator/github-intake/work-item"
                     | "/api/operator/github-intake/thread-seen"
                     | "/api/operator/github-intake/clear"
                     | "/api/push/subscribe"
@@ -2439,6 +2440,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     if ws.config.github.intake_enabled {
         capabilities.push("github.intake");
         capabilities.push("github.intake.threads");
+        capabilities.push("github.intake.work_items");
     }
     if ws.config.colab.enabled {
         capabilities.push("colab");
@@ -2534,6 +2536,24 @@ fn handle_operator_post(
     };
 
     match path {
+        "/api/operator/github-intake/work-item" => {
+            if !ws.config.github.intake_enabled {
+                return write_json_error(stream, 404, "GitHub intake disabled");
+            }
+            let request = match serde_json::from_value::<crate::github_intake::ThreadWorkItemRequest>(v) {
+                Ok(req) => req,
+                Err(_) => return write_json_error(stream, 400, "invalid thread work-item request"),
+            };
+            let peers: Vec<String> = ws.config.peers.keys().cloned().collect();
+            match crate::github_intake::request_thread_work_item(&mut conn, &ws.config.github, &peers, request) {
+                Ok(payload) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::to_string(&payload)?;
+                    write_response_with_opt_cookie(stream, 200, "OK", "application/json", body.as_bytes(), accept_gzip, renew_cookie)
+                }
+                Err(e) => write_json_error(stream, e.status(), &e.to_string()),
+            }
+        }
         "/api/operator/github-intake/thread-seen" | "/api/operator/github-intake/clear" => {
             if !ws.config.github.intake_enabled {
                 return write_json_error(stream, 404, "GitHub intake disabled");
