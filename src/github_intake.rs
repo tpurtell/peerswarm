@@ -1,0 +1,798 @@
+//! Read-only GitHub contribution intake. Remote records are data, not commands.
+//! Polling and reconciliation never create PM items, mail, worktrees or merges.
+use crate::config::{GithubConfig, Workspace};
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(crate) const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS gh_intake (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo TEXT NOT NULL,
+    feed TEXT NOT NULL,
+    remote_id TEXT NOT NULL,
+    number INTEGER,
+    kind TEXT NOT NULL,
+    author_login TEXT,
+    author_id INTEGER,
+    author_role TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    url TEXT NOT NULL,
+    state TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    read_revision TEXT,
+    UNIQUE(repo,feed,remote_id)
+);
+CREATE INDEX IF NOT EXISTS idx_gh_intake_recent ON gh_intake(updated_at DESC,id DESC);
+CREATE TABLE IF NOT EXISTS gh_intake_poll (
+    repo TEXT NOT NULL,
+    feed TEXT NOT NULL,
+    cursor TEXT,
+    last_attempt TEXT NOT NULL,
+    last_success TEXT,
+    last_error TEXT,
+    PRIMARY KEY(repo,feed)
+);
+CREATE TABLE IF NOT EXISTS gh_intake_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    intake_id INTEGER NOT NULL REFERENCES gh_intake(id),
+    revision TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    source_json TEXT NOT NULL,
+    UNIQUE(intake_id,revision)
+);
+"#;
+
+const PAGE_SIZE: usize = 100;
+const MAX_PAGES: usize = 100;
+const OVERLAP_SECS: i64 = 300;
+const INITIAL_DAYS: i64 = 7;
+const MAX_BODY_CHARS: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feed {
+    Issues,
+    Comments,
+    ReviewComments,
+}
+impl Feed {
+    const ALL: [Self; 3] = [Self::Issues, Self::Comments, Self::ReviewComments];
+    fn key(self) -> &'static str {
+        match self {
+            Self::Issues => "issues",
+            Self::Comments => "comments",
+            Self::ReviewComments => "review_comments",
+        }
+    }
+    fn endpoint(self, repo: &str, since: DateTime<Utc>, page: usize) -> String {
+        let path = match self {
+            Self::Issues => "issues",
+            Self::Comments => "issues/comments",
+            Self::ReviewComments => "pulls/comments",
+        };
+        let state = if self == Self::Issues {
+            "&state=all"
+        } else {
+            ""
+        };
+        format!(
+            "repos/{repo}/{path}?since={}&sort=updated&direction=asc&per_page={PAGE_SIZE}&page={page}{state}",
+            timestamp(since)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Entry {
+    pub id: i64,
+    pub repo: String,
+    pub feed: String,
+    pub remote_id: String,
+    pub number: Option<i64>,
+    pub kind: String,
+    pub author_login: Option<String>,
+    pub author_id: Option<i64>,
+    pub author_role: String,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+    pub state: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub observed_at: String,
+    pub revision: String,
+    pub unread: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Proposal {
+    pub id: i64,
+    pub intake_id: i64,
+    pub revision: String,
+    pub requested_at: String,
+    pub requested_by: String,
+    pub status: String,
+    /// Frozen source entry, not an instruction. A later GH edit cannot rewrite this request.
+    pub source: Entry,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PollState {
+    pub repo: String,
+    pub feed: String,
+    pub cursor: Option<String>,
+    pub last_attempt: String,
+    pub last_success: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Counts {
+    pub unread: usize,
+    pub owner_unread: usize,
+    pub contributor_unread: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PollReport {
+    pub observations: usize,
+    pub failures: Vec<String>,
+}
+
+fn timestamp(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+fn parse_timestamp(v: &str) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(v)?.with_timezone(&Utc))
+}
+fn optional_string(v: &Value, key: &str) -> Option<String> {
+    v.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+fn timestamp_field(v: &Value, key: &str) -> Result<String> {
+    let raw = v
+        .get(key)
+        .and_then(Value::as_str)
+        .context("GitHub record missing timestamp")?;
+    Ok(timestamp(parse_timestamp(raw)?))
+}
+fn text(v: &Value, key: &str, limit: usize) -> String {
+    v.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .take(limit)
+        .collect()
+}
+fn validate_repo(repo: &str) -> Result<()> {
+    let mut parts = repo.split('/');
+    let good = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !parts.next().is_some_and(good) || !parts.next().is_some_and(good) || parts.next().is_some()
+    {
+        bail!("invalid configured GitHub repository name");
+    }
+    Ok(())
+}
+
+fn source_role(config: &GithubConfig, id: Option<i64>, login: Option<&str>) -> &'static str {
+    // Owner attribution is presentation metadata ONLY. It grants no authority.
+    if id.is_some_and(|id| config.intake_owner_ids.contains(&id)) {
+        "owner"
+    } else if config.intake_owner_ids.is_empty()
+        && login.is_some_and(|login| {
+            config
+                .intake_owner_logins
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(login))
+        })
+    {
+        "owner"
+    } else {
+        "contributor"
+    }
+}
+
+fn comment_number(v: &Value, repo: &str, path: &str) -> Option<i64> {
+    // Standard GitHub API issue / pull URLs are data; never fetch an arbitrary URL from a record.
+    let prefix = format!("https://api.github.com/repos/{repo}/{path}/");
+    v.as_str()?
+        .strip_prefix(&prefix)?
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0)
+}
+
+fn ingest(
+    tx: &Transaction<'_>,
+    config: &GithubConfig,
+    repo: &str,
+    feed: Feed,
+    rows: &[Value],
+    observed: &str,
+) -> Result<usize> {
+    let mut observations = 0;
+    for row in rows {
+        let remote_id = row["id"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .map(|n| format!("id:{n}"))
+            .or_else(|| {
+                row["node_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("node:{s}"))
+            })
+            .context("GitHub record missing stable id")?;
+        let updated_at = timestamp_field(row, "updated_at")?;
+        let created_at = timestamp_field(row, "created_at")?;
+        let login = optional_string(&row["user"], "login");
+        let author_id = row["user"]["id"].as_i64();
+        let role = source_role(config, author_id, login.as_deref());
+        let (number, kind) = match feed {
+            Feed::Issues => (
+                row["number"].as_i64(),
+                if row["pull_request"].is_object() {
+                    "pr"
+                } else {
+                    "issue"
+                },
+            ),
+            Feed::Comments => (comment_number(&row["issue_url"], repo, "issues"), "comment"),
+            Feed::ReviewComments => (
+                comment_number(&row["pull_request_url"], repo, "pulls"),
+                "review_comment",
+            ),
+        };
+        let number = number.filter(|n| *n > 0);
+        let url = optional_string(row, "html_url").unwrap_or_default();
+        // Renderers must treat title/body/url as untrusted data. A link is restricted to GitHub
+        // and its configured repository; arbitrary record URLs are not followed.
+        let prefix = format!("https://github.com/{repo}/");
+        let url = if url.starts_with(&prefix) {
+            url
+        } else {
+            String::new()
+        };
+        let title = text(row, "title", 1024);
+        let body = text(row, "body", MAX_BODY_CHARS);
+        let state = optional_string(row, "state");
+        // GitHub timestamps have coarse resolution. A stable content revision also
+        // distinguishes edits within one second, so a stale read cannot mark them read.
+        let revision = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(
+                &updated_at,
+                &title,
+                &body,
+                &state,
+                &login,
+                author_id,
+                role,
+                &url,
+                number,
+                kind
+            ))?)
+        );
+        observations += tx.execute(
+            "INSERT INTO gh_intake(repo,feed,remote_id,number,kind,author_login,author_id,author_role,
+                title,body,url,state,created_at,updated_at,observed_at,revision)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+             ON CONFLICT(repo,feed,remote_id) DO UPDATE SET
+                number=excluded.number,kind=excluded.kind,author_login=excluded.author_login,
+                author_id=excluded.author_id,author_role=excluded.author_role,title=excluded.title,
+                body=excluded.body,url=excluded.url,state=excluded.state,updated_at=excluded.updated_at,
+                observed_at=excluded.observed_at,revision=excluded.revision,
+                read_revision=CASE WHEN excluded.revision<>gh_intake.revision
+                    THEN NULL ELSE gh_intake.read_revision END
+             WHERE excluded.updated_at>=gh_intake.updated_at",
+            params![repo,feed.key(),remote_id,number,kind,login,author_id,role,title,
+                body,url,state,created_at,updated_at,observed,revision],
+        )?;
+    }
+    Ok(observations)
+}
+
+fn read_cursor(conn: &Connection, repo: &str, feed: Feed) -> Result<Option<DateTime<Utc>>> {
+    let cursor: Option<String> = conn
+        .query_row(
+            "SELECT cursor FROM gh_intake_poll WHERE repo=?1 AND feed=?2",
+            params![repo, feed.key()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    cursor.as_deref().map(parse_timestamp).transpose()
+}
+
+fn poll_feed(
+    conn: &mut Connection,
+    config: &GithubConfig,
+    repo: &str,
+    feed: Feed,
+    started: DateTime<Utc>,
+    fetch: &mut impl FnMut(&str) -> Result<Vec<Value>>,
+) -> Result<usize> {
+    let since = read_cursor(conn, repo, feed)?
+        .map(|c| c - Duration::seconds(OVERLAP_SECS))
+        .unwrap_or(started - Duration::days(INITIAL_DAYS));
+    let observed = timestamp(started);
+    let mut count = 0;
+    for page in 1..=MAX_PAGES {
+        let batch = fetch(&feed.endpoint(repo, since, page))?;
+        if batch.len() > PAGE_SIZE {
+            bail!("unexpected GitHub page size");
+        }
+        let tx = conn.transaction()?;
+        count += ingest(&tx, config, repo, feed, &batch, &observed)?;
+        if batch.len() < PAGE_SIZE {
+            // Advance only a complete feed, and only to poll start. Overlap handles same-time
+            // events and ordinary update propagation delay. Network fetches never hold a txn.
+            tx.execute(
+                "INSERT INTO gh_intake_poll(repo,feed,cursor,last_attempt,last_success,last_error)
+                 VALUES(?1,?2,?3,?3,?3,NULL)
+                 ON CONFLICT(repo,feed) DO UPDATE SET
+                 cursor=MAX(COALESCE(gh_intake_poll.cursor,''),excluded.cursor),
+                 last_attempt=excluded.last_attempt,last_success=excluded.last_success,last_error=NULL",
+                params![repo,feed.key(),observed],
+            )?;
+            tx.commit()?;
+            return Ok(count);
+        }
+        tx.commit()?;
+    }
+    bail!("GitHub intake page limit reached; cursor unchanged")
+}
+
+fn poll_with(
+    conn: &mut Connection,
+    config: &GithubConfig,
+    started: DateTime<Utc>,
+    mut fetch: impl FnMut(&str) -> Result<Vec<Value>>,
+) -> Result<PollReport> {
+    let mut report = PollReport::default();
+    for repo in &config.watch_repos {
+        validate_repo(repo)?;
+        for feed in Feed::ALL {
+            match poll_feed(conn, config, repo, feed, started, &mut fetch) {
+                Ok(n) => report.observations += n,
+                Err(err) => {
+                    // Do not persist raw remote errors or gh output, which may contain private data.
+                    // The error string comes solely from our bounded local fetch/parser.
+                    let detail = format!("{repo} {}: {err}", feed.key());
+                    conn.execute(
+                        "INSERT INTO gh_intake_poll(repo,feed,last_attempt,last_error) VALUES(?1,?2,?3,?4)
+                         ON CONFLICT(repo,feed) DO UPDATE SET last_attempt=excluded.last_attempt,last_error=excluded.last_error",
+                        params![repo,feed.key(),timestamp(started),detail]
+                    )?;
+                    report.failures.push(detail);
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn fetch_page(endpoint: &str) -> Result<Vec<Value>> {
+    // Read-only and bounded; never use a command or URL supplied by a remote payload.
+    let output = Command::new("timeout")
+        .args([
+            "--kill-after=2s",
+            "20s",
+            "gh",
+            "api",
+            "--method",
+            "GET",
+            endpoint,
+        ])
+        .output()
+        .context("could not start GitHub read-only poll")?;
+    if !output.status.success() {
+        bail!(
+            "GitHub intake request failed (exit {:?})",
+            output.status.code()
+        );
+    }
+    serde_json::from_slice(&output.stdout).context("invalid GitHub page JSON")
+}
+
+pub fn poll(conn: &mut Connection, config: &GithubConfig) -> Result<PollReport> {
+    poll_with(conn, config, Utc::now(), fetch_page)
+}
+
+/// Separate worker from watchdog collection; no credentials or external text in mail.
+/// Caller enables this loop explicitly and owns its shutdown signal.
+pub fn run_loop(ws: &Workspace, stop: &AtomicBool) {
+    if !ws.config.github.intake_enabled || ws.config.github.watch_repos.is_empty() {
+        return;
+    }
+    let interval = std::time::Duration::from_secs(ws.config.github.watch_interval_secs.max(60));
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(mut conn) = crate::db::open_workspace_db(ws) {
+            if let Err(err) = poll(&mut conn, &ws.config.github) {
+                let _ = crate::db::append_swarm_log(
+                    ws,
+                    "WARN",
+                    "gh-intake",
+                    &format!("read-only poll failed: {err}"),
+                );
+            }
+        }
+        let start = std::time::Instant::now();
+        while start.elapsed() < interval && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+}
+
+pub fn counts(conn: &Connection) -> Result<Counts> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*),COALESCE(SUM(author_role='owner'),0),COALESCE(SUM(author_role='contributor'),0)
+         FROM gh_intake WHERE read_revision IS NULL OR read_revision<>revision",[],
+        |r|Ok(Counts{unread:r.get(0)?,owner_unread:r.get(1)?,contributor_unread:r.get(2)?})
+    )?)
+}
+fn entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
+    Ok(Entry {
+        id: r.get(0)?,
+        repo: r.get(1)?,
+        feed: r.get(2)?,
+        remote_id: r.get(3)?,
+        number: r.get(4)?,
+        kind: r.get(5)?,
+        author_login: r.get(6)?,
+        author_id: r.get(7)?,
+        author_role: r.get(8)?,
+        title: r.get(9)?,
+        body: r.get(10)?,
+        url: r.get(11)?,
+        state: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+        observed_at: r.get(15)?,
+        revision: r.get(16)?,
+        unread: r.get(17)?,
+    })
+}
+const SELECT:&str="SELECT id,repo,feed,remote_id,number,kind,author_login,author_id,author_role,title,body,url,state,created_at,updated_at,observed_at,revision,
+    (read_revision IS NULL OR read_revision<>revision) FROM gh_intake";
+pub fn list(
+    conn: &Connection,
+    role: Option<&str>,
+    unread: bool,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<Entry>> {
+    if role.is_some_and(|r| !matches!(r, "owner" | "contributor")) {
+        bail!("invalid author role");
+    }
+    let sql=format!("{SELECT} WHERE (?1 IS NULL OR author_role=?1) AND (NOT ?2 OR read_revision IS NULL OR read_revision<>revision)
+        ORDER BY updated_at DESC,id DESC LIMIT ?3 OFFSET ?4");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![role, unread, limit.clamp(1, 200), offset], entry)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+pub fn get(conn: &Connection, id: i64) -> Result<Option<Entry>> {
+    Ok(conn
+        .query_row(&format!("{SELECT} WHERE id=?1"), params![id], entry)
+        .optional()?)
+}
+/// Mark only the revision that the operator actually viewed. New updates stay unread.
+pub fn mark_read(conn: &Connection, id: i64, revision: &str) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE gh_intake SET read_revision=revision WHERE id=?1 AND revision=?2",
+        params![id, revision],
+    )? == 1)
+}
+/// Record an explicit local operator request to prepare a decision proposal, not apply it.
+/// The caller is responsible for operator authentication; the function never sends mail or
+/// mutates an item/merge. A request is idempotent for the viewed revision and freezes its source.
+pub fn request_owner_proposal(
+    conn: &mut Connection,
+    id: i64,
+    revision: &str,
+    actor: &str,
+) -> Result<Proposal> {
+    let tx = conn.transaction()?;
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM gh_intake_proposals WHERE intake_id=?1 AND revision=?2",
+            params![id, revision],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let proposal_id = if let Some(existing) = existing {
+        existing
+    } else {
+        let entry = get(&tx, id)?.context("GitHub intake entry not found")?;
+        if entry.revision != revision {
+            bail!("GitHub intake entry was updated; reopen it before proposing")
+        }
+        if entry.author_role != "owner"
+            || !matches!(entry.kind.as_str(), "comment" | "review_comment")
+        {
+            bail!("Owner-comment proposal requires an attributed owner comment");
+        }
+        tx.execute("INSERT INTO gh_intake_proposals(intake_id,revision,requested_at,requested_by,status,source_json)
+            VALUES(?1,?2,?3,?4,'queued',?5)",params![id,revision,timestamp(Utc::now()),actor,serde_json::to_string(&entry)?])?;
+        tx.last_insert_rowid()
+    };
+    let result = proposal(&tx, proposal_id)?.context("proposal not found after request")?;
+    tx.commit()?;
+    Ok(result)
+}
+pub fn proposal(conn: &Connection, id: i64) -> Result<Option<Proposal>> {
+    let row:Option<(i64,i64,String,String,String,String,String)>=conn.query_row(
+        "SELECT id,intake_id,revision,requested_at,requested_by,status,source_json FROM gh_intake_proposals WHERE id=?1",
+        params![id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
+    row.map(
+        |(id, intake_id, revision, requested_at, requested_by, status, source_json)| {
+            Ok(Proposal {
+                id,
+                intake_id,
+                revision,
+                requested_at,
+                requested_by,
+                status,
+                source: serde_json::from_str(&source_json)?,
+            })
+        },
+    )
+    .transpose()
+}
+pub fn poll_states(conn: &Connection) -> Result<Vec<PollState>> {
+    let mut stmt=conn.prepare("SELECT repo,feed,cursor,last_attempt,last_success,last_error FROM gh_intake_poll ORDER BY repo,feed")?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(PollState {
+                repo: r.get(0)?,
+                feed: r.get(1)?,
+                cursor: r.get(2)?,
+                last_attempt: r.get(3)?,
+                last_success: r.get(4)?,
+                last_error: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    fn config() -> GithubConfig {
+        GithubConfig {
+            watch_repos: vec!["demo/project".into()],
+            intake_owner_ids: vec![42],
+            ..Default::default()
+        }
+    }
+    fn at(s: &str) -> DateTime<Utc> {
+        parse_timestamp(s).unwrap()
+    }
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn
+    }
+    fn row(id: i64, user: i64, time: &str) -> Value {
+        json!({"id":id,"node_id":format!("N{id}"),"number":id,"user":{"id":user,"login":if user==42{"owner"}else{"other"}},
+        "title":"Issue title","body":"Ordinary contribution text","html_url":format!("https://github.com/demo/project/issues/{id}"),
+        "issue_url":format!("https://api.github.com/repos/demo/project/issues/{id}"),
+        "state":"open","created_at":"2026-11-25T00:00:00Z","updated_at":time})
+    }
+
+    #[test]
+    fn paginates_and_tracks_roles_and_updates() {
+        let mut c = db();
+        let cfg = config();
+        let t = "2026-11-29T00:00:00Z";
+        let mut pages = 0;
+        let r = poll_with(&mut c, &cfg, at("2026-11-30T00:00:00Z"), |endpoint| {
+            if endpoint.starts_with("repos/demo/project/issues?") {
+                pages += 1;
+                if endpoint.contains("&page=1&") {
+                    Ok((1..=100)
+                        .map(|id| row(id, if id == 1 { 42 } else { 17 }, t))
+                        .collect())
+                } else {
+                    Ok(vec![row(101, 17, t)])
+                }
+            } else {
+                Ok(vec![])
+            }
+        })
+        .unwrap();
+        assert!(r.failures.is_empty());
+        assert_eq!(pages, 2);
+        let counts0 = counts(&c).unwrap();
+        assert_eq!(
+            (
+                counts0.unread,
+                counts0.owner_unread,
+                counts0.contributor_unread
+            ),
+            (101, 1, 100)
+        );
+        let owner = list(&c, Some("owner"), true, 10, 0).unwrap().pop().unwrap();
+        assert!(mark_read(&c, owner.id, &owner.revision).unwrap());
+        assert_eq!(counts(&c).unwrap().unread, 100);
+        let report = poll_with(&mut c, &cfg, at("2026-11-30T01:00:00Z"), |endpoint| {
+            if endpoint.starts_with("repos/demo/project/issues?") {
+                assert!(endpoint.contains("since=2026-11-29T23:55:00.000Z"));
+                Ok(vec![row(1, 42, t), row(101, 17, t)])
+            } else {
+                Ok(vec![])
+            }
+        })
+        .unwrap();
+        assert!(report.failures.is_empty());
+        assert_eq!(counts(&c).unwrap().unread, 100);
+        poll_with(&mut c, &cfg, at("2026-11-30T02:00:00Z"), |endpoint| {
+            if endpoint.starts_with("repos/demo/project/issues?") {
+                Ok(vec![row(1, 42, "2026-11-30T01:15:00Z")])
+            } else {
+                Ok(vec![])
+            }
+        })
+        .unwrap();
+        assert!(!mark_read(&c, owner.id, &owner.revision).unwrap());
+        assert!(get(&c, owner.id).unwrap().unwrap().unread);
+        assert_eq!(counts(&c).unwrap().owner_unread, 1);
+    }
+
+    #[test]
+    fn same_timestamp_edit_has_a_new_read_revision() {
+        let mut c = db();
+        let cfg = config();
+        let mut issue = row(1, 42, "2026-11-29T00:00:00Z");
+        poll_with(&mut c, &cfg, at("2026-11-30T00:00:00Z"), |e| {
+            if e.starts_with("repos/demo/project/issues?") {
+                Ok(vec![issue.clone()])
+            } else {
+                Ok(vec![])
+            }
+        })
+        .unwrap();
+        let old = list(&c, None, true, 10, 0).unwrap().pop().unwrap();
+        assert!(mark_read(&c, old.id, &old.revision).unwrap());
+        issue["body"] = json!("Updated contribution");
+        poll_with(&mut c, &cfg, at("2026-11-30T00:01:00Z"), |e| {
+            if e.starts_with("repos/demo/project/issues?") {
+                Ok(vec![issue.clone()])
+            } else {
+                Ok(vec![])
+            }
+        })
+        .unwrap();
+        let new = get(&c, old.id).unwrap().unwrap();
+        assert_ne!(old.revision, new.revision);
+        assert!(!mark_read(&c, old.id, &old.revision).unwrap());
+        assert!(new.unread);
+    }
+
+    #[test]
+    fn owner_proposal_is_explicit_idempotent_and_frozen() {
+        let mut c = db();
+        let cfg = config();
+        let mut comment = row(9, 42, "2026-11-29T00:00:00Z");
+        let other = row(10, 17, "2026-11-29T00:00:00Z");
+        poll_with(&mut c, &cfg, at("2026-11-30T00:00:00Z"), |e| {
+            if e.contains("/issues/comments?") {
+                Ok(vec![comment.clone(), other.clone()])
+            } else {
+                Ok(vec![])
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            c.query_row("SELECT COUNT(*) FROM gh_intake_proposals", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let owner = list(&c, Some("owner"), true, 10, 0).unwrap().pop().unwrap();
+        let contributor = list(&c, Some("contributor"), true, 10, 0)
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(
+            request_owner_proposal(&mut c, contributor.id, &contributor.revision, "operator")
+                .is_err()
+        );
+        let first = request_owner_proposal(&mut c, owner.id, &owner.revision, "operator").unwrap();
+        assert_eq!(first.status, "queued");
+        let duplicate =
+            request_owner_proposal(&mut c, owner.id, &owner.revision, "operator").unwrap();
+        assert_eq!(first.id, duplicate.id);
+        comment["body"] = json!("new revision");
+        comment["updated_at"] = json!("2026-11-30T00:00:30Z");
+        poll_with(&mut c, &cfg, at("2026-11-30T00:01:00Z"), |e| {
+            if e.contains("/issues/comments?") {
+                Ok(vec![comment.clone()])
+            } else {
+                Ok(vec![])
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            proposal(&c, first.id).unwrap().unwrap().source.body,
+            "Ordinary contribution text"
+        );
+        let new = get(&c, owner.id).unwrap().unwrap();
+        let second = request_owner_proposal(&mut c, new.id, &new.revision, "operator").unwrap();
+        assert_ne!(second.id, first.id);
+        assert_eq!(second.source.body, "new revision");
+    }
+
+    #[test]
+    fn failed_feed_does_not_advance_or_affect_other_feed() {
+        let mut c = db();
+        let cfg = config();
+        poll_with(&mut c, &cfg, at("2026-11-30T00:00:00Z"), |_| Ok(vec![])).unwrap();
+        let r = poll_with(&mut c, &cfg, at("2026-11-30T01:00:00Z"), |endpoint| {
+            if endpoint.starts_with("repos/demo/project/issues/comments?") {
+                bail!("mock offline")
+            }
+            Ok(vec![])
+        })
+        .unwrap();
+        assert_eq!(r.failures.len(), 1);
+        let states = poll_states(&c).unwrap();
+        let comments = states.iter().find(|p| p.feed == "comments").unwrap();
+        assert_eq!(comments.cursor.as_deref(), Some("2026-11-30T00:00:00.000Z"));
+        assert!(comments.last_error.is_some());
+        assert!(states
+            .iter()
+            .filter(|p| p.feed != "comments")
+            .all(|p| p.cursor.as_deref() == Some("2026-11-30T01:00:00.000Z")));
+    }
+
+    #[test]
+    fn comment_and_issue_identity_are_distinct_and_owner_is_display_only() {
+        let mut c = db();
+        let cfg = config();
+        let mut data = row(7, 42, "2026-11-29T00:00:00Z");
+        poll_with(&mut c, &cfg, at("2026-11-30T00:00:00Z"), |endpoint| {
+            if endpoint.contains("/pulls/comments?") {
+                return Ok(vec![]);
+            }
+            Ok(vec![data.clone()])
+        })
+        .unwrap();
+        assert_eq!(counts(&c).unwrap().owner_unread, 2);
+        let rows = list(&c, None, false, 100, 0).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows
+            .iter()
+            .any(|r| r.kind == "comment" && r.number == Some(7)));
+        data["user"] = json!({"id":99,"login":"owner"});
+        data["updated_at"] = json!("2026-11-30T00:01:00Z");
+        poll_with(&mut c, &cfg, at("2026-11-30T01:00:00Z"), |endpoint| {
+            if endpoint.contains("/pulls/comments?") {
+                return Ok(vec![]);
+            }
+            Ok(vec![data.clone()])
+        })
+        .unwrap();
+        assert_eq!(counts(&c).unwrap().owner_unread, 0);
+    }
+}

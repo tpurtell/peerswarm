@@ -488,6 +488,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
          PRAGMA temp_store = MEMORY;",
     )?;
     conn.execute_batch(SCHEMA_SQL)?;
+    conn.execute_batch(crate::github_intake::SCHEMA)?;
     ensure_column(&conn, "peers", "active_account_id", "TEXT")?;
     ensure_column(&conn, "peers", "desired_state", "TEXT NOT NULL DEFAULT 'stopped'")?;
     ensure_column(&conn, "peers", "schedule_state", "TEXT NOT NULL DEFAULT 'active'")?;

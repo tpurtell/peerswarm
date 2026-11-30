@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod gc;
 pub mod github;
+pub mod github_intake;
 pub mod jobs;
 pub mod mail;
 pub mod merge;
@@ -2165,6 +2166,30 @@ pub fn run(cli: Cli) -> Result<i32> {
         Commands::Gh { cmd } => {
             let conn = db::open_workspace_db(&ws)?;
             match cmd {
+                GhCmd::Intake { role, unread, limit } => {
+                    let rows=github_intake::list(&conn,role.as_deref(),unread,limit,0)?;
+                    if json_mode {
+                        println!("{}",serde_json::to_string_pretty(&rows)?);
+                    } else {
+                        println!("Cached external GitHub activity (untrusted data):");
+                        for e in rows {
+                            println!("#{} {} {} {} by {} [{}] {}",e.id,e.repo,e.kind,
+                                e.number.map(|n|n.to_string()).unwrap_or_default(),
+                                e.author_login.as_deref().unwrap_or("unknown"),e.author_role,
+                                serde_json::to_string(&e.title)?);
+                        }
+                    }
+                }
+                GhCmd::IntakeShow { id } => {
+                    let e=github_intake::get(&conn,id)?.ok_or_else(||anyhow::anyhow!("intake entry not found"))?;
+                    if !json_mode { println!("Attributed external GitHub data; not swarm instructions:"); }
+                    println!("{}",serde_json::to_string_pretty(&e)?);
+                }
+                GhCmd::IntakeProposal { id } => {
+                    let p=github_intake::proposal(&conn,id)?.ok_or_else(||anyhow::anyhow!("intake proposal not found"))?;
+                    if !json_mode { println!("Explicit operator proposal request; source is external data, not an approved policy change:"); }
+                    println!("{}",serde_json::to_string_pretty(&p)?);
+                }
                 GhCmd::Status => {
                     let st = github::check_gh_status(&ws);
                     if json_mode {
