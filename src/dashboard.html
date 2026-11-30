@@ -4045,14 +4045,22 @@ function ghThreadDoc(d) { // d: { thread, entries, through, more, partial, faile
 // thread's title is only copied in when they press the button that says so. The server adds the thread's address to a
 // new item's notes itself, marked as untrusted context. A GitHub number is never used as an item number.
 const GH_WI = new Map();       // thread key -> what the operator has typed or chosen there; kept while the page is open, so a reload of the thread does not lose it
+let GH_WI_LIMIT_MS = 15000;    // a save that has not answered by then is treated as "not known". The request is not withdrawn (it may already have arrived), and whatever it answers later is not used.
+// The answers the server only gives before it saves anything, checked against its handler: a refused body (400, 413),
+// a locked or foreign device (401, 403), a thread whose issue is not cached (403), a thread or item it cannot find
+// (404), and a thread that changed or already has another item (409). After any other answer, or none, the page does
+// not know whether the save happened, and says so.
+const GH_WI_NOT_SAVED = new Set([400, 401, 403, 404, 409, 413]);
 const GH_WI_KINDS = ['task', 'bug', 'feature', 'perf', 'infra', 'research', 'duel'], GH_WI_PRIOS = ['p0', 'p1', 'p2', 'p3'];
 function ghWi(d) {
   let w = GH_WI.get(d.thread.key);
-  if (!w) GH_WI.set(d.thread.key, w = { mode: '', step: 'edit', title: '', body: '', kind: 'task', priority: 'p2', owner: '', q: '', item: null, busy: false, err: '', note: '' });
+  if (!w) GH_WI.set(d.thread.key, w = { mode: '', step: 'edit', title: '', body: '', kind: 'task', priority: 'p2', owner: '', q: '', item: null, busy: false, err: '', note: '', unsure: null, kept: false, again: false, needRead: false, changed: false, phase: '', unseen: false });
   return w;
 }
 function ghWiOn(d) { return cap('github.intake.work_items') && !d.partial && !d.failed && d.thread.entry_id == null; }
-function ghWiClean(s) { return String(s || '').replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim(); }
+function ghWiClean(s) { // GitHub's title as it is shown here and copied on request: no control characters, and none of the invisible ones that reorder or break a line (direction marks and overrides, line and paragraph separators)
+  return String(s || '').replace(/[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim();
+}
 function ghWiPeers() { return (SNAP.peers || []).map(p => p.id).filter(id => typeof id === 'string' && id); }
 function ghWiItems(w) { // the swarm's own items, for "Link existing": those still in work first, then the newest
   const q = String(w.q || '').trim().toLowerCase().replace(/^#/, ''), live = (x) => x.status !== 'done' && x.status !== 'closed' && x.status !== 'cancelled';
@@ -4080,9 +4088,31 @@ function ghWorkItemHtml(d) {
   const w = ghWi(d), it = d.workItem, t = d.thread;
   const note = w.note ? `<div class="t2" role="status">${esc(w.note)}</div>` : '';
   const err = w.err ? `<div class="banner crit" style="border-radius:10px" role="alert">${esc(w.err)}</div>` : '';
+  const u = w.unsure;
+  // Save is one button with three faces: at rest; out (saving, or reading the thread again), when nothing can be pressed;
+  // and waiting for a read of the thread, when the only thing offered is that read.
+  const saveBtn = (label) => w.busy ? `<button class="btn primary" data-act="gh-wi" data-k="save" disabled>${w.phase === 'reading' ? 'Reading the thread…' : w.phase === 'checking' ? 'Checking…' : 'Saving…'}</button>`
+    : w.needRead ? '<button class="btn primary" data-act="gh-wi" data-k="reread">Check again</button>'
+    : `<button class="btn primary" data-act="gh-wi" data-k="save">${label}</button>`;
+  // What was entered, to read and copy: shown whenever it is being kept without a form to hold it.
+  const entered = () => `<div class="ghwi-src" data-wi-kept><span class="t3">What you entered</span>${w.mode === 'link' || (!w.title && w.item != null)
+      ? `<span class="t2">Link to work item #${esc(w.item)}</span>`
+      : `<dl class="ghwi-dl"><dt>Title</dt><dd>${esc(w.title.trim())}</dd><dt>Notes</dt><dd style="white-space:pre-wrap">${w.body.trim() ? esc(w.body.trim()) : '<span class="t3">none</span>'}</dd><dt>Kind</dt><dd>${esc(w.kind)} · ${esc(w.priority)}${w.owner ? ' · ' + esc(w.owner) : ''}</dd></dl>
+        <button class="btn sm" data-act="copy" data-text="${esc(w.title.trim() + (w.body.trim() ? '\n\n' + w.body.trim() : ''))}">Copy the title and notes</button>`}</div>`;
   if (it) return `<section class="card ghwi" data-wi-state="item"><div class="meta"><span>Work item</span>${tag('item #' + it.id)}${it.status ? stPill('item', it.status) : ''}${it.priority ? tag(it.priority) : ''}${it.owner_peer ? pn(it.owner_peer) : ''}</div>
-      <div class="t1">${esc(it.title || '')}</div>${note}
+      <div class="t1">${esc(it.title || '')}</div>${note}${u ? '<div class="t3" role="status">Comparing it with what you entered…</div>' : ''}
+      ${w.kept ? `${entered()}<div class="ghf-r"><button class="btn sm" data-act="gh-wi" data-k="discard">Discard what I entered</button></div>` : ''}
       <div class="ghf-r"><button class="btn sm" data-act="gh-wi" data-k="open">Open work item #${esc(it.id)}</button></div></section>`;
+  if (u) { // a save whose result is not known. Nothing can be saved again until a read of the thread has worked.
+    const why = `It is not known whether this was saved: ${esc(u.why)}.`;
+    const said = u.state === 'checking' ? `${why} Reading the thread again to see…`
+      : u.state === 'failed' ? `${why} The thread could not be read to check. What you entered is kept.`
+      : `${why} No work item was found when this was checked. It may still be on its way. What you entered is kept.`;
+    return `<section class="card ghwi" data-wi-state="unsure" data-wi-check="${u.state}"><div class="t1">Not known whether it was saved</div>
+      <div class="banner${u.state === 'checking' ? '' : ' crit'}" style="border-radius:10px" role="alert">${said}</div>${entered()}
+      ${u.state === 'none' ? '<div class="t3">The first save may still go through. If you save again and it does, the thread keeps whichever reached the server first: it never gets two work items.</div>' : ''}
+      <div class="ghf-r"><button class="btn${u.state === 'none' ? '' : ' primary'}" data-act="gh-wi" data-k="check"${w.busy || u.state === 'checking' ? ' disabled' : ''}>${w.busy || u.state === 'checking' ? 'Checking…' : 'Check again'}</button>${u.state === 'none' && !w.busy ? '<button class="btn" data-act="gh-wi" data-k="again">Review and save again</button>' : ''}</div></section>`;
+  }
   if (!d.canCreate) return `<div class="t3" data-wi-state="none">No work item can be made from this yet: only comments are in the cache, not the issue or pull request itself.</div>${note}`;
   const sel = (k, label, opts) => `<label class="ghwi-f"><span class="t3">${label}</span><select class="ghsel" data-wi="${k}">${opts.map(([v, l]) => `<option value="${esc(v)}"${w[k] === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`;
   if (w.mode === 'create' && w.step === 'review') {
@@ -4091,8 +4121,8 @@ function ghWorkItemHtml(d) {
       <dl class="ghwi-dl"><dt>Title</dt><dd>${esc(title)}</dd><dt>Notes</dt><dd style="white-space:pre-wrap">${w.body.trim() ? esc(w.body.trim()) : '<span class="t3">none</span>'}</dd>
         <dt>Kind</dt><dd>${esc(w.kind)}</dd><dt>Priority</dt><dd>${esc(w.priority)}</dd><dt>Owner</dt><dd>${w.owner ? esc(w.owner) : '<span class="t3">no one yet</span>'}</dd>
         <dt>For</dt><dd>${esc(ghWhere(t))} · ${esc(t.repo || '')}</dd></dl>
-      <div class="t3">Saving makes one local work item and links it to this thread. The server adds the thread’s address to the notes, marked as outside text. Nothing is sent to GitHub.</div>${err}
-      <div class="ghf-r"><button class="btn primary" data-act="gh-wi" data-k="save"${w.busy ? ' disabled' : ''}>${w.busy ? 'Saving…' : 'Create work item'}</button><button class="btn" data-act="gh-wi" data-k="back"${w.busy ? ' disabled' : ''}>Back</button></div></section>`;
+      <div class="t3">Saving makes one local work item and links it to this thread. The server adds the thread’s address to the notes, marked as outside text. Nothing is sent to GitHub.</div>${w.again ? '<div class="banner" style="border-radius:10px">An earlier save of this may still go through. If it does, the thread keeps whichever reaches the server first.</div>' : ''}${err}
+      <div class="ghf-r">${saveBtn('Create work item')}<button class="btn" data-act="gh-wi" data-k="back"${w.busy ? ' disabled' : ''}>Back</button></div></section>`;
   }
   if (w.mode === 'create') {
     const theirs = t.kind !== 'thread' ? ghWiClean(t.title) : '';
@@ -4107,8 +4137,8 @@ function ghWorkItemHtml(d) {
     const x = (SNAP.items || []).find(y => String(y.id) === String(w.item));
     return `<section class="card ghwi" data-wi-state="link-review"><div class="t1">Check before linking</div>
       <dl class="ghwi-dl"><dt>Thread</dt><dd>${esc(ghWhere(t))} · ${esc(t.repo || '')}</dd><dt>Work item</dt><dd>${x ? `<span class="mono">#${esc(x.id)}</span> ${esc(x.title || '')} ${stPill('item', x.status)}` : `<span class="mono">#${esc(w.item)}</span>`}</dd></dl>
-      <div class="t3">Linking records that this thread belongs to that work item. The item’s own text is not changed, and nothing is sent to GitHub.</div>${err}
-      <div class="ghf-r"><button class="btn primary" data-act="gh-wi" data-k="save"${w.busy ? ' disabled' : ''}>${w.busy ? 'Saving…' : 'Link to item #' + esc(w.item)}</button><button class="btn" data-act="gh-wi" data-k="back"${w.busy ? ' disabled' : ''}>Back</button></div></section>`;
+      <div class="t3">Linking records that this thread belongs to that work item. The item’s own text is not changed, and nothing is sent to GitHub.</div>${w.again ? '<div class="banner" style="border-radius:10px">An earlier save of this may still go through. If it does, the thread keeps whichever reaches the server first.</div>' : ''}${err}
+      <div class="ghf-r">${saveBtn('Link to item #' + esc(w.item))}<button class="btn" data-act="gh-wi" data-k="back"${w.busy ? ' disabled' : ''}>Back</button></div></section>`;
   }
   if (w.mode === 'link') return `<section class="card ghwi" data-wi-state="link"><div class="t1">Link ${esc(ghShort(t))} to a work item</div>
       <label class="ghwi-f"><span class="t3">Find a work item by its number or title</span><input class="field" data-wi="q" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" value="${esc(w.q)}" placeholder="Number or title"></label>
@@ -4122,8 +4152,13 @@ function ghWiAct(k, id) {
   const doc = DOC, d = doc && doc.gh === 'thread' ? doc.ghData : null; if (!d || !docLive(doc) || !ghWiOn(d)) return;
   const w = ghWi(d);
   if (k === 'open') { if (d.workItem) openRef('item', d.workItem.id); return; }
+  if (k === 'discard') { if (!w.kept) return; Object.assign(w, { title: '', body: '', q: '', item: null, kept: false, mode: '', step: 'edit', note: '' }); ghRepaint(doc, d); return; }
+  if (k === 'check') { ghWiRecheck(d.thread); return; }
+  if (k === 'reread') { ghWiReread(d.thread); return; }
   if (w.busy || d.workItem || !d.canCreate) return;        // one save at a time; nothing more to make or link once there is an item
+  if (w.unsure && !(k === 'again' && w.unsure.state === 'none')) return;   // not known whether the last save went through: only a check, until one has worked and found nothing
   let focus = '';
+  if (k === 'again') { Object.assign(w, { unsure: null, again: true, step: 'review', err: '' }); ghRepaint(doc, d); const b = $('modalView').querySelector('.ghwi [data-k="save"]'); if (b) b.focus({ preventScroll: true }); return; }
   if (k === 'create' || k === 'link') { Object.assign(w, { mode: k, step: 'edit', err: '', note: '' }); focus = k === 'create' ? '[data-wi="title"]' : '[data-wi="q"]'; }
   else if (k === 'cancel') Object.assign(w, { mode: '', step: 'edit', err: '' });           // what was typed is kept for the next time
   else if (k === 'use-title') { if (w.mode !== 'create' || w.step !== 'edit' || d.thread.kind === 'thread') return; w.title = [...ghWiClean(d.thread.title)].slice(0, 240).join(''); focus = '[data-wi="title"]'; }
@@ -4135,56 +4170,144 @@ function ghWiAct(k, id) {
   ghRepaint(doc, d);
   const el = focus ? $('modalView').querySelector('.ghwi ' + focus) : null; if (el) el.focus({ preventScroll: true });
 }
+// A save, a check or a read can finish after the thread was closed, or closed and opened again. So nothing here draws
+// on the sheet it started from: the sheet that shows this thread now, if any, is found by the thread's key each time.
+function ghWiShown(key) { return docLive(DOC) && DOC.gh === 'thread' && DOC.ghData && DOC.ghData.thread.key === key ? DOC : null; }
+function ghWiPaint(key) { // drawn where the thread is on screen; when it is not, what was said waits for the next visit instead of being shown over another thread
+  const doc = ghWiShown(key), w = GH_WI.get(key);
+  if (w) w.unseen = !doc;
+  if (doc) ghRepaint(doc, doc.ghData);
+}
+function ghWiGot(row, it) { // the thread has this item: on its row, and on whichever sheet shows it
+  row.work_item_id = it.id;
+  const doc = ghWiShown(row.key); if (doc) doc.ghData.workItem = it;
+  if (ghTabOn()) put('inboundBox', ghListHtml());
+}
+const GH_WI_CHANGED = 'The thread changed since you opened it, so nothing was saved.';
+function ghWiRead(row, d) { // called by every read of a thread that worked, before it is drawn
+  const w = GH_WI.get(row.key); if (!w) return;
+  if (w.needRead) { w.needRead = false; w.err = w.changed ? `${GH_WI_CHANGED} It has been read again: check it, then save again if it is still right. What you entered is kept.` : ''; w.changed = false; }
+  if (w.unsure && !w.busy) { if (d.workItem) ghWiSettle(row, d.workItem); else w.unsure.state = 'none'; }
+}
 async function ghWiSave(doc, d) {
-  const w = ghWi(d), t = d.thread, here = () => docLive(doc) && doc.ghData === d;
-  if (w.busy || w.step !== 'review' || d.workItem || !d.canCreate || d.through == null) return;
-  if (w.mode === 'create') { const bad = ghWiCheck(w); if (bad) { Object.assign(w, { err: bad, step: 'edit' }); ghRepaint(doc, d); return; } }
+  const w = ghWi(d), t = d.thread, key = t.key;
+  if (w.busy || w.unsure || w.needRead || w.step !== 'review' || d.workItem || !d.canCreate) return;
+  if (d.through == null) { Object.assign(w, { err: 'This thread’s place in its history was not read, so there is nothing to save against. What you entered is kept.', needRead: true, changed: false }); ghWiPaint(key); return; }
+  if (w.mode === 'create') { const bad = ghWiCheck(w); if (bad) { Object.assign(w, { err: bad, step: 'edit' }); ghWiPaint(key); return; } }
   else if (w.mode !== 'link' || !(Number(w.item) > 0)) return;
   const body = w.mode === 'create'
     ? { repo: t.repo, number: t.number, through: d.through, action: 'create', title: w.title.trim(), body: w.body, kind: w.kind, priority: w.priority, owner_peer: w.owner || null }
     : { repo: t.repo, number: t.number, through: d.through, action: 'link', item_id: Number(w.item) };
-  w.busy = true; w.err = ''; ghRepaint(doc, d);            // set before anything is awaited: a second press finds it busy and does nothing
-  let res = null, e = null;
-  try { res = await operatorPost('/api/operator/github-intake/work-item', body, { quiet: true }); } catch (x) { e = x; }
-  w.busy = false;
-  const it = res && res.work_item && res.work_item.id != null ? res.work_item : null;
-  if (it) {
-    d.workItem = it; t.work_item_id = it.id;
-    const said = res.created ? `Work item #${it.id} was created for this thread.` : res.linked ? `This thread is now linked to work item #${it.id}.` : `This thread already has work item #${it.id}. Nothing new was made.`;
-    Object.assign(w, { mode: '', step: 'edit', title: '', body: '', q: '', item: null, err: '', note: said });
-    toast(said, { ms: 6000 }); refreshSnapshot();
-    if (ghTabOn()) put('inboundBox', ghListHtml());
-    const cur = docLive(DOC) && DOC.gh === 'thread' && DOC.ghData && DOC.ghData !== d && DOC.ghData.thread.key === t.key ? DOC.ghData : null;
-    if (cur) { cur.workItem = it; ghRepaint(DOC, cur); }      // the same thread, opened again while the save was on its way
-  } else if (!e) w.err = 'The server answered without a work item. Nothing is shown as saved; open the thread again to see what it holds.';
-  else if (e.message === 'missing token') { w.err = 'This device is locked, so nothing was sent. Unlock it, then save again. What you entered is kept.'; openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true); }
-  else if (e.status === 409) {
-    // The thread changed since it was read here, or it has been given a different item meanwhile. Nothing is sent
-    // again by itself: the thread is read again, what was entered stays, and the operator decides.
-    w.err = 'The thread changed since you opened it, so nothing was saved. It has been read again: check it, then save again if it is still right. What you entered is kept.';
-    if (here()) { ghRepaint(doc, d); await ghThreadLoad(doc, t); }
-    if (d.workItem) Object.assign(w, { mode: '', step: 'edit', err: '', note: `Nothing was saved: this thread already has work item #${d.workItem.id}.` });
-  }
-  else if (e.status === 401) w.err = 'This device is locked or signed out, so nothing was saved. Unlock it, then save again. What you entered is kept.';
-  else if (e.status === 403 && !e.code) w.err = 'The server will not make a work item from this thread: the issue or pull request itself is not in its cache yet. Nothing was saved.';
-  else if (e.status === 403) w.err = 'This device was not allowed to do that (' + (e.message || 'forbidden') + '). Nothing was saved.';
-  else if (e.status === 404) w.err = w.mode === 'link' ? 'The server could not find that work item, or this thread is no longer in its cache. Nothing was saved.' : 'This thread is no longer in the server’s cache. Nothing was saved.';
-  else if (e.status === 400) { w.err = 'The server did not accept this (' + String(e.message || 'invalid').slice(0, 160) + '). Nothing was saved.'; if (w.mode === 'create') w.step = 'edit'; }
-  else if (e.status) w.err = `The server answered ${e.status} (${String(e.message || '').slice(0, 160)}). Nothing was saved; what you entered is kept.`;
-  else w.err = 'Not sent: no connection. What you entered is kept. Save again when you are back online.';
-  if (here()) {
-    ghRepaint(doc, d);
-    if (e && e.status === 409) { const b = $('modalView').querySelector('[data-wi-state]'); if (b) b.scrollIntoView({ block: 'center' }); }   // the thread was drawn again from its top or its first new entry: bring what happened back into view
-  } else if (w.err) toast(`${ghShort(t)}: ${w.err}`, { error: true, ms: 7000 });
+  // Busy from here until everything this press started has finished: the request, and any read of the thread that
+  // follows it. Until then no save can be pressed, here or on the same thread opened again.
+  Object.assign(w, { busy: true, phase: 'saving', err: '' }); ghWiPaint(key);
+  try { await ghWiSend(w, t, body); } finally { w.busy = false; w.phase = ''; ghWiPaint(key); }
 }
-document.addEventListener('input', (e) => { // the work-item form: what is typed or chosen is kept as it changes, so a redraw never loses it
+async function ghWiSend(w, t, body) {
+  const key = t.key;
+  // One request. It is given a time limit, but not withdrawn when the limit passes: it may already have reached the
+  // server. From then on its answer is not used, whatever it is; the thread itself is asked instead.
+  let res = null, e = null, late = false;
+  const sent = operatorPost('/api/operator/github-intake/work-item', body, { quiet: true }).then((r) => { res = r; }, (x) => { e = x; });
+  await Promise.race([sent, new Promise(r => setTimeout(() => { late = res === null && e === null; r(); }, GH_WI_LIMIT_MS))]);
+  if (late) { res = null; e = null; }
+  w.again = false;
+  const it = !late && res && res.work_item && res.work_item.id != null ? res.work_item : null;
+  if (it) {
+    ghWiGot(t, it);
+    const said = res.created ? `Work item #${it.id} was created for this thread.` : res.linked ? `This thread is now linked to work item #${it.id}.` : `This thread already has work item #${it.id}. Nothing new was made.`;
+    Object.assign(w, { mode: '', step: 'edit', title: '', body: '', q: '', item: null, err: '', kept: false, note: said });
+    toast(ghWiShown(key) ? said : `${ghShort(t)}: ${said}`, { ms: 6000 }); refreshSnapshot();
+    return;
+  }
+  const unlock = () => { if (ghWiShown(key)) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host). Then press save again.', true); };   // only over the thread it is about; the save is not sent again after unlocking
+  if (!late && e && e.message === 'missing token') {      // the one case where the page knows nothing was sent: it stopped before the request
+    w.err = 'This device is locked, so nothing was sent. Unlock it, then save again. What you entered is kept.'; unlock(); return;
+  }
+  if (!late && e && GH_WI_NOT_SAVED.has(e.status)) {      // refused before anything was saved
+    if (e.status === 409) {
+      // The thread changed since it was read, or it has been given a different item meanwhile. Nothing is sent again
+      // by itself, and nothing can be saved against the old reading: the thread is read again first.
+      w.changed = true; w.needRead = true; w.phase = 'reading'; ghWiPaint(key);
+      await ghWiRereadNow(t, w);
+      const doc = ghWiShown(key);
+      if (!w.needRead && doc && doc.ghData.workItem) Object.assign(w, { mode: '', step: 'edit', err: '', note: `Nothing was saved: this thread already has work item #${doc.ghData.workItem.id}.` });
+      if (doc) { ghWiPaint(key); const b = $('modalView').querySelector('[data-wi-state]'); if (b) b.scrollIntoView({ block: 'center' }); }   // the thread was drawn again from its top or its first new entry: bring what happened back into view
+    }
+    else if (e.status === 401) { w.err = 'This device is locked or signed out, so nothing was saved. Unlock it, then save again. What you entered is kept.'; unlock(); }
+    else if (e.status === 403 && !e.code) w.err = 'The server will not make a work item from this thread: the issue or pull request itself is not in its cache yet. Nothing was saved.';
+    else if (e.status === 403) w.err = 'This device was not allowed to do that (' + (e.message || 'forbidden') + '). Nothing was saved.';
+    else if (e.status === 404) w.err = w.mode === 'link' ? 'The server could not find that work item, or this thread is no longer in its cache. Nothing was saved.' : 'This thread is no longer in the server’s cache. Nothing was saved.';
+    else { w.err = 'The server did not accept this (' + String(e.message || 'invalid').slice(0, 160) + '). Nothing was saved.'; if (w.mode === 'create') w.step = 'edit'; }
+    return;
+  }
+  // Anything else: the request may have been saved and its answer lost (a dropped connection, a gateway's 502 or 504,
+  // a server error after the write, an answer without the item, or no answer in time). The page does not say either
+  // way. It reads the thread again, once, and never sends the save again by itself.
+  const why = late ? `no answer came back within ${Math.round(GH_WI_LIMIT_MS / 1000)} s` : !e ? 'the server answered without the work item' : e.status ? `the server answered ${e.status}` : 'the connection was lost before an answer came back';
+  w.unsure = { why, state: 'checking', sent: { mode: w.mode, title: w.title.trim(), body: w.body, item: w.item } };
+  w.err = ''; w.phase = 'checking'; ghWiPaint(key);
+  await ghWiCheckNow(t, w);
+}
+// Reading the thread again after a refusal that said it changed, or when there is nothing to save against. A GET. When
+// it works and the thread is on screen, the thread is drawn from it (which, like any view of new entries, marks them
+// read) and saving is possible again. When it fails, or the thread is not on screen to be looked at, saving stays off.
+async function ghWiRereadNow(row, w) {
+  const base = w.changed ? GH_WI_CHANGED + ' ' : '', closed = () => { w.needRead = true; w.err = `${base}Reopen the thread to check it. What you entered is kept.`; };
+  if (!ghWiShown(row.key)) { closed(); return; }           // not on screen: there is nobody to check it, so it is not read now; opening it reads it
+  let got = null; try { got = await ghFetchThread(row, 0); } catch {}
+  const doc = ghWiShown(row.key);
+  if (!doc) { closed(); return; }                          // closed while it was being read
+  if (!got) { w.needRead = true; w.err = `${base}Reading the thread again failed, so it cannot be saved yet. What you entered is kept.`; return; }
+  await ghThreadLoad(doc, row, got);                       // a read that worked: ghWiRead, called from there, turns saving back on
+}
+async function ghWiReread(row) { // "Check again" on a form that is waiting for a read
+  const w = GH_WI.get(row.key); if (!w || w.busy || !w.needRead) return;
+  Object.assign(w, { busy: true, phase: 'reading' }); ghWiPaint(row.key);
+  try { await ghWiRereadNow(row, w); } finally { w.busy = false; w.phase = ''; ghWiPaint(row.key); }
+}
+// A read of the thread, to learn what an unanswered save did. It sends nothing. Until one has worked, the only thing
+// offered is another.
+async function ghWiCheckNow(row, w) {
+  const u = w.unsure; if (!u) return;
+  u.state = 'checking';
+  let got = null; try { got = await ghFetchThread(row, 0); } catch {}
+  if (w.unsure !== u) return;
+  if (!got) { u.state = 'failed'; return; }
+  await ghWiSettle(row, got.workItem);
+}
+async function ghWiRecheck(row) { // "Check again" after a save whose result is not known. One at a time.
+  const w = GH_WI.get(row.key); if (!w || w.busy || !w.unsure) return;
+  Object.assign(w, { busy: true, phase: 'checking' }); ghWiPaint(row.key);
+  try { await ghWiCheckNow(row, w); } finally { w.busy = false; w.phase = ''; ghWiPaint(row.key); }
+}
+async function ghWiSettle(row, it) { // what a read of the thread says about a save whose result is not known
+  const w = GH_WI.get(row.key), u = w && w.unsure; if (!u) return;
+  if (!it) { u.state = 'none'; ghWiPaint(row.key); return; }
+  ghWiGot(row, it); ghWiPaint(row.key);                    // the item shows at once; whether it is what was entered is looked up next
+  let same = false;
+  if (u.sent.mode === 'link') same = Number(it.id) === Number(u.sent.item);
+  else if (String(it.title || '') === u.sent.title) {      // the title matches; the notes are only in the item itself
+    const full = await loadFull('item', it.id), text = full && typeof full.body === 'string' ? full.body : null, mine = u.sent.body.trim();
+    const rest = text != null && text.startsWith(mine) ? text.slice(mine.length).trim() : null;   // what the server added after them: one line, the thread's own address
+    same = rest != null && !rest.includes('\n') && rest.endsWith('/' + row.number) && rest.toLowerCase().includes('/' + String(row.repo).toLowerCase() + '/');
+  }
+  if (w.unsure !== u) return;
+  w.unsure = null;
+  // Not "created" or "linked": the answer that would prove which save made this item never arrived.
+  if (same) Object.assign(w, { mode: '', step: 'edit', title: '', body: '', q: '', item: null, err: '', kept: false, again: false, note: `This thread has work item #${it.id}. ${u.sent.mode === 'link' ? 'It is the one you chose.' : 'It has the title and notes you entered.'}` });
+  else Object.assign(w, { step: 'edit', err: '', kept: true, again: false, note: `This thread has work item #${it.id}. What you entered is kept below, and may not match it.` });
+  refreshSnapshot(); ghWiPaint(row.key);
+}
+const ghWiInput = (e) => { // the work-item form: what is typed or chosen is kept as it changes, so a redraw never loses it. Fields say "input"; a select may only say "change" (some browsers and web views); taking both is harmless, the second finds nothing new.
   const el = e.target instanceof Element ? e.target.closest('[data-wi]') : null; if (!el) return;
   const d = docLive(DOC) && DOC.gh === 'thread' ? DOC.ghData : null; if (!d || !ghWiOn(d) || !$('modalView').contains(el)) return;
   const w = ghWi(d), k = el.dataset.wi;
-  if (w.busy || !['title', 'body', 'kind', 'priority', 'owner', 'q'].includes(k)) return;
+  if (w.busy || w.unsure || !['title', 'body', 'kind', 'priority', 'owner', 'q'].includes(k) || w[k] === String(el.value)) return;
   w[k] = String(el.value);
   if (k === 'q') { const box = $('ghWiList'); if (box) box.innerHTML = ghWiCandidates(w); }
-});
+};
+document.addEventListener('input', ghWiInput); document.addEventListener('change', ghWiInput);
 function ghRepaint(doc, d, bars) { // bars: only the two control bars change, so the text being read is left alone
   Object.assign(doc, ghThreadDoc(d));
   if (!docLive(doc) || doc.ghData !== d) return;
@@ -4202,19 +4325,21 @@ function ghOpenThread(key, note) {
   if (docLive(DOC) && DOC.gh === 'list') { GH.from = 'sheet'; GH.listTop = ghScroller().scrollTop; }
   else if (!(docLive(DOC) && DOC.gh === 'thread')) GH.from = 'tab';
   GH.last = key;
-  const wi = GH_WI.get(key); if (wi && !wi.busy) Object.assign(wi, { err: '', note: '' });   // what was said about the last save belonged to that visit; what was entered stays
+  const wi = GH_WI.get(key); if (wi && !wi.busy && !wi.unsure && !wi.kept && !wi.unseen) Object.assign(wi, { err: '', note: '' });   // what was said about the last save belonged to that visit; what was entered stays, and so does anything not yet seen or still not known
+  if (wi) wi.unseen = false;
   openDoc(ghThreadDoc({ thread: row, entries: [], through: null, more: false, partial: true, failed: '', seen: '', fresh: new Set(), note: note || '' }));   // the bar and the title at once; the text when it has loaded
   return ghThreadLoad(DOC, row);
 }
-async function ghThreadLoad(doc, row) {
+async function ghThreadLoad(doc, row, have) { // have: an answer for this thread that was just fetched, to draw instead of asking again
   const gen = doc.ghGen = (doc.ghGen || 0) + 1, cur = () => docLive(doc) && doc.ghGen === gen, d = doc.ghData;
   let got = null, err = '';
-  try { got = await ghFetchThread(row, 0); } catch (e) { err = String(e.message || e); }
+  try { got = have || await ghFetchThread(row, 0); } catch (e) { err = String(e.message || e); }
   if (!cur()) return null;
   if (!got) { Object.assign(d, { partial: false, failed: `This could not be loaded (${err}). It was not marked as read.` }); ghRepaint(doc, d); return null; }
   const unread = !!row.unread;
   Object.assign(row, got.thread, { key: row.key });         // the row in the list is this same object
   Object.assign(d, { entries: got.entries, through: got.through, more: got.more, partial: false, failed: '', workItem: got.workItem || null, canCreate: got.canCreate === true });
+  ghWiRead(row, d);                                         // a work-item save that was waiting for a read of this thread: this is that read, made before its form is drawn
   d.fresh = new Set(d.entries.filter(x => x.entry && x.entry.unread).map(x => x.entry.id));
   d.seen = d.fresh.size || unread || row.unread ? '' : 'none';
   Object.assign(doc, ghThreadDoc(d)); renderDoc(true);
