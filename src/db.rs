@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "23";
+pub const SCHEMA_VERSION: &str = "25";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -508,6 +508,9 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)
         .with_context(|| format!("failed opening sqlite DB {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(15))?;
+    // Item #111 v25 check-before-write guard: refuse newer/malformed schema versions BEFORE
+    // executing any PRAGMA write, DDL, or schema_meta mutation.
+    crate::server_fence_schema::ensure_schema_version_compatible(&conn)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -676,8 +679,10 @@ pub fn open_db(path: &Path) -> Result<Connection> {
              PRIMARY KEY (peer_id, account_id)
          );",
     )?;
+    crate::server_fence_schema::apply_v25_schema(&conn)?;
     conn.execute(
-        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
+        "INSERT INTO schema_meta(key, value) VALUES ('version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![SCHEMA_VERSION],
     )?;
     Ok(conn)
@@ -691,8 +696,9 @@ pub fn open_workspace_db(ws: &Workspace) -> Result<Connection> {
         &ws.db_path,
     )?;
     ws.ensure_coordinator("open workspace database")?;
-    let conn = open_db(&ws.db_path)?;
+    let mut conn = open_db(&ws.db_path)?;
     sync_configured_peers(&conn, ws)?;
+    crate::server_fence_schema::sync_resource_lock_catalog(&mut conn, ws)?;
     Ok(conn)
 }
 

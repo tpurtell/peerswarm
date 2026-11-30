@@ -25,6 +25,7 @@ pub mod resource;
 pub mod review;
 pub mod schedule;
 pub mod server;
+pub mod server_fence_schema;
 pub mod sessions;
 pub mod state;
 pub mod summarizer;
@@ -83,6 +84,7 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
                         task: a.task.as_deref(),
                         branch: a.branch.as_deref(),
                         sha: a.sha.as_deref(),
+                        runner_id: a.runner.as_deref(),
                         nice: a.nice,
                         command: a.command,
                     },
@@ -2225,6 +2227,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             task: a.task.as_deref(),
                             branch: a.branch.as_deref(),
                             sha: a.sha.as_deref(),
+                            runner_id: a.runner.as_deref(),
                             nice: a.nice,
                             command: a.command,
                         },

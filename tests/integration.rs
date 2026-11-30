@@ -355,6 +355,12 @@ fn test_explicit_root_and_env_override_enclosing_peerswarm_state_and_idempotent_
             )
             .unwrap();
         nested_conn
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS trg_v25_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER IF EXISTS trg_v25_schema_meta_no_downgrade_update;",
+            )
+            .unwrap();
+        nested_conn
             .execute(
                 "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '6')",
                 [],

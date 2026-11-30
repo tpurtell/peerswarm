@@ -1519,7 +1519,8 @@ mod tests {
             // intake-to-item mapping (and its index, removed with the table).
             let conn = crate::db::open_db(&path).unwrap();
             conn.execute_batch(
-                "DROP TABLE gh_intake_work_items;
+                "DROP TRIGGER IF EXISTS trg_v25_schema_meta_no_downgrade_update;
+                 DROP TABLE gh_intake_work_items;
                  UPDATE schema_meta SET value='19' WHERE key='version';
                  INSERT INTO summary_requests(entity_type,entity_id,priority,requested_at,source_hash)
                      VALUES('artifact','fixture.md',2,'2026-11-30T01:00:00Z','fixture-hash');
