@@ -15790,3 +15790,362 @@ fn test_colab_review154_post_alloc_telemetry_required_and_post_select_liveness()
         .unwrap();
     assert_eq!(st_calls_dead, 3, "expected initial + fresh post-death sessions query");
 }
+
+#[test]
+fn test_item62_first_submodule_sync_empty_cache_with_live_history_and_sync_error_in_job_log() {
+    let tmp = TempDir::new().unwrap();
+    let sub_upstream = tmp.path().join("sub-upstream");
+    let local_repo = tmp.path().join("local-repo");
+    let remote_repo = tmp.path().join("remote-repo");
+
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+            .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+            .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+            .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} in {} failed:\nstdout={}\nstderr={}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // 1. Create submodule upstream with historical commit A
+    std::fs::create_dir_all(&sub_upstream).unwrap();
+    run_git(&sub_upstream, &["init", "-b", "main"]);
+    std::fs::write(sub_upstream.join("v1.txt"), "commit-A\n").unwrap();
+    run_git(&sub_upstream, &["add", "."]);
+    run_git(&sub_upstream, &["commit", "-m", "commit A"]);
+    let sha_a = run_git(&sub_upstream, &["rev-parse", "HEAD"]);
+
+    // 2. Create local superproject with `third_party/sub` at commit A
+    std::fs::create_dir_all(&local_repo).unwrap();
+    run_git(&local_repo, &["init", "-b", "dev"]);
+    std::fs::write(local_repo.join(".gitignore"), "peerswarm.state/\n").unwrap();
+    std::fs::write(
+        local_repo.join("peerswarm.toml"),
+        format!(
+            r#"[project]
+name = "sync62"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[resources]
+order = ["maxq", "build"]
+
+[resources.definitions.maxq]
+capacity = 1
+ssh_host = "maxq"
+
+[[remote_hosts]]
+host = "maxq"
+role = "worker"
+remote_repo = "{}"
+"#,
+            remote_repo.display()
+        ),
+    )
+    .unwrap();
+    run_git(
+        &local_repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_upstream.to_str().unwrap(),
+            "third_party/sub",
+        ],
+    );
+    run_git(&local_repo, &["add", "."]);
+    run_git(&local_repo, &["commit", "-m", "super A"]);
+
+    // 3. Clone to `remote_repo` WITH `--recurse-submodules` so the remote live submodule is
+    //    populated with commit A while `.git/peerswarm-submodules/` does NOT exist yet!
+    run_git(
+        tmp.path(),
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "clone",
+            "--recurse-submodules",
+            local_repo.to_str().unwrap(),
+            remote_repo.to_str().unwrap(),
+        ],
+    );
+    std::fs::create_dir_all(remote_repo.join("peerswarm.state/work/data")).unwrap();
+    std::fs::write(
+        remote_repo.join("peerswarm.state/host.toml"),
+        "host_role = \"worker\"\ncoordinator_host = \"raptor\"\n",
+    )
+    .unwrap();
+
+    // Confirm exact Item #62 precondition: live submodule has commit A, PeerSwarm cache is ABSENT!
+    assert_eq!(
+        run_git(&remote_repo.join("third_party/sub"), &["rev-parse", "HEAD"]),
+        sha_a
+    );
+    assert!(
+        !remote_repo.join(".git/peerswarm-submodules").exists(),
+        "peerswarm-submodules cache must not exist before attempt 1"
+    );
+
+    // 4. Add unpublished commit B on top of A inside `local_repo/third_party/sub` and update gitlink
+    let local_sub = local_repo.join("third_party/sub");
+    std::fs::write(local_sub.join("v2.txt"), "commit-B\n").unwrap();
+    run_git(&local_sub, &["add", "."]);
+    run_git(&local_sub, &["commit", "-m", "commit B on top of A"]);
+    let sha_b = run_git(&local_sub, &["rev-parse", "HEAD"]);
+    run_git(&local_repo, &["add", "third_party/sub"]);
+    run_git(&local_repo, &["commit", "-m", "super B"]);
+
+    let ws = Workspace::discover(Some(&local_repo)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let bin = bin_path();
+
+    let mock_tmp = TempDir::new().unwrap();
+    let (_mock_bin, mock_path) = setup_real_exec_mock_ssh(mock_tmp.path());
+
+    // 5. FIRST `job run --sync` (attempt #1!) MUST succeed cleanly when live submodule has A
+    //    and PeerSwarm submodule cache does not exist yet!
+    let run1 = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .env_remove("PEERSWARM_LOCKS_HELD")
+        .env_remove("PEERSWARM_REMOTE_FENCE_ID")
+        .env_remove("PEERSWARM_REMOTE_HOST")
+        .args([
+            "--root",
+            local_repo.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "first-sub-sync",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--workdir",
+            local_repo.to_str().unwrap(),
+            "--locks",
+            "maxq",
+            "--sync",
+            "--",
+            "bash",
+            "-lc",
+            "test -f third_party/sub/v1.txt && test -f third_party/sub/v2.txt && git -C third_party/sub rev-parse HEAD",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run1.status.success(),
+        "Item #62: FIRST submodule sync with populated live submodule + empty cache MUST succeed on attempt 1!\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run1.stdout),
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let j1: serde_json::Value = serde_json::from_slice(&run1.stdout).unwrap();
+    let j1_id = j1["id"].as_i64().unwrap();
+
+    let w1 = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            local_repo.to_str().unwrap(),
+            "job",
+            "wait",
+            &j1_id.to_string(),
+            "--timeout",
+            "30",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        w1.status.success(),
+        "job #1 wait failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&w1.stdout),
+        String::from_utf8_lossy(&w1.stderr)
+    );
+    let l1 = Command::new(&bin)
+        .args(["--root", local_repo.to_str().unwrap(), "job", "logs", &j1_id.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&l1.stdout).contains(&sha_b),
+        "expected synced submodule HEAD {sha_b} in job #1 logs:\n{}",
+        String::from_utf8_lossy(&l1.stdout)
+    );
+    assert!(
+        remote_repo
+            .join(".git/peerswarm-submodules/third_party/sub.git/HEAD")
+            .is_file(),
+        "submodule cache repo should now be populated"
+    );
+
+    // 6. Add commit C, simulate a remote sync failure (for BOTH locked AND unlocked --sync),
+    //    verify `peerswarm job logs <id>` persists the exact error diagnostic (never empty!),
+    //    and verify retrying sync afterwards succeeds cleanly!
+    std::fs::write(local_sub.join("v3.txt"), "commit-C\n").unwrap();
+    run_git(&local_sub, &["add", "."]);
+    run_git(&local_sub, &["commit", "-m", "commit C"]);
+    let sha_c = run_git(&local_sub, &["rev-parse", "HEAD"]);
+    run_git(&local_repo, &["add", "third_party/sub"]);
+    run_git(&local_repo, &["commit", "-m", "super C"]);
+
+    let fail_bin_dir = tmp.path().join("fail-ssh-bin");
+    std::fs::create_dir_all(&fail_bin_dir).unwrap();
+    let fail_ssh = fail_bin_dir.join("ssh");
+    std::fs::write(
+        &fail_ssh,
+        "#!/bin/sh\necho 'SIMULATED_REMOTE_SYNC_BOOM' >&2\nexit 42\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fail_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let fail_path = format!("{}:{}", fail_bin_dir.display(), mock_path);
+
+    for (slug, extra_args) in [
+        ("sync-fail-locked", vec!["--locks", "maxq"]),
+        ("sync-fail-unlocked", vec![]),
+    ] {
+        let mut cmd = Command::new(&bin);
+        cmd.env("PATH", &fail_path)
+            .env_remove("PEERSWARM_HOST_ROLE")
+            .env_remove("PEERSWARM_LOCKS_HELD")
+            .env_remove("PEERSWARM_REMOTE_FENCE_ID")
+            .env_remove("PEERSWARM_REMOTE_HOST")
+            .args([
+                "--root",
+                local_repo.to_str().unwrap(),
+                "job",
+                "run",
+                "--name",
+                slug,
+                "--peer",
+                "agy",
+                "--host",
+                "maxq",
+                "--workdir",
+                local_repo.to_str().unwrap(),
+                "--sync",
+            ]);
+        for a in extra_args {
+            cmd.arg(a);
+        }
+        cmd.args(["--", "true"]);
+        let out_fail = cmd.output().unwrap();
+        assert!(!out_fail.status.success(), "{slug} should fail during simulated ssh boom");
+
+        // Look up the failed job row and verify `peerswarm job logs <id>` contains the exact sync error!
+        let conn = open_workspace_db(&ws).unwrap();
+        let (failed_jid, failed_status): (i64, String) = conn
+            .query_row(
+                "SELECT id, status FROM jobs WHERE name = ?1 ORDER BY id DESC LIMIT 1",
+                rusqlite::params![slug],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(failed_status, "failed");
+
+        let logs_out = Command::new(&bin)
+            .env("PATH", &fail_path)
+            .args([
+                "--root",
+                local_repo.to_str().unwrap(),
+                "job",
+                "logs",
+                &failed_jid.to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(logs_out.status.success());
+        let log_txt = String::from_utf8_lossy(&logs_out.stdout);
+        assert!(
+            log_txt.contains("Git --sync failed")
+                && log_txt.contains("SIMULATED_REMOTE_SYNC_BOOM")
+                && log_txt.contains("42"),
+            "{slug} job #{failed_jid} log must persist exact sync failure diagnostic, got:\n{log_txt}"
+        );
+    }
+
+    // 7. Retry sync with working SSH -> succeeds cleanly and checks out commit C!
+    let run_retry = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .env_remove("PEERSWARM_LOCKS_HELD")
+        .env_remove("PEERSWARM_REMOTE_FENCE_ID")
+        .env_remove("PEERSWARM_REMOTE_HOST")
+        .args([
+            "--root",
+            local_repo.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "sync-retry-ok",
+            "--peer",
+            "agy",
+            "--host",
+            "maxq",
+            "--workdir",
+            local_repo.to_str().unwrap(),
+            "--locks",
+            "maxq",
+            "--sync",
+            "--",
+            "bash",
+            "-lc",
+            "test -f third_party/sub/v3.txt && git -C third_party/sub rev-parse HEAD",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run_retry.status.success(),
+        "retry sync failed: {}",
+        String::from_utf8_lossy(&run_retry.stderr)
+    );
+    let jr_id = serde_json::from_slice::<serde_json::Value>(&run_retry.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let wr = Command::new(&bin)
+        .env("PATH", &mock_path)
+        .args([
+            "--root",
+            local_repo.to_str().unwrap(),
+            "job",
+            "wait",
+            &jr_id.to_string(),
+            "--timeout",
+            "30",
+        ])
+        .output()
+        .unwrap();
+    assert!(wr.status.success());
+    let lr = Command::new(&bin)
+        .args(["--root", local_repo.to_str().unwrap(), "job", "logs", &jr_id.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&lr.stdout).contains(&sha_c),
+        "expected synced submodule HEAD {sha_c} in retry logs:\n{}",
+        String::from_utf8_lossy(&lr.stdout)
+    );
+}

@@ -799,6 +799,36 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
                 resolved_remote_layout = Some(layout);
             }
             Err(err) => {
+                // Persist the exact sync failure diagnostic into the durable job's log file so
+                // `peerswarm job logs <id>` and Dashboard `/api/job-log` surface it immediately
+                // (never empty!) for both locked (`remote_supervised`) and unlocked (`remote_direct`) jobs.
+                let diag = format!(
+                    "[peerswarm-job #{job_id} {unit_name}] sync_failed {} host={host}\nGit --sync failed: {err:#}\n",
+                    now_iso()
+                );
+                let target_log = if let Some(ref lp) = log_full {
+                    Some(lp.clone())
+                } else {
+                    artifact::today_dir(ws)
+                        .ok()
+                        .map(|d| d.join(format!("job-{slug}-{stamp}.log")))
+                };
+                if let Some(lp) = target_log {
+                    if let Some(parent) = lp.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::write(&lp, &diag).is_ok() {
+                        let rel = lp
+                            .strip_prefix(&ws.work_dir)
+                            .unwrap_or(&lp)
+                            .display()
+                            .to_string();
+                        let _ = conn.execute(
+                            "UPDATE jobs SET log_path = ?1, last_checked_at = ?2 WHERE id = ?3",
+                            params![rel, now_iso(), job_id],
+                        );
+                    }
+                }
                 mark_launch_failed(conn, job_id, is_remote_supervised);
                 let _ = log_event(
                     conn,
@@ -3942,8 +3972,9 @@ pub fn get_job(conn: &Connection, id: i64) -> Result<JobRecord> {
 
 pub fn read_job_logs(ws: &Workspace, conn: &Connection, target: &str, lines: usize) -> Result<String> {
     let job = resolve_job(conn, target)?;
-    if is_locally_supervised(&job) {
-        if !job.log_path.is_empty() {
+    let has_local_log_path = !job.log_path.is_empty() && !job.log_path.contains(':');
+    if is_locally_supervised(&job) || has_local_log_path {
+        if has_local_log_path {
             let p = if job.log_path.starts_with('/') {
                 PathBuf::from(&job.log_path)
             } else {
@@ -3955,11 +3986,14 @@ pub fn read_job_logs(ws: &Workspace, conn: &Connection, target: &str, lines: usi
                 return Ok(all[start..].join("\n"));
             }
         }
-        // Fallback to journalctl --user
-        let out = Command::new("journalctl")
-            .args(["--user", "-u", &job.unit_name, "-n", &lines.to_string(), "--no-pager"])
-            .output()?;
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        if is_locally_supervised(&job) {
+            // Fallback to journalctl --user
+            let out = Command::new("journalctl")
+                .args(["--user", "-u", &job.unit_name, "-n", &lines.to_string(), "--no-pager"])
+                .output()?;
+            return Ok(String::from_utf8_lossy(&out.stdout).to_string());
+        }
+        return Ok(String::new());
     } else {
         let remote_path = job
             .log_path
@@ -4620,7 +4654,7 @@ fn map_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
 }
 
 pub fn resolve_local_log_path(ws: &Workspace, job: &JobRecord) -> Option<PathBuf> {
-    if !is_locally_supervised(job) || job.log_path.is_empty() {
+    if job.log_path.is_empty() || (!is_locally_supervised(job) && job.log_path.contains(':')) {
         return None;
     }
     let p = if Path::new(&job.log_path).is_absolute() {
@@ -5055,11 +5089,12 @@ fn probe_remote_repo(
                echo 'HAVE_SUB_{idx}=1'\n\
              else\n\
                echo 'HAVE_SUB_{idx}=0'\n\
+               # Derive SUB_BASE strictly from the exact bare cache repo ($SUB_CACHE) that will\n\
+               # receive `git fetch` in `stream_bundle_to_remote`. Never emit bases from the live\n\
+               # submodule when $SUB_CACHE is missing/empty (otherwise the incremental bundle omits\n\
+               # live-only history that the new empty cache lacks, causing first-sync fetch failure!).\n\
                if [ -f \"$SUB_CACHE/HEAD\" ]; then\n\
                  git --git-dir=\"$SUB_CACHE\" for-each-ref --format='SUB_BASE_{idx}=%(objectname)' refs/heads refs/remotes refs/peerswarm/sync | head -n 32 || true\n\
-               elif [ -e \"$RESOLVED_REPO/\"{rel_q}\"/.git\" ]; then\n\
-                 SUB_LIVE=\"$(git -C \"$RESOLVED_REPO/\"{rel_q} rev-parse --absolute-git-dir)\"\n\
-                 [ -f \"$SUB_LIVE/HEAD\" ] && git --git-dir=\"$SUB_LIVE\" for-each-ref --format='SUB_BASE_{idx}=%(objectname)' refs/heads refs/remotes refs/peerswarm/sync | head -n 32 || true\n\
                fi\n\
              fi\n",
             rel_q = rel_q,
@@ -5072,9 +5107,17 @@ fn probe_remote_repo(
         bail!("remote --sync probe timed out or failed to spawn on {host}");
     };
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = match (stderr.is_empty(), stdout.is_empty()) {
+            (false, false) => format!("stderr={stderr} | stdout={stdout}"),
+            (false, true) => stderr,
+            (true, false) => stdout,
+            (true, true) => "<no output>".to_string(),
+        };
         bail!(
-            "remote --sync probe failed on {host}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "remote --sync probe failed on {host} (exit={:?}): {detail}",
+            out.status.code()
         );
     }
 
@@ -5296,10 +5339,18 @@ fn stream_bundle_to_remote(
         );
     };
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = match (stderr.is_empty(), stdout.is_empty()) {
+            (false, false) => format!("stderr={stderr} | stdout={stdout}"),
+            (false, true) => stderr,
+            (true, false) => stdout,
+            (true, true) => "<no output>".to_string(),
+        };
         bail!(
-            "remote bundle fetch failed on {host} (target={}): {}",
+            "remote bundle fetch failed on {host} (target={}, exit={:?}): {detail}",
             target_sub_rel.unwrap_or("<superproject>"),
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.status.code()
         );
     }
     Ok(())
@@ -5511,9 +5562,17 @@ fn materialize_remote_worktree(
         bail!("materializing synced remote worktree on {host} timed out or failed to spawn");
     };
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = match (stderr.is_empty(), stdout.is_empty()) {
+            (false, false) => format!("stderr={stderr} | stdout={stdout}"),
+            (false, true) => stderr,
+            (true, false) => stdout,
+            (true, true) => "<no output>".to_string(),
+        };
         bail!(
-            "remote --sync worktree setup failed on {host}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "remote --sync worktree setup failed on {host} (exit={:?}): {detail}",
+            out.status.code()
         );
     }
     Ok(())
