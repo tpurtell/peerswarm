@@ -231,6 +231,10 @@ peerswarm review waive 8 --by agy --reason "Deferring refactor to follow-up item
 peerswarm review reroute 9 --to auto --reason "reviewer paused for CLI upgrade"
 ```
 
+- **OpenCodeReview (`ocr`) background cap & failure diagnostics:**
+  - `--background-file` is strictly capped at `<= 7,500` Unicode characters (a 500-char safety margin below `ocr`'s hard 8,000-character limit), preserving commit range, severity instructions, review summary, prior rounds, and linked item first while truncating large attached artifacts first with an explicit cut marker.
+  - When an OCR run fails or falls back (e.g., provider error, timeout, or 0-file `default_path` exclusion), its temporary `caches/ocr-runs/` scratch dir is still deleted, while a bounded (`<= 4 KiB` stderr tail), `0600`, secret- and bidi-scrubbed diagnostic JSON (`ocr-diag-review-<id>-r<round>-<ts>.json` — never storing API keys, auth headers, env vars, or full prompts) is persisted under dated `peerswarm.state/work/data/YYYY/MM/DD/` and linked from `reviews.ocr_error`. Retention follows dated `work/data/YYYY/MM/DD/` job logs/artifacts (safe to prune after 14 days).
+
 ## 6. Health, Subscription Budgets, Multi-Account Failover & No-Spam Etiquette
 
 - Inspect `peerswarm budget` and `peerswarm peer health` before dispatching large batches of work:
