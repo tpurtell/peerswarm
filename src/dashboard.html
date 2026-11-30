@@ -299,6 +299,9 @@
   .bref[disabled] { opacity: 0.75; cursor: default; }
   .bref[aria-busy="true"] svg.ic { animation: bspin 1s linear infinite; }
   @keyframes bspin { to { transform: rotate(360deg); } }
+  .bias { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 10px 0 8px; margin-left: -8px; border-radius: 999px; font-size: 13.5px; font-weight: 650; color: var(--tx2); white-space: nowrap; font-variant-numeric: tabular-nums; cursor: pointer; }
+  .bias .g { font-size: 10px; line-height: 1; }
+  .bias[aria-expanded="true"] { background: var(--surf2); color: var(--tx); }
   .bnote { font-size: 13px; color: var(--tx2); overflow-wrap: anywhere; }
   .bnote.bad { color: var(--crit); }
   /* The order a list is in: a chip that names it, and a short menu to change it. */
@@ -2915,6 +2918,37 @@ async function budgetRefresh(peer) {
   if (locked) { if (budgetShowing(peer)) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host). Then press Refresh again.', true); }
   else refreshSnapshot();                                 // whatever came back, the tile's reading is the next snapshot's
 }
+// How much the scheduler's budget rules favour a coordinator (contract: budget.execution_bias). The server works this
+// out with the scheduler's own code and sends the parts, the total, the value that means "no preference" and the signed
+// difference from it. The page shows what it is sent, rounded to one decimal, and works nothing out: no neutral value
+// and no formula live here. It is the budget part of the score only, and the words beside it say so.
+const BIAS_OPEN = new Set();   // coordinators whose explanation is open
+function biasOf(p) { const b = cap('budget.execution_bias') ? p.execution_bias : null; return b && typeof b === 'object' && typeof b.delta === 'number' && isFinite(b.delta) ? b : null; }
+function bias1(v, signed) { // one decimal. A signed value keeps its sign, except that what rounds to nothing is "0.0"
+  if (typeof v !== 'number' || !isFinite(v)) return null;
+  const r = Math.round(v * 10) / 10;
+  return r === 0 ? '0.0' : (r < 0 ? '−' : signed ? '+' : '') + Math.abs(r).toFixed(1);
+}
+function biasWord(b) { const d = bias1(b.delta, true); return d === '0.0' ? ['neutral', '●'] : d[0] === '−' ? ['less favoured', '▼'] : ['favoured', '▲']; }   // from the rounded value, so the word and the number beside it cannot disagree
+function biasHtml(p) {
+  const b = biasOf(p); if (!b) return '';
+  const who = esc(p.peer_id), d = bias1(b.delta, true), [word, glyph] = biasWord(b), open = BIAS_OPEN.has(p.peer_id);
+  return `<span class="bias" role="button" tabindex="0" data-act="bias" data-id="${who}" aria-expanded="${open}" aria-controls="bias-${who}" aria-label="Budget bias ${d}: ${word} when work is assigned. This is the budget part of the scheduler’s score only. ${open ? 'Hide' : 'Show'} what it is made of." title="${esc(biasText(p, b))}"><span class="g" aria-hidden="true">${glyph}</span><span>Budget bias ${d}</span></span>`;
+}
+function biasText(p, b) { // the short explanation: what the number is made of, and what it leaves out
+  const d = bias1(b.delta, true), [word] = biasWord(b), total = bias1(b.total_score), neutral = bias1(b.neutral_score), base = bias1(b.base_score), weight = bias1(b.routing_weight), pace = bias1(b.pace_bonus, true), standby = bias1(b.standby_bonus, true);
+  const parts = [base != null ? `base ${base}${weight != null ? ` (routing weight ${weight})` : ''}` : '', pace != null ? `pace ${pace}` : '', standby != null ? `standby account ${standby}` : ''].filter(Boolean);
+  return `Budget bias ${d} (${word}).${total != null && neutral != null ? ` The budget part of the scheduler’s score for ${p.peer_id} is ${total}; ${neutral} is neutral, and higher is favoured.` : ''}${parts.length ? ` It is made of ${parts.join(', ')}.` : ''}`
+    + ` It is only the budget part: it does not say whether ${p.peer_id} can take a task, and it leaves out the task’s kind and tier, work in progress, health and the scheduler’s other adjustments.`;
+}
+function biasNoteHtml(p) { const b = biasOf(p); return b && BIAS_OPEN.has(p.peer_id) ? `<div class="bnote" id="bias-${esc(p.peer_id)}">${esc(biasText(p, b))}</div>` : ''; }
+function biasToggle(peer, from) {
+  if (BIAS_OPEN.has(peer)) BIAS_OPEN.delete(peer); else BIAS_OPEN.add(peer);
+  const inSheet = !!(from && from.closest && from.closest('.sheet-bg'));
+  renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer();
+  const again = [...document.querySelectorAll('.bias')].find(el => el.dataset.id === peer && !!el.closest('.sheet-bg') === inSheet);   // the tile was drawn again: the mark keeps the focus
+  if (again) again.focus({ preventScroll: true });
+}
 function budgetRow(p, inSheet) {
   const col = pvar(p.peer_id);
   const h = peerOf(p.peer_id);
@@ -2927,7 +2961,7 @@ function budgetRow(p, inSheet) {
   if (pace != null) bits.push(`<span style="color:${pace < -5 ? 'var(--warn)' : 'inherit'}">${Math.abs(pace).toFixed(1)} pts ${pace >= 0 ? 'ahead of' : 'behind'} pace</span>`);
   const hl = hoursLeftText(accountRate(act));
   if (hl) bits.push(hl);
-  const tools = [budgetRefreshHtml(p)].filter(Boolean).map((t, i, all) => (i === all.length - 1 && all.length > 1 ? '<span class="spacer"></span>' : '') + t).join('');
+  const tools = [biasHtml(p), budgetRefreshHtml(p)].filter(Boolean).map((t, i, all) => (i === all.length - 1 && all.length > 1 ? '<span class="spacer"></span>' : '') + t).join('');
   if (act.weekly_resets_at) bits.push(`resets ${fmtUntil(act.weekly_resets_at)}`);
   if (h && h.restart_count > 0) bits.push(`<span title="Restarts and failovers">↻${h.restart_count}</span>`);
   if (p.standby_accounts_ready > 0) bits.push(`${p.standby_accounts_ready} standby`);
@@ -2935,7 +2969,7 @@ function budgetRow(p, inSheet) {
       <div class="meta nowrap"><span class="pn" style="--pc:${col};font-size:16px;letter-spacing:.03em"><i></i>${esc(p.peer_id.toUpperCase())}</span><span class="clamp1" style="min-width:0">${esc(p.model)}</span><span class="spacer"></span>${state ? pill(state[1], state[0]) : pill(stCls, String(p.routing_status).replace('_', ' ').toLowerCase())}</div>
       <div class="meta nowrap"><span style="flex:1;min-width:0">${meter(w, quotaColor(w, col), act.ideal_weekly_remaining_pct)}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${pct(w)} left</b></div>
       <div class="meta nowrap" style="align-items:flex-start"><span class="t3 dots" style="flex:1">${bits.join(' · ') || 'awaiting the first usage probe'}</span>${act.credits_balance != null ? `<span class="t3 num" style="flex:none;white-space:nowrap;color:var(--tx2)">${creditsText(act)}</span>` : ''}</div>
-      ${tools ? `<div class="btools">${tools}</div>` : ''}${budgetNoteHtml(p)}
+      ${tools ? `<div class="btools">${tools}</div>` : ''}${biasNoteHtml(p)}${budgetNoteHtml(p)}
     </div>`;
   const body = `<div class="t2">${state ? `<b>${esc(state[0][0].toUpperCase() + state[0].slice(1))}.</b> ` : ''}${esc(p.routing_reason || '')} <span class="t3">Routing: ${esc(String(p.routing_status).replace('_', ' ').toLowerCase())}.</span></div>
     ${(p.accounts || []).map(a => accountDetail(a, col)).join('')}
@@ -6687,6 +6721,7 @@ const ACT = {
     paintFollow(key);
   },
   'budget-refresh'(d) { budgetRefresh(d.id); },
+  bias(d, el) { biasToggle(d.id, el); },
   peer(d) { if ($('chatSheet').classList.contains('open') && SHEETS[SHEETS.length - 1] === 'chatSheet') hideSheet('chatSheet'); openPeer(d.id); },
   'peer-mode'(d) { PEER_MODE = d.mode; renderPeer(); if (d.mode === 'session') sessOpen(PEER_OPEN); else { sessStop(); $('peerBody').scrollTop = 0; restoreStreams(); } },
   'peer-console'(d) { UI.pane = d.id; saveUI(); go('swarm', 'consoles'); },
