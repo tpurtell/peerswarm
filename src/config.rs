@@ -805,6 +805,12 @@ pub struct OcrModelRoute {
     /// Optional OCR CLI `--effort` preset (`low` | `medium` | `high`) controlling review rounds.
     #[serde(default)]
     pub ocr_effort: Option<String>,
+    /// Optional per-route API base URL override (e.g. `"https://openrouter.ai/api"` for Anthropic protocol).
+    #[serde(default)]
+    pub api_base: Option<String>,
+    /// Optional per-route protocol override (`"openai"`, `"anthropic"`, `"openai-responses"`).
+    #[serde(default)]
+    pub protocol: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

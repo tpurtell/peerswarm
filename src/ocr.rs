@@ -660,27 +660,57 @@ pub fn classify_ocr_failure(stderr: &str, json_opt: Option<&OcrJsonOutput>) -> (
 }
 
 fn extract_short_error(raw: &str, fallback: &str) -> String {
+    let is_noisy = |lower: &str| {
+        lower.contains("analysis execution failed; see the analysis diagnostics")
+    };
+    // Pass 1: prioritize concrete HTTP / provider / Error lines (skipping noisy analysis wrapper warnings)
     for line in raw.lines() {
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
         let lower = t.to_ascii_lowercase();
-        if lower.contains("error")
-            || lower.contains("402")
+        if is_noisy(&lower) {
+            continue;
+        }
+        if lower.contains("400")
             || lower.contains("401")
+            || lower.contains("402")
             || lower.contains("429")
+            || lower.contains("500")
+            || lower.contains("502")
+            || lower.contains("503")
+            || lower.contains("504")
             || lower.contains("credit")
             || lower.contains("quota")
-            || lower.contains("failed")
+            || lower.contains("service_tier")
+            || lower.contains("unavailable")
+            || lower.contains("high demand")
+            || lower.contains("exceeding the hard limit")
+            || lower.starts_with("error:")
             || lower.contains("timeout")
         {
             return truncate_line(t, 200);
         }
     }
+    // Pass 2: any non-noisy line mentioning error/failed
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let lower = t.to_ascii_lowercase();
+        if is_noisy(&lower) {
+            continue;
+        }
+        if lower.contains("error") || lower.contains("failed") {
+            return truncate_line(t, 200);
+        }
+    }
     raw.lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|l| !l.is_empty() && !is_noisy(&l.to_ascii_lowercase()))
+        .or_else(|| raw.lines().map(str::trim).find(|l| !l.is_empty()))
         .map(|l| truncate_line(l, 200))
         .unwrap_or_else(|| fallback.to_string())
 }
@@ -712,7 +742,7 @@ pub fn parse_and_validate_ocr_output(out: &OcrJsonOutput) -> Result<ParsedOcrVer
         );
     }
     if out.summary.as_ref().is_some_and(|s| s.files_reviewed == 0) && out.comments.is_empty() {
-        bail!("OCR reviewed 0 files with 0 findings (refusing to auto-approve empty coverage)");
+        bail!("OCR skipped all changed files (default test/generated path filters)");
     }
     if let Some(m) = &out.manifest {
         let ts = m.terminal_state.trim().to_ascii_lowercase();
@@ -1115,6 +1145,8 @@ pub fn resolve_git_review_target(ws: &Workspace, rv: &ReviewRecord) -> Result<Gi
     )
 }
 
+const MAX_OCR_BACKGROUND_CHARS: usize = 7_500; // Alibaba ocr enforces a hard 8,000-char limit
+
 fn build_background_context(ws: &Workspace, conn: &Connection, rv: &ReviewRecord) -> String {
     let mut bg = String::new();
     bg.push_str(&format!(
@@ -1132,7 +1164,10 @@ fn build_background_context(ws: &Workspace, conn: &Connection, rv: &ReviewRecord
         bg.push_str(&format!("- Head SHA: `{s}`\n"));
     }
     if !rv.summary.trim().is_empty() {
-        bg.push_str(&format!("\n## Author Review Scope\n\n{}\n", rv.summary.trim()));
+        bg.push_str(&format!(
+            "\n## Author Review Scope\n\n{}\n",
+            truncate_line(rv.summary.trim(), 1_400)
+        ));
     }
 
     if let Some(iid) = rv.item_id {
@@ -1142,7 +1177,7 @@ fn build_background_context(ws: &Workspace, conn: &Connection, rv: &ReviewRecord
                 item.id, item.title, item.kind, item.priority
             ));
             if !item.body.trim().is_empty() {
-                bg.push_str(&truncate_line(item.body.trim(), 3000));
+                bg.push_str(&truncate_line(item.body.trim(), 1_400));
                 bg.push('\n');
             }
         }
@@ -1155,7 +1190,7 @@ fn build_background_context(ws: &Workspace, conn: &Connection, rv: &ReviewRecord
                 let redacted = sessions::redact_secrets_for_workspace(ws, &raw);
                 bg.push_str(&format!(
                     "\n## Linked Brief / Artifact (`{art_rel}`)\n\n{}\n",
-                    truncate_line(&redacted, 10_000)
+                    truncate_line(&redacted, 2_800)
                 ));
             }
         }
@@ -1183,7 +1218,7 @@ fn build_background_context(ws: &Workspace, conn: &Connection, rv: &ReviewRecord
                 .collect();
             if !priors.is_empty() {
                 bg.push_str("\n## Prior Review Rounds (verify fixes & regressions)\n\n");
-                for p in priors.iter().take(4) {
+                for p in priors.iter().take(3) {
                     bg.push_str(&format!(
                         "- R{} (review #{} by `{}` -> `{}`, B={} I={} N={}): {}\n",
                         p.round,
@@ -1193,23 +1228,25 @@ fn build_background_context(ws: &Workspace, conn: &Connection, rv: &ReviewRecord
                         p.blockers_count,
                         p.important_count,
                         p.nits_count,
-                        truncate_line(&p.summary, 600)
+                        truncate_line(&p.summary, 320)
                     ));
                 }
             }
         }
     }
 
-    bg.push_str(
-        "\n## Severity Calibration\n\
+    let rubric = "\n## Severity Calibration\n\
          - `critical`: BLOCKER (crash, data corruption, security vulnerability, broken contract, deadlock).\n\
          - `high`: IMPORTANT (real logic bug, race condition, edge-case failure, missing regression guard).\n\
          - `medium`: IMPORTANT (meaningful reliability/perf/maintainability issue; style/doc is NIT).\n\
          - `low`: NIT (minor cleanup, naming, optional polish).\n\
-         Focus strictly on high-signal, verifiable bugs in the changed code; avoid speculative noise.\n",
-    );
+         Focus strictly on high-signal, verifiable bugs in the changed code; avoid speculative noise.\n";
 
-    sessions::redact_secrets_for_workspace(ws, &bg)
+    let redacted_body = sessions::redact_secrets_for_workspace(ws, &bg);
+    let max_body = MAX_OCR_BACKGROUND_CHARS.saturating_sub(rubric.chars().count() + 16);
+    let mut final_bg = truncate_line(&redacted_body, max_body);
+    final_bg.push_str(rubric);
+    truncate_line(&final_bg, MAX_OCR_BACKGROUND_CHARS)
 }
 
 fn write_ocr_config_json(
@@ -1218,9 +1255,21 @@ fn write_ocr_config_json(
     route: &OcrModelRoute,
     use_openrouter_preset: bool,
 ) -> Result<()> {
+    let api_base = route
+        .api_base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ws.config.ocr.api_base);
+    let protocol = route
+        .protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ws.config.ocr.protocol);
     let mut provider_entry = serde_json::Map::new();
-    provider_entry.insert("url".into(), serde_json::json!(ws.config.ocr.api_base));
-    provider_entry.insert("protocol".into(), serde_json::json!(ws.config.ocr.protocol));
+    provider_entry.insert("url".into(), serde_json::json!(api_base));
+    provider_entry.insert("protocol".into(), serde_json::json!(protocol));
     provider_entry.insert(
         "timeout_sec".into(),
         serde_json::json!(ws.config.ocr.http_timeout_secs),
@@ -1447,7 +1496,19 @@ pub fn execute_ocr_review(
     let stderr_path = run_dir.join("stderr.log");
     fs::write(&bg_path, &bg_text)?;
 
-    let use_openrouter_preset = is_openrouter_api(&ws.config.ocr.api_base);
+    let route_api_base = route
+        .api_base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ws.config.ocr.api_base);
+    let route_protocol = route
+        .protocol
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ws.config.ocr.protocol);
+    let use_openrouter_preset = is_openrouter_api(route_api_base);
     write_ocr_config_json(&ocr_home, ws, &route, use_openrouter_preset)?;
 
     let mut cmd = Command::new(&binary);
@@ -1508,10 +1569,10 @@ pub fn execute_ocr_review(
             .env_remove("OCR_LLM_MODEL")
             .env_remove("OCR_LLM_PROTOCOL");
     } else {
-        cmd.env("OCR_LLM_URL", &ws.config.ocr.api_base)
+        cmd.env("OCR_LLM_URL", route_api_base)
             .env("OCR_LLM_TOKEN", &api_key)
             .env("OCR_LLM_MODEL", &route.model)
-            .env("OCR_LLM_PROTOCOL", &ws.config.ocr.protocol)
+            .env("OCR_LLM_PROTOCOL", route_protocol)
             .env_remove("OPENROUTER_API_KEY");
     }
 
@@ -1659,13 +1720,23 @@ pub fn execute_ocr_review(
         Ok(v) => v,
         Err(e) => {
             let (kind, reason) = classify_ocr_failure(&raw_stderr, Some(&json_out));
+            let err_str = e.to_string();
+            let detail = if reason == "OCR execution failed"
+                || reason
+                    .to_ascii_lowercase()
+                    .contains("analysis execution failed")
+            {
+                err_str
+            } else {
+                format!("{err_str} ({reason})")
+            };
             return fallback_review_to_peer(
                 ws,
                 &conn,
                 review_id,
                 &vendor,
                 kind,
-                &format!("{e} ({reason})"),
+                &detail,
                 version,
             );
         }
@@ -2041,6 +2112,14 @@ mod tests {
 
         let (k4, _) = classify_ocr_failure("fatal: bad revision 'nope'", None);
         assert_eq!(k4, OcrFailureKind::LocalOrInput);
+
+        // Noisy analysis warning must not hide the real HTTP/provider error line
+        let (k5, msg5) = classify_ocr_failure(
+            "[ocr] warning: analysis execution failed; see the Analysis diagnostics in the result\nError: HTTP 503 UNAVAILABLE high demand",
+            None,
+        );
+        assert_eq!(k5, OcrFailureKind::RateLimited);
+        assert!(msg5.contains("503"), "expected 503 error, got: {msg5}");
     }
 
     #[test]
