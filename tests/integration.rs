@@ -9,7 +9,64 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+/// RAII child-process guard that spawns the child in its own process group (`process_group(0)`
+/// on Unix) and terminates the entire process group (child + grandchildren like `mock-ssh` /
+/// `sleep`) deterministically on `Drop` (including unwinding panics).
+struct ChildGroupGuard {
+    child: std::process::Child,
+    reaped: bool,
+}
+
+impl ChildGroupGuard {
+    fn spawn(cmd: &mut Command) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn().expect("failed spawning guarded child process");
+        Self {
+            child,
+            reaped: false,
+        }
+    }
+
+    fn terminate_and_wait(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let pid = self.child.id() as libc::pid_t;
+        #[cfg(unix)]
+        unsafe {
+            // Send SIGTERM to the entire process group first, then escalate to SIGKILL if needed
+            let _ = libc::kill(-pid, libc::SIGTERM);
+        }
+        let dl = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < dl {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                self.reaped = true;
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
+}
+
+impl Drop for ChildGroupGuard {
+    fn drop(&mut self) {
+        self.terminate_and_wait();
+    }
+}
+
 fn setup_temp_repo() -> (TempDir, PathBuf) {
+    tmux::enable_process_test_tmux_isolation();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
 
@@ -126,6 +183,10 @@ fallback = ["gpu1"]
         .unwrap()
         .success());
     assert!(Command::new("git")
+        .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+        .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+        .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+        .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
         .args(["commit", "-m", "initial"])
         .current_dir(&root)
         .status()
@@ -136,6 +197,7 @@ fallback = ["gpu1"]
 }
 
 fn bin_path() -> PathBuf {
+    tmux::enable_process_test_tmux_isolation();
     PathBuf::from(env!("CARGO_BIN_EXE_peerswarm"))
 }
 
@@ -433,7 +495,8 @@ fn test_mail_broadcast_breaker_warnings_and_reactive_wait() {
     });
 
     thread::sleep(Duration::from_millis(350));
-    // Verify waiter_pid was registered and peer shows status=waiting
+    // Verify waiter_pid was registered and peer shows status=waiting (isolated scratch socket!)
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
     let health = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
     assert!(health.waiter_alive);
     assert_eq!(health.status, "waiting");
@@ -985,12 +1048,18 @@ fn wait_for_file(path: &Path, secs: u64) {
 
 #[test]
 fn test_tmux_fake_cli_launch_health_nudge_and_circuit_breaker() {
-    if !tmux::tmux_available() {
-        return;
-    }
+    assert!(
+        tmux::tmux_available(),
+        "tmux binary is required on PATH for real-tmux integration tests; refusing silent pass"
+    );
+    let mut tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
     let sess_name = format!("ps-it-{}", std::process::id());
+    tmux_guard
+        .preflight_start_scratch_server("ps-it-sentinel")
+        .expect("scratch tmux server preflight must succeed before launch_peers");
+    tmux_guard.track_session(&sess_name);
 
     // Fake CLI script that prints an idle prompt, then reads input lines
     let fake_cli = root.join("fake-cli.sh");
@@ -1055,16 +1124,6 @@ yolo = true
     );
     std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
 
-    struct TmuxCleanup(String);
-    impl Drop for TmuxCleanup {
-        fn drop(&mut self) {
-            let _ = Command::new("tmux")
-                .args(["kill-session", "-t", &self.0])
-                .output();
-        }
-    }
-    let _cleanup = TmuxCleanup(sess_name.clone());
-
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
     let conn = open_workspace_db(&ws).unwrap();
@@ -1105,14 +1164,19 @@ yolo = true
 
 #[test]
 fn test_watchdog_auto_recovery_restart_and_intentional_stop() {
-    if !tmux::tmux_available() {
-        eprintln!("skipping watchdog tmux test: tmux unavailable");
-        return;
-    }
+    assert!(
+        tmux::tmux_available(),
+        "tmux binary is required on PATH for real-tmux watchdog test; refusing silent pass"
+    );
+    let mut tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
 
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
     let sess_name = format!("ps-wdog-{}", std::process::id());
+    tmux_guard
+        .preflight_start_scratch_server("ps-wdog-sentinel")
+        .expect("scratch tmux server preflight must succeed before launch_peers");
+    tmux_guard.track_session(&sess_name);
 
     let fake_cli = root.join("fake-wdog-cli.sh");
     std::fs::write(
@@ -1156,16 +1220,6 @@ yolo = true
         fake_cli.display()
     );
     std::fs::write(root.join("peerswarm.toml"), cfg).unwrap();
-
-    struct TmuxCleanup(String);
-    impl Drop for TmuxCleanup {
-        fn drop(&mut self) {
-            let _ = Command::new("tmux")
-                .args(["kill-session", "-t", &self.0])
-                .output();
-        }
-    }
-    let _cleanup = TmuxCleanup(sess_name);
 
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
@@ -1614,6 +1668,7 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     assert_eq!(cand.account_id, "vimoin");
 
     // Switch to vimoin, mark tpurtell exhausted, put vimoin at 18% -> NOW MODERATE (last account <= 20%)!
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
     let sw = accounts::switch_account(&ws, &conn, "claude", Some("vimoin"), "test failover", false, false).unwrap();
     assert_eq!(sw.from_account, "tpurtell");
     assert_eq!(sw.to_account, "vimoin");
@@ -2474,7 +2529,16 @@ fn test_external_gpu_db_idle_alert_swarm_log_and_fork_worktree() {
     assert!(Command::new("git").args(["config", "user.name", "t"]).current_dir(&fork_dir).status().unwrap().success());
     std::fs::write(fork_dir.join("kernel.py"), "x = 1\n").unwrap();
     assert!(Command::new("git").args(["add", "."]).current_dir(&fork_dir).status().unwrap().success());
-    assert!(Command::new("git").args(["commit", "-m", "init"]).current_dir(&fork_dir).status().unwrap().success());
+    assert!(Command::new("git")
+        .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+        .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+        .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+        .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+        .args(["commit", "-m", "init"])
+        .current_dir(&fork_dir)
+        .status()
+        .unwrap()
+        .success());
 
     let wt = state::create_task_worktree_for_repo(
         &ws,
@@ -2589,7 +2653,11 @@ held_slots() {{
 printf 'CALL host=%s cmd=%s\n' "$HOST" "$REMOTE_CMD" >> "$MOCK_DIR/ssh_calls.log"
 
 if [ -f "$MOCK_DIR/hang_host_$HOST" ]; then
-    sleep 10
+    i=0
+    while [ -d "$MOCK_DIR" ] && [ -f "$MOCK_DIR/hang_host_$HOST" ] && [ "$i" -lt 100 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
     exit 255
 fi
 
@@ -2691,8 +2759,10 @@ if [[ "$REMOTE_CMD" == *"systemd-run --user "* ]]; then
     if [ -f "$MOCK_DIR/handshake_delay_gate" ]; then
         printf '%s\n' "$REMOTE_CMD" > "$MOCK_DIR/captured_launch_cmd"
         touch "$MOCK_DIR/handshake_in_flight"
-        while [ ! -f "$MOCK_DIR/release_delayed_sshd" ]; do
+        i=0
+        while [ -d "$MOCK_DIR" ] && [ ! -f "$MOCK_DIR/release_delayed_sshd" ] && [ "$i" -lt 400 ]; do
             sleep 0.05
+            i=$((i + 1))
         done
         exit 255
     fi
@@ -2716,8 +2786,10 @@ if [[ "$REMOTE_CMD" == *"systemd-run --user "* ]]; then
         exit 255
     fi
     if [ -f "$MOCK_DIR/hold_remote" ]; then
-        while [ ! -f "$MOCK_DIR/release_remote" ] && [ ! -f "$MOCK_DIR/remote_stop_requested" ]; do
+        i=0
+        while [ -d "$MOCK_DIR" ] && [ ! -f "$MOCK_DIR/release_remote" ] && [ ! -f "$MOCK_DIR/remote_stop_requested" ] && [ "$i" -lt 400 ]; do
             sleep 0.05
+            i=$((i + 1))
         done
     fi
     if [ -f "$MOCK_DIR/remote_stop_requested" ]; then
@@ -4716,8 +4788,9 @@ fn test_remote_durable_job_collector_auto_recovery_timeout_intent_backfill_and_s
     std::fs::write(mock_dir.join("remote_state"), "inactive\n").unwrap();
     std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
 
-    // Start real `peerswarm serve` collector with mock PATH and wait for automatic recovery
-    let mut serve_child = Command::new(&bin)
+    // Start real `peerswarm serve` collector with mock PATH + tmux isolation + process-group guard
+    let mut serve_cmd = Command::new(&bin);
+    serve_cmd
         .env("PATH", &mock_path)
         .args([
             "--root",
@@ -4732,9 +4805,9 @@ fn test_remote_durable_job_collector_auto_recovery_timeout_intent_backfill_and_s
             "--no-watchdog",
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(std::process::Stdio::null());
+    tmux::ScopedTestTmuxSocket::block_tmux_in_child_cmd(&mut serve_cmd);
+    let mut serve_child = ChildGroupGuard::spawn(&mut serve_cmd);
 
     let recov_dl = Instant::now() + Duration::from_secs(10);
     loop {
@@ -4744,8 +4817,7 @@ fn test_remote_durable_job_collector_auto_recovery_timeout_intent_backfill_and_s
             break;
         }
         if Instant::now() >= recov_dl {
-            let _ = serve_child.kill();
-            let _ = serve_child.wait();
+            serve_child.terminate_and_wait();
             panic!(
                 "collector failed to auto-reconcile fenced job #{cr_id}: job={:?} res={:?}",
                 jobs::get_job(&conn, cr_id).unwrap(),
@@ -4754,8 +4826,7 @@ fn test_remote_durable_job_collector_auto_recovery_timeout_intent_backfill_and_s
         }
         thread::sleep(Duration::from_millis(100));
     }
-    let _ = serve_child.kill();
-    let _ = serve_child.wait();
+    serve_child.terminate_and_wait();
     let cr_done = jobs::get_job(&conn, cr_id).unwrap();
     assert_eq!(cr_done.status, "succeeded");
     assert_eq!(cr_done.exit_code, Some(0));
@@ -4892,7 +4963,8 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
     std::fs::write(mock_dir.join("remote_exit_code"), "0\n").unwrap();
 
     // Run `peerswarm serve` collector: healthy `seed-a` orphan MUST recover within 1 tick despite hanging `seed-b`!
-    let mut serve_child = Command::new(&bin)
+    let mut serve_cmd = Command::new(&bin);
+    serve_cmd
         .env("PATH", &mock_path)
         .args([
             "--root",
@@ -4907,9 +4979,9 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
             "--no-watchdog",
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(std::process::Stdio::null());
+    tmux::ScopedTestTmuxSocket::block_tmux_in_child_cmd(&mut serve_cmd);
+    let mut serve_child = ChildGroupGuard::spawn(&mut serve_cmd);
 
     let recov_dl = Instant::now() + Duration::from_secs(6);
     loop {
@@ -4919,8 +4991,7 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
             break;
         }
         if Instant::now() >= recov_dl {
-            let _ = serve_child.kill();
-            let _ = serve_child.wait();
+            serve_child.terminate_and_wait();
             panic!(
                 "dead host seed-b starved healthy orphan seed-a! ho={:?} res_a={:?}",
                 jobs::get_job(&conn, ho_id).unwrap(),
@@ -4929,8 +5000,7 @@ fn test_remote_durable_job_pid_reuse_dead_host_starvation_crash_max_run_and_term
         }
         thread::sleep(Duration::from_millis(100));
     }
-    let _ = serve_child.kill();
-    let _ = serve_child.wait();
+    serve_child.terminate_and_wait();
     // Hanging `seed-b` orphans MUST remain safely fenced!
     assert_eq!(query_resource_entry(&ws, &mut conn, "seed-b").held_slots, 2);
     let _ = std::fs::remove_file(mock_dir.join("hang_host_seed-b"));
@@ -9175,6 +9245,7 @@ fn setup_worker_capable_repo_with_host(
     coordinator_host: Option<&str>,
     worker_host: &str,
 ) -> (TempDir, PathBuf) {
+    tmux::enable_process_test_tmux_isolation();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_path_buf();
 
@@ -9290,6 +9361,10 @@ watch_paths = ["~/Developer/demo/peerswarm.state"]
         .unwrap()
         .success());
     assert!(Command::new("git")
+        .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+        .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+        .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+        .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
         .args(["commit", "-m", "initial"])
         .current_dir(&root)
         .status()
@@ -10389,6 +10464,10 @@ fn test_council_36_git_native_sync_multilevel_submodules_immutable_generations_a
 
     let run_git = |dir: &Path, args: &[&str]| -> String {
         let out = Command::new("git")
+            .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+            .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+            .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+            .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
             .args(args)
             .current_dir(dir)
             .output()
@@ -11052,7 +11131,15 @@ fn test_council_36_review_39_staging_cas_hostname_db_guard_tee_failure_and_sync_
     let remote_git = sync_tmp.path().join("remote-sync");
     std::fs::create_dir_all(&local_git).unwrap();
     let run_git = |dir: &Path, args: &[&str]| {
-        let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+        let out = Command::new("git")
+            .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+            .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+            .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+            .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
     };
     run_git(&local_git, &["init", "-b", "dev"]);
@@ -11707,6 +11794,7 @@ fn test_review56_remote_holder_validation_and_dismissal_clear_on_recovery() {
     assert_eq!(rec_before.status_dismissed_status.as_deref(), Some("rate_limited"));
 
     // Probe transitions claude (with live waiter_pid and no tmux pane) to status="waiting" -> clears dismissal!
+    let _tmux_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
     let health = tmux::probe_peer_health(&ws, &conn, "claude").unwrap();
     assert_eq!(health.status, "waiting");
     assert!(!health.status_dismissed);
@@ -16380,5 +16468,222 @@ remote_repo = "{}"
         String::from_utf8_lossy(&lr.stdout).contains(&sha_c),
         "expected synced submodule HEAD {sha_c} in retry logs:\n{}",
         String::from_utf8_lossy(&lr.stdout)
+    );
+}
+
+#[test]
+fn test_tmux_isolation_fake_wrapper_enforces_scratch_socket_and_production_ignores_env() {
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let bin = bin_path();
+
+    // Recording fake `tmux` wrapper placed FIRST on PATH: logs every invocation's argv + TMUX/TMUX_TMPDIR
+    // so we NEVER contact the real or default tmux server while verifying every isolation contract!
+    let fake_tmp = TempDir::new().unwrap();
+    let fake_bin = fake_tmp.path().join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let log_file = fake_tmp.path().join("tmux-calls.log");
+    let fake_tmux = fake_bin.join("tmux");
+    std::fs::write(
+        &fake_tmux,
+        format!(
+            r#"#!/bin/sh
+LOG={log}
+printf 'TMUX=%s|TMUX_TMPDIR=%s|ARGS=%s\n' "${{TMUX-}}" "${{TMUX_TMPDIR-}}" "$*" >> "$LOG"
+# Handle -V cleanly if ever checked
+if [ "${{1-}}" = "-V" ]; then
+    echo "tmux 3.4-fake"
+    exit 0
+fi
+exit 0
+"#,
+            log = tmux::shell_quote(&log_file.display().to_string())
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    let fake_path = format!("{}:{orig_path}", fake_bin.display());
+
+    // 1. Valid test isolation: EVERY server-contacting CLI command (`status`, `stop`, `attach`,
+    //    `account switch`, and `serve` collector!) MUST pass `-S <exact_scratch_sock>` AND strip
+    //    `TMUX` & `TMUX_TMPDIR` (even when poisoned in parent env!).
+    let scratch_guard = tmux::ScopedTestTmuxSocket::new().unwrap();
+    let expected_prefix = format!(
+        "TMUX=|TMUX_TMPDIR=|ARGS=-S {} ",
+        scratch_guard.socket_path().display()
+    );
+
+    let run_isolated = |args: &[&str]| {
+        let mut cmd = Command::new(&bin);
+        cmd.env("PATH", &fake_path)
+            .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+            .env_remove("PEERSWARM_ROOT")
+            .env_remove("PEERSWARM_HOST_ROLE")
+            .env("TMUX", "/tmp/tmux-9999/default,1234,0")
+            .env("TMUX_TMPDIR", "/tmp/poison-tmux-dir")
+            .env("PEERSWARM_TMUX_SOCKET", "/tmp/tmux-9999/default");
+        scratch_guard.configure_child_cmd(&mut cmd);
+        cmd.arg("--root").arg(&root).args(args);
+        cmd.output().unwrap()
+    };
+
+    let _ = run_isolated(&["status"]);
+    let _ = run_isolated(&["stop"]);
+    let _ = run_isolated(&["attach"]);
+
+    // Also run `peerswarm serve` briefly with our scratch socket configured and verify collector probes
+    let mut serve_cmd = Command::new(&bin);
+    serve_cmd
+        .env("PATH", &fake_path)
+        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "serve",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--no-usage-probe",
+            "--no-auto-failover",
+            "--no-watchdog",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    scratch_guard.configure_child_cmd(&mut serve_cmd);
+    let mut serve_guard = ChildGroupGuard::spawn(&mut serve_cmd);
+    thread::sleep(Duration::from_millis(600));
+    serve_guard.terminate_and_wait();
+
+    let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
+    let lines: Vec<&str> = logged.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        !lines.is_empty(),
+        "expected fake tmux wrapper to record server calls under valid test isolation"
+    );
+    for line in &lines {
+        if line.contains("|ARGS=-V") {
+            continue;
+        }
+        assert!(
+            line.starts_with(&expected_prefix),
+            "EVERY tmux server call under test isolation MUST use `-S <scratch>` and strip TMUX/TMUX_TMPDIR!\nexpected prefix: {expected_prefix}\ngot: {line}"
+        );
+    }
+
+    // 2. Pre-launch strict refusal: invalid/missing sockets under `PEERSWARM_TEST_TMUX_ISOLATION=1`
+    //    MUST refuse BEFORE spawning `tmux` (0 calls added to fake-tmux log!).
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+    let default_sock = format!("/tmp/tmux-{uid}/default");
+    let other_tmp = TempDir::new().unwrap();
+    let outside_sock = other_tmp.path().canonicalize().unwrap().join("outside.sock");
+    let inherited_sock = scratch_guard.root_dir().join("inherited.sock");
+    let traversal_sock = format!("{}/../escape.sock", scratch_guard.root_dir().display());
+
+    let bad_cases: Vec<(&str, Option<&str>, Option<&str>, Option<String>)> = vec![
+        ("missing_both", None, None, None),
+        ("empty_sock", Some(""), Some(scratch_guard.root_dir().to_str().unwrap()), None),
+        ("whitespace_sock", Some("   "), Some(scratch_guard.root_dir().to_str().unwrap()), None),
+        ("relative_sock", Some("./rel.sock"), Some(scratch_guard.root_dir().to_str().unwrap()), None),
+        (
+            "traversal_sock",
+            Some(&traversal_sock),
+            Some(scratch_guard.root_dir().to_str().unwrap()),
+            None,
+        ),
+        ("default_sock", Some(&default_sock), Some(scratch_guard.root_dir().to_str().unwrap()), None),
+        (
+            "outside_root",
+            Some(outside_sock.to_str().unwrap()),
+            Some(scratch_guard.root_dir().to_str().unwrap()),
+            None,
+        ),
+        (
+            "shared_tmp_root",
+            Some("/tmp/ps-bad.sock"),
+            Some("/tmp"),
+            None,
+        ),
+        (
+            "matches_inherited_tmux",
+            Some(inherited_sock.to_str().unwrap()),
+            Some(scratch_guard.root_dir().to_str().unwrap()),
+            Some(format!("{},1234,0", inherited_sock.display())),
+        ),
+    ];
+
+    for (label, sock_opt, root_opt, inh_tmux) in bad_cases {
+        let _ = std::fs::remove_file(&log_file);
+        let mut cmd = Command::new(&bin);
+        cmd.env("PATH", &fake_path)
+            .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+            .env_remove("PEERSWARM_ROOT")
+            .env_remove("PEERSWARM_HOST_ROLE")
+            .env(tmux::ENV_TEST_TMUX_ISOLATION, "1")
+            .env_remove(tmux::ENV_TEST_TMUX_SOCKET)
+            .env_remove(tmux::ENV_TEST_TMUX_ROOT)
+            .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR");
+        if let Some(s) = sock_opt {
+            cmd.env(tmux::ENV_TEST_TMUX_SOCKET, s);
+        }
+        if let Some(r) = root_opt {
+            cmd.env(tmux::ENV_TEST_TMUX_ROOT, r);
+        }
+        if let Some(t) = inh_tmux {
+            cmd.env("TMUX", t);
+        }
+        let out = cmd
+            .args(["--root", root.to_str().unwrap(), "attach"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "case '{label}' must fail closed on `attach`"
+        );
+        let calls_after = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(
+            calls_after.trim().is_empty(),
+            "case '{label}' MUST refuse BEFORE spawning tmux! logged:\n{calls_after}"
+        );
+    }
+
+    // 3. Production safety (I6): with `PEERSWARM_TEST_TMUX_ISOLATION` UNSET, stray
+    //    `PEERSWARM_TMUX_SOCKET` and `PEERSWARM_TEST_TMUX_SOCKET` env vars are COMPLETELY IGNORED!
+    let _ = std::fs::remove_file(&log_file);
+    let prod_out = Command::new(&bin)
+        .env("PATH", &fake_path)
+        .env("PEERSWARM_STATE_DIR", &ws.state_dir)
+        .env_remove("PEERSWARM_ROOT")
+        .env_remove("PEERSWARM_HOST_ROLE")
+        .env_remove(tmux::ENV_TEST_TMUX_ISOLATION)
+        .env("PEERSWARM_TMUX_SOCKET", "/tmp/stray-legacy.sock")
+        .env(tmux::ENV_TEST_TMUX_ROOT, scratch_guard.root_dir())
+        .env(tmux::ENV_TEST_TMUX_SOCKET, scratch_guard.socket_path())
+        .env_remove("TMUX")
+        .env_remove("TMUX_TMPDIR")
+        .args(["--root", root.to_str().unwrap(), "attach"])
+        .output()
+        .unwrap();
+    assert!(
+        prod_out.status.success(),
+        "production attach against fake tmux should succeed: {}",
+        String::from_utf8_lossy(&prod_out.stderr)
+    );
+    let prod_log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        !prod_log.trim().is_empty() && !prod_log.contains("-S "),
+        "production binary MUST ignore PEERSWARM_TMUX_SOCKET and PEERSWARM_TEST_TMUX_SOCKET! got:\n{prod_log}"
     );
 }

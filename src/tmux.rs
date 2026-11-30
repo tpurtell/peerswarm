@@ -7,7 +7,12 @@ use anyhow::{bail, Context, Result};
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
@@ -71,8 +76,471 @@ pub struct NudgeOutcome {
     pub reason: String,
 }
 
+/// Internal test-only environment variables.
+/// In normal production runs (`PEERSWARM_TEST_TMUX_ISOLATION` unset and process test isolation
+/// disabled), these AND any legacy `PEERSWARM_TMUX_SOCKET` env var are COMPLETELY IGNORED.
+pub const ENV_TEST_TMUX_ISOLATION: &str = "PEERSWARM_TEST_TMUX_ISOLATION";
+pub const ENV_TEST_TMUX_ROOT: &str = "PEERSWARM_TEST_TMUX_ROOT";
+pub const ENV_TEST_TMUX_SOCKET: &str = "PEERSWARM_TEST_TMUX_SOCKET";
+
+static PROCESS_TEST_TMUX_ISOLATION: AtomicBool = AtomicBool::new(false);
+static TEST_TMUX_SOCKET_SEQ: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Thread-local `(allowed_root, socket_path)` installed by `ScopedTestTmuxSocket` or propagated
+    /// to helper threads spawned during test isolation.
+    static THREAD_TEST_TMUX_SOCKET: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
+}
+
+/// Enable process-wide fail-closed tmux test isolation (used by the integration test suite).
+/// Once enabled, ANY tmux server command without an active, validated scratch socket fails
+/// closed BEFORE spawning `tmux`.
+pub fn enable_process_test_tmux_isolation() {
+    PROCESS_TEST_TMUX_ISOLATION.store(true, Ordering::SeqCst);
+}
+
+fn is_test_tmux_isolation_active() -> bool {
+    if PROCESS_TEST_TMUX_ISOLATION.load(Ordering::SeqCst) {
+        return true;
+    }
+    if THREAD_TEST_TMUX_SOCKET.with(|cell| cell.borrow().is_some()) {
+        return true;
+    }
+    std::env::var(ENV_TEST_TMUX_ISOLATION)
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+}
+
+fn current_thread_test_tmux_socket() -> Option<(PathBuf, PathBuf)> {
+    THREAD_TEST_TMUX_SOCKET.with(|cell| cell.borrow().clone())
+}
+
+fn default_tmux_socket_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+
+    let default_tmp = PathBuf::from(format!("/tmp/tmux-{uid}"));
+    dirs.push(default_tmp.clone());
+    if let Ok(c) = default_tmp.canonicalize() {
+        if !dirs.contains(&c) {
+            dirs.push(c);
+        }
+    }
+    if let Ok(canon_tmp) = Path::new("/tmp").canonicalize() {
+        let alt = canon_tmp.join(format!("tmux-{uid}"));
+        if !dirs.contains(&alt) {
+            dirs.push(alt);
+        }
+    }
+    if let Ok(tmpdir) = std::env::var("TMUX_TMPDIR") {
+        let trimmed = tmpdir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed).join(format!("tmux-{uid}"));
+            dirs.push(p.clone());
+            if let Ok(c) = p.canonicalize() {
+                if !dirs.contains(&c) {
+                    dirs.push(c);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn inherited_tmux_socket_path() -> Option<PathBuf> {
+    let raw = std::env::var("TMUX").ok()?;
+    let first = raw.split(',').next()?.trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(first))
+    }
+}
+
+/// Strictly validate that `socket_path` is an absolute, non-traversal scratch socket inside
+/// `allowed_root` and can NEVER alias the default tmux server or an inherited `$TMUX` server.
+pub fn validate_test_tmux_socket(socket_path: &Path, allowed_root: &Path) -> Result<PathBuf> {
+    let sock_str = socket_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("test tmux socket path is not valid UTF-8"))?;
+    let root_str = allowed_root
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("test tmux root path is not valid UTF-8"))?;
+    if sock_str.trim().is_empty() || sock_str != sock_str.trim() {
+        bail!("test tmux socket path is empty or has surrounding whitespace");
+    }
+    if root_str.trim().is_empty() || root_str != root_str.trim() {
+        bail!("test tmux root path is empty or has surrounding whitespace");
+    }
+    if !socket_path.is_absolute() {
+        bail!(
+            "refusing relative test tmux socket path '{}'",
+            socket_path.display()
+        );
+    }
+    if !allowed_root.is_absolute() {
+        bail!(
+            "refusing relative test tmux root path '{}'",
+            allowed_root.display()
+        );
+    }
+    if socket_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!(
+            "refusing parent-traversal test tmux socket path '{}'",
+            socket_path.display()
+        );
+    }
+    if allowed_root
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!(
+            "refusing parent-traversal test tmux root path '{}'",
+            allowed_root.display()
+        );
+    }
+
+    let canon_root = allowed_root.canonicalize().with_context(|| {
+        format!(
+            "test tmux root '{}' does not exist or cannot be canonicalized",
+            allowed_root.display()
+        )
+    })?;
+    if !canon_root.is_dir() {
+        bail!(
+            "test tmux root '{}' is not a directory",
+            canon_root.display()
+        );
+    }
+    // Reject overly broad shared system temp roots as `allowed_root`
+    for forbidden in ["/", "/tmp", "/var/tmp"] {
+        let fp = Path::new(forbidden);
+        if canon_root == fp || fp.canonicalize().map(|c| c == canon_root).unwrap_or(false) {
+            bail!(
+                "refusing shared system directory '{}' as test tmux root",
+                canon_root.display()
+            );
+        }
+    }
+
+    let file_name = socket_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow::anyhow!("test tmux socket path has no valid file name"))?;
+    if file_name.is_empty() || file_name == "." || file_name == ".." || file_name == "default" {
+        bail!("refusing unsafe test tmux socket file name '{file_name}'");
+    }
+
+    let parent = socket_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("test tmux socket path has no parent directory"))?;
+    let canon_parent = parent.canonicalize().with_context(|| {
+        format!(
+            "test tmux socket parent '{}' does not exist or cannot be canonicalized",
+            parent.display()
+        )
+    })?;
+    if !canon_parent.is_dir() {
+        bail!(
+            "test tmux socket parent '{}' is not a directory",
+            canon_parent.display()
+        );
+    }
+    if !canon_parent.starts_with(&canon_root) {
+        bail!(
+            "refusing test tmux socket '{}' outside allowed scratch root '{}'",
+            socket_path.display(),
+            canon_root.display()
+        );
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlinked test tmux socket '{}'",
+                socket_path.display()
+            );
+        }
+    }
+
+    let resolved = canon_parent.join(file_name);
+    for def_dir in default_tmux_socket_dirs() {
+        if canon_root == def_dir
+            || canon_root.starts_with(&def_dir)
+            || canon_parent == def_dir
+            || canon_parent.starts_with(&def_dir)
+            || resolved.starts_with(&def_dir)
+        {
+            bail!(
+                "refusing test tmux socket '{}' inside default tmux socket dir '{}'",
+                resolved.display(),
+                def_dir.display()
+            );
+        }
+    }
+    if let Some(inh) = inherited_tmux_socket_path() {
+        let inh_canon = inh.canonicalize().unwrap_or_else(|_| inh.clone());
+        if resolved == inh || resolved == inh_canon {
+            bail!(
+                "refusing test tmux socket '{}' matching inherited $TMUX socket",
+                resolved.display()
+            );
+        }
+        if let Some(inh_parent) = inh.parent() {
+            let inh_parent_canon = inh_parent
+                .canonicalize()
+                .unwrap_or_else(|_| inh_parent.to_path_buf());
+            if canon_parent == inh_parent || canon_parent == inh_parent_canon {
+                bail!(
+                    "refusing test tmux socket '{}' inside inherited $TMUX socket directory",
+                    resolved.display()
+                );
+            }
+        }
+    }
+
+    Ok(resolved)
+}
+
+fn resolve_active_test_tmux_socket() -> Result<Option<PathBuf>> {
+    if !is_test_tmux_isolation_active() {
+        return Ok(None);
+    }
+    if let Some((root, sock)) = current_thread_test_tmux_socket() {
+        return validate_test_tmux_socket(&sock, &root).map(Some);
+    }
+    // Child-process test isolation: require BOTH explicit `PEERSWARM_TEST_TMUX_ISOLATION=1` AND
+    // valid `PEERSWARM_TEST_TMUX_SOCKET` + `PEERSWARM_TEST_TMUX_ROOT`!
+    let sock_raw = std::env::var(ENV_TEST_TMUX_SOCKET).unwrap_or_default();
+    let root_raw = std::env::var(ENV_TEST_TMUX_ROOT).unwrap_or_default();
+    if sock_raw.trim().is_empty() || root_raw.trim().is_empty() {
+        bail!(
+            "test tmux isolation is active, but {ENV_TEST_TMUX_SOCKET}/{ENV_TEST_TMUX_ROOT} is not configured; refusing to contact default tmux server"
+        );
+    }
+    validate_test_tmux_socket(Path::new(&sock_raw), Path::new(&root_raw)).map(Some)
+}
+
+/// Non-`Send` RAII guard that creates its own private `0700` scratch directory and unique tmux
+/// socket path, installs thread-local test isolation, and cleans up ONLY tracked sessions and
+/// the scratch server it owns on `Drop`.
+pub struct ScopedTestTmuxSocket {
+    owned_dir: PathBuf,
+    socket_path: PathBuf,
+    prev_thread_override: Option<(PathBuf, PathBuf)>,
+    tracked_sessions: Vec<String>,
+    _not_send: PhantomData<Rc<()>>,
+}
+
+impl ScopedTestTmuxSocket {
+    pub fn new() -> Result<Self> {
+        enable_process_test_tmux_isolation();
+        let seq = TEST_TMUX_SOCKET_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir_name = format!(
+            "ps-tmux-test-{}-{}-{}",
+            std::process::id(),
+            seq,
+            uuid::Uuid::new_v4().simple()
+        );
+        let owned_dir = std::env::temp_dir().join(dir_name);
+        std::fs::create_dir(&owned_dir).with_context(|| {
+            format!(
+                "failed creating private scratch tmux dir '{}'",
+                owned_dir.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&owned_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let canon_owned = owned_dir.canonicalize()?;
+        let socket_path = canon_owned.join(format!("s-{}-{seq}.sock", std::process::id()));
+        if socket_path.exists() {
+            let _ = std::fs::remove_dir_all(&canon_owned);
+            bail!(
+                "refusing pre-existing scratch tmux socket '{}'",
+                socket_path.display()
+            );
+        }
+        let validated = match validate_test_tmux_socket(&socket_path, &canon_owned) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&canon_owned);
+                return Err(e);
+            }
+        };
+        let prev = THREAD_TEST_TMUX_SOCKET
+            .with(|cell| cell.borrow_mut().replace((canon_owned.clone(), validated.clone())));
+        Ok(Self {
+            owned_dir: canon_owned,
+            socket_path: validated,
+            prev_thread_override: prev,
+            tracked_sessions: Vec::new(),
+            _not_send: PhantomData,
+        })
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.owned_dir
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn track_session(&mut self, session_name: impl Into<String>) {
+        let name = session_name.into();
+        if !self.tracked_sessions.contains(&name) {
+            self.tracked_sessions.push(name);
+        }
+    }
+
+    /// Pre-flight: start a sentinel session on THIS verified scratch socket BEFORE launching
+    /// peers, proving the scratch server exists on disk and responds cleanly without ever
+    /// touching the default tmux server.
+    pub fn preflight_start_scratch_server(&mut self, sentinel_session: &str) -> Result<()> {
+        let validated = validate_test_tmux_socket(&self.socket_path, &self.owned_dir)?;
+        let out = Command::new("tmux")
+            .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .args([
+                "-S",
+                validated.to_str().unwrap(),
+                "new-session",
+                "-d",
+                "-s",
+                sentinel_session,
+                "sleep 120",
+            ])
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed pre-starting scratch tmux server at '{}'",
+                    validated.display()
+                )
+            })?;
+        if !out.status.success() {
+            bail!(
+                "scratch tmux preflight failed at '{}': {}",
+                validated.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        if !validated.exists() {
+            bail!(
+                "scratch tmux socket '{}' did not appear after preflight start",
+                validated.display()
+            );
+        }
+        self.track_session(sentinel_session);
+        Ok(())
+    }
+
+    /// Pass this verified scratch socket to a child `peerswarm` command so the child process
+    /// (and its collector/threads) uses ONLY this scratch socket.
+    pub fn configure_child_cmd(&self, cmd: &mut Command) {
+        cmd.env(ENV_TEST_TMUX_ISOLATION, "1")
+            .env(ENV_TEST_TMUX_ROOT, &self.owned_dir)
+            .env(ENV_TEST_TMUX_SOCKET, &self.socket_path)
+            .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .env_remove("PEERSWARM_TMUX_SOCKET");
+    }
+
+    /// Configure a child `peerswarm` command to block ALL tmux server contact (refuses in-process
+    /// before ever spawning `tmux`).
+    pub fn block_tmux_in_child_cmd(cmd: &mut Command) {
+        cmd.env(ENV_TEST_TMUX_ISOLATION, "1")
+            .env_remove(ENV_TEST_TMUX_ROOT)
+            .env_remove(ENV_TEST_TMUX_SOCKET)
+            .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .env_remove("PEERSWARM_TMUX_SOCKET");
+    }
+}
+
+impl Drop for ScopedTestTmuxSocket {
+    fn drop(&mut self) {
+        THREAD_TEST_TMUX_SOCKET.with(|cell| {
+            *cell.borrow_mut() = self.prev_thread_override.take();
+        });
+        let Ok(validated) = validate_test_tmux_socket(&self.socket_path, &self.owned_dir) else {
+            return;
+        };
+        let Some(sock_str) = validated.to_str() else {
+            return;
+        };
+        if !validated.exists() {
+            let _ = std::fs::remove_dir_all(&self.owned_dir);
+            return;
+        }
+        // 1. Clean up every tracked session created by this test on our verified scratch socket
+        for sess in &self.tracked_sessions {
+            let _ = Command::new("tmux")
+                .env_remove("TMUX")
+                .env_remove("TMUX_TMPDIR")
+                .args(["-S", sock_str, "kill-session", "-t", sess])
+                .output();
+        }
+        // 2. If our private scratch socket still exists (we created `owned_dir` and verified
+        //    `socket_path` did not exist before `new()`), stop the scratch server cleanly.
+        let mut cleanup_ok = true;
+        if validated.exists() {
+            match Command::new("tmux")
+                .env_remove("TMUX")
+                .env_remove("TMUX_TMPDIR")
+                .args(["-S", sock_str, "kill-server"])
+                .output()
+            {
+                Ok(o) => {
+                    let stderr = String::from_utf8_lossy(&o.stderr);
+                    if !o.status.success()
+                        && !stderr.contains("no server running")
+                        && !stderr.contains("No such file")
+                    {
+                        cleanup_ok = false;
+                        eprintln!(
+                            "warning: failed stopping scratch tmux server '{}': {}",
+                            validated.display(),
+                            stderr.trim()
+                        );
+                    }
+                }
+                Err(e) => {
+                    cleanup_ok = false;
+                    eprintln!(
+                        "warning: failed executing kill-server on scratch tmux socket '{}': {e}",
+                        validated.display()
+                    );
+                }
+            }
+        }
+        // Only remove the scratch directory if cleanup succeeded (preserve socket on failure per I7)
+        if cleanup_ok {
+            let _ = std::fs::remove_dir_all(&self.owned_dir);
+        }
+    }
+}
+
+fn build_tmux_command() -> Result<Command> {
+    let mut cmd = Command::new("tmux");
+    if let Some(sock) = resolve_active_test_tmux_socket()? {
+        cmd.env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .arg("-S")
+            .arg(sock);
+    }
+    Ok(cmd)
+}
+
 fn tmux_cmd(args: &[&str]) -> Result<std::process::Output> {
-    Command::new("tmux")
+    build_tmux_command()?
         .args(args)
         .output()
         .with_context(|| format!("failed executing tmux {:?}", args))
@@ -1046,13 +1514,17 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
         let bg_cli = plan.cli.clone();
         let bg_post = peer_cfg.post_start_commands.clone();
         let bg_timeout = ws.config.watchdog.ready_timeout_secs.max(5);
+        let bg_test_socket = current_thread_test_tmux_socket();
         thread::spawn(move || {
+            let prev = THREAD_TEST_TMUX_SOCKET
+                .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), bg_test_socket));
             let _ = wait_until_pane_ready(&bg_target, &bg_cli, bg_timeout);
             for cmd in &bg_post {
                 let _ = send_tmux_line(&bg_target, cmd);
                 thread::sleep(Duration::from_millis(800));
             }
             let _ = send_tmux_line(&bg_target, &prompt);
+            THREAD_TEST_TMUX_SOCKET.with(|cell| *cell.borrow_mut() = prev);
         });
 
         if peer_id != &ws.config.project.master {
@@ -1170,8 +1642,21 @@ pub fn ensure_dashboard_window(ws: &Workspace) -> Result<()> {
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "peerswarm".to_string());
+    let mut env_prefix = String::new();
+    if is_test_tmux_isolation_active() {
+        env_prefix.push_str(&format!(
+            "unset TMUX TMUX_TMPDIR PEERSWARM_TMUX_SOCKET; export {ENV_TEST_TMUX_ISOLATION}=1; "
+        ));
+        if let Some((root, sock)) = current_thread_test_tmux_socket() {
+            env_prefix.push_str(&format!(
+                "export {ENV_TEST_TMUX_ROOT}={} {ENV_TEST_TMUX_SOCKET}={}; ",
+                shell_quote(&root.display().to_string()),
+                shell_quote(&sock.display().to_string())
+            ));
+        }
+    }
     let inner = format!(
-        "export PEERSWARM_ROOT={}; exec {} serve --bind {} --port {}",
+        "{env_prefix}export PEERSWARM_ROOT={}; exec {} serve --bind {} --port {}",
         shell_quote(&ws.repo_root.display().to_string()),
         shell_quote(&exe),
         shell_quote(&ws.config.dashboard.bind),
@@ -1287,9 +1772,13 @@ pub fn attach_peer(ws: &Workspace, peer_id: Option<&str>) -> Result<()> {
     if let Some(w) = &win {
         let _ = tmux_cmd(&["select-window", "-t", &format!("{sess}:{w}")]);
     }
-    let inside_tmux = std::env::var("TMUX")
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
+    let inside_tmux = if is_test_tmux_isolation_active() {
+        false
+    } else {
+        std::env::var("TMUX")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    };
     let (subcmd, target) = if inside_tmux {
         let t = win
             .as_ref()
@@ -1299,7 +1788,7 @@ pub fn attach_peer(ws: &Workspace, peer_id: Option<&str>) -> Result<()> {
     } else {
         ("attach-session", sess.clone())
     };
-    let status = Command::new("tmux")
+    let status = build_tmux_command()?
         .args([subcmd, "-t", &target])
         .status()
         .with_context(|| format!("failed running tmux {subcmd}"))?;
@@ -2368,6 +2857,18 @@ fn render_shell_command(
             ));
         }
     }
+    if is_test_tmux_isolation_active() {
+        parts.push(format!(
+            "unset TMUX TMUX_TMPDIR PEERSWARM_TMUX_SOCKET; export {ENV_TEST_TMUX_ISOLATION}=1"
+        ));
+        if let Some((root, sock)) = current_thread_test_tmux_socket() {
+            parts.push(format!(
+                "export {ENV_TEST_TMUX_ROOT}={} {ENV_TEST_TMUX_SOCKET}={}",
+                shell_quote(&root.display().to_string()),
+                shell_quote(&sock.display().to_string())
+            ));
+        }
+    }
     let cmd_str = argv
         .iter()
         .map(|a| shell_quote(a))
@@ -2393,4 +2894,68 @@ pub fn shell_quote(s: &str) -> String {
         return s.to_string();
     }
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_test_tmux_socket_rejects_unsafe_paths_and_accepts_private_scratch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+
+        // Valid private scratch socket inside temp dir
+        let valid_sock = root.join("ps-scratch.sock");
+        assert_eq!(
+            validate_test_tmux_socket(&valid_sock, &root).unwrap(),
+            valid_sock
+        );
+
+        // Empty / whitespace / relative / parent-traversal / default name
+        assert!(validate_test_tmux_socket(Path::new(""), &root).is_err());
+        assert!(validate_test_tmux_socket(Path::new("   "), &root).is_err());
+        assert!(validate_test_tmux_socket(Path::new("./relative.sock"), &root).is_err());
+        assert!(validate_test_tmux_socket(&root.join("../escape.sock"), &root).is_err());
+        assert!(validate_test_tmux_socket(&root.join("default"), &root).is_err());
+
+        // Shared /tmp as root must be refused
+        assert!(validate_test_tmux_socket(Path::new("/tmp/ps.sock"), Path::new("/tmp")).is_err());
+
+        // Socket outside allowed root must be refused
+        let other = tempfile::TempDir::new().unwrap();
+        let outside_sock = other.path().canonicalize().unwrap().join("other.sock");
+        assert!(validate_test_tmux_socket(&outside_sock, &root).is_err());
+
+        // Default tmux socket dir must be refused
+        #[cfg(unix)]
+        {
+            let uid = unsafe { libc::geteuid() };
+            let def = PathBuf::from(format!("/tmp/tmux-{uid}/default"));
+            assert!(validate_test_tmux_socket(&def, &root).is_err());
+            let def_other = PathBuf::from(format!("/tmp/tmux-{uid}/other.sock"));
+            assert!(validate_test_tmux_socket(&def_other, &root).is_err());
+
+            // Symlinked socket inside scratch root must be refused
+            let sym = root.join("link.sock");
+            std::os::unix::fs::symlink(&def, &sym).unwrap();
+            assert!(validate_test_tmux_socket(&sym, &root).is_err());
+        }
+    }
+
+    #[test]
+    fn test_scoped_test_tmux_socket_creates_and_cleans_up_private_dir() {
+        let guard = ScopedTestTmuxSocket::new().unwrap();
+        let root = guard.root_dir().to_path_buf();
+        let sock = guard.socket_path().to_path_buf();
+        assert!(root.is_dir());
+        assert!(!sock.exists());
+        assert!(sock.starts_with(&root));
+        assert_eq!(
+            resolve_active_test_tmux_socket().unwrap(),
+            Some(sock.clone())
+        );
+        drop(guard);
+        assert!(!root.exists(), "unused private scratch dir should be cleaned up on drop");
+    }
 }
