@@ -25218,4 +25218,108 @@ printf '{{"remote_protocol_version":1,"features":["remote_unit_v1","worker_start
         !nit7_ev.contains(nit7_secret),
         "NIT 7: secret leaked in C2 refusal event: {nit7_ev}"
     );
+
+    // =========================================================================
+    // 4. Review #311 [NIT 2]: Changing `peerswarm.toml` during C1 MUST NOT make
+    //    the printed startup line disagree with the policy actually enforced by
+    //    `run_job` (runner script + DB)!
+    // =========================================================================
+    let nit2_311_tmp = tempfile::tempdir().unwrap();
+    let (nit2_311_bin, _) = setup_real_exec_mock_ssh(nit2_311_tmp.path());
+    // Wrap mock ssh so during C1 it mutates `peerswarm.toml` on disk (`required` -> `legacy`)
+    // before forwarding to real mock ssh!
+    let orig_ssh = nit2_311_bin.join("ssh");
+    let real_mock_ssh = nit2_311_bin.join("ssh.real");
+    std::fs::rename(&orig_ssh, &real_mock_ssh).unwrap();
+    let cfg_path = root.join("peerswarm.toml");
+    let orig_cfg_txt = std::fs::read_to_string(&cfg_path).unwrap();
+    let mutated_cfg_txt = format!(
+        "{orig_cfg_txt}\n[[remote_hosts]]\nhost = \"seed-a\"\nworker_compat = \"legacy\"\n"
+    );
+    let mutated_cfg_file = nit2_311_tmp.path().join("mutated_peerswarm.toml");
+    std::fs::write(&mutated_cfg_file, &mutated_cfg_txt).unwrap();
+    std::fs::write(
+        &orig_ssh,
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             cp -f {mutated} {cfg}\n\
+             exec {real_ssh} \"$@\"\n",
+            mutated = tmux::shell_quote(&mutated_cfg_file.display().to_string()),
+            cfg = tmux::shell_quote(&cfg_path.display().to_string()),
+            real_ssh = tmux::shell_quote(&real_mock_ssh.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&orig_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let nit2_311_out = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit2_311_bin.display()))
+        .env("PEERSWARM_BIN", &bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "nit2-311-policy-consistency",
+            "--peer",
+            "agy",
+            "--host",
+            "seed-a",
+            "--locks",
+            "seed-a",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "echo",
+            "OK",
+        ])
+        .output()
+        .unwrap();
+    // Restore original config immediately
+    let _ = std::fs::write(&cfg_path, &orig_cfg_txt);
+    assert!(
+        nit2_311_out.status.success(),
+        "Review #311 NIT 2 job run failed: {}",
+        String::from_utf8_lossy(&nit2_311_out.stderr)
+    );
+    let stdout_311 = String::from_utf8_lossy(&nit2_311_out.stdout);
+    assert!(
+        stdout_311.contains("Started durable job #")
+            && !stdout_311.contains("worker_compat=legacy"),
+        "Review #311 NIT 2: startup line must match enforced `required` policy even if peerswarm.toml changed during C1: {stdout_311}"
+    );
+    // Also verify `job run --host local` prints cleanly without `worker_compat=legacy` (enforced_compat_policy = None)!
+    let local_out = Command::new(&bin)
+        .env("PATH", format!("{}:/usr/bin:/bin", nit7_bin.display()))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "job",
+            "run",
+            "--name",
+            "nit2-311-local",
+            "--peer",
+            "agy",
+            "--host",
+            "local",
+            "--workdir",
+            root.to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        local_out.status.success(),
+        "local job run failed: {}",
+        String::from_utf8_lossy(&local_out.stderr)
+    );
+    let local_stdout = String::from_utf8_lossy(&local_out.stdout);
+    assert!(
+        local_stdout.contains("Started durable job #")
+            && !local_stdout.contains("worker_compat=legacy"),
+        "local job startup line must not show worker_compat=legacy: {local_stdout}"
+    );
 }

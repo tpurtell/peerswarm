@@ -1166,4 +1166,108 @@ worker_compat = "required"
         );
         assert!(!String::from_utf8_lossy(&out_b.stdout).contains("PAYLOAD_MUST_NOT_RUN"));
     }
+
+    #[test]
+    fn test_review311_i1_build_git_rerun_hints_all_five_cases() {
+        use crate::build_git_hints::collect_git_rerun_hints;
+
+        // (a) Normal checkout with loose ref: watches HEAD, exact loose ref, packed-refs — NEVER `.git`!
+        let tmp_a = tempfile::tempdir().unwrap();
+        let git_a = tmp_a.path().join(".git");
+        std::fs::create_dir_all(git_a.join("refs/heads")).unwrap();
+        std::fs::write(git_a.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(git_a.join("refs/heads/main"), "0123456789abcdef\n").unwrap();
+        std::fs::write(git_a.join("packed-refs"), "# pack-refs\n").unwrap();
+        let hints_a = collect_git_rerun_hints(tmp_a.path());
+        assert_eq!(
+            hints_a,
+            vec![
+                git_a.join("HEAD"),
+                git_a.join("refs/heads/main"),
+                git_a.join("packed-refs"),
+            ],
+            "case (a) normal checkout hints mismatch: {hints_a:?}"
+        );
+        assert!(!hints_a.contains(&git_a));
+
+        // (b) Linked worktree (`commondir` present): skips worktree `git_dir` ref lookup, watches
+        //     worktree HEAD + common loose ref + common packed-refs — NEVER `git_dir` or `common`!
+        let tmp_b = tempfile::tempdir().unwrap();
+        let common_b = tmp_b.path().join("main-repo/.git");
+        let wt_git_b = common_b.join("worktrees/task1");
+        let wt_root_b = tmp_b.path().join("wt-task1");
+        std::fs::create_dir_all(common_b.join("refs/heads/work/agy")).unwrap();
+        std::fs::create_dir_all(&wt_git_b).unwrap();
+        std::fs::create_dir_all(&wt_root_b).unwrap();
+        std::fs::write(
+            wt_root_b.join(".git"),
+            format!("gitdir: {}\n", wt_git_b.display()),
+        )
+        .unwrap();
+        std::fs::write(wt_git_b.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_git_b.join("HEAD"), "ref: refs/heads/work/agy/demo\n").unwrap();
+        std::fs::write(common_b.join("refs/heads/work/agy/demo"), "deadbeef\n").unwrap();
+        std::fs::write(common_b.join("packed-refs"), "# pack-refs\n").unwrap();
+        let common_rel = wt_git_b.join("../..");
+        let hints_b = collect_git_rerun_hints(&wt_root_b);
+        assert_eq!(
+            hints_b,
+            vec![
+                wt_git_b.join("HEAD"),
+                common_rel.join("refs/heads/work/agy/demo"),
+                common_rel.join("packed-refs"),
+            ],
+            "case (b) linked worktree hints mismatch: {hints_b:?}"
+        );
+        assert!(!hints_b.contains(&wt_git_b), "must NEVER watch worktree git_dir");
+        assert!(!hints_b.contains(&common_rel), "must NEVER watch common git_dir");
+
+        // (c) Detached HEAD: watches HEAD + packed-refs only — NEVER `.git`!
+        let tmp_c = tempfile::tempdir().unwrap();
+        let git_c = tmp_c.path().join(".git");
+        std::fs::create_dir_all(git_c.join("refs/heads")).unwrap();
+        std::fs::write(git_c.join("HEAD"), "deadbeefcafebabe0123456789abcdef01234567\n").unwrap();
+        std::fs::write(git_c.join("packed-refs"), "# pack-refs\n").unwrap();
+        let hints_c = collect_git_rerun_hints(tmp_c.path());
+        assert_eq!(
+            hints_c,
+            vec![git_c.join("HEAD"), git_c.join("packed-refs")],
+            "case (c) detached HEAD hints mismatch: {hints_c:?}"
+        );
+
+        // (d) Packed namespaced branch (`refs/heads/feature/x` whose `refs/heads/feature/` subdir
+        //     does not exist yet, while `refs/heads` DOES exist): walks up to `refs/heads` (strictly
+        //     inside `common`/`.git`) — NEVER watches `.git`/`common` itself!
+        let tmp_d = tempfile::tempdir().unwrap();
+        let git_d = tmp_d.path().join(".git");
+        std::fs::create_dir_all(git_d.join("refs/heads")).unwrap();
+        std::fs::write(git_d.join("HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+        std::fs::write(git_d.join("packed-refs"), "deadbeef refs/heads/feature/x\n").unwrap();
+        let hints_d = collect_git_rerun_hints(tmp_d.path());
+        assert_eq!(
+            hints_d,
+            vec![
+                git_d.join("HEAD"),
+                git_d.join("refs/heads"),
+                git_d.join("packed-refs"),
+            ],
+            "case (d) packed namespaced branch hints mismatch: {hints_d:?}"
+        );
+        assert!(!hints_d.contains(&git_d));
+
+        // (e) Missing `refs/heads` (and missing `refs/`): stops before `git_dir`, NEVER watches
+        //     `git_dir` itself, and falls back cleanly to `HEAD` + `packed-refs`!
+        let tmp_e = tempfile::tempdir().unwrap();
+        let git_e = tmp_e.path().join(".git");
+        std::fs::create_dir_all(&git_e).unwrap();
+        std::fs::write(git_e.join("HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+        std::fs::write(git_e.join("packed-refs"), "deadbeef refs/heads/feature/x\n").unwrap();
+        let hints_e = collect_git_rerun_hints(tmp_e.path());
+        assert_eq!(
+            hints_e,
+            vec![git_e.join("HEAD"), git_e.join("packed-refs")],
+            "case (e) missing refs/ must fall back to HEAD + packed-refs without watching .git: {hints_e:?}"
+        );
+        assert!(!hints_e.contains(&git_e));
+    }
 }

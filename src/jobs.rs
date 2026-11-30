@@ -37,6 +37,11 @@ extern "C" fn handle_remote_signal(sig: libc::c_int) {
     REMOTE_RECEIVED_SIGNAL.store(sig, Ordering::SeqCst);
 }
 
+/// Signal handler for C1 pre-dispatch `worker-compat` checks.
+/// If multiple distinct stop signals arrive while the guard is active (e.g. `SIGINT` then
+/// `SIGTERM`), `AtomicI32::store` retains the latest signal number, which is either consumed
+/// once by the probe/`check_c1_late_signal` `Err` path OR re-delivered once to the restored
+/// handler by outermost `Drop` (never lost, never handled twice).
 extern "C" fn handle_c1_compat_signal(sig: libc::c_int) {
     C1_COMPAT_SIGNAL.store(sig, Ordering::SeqCst);
 }
@@ -110,6 +115,7 @@ impl ScopedC1SignalGuard {
 
 impl Drop for ScopedC1SignalGuard {
     fn drop(&mut self) {
+        let mut pending_to_reraise = 0;
         if let Some(lock) = C1_SIG_LOCK.get() {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             if st.depth > 0 {
@@ -129,18 +135,26 @@ impl Drop for ScopedC1SignalGuard {
                     st.replaced_term = false;
                     st.replaced_int = false;
                     st.replaced_hup = false;
-                    C1_COMPAT_SIGNAL.store(0, Ordering::SeqCst);
+                    // Review #311 [NIT 1]: consume any unconsumed signal that arrived between
+                    // `check_c1_late_signal` and `Drop`, and re-deliver it AFTER releasing the
+                    // lock so the restored original disposition handles it (zero lost-signal gap).
+                    pending_to_reraise = C1_COMPAT_SIGNAL.swap(0, Ordering::SeqCst);
                 }
+            }
+        }
+        if pending_to_reraise != 0 {
+            unsafe {
+                libc::raise(pending_to_reraise);
             }
         }
     }
 }
 
 fn check_c1_late_signal(host: &str) -> Result<()> {
-    // Review #307 NIT 4: if a stop signal arrived right after the C1 probe returned Ok
-    // (before `ScopedC1SignalGuard` drops and resets the flag), bail cleanly so we never
-    // ignore an operator stop request and never create a job row, lease, or sync.
-    let late_sig = C1_COMPAT_SIGNAL.load(Ordering::SeqCst);
+    // Review #307 NIT 4 & Review #311 NIT 1: atomically consume `C1_COMPAT_SIGNAL` so an
+    // already-handled Err abort does not double-raise in `Drop`, while any signal arriving
+    // after this check is still re-raised by `Drop` to the restored handler.
+    let late_sig = C1_COMPAT_SIGNAL.swap(0, Ordering::SeqCst);
     if late_sig != 0 {
         bail!(
             "[peerswarm-worker-compat] compatibility check for host '{host}' interrupted by signal {late_sig}; \
@@ -476,6 +490,16 @@ pub fn fail_remote_direct_dispatch(conn: &Connection, job_id: i64) -> Result<boo
 /// cgroup slice, locally or over SSH on a cluster host), capturing logs & exit status in SQLite
 /// and alerting the owning peer (and optionally master) on failure.
 pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<JobRecord> {
+    run_job_with_compat_policy(ws, conn, args).map(|(rec, _)| rec)
+}
+
+/// Same as `run_job`, also returning the exact `WorkerCompatPolicy` enforced for remote launches
+/// (`None` for local/colab jobs) so CLI output never recomputes policy from config (Review #311 NIT 2).
+pub fn run_job_with_compat_policy(
+    ws: &Workspace,
+    conn: &Connection,
+    args: RunJobArgs,
+) -> Result<(JobRecord, Option<WorkerCompatPolicy>)> {
     if args.command.is_empty() {
         bail!("job command cannot be empty");
     }
@@ -751,6 +775,9 @@ pub fn run_job(ws: &Workspace, conn: &Connection, args: RunJobArgs) -> Result<Jo
                         check_c1_late_signal(&host)?;
                     }
                     Err(crate::worker_compat::WorkerCompatProbeError::Interrupted(sig)) => {
+                        // Consume handled signal so `_c1_sig_guard`'s `Drop` does not re-raise it
+                        // after we already cleaned up SSH and are returning a clean Err (Review #311 NIT 1).
+                        C1_COMPAT_SIGNAL.swap(0, Ordering::SeqCst);
                         bail!(
                             "[peerswarm-worker-compat] compatibility check for host '{host}' interrupted by signal {sig}; \
                              SSH probe cleaned up before creating any job row, lease, or sync"
@@ -1564,7 +1591,7 @@ exit "$STATUS"
         })),
     )?;
 
-    get_job(conn, job_id)
+    Ok((get_job(conn, job_id)?, remote_compat_policy))
 }
 
 #[derive(Debug, Clone)]
@@ -7774,5 +7801,163 @@ mod tests {
         assert_eq!(after_term, libc::SIG_DFL, "SIGTERM must be restored to original SIG_DFL after drop");
         assert_eq!(flag_after_drop, 0, "C1_COMPAT_SIGNAL must be cleared on outer guard drop");
         assert!(check_c1_late_signal("maxq").is_ok(), "clean state must pass check_c1_late_signal");
+
+        // 5. Review #311 [NIT 1]: an UNCONSUMED signal arriving right after `check_c1_late_signal`
+        //    and before outermost `Drop` must be re-delivered via `libc::raise` to the restored
+        //    original signal handler (zero lost-signal gap!).
+        static RESTORED_SIG_RECEIVED: AtomicI32 = AtomicI32::new(0);
+        extern "C" fn test_restored_handler(sig: libc::c_int) {
+            RESTORED_SIG_RECEIVED.store(sig, Ordering::SeqCst);
+        }
+        RESTORED_SIG_RECEIVED.store(0, Ordering::SeqCst);
+        let mut custom_sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        custom_sa.sa_sigaction = test_restored_handler as *const () as usize;
+        unsafe {
+            libc::sigemptyset(&mut custom_sa.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGTERM, &custom_sa, &mut orig_term), 0);
+        }
+        {
+            let _guard = ScopedC1SignalGuard::install();
+            assert_eq!(read_disp(libc::SIGTERM), handler_addr);
+            // Simulate signal arriving in the tiny window AFTER `check_c1_late_signal` returned Ok,
+            // right before `_guard` drops (so `C1_COMPAT_SIGNAL` is non-zero and unconsumed!).
+            handle_c1_compat_signal(libc::SIGTERM);
+        }
+        let delivered = RESTORED_SIG_RECEIVED.load(Ordering::SeqCst);
+        let flag_after_reraise = C1_COMPAT_SIGNAL.load(Ordering::SeqCst);
+        unsafe {
+            let _ = libc::sigaction(libc::SIGTERM, &orig_term, std::ptr::null_mut());
+        }
+        assert_eq!(
+            delivered,
+            libc::SIGTERM,
+            "Review #311 NIT 1: outermost Drop must re-deliver unconsumed pending signal to restored handler"
+        );
+        assert_eq!(flag_after_reraise, 0, "C1_COMPAT_SIGNAL must be cleared after re-delivery");
+
+        // 6. Multiple signals while guard is active: latest signal retained, consumed once without
+        //    double-delivery on drop!
+        RESTORED_SIG_RECEIVED.store(0, Ordering::SeqCst);
+        unsafe {
+            assert_eq!(libc::sigaction(libc::SIGTERM, &custom_sa, &mut orig_term), 0);
+        }
+        {
+            let _guard = ScopedC1SignalGuard::install();
+            handle_c1_compat_signal(libc::SIGINT);
+            handle_c1_compat_signal(libc::SIGTERM);
+            let err = check_c1_late_signal("maxq").unwrap_err().to_string();
+            assert!(err.contains(&format!("signal {}", libc::SIGTERM)));
+            // Consumed via swap(0) -> Drop must NOT re-raise!
+        }
+        let after_consumed = RESTORED_SIG_RECEIVED.load(Ordering::SeqCst);
+        unsafe {
+            let _ = libc::sigaction(libc::SIGTERM, &orig_term, std::ptr::null_mut());
+        }
+        assert_eq!(
+            after_consumed, 0,
+            "Review #311 NIT 1: already-consumed signal must NOT be re-delivered on Drop"
+        );
+    }
+
+    #[test]
+    fn test_review311_nit1_c1_drop_reraises_unconsumed_signal_in_subprocess() {
+        use std::os::unix::process::ExitStatusExt;
+
+        // Use `PS_R311_*` prefix (NOT `PEERSWARM_*`, which Item #72's pre-main test constructor strips!).
+        if let Ok(mode) = std::env::var("PS_R311_SUBPROC_C1_DROP_CASE") {
+            let marker = std::env::var("PS_R311_SUBPROC_C1_DROP_MARKER").unwrap();
+            let mut dfl: libc::sigaction = unsafe { std::mem::zeroed() };
+            dfl.sa_sigaction = libc::SIG_DFL;
+            unsafe {
+                libc::sigemptyset(&mut dfl.sa_mask);
+                assert_eq!(libc::sigaction(libc::SIGTERM, &dfl, std::ptr::null_mut()), 0);
+            }
+            if mode == "unconsumed" {
+                {
+                    let _guard = ScopedC1SignalGuard::install();
+                    // C1 probe & check_c1_late_signal both succeeded cleanly:
+                    check_c1_late_signal("seed-a").unwrap();
+                    // Deterministically deliver a real OS SIGTERM right in the gap AFTER
+                    // `check_c1_late_signal` and BEFORE `ScopedC1SignalGuard::drop`!
+                    unsafe {
+                        libc::raise(libc::SIGTERM);
+                    }
+                }
+                // MUST NEVER REACH HERE (Drop must restore SIG_DFL and re-raise SIGTERM)!
+                let _ = std::fs::write(&marker, "SIGNAL_LOST");
+                std::process::exit(99);
+            } else if mode == "handled_late" {
+                let res = {
+                    let _guard = ScopedC1SignalGuard::install();
+                    unsafe {
+                        libc::raise(libc::SIGTERM);
+                    }
+                    check_c1_late_signal("seed-a")
+                };
+                // Consumed by check_c1_late_signal -> Drop must NOT kill the process!
+                assert!(res.is_err());
+                std::fs::write(&marker, "HANDLED_CLEANLY").unwrap();
+                return;
+            }
+            panic!("unknown mode {mode}");
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        crate::state::init_workspace(&ws, true).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let marker_unconsumed = tmp.path().join("unconsumed.marker");
+        let st_unconsumed = Command::new(&exe)
+            .env("PS_R311_SUBPROC_C1_DROP_CASE", "unconsumed")
+            .env("PS_R311_SUBPROC_C1_DROP_MARKER", &marker_unconsumed)
+            .args([
+                "--exact",
+                "jobs::tests::test_review311_nit1_c1_drop_reraises_unconsumed_signal_in_subprocess",
+            ])
+            .status()
+            .unwrap();
+        assert_eq!(
+            st_unconsumed.signal(),
+            Some(libc::SIGTERM),
+            "unconsumed signal between check_c1_late_signal and Drop must terminate subprocess via SIGTERM, got {st_unconsumed:?}"
+        );
+        assert!(
+            !marker_unconsumed.exists(),
+            "code after ScopedC1SignalGuard drop MUST NOT execute when unconsumed SIGTERM arrived!"
+        );
+        let jobs_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0)).unwrap();
+        let tix_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resource_tickets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jobs_cnt, 0, "zero job rows created");
+        assert_eq!(tix_cnt, 0, "zero resource tickets created");
+
+        let marker_handled = tmp.path().join("handled.marker");
+        let st_handled = Command::new(&exe)
+            .env("PS_R311_SUBPROC_C1_DROP_CASE", "handled_late")
+            .env("PS_R311_SUBPROC_C1_DROP_MARKER", &marker_handled)
+            .args([
+                "--exact",
+                "jobs::tests::test_review311_nit1_c1_drop_reraises_unconsumed_signal_in_subprocess",
+            ])
+            .status()
+            .unwrap();
+        assert!(
+            st_handled.success(),
+            "handled late signal must NOT double-raise SIGTERM in Drop: {st_handled:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker_handled).unwrap(),
+            "HANDLED_CLEANLY"
+        );
     }
 }

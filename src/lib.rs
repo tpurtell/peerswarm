@@ -1,6 +1,9 @@
 pub mod accounts;
 pub mod artifact;
 pub mod auth;
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod build_git_hints;
 pub mod cli;
 pub mod colab;
 pub mod config;
@@ -2914,7 +2917,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     } else {
                         None
                     };
-                    let rec = jobs::run_job(
+                    let (rec, enforced_compat_policy) = jobs::run_job_with_compat_policy(
                         &ws,
                         &conn,
                         jobs::RunJobArgs {
@@ -2939,13 +2942,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&rec)?);
                     } else {
-                        let compat_tag = if rec.host != "local" && rec.host != "colab" {
-                            match worker_compat::remote_worker_compat_policy(&ws, &rec.host) {
-                                config::WorkerCompatPolicy::Legacy => " worker_compat=legacy",
-                                config::WorkerCompatPolicy::Required => "",
-                            }
-                        } else {
-                            ""
+                        let compat_tag = match enforced_compat_policy {
+                            Some(config::WorkerCompatPolicy::Legacy) => " worker_compat=legacy",
+                            Some(config::WorkerCompatPolicy::Required) | None => "",
                         };
                         println!(
                             "Started durable job #{} '{}' on {} (unit={} log={}{})",
