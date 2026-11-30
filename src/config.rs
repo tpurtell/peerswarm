@@ -50,13 +50,123 @@ pub fn strip_inherited_peerswarm_env_vars() {
     enable_test_env_isolation();
 }
 
-/// Defense-in-depth guard (`G1` / Item #72): when running under tests (`cfg!(test)` or after
-/// `enable_test_env_isolation()`), refuse any DB path that resolves outside a temporary test
+/// Resolve a path component-by-component, chasing symlinks (including DANGLING symlinks!) up to
+/// a bounded hop count so symlinked `state/work` or `peerswarm.db` pointing outside a private
+/// test temp directory are always caught before opening or creating any file (Item #72 / Review #172).
+fn resolve_path_following_dangling_symlinks(path: &Path) -> Result<PathBuf> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+
+    let mut cur = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().context("failed reading current_dir for test path resolution")?
+    };
+
+    // Track `(component, from_symlink)` so `..` in the RAW input path is rejected immediately
+    // (including through a non-existent folder + `..`), while `..` inside a symlink target is
+    // resolved relative to the symlink's parent so we compute the true escaped target path.
+    let mut queue: VecDeque<(std::ffi::OsString, bool, bool)> = VecDeque::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => queue.push_back((std::ffi::OsString::from("/"), false, true)),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!(
+                    "refusing test path '{}': parent-traversal ('..') is forbidden under test isolation (Item #72)",
+                    path.display()
+                );
+            }
+            Component::Normal(s) => queue.push_back((s.to_os_string(), false, false)),
+            Component::Prefix(p) => queue.push_back((p.as_os_str().to_os_string(), false, true)),
+        }
+    }
+
+    let mut hops = 0usize;
+    while let Some((part, from_symlink, is_root)) = queue.pop_front() {
+        if is_root {
+            cur = PathBuf::from(&part);
+            continue;
+        }
+        if part == ".." {
+            if !from_symlink {
+                bail!(
+                    "refusing test path '{}': parent-traversal ('..') is forbidden under test isolation (Item #72)",
+                    path.display()
+                );
+            }
+            cur.pop();
+            continue;
+        }
+        if part == "." || part.is_empty() {
+            continue;
+        }
+
+        let next = cur.join(&part);
+        match std::fs::symlink_metadata(&next) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = next;
+            }
+            Err(e) => {
+                bail!(
+                    "failed inspecting path component '{}' while validating '{}': {e}",
+                    next.display(),
+                    path.display()
+                );
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > 32 {
+                    bail!(
+                        "symlink loop detected at '{}' while validating '{}'",
+                        next.display(),
+                        path.display()
+                    );
+                }
+                let target = std::fs::read_link(&next).with_context(|| {
+                    format!("failed reading symlink '{}'", next.display())
+                })?;
+                let mut target_parts: Vec<(std::ffi::OsString, bool, bool)> = Vec::new();
+                for tc in target.components() {
+                    match tc {
+                        Component::RootDir => {
+                            target_parts.push((std::ffi::OsString::from("/"), true, true));
+                        }
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            target_parts.push((std::ffi::OsString::from(".."), true, false));
+                        }
+                        Component::Normal(s) => {
+                            target_parts.push((s.to_os_string(), true, false));
+                        }
+                        Component::Prefix(p) => {
+                            target_parts.push((p.as_os_str().to_os_string(), true, true));
+                        }
+                    }
+                }
+                for item in target_parts.into_iter().rev() {
+                    queue.push_front(item);
+                }
+            }
+            Ok(_) => {
+                cur = next;
+            }
+        }
+    }
+
+    Ok(cur)
+}
+
+/// Defense-in-depth guard (`G1` / Item #72 / Review #172): when running under tests (`cfg!(test)`
+/// or after `enable_test_env_isolation()`), reject `..` components, resolve symlinks (including
+/// dangling symlinks!) along `path`, and refuse any path resolving outside a temporary test
 /// directory (e.g., a live repository's `peerswarm.state/work/peerswarm.db`).
 pub fn ensure_test_db_path_is_isolated(db_path: &Path) -> Result<()> {
     if !is_test_env_isolation_active() {
         return Ok(());
     }
+    let resolved = resolve_path_following_dangling_symlinks(db_path)?;
+
     let mut bases: Vec<(PathBuf, bool)> = Vec::new();
     for fixed in ["/tmp", "/var/tmp"] {
         if let Ok(c) = Path::new(fixed).canonicalize() {
@@ -69,31 +179,14 @@ pub fn ensure_test_db_path_is_isolated(db_path: &Path) -> Result<()> {
         }
     }
 
-    let mut probe = db_path.to_path_buf();
-    while !probe.exists() {
-        if !probe.pop() {
-            bail!(
-                "refusing to open test DB '{}' outside a temporary test directory",
-                db_path.display()
-            );
-        }
-    }
-    let canon = probe.canonicalize().with_context(|| {
-        format!(
-            "failed canonicalizing ancestor '{}' for test DB '{}'",
-            probe.display(),
-            db_path.display()
-        )
-    })?;
-
     #[cfg(unix)]
     let my_uid = unsafe { libc::geteuid() };
 
     for (base, is_std_tmp) in &bases {
-        if !canon.starts_with(base) || canon == *base {
+        if !resolved.starts_with(base) || resolved == *base {
             continue;
         }
-        let Ok(rel) = canon.strip_prefix(base) else {
+        let Ok(rel) = resolved.strip_prefix(base) else {
             continue;
         };
         let mut cur = base.clone();
@@ -132,11 +225,26 @@ pub fn ensure_test_db_path_is_isolated(db_path: &Path) -> Result<()> {
     }
 
     bail!(
-        "refusing to open test DB '{}' (resolved ancestor '{}') outside a temporary test directory; \
+        "refusing to open test DB/path '{}' (resolved to '{}') outside a temporary test directory; \
          live repository/state_dir access is forbidden during tests (Item #72)",
         db_path.display(),
-        canon.display()
+        resolved.display()
     )
+}
+
+/// Validate `state_dir`, `work_dir`, and `db_path` together under test isolation (Item #72 / Review #172).
+pub fn ensure_test_workspace_paths_isolated(
+    state_dir: &Path,
+    work_dir: &Path,
+    db_path: &Path,
+) -> Result<()> {
+    if !is_test_env_isolation_active() {
+        return Ok(());
+    }
+    ensure_test_db_path_is_isolated(state_dir)?;
+    ensure_test_db_path_is_isolated(work_dir)?;
+    ensure_test_db_path_is_isolated(db_path)?;
+    Ok(())
 }
 
 pub const CONFIG_FILENAME: &str = "peerswarm.toml";
@@ -1110,8 +1218,19 @@ impl Workspace {
         let state_dir = if let Some(explicit) = explicit_state_dir {
             explicit
         } else if let Ok(env_state) = std::env::var("PEERSWARM_STATE_DIR") {
-            if !env_state.trim().is_empty() {
-                resolve_state_dir(&repo_root, env_state.trim())
+            let trimmed = env_state.trim();
+            if !trimmed.is_empty() {
+                if is_test_env_isolation_active()
+                    && Path::new(trimmed)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    bail!(
+                        "refusing PEERSWARM_STATE_DIR='{}': parent-traversal ('..') is forbidden under test isolation (Item #72)",
+                        trimmed
+                    );
+                }
+                resolve_state_dir(&repo_root, trimmed)
             } else {
                 canonical_state_dir.clone()
             }
@@ -1125,12 +1244,14 @@ impl Workspace {
         let db_path = work_dir.join("peerswarm.db");
         let sessions_path = work_dir.join("sessions.json");
         let swarm_log_path = work_dir.join("swarm.log");
+
+        // Defense-in-depth (Item #72 / Review #172): under test isolation, validate state_dir,
+        // work_dir, AND db_path (rejecting `..` and symlinks/dangling symlinks escaping outside
+        // the temporary test directory) BEFORE reading host.toml or opening the DB!
+        ensure_test_workspace_paths_isolated(&state_dir, &work_dir, &db_path)?;
+
         let (host_role, canonical_host_name, coordinator_host) =
             resolve_host_role(&config, &canonical_state_dir, &state_dir, true)?;
-
-        // Defense-in-depth (Item #72 / G1): under test isolation, refuse any Workspace whose
-        // resolved DB path escapes outside a temporary test directory!
-        ensure_test_db_path_is_isolated(&db_path)?;
 
         Ok(Self {
             repo_root,

@@ -3651,4 +3651,111 @@ mod test_env_isolation_tests {
             "unexpected G1 defense-in-depth error: {msg}"
         );
     }
+
+    #[test]
+    fn test_item72_review172_refuses_symlinks_dangling_db_dotdot_and_real_state_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("peerswarm.toml"),
+            "[project]\nname = \"env72-r172\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"neon\"\n",
+        )
+        .unwrap();
+
+        // A non-private 0755 dir under /tmp (no .tmp/tmp/ps-/pytest- prefix -> treated as non-test dir)
+        let outside_existing = std::path::PathBuf::from(format!(
+            "/tmp/realish-live-target-{}",
+            std::process::id()
+        ));
+        struct CleanupDir(std::path::PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = CleanupDir(outside_existing.clone());
+        std::fs::create_dir_all(outside_existing.join("work")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&outside_existing, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let existing_db = outside_existing.join("work/existing.db");
+        std::fs::write(&existing_db, b"SENTINEL_DO_NOT_TOUCH").unwrap();
+        let dangling_outside = std::path::PathBuf::from("/var/lib/peerswarm-r172-dangling-nonexistent");
+
+        // Case 1: Symlinked `state/work` pointing outside temp (both existing & dangling!)
+        #[cfg(unix)]
+        {
+            let state1 = repo.join("state-sym-work-existing");
+            std::fs::create_dir_all(&state1).unwrap();
+            std::os::unix::fs::symlink(outside_existing.join("work"), state1.join("work")).unwrap();
+            let err1a = config::Workspace::load_from_root_with_state_dir(repo.clone(), Some(state1))
+                .expect_err("symlinked state/work (existing) MUST be refused");
+            assert!(
+                format!("{err1a:#}").contains("outside a temporary test directory"),
+                "unexpected error for symlinked state/work (existing): {err1a:#}"
+            );
+
+            let state1b = repo.join("state-sym-work-dangling");
+            std::fs::create_dir_all(&state1b).unwrap();
+            std::os::unix::fs::symlink(dangling_outside.join("work"), state1b.join("work")).unwrap();
+            let err1b = config::Workspace::load_from_root_with_state_dir(repo.clone(), Some(state1b))
+                .expect_err("symlinked state/work (dangling) MUST be refused");
+            assert!(
+                format!("{err1b:#}").contains("outside a temporary test directory"),
+                "unexpected error for symlinked state/work (dangling): {err1b:#}"
+            );
+
+            // Case 2: Symlinked `peerswarm.db` pointing outside temp (BOTH existing & dangling!)
+            let state2a = repo.join("state-sym-db-existing");
+            std::fs::create_dir_all(state2a.join("work")).unwrap();
+            std::os::unix::fs::symlink(&existing_db, state2a.join("work/peerswarm.db")).unwrap();
+            let err2a = config::Workspace::load_from_root_with_state_dir(repo.clone(), Some(state2a))
+                .expect_err("symlinked peerswarm.db (existing) MUST be refused");
+            assert!(
+                format!("{err2a:#}").contains("outside a temporary test directory"),
+                "unexpected error for symlinked peerswarm.db (existing): {err2a:#}"
+            );
+            assert_eq!(
+                std::fs::read(&existing_db).unwrap(),
+                b"SENTINEL_DO_NOT_TOUCH",
+                "existing outside target file must never be modified"
+            );
+
+            let state2b = repo.join("state-sym-db-dangling");
+            std::fs::create_dir_all(state2b.join("work")).unwrap();
+            std::os::unix::fs::symlink(
+                dangling_outside.join("peerswarm.db"),
+                state2b.join("work/peerswarm.db"),
+            )
+            .unwrap();
+            let err2b = config::Workspace::load_from_root_with_state_dir(repo.clone(), Some(state2b))
+                .expect_err("symlinked peerswarm.db (dangling) MUST be refused");
+            assert!(
+                format!("{err2b:#}").contains("outside a temporary test directory"),
+                "unexpected error for symlinked peerswarm.db (dangling): {err2b:#}"
+            );
+        }
+
+        // Case 3: `PEERSWARM_STATE_DIR` through a missing folder + `..`
+        let dotdot_state = repo.join("missing-folder/../../../var/lib/peerswarm-live/state");
+        let err3 = config::Workspace::load_from_root_with_state_dir(repo.clone(), Some(dotdot_state))
+            .expect_err("state_dir through missing folder + `..` MUST be refused");
+        assert!(
+            format!("{err3:#}").contains("parent-traversal ('..')"),
+            "unexpected error for missing folder + `..`: {err3:#}"
+        );
+
+        // Case 4: Plain real `PEERSWARM_STATE_DIR` outside temp
+        let real_state = std::path::PathBuf::from("/var/lib/peerswarm-real-live/peerswarm.state");
+        let err4 = config::Workspace::load_from_root_with_state_dir(repo, Some(real_state))
+            .expect_err("plain real state_dir outside temp MUST be refused");
+        assert!(
+            format!("{err4:#}").contains("outside a temporary test directory"),
+            "unexpected error for plain real state_dir: {err4:#}"
+        );
+    }
 }
