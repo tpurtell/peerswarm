@@ -14119,8 +14119,37 @@ elif sub == "sessions":
     local_cfg = load_local_cfg(cfg_path)
     ep_to_local = {{v.get("endpoint"): k for k, v in local_cfg.items() if isinstance(v, dict) and v.get("endpoint")}}
     def do_list(st):
-        return dict(st.get("sessions", {{}}))
-    sessions = with_state(do_list)
+        st["sessions_calls"] = int(st.get("sessions_calls", 0)) + 1
+        snap = dict(st.get("sessions", {{}}))
+        # Optional race hook: on the 1st `sessions` call, inject a post-listing session into
+        # server_state.json AND run an optional SQL hook script AFTER snapshotting the empty list!
+        hook = st.get("race_hook_on_first_sessions")
+        if hook and st["sessions_calls"] == 1:
+            ep = hook["endpoint"]
+            st.setdefault("sessions", {{}})[ep] = {{
+                "name": hook["session_name"],
+                "hardware": "G4",
+                "shape": "STANDARD",
+                "variant": "GPU",
+                "default_visible_name": "?"
+            }}
+            st["race_hook_on_first_sessions"] = None
+            return snap, hook
+        return snap, None
+    sessions, fired_hook = with_state(do_list)
+    if fired_hook:
+        import sqlite3
+        c = sqlite3.connect(fired_hook["db_path"])
+        c.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, pid, pid_start_ticks, started_at, finished_at, last_checked_at, exec_mode) VALUES ('raced', 'ur.service', 'colab', 'agy', '.', '[]', 'true', 'r.log', 'r.exit', 'failed', 99999999, 1, '2026-11-30T00:00:00Z', '2026-11-30T00:00:01Z', '2026-11-30T00:00:01Z', 'colab')"
+        )
+        jid = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        c.execute(
+            "INSERT INTO colab_jobs (job_id, session_name, endpoint, config_path, gpu_type, high_mem, cu_cap, max_run_secs, state, created_at, ended_at, teardown_verified) VALUES (?, ?, ?, ?, 'G4', 0, 10.0, 600, 'failed', '2026-11-30T00:00:00Z', '2026-11-30T00:00:01Z', 0)",
+            (jid, fired_hook["session_name"], fired_hook["endpoint"], fired_hook["config_path"])
+        )
+        c.commit()
+        c.close()
     if not sessions:
         print("[colab] No active sessions found on server.")
         sys.exit(0)
@@ -14128,7 +14157,6 @@ elif sub == "sessions":
         if cfg_path is not None:
             name = ep_to_local.get(ep, "?")
         else:
-            # Default config sees direct_visible names (e.g. human/default sessions) or "?" for isolated job sessions
             name = info.get("default_visible_name", "?")
         hw = info.get("hardware", "G4")
         shape = info.get("shape", "STANDARD")
@@ -14155,12 +14183,13 @@ elif sub == "new":
             j += 1
     ep = f"m-s-{{sess}}"
     def do_new(st):
+        vis = sess if bool(st.get("provision_visible_by_name", False)) else "?"
         st.setdefault("sessions", {{}})[ep] = {{
             "name": sess,
             "hardware": "CPU" if gpu == "NONE" else gpu,
             "shape": "HIGH_RAM" if high_mem else "STANDARD",
             "variant": "DEFAULT" if gpu == "NONE" else "GPU",
-            "default_visible_name": "?"
+            "default_visible_name": vis
         }}
         return float(st.get("provision_hang_secs", 0.0)), bool(st.get("provision_skip_local_cfg", False))
     hang, skip_local_cfg = with_state(do_new)
@@ -15337,5 +15366,250 @@ fn test_colab_review147_fail_closed_billing_sync_out_and_unverified_capacity() {
     let (_, _, ver_reaped, _) = fetch_row(jid_unstop);
     assert!(ver_reaped, "colab reap --force must verify teardown and release capacity");
 }
+
+#[test]
+fn test_colab_review151_strict_proof_baseline_fail_closed_final_cap_and_fresh_reconcile() {
+    use peerswarm::colab;
+
+    let (_tmp, root) = setup_temp_repo();
+    let mock_dir = root.join("mock_colab_r151");
+    let mock_bin = write_mock_colab_cli(&mock_dir);
+    // Use monitor_poll_secs = 60 so short jobs test phase-boundary / final CU enforcement!
+    enable_colab_in_repo(&root, &mock_bin, 2, 60, 120);
+    let bin = bin_path();
+
+    let set_mock_fields = |updates: serde_json::Value| {
+        let sf = mock_dir.join("server_state.json");
+        let mut st: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sf).unwrap()).unwrap();
+        for (k, v) in updates.as_object().unwrap() {
+            st[k] = v.clone();
+        }
+        std::fs::write(&sf, serde_json::to_string_pretty(&st).unwrap()).unwrap();
+    };
+
+    let fetch_row = |jid: i64| -> (String, Option<String>, Option<String>, bool, Option<f64>, i64) {
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let conn = open_workspace_db(&ws).unwrap();
+        conn.query_row(
+            "SELECT cj.state, cj.stop_reason, cj.endpoint, cj.teardown_verified, cj.cu_spent, COALESCE(j.exit_code, -1)
+               FROM colab_jobs cj JOIN jobs j ON j.id = cj.job_id WHERE cj.job_id = ?1",
+            rusqlite::params![jid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? != 0, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap()
+    };
+
+    // 1. [IMPORTANT 1] Baseline `colab usage` failure MUST refuse BEFORE `colab new` (0 `new` calls)!
+    let _ = std::fs::remove_file(mock_dir.join("calls.log"));
+    set_mock_fields(serde_json::json!({ "usage_calls": 0, "fail_usage_after": 0 }));
+    let r_base = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "baseline-fail",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "10",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_base.status.success(), "stderr={}", String::from_utf8_lossy(&r_base.stderr));
+    let jid_base = serde_json::from_slice::<serde_json::Value>(&r_base.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let w_base = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &jid_base.to_string(), "--timeout", "30"])
+        .output()
+        .unwrap();
+    assert_eq!(w_base.status.code(), Some(127), "baseline usage failure must exit 127");
+    let (st_b, reason_b, ep_b, ver_b, _, _) = fetch_row(jid_base);
+    assert_eq!(st_b, "failed");
+    assert_eq!(reason_b.as_deref(), Some("telemetry_unavailable"));
+    assert!(ep_b.is_none());
+    assert!(ver_b, "no VM was allocated so slot must not remain stuck");
+    let calls_base = std::fs::read_to_string(mock_dir.join("calls.log")).unwrap();
+    assert!(!calls_base.contains(" new "), "baseline usage failure MUST NEVER call `colab new`: {calls_base}");
+    set_mock_fields(serde_json::json!({ "fail_usage_after": serde_json::Value::Null }));
+
+    // 2. [BLOCKER] `colab new` exits 0 without writing isolated `sessions.json` while server lists
+    //    a session with the SAME display name -> MUST NOT infer endpoint by name, MUST NOT stop it,
+    //    MUST mark `teardown_unverified`, and MUST alert `master`!
+    let _ = std::fs::remove_file(mock_dir.join("calls.log"));
+    set_mock_fields(serde_json::json!({
+        "provision_skip_local_cfg": true,
+        "provision_visible_by_name": true,
+        "provision_hang_secs": 0.0
+    }));
+    let r_noep = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "no-endpoint",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "10",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_noep.status.success());
+    let jid_noep = serde_json::from_slice::<serde_json::Value>(&r_noep.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let w_noep = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &jid_noep.to_string(), "--timeout", "30"])
+        .output()
+        .unwrap();
+    assert!(!w_noep.status.success(), "missing isolated endpoint must fail");
+    let (st_ne, reason_ne, ep_ne, ver_ne, _, _) = fetch_row(jid_noep);
+    assert_eq!(st_ne, "teardown_unverified");
+    assert_eq!(reason_ne.as_deref(), Some("provision_no_endpoint"));
+    assert!(ep_ne.is_none(), "MUST NEVER infer endpoint by display name!");
+    assert!(!ver_ne);
+    let calls_noep = std::fs::read_to_string(mock_dir.join("calls.log")).unwrap();
+    assert!(!calls_noep.contains(" stop "), "MUST NOT call `colab stop` without isolated config proof: {calls_noep}");
+    // Verify the server session was NOT stopped and master received alert
+    let st_noep: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(mock_dir.join("server_state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_noep["sessions"].as_object().unwrap().len(), 1, "unproven session must remain untouched");
+    {
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        let conn = open_workspace_db(&ws).unwrap();
+        let alerts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE to_peer = 'agy' AND kind = 'alert' AND priority = 'high' AND subject LIKE 'Colab teardown NOT verified%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(alerts >= 1);
+    }
+    // Clean up server state & reconcile job #jid_noep
+    set_mock_fields(serde_json::json!({
+        "provision_skip_local_cfg": false,
+        "provision_visible_by_name": false,
+        "sessions": {}
+    }));
+    let _ = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "colab", "reap", "--force"])
+        .output()
+        .unwrap();
+
+    // 3. [IMPORTANT 1] Short job whose spend exceeds `--cu-cap` on final sample (monitor_poll_secs=60)
+    //    MUST enforce `--cu-cap` and exit 125 (`cu_cap_exceeded`)!
+    set_mock_fields(serde_json::json!({ "drop_on_stop": 25.0 }));
+    let r_cap = Command::new(&bin)
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--json",
+            "job",
+            "run",
+            "--name",
+            "short-overcap",
+            "--peer",
+            "agy",
+            "--lane",
+            "colab",
+            "--cu-cap",
+            "10",
+            "--",
+            "true",
+        ])
+        .output()
+        .unwrap();
+    assert!(r_cap.status.success());
+    let jid_cap = serde_json::from_slice::<serde_json::Value>(&r_cap.stdout).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let w_cap = Command::new(&bin)
+        .args(["--root", root.to_str().unwrap(), "job", "wait", &jid_cap.to_string(), "--timeout", "30"])
+        .output()
+        .unwrap();
+    assert_eq!(w_cap.status.code(), Some(125), "short job exceeding cu_cap at final check must exit 125");
+    let (st_c, reason_c, _, ver_c, spent_c, rc_c) = fetch_row(jid_cap);
+    assert_eq!(st_c, "stopped");
+    assert_eq!(reason_c.as_deref(), Some("cu_cap_exceeded"));
+    assert!(ver_c);
+    assert!(spent_c.unwrap_or(0.0) >= 25.0);
+    assert_eq!(rc_c, 125);
+    set_mock_fields(serde_json::json!({ "drop_on_stop": 0.0 }));
+
+    // 4. [IMPORTANT 2] Stale pre-allocation listing race in `poll_and_reap_once`:
+    //    On the 1st `colab sessions` call (which returns empty), the mock hook injects a new dead
+    //    unverified `colab_jobs` row + active server session `m-s-raced-ep` BEFORE `poll_and_reap_once`
+    //    reads `colab_jobs`. Because reconciliation performs a FRESH post-death `colab sessions`
+    //    query, it MUST see `m-s-raced-ep` active and MUST NOT falsely mark `teardown_verified = 1`!
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let raced_cfg = ws.work_dir.join("colab/job-raced/sessions.json");
+    std::fs::create_dir_all(raced_cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &raced_cfg,
+        serde_json::json!({
+            "ps-j888-raced": { "name": "ps-j888-raced", "endpoint": "m-s-raced-ep" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    set_mock_fields(serde_json::json!({
+        "sessions": {},
+        "sessions_calls": 0,
+        "race_hook_on_first_sessions": {
+            "db_path": ws.db_path.display().to_string(),
+            "session_name": "ps-j888-raced",
+            "endpoint": "m-s-raced-ep",
+            "config_path": raced_cfg.display().to_string()
+        }
+    }));
+
+    let rep_race = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert!(
+        rep_race.reconciled_absent_jobs.is_empty(),
+        "stale pre-allocation empty listing MUST NOT falsely reconcile post-listing job as absent! rep={rep_race:?}"
+    );
+    let raced_ver: i64 = conn
+        .query_row(
+            "SELECT teardown_verified FROM colab_jobs WHERE endpoint = 'm-s-raced-ep'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(raced_ver, 0, "raced active endpoint must remain teardown_verified=0");
+
+    // Once `m-s-raced-ep` is actually gone from the server, the next fresh poll reconciles it!
+    set_mock_fields(serde_json::json!({ "sessions": {} }));
+    let rep_clear = colab::poll_and_reap_once(&ws, &conn, false, false).unwrap();
+    assert_eq!(rep_clear.reconciled_absent_jobs.len(), 1);
+    let raced_ver_after: i64 = conn
+        .query_row(
+            "SELECT teardown_verified FROM colab_jobs WHERE endpoint = 'm-s-raced-ep'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(raced_ver_after, 1);
+}
+
 
 
