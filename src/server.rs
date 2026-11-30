@@ -105,10 +105,11 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
     });
 
     // Read-only GitHub intake is independent of telemetry/watchdog and has bounded requests.
-    if opts.enable_gh_watch && ws.config.github.intake_enabled {
-        let intake_ws=ws.clone();
-        let intake_stop=Arc::clone(&stop);
-        thread::spawn(move || crate::github_intake::run_loop(&intake_ws,&intake_stop));
+    if ws.config.github.intake_enabled {
+        let intake_ws = ws.clone();
+        let intake_stop = Arc::clone(&stop);
+        let poll_enabled = opts.enable_gh_watch;
+        thread::spawn(move || crate::github_intake::run_loop(&intake_ws, &intake_stop, poll_enabled));
     }
 
     // Spawn non-blocking fast-LLM summarizer thread (DeepSeek / OpenAI-compatible) if configured
@@ -1292,34 +1293,34 @@ fn handle_connection(
                 Err(e) => write_json_error(&mut stream, 404, &e.to_string()),
             }
         }
-        "/api/github-intake" => {
+        "/api/github-intake" | "/api/github-intake/entry" => {
             if !ws.config.github.intake_enabled {
-                return write_json_error(&mut stream,404,"GitHub intake disabled");
+                return write_json_error(&mut stream, 404, "GitHub intake disabled");
             }
-            let conn=db::open_workspace_db(&ws)?;
-            let limit=parse_query_param(query,"limit").and_then(|x|x.parse::<usize>().ok()).unwrap_or(50).clamp(1,100);
-            let offset=parse_query_param(query,"offset").and_then(|x|x.parse::<usize>().ok()).unwrap_or(0);
-            let role=parse_query_param(query,"role");
-            let unread=parse_query_param(query,"unread").as_deref()==Some("true");
-            let body=match crate::github_intake::list_payload(&conn,role.as_deref(),unread,limit,offset){
-                Ok(payload)=>payload.to_string(),
-                Err(e)=>return write_json_error(&mut stream,400,&e.to_string())
+            let conn = match db::open_workspace_db(&ws) {
+                Ok(c) => c,
+                Err(_) => return write_json_error(&mut stream, 500, "GitHub intake storage error"),
             };
-            write_response_maybe_gzip(&mut stream,200,"OK","application/json",body.as_bytes(),accept_gzip)
-        }
-        "/api/github-intake/entry" => {
-            if !ws.config.github.intake_enabled {
-                return write_json_error(&mut stream,404,"GitHub intake disabled");
+            let result = if path.ends_with("/entry") {
+                let Some(id) = parse_query_param(query, "id").and_then(|x| x.parse::<i64>().ok()).filter(|n| *n > 0) else {
+                    return write_json_error(&mut stream, 400, "missing or invalid intake id");
+                };
+                crate::github_intake::entry_payload(&conn, &ws.config.github, id)
+                    .and_then(|p| p.ok_or(crate::github_intake::IntakeError::NotFound))
+            } else {
+                let limit = parse_query_param(query, "limit").and_then(|x| x.parse::<usize>().ok()).unwrap_or(50).clamp(1,100);
+                let offset = parse_query_param(query, "offset").and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+                let role = parse_query_param(query, "role").filter(|s| !s.is_empty());
+                let unread = parse_bool_param(query, "unread");
+                crate::github_intake::list_payload(&conn, &ws.config.github, role.as_deref(), unread, limit, offset)
+            };
+            match result {
+                Ok(payload) => write_response_with_opt_cookie(
+                    &mut stream, 200, "OK", "application/json",
+                    payload.to_string().as_bytes(), accept_gzip, renew_cookie.as_deref(),
+                ),
+                Err(e) => write_json_error(&mut stream, e.status(), &e.to_string()),
             }
-            let Some(id)=parse_query_param(query,"id").and_then(|x|x.parse::<i64>().ok()) else{
-                return write_json_error(&mut stream,400,"missing intake id");
-            };
-            let conn=db::open_workspace_db(&ws)?;
-            let Some(payload)=crate::github_intake::entry_payload(&conn,id)? else{
-                return write_json_error(&mut stream,404,"intake entry not found");
-            };
-            let body=payload.to_string();
-            write_response_maybe_gzip(&mut stream,200,"OK","application/json",body.as_bytes(),accept_gzip)
         }
         "/api/item" => {
             let Some(id) = parse_query_param(query, "id").and_then(|v| v.parse::<i64>().ok()) else {
@@ -2402,33 +2403,33 @@ fn handle_operator_post(
     match path {
         "/api/operator/github-intake/read" | "/api/operator/github-intake/propose" => {
             if !ws.config.github.intake_enabled {
-                return write_json_error(stream,404,"GitHub intake disabled");
+                return write_json_error(stream, 404, "GitHub intake disabled");
             }
-            let Some(id)=v.get("id").and_then(|x|x.as_i64()) else {
-                return write_json_error(stream,400,"missing intake id");
+            let Some(id) = v.get("id").and_then(|x| x.as_i64()).filter(|n| *n > 0) else {
+                return write_json_error(stream, 400, "missing or invalid intake id");
             };
-            let Some(revision)=v.get("revision").and_then(|x|x.as_str()) else{
-                return write_json_error(stream,400,"missing intake revision");
+            let Some(revision) = v.get("revision").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) else {
+                return write_json_error(stream, 400, "missing intake revision");
             };
-            let body=if path.ends_with("/read") {
-                match crate::github_intake::mark_read(&conn,id,revision) {
-                    Ok(true)=>serde_json::json!({"ok":true}),
-                    Ok(false)=>return write_json_error(stream,409,"entry changed; reload"),
-                    Err(e)=>return write_json_error(stream,400,&e.to_string())
-                }
-            }else{
-                match crate::github_intake::request_owner_proposal(&mut conn,id,revision,"operator") {
-                    Ok(p)=>{
+            let result = if path.ends_with("/read") {
+                crate::github_intake::mark_read(&mut conn, id, revision)
+                    .map(|()| serde_json::json!({"ok":true}))
+            } else {
+                crate::github_intake::request_owner_proposal(&mut conn, &ws.config.github, id, revision, "operator")
+                    .and_then(|p| {
                         // The request is durable even when local mail delivery fails.
-                        let _=crate::github_intake::dispatch_proposal(ws,&conn,p.id);
-                        let updated=crate::github_intake::proposal(&conn,p.id)?.unwrap_or(p);
-                        serde_json::json!({"ok":true,"proposal_id":updated.id,"status":updated.status,"pending":updated.status!="requested"})
-                    },
-                    Err(e)=>return write_json_error(stream,400,&e.to_string())
+                        let _ = crate::github_intake::dispatch_proposal(ws, &conn, p.id);
+                        let updated = crate::github_intake::proposal(&conn, p.id)?.unwrap_or(p);
+                        Ok(serde_json::json!({"ok":true,"proposal_id":updated.id,"status":updated.status,"pending":updated.status!="requested"}))
+                    })
+            };
+            match result {
+                Ok(payload) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    write_response_with_opt_cookie(stream, 200, "OK", "application/json", payload.to_string().as_bytes(), accept_gzip, renew_cookie)
                 }
-            }.to_string();
-            version.fetch_add(1,Ordering::Relaxed);
-            write_response_maybe_gzip(stream,200,"OK","application/json",body.as_bytes(),accept_gzip)
+                Err(e) => write_json_error(stream, e.status(), &e.to_string()),
+            }
         }
         "/api/operator/read" => {
             let Some(scope) = v.get("scope").and_then(|x| x.as_str()).map(str::trim) else {

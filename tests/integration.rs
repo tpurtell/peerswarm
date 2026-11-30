@@ -12809,3 +12809,112 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+// Isolated read-only GH intake: no collector, no resource/job/tmux startup, no GH calls.
+// All writes go to a unique fixture DB and proposal mail is local to that fixture.
+#[test]
+fn test_github_intake_isolated_http_and_cached_cli() {
+    use peerswarm::{github_intake, push, server};
+    use serde_json::{json, Value};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let mut ws=Workspace::discover(Some(&root)).unwrap();
+    let fixture_root=root.canonicalize().unwrap();
+    assert_eq!(ws.db_path,fixture_root.join("peerswarm.state/work/peerswarm.db"),"refusing non-fixture database");
+    assert_eq!(ws.state_dir,fixture_root.join("peerswarm.state"),"refusing non-fixture state");
+    ws.config.peers.clear(); // No real peer health probes or nudges.
+    ws.config.health.auto_nudge_on_mail=false;
+    ws.config.github.watch_repos.clear(); // No remote fetch, even if miscalled.
+    ws.config.github.intake_owner_ids=vec![42];
+    let keys=push::ensure_operator_keys(&ws).unwrap();
+    let conn=open_workspace_db(&ws).unwrap();
+    for (id,kind,author_id,role) in [(1,"comment",42,"owner"),(2,"comment",17,"contributor"),(3,"issue",42,"owner"),(4,"pr",42,"owner")]{
+        conn.execute("INSERT INTO gh_intake(id,repo,feed,remote_id,number,kind,author_login,author_id,author_role,title,body,url,state,created_at,updated_at,observed_at,revision)
+         VALUES(?1,'demo/project','comments',?2,12,?3,'fixture',?4,?5,'Fixture','ordinary external text','https://github.com/demo/project/issues/12',NULL,'2026-11-30T00:00:00.000Z','2026-11-30T00:00:00.000Z','2026-11-30T00:00:00.000Z','rev-1')",
+         rusqlite::params![id,format!("id:{id}"),kind,author_id,role]).unwrap();
+    }
+    // Use the isolated listener only, no background workers.
+    let launch=|enabled:bool|{
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr=listener.local_addr().unwrap();
+        let stop=Arc::new(AtomicBool::new(false));
+        let stop_bg=Arc::clone(&stop);
+        let mut w=ws.clone();w.config.github.intake_enabled=enabled;
+        let handle=thread::spawn(move||server::serve_listener(listener,w,stop_bg,Arc::new(AtomicU64::new(1))).unwrap());
+        (addr,stop,handle)
+    };
+    let request_raw=|addr:std::net::SocketAddr, method:&str,path:&str, auth:bool, body:Option<Value>, extra:&str|->(u16,Value){
+        let mut stream=TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let token=if auth{format!("X-Operator-Token: {}\r\n",keys.operator_token)}else{String::new()};
+        let body=body.map(|v|v.to_string()).unwrap_or_default();
+        write!(stream,"{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{token}{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        let mut response=Vec::new();stream.read_to_end(&mut response).unwrap();
+        let end=response.windows(4).position(|w|w==b"\r\n\r\n").unwrap();
+        let head=std::str::from_utf8(&response[..end]).unwrap();
+        let status=head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let parsed=serde_json::from_slice(&response[end+4..]).unwrap_or(Value::Null);
+        (status,parsed)
+    };
+
+    let request=|addr,method:&str,path:&str,auth,body|request_raw(addr,method,path,auth,body,"");
+    let (addr,stop,handle)=launch(false);
+    assert_eq!(request(addr,"GET","/api/github-intake",true,None).0,404);
+    let (status,snap)=request(addr,"GET","/api/snapshot",true,None);
+    assert_eq!(status,200);
+    assert!(snap["github_intake"].is_null());
+    assert!(!snap["capabilities"].as_array().unwrap().iter().any(|v|v=="github.intake"));
+    stop.store(true,Ordering::Relaxed);handle.join().unwrap();
+
+    let (addr,stop,handle)=launch(true);
+    assert_eq!(request(addr,"GET","/api/github-intake",false,None).0,401);
+    let (status,list)=request(addr,"GET","/api/github-intake?role=&unread=1&limit=4",true,None);
+    assert_eq!(status,200);
+    assert_eq!(list["entries"].as_array().unwrap().len(),4);
+    assert_eq!(list["more"],false);
+    assert_eq!(request(addr,"GET","/api/github-intake/entry?id=999999",true,None).0,404);
+    let (_,detail)=request(addr,"GET","/api/github-intake/entry?id=1",true,None);
+    assert_eq!(detail["entry"]["body"],"ordinary external text");
+    assert_eq!(detail["can_propose"],true);
+    let read="/api/operator/github-intake/read";
+    let propose="/api/operator/github-intake/propose";
+    assert_eq!(request(addr,"POST",propose,false,Some(json!({"id":1,"revision":"rev-1"}))).0,401);
+    // Standard dashboard origin guard on a routine cross-site request (fixture only).
+    assert_eq!(request_raw(addr,"POST",propose,true,Some(json!({"id":1,"revision":"rev-1"})),"Sec-Fetch-Site: cross-site\r\n").0,403);
+
+    assert_eq!(request(addr,"POST",read,true,Some(json!({"id":999999,"revision":"rev-1"}))).0,404);
+    assert_eq!(request(addr,"POST",read,true,Some(json!({"id":1,"revision":"old"}))).0,409);
+    assert_eq!(request(addr,"POST",propose,true,Some(json!({"id":999999,"revision":"rev-1"}))).0,404);
+    assert_eq!(request(addr,"POST",propose,true,Some(json!({"id":1,"revision":"old"}))).0,409);
+    for id in [2,3,4] {
+        assert_eq!(request(addr,"POST",propose,true,Some(json!({"id":id,"revision":"rev-1"}))).0,403);
+    }
+    assert_eq!(request(addr,"POST",read,true,Some(json!({"id":1,"revision":"rev-1"}))).0,200);
+    let (status,proposal)=request(addr,"POST",propose,true,Some(json!({"id":1,"revision":"rev-1"})));
+    assert_eq!(status,200);
+    assert_eq!(proposal["status"],"requested");
+    let pid=proposal["proposal_id"].as_i64().unwrap();
+    let (_,again)=request(addr,"POST",propose,true,Some(json!({"id":1,"revision":"rev-1"})));
+    assert_eq!(again["proposal_id"],pid);
+    let messages:Vec<String>=conn.prepare("SELECT body FROM messages WHERE client_id=?1").unwrap()
+        .query_map(rusqlite::params![format!("gh-intake-proposal-{pid}")],|r|r.get(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(messages.len(),1);
+    assert!(messages[0].contains(&format!("peerswarm gh intake-proposal {pid}")));
+    assert!(!messages[0].contains("ordinary external text"));
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM items",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM merges",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(github_intake::proposal(&conn,pid).unwrap().unwrap().source.body,"ordinary external text");
+    stop.store(true,Ordering::Relaxed);handle.join().unwrap();
+
+    let cli=Command::new(bin_path()).current_dir(&root)
+        .env_remove("PEERSWARM_STATE_DIR").env_remove("PEERSWARM_ROOT").env_remove("PEERSWARM_PEER")
+        .arg("--root").arg(&root).arg("--json")
+        .args(["gh","intake-proposal",&pid.to_string()]).output().unwrap();
+    assert!(cli.status.success(),"cached CLI failed: {}",String::from_utf8_lossy(&cli.stderr));
+    let frozen:Value=serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(frozen["source"]["body"],"ordinary external text");
+}
