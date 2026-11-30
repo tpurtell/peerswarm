@@ -189,6 +189,8 @@
   .xp-chev { flex: none; color: var(--tx3); margin-top: 2px; transition: transform 0.15s; }
   .xp-chev svg { width: 18px; height: 18px; }
   .xp.open > .xp-h .xp-chev { transform: rotate(90deg); }
+  /* Controls of the row's own, beside its header and not inside it (the header is one button): they stay there when the details are closed. The right padding is the header's chevron column, so the lines break where they did inside the header. */
+  .xp-m { display: flex; flex-direction: column; gap: 4px; min-width: 0; margin-top: -8px; padding: 0 42px 12px 14px; }
   .xp-b { display: none; padding: 0 14px 14px; min-width: 0; flex-direction: column; gap: 10px; }
   .xp.open > .xp-b { display: flex; }
   .t1 { font-size: 16px; font-weight: 600; color: var(--tx); line-height: 1.32; overflow-wrap: anywhere; }
@@ -316,7 +318,7 @@
   .btools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
   .bref { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 12px 0 10px; border-radius: 999px; border: 1px solid var(--line2); background: var(--surf); color: var(--tx2); font-size: 13.5px; font-weight: 650; white-space: nowrap; }
   .bref svg.ic { width: 18px; height: 18px; }
-  .bref[disabled] { opacity: 0.75; cursor: default; }
+  .bref[aria-disabled="true"] { opacity: 0.75; cursor: default; }
   .bref[aria-busy="true"] svg.ic { animation: bspin 1s linear infinite; }
   @keyframes bspin { to { transform: rotate(360deg); } }
   .bnote { font-size: 13px; color: var(--tx2); overflow-wrap: anywhere; }
@@ -1096,6 +1098,7 @@ function fmtUntil(iso) {
   return d <= 0 ? 'now' : fmtSecs(d);
 }
 function clock(iso) { const t = ms(iso); return t == null ? '' : new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
+function dayClock(iso) { const t = ms(iso); return t == null ? '' : new Date(t).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }); }   // "Tue 2:05 PM": a time that is still clear the next day
 function pct(v, d = 0) { return v == null ? '–' : `${Number(v).toFixed(d)}%`; }
 function cap(name) { return Array.isArray(SNAP?.capabilities) && SNAP.capabilities.includes(name); }
 function getSummary(type, id) { return SNAP?.summaries?.[type]?.[String(id)] || null; }
@@ -1414,9 +1417,9 @@ const CHEV = '<span class="xp-chev"><svg class="ic"><use href="#i-chev"/></svg><
 
 // Expandable row. Open state lives in X so a live re-render keeps what you opened.
 const X = new Set(LS.get('ps_open', ['grp:status:in_progress', 'grp:status:review', 'sec:items', 'sec:lanes', 'sec:jobs', 'sec:pane']));
-function xp(key, head, body, cls = '', needFull = '') { // needFull: "kind:id" of a row whose text the slim stream cut
+function xp(key, head, body, cls = '', needFull = '', beside = '') { // needFull: "kind:id" of a row whose text the slim stream cut. beside: controls of the row's own, drawn between the header and the details
   const open = X.has(key);
-  return `<div class="xp ${cls}${open ? ' open' : ''}" data-xk="${esc(key)}"${needFull ? ` data-full="${esc(needFull)}"` : ''}><div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp">${head}${CHEV}</div><div class="xp-b">${body}</div></div>`;
+  return `<div class="xp ${cls}${open ? ' open' : ''}" data-xk="${esc(key)}"${needFull ? ` data-full="${esc(needFull)}"` : ''}><div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp">${head}${CHEV}</div>${beside ? `<div class="xp-m">${beside}</div>` : ''}<div class="xp-b">${body}</div></div>`;
 }
 function grp(key, title, count, inner, cls = '') {
   const open = X.has(key);
@@ -1435,7 +1438,12 @@ function put(id, html) {
   const el = $(id); if (!el) return false;
   if (holdsFocus(el)) { PENDING_HTML[id] = html; return false; }
   delete PENDING_HTML[id];
-  HTML_CACHE[id] = html; el.innerHTML = html; return true;
+  // A Budget tile's button that has the keyboard is drawn again with everything else here. The keyboard stays on that
+  // tile: on the same button, or on the tile's first one if that button is gone. Only when the focus was there.
+  const a = document.activeElement, kept = a && a !== document.body && el.contains(a) && a.classList.contains('bref') ? [a.dataset.act || '', a.dataset.id || ''] : null;
+  HTML_CACHE[id] = html; el.innerHTML = html;
+  if (kept) { const mine = `.bref[data-id="${CSS.escape(kept[1])}"]`, again = el.querySelector(`${mine}[data-act="${CSS.escape(kept[0])}"]`) || el.querySelector(mine); if (again) again.focus({ preventScroll: true }); }
+  return true;
 }
 function flushPendingHtml() {
   for (const id of Object.keys(PENDING_HTML)) {
@@ -1503,6 +1511,7 @@ let SNAP = null;
 let PANES = {};
 let SNAP_AT = 0;            // when the last snapshot arrived (ms)
 let SNAP_FROM_CACHE = false;
+let DIGEST_MARKING = 0;     // the digest was cleared on the page and its "seen" mark is on its way to the server, or the read that confirms it is (see budgetReread)
 let SNAP_EDITS = 0;         // how many times this page has changed SNAP in place after an action of its own (the OCR switch, Clear on the Inbound tile, the digest marked seen). A snapshot replaces SNAP; these do not, so a reply asked for before one of them cannot be told from fresh data by looking at SNAP alone (see budgetReread)
 let CONN = 'connecting';    // connecting | live | reconnecting | offline
 const TABS = ['now', 'swarm', 'work', 'hw', 'budget'];
@@ -2921,20 +2930,22 @@ function rateText(a) { // the long form, for the expanded account
 // usage from that coordinator's own /usage or /status screen, when it can prove the coordinator is idle. The page only
 // asks and says what came back: it never asks again by itself, and every answer except a refusal to sign in is
 // followed by a read of the snapshot, because the reading shown on the tile is the snapshot's, not the answer's.
-const BUDGET_RF = {};          // coordinator -> { busy, note, bad, ask }. ask: 'again' = offer "Sign in again" while a token is stored; 'open' = offer the unlock sheet. On a device with no token and no session either one offers the unlock sheet
+const BUDGET_RF = Object.create(null);   // coordinator -> { busy, note, bad, ask }. No prototype: a coordinator's name is only ever a key of its own here, whatever it is called. ask: 'again' = offer "Sign in again" while a token is stored; 'open' = offer the unlock sheet. On a device with no token and no session either one offers the unlock sheet
 const BUDGET_SIGNIN = { busy: false, peer: null };   // one sign-in check at a time for the whole page, whichever tile asked for it
 let BUDGET_RF_LIMIT_MS = 20000;   // the server answers within about 8 s. A request with no answer by then is treated as lost: it is not withdrawn, and whatever it answers later is not shown.
+// While a button's request is out it is marked aria-disabled, not disabled: it keeps the keyboard, and a second
+// press does nothing (budgetRefresh and budgetSignIn each allow one request at a time).
 function budgetRefreshHtml(p) {
   if (!cap('budget.refresh')) return '';
   const s = BUDGET_RF[p.peer_id] || {}, who = esc(p.peer_id);
-  return `<button class="bref" data-act="budget-refresh" data-id="${who}"${s.busy ? ' disabled aria-busy="true"' : ''} aria-label="${s.busy ? `Reading ${who}’s usage` : `Read ${who}’s usage now`}" title="Reads the active account’s usage from ${who}’s own usage screen, when ${who} is idle. Nothing else is typed, and no account is changed."><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span>${s.busy ? 'Reading…' : 'Refresh'}</span></button>`;
+  return `<button class="bref" data-act="budget-refresh" data-id="${who}"${s.busy ? ' aria-disabled="true" aria-busy="true"' : ''} aria-label="${s.busy ? `Reading ${who}’s usage` : `Read ${who}’s usage now`}" title="Reads the active account’s usage from ${who}’s own usage screen, when ${who} is idle. Nothing else is typed, and no account is changed."><svg class="ic" aria-hidden="true"><use href="#i-refresh"/></svg><span>${s.busy ? 'Reading…' : 'Refresh'}</span></button>`;
 }
 function budgetNoteHtml(p) {
   const s = BUDGET_RF[p.peer_id];
   if (!s || !s.note) return '';
   const who = esc(p.peer_id), mine = BUDGET_SIGNIN.busy && BUDGET_SIGNIN.peer === p.peer_id;
   // The button sits under the note, outside it, so the note alone is what is read out when it changes.
-  const b = s.ask === 'again' && getOperatorToken() ? `<button class="bref bsign" data-act="budget-signin" data-id="${who}"${BUDGET_SIGNIN.busy ? ' disabled' : ''}${mine ? ' aria-busy="true"' : ''}><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span>${mine ? 'Signing in…' : 'Sign in again'}</span></button>`
+  const b = s.ask === 'again' && getOperatorToken() ? `<button class="bref bsign" data-act="budget-signin" data-id="${who}"${BUDGET_SIGNIN.busy ? ' aria-disabled="true"' : ''}${mine ? ' aria-busy="true"' : ''}><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span>${mine ? 'Signing in…' : 'Sign in again'}</span></button>`
     : s.ask && !isUnlocked() ? `<button class="bref bsign" data-act="budget-unlock" data-id="${who}"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span>Sign in</span></button>` : '';
   return `<div class="bnote${s.bad ? ' bad' : ''}" role="status">${esc(s.note)}</div>${b ? `<div class="btools">${b}</div>` : ''}`;
 }
@@ -2943,7 +2954,8 @@ function budgetRefreshSaid(peer, res, e) { // what one answer means, in the page
   if (res && res.ok && res.code === 'refreshed') {
     const parts = [n(res.weekly_remaining_pct) ? `${pct(res.weekly_remaining_pct, 1)} of the week left` : 'the weekly figure is unknown'];
     if (n(res.five_hour_remaining_pct)) parts.push(`${pct(res.five_hour_remaining_pct, 1)} of the 5-hour window left`);
-    return [`Read ${res.observed_at ? agoWords(res.observed_at) : 'just now'}${res.account_id ? ' from ' + res.account_id : ''}: ${parts.join(', ')}${res.exhausted ? '. Exhausted' : ''}.`, false];
+    // A fixed time, so the words stay true however long the note is on screen. It is when this refresh read the usage; the figures on the tile are the snapshot's and can be newer.
+    return [`You refreshed this ${dayClock(res.observed_at || new Date().toISOString())}${res.account_id ? ' from ' + res.account_id : ''}: ${parts.join(', ')}${res.exhausted ? '. Exhausted' : ''}.`, false];
   }
   // Whether the usage was read is only said when an answer says it. A lost connection, a gateway's answer or no answer
   // in time can all follow a refresh that did happen, so those say that it is not known; the snapshot that follows
@@ -2967,6 +2979,7 @@ function budgetRefreshSaid(peer, res, e) { // what one answer means, in the page
   if (by[code]) return [by[code], true];
   // Refused before the handler. With a token stored on this device, one request cannot tell a rejected token from
   // a session that has ended, and Settings would still say "Unlocked": the tile offers the check itself (budgetSignIn).
+  if (e.status === 401 && e.stale) return ['This device signed in again while the request was out, so nothing was read. Press Refresh again.', true];
   if (e.status === 401) return getOperatorToken() ? ['This device couldn’t sign in, so nothing was read.', true] : ['This device is signed out, so nothing was read. Unlock it, then press Refresh again.', true];
   if (e.status === 403) return [`This device was not allowed to do that (${String(e.message || 'forbidden').slice(0, 120)}), so nothing was read.`, true];
   if (e.status === 400) return [`The server did not accept the request (${String(e.message || 'invalid').slice(0, 120)}), so nothing was read.`, true];
@@ -2975,7 +2988,10 @@ function budgetRefreshSaid(peer, res, e) { // what one answer means, in the page
 }
 function budgetShowing(peer) { // the Budget screen with nothing over it, or that coordinator's own sheet on top: where its tile is on screen
   const top = SHEETS[SHEETS.length - 1];
-  return top ? top === 'peerSheet' && PEER_OPEN === peer && PEER_MODE === 'overview' : UI.tab === 'budget';
+  if (top ? !(top === 'peerSheet' && PEER_OPEN === peer && PEER_MODE === 'overview') : UI.tab !== 'budget') return false;
+  // ... and the tile is drawn there: in the sheet its "Account and budget" section can be closed, and then nothing may open over it
+  const b = $(top ? 'peerBody' : 'budgetGrid').querySelector(`.bref[data-act="budget-refresh"][data-id="${CSS.escape(peer)}"]`);
+  return !!b && b.getClientRects().length > 0;
 }
 function budgetDraw() { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); }
 // The read that follows a Refresh belongs to the Refresh, not to the page: one plain GET of the snapshot, which
@@ -2983,16 +2999,26 @@ function budgetDraw() { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview
 // it is and nothing is locked or unlocked on its account; the page's own next read, or the stream, deals with sign-in
 // in its usual way. A good reply is applied like any other snapshot, and proves nothing about being signed in.
 // An older reply never replaces newer data: it is used only if nothing else arrived while it was out, or its server
-// time is later than what is shown. (applySnapshot and the stream do not check this themselves.)
+// time is later than what is shown. (applySnapshot and the stream do not check this themselves, and this read does
+// not check it for them: a normal read or the stream can still put older data over what this read brought.)
 // It is not used at all if this page changed SNAP in place while it was out (SNAP_EDITS): the reply was asked for
-// before that change, so it would put the old value back, for example an OCR switch that was just saved. The next
-// stream data, which is newer than the change, still replaces it as usual.
+// before that change, so it would put the old value back, for example an OCR switch that was just saved. Nor if the
+// digest's "seen" mark was still on its way to the server when the read began (DIGEST_MARKING): the server may not
+// have had the mark yet, and the reply would bring the dismissed digest back. The next stream data, which is newer
+// than the change, still replaces it as usual.
+// It goes out like the Refresh itself: with the stored token as well as the cookie, once (a device whose session
+// has run out but whose token is good gets its reading, as the POST did). The token is a header, never part of the
+// address.
+// It asks under an address of its own. The server reads only "slim" and "series" from it, so the reply is the same
+// slim snapshot; the service worker handles only "/api/snapshot" and "/api/snapshot?slim=1", so it leaves this one
+// alone: nothing is answered from its saved copy, and this read neither replaces that copy nor, if it is refused,
+// deletes it. A reply that still says it came from a cache is not used. (BUDGET_SNAPSHOT_URL, beside SNAPSHOT_URL)
 async function budgetReread() {
-  const had = SNAP, edits = SNAP_EDITS;
+  const had = SNAP, edits = SNAP_EDITS, marking = DIGEST_MARKING > 0, tok = getOperatorToken();
   try {
-    const r = await fetch(SNAPSHOT_URL, { credentials: 'same-origin' });
-    if (!r.ok) return;
-    await snapshotIn(r, (snap) => SNAP_EDITS !== edits || (SNAP !== had && !(Date.parse(snap && snap.server_time) > Date.parse(SNAP && SNAP.server_time))));
+    const r = await fetch(BUDGET_SNAPSHOT_URL, { credentials: 'same-origin', headers: tok ? { 'X-Operator-Token': tok } : {} });
+    if (!r.ok || fromSwCache(r)) return;
+    await snapshotIn(r, (snap) => marking || SNAP_EDITS !== edits || (SNAP !== had && !(Date.parse(snap && snap.server_time) > Date.parse(SNAP && SNAP.server_time))));
   } catch {}
 }
 async function budgetRefresh(peer) {
@@ -3006,9 +3032,10 @@ async function budgetRefresh(peer) {
   await Promise.race([sent, new Promise(r => setTimeout(() => { late = res === null && err === null; r(); }, BUDGET_RF_LIMIT_MS))]);
   if (late) sent.then(() => { if (!refused()) budgetReread(); });   // its answer, when it comes, changes no words here: only the snapshot is read again
   const [note, bad] = late ? budgetRefreshSaid(peer, null, 'late') : budgetRefreshSaid(peer, res, err);
-  const signedOut = !late && !!err && err.status === 401, hasToken = !!getOperatorToken();
+  const signedOut = !late && !!err && err.status === 401 && !err.stale, hasToken = !!getOperatorToken();
   Object.assign(s, { busy: false, note, bad, ask: signedOut && hasToken ? 'again' : '' }); budgetDraw();
   if (late || !refused()) { budgetReread(); return; }     // whatever came back, the tile's reading is the next snapshot's
+  if (err.stale) return;                                  // refused under a sign-in that has been replaced since: the tile says so, and there is nothing to unlock
   // Locked or signed out: the request was made quietly, so the way back in is offered here, and only on the tile it
   // is about. Nothing is asked again after signing in.
   //  - A token is stored: Settings would say "Unlocked" and offer nothing, so the tile carries a "Sign in again"
@@ -3038,17 +3065,17 @@ async function budgetSignIn(peer) {
   const said = kind === 'ok' ? { note: 'Signed in. Press Refresh to read the usage.', bad: false, ask: '' }
     : kind === 'rejected' ? { note: 'The token saved on this device was rejected, so it has been removed. Sign in, then press Refresh again.', bad: true, ask: 'open' }
     : kind === 'refused' ? { note: `${c.text} The saved token is kept.`, bad: true, ask: 'again' }
+    : kind === 'limited' ? { note: `The server is limiting sign-in attempts${c.wait ? `. Try again in ${fmtSecs(c.wait)}` : ', and did not say for how long. Try again later'}. The saved token is kept.`, bad: true, ask: 'again' }
+    : kind === 'error' ? { note: `Sign-in couldn’t be checked: the server answered ${c.text}. The saved token is kept.`, bad: true, ask: 'again' }
+    : kind === 'legacy' ? { note: 'This server has no sign-in check, so there is nothing to sign in to. The saved token is kept.', bad: true, ask: '' }
+    : kind === 'unknown' ? { note: `No answer about sign-in came back within ${Math.round(AUTH_CHECK_LIMIT_MS / 1000)} s, so it is not known whether this device is signed in. The saved token is kept.`, bad: true, ask: 'again' }
     : kind === 'unchecked' ? { note: 'Sign-in couldn’t be checked: the server gave no answer. The saved token is kept.', bad: true, ask: 'again' }
     : has ? { note: 'The saved token changed while this was being checked. Press Sign in again if you need to.', bad: false, ask: 'again' }
     : { note: `The saved token was removed while this was being checked. ${isUnlocked() ? 'Press Refresh again.' : 'Sign in, then press Refresh again.'}`, bad: false, ask: 'open' };
   for (const t of Object.values(BUDGET_RF)) if (t.ask === 'again' && !t.busy) Object.assign(t, said);
   budgetDraw();
   if (!budgetShowing(peer)) return;                        // the operator has gone elsewhere: the tile keeps the result, and nothing opens there
-  if (kind === 'rejected') { if (!getOperatorToken()) tokenRejected(); return; }   // the usual words and the usual token and passkey screen, over the tile that asked (nothing is stored, so nothing is removed here)
-  // The pressed button was drawn again, or is gone: the keyboard stays on this tile, on what can be pressed next.
-  const box = $(SHEETS.length ? 'peerBody' : 'budgetGrid'), mine = `.bref[data-id="${CSS.escape(peer)}"]:not([disabled])`;
-  const next = box.querySelector(mine + '[data-act="budget-signin"]') || box.querySelector(mine);
-  if (next && document.activeElement === document.body) next.focus({ preventScroll: true });
+  if (kind === 'rejected' && !getOperatorToken()) tokenRejected();   // the usual words and the usual token and passkey screen, over the tile that asked (nothing is stored, so nothing is removed here)
 }
 function budgetUnlock() { // "Sign in" on a tile whose saved token was rejected while the operator was elsewhere
   if (isUnlocked()) { budgetDraw(); return; }
@@ -3074,13 +3101,15 @@ function budgetRow(p, inSheet) {
       <div class="meta nowrap"><span class="pn" style="--pc:${col};font-size:16px;letter-spacing:.03em"><i></i>${esc(p.peer_id.toUpperCase())}</span><span class="clamp1" style="min-width:0">${esc(p.model)}</span><span class="spacer"></span>${state ? pill(state[1], state[0]) : pill(stCls, String(p.routing_status).replace('_', ' ').toLowerCase())}</div>
       <div class="meta nowrap"><span style="flex:1;min-width:0">${meter(w, quotaColor(w, col), act.ideal_weekly_remaining_pct)}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${pct(w)} left</b></div>
       <div class="meta nowrap" style="align-items:flex-start"><span class="t3 dots" style="flex:1">${bits.join(' · ') || 'awaiting the first usage probe'}</span>${act.credits_balance != null ? `<span class="t3 num" style="flex:none;white-space:nowrap;color:var(--tx2)">${creditsText(act)}</span>` : ''}</div>
-      ${tools ? `<div class="btools">${tools}</div>` : ''}${budgetNoteHtml(p)}
     </div>`;
+  // The tile's own controls and what they said. They are beside the header, not in it: the header is one button
+  // (it opens the details), and a button inside a button is not a control of its own for a screen reader.
+  const beside = `${tools ? `<div class="btools">${tools}</div>` : ''}${budgetNoteHtml(p)}`;
   const body = `<div class="t2">${state ? `<b>${esc(state[0][0].toUpperCase() + state[0].slice(1))}.</b> ` : ''}${esc(p.routing_reason || '')} <span class="t3">Routing: ${esc(String(p.routing_status).replace('_', ' ').toLowerCase())}.</span></div>
     ${(p.accounts || []).map(a => accountDetail(a, col)).join('')}
     <div class="meta"><span>${esc(p.vendor)}</span>${p.total_plan_usd > 0 ? `<span>· $${p.total_plan_usd}/mo total</span>` : ''}<span>· ${fmtTok(p.tokens_24h)} in 24 h</span>
       ${inSheet ? '' : `<span class="spacer"></span><button class="btn sm ghost" data-act="peer" data-id="${esc(p.peer_id)}">Open ${esc(p.peer_id)}</button>`}</div>`;
-  return inSheet ? xp('budget:' + p.peer_id, head, body) : `<div id="budget-${esc(p.peer_id)}">${xp('budget:' + p.peer_id, head, body)}</div>`;
+  return inSheet ? xp('budget:' + p.peer_id, head, body, '', '', beside) : `<div id="budget-${esc(p.peer_id)}">${xp('budget:' + p.peer_id, head, body, '', '', beside)}</div>`;
 }
 function renderBudget() {
   if (!SNAP) return;
@@ -6238,6 +6267,8 @@ const AUTH = {
   mintTok: null,       // the token the check in `minting` is for: its answer belongs to that token and to no other
   mintSilent: false,   // that check opens no sheet and shows no message: true only while every caller waiting on it asked for that
   mintSeq: 0,          // a number for each check, carried in its result
+  mintId: 0,           // the number of the check that is running (0: none). A check that is no longer the running one changes nothing
+  signIns: 0,          // goes up each time the page is told a session is active (a sign-in, or the server confirming one)
 };
 function isUnlocked() { return !!getOperatorToken() || AUTH.session; }
 function applySessionInfo(d) {
@@ -6247,7 +6278,7 @@ function applySessionInfo(d) {
   AUTH.via = se.active ? (se.via || AUTH.via || 'token') : null;
   AUTH.label = se.label || null; AUTH.passkeyId = se.passkey_id || null;
   if (d.passkeys) AUTH.passkeys = { enabled: !!d.passkeys.enabled, origin: d.passkeys.origin || null, rpId: d.passkeys.rp_id || null, any: !!d.passkeys.any_registered };
-  if (AUTH.session) { AUTH.locked = false; AUTH.lockAll = false; AUTH.forbidden = null; }
+  if (AUTH.session) { AUTH.signIns++; AUTH.locked = false; AUTH.lockAll = false; AUTH.forbidden = null; }
 }
 // Ask the server whether this browser already has a session (the cookie itself is invisible to script).
 async function loadAuthStatus() {
@@ -6272,32 +6303,47 @@ async function loadAuthStatus() {
 // check makes it an ordinary one again, so it is never left without its message; that is looked at when the answer
 // is applied, not when the check starts.
 // sessionCheck resolves to what its check found, for the callers waiting on it and nobody else:
-//   { id, ok, kind: 'ok' | 'rejected' | 'refused' | 'unchecked' | 'changed' | 'none', text }
+//   { id, ok, kind, text, wait }
+//   kind  'ok' | 'rejected' | 'refused' (the address; text says why) | 'limited' (429; wait = seconds to wait, or null
+//         if the server gave none) | 'error' (another answer; text = its status) | 'legacy' (a server with no sign-in
+//         service) | 'unchecked' (no answer: no connection) | 'unknown' (no answer within AUTH_CHECK_LIMIT_MS) |
+//         'changed' | 'none'
 // about the token that was stored when it was called ('changed': that token was replaced or cleared meanwhile, so
 // nothing is claimed about it; 'none': no token was stored). Nothing about a check, and no token, is kept after it.
-// ensureSession is the same check for everyone else: true or false, as before.
-function ensureSession(force, silent) { return sessionCheck(force, silent).then(o => o.ok); }
+// A check has a time limit that covers its answer's body too. When it runs out the check is given up: its request is
+// cancelled, it is no longer the running check (so a new one starts fresh and is not tied to it), and whatever it
+// answers later changes nothing. The result is 'unknown', because the server may still have signed this device in.
+// ensureSession is the same check for everyone else: true or false, as before. If the token was replaced while its
+// check ran, that check says nothing about the token stored now, so the token stored now is checked (twice more at
+// most) before a caller is told "false" and treats its 401 as a failed sign-in.
+let AUTH_CHECK_LIMIT_MS = 15000;
+async function ensureSession(force, silent) {
+  let o = await sessionCheck(force, silent);
+  for (let more = 0; more < 2 && o.kind === 'changed' && getOperatorToken() && AUTH.legacy !== true; more++) o = await sessionCheck(force, silent);
+  return o.ok;
+}
 function sessionCheck(force, silent) {
   const tok = getOperatorToken();
-  if (!tok || AUTH.legacy === true) return Promise.resolve({ id: 0, ok: false, kind: tok ? 'unchecked' : 'none', text: '' });
-  if (AUTH.session && !force) return Promise.resolve({ id: 0, ok: true, kind: 'ok', text: '' });
+  if (!tok || AUTH.legacy === true) return Promise.resolve({ id: 0, ok: false, kind: tok ? 'legacy' : 'none', text: '', wait: null });
+  if (AUTH.session && !force) return Promise.resolve({ id: 0, ok: true, kind: 'ok', text: '', wait: null });
   if (AUTH.minting) {
     if (AUTH.mintTok === tok) { if (!silent) AUTH.mintSilent = false; return AUTH.minting; }
     // Another token's check is running: not this token's answer, whatever it says. Wait for it, then check what is
     // stored by then. If that is no longer the token this call was about, the caller is told so.
-    const again = () => getOperatorToken() === tok ? sessionCheck(force, silent) : sessionCheck(force, silent).then(o => ({ id: o.id, ok: o.ok, kind: 'changed', text: '' }));
+    const again = () => getOperatorToken() === tok ? sessionCheck(force, silent) : sessionCheck(force, silent).then(o => ({ id: o.id, ok: o.ok, kind: 'changed', text: '', wait: null }));
     return AUTH.minting.then(again, again);
   }
-  const id = ++AUTH.mintSeq;
-  AUTH.mintTok = tok; AUTH.mintSilent = !!silent;
-  AUTH.minting = (async () => {
-    let ok = false, kind = 'unchecked', text = '';
+  const id = ++AUTH.mintSeq, stop = new AbortController(), live = () => AUTH.mintId === id;
+  AUTH.mintId = id; AUTH.mintTok = tok; AUTH.mintSilent = !!silent;
+  const check = (async () => {
+    let ok = false, kind = 'unchecked', text = '', wait = null;
     try {
       const r = await fetch('/api/operator/session', {
-        method: 'POST', credentials: 'same-origin',
+        method: 'POST', credentials: 'same-origin', signal: stop.signal,
         headers: { 'Content-Type': 'application/json', 'X-Operator-Token': tok, 'X-PeerSwarm-Session': '1' }, body: '{}',
       });
-      if (r.status === 404 || r.status === 405) AUTH.legacy = true;
+      if (!live()) return null;                  // given up meanwhile: this answer changes nothing
+      if (r.status === 404 || r.status === 405) { AUTH.legacy = true; kind = 'legacy'; }
       else {
         AUTH.legacy = false;                     // the endpoint exists, whatever it answers next
         if (r.status === 401) {
@@ -6305,20 +6351,34 @@ function sessionCheck(force, silent) {
         } else if (r.status === 403 || r.status === 409) {
           // A refused address is about this page, not about one token: it is noted whichever token is stored by now.
           // Whether to say it aloud is decided when the answer's body has been read, so a caller that joined meanwhile is counted.
-          if (await noteForbidden(r, () => AUTH.mintSilent)) { kind = 'refused'; text = AUTH.forbidden; }
+          if (await noteForbidden(r, () => AUTH.mintSilent, live)) { kind = 'refused'; text = AUTH.forbidden; } else { kind = 'error'; text = `HTTP ${r.status}`; }
+        } else if (r.status === 429) {
+          // Too many sign-in attempts: the server says so, and usually how long to wait (a header, and the same number in the body).
+          const d = await r.json().catch(() => ({})), secs = Number(d && d.retry_after_secs != null ? d.retry_after_secs : r.headers.get('Retry-After'));
+          kind = 'limited'; wait = isFinite(secs) && secs > 0 ? Math.ceil(secs) : null;
         } else if (r.ok) {
           const d = await r.json().catch(() => ({}));
+          if (!live()) return null;
           if (getOperatorToken() === tok) {      // replaced or cleared meanwhile: this answer signs nothing in
             applySessionInfo({ session: Object.assign({ active: true, via: 'token' }, d.session || {}) });
             ok = true; kind = 'ok';
           }
-        }
+        } else { kind = 'error'; text = `HTTP ${r.status}`; }
       }
     } catch {}
-    if (kind !== 'rejected' && getOperatorToken() !== tok) { kind = 'changed'; text = ''; }   // whatever came back, it is no longer about the stored token
-    AUTH.minting = null; AUTH.mintTok = null; AUTH.lastMint = Date.now(); renderLock();
-    return { id, ok, kind, text };
+    if (!live()) return null;
+    if (kind !== 'rejected' && getOperatorToken() !== tok) { kind = 'changed'; text = ''; wait = null; }   // whatever came back, it is no longer about the stored token
+    return { id, ok, kind, text, wait };
   })();
+  let timer = 0;
+  const limit = new Promise(r => { timer = setTimeout(() => r(null), AUTH_CHECK_LIMIT_MS); });
+  AUTH.minting = Promise.race([check, limit]).then((o) => {
+    clearTimeout(timer);
+    if (live()) { AUTH.mintId = 0; AUTH.minting = null; AUTH.mintTok = null; AUTH.lastMint = Date.now(); }
+    if (!o) stop.abort();                        // out of time: the request is cancelled, body and all
+    renderLock();
+    return o || { id, ok: false, kind: getOperatorToken() === tok ? 'unknown' : 'changed', text: '', wait: null };
+  });
   return AUTH.minting;
 }
 function tokenRejected(silent) { // silent: the caller offers the unlock sheet itself, where it belongs
@@ -6327,8 +6387,9 @@ function tokenRejected(silent) { // silent: the caller offers the unlock sheet i
   updateAuthBar();
   if (!silent) openSettings('That token was rejected. Paste a fresh one from `peerswarm ask token`.', true);
 }
-async function noteForbidden(res, silent) { // silent: true or false, or a function asked only when the refusal is applied (after the body has been read)
+async function noteForbidden(res, silent, wanted) { // silent: true or false, or a function asked only when the refusal is applied (after the body has been read). wanted: asked then too; false = the caller has given this answer up, and it changes nothing
   let d = {}; try { d = await res.json(); } catch {}
+  if (wanted && !wanted()) return false;
   const aboutOrigin = ['foreign_origin', 'session_header_required', 'insecure_origin'].includes(d.code) || (!d.code && /\b(host|origin)\b/i.test(String(d.error || '')));
   if (!aboutOrigin) return false;   // e.g. an artifact path outside the store: not an address problem
   const where = AUTH.passkeys.origin || 'its HTTPS tailnet address';
@@ -6672,8 +6733,10 @@ async function operatorPost(path, payload, opts = {}) {
     if (!opts.quiet) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
     throw new Error('missing token');
   }
+  let sentWith = null;   // the sign-in the last request went out with: the stored token, and how many sign-ins the page had seen
   const send = () => {
     const tok = getOperatorToken();
+    sentWith = { tok, signIns: AUTH.signIns };
     const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
     if (tok) headers['X-Operator-Token'] = tok;   // also sent while it is stored, so a pre-session server still accepts the write
     return fetch(path, { method: opts.method || 'POST', keepalive: true, credentials: 'same-origin', headers, body: JSON.stringify(payload || {}) });
@@ -6691,13 +6754,18 @@ async function operatorPost(path, payload, opts = {}) {
   let data = {};
   try { data = JSON.parse(txt); } catch { data = { error: txt }; }
   if (!res.ok) {
+    // A 401 is about the sign-in the request was sent with. If the device has signed in since (a passkey, a new
+    // token, the server confirming a session), this answer says nothing about the sign-in there is now: it ends no
+    // session and asks for nothing. That also holds for an answer that comes long after its caller stopped waiting.
+    const stale = res.status === 401 && !!sentWith && (getOperatorToken() !== sentWith.tok || AUTH.signIns !== sentWith.signIns);
     if (res.status === 401) {
       if (getOperatorToken() && !opts.once) tokenRejected(opts.ownPrompt);
+      else if (stale) { if (!opts.quiet) toast('Not sent: this device signed in again while it was on its way. Try again.', { error: true, ms: 6000 }); }
       else { AUTH.session = false; updateAuthBar(); if (!opts.quiet && !opts.ownPrompt) openSettings('This device is signed out. Unlock again to continue.', true); }
     } else if (res.status === 403 && (data.code === 'foreign_origin' || data.code === 'session_header_required')) {
       noteForbidden(new Response(JSON.stringify(data), { status: 403 }), opts.ownPrompt);
     } else if (!opts.quiet) toast(data.error || `HTTP ${res.status}`, { error: true, ms: 6000 });
-    const err = new Error(data.error || `HTTP ${res.status}`); err.status = res.status; err.code = data.code; err.data = data;
+    const err = new Error(data.error || `HTTP ${res.status}`); err.status = res.status; err.code = data.code; err.data = data; err.stale = stale;
     throw err;
   }
   return data;
@@ -6706,6 +6774,7 @@ function fromSwCache(res) { return res.headers.get('X-PeerSwarm-Cached') === '1'
 // The slim shape (contract §6): long text fields are cut to 300 chars and the chart series are left out.
 // A server from before §6 ignores the parameter and sends everything, which the page handles the same way.
 const SNAPSHOT_URL = '/api/snapshot?slim=1';
+const BUDGET_SNAPSHOT_URL = SNAPSHOT_URL + '&refresh=1';   // the same slim snapshot for the server, and not one of the two addresses the service worker keeps a copy of (see budgetReread)
 const SERIES = { token_series: null, gpu_series: null, gpu_history_series: null, server_time: null, at: 0, busy: false };
 function series(name) { return (SNAP && SNAP[name]) || SERIES[name] || []; }
 async function loadSeries() { // charts need the series the slim stream leaves out; fetch them only while a chart is on screen
@@ -6786,7 +6855,8 @@ async function doDecision(kind, id, answer) {
 function markDigestSeen() {
   DIGEST_SHOWN_AT = 0; HAS_DIGEST = false;
   if (cap('digest') && cap('read_marks') && SNAP.last_event_id != null && isUnlocked()) {
-    operatorPost('/api/operator/read', { scope: 'digest', up_to_event_id: SNAP.last_event_id }, { quiet: true }).then(refreshSnapshot).catch(() => {});
+    DIGEST_MARKING++;   // until the mark is saved and the read after it has come back, or the mark has failed
+    operatorPost('/api/operator/read', { scope: 'digest', up_to_event_id: SNAP.last_event_id }, { quiet: true }).then(refreshSnapshot).catch(() => {}).finally(() => { DIGEST_MARKING--; });
     if (SNAP.digest) { SNAP.digest.counts = {}; SNAP.digest.summary = null; SNAP.digest.highlights = []; SNAP_EDITS++; }
   }
   LS.set('ps_seen', Date.now());
