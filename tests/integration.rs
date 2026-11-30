@@ -17446,6 +17446,7 @@ esac
     std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cli = |action: &str| {
         let out = Command::new(bin_path()).env_clear().env("HOME", &root)
+          .env(tmux::ENV_TEST_TMUX_ISOLATION, "1")
           .env("PATH", &fake_bin).env("GH_FIXTURE_LOG", &log)
           .current_dir(&root).arg("--root").arg(&root).args(["gh",action]).output().unwrap();
         assert!(out.status.success(), "{action}: {}", String::from_utf8_lossy(&out.stderr));

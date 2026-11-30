@@ -1397,6 +1397,45 @@ mod tests {
     }
 
     #[test]
+    fn schema_v19_to_v20_preserves_summary_retry_state_and_intake() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("upgrade.db");
+        {
+            // Reconstruct the v19 schema: the only new v20 relation is the
+            // intake-to-item mapping (and its index, removed with the table).
+            let conn = crate::db::open_db(&path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE gh_intake_work_items;
+                 UPDATE schema_meta SET value='19' WHERE key='version';
+                 INSERT INTO summary_requests(entity_type,entity_id,priority,requested_at,source_hash)
+                     VALUES('artifact','fixture.md',2,'2026-11-30T01:00:00Z','fixture-hash');
+                 INSERT INTO summarizer_retries(entity_type,entity_id,source_hash,failures,last_failure_at,retry_at)
+                     VALUES('artifact','fixture.md','fixture-hash',2,'2026-11-30T01:01:00Z','2026-11-30T01:02:00Z');",
+            ).unwrap();
+            insert_activity(&conn, "demo/project", 12, "issue", "contributor", "2026-11-30T01:00:00Z");
+            assert_eq!(crate::db::get_meta(&conn, "version").as_deref(), Some("19"));
+        }
+        // Both the upgrade and a subsequent reopen must preserve existing rows.
+        for _ in 0..2 {
+            let conn = crate::db::open_db(&path).unwrap();
+            assert_eq!(crate::db::get_meta(&conn, "version").as_deref(), Some("20"));
+            let request: (i64, String, String) = conn.query_row(
+                "SELECT priority, requested_at, source_hash FROM summary_requests WHERE entity_id='fixture.md'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap();
+            assert_eq!(request, (2, "2026-11-30T01:00:00Z".into(), "fixture-hash".into()));
+            let retry: (String, i64, String, String) = conn.query_row(
+                "SELECT source_hash, failures, last_failure_at, retry_at FROM summarizer_retries WHERE entity_id='fixture.md'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).unwrap();
+            assert_eq!(retry, ("fixture-hash".into(), 2, "2026-11-30T01:01:00Z".into(), "2026-11-30T01:02:00Z".into()));
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_intake WHERE repo='demo/project' AND number=12", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_intake_work_items", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_gh_intake_work_item'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        }
+    }
+
+    #[test]
     fn thread_work_item_creation_is_local_idempotent_and_snapshot_bound() {
         let tmp = tempfile::tempdir().unwrap();
         let mut conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
