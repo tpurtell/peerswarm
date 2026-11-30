@@ -12809,3 +12809,658 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
+    use image::codecs::png::PngEncoder;
+    use image::{ImageBuffer, ImageEncoder, Rgba};
+    use peerswarm::{artifact, mail, merge, pm, push, review, server};
+    use std::io::{BufRead, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // Seed workspace entities: milestone, parent, blocker, main item, dependent item, comment,
+    // artifact, merge, review, and a 2-job retry chain linked to the main item.
+    let (main_item_id, other_item_id, blocker_id, blocked_id, rev_id, mg_id, art_id, art_rel, job1_id, job2_id) = {
+        let conn = open_workspace_db(&ws).unwrap();
+        let ms = pm::create_milestone(&conn, "M-Context", "Contextual chat milestone", true, None, None).unwrap();
+        let parent = pm::create_item(
+            &conn,
+            pm::CreateItemInput {
+                title: "Parent epic",
+                body: "Epic body",
+                kind: "feature",
+                priority: "p1",
+                tier: "standard",
+                milestone: Some(&ms.title),
+                parent_id: None,
+                owner_peer: Some("agy"),
+                created_by: "operator",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        let blocker = pm::create_item(
+            &conn,
+            pm::CreateItemInput {
+                title: "Blocker item",
+                body: "Must finish first",
+                kind: "task",
+                priority: "p1",
+                tier: "standard",
+                milestone: Some(&ms.title),
+                parent_id: None,
+                owner_peer: Some("claude"),
+                created_by: "operator",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        let main_it = pm::create_item(
+            &conn,
+            pm::CreateItemInput {
+                title: "Contextual chat and item detail",
+                body: "Full detailed specification body for item detail page.",
+                kind: "feature",
+                priority: "p0",
+                tier: "standard",
+                milestone: Some(&ms.title),
+                parent_id: Some(parent.id),
+                owner_peer: Some("agy"),
+                created_by: "operator",
+                branch: Some("work/agy/dashboard-contextual-chat"),
+                labels: "dashboard,chat",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        let main_it = pm::update_item(
+            &conn,
+            main_it.id,
+            pm::UpdateItemInput {
+                status: Some("in_progress"),
+                gh_issue_number: Some(42),
+                gh_pr_number: Some(99),
+                actor: "agy",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let blocked = pm::create_item(
+            &conn,
+            pm::CreateItemInput {
+                title: "Follow-up UI item",
+                body: "Depends on server API",
+                kind: "feature",
+                priority: "p1",
+                tier: "standard",
+                milestone: Some(&ms.title),
+                parent_id: None,
+                owner_peer: Some("claude"),
+                created_by: "operator",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        pm::add_dep(&conn, blocker.id, main_it.id).unwrap();
+        pm::add_dep(&conn, main_it.id, blocked.id).unwrap();
+        pm::add_comment(&conn, main_it.id, "claude", "Board note: API shape looks clean.").unwrap();
+
+        let (art, _) = artifact::put_artifact(
+            &ws,
+            &conn,
+            "contextual-design.md",
+            None,
+            Some("# Design doc\nSUPER_LONG_REPORT_BODY_NEVER_INLINE"),
+            "design",
+            Some(main_it.id),
+            Some("agy"),
+            "Combined contextual chat design",
+        )
+        .unwrap();
+
+        let mg = merge::enqueue_merge(
+            &conn,
+            Some(main_it.id),
+            "work/agy/dashboard-contextual-chat",
+            "dev",
+            Some("deadbeef"),
+            "agy",
+            "Phase 1 contextual chat server",
+            Some(99),
+        )
+        .unwrap();
+
+        let rv_req = review::request_review(
+            &ws,
+            &conn,
+            review::RequestReviewInput {
+                kind: "code",
+                merge_id: Some(mg.id),
+                item_id: Some(main_it.id),
+                author_peer: "agy",
+                reviewer_spec: "codex",
+                requested_tier: "standard",
+                branch: Some("work/agy/dashboard-contextual-chat"),
+                head_sha: Some("deadbeef"),
+                artifact_path: Some(&art.rel_path),
+                summary: "Review phase 1 server",
+                send_mail: false,
+                no_probe: true,
+            },
+        )
+        .unwrap();
+        let rv = review::submit_review(
+            &ws,
+            &conn,
+            review::SubmitReviewInput {
+                id: rv_req.reviews[0].id,
+                actor: "codex",
+                verdict: "approved",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: "Clean implementation",
+                report_path: Some(&art.rel_path),
+                send_mail: false,
+            },
+        )
+        .unwrap();
+
+        // Insert a failed job + explicit retry job linked to main_it to verify retry-chain enrichment
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, exit_code, notify_master, started_at, finished_at)
+             VALUES ('ctx-gate', 'ps-ctx-1', 'local', 'agy', ?1, '/tmp', '[]', 'cargo test', '/tmp/j1.log', '/tmp/j1.exit', 'failed', 1, 0, '2026-11-30T01:00:00Z', '2026-11-30T01:05:00Z')",
+            rusqlite::params![main_it.id],
+        )
+        .unwrap();
+        let j1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO jobs (name, unit_name, host, peer_id, item_id, workdir, locks_json, command, log_path, exit_file, status, exit_code, notify_master, started_at, finished_at, retried_from_job_id)
+             VALUES ('ctx-gate-r2', 'ps-ctx-2', 'local', 'agy', ?1, '/tmp', '[]', 'cargo test', '/tmp/j2.log', '/tmp/j2.exit', 'succeeded', 0, 0, '2026-11-30T01:10:00Z', '2026-11-30T01:15:00Z', ?2)",
+            rusqlite::params![main_it.id, j1],
+        )
+        .unwrap();
+        let j2 = conn.last_insert_rowid();
+
+        (main_it.id, blocked.id, blocker.id, blocked.id, rv.id, mg.id, art.id, art.rel_path, j1, j2)
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let ws_bg = ws.clone();
+        let stop_bg = Arc::clone(&stop);
+        let ver_bg = Arc::clone(&ver);
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+
+    let http_bytes = |head: &str, body: &[u8]| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(head.as_bytes()).unwrap();
+        if !body.is_empty() {
+            s.write_all(body).unwrap();
+        }
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(buf.len());
+        let h = String::from_utf8_lossy(&buf[..split]).to_string();
+        let b = if split + 4 <= buf.len() {
+            buf[split + 4..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (h, b)
+    };
+
+    // 1. Capabilities include "chat.context" and "item.detail"
+    let (snap0_h, snap0_b) = http_bytes(
+        &format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(snap0_h.starts_with("HTTP/1.1 200 OK"), "{snap0_h}");
+    let snap0: serde_json::Value = serde_json::from_slice(&snap0_b).unwrap();
+    let caps: Vec<&str> = snap0["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(caps.contains(&"chat.context"), "missing chat.context: {caps:?}");
+    assert!(caps.contains(&"item.detail"), "missing item.detail: {caps:?}");
+
+    // 2. Auth gate: unauthenticated GET /api/item & /api/context/discussion -> 401 Unauthorized
+    for ep in [
+        format!("/api/item?id={main_item_id}"),
+        format!("/api/context/discussion?kind=item&id={main_item_id}"),
+    ] {
+        let (h, _) = http_bytes(
+            &format!("GET {ep} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port()),
+            &[],
+        );
+        assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "{ep}: {h}");
+    }
+
+    // 3. Context ref validation errors (400): unknown kind, missing entity, >4 refs, duplicates
+    for bad_refs in [
+        serde_json::json!([{ "kind": "unknown", "id": "1" }]),
+        serde_json::json!([{ "kind": "item", "id": "999999" }]),
+        serde_json::json!([
+            { "kind": "item", "id": main_item_id.to_string() },
+            { "kind": "review", "id": rev_id.to_string() },
+            { "kind": "merge", "id": mg_id.to_string() },
+            { "kind": "job", "id": job1_id.to_string() },
+            { "kind": "artifact", "id": art_id.to_string() },
+        ]),
+        serde_json::json!([
+            { "kind": "artifact", "id": art_id.to_string() },
+            { "kind": "artifact", "id": art_rel },
+        ]),
+    ] {
+        let p = serde_json::json!({
+            "to": "claude",
+            "body": "checking validation",
+            "context_refs": bad_refs,
+        })
+        .to_string();
+        let (h, _) = http_bytes(
+            &format!(
+                "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+                addr.port(),
+                addr.port(),
+                keys.operator_token,
+                p.len()
+            ),
+            p.as_bytes(),
+        );
+        assert!(h.starts_with("HTTP/1.1 400 Bad Request"), "expected 400 for {bad_refs}: {h}");
+    }
+
+    // 4. Upload an image attachment so we can test context_refs + attachments together
+    let img_buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
+        ImageBuffer::from_pixel(120, 80, Rgba([10, 120, 200, 255]));
+    let mut png_bytes = Vec::new();
+    PngEncoder::new(&mut png_bytes)
+        .write_image(&img_buf, 120, 80, image::ExtendedColorType::Rgba8)
+        .unwrap();
+    let (up_h, up_b) = http_bytes(
+        &format!(
+            "POST /api/operator/attachments HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Type: image/png\r\nX-Filename: ctx-shot.png\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            png_bytes.len()
+        ),
+        &png_bytes,
+    );
+    assert!(up_h.starts_with("HTTP/1.1 201 Created"), "{up_h}");
+    let att_id = serde_json::from_slice::<serde_json::Value>(&up_b).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // Open SSE stream BEFORE sending contextual chat so we verify live SSE hydration!
+    let mut sse_stream = TcpStream::connect(addr).unwrap();
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    sse_stream
+        .write_all(
+            format!(
+                "GET /api/stream?slim=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+                addr.port(),
+                keys.operator_token
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    thread::sleep(Duration::from_millis(200));
+
+    // 5. Send contextual chat with item + review + artifact + image attachment + client_id
+    let send_payload = serde_json::json!({
+        "client_id": "ctx-dedupe-1",
+        "to": "claude",
+        "body": "Please double-check the review and screenshot.",
+        "attachments": [att_id],
+        "context_refs": [
+            { "kind": "item", "id": main_item_id.to_string() },
+            { "kind": "review", "id": rev_id.to_string() },
+            { "kind": "artifact", "id": art_id.to_string() }
+        ]
+    })
+    .to_string();
+    let (send_h, send_b) = http_bytes(
+        &format!(
+            "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            send_payload.len()
+        ),
+        send_payload.as_bytes(),
+    );
+    assert!(send_h.starts_with("HTTP/1.1 200 OK"), "{send_h}");
+    let send_v: serde_json::Value = serde_json::from_slice(&send_b).unwrap();
+    let sent_msg = &send_v["messages"][0];
+    let msg_id = sent_msg["id"].as_i64().unwrap();
+    // Stays in standard chronological per-peer thread (NO new context-dependent thread!)
+    assert_eq!(sent_msg["thread_id"], "op-claude");
+    // Single item context_ref backfilled messages.item_id
+    assert_eq!(sent_msg["item_id"], main_item_id);
+    // Coordinator-delivered body has concise Context: header + Attachment: line, NEVER inlines report text!
+    let sent_body = sent_msg["body"].as_str().unwrap();
+    assert!(
+        sent_body.starts_with(&format!(
+            "Context: Item #{main_item_id} [review] | Review #{rev_id} [approved] | Artifact {art_rel}\n\n"
+        )),
+        "unexpected Context header in delivered body:\n{sent_body}"
+    );
+    assert!(sent_body.contains("Attachment: /"));
+    assert!(!sent_body.contains("SUPER_LONG_REPORT_BODY_NEVER_INLINE"));
+    // Hydrated context_refs & attachments on send response
+    assert_eq!(sent_msg["context_refs"].as_array().unwrap().len(), 3);
+    assert_eq!(sent_msg["context_refs"][0]["kind"], "item");
+    assert_eq!(sent_msg["context_refs"][0]["status"], "review");
+    assert_eq!(sent_msg["context_refs"][2]["id"], art_rel);
+    assert_eq!(sent_msg["attachments"][0]["id"], att_id);
+
+    // 5b. Dedupe hash MUST distinguish different context_refs for the same client_id + body!
+    let (dup_ok_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            send_payload.len()
+        ),
+        send_payload.as_bytes(),
+    );
+    assert!(dup_ok_h.starts_with("HTTP/1.1 200 OK"), "exact retry must succeed: {dup_ok_h}");
+
+    let conflict_payload = serde_json::json!({
+        "client_id": "ctx-dedupe-1",
+        "to": "claude",
+        "body": "Please double-check the review and screenshot.",
+        "attachments": [att_id],
+        "context_refs": [
+            { "kind": "item", "id": other_item_id.to_string() }
+        ]
+    })
+    .to_string();
+    let (conf_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            conflict_payload.len()
+        ),
+        conflict_payload.as_bytes(),
+    );
+    assert!(
+        conf_h.starts_with("HTTP/1.1 409 Conflict"),
+        "different context_refs with same client_id must return 409 Conflict: {conf_h}"
+    );
+
+    // 5c. Verify SSE `event: chat` carries hydrated `context_refs[]` + `attachments[]`!
+    {
+        let mut reader = std::io::BufReader::new(sse_stream);
+        let mut line = String::new();
+        let mut in_chat = false;
+        let mut found = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            let t = line.trim();
+            if t == "event: chat" {
+                in_chat = true;
+            } else if in_chat && t.starts_with("data: ") {
+                let ev: serde_json::Value = serde_json::from_str(&t[6..]).unwrap();
+                if ev["message"]["id"].as_i64() == Some(msg_id) {
+                    assert_eq!(ev["message"]["context_refs"].as_array().unwrap().len(), 3);
+                    assert_eq!(ev["message"]["context_refs"][0]["kind"], "item");
+                    assert_eq!(ev["message"]["context_refs"][0]["id"], main_item_id.to_string());
+                    assert_eq!(ev["message"]["attachments"][0]["id"], att_id);
+                    found = true;
+                    break;
+                }
+                in_chat = false;
+            } else if t.is_empty() {
+                in_chat = false;
+            }
+        }
+        assert!(found, "expected chat SSE event with hydrated context_refs for msg #{msg_id}");
+    }
+
+    // 5d. Verify hydrated `context_refs[]` in /api/operator/chat, /api/snapshot, /api/mail, /api/peer, and mail::inbox
+    let (_, chat_b) = http_bytes(
+        &format!(
+            "GET /api/operator/chat?peer=claude HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    let chat_v: serde_json::Value = serde_json::from_slice(&chat_b).unwrap();
+    let chat_m = chat_v["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(msg_id))
+        .unwrap();
+    assert_eq!(chat_m["context_refs"].as_array().unwrap().len(), 3);
+
+    let (_, snap_b) = http_bytes(
+        &format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    let snap_v: serde_json::Value = serde_json::from_slice(&snap_b).unwrap();
+    let snap_m = snap_v["mail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(msg_id))
+        .unwrap();
+    assert_eq!(snap_m["context_refs"].as_array().unwrap().len(), 3);
+
+    let (_, mail_b) = http_bytes(
+        &format!(
+            "GET /api/mail?id={msg_id} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    let mail_v: serde_json::Value = serde_json::from_slice(&mail_b).unwrap();
+    assert_eq!(mail_v["context_refs"].as_array().unwrap().len(), 3);
+
+    let (_, peer_b) = http_bytes(
+        &format!(
+            "GET /api/peer?id=claude HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    let peer_v: serde_json::Value = serde_json::from_slice(&peer_b).unwrap();
+    let peer_m = peer_v["mail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_i64() == Some(msg_id))
+        .unwrap();
+    assert_eq!(peer_m["context_refs"].as_array().unwrap().len(), 3);
+
+    // Send a broadcast (`to: "all"`) referencing main_item_id and verify it is deduped in Discussion!
+    let bcast = serde_json::json!({
+        "to": "all",
+        "body": "Heads up team on this item",
+        "context_refs": [{ "kind": "item", "id": main_item_id.to_string() }]
+    })
+    .to_string();
+    let (bc_h, _) = http_bytes(
+        &format!(
+            "POST /api/operator/chat HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            bcast.len()
+        ),
+        bcast.as_bytes(),
+    );
+    assert!(bc_h.starts_with("HTTP/1.1 200 OK"), "{bc_h}");
+
+    // 6. Rich on-demand item detail (`GET /api/item?id=<id>`)
+    let (it_h, it_b) = http_bytes(
+        &format!(
+            "GET /api/item?id={main_item_id} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(it_h.starts_with("HTTP/1.1 200 OK"), "{it_h}");
+    let it_v: serde_json::Value = serde_json::from_slice(&it_b).unwrap();
+    // Backward-compatible top-level WorkItem fields
+    assert_eq!(it_v["id"], main_item_id);
+    assert_eq!(it_v["title"], "Contextual chat and item detail");
+    assert_eq!(it_v["body"], "Full detailed specification body for item detail page.");
+    assert_eq!(it_v["status"], "review");
+    assert_eq!(it_v["gh_issue_number"], 42);
+    assert_eq!(it_v["gh_pr_number"], 99);
+    // Enriched item metadata + deps
+    assert_eq!(it_v["item"]["parent_title"], "Parent epic");
+    assert_eq!(it_v["item"]["milestone_title"], "M-Context");
+    assert_eq!(it_v["item"]["blocked_by"], serde_json::json!([blocker_id]));
+    assert_eq!(it_v["item"]["blocks"], serde_json::json!([blocked_id]));
+    // Associated comments, reviews, merges, retry-enriched jobs, artifacts, events
+    assert_eq!(it_v["comments"].as_array().unwrap().len(), 1);
+    assert_eq!(it_v["reviews"].as_array().unwrap().len(), 1);
+    assert_eq!(it_v["reviews"][0]["id"], rev_id);
+    assert_eq!(it_v["merges"].as_array().unwrap().len(), 1);
+    assert_eq!(it_v["merges"][0]["id"], mg_id);
+    assert_eq!(it_v["artifacts"].as_array().unwrap().len(), 1);
+    assert_eq!(it_v["artifacts"][0]["id"], art_id);
+    assert!(!it_v["events"].as_array().unwrap().is_empty());
+    let it_jobs = it_v["jobs"].as_array().unwrap();
+    assert_eq!(it_jobs.len(), 2);
+    let j1_v = it_jobs.iter().find(|j| j["id"].as_i64() == Some(job1_id)).unwrap();
+    assert_eq!(j1_v["effective_state"], "retried");
+    assert_eq!(j1_v["superseded_by_job_id"], job2_id);
+    assert_eq!(j1_v["latest_job_id"], job2_id);
+    assert_eq!(j1_v["latest_job_status"], "succeeded");
+    // Unified chronological `discussion`: 1 board comment + 1 direct chat + 1 deduped op-all broadcast = 3!
+    let disc = it_v["discussion"].as_array().unwrap();
+    assert_eq!(disc.len(), 3, "expected 1 comment + 1 chat + 1 deduped broadcast, got: {disc:?}");
+    let comment_entry = disc.iter().find(|d| d["origin"] == "comment").unwrap();
+    assert_eq!(comment_entry["actor"], "claude");
+    let chat_entry = disc.iter().find(|d| d["origin"] == "chat" && d["id"].as_i64() == Some(msg_id)).unwrap();
+    assert_eq!(chat_entry["actor"], "operator");
+    assert_eq!(chat_entry["thread"], "op-claude");
+    assert_eq!(chat_entry["attachments"][0]["id"], att_id);
+    assert_eq!(chat_entry["context_refs"].as_array().unwrap().len(), 3);
+    let bcast_entry = disc.iter().find(|d| d["origin"] == "chat" && d["thread"] == "op-all").unwrap();
+    assert_eq!(bcast_entry["to"], "all");
+
+    // Verify ZERO duplicate rows were inserted into item_comments (pure view!)
+    {
+        let conn = open_workspace_db(&ws).unwrap();
+        assert_eq!(pm::list_comments(&conn, main_item_id).unwrap().len(), 1);
+        let inbox = mail::inbox(&conn, "claude", true, 10).unwrap();
+        let m = inbox.iter().find(|m| m.id == msg_id).unwrap();
+        assert_eq!(m.context_refs.len(), 3);
+    }
+
+    // 7. On-demand entity discussion (`GET /api/context/discussion?kind=review&id=...` & artifact)
+    let (rd_h, rd_b) = http_bytes(
+        &format!(
+            "GET /api/context/discussion?kind=review&id={rev_id} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(rd_h.starts_with("HTTP/1.1 200 OK"), "{rd_h}");
+    let rd_v: serde_json::Value = serde_json::from_slice(&rd_b).unwrap();
+    assert_eq!(rd_v["ref"]["kind"], "review");
+    assert_eq!(rd_v["ref"]["id"], rev_id.to_string());
+    assert_eq!(rd_v["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(rd_v["messages"][0]["id"], msg_id);
+
+    // Query artifact discussion by BOTH numeric ID and rel_path -> identical result!
+    for qid in [art_id.to_string(), art_rel.clone()] {
+        let (ad_h, ad_b) = http_bytes(
+            &format!(
+                "GET /api/context/discussion?kind=artifact&id={qid} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+                addr.port(),
+                keys.operator_token
+            ),
+            &[],
+        );
+        assert!(ad_h.starts_with("HTTP/1.1 200 OK"), "qid={qid}: {ad_h}");
+        let ad_v: serde_json::Value = serde_json::from_slice(&ad_b).unwrap();
+        assert_eq!(ad_v["ref"]["id"], art_rel);
+        assert_eq!(ad_v["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(ad_v["messages"][0]["id"], msg_id);
+    }
+
+    // Bad kind -> 400; missing entity -> 404
+    let (bad_k_h, _) = http_bytes(
+        &format!(
+            "GET /api/context/discussion?kind=bogus&id=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(bad_k_h.starts_with("HTTP/1.1 400 Bad Request"), "{bad_k_h}");
+    let (miss_h, _) = http_bytes(
+        &format!(
+            "GET /api/context/discussion?kind=review&id=999999 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    assert!(miss_h.starts_with("HTTP/1.1 404 Not Found"), "{miss_h}");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

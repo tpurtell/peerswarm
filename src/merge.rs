@@ -143,6 +143,19 @@ pub fn list_merges(conn: &Connection, status_filter: Option<&str>) -> Result<Vec
     Ok(out)
 }
 
+pub fn list_merges_for_item(conn: &Connection, item_id: i64, limit: i64) -> Result<Vec<MergeEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, item_id, branch, base_branch, head_sha, submitted_by, claimed_by,
+                status, review_tier, reviewer_peer, summary, note, gh_pr_number, created_at, updated_at
+         FROM merges WHERE item_id = ?1 ORDER BY id DESC LIMIT ?2",
+    )?;
+    let mut out = Vec::new();
+    for r in stmt.query_map(params![item_id, limit], map_merge)? {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 pub fn claim_merge(conn: &Connection, id: i64, peer: &str) -> Result<MergeEntry> {
     let existing = get_merge(conn, id)?;
     if matches!(existing.status.as_str(), "merged" | "rejected") {

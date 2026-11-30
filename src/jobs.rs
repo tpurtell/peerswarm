@@ -3589,6 +3589,21 @@ pub fn list_jobs_raw(
     Ok(out)
 }
 
+pub fn list_jobs_for_item(conn: &Connection, item_id: i64, limit: i64) -> Result<Vec<JobRecord>> {
+    let sql = format!(
+        "SELECT {JOB_SELECT_COLS}
+         FROM jobs WHERE item_id = ?1
+         ORDER BY CASE WHEN status IN ('running', 'staging', 'dispatching') THEN 0 ELSE 1 END, id DESC
+         LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut out = Vec::new();
+    for r in stmt.query_map(params![item_id, limit], map_job)? {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 pub fn resolve_job(conn: &Connection, target: &str) -> Result<JobRecord> {
     if let Ok(id) = target.parse::<i64>() {
         return get_job(conn, id);

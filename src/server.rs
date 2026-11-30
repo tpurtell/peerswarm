@@ -2,6 +2,7 @@ use crate::accounts;
 use crate::artifact;
 use crate::auth;
 use crate::config::Workspace;
+use crate::context;
 use crate::db;
 use crate::github;
 use crate::jobs;
@@ -1283,22 +1284,60 @@ fn handle_connection(
             }
         }
         "/api/item" => {
-            let Some(id) = parse_query_param(query, "id").and_then(|v| v.parse::<i64>().ok()) else {
+            let Some(id) = parse_query_param(query, "id")
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|&n| n > 0)
+            else {
                 return write_json_error(&mut stream, 400, "missing or invalid integer ?id= parameter");
             };
-            match db::open_workspace_db(&ws).and_then(|conn| pm::get_item(&conn, id)) {
-                Ok(it) => {
-                    let body = serde_json::to_string(&it)?;
-                    write_response_maybe_gzip(
+            match db::open_workspace_db(&ws)
+                .and_then(|conn| context::build_item_detail(&ws, &conn, id))
+            {
+                Ok(detail) => {
+                    let body = serde_json::to_string(&detail)?;
+                    write_response_with_opt_cookie(
                         &mut stream,
                         200,
                         "OK",
                         "application/json",
                         body.as_bytes(),
                         accept_gzip,
+                        renew_cookie.as_deref(),
                     )
                 }
                 Err(e) => write_json_error(&mut stream, 404, &e.to_string()),
+            }
+        }
+        "/api/context/discussion" => {
+            let Some(kind) = parse_query_param(query, "kind").filter(|s| !s.trim().is_empty())
+            else {
+                return write_json_error(&mut stream, 400, "missing ?kind= parameter");
+            };
+            let Some(id) = parse_query_param(query, "id").filter(|s| !s.trim().is_empty()) else {
+                return write_json_error(&mut stream, 400, "missing ?id= parameter");
+            };
+            let limit = parse_query_param(query, "limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 200);
+            let conn = match db::open_workspace_db(&ws) {
+                Ok(c) => c,
+                Err(e) => return write_json_error(&mut stream, 500, &e.to_string()),
+            };
+            match context::build_context_discussion(&ws, &conn, &kind, &id, limit) {
+                Ok(resp) => {
+                    let body = serde_json::to_string(&resp)?;
+                    write_response_with_opt_cookie(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie.as_deref(),
+                    )
+                }
+                Err((status, msg)) => write_json_error(&mut stream, status, &msg),
             }
         }
         "/api/summary" => {
@@ -1819,7 +1858,7 @@ fn handle_sse_stream(
                 .prepare(
                     "SELECT id, thread_id, from_peer, to_peer, kind, priority, subject, body,
                             item_id, tier_hint, artifact_path, created_at, read_at, acked_at,
-                            delivered_at, reply_to, attachments_json
+                            delivered_at, reply_to, attachments_json, context_refs_json
                      FROM messages
                      WHERE (from_peer = 'operator' OR to_peer = 'operator') AND id > ?1
                      ORDER BY id ASC LIMIT 20",
@@ -1842,6 +1881,7 @@ fn handle_sse_stream(
                             r.get::<_, Option<String>>(14)?,
                             r.get::<_, Option<i64>>(15)?,
                             r.get::<_, Option<String>>(16)?,
+                            r.get::<_, Option<String>>(17)?,
                         ))
                     })
                     .ok()
@@ -1867,12 +1907,15 @@ fn handle_sse_stream(
                     delivered_at,
                     reply_to,
                     attachments_json,
+                    context_refs_json,
                 ) = r;
                 last_chat_msg_id = last_chat_msg_id.max(id);
                 chat_changed = true;
                 let peer = if from == "operator" { to.clone() } else { from.clone() };
                 let att_ids = artifact::parse_attachment_ids_json(attachments_json.as_deref());
                 let attachments = artifact::load_attachments_by_ids(&conn, &att_ids);
+                let context_refs =
+                    context::hydrate_context_refs_json(&conn, context_refs_json.as_deref());
                 let chat_ev = serde_json::json!({
                     "peer": peer,
                     "message": {
@@ -1891,6 +1934,7 @@ fn handle_sse_stream(
                         "artifact_path": artifact_path,
                         "reply_to": reply_to,
                         "attachments": attachments,
+                        "context_refs": context_refs,
                     }
                 });
                 let frame = format!("event: chat\ndata: {}\n\n", chat_ev);
@@ -2264,6 +2308,8 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "peer.health_dismiss",
         "job.retry_chain",
         "chat.attachments",
+        "chat.context",
+        "item.detail",
         "stream.slim",
     ];
     if ws.config.dashboard.parsed_public_origin().is_some() {
@@ -2682,6 +2728,59 @@ fn handle_operator_post(
             let att_views: Vec<crate::models::ChatAttachmentView> =
                 resolved_atts.iter().map(|(a, _)| a.clone()).collect();
 
+            // §9.8: Optional `context_refs: [{ "kind": "...", "id": "..." }]` (max 4 unique valid refs)
+            let raw_context_refs: Vec<crate::models::ContextRef> = match v.get("context_refs") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for entry in arr {
+                        let Some(obj) = entry.as_object() else {
+                            return write_json_error(
+                                stream,
+                                400,
+                                "field 'context_refs' must be an array of {kind, id} objects",
+                            );
+                        };
+                        let Some(k) = obj.get("kind").and_then(|x| x.as_str()) else {
+                            return write_json_error(
+                                stream,
+                                400,
+                                "each context_ref requires string field 'kind'",
+                            );
+                        };
+                        let id_str = match obj.get("id") {
+                            Some(serde_json::Value::String(s)) => s.clone(),
+                            Some(serde_json::Value::Number(n)) => n.to_string(),
+                            _ => {
+                                return write_json_error(
+                                    stream,
+                                    400,
+                                    "each context_ref requires string field 'id'",
+                                );
+                            }
+                        };
+                        out.push(crate::models::ContextRef {
+                            kind: k.to_string(),
+                            id: id_str,
+                        });
+                    }
+                    out
+                }
+                Some(_) => {
+                    return write_json_error(
+                        stream,
+                        400,
+                        "field 'context_refs' must be an array of {kind, id} objects",
+                    );
+                }
+            };
+            let resolved_ctx = match context::parse_and_validate_context_refs(&conn, &raw_context_refs)
+            {
+                Ok(v) => v,
+                Err(msg) => return write_json_error(stream, 400, &msg),
+            };
+            let canonical_ctx = context::to_canonical_refs(&resolved_ctx);
+
             if subject.is_empty() && body_txt.is_empty() && resolved_atts.is_empty() {
                 return write_json_error(
                     stream,
@@ -2699,7 +2798,7 @@ fn handle_operator_post(
             } else {
                 subject.to_string()
             };
-            let delivered_body = if resolved_atts.is_empty() {
+            let body_with_atts = if resolved_atts.is_empty() {
                 body_txt.to_string()
             } else {
                 let att_lines: Vec<String> = resolved_atts
@@ -2712,6 +2811,14 @@ fn handle_operator_post(
                     format!("{body_txt}\n\n{}", att_lines.join("\n"))
                 }
             };
+            let ctx_header = context::format_context_header(&resolved_ctx);
+            let delivered_body = if ctx_header.is_empty() {
+                body_with_atts
+            } else if body_with_atts.is_empty() {
+                ctx_header
+            } else {
+                format!("{ctx_header}\n\n{body_with_atts}")
+            };
             let default_kind = if path == "/api/operator/chat" {
                 "chat"
             } else {
@@ -2722,7 +2829,19 @@ fn handle_operator_post(
                 .and_then(|x| x.as_str())
                 .unwrap_or(default_kind);
             let priority = v.get("priority").and_then(|x| x.as_str()).unwrap_or("high");
-            let item_id = v.get("item_id").and_then(|x| x.as_i64());
+            let explicit_item_id = v.get("item_id").and_then(|x| x.as_i64());
+            let item_id = explicit_item_id.or_else(|| {
+                let item_refs: Vec<i64> = resolved_ctx
+                    .iter()
+                    .filter(|r| r.kind == "item")
+                    .filter_map(|r| r.id.parse::<i64>().ok())
+                    .collect();
+                if item_refs.len() == 1 {
+                    Some(item_refs[0])
+                } else {
+                    None
+                }
+            });
             let thread_id = v
                 .get("thread_id")
                 .and_then(|x| x.as_str())
@@ -2730,10 +2849,12 @@ fn handle_operator_post(
                 .filter(|s| !s.is_empty());
             let reply_to = v.get("reply_to").and_then(|x| x.as_i64());
 
-            // I7: Atomic insert-first `client_id` claim inside BEGIN IMMEDIATE with payload hash check
+            // I7 + §9.8: Atomic insert-first `client_id` claim inside BEGIN IMMEDIATE with payload
+            // hash check (including canonicalized `context_refs` so different context is never conflated).
             if let Some(cid) = client_id {
+                let ctx_key = context::canonical_context_dedupe_key(&resolved_ctx);
                 let req_hash = summarizer::content_hash(&format!(
-                    "{to}|{kind}|{priority}|{subject}|{body_txt}|{thread_id:?}|{reply_to:?}|{att_ids:?}"
+                    "{to}|{kind}|{priority}|{subject}|{body_txt}|{item_id:?}|{thread_id:?}|{reply_to:?}|{att_ids:?}|{ctx_key}"
                 ));
                 match operator::claim_send_dedupe(&mut conn, cid, &req_hash) {
                     Ok(operator::SendDedupeClaim::Acquired) => {}
@@ -2758,7 +2879,7 @@ fn handle_operator_post(
                 }
             }
 
-            match mail::send_mail_with_attachments(
+            match mail::send_mail_with_attachments_and_context(
                 ws,
                 &conn,
                 mail::SendMailInput {
@@ -2777,6 +2898,7 @@ fn handle_operator_post(
                 reply_to,
                 client_id,
                 &att_ids,
+                &canonical_ctx,
             ) {
                 Ok(res) => {
                     version.fetch_add(1, Ordering::Relaxed);

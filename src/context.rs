@@ -1,0 +1,834 @@
+use crate::artifact;
+use crate::config::Workspace;
+use crate::jobs;
+use crate::merge;
+use crate::models::{
+    ArtifactRecord, ChatAttachmentView, ContextRef, ContextRefView, EventRecord, ItemComment,
+    JobRecord, MergeEntry, ReviewRecord, WorkItem,
+};
+use crate::operator;
+use crate::pm;
+use crate::review::{self, ReviewFilter};
+use crate::sessions;
+use anyhow::Result;
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+
+pub const MAX_CHAT_CONTEXT_REFS: usize = 4;
+pub const VALID_CONTEXT_REF_KINDS: &[&str] =
+    &["item", "review", "merge", "job", "artifact", "ask"];
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= max_chars {
+        clean
+    } else {
+        let cut: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+fn parse_positive_id(raw: &str, kind: &str) -> std::result::Result<i64, (u16, String)> {
+    let clean = raw.trim();
+    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_digit()) {
+        return Err((
+            400,
+            format!("context_ref id '{raw}' for kind '{kind}' must be a positive integer"),
+        ));
+    }
+    match clean.parse::<i64>() {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err((
+            400,
+            format!("context_ref id '{raw}' for kind '{kind}' must be a positive integer"),
+        )),
+    }
+}
+
+/// Validate and canonicalize a single `(kind, id)` context reference against SQLite (§9.8).
+/// Returns `(400, msg)` on malformed kind/id and `(404, msg)` if the entity does not exist.
+pub fn resolve_context_ref(
+    conn: &Connection,
+    kind_raw: &str,
+    id_raw: &str,
+) -> std::result::Result<ContextRefView, (u16, String)> {
+    let kind = kind_raw.trim().to_ascii_lowercase();
+    if !VALID_CONTEXT_REF_KINDS.contains(&kind.as_str()) {
+        return Err((
+            400,
+            format!(
+                "invalid context_ref kind '{}' (expected one of: {})",
+                kind_raw.trim(),
+                VALID_CONTEXT_REF_KINDS.join(", ")
+            ),
+        ));
+    }
+    let clean_id = id_raw.trim();
+    if clean_id.is_empty() {
+        return Err((400, format!("missing id for context_ref kind '{kind}'")));
+    }
+
+    match kind.as_str() {
+        "item" => {
+            let n = parse_positive_id(clean_id, "item")?;
+            let it = pm::get_item(conn, n)
+                .map_err(|_| (404, format!("referenced item #{n} not found")))?;
+            Ok(ContextRefView {
+                kind,
+                id: it.id.to_string(),
+                label: Some(truncate_label(&it.title, 80)),
+                status: Some(it.status),
+                path: None,
+            })
+        }
+        "review" => {
+            let n = parse_positive_id(clean_id, "review")?;
+            let rv = review::get_review(conn, n)
+                .map_err(|_| (404, format!("referenced review #{n} not found")))?;
+            Ok(ContextRefView {
+                kind,
+                id: rv.id.to_string(),
+                label: Some(format!(
+                    "{} review ({} -> {})",
+                    rv.kind, rv.author_peer, rv.reviewer_peer
+                )),
+                status: Some(rv.status),
+                path: rv.report_path,
+            })
+        }
+        "merge" => {
+            let n = parse_positive_id(clean_id, "merge")?;
+            let mg = merge::get_merge(conn, n)
+                .map_err(|_| (404, format!("referenced merge #{n} not found")))?;
+            Ok(ContextRefView {
+                kind,
+                id: mg.id.to_string(),
+                label: Some(truncate_label(&mg.branch, 80)),
+                status: Some(mg.status),
+                path: None,
+            })
+        }
+        "job" => {
+            let n = parse_positive_id(clean_id, "job")?;
+            let job = jobs::get_job(conn, n)
+                .map_err(|_| (404, format!("referenced job #{n} not found")))?;
+            Ok(ContextRefView {
+                kind,
+                id: job.id.to_string(),
+                label: Some(truncate_label(&job.name, 80)),
+                status: Some(job.status),
+                path: None,
+            })
+        }
+        "ask" => {
+            let n = parse_positive_id(clean_id, "ask")?;
+            let ask = operator::get_ask(conn, n)
+                .map_err(|_| (404, format!("referenced ask #{n} not found")))?;
+            Ok(ContextRefView {
+                kind,
+                id: ask.id.to_string(),
+                label: Some(truncate_label(&ask.subject, 80)),
+                status: Some(ask.status),
+                path: ask.artifact_path,
+            })
+        }
+        "artifact" => {
+            if clean_id.contains("..")
+                || clean_id.starts_with('/')
+                || clean_id.chars().any(|c| c.is_control())
+            {
+                return Err((
+                    400,
+                    format!("invalid artifact context_ref id '{clean_id}'"),
+                ));
+            }
+            let found = if clean_id.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(n) = clean_id.parse::<i64>() {
+                    if n > 0 {
+                        artifact::get_artifact_by_id(conn, n)
+                            .map_err(|e| (500, e.to_string()))?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let found = match found {
+                Some(a) => Some(a),
+                None => {
+                    let direct = artifact::get_artifact_by_rel_path(conn, clean_id)
+                        .map_err(|e| (500, e.to_string()))?;
+                    if direct.is_some() {
+                        direct
+                    } else if !clean_id.starts_with("data/") && !clean_id.starts_with("link:") {
+                        artifact::get_artifact_by_rel_path(conn, &format!("data/{clean_id}"))
+                            .map_err(|e| (500, e.to_string()))?
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some(art) = found else {
+                return Err((
+                    404,
+                    format!("referenced artifact '{clean_id}' not found"),
+                ));
+            };
+            let label = art
+                .title
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| art.original_name.clone().filter(|s| !s.trim().is_empty()))
+                .or_else(|| {
+                    std::path::Path::new(&art.rel_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| art.rel_path.clone());
+            Ok(ContextRefView {
+                kind,
+                id: art.rel_path.clone(),
+                label: Some(truncate_label(&label, 80)),
+                status: Some(art.kind),
+                path: Some(art.rel_path),
+            })
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Validate an incoming chat send's `context_refs` list (max 4 unique valid existing entities).
+/// All validation failures map to HTTP `400 Bad Request` for `POST /api/operator/{send,chat}`.
+pub fn parse_and_validate_context_refs(
+    conn: &Connection,
+    raw_refs: &[ContextRef],
+) -> std::result::Result<Vec<ContextRefView>, String> {
+    if raw_refs.len() > MAX_CHAT_CONTEXT_REFS {
+        return Err(format!(
+            "too many context_refs (max {MAX_CHAT_CONTEXT_REFS})"
+        ));
+    }
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut out = Vec::with_capacity(raw_refs.len());
+    for r in raw_refs {
+        let view = resolve_context_ref(conn, &r.kind, &r.id).map_err(|(_, msg)| msg)?;
+        if !seen.insert((view.kind.clone(), view.id.clone())) {
+            return Err(format!(
+                "duplicate context_ref '{}:{}'",
+                view.kind, view.id
+            ));
+        }
+        out.push(view);
+    }
+    Ok(out)
+}
+
+pub fn to_canonical_refs(views: &[ContextRefView]) -> Vec<ContextRef> {
+    views
+        .iter()
+        .map(|v| ContextRef {
+            kind: v.kind.clone(),
+            id: v.id.clone(),
+        })
+        .collect()
+}
+
+pub fn parse_context_refs_json(raw: Option<&str>) -> Vec<ContextRef> {
+    raw.and_then(|s| serde_json::from_str::<Vec<ContextRef>>(s).ok())
+        .unwrap_or_default()
+}
+
+pub fn hydrate_context_refs(conn: &Connection, refs: &[ContextRef]) -> Vec<ContextRefView> {
+    refs.iter()
+        .map(|r| match resolve_context_ref(conn, &r.kind, &r.id) {
+            Ok(view) => view,
+            Err(_) => ContextRefView {
+                kind: r.kind.clone(),
+                id: r.id.clone(),
+                label: None,
+                status: None,
+                path: None,
+            },
+        })
+        .collect()
+}
+
+pub fn hydrate_context_refs_json(conn: &Connection, raw: Option<&str>) -> Vec<ContextRefView> {
+    let refs = parse_context_refs_json(raw);
+    if refs.is_empty() {
+        return Vec::new();
+    }
+    hydrate_context_refs(conn, &refs)
+}
+
+/// Deterministic canonical dedupe string included in `operator_send_dedupe.request_hash`.
+pub fn canonical_context_dedupe_key(views: &[ContextRefView]) -> String {
+    views
+        .iter()
+        .map(|v| format!("{}:{}", v.kind, v.id))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Single-line coordinator-delivered context header (never inlines full reports or attachments!).
+/// Example: `Context: Item #26 [in_progress] | Review #106 [approved]`
+pub fn format_context_header(views: &[ContextRefView]) -> String {
+    if views.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = views
+        .iter()
+        .map(|v| match v.kind.as_str() {
+            "item" => match v.status.as_deref() {
+                Some(st) if !st.is_empty() => format!("Item #{} [{}]", v.id, st),
+                _ => format!("Item #{}", v.id),
+            },
+            "review" => match v.status.as_deref() {
+                Some(st) if !st.is_empty() => format!("Review #{} [{}]", v.id, st),
+                _ => format!("Review #{}", v.id),
+            },
+            "merge" => match v.status.as_deref() {
+                Some(st) if !st.is_empty() => format!("Merge #{} [{}]", v.id, st),
+                _ => format!("Merge #{}", v.id),
+            },
+            "job" => match v.status.as_deref() {
+                Some(st) if !st.is_empty() => format!("Job #{} [{}]", v.id, st),
+                _ => format!("Job #{}", v.id),
+            },
+            "ask" => match v.status.as_deref() {
+                Some(st) if !st.is_empty() => format!("Ask #{} [{}]", v.id, st),
+                _ => format!("Ask #{}", v.id),
+            },
+            "artifact" => format!("Artifact {}", v.id),
+            other => format!("{other} {}", v.id),
+        })
+        .collect();
+    format!("Context: {}", parts.join(" | "))
+}
+
+/// Strip a leading `Context: ...` header line when building compact chat list previews.
+pub fn strip_context_header_for_preview(text: &str) -> String {
+    let mut lines = text.lines();
+    if let Some(first) = lines.next() {
+        if first.trim_start().starts_with("Context: ") {
+            let rest: String = lines.collect::<Vec<_>>().join("\n");
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    text.to_string()
+}
+
+/// Unified chronological discussion entry (pure view over existing `messages` and `item_comments`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextDiscussionEntry {
+    pub origin: String, // "chat" | "comment"
+    pub id: i64,
+    pub actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub body: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChatAttachmentView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_refs: Vec<ContextRefView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextDiscussionResponse {
+    #[serde(rename = "ref")]
+    pub entity_ref: ContextRefView,
+    pub messages: Vec<ContextDiscussionEntry>,
+    pub discussion: Vec<ContextDiscussionEntry>,
+}
+
+/// Fetch context-tagged chat messages referencing canonical `(ref_kind, ref_id)` via `idx_mcr_ref`
+/// (O(log N) lookup, deduplicating `op-all` broadcast copies, oldest-first).
+pub fn list_context_chat_entries_for_ref(
+    ws: &Workspace,
+    conn: &Connection,
+    ref_kind: &str,
+    ref_id: &str,
+    limit: usize,
+) -> Result<Vec<ContextDiscussionEntry>> {
+    let lim = limit.clamp(1, 200) as i64;
+    // Fetch extra rows in case `op-all` broadcasts fan out across peers before deduplication
+    let fetch_lim = (lim * 4).min(800);
+    let mut stmt = conn.prepare(
+        "SELECT m.id, m.thread_id, m.from_peer, m.to_peer, m.kind, m.subject, m.body,
+                m.created_at, m.attachments_json, m.context_refs_json
+         FROM message_context_refs r
+         JOIN messages m ON m.id = r.message_id
+         WHERE r.ref_kind = ?1 AND r.ref_id = ?2
+         ORDER BY r.message_id DESC
+         LIMIT ?3",
+    )?;
+    struct RawRow {
+        id: i64,
+        thread_id: String,
+        from_peer: String,
+        to_peer: String,
+        kind: String,
+        subject: String,
+        body: String,
+        created_at: String,
+        attachments_json: Option<String>,
+        context_refs_json: Option<String>,
+    }
+    let mut rows = Vec::new();
+    for r in stmt.query_map(params![ref_kind, ref_id, fetch_lim], |row| {
+        Ok(RawRow {
+            id: row.get(0)?,
+            thread_id: row.get(1)?,
+            from_peer: row.get(2)?,
+            to_peer: row.get(3)?,
+            kind: row.get(4)?,
+            subject: row.get(5)?,
+            body: row.get(6)?,
+            created_at: row.get(7)?,
+            attachments_json: row.get(8)?,
+            context_refs_json: row.get(9)?,
+        })
+    })? {
+        rows.push(r?);
+    }
+
+    // Deduplicate `op-all` broadcasts (keeping earliest message id per broadcast group)
+    let mut deduped: Vec<RawRow> = Vec::with_capacity(rows.len());
+    let mut broadcast_idx: HashMap<(String, String, String, String), usize> = HashMap::new();
+    for mut row in rows {
+        if row.from_peer == "operator" && row.thread_id == "op-all" {
+            row.to_peer = "all".to_string();
+            let key = (
+                row.thread_id.clone(),
+                row.from_peer.clone(),
+                row.created_at.clone(),
+                row.body.clone(),
+            );
+            if let Some(&idx) = broadcast_idx.get(&key) {
+                if row.id < deduped[idx].id {
+                    deduped[idx] = row;
+                }
+            } else {
+                broadcast_idx.insert(key, deduped.len());
+                deduped.push(row);
+            }
+        } else {
+            deduped.push(row);
+        }
+    }
+    deduped.sort_by(|a, b| b.id.cmp(&a.id));
+    deduped.truncate(lim as usize);
+    deduped.reverse(); // chronological oldest-first
+
+    let literals = sessions::collect_known_secret_literals(ws);
+    let mut out = Vec::with_capacity(deduped.len());
+    for row in deduped {
+        let att_ids = artifact::parse_attachment_ids_json(row.attachments_json.as_deref());
+        let attachments = artifact::load_attachments_by_ids(conn, &att_ids);
+        let context_refs = hydrate_context_refs_json(conn, row.context_refs_json.as_deref());
+        let body = sessions::redact_secrets_with_literals(&row.body, &literals);
+        let subject = sessions::redact_secrets_with_literals(&row.subject, &literals);
+        out.push(ContextDiscussionEntry {
+            origin: "chat".to_string(),
+            id: row.id,
+            actor: row.from_peer,
+            to: Some(row.to_peer),
+            thread: Some(row.thread_id),
+            kind: row.kind,
+            subject: if subject.is_empty() {
+                None
+            } else {
+                Some(subject)
+            },
+            body,
+            created_at: row.created_at,
+            attachments,
+            context_refs,
+        });
+    }
+    Ok(out)
+}
+
+fn merge_discussion_entries(
+    chat_entries: Vec<ContextDiscussionEntry>,
+    comments: &[ItemComment],
+) -> Vec<ContextDiscussionEntry> {
+    let mut combined = Vec::with_capacity(chat_entries.len() + comments.len());
+    combined.extend(chat_entries);
+    for c in comments {
+        combined.push(ContextDiscussionEntry {
+            origin: "comment".to_string(),
+            id: c.id,
+            actor: c.author.clone(),
+            to: None,
+            thread: None,
+            kind: "comment".to_string(),
+            subject: None,
+            body: c.body.clone(),
+            created_at: c.created_at.clone(),
+            attachments: Vec::new(),
+            context_refs: Vec::new(),
+        });
+    }
+    combined.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.origin.cmp(&b.origin))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    combined
+}
+
+/// Handle `GET /api/context/discussion?kind=<kind>&id=<id>[&limit=<n>]` (§9.8).
+pub fn build_context_discussion(
+    ws: &Workspace,
+    conn: &Connection,
+    kind: &str,
+    id: &str,
+    limit: usize,
+) -> std::result::Result<ContextDiscussionResponse, (u16, String)> {
+    let entity_ref = resolve_context_ref(conn, kind, id)?;
+    let messages = list_context_chat_entries_for_ref(
+        ws,
+        conn,
+        &entity_ref.kind,
+        &entity_ref.id,
+        limit,
+    )
+    .map_err(|e| (500, e.to_string()))?;
+
+    let discussion = if entity_ref.kind == "item" {
+        let item_id = entity_ref.id.parse::<i64>().unwrap_or(0);
+        let literals = sessions::collect_known_secret_literals(ws);
+        let mut comments = pm::list_comments(conn, item_id).unwrap_or_default();
+        for c in &mut comments {
+            c.body = sessions::redact_secrets_with_literals(&c.body, &literals);
+        }
+        merge_discussion_entries(messages.clone(), &comments)
+    } else {
+        messages.clone()
+    };
+
+    Ok(ContextDiscussionResponse {
+        entity_ref,
+        messages,
+        discussion,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ItemDetailMeta {
+    #[serde(flatten)]
+    pub work_item: WorkItem,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_title: Option<String>,
+    pub blocked_by: Vec<i64>,
+    pub blocks: Vec<i64>,
+}
+
+/// Backward-compatible rich response for `GET /api/item?id=<id>` (§9.8).
+/// Flattens `WorkItem` fields at top level so existing callers (`res.body`, `res.title`, etc.)
+/// continue to work identically, while exposing rich on-demand detail (`item`, `comments`,
+/// `reviews`, `merges`, retry-enriched `jobs`, `artifacts`, `events`, and unified `discussion`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ItemDetailResponse {
+    #[serde(flatten)]
+    pub work_item: WorkItem,
+    pub item: ItemDetailMeta,
+    pub blocked_by: Vec<i64>,
+    pub blocks: Vec<i64>,
+    pub comments: Vec<ItemComment>,
+    pub reviews: Vec<ReviewRecord>,
+    pub merges: Vec<MergeEntry>,
+    pub jobs: Vec<JobRecord>,
+    pub artifacts: Vec<ArtifactRecord>,
+    pub events: Vec<EventRecord>,
+    pub discussion: Vec<ContextDiscussionEntry>,
+}
+
+fn list_events_for_item(conn: &Connection, item_id: i64, limit: i64) -> Result<Vec<EventRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, actor, summary, details_json, created_at
+         FROM events
+         WHERE details_json IS NOT NULL
+           AND json_valid(details_json)
+           AND json_extract(details_json, '$.item_id') = ?1
+         ORDER BY id DESC
+         LIMIT ?2",
+    )?;
+    let mut out = Vec::new();
+    for r in stmt.query_map(params![item_id, limit], |row| {
+        Ok(EventRecord {
+            id: row.get(0)?,
+            kind: row.get(1)?,
+            actor: row.get(2)?,
+            summary: row.get(3)?,
+            details_json: row.get(4)?,
+            created_at: row.get(5)?,
+        })
+    })? {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Build the rich on-demand item detail payload for `GET /api/item?id=<id>` (§9.8).
+pub fn build_item_detail(
+    ws: &Workspace,
+    conn: &Connection,
+    item_id: i64,
+) -> Result<ItemDetailResponse> {
+    let literals = sessions::collect_known_secret_literals(ws);
+    let mut work_item = pm::get_item(conn, item_id)?;
+    work_item.body = sessions::redact_secrets_with_literals(&work_item.body, &literals);
+
+    let (blocked_by, blocks) = pm::item_deps(conn, item_id)?;
+    let parent_title = work_item
+        .parent_id
+        .and_then(|pid| pm::get_item(conn, pid).ok().map(|p| p.title));
+
+    let mut comments = pm::list_comments(conn, item_id)?;
+    for c in &mut comments {
+        c.body = sessions::redact_secrets_with_literals(&c.body, &literals);
+    }
+
+    let mut reviews = review::list_reviews(
+        conn,
+        &ReviewFilter {
+            item_id: Some(item_id),
+            include_closed: true,
+            limit: 100,
+            ..Default::default()
+        },
+    )?;
+    for rv in &mut reviews {
+        rv.summary = sessions::redact_secrets_with_literals(&rv.summary, &literals);
+    }
+
+    let mut merges = merge::list_merges_for_item(conn, item_id, 100)?;
+    for m in &mut merges {
+        m.summary = sessions::redact_secrets_with_literals(&m.summary, &literals);
+        if let Some(ref n) = m.note {
+            m.note = Some(sessions::redact_secrets_with_literals(n, &literals));
+        }
+    }
+
+    let mut item_jobs = jobs::list_jobs_for_item(conn, item_id, 100)?;
+    jobs::enrich_jobs_from_db(conn, &mut item_jobs);
+    for j in &mut item_jobs {
+        j.command = sessions::redact_secrets_with_literals(&j.command, &literals);
+    }
+
+    let mut artifacts = artifact::list_artifacts(conn, Some(item_id), 100)?;
+    for a in &mut artifacts {
+        a.description = sessions::redact_secrets_with_literals(&a.description, &literals);
+        if let Some(ref s) = a.author_summary {
+            a.author_summary = Some(sessions::redact_secrets_with_literals(s, &literals));
+        }
+    }
+
+    let mut events = list_events_for_item(conn, item_id, 50)?;
+    for e in &mut events {
+        e.summary = sessions::redact_secrets_with_literals(&e.summary, &literals);
+        if let Some(ref d) = e.details_json {
+            e.details_json = Some(sessions::redact_secrets_with_literals(d, &literals));
+        }
+    }
+
+    let chat_entries =
+        list_context_chat_entries_for_ref(ws, conn, "item", &item_id.to_string(), 200)?;
+    let discussion = merge_discussion_entries(chat_entries, &comments);
+
+    let item = ItemDetailMeta {
+        work_item: work_item.clone(),
+        parent_title,
+        blocked_by: blocked_by.clone(),
+        blocks: blocks.clone(),
+    };
+
+    Ok(ItemDetailResponse {
+        work_item,
+        item,
+        blocked_by,
+        blocks,
+        comments,
+        reviews,
+        merges,
+        jobs: item_jobs,
+        artifacts,
+        events,
+        discussion,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+
+    fn temp_workspace() -> (tempfile::TempDir, Workspace, Connection) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir_all(root.join("peerswarm.state/work/data")).unwrap();
+        let cfg = "[project]\nname = \"test\"\nmaster = \"agy\"\n";
+        let ws = Workspace {
+            repo_root: root.clone(),
+            config_path: root.join("peerswarm.toml"),
+            config: toml::from_str(cfg).unwrap(),
+            host_role: crate::config::HostRole::Coordinator,
+            canonical_host_name: None,
+            coordinator_host: None,
+            state_dir: root.join("peerswarm.state"),
+            work_dir: root.join("peerswarm.state/work"),
+            db_path: root.join("peerswarm.state/work/peerswarm.db"),
+            caches_dir: root.join("peerswarm.state/caches"),
+            data_dir: root.join("peerswarm.state/work/data"),
+            peers_dir: root.join("peerswarm.state/peers"),
+            sessions_path: root.join("peerswarm.state/work/sessions.json"),
+            swarm_log_path: root.join("peerswarm.state/work/swarm.log"),
+        };
+        let conn = db::open_workspace_db(&ws).unwrap();
+        (tmp, ws, conn)
+    }
+
+    #[test]
+    fn test_context_ref_validation_canonicalization_and_header() {
+        let (_tmp, ws, conn) = temp_workspace();
+        let it = pm::create_item(
+            &conn,
+            pm::CreateItemInput {
+                title: "Contextual chat phase 1",
+                body: "Body",
+                kind: "feature",
+                priority: "p1",
+                tier: "standard",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("agy"),
+                created_by: "operator",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        let (art, _) = artifact::put_artifact(
+            &ws,
+            &conn,
+            "design-note.md",
+            None,
+            Some("# design"),
+            "note",
+            Some(it.id),
+            Some("agy"),
+            "design note",
+        )
+        .unwrap();
+
+        // Valid item + artifact (by numeric id)
+        let views = parse_and_validate_context_refs(
+            &conn,
+            &[
+                ContextRef {
+                    kind: "item".into(),
+                    id: it.id.to_string(),
+                },
+                ContextRef {
+                    kind: "artifact".into(),
+                    id: art.id.to_string(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].kind, "item");
+        assert_eq!(views[0].id, it.id.to_string());
+        assert_eq!(views[0].status.as_deref(), Some("open"));
+        assert_eq!(views[1].kind, "artifact");
+        assert_eq!(views[1].id, art.rel_path);
+        assert_eq!(
+            format_context_header(&views),
+            format!("Context: Item #{} [open] | Artifact {}", it.id, art.rel_path)
+        );
+        assert_eq!(
+            canonical_context_dedupe_key(&views),
+            format!("item:{},artifact:{}", it.id, art.rel_path)
+        );
+
+        // Duplicate artifact by numeric id AND rel_path MUST be rejected as duplicate!
+        let dup = parse_and_validate_context_refs(
+            &conn,
+            &[
+                ContextRef {
+                    kind: "artifact".into(),
+                    id: art.id.to_string(),
+                },
+                ContextRef {
+                    kind: "artifact".into(),
+                    id: art.rel_path.clone(),
+                },
+            ],
+        );
+        assert!(dup.is_err());
+
+        // Unknown kind -> error
+        assert!(parse_and_validate_context_refs(
+            &conn,
+            &[ContextRef {
+                kind: "pr".into(),
+                id: "1".into(),
+            }]
+        )
+        .is_err());
+
+        // Missing entity -> error
+        assert!(parse_and_validate_context_refs(
+            &conn,
+            &[ContextRef {
+                kind: "item".into(),
+                id: "99999".into(),
+            }]
+        )
+        .is_err());
+
+        // Non-positive / non-integer id -> error
+        assert!(parse_and_validate_context_refs(
+            &conn,
+            &[ContextRef {
+                kind: "item".into(),
+                id: "0".into(),
+            }]
+        )
+        .is_err());
+
+        // >4 refs -> error
+        let too_many: Vec<ContextRef> = (0..5)
+            .map(|i| ContextRef {
+                kind: "item".into(),
+                id: (i + 1).to_string(),
+            })
+            .collect();
+        assert!(parse_and_validate_context_refs(&conn, &too_many).is_err());
+
+        // Preview stripper removes Context: header cleanly
+        assert_eq!(
+            strip_context_header_for_preview("Context: Item #1 [open]\n\nLooks great!"),
+            "Looks great!"
+        );
+    }
+}

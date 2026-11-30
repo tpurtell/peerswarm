@@ -5,7 +5,7 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: &str = "14";
+pub const SCHEMA_VERSION: &str = "15";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -106,6 +106,15 @@ CREATE TABLE IF NOT EXISTS messages (
 
 CREATE INDEX IF NOT EXISTS idx_messages_to_acked ON messages(to_peer, acked_at, id);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, id);
+
+CREATE TABLE IF NOT EXISTS message_context_refs (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    ref_kind TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    PRIMARY KEY (message_id, ref_kind, ref_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mcr_ref ON message_context_refs(ref_kind, ref_id, message_id DESC);
 
 CREATE TABLE IF NOT EXISTS merges (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -527,6 +536,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "messages", "reply_to", "INTEGER")?;
     ensure_column(&conn, "messages", "client_id", "TEXT")?;
     ensure_column(&conn, "messages", "attachments_json", "TEXT")?;
+    ensure_column(&conn, "messages", "context_refs_json", "TEXT")?;
     ensure_column(&conn, "artifacts", "external_url", "TEXT")?;
     ensure_column(&conn, "artifacts", "title", "TEXT")?;
     ensure_column(&conn, "artifacts", "author_summary", "TEXT")?;
@@ -556,6 +566,13 @@ pub fn open_db(path: &Path) -> Result<Connection> {
              created_at TEXT NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_chat_attachments_sha256 ON chat_attachments(sha256);
+         CREATE TABLE IF NOT EXISTS message_context_refs (
+             message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+             ref_kind TEXT NOT NULL,
+             ref_id TEXT NOT NULL,
+             PRIMARY KEY (message_id, ref_kind, ref_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_mcr_ref ON message_context_refs(ref_kind, ref_id, message_id DESC);
          CREATE TABLE IF NOT EXISTS operator_sessions (
              id TEXT PRIMARY KEY,
              token_hash TEXT NOT NULL UNIQUE,
