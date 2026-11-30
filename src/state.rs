@@ -479,6 +479,7 @@ pub struct GitWorktreeInfo {
 
 pub fn parse_git_worktrees(repo_root: &Path) -> Result<Vec<GitWorktreeInfo>> {
     let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo_root)
         .args(["worktree", "list", "--porcelain"])
@@ -534,6 +535,7 @@ pub fn is_worktree_dirty(dir: &Path) -> bool {
         return false;
     }
     Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(dir)
         .args(["status", "--porcelain", "--ignore-submodules=dirty"])
@@ -544,6 +546,7 @@ pub fn is_worktree_dirty(dir: &Path) -> bool {
 
 pub fn is_ancestor(repo_root: &Path, commit: &str, target: &str) -> bool {
     Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo_root)
         .args(["merge-base", "--is-ancestor", commit, target])

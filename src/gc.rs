@@ -118,40 +118,51 @@ pub fn disk_report(
     })
 }
 
-pub fn run_gc(ws: &Workspace, conn: &Connection, opts: &GcOptions) -> Result<GcReport> {
-    // Safe-stop (Item #57 / Review #157): refuse ALL destructive `gc --apply` paths (local and
-    // remote targets, merged worktrees, and stale builds) BEFORE touching the filesystem, Docker,
-    // or SSH, until the fail-closed tracked-GC redesign lands.
-    if opts.apply {
-        let mut requested = Vec::new();
-        if opts.clean_targets {
-            requested.push("--targets");
-        }
-        if opts.clean_merged_worktrees {
-            requested.push("--merged-worktrees");
-        }
-        if opts.stale_builds_days.is_some() {
-            requested.push("--stale-builds-days");
-        }
-        if opts.include_remotes {
-            requested.push("--remotes");
-        }
-        let scope = if requested.is_empty() {
-            "default GC scope".to_string()
-        } else {
-            requested.join(" ")
-        };
-        bail!(
-            "refusing `peerswarm gc --apply` ({scope}): destructive local and remote GC is disabled \
-             pending the fail-closed tracked-GC redesign (Item #57 / Review #157). \
-             No files were deleted and no SSH commands were executed. \
-             Re-run without `--apply` for a read-only dry-run preview, or use `peerswarm worktree remove <path>` \
-             for verified individual worktrees."
-        );
+/// Safe-stop (Item #57 / Review #157 / Review #167): refuse ALL destructive `gc --apply` paths
+/// (local and remote targets, merged worktrees, and stale builds) BEFORE opening `peerswarm.db`,
+/// touching the filesystem, querying Docker, or invoking SSH, until the fail-closed tracked-GC
+/// redesign lands.
+pub fn check_apply_refusal(opts: &GcOptions) -> Result<()> {
+    if !opts.apply {
+        return Ok(());
     }
+    let mut requested = Vec::new();
+    if opts.clean_targets {
+        requested.push("--targets");
+    }
+    if opts.clean_merged_worktrees {
+        requested.push("--merged-worktrees");
+    }
+    if opts.stale_builds_days.is_some() {
+        requested.push("--stale-builds-days");
+    }
+    if opts.include_remotes {
+        requested.push("--remotes");
+    }
+    let scope = if requested.is_empty() {
+        "default GC scope".to_string()
+    } else {
+        requested.join(" ")
+    };
+    bail!(
+        "refusing `peerswarm gc --apply` ({scope}): destructive local and remote GC is disabled \
+         pending the fail-closed tracked-GC redesign (Item #57 / Review #157). \
+         No files were deleted, no database was opened by this check, and no Docker or SSH commands were executed. \
+         Re-run without `--apply` for a read-only dry-run candidate preview."
+    );
+}
+
+pub fn run_gc(ws: &Workspace, conn: &Connection, opts: &GcOptions) -> Result<GcReport> {
+    check_apply_refusal(opts)?;
 
     let mut actions = Vec::new();
-    let docker_mounts = live_docker_bind_sources();
+    let needs_local_checks =
+        opts.clean_targets || opts.clean_merged_worktrees || opts.stale_builds_days.is_some();
+    let docker_mounts = if needs_local_checks {
+        live_docker_bind_sources()
+    } else {
+        DockerMountState::Mounts(Vec::new())
+    };
 
     // Active work items referencing worktree paths (and any subdirectories beneath them) must
     // never be candidates for deletion.

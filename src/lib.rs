@@ -2384,19 +2384,18 @@ pub fn run(cli: Cli) -> Result<i32> {
             stale_builds_days,
             remotes,
         } => {
-            let conn = db::open_workspace_db(&ws)?;
             let any_flag = targets || merged_worktrees || stale_builds_days.is_some() || remotes;
-            let rep = gc::run_gc(
-                &ws,
-                &conn,
-                &gc::GcOptions {
-                    apply,
-                    clean_targets: if any_flag { targets } else { true },
-                    clean_merged_worktrees: if any_flag { merged_worktrees } else { true },
-                    stale_builds_days,
-                    include_remotes: remotes,
-                },
-            )?;
+            let gc_opts = gc::GcOptions {
+                apply,
+                clean_targets: if any_flag { targets } else { true },
+                clean_merged_worktrees: if any_flag { merged_worktrees } else { true },
+                stale_builds_days,
+                include_remotes: remotes,
+            };
+            // Review #167 (I1): Refuse destructive `--apply` BEFORE opening or creating `peerswarm.db`.
+            gc::check_apply_refusal(&gc_opts)?;
+            let conn = db::open_workspace_db(&ws)?;
+            let rep = gc::run_gc(&ws, &conn, &gc_opts)?;
             if json_mode {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
@@ -2410,7 +2409,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     } else if a.applied {
                         "DELETED".to_string()
                     } else {
-                        "WOULD DELETE".to_string()
+                        "CANDIDATE (dry-run only; --apply disabled)".to_string()
                     };
                     println!(
                         "  [{status}] {:>10}  {} ({})",
@@ -2420,7 +2419,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     );
                 }
                 println!(
-                    "Total reclaimable: {} | Reclaimed: {}",
+                    "Total listed candidates: {} | Reclaimed: {} (preview checks do not prove deletion safety)",
                     gc::human_bytes(rep.total_reclaimable_bytes),
                     gc::human_bytes(rep.total_reclaimed_bytes)
                 );
