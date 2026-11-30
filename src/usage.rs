@@ -4379,12 +4379,8 @@ mod tests {
 
     #[test]
     fn test_estimate_tokens_per_pct_full_weekly_cycle_jitter_and_reset() {
-        let tmp = std::env::temp_dir().join(format!(
-            "peerswarm-usage-tpp-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp = tmp_dir.path().to_path_buf();
         let conn = crate::db::open_db(&tmp.join("test.db")).unwrap();
 
         let now = Utc::now();

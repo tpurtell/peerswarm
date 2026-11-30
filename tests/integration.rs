@@ -95,13 +95,16 @@ impl Drop for ChildGroupGuard {
     }
 }
 
-/// Item #72: Runs single-threaded BEFORE `main()` and BEFORE `cargo test --test integration`
-/// spawns any worker threads. Strips ALL inherited `PEERSWARM_*` env vars (preserving only
-/// `PEERSWARM_TEST_TMUX_*`) and activates test DB path isolation so NO integration test can ever
-/// inherit `PEERSWARM_STATE_DIR` / `PEERSWARM_ROOT` from a parent durable job and mutate live state.
-#[cfg(target_os = "linux")]
+/// Item #72 (`[N1]`): Runs single-threaded BEFORE `main()` and BEFORE `cargo test --test integration`
+/// spawns any worker threads (`libc::unsetenv` requires single-threaded execution). Strips ALL
+/// inherited `PEERSWARM_*` env vars (preserving only `PEERSWARM_TEST_TMUX_*`) and activates test
+/// DB path isolation so NO integration test can ever inherit `PEERSWARM_STATE_DIR` / `PEERSWARM_ROOT`
+/// from a parent durable job and mutate live state. Uses `.init_array` on Linux and
+/// `__DATA,__mod_init_func` on macOS.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[used]
-#[link_section = ".init_array"]
+#[cfg_attr(target_os = "linux", link_section = ".init_array")]
+#[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
 static INIT_INTEGRATION_TEST_ENV_ISOLATION: extern "C" fn() = {
     extern "C" fn init_integration_test_env_isolation() {
         peerswarm::config::strip_inherited_peerswarm_env_vars();
@@ -17906,6 +17909,7 @@ model = "opus"
 }
 
 #[test]
+#[ignore = "invoked in isolated subprocess by test_item72_integration_pre_main_strips_peerswarm_env_and_protects_decoy_dir"]
 fn test_item72_integration_child_discover_and_db_ignore_poisoned_env() {
     for key in [
         "PEERSWARM_ROOT",
@@ -17942,7 +17946,8 @@ fn test_item72_integration_pre_main_strips_peerswarm_env_and_protects_decoy_dir(
     let exe = std::env::current_exe().unwrap();
 
     // Re-exec THIS integration test binary with poisoned `PEERSWARM_*` env vars pointing at
-    // `<decoy>` and run the workspace-discover + DB-open test; prove `<decoy>` stays 100% untouched!
+    // `<decoy>` and run the isolated `#[ignore]` child test via `--ignored --exact`; prove `<decoy>`
+    // stays 100% untouched and the child actually ran (`1 passed; 0 failed`)!
     let out = Command::new(&exe)
         .env("PS_ITEM72_DECOY_SUBPROC", "1")
         .env("PEERSWARM_ROOT", &decoy_path)
@@ -17954,17 +17959,22 @@ fn test_item72_integration_pre_main_strips_peerswarm_env_and_protects_decoy_dir(
         .env("PEERSWARM_LOCKS_HELD", "gpu0")
         .env("PEERSWARM_TMUX_SOCKET", decoy_path.join("tmux.sock"))
         .args([
+            "--ignored",
             "--exact",
             "test_item72_integration_child_discover_and_db_ignore_poisoned_env",
             "--nocapture",
         ])
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
-        "integration decoy subprocess failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        "integration decoy subprocess failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stdout.contains("1 passed; 0 failed"),
+        "expected exact child test execution ('1 passed; 0 failed'), got:\nstdout={stdout}\nstderr={stderr}"
     );
 
     let entries: Vec<_> = std::fs::read_dir(&decoy_path)

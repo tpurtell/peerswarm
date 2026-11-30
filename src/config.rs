@@ -17,9 +17,14 @@ pub fn is_test_env_isolation_active() -> bool {
 /// Strip ALL inherited `PEERSWARM_*` environment variables (preserving only `PEERSWARM_TEST_TMUX_*`
 /// for tmux test isolation compatibility) and mark process-wide test env isolation active.
 ///
-/// MUST be called single-threaded before `main()` (e.g. from `.init_array`) so no worker threads
-/// exist yet and no test can ever inherit `PEERSWARM_STATE_DIR` / `PEERSWARM_ROOT` / `PEERSWARM_CACHES`
-/// / `PEERSWARM_HOST_ROLE` from a parent durable job (Item #72 / #765).
+/// # Safety / Single-thread Precondition (`[N1]`)
+/// `libc::unsetenv` mutates the process `environ` table and is NOT thread-safe. Callers MUST
+/// invoke this single-threaded before `main()` (e.g., via `.init_array` on Linux or
+/// `__DATA,__mod_init_func` on macOS) before the Rust test harness spawns any worker threads so
+/// no test can inherit `PEERSWARM_STATE_DIR` / `PEERSWARM_ROOT` / `PEERSWARM_CACHES` /
+/// `PEERSWARM_HOST_ROLE` from a parent durable job (Item #72 / #765). On targets without a
+/// pre-`main` constructor hook, the `cfg!(test)` path-confinement guards in `Workspace` and
+/// `db::open_db` still enforce fail-closed test isolation.
 pub fn strip_inherited_peerswarm_env_vars() {
     #[cfg(unix)]
     unsafe {
@@ -157,32 +162,47 @@ fn resolve_path_following_dangling_symlinks(path: &Path) -> Result<PathBuf> {
     Ok(cur)
 }
 
-/// Defense-in-depth guard (`G1` / Item #72 / Review #172): when running under tests (`cfg!(test)`
-/// or after `enable_test_env_isolation()`), reject `..` components, resolve symlinks (including
-/// dangling symlinks!) along `path`, and refuse any path resolving outside a temporary test
-/// directory (e.g., a live repository's `peerswarm.state/work/peerswarm.db`).
-pub fn ensure_test_db_path_is_isolated(db_path: &Path) -> Result<()> {
-    if !is_test_env_isolation_active() {
-        return Ok(());
-    }
-    let resolved = resolve_path_following_dangling_symlinks(db_path)?;
+/// Locate the unique verified private test root directory containing `path` (after rejecting `..`
+/// components and resolving both existing and dangling symlinks).
+///
+/// Review #178 `[I1]`:
+/// - Never trusts an arbitrary inherited `TMPDIR` outside canonical `/tmp` or `/var/tmp`, and
+///   never accepts `TMPDIR` itself as a private test root.
+/// - Accepts ONLY an owned (`uid == geteuid()`), non-symlink, non-world-writable directory strictly
+///   beneath the most-specific valid temp base that is EITHER:
+///   1. an explicit private `0700` directory, OR
+///   2. a direct child `tempfile::TempDir` root (`.tmp<6+ alnum>`, since `tempfile` 3.x uses
+///      `DirBuilder` default umask permissions).
+fn verified_private_test_root(path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let resolved = resolve_path_following_dangling_symlinks(path)?;
 
-    let mut bases: Vec<(PathBuf, bool)> = Vec::new();
+    let mut std_bases: Vec<PathBuf> = Vec::new();
     for fixed in ["/tmp", "/var/tmp"] {
         if let Ok(c) = Path::new(fixed).canonicalize() {
-            bases.push((c, true));
+            if !std_bases.iter().any(|b| *b == c) {
+                std_bases.push(c);
+            }
         }
     }
+
+    // If `TMPDIR` resolves strictly inside canonical `/tmp` or `/var/tmp`, treat it as a parent
+    // container (not a private test root itself) so sibling `TempDir`s created under a shared
+    // `TMPDIR` still receive distinct private test roots!
+    let mut candidate_bases: Vec<PathBuf> = std_bases.clone();
     if let Ok(env_tmp) = std::env::temp_dir().canonicalize() {
-        if !bases.iter().any(|(b, _)| *b == env_tmp) {
-            bases.push((env_tmp, false));
+        if std_bases.iter().any(|b| env_tmp.starts_with(b) && env_tmp != *b)
+            && !candidate_bases.iter().any(|b| *b == env_tmp)
+        {
+            candidate_bases.push(env_tmp);
         }
     }
+    // Check most-specific base first (e.g. `/tmp/gate-dir` before `/tmp`).
+    candidate_bases.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
 
     #[cfg(unix)]
     let my_uid = unsafe { libc::geteuid() };
 
-    for (base, is_std_tmp) in &bases {
+    for base in &candidate_bases {
         if !resolved.starts_with(base) || resolved == *base {
             continue;
         }
@@ -190,7 +210,7 @@ pub fn ensure_test_db_path_is_isolated(db_path: &Path) -> Result<()> {
             continue;
         };
         let mut cur = base.clone();
-        for comp in rel.components() {
+        for (depth, comp) in rel.components().enumerate() {
             cur.push(comp);
             let Ok(meta) = std::fs::symlink_metadata(&cur) else {
                 break;
@@ -202,38 +222,63 @@ pub fn ensure_test_db_path_is_isolated(db_path: &Path) -> Result<()> {
             {
                 use std::os::unix::fs::MetadataExt;
                 let mode = meta.mode() & 0o7777;
-                let name = cur.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let is_temp_name = name.starts_with(".tmp")
-                    || name.starts_with("tmp")
-                    || name.starts_with("ps-")
-                    || name.starts_with("pytest-");
                 if meta.uid() == my_uid && (mode & 0o002) == 0 {
-                    if *is_std_tmp && (mode == 0o700 || is_temp_name) {
-                        return Ok(());
-                    }
-                    if is_temp_name {
-                        return Ok(());
+                    let is_private_0700 = mode == 0o700;
+                    let is_direct_tempfile_root = depth == 0
+                        && cur
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|name| {
+                                name.starts_with(".tmp")
+                                    && name.len() >= 10
+                                    && name[4..].bytes().all(|b| b.is_ascii_alphanumeric())
+                            })
+                            .unwrap_or(false);
+                    if is_private_0700 || is_direct_tempfile_root {
+                        return Ok((resolved, cur));
                     }
                 }
             }
             #[cfg(not(unix))]
             {
-                let _ = is_std_tmp;
-                return Ok(());
+                let _ = depth;
+                return Ok((resolved, cur));
             }
         }
+        // Only evaluate against the most-specific matching temp base so a shared `0700` `TMPDIR`
+        // cannot be mistaken for a per-test private root.
+        break;
     }
 
     bail!(
         "refusing to open test DB/path '{}' (resolved to '{}') outside a temporary test directory; \
          live repository/state_dir access is forbidden during tests (Item #72)",
-        db_path.display(),
+        path.display(),
         resolved.display()
     )
 }
 
-/// Validate `state_dir`, `work_dir`, and `db_path` together under test isolation (Item #72 / Review #172).
+/// Defense-in-depth guard (`G1` / Item #72 / Review #172 / Review #178 `[I2]`): when running under
+/// tests (`cfg!(test)` or after `enable_test_env_isolation()`), reject `..` components, resolve
+/// symlinks (including dangling symlinks!) along `db_path`, and refuse any path outside a verified
+/// owned `0700` temporary test directory (e.g., a live repository's `peerswarm.state/work/peerswarm.db`).
+pub fn ensure_test_db_path_is_isolated(db_path: &Path) -> Result<()> {
+    if !is_test_env_isolation_active() {
+        return Ok(());
+    }
+    let _ = verified_private_test_root(db_path)?;
+    Ok(())
+}
+
+/// Validate `repo_root`, `state_dir`, `work_dir`, and `db_path` together under test isolation
+/// (Item #72 / Review #172 / Review #178 `[I1]`).
+///
+/// Requires all four resolved paths (following existing and dangling symlinks, with `..` rejected)
+/// to stay strictly confined under the SAME verified private `0700` test root (`repo_root`'s
+/// private root), AND requires `work_dir` to remain inside `state_dir` and `db_path` to remain
+/// inside `work_dir` — rejecting cross-root escapes even between two separate temp directories!
 pub fn ensure_test_workspace_paths_isolated(
+    repo_root: &Path,
     state_dir: &Path,
     work_dir: &Path,
     db_path: &Path,
@@ -241,9 +286,43 @@ pub fn ensure_test_workspace_paths_isolated(
     if !is_test_env_isolation_active() {
         return Ok(());
     }
-    ensure_test_db_path_is_isolated(state_dir)?;
-    ensure_test_db_path_is_isolated(work_dir)?;
-    ensure_test_db_path_is_isolated(db_path)?;
+    let (_resolved_repo, repo_test_root) = verified_private_test_root(repo_root)?;
+    let (resolved_state, state_test_root) = verified_private_test_root(state_dir)?;
+    let (resolved_work, work_test_root) = verified_private_test_root(work_dir)?;
+    let (resolved_db, db_test_root) = verified_private_test_root(db_path)?;
+
+    if state_test_root != repo_test_root || !resolved_state.starts_with(&repo_test_root) {
+        bail!(
+            "refusing test state_dir '{}' (resolved to '{}', private root '{}') escaping workspace \
+             private test root '{}' (Item #72)",
+            state_dir.display(),
+            resolved_state.display(),
+            state_test_root.display(),
+            repo_test_root.display()
+        );
+    }
+    if work_test_root != repo_test_root || !resolved_work.starts_with(&resolved_state) {
+        bail!(
+            "refusing test work_dir '{}' (resolved to '{}', private root '{}') escaping state_dir \
+             '{}' / workspace private test root '{}' (Item #72)",
+            work_dir.display(),
+            resolved_work.display(),
+            work_test_root.display(),
+            resolved_state.display(),
+            repo_test_root.display()
+        );
+    }
+    if db_test_root != repo_test_root || !resolved_db.starts_with(&resolved_work) {
+        bail!(
+            "refusing test db_path '{}' (resolved to '{}', private root '{}') escaping work_dir \
+             '{}' / workspace private test root '{}' (Item #72)",
+            db_path.display(),
+            resolved_db.display(),
+            db_test_root.display(),
+            resolved_work.display(),
+            repo_test_root.display()
+        );
+    }
     Ok(())
 }
 
@@ -1245,10 +1324,11 @@ impl Workspace {
         let sessions_path = work_dir.join("sessions.json");
         let swarm_log_path = work_dir.join("swarm.log");
 
-        // Defense-in-depth (Item #72 / Review #172): under test isolation, validate state_dir,
-        // work_dir, AND db_path (rejecting `..` and symlinks/dangling symlinks escaping outside
-        // the temporary test directory) BEFORE reading host.toml or opening the DB!
-        ensure_test_workspace_paths_isolated(&state_dir, &work_dir, &db_path)?;
+        // Defense-in-depth (Item #72 / Review #172 / Review #178 `[I1]`): under test isolation,
+        // bind `state_dir`, `work_dir`, AND `db_path` to the SAME verified private `0700` test
+        // root as `repo_root` (rejecting `..`, symlinks/dangling symlinks, and cross-root escapes)
+        // BEFORE reading host.toml or opening the DB!
+        ensure_test_workspace_paths_isolated(&repo_root, &state_dir, &work_dir, &db_path)?;
 
         let (host_role, canonical_host_name, coordinator_host) =
             resolve_host_role(&config, &canonical_state_dir, &state_dir, true)?;

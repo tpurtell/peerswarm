@@ -3530,13 +3530,17 @@ fn print_resource_table(rep: &resource::ResourceStatusReport) {
     }
 }
 
-/// Item #72: Runs single-threaded BEFORE `main()` and BEFORE `cargo test --lib` spawns any worker
-/// threads. Strips ALL inherited `PEERSWARM_*` env vars (so a unit test running inside a durable
-/// job can never inherit `PEERSWARM_STATE_DIR` and mutate the live `peerswarm.db`) and activates
-/// test DB path isolation.
-#[cfg(all(test, target_os = "linux"))]
+/// Item #72 (`[N1]`): Runs single-threaded BEFORE `main()` and BEFORE `cargo test --lib` spawns
+/// any worker threads (`libc::unsetenv` requires single-threaded execution). Strips ALL inherited
+/// `PEERSWARM_*` env vars (so a unit test running inside a durable job can never inherit
+/// `PEERSWARM_STATE_DIR` and mutate the live `peerswarm.db`) and activates test DB path isolation.
+/// Uses `.init_array` on Linux and `__DATA,__mod_init_func` on macOS; on other targets, pre-`main`
+/// env stripping is unsupported and `cfg!(test)` path confinement in `Workspace`/`db::open_db`
+/// provides defense-in-depth fail-closed protection.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 #[used]
-#[link_section = ".init_array"]
+#[cfg_attr(target_os = "linux", link_section = ".init_array")]
+#[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
 static INIT_LIB_TEST_ENV_ISOLATION: extern "C" fn() = {
     extern "C" fn init_lib_test_env_isolation() {
         crate::config::strip_inherited_peerswarm_env_vars();
@@ -3550,6 +3554,7 @@ mod test_env_isolation_tests {
     use std::process::Command;
 
     #[test]
+    #[ignore = "invoked in isolated subprocess by test_item72_lib_pre_main_strips_peerswarm_env_and_protects_decoy_dir"]
     fn test_item72_lib_child_workspace_load_ignores_poisoned_env() {
         // Verify pre-main `.init_array` stripped inherited `PEERSWARM_*` vars before `main()`.
         for key in [
@@ -3597,14 +3602,20 @@ mod test_env_isolation_tests {
         let exe = std::env::current_exe().unwrap();
 
         // Launch THIS lib test binary with poisoned `PEERSWARM_*` env vars pointing at `<decoy>`
-        // and execute BOTH the direct `Workspace::load_from_root` test AND the exact `colab` unit
+        // and execute BOTH the ignored isolated child env-absence test AND the exact `colab` unit
         // test that previously hit live DB in #765!
-        for target_test in [
-            "test_env_isolation_tests::test_item72_lib_child_workspace_load_ignores_poisoned_env",
-            "colab::tests::test_correlate_sessions_requires_durable_endpoint_proof",
+        for (target_test, is_ignored) in [
+            (
+                "test_env_isolation_tests::test_item72_lib_child_workspace_load_ignores_poisoned_env",
+                true,
+            ),
+            (
+                "colab::tests::test_correlate_sessions_requires_durable_endpoint_proof",
+                false,
+            ),
         ] {
-            let out = Command::new(&exe)
-                .env("PS_ITEM72_DECOY_SUBPROC", "1")
+            let mut cmd = Command::new(&exe);
+            cmd.env("PS_ITEM72_DECOY_SUBPROC", "1")
                 .env("PEERSWARM_ROOT", &decoy_path)
                 .env("PEERSWARM_STATE_DIR", decoy_path.join("state"))
                 .env("PEERSWARM_CACHES", decoy_path.join("caches"))
@@ -3612,15 +3623,23 @@ mod test_env_isolation_tests {
                 .env("PEERSWARM_HOST_ROLE", "worker")
                 .env("PEERSWARM_JOB_ID", "999999")
                 .env("PEERSWARM_LOCKS_HELD", "gpu0")
-                .env("PEERSWARM_TMUX_SOCKET", decoy_path.join("tmux.sock"))
+                .env("PEERSWARM_TMUX_SOCKET", decoy_path.join("tmux.sock"));
+            if is_ignored {
+                cmd.arg("--ignored");
+            }
+            let out = cmd
                 .args(["--exact", target_test, "--nocapture"])
                 .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
                 out.status.success(),
-                "lib decoy subprocess for {target_test} failed:\nstdout={}\nstderr={}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
+                "lib decoy subprocess for {target_test} failed:\nstdout={stdout}\nstderr={stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed; 0 failed"),
+                "expected exact child test execution ('1 passed; 0 failed') for {target_test}, got:\nstdout={stdout}\nstderr={stderr}"
             );
         }
 
@@ -3751,11 +3770,80 @@ mod test_env_isolation_tests {
 
         // Case 4: Plain real `PEERSWARM_STATE_DIR` outside temp
         let real_state = std::path::PathBuf::from("/var/lib/peerswarm-real-live/peerswarm.state");
-        let err4 = config::Workspace::load_from_root_with_state_dir(repo, Some(real_state))
+        let err4 = config::Workspace::load_from_root_with_state_dir(repo.clone(), Some(real_state))
             .expect_err("plain real state_dir outside temp MUST be refused");
         assert!(
             format!("{err4:#}").contains("outside a temporary test directory"),
             "unexpected error for plain real state_dir: {err4:#}"
+        );
+
+        // Case 5 (Review #178 [I1]): Cross-root escapes between TWO distinct private 0700 TempDirs
+        // MUST be refused — state_dir, work_dir, and db_path must all stay bound to repo_root's
+        // verified private test root!
+        let other_tmp = tempfile::tempdir().unwrap();
+        let other_state = other_tmp.path().join("other-state");
+        std::fs::create_dir_all(other_state.join("work")).unwrap();
+        let err5a = config::Workspace::load_from_root_with_state_dir(repo.clone(), Some(other_state.clone()))
+            .expect_err("state_dir in a different 0700 TempDir MUST be refused");
+        assert!(
+            format!("{err5a:#}").contains("escaping workspace private test root"),
+            "unexpected error for cross-root state_dir: {err5a:#}"
+        );
+
+        #[cfg(unix)]
+        {
+            // Symlinked `state/work` pointing into a DIFFERENT 0700 TempDir -> refused!
+            let state5b = repo.join("state-cross-root-work");
+            std::fs::create_dir_all(&state5b).unwrap();
+            std::os::unix::fs::symlink(other_state.join("work"), state5b.join("work")).unwrap();
+            let err5b = config::Workspace::load_from_root_with_state_dir(repo.clone(), Some(state5b))
+                .expect_err("symlinked state/work into another 0700 TempDir MUST be refused");
+            assert!(
+                format!("{err5b:#}").contains("escaping state_dir"),
+                "unexpected error for cross-root work symlink: {err5b:#}"
+            );
+
+            // Symlinked `peerswarm.db` pointing into a DIFFERENT 0700 TempDir -> refused!
+            let state5c = repo.join("state-cross-root-db");
+            std::fs::create_dir_all(state5c.join("work")).unwrap();
+            let other_db = other_state.join("work/other.db");
+            std::fs::write(&other_db, b"OTHER_ROOT_SENTINEL").unwrap();
+            std::os::unix::fs::symlink(&other_db, state5c.join("work/peerswarm.db")).unwrap();
+            let err5c = config::Workspace::load_from_root_with_state_dir(repo.clone(), Some(state5c))
+                .expect_err("symlinked peerswarm.db into another 0700 TempDir MUST be refused");
+            assert!(
+                format!("{err5c:#}").contains("escaping work_dir"),
+                "unexpected error for cross-root db symlink: {err5c:#}"
+            );
+            assert_eq!(std::fs::read(&other_db).unwrap(), b"OTHER_ROOT_SENTINEL");
+
+            // Symlinked `peerswarm.db` escaping `work_dir` into a sibling dir in the SAME TempDir -> refused!
+            let sibling_db = repo.join("sibling.db");
+            let state5d = repo.join("state-sibling-db");
+            std::fs::create_dir_all(state5d.join("work")).unwrap();
+            std::os::unix::fs::symlink(&sibling_db, state5d.join("work/peerswarm.db")).unwrap();
+            let err5d = config::Workspace::load_from_root_with_state_dir(repo, Some(state5d))
+                .expect_err("symlinked peerswarm.db escaping work_dir into sibling dir MUST be refused");
+            assert!(
+                format!("{err5d:#}").contains("escaping work_dir"),
+                "unexpected error for sibling db symlink: {err5d:#}"
+            );
+            assert!(!sibling_db.exists());
+        }
+
+        // Case 6 (Review #178 [I2]): Low-level `db::open_db` refuses non-isolated paths BEFORE
+        // calling `create_dir_all` or opening SQLite!
+        let bad_parent = outside_existing.join("must-not-be-created");
+        let bad_db = bad_parent.join("peerswarm.db");
+        let err6 = db::open_db(&bad_db)
+            .expect_err("low-level db::open_db must refuse non-isolated 0755 dir under tests");
+        assert!(
+            format!("{err6:#}").contains("outside a temporary test directory"),
+            "unexpected error for low-level db::open_db: {err6:#}"
+        );
+        assert!(
+            !bad_parent.exists(),
+            "low-level db::open_db must NOT create parent directories before failing confinement!"
         );
     }
 }

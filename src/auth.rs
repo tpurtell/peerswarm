@@ -2885,11 +2885,8 @@ mod tests {
     fn test_login_options_per_peer_ip_and_challenge_isolation() {
         // Review #54 I1: 125+ requests from peer A must NOT 429 peer B, must NOT evict peer B's
         // pending login challenge, and peer A cannot consume peer B's login challenge!
-        let tmp = std::env::temp_dir().join(format!(
-            "peerswarm-auth-r54-i1-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp = tmp_dir.path().to_path_buf();
         std::fs::create_dir_all(tmp.join("peerswarm.state/work")).unwrap();
         let cfg_str = "[project]\nname = \"test\"\nmaster = \"agy\"\n\n[dashboard]\npublic_origin = \"https://raptor.tailc49225.ts.net:7788\"\n";
         let ws = Workspace {
@@ -2987,11 +2984,8 @@ mod tests {
 
     #[test]
     fn test_login_cid_hmac_rejects_forged_and_unsigned_cookies() {
-        let tmp = std::env::temp_dir().join(format!(
-            "peerswarm_auth_hmac_{}_{}",
-            std::process::id(),
-            random_hex(4)
-        ));
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp = tmp_dir.path().to_path_buf();
         std::fs::create_dir_all(tmp.join("peerswarm.state/work")).unwrap();
         let cfg_str = "[project]\nname = \"test\"\nmaster = \"agy\"\n\n[dashboard]\npublic_origin = \"https://raptor.tailc49225.ts.net:7788\"\n";
         let ws = Workspace {
@@ -3079,11 +3073,8 @@ mod tests {
 
     #[test]
     fn test_login_cid_map_full_refuses_503_without_evicting_live_challenges() {
-        let tmp = std::env::temp_dir().join(format!(
-            "peerswarm_auth_cap_{}_{}",
-            std::process::id(),
-            random_hex(4)
-        ));
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp = tmp_dir.path().to_path_buf();
         std::fs::create_dir_all(tmp.join("peerswarm.state/work")).unwrap();
         let cfg_str = "[project]\nname = \"test\"\nmaster = \"agy\"\n\n[dashboard]\npublic_origin = \"https://raptor.tailc49225.ts.net:7788\"\n";
         let ws = Workspace {
@@ -3176,11 +3167,8 @@ mod tests {
 
     #[test]
     fn test_login_cid_map_full_preserves_rate_limit_only_entries_until_window_expires() {
-        let tmp = std::env::temp_dir().join(format!(
-            "peerswarm_auth_rl_cap_{}_{}",
-            std::process::id(),
-            random_hex(4)
-        ));
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp = tmp_dir.path().to_path_buf();
         std::fs::create_dir_all(tmp.join("peerswarm.state/work")).unwrap();
         let cfg_str = "[project]\nname = \"test\"\nmaster = \"agy\"\n\n[dashboard]\npublic_origin = \"https://raptor.tailc49225.ts.net:7788\"\n";
         let ws = Workspace {

@@ -494,6 +494,9 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
 }
 
 pub fn open_db(path: &Path) -> Result<Connection> {
+    // Review #178 `[I2]`: enforce test-only DB path confinement BEFORE creating any parent
+    // directory or opening SQLite so low-level `open_db` callers cannot bypass isolation.
+    crate::config::ensure_test_db_path_is_isolated(path)?;
     ensure_not_worker_for_db_path(path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -666,7 +669,12 @@ pub fn open_db(path: &Path) -> Result<Connection> {
 }
 
 pub fn open_workspace_db(ws: &Workspace) -> Result<Connection> {
-    crate::config::ensure_test_workspace_paths_isolated(&ws.state_dir, &ws.work_dir, &ws.db_path)?;
+    crate::config::ensure_test_workspace_paths_isolated(
+        &ws.repo_root,
+        &ws.state_dir,
+        &ws.work_dir,
+        &ws.db_path,
+    )?;
     ws.ensure_coordinator("open workspace database")?;
     let conn = open_db(&ws.db_path)?;
     sync_configured_peers(&conn, ws)?;
