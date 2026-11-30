@@ -1882,6 +1882,10 @@ pub fn assemble_background_context_bounded(
     out
 }
 
+fn is_strict_commit_sha40(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn build_background_context(
     ws: &Workspace,
     conn: &Connection,
@@ -1905,7 +1909,6 @@ fn build_background_context(
     // backticks so `sessions::is_git_or_sha_context` preserves them through both header and final
     // redaction passes; shortened/invalid/secret-shaped values in SHA slots are explicitly redacted,
     // and branch names / non-SHA refs / user & peer text remain fully redacted.
-    let is_strict_commit_sha40 = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
     if let Some(s) = &rv.head_sha {
         let st = s.trim();
         if is_strict_commit_sha40(st) {
@@ -2086,13 +2089,16 @@ fn strip_ansi_control_bidi_and_zero_width(raw: &str) -> String {
 }
 
 fn is_plain_english_error_word(val: &str) -> bool {
-    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_lowercase()) {
+    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_alphabetic()) {
         return false;
     }
+    let lower = val.to_ascii_lowercase();
     matches!(
-        val,
+        lower.as_str(),
         "token"
             | "tokens"
+            | "bearer"
+            | "basic"
             | "header"
             | "headers"
             | "failed"
@@ -2161,11 +2167,17 @@ fn is_plain_english_error_word(val: &str) -> bool {
 }
 
 fn looks_like_secret_token_value(val: &str) -> bool {
-    if val.len() < 6 || val.starts_with("[REDACTED") || is_plain_english_error_word(val) {
+    if val.len() < 6 || val.starts_with("[REDACTED") {
+        return false;
+    }
+    let lower = val.to_ascii_lowercase();
+    if matches!(lower.as_str(), "bearer" | "basic" | "token")
+        || is_plain_english_error_word(&lower)
+    {
         return false;
     }
     // Redact any non-English token-shaped or ambiguous credential value (including short or
-    // letters-only tokens >= 6 chars that are not plain English error words).
+    // letters-only tokens >= 6 chars that are not auth scheme keywords or plain English error words).
     true
 }
 
@@ -2585,9 +2597,11 @@ fn write_private_diag_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Bound raw stderr FIRST (keeping `MAX_OCR_DIAG_STDERR_TAIL_CHARS + margin` chars) before
-/// scrubbing so huge stderr cannot cause 8–24× memory amplification, drop any split leading
-/// token in the outer margin if truncated, scrub, take the final `MAX_OCR_DIAG_STDERR_TAIL_CHARS`
-/// tail, and run a final redaction pass (Review #308 [NIT 1]).
+/// scrubbing so huge stderr cannot cause 8–24× memory amplification, scrub WITH the partial
+/// leading line still in place (so newline-split prefixes like `Authorization: Bearer\n<tok>` or
+/// `key=sk-or-v1-\n<tok>` at the cut redact line 2 before line 1 is dropped — Review #322 I1),
+/// then drop the leading partial line, take the final `MAX_OCR_DIAG_STDERR_TAIL_CHARS` tail,
+/// and run a final redaction pass (Review #308 [NIT 1]).
 fn scrub_bounded_stderr_tail(
     ws: &Workspace,
     raw_stderr: &str,
@@ -2597,20 +2611,21 @@ fn scrub_bounded_stderr_tail(
     let raw_budget = max_tail_chars.saturating_add(MAX_OCR_DIAG_STDERR_RAW_MARGIN_CHARS);
     let raw_tail_owned = take_last_chars(raw_stderr, raw_budget);
     let raw_was_cut = raw_tail_owned.len() < raw_stderr.len();
-    // If raw stderr was cut, drop any partial leading token up to the first newline/whitespace
-    // inside the margin so a secret split at the outer cut boundary cannot leave an unredacted tail!
-    let slice_to_scrub: &str = if raw_was_cut {
-        if let Some(nl) = raw_tail_owned.find('\n') {
-            &raw_tail_owned[nl + 1..]
-        } else if let Some(ws_pos) = raw_tail_owned.find(|c: char| c.is_whitespace()) {
-            &raw_tail_owned[ws_pos + 1..]
+    // Review #322 [IMPORTANT 1]: Scrub BEFORE dropping the partial first line so a cut landing
+    // on a line ending in `Authorization: Bearer` or `key=sk-or-v1-` still redacts the token
+    // continuation on line 2 before the partial first line is discarded.
+    let scrubbed_full = scrub_ocr_diagnostic_text(ws, &raw_tail_owned, extra_secrets);
+    let scrubbed: String = if raw_was_cut {
+        if let Some(nl) = scrubbed_full.find('\n') {
+            scrubbed_full[nl + 1..].to_string()
+        } else if let Some(ws_pos) = scrubbed_full.find(|c: char| c.is_whitespace()) {
+            scrubbed_full[ws_pos + 1..].to_string()
         } else {
-            &raw_tail_owned
+            String::new()
         }
     } else {
-        &raw_tail_owned
+        scrubbed_full
     };
-    let scrubbed = scrub_ocr_diagnostic_text(ws, slice_to_scrub, extra_secrets);
     let truncated = raw_was_cut || scrubbed.chars().count() > max_tail_chars;
     let bounded = take_last_chars(&scrubbed, max_tail_chars);
     // Final redaction pass on the truncated tail to guarantee zero surviving secret fragments.
@@ -2746,6 +2761,27 @@ fn persist_ocr_failure_diagnostic(
         OcrFailureKind::LocalOrInput => "local_or_input",
     };
 
+    // Review #322 [IMPORTANT 2]: keep strictly validated 40-hex commit SHAs intact (unless they
+    // match a configured/live literal secret), and scrub `repo_dir` plus every non-40-hex ref
+    // (`base_ref`, `head_ref`, `single_commit`) so tokens in branch names or paths never leak
+    // verbatim into persisted diagnostic JSON.
+    let ws_literals = sessions::collect_known_secret_literals(ws);
+    let scrub_diag_ref = |raw: &str| -> String {
+        let t = raw.trim();
+        let is_known_literal = extra_secrets
+            .iter()
+            .chain(ws_literals.iter())
+            .any(|s| {
+                let st = s.trim();
+                !st.is_empty() && t.contains(st)
+            });
+        if is_strict_commit_sha40(t) && !is_known_literal {
+            t.to_string()
+        } else {
+            scrub(raw, 200)
+        }
+    };
+
     let diag = OcrFailureDiagnostic {
         schema_version: "peerswarm.ocr-diag/v1",
         captured_at: now_iso(),
@@ -2764,10 +2800,10 @@ fn persist_ocr_failure_diagnostic(
         duration_ms,
         command_args: command_args.iter().map(|a| scrub(a, 240)).collect(),
         git_target: OcrDiagGitTarget {
-            repo_dir: git_target.repo_dir.display().to_string(),
-            base_ref: git_target.base_ref.clone(),
-            head_ref: git_target.head_ref.clone(),
-            single_commit: git_target.single_commit.clone(),
+            repo_dir: scrub(&git_target.repo_dir.display().to_string(), 240),
+            base_ref: git_target.base_ref.as_deref().map(&scrub_diag_ref),
+            head_ref: scrub_diag_ref(&git_target.head_ref),
+            single_commit: git_target.single_commit.as_deref().map(&scrub_diag_ref),
             diff_file_count,
         },
         failure_kind: fk_label,
@@ -4958,5 +4994,237 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
                 "Final secret-leak check failed: {secret_frag:?} leaked!"
             );
         }
+    }
+
+    #[test]
+    fn test_review322_i1_i2_nit1_tail_cut_diag_git_target_and_case_idempotency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("peerswarm.toml"),
+            "[project]\nname=\"demo\"\nintegration_branch=\"dev\"\nstate_dir=\"peerswarm.state\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n",
+        )
+        .unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+
+        // === Review #322 [IMPORTANT 1]: Scrub BEFORE dropping partial leading line ===
+        // Construct stderr where `raw_tail_owned` (max_tail_chars + 1024 = 1088 chars) lands
+        // mid-line ending in `Authorization: Bearer` (or `key=sk-or-v1-`), with the token
+        // continuation on line 2 and a short final line so line 2 lands inside `final_tail`.
+        // Note: `extra_secrets = &[]` so ONLY generic prefix-based redaction can catch line 2!
+        let bearer_line2 = "SecretTailFrag998877";
+        let bearer_lead = format!("{} Authorization: Bearer", "X".repeat(1020));
+        let raw_bearer_cut = format!("{}{bearer_lead}\n{bearer_line2}\nNext: ok", "P".repeat(200));
+        let (tail_b, trunc_b) = scrub_bounded_stderr_tail(&ws, &raw_bearer_cut, &[], 64);
+        assert!(trunc_b, "Review #322 I1: raw stderr must be truncated");
+        assert!(
+            !tail_b.contains("Authorization: Bearer"),
+            "Review #322 I1: partial leading line must be dropped after scrubbing: {tail_b:?}"
+        );
+        assert!(
+            !tail_b.contains(bearer_line2),
+            "Review #322 I1: line-2 Bearer token fragment leaked after cut: {tail_b:?}"
+        );
+        assert!(
+            tail_b.contains("[REDACTED]") && tail_b.contains("Next: ok"),
+            "Review #322 I1: expected redacted placeholder + trailing line intact: {tail_b:?}"
+        );
+
+        let sk_line2 = "a1b2c3d4e5f6998877";
+        let sk_lead = format!("{} key={}{}", "Y".repeat(1020), "sk-or", "-v1-");
+        let raw_sk_cut = format!("{}{sk_lead}\n{sk_line2}\nDone: ok", "Q".repeat(200));
+        let (tail_sk, trunc_sk) = scrub_bounded_stderr_tail(&ws, &raw_sk_cut, &[], 64);
+        assert!(trunc_sk);
+        assert!(
+            !tail_sk.contains("key=sk-or"),
+            "Review #322 I1: partial leading sk-or line must be dropped: {tail_sk:?}"
+        );
+        assert!(
+            !tail_sk.contains(sk_line2),
+            "Review #322 I1: line-2 sk-or token fragment leaked after cut: {tail_sk:?}"
+        );
+        assert!(
+            tail_sk.contains("[REDACTED]") && tail_sk.contains("Done: ok"),
+            "Review #322 I1: expected redacted sk-or line + trailing line: {tail_sk:?}"
+        );
+
+        // === Review #322 [IMPORTANT 2]: `OcrDiagGitTarget` preserves 40-hex SHAs & scrubs secrets ===
+        let rv = ReviewRecord {
+            id: 322,
+            round: 4,
+            kind: "code".into(),
+            status: "in_progress".into(),
+            requested_tier: "standard".into(),
+            actual_tier: None,
+            author_peer: "agy".into(),
+            reviewer_peer: "claude".into(),
+            merge_id: None,
+            item_id: Some(103),
+            branch: Some("work/agy/demo".into()),
+            head_sha: Some("f58b0f382319cb9000d3df3e176b68a97b5b6278".into()),
+            summary: "test".into(),
+            artifact_path: None,
+            report_path: None,
+            blockers_count: 0,
+            important_count: 0,
+            nits_count: 0,
+            waived_by: None,
+            waive_reason: None,
+            created_at: now_iso(),
+            updated_at: now_iso(),
+            review_engine: "ocr".into(),
+            ocr_model: Some("anthropic/claude-opus-5.5".into()),
+            ocr_effort: Some("medium".into()),
+            ocr_status: Some("running".into()),
+            ocr_error: None,
+            ocr_started_at: None,
+            ocr_finished_at: None,
+            ocr_tokens: None,
+        };
+        let route = OcrModelRoute {
+            model: "anthropic/claude-opus-5.5".into(),
+            reasoning_effort: None,
+            ocr_effort: None,
+            api_base: None,
+            protocol: None,
+        };
+
+        // Case A: valid 40-hex SHAs in base_ref, head_ref, single_commit stay verbatim in diag JSON.
+        let sha_base = "c359292236aa9f8b502b57853815fcafdbe057b3";
+        let sha_head = "f58b0f382319cb9000d3df3e176b68a97b5b6278";
+        let sha_single = "eed4389c91404629a5dc92f17237a6e08fd7424c";
+        let gt_shas = GitReviewTarget {
+            repo_dir: root.to_path_buf(),
+            base_ref: Some(sha_base.into()),
+            head_ref: sha_head.into(),
+            single_commit: Some(sha_single.into()),
+        };
+        let rel_a = persist_ocr_failure_diagnostic(
+            &ws,
+            &rv,
+            "anthropic",
+            &route,
+            "medium",
+            &gt_shas,
+            Some(1),
+            &["ocr".into(), "--commit".into(), sha_single.into()],
+            Some(1),
+            false,
+            false,
+            10,
+            &OcrFailureKind::RateLimited,
+            "HTTP 503",
+            "stderr",
+            None,
+            None,
+            &[],
+        )
+        .expect("diag A written");
+        let raw_a = fs::read_to_string(ws.work_dir.join(&rel_a)).unwrap();
+        let val_a: serde_json::Value = serde_json::from_str(&raw_a).unwrap();
+        assert_eq!(val_a["git_target"]["base_ref"].as_str(), Some(sha_base));
+        assert_eq!(val_a["git_target"]["head_ref"].as_str(), Some(sha_head));
+        assert_eq!(val_a["git_target"]["single_commit"].as_str(), Some(sha_single));
+
+        // Case B: tokens embedded in branch names (`head_ref`/`base_ref`) and `repo_dir` MUST be
+        // redacted across ALL fields of the persisted diag JSON!
+        let branch_secret = format!("{}{}{}", "sk-or", "-v1-", "11223344556677889900aabbccddeeff");
+        let dir_secret = format!("{}{}{}", "sk-or", "-v1-", "ffeeddccbbaa00998877665544332211");
+        let base_64_secret = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let gt_secrets = GitReviewTarget {
+            repo_dir: PathBuf::from(format!("/tmp/work-{dir_secret}/repo")),
+            base_ref: Some(format!("work/agy/{base_64_secret}")),
+            head_ref: format!("work/agy/{branch_secret}"),
+            single_commit: Some(format!("bad-{branch_secret}")),
+        };
+        let rel_b = persist_ocr_failure_diagnostic(
+            &ws,
+            &rv,
+            "anthropic",
+            &route,
+            "medium",
+            &gt_secrets,
+            Some(1),
+            &[
+                "ocr".into(),
+                "--from".into(),
+                format!("work/agy/{base_64_secret}"),
+                "--to".into(),
+                format!("work/agy/{branch_secret}"),
+            ],
+            Some(1),
+            false,
+            false,
+            10,
+            &OcrFailureKind::RateLimited,
+            "HTTP 503",
+            "stderr",
+            None,
+            None,
+            &[],
+        )
+        .expect("diag B written");
+        let raw_b = fs::read_to_string(ws.work_dir.join(&rel_b)).unwrap();
+        for forbidden in [
+            branch_secret.as_str(),
+            "11223344556677889900aabbccddeeff",
+            dir_secret.as_str(),
+            "ffeeddccbbaa00998877665544332211",
+            base_64_secret,
+        ] {
+            assert!(
+                !raw_b.contains(forbidden),
+                "Review #322 I2: secret {forbidden:?} leaked into persisted diag JSON:\n{raw_b}"
+            );
+        }
+
+        // === Review #322 [NIT 1]: Case-insensitive English words + idempotent scheme handling ===
+        let title_case_err = "Authorization: Invalid credentials";
+        assert_eq!(
+            scrub_ocr_diagnostic_text(&ws, title_case_err, &[]),
+            title_case_err,
+            "Review #322 NIT 1: title-case English error must stay verbatim"
+        );
+
+        let bearer_secret = "Authorization: Bearer tok_live_secret_12345";
+        let pass1 = scrub_ocr_diagnostic_text(&ws, bearer_secret, &[]);
+        let pass2 = scrub_ocr_diagnostic_text(&ws, &pass1, &[]);
+        let pass3 = scrub_ocr_diagnostic_text(&ws, &pass2, &[]);
+        assert_eq!(
+            pass1, "Authorization: Bearer [REDACTED]",
+            "Review #322 NIT 1: pass1 must preserve Bearer scheme: {pass1:?}"
+        );
+        assert_eq!(
+            pass2, "Authorization: Bearer [REDACTED]",
+            "Review #322 NIT 1: pass2 must be idempotent (never `[REDACTED] [REDACTED]`): {pass2:?}"
+        );
+        assert_eq!(
+            pass3, "Authorization: Bearer [REDACTED]",
+            "Review #322 NIT 1: pass3 must remain idempotent: {pass3:?}"
+        );
+
+        let basic_secret = "Authorization: Basic dXNlcjpwYXNz";
+        let bp1 = scrub_ocr_diagnostic_text(&ws, basic_secret, &[]);
+        let bp2 = scrub_ocr_diagnostic_text(&ws, &bp1, &[]);
+        assert_eq!(bp1, "Authorization: Basic [REDACTED]");
+        assert_eq!(bp2, "Authorization: Basic [REDACTED]");
+
+        // Short token (<6 chars) after Bearer must NOT redact `Bearer` while leaving token visible!
+        let short_tok = "Authorization: Bearer xy12z";
+        let sp1 = scrub_ocr_diagnostic_text(&ws, short_tok, &[]);
+        let sp2 = scrub_ocr_diagnostic_text(&ws, &sp1, &[]);
+        assert_eq!(
+            sp1, "Authorization: Bearer [REDACTED]",
+            "Review #322 NIT 1: short token must redact value and preserve Bearer: {sp1:?}"
+        );
+        assert_eq!(sp2, "Authorization: Bearer [REDACTED]");
+
+        // Bare scheme header without a token value must NEVER redact `Bearer` itself!
+        let bare_scheme = "Error: missing Authorization: Bearer\n";
+        assert_eq!(
+            scrub_ocr_diagnostic_text(&ws, bare_scheme, &[]),
+            bare_scheme,
+            "Review #322 NIT 1: bare Authorization: Bearer must not redact scheme keyword"
+        );
     }
 }
