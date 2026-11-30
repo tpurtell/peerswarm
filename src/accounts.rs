@@ -549,3 +549,26 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
 
     Ok(switches)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_quota_repair_zero_mark_run_is_still_one_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("zero-marks.db")).unwrap();
+        assert_eq!(reconcile_legacy_quota_flags(&conn).unwrap(), 0);
+        assert!(crate::db::get_meta(&conn, "quota.evidence_cleanup_v1").is_some());
+
+        // Even if a matching row appeared later, the migration must never
+        // interpret a post-deployment account mark as a legacy screen flag.
+        conn.execute("INSERT INTO accounts(peer_id,account_id,is_active,weekly_remaining_pct,exhausted,exhausted_at,last_checked_at,source)
+            VALUES('fixture','default',1,80.0,1,'2026-11-30T12:01:00Z','2026-11-30T12:01:00Z','usage_cmd')", []).unwrap();
+        conn.execute("INSERT INTO usage_snapshots(peer_id,account_id,weekly_remaining_pct,source,created_at)
+            VALUES('fixture','default',80.0,'usage_cmd','2026-11-30T12:00:00Z')", []).unwrap();
+        assert_eq!(reconcile_legacy_quota_flags(&conn).unwrap(), 0);
+        let exhausted: i64 = conn.query_row("SELECT exhausted FROM accounts WHERE peer_id='fixture'", [], |r| r.get(0)).unwrap();
+        assert_eq!(exhausted, 1);
+    }
+}
