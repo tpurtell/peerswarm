@@ -382,12 +382,21 @@ pub fn collect_known_secret_literals(ws: &Workspace) -> Vec<String> {
         harvest_secrets_from_file(&mut set, Path::new(&expanded));
     }
 
+    if let Some(api_key) = summarizer::resolve_fallback_api_key(ws) {
+        push_secret_literal(&mut set, &api_key);
+    }
+    if let Some(fallback) = &ws.config.summarizer.fallback {
+        let expanded = crate::config::expand_env_value(&fallback.api_key_file);
+        harvest_secrets_from_file(&mut set, Path::new(&expanded));
+    }
+
     // 3. Common secret env vars
     for var in [
         "DEEPSEEK_API_KEY",
         "HF_TOKEN",
         "HUGGING_FACE_HUB_TOKEN",
         "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
         "ANTHROPIC_API_KEY",
         "GITHUB_TOKEN",
         "GH_TOKEN",
@@ -403,6 +412,9 @@ pub fn collect_known_secret_literals(ws: &Workspace) -> Vec<String> {
     let home = resolve_session_home();
     harvest_secrets_from_file(&mut set, &home.join(".huggingface").join("token"));
     harvest_secrets_from_file(&mut set, &home.join(".git-credentials"));
+    for name in ["open-router-general.apikey", "open-router-peerswarm.apikey"] {
+        harvest_secrets_from_file(&mut set, &home.join(".ssh").join(name));
+    }
     let secrets_dir = home.join(".config").join("cuteafd").join("secrets");
     if let Ok(rd) = std::fs::read_dir(&secrets_dir) {
         for entry in rd.flatten() {

@@ -102,25 +102,45 @@ pub fn resolve_api_key(ws: &Workspace) -> Option<String> {
             }
         }
     }
-    if let Some(ref raw_path) = cfg.api_key_file {
-        let expanded = expand_env_value(raw_path);
-        if let Ok(content) = std::fs::read_to_string(&expanded) {
-            for line in content.lines() {
-                let t = line.trim();
-                if t.is_empty() || t.starts_with('#') {
-                    continue;
-                }
-                let val = t
-                    .split_once('=')
-                    .map(|(_, rhs)| rhs.trim().trim_matches('"').trim_matches('\''))
-                    .unwrap_or(t);
-                if !val.is_empty() {
-                    return Some(val.to_string());
-                }
-            }
+    cfg.api_key_file.as_deref().and_then(read_api_key_file)
+}
+
+pub fn resolve_fallback_api_key(ws: &Workspace) -> Option<String> {
+    let cfg = &ws.config.summarizer;
+    if !cfg.enabled {
+        return None;
+    }
+    read_api_key_file(&cfg.fallback.as_ref()?.api_key_file)
+}
+
+fn read_api_key_file(raw_path: &str) -> Option<String> {
+    let content = std::fs::read_to_string(expand_env_value(raw_path)).ok()?;
+    for line in content.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let val = t
+            .split_once('=')
+            .map(|(_, rhs)| rhs.trim().trim_matches('"').trim_matches('\''))
+            .unwrap_or(t);
+        if !val.is_empty() {
+            return Some(val.to_string());
         }
     }
     None
+}
+
+fn available_routes(ws: &Workspace) -> Vec<(&str, &str, String)> {
+    let cfg = &ws.config.summarizer;
+    let mut routes = Vec::new();
+    if let Some(key) = resolve_api_key(ws) {
+        routes.push((cfg.api_base.as_str(), cfg.model.as_str(), key));
+    }
+    if let (Some(fallback), Some(key)) = (&cfg.fallback, resolve_fallback_api_key(ws)) {
+        routes.push((fallback.api_base.as_str(), fallback.model.as_str(), key));
+    }
+    routes
 }
 
 pub fn upsert_summary(
@@ -538,7 +558,7 @@ pub fn calls_in_last_secs(conn: &Connection, secs: i64) -> i64 {
 }
 
 pub fn summarizer_health(ws: &Workspace, conn: &Connection) -> SummarizerHealth {
-    let enabled = resolve_api_key(ws).is_some();
+    let enabled = !available_routes(ws).is_empty();
     let calls_1h = calls_in_last_secs(conn, 3600);
     let backlog = db::get_meta(conn, "summarizer_backlog")
         .and_then(|s| s.parse::<i64>().ok())
@@ -602,7 +622,9 @@ pub fn call_fast_llm(
         "max_tokens": 360,
         "temperature": 0.1
     });
-    if api_base.contains("deepseek.com") || model.contains("deepseek") {
+    if api_base == "https://openrouter.ai/api/v1" || api_base == "https://openrouter.ai/api/v1/" {
+        payload["reasoning"] = serde_json::json!({ "enabled": false });
+    } else if api_base.contains("deepseek.com") || model.contains("deepseek") {
         payload["thinking"] = serde_json::json!({ "type": "disabled" });
     }
 
@@ -1141,7 +1163,7 @@ pub fn lookup_or_request_summary(
         let _ = mark_summary_stale(conn, kind_clean, id_clean, true);
     }
 
-    if resolve_api_key(ws).is_some() {
+    if !available_routes(ws).is_empty() {
         enqueue_summary_request(conn, kind_clean, id_clean)?;
         Ok(SummaryLookupOutcome::Pending {
             kind: kind_clean.to_string(),
@@ -2045,9 +2067,19 @@ pub fn run_summarizer_pass(
     conn: &Connection,
     include_pulse: bool,
 ) -> Result<usize> {
-    let Some(api_key) = resolve_api_key(ws) else {
+    run_summarizer_pass_with(ws, conn, include_pulse, call_fast_llm)
+}
+
+fn run_summarizer_pass_with(
+    ws: &Workspace,
+    conn: &Connection,
+    include_pulse: bool,
+    mut call: impl FnMut(&str, &str, &str, &str, &str) -> Result<ParsedLlmSummary>,
+) -> Result<usize> {
+    let routes = available_routes(ws);
+    if routes.is_empty() {
         return Ok(0);
-    };
+    }
     let cfg = &ws.config.summarizer;
     let existing = load_summary_map(conn)?;
     let all_pending = collect_all_pending_jobs(ws, conn, &existing, include_pulse)?;
@@ -2065,50 +2097,63 @@ pub fn run_summarizer_pass(
         if calls_in_last_secs(conn, 60) >= max_per_min {
             break;
         }
-        match call_fast_llm(
-            &cfg.api_base,
-            &cfg.model,
-            &api_key,
-            &job.system_prompt,
-            &job.user_prompt,
-        ) {
-            Ok(parsed) => {
-                let _ = record_summarizer_call(conn, &job.entity_type, &job.entity_id, true);
-                if upsert_summary_full_v2(
-                    conn,
-                    &job.entity_type,
-                    &job.entity_id,
-                    &job.source_hash,
-                    &parsed.short_title,
-                    &parsed.summary,
-                    parsed.verdict.as_deref(),
-                    &parsed.bullets,
-                    &parsed.tags,
-                    parsed.next.as_deref(),
-                    Some(&job.source_label),
-                    false,
-                    &cfg.model,
-                )
-                .is_ok()
-                {
-                    saved += 1;
-                }
-            }
-            Err(err) => {
-                let _ = record_summarizer_call(conn, &job.entity_type, &job.entity_id, false);
-                append_swarm_log(
-                    ws,
-                    "WARN",
-                    "summarizer",
-                    &format!(
-                        "LLM summary failed for {}:{}: {}",
-                        job.entity_type,
-                        job.entity_id,
-                        sanitize_err(&err.to_string(), &api_key)
-                    ),
-                );
+        let mut completed = false;
+        for (api_base, model, api_key) in &routes {
+            if calls_in_last_secs(conn, 60) >= max_per_min {
                 break;
             }
+            let result = call(
+                api_base,
+                model,
+                api_key,
+                &job.system_prompt,
+                &job.user_prompt,
+            );
+            // Count each actual provider attempt, not only each logical summary.
+            record_summarizer_call(conn, &job.entity_type, &job.entity_id, result.is_ok())?;
+            match result {
+                Ok(parsed) => {
+                    if upsert_summary_full_v2(
+                        conn,
+                        &job.entity_type,
+                        &job.entity_id,
+                        &job.source_hash,
+                        &parsed.short_title,
+                        &parsed.summary,
+                        parsed.verdict.as_deref(),
+                        &parsed.bullets,
+                        &parsed.tags,
+                        parsed.next.as_deref(),
+                        Some(&job.source_label),
+                        false,
+                        model,
+                    )
+                    .is_ok()
+                    {
+                        saved += 1;
+                    }
+                    completed = true;
+                    break;
+                }
+                Err(err) => {
+                    let mut safe = err.to_string();
+                    for (_, _, key) in &routes {
+                        safe = sanitize_err(&safe, key);
+                    }
+                    append_swarm_log(
+                        ws,
+                        "WARN",
+                        "summarizer",
+                        &format!(
+                            "LLM summary failed for {}:{} (model={}): {}",
+                            job.entity_type, job.entity_id, model, safe
+                        ),
+                    );
+                }
+            }
+        }
+        if !completed {
+            break;
         }
     }
     let remaining = total_pending.saturating_sub(saved);
@@ -2117,12 +2162,8 @@ pub fn run_summarizer_pass(
 }
 
 /// Spawn the detached background summarizer thread alongside `peerswarm serve`.
-pub fn spawn_summarizer_thread(
-    ws: Workspace,
-    stop: Arc<AtomicBool>,
-    version: Arc<AtomicU64>,
-) {
-    if resolve_api_key(&ws).is_none() {
+pub fn spawn_summarizer_thread(ws: Workspace, stop: Arc<AtomicBool>, version: Arc<AtomicU64>) {
+    if available_routes(&ws).is_empty() {
         return;
     }
     let pulse_every = Duration::from_secs(ws.config.summarizer.pulse_interval_secs.max(30));
@@ -2195,6 +2236,59 @@ mod tests {
         };
         let conn = db::open_db(&ws.db_path).unwrap();
         (tmp, ws, conn)
+    }
+
+    #[test]
+    fn summarizer_fallback_uses_separate_credentials_and_counts_each_attempt() {
+        for (primary_available, primary_ok, cap, expected_models, expected_saved) in [
+            (true, true, 2, vec!["primary"], 1),
+            (true, false, 2, vec!["primary", "fallback"], 1),
+            (true, false, 1, vec!["primary"], 0),
+            (false, false, 2, vec!["fallback"], 1),
+        ] {
+            let (_tmp, mut ws, conn) = temp_workspace();
+            let primary_file = ws.repo_root.join("primary.key");
+            let fallback_file = ws.repo_root.join("fallback.key");
+            if primary_available {
+                std::fs::write(&primary_file, "test-primary-key").unwrap();
+            }
+            std::fs::write(&fallback_file, "test-fallback-key").unwrap();
+            let cfg = &mut ws.config.summarizer;
+            cfg.enabled = true;
+            cfg.api_key_env.clear();
+            cfg.api_key_file = Some(primary_file.display().to_string());
+            cfg.api_base = "https://primary.example".into();
+            cfg.model = "primary".into();
+            cfg.max_calls_per_min = cap;
+            cfg.batch_per_tick = 1;
+            cfg.fallback = Some(crate::config::SummarizerFallbackConfig {
+                api_base: "https://fallback.example".into(),
+                model: "fallback".into(),
+                api_key_file: fallback_file.display().to_string(),
+            });
+            let mut attempted = Vec::new();
+            let saved = run_summarizer_pass_with(&ws, &conn, true, |base, model, key, _, _| {
+                attempted.push(model.to_string());
+                assert_eq!(base, format!("https://{model}.example"));
+                assert_eq!(key, format!("test-{model}-key"));
+                if model == "primary" && !primary_ok {
+                    bail!("test failure: {key}");
+                }
+                parse_llm_json_response_v2(r#"{"choices":[{"message":{"content":"{\"short_title\":\"Test title\",\"summary\":\"Test summary\"}"}}]}"#)
+            }).unwrap();
+            assert_eq!(saved, expected_saved);
+            assert_eq!(attempted, expected_models);
+            assert_eq!(calls_in_last_secs(&conn, 60), attempted.len() as i64);
+            if saved == 1 {
+                let model: String = conn.query_row(
+                    "SELECT model FROM llm_summaries LIMIT 1", [], |r| r.get(0)
+                ).unwrap();
+                assert_eq!(&model, attempted.last().unwrap());
+            }
+            let log = std::fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+            assert!(!log.contains("test-primary-key"));
+            assert!(!log.contains("test-fallback-key"));
+        }
     }
 
     #[test]
