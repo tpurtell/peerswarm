@@ -4164,7 +4164,8 @@ mod tests {
     }
 
     /// #148: a child process that another thread is starting has a copy of the lock's file until it runs its program. That
-    /// must not keep a dropped lock. First with a child that is held there, then with ordinary ones.
+    /// must not keep a dropped lock, also after an error or a panic. First with a child that is held there, then with ordinary
+    /// ones.
     #[test]
     fn input_lock_is_free_as_soon_as_its_guard_is_dropped() {
         use std::os::unix::process::CommandExt;
@@ -4175,27 +4176,36 @@ mod tests {
         let ws = Workspace::discover(Some(root)).unwrap();
         crate::state::init_workspace(&ws, true).unwrap();
 
-        let forked = root.join("forked");
-        let guard = try_peer_input_lock(&ws, "codex").unwrap().expect("nobody has the lock");
-        let child = {
-            let path = std::ffi::CString::new(forked.to_str().unwrap()).unwrap();
-            thread::spawn(move || {
-                let mut cmd = std::process::Command::new("true");
-                // SAFETY: runs in the child between fork and exec. creat, close and usleep are async-signal-safe.
-                unsafe { cmd.pre_exec(move || { libc::close(libc::creat(path.as_ptr(), 0o600)); libc::usleep(900_000); Ok(()) }); }
-                cmd.status().unwrap()
-            })
-        };
-        let started = std::time::Instant::now();
-        while !forked.exists() {
-            assert!(started.elapsed() < Duration::from_secs(10), "no child was started");
-            thread::sleep(Duration::from_millis(5));
+        for how in ["drop", "error", "panic"] {
+            let forked = root.join(format!("forked-{how}"));
+            let guard = try_peer_input_lock(&ws, "codex").unwrap().expect("nobody has the lock");
+            let child = {
+                let path = std::ffi::CString::new(forked.to_str().unwrap()).unwrap();
+                thread::spawn(move || {
+                    let mut cmd = std::process::Command::new("true");
+                    // SAFETY: runs in the child between fork and exec. creat, close and usleep are async-signal-safe.
+                    unsafe { cmd.pre_exec(move || { libc::close(libc::creat(path.as_ptr(), 0o600)); libc::usleep(900_000); Ok(()) }); }
+                    cmd.status().unwrap()
+                })
+            };
+            let started = std::time::Instant::now();
+            while !forked.exists() {
+                assert!(started.elapsed() < Duration::from_secs(10), "no child was started");
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(try_peer_input_lock(&ws, "codex").unwrap().is_none(), "the lock must be held until its guard is dropped");
+            match how {
+                "drop" => drop(guard),
+                "error" => assert!((|| -> Result<()> { let _guard = guard; bail!("example error") })().is_err()),
+                _ => assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _guard = guard; panic!("example panic, expected") })).is_err()),
+            }
+            let free = try_peer_input_lock(&ws, "codex").unwrap().is_some();
+            let held_child = !child.is_finished();
+            assert!(child.join().unwrap().success());
+            println!("LOCK after {how}: child still there={held_child}, free={free}");
+            assert!(held_child, "{how}: the child had already run its program, so this proves nothing");
+            assert!(free, "{how}: a dropped lock was still held");
         }
-        assert!(try_peer_input_lock(&ws, "codex").unwrap().is_none(), "the lock must be held until its guard is dropped");
-        drop(guard);
-        let free = try_peer_input_lock(&ws, "codex").unwrap().is_some();
-        let held_child = !child.is_finished();
-        assert!(child.join().unwrap().success());
 
         let stop = AtomicBool::new(false);
         let missed = thread::scope(|s| {
@@ -4206,8 +4216,7 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
             missed
         });
-        println!("LOCK with a held child: child still there={held_child}, free={free}; with ordinary children: {missed} of 20000 tries found it still locked");
-        assert!(held_child, "the child had already run its program, so this proves nothing");
-        assert!(free && missed == 0, "a dropped lock was still held: free={free}, missed={missed}");
+        println!("LOCK with ordinary children: {missed} of 20000 tries found it still locked");
+        assert_eq!(missed, 0, "a dropped lock was still held");
     }
 }
