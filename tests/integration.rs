@@ -30632,6 +30632,52 @@ fn test_normal_nudge_types_nothing_in_copy_mode_or_a_new_process() {
     }
 }
 
+/// The process changes after the health check, and before the nudge checks the PID again. In the test above, the health
+/// check itself now sees that its process changed, so the nudge stops there. Only the nudge's own check can see this one.
+/// The tmux calls are the health check's PID, its screen and its PID again, then the nudge's PID. A hook replaces the
+/// process as the second PID query ends. tmux finishes the hook before it returns that query's answer, the old PID.
+#[test]
+fn test_normal_nudge_types_nothing_if_the_process_changes_after_the_health_check() {
+    for cli in ["claude", "agy", "codex"] {
+        let screen = nudge_screens(cli, 50).remove(0).2;
+        let peer = nudge_peer(cli, 50, "fixed", &screen, "");
+        let old = tmux::pane_info(&peer.target).unwrap().1;
+        let (dir, socket) = (peer.dir.display(), peer.tmux.socket_path().display());
+        // It waits for the new process to say it's ready and for the same screen, not for a fixed time. Then it writes
+        // "replaced". The hooks don't count its own captures.
+        std::fs::write(peer.dir.join("pid-query.sh"), format!("cd '{dir}' || exit 1
+echo x >> pid_queries
+[ $(wc -l < pid_queries) = 2 ] || exit 0
+: > replacing
+tmux -S '{socket}' capture-pane -p -t '{target}' > before
+: > ready.log
+tmux -S '{socket}' respawn-pane -k -t '{target}' \"exec python3 '{dir}/cli.py' '{dir}'\"
+i=0
+while [ $i -lt 500 ]; do
+  tmux -S '{socket}' capture-pane -p -t '{target}' > after
+  if [ -s ready.log ] && cmp -s before after; then echo x > replaced; break; fi
+  sleep 0.02; i=$((i+1))
+done
+mv replacing replacing.done
+", target = peer.target)).unwrap();
+        std::fs::write(peer.dir.join("capture.sh"), format!("cd '{dir}' || exit 1\n[ -e replacing ] || echo x >> screen_captures\n")).unwrap();
+        for (hook, script) in [("after-display-message", "pid-query.sh"), ("after-capture-pane", "capture.sh")] {
+            peer.tmux(&["set-hook", "-g", hook, &format!("run-shell 'sh {dir}/{script}'")]);
+        }
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+        // Read these before this test makes its own calls.
+        let calls = (peer.log("pid_queries").lines().count(), peer.log("screen_captures").lines().count());
+        for hook in ["after-display-message", "after-capture-pane"] { peer.tmux(&["set-hook", "-gu", hook]); }
+        assert!(peer.dir.join("replaced").exists(), "{cli}: the new process was never ready, so this proves nothing: {}", out.reason);
+        assert_ne!(tmux::pane_info(&peer.target).unwrap().1, old, "{cli}: the process did not change, so this proves nothing");
+        let health = tmux::get_peer_record(&peer.conn, cli).unwrap();
+        assert_eq!((health.status.as_str(), health.pane_pid), ("idle", Some(old)), "{cli}: the health check must finish with the old process");
+        assert_eq!((out.nudged, peer.keys()), (false, String::new()), "{cli}: the new process got keys: {}", out.reason);
+        assert_eq!(calls, (3, 1), "{cli}: the nudge must stop at its own PID check: {}", out.reason);
+        assert_eq!(out.reason, "the peer's screen changed or isn't safe to type into, so nothing was typed", "{cli}");
+    }
+}
+
 /// A real subagent view, with no prompt, still gets the Alt+arrows that leave it. Nothing else is sent if none works.
 /// If its prompt shows after the first one, no more are sent, and the nudge goes to that prompt.
 #[test]
