@@ -15,15 +15,16 @@ fn ask(command: &str, reason: &str) -> String {
     format!("Example output\n{TOP}\n Bash command\n\n   {command}\n\n {reason}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend")
 }
 
-/// Show `text` in the fake CLI and wait until the pane has all of it, and nothing else.
+/// Show `text` in the fake CLI and wait until the pane has all of it, and nothing else. This reads the same rows as the
+/// server: tmux can move the top rows into history when a test makes the pane smaller.
 fn show_text(dir: &Path, target: &str, text: &str) {
     let next = dir.join("screen.next");
     std::fs::write(&next, text).unwrap();
     std::fs::rename(&next, dir.join("screen")).unwrap();
     let plain = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
     let start = Instant::now();
-    while plain(&tmux::capture_pane(target, 0).unwrap()) != plain(text) {
-        assert!(start.elapsed() < Duration::from_secs(10), "never shown:\n{text}\n--- got:\n{}", tmux::capture_pane(target, 0).unwrap());
+    while plain(&tmux::capture_pane(target, 120).unwrap()) != plain(text) {
+        assert!(start.elapsed() < Duration::from_secs(10), "never shown:\n{text}\n--- got:\n{}", tmux::capture_pane(target, 120).unwrap());
         thread::sleep(Duration::from_millis(20));
     }
 }
