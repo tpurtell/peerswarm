@@ -178,26 +178,20 @@ impl State {
 
 /// Returns the starting ID: no entry up to it can ever be marked. A first run, a lost or damaged
 /// row, and an older program's write (the activity sequence moved without us) all start again from
-/// the highest ID there has been, so the starting ID never goes down.
+/// the highest ID there has been. SQLite's AUTOINCREMENT value covers every ID ever used, so the
+/// starting ID never goes down, and a damaged value is never trusted to raise it.
 fn starting_id(conn: &Connection) -> Result<i64> {
     let activity_seq = sequence(conn, "gh_intake_activity")?;
-    let saved = meta(conn, STATE_KEY)?;
-    if let Some(state) = saved.as_deref().and_then(State::parse) {
+    let saved = meta(conn, STATE_KEY)?.as_deref().and_then(State::parse);
+    if let Some(state) = &saved {
         if state.activity_seq == activity_seq {
             return Ok(state.start_id);
         }
     }
-    let readable = saved
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .and_then(|value| value["start_id"].as_i64());
     let highest: i64 =
         conn.query_row("SELECT COALESCE(MAX(id),0) FROM gh_intake", [], |r| r.get(0))?;
-    let observed = observation_keys(conn)?.iter().filter_map(|key| entry_id(key)).max();
-    let start = [Some(sequence(conn, "gh_intake")?), Some(highest), readable, observed]
-        .into_iter()
-        .flatten()
-        .fold(0, i64::max);
+    let verified = saved.map_or(0, |state| state.start_id);
+    let start = sequence(conn, "gh_intake")?.max(highest).max(verified);
     State::new(start, activity_seq).save(conn)?;
     Ok(start)
 }
@@ -262,6 +256,32 @@ struct Observation {
     revision: String,
     merged_at: String,
     saved_at: String,
+}
+
+impl Observation {
+    /// Also true for an invalid time, or one too far in the future to be another poll's.
+    fn expired(&self, now: DateTime<Utc>) -> bool {
+        !instant(&self.saved_at)
+            .is_some_and(|saved| (now - saved).abs() <= Duration::hours(RECHECK_HOURS))
+    }
+}
+
+/// Whether one more observation fits. At the limit, expired ones are removed first.
+fn has_room(tx: &Transaction<'_>, observed: &str) -> Result<bool> {
+    let keys = observation_keys(tx)?;
+    if (keys.len() as i64) < MAX_OBSERVATIONS {
+        return Ok(true);
+    }
+    let now = instant(observed).context("invalid poll time")?;
+    let mut left = keys.len() as i64;
+    for key in keys {
+        let saved = meta(tx, &key)?.and_then(|text| serde_json::from_str::<Observation>(&text).ok());
+        if saved.is_none_or(|observation| observation.expired(now)) {
+            drop_meta(tx, &key)?;
+            left -= 1;
+        }
+    }
+    Ok(left < MAX_OBSERVATIONS)
 }
 
 /// One intake save. `begin` runs before its rows and `finish` after them, in the same transaction.
@@ -354,7 +374,7 @@ impl<'a> Save<'a> {
             let Some(merged_at) = merged_at else {
                 return Ok(());
             };
-            if same_second || id <= start || observation_keys(tx)?.len() as i64 >= MAX_OBSERVATIONS {
+            if same_second || id <= start || !has_room(tx, observed)? {
                 return Ok(());
             }
             let saved = Observation {
@@ -387,9 +407,10 @@ impl<'a> Save<'a> {
 /// text fits in Inbound, its times pass, and the fields that `land-pr` never sets are untouched.
 /// The entry's revision does not cover those fields, so a missing or changed one ends the check.
 fn observable(config: &GithubConfig, row: &Value) -> Option<String> {
-    let short = |key: &str, limit: usize| match &row[key] {
-        Value::String(text) => text.chars().count() <= limit,
-        Value::Null => key == "body",
+    // Inbound stores a null body as empty text, but a missing one proves nothing.
+    let short = |key: &str, limit: usize| match row.get(key) {
+        Some(Value::String(text)) => text.chars().count() <= limit,
+        Some(Value::Null) => key == "body",
         _ => false,
     };
     let none = |key: &str| row[key].as_array().is_some_and(|list| list.is_empty());
@@ -456,12 +477,10 @@ fn pr_entry(conn: &Connection, id: i64) -> Result<Option<PrEntry>> {
         .optional()?)
 }
 
-/// The record and time of this merge's only `merged` event, when the event history is clear.
-fn merged_event(
-    conn: &Connection,
-    merge_id: i64,
-    head_sha: &str,
-) -> Result<Option<(LandingRecord, DateTime<Utc>)>> {
+/// One merge event: its ID, kind, details, merge ID and time.
+type MergeEvent = (i64, String, Value, Option<i64>, String);
+
+fn merge_history(conn: &Connection) -> Result<Vec<MergeEvent>> {
     let mut stmt = conn.prepare(
         "SELECT id,kind,details_json,created_at FROM events
          WHERE kind IN ('merge.enqueue','merge.status') ORDER BY id",
@@ -476,27 +495,35 @@ fn merged_event(
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let parsed: Vec<_> = events
+    Ok(events
         .into_iter()
         .map(|(id, kind, details, at)| {
             let details = details.and_then(|text| serde_json::from_str::<Value>(&text).ok());
             let merge = details.as_ref().and_then(|d| d["merge_id"].as_i64());
             (id, kind, details.unwrap_or(Value::Null), merge, at)
         })
-        .collect();
+        .collect())
+}
+
+/// The record and time of this merge's only `merged` event, when the event history is clear.
+fn merged_event(
+    parsed: &[MergeEvent],
+    merge_id: i64,
+    head_sha: &str,
+) -> Option<(LandingRecord, DateTime<Utc>)> {
     let queued: Vec<i64> = parsed
         .iter()
         .filter(|(_, kind, _, merge, _)| kind == "merge.enqueue" && *merge == Some(merge_id))
         .map(|(id, ..)| *id)
         .collect();
     let [queued] = queued[..] else {
-        return Ok(None);
+        return None;
     };
     let unreadable = parsed.iter().any(|(id, kind, details, merge, _)| {
         kind == "merge.status" && *id > queued && (merge.is_none() || !details["status"].is_string())
     });
     if unreadable {
-        return Ok(None);
+        return None;
     }
     let ours: Vec<_> = parsed
         .iter()
@@ -504,37 +531,57 @@ fn merged_event(
         .collect();
     let merged = ours.iter().filter(|(_, _, details, ..)| details["status"] == "merged").count();
     let Some((id, _, details, _, at)) = ours.last() else {
-        return Ok(None);
+        return None;
     };
     if merged != 1 || details["status"] != "merged" || *id < queued {
-        return Ok(None);
+        return None;
     }
     if details["head_sha"].as_str() != Some(head_sha) {
-        return Ok(None);
+        return None;
     }
-    Ok(LandingRecord::from_event(details).zip(instant(at)))
+    LandingRecord::from_event(details).zip(instant(at))
 }
 
-fn proven(conn: &Connection, config: &GithubConfig, entry: &PrEntry) -> Result<bool> {
+/// `history` is read at most once for each `settle`, inside its transaction.
+fn proven(
+    conn: &Connection,
+    config: &GithubConfig,
+    entry: &PrEntry,
+    history: &mut Option<Vec<MergeEvent>>,
+) -> Result<bool> {
     let Some(number) = entry.number else {
         return Ok(false);
     };
     let mut stmt =
-        conn.prepare("SELECT id,status,head_sha FROM merges WHERE gh_pr_number=?1 LIMIT 2")?;
+        conn.prepare("SELECT id,status,head_sha,updated_at FROM merges WHERE gh_pr_number=?1 LIMIT 2")?;
     let rows = stmt
         .query_map([number], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let [(merge_id, status, Some(head_sha))] = &rows[..] else {
+    let [(merge_id, status, Some(head_sha), row_saved_at)] = &rows[..] else {
         return Ok(false);
     };
     if status != "merged" {
         return Ok(false);
     }
-    let Some((record, event_at)) = merged_event(conn, *merge_id, head_sha)? else {
+    if history.is_none() {
+        *history = Some(merge_history(conn)?);
+    }
+    let events = history.as_deref().unwrap_or_default();
+    let Some((record, event_at)) = merged_event(events, *merge_id, head_sha) else {
         return Ok(false);
     };
+    // The event is saved after the row. A row saved later than the event can be a new landing
+    // whose own event is still missing, so the older event proves nothing.
+    if !instant(row_saved_at).is_some_and(|saved| saved <= event_at) {
+        return Ok(false);
+    }
     Ok(record.pr == number
         && is_configured_repo(config, &record.repo)
         && record.head_sha == *head_sha
@@ -558,12 +605,9 @@ fn judge(
     id: i64,
     observation: &Observation,
     now: DateTime<Utc>,
+    history: &mut Option<Vec<MergeEvent>>,
 ) -> Result<Verdict> {
-    let Some(saved_at) = instant(&observation.saved_at) else {
-        return Ok(Verdict::Drop);
-    };
-    let age = now - saved_at;
-    if observation.v != 1 || age.abs() > Duration::hours(RECHECK_HOURS) {
+    if observation.v != 1 || observation.expired(now) {
         return Ok(Verdict::Drop);
     }
     if id <= start {
@@ -593,7 +637,7 @@ fn judge(
         return Ok(Verdict::Drop);
     }
     // Another poll that started later can have saved this; leave it for a later check.
-    if age < Duration::zero() || !proven(conn, config, &entry)? {
+    if instant(&observation.saved_at) > Some(now) || !proven(conn, config, &entry, history)? {
         return Ok(Verdict::Wait);
     }
     Ok(Verdict::Mark)
@@ -612,11 +656,14 @@ pub(crate) fn settle(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let start = starting_id(&tx)?;
     let mut marked = 0;
+    let mut history = None;
     for key in observation_keys(&tx)? {
         let text = meta(&tx, &key)?.context("observation disappeared")?;
         let observation = serde_json::from_str::<Observation>(&text).ok();
         let verdict = match (entry_id(&key), &observation) {
-            (Some(id), Some(observation)) => judge(&tx, config, start, id, observation, now)?,
+            (Some(id), Some(observation)) => {
+                judge(&tx, config, start, id, observation, now, &mut history)?
+            }
             _ => Verdict::Drop,
         };
         if verdict == Verdict::Wait {
