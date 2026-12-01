@@ -26,7 +26,8 @@ function fn(name) { // one top-level function, to the first line that is just "}
   throw new Error('function not found in the page: ' + name);
 }
 const FUNCS = ['applySessionInfo', 'loadAuthStatus', 'ensureSession', 'pressAgainText', 'signInPress', 'signInPressOnce', 'updateAuthBar', 'tokenRejected', 'authRequired', 'api', 'signedOutWhy',
-  'authCall', 'prefetchLogin', 'prefetchRegister', 'passkeyLogin', 'registerRefused', 'passkeyRegister', 'passkeyRemove', 'operatorPost', 'saveOperatorToken', 'serverLock', 'readStatusFresh', 'lockNotConfirmedText', 'lockAll'];
+  'authCall', 'prefetchLogin', 'prefetchRegister', 'passkeyLogin', 'registerRefused', 'passkeyRegister', 'passkeyRemove', 'operatorPost', 'saveOperatorToken', 'serverLock', 'readStatusFresh', 'lockNotConfirmedText', 'lockAll',
+  'urlBase64ToUint8Array', 'pushRegistered', 'refreshPushButton', 'togglePushNotifications'];
 const STUBS = `
 const $ = (id) => ui.el(id);
 const esc = (s) => String(s);
@@ -46,9 +47,9 @@ const fmtSecs = (s) => s + ' s';
 `;
 const EXPORT = `
 return { AUTH, PK, passkeyRemove, ensureSession, signInPress, saveOperatorToken, lockAll, loadAuthStatus, api, operatorPost, passkeyLogin, passkeyRegister, prefetchLogin, prefetchRegister,
-  signedOutWhy, tokenForRequests, isUnlocked, updateAuthBar, savedEpoch, tokenState, lockNote: () => LOCK_NOTE, card: () => signedOutWhy(), setSnap: (v) => { SNAP = v; } };`;
+  signedOutWhy, tokenForRequests, isUnlocked, updateAuthBar, savedEpoch, tokenState, PUSH, refreshPushButton, togglePushNotifications, lockNote: () => LOCK_NOTE, card: () => signedOutWhy(), setSnap: (v) => { SNAP = v; } };`;
 function pageSource() {
-  return [STUBS, cut('let SW_REG = null;', 'function applySessionInfo('), "const PK = { login: null, loginAt: 0, reg: null, regAt: 0, list: null, busy: false, armed: null };", ...FUNCS.map(fn), EXPORT].join('\n');
+  return [STUBS, cut('let SW_REG = null;', 'function applySessionInfo('), "const PK = { login: null, loginAt: 0, reg: null, regAt: 0, list: null, busy: false, armed: null };", cut('const PUSH = {', 'async function pushRegistered('), ...FUNCS.map(fn), EXPORT].join('\n');
 }
 const SOURCE = pageSource();
 // A copy of the page's code with one rule taken out. The text to replace must be there exactly once.
@@ -82,7 +83,7 @@ const WITHOUT = {
 
 // ---------- a model of the server ----------
 class Server {
-  constructor() { this.epoch = 0; this.readable = true; this.hasNumber = true; this.legacy = false; this.sessions = new Map(); this.seq = 0; this.challenges = new Map(); this.passkeys = 0; this.sent = 0; this.lockSaveFails = false; this.log = []; this.token = TOKEN; }
+  constructor() { this.epoch = 0; this.readable = true; this.hasNumber = true; this.legacy = false; this.sessions = new Map(); this.seq = 0; this.challenges = new Map(); this.passkeys = 0; this.sent = 0; this.lockSaveFails = false; this.alerts = new Set(); this.statusFails = false; this.refuseSubscribe = null; this.log = []; this.token = TOKEN; }
   active(sid) { return !!sid && this.sessions.get(sid) === true; }
   activeCount() { return [...this.sessions.values()].filter(Boolean).length; }
   number(req) { const h = req.headers['X-PeerSwarm-Auth-Epoch']; return h !== undefined && /^[0-9]+$/.test(h) ? Number(h) : null; }
@@ -108,7 +109,7 @@ class Server {
       if (this.legacy) return { status: 404, json: {} };
       if (!authed) return { status: 200, json: { ok: true, locked: false, sessions_revoked: 0 }, setCookie: null };
       if (this.lockSaveFails || !this.readable) return { status: 500, json: { code: 'lock_failed', error: 'not saved' } };
-      this.epoch++; let n = 0; for (const [k, v] of this.sessions) if (v) { this.sessions.set(k, false); n++; }
+      this.epoch++; let n = 0; for (const [k, v] of this.sessions) if (v) { this.sessions.set(k, false); n++; } this.alerts.clear();
       return { status: 200, json: { ok: true, locked: true, auth_epoch: this.epoch, sessions_revoked: n }, setCookie: null };
     }
     if (path === '/api/auth/passkey/login/options' || path === '/api/auth/passkey/register/options') {
@@ -127,6 +128,9 @@ class Server {
     }
     if (!authed) return { status: 401, json: { code: 'auth_required' } };
     if (path.startsWith('/api/auth/passkeys/') && method === 'DELETE') { this.passkeys--; if (cookie) this.sessions.set(cookie, false); return { status: 200, json: { ok: true, sessions_revoked: 1, logged_out: true }, setCookie: null }; }
+    if (path === '/api/push/status') return this.statusFails ? { status: 500, json: { error: 'unreadable' } } : { status: 200, json: { subscribed: this.alerts.has(req.body.endpoint) } };
+    if (path === '/api/push/subscribe') { if (this.refuseSubscribe) return this.refuseSubscribe; this.alerts.add(req.body.endpoint); return { status: 200, json: {} }; }
+    if (path === '/api/push/unsubscribe') return { status: 200, json: { removed: this.alerts.delete(req.body.endpoint) ? 1 : 0 } };
     if (path === '/api/operator/send') { this.sent++; return { status: 200, json: { messages: [] } }; }
     return { status: 200, json: {} };
   }
@@ -135,11 +139,15 @@ class Server {
 
 // ---------- a model of a browser, and of one tab of it ----------
 class Browser {
-  constructor(server) { this.server = server; this.cookie = null; this.store = new Map(); this.block = null; this.tabs = []; }
+  constructor(server) { this.server = server; this.cookie = null; this.store = new Map(); this.block = null; this.tabs = []; this.sub = null; this.made = 0; this.id = ++Browser.count; }
+  // the browser's own side of push: it keeps its subscription until the page unsubscribes
+  push() { const b = this; const make = () => ({ endpoint: `https://push.example.test/${b.id}-${b.made}`, toJSON() { return { endpoint: this.endpoint, keys: { p256dh: 'k', auth: 'a' } }; }, unsubscribe: async () => { b.sub = null; return true; } });
+    return { pushManager: { getSubscription: async () => b.sub, subscribe: async () => { b.made++; return (b.sub = make()); } } }; }
   storage() { const b = this; const guard = (k) => { if (b.block === 'all' || (b.block === 'number' && k === 'peerswarm_auth_epoch')) throw new Error('storage blocked'); };
     return { getItem: (k) => { guard(k); return b.store.has(k) ? b.store.get(k) : null; }, setItem: (k, v) => { guard(k); b.store.set(k, String(v)); }, removeItem: (k) => { guard(k); b.store.delete(k); } }; }
   tab(source = SOURCE, session) { const t = new Tab(this, source, session); this.tabs.push(t); return t; }
 }
+Browser.count = 0;
 class Tab {
   constructor(browser, source, session) {
     this.b = browser; this.rules = []; this.requests = []; this.reloads = 0; const tab = this;
@@ -149,9 +157,10 @@ class Tab {
     const fetch = (url, o = {}) => tab.fetch(String(url), o);
     const sessionStorage = { getItem: (k) => (ss.has(k) ? ss.get(k) : null), setItem: (k, v) => ss.set(k, String(v)), removeItem: (k) => ss.delete(k) };
     const location = { reload: () => { tab.reloads++; }, origin: 'https://dash.example.test' };
-    const navigator = { userAgent: 'test', credentials: { get: async ({ publicKey }) => ({ challenge: publicKey.challenge }), create: async ({ publicKey }) => ({ challenge: publicKey.challenge }) } };
+    const reg = browser.push(), window = { isSecureContext: true, PushManager: {}, matchMedia: () => ({ matches: false }), navigator: {} }, Notification = { requestPermission: async () => { tab.asked = (tab.asked || 0) + 1; return tab.permission || 'granted'; } };
+    const navigator = { serviceWorker: { ready: Promise.resolve(reg), register: async () => reg }, userAgent: 'test', credentials: { get: async ({ publicKey }) => ({ challenge: publicKey.challenge }), create: async ({ publicKey }) => ({ challenge: publicKey.challenge }) } };
     class BroadcastChannel { constructor() { tab.bc = this; } postMessage(d) { for (const t of tab.b.tabs) if (t !== tab && t.bc && t.bc.onmessage) t.bc.onmessage({ data: d }); } }
-    this.page = new Function('fetch', 'localStorage', 'sessionStorage', 'location', 'navigator', 'BroadcastChannel', 'ui', source)(fetch, browser.storage(), sessionStorage, location, navigator, BroadcastChannel, this.ui);
+    this.page = new Function('fetch', 'localStorage', 'sessionStorage', 'location', 'navigator', 'BroadcastChannel', 'ui', 'window', 'Notification', source)(fetch, browser.storage(), sessionStorage, location, navigator, BroadcastChannel, this.ui, window, Notification);
   }
   // hold(stage, method, path): the next matching request (or its answer) waits until release(). lose(...): it is lost.
   rule(stage, method, path, what, times = 1) { const r = { stage, method, path, what, times }; r.seen = new Promise((res) => { r._seen = res; }); r.gate = new Promise((res) => { r.release = res; }); this.rules.push(r); return r; }
@@ -187,10 +196,10 @@ const results = [];
 async function test(name, body) { ran++; try { await body(); results.push('ok   ' + name); } catch (e) { failures++; results.push('FAIL ' + name + '\n     ' + String(e && e.message || e).split('\n')[0]); } }
 function eq(got, want, what) { const a = JSON.stringify(got), b = JSON.stringify(want); if (a !== b) throw new Error(`${what}: got ${a}, wanted ${b}`); }
 function yes(v, what) { if (!v) throw new Error(what); }
-const LOCKED_TEXT = 'Locked. All devices are signed out.';
-const OTHER_TEXT = 'You were signed out because all devices were locked. Press Sign in to continue.';
-const ALWAYS = "Anyone who has the operator token can still use it until it's changed. Locking doesn't change the token. Requests already running may still finish.";
-const BEFORE = "This signs out every device, including this one. You'll need to press Sign in on each device to use it again.";
+const LOCKED_TEXT = 'Locked. All devices are signed out, and their phone alerts are off. After you sign in on a device, turn its alerts back on in Settings.';
+const OTHER_TEXT = 'You were signed out because all devices were locked. That also turned off phone alerts. Press Sign in to continue, then turn alerts back on in Settings.';
+const ALWAYS = "Anyone who has the operator token can still use it until it's changed. Locking doesn't change the token. Requests already running may still finish. An alert that's already being sent may still arrive, and alerts already on a phone stay there.";
+const BEFORE = "This signs out every device, including this one, and turns off phone alerts on all of them. On each device, you'll need to press Sign in, then turn its alerts back on.";
 
 await test('the exact wording is in the page, and the old button names are gone', async () => {
   for (const s of [BEFORE, LOCKED_TEXT, OTHER_TEXT, ALWAYS, "You\\'ve been signed out.", "The lock isn\\'t confirmed."]) yes(PAGE.includes(s) || PAGE.includes(s.replace(/\\'/g, "'")), 'missing: ' + s);
@@ -350,7 +359,7 @@ await test('after a Lock press that is not confirmed, the browser still does not
     if (!want) yes(NOT_CONFIRMED.test(after.page.card().t), 'and the card still says the lock is not confirmed');
   }
 });
-await test('without rule 4 the page says "Locked. All devices are signed out." while another device is signed in', async () => { const r = await lockPlay(WITHOUT.lockedOnlyOnTheServersWord(), sessionGoneThenRequestLost); eq([r.saysLocked, r.untrue], [true, true], 'the press'); });
+await test('without rule 4 the page says "Locked" while another device is signed in', async () => { const r = await lockPlay(WITHOUT.lockedOnlyOnTheServersWord(), sessionGoneThenRequestLost); eq([r.saysLocked, r.untrue], [true, true], 'the press'); });
 await test('Lock: a caller the server does not let lock (no session, no token) is told it is not confirmed', async () => {
   const noCredential = (a, s) => { s.sessions.set(a.b.cookie, false); a.b.store.delete('peerswarm_op_token'); };
   const r = await lockPlay(SOURCE, noCredential); eq([r.saysLocked, r.otherDeviceStillSignedIn, r.s.epoch], [false, true, 0], 'the press');
@@ -543,6 +552,57 @@ await test('a server from before the number (a rollback): the page asks for a re
 await test('a server from before sessions keeps working with the token on every request, as before', async () => {
   const s = new Server(); s.legacy = true; const b = new Browser(s), t = b.tab(); await t.page.loadAuthStatus(); await t.typeTokenAndPress();
   eq([t.page.AUTH.legacy, t.page.isUnlocked(), t.page.tokenState()], [true, true, 'saved'], 'legacy'); await t.page.operatorPost('/api/operator/send', {}, { quiet: true }); eq(s.sent, 1, 'writes carry the token');
+});
+
+// --- phone alerts: on only if the server has this browser's registration, and never turned on without a press ---
+const SUBSCRIBES = 'POST /api/push/subscribe';
+const shown = (t) => [t.page.PUSH.shown, t.ui.el('pushStatePill').textContent, t.ui.el('btnPushToggle').textContent, t.ui.el('btnPushTest').hidden];
+const ON = ['on', 'On', 'Turn push off', false], OFF = ['off', 'Off', 'Enable push', true], UNKNOWN = ['unknown', 'Unknown', 'Check again', true];
+async function alertsOn(s) { const t = await signedInTab(s); t.page.setSnap({ vapid_public_key: 'AAAA' }); await t.page.refreshPushButton(); eq(shown(t), OFF, 'before'); await t.page.togglePushNotifications(); eq(shown(t), ON, 'after one press'); return t; }
+async function signInAgain(t) { const n = await reopened(t); n.page.setSnap({ vapid_public_key: 'AAAA' }); await n.typeTokenAndPress(); if (!n.signedIn()) throw new Error('setup: not signed in again'); return n; }
+await test('after a lock, this device and another one show alerts as off although each browser kept its subscription; one press turns them on again', async () => {
+  const s = new Server(), a = await alertsOn(s), b = await alertsOn(s); eq(s.alerts.size, 2, 'both are registered');
+  await a.page.lockAll(); eq(s.alerts.size, 0, 'the lock deleted both');
+  for (const old of [a, b]) {
+    const kept = old.b.sub; yes(kept, 'the browser kept its subscription');
+    const before = await reopened(old); await before.page.refreshPushButton(); eq(shown(before), UNKNOWN, 'signed out: not known'); eq(before.count('POST /api/push/'), 0, 'and not asked'); yes(/^Sign in to see/.test(before.ui.el('pushHelp').textContent), 'says why');
+    const t = await signInAgain(old); await t.page.refreshPushButton(); eq(shown(t), OFF, 'signed in again: off');
+    await settle(20); await t.page.refreshPushButton(); eq([t.count(SUBSCRIBES), shown(t)], [0, OFF], 'never turned on by itself');
+    await t.page.togglePushNotifications(); eq([t.count(SUBSCRIBES), shown(t), t.b.sub === kept, t.b.made], [1, ON, true, 1], 'one press, with the subscription the browser already had');
+    yes(s.alerts.has(kept.endpoint), 'registered again');
+  }
+  eq(s.alerts.size, 2, 'each device turned on its own only');
+});
+await test('when the server cannot say, alerts are shown as unknown, and a press only checks again', async () => {
+  const s = new Server(), t = await alertsOn(s); s.statusFails = true; await t.page.refreshPushButton(); eq(shown(t), UNKNOWN, 'a failed check'); yes(/^Could not check/.test(t.ui.el('pushHelp').textContent), 'says so');
+  const sub = t.b.sub; await t.page.togglePushNotifications(); eq([t.count(SUBSCRIBES), t.count('POST /api/push/unsubscribe'), t.b.sub === sub, shown(t)], [1, 0, true, UNKNOWN], 'nothing was changed');
+  s.statusFails = false; await t.page.togglePushNotifications(); eq([t.count(SUBSCRIBES), t.count('POST /api/push/unsubscribe'), shown(t)], [1, 0, ON], 'a press on "Check again" changes nothing either');
+  t.lose('answer', 'POST', '/api/push/status'); await t.page.refreshPushButton(); eq(shown(t), UNKNOWN, 'a lost answer');
+});
+await test('a press does only what the button said, and an older answer does not replace a newer one', async () => {
+  const s = new Server(), t = await alertsOn(s);
+  s.alerts.clear(); await t.page.togglePushNotifications(); eq([t.count(SUBSCRIBES), t.b.sub, shown(t)], [1, null, OFF], '"Turn push off" never turns it on');
+  await t.page.togglePushNotifications(); eq(shown(t), ON, 'on again');
+  const h = t.hold('answer', 'POST', '/api/push/status'); const older = t.page.refreshPushButton(); await h.seen; s.alerts.clear(); await t.page.refreshPushButton(); eq(shown(t), OFF, 'the newer answer'); h.release(); await older; eq(shown(t), OFF, 'the older "on" came last and is not shown');
+  const first = t.page.togglePushNotifications(), second = t.page.togglePushNotifications(); await Promise.all([first, second]); eq(t.count(SUBSCRIBES), 3, 'two quick presses send one request');
+});
+await test('a refused subscribe is sent once, says that alerts are not on, and leaves them shown as off', async () => {
+  for (const [status, code] of [[409, 'subscribe_refused'], [503, 'signin_unavailable']]) {
+    const s = new Server(), t = await signedInTab(s); t.page.setSnap({ vapid_public_key: 'AAAA' }); await t.page.refreshPushButton();
+    s.refuseSubscribe = { status, json: { code, error: 'Phone alerts were not turned on. Example reason.' } };
+    await t.page.togglePushNotifications(); await settle(20);
+    eq([t.count(SUBSCRIBES), shown(t)], [1, OFF], code); yes(t.ui.said.includes('Phone alerts were not turned on. Example reason.'), 'says why: ' + t.ui.said.slice(-1));
+  }
+  // its cookie is gone and the page could sign in again by itself: still no second subscribe
+  const s = new Server(), t = await signedInTab(s); t.page.setSnap({ vapid_public_key: 'AAAA' }); await t.page.refreshPushButton(); const h = t.hold('request', 'POST', '/api/push/subscribe');
+  const press = t.page.togglePushNotifications(); await h.seen; t.b.cookie = null; h.release(); await press; await settle(20);
+  eq([t.count(SUBSCRIBES), s.alerts.size], [1, 0], 'a 401 is not sent again');
+});
+await test('a denied permission or a signed-out page turns nothing on', async () => {
+  const s = new Server(), t = await signedInTab(s); t.page.setSnap({ vapid_public_key: 'AAAA' }); await t.page.refreshPushButton(); t.permission = 'denied';
+  await t.page.togglePushNotifications(); eq([t.count(SUBSCRIBES), t.b.sub, shown(t)], [0, null, OFF], 'denied');
+  const b = new Browser(s).tab(); await b.page.loadAuthStatus(); await b.page.refreshPushButton(); eq(shown(b), OFF, 'no subscription in this browser: off without asking');
+  await b.page.togglePushNotifications(); eq([b.requests.filter((r) => r.includes('/api/push/')).length, b.asked || 0], [0, 0], 'signed out: nothing sent, no permission asked'); yes(b.said(/^Unlock this device first/), 'says so');
 });
 
 console.log(results.join('\n'));

@@ -224,13 +224,15 @@ pub fn rotate_operator_token(ws: &Workspace, conn: &Connection) -> Result<(Opera
     Ok((keys, revoked))
 }
 
+/// Adds or updates one subscription, inside the transaction that checked its request (see `auth::CheckedSubscribe`).
 pub fn save_subscription(
-    conn: &Connection,
+    checked: &crate::auth::CheckedSubscribe<'_>,
     endpoint: &str,
     p256dh: &str,
     auth: &str,
     user_agent: &str,
 ) -> Result<PushSubscription> {
+    let conn = checked.conn();
     let ep = endpoint.trim();
     if !ep.starts_with("https://") {
         bail!("push subscription endpoint must use https://");
@@ -284,6 +286,15 @@ pub fn save_subscription(
         },
     )
     .context("failed loading saved push subscription")
+}
+
+/// Is this exact endpoint saved? Only the browser that owns it knows it, and nothing else is told.
+pub fn is_subscribed(conn: &Connection, endpoint: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM push_subscriptions WHERE endpoint = ?1)",
+        params![endpoint.trim()],
+        |r| r.get(0),
+    )?)
 }
 
 pub fn remove_subscription(conn: &Connection, endpoint: &str) -> Result<usize> {
