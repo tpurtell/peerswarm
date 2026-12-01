@@ -1016,6 +1016,20 @@ pub(crate) fn real_row(pane: &PaneId, kind: &str) -> (tempfile::TempDir, Workspa
     (c._tmp, c.ws, c.conn, *look)
 }
 
+/// For the alert tests, after `real_row`: the real code saves another check of this same screen. `state` is what the
+/// model says, or None if the call fails.
+pub(crate) fn real_check_again(ws: &Workspace, conn: &Connection, pane: &PaneId, look: &tmux::PaneLook, state: Option<&str>) {
+    let hash = screen_hash(ws, "claude", &look.screen).unwrap();
+    let check = Check { peer_id: "claude".into(), text: look.screen.text(), pane: pane.clone(), hash };
+    let part = state.map(reply);
+    Watcher::default().save(ws, conn, &check, part.as_ref().map(Some).ok_or("the call failed"), true, Instant::now()).unwrap();
+}
+
+/// For the alert tests, after `real_row`: the real code sees this screen, but hasn't checked it.
+pub(crate) fn real_look(ws: &Workspace, conn: &Connection, pane: &PaneId, look: &tmux::PaneLook) {
+    assert!(Watcher::default().see(ws, conn, "claude", "claude", read(pane, &look.screen), Instant::now()).unwrap().is_none());
+}
+
 /// PeerSwarm's own usage check holds the input lock while its usage screen is open.
 #[test]
 fn a_screen_isnt_looked_at_while_peerswarm_is_using_its_pane() {
