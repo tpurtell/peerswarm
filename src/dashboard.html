@@ -752,6 +752,29 @@
   .ittabs-box.more-l::before, .ittabs-box.more-r::after { opacity: 1; }
   .itpanel { display: flex; flex-direction: column; gap: 12px; min-width: 0; outline: none; }
   #itErr:empty { display: none; }
+  /* The question box (#165): one quiet row until it is opened */
+  .qabox .qahead { align-items: center; min-height: 48px; }
+  .qabox.open .qahead .xp-chev { transform: rotate(90deg); }
+  .qabody { display: flex; flex-direction: column; gap: 10px; padding: 2px 14px 14px; min-width: 0; }
+  .qabody textarea { resize: vertical; min-height: 64px; max-height: 40vh; line-height: 1.4; }
+  .qabtn { min-height: 44px; min-width: 64px; }
+  .qawhat summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--accent); font-size: 13.5px; font-weight: 600; }
+  .qaout { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .qaout:empty { display: none; }
+  .qaentry { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding-top: 12px; border-top: 1px solid var(--line); }
+  .qaq { font-size: 14.5px; font-weight: 600; color: var(--tx); overflow-wrap: anywhere; }
+  .qameta { font-size: 12.5px; color: var(--tx3); overflow-wrap: anywhere; }
+  .qasaid { font-size: 14px; font-weight: 700; color: var(--warn); }
+  .qaans { font-size: 15px; line-height: 1.5; color: var(--tx); overflow-wrap: anywhere; min-width: 0; }
+  .qaans > :first-child { margin-top: 0; } .qaans > :last-child { margin-bottom: 0; }
+  .qamark { position: relative; display: inline-flex; align-items: center; justify-content: center; min-width: 22px; height: 22px; padding: 0 5px; margin: 0 2px; border-radius: 999px; border: 1px solid var(--accent-line); background: var(--accent-bg); color: var(--accent); font-size: 12px; font-weight: 700; vertical-align: 2px; }
+  button.qamark::after { content: ""; position: absolute; inset: -11px; }   /* a 44px target around a small mark */
+  .qamark.plain { border-color: var(--line2); background: var(--mute-bg); color: var(--tx2); }   /* a source with nothing to open from here */
+  .qasrcs { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .qasrcs ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .qasrcs li { display: flex; align-items: center; gap: 8px; min-height: 44px; min-width: 0; font-size: 14px; overflow-wrap: anywhere; }
+  .qan { flex: none; min-width: 22px; height: 22px; border-radius: 999px; background: var(--mute-bg); color: var(--tx2); font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; }
+  .qasrc { min-height: 44px; padding: 0 6px; text-align: left; white-space: normal; height: auto; }
   .itpanel.nodata > * { display: none; }   /* a section whose item could not be loaded: only the error above it shows */
   .itcard { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
   .ittitle { margin: 0; font-size: 18px; line-height: 1.3; font-weight: 700; color: var(--tx); overflow-wrap: anywhere; }
@@ -1888,7 +1911,7 @@ function openSheet(id, hash) {
 function hideSheet(id) {
   const el = $(id); if (el) el.classList.remove('open');
   const i = SHEETS.indexOf(id); if (i >= 0) SHEETS.splice(i, 1);
-  if (id === 'artifactModal' && DOC) DOC.fromItem = null;   // a closed sheet no longer remembers the item page it came from
+  if (id === 'artifactModal' && DOC) { DOC.fromItem = null; qaLeave(DOC); }   // a closed sheet no longer remembers the item page it came from, or what was asked there
   if (id === 'peerSheet') { PEER_OPEN = null; sessStop(); }
   if (id === 'chatSheet') { CHAT_PEER = null; CHAT_BODY_CACHE = null; }
   if (id === 'readSheet') readClosed();
@@ -4991,7 +5014,7 @@ function itemTabIntoView() { // the chosen tab is always on screen, and the row 
 function itemTabEdges() { const bar = $('itTabs'), box = bar && bar.parentElement; if (!box) return; box.classList.toggle('more-l', bar.scrollLeft > 4); box.classList.toggle('more-r', bar.scrollLeft + bar.clientWidth < bar.scrollWidth - 4); }
 function itemOrderBtn() { const neu = ITEM_PREF.order === 'new'; return `<svg class="ic" aria-hidden="true"><use href="#i-sort"/></svg>${neu ? 'Newest' : 'Oldest'}<span class="ar" aria-hidden="true">${neu ? '↓' : '↑'}</span>`; }
 function itemPanelShell(tab) { // the fixed parts of a section. They are drawn once: the find box and the order button are never replaced by an update.
-  if (tab === 'overview') return '<section class="card itcard" id="itHead"></section><section class="card itcard" id="itAbout"></section><section class="card" id="itSecs"></section>';
+  if (tab === 'overview') return `<section class="card itcard" id="itHead"></section>${cap('questions.item') ? '<section class="card qabox" id="itQa" aria-label="Ask an AI model about this item"></section>' : ''}<section class="card itcard" id="itAbout"></section><section class="card" id="itSecs"></section>`;
   return `${tab === 'updates' ? '<input class="field" id="itFind" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Find in updates" aria-label="Find in updates: searches every comment and message on this item" />' : ''}
     <div class="itbar"><span class="t2" id="itCount" role="status" aria-live="polite"></span><span class="spacer"></span><button class="chip sortchip" id="itOrder" data-act="item-order"></button></div>
     <div id="itNote"></div><section class="card"><div class="list" id="itList"></div></section><div id="itMore"></div>`;
@@ -5011,6 +5034,7 @@ function itemPaint(doc, o = {}) { // draw, or bring up to date, what is on scree
     : iv.stale ? `<div class="ghnote"><span>${esc(iv.stale)}</span><button class="btn sm" data-act="item-retry">Try again</button></div>` : '');
   if (iv.tab === 'overview') {
     itemPut($('itHead'), itemHeadHtml(id, d, iv.busy));
+    qaPaint(doc);
     itemPut($('itAbout'), itemAboutHtml(id, d, iv));
     const secs = d ? itemSectionsHtml(d) : ''; $('itSecs').hidden = !secs; itemPut($('itSecs'), secs);
   } else {
@@ -5154,6 +5178,183 @@ document.addEventListener('keydown', (e) => { // the row of tabs: arrow keys, Ho
 document.addEventListener('scroll', (e) => { if (e.target instanceof Element && e.target.id === 'itTabs') itemTabEdges(); }, { capture: true, passive: true });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) itemRecheck(); });
 window.addEventListener('online', itemRecheck);
+// ---------- Questions about an item (#165; contract: quick-questions-165/contract.md, section 2) ----------
+// A small, optional box on the item page's Overview, drawn only when the server says "questions.item". It asks one
+// AI model one question about this item, without interrupting a coordinator.
+//   Nothing is sent by opening the box or by typing. One press of Ask, Enter or Try again sends one request. Nothing is
+//   ever sent again by itself: not after an error, not after a 401, not when the page comes back.
+//   The question, the typed text and the answers live in page memory only, on the open item page's own object
+//   (doc.qa). They are never put in storage, the address, a draft, a log or a chat, and an earlier answer is never
+//   sent to the model.
+//   Leaving the item (another item, a job log, a file, closing the sheet) stops the wait and forgets them. Changing
+//   section is not leaving: the Overview is drawn again from memory, and a request keeps running.
+//   Stop, leaving and Lock only stop the page waiting. The server may still finish, so it may still count and be charged.
+//   Lock, a lock in another tab, a sign-out, a 401 and "signin_stale" clear everything at once (qaClearAll), and an
+//   answer that arrives after that is dropped.
+//   The answer is the model's text: it is drawn by the safe Markdown viewer for outside text (extHtml), never as HTML.
+//   Sources are records the model was given. That does not prove they support the answer, and the page never says it
+//   read everything unless the server says so.
+const QA_MAX = 500, QA_WAIT_MS = 60000;   // the server gives up after 45 s; the page waits a little longer, then says no answer arrived
+let QA_GEN = 0;                            // goes up when everything is cleared: an answer from before that is dropped
+function qaOn(doc) { return cap('questions.item') && !!doc && !!doc.itemId; }
+function qaState(doc) { return doc.qa || (doc.qa = { open: false, text: '', busy: null, list: [], left: null, seq: 0 }); }
+function qaStopWait(a) { if (a && a.busy) { const b = a.busy; a.busy = null; clearTimeout(b.timer); try { b.stop.abort(); } catch {} } }
+function qaLeave(doc) { // the item page is being left: stop waiting and forget its questions and answers
+  if (!doc || !doc.qa) return;
+  qaStopWait(doc.qa); doc.qa = null;
+}
+function qaClearAll() { // Lock, sign-out, 401: the typed text, every question and answer, and any wait, now. Nothing later brings them back.
+  QA_GEN++;
+  const doc = typeof DOC !== 'undefined' ? DOC : null;
+  if (doc && doc.qa) { qaStopWait(doc.qa); doc.qa = null; }
+  const box = $('itQa'); if (box) { box.innerHTML = ''; box._h = null; if (doc && docLive(doc)) qaPaint(doc); }
+}
+function qaShellHtml() { // drawn once per Overview: the text box is never replaced by an update
+  return `<div class="xp-h qahead" id="itQaToggle" role="button" tabindex="0" data-act="qa-toggle" aria-expanded="false" aria-controls="itQaBody"><div class="xp-main"><div class="meta nowrap"><b class="t1" style="font-size:15px">Ask about this item</b><span class="ai-tag">✦ AI</span><span class="spacer"></span><span class="t3 clamp1" id="itQaHint"></span></div></div>${CHEV}</div>
+    <div class="qabody" id="itQaBody" hidden>
+      <div class="t3" id="itQaNote">This sends your question and text from this item's records to a DeepSeek AI model. PeerSwarm removes secrets it recognizes first, but it can't catch everything. Nothing is sent until you press Ask.</div>
+      <details class="qawhat"><summary>What's sent?</summary><div class="t3">That can include comments, messages, reviews and linked GitHub text. It doesn't read job commands or logs, files or screens, but a comment or message might quote them. A big item isn't always sent in full. Each answer names the exact model and says what it was given.</div></details>
+      <textarea class="field" id="itQaText" rows="2" maxlength="${QA_MAX}" enterkeyhint="send" autocomplete="off" placeholder="A question about this item" aria-label="Your question about this item. Enter sends it." aria-describedby="itQaNote"></textarea>
+      <div class="meta"><span class="t3" id="itQaLeft"></span><span class="spacer"></span><span class="t3 num" id="itQaCount"></span><button class="btn sm primary qabtn" id="itQaSend" data-act="qa-send">Ask</button></div>
+      <div class="qaout" id="itQaOut" role="status" aria-live="polite"></div>
+    </div>`;
+}
+function qaCounted(st, d) { // what an error says about this hour's count. Missing means "no" for a 4xx, and unknown otherwise.
+  const c = d && typeof d.counted === 'boolean' ? d.counted : (st >= 400 && st < 500 ? false : null);
+  return c === true ? 'It counted as one of this hour\'s questions, and a call may have been charged.' : c === false ? 'It did not count.' : 'It may have counted.';
+}
+function qaWaitWords(secs) { const s = Math.max(1, Math.round(Number(secs) || 0)); return s < 90 ? `${s} seconds` : `about ${Math.round(s / 60)} minutes`; }
+function qaFailure(st, d) { // -> { msg, retry } for a reply that is not an answer
+  const code = d && typeof d.code === 'string' ? d.code : '', wait = d && d.retry_after_secs != null ? qaWaitWords(d.retry_after_secs) : '';
+  const by = {
+    bad_request: ['The question was empty or too long, so nothing was sent to the model.', false],
+    not_found: ['There is no item with this number.', false],
+    questions_off: ['Questions are turned off.', false],
+    question_busy: [`Two questions are already being answered.${wait ? ` Try again in ${wait}.` : ' Try again in a moment.'}`, true],
+    question_limit: [`This hour's questions are used up.${wait ? ` The next one can be asked in ${wait}.` : ''}`, false],
+    question_failed: ['The server could not finish this question.', true],
+    provider_failed: ['The AI model\'s reply failed or could not be used.', true],
+    timed_out: ['No complete answer came within 45 seconds.', true],
+  };
+  const known = Object.hasOwn(by, code) ? by[code] : st === 413 ? ['The question was too large to send.', false] : [`The question could not be answered (${code || 'HTTP ' + st}).`, st >= 500];
+  return { msg: `${known[0]} ${qaCounted(st, d)}`, retry: known[1] };
+}
+function qaSourceTarget(doc, s) { // -> how one source opens: { go: [tab, key] } on this page, { ref: [kind, id] }, { top }, { url }, or null for plain text
+  const kind = String(s.kind || ''), id = s.id, here = (tab, key) => itemRowsOf(doc.itemData, tab).some(x => x.key === key);
+  if (id == null && kind !== 'github') return null;
+  if (kind === 'comment') return here('updates', 'comment:' + id) ? { go: ['updates', 'comment:' + id] } : null;
+  if (kind === 'review' || kind === 'job' || kind === 'merge') { const tab = kind + 's', key = kind + ':' + id; return here(tab, key) ? { go: [tab, key] } : { ref: [kind, String(id)] }; }
+  if (kind === 'mail') return { ref: ['mail', String(id)] };
+  if (kind === 'ask') return refInfo('ask', id).found ? { ref: ['ask', String(id)] } : null;
+  if (kind === 'item') return String(id) === String(doc.itemId) ? { top: true } : { ref: ['item', String(id)] };
+  if (kind === 'github') { const u = ghUrl({ url: s.url }); return u ? { url: u } : null; }
+  return null;
+}
+function qaAnswerHtml(doc, e, i) {
+  const d = e.d, cov = d.coverage && typeof d.coverage === 'object' ? d.coverage : {}, srcs = (Array.isArray(d.sources) ? d.sources : []).filter(s => s && Number.isInteger(s.n));
+  const byN = new Map(srcs.map(s => [s.n, s]));
+  // The answer's own text goes through the outside-text viewer. Only then are the server's marks (never the model's:
+  // the server strips those) made into buttons, and only where they stand in text, never inside a tag.
+  const body = extHtml(String(d.answer || '')).split(/(<[^>]*>)/).map(part => part.startsWith('<') ? part
+    : part.replace(/⟦(\d{1,3})⟧/g, (m, n) => { const s = byN.get(Number(n)); return !s ? '' : qaSourceTarget(doc, s) && !qaSourceTarget(doc, s).url ? `<button class="qamark" data-act="qa-src" data-e="${i}" data-n="${s.n}" aria-label="Source ${s.n}: ${esc(s.label || s.kind || '')}">${s.n}</button>` : `<span class="qamark plain" aria-label="Source ${s.n}">${s.n}</span>`; })).join('');
+  const said = d.result === 'not_found' ? 'Not found in what it read.' : d.result === 'partly' ? 'Partly answered.' : '';
+  const src = srcs.map(s => {
+    const t = qaSourceTarget(doc, s), label = `${esc(s.label || s.kind || 'source')}${s.at ? ` · ${esc(agoWords(s.at))}` : ''}`;
+    return `<li><span class="qan">${s.n}</span>${t && t.url ? `<a href="${esc(t.url)}" target="_blank" rel="noopener noreferrer">${label}</a> <span class="exthost">(${esc(urlHost(t.url))} ↗)</span>`
+      : t ? `<button class="btn sm ghost qasrc" data-act="qa-src" data-e="${i}" data-n="${s.n}">${label}</button>` : `<span class="t2">${label}</span>`}</li>`;
+  }).join('');
+  const total = Number.isFinite(cov.records_total) ? cov.records_total : null, full = Number.isFinite(cov.read_in_full) ? cov.read_in_full : null, part = Number.isFinite(cov.shown_in_part) ? cov.shown_in_part : null;
+  // What the server counted, in its words. "In full" is about what was sent: it does not say the model understood it,
+  // or that nothing outside these records matters. Only the server's own "complete" may say everything was sent.
+  const read = cov.complete === true ? `The server sent the model all ${total != null ? total.toLocaleString() + ' ' : ''}records it counted for this item, in full. That doesn't mean the model understood them, or that nothing outside those records matters.`
+    : `It didn't look through everything.${full != null && total != null ? ` The server sent ${full.toLocaleString()} of the ${total.toLocaleString()} records it counted in full${part ? `, and part of ${part.toLocaleString()} more` : ''}.` : ''}`;
+  const never = Array.isArray(cov.not_included) && cov.not_included.length ? ` Not included: ${cov.not_included.map(x => esc(String(x))).join(', ')}.` : '';
+  return `<div class="qameta"><span class="ai-tag" title="Answered by an AI model">✦ AI</span> · <span class="mono">${esc(d.model || 'model not named')}</span> · data from ${esc(clock(d.data_at) || 'an unknown time')}</div>
+    ${said ? `<div class="qasaid">${said}</div>` : ''}
+    <div class="qaans">${body || '<span class="t3">The answer was empty.</span>'}</div>
+    ${d.cut_short ? '<div class="t3">The answer was cut off at its length limit.</div>' : ''}
+    ${srcs.length ? `<div class="qasrcs"><div class="itk">Sources</div><ol>${src}</ol><div class="t3">Sources are records the model was given. That doesn't prove they support the answer.</div></div>` : '<div class="t3">It named no source.</div>'}
+    ${Number(d.sources_removed) > 0 ? `<div class="t3">${Number(d.sources_removed)} source mark${Number(d.sources_removed) === 1 ? ' was' : 's were'} removed, because ${Number(d.sources_removed) === 1 ? 'it' : 'they'} did not match a record it was given.</div>` : ''}
+    <div class="t3">${read}${never}</div>`;
+}
+function qaOutHtml(doc, a) {
+  const wait = a.busy ? `<div class="qaentry"><div class="qaq"><span class="itk">You asked</span>${esc(a.busy.q)}</div>
+      <div class="meta"><span class="t2">Reading this item… This can take up to 45 seconds.</span><span class="spacer"></span><button class="btn sm qabtn" data-act="qa-stop">Stop</button></div></div>` : '';
+  return wait + a.list.map((e, i) => `<div class="qaentry"><div class="qaq"><span class="itk">You asked</span>${esc(e.q)}</div>${e.d ? qaAnswerHtml(doc, e, i)
+    : `<div class="${e.soft ? 'ghnote' : 'banner crit'}" style="border-radius:10px;font-weight:500"><span>${esc(e.msg)}</span></div>${e.retry ? `<button class="btn sm qabtn" data-act="qa-retry" data-e="${i}" style="align-self:flex-start"${a.busy ? ' disabled' : ''}>Try again</button><div class="t3">Try again sends the question as a new one, which may count again.</div>` : ''}`}</div>`).join('');
+}
+function qaPaint(doc) { // draw, or bring up to date, the box on the Overview. The text box itself is made once and then left alone.
+  const box = $('itQa'); if (!box) return;
+  if (!qaOn(doc)) { box.hidden = true; return; }
+  const a = qaState(doc);
+  box.hidden = false;
+  if (!$('itQaText')) { box.innerHTML = qaShellHtml(); $('itQaText').value = a.text; }
+  const n = a.list.filter(e => e.d).length, len = a.text.trim().length;
+  $('itQaToggle').setAttribute('aria-expanded', String(a.open)); $('itQaBody').hidden = !a.open;
+  box.classList.toggle('open', a.open);
+  $('itQaHint').textContent = a.busy ? 'Waiting for an answer…' : n ? `${n} answer${n === 1 ? '' : 's'}` : '';
+  $('itQaCount').textContent = len ? `${len}/${QA_MAX}` : '';
+  $('itQaLeft').textContent = a.left != null ? `${a.left} question${a.left === 1 ? '' : 's'} left this hour` : '';
+  const send = $('itQaSend'); send.disabled = !!a.busy || !len || len > QA_MAX; send.textContent = a.busy ? 'Waiting…' : 'Ask';
+  itemPut($('itQaOut'), qaOutHtml(doc, a));
+}
+function qaDone(doc, a, entry) { a.list.unshift(entry); if (docLive(doc) && doc.iv && doc.iv.tab === 'overview') qaPaint(doc); }
+async function qaSend(doc, question) { // one press, one request. Never called by anything but Ask, Enter and Try again.
+  if (!qaOn(doc) || !docLive(doc)) return;
+  const a = qaState(doc), q = String(question == null ? a.text : question).trim();
+  if (a.busy || !q || q.length > QA_MAX) return;
+  const stop = new AbortController(), mine = { id: ++a.seq, q, stop, timer: 0, stopped: false }, gen = AUTH.gen, clearedAt = QA_GEN;
+  a.busy = mine;                                          // before anything is sent, so one press cannot send twice
+  if (question == null) { a.text = ''; const t = $('itQaText'); if (t) t.value = ''; }   // the question now shows above the wait; the box is free
+  qaPaint(doc);
+  const tok = tokenForRequests(), headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
+  if (tok) headers['X-Operator-Token'] = tok;
+  mine.timer = setTimeout(() => { try { stop.abort(); } catch {} }, QA_WAIT_MS);
+  let st = 0, d = null, lost = false;
+  try {
+    const r = await fetch('/api/operator/question', { method: 'POST', credentials: 'same-origin', cache: 'no-store', keepalive: false, signal: stop.signal, headers,
+      body: JSON.stringify({ about: { kind: 'item', id: Number(doc.itemId) }, question: q }) });
+    st = r.status; try { d = await r.json(); } catch { d = null; }
+  } catch { lost = true; }
+  clearTimeout(mine.timer);
+  // A reply is used only for the same request, the same sign-in and the same open item page. Anything else is dropped.
+  if (clearedAt !== QA_GEN || doc.qa !== a || a.busy !== mine) return;
+  if (st === 401 || (st === 409 && d && d.code === 'signin_stale')) {                     // signed out or locked: clear first, then let the page find out
+    qaClearAll();
+    if (st === 401) authRequired(false); else loadAuthStatus().catch(() => {});
+    return;
+  }
+  a.busy = null;
+  if (AUTH.gen !== gen || !docLive(doc)) { if (docLive(doc)) qaPaint(doc); return; }
+  if (st === 200 && d && typeof d.answer === 'string') { if (Number.isFinite(d.questions_left_this_hour)) a.left = d.questions_left_this_hour; return qaDone(doc, a, { q, d }); }
+  if (!a.text) { a.text = q; const t = $('itQaText'); if (t && !t.value) t.value = q; }   // no answer: the question is kept in the box
+  if (lost || st === 200) return qaDone(doc, a, { q, msg: 'No answer arrived. It may have counted.', retry: true });
+  if (d && d.code === 'question_limit') a.left = 0;
+  const f = qaFailure(st, d);
+  qaDone(doc, a, { q, msg: f.msg, retry: f.retry });
+}
+function qaStop(doc) { // stops the page waiting; the server may still finish
+  const a = doc && doc.qa; if (!a || !a.busy) return;
+  const q = a.busy.q; qaStopWait(a);
+  qaDone(doc, a, { q, msg: 'Stopped waiting. The server may still finish this question, so it may still count and be charged.', retry: true, soft: true });
+}
+function qaOpenSource(doc, i, n) {
+  const a = doc && doc.qa, e = a && a.list[i], s = e && e.d && (e.d.sources || []).find(x => x && x.n === n); if (!s || !docLive(doc)) return;
+  const t = qaSourceTarget(doc, s); if (!t || t.url) return;
+  if (t.go) return itemGoTo(t.go[0], t.go[1]);
+  if (t.top) { itemSetTab('overview'); itemScroller().scrollTop = 0; const b = $('ittab-overview'); if (b) b.focus({ preventScroll: true }); return; }
+  openRef(t.ref[0], t.ref[1]);
+}
+document.addEventListener('input', (e) => { // typing only keeps the text in page memory. It sends nothing.
+  const t = e.target; if (!t || t.id !== 'itQaText' || !docLive(DOC) || !DOC.qa) return;
+  DOC.qa.text = t.value; qaPaint(DOC);
+});
+document.addEventListener('keydown', (e) => { // Enter sends once; Shift+Enter is a new line. A held key or text still being composed sends nothing.
+  const t = e.target; if (!t || t.id !== 'itQaText' || e.key !== 'Enter' || e.shiftKey) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  if (!e.repeat && docLive(DOC)) qaSend(DOC);
+});
 // ---------- GitHub Inbound (contract 9.9 and 9.10: "github.intake", "github.intake.threads") ----------
 // Issues and pull requests on the watched repositories, with their comments, read from the server's cache. It is text
 // from outside the swarm and is treated as such: titles and names are plain text; a comment goes through the safe
@@ -6820,6 +7021,7 @@ function docKind(path, text) {
   return /^\s*#{1,3}\s|\n#{1,3}\s|\n[-*] /.test(String(text || '').slice(0, 4000)) ? 'md' : 'log';
 }
 function openDoc(d) {
+  if (DOC) qaLeave(DOC);   // another sheet takes this one's place: a question still waiting there stops, and its answers go
   const from = !d.itemId && docLive(DOC) ? (DOC.itemId && DOC.iv ? itemKeep(DOC) : DOC.fromItem) : null;   // opened from an item page: the way back to it, as it was left
   DOC = Object.assign({ fromItem: from || null,  title: 'Detail', path: null, kind: 'log', text: '', mode: 'rendered', wrap: true, meta: '', sum: null, sumState: 'none', loading: false, tail: false }, d);
   openSheet('artifactModal');
@@ -8623,6 +8825,7 @@ async function noteForbidden(res) {
   toast(AUTH.forbidden, { error: true, ms: 8000 });
 }
 async function purgeLocalData() { // nothing readable may stay on a device that is no longer signed in
+  qaClearAll();
   termSignedOut();   // at once, not only after the reload
   if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
   try { localStorage.removeItem('ps_item_view'); } catch {}   // the item page's order choice
@@ -8632,6 +8835,7 @@ async function purgeLocalData() { // nothing readable may stay on a device that 
 // `whole` is true when the refused read was the snapshot itself: then nothing may be shown at all.
 let LOCK_TOLD = 0;
 function authRequired(whole) {
+  qaClearAll();
   const hadSession = AUTH.session || AUTH.everSession;   // also when the status read of a refused automatic sign-in has already said so
   AUTH.session = false; AUTH.everSession = false;
   sessStop();
@@ -8965,6 +9169,7 @@ function lockNotConfirmedText(out) { // never "Locked", and nothing about any de
 }
 async function lockAll() {
   if (AUTH.locking) return;
+  qaClearAll();   // at the press, before any wait for the server and whether or not the lock is confirmed
   AUTH.locking = true; updateAuthBar();
   try { localStorage.removeItem(EPOCH_KEY); } catch {}   // from this press on, this browser does not sign in by itself (rule 3), whether or not the lock is confirmed
   AUTH.needPress = true;
@@ -9301,6 +9506,11 @@ const ACT = {
   'item-order'() { ITEM_PREF.order = ITEM_PREF.order === 'new' ? 'old' : 'new'; LS.set('ps_item_view', ITEM_PREF); if (docLive(DOC) && DOC.iv) { DOC.iv.shown[DOC.iv.tab] = 0; itemPaint(DOC, { top: true }); } },
   'item-find-clear'() { const iv = docLive(DOC) && DOC.iv, q = $('itFind'); if (!iv) return; iv.q = ''; if (q) q.value = ''; itemPaint(DOC); if (q) q.focus({ preventScroll: true }); },
   'item-retry'() { if (docLive(DOC) && DOC.iv) { DOC.iv.err = ''; DOC.iv.stale = ''; itemLoad(DOC); itemPaint(DOC); } },
+  'qa-toggle'() { const doc = DOC; if (!docLive(doc) || !qaOn(doc)) return; const a = qaState(doc); a.open = !a.open; qaPaint(doc); if (a.open) { const t = $('itQaText'); if (t) t.focus({ preventScroll: true }); } },
+  'qa-send'() { if (docLive(DOC)) qaSend(DOC); },
+  'qa-retry'(d) { const a = docLive(DOC) && DOC.qa, e = a && a.list[Number(d.e)]; if (e && e.retry && !a.busy) { a.list.splice(Number(d.e), 1); qaSend(DOC, e.q); } },
+  'qa-stop'() { if (docLive(DOC)) qaStop(DOC); },
+  'qa-src'(d) { qaOpenSource(DOC, Number(d.e), Number(d.n)); },
   'item-return'() { const k = DOC && DOC.fromItem; if (k) openItem(k.id, k); },
   'chat-attach'() { if (!isUnlocked()) { openSettings('Unlock this device to attach.', true); return; } $('chatFile').click(); },
   'att-remove'(d) { removeAttachment(d.key); },
