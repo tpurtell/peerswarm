@@ -231,7 +231,10 @@ fn cli_never_waits_past_its_limit_and_keeps_its_output() {
             assert_eq!(count(&conn, "SELECT COUNT(*) FROM operator_asks"), 1);
         }
         assert!(receiver.paths().len() <= 1, "{case}: never sent twice");
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM push_subscriptions WHERE last_error IS NULL AND last_sent_at IS NULL"), 1, "{case}: the device isn't marked");
+        // Only the device that accepted it, with the database free, is marked as sent. None is marked as failed.
+        let sent = (case == "stuck log, sent") as i64;
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM push_subscriptions WHERE last_error IS NULL AND (last_sent_at IS NOT NULL)=0"), 1 - sent, "{case}: not sent");
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM push_subscriptions WHERE last_error IS NULL AND last_sent_at IS NOT NULL"), sent, "{case}: sent");
         if !stuck_log {
             let log = push_log(&ws);
             assert_eq!(log.len(), 1, "{case}: {log:?}");
