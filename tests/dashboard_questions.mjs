@@ -1,0 +1,331 @@
+// The question box on the item page (Item #165). Runs the page's own functions in node:vm with example data and a
+// fake fetch. No model, key or server is used.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const page = readFileSync(new URL('../src/dashboard.html', import.meta.url), 'utf8');
+function cut(a, b) { const s = page.indexOf(a), e = page.indexOf(b, s); assert.ok(s >= 0 && e > s, `anchor not found: ${a} .. ${b}`); return page.slice(s, e); }
+
+class El {
+  constructor(id = '') { this.id = id; this.children = []; this.dataset = {}; this.parent = null; this._html = ''; this.textContent = ''; this.hidden = false; this.disabled = false; this.attrs = {}; this.value = ''; this.classList = { toggle() {}, add() {}, remove() {} }; }
+  set innerHTML(v) { this._html = v; } get innerHTML() { return this._html; }
+  get firstChild() { return this.children[0] || null; } get nextSibling() { const p = this.parent; return p ? p.children[p.children.indexOf(this) + 1] || null : null; }
+  get isConnected() { return !!this.parent; }
+  insertBefore(el, at) { if (el.parent) el.parent.children.splice(el.parent.children.indexOf(el), 1); el.parent = this; this.children.splice(at ? this.children.indexOf(at) : this.children.length, 0, el); }
+  replaceWith(el) { const p = this.parent, i = p.children.indexOf(this); p.children[i] = el; el.parent = p; this.parent = null; }
+  remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; }
+  contains() { return false; } closest() { return null; } querySelector() { return null; } querySelectorAll() { return []; }
+  setAttribute(k, v) { this.attrs[k] = v; } getBoundingClientRect() { return { top: 0, bottom: 0 }; } get offsetHeight() { return 0; } focus() { El.focused = this; } scrollIntoView() {}
+}
+const tick = () => new Promise(r => setImmediate(r));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function world({ questions = true } = {}) {
+  const els = {}, on = {}, calls = { fetch: [], ls: [], store: [], auth: 0, status: 0, openRef: [], goTo: [], history: [], timers: [], cleared: [] };
+  const made = new Set();   // ids that exist: the fake page only has what was drawn
+  const $ = (id) => { if (id.startsWith('itQa') && id !== 'itQa' && !made.has(id)) return null; return els[id] || (els[id] = new El(id)); };
+  $('modalContent'); Object.defineProperty(els.modalContent, 'parentElement', { get() { return $('scroller'); } });
+  const ctx = {
+    SNAP: { capabilities: questions ? ['questions.item'] : [], items: [{ id: 7, title: 'Example item', status: 'in_progress', updated_at: '2026-01-02T10:00:00Z' }], operator_asks: [], reviews: [], merges: [], jobs: [], summaries: {} },
+    DOC: null, AUTH: { gen: 0, legacy: false }, SHEETS: ['artifactModal'], C1: {}, CI: {}, CHEV: '', calls, $, on, X: new Set(), El,
+    LS: { get: () => null, set: (k, v) => calls.ls.push([k, JSON.stringify(v)]) },
+    localStorage: { setItem: (k, v) => calls.store.push(['local', k, v]), getItem: () => null, removeItem() {} }, sessionStorage: { setItem: (k, v) => calls.store.push(['session', k, v]), getItem: () => null, removeItem() {} },
+    window: { addEventListener() {} },
+    document: { activeElement: null, body: { classList: { remove() {} } }, hidden: false, addEventListener: (t, f) => { const before = on[t]; on[t] = before ? (e) => { before(e); f(e); } : f; }, createElement: () => new El(), contains: () => false },
+    history: { state: null, replaceState: (...a) => calls.history.push(a) }, location: { hash: '' }, CSS: { escape: (s) => s },
+    esc, ms: (s) => { const t = Date.parse(s); return isNaN(t) ? null : t; },
+    mdPlain: (s) => String(s ?? ''), mdBody: (s) => `<md>${esc(s)}</md>`, mdLine: (s) => esc(s), fmtRefs: (s) => esc(s),
+    extHtml: (s) => `<p>${esc(s)}</p>`,                    // the real one is the outside-text Markdown viewer; here it only escapes, which is what matters for these checks
+    agoWords: () => '1m ago', ago: () => '1m', clock: () => '10:00', fmtDay: () => 'Fri, Jan 2', fmtTok: (n) => String(n), urlHost: (u) => new URL(u).host,
+    tag: (t) => `<tag>${esc(t)}</tag>`, pn: (p) => `<pn>${esc(p)}</pn>`, pvar: () => 'c', stPill: (k, s) => `<pill>${s}</pill>`, st: (k, s) => ['neu', s], chip: (k, id) => `<chip>${k} ${id}</chip>`,
+    ctxChipHtml: (r) => `<chip data-act="ref">${r.kind} ${r.id}</chip>`, aboutBtn: () => '', aiMark: () => '', smNorm: () => null, getSummary: () => null,
+    discKey: (r) => String(r.origin || 'chat') + ':' + r.id, discPeer: () => '', ctxBody: (r, b) => b, attBody: (r) => r.body, attStrip: () => '',
+    blockersOf: () => [], blocksOf: () => [], isLinkArtifact: () => false, linkArtifactRow: () => '', markTableOverflow() {},
+    reviewRow: (r) => `<review ${r.id}>`, jobRow: (r) => `<job ${r.id}>`, mergeRow: (r) => `<merge ${r.id}>`,
+    refInfo: (type, id) => ({ found: type === 'ask' && String(id) === '5' }),
+    ghUrl: (e) => { try { const u = new URL(String(e.url || '')); return u.protocol === 'https:' && u.hostname === 'github.com' ? u.href : ''; } catch { return ''; } },
+    openRef: (k, id) => calls.openRef.push([k, id]), tokenForRequests: () => '', authRequired: (whole) => { calls.auth++; calls.authArg = whole; }, loadAuthStatus: async () => { calls.status++; },
+    renderDoc() {}, openSheet() {}, cap: (n) => ctx.SNAP.capabilities.includes(n) || n === 'item.detail', showItem() {},
+    api: async () => ({ ok: true, json: async () => ctx.detail }),
+    fetch: (url, opts) => { let done; const p = new Promise((res, rej) => { done = { res, rej }; }); const c = { url, opts, body: JSON.parse(opts.body), answer: (status, d) => done.res({ status, json: async () => { if (d === undefined) throw new Error('not JSON'); return d; } }), drop: () => done.rej(new Error('network')) };
+      opts.signal.addEventListener('abort', () => { c.aborted = true; if (!ctx.deafToStop) done.rej(new Error('aborted')); }); calls.fetch.push(c); return p; },   // deafToStop: a browser whose request finishes although it was told to stop
+    setTimeout: (fn, n) => { calls.timers.push([fn, n]); return calls.timers.length; }, clearTimeout: (id) => { calls.cleared.push(id); },
+    AbortController, Date, Math, Number, String, Array, Object, Set, Map, JSON, Promise, Element: El, URL, encodeURIComponent, decodeURIComponent,
+  };
+  vm.runInNewContext(cut('const ITEM_TABS = [', '// ---------- GitHub Inbound (contract 9.9') + '\n' + cut('function openDoc(d) {', 'function openDetail(') + '\n' + cut('function hideSheet(id) {', 'function closeSheet(') +
+    '\nObject.assign(globalThis, { openItem, itemSetTab, itemPanelShell, itemPaint, itemSync, qaPaint, qaSend, qaStop, qaClearAll, qaLeave, qaState, qaSourceTarget, qaAnswerHtml, qaFailure, qaOpenSource, openDoc, hideSheet, docLive, qaGen: () => QA_GEN });',
+    Object.assign(ctx, { PEER_OPEN: null, CHAT_PEER: null, CHAT_BODY_CACHE: null, LAST_FOCUS: null, sessStop() {}, readClosed() {}, termClosed() {} }));
+  // the fake page: drawing the box's shell makes its parts exist
+  const box = $('itQa'); let html = ''; Object.defineProperty(box, 'innerHTML', { get: () => html, set: (v) => { html = v; for (const m of String(v).matchAll(/id="(itQa\w+)"/g)) made.add(m[1]); if (!v) { for (const id of [...made]) { made.delete(id); delete els[id]; } } } });
+  ctx.act = (name, d = {}) => { const a = page.indexOf(`  '${name}'(`), b = page.indexOf('\n', a); assert.ok(a > 0, 'no action ' + name); ctx._d = d; return vm.runInNewContext(`({ ${page.slice(a, b).trim().replace(/,$/, '')} })['${name}'](_d)`, ctx); };
+  ctx.type = (text) => { const t = $('itQaText'); t.value = text; on.input({ target: t }); };
+  ctx.key = (o = {}) => { let stopped = 0; on.keydown(Object.assign({ target: $('itQaText'), key: 'Enter', shiftKey: false, isComposing: false, keyCode: 13, repeat: false, altKey: false, metaKey: false, ctrlKey: false, preventDefault() { stopped++; } }, o)); return stopped; };
+  ctx.out = () => ($('itQaOut') ? $('itQaOut').innerHTML : '').replace(/&#39;/g, "'");   // apostrophes read as typed; everything else stays escaped
+  return ctx;
+}
+const NOT = ['job logs and commands', 'review report files', 'other files', 'history events', 'screens'];
+function detail() {
+  return { item: { id: 7, title: 'Example item', status: 'in_progress', body: 'Example.', updated_at: '2026-01-02T10:00:00Z' }, comments: [],
+    discussion: [1, 2, 3].map(i => ({ origin: 'comment', id: i, actor: 'claude', kind: 'comment', body: 'Note ' + i, created_at: `2026-01-01T00:0${i}:00Z` })),
+    reviews: [{ id: 23, status: 'approved', round: 1, created_at: '2026-01-01T00:00:00Z' }], merges: [{ id: 4, status: 'merged', branch: 'work/x', created_at: '2026-01-01T00:00:00Z' }],
+    jobs: [{ id: 111, name: 'example', status: 'running', started_at: '2026-01-01T00:00:00Z' }], artifacts: [], events: [], summaries: {} };
+}
+const answer = (o = {}) => Object.assign({ result: 'answered', answer: 'It passed. ⟦1⟧', model: 'deepseek/example-model', data_at: '2026-01-02T10:00:00Z', sources: [{ n: 1, kind: 'comment', id: 2, label: 'Comment by claude', at: '2026-01-01T00:02:00Z', url: null }], sources_removed: 0,
+  coverage: { mode: 'all', complete: true, records_total: 9, read_in_full: 9, shown_in_part: 0, not_included: NOT }, cut_short: false, usage: { calls: 1, input_tokens: 10, output_tokens: 5 }, questions_left_this_hour: 17 }, o);
+async function opened(o) { const w = world(o); w.detail = detail(); await w.openItem('7'); await tick(); return w; }
+async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle'); w.type(text); w.act('qa-send'); return w.calls.fetch[w.calls.fetch.length - 1]; }
+
+// 1. Off unless the server says "questions.item": then the page is exactly as before, and nothing can be sent.
+{
+  const off = await opened({ questions: false });
+  assert.ok(!off.itemPanelShell('overview').includes('itQa'), 'no box in the page without the capability');
+  assert.equal(off.itemPanelShell('overview'), '<section class="card itcard" id="itHead"></section><section class="card itcard" id="itAbout"></section><section class="card" id="itSecs"></section>', 'the Overview is the one from before #165');
+  off.act('qa-toggle'); off.act('qa-send'); await off.qaSend(off.DOC, 'forced');
+  assert.equal(off.calls.fetch.length, 0); assert.equal(off.DOC.qa, undefined);
+  const w = await opened();
+  assert.ok(w.itemPanelShell('overview').includes('<section class="card qabox" id="itQa"'));
+  assert.ok(w.$('itQa').innerHTML.includes('data-act="qa-toggle"') && w.$('itQaBody').hidden, 'it starts as one closed row');
+}
+
+// 2. Opening and typing send nothing. The notice is there before anything can be sent. Ask is off for an empty question.
+{
+  const w = await opened();
+  w.act('qa-toggle');
+  const shell = w.$('itQa').innerHTML;
+  assert.match(shell, /This sends your question and text from this item's records to a DeepSeek AI model\. PeerSwarm removes secrets it recognizes first, but it can't catch everything\. Nothing is sent until you press Ask\./);
+  assert.match(shell, /<details class="qawhat"><summary>What's sent\?<\/summary>.*comments, messages, reviews and linked GitHub text\. It doesn't read job commands or logs, files or screens, but a comment or message might quote them\./s);
+  assert.ok(!/deepseek\/|v4/.test(shell), 'no exact model is named before an answer says it');
+  assert.equal(w.$('itQaBody').hidden, false); assert.equal(w.$('itQaSend').disabled, true, 'Ask is off while the question is empty');
+  assert.equal(w.$('itQaLeft').textContent, '', 'no number of questions left before the server has said one');
+  w.type('   '); assert.equal(w.$('itQaSend').disabled, true);
+  w.type('Why?'); assert.equal(w.$('itQaSend').disabled, false);
+  w.DOC.qa.text = 'x'.repeat(501); w.qaPaint(w.DOC); assert.equal(w.$('itQaSend').disabled, true, 'and for one that is too long');
+  await w.qaSend(w.DOC); w.act('qa-send');
+  w.itemSync(); w.itemSetTab('updates'); w.itemSetTab('overview');
+  assert.equal(w.calls.fetch.length, 0, 'opening, typing, a too long question, live updates and changing section send nothing');
+}
+
+// 3. One press, one request, in the agreed form. A second press while it waits, a held Enter and composing text send nothing.
+{
+  const w = await opened();
+  const c = await asked(w, '  Why is this in progress?  ');
+  assert.equal(w.calls.fetch.length, 1);
+  assert.equal(c.url, '/api/operator/question');
+  assert.deepEqual(c.body, { about: { kind: 'item', id: 7 }, question: 'Why is this in progress?' });
+  assert.equal(c.opts.method, 'POST'); assert.equal(c.opts.keepalive, false); assert.equal(c.opts.cache, 'no-store'); assert.equal(c.opts.credentials, 'same-origin');
+  assert.equal(JSON.stringify(c.opts.headers), '{"Content-Type":"application/json","X-PeerSwarm-Session":"1"}');
+  assert.equal(w.$('itQaSend').disabled, true);
+  assert.match(w.out(), /You asked<\/span>Why is this in progress\?.*Reading this item….*data-act="qa-stop"/s, 'the wait is said, with Stop');
+  w.act('qa-send'); w.type('Another?'); w.act('qa-send'); assert.equal(w.key(), 1); w.qaSend(w.DOC, 'forced');
+  assert.equal(w.calls.fetch.length, 1, 'nothing more is sent while one is waiting');
+  c.answer(200, answer()); await tick();
+  assert.equal(w.$('itQaLeft').textContent, '17 questions left this hour');
+  // Enter sends once; Shift+Enter, a held key and composing do not
+  w.type('Second question');
+  w.key({ shiftKey: true }); w.key({ repeat: true }); w.key({ isComposing: true }); w.key({ keyCode: 229 });
+  assert.equal(w.calls.fetch.length, 1);
+  assert.equal(w.key(), 1); assert.equal(w.calls.fetch.length, 2, 'Enter sends once');
+  const second = w.calls.fetch[1];
+  assert.deepEqual(second.body, { about: { kind: 'item', id: 7 }, question: 'Second question' }, 'an earlier question or answer is never sent again');
+  assert.ok(!JSON.stringify(second.body).includes('It passed'));
+  second.answer(200, answer({ answer: 'Second answer.', sources: [], questions_left_this_hour: 16 })); await tick();
+  assert.match(w.out(), /Second question.*Second answer\..*Why is this in progress\?.*It passed\./s, 'the newest answer is first, and older ones stay on this page');
+  assert.equal(w.calls.fetch.length, 2, 'and nothing was sent by itself');
+}
+
+// 4. What each reply says: the model and data time, sources, and coverage that never claims more than the server did.
+{
+  const w = await opened();
+  (await asked(w)).answer(200, answer()); await tick();
+  let o = w.out();
+  assert.match(o, /✦ AI<\/span> · <span class="mono">deepseek\/example-model<\/span> · data from 10:00/);
+  assert.match(o, /<div class="itk">Sources<\/div>/); assert.ok(!/verified/i.test(o.replace("That doesn't prove", '')), 'sources are never called verified');
+  assert.match(o, /Sources are records the model was given\. That doesn't prove they support the answer\./);
+  assert.match(o, /The server sent the model all 9 records it counted for this item, in full\. That doesn't mean the model understood them, or that nothing outside those records matters\. Not included: job logs and commands, review report files, other files, history events, screens\./);
+  w.type('Q2'); w.act('qa-send');
+  w.calls.fetch[1].answer(200, answer({ result: 'partly', answer: 'Probably. ⟦1⟧', sources_removed: 1, cut_short: true, coverage: { mode: 'tools', complete: false, records_total: 640, read_in_full: 14, shown_in_part: 60, not_included: NOT } })); await tick();
+  o = w.out().split('qaentry')[1];
+  assert.match(o, /Partly answered\./); assert.match(o, /The answer was cut off at its length limit\./); assert.match(o, /1 source mark was removed/);
+  assert.match(o, /It didn't look through everything\. The server sent 14 of the 640 records it counted in full, and part of 60 more\. Not included: job logs and commands/);
+  assert.ok(!o.includes('all 640') && !/everything it|read everything/i.test(o), 'partial coverage never reads as complete');
+  w.type('Q3'); w.act('qa-send');
+  w.calls.fetch[2].answer(200, answer({ result: 'not_found', answer: 'The records do not say.', sources: [], coverage: { mode: 'tools', complete: false, records_total: 640, read_in_full: 9, shown_in_part: 40, not_included: NOT } })); await tick();
+  o = w.out().split('qaentry')[1];
+  assert.match(o, /Not found in what it read\./); assert.match(o, /It named no source\./); assert.match(o, /It didn't look through everything\./);
+  // a reply whose coverage is missing or odd still claims nothing
+  w.type('Q4'); w.act('qa-send'); w.calls.fetch[3].answer(200, answer({ coverage: { complete: 'yes' } })); await tick();
+  assert.match(w.out().split('qaentry')[1], /It didn't look through everything\./, 'only the server\'s own true says it was all sent');
+}
+
+// 5. Errors: what happened, whether it counted, and Try again as one new press. Nothing is sent again by itself.
+{
+  const cases = [
+    [429, { code: 'question_limit', counted: false, retry_after_secs: 1260 }, /This hour's questions are used up\. The next one can be asked in about 21 minutes\. It did not count\./, false],
+    [429, { code: 'question_busy', counted: false, retry_after_secs: 10 }, /Two questions are already being answered\. Try again in 10 seconds\. It did not count\./, true],
+    [504, { code: 'timed_out', counted: true }, /No complete answer came within 45 seconds\. It counted as one of this hour's questions, and a call may have been charged\./, true],
+    [504, { code: 'timed_out', counted: false }, /No complete answer came within 45 seconds\. It did not count\./, true],
+    [500, { code: 'question_failed' }, /The server could not finish this question\. It may have counted\./, true],
+    [502, { code: 'provider_failed', counted: true }, /The AI model's reply failed or could not be used\. It counted/, true],
+    [400, { code: 'bad_request', counted: false }, /empty or too long, so nothing was sent to the model\. It did not count\./, false],
+    [404, { code: 'questions_off', counted: false }, /Questions are turned off\. It did not count\./, false],
+    [404, { code: 'not_found', counted: false }, /There is no item with this number\. It did not count\./, false],
+    [413, { error: 'too big' }, /too large to send\. It did not count\./, false],
+    [503, undefined, /could not be answered \(HTTP 503\)\. It may have counted\./, true],
+  ];
+  for (const [st, d, want, retry] of cases) {
+    const w = await opened(); (await asked(w, 'A question')).answer(st, d); await tick();
+    assert.match(w.out(), want, `${st} ${d && d.code}`);
+    assert.equal(w.out().includes('data-act="qa-retry"'), retry, `Try again for ${st} ${d && d.code}`);
+    assert.equal(w.$('itQaText').value, 'A question', 'the question is kept');
+    assert.equal(w.calls.fetch.length, 1, 'no second request by itself');
+    if (d && d.code === 'question_limit') assert.equal(w.$('itQaLeft').textContent, '0 questions left this hour');
+  }
+  const w = await opened(); (await asked(w, 'A question')).drop(); await tick();
+  assert.match(w.out(), /No answer arrived\. It may have counted\./); assert.equal(w.$('itQaText').value, 'A question');
+  (await (async () => { w.type('B'); w.act('qa-send'); return w.calls.fetch[1]; })()).answer(200, undefined); await tick();
+  assert.match(w.out(), /No answer arrived\. It may have counted\./, 'a reply that is not an answer is not shown as one');
+  w.itemSync(); await tick(); assert.equal(w.calls.fetch.length, 2);
+  const i = [...w.out().matchAll(/data-act="qa-retry" data-e="(\d+)"/g)].map(m => m[1]);
+  w.act('qa-retry', { e: i[i.length - 1] });
+  assert.equal(w.calls.fetch.length, 3, 'Try again is one new request');
+  assert.deepEqual(w.calls.fetch[2].body, { about: { kind: 'item', id: 7 }, question: 'A question' });
+  w.act('qa-retry', { e: '0' }); assert.equal(w.calls.fetch.length, 3, 'and not while one is waiting');
+  assert.match(w.out(), /Try again sends the question as a new one, which may count again\./);
+  // the page's own wait limit ends the wait the same way
+  const t = await opened(); const c = await asked(t, 'Slow');
+  const [fn, ms] = t.calls.timers[t.calls.timers.length - 1]; assert.equal(ms, 60000); fn(); await tick();
+  assert.ok(c.aborted); assert.match(t.out(), /No answer arrived\. It may have counted\./);
+}
+
+// 6. Stop, changing section and leaving. A late answer is never shown, and never on another item.
+{
+  const w = await opened(); const c = await asked(w, 'Stop me');
+  w.act('qa-stop'); await tick();
+  assert.ok(c.aborted, 'Stop ends the wait');
+  assert.match(w.out(), /Stopped waiting\. The server may still finish this question, so it may still count and be charged\./);
+  c.answer(200, answer({ answer: 'LATE' })); await tick();
+  assert.ok(!w.out().includes('LATE'), 'an answer after Stop is dropped'); assert.equal(w.calls.fetch.length, 1);
+  // even when the request itself is not stopped and its answer does arrive: it is not this request any more
+  const d = await opened(); d.deafToStop = true; const cd = await asked(d, 'Stop me too');
+  d.act('qa-stop'); cd.answer(200, answer({ answer: 'LATE ANYWAY' })); await tick();
+  assert.equal(d.DOC.qa.list.length, 1, 'only the line that says it was stopped'); assert.ok(!d.out().includes('LATE ANYWAY'));
+  d.type('Next'); d.act('qa-send'); cd.answer(200, answer({ answer: 'LATE ANYWAY' })); await tick();
+  assert.equal(d.DOC.qa.busy && d.DOC.qa.busy.q, 'Next', 'and it cannot end the wait of a newer question');
+  // a change of section is not leaving: the request runs on, and the Overview comes back from memory
+  const s = await opened(); const c2 = await asked(s, 'Keep going'); s.type('half-typed');
+  s.itemSetTab('updates'); await tick();
+  assert.ok(!c2.aborted); s.$('itQa').innerHTML = '';   // the Overview's nodes are gone with the panel
+  c2.answer(200, answer({ answer: 'Arrived while away.' })); await tick();
+  s.itemSetTab('overview');
+  assert.equal(s.$('itQaText').value, 'half-typed', 'the typed text is back'); assert.match(s.out(), /Arrived while away\./); assert.equal(s.$('itQaBody').hidden, false);
+  // leaving: a job log or a file takes the sheet. (Coming back makes a new, empty box: that is the agreed behaviour, not a bug.)
+  const l = await opened(); const c3 = await asked(l, 'Leaving'); const left = l.DOC;
+  l.openDoc({ title: 'Job log', text: 'x' });
+  assert.ok(c3.aborted, 'the wait stops when the item is left'); assert.equal(left.qa, null, 'and its questions and answers are forgotten');
+  c3.answer(200, answer({ answer: 'LATE' })); await tick();
+  assert.equal(left.qa, null); assert.equal(l.DOC.qa, undefined);
+  // another item: nothing of the first one shows there
+  const o = await opened(); const c4 = await asked(o, 'For item 7'); const first = o.DOC;
+  o.SNAP.items.push({ id: 8, title: 'Other', status: 'open' }); await o.openItem('8'); await tick();
+  assert.ok(c4.aborted); assert.equal(first.qa, null);
+  c4.answer(200, answer({ answer: 'ABOUT ITEM 7' })); await tick();
+  assert.equal(o.DOC.itemId, '8'); assert.ok(!o.out().includes('ABOUT ITEM 7') && !o.$('itQa').innerHTML.includes('For item 7'), 'an answer never shows on another item');
+  // closing the sheet
+  const h = await opened(); const c5 = await asked(h, 'Closing'); const hd = h.DOC;
+  h.hideSheet('artifactModal'); assert.ok(c5.aborted); assert.equal(hd.qa, null);
+}
+
+// 7. Lock, sign-out and 401 clear the typed text, every question and answer, and the wait, at once. Nothing brings them back.
+{
+  const w = await opened();
+  (await asked(w, 'First')).answer(200, answer({ answer: 'OLD ANSWER' })); await tick();
+  w.type('typed but not sent'); w.act('qa-send'); const c = w.calls.fetch[1]; w.type('more typing');
+  const gen = w.qaGen();
+  w.qaClearAll();
+  assert.ok(c.aborted, 'the wait is stopped'); assert.equal(w.qaGen(), gen + 1);
+  assert.equal(w.DOC.qa.list.length, 0); assert.equal(w.DOC.qa.text, ''); assert.equal(w.DOC.qa.busy, null); assert.equal(w.DOC.qa.open, false);
+  assert.equal(w.$('itQaText').value, '', 'the typed text is gone from the page');
+  assert.ok(!w.$('itQa').innerHTML.includes('OLD ANSWER') && !w.$('itQa').innerHTML.includes('First') && !w.$('itQa').innerHTML.includes('typed'), 'and so is every question and answer');
+  c.answer(200, answer({ answer: 'LATE AFTER LOCK' })); await tick();
+  assert.equal(w.DOC.qa.list.length, 0); assert.ok(!w.$('itQa').innerHTML.includes('LATE'), 'a late answer does not bring anything back');
+  const k = await opened(); k.deafToStop = true; const ck = await asked(k, 'Before the lock'); const before = k.DOC.qa;
+  k.qaClearAll(); ck.answer(200, answer({ answer: 'LATE AFTER LOCK' })); await tick();
+  assert.equal(before.list.length, 0, 'not even in the memory that was cleared'); assert.equal(k.DOC.qa.list.length, 0); assert.ok(!k.$('itQa').innerHTML.includes('LATE'));
+  // where it is called: at the press in lockAll, before any wait; and first in the two paths every sign-out takes
+  assert.match(cut('async function lockAll() {', 'serverLock()'), /^async function lockAll\(\) \{\n  if \(AUTH\.locking\) return;\n  qaClearAll\(\);/, 'lockAll clears at the press, before it waits for the server');
+  assert.match(page, /\nasync function purgeLocalData\(\) \{[^\n]*\n  qaClearAll\(\);\n/, 'purgeLocalData (a lock in another tab, and every reload path) clears first');
+  assert.match(page, /\nfunction authRequired\(whole\) \{\n  qaClearAll\(\);\n/, 'authRequired (any 401) clears first');
+  assert.match(page, /AUTH_BC\.onmessage = \(ev\) => \{ if \(ev\.data && ev\.data\.type === 'locked' && !AUTH\.locking\) \{[^}]*purgeLocalData\(\)/, 'a lock in another tab goes through purgeLocalData');
+  // this request's own 401: clear first, then the page's usual 401 handling, and no second request
+  const u = await opened(); (await asked(u, 'Secret question')).answer(401, { code: 'auth_required' }); await tick();
+  assert.equal(u.calls.auth, 1); assert.equal(u.calls.authArg, false); assert.equal(u.calls.fetch.length, 1, 'never sent again after a 401');
+  assert.equal(u.DOC.qa.list.length, 0); assert.ok(!u.$('itQa').innerHTML.includes('Secret question'));
+  // signin_stale: clear, then read the status again; the answer is not shown
+  const st = await opened(); (await asked(st, 'Stale')).answer(409, { code: 'signin_stale', counted: true, answer: 'SHOULD NOT SHOW' }); await tick();
+  assert.equal(st.calls.status, 1); assert.equal(st.calls.auth, 0); assert.equal(st.DOC.qa.list.length, 0); assert.ok(!st.$('itQa').innerHTML.includes('Stale'));
+  // a sign-in or lock that finished while it waited: the answer is for another sign-in, so it is dropped
+  const g = await opened(); const cg = await asked(g, 'Old sign-in'); g.AUTH.gen++; cg.answer(200, answer({ answer: 'FOR THE OLD SIGN-IN' })); await tick();
+  assert.ok(!g.out().includes('FOR THE OLD SIGN-IN')); assert.equal(g.DOC.qa.busy, null);
+}
+
+// 8. Sources open the row this page holds, fall back as agreed, and are never built from the model's text.
+{
+  const w = await opened(); const doc = w.DOC, t = (s) => JSON.stringify(w.qaSourceTarget(doc, s));
+  assert.equal(t({ kind: 'comment', id: 2 }), '{"go":["updates","comment:2"]}');
+  assert.equal(t({ kind: 'comment', id: 999 }), 'null', 'a comment that is not on the page is plain text');
+  assert.equal(t({ kind: 'review', id: 23 }), '{"go":["reviews","review:23"]}'); assert.equal(t({ kind: 'review', id: 99 }), '{"ref":["review","99"]}');
+  assert.equal(t({ kind: 'job', id: 111 }), '{"go":["jobs","job:111"]}'); assert.equal(t({ kind: 'job', id: 5 }), '{"ref":["job","5"]}');
+  assert.equal(t({ kind: 'merge', id: 4 }), '{"go":["merges","merge:4"]}'); assert.equal(t({ kind: 'merge', id: 5 }), '{"ref":["merge","5"]}');
+  assert.equal(t({ kind: 'mail', id: 77 }), '{"ref":["mail","77"]}');
+  assert.equal(t({ kind: 'ask', id: 5 }), '{"ref":["ask","5"]}'); assert.equal(t({ kind: 'ask', id: 6 }), 'null', 'an ask the page cannot find is plain text');
+  assert.equal(t({ kind: 'item', id: 7 }), '{"top":true}'); assert.equal(t({ kind: 'item', id: 3 }), '{"ref":["item","3"]}');
+  assert.equal(t({ kind: 'github', id: 1, url: 'https://github.com/example/example/issues/12' }), '{"url":"https://github.com/example/example/issues/12"}');
+  assert.equal(t({ kind: 'github', id: 1, url: 'https://evil.example/x' }), 'null'); assert.equal(t({ kind: 'github', id: 1, url: 'javascript:alert(1)' }), 'null');
+  assert.equal(t({ kind: 'screen', id: 1 }), 'null'); assert.equal(t({ kind: 'comment' }), 'null');
+  // pressing one: the right row, or the fallback; never a guess
+  const srcs = [{ n: 1, kind: 'comment', id: 2, label: 'Comment by claude' }, { n: 2, kind: 'review', id: 99, label: 'An older review' }, { n: 3, kind: 'comment', id: 999, label: 'Not loaded' }, { n: 4, kind: 'item', id: 7, label: 'This item' }];
+  (await asked(w)).answer(200, answer({ answer: 'A ⟦1⟧ B ⟦2⟧ C ⟦3⟧ D ⟦4⟧ E ⟦7⟧', sources: srcs })); await tick();
+  const o = w.out();
+  assert.match(o, /A <button class="qamark" data-act="qa-src" data-e="0" data-n="1" aria-label="Source 1: Comment by claude">1<\/button> B <button class="qamark"[^>]*data-n="2"/);
+  assert.match(o, /C <span class="qamark plain" aria-label="Source 3">3<\/span>/, 'a source with nothing to open is not a button');
+  assert.ok(o.includes('E </p>') || /E\s*<\/p>/.test(o), 'a mark with no source from the server is removed');
+  assert.match(o, /<li><span class="qan">3<\/span><span class="t2">Not loaded/);
+  w.act('qa-src', { e: '0', n: '2' }); assert.deepEqual(w.calls.openRef, [['review', '99']]);
+  w.act('qa-src', { e: '0', n: '3' }); w.act('qa-src', { e: '0', n: '9' }); w.act('qa-src', { e: '5', n: '1' }); assert.equal(w.calls.openRef.length, 1, 'nothing opens for plain text, an unknown number or an unknown answer');
+  w.itemSetTab('updates'); w.itemSetTab('overview'); w.act('qa-src', { e: '0', n: '4' }); assert.equal(w.DOC.iv.tab, 'overview'); assert.equal(w.$('scroller').scrollTop, 0);
+  w.act('qa-src', { e: '0', n: '1' }); assert.equal(w.DOC.iv.tab, 'updates', 'a comment source opens Updates at that comment'); assert.ok(w.DOC.iv.open.has('comment:2'));
+  assert.ok(w.DOC.qa && w.DOC.qa.list.length === 1, 'going to a source on this page keeps the answer');
+}
+
+// 9. The model's text and the server's labels are text. Marks become buttons only where they stand in text.
+{
+  const w = await opened();
+  const bad = '<img src=x onerror="alert(1)"><script>alert(2)</script> ⟦1⟧';
+  w.extHtml = (s) => `<p>${esc(s)}</p><a href="https://example.org/?q=⟦1⟧" title="⟦1⟧">link ⟦1⟧</a>`;   // as if a mark had landed inside a link's address
+  (await asked(w)).answer(200, answer({ answer: bad, model: '<b>model</b>', sources: [{ n: 1, kind: 'comment', id: 2, label: '<i onclick="x()">label</i>', at: null }], coverage: { complete: false, not_included: ['<u>files</u>'] } })); await tick();
+  const o = w.out();
+  assert.ok(!/<img|<script|<i onclick|<b>model|<u>files/.test(o), 'nothing from the model or the labels is drawn as HTML');
+  assert.ok(o.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;') && o.includes('&lt;b&gt;model&lt;/b&gt;') && o.includes('&lt;u&gt;files&lt;/u&gt;'));
+  assert.ok(o.includes('href="https://example.org/?q=⟦1⟧" title="⟦1⟧"'), 'a mark inside a tag is left exactly as it was');
+  assert.equal(o.split('class="qamark"').length - 1, 2, 'the two marks in text became buttons');
+  assert.ok(o.includes('aria-label="Source 1: &lt;i onclick=&quot;x()&quot;&gt;label&lt;/i&gt;"'));
+}
+
+// 10. Nothing is saved or put in the address, a draft, a log or a chat: page memory only.
+{
+  const w = await opened(); const logged = []; const was = console.log, wasW = console.warn; console.log = console.warn = (...a) => logged.push(a.join(' '));
+  try {
+    w.calls.history.length = 0;
+    (await asked(w, 'A private question')).answer(200, answer({ answer: 'A private answer. ⟦1⟧' })); await tick();
+    w.type('half-typed private text'); w.itemSetTab('updates'); w.itemSetTab('overview'); w.act('qa-toggle'); w.act('qa-toggle');
+  } finally { console.log = was; console.warn = wasW; }
+  const everywhere = JSON.stringify([w.calls.ls, w.calls.store, w.calls.history, logged, w.location.hash]);
+  assert.ok(!/private/.test(everywhere), 'no question, answer or typed text left the page\'s memory');
+  assert.deepEqual(w.calls.store, []); assert.deepEqual(w.calls.ls, []);
+  const src = cut('// ---------- Questions about an item (#165', '// ---------- GitHub Inbound (contract 9.9');
+  for (const banned of ['localStorage', 'sessionStorage', 'LS.set', 'LS.get', 'saveDraft', 'data-draft', 'operatorPost', 'caches', 'sendChat', 'console.', 'replaceState', 'pushState', 'keepalive: true', 'api(']) assert.ok(!src.includes(banned), 'the question code never uses ' + banned);
+  assert.equal(src.split('fetch(').length - 1, 1, 'and it has exactly one place that sends');
+}
+
+console.log('dashboard questions tests passed');

@@ -36,7 +36,7 @@ function world(over = {}) {
     DOC: null, C1: {}, CI: {}, CHEV: '', calls, $, El, on, X: new Set(),
     LS: { get: () => null, set: (k, v) => calls.ls.push([k, JSON.stringify(v)]) },
     localStorage: { removeItem: (k) => calls.removed.push(k) }, caches: { delete: async () => true }, window: { addEventListener: (t, f) => { on['window:' + t] = f; } },
-    document: { activeElement: null, body: { classList: { remove() {} } }, hidden: false, addEventListener: (t, f) => { on[t] = f; }, createElement: () => new El(), contains: () => false },
+    document: { activeElement: null, body: { classList: { remove() {} } }, hidden: false, addEventListener: (t, f) => { const before = on[t]; on[t] = before ? (e) => { before(e); f(e); } : f; }, createElement: () => new El(), contains: () => false },   // every listener of a kind runs, as in the page
     history: { state: null, replaceState() {} }, location: { hash: '' }, CSS: { escape: (s) => s },
     esc: (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])),
     ms: (s) => { const t = Date.parse(s); return isNaN(t) ? null : t; },
@@ -50,7 +50,7 @@ function world(over = {}) {
     blockersOf: () => [], blocksOf: () => [], isLinkArtifact: () => false, linkArtifactRow: () => '', markTableOverflow() {},
     reviewRow: (r) => `<review ${r.id}>`, jobRow: (r) => `<job ${r.id}>`, mergeRow: (r) => `<merge ${r.id}>`,
     termSignedOut() { calls.term++; },                 // the terminal's own part of locking (#161)
-    docLive: (d) => !!d && d === ctx.DOC, renderDoc() {}, openDoc(d) { ctx.DOC = d; }, cap: () => true, showItem() {},
+    docLive: (d) => !!d && d === ctx.DOC, renderDoc() {}, openDoc(d) { ctx.DOC = d; }, cap: (name) => name !== 'questions.item', showItem() {},   // the question box (#165) is off here; tests/dashboard_questions.mjs covers it
     api: async (u) => { calls.api.push(u); return ctx.respond(u); }, respond: () => ({ ok: true, json: async () => ctx.detail }),
     setTimeout: (fn, n) => { calls.timers.push([fn, n]); return calls.timers.length; }, clearTimeout() {},
     Date, Math, Number, String, Array, Object, Set, Map, JSON, Promise, Element: El, encodeURIComponent, decodeURIComponent,

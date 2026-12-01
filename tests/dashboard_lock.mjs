@@ -39,6 +39,7 @@ const renderPasskeys = () => {}; const loadPasskeys = () => {}; const closeAllSh
 const openSettings = (m) => { if (m) ui.said.push(m); };
 const unlocked = async () => { AUTH.locked = false; AUTH.lockAll = false; ui.unlocked++; if (ui.afterUnlock) await ui.afterUnlock(); };
 const purgeLocalData = async () => { ui.purged++; };
+const qaClearAll = () => { ui.qaCleared = (ui.qaCleared || 0) + 1; };   // the question box's part of locking and signing out (#165)
 const noteForbidden = async (r) => { let d = {}; try { d = await r.json(); } catch {} ui.forbidden = d.code || true; };
 const sessStop = () => {}; const disconnectSse = () => { ui.streamStopped = (ui.streamStopped || 0) + 1; };
 const passkeyWhyNot = () => null; const passkeyUsable = () => true; const passkeyVerb = () => 'Sign in with your passkey';
