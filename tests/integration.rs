@@ -1387,6 +1387,49 @@ fn wait_for_file(path: &Path, secs: u64) {
     panic!("timed out waiting for {}", path.display());
 }
 
+/// The supervisors of this test's remote jobs that are still running: `(ticket, pid, command)`.
+///
+/// `job run --host <h> --locks <l>` returns as soon as its supervisor is launched. The supervisor
+/// (`resource exec … job _remote-exec`) lives on: it runs the remote command over ssh and then asks
+/// the host, over ssh again, whether the unit has ended, before it marks the job finished. Its PID
+/// and start time are on its resource ticket in the test's own database, so the exact processes
+/// this test started are known. Nothing is looked up by name. A ticket the test process took
+/// itself is not a supervisor and is left out.
+fn remote_supervisors_running(conn: &rusqlite::Connection) -> Vec<(i64, i64, String)> {
+    let me = std::process::id() as i64;
+    let mut stmt = conn
+        .prepare("SELECT seq, pid, pid_start_ticks, command FROM resource_tickets ORDER BY seq")
+        .unwrap();
+    let rows: Vec<(i64, i64, i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    rows.into_iter()
+        .filter(|(_, pid, ticks, _)| *pid != me && peerswarm::proc_util::is_process_alive(*pid, *ticks))
+        .map(|(seq, pid, _, command)| (seq, pid, command))
+        .collect()
+}
+
+/// Wait for every remote-job supervisor this test started to end. A test that returns while one
+/// is still running takes its temporary folder, and the fake `ssh` in it, away from that
+/// supervisor, whose next call then finds whatever `ssh` comes next on PATH. Fails the test if one
+/// is still running after `secs`. Stops nothing.
+fn wait_remote_supervisors_ended(conn: &rusqlite::Connection, secs: u64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let running = remote_supervisors_running(conn);
+        if running.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "remote job supervisor(s) still running after {secs} s: {running:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn test_tmux_fake_cli_launch_health_nudge_and_circuit_breaker() {
     assert!(
@@ -23993,6 +24036,15 @@ worker_compat = "{cassowary_pol}"
         String::from_utf8_lossy(&tilde_out.stderr)
     );
     wait_for_file(&tilde_marker, 10);
+    // The marker says the remote command ran. The job's supervisor is still running: it has yet to
+    // ask the host, through the fake ssh in `mock_tmp`, whether the unit ended. Wait for it, then
+    // check that nothing this test started is left, before `mock_tmp` goes away.
+    wait_remote_supervisors_ended(&conn, 30);
+    let left = remote_supervisors_running(&conn);
+    assert!(
+        left.is_empty(),
+        "the test must not return while a remote job supervisor it started is running: {left:?}"
+    );
     let _ = std::fs::set_permissions(&mock_home, std::fs::Permissions::from_mode(0o755));
 }
 
