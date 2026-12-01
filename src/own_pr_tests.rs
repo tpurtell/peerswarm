@@ -38,6 +38,7 @@ fn row(number: i64) -> Value {
         "user": {"id": 42, "login": "owner"}, "title": TITLE, "body": BODY,
         "html_url": format!("https://github.com/demo/project/pull/{number}"),
         "state": "closed", "created_at": CREATED, "updated_at": CLOSED, "closed_at": CLOSED,
+        "labels": [], "assignees": [], "milestone": null, "locked": false, "draft": false,
         "pull_request": {"merged_at": CLOSED}})
 }
 fn record(number: i64) -> LandingRecord {
@@ -701,41 +702,92 @@ fn observations_are_limited_in_time_and_number() {
     assert_eq!(observations(&c), 0);
 }
 
-// Known limits. These record what the rule cannot see, not what it should do.
-fn limit_before_close(case: &str, change: impl Fn(&mut Value)) {
-    run(&format!("known limit before closing: {case}"), true, |k| change(&mut k.row));
+/// Fields the feed shows but the revision does not cover.
+fn unset_fields() -> Vec<(&'static str, Value)> {
+    vec![
+        ("labels", json!([{"name": "x"}])),
+        ("assignees", json!([{"id": 42}])),
+        ("milestone", json!({"number": 1})),
+        ("locked", json!(true)),
+        ("draft", json!(true)),
+    ]
 }
-fn limit_same_second(case: &str, change: impl Fn(&mut Value)) {
+
+#[test]
+fn a_shown_label_assignee_milestone_lock_or_draft_change_stays_new() {
+    for (key, value) in unset_fields() {
+        run(&format!("{key} changed"), false, |k| k.row[key] = value.clone());
+        run(&format!("{key} missing"), false, |k| {
+            k.row.as_object_mut().unwrap().remove(key);
+        });
+        // Same second and same revision, but GitHub returns the PR again before the mark.
+        let (_dir, mut c) = db();
+        poll(&mut c, &config(), POLL1, &[row(101)]);
+        let mut changed = row(101);
+        changed[key] = value;
+        poll(&mut c, &config(), "2026-12-01T03:12:00Z", &[changed]);
+        land(&c, 101);
+        poll(&mut c, &config(), POLL2, &[row(101)]);
+        assert_new(&c, 101, &format!("{key} changed, then undone, before the mark"));
+    }
+}
+
+#[test]
+fn a_branch_push_that_keeps_the_pr_from_merging_stays_new() {
+    // GitHub merges the PR only if dev has the branch's head. Otherwise it stays open, or closes unmerged.
+    run("pushed, still open", false, |k| {
+        k.row["state"] = json!("open");
+        k.row["closed_at"] = Value::Null;
+        k.row["pull_request"]["merged_at"] = Value::Null;
+    });
+    run("pushed, closed unmerged", false, |k| k.row["pull_request"]["merged_at"] = Value::Null);
+}
+
+// Known limits. These record what the rule cannot see, not what it should do. GitHub returns the
+// same row as for an untouched PR, so there is nothing in the feed to check.
+fn limit_before_close(case: &str) {
+    run(&format!("known limit before closing: {case}"), true, |_| {});
+}
+/// The change comes after the mark, with the same `updated_at` and revision.
+fn limit_after_mark(case: &str, change: impl Fn(&mut Value)) {
     let (_dir, mut c) = db();
     land(&c, 101);
     poll(&mut c, &config(), POLL1, &[row(101)]);
+    assert_seen(&c, 101, case);
     let mut later = row(101);
     change(&mut later);
     poll(&mut c, &config(), POLL2, &[later]);
-    assert_seen(&c, 101, &format!("known limit in the closing second: {case}"));
+    assert_seen(&c, 101, &format!("known limit: {case}"));
 }
 macro_rules! limit_tests {
-    ($($before:ident, $same:ident, $case:expr, $change:expr;)*) => {$(
-        #[test]
-        fn $before() { limit_before_close($case, $change); }
-        #[test]
-        fn $same() { limit_same_second($case, $change); }
-    )*};
+    (before: $($before:ident),*; after: $($after:ident: $change:expr),*;) => {
+        $(#[test] fn $before() { limit_before_close(stringify!($before)); })*
+        $(#[test] fn $after() { limit_after_mark(stringify!($after), $change); })*
+    };
 }
 limit_tests! {
-    limit_before_close_review_without_inline_comment, limit_same_second_review_without_inline_comment,
-        "a review has no feed entry", |_: &mut Value| {};
-    limit_before_close_label_change, limit_same_second_label_change,
-        "a label", |r: &mut Value| r["labels"] = json!([{"name": "x"}]);
-    limit_before_close_edit_then_undo, limit_same_second_edit_then_undo,
-        "an undone edit leaves the same text", |_: &mut Value| {};
-    limit_before_close_reopen_and_reclose, limit_same_second_reopen_and_reclose,
-        "only the final times are shown", |r: &mut Value| r["state_reason"] = json!("reopened");
-    limit_before_close_other_unseen_change, limit_same_second_other_unseen_change,
-        "an assignee, milestone, reviewer, lock or push", |r: &mut Value| {
-            r["assignees"] = json!([{"id": 42}]);
-            r["locked"] = json!(true);
-        };
+    before:
+        limit_before_close_review_without_inline_comment,
+        limit_before_close_reviewer_request,
+        limit_before_close_edit_then_undo,
+        limit_before_close_label_then_undo,
+        limit_before_close_assignee_then_undo,
+        limit_before_close_milestone_then_undo,
+        limit_before_close_lock_then_undo,
+        limit_before_close_reopen_and_reclose,
+        limit_before_close_branch_push_that_github_still_counts_as_merged;
+    after:
+        limit_same_second_review_without_inline_comment: |_: &mut Value| {},
+        limit_same_second_reviewer_request: |_: &mut Value| {},
+        limit_same_second_edit_then_undo: |_: &mut Value| {},
+        limit_same_second_reopen_and_reclose: |_: &mut Value| {},
+        limit_same_second_label_after_the_mark: |r: &mut Value| r["labels"] = json!([{"name": "x"}]),
+        limit_same_second_assignee_after_the_mark: |r: &mut Value| r["assignees"] = json!([{"id": 42}]),
+        limit_same_second_milestone_after_the_mark: |r: &mut Value| r["milestone"] = json!({"number": 1}),
+        limit_same_second_lock_after_the_mark: |r: &mut Value| r["locked"] = json!(true),
+        // Not limited to 60 seconds: nothing in the feed changes, so no poll can see it.
+        limit_any_time_branch_push_after_closing: |_: &mut Value| {},
+        limit_any_time_change_that_does_not_move_updated_at: |r: &mut Value| r["locked"] = json!(true);
 }
 
 #[test]
