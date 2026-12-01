@@ -358,7 +358,7 @@ fn a_request_number_is_used_only_once() {
     sleep(ms(150));
     assert_eq!(f.got(), b"aaac");
     // a server restart forgets every control
-    controls().clear();
+    controls().remove(&slot(&f.ws, "claude")); // only this test's: every test shares the map
     assert_eq!(code(f.send(&who, &opaque, &newer, 2, json!([{ "text": "d" }]))), "control_ended");
     assert_eq!(f.got(), b"aaac");
 }
@@ -470,6 +470,72 @@ fn control_blocks_typing_and_always_ends() {
     assert!(f.can_type("codex"));
 }
 
+/// Two coordinators: ending one control, or letting it expire, leaves the other alone.
+#[test]
+fn one_coordinators_control_never_ends_anothers() {
+    let mut f = fx();
+    f.start("claude", RECORD);
+    f.start("codex", RECORD);
+    let who = f.sign_in("s1");
+    let (claude, codex) = (f.take(&who, "claude", false).unwrap(), f.take(&who, "codex", false).unwrap());
+    let lease = |peer: &str| read_lease(&f.conn, peer).unwrap().unwrap();
+    let entry = |peer: &str| controls().contains_key(&slot(&f.ws, peer));
+    let codex_until = lease("codex").until;
+    f.post(&who, "control", json!({ "peer": "claude", "action": "end", "control": claude })).unwrap();
+    log_expired_controls(&f.ws, &f.conn);
+    assert_eq!((f.controlled(), entry("claude"), entry("codex")), (false, false, true));
+    assert!(operator_has_control(&f.conn, "codex").unwrap() && !f.can_type("codex") && f.can_type("claude"));
+    assert_eq!((lease("codex").until, lease("codex").tag), (codex_until, control_tag(&codex)));
+
+    // the other way round, with one that expires
+    let claude = f.take(&who, "claude", false).unwrap();
+    save_lease(&f.conn, "codex", &Lease { until: boot_ms() - 1, ..lease("codex") }).unwrap();
+    log_expired_controls(&f.ws, &f.conn);
+    assert_eq!((entry("claude"), entry("codex"), f.controlled()), (true, false, true));
+    let send = |peer: &str, control: &str| code(f.post(&who, "keys", json!({ "peer": peer, "pane": f.pane(peer), "control": control, "seq": 1, "keys": [{ "key": "enter" }] })));
+    assert_eq!([send("claude", &claude), send("codex", &codex), send("codex", &claude)], ["ok", "control_ended", "control_ended"]);
+    assert_eq!(f.got_after(0, 1), [0x0d], "Enter is exactly 0d, and only claude's was pressed");
+}
+
+/// After a server restart, the page still has its control, but the server doesn't. Ending it then
+/// can't free the lease, so the lease must expire by itself. An old control can't touch a newer lease.
+#[test]
+fn a_lease_without_its_control_expires_and_an_old_control_never_ends_a_newer_lease() {
+    let mut f = fx();
+    f.start("claude", RECORD);
+    let who = f.sign_in("s1");
+    let body = |action: &str, control: &str| json!({ "peer": "claude", "action": action, "control": control });
+    let lease = || read_lease(&f.conn, "claude").unwrap().unwrap();
+
+    let control = f.take(&who, "claude", false).unwrap();
+    let taken = Instant::now();
+    controls().remove(&slot(&f.ws, "claude")).unwrap(); // a restart
+    let until = lease().until;
+    assert!(until <= boot_ms() + LEASE_MS);
+    f.post(&who, "control", body("end", &control)).unwrap();
+    assert_eq!(code(f.post(&who, "control", body("keep", &control))), "control_ended");
+    assert_eq!(code(f.send(&who, &f.pane("claude"), &control, 1, json!([{ "key": "enter" }]))), "control_ended");
+    assert!(f.controlled() && lease().until == until, "nothing made it longer");
+    while !f.can_type("claude") {
+        assert!(taken.elapsed() < ms(LEASE_MS as u64 + 1000), "the lease didn't expire by itself");
+        sleep(ms(100));
+    }
+    println!("TERMINAL LEASE: without its control, it expired by itself after {} ms", taken.elapsed().as_millis());
+    assert!(taken.elapsed() > ms(LEASE_MS as u64 - 1000));
+
+    // this server still has the old control, but another server has saved a newer lease
+    let old = f.take(&who, "claude", false).unwrap();
+    let newer = Lease { tag: "newer".into(), session: "s1".into(), until: boot_ms() + LEASE_MS };
+    save_lease(&f.conn, "claude", &newer).unwrap();
+    assert_eq!(code(f.post(&who, "control", body("keep", &old))), "control_ended");
+    assert_eq!(code(f.send(&who, &f.pane("claude"), &old, 1, json!([{ "key": "enter" }]))), "control_ended");
+    f.post(&who, "control", body("end", &old)).unwrap();
+    log_expired_controls(&f.ws, &f.conn);
+    assert_eq!((lease().tag.as_str(), lease().until, f.controlled()), ("newer", newer.until, true));
+    sleep(ms(150));
+    assert_eq!(f.got(), b"");
+}
+
 const CLAUDE_IDLE: &str = "────────────────────\n❯\u{a0}\n────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
 
 #[test]
@@ -551,16 +617,19 @@ fn crash_recovery_waits_for_control_to_end_and_types_once() {
     assert_eq!((got.matches("PeerSwarm watchdog auto-restarted").count(), got.matches('\r').count()), (1, 1), "{got:?}");
 }
 
-/// A menu that shows its choice and writes down each key. `mode` changes what it does.
+/// A menu that shows its choice and writes down each key. `mode` changes what it does. It reads with
+/// `dd`, because bash's own `read -N` turns the Enter byte into a new line.
 const MENU: &str = r#"stty raw -echo; pick=1
+byte() { b=$(dd bs=1 count=1 2>/dev/null; printf x); b=${b%x}; printf '%s' "$b" >> keys; }
 draw() { printf '\033[2J\033[HPick one:\r\n'; for i in 1 2 3; do if [ $i = $pick ]; then printf '> %s. choice\r\n' $i; else printf '  %s. choice\r\n' $i; fi; done; }
 draw
-while IFS= read -rsN1 k; do
-  if [ "$k" = $'\033' ]; then IFS= read -rsN2 rest; k="$k$rest"; fi
-  printf '%s' "$k" >> keys
+while byte; do
+  k=$b
+  if [ "$k" = $'\033' ]; then byte; k=$k$b; byte; k=$k$b; fi
   case "$k" in
     $'\033[B') case "$(cat mode)" in ignore) ;; other) printf '\033[2J\033[HDelete everything?\r\n> 1. Yes\r\n' ;; *) pick=$((pick+1)); draw ;; esac ;;
     $'\r') printf '\033[2J\033[HChose %s\r\n' "$pick" ;;
+    '') exit ;;
   esac
 done"#;
 
