@@ -21,6 +21,7 @@ pub mod ocr;
 pub mod operator;
 pub mod pm;
 pub mod proc_util;
+pub mod prompt_alerts;
 pub mod push;
 pub mod resource;
 pub mod review;
