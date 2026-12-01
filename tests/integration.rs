@@ -14916,7 +14916,7 @@ fn claude_idle_shells_sample() -> String {
         "─────────────────────────────────────────────────────────────── example-sessio ─\n",
         "❯\u{a0}\n",
         "────────────────────────────────────────────────────────────────────────────────\n",
-        "  person@host:~/example\n",
+        "  person@host:/example/project\n",
         "  ⏵⏵ bypass permissions on · 3 shells · ⧉ 13 · ← 1 agent · ↓ to manage\n\n",
         "  ● main\n",
         "  ◯ general-purpose  waiting on 3 shells · Example helper …\n",
@@ -15068,7 +15068,7 @@ fn test_usage_check_types_nothing_on_unsafe_screens() {
     let screens: Vec<(String, &'static str, String)> = vec![
         ("claude working, spinner line".into(), "claude", claude("✻ Churning… (12s · ↓ 3.1k tokens)", "❯\u{a0}", idle)),
         // The layout of a real Claude screen at work, with made-up text.
-        ("claude working, real layout".into(), "claude", format!("❯\u{a0}\n{RULE}\n  person@host:~/example\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  waiting on 1 shell · Example two (…\n")),
+        ("claude working, real layout".into(), "claude", format!("❯\u{a0}\n{RULE}\n  person@host:/example/project\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  waiting on 1 shell · Example two (…\n")),
         ("claude cut-off footer".into(), "claude", claude("  Done.", "❯\u{a0}", "⏵⏵ bypass permissions on · 1 shell · …")),
         ("claude working, interrupt hint".into(), "claude", claude("  Done.", "❯\u{a0}", "⏵⏵ bypass permissions on · esc to interrupt")),
         ("claude draft".into(), "claude", claude("  Done.", "❯\u{a0}half a message", idle)),
