@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { webcrypto } from 'node:crypto';   // the browser's crypto. Not every Node has it as a global (Node 18 does not), so it is imported
 
 const page = readFileSync(new URL('../src/dashboard.html', import.meta.url), 'utf8');
 function cut(a, b) { const s = page.indexOf(a), e = page.indexOf(b, s); assert.ok(s >= 0 && e > s, `anchor not found: ${a} .. ${b}`); return page.slice(s, e); }
@@ -28,8 +29,8 @@ function sent(c) { // one request's body: its ID is checked and taken off, and t
 }
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-function world({ questions = true, crypto = globalThis.crypto } = {}) {
-  const els = {}, on = {}, calls = { fetch: [], ls: [], store: [], auth: 0, status: 0, openRef: [], goTo: [], history: [], timers: [], cleared: [] };
+function world({ questions = true, crypto = webcrypto } = {}) {
+  const els = {}, on = {}, calls = { fetch: [], ls: [], store: [], auth: 0, status: 0, openRef: [], goTo: [], history: [], timers: [], cleared: [], ext: 0, lock: 0 };
   const made = new Set();   // ids that exist: the fake page only has what was drawn
   const $ = (id) => { if (id.startsWith('itQa') && id !== 'itQa' && !made.has(id)) return null; return els[id] || (els[id] = new El(id)); };
   $('modalContent'); Object.defineProperty(els.modalContent, 'parentElement', { get() { return $('scroller'); } });
@@ -43,7 +44,7 @@ function world({ questions = true, crypto = globalThis.crypto } = {}) {
     history: { state: null, replaceState: (...a) => calls.history.push(a) }, location: { hash: '' }, CSS: { escape: (s) => s },
     esc, ms: (s) => { const t = Date.parse(s); return isNaN(t) ? null : t; },
     mdPlain: (s) => String(s ?? ''), mdBody: (s) => `<md>${esc(s)}</md>`, mdLine: (s) => esc(s), fmtRefs: (s) => esc(s),
-    extHtml: (s) => `<p>${esc(s)}</p>`,                    // the real one is the outside-text Markdown viewer; here it only escapes, which is what matters for these checks
+    extHtml: (s) => { calls.ext++; return `<p>${esc(s)}</p>`; },                    // the real one is the outside-text Markdown viewer; here it only escapes, which is what matters for these checks
     agoWords: () => '1m ago', ago: () => '1m', clock: () => '10:00', fmtDay: () => 'Fri, Jan 2', fmtTok: (n) => String(n), urlHost: (u) => new URL(u).host,
     tag: (t) => `<tag>${esc(t)}</tag>`, pn: (p) => `<pn>${esc(p)}</pn>`, pvar: () => 'c', stPill: (k, s) => `<pill>${s}</pill>`, st: (k, s) => ['neu', s], chip: (k, id) => `<chip>${k} ${id}</chip>`,
     ctxChipHtml: (r) => `<chip data-act="ref">${r.kind} ${r.id}</chip>`, aboutBtn: () => '', aiMark: () => '', smNorm: () => null, getSummary: () => null,
@@ -53,6 +54,7 @@ function world({ questions = true, crypto = globalThis.crypto } = {}) {
     refInfo: (type, id) => ({ found: type === 'ask' && String(id) === '5' }),
     ghUrl: (e) => { try { const u = new URL(String(e.url || '')); return u.protocol === 'https:' && u.hostname === 'github.com' ? u.href : ''; } catch { return ''; } },
     openRef: (k, id) => calls.openRef.push([k, id]), tokenForRequests: () => '', authRequired: (whole) => { calls.auth++; calls.authArg = whole; }, loadAuthStatus: async () => { calls.status++; },
+    EPOCH_KEY: 'k', updateAuthBar() {}, serverLock: () => { calls.lock++; return new Promise(() => {}); },   // the logout request is held open: it never answers
     renderDoc() {}, openSheet() {}, cap: (n) => ctx.SNAP.capabilities.includes(n) || n === 'item.detail', showItem() {},
     api: async () => ({ ok: true, json: async () => ctx.detail }),
     fetch: (url, opts) => { let done; const p = new Promise((res, rej) => { done = { res, rej }; }); const c = { url, opts, body: JSON.parse(opts.body), answer: (status, d) => done.res({ status, json: async () => { if (d === undefined) throw new Error('not JSON'); return d; } }), drop: () => done.rej(new Error('network')) };
@@ -60,8 +62,8 @@ function world({ questions = true, crypto = globalThis.crypto } = {}) {
     setTimeout: (fn, n) => { calls.timers.push([fn, n]); return calls.timers.length; }, clearTimeout: (id) => { calls.cleared.push(id); },
     crypto, AbortController, Date, Math, Number, String, Array, Object, Set, Map, JSON, Promise, Element: El, URL, encodeURIComponent, decodeURIComponent,
   };
-  vm.runInNewContext(cut('const ITEM_TABS = [', '// ---------- GitHub Inbound (contract 9.9') + '\n' + cut('function openDoc(d) {', 'function openDetail(') + '\n' + cut('function hideSheet(id) {', 'function closeSheet(') +
-    '\nObject.assign(globalThis, { openItem, itemSetTab, itemPanelShell, itemPaint, itemSync, qaPaint, qaSend, qaStop, qaClearAll, qaLeave, qaState, qaSourceTarget, qaAnswerHtml, qaFailure, qaOpenSource, openDoc, hideSheet, docLive, qaGen: () => QA_GEN });',
+  vm.runInNewContext(cut('const ITEM_TABS = [', '// ---------- GitHub Inbound (contract 9.9') + '\n' + cut('function openDoc(d) {', 'function openDetail(') + '\n' + cut('function hideSheet(id) {', 'function closeSheet(') + '\n' + cut('async function lockAll() {', 'function openSettings(msg') +
+    '\nObject.assign(globalThis, { openItem, itemSetTab, itemPanelShell, itemPaint, itemSync, qaPaint, qaSend, qaStop, qaClearAll, qaLeave, qaState, qaSourceTarget, qaAnswerHtml, qaFailure, qaOpenSource, openDoc, hideSheet, docLive, lockAll, qaGen: () => QA_GEN });',
     Object.assign(ctx, { PEER_OPEN: null, CHAT_PEER: null, CHAT_BODY_CACHE: null, LAST_FOCUS: null, sessStop() {}, readClosed() {}, termClosed() {} }));
   // the fake page: drawing the box's shell makes its parts exist
   const box = $('itQa'); let html = ''; Object.defineProperty(box, 'innerHTML', { get: () => html, set: (v) => { html = v; for (const m of String(v).matchAll(/id="(itQa\w+)"/g)) made.add(m[1]); if (!v) { for (const id of [...made]) { made.delete(id); delete els[id]; } } } });
@@ -250,6 +252,7 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   const l = await opened(); const c3 = await asked(l, 'Leaving'); const left = l.DOC;
   l.openDoc({ title: 'Job log', text: 'x' });
   assert.ok(c3.aborted, 'the wait stops when the item is left'); assert.equal(left.qa, null, 'and its questions and answers are forgotten');
+  assert.equal(l.$('itQa').innerHTML, '', 'and nothing of them is left on the page');
   c3.answer(200, answer({ answer: 'LATE' })); await tick();
   assert.equal(left.qa, null); assert.equal(l.DOC.qa, undefined);
   // another item: nothing of the first one shows there
@@ -259,8 +262,12 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   c4.answer(200, answer({ answer: 'ABOUT ITEM 7' })); await tick();
   assert.equal(o.DOC.itemId, '8'); assert.ok(!o.out().includes('ABOUT ITEM 7') && !o.$('itQa').innerHTML.includes('For item 7'), 'an answer never shows on another item');
   // closing the sheet
-  const h = await opened(); const c5 = await asked(h, 'Closing'); const hd = h.DOC;
+  // closing the sheet only hides it, so the box is emptied too: no typed text, question or answer stays in the hidden page
+  const h = await opened(); (await asked(h, 'Asked before closing')).answer(200, answer({ answer: 'ANSWER BEFORE CLOSING' })); await tick();
+  h.type('Closing'); h.act('qa-send'); const c5 = h.calls.fetch[1], hd = h.DOC; h.type('typed before closing');
+  assert.ok(h.$('itQa').innerHTML.includes('itQaText') && h.out().includes('ANSWER BEFORE CLOSING') && h.$('itQaText').value === 'typed before closing');
   h.hideSheet('artifactModal'); assert.ok(c5.aborted); assert.equal(hd.qa, null);
+  assert.equal(h.$('itQa').innerHTML, '', 'the box is empty on the hidden page'); assert.equal(h.$('itQaText'), null, 'with no text box holding the typed text'); assert.equal(h.out(), '', 'and no question or answer');
 }
 
 // 7. Lock, sign-out and 401 clear the typed text, every question and answer, and the wait, at once. Nothing brings them back.
@@ -335,7 +342,16 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   assert.ok(!/<img|<script|<i onclick|<b>model|<u>files/.test(o), 'nothing from the model or the labels is drawn as HTML');
   assert.ok(o.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;') && o.includes('&lt;b&gt;model&lt;/b&gt;') && o.includes('&lt;u&gt;files&lt;/u&gt;'));
   assert.ok(o.includes('href="https://example.org/?q=⟦1⟧" title="⟦1⟧"'), 'a mark inside a tag is left exactly as it was');
-  assert.equal(o.split('class="qamark"').length - 1, 2, 'the two marks in text became buttons');
+  assert.equal(o.split('<button class="qamark"').length - 1, 1, 'the mark in plain text became a button');
+  const link = o.slice(o.indexOf('<a href="https://example.org'), o.indexOf('</a>'));
+  assert.ok(!/<button|data-act/.test(link), 'a mark in a link\'s own text is never a button: a button cannot be inside a link');
+  assert.ok(link.endsWith('link <span class="qamark plain" aria-label="Source 1">1</span>'), 'it is a plain number there');
+  assert.match(o, /<li><span class="qan">1<\/span><button class="btn sm ghost qasrc" data-act="qa-src" data-e="0" data-n="1">/, 'and its source still opens from the Sources list');
+  w.act('qa-src', { e: '0', n: '1' }); assert.equal(w.DOC.iv.tab, 'updates');
+  // after the link has closed, a mark is a button again; a link inside other tags is still a link
+  const n = await opened(); n.extHtml = () => '<p><a href="https://example.org/"><strong>in ⟦1⟧</strong> link</a> (example.org ↗) after ⟦1⟧</p>';
+  (await asked(n)).answer(200, answer()); await tick();
+  assert.match(n.out(), /<strong>in <span class="qamark plain" aria-label="Source 1">1<\/span><\/strong> link<\/a> \(example\.org ↗\) after <button class="qamark" data-act="qa-src" data-e="0" data-n="1"/);
   assert.ok(o.includes('aria-label="Source 1: &lt;i onclick=&quot;x()&quot;&gt;label&lt;/i&gt;"'));
 }
 
@@ -356,6 +372,82 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   const src = cut('// ---------- Questions about an item (#165', '// ---------- GitHub Inbound (contract 9.9');
   for (const banned of ['localStorage', 'sessionStorage', 'LS.set', 'LS.get', 'saveDraft', 'data-draft', 'operatorPost', 'caches', 'sendChat', 'console.', 'replaceState', 'pushState', 'keepalive: true', 'api(']) assert.ok(!src.includes(banned), 'the question code never uses ' + banned);
   assert.equal(src.split('fetch(').length - 1, 1, 'and it has exactly one place that sends');
+}
+
+// 11. Typing brings only the count and Ask up to date. The answers are built again when their data changes, not on a keystroke.
+{
+  const w = await opened();
+  for (const [i, t] of ['One', 'Two', 'Three'].entries()) { w.act(i ? 'qa-toggle' : 'qa-toggle'); w.type('Question ' + t); w.act('qa-send'); w.calls.fetch[i].answer(200, answer({ answer: `Answer ${t}. ⟦1⟧ ⟦2⟧`, sources: [{ n: 1, kind: 'comment', id: 2, label: 'Comment by claude' }, { n: 2, kind: 'comment', id: 999, label: 'Not loaded yet' }] })); await tick(); }
+  const built = w.calls.ext, shown = w.out();
+  for (let i = 1; i <= 40; i++) w.type('x'.repeat(i));
+  assert.equal(w.calls.ext - built, 0, 'forty keystrokes built no answer again');
+  assert.equal(w.out(), shown); assert.equal(w.$('itQaCount').textContent, '40/500'); assert.equal(w.$('itQaSend').disabled, false);
+  w.type(''); assert.equal(w.$('itQaCount').textContent, ''); assert.equal(w.$('itQaSend').disabled, true, 'the count and Ask still follow the text');
+  assert.match(shown, /<li><span class="qan">2<\/span><span class="t2">Not loaded yet/);
+  w.DOC.itemData.discussion.push({ origin: 'comment', id: 999, actor: 'codex', kind: 'comment', body: 'Now loaded', created_at: '2026-01-01T00:09:00Z' }); w.itemPaint(w.DOC);
+  assert.ok(w.calls.ext - built >= 3, 'new data builds the answers again');
+  assert.match(w.out(), /<li><span class="qan">2<\/span><button class="btn sm ghost qasrc" data-act="qa-src" data-e="0" data-n="2">Not loaded yet/, 'and a source that can now be opened becomes a button');
+}
+
+// 12. The length limit is the server's: 500 Unicode characters after trimming. An emoji is one. Too long stays in the box and is not sent.
+{
+  const E = '😀', w = await opened(); w.act('qa-toggle');
+  assert.ok(!w.$('itQa').innerHTML.includes('maxlength'), 'the text box has no limit of its own, which would count differently and cut the text');
+  w.type(E.repeat(250) + '?');                           // 251 characters for the server; 501 for a count of UTF-16 units
+  assert.equal(w.$('itQaCount').textContent, '251/500'); assert.equal(w.$('itQaSend').disabled, false);
+  w.act('qa-send'); assert.equal(w.calls.fetch.length, 1, '250 emoji and a question mark are sent');
+  assert.equal(w.calls.fetch[0].body.question, E.repeat(250) + '?', 'whole, with no emoji cut in half');
+  w.calls.fetch[0].answer(200, answer()); await tick();
+  w.type('  ' + E.repeat(500) + ' \n');
+  assert.equal(w.$('itQaCount').textContent, '500/500'); assert.equal(w.$('itQaSend').disabled, false);
+  assert.equal(w.key(), 1); assert.equal(w.calls.fetch.length, 2, 'exactly 500 are sent'); assert.equal(w.calls.fetch[1].body.question, E.repeat(500));
+  w.calls.fetch[1].answer(200, answer()); await tick();
+  const long = E.repeat(500) + 'a'; w.type(long);
+  assert.equal(w.$('itQaCount').textContent, '501/500 · too long', 'the count says it is over'); assert.equal(w.$('itQaSend').disabled, true);
+  w.act('qa-send'); w.key(); await w.qaSend(w.DOC); await w.qaSend(w.DOC, long);
+  w.DOC.qa.list.unshift({ q: long, msg: 'As if an earlier question were too long.', retry: true }); w.act('qa-retry', { e: '0' });
+  assert.equal(w.calls.fetch.length, 2, '501 are not sent by Ask, Enter or Try again');
+  assert.equal(w.$('itQaText').value, long, 'and the text stays in the box, whole'); assert.equal(w.DOC.qa.text, long);
+}
+
+// 13. While Lock waits for the server, nothing is sent: not by Ask, Enter or Try again.
+{
+  const w = await opened(); w.act('qa-toggle');
+  w.lockAll();                                           // the press; the logout request never answers here
+  assert.equal(w.calls.lock, 1); assert.equal(w.AUTH.locking, true, 'the lock is still waiting for the server');
+  w.act('qa-toggle'); w.type('Asked while the lock waits');
+  assert.equal(w.$('itQaSend').disabled, true, 'Ask is off');
+  w.act('qa-send'); w.key(); w.qaSend(w.DOC, 'forced');
+  w.DOC.qa.list.unshift({ q: 'An earlier question', msg: 'It failed.', retry: true }); w.act('qa-retry', { e: '0' });
+  assert.equal(w.calls.fetch.length, 0, 'nothing is sent while the logout request is open');
+  assert.equal(w.DOC.qa.list.length, 1, 'and Try again leaves its line where it was');
+}
+
+// 14. A late "signed out" from an older sign-in is dropped: it ends its own wait and touches nothing of the newer sign-in.
+{
+  for (const [st, d] of [[401, { code: 'auth_required' }], [409, { code: 'signin_stale', counted: true }]]) {
+    const w = await opened(); (await asked(w, 'Kept')).answer(200, answer({ answer: 'KEPT ANSWER' })); await tick();
+    w.type('Asked under the old sign-in'); w.act('qa-send'); const c = w.calls.fetch[1], gen = w.qaGen();
+    w.AUTH.gen++;                                        // the sign-in was renewed while it waited; the item page stayed open
+    w.type('typed under the new sign-in');
+    c.answer(st, d); await tick();
+    assert.equal(w.calls.auth, 0, `an old ${st} does not sign the newer session out`); assert.equal(w.calls.status, 0, `an old ${st} does not make the page read its status again`);
+    assert.equal(w.qaGen(), gen, 'nothing was cleared'); assert.match(w.out(), /KEPT ANSWER/); assert.equal(w.$('itQaText').value, 'typed under the new sign-in');
+    assert.equal(w.DOC.qa.busy, null, 'its own wait has ended'); assert.equal(w.$('itQaSend').disabled, false);
+    // a newer question on the same page goes on as usual
+    w.act('qa-send'); assert.equal(w.calls.fetch.length, 3); w.calls.fetch[2].answer(200, answer({ answer: 'NEW ANSWER' })); await tick();
+    assert.match(w.out(), /NEW ANSWER.*KEPT ANSWER/s);
+  }
+  // an old request that was stopped, then answered "signed out" while a newer question waits: the newer one is not touched
+  const s = await opened(); s.deafToStop = true; const old = await asked(s, 'Old'); s.act('qa-stop'); s.AUTH.gen++;
+  s.type('Newer'); s.act('qa-send'); old.answer(401, { code: 'auth_required' }); await tick();
+  assert.equal(s.calls.auth, 0); assert.equal(s.DOC.qa.busy && s.DOC.qa.busy.q, 'Newer');
+  s.calls.fetch[1].answer(200, answer({ answer: 'NEWER ANSWER' })); await tick(); assert.match(s.out(), /NEWER ANSWER/);
+  // this sign-in's own 401 and signin_stale still clear everything and tell the page, as before
+  const u = await opened(); (await asked(u, 'Current')).answer(401, { code: 'auth_required' }); await tick();
+  assert.equal(u.calls.auth, 1); assert.equal(u.calls.authArg, false); assert.equal(u.DOC.qa.list.length, 0); assert.ok(!u.$('itQa').innerHTML.includes('Current'));
+  const v = await opened(); (await asked(v, 'Current')).answer(409, { code: 'signin_stale' }); await tick();
+  assert.equal(v.calls.status, 1); assert.equal(v.calls.auth, 0); assert.equal(v.DOC.qa.list.length, 0);
 }
 
 console.log('dashboard questions tests passed');
