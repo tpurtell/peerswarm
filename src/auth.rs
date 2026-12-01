@@ -1174,32 +1174,30 @@ fn revoke_stale_sessions_for_token(
     Ok(changed)
 }
 
-/// Sliding renewal of one session (#116): true only if exactly one unrevoked row was updated.
-fn renew_unrevoked_session(conn: &Connection, session_id: &str, now_str: &str) -> bool {
+/// Sliding renewal of one session (#116): true only if exactly one unrevoked row was updated. A database error is not
+/// a sign-out: it is returned, so the request fails as a server error.
+fn renew_unrevoked_session(conn: &Connection, session_id: &str, now_str: &str) -> rusqlite::Result<bool> {
     if test_without("renew_only_unrevoked") {
         let _ = conn.execute(
             "UPDATE operator_sessions SET last_used_at = ?1, renewed_at = ?1 WHERE id = ?2",
             params![now_str, session_id],
         );
-        return true;
+        return Ok(true);
     }
-    let changed = (|| -> rusqlite::Result<usize> {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        match conn.execute(
-            "UPDATE operator_sessions SET last_used_at = ?1, renewed_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-            params![now_str, session_id],
-        ) {
-            Ok(n) => {
-                commit_or_roll_back(conn)?;
-                Ok(n)
-            }
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
+    conn.execute_batch("BEGIN IMMEDIATE")?;
+    match conn.execute(
+        "UPDATE operator_sessions SET last_used_at = ?1, renewed_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+        params![now_str, session_id],
+    ) {
+        Ok(n) => {
+            commit_or_roll_back(conn)?;
+            Ok(n == 1)
         }
-    })();
-    matches!(changed, Ok(1))
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 /// Inspect credentials (`X-Operator-Token` and/or session cookie), enforcing constant-time checks,
@@ -1263,7 +1261,7 @@ pub fn authenticate_request(
                     let mut still_valid = true;
                     if needs_renew {
                         test_at("renew_before_update");
-                        if renew_unrevoked_session(conn, &rec.id, &now_str) {
+                        if renew_unrevoked_session(conn, &rec.id, &now_str)? {
                             rec.last_used_at = now_str.clone();
                             rec.renewed_at = now_str;
                             renew_set_cookie = format_set_cookie(ctx.cookie_mode, raw_cookie);
@@ -4047,8 +4045,8 @@ mod lock116_tests {
         assert!(c.is_autocommit(), "no transaction is left open after a failed lock");
         assert_eq!((saved_number(&f).as_deref(), signed_in(&f, &a)), (Some("0"), true), "neither the number nor a revocation was saved");
         age_sessions(&f);
-        let r = without("commit_succeeds", || authenticate_request(&f.conn, &f.keys, &ctx(), "", &a)).unwrap();
-        assert!(r.session.is_none() && r.renew_set_cookie.is_none(), "a renewal that could not be saved does not authorize the request");
+        let r = without("commit_succeeds", || authenticate_request(&f.conn, &f.keys, &ctx(), "", &a));
+        assert!(r.is_err(), "a renewal that could not be saved does not authorize the request, and is an error");
         assert!(f.conn.is_autocommit(), "no transaction is left open after a failed renewal");
         let renewed: i64 = f.conn.query_row("SELECT COUNT(*) FROM operator_sessions WHERE renewed_at > '2026-06-01'", [], |r| r.get(0)).unwrap();
         assert_eq!(renewed, 0);
@@ -5225,5 +5223,29 @@ mod lock116_tests {
         assert_eq!((a.status, passkeys(&f)), (200, 0), "{}", a.text);
         let a = request(&f, "DELETE", "/api/operator/session", &credentials(&f, "token", ""), "", "write_after_auth", lock_now(&f));
         assert_eq!((a.status, a.json["locked"].as_bool(), saved_number(&f).as_deref()), (200, Some(true), Some("2")), "{}", a.text);
+    }
+
+    #[test]
+    fn a_database_error_while_renewing_a_session_is_a_server_error_not_a_sign_out() {
+        let f = fx();
+        let cookie = token_sign_in(&f, "0").unwrap();
+        let get = |point: &'static str, action: Box<dyn Fn()>| {
+            request(&f, "GET", "/api/snapshot", &format!("Cookie: {cookie}\r\n"), "", point, move || action()).status
+        };
+        // a locked database
+        age_sessions(&f);
+        let (c, writer) = (other(&f), other(&f));
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(authenticate_request(&c, &f.keys, &ctx(), "", &cookie).is_err(), "a locked database is not a sign-out");
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(c.is_autocommit());
+        // the same through the server
+        assert_eq!(without("commit_succeeds", || get("", Box::new(|| {}))), 500);
+        assert_eq!(get("", Box::new(|| {})), 200, "still signed in, and renewed by the next request");
+        // a session that was really revoked during its renewal is signed out
+        age_sessions(&f);
+        let c = other(&f);
+        let revoke = move || assert_eq!(c.execute("UPDATE operator_sessions SET revoked_at = 'x'", []).unwrap(), 1);
+        assert_eq!(get("renew_before_update", Box::new(revoke)), 401);
     }
 }
