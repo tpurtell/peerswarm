@@ -1,7 +1,7 @@
 //! Item #159: alerts sent by a CLI command that then exits, and one approval alert for each new prompt.
 //! Every receiver is on this machine's loopback. No real subscription, key or push service is used.
 use super::*;
-use peerswarm::{push, server};
+use peerswarm::{auth, push, server};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -19,9 +19,32 @@ fn workspace() -> (TempDir, Workspace, rusqlite::Connection) {
     (tmp, ws, conn)
 }
 
+/// A request with the operator token, on an address where cookies work.
+fn token_request() -> auth::RequestOriginContext {
+    auth::RequestOriginContext {
+        cookie_mode: auth::CookieMode::LocalHttp,
+        host: "127.0.0.1".into(),
+        origin: "http://127.0.0.1".into(),
+        peer_ip: "127.0.0.1".into(),
+        user_agent: "test".into(),
+        device_label: "example-label".into(),
+        tailscale_login: None,
+        tailscale_name: None,
+    }
+}
+
+/// Saves a device the way the server does: the request is checked again in the transaction that saves it.
+fn try_subscribe(ws: &Workspace, conn: &rusqlite::Connection, endpoint: &str) -> Result<i64, auth::AuthError> {
+    let token = push::ensure_operator_keys(ws).unwrap().operator_token;
+    let (keys, caller, start) = auth::authenticate_write(ws, conn, &token_request(), &token, "").unwrap();
+    assert_eq!(caller.token_valid, Some(true));
+    auth::save_subscribe_if_still_signed_in(conn, &start, |checked| {
+        push::save_subscription(checked, endpoint, &keys.vapid_public_key, "AAAAAAAAAAAAAAAAAAAAAA", "test").map(|s| s.id)
+    })
+}
+
 fn subscribe(ws: &Workspace, conn: &rusqlite::Connection, port: u16, path: &str) {
-    let keys = push::ensure_operator_keys(ws).unwrap();
-    push::save_subscription(conn, &format!("https://127.0.0.1:{port}/{path}"), &keys.vapid_public_key, "AAAAAAAAAAAAAAAAAAAAAA", "test").unwrap();
+    try_subscribe(ws, conn, &format!("https://127.0.0.1:{port}/{path}")).unwrap();
 }
 
 /// A plain HTTP receiver. What it answers depends on the path. `hits` has each request's path, headers and body size.
@@ -355,7 +378,8 @@ fn real_addresses_and_tls_are_always_checked() {
     let (_tmp, ws, conn) = workspace();
     let keys = push::ensure_operator_keys(&ws).unwrap();
     for bad in ["http://127.0.0.1:9/x", "http://[::1]:9/x", "http://example.invalid/x", "ftp://127.0.0.1/x", "127.0.0.1:9/x"] {
-        assert!(push::save_subscription(&conn, bad, &keys.vapid_public_key, "AAAAAAAAAAAAAAAAAAAAAA", "test").is_err(), "{bad}");
+        let refused = try_subscribe(&ws, &conn, bad).unwrap_err();
+        assert_eq!((refused.status, refused.message.as_str()), (400, "push subscription endpoint must use https://"), "{bad}");
         assert!(push::build_vapid_auth_header(bad, &keys).is_err(), "{bad}");
     }
     let run = |plain: bool| {
@@ -386,7 +410,7 @@ fn real_addresses_and_tls_are_always_checked() {
     conn.execute("DELETE FROM push_subscriptions", []).unwrap();
     // The test setting never applies to a name, even one that means loopback.
     let (port, first_bytes) = tls_listener(false);
-    push::save_subscription(&conn, &format!("https://localhost:{port}/x"), &keys.vapid_public_key, "AAAAAAAAAAAAAAAAAAAAAA", "test").unwrap();
+    try_subscribe(&ws, &conn, &format!("https://localhost:{port}/x")).unwrap();
     assert_eq!(run(true).code, Some(0));
     assert!(first_bytes.lock().unwrap().iter().all(|b| *b == 0x16), "{first_bytes:?}");
     println!("ADDRESSES checked release={}", release.is_some());
