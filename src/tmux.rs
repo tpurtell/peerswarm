@@ -99,7 +99,7 @@ pub fn enable_process_test_tmux_isolation() {
     PROCESS_TEST_TMUX_ISOLATION.store(true, Ordering::SeqCst);
 }
 
-fn is_test_tmux_isolation_active() -> bool {
+pub(crate) fn is_test_tmux_isolation_active() -> bool {
     if PROCESS_TEST_TMUX_ISOLATION.load(Ordering::SeqCst) {
         return true;
     }
@@ -2926,6 +2926,11 @@ pub fn get_peer_record(conn: &Connection, peer_id: &str) -> Result<PeerRecord> {
 }
 
 pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<PeerHealth> {
+    Ok(probe_peer_health_and_screen(ws, conn, peer_id)?.0)
+}
+
+/// `probe_peer_health`, and whether it could read the screen. If it couldn't, its status says nothing about a prompt.
+pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<(PeerHealth, bool)> {
     let peer_cfg = ws
         .config
         .peers
@@ -2953,6 +2958,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds().max(0));
 
+    let mut screen_read = false;
     let (pane_alive, pane_pid, child_count, mut status, mut diagnostic, mut status_evidence) =
         if let Some((dead, pid)) = pane_info(&target) {
             if dead {
@@ -2967,8 +2973,9 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
             } else {
                 let tree = process_tree(pid);
                 let children = tree.len().saturating_sub(1);
-                let screen = capture_pane(&target, 120).unwrap_or_default();
-                let (cls, diag, ev) = classify_screen_with_evidence(&peer_cfg.cli, &screen);
+                let screen = capture_pane(&target, 120);
+                screen_read = screen.is_ok();
+                let (cls, diag, ev) = classify_screen_with_evidence(&peer_cfg.cli, &screen.unwrap_or_default());
                 (true, Some(pid), children, cls.to_string(), diag, ev)
             }
         } else {
@@ -3127,7 +3134,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         )?;
     }
 
-    Ok(PeerHealth {
+    Ok((PeerHealth {
         id: peer_id.to_string(),
         vendor: peer_cfg.vendor.clone(),
         role: rec.role,
@@ -3157,7 +3164,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         status_evidence: stored_evidence,
         status_evidence_hash: evidence_hash,
         status_dismissed,
-    })
+    }, screen_read))
 }
 
 pub fn probe_all_peers(ws: &Workspace, conn: &Connection) -> Result<Vec<PeerHealth>> {
