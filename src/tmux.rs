@@ -3139,7 +3139,7 @@ pub(crate) fn peer_has_background_work(conn: &Connection, peer_id: &str, screen:
         params![peer_id], |r| r.get(0),
     )?;
     static BACKGROUND_RE: OnceLock<Regex> = OnceLock::new();
-    let marker = BACKGROUND_RE.get_or_init(|| Regex::new(r"(?i)\b[1-9]\d*[ \t]+(?:background[ \t]+tasks?|subagents?(?:\(s\))?|(?:local[ \t]+)?agents?|shells?|monitors?)\b").unwrap());
+    let marker = BACKGROUND_RE.get_or_init(|| Regex::new(r"(?i)\b[1-9]\d*[ \t]+(?:background[ \t]+(?:tasks?|agents?)|subagents?(?:\(s\))?|(?:local[ \t]+)?agents?|shells?|monitors?)\b").unwrap());
     // Blank rows do not count: a tall window can have many below the footer.
     Ok(active > 0 || screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12).any(|l| marker.is_match(l)))
 }
@@ -3238,7 +3238,33 @@ pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
 /// work refuses, as does anything not recognized. To read usage, use
 /// `usage_read_screen`, which never restarts anything.
 pub(crate) fn no_work_to_interrupt_proven(conn: &Connection, peer_id: &str, cli: &str, screen: &str) -> Result<bool> {
-    Ok(main_task_idle_proven(cli, screen) && !peer_has_background_work(conn, peer_id, screen)?)
+    Ok(main_task_idle_proven(cli, screen) && !claude_may_be_working(cli, screen) && !peer_has_background_work(conn, peer_id, screen)?)
+}
+
+/// For switching and relaunch ONLY. Claude's footer can miss "esc to interrupt"
+/// while it works, so look above its prompt for work too (item #142):
+/// - a "✻" line with "…", or a spinner's timer, refuses anywhere on the screen;
+/// - any other sign of work that `usage_read_screen` knows, and any other "✻"
+///   line, refuses unless a finished line is below it. A running spinner is
+///   below the last finished line, so older output can't block a switch forever.
+/// That includes "✻ Waiting for 3 background agents to finish". It also refuses
+/// in the last 12 lines that are not blank (`peer_has_background_work`), even
+/// with a finished line below it: that line may be for a newer turn, and does
+/// not show that those agents finished. This only adds reasons to refuse. The
+/// finished forms are wider than for reading usage ("5m", hours), because here
+/// they only decide where older output starts. They are never a sign of idle.
+fn claude_may_be_working(cli: &str, screen: &str) -> bool {
+    if cli != "claude" { return false; }
+    static FINISHED: OnceLock<Regex> = OnceLock::new();
+    let finished = FINISHED.get_or_init(|| Regex::new(
+        r"^✻ \p{Lu}\p{Ll}+ for (?:\d+h(?: \d+m)?(?: \d+s)?|\d+m(?: \d+s)?|\d+s)(?: · done (?:[1-9]|1[0-2]):[0-5]\d [AP]M)?$").unwrap());
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(prompt) = lines.iter().rposition(|l| cli_prompt_line(cli, l)) else { return true; };
+    let above = &lines[..prompt];
+    let [layout, timer] = claude_work_signs();
+    above.iter().any(|l| timer.is_match(l) || l.trim().starts_with('✻') && l.contains('…'))
+        || above.iter().rev().take_while(|l| !finished.is_match(l.trim()))
+            .any(|l| l.trim().starts_with('✻') || layout.is_match(l))
 }
 
 /// The screen part shared by both checks: an empty prompt, a fully recognized
@@ -3400,11 +3426,7 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
 /// from documentation, with one word and no hours, and no real screen was found.
 fn claude_shows_no_work_above_prompt(cli: &str, screen: &str) -> bool {
     if cli != "claude" { return true; }
-    static WORK: OnceLock<[Regex; 2]> = OnceLock::new();
-    let work = WORK.get_or_init(|| [
-        r"^\s*[^\w\s❯]\s+\S.*…\s*(?:\(.*)?$",
-        r"(?:…\s*\((?:\d+h ?)?(?:\d+m ?)?\d+s\b|\((?:\d+h ?)?(?:\d+m ?)?\d+s · [↑↓])",
-    ].map(|r| Regex::new(r).unwrap()));
+    let work = claude_work_signs();
     static AFTER_TURN: OnceLock<[Regex; 2]> = OnceLock::new();
     let after_turn = AFTER_TURN.get_or_init(|| [
         r"^✻ Waiting for (?:1 background agent|(?:[2-9]|[1-9]\d{1,2}) background agents) to finish$",
@@ -3421,6 +3443,15 @@ fn claude_shows_no_work_above_prompt(cli: &str, screen: &str) -> bool {
     let Some(prompt) = lines.iter().rposition(|l| cli_prompt_line(cli, l)) else { return false; };
     prompt >= 2 && top.is_match(lines[prompt - 1].trim())
         && !lines[..prompt - 1].iter().any(|l| shows_work(l))
+}
+
+/// A spinner line's layout, and its timer. See `claude_shows_no_work_above_prompt`.
+fn claude_work_signs() -> &'static [Regex; 2] {
+    static WORK: OnceLock<[Regex; 2]> = OnceLock::new();
+    WORK.get_or_init(|| [
+        r"^\s*[^\w\s❯]\s+\S.*…\s*(?:\(.*)?$",
+        r"(?:…\s*\((?:\d+h ?)?(?:\d+m ?)?\d+s\b|\((?:\d+h ?)?(?:\d+m ?)?\d+s · [↑↓])",
+    ].map(|r| Regex::new(r).unwrap()))
 }
 
 pub(crate) fn screen_has_approval_modal(screen: &str) -> bool {
@@ -3822,6 +3853,139 @@ mod tests {
         );
         drop(guard);
         assert!(!sock.parent().unwrap().exists());
+    }
+
+    const IDLE_FOOTER: &str = "  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+    const RULE_64: &str = "────────────────────────────────────────────────────────────────";
+
+    /// Claude's screen with `above` above its empty prompt, then blank rows to fill the window.
+    fn claude_screen(rows: usize, above: &str) -> String {
+        let text = format!("{above}\n{RULE_64}\n❯\u{a0}\n{RULE_64}\n{IDLE_FOOTER}\n");
+        format!("{text}{}", "\n".repeat(rows - text.lines().count()))
+    }
+
+    /// #142: switching and relaunch must refuse Claude's spinner, even with nothing in its footer, but not a finished
+    /// line, however long that turn took. Old output above a finished line must not block a switch.
+    #[test]
+    fn strict_check_refuses_claudes_spinner_but_not_a_finished_turn() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let notice = "                         Example notice       ✔ Update installed · restart to apply";
+        let tasks: String = (1..=10).map(|n| format!("  ⎿  ☐ Example task {n}\n")).collect();
+        for rows in [24, 50] {
+            let allowed = |above: &str| no_work_to_interrupt_proven(&conn, "claude", "claude", &claude_screen(rows, above)).unwrap();
+            for above in ["✻ Churning… (12s · ↓ 3.1k tokens)".to_string(), "✻ Churning…".to_string(), "✢ Example working… (1m 2s · ↑ 1.2k tokens)".to_string(),
+                "◐ Pondering… (3s)".to_string(), "✻ Newspapering (8s · ↓ 592 tokens)".to_string(), "✻ Newspa\npering… (8s · ↓ 592 tokens)".to_string(),
+                "● Example tool\n  ⎿  Running…".to_string(), "✻ Example text".to_string(), "✻ Churned for".to_string(), "✻ Churning… for 5m".to_string(),
+                format!("✻ Newspapering… (8s · ↓ 592 tokens)\n{notice}"), format!("✻ Newspapering… (8s)\n{}", tasks.trim_end()),
+                "✻ Churned for 5m\n✻ Newspapering… (8s)".to_string(), "✻ Churned for 5m\n● Example tool\n  ⎿  Running…".to_string(),
+                "✻ Newspapering… (8s)\n✻ Churned for 5m".to_string()] {
+                assert!(!allowed(&above), "{rows} rows: a restart was allowed:\n{above}");
+            }
+            for above in ["  Done.", "✻ Churned for 5m", "✻ Cooked for 1m 6s", "✻ Worked for 5s", "✻ Exampled for 1h 2m 3s", "✻ Sautéed for 23s · done 6:05 PM",
+                "● Example tool…\n  ⎿  Example output…\n✻ Churned for 5m", &format!("✻ Churned for 5m\n{notice}"), "✻ Example text\n✻ Churned for 5m\n  Done."] {
+                assert!(allowed(above), "{rows} rows: a finished turn must not block a switch:\n{above}");
+            }
+        }
+    }
+
+    /// #142: the same for agents that Claude still waits for. An old line must not block a switch forever: it stops
+    /// counting once it is above the last 12 lines that are not blank, and a finished line is below it. Refuse if unsure.
+    #[test]
+    fn strict_check_refuses_claude_waiting_for_background_agents() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let allowed = |screen: &str| no_work_to_interrupt_proven(&conn, "claude", "claude", screen).unwrap();
+        for line in ["✻ Waiting for 1 background agent to finish", "✻ Waiting for 3 background agents to finish", "✻ Waiting for 12 background agents to finish"] {
+            for rows in [24, 50] {
+                let with = |lines: usize, end: &str| claude_screen(rows, &format!("{line}\n{}{end}", "  newer output\n".repeat(lines)));
+                assert!(!allowed(&claude_screen(rows, line)), "{rows} rows: {line}");
+                assert!(!allowed(&with(1, "✻ Churned for 5m")), "{rows} rows: near, with a finished line: {line}");
+                assert!(!allowed(&with(12, "  newer output")), "{rows} rows: far, with no finished line: {line}");
+                assert!(allowed(&with(12, "✻ Churned for 5m")), "{rows} rows: far, with a finished line, must not block a switch: {line}");
+            }
+        }
+        for cli in ["agy", "codex"] { // shared pattern: it can only refuse more
+            assert!(peer_has_background_work(&conn, cli, "  3 background agents\n").unwrap());
+        }
+    }
+
+    /// #142: what the new Claude rules change on every idle Claude screen saved in these tests, with the old rule
+    /// (after the blank-line fix) next to them. Only the screens where Claude waits for agents are newly refused. A
+    /// quota or login stop with nothing running can still switch, whether or not a finished line is shown.
+    #[test]
+    fn strict_check_newly_refuses_only_idle_screens_with_waiting_agents() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let old_pattern = Regex::new(r"(?i)\b[1-9]\d*[ \t]+(?:background[ \t]+tasks?|subagents?(?:\(s\))?|(?:local[ \t]+)?agents?|shells?|monitors?)\b").unwrap();
+        let old = |s: &str| main_task_idle_proven("claude", s) && !s.lines().rev().filter(|l| !l.trim().is_empty()).take(12).any(|l| old_pattern.is_match(l));
+        let new = |s: &str| no_work_to_interrupt_proven(&conn, "claude", "claude", s).unwrap();
+        let plain = "❯ \n────────────────\ntj@raptor:/home/tj/Developer/cuteafd\n⏵⏵ bypass permissions on · ⧉ 8";
+        let notice = "                         Example notice       ✔ Update installed · restart to apply";
+        let mut idle: Vec<(&str, String)> = vec![
+            ("footer sample", plain.to_string()),
+            ("footer sample with a suggestion", plain.replace("❯ ", "❯ Try \"write a test\"")),
+            ("quota stop, existing sample", format!("You have reached your weekly limit.\n{plain}")),
+        ];
+        for (name, above) in [
+            ("done", "  Done."), ("some output", "  some output"), ("crunched", "  output 14\n✻ Crunched for 23s"),
+            ("cooked, after a tool", "● Bash(cd example && git status…)\n  ⎿  … +12 lines (ctrl+o to expand)\n✻ Cooked for 1m 6s"),
+            ("sautéed, with a time", "✻ Sautéed for 23s · done 6:05 PM"), ("worked", "✻ Worked for 5s"), ("exampled", "✻ Exampled for 10m 0s · done 12:00 AM"),
+            ("churned, minutes only", "✻ Churned for 5m"),
+            ("waiting for 1 agent", "✻ Waiting for 1 background agent to finish"),
+            ("waiting for 3 agents", &format!("  some output\n✻ Waiting for 3 background agents to finish\n{notice}")),
+            ("notice", &format!("  some output\n{notice}")),
+            ("quota stop", "You've hit your weekly limit. Please try again later."),
+            ("quota stop, then finished", "You've hit your weekly limit. Please try again later.\n✻ Churned for 5m"),
+            ("login stop", "Please sign in to continue"),
+            ("login stop, then finished", "Please sign in to continue\n✻ Churned for 1h 2m 3s"),
+        ] {
+            for rows in [24, 50] { idle.push((name, claude_screen(rows, above))); }
+        }
+        let mut refused: Vec<&str> = Vec::new();
+        for (name, screen) in &idle {
+            assert!(old(screen), "{name}: the old rule must allow this idle screen, or it proves nothing:\n{screen}");
+            if !new(screen) { refused.push(name); }
+        }
+        refused.dedup();
+        eprintln!("RESULT {} idle screens compared; newly refused: {refused:?}", idle.len());
+        assert_eq!(refused, ["waiting for 1 agent", "waiting for 3 agents"], "the idle screens that are newly refused");
+    }
+
+    /// #142: the check just before the restart, by itself. Even if the screen has not changed since the switch was
+    /// decided, work on it must stop the restart, so the pane keeps its process. A finished turn must allow it.
+    #[test]
+    fn guarded_relaunch_never_restarts_a_working_claude() {
+        use std::os::unix::fs::PermissionsExt;
+        for (above, restarts) in [("✻ Churning… (12s · ↓ 3.1k tokens)", false), ("✻ Waiting for 1 background agent to finish", false),
+            ("✻ Waiting for 3 background agents to finish", false), ("✻ Churned for 5m", true)] {
+            for rows in ["24", "50"] {
+                let mut scratch = ScopedTestTmuxSocket::new().unwrap();
+                scratch.preflight_start_scratch_server("guarded-relaunch-sentinel").unwrap();
+                let tmp = tempfile::TempDir::new().unwrap();
+                let root = tmp.path();
+                let cli = root.join("fake-claude.sh");
+                std::fs::write(&cli, "#!/bin/sh\nexec sleep 60\n").unwrap();
+                std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::write(root.join("peerswarm.toml"), format!(
+                    "[project]\nname = \"guarded\"\nintegration_branch = \"dev\"\nstate_dir = \"peerswarm.state\"\nmaster = \"claude\"\n\n[tmux]\nlayout = \"sessions\"\nsession_name = \"guarded\"\n\n[peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"opus\"\nexecutable = \"{}\"\n",
+                    cli.display())).unwrap();
+                let ws = Workspace::discover(Some(root)).unwrap();
+                crate::state::init_workspace(&ws, true).unwrap();
+                let conn = crate::db::open_workspace_db(&ws).unwrap();
+                let target = ws.tmux_target_for("claude");
+                scratch.track_session(&target);
+                let screen = root.join("screen");
+                std::fs::write(&screen, claude_screen(20, above).trim_end()).unwrap();
+                assert!(tmux_cmd(&["new-session", "-d", "-x", "80", "-y", rows, "-s", &target, &format!("cat '{}'; exec sleep 60", screen.display())]).unwrap().status.success());
+                thread::sleep(Duration::from_millis(500));
+                let seen = capture_pane(&target, 0).unwrap();
+                assert!(seen.contains(above), "{seen}");
+                let before = pane_info(&target).unwrap();
+                let restarted = relaunch_peer_with_active_account_guarded(&ws, &conn, "claude", Some(&seen)).unwrap();
+                assert_eq!((restarted, pane_info(&target).unwrap() != before), (restarts, restarts), "{rows} rows: {above}");
+            }
+        }
     }
 
     /// #142: the same screen must give the same answer in a 24-row and a 50-row window, where most rows below the

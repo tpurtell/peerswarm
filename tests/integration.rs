@@ -16114,6 +16114,90 @@ fn ready_for_failover(peer: &mut FakeUsagePeer) {
     peerswarm::usage::set_account_quota(&peer.conn, "claude", "two", Some(80.0), None, Some(reset)).unwrap();
 }
 
+/// A whole automatic failover, with made-up accounts. Claude shows `work` either from the start, or only after the check
+/// before the switch, so just before the restart. A tmux hook holds that check until the fake has changed its screen.
+/// Either way, the fake CLI must never be restarted, its account must not change, and nothing may be typed.
+fn failover_never_restarts_claude(works: &[&str]) {
+    use peerswarm::accounts;
+    let screen = |above: &str| format!("  Example output\n{above}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+    for work in works {
+        for (rows, late) in [("24", false), ("50", false), ("24", true), ("50", true)] {
+            let why = format!("{work}, {rows} rows, {}", if late { "only just before the restart" } else { "from the start" });
+            let idle = screen(if late { "✻ Churned for 5m" } else { *work });
+            let mut peer = sized_peer("claude", &idle, if late { "flip" } else { "normal" }, &screen(work), "80", rows);
+            ready_for_failover(&mut peer);
+            if late {
+                // The captures of one failover: health (1), just before the switch (2), just before the restart (3).
+                after_each_capture(&peer, "if [ $n = 2 ]; then touch flip; i=0; while [ ! -e flipped ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done; sleep 0.2; fi\n");
+            }
+            let before = tmux::pane_info(&peer.target).unwrap();
+            let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len();
+            let restarted = tmux::pane_info(&peer.target).unwrap() != before || peer.log("ready.log").lines().count() != 1;
+            assert!(!restarted, "{why}: the fake CLI was restarted");
+            assert_eq!((switched, accounts::active_account_id(&peer.conn, "claude").unwrap().as_str()), (0, "one"), "{why}");
+            if late {
+                assert!(peer.dir.join("flipped").exists(), "{why}: the screen did not change, so this proves nothing");
+                assert!(peer.log("captures").lines().count() >= 3, "{why}: there was no check just before the restart");
+            }
+            let deferred: i64 = peer.conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
+            assert_eq!(deferred, 1, "{why}: failover was not even tried, so this proves nothing");
+            assert_eq!(peer.keys(), "", "{why}");
+        }
+    }
+}
+
+#[test]
+fn test_failover_never_restarts_claude_with_a_spinner() {
+    failover_never_restarts_claude(&["✻ Churning… (12s · ↓ 3.1k tokens)"]);
+}
+
+#[test]
+fn test_failover_never_restarts_claude_waiting_for_background_agents() {
+    failover_never_restarts_claude(&["✻ Waiting for 1 background agent to finish", "✻ Waiting for 3 background agents to finish"]);
+}
+
+/// A real quota or login stop with nothing running must still switch, also with a finished line like "5m" on the screen.
+#[test]
+fn test_failover_still_switches_claude_after_a_quota_or_login_stop() {
+    use peerswarm::accounts;
+    for above in ["You've hit your weekly limit. Please try again later.\n✻ Churned for 5m", "You have reached your weekly limit.", "Please sign in to continue\n✻ Churned for 1h 2m 3s"] {
+        let screen = format!("  Example output\n{above}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+        let mut peer = sized_peer("claude", &screen, "normal", "", "80", "50");
+        ready_for_failover(&mut peer);
+        let before = tmux::pane_info(&peer.target).unwrap();
+        assert_eq!(accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len(), 1, "{above}: it must still switch");
+        assert_eq!(accounts::active_account_id(&peer.conn, "claude").unwrap(), "two", "{above}");
+        assert_ne!(tmux::pane_info(&peer.target).unwrap(), before, "{above}: Claude was not restarted");
+    }
+}
+
+/// Made-up screens, because there is no real sample: Claude stops for its quota or login partway through a turn, and its
+/// spinner stays above that text. Whether it stopped is not clear, so automatic failover must refuse. It must not
+/// restart or type anything, or change a reading. It sends one alert, also after a second try. A person can still switch.
+#[test]
+fn test_failover_waits_for_a_person_when_a_spinner_is_above_a_quota_or_login_stop() {
+    use peerswarm::accounts;
+    for (rows, stop) in [("24", "  ⎿  You've hit your weekly limit. Please try again later."), ("50", "  ⎿  You've hit your weekly limit. Please try again later."),
+        ("50", "  ⎿  Please sign in to continue")] {
+        let why = format!("{rows} rows, {stop}");
+        let screen = format!("  Example output\n✻ Churning… (12s · ↓ 3.1k tokens)\n{stop}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+        let mut peer = sized_peer("claude", &screen, "normal", "", "80", rows);
+        ready_for_failover(&mut peer);
+        let readings = || format!("{:?}", accounts::list_accounts(&peer.conn, Some("claude")).unwrap());
+        let (before, saved) = (tmux::pane_info(&peer.target).unwrap(), readings());
+        for attempt in 1..=2 {
+            assert!(accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().is_empty(), "{why}, try {attempt}: it switched");
+            assert_eq!(tmux::pane_info(&peer.target).unwrap(), before, "{why}, try {attempt}: Claude was restarted");
+            let alerts: i64 = peer.conn.query_row("SELECT COUNT(*) FROM messages WHERE to_peer='operator' AND subject='Account failover deferred; active work protected'", [], |r| r.get(0)).unwrap();
+            assert_eq!(alerts, 1, "{why}, try {attempt}: the alerts sent");
+        }
+        assert_eq!((peer.keys().as_str(), readings()), ("", saved), "{why}: the keys sent and the saved readings");
+        let switch = accounts::switch_account(&peer.ws, &peer.conn, "claude", Some("two"), "a person switched", false, false).unwrap();
+        assert!(switch.relaunched && switch.to_account == "two", "{why}: a person must still be able to switch");
+        assert_ne!(tmux::pane_info(&peer.target).unwrap(), before, "{why}");
+    }
+}
+
 /// Automatic failover restarts Claude, so a screen that shows shells must stop it at either height, even with only
 /// blank rows below the footer. Without the shells, the same screen must allow it, so nothing else is what refuses.
 /// The second text has no "✻", so Claude's spinner rule can't refuse it: only the blank-line rule finds it at 50 rows.
