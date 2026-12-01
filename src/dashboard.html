@@ -2866,7 +2866,7 @@ function milestoneRow(m, link, lead) {
       ${bar}
       <div class="t3 dots">${done} done · ${rev} in review · ${ip} in progress${blk ? ` · <span style="color:var(--crit)">${blk} blocked</span>` : ''} · ${open} open</div>
     </div>`;
-  if (link) return `<div class="xp-h" role="button" tabindex="0" data-act="go" data-tab="work" data-seg="board">${head}${CHEV}</div>`;
+  if (link) return `<div class="xp-h" role="button" tabindex="0" data-act="go" data-tab="work" data-seg="board" data-ms="${esc(m.id)}">${head}${CHEV}</div>`;   // a link to this milestone: the board opens on it
   return `<div class="xp-h" style="cursor:default">${head}</div>`;
 }
 // The board shows one milestone at a time. A view is a milestone's id as text, 'none' (items with no milestone), or
@@ -9083,7 +9083,11 @@ function closeAllSheets() { SHEETS.slice().reverse().forEach(hideSheet); }
 function go(tab, seg) { closeAllSheets(); setTab(tab, seg || null, { top: true }); }
 function persistOpen() { LS.set('ps_open', [...X].filter(k => /^(grp|sec):/.test(k) || k === 'decisions')); }
 const ACT = {
-  go(d) { if (d.filter && d.tab === 'hw') UI.jobFilter = d.filter; go(d.tab, d.seg); },
+  go(d) {
+    if (d.filter && d.tab === 'hw') UI.jobFilter = d.filter;
+    if (d.ms && d.tab === 'work') MS_VIEW = String(d.ms);   // only a milestone's own link names one; any other link to Work keeps the chosen view. A milestone that is gone falls back in msView()
+    go(d.tab, d.seg);
+  },
   seg(d) { setTab(d.tab, d.seg); window.scrollTo(0, 0); },
   xp(d, el) {
     const box = el.closest('[data-xk]'); if (!box) return;

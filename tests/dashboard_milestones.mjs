@@ -292,6 +292,7 @@ function createHarness(initialSnapshot) {
     context,
     document,
     el: (id) => document.getElementById(id),
+    saved: () => JSON.stringify([...storage].sort()),   // every key and value the page has saved
     dispatchClick,
     applySnapshot: (snap) => context.applySnapshot(snap),
     setTab: (tab, seg) => context.setTab(tab, seg),
@@ -492,7 +493,9 @@ assert.ok(linkHtml.includes('★ v8'));
   assert.ok(/data-kind="all">All<span class="ct">4</.test(filters.innerHTML) && /data-kind="bug">bug<span class="ct">1</.test(filters.innerHTML));
 
   // A tap shows only that milestone. It stays through live updates, a tab change, and a move of the star.
+  const savedAtStart = a.saved();
   assert.equal(tap('9'), true);
+  assert.equal(a.saved(), savedAtStart, 'choosing a view saves nothing, under any key');
   assert.ok(on('9') && !on('8'));
   assert.equal(shown(), '5');
   a.applySnapshot(makeSnapshot([V8, BL, V7], [...items, it(10, 9)]));
@@ -512,7 +515,6 @@ assert.ok(linkHtml.includes('★ v8'));
   a.applySnapshot(makeSnapshot([V9, { ...V8, is_active: false }, BL, V7], items));
   assert.ok(on('9'), 'a chosen view stays when another milestone becomes current');
   assert.ok(list.innerHTML.includes('★ v9') && !list.innerHTML.includes('★ v8'), 'and the star label moves');
-  assert.ok(!String(a.context.localStorage.getItem('ps_ui')).includes('ms'), 'the view is not saved');
 
   // A kind chosen in one milestone stays (at 0) in a milestone that has none of it.
   tap('8'); a.dispatchClick(Object.assign(a.document.createElement('button'), { dataset: { act: 'item-kind', kind: 'bug' } }));
@@ -528,6 +530,24 @@ assert.ok(linkHtml.includes('★ v8'));
   assert.equal(shown(), '2', 'and it filters again in a milestone that has that kind');
   tap('9');
   a.dispatchClick(Object.assign(a.document.createElement('button'), { dataset: { act: 'item-kind', kind: 'all' } }));
+
+  // A link to a milestone (the rows on Now and Status) opens the board on that milestone, also after another view
+  // was chosen. Any other link to Work keeps the chosen view.
+  const press = (html) => { const b = a.document.createElement('div'); for (const m of html.slice(0, html.indexOf('>')).matchAll(/data-([a-z-]+)="([^"]*)"/g)) b.dataset[m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = m[2]; return a.dispatchClick(b); };
+  a.applySnapshot(makeSnapshot([V8, BL, V7], items));
+  tap('9'); a.setTab('now');
+  assert.equal(press(a.milestoneRow(V8, true)), true);
+  assert.equal(a.context.location.hash, '#work/board');
+  assert.ok(on('8') && !on('9'), 'a tapped milestone link shows that milestone, not the view chosen before');
+  assert.equal(shown(), '1,2,3,4');
+  tap('9'); a.setTab('now');
+  press('<button data-act="go" data-tab="work" data-seg="board">');
+  assert.ok(on('9'), 'another link to the board keeps the chosen view');
+  press('<button data-act="seg" data-tab="work" data-seg="merges">'); press('<button data-act="seg" data-tab="work" data-seg="board">');
+  assert.equal(shown(), '5');
+  press(a.milestoneRow({ ...V8, id: 99 }, true));   // a link to a milestone that is gone: the board opens on the current one
+  assert.ok(on('8'));
+  for (const v of JSON.parse(a.saved())) assert.ok(!/"(9|99|none)"|MS_VIEW/.test(v[1]) || v[0] !== 'ps_ui', 'the saved UI choices do not hold the view');
 
   // With no choice made, the view follows the current milestone.
   vm.runInContext('MS_VIEW = null', a.context);
@@ -546,6 +566,26 @@ assert.ok(linkHtml.includes('★ v8'));
   tap('none');
   assert.equal(shown(), '10');
   assert.ok(/Showing<\/span><b[^>]*>No milestone<\/b>/.test(list.innerHTML));
+
+  // The last item with no milestone gets one while that view is on: the view stays, says it is empty, keeps its button.
+  a.applySnapshot(makeSnapshot([V8, BL, V7], [...items, it(10, 8)]));
+  assert.ok(on('none') && list.innerHTML.includes('aria-label="No milestone, 0 open items"'));
+  assert.ok(list.innerHTML.includes('Showing No milestone. It has no items.'));
+  assert.equal(shown(), '');
+  // The milestone being viewed is deleted: the board goes to the current one, else the first open one, else everything.
+  // The pressed button and the list agree each time.
+  tap('9');
+  a.applySnapshot(makeSnapshot([V8, V7], items.filter(i => i.milestone_id !== 9)));
+  assert.ok(on('8') && !list.innerHTML.includes('data-ms="9"'));
+  assert.equal(shown(), '1,2,3,4');
+  tap('6'); a.applySnapshot(makeSnapshot([{ ...V8, is_active: false }, BL, V7], items));   // 6 never existed: the same as deleted, and no current one
+  assert.ok(on('8') && !list.innerHTML.includes('★'));
+  assert.equal(shown(), '1,2,3,4');
+  a.applySnapshot(makeSnapshot([V7], items));
+  assert.ok(!/aria-pressed="true" data-act="ms-view"/.test(list.innerHTML) && list.innerHTML.includes('No open milestones. Showing every item.'));
+  assert.equal(shown(), '1,2,3,4,5,6');
+  a.applySnapshot(makeSnapshot([V8, BL, V7], [...items, it(10, null)]));
+  tap('none');
 
   // A link to an item in another view switches to that view and says so; one in this view changes nothing.
   a.context.showItem(5);
@@ -587,10 +627,14 @@ assert.ok(linkHtml.includes('★ v8'));
   assert.ok(board.innerHTML.includes('>Show 15 more</button>'));
   a.applySnapshot(makeSnapshot([V8, BL], many.map(i => (i.id === 100 ? { ...i, title: 'Renamed' } : i))));
   assert.equal(rows(), 80, 'a live update keeps what is shown');
+  const savedBeforeMore = a.saved();
   more();
   assert.equal(rows(), 95);
   assert.ok(!board.innerHTML.includes('more-board'), 'no button once every row is shown');
-  assert.ok(!/BOARD_SHOWN|8:status:open/.test([...Array(a.context.localStorage.length || 0)].join() + String(a.context.localStorage.getItem('ps_ui')) + String(a.context.localStorage.getItem('ps_open'))), 'not saved');
+  tap('9'); tap('8');
+  assert.equal(a.saved(), savedBeforeMore, 'Show more and choosing a view save nothing, under any key');
+  // What the page does save for the board (the tab, open groups, kind and order) holds neither the view nor the rows shown.
+  for (const [k, v] of JSON.parse(a.saved())) assert.ok(!/MS_VIEW|BOARD_SHOWN|8:status:open|"(80|95|120)"|:(80|95|120)\b/.test(k + ' ' + v), 'nothing saved under ' + k);
 }
 
 console.log('Dashboard milestones regression checks passed');
