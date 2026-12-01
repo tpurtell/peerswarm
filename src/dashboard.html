@@ -1565,6 +1565,7 @@ const UI = Object.assign({
 UI.seg = Object.assign({ swarm: 'peers', work: 'board', hw: 'gpus' }, UI.seg || {});
 function saveUI() { LS.set('ps_ui', UI); }
 let PANES_FROZEN = false;
+let SHOW_CLOSED_MILESTONES = false;
 let JOB_LIMIT = 40, SUB_LIMIT = 30, MAIL_LIMIT = 25, EVENT_LIMIT = 40;
 let PEER_OPEN = null;       // coordinator shown in the coordinator view
 let CHAT_PEER = null;       // coordinator shown in the messages sheet
@@ -1978,7 +1979,7 @@ function renderChrome() {
   const cl = SNAP.budget?.cluster || {};
   $('projectName').textContent = `PeerSwarm · ${SNAP.project}`;
   const kv = (k, v, cls = '') => `<span class="kv ${cls}"><span>${k}</span><b>${esc(v)}</b></span>`;
-  const act = (SNAP.milestones || []).find(m => m.is_active);
+  const act = (SNAP.milestones || []).find(m => m.is_active && !isMilestoneClosed(m));
   const bits = [];
   if (act) {
     const tot = Math.max(1, act.open_count + act.in_progress_count + act.review_count + act.blocked_count + act.done_count);
@@ -2245,7 +2246,7 @@ function renderNow() {
 
   const pulse = getSummary('pulse', 'live');
   const recs = SNAP.budget?.recommendations || [];
-  const act = (SNAP.milestones || []).find(m => m.is_active);
+  const act = (SNAP.milestones || []).find(m => m.is_active && !isMilestoneClosed(m));
   let h = `<div class="card-h"><div class="card-t">Pulse</div><span class="spacer"></span>${aiTag(pulse)}</div>`;
   h += `<div class="card-b" style="display:flex;flex-direction:column;gap:8px">`;
   if (pulse && (pulse.short_title || pulse.summary)) h += `<div class="t1">${esc(pulse.short_title)}</div><div class="ai">${mdLine(pulse.summary, C1)}</div>`;
@@ -2535,17 +2536,38 @@ function eventRefs(e) { // what an event is about, from its recorded details
 }
 
 // ---------- WORK ----------
+function isMilestoneClosed(m) {
+  return String(m?.status || '').toLowerCase() === 'closed';
+}
 function milestoneRow(m, link) {
-  const tot = Math.max(1, m.open_count + m.in_progress_count + m.review_count + m.blocked_count + m.done_count);
+  const closed = isMilestoneClosed(m);
+  const open = Number(m.open_count) || 0, ip = Number(m.in_progress_count) || 0, rev = Number(m.review_count) || 0, blk = Number(m.blocked_count) || 0, done = Number(m.done_count) || 0;
+  const tot = Math.max(1, open + ip + rev + blk + done);
   const seg = (n, c) => n ? `<i style="flex:${n};background:${c};border-radius:999px;min-width:4px"></i>` : '';
-  const bar = `<div style="display:flex;gap:2px;height:8px">${seg(m.done_count, 'var(--good)')}${seg(m.review_count, 'var(--viol)')}${seg(m.in_progress_count, 'var(--accent)')}${seg(m.blocked_count, 'var(--crit-solid)')}${seg(m.open_count, 'var(--mute-bg)')}</div>`;
+  const bar = `<div style="display:flex;gap:2px;height:8px">${seg(done, 'var(--good)')}${seg(rev, 'var(--viol)')}${seg(ip, 'var(--accent)')}${seg(blk, 'var(--crit-solid)')}${seg(open, 'var(--mute-bg)')}</div>`;
   const head = `<div class="xp-main">
-      <div class="meta nowrap"><b class="t1">${m.is_active ? '★ ' : ''}${esc(m.title)}</b><span class="spacer"></span><span class="num" style="color:var(--tx);font-weight:650">${Math.round(m.done_count / tot * 100)}% done</span></div>
+      <div class="meta nowrap"><b class="t1 clamp1" style="min-width:0">${m.is_active && !closed ? '★ ' : ''}${esc(m.title)}</b>${closed ? tag('closed') : ''}<span class="spacer"></span><span class="num" style="color:var(--tx);font-weight:650;flex:none">${Math.round(done / tot * 100)}% done</span></div>
       ${bar}
-      <div class="t3 dots">${m.done_count} done · ${m.review_count} in review · ${m.in_progress_count} in progress${m.blocked_count ? ` · <span style="color:var(--crit)">${m.blocked_count} blocked</span>` : ''} · ${m.open_count} open</div>
+      <div class="t3 dots">${done} done · ${rev} in review · ${ip} in progress${blk ? ` · <span style="color:var(--crit)">${blk} blocked</span>` : ''} · ${open} open</div>
     </div>`;
   if (link) return `<div class="xp-h" role="button" tabindex="0" data-act="go" data-tab="work" data-seg="board">${head}${CHEV}</div>`;
   return `<div class="xp-h" style="cursor:default">${head}</div>`;
+}
+function milestonesBoxHtml(mss, showClosed) {
+  const all = Array.isArray(mss) ? mss : [];
+  if (!all.length) return '<div class="empty">No milestones yet. Create one with <span class="mono">peerswarm milestone create</span>.</div>';
+  const open = all.filter(m => !isMilestoneClosed(m));
+  const closed = all.filter(isMilestoneClosed);
+  const show = !!showClosed && closed.length > 0;
+  const shown = show ? [...open, ...closed] : open;
+  const toggle = closed.length
+    ? `<button type="button" class="chip" aria-pressed="${show}" data-act="milestones-closed">Show closed<span class="ct">${closed.length}</span></button>`
+    : '';
+  const head = `<div class="card-h"><div class="card-t">Milestones <span class="t3" style="font-weight:700">${shown.length}</span></div><span class="spacer"></span>${toggle}</div>`;
+  const body = shown.length
+    ? `<div class="list" style="border-top:1px solid var(--line)">${shown.map(m => milestoneRow(m, false)).join('')}</div>`
+    : '<div class="empty" style="border-top:1px solid var(--line)">No open milestones.</div>';
+  return head + body;
 }
 function itemRow(it, noOwner) {
   const full = FULL['item:' + it.id];
@@ -2655,7 +2677,8 @@ function renderWork() {
   if (seg === 'inbound') { ghSync(); return; }
   if (seg === 'board') {
     const mss = SNAP.milestones || [];
-    put('milestonesBox', mss.length ? `<div class="list">${mss.map(m => milestoneRow(m, false)).join('')}</div>` : '<div class="empty">No milestones yet. Create one with <span class="mono">peerswarm milestone create</span>.</div>');
+    if (!mss.some(isMilestoneClosed)) SHOW_CLOSED_MILESTONES = false;
+    put('milestonesBox', milestonesBoxHtml(mss, SHOW_CLOSED_MILESTONES));
     const all = SNAP.items || [];
     const kinds = [...new Set(all.map(i => i.kind))].sort();
     if (UI.itemKind !== 'all' && !kinds.includes(UI.itemKind)) UI.itemKind = 'all';
@@ -4989,7 +5012,7 @@ function renderStatus() {
   const rv = openReviewList();
   const tot24 = (SNAP.budget?.peers || []).reduce((s, p) => s + (p.tokens_24h || 0), 0);
   const wip = Object.entries(cl.active_wip_by_peer || {}).map(([k, v]) => `${k} ${v}`).join(' · ');
-  const act = (SNAP.milestones || []).find(m => m.is_active);
+  const act = (SNAP.milestones || []).find(m => m.is_active && !isMilestoneClosed(m));
   const sz = SNAP.summarizer;
   const ocr = SNAP.ocr;
   const ocrLine = ocr && ocr.configured
@@ -7139,6 +7162,12 @@ const ACT = {
   'mail-filter'(d) { UI.mailFilter = d.f; MAIL_LIMIT = 25; saveUI(); renderSwarm(); },
   'job-filter'(d) { UI.jobFilter = d.f; JOB_LIMIT = 40; saveUI(); renderHw(); },
   'item-kind'(d) { UI.itemKind = d.kind; saveUI(); renderWork(); },
+  'milestones-closed'(d, el) {
+    const hadFocus = document.activeElement === el;
+    SHOW_CLOSED_MILESTONES = !SHOW_CLOSED_MILESTONES;
+    renderWork();
+    if (hadFocus) $('milestonesBox')?.querySelector('[data-act="milestones-closed"]')?.focus({ preventScroll: true });
+  },
   'ocr-toggle'() { toggleOcr(); },
   'ocr-fallback-toggle'() { toggleOcrFallback(); },
   'item-group'() { UI.itemGroup = UI.itemGroup === 'owner' ? 'status' : 'owner'; saveUI(); ['agy', 'claude', 'codex', 'none', ...(SNAP.peers || []).map(p => p.id)].forEach(k => X.add('grp:owner:' + k)); renderWork(); },
