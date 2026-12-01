@@ -31435,6 +31435,8 @@ fn terminal_requests_need_a_signed_in_session_and_its_header() {
 
     tmux::enable_process_test_tmux_isolation();
     let (_tmp, root) = setup_temp_repo();
+    let config = root.join("peerswarm.toml");
+    std::fs::write(&config, std::fs::read_to_string(&config).unwrap() + "\n[terminal]\ncontrol = false\n").unwrap();
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
     let conn = open_workspace_db(&ws).unwrap();
@@ -31481,7 +31483,7 @@ fn terminal_requests_need_a_signed_in_session_and_its_header() {
     check(&format!("Cookie: {cookie}\r\n"), "403", &["session_header_required"]);
     check(&format!("Cookie: {cookie}\r\nX-Operator-Token: {token}\r\n"), "403", &["session_header_required"]);
 
-    // signed in, with the header: control is off unless the config turns it on
+    // signed in, with the header: this config turns control off, so every key request is refused
     let signed_in = format!("{csrf}Cookie: {cookie}\r\n");
     for (method, path, body) in &requests[1..] {
         let (head, answer) = request(method, path, &signed_in, body);
