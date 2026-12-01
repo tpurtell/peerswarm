@@ -529,67 +529,25 @@ function cut(a, b) {
   assert.deepEqual(renderedCalls[2], ['token=[REDACTED]']);
 }
 
-// 6. Verify /api/item summaries fallback in getSummary + itemDoc (Review #514 R1 #4).
+// 6. Verify /api/item summaries fallback in getSummary (Review #514 R1 #4). Since Item #164 the item page draws its rows
+// from the open document's own data, so the fallback is the open item (DOC.itemData) and nothing else.
 {
-  const seenReviewSummaries = [];
-  const seenJobSummaries = [];
-  const ctx = {
-    SNAP: {
-      items: [{ id: 12, title: 'Old item', status: 'done', priority: 'p1', kind: 'bug' }],
-      summaries: { item: {}, review: {}, job: {} },
-      github_repo: 'example/repo',
-    },
-    DOC: null,
-    C1: { compact: true },
-    CI: { item: true },
-    smNorm: (s) => s ? { title: s.short_title, line: s.summary, model: s.model } : null,
-    esc: (s) => String(s ?? ''),
-    chip: () => '',
-    stPill: () => '',
-    tag: () => '',
-    pn: () => '',
-    mdLine: (s) => s,
-    mdBody: (s) => s,
-    aiMark: () => '',
-    agoWords: () => '1m ago',
-    aboutBtn: () => '',
-    blockersOf: () => [],
-    blocksOf: () => [],
-    ms: (s) => Date.parse(s),
-    cap: () => true,
-    reviewRow: (rv) => { seenReviewSummaries.push(ctx._getSummary('review', rv.id)?.short_title || null); return ''; },
-    mergeRow: () => '',
-    jobRow: (j) => { seenJobSummaries.push(ctx._getSummary('job', j.id)?.short_title || null); return ''; },
-    artifactRowHtml: () => '',
-    discSection: () => '',
-    Array, Object, String,
+  const ctx = { SNAP: { summaries: { item: {}, review: {}, job: {} } }, DOC: null, Array, Object, String };
+  vm.runInNewContext(cut('function cap(name)', 'function aiTag(sm)') + '\nglobalThis._getSummary = getSummary;', ctx);
+  const summaries = {
+    item: { '12': { short_title: 'Item Summary Title', summary: 'Item summary body', model: 'm' } },
+    review: { '1': { short_title: 'Old Review Verdict', summary: 'Passed', model: 'm' } },
+    job: { '1': { short_title: 'Old Job Outcome', summary: 'Succeeded', model: 'm' } },
   };
-  const code = [
-    cut('function cap(name)', 'function aiTag(sm)'),
-    cut('function itemDoc(id, d, err)', 'async function openItem(id)'),
-  ].join('\n');
-  vm.runInNewContext(code + '\nglobalThis._itemDoc = itemDoc; globalThis._getSummary = getSummary;', ctx);
-
-  const detail = {
-    item: { id: 12, title: 'Old item', status: 'done', body: 'details' },
-    reviews: [{ id: 1, status: 'approved' }],
-    merges: [],
-    jobs: [{ id: 1, name: 'old-job', status: 'succeeded' }],
-    artifacts: [],
-    events: [],
-    comments: [],
-    discussion: [],
-    summaries: {
-      item: { '12': { short_title: 'Item Summary Title', summary: 'Item summary body', model: 'm' } },
-      review: { '1': { short_title: 'Old Review Verdict', summary: 'Passed', model: 'm' } },
-      job: { '1': { short_title: 'Old Job Outcome', summary: 'Succeeded', model: 'm' } },
-    },
-  };
-  const doc = ctx._itemDoc(12, detail);
-  assert.ok(doc.title.includes('Item Summary Title'));
-  assert.deepEqual(seenReviewSummaries, ['Old Review Verdict']);
-  assert.deepEqual(seenJobSummaries, ['Old Job Outcome']);
   assert.equal(ctx._getSummary('review', 1), null);
+  vm.runInNewContext('DOC = { itemData: { summaries: s } };', Object.assign(ctx, { s: summaries }));
+  assert.equal(ctx._getSummary('item', 12).short_title, 'Item Summary Title');
+  assert.equal(ctx._getSummary('review', 1).short_title, 'Old Review Verdict');
+  assert.equal(ctx._getSummary('job', 1).short_title, 'Old Job Outcome');
+  ctx.SNAP.summaries.review['1'] = { short_title: 'Live verdict' };
+  assert.equal(ctx._getSummary('review', 1).short_title, 'Live verdict', 'the snapshot wins over the open item');
+  vm.runInNewContext('DOC = null;', ctx);
+  assert.equal(ctx._getSummary('job', 1), null, 'nothing is left over once the item page is gone');
 }
 
 // 7. Verify lease countdowns update in place using the REAL DOM IDs derived directly from
