@@ -78,6 +78,7 @@ fn land_as(c: &Connection, number: i64, head: &str, rec: Option<&LandingRecord>,
         .unwrap();
     c.execute("UPDATE events SET created_at=?1 WHERE id=(SELECT MAX(id) FROM events)", [event_at])
         .unwrap();
+    c.execute("UPDATE merges SET updated_at=?1 WHERE id=?2", params![CREATED, m.id]).unwrap();
     m.id
 }
 fn land(c: &Connection, number: i64) -> i64 {
@@ -196,7 +197,8 @@ fn poll_at_every_point_of_the_landing() {
     poll(&mut c, &config(), "2026-12-01T03:00:40Z", &[row(101)]);
     assert_new(&c, 101, "merged, event not saved");
     c.execute_batch(&format!(
-        "UPDATE held SET created_at='{LANDED}'; INSERT INTO events SELECT * FROM held;"
+        "UPDATE held SET created_at='{LANDED}'; INSERT INTO events SELECT * FROM held;
+         UPDATE merges SET updated_at='{LANDED}';"
     ))
     .unwrap();
     poll(&mut c, &config(), POLL2, &[]);
@@ -248,8 +250,14 @@ fn merge_row_must_be_the_only_match_and_merged() {
             Box::leak(format!("UPDATE merges SET status='{status}' WHERE id={{m}}").into_boxed_str());
         run(&format!("merge status {status}"), false, |k| k.sql = sql);
     }
-    run("later changes to other merge fields", true, |k| {
-        k.sql = "UPDATE merges SET reviewer_peer='codex',note='n',updated_at='2030-01-01T00:00:00Z' WHERE id={m}"
+    run("changes to other merge fields by the event's time", true, |k| {
+        k.sql = "UPDATE merges SET reviewer_peer='codex',note='n' WHERE id={m}"
+    });
+    run("the merge row changed after the event", false, |k| {
+        k.sql = "UPDATE merges SET reviewer_peer='codex',updated_at='2026-12-01T03:00:31Z' WHERE id={m}"
+    });
+    run("an invalid time on the merge row", false, |k| {
+        k.sql = "UPDATE merges SET updated_at='soon' WHERE id={m}"
     });
     // The number was moved to a different PR with the same text and times.
     let (_dir, mut c) = db();
@@ -314,6 +322,14 @@ fn title_and_body_must_be_exactly_what_we_sent() {
     run("a different Unicode form", false, |k| {
         k.record.as_mut().unwrap().title_sha256 = sha256_hex("caf\u{e9}");
         k.row["title"] = json!("cafe\u{301}");
+    });
+    run("a row with no body field", false, |k| {
+        k.record.as_mut().unwrap().body_sha256 = sha256_hex("");
+        k.row.as_object_mut().unwrap().remove("body");
+    });
+    run("a row with no title field", false, |k| {
+        k.record.as_mut().unwrap().title_sha256 = sha256_hex("");
+        k.row.as_object_mut().unwrap().remove("title");
     });
     run("an empty body that GitHub returns as null", true, |k| {
         k.record.as_mut().unwrap().body_sha256 = sha256_hex("");
@@ -656,19 +672,56 @@ fn a_lost_damaged_or_bypassed_starting_id_hides_nothing() {
 #[test]
 fn a_new_starting_id_is_never_lower() {
     let (_dir, mut c) = db();
-    State::new(500, 99).save(&c).unwrap(); // the sequence does not match
+    State::new(500, 99).save(&c).unwrap(); // valid, but the sequence does not match
     assert_eq!(starting_id(&c).unwrap(), 500);
-    put_meta(&c, STATE_KEY, r#"{"v":1,"start_id":700,"activity_seq":0,"check":"0"}"#).unwrap();
-    assert_eq!(starting_id(&c).unwrap(), 700);
-    drop_meta(&c, STATE_KEY).unwrap();
-    put_meta(&c, &format!("{OBS_PREFIX}900"), "{}").unwrap();
-    assert_eq!(starting_id(&c).unwrap(), 900);
-    // A deleted entry's ID still counts.
-    drop_meta(&c, STATE_KEY).unwrap();
-    drop_meta(&c, &format!("{OBS_PREFIX}900")).unwrap();
+    // Lost or damaged after entries were deleted: every ID ever used still counts.
     poll(&mut c, &old_program(), POLL1, &[row(101), row(102)]);
     c.execute("DELETE FROM gh_intake", []).unwrap();
+    for text in ["", r#"{"v":1,"start_id":0,"activity_seq":2,"check":"0"}"#] {
+        put_meta(&c, STATE_KEY, text).unwrap();
+        assert_eq!(starting_id(&c).unwrap(), 2);
+    }
+    drop_meta(&c, STATE_KEY).unwrap();
     assert_eq!(starting_id(&c).unwrap(), 2);
+}
+
+#[test]
+fn a_damaged_value_cannot_turn_the_check_off() {
+    let (_dir, mut c) = db();
+    put_meta(&c, STATE_KEY, r#"{"v":1,"start_id":9223372036854775807,"activity_seq":0,"check":"0"}"#)
+        .unwrap();
+    put_meta(&c, &format!("{OBS_PREFIX}{}", i64::MAX), "{}").unwrap();
+    poll(&mut c, &config(), POLL1, &[row(101)]);
+    land(&c, 101);
+    poll(&mut c, &config(), POLL2, &[]);
+    assert_seen(&c, 101, "after a damaged starting ID");
+}
+
+#[test]
+fn a_second_landing_whose_event_is_missing_stays_new() {
+    for (case, second_at, seen) in [
+        ("saved one second after the first event", "2026-12-01T03:00:31Z", false),
+        // Known limit: both are whole seconds, so this one cannot be told apart.
+        ("limit_same_second_second_landing_without_its_event", LANDED, true),
+    ] {
+        let (_dir, mut c) = db();
+        poll(&mut c, &config(), POLL1, &[row(101)]);
+        let id = land(&c, 101);
+        let rec = record(101);
+        merge::set_merge_status_with_record(
+            &c, id, "merged", "agy", None, Some(HEAD), Some(101), Some(&rec),
+        )
+        .unwrap();
+        // The second status is saved, but its event is not.
+        c.execute("DELETE FROM events WHERE id=(SELECT MAX(id) FROM events)", []).unwrap();
+        c.execute("UPDATE merges SET updated_at=?1 WHERE id=?2", params![second_at, id]).unwrap();
+        poll(&mut c, &config(), POLL2, &[]);
+        if seen {
+            assert_seen(&c, 101, case);
+        } else {
+            assert_new(&c, 101, case);
+        }
+    }
 }
 
 #[test]
@@ -681,25 +734,38 @@ fn observations_are_limited_in_time_and_number() {
         poll(&mut c, &config(), POLL1, &[row(101)]);
         land(&c, 101);
         poll(&mut c, &config(), next, &[row(101)]);
-        assert_eq!(!is_new(&c, 1010), seen, "{case}");
+        if seen {
+            assert_seen(&c, 101, case);
+        } else {
+            assert_new(&c, 101, case);
+        }
         assert_eq!(observations(&c), 0, "{case}");
     }
-    let (_dir, mut c) = db();
-    for n in 0..MAX_OBSERVATIONS {
-        let saved = Observation {
-            v: 1,
-            revision: "x".into(),
-            merged_at: CLOSED.into(),
-            saved_at: POLL1.into(),
-        };
-        // Keys for entries that do not exist; the check after each poll removes them.
-        put_meta(&c, &format!("{OBS_PREFIX}{}", 1000 + n), &serde_json::to_string(&saved).unwrap())
-            .unwrap();
+    // Keys for entries that do not exist. A full list that has not expired leaves no room.
+    for (case, saved_at, seen) in [
+        ("a full list", POLL1, false),
+        ("a full list that has expired", "2026-11-29T00:00:00Z", true),
+    ] {
+        let (_dir, mut c) = db();
+        for n in 0..MAX_OBSERVATIONS {
+            let saved = Observation {
+                v: 1,
+                revision: "x".into(),
+                merged_at: CLOSED.into(),
+                saved_at: saved_at.into(),
+            };
+            let text = serde_json::to_string(&saved).unwrap();
+            put_meta(&c, &format!("{OBS_PREFIX}{}", 1000 + n), &text).unwrap();
+        }
+        land(&c, 101);
+        poll(&mut c, &config(), POLL1, &[row(101)]);
+        if seen {
+            assert_seen(&c, 101, case);
+        } else {
+            assert_new(&c, 101, case);
+        }
+        assert_eq!(observations(&c), 0);
     }
-    land(&c, 101);
-    poll(&mut c, &config(), POLL1, &[row(101)]);
-    assert_new(&c, 101, "over the limit");
-    assert_eq!(observations(&c), 0);
 }
 
 /// Fields the feed shows but the revision does not cover.
