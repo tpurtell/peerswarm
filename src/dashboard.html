@@ -7227,10 +7227,8 @@ function termClosed() {
 }
 function termSignedOut() {
   TERM_WAITING = null;
+  if (TERM) { TERM.control = null; hideSheet('termSheet'); }   // first, and it closes its own reading mode
   if (READ) { READ_VIEW.clear(); if (SHEETS.includes('readSheet')) hideSheet('readSheet'); }
-  if (!TERM) return;
-  TERM.control = null;
-  hideSheet('termSheet');
 }
 // Not the page's usual request helper, because it sends a refused request again. These are sent once.
 async function termFetch(url, body, ms, keepalive) {
@@ -7488,7 +7486,7 @@ function termPaintPanel() {
   const T = TERM, can = termCan(), off = can ? 'disabled' : '';
   if (T.info && !T.info.control_on) { $('tmPanel').hidden = true; return; }
   $('tmPanel').hidden = false;
-  if (T.phone && T.tab === 'keys' && $('tmText')) { termPaintMods(); return; }   // never redraw a box that is being typed in
+  if (T.phone && T.tab === 'keys' && $('tmText')) { termPaintMods(); $('tmSug').textContent = termSugText(); return; }   // never redraw a box that is being typed in
   const key = (k, label, cls = '', aria = '') => `<button class="tk ${cls}" data-act="term-key" data-key="${esc(k)}" ${off} ${aria ? `aria-label="${esc(aria)}"` : ''}>${label}</button>`;
   const ctrl = T.mods.ctrl !== 'off', shift = T.mods.shift !== 'off';
   const char = (c) => {
@@ -7517,9 +7515,10 @@ function termPaintPanel() {
       + row(`<button class="tk fn w2" data-act="term-page" data-page="${next[0]}">${next[1]}</button>`, ...[...rows[2]].map(char), key('backspace', '⌫', 'fn w2', 'Backspace'))
       + row(`<button class="tk fn w2" data-act="term-phone" aria-label="Use this device's keyboard">Text…</button>`, key('delete', 'Del', 'fn w2', 'Delete'), key(' ', 'Space', 'w5'), key('enter', 'Enter', 'enter w5'));
   }
-  put('tmPanel', `<div class="tm-tabs" role="group" aria-label="What to show"><button class="btn sm" data-act="term-tab" data-tab="options" aria-pressed="${T.tab === 'options'}">Suggestions${T.options.length ? ` (${T.options.length})` : ''}</button>
+  put('tmPanel', `<div class="tm-tabs" role="group" aria-label="What to show"><button class="btn sm" id="tmSug" data-act="term-tab" data-tab="options" aria-pressed="${T.tab === 'options'}">${termSugText()}</button>
     <button class="btn sm" data-act="term-tab" data-tab="keys" aria-pressed="${T.tab !== 'options'}">Keyboard</button></div>${body}`);
 }
+function termSugText() { return `Suggestions${TERM.options.length ? ` (${TERM.options.length})` : ''}`; }
 function termPaintMods() { // the modifiers only, around a box that is being typed in
   document.querySelectorAll('#tmPanel [data-act="term-mod"]').forEach(b => {
     const st = TERM.mods[b.dataset.mod];

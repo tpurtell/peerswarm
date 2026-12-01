@@ -295,6 +295,22 @@ await check('reading mode drops what was waiting', async () => {
   p.api.termPress('z'); await settle();
   assert.deepEqual(p.to('/keys').flatMap(b => b.keys), [{ text: 'a' }, { text: 'z' }]);
 });
+await check('signing out while reading sends and reads nothing more', async () => {
+  const p = await open();
+  p.api.termPress('a'); await settle();
+  p.api.openReading('claude', 'terminal'); await settle();
+  const before = p.calls.length;
+  p.env.reply = async () => ({ status: 401, json: { code: 'auth_required' } });
+  p.api.termPoll(); await settle();
+  assert.deepEqual([p.calls.length - before, p.env.SHEETS, p.api.T()], [1, [], null]);
+});
+await check('the Suggestions count changes without touching the text box', async () => {
+  const p = await open();
+  p.api.T().tab = 'keys'; p.api.T().phone = true; p.el('tmText').value = 'half a mess';
+  const panel = p.el('tmPanel').innerHTML = 'the same panel';
+  p.s.screen = screen({ hash: 'H2', options: [{ id: 'menu-1', label: 'One' }] }); p.api.termPoll(); await settle();
+  assert.deepEqual([p.el('tmSug').textContent, p.el('tmText').value, p.el('tmPanel').innerHTML], ['Suggestions (1)', 'half a mess', panel]);
+});
 { // nothing opens, closes or is marked as seen by itself. Alerts work if they are there
   const alerts = { json: { ok: true, peer: 'claude', devices: 1, alerts: [{ id: 'a1', label: 'approval', first: { at: 'x', result: 'sent' }, seen_at: null }] } };
   const p = await open({ alerts });
