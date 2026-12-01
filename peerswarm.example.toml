@@ -68,6 +68,13 @@ gpu_poll_interval_secs = 15
 # including approvals. Set this to false to make it view only.
 control = true
 
+[questions]
+# Let DeepSeek answer quick questions about an item. It needs [summarizer] on, with a fast DeepSeek route there.
+# Nothing is sent until you ask. Each question makes at most 4 calls, and questions and answers aren't saved.
+enabled = false
+# Most questions in any hour, including ones that fail (1 to 60). Summaries have their own limits.
+max_per_hour = 20
+
 [telemetry]
 # Optional read-only external GPU/host SQLite telemetry DB (e.g. gpu-powerd-webui / nvidiatempgraph).
 # Falls back to local `nvidia-smi` when unset or missing.

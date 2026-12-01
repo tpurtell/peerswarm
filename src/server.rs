@@ -13,6 +13,7 @@ use crate::operator;
 use crate::pm;
 use crate::prompt_alerts;
 use crate::push;
+use crate::questions;
 use crate::resource;
 use crate::review;
 use crate::schedule;
@@ -965,6 +966,7 @@ pub(crate) fn handle_connection(
                     | "/api/operator/ocr"
                     | "/api/operator/prompt/alerts"
                     | "/api/operator/prompt/seen"
+                    | "/api/operator/question"
                     | "/api/operator/github-intake/read"
                     | "/api/operator/github-intake/propose"
                     | "/api/operator/github-intake/work-item"
@@ -1293,6 +1295,22 @@ pub(crate) fn handle_connection(
         if matches!(path, "/api/operator/prompt/alerts" | "/api/operator/prompt/seen") {
             let seen = path.ends_with("/seen");
             return handle_prompt_post(&mut stream, &ws, &conn, &caller, has_session_header, seen, &body_buf, renew_cookie.as_deref());
+        }
+        if path == "/api/operator/question" {
+            // It checks the sign-in again just before the answer is sent.
+            let (status, body) = match questions::post(&ws, &conn, start, &body_buf, &mut questions::ask_model) {
+                Ok(answer) => (200, answer),
+                Err(failure) => (failure.status, failure.json()),
+            };
+            return write_response_with_opt_cookie(
+                &mut stream,
+                status,
+                status_reason(status),
+                "application/json",
+                body.to_string().as_bytes(),
+                accept_gzip,
+                renew_cookie.as_deref(),
+            );
         }
         if path.starts_with("/api/terminal/") {
             let reply = terminal::Operator::from(&caller, has_session_header)
@@ -2845,6 +2863,9 @@ fn build_snapshot_value_opts(
     }
     if ws.config.colab.enabled {
         capabilities.push("colab");
+    }
+    if questions::available(ws) {
+        capabilities.push(questions::CAPABILITY_ITEM);
     }
     if ws.config.ocr.is_configured() {
         capabilities.push("reviews.ocr");
@@ -4644,7 +4665,9 @@ fn status_reason(status: u16) -> &'static str {
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         429 => "Too Many Requests",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     }
 }

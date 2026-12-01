@@ -389,6 +389,8 @@ pub struct Config {
     #[serde(default)]
     pub summarizer: SummarizerConfig,
     #[serde(default)]
+    pub questions: QuestionsConfig,
+    #[serde(default)]
     pub ocr: OcrConfig,
     #[serde(default)]
     pub github: GithubConfig,
@@ -832,6 +834,34 @@ pub struct SummarizerConfig {
     /// At the limit, skip reasoning routes and use the configured fast routes.
     #[serde(default = "default_summarizer_reasoning_calls_per_hour")]
     pub max_reasoning_calls_per_hour: usize,
+}
+
+/// `[questions]`: quick questions about an item, answered by DeepSeek (item #165). Off by default. They also need
+/// `[summarizer] enabled` and a fast DeepSeek route there, but not its call limits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionsConfig {
+    /// Let the operator ask questions. Nothing is sent until they do
+    #[serde(default)]
+    pub enabled: bool,
+    /// Most questions in any hour, including ones that fail (default 20, from 1 to 60). Each makes at most 4 calls
+    #[serde(default = "default_questions_per_hour")]
+    pub max_per_hour: usize,
+}
+
+impl QuestionsConfig {
+    pub fn hourly_limit(&self) -> usize {
+        self.max_per_hour.clamp(1, 60)
+    }
+}
+
+impl Default for QuestionsConfig {
+    fn default() -> Self {
+        Self { enabled: false, max_per_hour: default_questions_per_hour() }
+    }
+}
+
+fn default_questions_per_hour() -> usize {
+    20
 }
 
 /// Independent credentials and pinned model for a secondary endpoint.

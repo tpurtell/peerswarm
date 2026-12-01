@@ -166,10 +166,10 @@ fn read_api_key_file(raw_path: &str) -> Option<String> {
     None
 }
 
-struct SummaryRoute<'a> {
-    api_base: &'a str,
-    model: &'a str,
-    api_key: String,
+pub(crate) struct SummaryRoute<'a> {
+    pub(crate) api_base: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) api_key: String,
     reasoning_effort: Option<&'a str>,
 }
 
@@ -206,6 +206,14 @@ fn available_routes(ws: &Workspace) -> Vec<SummaryRoute<'_>> {
         }
     }
     routes
+}
+
+/// The one route a quick question uses (item #165): the first fast one with a key that's DeepSeek's own API, or a
+/// DeepSeek model on OpenRouter.
+pub(crate) fn question_route(ws: &Workspace) -> Option<SummaryRoute<'_>> {
+    available_routes(ws).into_iter().find(|r| {
+        r.reasoning_effort.is_none() && (is_deepseek_api(r.api_base) || (is_openrouter_api(r.api_base) && r.model.starts_with("deepseek/")))
+    })
 }
 
 pub fn upsert_summary(
@@ -1347,7 +1355,6 @@ fn call_llm(
     user_prompt: &str,
     combined: bool,
 ) -> Result<LlmReply> {
-    let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
     let mut payload = summary_payload(
         api_base,
         model,
@@ -1359,12 +1366,44 @@ fn call_llm(
         payload["max_tokens"] = serde_json::json!(COMBINED_MAX_TOKENS);
     }
     let read_secs = if reasoning_effort.is_some() { SUMMARY_REASONING_READ_TIMEOUT_SECS } else { SUMMARY_FAST_READ_TIMEOUT_SECS };
+    let limits = HttpLimits {
+        connect: Duration::from_secs(SUMMARY_CONNECT_TIMEOUT_SECS as u64),
+        read: Duration::from_secs(read_secs as u64),
+        write: Duration::from_secs(SUMMARY_WRITE_TIMEOUT_SECS as u64),
+        total: Duration::from_secs((SUMMARY_CONNECT_TIMEOUT_SECS + SUMMARY_WRITE_TIMEOUT_SECS + read_secs) as u64),
+        max_reply_bytes: None,
+    };
+    parse_llm_reply(&post_chat(api_base, api_key, &payload, &limits)?)
+}
+
+/// The limits for one chat-completions request.
+pub(crate) struct HttpLimits {
+    connect: Duration,
+    read: Duration,
+    write: Duration,
+    total: Duration,
+    /// None keeps ureq's own limit.
+    max_reply_bytes: Option<u64>,
+}
+
+impl HttpLimits {
+    /// A quick question's call (item #165) takes at most `total`.
+    pub(crate) fn for_question(total: Duration, max_reply_bytes: u64) -> Self {
+        let connect = Duration::from_secs(SUMMARY_CONNECT_TIMEOUT_SECS as u64).min(total);
+        HttpLimits { connect, read: total, write: total, total, max_reply_bytes: Some(max_reply_bytes) }
+    }
+}
+
+/// Send one chat-completions request, with no retry, and return its raw reply. Summaries, screen checks and quick
+/// questions share only this.
+pub(crate) fn post_chat(api_base: &str, api_key: &str, payload: &serde_json::Value, limits: &HttpLimits) -> Result<String> {
+    let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout_connect(Duration::from_secs(SUMMARY_CONNECT_TIMEOUT_SECS as u64))
-        .timeout_read(Duration::from_secs(read_secs as u64))
-        .timeout_write(Duration::from_secs(SUMMARY_WRITE_TIMEOUT_SECS as u64))
-        .timeout(Duration::from_secs((SUMMARY_CONNECT_TIMEOUT_SECS + SUMMARY_WRITE_TIMEOUT_SECS + read_secs) as u64))
+        .timeout_connect(limits.connect)
+        .timeout_read(limits.read)
+        .timeout_write(limits.write)
+        .timeout(limits.total)
         .build();
 
     let resp = agent
@@ -1384,7 +1423,14 @@ fn call_llm(
             }
         })?;
 
-    let body = resp.into_string().map_err(|e| {
+    let body = match limits.max_reply_bytes {
+        None => resp.into_string(),
+        Some(max) => {
+            let mut body = String::new();
+            resp.into_reader().take(max + 1).read_to_string(&mut body).map(|_| body)
+        }
+    };
+    let body = body.map_err(|e| {
         let message = sanitize_err(&e.to_string(), api_key);
         if matches!(
             e.kind(),
@@ -1398,7 +1444,19 @@ fn call_llm(
             anyhow::anyhow!(message)
         }
     })?;
-    parse_llm_reply(&body)
+    if limits.max_reply_bytes.is_some_and(|max| body.len() as u64 > max) {
+        bail!("the reply is too long");
+    }
+    Ok(body)
+}
+
+/// Turn off reasoning for a quick question's route (item #165), the same way as for fast summaries.
+pub(crate) fn turn_off_reasoning(api_base: &str, payload: &mut serde_json::Value) {
+    if is_openrouter_api(api_base) {
+        payload["reasoning"] = serde_json::json!({ "enabled": false });
+    } else {
+        payload["thinking"] = serde_json::json!({ "type": "disabled" });
+    }
 }
 
 fn sanitize_err(err: &str, api_key: &str) -> String {

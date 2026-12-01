@@ -24,6 +24,7 @@ pub mod pm;
 pub mod proc_util;
 pub mod prompt_alerts;
 pub mod push;
+pub mod questions;
 pub mod resource;
 pub mod review;
 pub mod schedule;
