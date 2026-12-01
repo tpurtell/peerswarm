@@ -588,7 +588,6 @@ pub(crate) struct Check {
     pub text: String,
     pane: PaneId,
     hash: String,
-    nudge: bool,
 }
 
 struct Seen {
@@ -650,7 +649,16 @@ impl Watcher {
         }
         let Some(seen) = self.seen.get_mut(peer_id) else { return Ok(None); };
         seen.reads += 1;
-        if current || seen.reads < SETTLE_READS || now.duration_since(seen.since) < SETTLE || seen.wait_until.is_some_and(|t| now < t) {
+        if current || seen.reads < SETTLE_READS || now.duration_since(seen.since) < SETTLE {
+            return Ok(None);
+        }
+        // Code proves this one, so it doesn't need the model. A wrong label or a failed call can't lose it.
+        if unsent_nudge(peer_id, cli, &look.screen) {
+            let state = ScreenState::new("ok", Some(("draft", needs_person("draft", true))), &seen.pane, Some(seen.hash.clone()));
+            save_screen_state(conn, peer_id, &state)?;
+            return Ok(None);
+        }
+        if seen.wait_until.is_some_and(|t| now < t) {
             return Ok(None);
         }
         let literals = sessions::collect_known_secret_literals(ws);
@@ -661,8 +669,7 @@ impl Watcher {
             self.save_failed(ws, conn, peer_id, &pane, Some(hash), "redaction unclear")?;
             return Ok(None);
         };
-        let nudge = unsent_nudge(peer_id, cli, &look.screen);
-        Ok(Some(Check { peer_id: peer_id.into(), text, pane: seen.pane.clone(), hash: seen.hash.clone(), nudge }))
+        Ok(Some(Check { peer_id: peer_id.into(), text, pane: seen.pane.clone(), hash: seen.hash.clone() }))
     }
 
     /// `why` is always a fixed label. It goes in the server log, because the row has no field for it.
@@ -706,7 +713,7 @@ impl Watcher {
                         notes.insert(check.peer_id.clone(), (check.hash.clone(), reply.clone()));
                     }
                 }
-                let state = unchanged.then(|| (reply.state, needs_person(reply.state, check.nudge)));
+                let state = unchanged.then(|| (reply.state, needs_person(reply.state, false))); // `see` handles nudges
                 let result = if unchanged { "ok" } else { "outdated" };
                 save_screen_state(conn, &check.peer_id, &ScreenState::new(result, state, &check.pane, Some(check.hash.clone())))
             }

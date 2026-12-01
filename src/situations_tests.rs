@@ -880,7 +880,7 @@ fn a_result_for_a_screen_that_changed_is_outdated() {
     assert!(screen_note("claude", &check.hash).is_none());
     // The second look in `finish` uses the live pane. This test has none, so the result can't be current.
     let now = reply("question");
-    let check = Check { peer_id: "claude".into(), text: check.text, pane: p, hash: check.hash, nudge: false };
+    let check = Check { peer_id: "claude".into(), text: check.text, pane: p, hash: check.hash };
     c.watcher.finish(&c.ws, &c.conn, &check, Ok(Some(&now))).unwrap();
     assert_eq!(saved(&c.conn).result, "outdated");
 }
@@ -918,7 +918,7 @@ fn failed_checks_wait_longer_each_time_and_never_replace_a_good_result() {
         c.save(t + 61, &check, part, true);
         assert_eq!(saved(&c.conn), ok);
     }
-    let other = Check { hash: "0".repeat(64), peer_id: "claude".into(), text: String::new(), pane: p, nudge: false };
+    let other = Check { hash: "0".repeat(64), peer_id: "claude".into(), text: String::new(), pane: p };
     c.save(t + 62, &other, Err("the call failed"), true);
     assert_eq!(saved(&c.conn).result, "failed");
 }
@@ -955,14 +955,35 @@ fn no_key_or_unclear_redaction_means_a_failed_check_and_nothing_to_send() {
 }
 
 #[test]
-fn only_an_exact_unsent_nudge_makes_a_draft_need_someone() {
-    for (text, want) in [(tmux::default_nudge_text("claude", 3), true), (tmux::default_nudge_text("codex", 3), false), ("my own text".into(), false)] {
+fn an_exact_unsent_nudge_needs_someone_without_the_model() {
+    let p = pane_id(10);
+    let nudge = draft("claude", 24, &wrap(&tmux::default_nudge_text("claude", 3), 76), &[]);
+    // It's saved once it has settled, with no check to send, even during the wait after a failed check.
+    let mut c = Clock::new();
+    let other = screen(24, &menu("claude", &["Yes", "No"], 0));
+    for t in [0, 6] { assert!(c.see(t, read(&p, &other)).is_none()); }
+    let check = c.see(12, read(&p, &other)).unwrap();
+    c.save(12, &check, Err("the call failed"), true);
+    for t in [14, 20] {
+        assert!(c.see(t, read(&p, &nudge)).is_none());
+        assert_eq!(saved(&c.conn).result, "failed", "not settled yet");
+    }
+    assert!(c.see(26, read(&p, &nudge)).is_none(), "no model call");
+    let row = saved(&c.conn);
+    assert_eq!((row.result.as_str(), row.state.as_deref(), row.needs_person), ("ok", Some("draft"), Some(true)));
+    assert!(row.is_current(&p, &screen_hash(&c.ws, "claude", &nudge).unwrap()));
+    // It isn't saved again while it's unchanged, and it's outdated as soon as it's sent.
+    assert!(c.see(600, read(&p, &nudge)).is_none());
+    assert_eq!(saved(&c.conn), row);
+    assert!(c.see(606, read(&p, &draft("claude", 24, &[String::new()], &[]))).is_none());
+    assert_eq!(saved(&c.conn).result, "outdated");
+    // Any other draft goes to the model, and never needs anyone, whatever it says about a draft.
+    for text in [tmux::default_nudge_text("codex", 3), tmux::default_nudge_text("claude", 3) + " now", "my own text".into()] {
         let mut c = Clock::new();
-        let (p, s) = (pane_id(10), draft("claude", 24, &wrap(&text, 76), &[]));
-        c.see(0, read(&p, &s));
-        c.see(6, read(&p, &s));
-        let check = c.see(12, read(&p, &s)).unwrap();
-        for (state, needs) in [("draft", want), ("idle", false), ("working", false), ("question", true)] {
+        let s = draft("claude", 24, &wrap(&text, 76), &[]);
+        for t in [0, 6] { assert!(c.see(t, read(&p, &s)).is_none()); }
+        let check = c.see(12, read(&p, &s)).expect("the model checks it");
+        for (state, needs) in [("draft", false), ("idle", false), ("working", false), ("question", true)] {
             c.save(13, &check, Ok(Some(&reply(state))), true);
             assert_eq!((saved(&c.conn).state.as_deref(), saved(&c.conn).needs_person), (Some(state), Some(needs)), "{text}");
         }
@@ -971,5 +992,5 @@ fn only_an_exact_unsent_nudge_makes_a_draft_need_someone() {
 
 pub(crate) fn settled_check(ws: &Workspace, text: &str) -> Check {
     let screen = screen(24, &[text.to_string()]);
-    Check { peer_id: "claude".into(), text: screen.text(), pane: pane_id(10), hash: screen_hash(ws, "claude", &screen).unwrap(), nudge: false }
+    Check { peer_id: "claude".into(), text: screen.text(), pane: pane_id(10), hash: screen_hash(ws, "claude", &screen).unwrap() }
 }
