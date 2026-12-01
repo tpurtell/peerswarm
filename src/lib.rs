@@ -2704,7 +2704,8 @@ pub fn run(cli: Cli) -> Result<i32> {
             if probe || force_probe {
                 let _ = usage::sync_token_usage(&ws, &conn);
                 let _ = usage::sample_gpus(&ws, &conn);
-                for peer_id in ws.config.peers.keys() {
+                for (peer_id, peer) in &ws.config.peers {
+                    if usage::typed_check_off(peer_id, &peer.cli) { eprintln!("{peer_id}: {}", usage::AGY_CHECK_OFF); }
                     let _ = usage::probe_peer_usage(&ws, &conn, peer_id, force_probe);
                 }
             } else {
@@ -2775,6 +2776,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                         println!("{}", serde_json::to_string_pretty(&list)?);
                     } else {
                         for r in &list {
+                            if let Some(why) = &r.skipped {
+                                println!("Skipped {}: {why}", r.peer_id);
+                                continue;
+                            }
                             println!(
                                 "Rechecked {} (active={} cleared={} probed={} switched_to={})",
                                 r.peer_id,

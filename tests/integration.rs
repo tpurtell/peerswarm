@@ -14828,12 +14828,6 @@ fn agy_task_screen() -> String {
     format!("  Done. Waiting for reviews.\n{RULE}\n>\n{RULE}\n● [10:48:40] 33m timer running\n{RULE}\n? for shortcuts    Gemini 4 Neon · high · 1 task(s) · /tasks · AI Credits: 17136\n")
 }
 
-/// The agy cause in #141: this idle screen was refused, so nothing was typed. Both kinds of check must read it.
-#[test]
-fn test_usage_check_reads_agy_with_its_task_footer() {
-    check_reads_while_helpers_run(vec![("agy idle, timer row, task count and credits", "agy", false, agy_task_screen())]);
-}
-
 /// The same footer never makes an unsafe agy screen safe: no reading, and not one byte typed.
 #[test]
 fn test_usage_check_types_nothing_on_unsafe_agy_task_screens() {
@@ -14904,51 +14898,6 @@ fn test_usage_check_types_nothing_on_unsafe_claude_more_rows() {
 #[test]
 fn test_usage_check_reads_while_helpers_run() {
     check_reads_while_helpers_run(helper_screens());
-}
-
-/// The same for agy. This does not prove what Escape does to the real CLI's helpers.
-#[test]
-fn test_usage_check_reads_agy_while_helpers_run() {
-    check_reads_while_helpers_run(agy_helper_screens().into_iter().map(|(name, recorded, screen)| (name, "agy", recorded, screen)).collect());
-}
-
-/// agy: automatic checks at most every 15 minutes, saved across restarts. After a sign of an interruption, the operator
-/// is told once, nothing more is typed, and automatic checks stop.
-#[test]
-fn test_usage_check_limits_agy_and_reports_an_interruption_once() {
-    let (_, _, idle) = agy_helper_screens().remove(0);
-    let peer = FakeUsagePeer::start("agy", &idle, "normal", "");
-    assert!(peer.check(false).0);
-    let keys = peer.keys();
-    assert!(!peer.check(false).0, "a second automatic check must wait");
-    assert_eq!(peer.keys(), keys);
-    // The limit is saved, so a restart keeps it. It does not limit Refresh, which a person asks for.
-    let reopened = open_workspace_db(&peer.ws).unwrap();
-    assert!(peerswarm::usage::probe_peer_usage(&peer.ws, &reopened, "agy", false).unwrap().is_none(), "a restart must keep the limit");
-    assert_eq!(peer.keys(), keys);
-    assert!(peer.check(true).0, "Refresh must still work");
-    let keys = peer.keys();
-    assert!(!peer.check(false).0, "a Refresh also starts the 15 minutes for automatic checks");
-    assert_eq!(peer.keys(), keys);
-    // Another coordinator's time is not this one's.
-    let old = (chrono::Utc::now() - chrono::Duration::minutes(16)).to_rfc3339();
-    peerswarm::db::set_meta(&peer.conn, "usage.agy_check_at.other", &peerswarm::models::now_iso()).unwrap();
-    peerswarm::db::set_meta(&peer.conn, "usage.agy_check_at.agy", &old).unwrap();
-    assert!(peer.check(false).0, "after 15 minutes it may check again");
-    drop(peer);
-
-    let peer = FakeUsagePeer::start("agy", &idle, "interrupts", &idle.replace("  Done. Waiting for reviews.", "  Done. Waiting for reviews.\n  Interrupted (example text)"));
-    assert!(peer.check(false).0);
-    assert_eq!(peer.keys(), peer.one_check(), "nothing is typed after a sign");
-    let count = |sql: &str| peer.conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-    let (events, told) = ("SELECT COUNT(*) FROM events WHERE kind='usage.possible_interruption'",
-        "SELECT COUNT(*) FROM messages WHERE to_peer='operator' AND kind='chat' AND subject='A usage check may have interrupted work'");
-    assert_eq!((count(events), count(told)), (1, 1));
-    assert_eq!(count("SELECT COUNT(*) FROM operator_asks"), 0);
-    peerswarm::db::set_meta(&peer.conn, "usage.agy_check_at.agy", &old).unwrap();
-    assert!(!peer.check(false).0, "automatic checks must stop after a sign");
-    assert_eq!(peer.keys(), peer.one_check());
-    assert_eq!((count(events), count(told)), (1, 1));
 }
 
 fn check_reads_while_helpers_run(screens: Vec<(&'static str, &'static str, bool, String)>) {
@@ -15061,10 +15010,10 @@ fn after_each_capture(peer: &FakeUsagePeer, script: &str) {
 /// look would wait for the lock, and then type into the working screen.
 #[test]
 fn test_usage_check_saves_nothing_between_the_last_look_and_typing() {
-    let idle = format!("  Done.\n{RULE}\n>\n{RULE}\n? for shortcuts                             Gemini 4 Neon · high\n");
-    let working = format!("⣯  Running command... 1s\n{RULE}\n>\n{RULE}\nesc to cancel                               Gemini 4 Neon · high\n");
-    let peer = FakeUsagePeer::start("agy", &idle, "flip", &working);
-    // The captures of one agy check: health (1), the first look (2), the last look (3).
+    let idle = helper_screens()[0].3.clone();
+    let working = idle.replace("  Done.", "• Working (12s • esc to interrupt)");
+    let peer = FakeUsagePeer::start("codex", &idle, "flip", &working);
+    // The captures of one codex check: health (1), the first look (2), the last look (3).
     after_each_capture(&peer, "if [ $n = 3 ]; then touch want_lock; i=0; while [ ! -e locked ] && [ $i -lt 40 ]; do sleep 0.02; i=$((i+1)); done; fi\n");
     let (db, dir) = (peer.ws.db_path.clone(), peer.dir.clone());
     let conn = peerswarm::db::open_db(&db).unwrap(); // opened now, so that only the lock itself is taken during the look
@@ -15092,16 +15041,16 @@ fn test_usage_check_saves_nothing_between_the_last_look_and_typing() {
 /// A last look that took too long is out of date, so nothing is typed. Refresh's saved time is put back.
 #[test]
 fn test_usage_check_types_nothing_after_a_slow_last_look() {
-    let idle = format!("  Done.\n{RULE}\n>\n{RULE}\n? for shortcuts                             Gemini 4 Neon · high\n");
-    let peer = FakeUsagePeer::start("agy", &idle, "normal", "");
+    let idle = helper_screens()[0].3.clone();
+    let peer = FakeUsagePeer::start("codex", &idle, "normal", "");
     let earlier = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
-    peerswarm::db::set_meta(&peer.conn, "budget.refresh.agy", &earlier).unwrap();
+    peerswarm::db::set_meta(&peer.conn, "budget.refresh.codex", &earlier).unwrap();
     after_each_capture(&peer, "if [ $n = 3 ]; then sleep 1.5; fi\n");
     let (read, outcome) = peer.check(true);
     assert_eq!(peer.log("captures").lines().count(), 3, "there was no third look: {outcome}");
     assert!(!read, "{outcome}");
     assert_eq!(peer.keys(), "");
-    assert_eq!(peerswarm::db::get_meta(&peer.conn, "budget.refresh.agy"), Some(earlier));
+    assert_eq!(peerswarm::db::get_meta(&peer.conn, "budget.refresh.codex"), Some(earlier));
 }
 
 /// An idle screen that turns into a working one: once just after the first look, and once after the look 3 seconds
@@ -15139,7 +15088,7 @@ fn test_usage_check_sends_one_escape_and_reports_a_screen_left_open() {
         format!("⣯  Running command... 1s\n{RULE}\n>\n{RULE}\nesc to cancel                               Gemini 4 Neon · high\n")
     };
     let mut problems = Vec::new();
-    for cli in ["claude", "agy"] {
+    for cli in ["claude"] {
         for refresh in [false, true] {
             let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
             for (mode, other, want_keys) in [
@@ -15171,7 +15120,6 @@ fn test_usage_check_sends_one_escape_and_reports_a_screen_left_open() {
 fn test_usage_check_closes_its_screen_when_a_helper_starts_and_ignores_credit_text() {
     for (cli, idle) in [
         ("claude", format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")),
-        ("agy", format!("  Done.\n{RULE}\n>\n{RULE}\n? for shortcuts                             Gemini 4 Neon · high\n")),
     ] {
         for refresh in [false, true] {
             let peer = FakeUsagePeer::start(cli, &idle, "normal", "");
@@ -15399,6 +15347,84 @@ fn test_usage_check_types_nothing_on_unsafe_codex_card_screens() {
             assert_eq!((read, peer.keys().as_str()), (false, ""), "{name} refresh={refresh}: {outcome}");
         }
     }
+}
+
+/// Every saved value in some rows, as text.
+fn saved_rows(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let columns = stmt.column_count();
+    let rows = stmt.query_map([], |r| Ok((0..columns).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>().join("|"))).unwrap();
+    rows.map(|r| r.unwrap()).collect()
+}
+
+/// agy's saved readings, times and flags. Its health, which every check may update, is not included.
+fn agy_saved(conn: &rusqlite::Connection) -> Vec<String> {
+    ["SELECT * FROM accounts WHERE peer_id='agy' ORDER BY account_id", "SELECT * FROM usage_snapshots WHERE peer_id='agy' ORDER BY id",
+     "SELECT * FROM schema_meta WHERE key LIKE '%agy%' ORDER BY key", "SELECT kind FROM events WHERE kind LIKE 'usage.%' OR kind LIKE 'account.%' ORDER BY id"]
+        .iter().flat_map(|sql| saved_rows(conn, sql)).collect()
+}
+
+/// An old reading that must stay exactly as it is, marked as used up.
+fn save_old_agy_reading(conn: &rusqlite::Connection) {
+    conn.execute("UPDATE accounts SET weekly_remaining_pct=25.5, five_hour_remaining_pct=97.5, credits_balance=1234, source='usage_cmd', last_checked_at='2026-01-01T00:00:00Z',
+        exhausted=1, exhausted_at='2026-01-01T00:00:00Z', last_switched_at='2026-01-01T00:00:00Z' WHERE peer_id='agy'", []).unwrap();
+    conn.execute("UPDATE peers SET breaker_state='open', breaker_reason='example', breaker_tripped_at='2026-01-01T00:00:00Z' WHERE id='agy'", []).unwrap();
+}
+
+/// #141: agy gets no keys from Refresh, an automatic check, a forced check or an account recheck, on any screen, and
+/// nothing saved for it changes.
+#[test]
+fn test_agy_gets_no_keys_from_any_usage_check() {
+    use peerswarm::{accounts, usage};
+    let idle = format!("  Done.\n{RULE}\n>\n{RULE}\n? for shortcuts                             Gemini 4 Neon · high\n");
+    let open = format!("  Done.\n{RULE}\n>\n{RULE}\n{}\n  ↑/↓ Scroll · esc Close\n? for shortcuts    Gemini 4 Neon · high\n", fake_usage_screen("agy"));
+    let screens = [("idle", idle.clone()), ("idle with tasks", agy_task_screen()), ("idle with a helper", agy_helper_screens().remove(0).2), ("usage screen open", open.clone()),
+        ("working", idle.replace("  Done.", "⣯  Running command... 1s").replace("? for shortcuts", "esc to cancel  ")),
+        ("working behind the usage screen", open.replace("? for shortcuts", "esc to cancel  "))];
+    for height in [24, 50] {
+        for (screen, text) in &screens {
+            let peer = FakeUsagePeer::start_in((80, height), "agy", text, "normal", "");
+            peer.assert_size(80, height);
+            save_old_agy_reading(&peer.conn);
+            let before = agy_saved(&peer.conn);
+            let check = |name: &str, run: &dyn Fn() -> bool| {
+                let right = run();
+                assert_eq!(peer.keys(), "", "{name}, {screen}, {height} rows: agy got keys");
+                assert_eq!(agy_saved(&peer.conn), before, "{name}, {screen}, {height} rows: a saved value changed");
+                assert!(right, "{name}, {screen}, {height} rows: wrong answer");
+            };
+            check("account recheck", &|| {
+                let breaker = || saved_rows(&peer.conn, "SELECT breaker_state, breaker_reason, breaker_tripped_at FROM peers WHERE id='agy'");
+                let saved = breaker();
+                let out = accounts::recheck_accounts(&peer.ws, &peer.conn, Some("agy"), true).unwrap();
+                out.len() == 1 && out[0].skipped.as_deref() == Some(usage::AGY_CHECK_OFF) && !out[0].probed && out[0].cleared_exhaustion == 0 && breaker() == saved
+            });
+            check("Refresh", &|| matches!(usage::refresh_peer_budget(&peer.ws, &peer.conn, "agy").unwrap(), usage::BudgetRefreshOutcome::TurnedOff));
+            check("automatic", &|| usage::probe_peer_usage(&peer.ws, &peer.conn, "agy", false).unwrap().is_none());
+            check("forced", &|| usage::probe_peer_usage(&peer.ws, &peer.conn, "agy", true).unwrap().is_none());
+        }
+    }
+}
+
+/// #141: rechecking every coordinator still checks Claude and clears Claude's and codex's flags. agy is shown as skipped.
+#[test]
+fn test_account_recheck_of_everyone_skips_only_agy() {
+    let peer = FakeUsagePeer::start("claude", &format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"), "normal", "");
+    peer.conn.execute("UPDATE accounts SET exhausted=1, exhausted_at='2026-01-01T00:00:00Z'", []).unwrap();
+    save_old_agy_reading(&peer.conn);
+    let saved = "SELECT * FROM accounts WHERE peer_id='agy'";
+    let before = saved_rows(&peer.conn, saved);
+    let out = peerswarm::accounts::recheck_accounts(&peer.ws, &peer.conn, None, false).unwrap();
+    for r in &out {
+        assert_eq!(r.skipped.as_deref(), (r.peer_id == "agy").then_some(peerswarm::usage::AGY_CHECK_OFF), "{r:?}");
+        assert_eq!(r.cleared_exhaustion > 0, r.peer_id != "agy", "{r:?}");
+    }
+    assert!(["agy", "claude", "codex"].iter().all(|id| out.iter().any(|r| r.peer_id == *id)), "{out:?}");
+    assert!(out.iter().any(|r| r.peer_id == "claude" && r.probed), "{out:?}");
+    assert_eq!((peer.keys(), peer.saved_weekly()), (peer.one_check(), Some(61.5)));
+    assert_eq!(saved_rows(&peer.conn, saved), before);
+    let flags: Vec<String> = saved_rows(&peer.conn, "SELECT peer_id FROM accounts WHERE exhausted=1");
+    assert_eq!(flags.len(), 1, "only agy's flag stays: {flags:?}");
 }
 
 /// Switching accounts restarts the CLI, so helpers must still stop it, even where a usage check may go ahead.

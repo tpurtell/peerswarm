@@ -2672,6 +2672,7 @@ fn handle_operator_post(
                     let (status, reason, code, message) = match other {
                         Ok(UnknownPeer) => (404, "Not Found", "unknown_peer", "Unknown peer"),
                         Ok(Unsupported) => (422, "Unprocessable Entity", "unsupported_peer", "This peer does not support usage refresh"),
+                        Ok(TurnedOff) => (422, "Unprocessable Entity", "typed_check_off", usage::AGY_CHECK_OFF),
                         Ok(Unavailable) => (409, "Conflict", "peer_unavailable", "Peer is not running; no new reading"),
                         Ok(Busy) => (409, "Conflict", "peer_busy", "Peer is not at an empty prompt; try again when idle"),
                         Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "A peer input action is already running"),

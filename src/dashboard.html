@@ -3017,6 +3017,7 @@ function budgetRefreshSaid(peer, r, d) { // what one answer means, in the page's
   const by = {
     unknown_peer: `The server has no coordinator called ${peer}.`,
     unsupported_peer: `${peer}’s CLI has no usage screen the server can read.`,
+    typed_check_off: String((d && d.error) || ''),   // the server's own words
     peer_unavailable: `${peer} is not running, so there is no new reading.`,
     peer_busy: `${peer} is not at an empty prompt, or is working. Nothing was typed. Try again when it is idle.`,
     refresh_in_progress: `Something else is using ${peer}’s terminal right now. Try again shortly.`,

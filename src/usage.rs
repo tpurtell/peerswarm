@@ -953,6 +953,35 @@ fn usage_overlay(cli: &str, screen: &str) -> bool {
 }
 
 
+/// What people see instead of a typed check of agy (the dashboard and the CLI).
+pub const AGY_CHECK_OFF: &str = "PeerSwarm can't check agy safely right now. Its last reading may be out of date.";
+
+/// True if no usage check may type anything to this coordinator, not even a
+/// forced check. agy can start working behind its open usage screen. Its
+/// documentation does not say whether one Escape then closes that screen or
+/// stops the work, and the screen can also be left open (item #141).
+pub fn typed_check_off(peer_id: &str, cli: &str) -> bool {
+    peer_id == "agy" || cli == "agy"
+}
+
+#[derive(Debug, PartialEq)]
+enum TypedCheck {
+    Type(&'static str),
+    Off,
+    Unsupported,
+}
+
+/// The only place that says which usage command to type. Both functions that
+/// type one get it here: `refresh_peer_budget` and `probe_peer_usage_locked`.
+fn typed_check(peer_id: &str, cli: &str) -> TypedCheck {
+    if typed_check_off(peer_id, cli) { return TypedCheck::Off; }
+    match cli {
+        "codex" => TypedCheck::Type("/status"),
+        "claude" => TypedCheck::Type("/usage"),
+        _ => TypedCheck::Unsupported,
+    }
+}
+
 enum UsageCommand {
     Reading(ParsedUsage),
     ScreenChanged,
@@ -1170,6 +1199,9 @@ pub(crate) fn probe_peer_usage_locked(
         record_usage_snapshot(conn, peer_id, &account_id, &bar)?;
     }
 
+    // Before anything below can press a key, for a forced check too.
+    let TypedCheck::Type(cmd) = typed_check(peer_id, &peer_cfg.cli) else { return Ok(None); };
+
     // Only drive `/usage` / `/status` when peer is idle, quota_exhausted, or `waiting`
     // (background `peerswarm wait` running while TUI prompt itself is idle), unless forced.
     // Never stomp on a busy, trust-prompt, or Codex read-only subagent view pane.
@@ -1183,12 +1215,6 @@ pub(crate) fn probe_peer_usage_locked(
     if peer_cfg.cli == "codex" && force && !tmux::ensure_codex_main_view(&health.tmux_target) {
         return Ok(None);
     }
-
-    let cmd = match peer_cfg.cli.as_str() {
-        "codex" => "/status",
-        "agy" | "claude" => "/usage",
-        _ => return Ok(None),
-    };
 
     // Copy mode, a dead pane or a different process: type nothing (a forced check too).
     let Some(pane) = tmux::pane_ready_for_keys(&health.tmux_target) else { return Ok(None); };
@@ -1251,6 +1277,8 @@ pub enum BudgetRefreshOutcome {
     Refreshed { account_id: String, observed_at: String, reading: ParsedUsage, exhausted: bool },
     UnknownPeer,
     Unsupported,
+    /// Typed checks are off for this coordinator (`typed_check_off`).
+    TurnedOff,
     Unavailable,
     Busy,
     AlreadyRunning,
@@ -1265,10 +1293,10 @@ pub enum BudgetRefreshOutcome {
 pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<BudgetRefreshOutcome> {
     use BudgetRefreshOutcome::*;
     let Some(peer) = ws.config.peers.get(peer_id) else { return Ok(UnknownPeer); };
-    let cmd = match peer.cli.as_str() {
-        "agy" | "claude" => "/usage",
-        "codex" => "/status",
-        _ => return Ok(Unsupported),
+    let cmd = match typed_check(peer_id, &peer.cli) {
+        TypedCheck::Type(cmd) => cmd,
+        TypedCheck::Off => return Ok(TurnedOff),
+        TypedCheck::Unsupported => return Ok(Unsupported),
     };
     let Some(_input_guard) = tmux::try_peer_input_lock(ws, peer_id)? else { return Ok(AlreadyRunning); };
     let health = tmux::probe_peer_health(ws, conn, peer_id)?;
@@ -5253,6 +5281,18 @@ mod tests {
         assert!(!usage_read_status_ok("agy", "busy", &screen("  Done.", ">", "", footer)));
         assert!(!usage_read_status_ok("claude", "busy", &bg));
         for status in ["asking", "rate_limited", "starting", "dead"] { assert!(!usage_read_status_ok("agy", status, &bg), "{status}"); }
+    }
+
+    /// #141: no command for agy, by its CLI or its name. The others are as before.
+    #[test]
+    fn typed_usage_checks_are_off_for_agy_only() {
+        for (peer, cli, want) in [
+            ("agy", "agy", TypedCheck::Off), ("another", "agy", TypedCheck::Off), ("agy", "claude", TypedCheck::Off), ("agy", "unknown", TypedCheck::Off),
+            ("claude", "claude", TypedCheck::Type("/usage")), ("codex", "codex", TypedCheck::Type("/status")), ("another", "codex", TypedCheck::Type("/status")),
+            ("another", "unknown", TypedCheck::Unsupported),
+        ] {
+            assert_eq!(typed_check(peer, cli), want, "{peer} {cli}");
+        }
     }
 
     /// #141: agy's real footer with a task count, "/tasks" and credits. Switching and relaunch still refuse each part.

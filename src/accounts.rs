@@ -26,6 +26,8 @@ pub struct RecheckOutcome {
     pub cleared_exhaustion: usize,
     pub probed: bool,
     pub switched_to: Option<String>,
+    /// Why this coordinator was left out. Nothing was typed, cleared or changed.
+    pub skipped: Option<String>,
 }
 
 pub fn list_accounts(conn: &Connection, peer_filter: Option<&str>) -> Result<Vec<AccountRecord>> {
@@ -362,6 +364,15 @@ pub fn recheck_accounts(
 
     let mut outcomes = Vec::new();
     for peer_id in peer_ids {
+        // First: without a new reading, clearing its flags would only lose what is known.
+        if usage::typed_check_off(&peer_id, &ws.config.peers[&peer_id].cli) {
+            let active_account = active_account_id(conn, &peer_id)?;
+            outcomes.push(RecheckOutcome {
+                peer_id, active_account, cleared_exhaustion: 0, probed: false, switched_to: None,
+                skipped: Some(usage::AGY_CHECK_OFF.to_string()),
+            });
+            continue;
+        }
         let input_guard = tmux::try_peer_input_lock(ws, &peer_id)?
             .ok_or_else(|| anyhow::anyhow!("peer input action already in progress"))?;
         let cleared = conn.execute(
@@ -424,6 +435,7 @@ pub fn recheck_accounts(
             cleared_exhaustion: cleared,
             probed,
             switched_to,
+            skipped: None,
         });
     }
 
