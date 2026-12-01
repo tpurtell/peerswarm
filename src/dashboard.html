@@ -3085,7 +3085,7 @@ function accountDetail(a, col, p) {
     : s.note && !seen ? `<div class="bnote${s.bad ? ' bad' : ''}">${esc(said)}${s.signIn ? ` <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings" data-id="${who}" aria-label="Sign in, then refresh ${who} usage">Sign in</button>` : ''}</div>` : '';
   const oldMark = [n.weekly, n.five].some(w => w.state === 'old' || w.state === 'reset') ? '· old reading' : '';
   const read = n.has || a.last_checked_at
-    ? `<div class="meta" style="font-size:13.5px"><span>Read ${esc(agoWords(a.last_checked_at))}</span>${oldMark ? `<span class="acct-old">${oldMark}</span>` : ''}<span class="t3">· ${readFrom(a)}</span></div>`
+    ? `<div class="meta" style="font-size:13.5px"><span>Saved ${esc(agoWords(a.last_checked_at))}</span>${oldMark ? `<span class="acct-old">${oldMark}</span>` : ''}<span class="t3">· ${readFrom(a)}</span></div>`
     : '<div class="meta" style="font-size:13.5px"><span>No reading yet.</span></div>';
   // One window of the account: what is left, and when it resets. When the reading no longer says what is left, the row
   // says "not known" and a line under it gives what the reading was. A window with no value but a reset time says that.
@@ -3194,7 +3194,7 @@ function budgetRow(p, inSheet) {
     </div>`;
   // The server's routing reason, when it can be shown (routingSaid). Its "awaiting first /usage probe", said while a
   // reading is on the card, becomes when the account was last read.
-  const said = routingSaid(p), reason = n.has && /awaiting first \/usage probe/.test(said) ? `Last usage reading: ${agoWords(act.last_checked_at)}.` : said;
+  const said = routingSaid(p), reason = n.has && /awaiting first \/usage probe/.test(said) ? `Last check saved: ${agoWords(act.last_checked_at)}.` : said;
   const body = `${state || reason ? `<div class="t2">${state ? `<b>${esc(state[0][0].toUpperCase() + state[0].slice(1))}.</b> ` : ''}${esc(reason)}</div>` : ''}
     <div class="t3">Routing: ${esc(routing)}</div>
     ${(p.accounts || []).map(a => accountDetail(a, col, p)).join('')}
