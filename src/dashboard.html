@@ -732,6 +732,8 @@
   .ittabs-box::after { content: "›"; right: 0; padding-right: 5px; justify-content: flex-end; background: linear-gradient(to left, var(--bg) 45%, transparent); }
   .ittabs-box.more-l::before, .ittabs-box.more-r::after { opacity: 1; }
   .itpanel { display: flex; flex-direction: column; gap: 12px; min-width: 0; outline: none; }
+  #itErr:empty { display: none; }
+  .itpanel.nodata > * { display: none; }   /* a section whose item could not be loaded: only the error above it shows */
   .itcard { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
   .ittitle { margin: 0; font-size: 18px; line-height: 1.3; font-weight: 700; color: var(--tx); overflow-wrap: anywhere; }
   .itline { font-size: 14.5px; line-height: 1.42; color: var(--tx); overflow-wrap: anywhere; min-width: 0; }
@@ -1823,6 +1825,7 @@ function openSheet(id, hash) {
 function hideSheet(id) {
   const el = $(id); if (el) el.classList.remove('open');
   const i = SHEETS.indexOf(id); if (i >= 0) SHEETS.splice(i, 1);
+  if (id === 'artifactModal' && DOC) DOC.fromItem = null;   // a closed sheet no longer remembers the item page it came from
   if (id === 'peerSheet') { PEER_OPEN = null; sessStop(); }
   if (id === 'chatSheet') { CHAT_PEER = null; CHAT_BODY_CACHE = null; }
   if (id === 'readSheet') readClosed();
@@ -4475,7 +4478,7 @@ function artifactRowHtml(a) {
     <div class="meta nowrap">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}<span class="spacer"></span><span class="num">${fmtTok(a.size_bytes)}B · ${ago(a.created_at)}</span></div>
     <div class="t1 clamp2" style="font-size:15px">${esc(a.description || String(a.rel_path || '').split('/').pop())}</div><div class="t3 mono clamp1">${esc(a.rel_path)}</div></div>${CHEV}</div>`;
 }
-function itemNewView() { return { tab: 'overview', shown: {}, open: new Set(), q: '', top: {}, sig: null, at: 0, painted: 0, busy: false, timer: 0, stale: '', err: '' }; }
+function itemNewView() { return { tab: 'overview', shown: {}, open: new Set(), q: '', top: {}, sig: null, at: 0, painted: 0, built: 0, busy: false, check: false, timer: 0, stale: '', err: '' }; }
 function itemLong(text) { const s = String(text || ''); return s.length > 480 || s.split('\n').length > 9; }
 function itemPreview(text, n, fullIds) { // plain words for a closed row: no Markdown is built until the row is opened. A 40-character commit id is cut to 12 here; the full text keeps it whole.
   let s = mdPlain(String(text || '').replace(/```[\s\S]*?(```|$)/g, ' ').replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/\|/g, ' ')).replace(/\s+/g, ' ').trim();
@@ -4577,18 +4580,24 @@ function itemFacts(id, d) { // from the snapshot and the loaded item: the item r
   const snap = (SNAP.items || []).find(i => String(i.id) === String(id)) || {};
   const it = Object.assign({}, snap, d && d.item ? d.item : d || {});
   const depIds = (k, fallback) => (d && Array.isArray(d[k]) ? d[k] : fallback.map(x => x.id));
-  const asks = (SNAP.operator_asks || []).filter(a => String(a.item_id) === String(id) && (a.status || 'open') === 'open');
+  // The snapshot lists a limited number of asks, the open ones first. So every open ask is in it exactly when the list is
+  // empty or reaches an ask that is no longer open; otherwise an open ask for this item may be past its end.
+  const allAsks = Array.isArray(SNAP.operator_asks) ? SNAP.operator_asks : null;
+  const asks = (allAsks || []).filter(a => String(a.item_id) === String(id) && (a.status || 'open') === 'open');
+  const asksComplete = !!allAsks && (!allAsks.length || allAsks.some(a => (a.status || 'open') !== 'open'));
   const disc = d ? d.discussion || [] : [], latest = disc.reduce((m, r) => (!m || (ms(r.created_at) || 0) >= (ms(m.created_at) || 0) ? r : m), null);
-  return { it, asks, latest, waits: depIds('blocked_by', blockersOf(Number(id))), blocks: depIds('blocks', blocksOf(Number(id))),
+  return { it, asks, asksComplete, latest, waits: depIds('blocked_by', blockersOf(Number(id))), blocks: depIds('blocks', blocksOf(Number(id))),
     running: d ? (d.jobs || []).filter(j => j.status === 'running') : (SNAP.jobs || []).filter(j => String(j.item_id) === String(id) && j.status === 'running'),
     reviewing: (d ? d.reviews || [] : (SNAP.reviews || []).filter(r => String(r.item_id) === String(id))).filter(r => r.status === 'pending' || r.status === 'in_progress'),
     lastReview: d ? (d.reviews || []).reduce((m, r) => (!m || r.id > m.id ? r : m), null) : null, lastMerge: d ? (d.merges || []).reduce((m, r) => (!m || r.id > m.id ? r : m), null) : null };
 }
 function itemRefChip(kind, r) { // a chip for a row of the loaded item, which the snapshot may no longer list
   const label = kind === 'job' ? r.name : kind === 'review' ? `R${r.round ?? '?'} by ${r.reviewer_peer || 'nobody yet'}` : kind === 'merge' ? String(r.branch || '').replace(/^work\//, '') : '';
-  return ctxChipHtml({ kind, id: String(r.id), label: label || kind, status: r.status });
+  const html = ctxChipHtml({ kind, id: String(r.id), label: label || kind, status: r.status });
+  // A review or a merge of this item opens its row here: the snapshot may no longer list it, and then the usual chip would only search for it. A job chip opens the log, which the server always has.
+  return kind === 'job' ? html : html.replace('data-act="ref"', `data-act="item-go" data-tab="${kind === 'review' ? 'reviews' : 'merges'}" data-key="${kind}:${esc(r.id)}"`);
 }
-function itemHeadHtml(id, d, err) {
+function itemHeadHtml(id, d, loading) {
   const f = itemFacts(id, d), it = f.it, sm = smNorm(getSummary('item', id)), gh = SNAP.github_repo, rich = !!d;
   const stillOpen = (x) => { const y = (SNAP.items || []).find(i => String(i.id) === String(x)); return !y || !['done', 'cancelled'].includes(y.status); };
   const waiting = f.waits.filter(stillOpen);
@@ -4600,7 +4609,7 @@ function itemHeadHtml(id, d, err) {
   return `<div class="meta"><span class="tag mono" data-copy="item #${esc(id)}">#${esc(id)}</span>${it.status ? stPill('item', it.status) : ''}${it.priority ? tag(it.priority, it.priority) : ''}${it.kind ? tag(it.kind) : ''}<span class="spacer"></span>${it.owner_peer ? pn(it.owner_peer) : (it.status && !['done', 'cancelled'].includes(it.status) ? tag('unassigned', 'unassigned') : '')}</div>
     ${it.title ? `<h3 class="ittitle">${fmtRefs(it.title)}</h3>` : ''}
     ${f.asks.map(a => `<div class="itneed" role="button" tabindex="0" data-act="ask" data-id="${esc(a.id)}"><span class="itk">Needs you</span><span class="itneed-t">${fmtRefs(a.subject || 'A decision is waiting')}</span>${CHEV}</div>`).join('')}
-    ${!f.asks.length && Array.isArray(SNAP.operator_asks) ? '<div class="t3">No open decision is linked to this item.</div>' : ''}
+    ${!f.asks.length && f.asksComplete ? '<div class="t3">No open decision is linked to this item.</div>' : ''}
     ${sm && sm.line ? `<div class="itline"><span class="itk">Summary</span>${mdLine(sm.line, CI)} ${aiMark(sm)}${behind}</div>` : ''}
     ${sm && sm.next ? `<div class="itline"><span class="itk">Next</span>${mdLine(sm.next, CI)} ${aiMark(sm)}${behind}</div>` : ''}
     ${lu ? `<div class="itline itlatest" role="button" tabindex="0" data-act="item-go" data-tab="updates" data-key="${esc(discKey(lu))}" aria-label="Latest update, from ${esc(luActor === 'operator' ? 'you' : luActor || 'someone')}. Open it.">
@@ -4609,7 +4618,7 @@ function itemHeadHtml(id, d, err) {
     ${f.reviewing.length ? `<div class="itline"><span class="itk">In review</span><span class="meta itchips">${some(f.reviewing, 'review', 'reviews')}</span></div>` : ''}
     ${waiting.length ? `<div class="itline"><span class="itk">Waits on</span><span class="meta itchips">${waiting.slice(0, 4).map(x => chip('item', x, { kind: false })).join('')}</span></div>` : ''}
     ${f.lastReview && !f.reviewing.includes(f.lastReview) || f.lastMerge ? `<div class="itline"><span class="itk">Last</span><span class="meta itchips">${f.lastReview && !f.reviewing.includes(f.lastReview) ? itemRefChip('review', f.lastReview) : ''}${f.lastMerge ? itemRefChip('merge', f.lastMerge) : ''}</span></div>` : ''}
-    ${!rich ? (err ? `<div class="banner crit" style="border-radius:10px">${esc(err)}</div><button class="btn sm" data-act="item-retry" style="align-self:flex-start">Try again</button>` : '<div class="t3">Loading the rest of this item…</div>') : ''}
+    ${!rich && loading ? '<div class="t3">Loading the rest of this item…</div>' : ''}
     <div class="meta">${aboutBtn('item', id, 'btn sm primary')}${it.gh_issue_number && gh ? `<a class="tag mono" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(gh)}/issues/${it.gh_issue_number}">GH #${it.gh_issue_number}</a>` : ''}${it.gh_pr_number && gh ? `<a class="tag mono" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(gh)}/pull/${it.gh_pr_number}">PR #${it.gh_pr_number}</a>` : ''}
       <button class="btn sm" data-act="item" data-id="${esc(id)}">Show on the board</button></div>`;
 }
@@ -4619,7 +4628,7 @@ function itemAboutHtml(id, d, iv) { // the description (a long one closed to a f
   const lines = (ids) => `<div class="reflist">${ids.map(x => `<div>${chip('item', x, { kind: false })}<span class="rt">${esc(titleOf(x))}</span></div>`).join('')}</div>`;
   const body = String(it.body || ''), long = itemLong(body), open = !long || iv.open.has('desc');
   return `<div class="secth">Description</div>
-    ${body ? (open ? mdBody(body, CI) : `<div class="itprev">${esc(itemPreview(body, 280))}</div>`) : `<div class="t3">${d ? 'This item has no description.' : 'Loading the description…'}</div>`}
+    ${body ? (open ? mdBody(body, CI) : `<div class="itprev">${esc(itemPreview(body, 280))}</div>`) : `<div class="t3">${d ? 'This item has no description.' : iv.busy ? 'Loading the description…' : ''}</div>`}
     ${long ? `<button class="btn sm ghost itmore" data-act="item-more" data-key="desc" aria-expanded="${open}" style="align-self:flex-start">${open ? 'Show less' : `Show all · ${body.length.toLocaleString()} characters`}</button>` : ''}
     <dl class="kvs">${it.updated_at ? `<dt>Updated</dt><dd>${itemWhen(it.updated_at)}</dd>` : ''}
       ${it.milestone_title ? `<dt>Milestone</dt><dd>${esc(it.milestone_title)}</dd>` : ''}
@@ -4644,7 +4653,7 @@ function itemSectionsHtml(d) { // every other section as one row: what it holds,
 // ----- drawing -----
 function itemTabsHtml(d, iv) {
   return ITEM_TABS.filter(([tab]) => tab === 'overview' || tab === iv.tab || itemCount(d, tab)).map(([tab, label]) => {
-    const n = tab === 'overview' ? null : itemCount(d, tab), on = tab === iv.tab;
+    const n = tab === 'overview' || !d ? null : itemCount(d, tab), on = tab === iv.tab;
     return `<button role="tab" id="ittab-${tab}" aria-selected="${on}" aria-controls="itPanel" tabindex="${on ? 0 : -1}" data-act="item-tab" data-tab="${tab}"${n != null ? ` aria-label="${label}, ${itemCountWord(tab, n)}"` : ''}>${label}${n != null ? `<span class="ct">${n}</span>` : ''}</button>`;
   }).join('');
 }
@@ -4670,9 +4679,13 @@ function itemPaint(doc, o = {}) { // draw, or bring up to date, what is on scree
   if (doc.title !== title) { doc.title = title; $('modalTitle').textContent = title; }
   if (itemPut(bar, itemTabsHtml(d, iv))) itemTabIntoView();
   if (panel.dataset.tab !== iv.tab) { panel.dataset.tab = iv.tab; panel.setAttribute('aria-labelledby', 'ittab-' + iv.tab); panel.innerHTML = itemPanelShell(iv.tab); const q = $('itFind'); if (q) q.value = iv.q; }
-  iv.painted = Date.now();
+  iv.painted = iv.built = Date.now();
+  panel.classList.toggle('nodata', !d && !iv.busy && iv.tab !== 'overview');
+  // A load that failed is said in one place, on every tab, with the way to try again. What was loaded before stays on screen.
+  itemPut($('itErr'), iv.err ? `<div class="banner crit" style="border-radius:10px">${esc(iv.err)}</div><button class="btn sm" data-act="item-retry" style="margin-top:8px">Try again</button>`
+    : iv.stale ? `<div class="ghnote"><span>${esc(iv.stale)}</span><button class="btn sm" data-act="item-retry">Try again</button></div>` : '');
   if (iv.tab === 'overview') {
-    itemPut($('itHead'), itemHeadHtml(id, d, iv.err));
+    itemPut($('itHead'), itemHeadHtml(id, d, iv.busy));
     itemPut($('itAbout'), itemAboutHtml(id, d, iv));
     const secs = d ? itemSectionsHtml(d) : ''; $('itSecs').hidden = !secs; itemPut($('itSecs'), secs);
   } else {
@@ -4686,10 +4699,9 @@ function itemPaint(doc, o = {}) { // draw, or bring up to date, what is on scree
     itemPatchList(list, want);
     itemHold(anchor);
     const cap = ITEM_CAPS[tab], capped = cap && all >= cap, chats = tab === 'updates' ? (d?.discussion || []).filter(r => r.origin !== 'comment').length : 0;
-    $('itCount').textContent = !d ? 'Loading…' : tab === 'updates' && iv.q ? `${rows.length} of ${itemCountWord(tab, all)} ${rows.length === 1 ? 'matches' : 'match'}` : capped ? `The latest ${itemCountWord(tab, all)}` : itemCountWord(tab, all);
+    $('itCount').textContent = !d ? (iv.busy ? 'Loading…' : '') : tab === 'updates' && iv.q ? `${rows.length} of ${itemCountWord(tab, all)} ${rows.length === 1 ? 'matches' : 'match'}` : capped ? `The latest ${itemCountWord(tab, all)}` : itemCountWord(tab, all);
     const ob = $('itOrder'); if (itemPut(ob, itemOrderBtn())) ob.setAttribute('aria-label', `Order: ${ITEM_PREF.order === 'new' ? 'newest' : 'oldest'} first. Tap to switch.`);
-    itemPut($('itNote'), `${iv.stale ? `<div class="ghnote"><span>${esc(iv.stale)}</span><button class="btn sm" data-act="item-retry">Try again</button></div>` : ''}
-      ${capped ? `<div class="t3">The server sends the latest ${cap} here. Older ones are not on this page.</div>` : ''}${tab === 'updates' && chats >= 200 ? '<div class="t3">Every comment is here. Of the messages about this item, the server sends the latest 200; older ones are not searched.</div>' : ''}
+    itemPut($('itNote'), `${capped ? `<div class="t3">The server sends the latest ${cap} here. Older ones are not on this page.</div>` : ''}${tab === 'updates' && chats >= 200 ? '<div class="t3">Every comment is here. Of the messages about this item, the server sends the latest 200; older ones are not searched.</div>' : ''}
       ${d && !rows.length ? `<div class="empty">${tab === 'updates' && iv.q ? `Nothing in the ${itemCountWord(tab, all)} on this item matches. <button class="btn sm" data-act="item-find-clear">Clear</button>` : 'Nothing here.'}</div>` : ''}`);
     const left = rows.length - Math.min(shown, rows.length);
     itemPut($('itMore'), left > 0 ? `<button class="btn" data-act="item-show-more" style="width:100%">Show ${Math.min(ITEM_STEP, left)} more · ${left.toLocaleString()} not shown</button>` : '');
@@ -4699,15 +4711,17 @@ function itemPaint(doc, o = {}) { // draw, or bring up to date, what is on scree
 }
 function itemDoc(id) { // the sheet: the row of tabs and one panel. itemPaint fills them.
   return { title: `Item #${id}`, kind: 'log', text: '', meta: '', itemId: String(id), ctx: { kind: 'item', id: String(id) },
-    html: '<div class="itpage"><div class="ittabs-box"><div class="ittabs" id="itTabs" role="tablist" aria-label="Sections of this item"></div></div><div class="itpanel" id="itPanel" role="tabpanel" tabindex="-1"></div></div>' };
+    html: '<div class="itpage"><div class="ittabs-box"><div class="ittabs" id="itTabs" role="tablist" aria-label="Sections of this item"></div></div><div id="itErr" role="alert"></div><div class="itpanel" id="itPanel" role="tabpanel" tabindex="-1"></div></div>' };
 }
 function itemHash(doc) { history.replaceState(history.state, '', '#item/' + encodeURIComponent(doc.itemId) + (doc.iv.tab === 'overview' ? '' : '/' + doc.iv.tab)); }
 function itemSetTab(tab, o = {}) {
   const doc = DOC; if (!docLive(doc) || !doc.iv || !ITEM_TABS.some(t => t[0] === tab)) return;
   const iv = doc.iv, sc = itemScroller();
   if (tab === iv.tab && !o.force) return;
+  const moved = tab !== iv.tab;
   iv.top[iv.tab] = sc.scrollTop; iv.tab = tab;
   itemPaint(doc); itemTabIntoView(); itemHash(doc);
+  if (moved && doc.itemData) { iv.check = true; itemSync(); }   // a section that is opened is checked against the server
   sc.scrollTop = o.keepTop === false ? 0 : (iv.top[tab] || 0);
   if (o.focus) { const b = $('ittab-' + tab); if (b) b.focus({ preventScroll: true }); }
 }
@@ -4716,20 +4730,30 @@ function itemGoTo(tab, key) { // open a section at one row: the row is drawn if 
   const iv = doc.iv;
   if (tab === 'updates' && iv.q) { iv.q = ''; const q = $('itFind'); if (q) q.value = ''; }
   const at = itemSorted(doc.itemData, tab).findIndex(x => x.key === key);
-  if (at >= 0) { iv.shown[tab] = Math.max(iv.shown[tab] || 0, Math.ceil((at + 1) / ITEM_STEP) * ITEM_STEP); iv.open.add(key); }
+  if (at >= 0) { iv.shown[tab] = Math.max(iv.shown[tab] || 0, Math.ceil((at + 1) / ITEM_STEP) * ITEM_STEP); iv.open.add(key); if (tab === 'reviews' || tab === 'merges') X.add(key); }
   iv.top[tab] = 0; itemSetTab(tab, { force: true });
   const el = at >= 0 ? [...$('itList').children].find(e => e.dataset.key === key) : null;
-  if (el) { el.scrollIntoView({ block: 'start' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 2000); }
+  if (el) { el.scrollIntoView({ block: 'start' }); el.tabIndex = -1; el.focus({ preventScroll: true }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 2000); }
+  else { const b = $('ittab-' + tab); if (b) b.focus({ preventScroll: true }); }   // the control that was pressed is gone with the Overview: the keyboard goes where the reader landed
 }
 // ----- loading, and following the item while the page is open -----
 function itemSig(id) { // what the snapshot knows about this item, as one short text. The item is asked for again only when this changes.
   const S = SNAP || {}, of = (list, f) => (list || []).filter(x => String(x.item_id) === String(id)).map(f).join(',');
   const it = (S.items || []).find(i => String(i.id) === String(id));
-  return [it ? [it.status, it.updated_at, it.owner_peer, it.priority].join('@') : '', of(S.reviews, r => r.id + ':' + r.status + ':' + (r.updated_at || '')), of(S.merges, m => m.id + ':' + m.status), of(S.jobs, j => j.id + ':' + j.status)].join('|');
+  const about = (m) => String(m.item_id) === String(id) || (m.context_refs || []).some(r => r && r.kind === 'item' && String(r.id) === String(id));
+  const sm = S.summaries && S.summaries.item && S.summaries.item[String(id)];
+  return [it ? [it.status, it.updated_at, it.owner_peer, it.priority].join('@') : '', of(S.reviews, r => r.id + ':' + r.status + ':' + (r.updated_at || '')), of(S.merges, m => m.id + ':' + m.status), of(S.jobs, j => j.id + ':' + j.status),
+    of(S.artifacts, a => a.id), (S.mail || []).filter(about).map(m => m.id).join(','),                       // a new file, a new message about the item
+    (S.events || []).filter(e => { try { return String(JSON.parse(e.details_json || '{}').item_id) === String(id); } catch { return false; } }).map(e => e.id).join(','),
+    sm ? sm.updated_at || sm.generated_at || '' : ''].join('|');
 }
+// The snapshot lists only its latest mail, files and events, and none of an item's older reviews and jobs. So besides the
+// signature the item is asked for again at a few clear moments: a section is opened, the page comes back into view, the
+// connection returns. Still one request at a time, a few seconds apart, and never on a timer of its own.
+function itemRecheck() { const doc = DOC; if (doc && doc.itemId && doc.iv && doc.itemData && docLive(doc)) { doc.iv.check = true; itemSync(); } }
 async function itemLoad(doc) { // one request at a time. A refresh that fails keeps what is on screen and says so.
   const iv = doc.iv, id = doc.itemId; if (iv.busy) return;
-  iv.busy = true; iv.at = Date.now(); clearTimeout(iv.timer); iv.timer = 0;
+  iv.busy = true; iv.check = false; iv.at = Date.now(); clearTimeout(iv.timer); iv.timer = 0;
   const sig = itemSig(id), first = !doc.itemData;
   let d = null, why = '';
   try {
@@ -4749,11 +4773,22 @@ async function itemLoad(doc) { // one request at a time. A refresh that fails ke
 function itemSync() { // called whenever the page is drawn (a snapshot arrived, or the half-minute tick)
   const doc = DOC; if (!doc || !doc.itemId || !doc.iv || !docLive(doc) || document.hidden) return;
   const iv = doc.iv;
-  if (!doc.itemData) { if (iv.tab === 'overview' && !iv.busy) itemPaint(doc); return; }
-  if (itemSig(doc.itemId) !== iv.sig && !iv.busy) {
-    const wait = 4000 - (Date.now() - iv.at);                // a busy item changes many times a minute: at most one request every few seconds
+  if (!doc.itemData) { if (iv.tab === 'overview' && !iv.busy) itemPut($('itHead'), itemHeadHtml(doc.itemId, null, false)); return; }
+  const now = Date.now();
+  if ((iv.check || itemSig(doc.itemId) !== iv.sig) && !iv.busy) {
+    const wait = 4000 - (now - iv.at);                       // a busy item changes many times a minute: at most one request every few seconds
     if (wait <= 0) itemLoad(doc); else if (!iv.timer) iv.timer = setTimeout(() => { iv.timer = 0; itemSync(); }, wait);
-  } else if (iv.tab === 'overview' || Date.now() - iv.painted > 25000) itemPaint(doc);   // the asks and states on the Overview come from the snapshot; elsewhere only the clock words age
+    return;
+  }
+  // Nothing about the item changed. No row is sorted, searched or built again for the passing of time:
+  //   the Overview's first card takes its asks and states from the snapshot, so that one card is compared;
+  //   Updates and History only have their clock words refreshed in place;
+  //   Reviews, Jobs, Merges and Files are drawn by the rows the lists use, which hold their ages and running times
+  //   in their text, so those (at most the rows shown) are drawn again once a minute.
+  const panel = $('itPanel'); if (!panel) return;
+  if (now - iv.built > 60000 && iv.tab !== 'updates' && iv.tab !== 'history') { itemPaint(doc); return; }
+  if (iv.tab === 'overview') itemPut($('itHead'), itemHeadHtml(doc.itemId, doc.itemData, false));
+  if (iv.tab === 'overview' || now - iv.painted > 25000) { iv.painted = now; itemAgo(panel); }
 }
 async function openItem(id, keep) { // the item page. keep: the page as it was left when a job log or a file was opened from it
   if (!SNAP) return;
@@ -4765,9 +4800,9 @@ async function openItem(id, keep) { // the item page. keep: the page as it was l
   if (keep && String(keep.id) === String(id)) { doc.itemData = keep.data; doc.iv = Object.assign(keep.iv, { busy: false, timer: 0 }); }
   else { doc.iv = itemNewView(); if (asked === String(id)) doc.iv.tab = want[2]; }
   itemHash(doc);
+  if (!doc.itemData) itemLoad(doc);                          // first, so that what is drawn says it is loading
   itemPaint(doc);
   if (doc.itemData) { itemScroller().scrollTop = keep.top || 0; const b = $('ittab-' + doc.iv.tab); if (b) b.focus({ preventScroll: true }); itemSync(); }
-  else itemLoad(doc);
 }
 function itemKeep(doc) { return { id: doc.itemId, data: doc.itemData, iv: doc.iv, top: itemScroller().scrollTop }; }
 document.addEventListener('input', (e) => { // "Find in updates": the list follows what is typed; the box itself is never redrawn
@@ -4783,6 +4818,8 @@ document.addEventListener('keydown', (e) => { // the row of tabs: arrow keys, Ho
   e.preventDefault(); itemSetTab(tabs[j].dataset.tab, { focus: true });
 });
 document.addEventListener('scroll', (e) => { if (e.target instanceof Element && e.target.id === 'itTabs') itemTabEdges(); }, { capture: true, passive: true });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) itemRecheck(); });
+window.addEventListener('online', itemRecheck);
 // ---------- GitHub Inbound (contract 9.9 and 9.10: "github.intake", "github.intake.threads") ----------
 // Issues and pull requests on the watched repositories, with their comments, read from the server's cache. It is text
 // from outside the swarm and is treated as such: titles and names are plain text; a comment goes through the safe
@@ -8899,13 +8936,13 @@ const ACT = {
   'disc-retry'() { if (DOC && DOC.ctx && !DOC.itemId) docDiscussion(DOC, DOC.ctx.kind, DOC.ctx.id); },
   'disc-jump'(d) { openChatAt(d.peer, d.mid); },
   'item-page'(d) { openItem(d.id); },
-  'item-tab'(d) { itemSetTab(d.tab); },
+  'item-tab'(d) { itemSetTab(d.tab, { focus: true }); },
   'item-go'(d) { itemGoTo(d.tab, d.key); },
   'item-more'(d) { const iv = docLive(DOC) && DOC.iv; if (!iv) return; if (iv.open.has(d.key)) iv.open.delete(d.key); else iv.open.add(d.key); itemPaint(DOC); },
   'item-show-more'() { const iv = docLive(DOC) && DOC.iv; if (!iv) return; iv.shown[iv.tab] = Math.max(ITEM_STEP, iv.shown[iv.tab] || 0) + ITEM_STEP; itemPaint(DOC); },
   'item-order'() { ITEM_PREF.order = ITEM_PREF.order === 'new' ? 'old' : 'new'; LS.set('ps_item_view', ITEM_PREF); if (docLive(DOC) && DOC.iv) { DOC.iv.shown[DOC.iv.tab] = 0; itemPaint(DOC, { top: true }); } },
   'item-find-clear'() { const iv = docLive(DOC) && DOC.iv, q = $('itFind'); if (!iv) return; iv.q = ''; if (q) q.value = ''; itemPaint(DOC); if (q) q.focus({ preventScroll: true }); },
-  'item-retry'() { if (docLive(DOC) && DOC.iv) { DOC.iv.err = ''; DOC.iv.stale = ''; itemPaint(DOC); itemLoad(DOC); } },
+  'item-retry'() { if (docLive(DOC) && DOC.iv) { DOC.iv.err = ''; DOC.iv.stale = ''; itemLoad(DOC); itemPaint(DOC); } },
   'item-return'() { const k = DOC && DOC.fromItem; if (k) openItem(k.id, k); },
   'chat-attach'() { if (!isUnlocked()) { openSettings('Unlock this device to attach.', true); return; } $('chatFile').click(); },
   'att-remove'(d) { removeAttachment(d.key); },
