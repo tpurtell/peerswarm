@@ -645,7 +645,7 @@ fn prompt_text_is_only_where_it_already_was() {
         assert_eq!(api, allowed(&["/api/stream panes .panes.claude.ansi_content command", "/api/stream panes .panes.claude.ansi_content reason",
             "/api/stream panes .panes.claude.plain_content command", "/api/stream panes .panes.claude.plain_content reason",
             "/api/stream snapshot .peers[claude].status_evidence command", "/api/stream snapshot .peers[claude].status_evidence reason",
-            ""/api/panes .panes.claude.ansi_content command", "/api/panes .panes.claude.ansi_content reason",
+            "/api/panes .panes.claude.ansi_content command", "/api/panes .panes.claude.ansi_content reason",
             "/api/panes .panes.claude.plain_content command", "/api/panes .panes.claude.plain_content reason",
             "/api/snapshot .peers[claude].status_evidence command", "/api/snapshot .peers[claude].status_evidence reason",
             "/api/snapshot?slim=1 .peers[claude].status_evidence command", "/api/snapshot?slim=1 .peers[claude].status_evidence reason"]));
