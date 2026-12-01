@@ -507,6 +507,8 @@ fn made_up_deepseek_rows_start_confirm_and_end_alerts() {
         save(&l, row("quota", true));
         assert_eq!((checks(&mut l, 3), other(&l).as_deref()), (1, Some("quota")), "one alert");
         // Failed, outdated, damaged, missing or off: it stays open, and nothing is sent.
+        // Use a later second, so the same-second rule can't be what ignores these rows.
+        later();
         for v in [json!({"v": 1, "result": "failed", "state": null, "needs_person": null, "pane_id": pane, "pid": pid, "start_ticks": ticks, "screen_hash": null, "checked_at": peerswarm::models::now_iso()}),
             { let mut v = row("idle", false); v["result"] = json!("outdated"); v }, json!("damaged")] {
             save(&l, v.clone());
