@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
 pub struct ParsedUsage {
     pub five_hour_remaining_pct: Option<f64>,
     pub five_hour_resets_at: Option<String>,
@@ -745,6 +745,168 @@ fn codex_status_blocks(screen: &str) -> Vec<&str> {
     }).collect()
 }
 
+fn without_end_blanks<'a, 'b>(mut lines: &'a [&'b str]) -> &'a [&'b str] {
+    while let [rest @ .., ""] = lines { lines = rest; }
+    lines
+}
+
+/// What is above codex's prompt, without the blank lines just above the prompt.
+fn codex_transcript(screen: &str) -> Option<Vec<&str>> {
+    let mut lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let prompt = lines.iter().rposition(|l| l.starts_with('›'))?;
+    lines.truncate(prompt);
+    while lines.last().is_some_and(|l| l.is_empty()) { lines.pop(); }
+    Some(lines)
+}
+
+/// codex's `/status` card, if it is the last thing in `lines` (from codex_transcript).
+/// From the source of codex 0.172.0 (tui/src/status/card.rs). It has no border:
+///   /status                                       (it can be off the top of the screen)
+///
+///     >_ OpenAI Codex (v0.172.0)
+///
+///     Visit https://chatgpt.com/settings/usage for up-to-date
+///     information on rate limits and credits
+///
+///     Model:           ...
+///     ...
+///
+///     Context window:  86% left (38K used / 272K)
+///     Weekly limit:    [████░░░░░░░░░░░░░░░░] 22% left (resets 3:41 AM on 2 Dec)
+///     Credits:         56777 credits
+/// Sometimes a blank line and a "Thread usage" part follow. Every value, and
+/// every wrapped line, starts in the same column. The card must start at its
+/// title or at the top of the screen, and every line must fit this layout. The
+/// line before its limits and a line of the part above them must be visible,
+/// so no limit can be cut off. Returns the line it starts on (its title, or 0)
+/// and its account, limit and credit lines, with wrapped lines joined.
+fn codex_status_card(lines: &[&str]) -> Option<(usize, String)> {
+    const HEADING: [&str; 4] = ["", "  Visit https://chatgpt.com/settings/usage for up-to-date", "  information on rate limits and credits", ""];
+    static RES: OnceLock<[Regex; 4]> = OnceLock::new();
+    let [title, first_limit_row, window, credits] = RES.get_or_init(|| [
+        r"^  >_ OpenAI Codex \(v[^()\s]+\)$",
+        r"^  (?:Context window|Token usage): {2,}",
+        r"^\[[█░]{20}\] \d{1,3}% left(?: \(resets [^()]+\))?$",
+        r"^(?:\d[\d,]*(?:\.\d+)? credits|Available|Unlimited)$",
+    ].map(|r| Regex::new(r).unwrap()));
+    let start = lines.iter().rposition(|l| title.is_match(l));
+    let body = &lines[start.map_or(0, |at| at + 1)..];
+    // Without its title, the top of the screen can be anywhere in the heading or below it.
+    let skipped = (0..=HEADING.len()).find(|&n| (n == 0 || start.is_none()) && body.starts_with(&HEADING[n..]))?;
+    let parts: Vec<&[&str]> = body[HEADING.len() - skipped..].split(|l| l.is_empty()).collect();
+    let limits = parts.iter().position(|part| part.first().is_some_and(|l| first_limit_row.is_match(l)))?;
+    if limits == 0 || parts.len() > limits + 2 || parts.get(limits + 1).is_some_and(|p| !p.first().is_some_and(|l| l.starts_with("  Thread usage:"))) {
+        return None;
+    }
+    let column = first_limit_row.find(parts[limits][0])?.end(); // the label is ASCII
+    let mut rows: Vec<(usize, &str, String)> = Vec::new();
+    for (at, part) in parts.iter().enumerate() {
+        if part.is_empty() { return None; }
+        for (n, line) in part.iter().enumerate() {
+            if !line.starts_with("  ") { return None; }
+            if let Some((label, "")) = line.rsplit_once(':') { // a heading for another model's limits
+                rows.push((at, label.trim(), String::new()));
+                continue;
+            }
+            let (label, value) = line.split_at_checked(column)?;
+            if value.is_empty() || value.starts_with(' ') { return None; }
+            if let Some(label) = label.strip_suffix("  ").and_then(|l| l.trim_end().strip_suffix(':')) {
+                rows.push((at, label.trim(), value.to_string()));
+            } else if !label.trim().is_empty() {
+                return None;
+            } else if n > 0 {
+                let (_, _, whole) = rows.last_mut()?;
+                whole.push(' ');
+                whole.push_str(value);
+            } else if at > 0 || start.is_some() {
+                return None; // only the top of the screen can cut off a wrapped value's first line
+            }
+        }
+    }
+    let mut text = String::new();
+    for (_, label, value) in rows.iter().filter(|r| r.0 < limits && r.1 == "Account") { text += &format!("{label}: {value}\n"); }
+    let own = rows.iter().filter(|r| r.0 == limits);
+    if own.clone().any(|r| r.1 == "Warning") { return None; } // "limits may be stale": codex has not updated them yet
+    for (_, label, value) in own.take_while(|r| !r.2.is_empty()) {
+        let complete = match *label {
+            "Weekly limit" | "5h limit" => window.is_match(value),
+            "Credits" => credits.is_match(value),
+            _ => continue,
+        };
+        if !complete { return None; }
+        text += &format!("{label}: {value}\n");
+    }
+    Some((start.unwrap_or(0), text))
+}
+
+/// False only if no codex card line is visible, or something that cannot be
+/// part of a card follows the last one. Every card line starts with two spaces.
+fn codex_card_may_be_last(lines: &[&str]) -> bool {
+    static ROW: OnceLock<Regex> = OnceLock::new();
+    let row = ROW.get_or_init(|| Regex::new(r"^ {2,4}[A-Za-z0-9][^:]{0,40}: {2,}\S").unwrap());
+    lines.iter().rposition(|l| row.is_match(l))
+        .is_some_and(|at| lines[at + 1..].iter().all(|l| l.is_empty() || l.starts_with("  ")))
+}
+
+/// The card directly above the empty prompt of an idle codex screen: what is
+/// above the prompt, the line the card starts on, and its text. codex marks a
+/// screen that is scrolled up, between the card and the prompt, so that is refused.
+fn idle_codex_card(current: &str) -> Option<(Vec<&str>, usize, String)> {
+    tmux::usage_read_screen("codex", current)?;
+    let lines = codex_transcript(current)?;
+    let (start, text) = codex_status_card(&lines)?;
+    Some((lines, start, text))
+}
+
+/// How long after Enter a card that is not proven new can be read.
+const CODEX_SETTLED: Duration = Duration::from_secs(3);
+
+/// For a look at least CODEX_SETTLED after Enter, in the same process. The
+/// prompt is empty, so codex has taken the command, and the last thing above
+/// it is a whole card. A message that quotes a card must not count. So what is
+/// visible above the card must be what codex draws there ("/status" and a blank
+/// line), or the end of what was there before. That end can be there more than
+/// once, because repeated cards look the same.
+///
+/// KNOWN LIMITS: this does not prove that the card is new. If codex took the
+/// command but did not draw or update its card in time, an old card gets a new
+/// time. Any card can also show limits that codex had cached. An old message
+/// that quotes the same card more than once can count if codex draws nothing.
+/// If "/status" is not shown and codex only updates an old card where it is,
+/// below a message or a different card, there is no reading.
+fn settled_codex_reading(before: &str, current: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
+    let (lines, start, text) = idle_codex_card(current)?;
+    let above = &lines[..start];
+    let drawn_by_codex = above.is_empty() || above == [""] || above.ends_with(&["/status", ""]);
+    let above = without_end_blanks(above);
+    let end_of_before = !above.is_empty() && codex_transcript(before)?.ends_with(above);
+    if !drawn_by_codex && !end_of_before { return None; }
+    parse_codex_usage(&text, now).filter(|p| p.source == "usage_cmd")
+}
+
+/// A card whose position proves that it was added after `before`. codex only
+/// adds to the end, but it can also change an old card where it is, and a new
+/// card can have the same numbers as an old one. So numbers prove nothing here.
+/// - If anything is visible above the card, it must be the end of what was
+///   there before, and must have been there only once. So the card was added
+///   below it.
+/// - If the card fills the screen, the last thing before must not have been a
+///   card.
+/// In any other case, such as a full screen that looks the same or repeats,
+/// the card may be old. Then only `settled_codex_reading` can read it.
+fn new_codex_card(before: &str, current: &str) -> Option<String> {
+    let old = codex_transcript(before)?;
+    let (new, start, text) = idle_codex_card(current)?;
+    let mut above = without_end_blanks(&new[..start]);
+    if let [rest @ .., "/status"] = above { above = without_end_blanks(rest); }
+    let added = if above.is_empty() {
+        !old.is_empty() && !codex_card_may_be_last(&old)
+    } else {
+        old.ends_with(above) && old.windows(above.len()).filter(|w| *w == above).count() == 1
+    };
+    added.then_some(text)
+}
+
 fn new_usage_reading(cli: &str, before: &str, current: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
     if before == current || tmux::screen_has_approval_modal(current) {
         return None;
@@ -757,10 +919,13 @@ fn new_usage_reading(cli: &str, before: &str, current: &str, now: DateTime<Utc>)
             // block still visible while the new command is loading.
             let old = codex_status_blocks(before);
             let new = codex_status_blocks(current);
-            let block = *new.last()?;
-            // If an earlier block scrolled off simultaneously, freshness is
-            // ambiguous. Fail closed instead of advancing the observation time.
-            if new.len() <= old.len() { return None; }
+            // On a 24-row screen the card pushes its command line off the top,
+            // and a new one can replace an old one. Then only the card's own
+            // layout and position can prove that it is new (item #141).
+            let card;
+            let block: &str = if new.len() > old.len() { *new.last()? } else { card = new_codex_card(before, current)?; &card };
+            // codex has not updated these limits yet. The warning can be wrapped.
+            if block.split_whitespace().collect::<Vec<_>>().join(" ").contains("limits may be stale") { return None; }
             parse_codex_usage(block, now).filter(|p| p.source == "usage_cmd")
         }
         _ => None,
@@ -820,15 +985,30 @@ fn run_usage_command(
 /// Escape is pressed at most once, and only on the usage screen that this
 /// command opened. On any other screen nothing is pressed.
 fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idle: bool) -> Result<UsageCommand> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(7);
+    let typed = std::time::Instant::now(); // Enter has been pressed
+    let deadline = typed + Duration::from_secs(7);
     // agy: look more often, to close its screen sooner. Two looks 150 ms apart must match.
     let step = Duration::from_millis(if cli == "agy" { 150 } else { 600 });
+    let mut last = None; // codex: two looks in a row must give the same reading, by the same rule
     while std::time::Instant::now() < deadline {
         thread::sleep(step);
-        let current = tmux::capture_pane(&pane.id, 0)?;
+        let settled = cli == "codex" && typed.elapsed() >= CODEX_SETTLED;
+        // None if the process changed or the pane is in copy mode.
+        let ready = if settled { tmux::screen_if_ready_for_keys(pane)? } else { None };
+        let same_process = ready.is_some();
+        let current = match ready { Some(screen) => screen, None => tmux::capture_pane(&pane.id, 0)? };
         if tmux::screen_has_approval_modal(&current) { return Ok(UsageCommand::ScreenChanged); }
-        let Some(reading) = new_usage_reading(cli, before, &current, Utc::now()) else { continue; };
-        if !matches!(cli, "agy" | "claude") { return Ok(UsageCommand::Reading(reading)); }
+        let proven = new_usage_reading(cli, before, &current, Utc::now());
+        if cli == "codex" {
+            let look = proven.map(|r| (true, r))
+                .or_else(|| if same_process { settled_codex_reading(before, &current, Utc::now()).map(|r| (false, r)) } else { None });
+            match look {
+                Some(look) if last.as_ref() == Some(&look) => return Ok(UsageCommand::Reading(look.1)),
+                look => last = look,
+            }
+            continue;
+        }
+        let Some(reading) = proven else { continue; };
         if cli == "agy" { thread::sleep(step); }
         let confirm = tmux::capture_pane(&pane.id, 0)?;
         if !usage_overlay(cli, &confirm) { return Ok(UsageCommand::ScreenChanged); }
@@ -4690,6 +4870,135 @@ mod tests {
         }
         assert!(!tmux::screen_has_empty_prompt("codex", "› draft typed by a human\nContext 90% left\n"));
         assert!(tmux::screen_has_empty_prompt("claude", "❯ \n"));
+    }
+
+    /// A codex screen: the end of `transcript` in `rows` rows, then the prompt and codex's real idle footer.
+    fn codex_screen(rows: usize, transcript: &str) -> String {
+        const BOTTOM: &str = "\n› Ask Codex to do anything\n\n  GPT-6.2-Sol high · ~/example/project ·\n  Context 86% left · weekly 22% left · 1.23M used · 0.45M out · Main [default]\n  ← for agents · ? for shortcuts\n";
+        let room = rows - BOTTOM.lines().count();
+        let lines: Vec<&str> = transcript.lines().collect();
+        let shown = &lines[lines.len().saturating_sub(room)..];
+        format!("{}\n{}{BOTTOM}", shown.join("\n"), "\n".repeat(room - shown.len()))
+    }
+
+    /// The card from the source of codex 0.172.0, with made-up values. `limits` are its (label, value) rows.
+    fn codex_card(limits: &[(&str, &str)]) -> String {
+        let row = |(label, value): &(&str, &str)| format!("  {:<17}{value}\n", format!("{label}:"));
+        let details = [("Model", "GPT-6.2-Sol (reasoning high, summaries auto)"), ("Model provider", "openai"), ("Directory", "~/example/project"),
+            ("Permissions", "Full Access"), ("Agents.md", "AGENTS.md"), ("Account", "person@example.com (Example)"), ("Thread name", "example"),
+            ("Session", "00000000-0000-0000-0000-000000000000"), ("Forked from", "00000000-0000-0000-0000-000000000001")].iter().map(row).collect::<String>();
+        format!("/status\n\n  >_ OpenAI Codex (v0.172.0)\n\n  Visit https://chatgpt.com/settings/usage for up-to-date\n  information on rate limits and credits\n\n{details}\n{}{}",
+            row(&("Context window", "86% left (38K used / 272K)")), limits.iter().map(row).collect::<String>())
+    }
+
+    const CODEX_WEEKLY: (&str, &str) = ("Weekly limit", "[████░░░░░░░░░░░░░░░░] 22% left (resets 3:41 AM on 2 Dec)");
+    const CODEX_CREDITS: (&str, &str) = ("Credits", "56777 credits");
+
+    /// #141: on 24 rows the card's command line is off the screen, so it is read by its layout.
+    #[test]
+    fn codex_card_is_read_by_its_layout_at_24_rows() {
+        let before = codex_screen(24, &"• Done.\n".repeat(30));
+        let read = |limits: &[(&str, &str)], more: &str| {
+            let current = codex_screen(24, &format!("• Done.\n\n{}{more}", codex_card(limits)));
+            assert_eq!(current.lines().count(), 24);
+            assert!(limits.is_empty() || !current.lines().any(|l| l == "/status"), "{current}");
+            new_usage_reading("codex", &before, &current, Utc::now())
+        };
+        let full = read(&[CODEX_WEEKLY, CODEX_CREDITS], "").unwrap();
+        assert_eq!((full.weekly_remaining_pct, full.credits_balance, full.five_hour_remaining_pct), (Some(22.0), Some(56777.0), None));
+        assert_eq!((full.source.as_str(), full.account_label.as_deref()), ("usage_cmd", Some("person@example.com (Example)")));
+        assert!(full.weekly_resets_at.is_some());
+        assert_eq!(read(&[CODEX_WEEKLY], "").unwrap().credits_balance, None);
+        let five = ("5h limit", "[███████████░░░░░░░░░] 55% left (resets 9:25 AM)");
+        assert_eq!(read(&[five, CODEX_WEEKLY, CODEX_CREDITS], "").unwrap().five_hour_remaining_pct, Some(55.0));
+        // A wrapped reset time is joined to its row. "Thread usage" can follow the limits.
+        let wrapped = [("Weekly limit", "[████░░░░░░░░░░░░░░░░] 22% left\n                   (resets 3:41 AM on\n                   2 Dec)"), CODEX_CREDITS];
+        assert_eq!(read(&wrapped, "").unwrap().weekly_resets_at, full.weekly_resets_at);
+        assert_eq!(read(&[CODEX_WEEKLY, CODEX_CREDITS], "\n  Thread usage:    50 credits\n    Models:        Example 100%\n"), Some(full));
+        // Another model's limits are never taken as codex's own.
+        assert_eq!(read(&[CODEX_WEEKLY, ("Example limit", ""), five], "").unwrap().five_hour_remaining_pct, None);
+        // Not complete, out of date, or cut off: no reading.
+        for limits in [&[][..], &[("Weekly limit", "[████░░░░")], &[("Weekly limit", "[████░░░░░░░░░░░░░░░░] 22%")], &[CODEX_WEEKLY, ("Credits", "567")],
+            &[("Limits", "refresh requested; run /status again shortly.")],
+            &[CODEX_WEEKLY, ("Warning", "limits may be stale - run /status again shortly.")]] {
+            assert!(read(limits, "").is_none(), "{limits:?}");
+            assert!(settled_codex_reading(&before, &codex_screen(24, &codex_card(limits)), Utc::now()).is_none(), "settled: {limits:?}");
+        }
+        // The old rule, with the "/status" line visible, refuses the warning too, even when it is wrapped.
+        let visible = |warning: &str| new_usage_reading("codex", &before, &codex_screen(40, &codex_card(&[CODEX_WEEKLY, ("Warning", warning)])), Utc::now());
+        assert!(visible("example").is_some());
+        assert!(visible("limits may be\n                   stale - run /status again shortly.").is_none());
+        let tall: Vec<(&str, &str)> = std::iter::once(CODEX_WEEKLY).chain((0..16).map(|_| ("Example limit", "more"))).collect();
+        assert!(read(&tall, "").is_none(), "a limit may be off the top of the screen");
+    }
+
+    /// #141: before the 3 seconds are up, only a card's position proves that it is new. Its numbers never do.
+    #[test]
+    fn codex_card_is_new_only_when_its_position_proves_it() {
+        let card = codex_card(&[CODEX_WEEKLY, CODEX_CREDITS]);
+        let changed = card.replace("22% left", "21% left");
+        let read = |rows: usize, before: &str, after: &str| new_usage_reading("codex", &codex_screen(rows, before), &codex_screen(rows, after), Utc::now())
+            .map(|p| p.weekly_remaining_pct.unwrap());
+        let chat = "• One\n\n• Two\n\n";
+        for rows in [30, 40, 60] { // the old card stays visible, or all but its end scrolls off; same numbers or not
+            assert_eq!(read(rows, &format!("{chat}{card}"), &format!("{chat}{card}\n{card}")), Some(22.0), "{rows}");
+            assert_eq!(read(rows, &format!("{chat}{card}"), &format!("{chat}{card}\n{changed}")), Some(21.0), "{rows}");
+        }
+        // An old card with a message after it is not the last thing, so a card that now fills the screen is new.
+        let old_then_message = format!("{chat}{card}\n• Three\n");
+        assert_eq!(read(24, &old_then_message, &format!("{old_then_message}\n{card}")), Some(22.0));
+        for (why, rows, before, after) in [
+            ("nothing new", 24, card.clone(), card.clone()),
+            ("24 rows: the new card looks the same as the old one", 24, card.clone(), format!("{card}\n{card}")),
+            ("24 rows: the old card may only have changed", 24, card.clone(), changed.clone()),
+            ("the old card only changed", 40, format!("{chat}{card}"), format!("{chat}{changed}")),
+            ("a repeated screen: the last old card only grew", 40, format!("{card}\n{card}\n{card}"), format!("{card}\n{card}\n{card}\n  Thread usage:    50 credits\n")),
+            ("an old card came back after a message went away", 40, format!("{chat}{card}\n• Three\n"), format!("{chat}{card}")),
+            ("nothing is known about what was there", 24, String::new(), format!("{chat}{card}")),
+        ] {
+            assert_eq!(read(rows, &before, &after), None, "{why}");
+        }
+    }
+
+    /// #141: text that only looks like part of a card never counts, and neither does a card on an unsafe screen.
+    #[test]
+    fn codex_card_never_comes_from_chat_text_or_an_unsafe_screen() {
+        let before = "• One\n\n• Two\n";
+        let card = codex_card(&[CODEX_WEEKLY, CODEX_CREDITS]);
+        let no_command = card.trim_start_matches("/status\n\n");
+        let read = |screen: &str| new_usage_reading("codex", &codex_screen(40, before), screen, Utc::now());
+        let good = codex_screen(40, &format!("{before}\n{no_command}"));
+        assert!(read(&good).is_some(), "{good}");
+        let indented = no_command.lines().map(|l| format!("  {l}\n")).collect::<String>();
+        for (why, transcript) in [
+            ("a quoted card in a new message", format!("{before}\n• Here it is:\n\n{no_command}")),
+            ("a quoted card, indented like a message", format!("{before}\n• Here it is:\n\n{indented}")),
+            ("tool output", format!("{before}\n• Ran cat example.txt\n  └ Context window:  86% left\n    Weekly limit:    [████░░░░░░░░░░░░░░░░] 22% left\n")),
+            ("only limit lines", format!("{before}\n  Context window:  86% left\n  Weekly limit:    {}\n", CODEX_WEEKLY.1)),
+            ("text after the card", format!("{before}\n{no_command}\n• Three\n")),
+            ("text inside the card", format!("{before}\n{}", no_command.replace("  Agents.md:", "• Three\n  Agents.md:"))),
+            ("a value too far left", format!("{before}\n{}", no_command.replace("Account:         ", "Account:  "))),
+            ("a value too far right", format!("{before}\n{}", no_command.replace("Account:         ", "Account:          "))),
+            ("a row without its indent", format!("{before}\n{}", no_command.replace("  Account:         ", "Account:           "))),
+            ("a wrapped value without its first line", format!("{before}\n{}", no_command.replace("  Model:           ", "                   "))),
+            ("no heading", format!("{before}\n{}", no_command.replace("  Visit https://chatgpt.com/settings/usage for up-to-date\n  information on rate limits and credits\n\n", ""))),
+            ("two blank lines", format!("{before}\n{}", no_command.replace("\n\n  Context", "\n\n\n  Context"))),
+            ("another part after the card", format!("{before}\n{no_command}\n  Example:         text\n")),
+        ] {
+            assert_ne!(codex_screen(40, &transcript), good, "{why}");
+            assert!(read(&codex_screen(40, &transcript)).is_none(), "{why}");
+        }
+        // A quoted card that fills a 24-row screen, with the card's text indented as in a message.
+        assert!(new_usage_reading("codex", &codex_screen(24, before), &codex_screen(24, &format!("• Here it is:\n\n{indented}")), Utc::now()).is_none());
+        let prompt = "› Ask Codex to do anything";
+        for (why, with) in [
+            ("working", format!("• Working (3s • esc to interrupt)\n\n{prompt}")),
+            ("scrolled up", format!("                             ↓ Back to bottom · esc\n{prompt}")),
+            ("approval", format!("Permission required: press enter to confirm\n{prompt}")),
+            ("draft", "› half a message".to_string()),
+        ] {
+            assert!(read(&good.replace(prompt, &with)).is_none(), "{why}");
+        }
     }
 
     /// #131: the two checks must stay different. Reading usage may go ahead with the listed background work; switching
