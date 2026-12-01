@@ -278,6 +278,23 @@ fn redact_160_link_title_events_never_have_part_of_a_secret() {
     }
 }
 
+/// Removing control characters changes a known secret that has a tab in it, so it no longer matches.
+#[test]
+fn redact_160_link_title_events_never_have_part_of_a_secret_with_a_tab() {
+    let (_tmp, ws, mut conn, _) = workspace();
+    let (first, second) = (random(3), random(4));
+    let known = format!("{first}\t{second}");
+    let title = across(120, &known);
+    let literals = [known];
+    artifact::link_artifact(&mut conn, "https://example.invalid/page", &title, "About it", None, None, "report", None, Some("claude"), &literals).unwrap();
+    let kept: String = title.replace('\t', "").chars().take(120).collect();
+    assert!(text(&conn, "SELECT title FROM artifacts") == kept);
+    let event = text(&conn, "SELECT summary || details_json FROM events WHERE kind='artifact.link'");
+    for part in [&first, &second] {
+        no_leak(&ws, &conn, &event, part, "plain words plain words", "link title with a tab");
+    }
+}
+
 #[test]
 fn redact_160_plain_link_title_events_are_the_same_as_before() {
     let (_tmp, ws, mut conn, _) = workspace();

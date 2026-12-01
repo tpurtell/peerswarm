@@ -552,6 +552,21 @@ pub fn resolve_route_api_key(ws: &Workspace, route: &OcrModelRoute) -> Option<St
     resolve_route_api_key_with_env(&ws.config.ocr, route, |name| std::env::var(name).ok())
 }
 
+/// The main OCR key and every configured route's key, found by the same rules as when they're used. This is only for
+/// removing them from text (item #160). Never send, log or save them.
+pub(crate) fn configured_api_keys(ws: &Workspace) -> Vec<String> {
+    configured_api_keys_with_env(&ws.config.ocr, |name| std::env::var(name).ok())
+}
+
+fn configured_api_keys_with_env(
+    cfg: &crate::config::OcrConfig,
+    mut read_env: impl FnMut(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut keys: Vec<String> = cfg.routes().filter_map(|r| resolve_route_api_key_with_env(cfg, r, &mut read_env)).collect();
+    keys.extend(resolve_api_key_with_env(cfg, &mut read_env));
+    keys
+}
+
 fn resolve_route_api_key_with_env(
     cfg: &crate::config::OcrConfig,
     route: &OcrModelRoute,
@@ -7176,16 +7191,21 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
         (tmp, ws, conn)
     }
 
-    /// A later round's OCR request, if the earlier round's only finding has this text. The request includes the earlier
-    /// saved summary, or `old` if it's given.
-    fn later_request(content: &str, old: Option<&str>) -> String {
-        let (_tmp, ws, conn) = made_up_workspace();
+    /// The summary that's saved if a review's only finding has this text.
+    fn saved_highlight(ws: &Workspace, content: &str) -> String {
         let finding = OcrJsonComment { path: "src/a.rs".into(), start_line: 7, content: content.into(), ..Default::default() };
         let parsed = ParsedOcrVerdict {
             verdict: "changes_requested".into(), blockers: vec![finding], important: vec![], nits: vec![],
             summary: OcrJsonSummary::default(), analysis: None, message: String::new(),
         };
-        let saved = build_ocr_summary("x/m", &parsed, &|s| sessions::redact_secrets_for_workspace(&ws, s));
+        build_ocr_summary("x/m", &parsed, &|s| sessions::redact_secrets_for_workspace(ws, s))
+    }
+
+    /// A later round's OCR request, if the earlier round's only finding has this text. The request includes the earlier
+    /// saved summary, or `old` if it's given.
+    fn later_request(content: &str, old: Option<&str>) -> String {
+        let (_tmp, ws, conn) = made_up_workspace();
+        let saved = saved_highlight(&ws, content);
         for (round, status, summary) in [(1, "changes_requested", old.unwrap_or(&saved)), (2, "pending", "Fixed")] {
             conn.execute(
                 "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, round, status, summary, created_at, updated_at)
@@ -7214,6 +7234,10 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
     /// A later round's OCR request, with this saved summary from the earlier round and this text in the linked item.
     fn request_with(summary: &str, body: &str) -> String {
         let (_tmp, ws, conn) = made_up_workspace();
+        request_in(&ws, &conn, summary, body)
+    }
+
+    fn request_in(ws: &Workspace, conn: &Connection, summary: &str, body: &str) -> String {
         conn.execute("INSERT INTO items(id,title,body,kind,priority,status,created_at,updated_at) VALUES(1,'Example',?1,'bug','p1','open','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')", params![body]).unwrap();
         for (round, status, summary) in [(1, "changes_requested", summary), (2, "pending", "Fixed")] {
             conn.execute(
@@ -7242,6 +7266,130 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
                 assert!(!leaked, "{name}: part of a secret is in the request");
             }
         }
+    }
+
+    /// No other process or test sees this variable. The shared test process's environment never changes: this runs
+    /// `test` again in its own process, with `name` set to `value`. True in that process, which does the checks.
+    fn in_own_process(test: &str, name: &str, value: &str) -> bool {
+        if std::env::var("EXAMPLE_OWN_PROCESS").is_ok() {
+            return true;
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("ocr::tests::{test}")])
+            .env("EXAMPLE_OWN_PROCESS", "1")
+            .env(name, value)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        // Only show the checks' own messages, which never have a secret.
+        let why: Vec<&str> = text.lines().filter(|l| l.contains("part of a secret")).collect();
+        assert!(out.status.success() && text.contains("1 passed"), "in its own process: {why:?}");
+        false
+    }
+
+    fn assert_no_part(text: &str, secrets: &[String], place: &str) {
+        assert!(text.contains("plain words plain words"), "{place}: the other text is missing");
+        let leaked = secrets.iter().any(|s| s.as_bytes().windows(5).any(|w| text.as_bytes().windows(5).any(|t| t == w)));
+        assert!(!leaked, "{place}: part of a secret is in the text");
+    }
+
+    /// The key that's only in a fallback route's own setting (`made_up(3)`), across one cut.
+    fn route_key_case(setting: &str, place: &str) {
+        let (tmp, mut ws, conn) = made_up_workspace();
+        let key = made_up(3);
+        assert_eq!(sessions::redact_secrets(&key, None), key, "no pattern may find this key");
+        let route_file = tmp.path().join("route.key");
+        if setting == "file" {
+            fs::write(&route_file, &key).unwrap();
+        }
+        let (env, file) = if setting == "file" { ("", route_file.display().to_string()) } else { ("EXAMPLE_ROUTE_KEY", String::new()) };
+        ws.config.ocr.fallbacks = vec![OcrModelRoute {
+            model: "m".into(), reasoning_effort: None, ocr_effort: None, api_base: Some("https://example.invalid/v1".into()), protocol: None,
+            api_key_env: Some(env.into()), api_key_file: Some(file).filter(|f| !f.is_empty()),
+        }];
+        let across = |limit: usize| {
+            let words: String = "plain words ".chars().cycle().take(limit - 14).collect();
+            format!("{words} {key} end")
+        };
+        let text = match place {
+            "earlier summary" => request_in(&ws, &conn, &across(320), "Example"),
+            "linked item" => request_in(&ws, &conn, "Example", &across(2_500)),
+            _ => saved_highlight(&ws, &across(100)),
+        };
+        assert_no_part(&text, &[key], place);
+    }
+
+    #[test]
+    fn redact_160_route_key_file_across_the_earlier_summary_cut() { route_key_case("file", "earlier summary"); }
+    #[test]
+    fn redact_160_route_key_file_across_the_linked_item_cut() { route_key_case("file", "linked item"); }
+    #[test]
+    fn redact_160_route_key_file_across_the_highlight_cut() { route_key_case("file", "highlight"); }
+    #[test]
+    fn redact_160_route_key_env_across_the_earlier_summary_cut() {
+        if in_own_process("redact_160_route_key_env_across_the_earlier_summary_cut", "EXAMPLE_ROUTE_KEY", &made_up(3)) { route_key_case("env", "earlier summary"); }
+    }
+    #[test]
+    fn redact_160_route_key_env_across_the_linked_item_cut() {
+        if in_own_process("redact_160_route_key_env_across_the_linked_item_cut", "EXAMPLE_ROUTE_KEY", &made_up(3)) { route_key_case("env", "linked item"); }
+    }
+    #[test]
+    fn redact_160_route_key_env_across_the_highlight_cut() {
+        if in_own_process("redact_160_route_key_env_across_the_highlight_cut", "EXAMPLE_ROUTE_KEY", &made_up(3)) { route_key_case("env", "highlight"); }
+    }
+
+    /// Each place that can hold a route is included, by the same rules as when a key is used.
+    #[test]
+    fn redact_160_every_configured_ocr_key_is_found() {
+        let cfg: crate::config::OcrConfig = toml::from_str(r#"
+            api_base = "https://example.invalid/v1"
+            api_key_env = "MAIN"
+            [vendors.v]
+            fast = { model = "m", api_key_env = "V_FAST" }
+            standard = { model = "m", api_key_env = "V_STANDARD" }
+            premium = { model = "m", api_key_env = "V_PREMIUM" }
+            [peers.p]
+            fast = { model = "m", api_key_env = "P_FAST" }
+            standard = { model = "m", api_key_env = "P_STANDARD" }
+            premium = { model = "m", api_key_env = "P_PREMIUM" }
+            [[fallbacks]]
+            model = "m"
+            api_key_env = "FALLBACK"
+            [[fallbacks]]
+            model = "env lookup is off"
+            api_key_env = ""
+            [[fallbacks]]
+            model = "another provider's key"
+            api_key_env = "DEEPSEEK_API_KEY"
+        "#).unwrap();
+        let mut asked = Vec::new();
+        let mut keys = configured_api_keys_with_env(&cfg, |name| { asked.push(name.to_string()); Some(format!("key of {name}")) });
+        keys.sort();
+        let want = ["FALLBACK", "MAIN", "P_FAST", "P_PREMIUM", "P_STANDARD", "V_FAST", "V_PREMIUM", "V_STANDARD"];
+        assert_eq!(keys, want.map(|name| format!("key of {name}")));
+        asked.sort();
+        assert_eq!(asked, want);
+    }
+
+    /// Key files are read line by line, so only an environment variable can have a known secret with a newline in it.
+    fn newline_case(test: &str, place: &str) {
+        let parts = [made_up(4), made_up(5)];
+        let known = parts.join("\n");
+        // This variable is already one of the known secrets' sources.
+        if in_own_process(test, "HUGGING_FACE_HUB_TOKEN", &known) {
+            let content = format!("plain words plain words {known} end");
+            let text = if place == "highlight" { saved_highlight(&made_up_workspace().1, &content) } else { later_request(&content, None) };
+            assert_no_part(&text, &parts, place);
+        }
+    }
+
+    #[test]
+    fn redact_160_secret_across_a_findings_first_newline_is_not_in_the_highlight() {
+        newline_case("redact_160_secret_across_a_findings_first_newline_is_not_in_the_highlight", "highlight");
+    }
+    #[test]
+    fn redact_160_secret_across_a_findings_first_newline_is_not_in_a_later_request() {
+        newline_case("redact_160_secret_across_a_findings_first_newline_is_not_in_a_later_request", "later request");
     }
 
     /// The whole request has to be the same as it was when both texts were cut first.
