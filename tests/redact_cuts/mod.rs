@@ -288,3 +288,53 @@ fn redact_160_plain_link_title_events_are_the_same_as_before() {
     assert_eq!(text(&conn, "SELECT json_extract(details_json,'$.title') FROM events WHERE kind='artifact.link'"), old);
     same_as_before(&ws, &conn, "events", "summary", "kind='artifact.link'", &format!("Linked artifact #{id} '{old}' (https://example.invalid/page)"));
 }
+
+/// Saves one finding the way the OCR worker does. Returns the review's summary and its merge's note.
+fn save_review(ws: &Workspace, conn: &rusqlite::Connection, verdict: &str, content: &str) -> (String, String) {
+    use peerswarm::{ocr, review};
+    let now = peerswarm::models::now_iso();
+    conn.execute("INSERT INTO merges(id,branch,status,submitted_by,summary,created_at,updated_at) VALUES(1,'b','pending','claude','s',?1,?1)", [&now]).unwrap();
+    conn.execute("INSERT INTO reviews(id,merge_id,kind,status,author_peer,reviewer_peer,summary,created_at,updated_at) VALUES(1,1,'code','pending','claude','codex','',?1,?1)", [&now]).unwrap();
+    let finding = ocr::OcrJsonComment { path: "src/a.rs".into(), start_line: 7, content: content.into(), ..Default::default() };
+    let (bad, nits) = if verdict == "approved" { (vec![], vec![finding]) } else { (vec![finding.clone()], vec![]) };
+    let important = bad.clone();
+    let parsed = ocr::ParsedOcrVerdict { verdict: verdict.into(), blockers: bad, important, nits, summary: Default::default(), analysis: None, message: String::new() };
+    let summary = ocr::build_ocr_summary("x/m", &parsed, &|s| sessions::redact_secrets_for_workspace(ws, s));
+    review::submit_review(ws, conn, review::SubmitReviewInput {
+        id: 1, actor: "codex", verdict, actual_tier: None, blockers_count: parsed.blockers.len() as i64, important_count: parsed.important.len() as i64,
+        nits_count: parsed.nits.len() as i64, summary: &summary, report_path: None, send_mail: false,
+    }).unwrap();
+    (text(conn, "SELECT summary FROM reviews"), text(conn, "SELECT note FROM merges"))
+}
+
+#[test]
+fn redact_160_review_highlights_never_have_part_of_a_secret() {
+    for (verdict, limit) in [("changes_requested", 100), ("approved", 90)] {
+        for n in 0..2 {
+            let (_tmp, ws, conn, secrets) = workspace();
+            // Each limit includes the "…" that marks the cut.
+            let (summary, note) = save_review(&ws, &conn, verdict, &format!("{}\nsecond line", across(limit - 1, &secrets[n])));
+            no_leak(&ws, &conn, &format!("{summary}\n{note}"), &secrets[n], "src/a.rs:7: plain words", verdict);
+        }
+    }
+}
+
+#[test]
+fn redact_160_plain_review_highlights_are_the_same_as_before() {
+    for (verdict, limit) in [("changes_requested", 100), ("approved", 90)] {
+        let (_tmp, ws, conn, _) = workspace();
+        let content = format!("Café ✓ {}\nsecond line", "plain words ".repeat(20));
+        let (_, note) = save_review(&ws, &conn, verdict, &content);
+        let cut: String = content.chars().take(limit - 1).collect();
+        let shown = format!("src/a.rs:7: {}…", cut.trim_end());
+        let old = if verdict == "approved" {
+            format!("[OCR m] Approved with 1 nit(s) (0 file(s)): [NIT] {shown}")
+        } else {
+            let old = format!("[OCR m] 1 blocker(s), 1 important, 0 nit(s) across 0 file(s): [BLOCKER] {shown} | [IMPORTANT] {shown}");
+            assert_eq!(note, format!("Review #1 by codex requested changes (B=1 I=1 N=0): {old}"));
+            same_as_before(&ws, &conn, "merges", "note", "1", &note);
+            old
+        };
+        same_as_before(&ws, &conn, "reviews", "summary", "1", &old);
+    }
+}
