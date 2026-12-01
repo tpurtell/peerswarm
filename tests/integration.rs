@@ -14669,7 +14669,7 @@ while True:
         for b in data:
             if b == 0x1b:
                 if state == "usage":
-                    if mode != "stuck": state, shown, changed = "idle", read("idle"), now
+                    if mode != "stuck": state, shown, changed = "idle", read("other" if mode == "interrupts" else "idle"), now
                 elif state != "idle" or helper:
                     add("outside.log", state + "\n"); helper = False
             elif b == 0x0d:
@@ -14816,8 +14816,57 @@ fn agy_helper_screens() -> Vec<(&'static str, bool, String)> {
 /// the command and one Escape, and leave the helper running.
 #[test]
 fn test_usage_check_reads_while_helpers_run() {
+    check_reads_while_helpers_run(helper_screens());
+}
+
+/// The same for agy. This does not prove what Escape does to the real CLI's helpers.
+#[test]
+fn test_usage_check_reads_agy_while_helpers_run() {
+    check_reads_while_helpers_run(agy_helper_screens().into_iter().map(|(name, recorded, screen)| (name, "agy", recorded, screen)).collect());
+}
+
+/// agy: automatic checks at most every 15 minutes, saved across restarts. After a sign of an interruption, the operator
+/// is told once, nothing more is typed, and automatic checks stop.
+#[test]
+fn test_usage_check_limits_agy_and_reports_an_interruption_once() {
+    let (_, _, idle) = agy_helper_screens().remove(0);
+    let peer = FakeUsagePeer::start("agy", &idle, "normal", "");
+    assert!(peer.check(false).0);
+    let keys = peer.keys();
+    assert!(!peer.check(false).0, "a second automatic check must wait");
+    assert_eq!(peer.keys(), keys);
+    // The limit is saved, so a restart keeps it. It does not limit Refresh, which a person asks for.
+    let reopened = open_workspace_db(&peer.ws).unwrap();
+    assert!(peerswarm::usage::probe_peer_usage(&peer.ws, &reopened, "agy", false).unwrap().is_none(), "a restart must keep the limit");
+    assert_eq!(peer.keys(), keys);
+    assert!(peer.check(true).0, "Refresh must still work");
+    let keys = peer.keys();
+    assert!(!peer.check(false).0, "a Refresh also starts the 15 minutes for automatic checks");
+    assert_eq!(peer.keys(), keys);
+    // Another coordinator's time is not this one's.
+    let old = (chrono::Utc::now() - chrono::Duration::minutes(16)).to_rfc3339();
+    peerswarm::db::set_meta(&peer.conn, "usage.agy_check_at.other", &peerswarm::models::now_iso()).unwrap();
+    peerswarm::db::set_meta(&peer.conn, "usage.agy_check_at.agy", &old).unwrap();
+    assert!(peer.check(false).0, "after 15 minutes it may check again");
+    drop(peer);
+
+    let peer = FakeUsagePeer::start("agy", &idle, "interrupts", &idle.replace("  Done. Waiting for reviews.", "  Done. Waiting for reviews.\n  Interrupted (example text)"));
+    assert!(peer.check(false).0);
+    assert_eq!(peer.keys(), peer.one_check(), "nothing is typed after a sign");
+    let count = |sql: &str| peer.conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    let (events, told) = ("SELECT COUNT(*) FROM events WHERE kind='usage.possible_interruption'",
+        "SELECT COUNT(*) FROM messages WHERE to_peer='operator' AND kind='chat' AND subject='A usage check may have interrupted work'");
+    assert_eq!((count(events), count(told)), (1, 1));
+    assert_eq!(count("SELECT COUNT(*) FROM operator_asks"), 0);
+    peerswarm::db::set_meta(&peer.conn, "usage.agy_check_at.agy", &old).unwrap();
+    assert!(!peer.check(false).0, "automatic checks must stop after a sign");
+    assert_eq!(peer.keys(), peer.one_check());
+    assert_eq!((count(events), count(told)), (1, 1));
+}
+
+fn check_reads_while_helpers_run(screens: Vec<(&'static str, &'static str, bool, String)>) {
     let mut problems = Vec::new();
-    for (name, cli, recorded, screen) in helper_screens() {
+    for (name, cli, recorded, screen) in screens {
         for refresh in [false, true] {
             let peer = FakeUsagePeer::start(cli, &screen, "normal", "");
             if recorded { peer.record_helper(); }
@@ -14844,7 +14893,7 @@ fn test_usage_check_types_nothing_on_unsafe_screens() {
     let agy_footer = "? for shortcuts                             Gemini 4 Neon · high";
     // The real screen of agy at work: an empty prompt and the same helper row, with "esc to cancel" in its footer.
     let agy_working = format!("⣯  0/5 steps · Running command... 1s\n\n{RULE}\n>\n{RULE}\n  ● Agent(self: Example Schema Helper)  Generating · 4h45m57s\n{RULE}\nesc to cancel                               Gemini 4 Neon · high · 1 subagent(s)\n");
-    let mut screens: Vec<(String, &'static str, String)> = vec![
+    let screens: Vec<(String, &'static str, String)> = vec![
         ("claude working, spinner line".into(), "claude", claude("✻ Churning… (12s · ↓ 3.1k tokens)", "❯\u{a0}", idle)),
         // The layout of a real Claude screen at work, with made-up text.
         ("claude working, real layout".into(), "claude", format!("❯\u{a0}\n{RULE}\n  person@host:~/example\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  waiting on 1 shell · Example two (…\n")),
@@ -14863,7 +14912,6 @@ fn test_usage_check_types_nothing_on_unsafe_screens() {
         ("codex draft".into(), "codex", helper_screens()[0].3.replace("Ask Codex to do anything", "half a message")),
         ("codex subagent view".into(), "codex", "This sub-agent is controlled by its parent. Direct input is disabled.\n".into()),
     ];
-    for (name, _, screen) in agy_helper_screens() { screens.push((name.to_string(), "agy", screen)); }
     let mut problems = Vec::new();
     let mut case = |name: &str, cli: &'static str, screen: &str, setup: &dyn Fn(&FakeUsagePeer) -> Option<std::fs::File>| {
         for refresh in [false, true] {
@@ -14887,8 +14935,6 @@ fn test_usage_check_types_nothing_on_unsafe_screens() {
         lock.try_lock().unwrap();
         Some(lock)
     });
-    // A recorded helper still stops agy, even when agy hides its rows.
-    case("agy, hidden helper", "agy", &format!("  Done.\n{RULE}\n>\n{RULE}\n{agy_footer}\n"), &|peer: &FakeUsagePeer| { peer.record_helper(); None });
     assert!(problems.is_empty(), "{} check(s) were unsafe:\n{}", problems.len(), problems.join("\n"));
 }
 

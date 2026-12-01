@@ -3131,7 +3131,24 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
             return Some(out.join("\n"));
         }
     }
+    static AGY_ROW: OnceLock<Regex> = OnceLock::new();
+    let agy_row = AGY_ROW.get_or_init(|| Regex::new(concat!(
+        // Real rows: the item #131 screen, and docs/screenshots/phone-consoles.png.
+        r"^\s*● Agent\([^:()]+: .+\)(?: · Gemini \d+(?:\.\d+)? (?:Neon|Carbon|Hydrogen))?\s{2,}Generating · (?:\d+h)?(?:\d+m)?\d+s$",
+        // A background command, as in classify_screen.
+        r"|^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\] .*\brunning$")).unwrap());
+    static AGY_COUNT: OnceLock<Regex> = OnceLock::new();
+    let agy_count = AGY_COUNT.get_or_init(|| Regex::new(r"^[1-9]\d* subagent\(s\)$").unwrap());
+    let mut below_prompt_box = false; // agy's rows come after the line under its prompt, so never inside a draft
     for line in &lines[prompt + 1..] {
+        if cli == "agy" {
+            below_prompt_box |= is_box_rule_line(line);
+            if below_prompt_box && agy_row.is_match(line.trim_end()) { continue; }
+            if line.starts_with("? for shortcuts") {
+                out.push(line.split('·').map(str::trim).filter(|piece| !agy_count.is_match(piece)).collect::<Vec<_>>().join(" · "));
+                continue;
+            }
+        }
         out.push(if cli == "claude" && line.contains("bypass permissions on") {
             // Claude's permissions footer also counts its background work.
             static COUNT: OnceLock<Regex> = OnceLock::new();

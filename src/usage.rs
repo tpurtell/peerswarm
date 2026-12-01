@@ -802,6 +802,12 @@ fn run_usage_command(
 ) -> Result<UsageCommand> {
     tmux::send_tmux_line(&pane.id, cmd)?;
     let result = read_and_close_usage(cli, pane, before, must_be_idle);
+    if cli == "agy" { // whatever the result: an Escape may have been sent
+        let look_again = || { thread::sleep(Duration::from_secs(3)); tmux::capture_pane(&pane.id, 0).ok() };
+        if let Some(sign) = tmux::capture_pane(&pane.id, 0).ok().and_then(|after| agy_interruption_sign(before, &after, look_again)) {
+            report_agy_interruption(ws, conn, peer_id, sign);
+        }
+    }
     let idle_again = || tmux::capture_pane(&pane.id, 0).is_ok_and(|s| tmux::usage_read_screen(cli, &s).is_some());
     if !matches!(result, Ok(UsageCommand::Reading(_))) && !idle_again() {
         let message = format!("{peer_id}: after its usage command, its idle prompt did not come back. PeerSwarm pressed nothing more, kept the old reading, and will not check again until the prompt is back. Please look at its terminal. Only if its usage screen is still open, press Escape there once.");
@@ -815,12 +821,15 @@ fn run_usage_command(
 /// command opened. On any other screen nothing is pressed.
 fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idle: bool) -> Result<UsageCommand> {
     let deadline = std::time::Instant::now() + Duration::from_secs(7);
+    // agy: look more often, to close its screen sooner. Two looks 150 ms apart must match.
+    let step = Duration::from_millis(if cli == "agy" { 150 } else { 600 });
     while std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(600));
+        thread::sleep(step);
         let current = tmux::capture_pane(&pane.id, 0)?;
         if tmux::screen_has_approval_modal(&current) { return Ok(UsageCommand::ScreenChanged); }
         let Some(reading) = new_usage_reading(cli, before, &current, Utc::now()) else { continue; };
         if !matches!(cli, "agy" | "claude") { return Ok(UsageCommand::Reading(reading)); }
+        if cli == "agy" { thread::sleep(step); }
         let confirm = tmux::capture_pane(&pane.id, 0)?;
         if !usage_overlay(cli, &confirm) { return Ok(UsageCommand::ScreenChanged); }
         if confirm != current { continue; } // still drawing: read it again, with no key pressed
@@ -849,11 +858,22 @@ pub fn probe_peer_usage(
     probe_peer_usage_locked(ws, conn, peer_id, force)
 }
 
-/// `tmux::usage_read_screen`, except that agy still refuses with any helper
-/// running. Its documentation does not say what Escape does to helpers.
-fn usage_screen_ready(conn: &Connection, peer_id: &str, cli: &str, screen: &str) -> Result<Option<String>> {
-    if cli == "agy" && tmux::peer_has_background_work(conn, peer_id, screen)? { return Ok(None); }
-    Ok(tmux::usage_read_screen(cli, screen))
+/// agy's documentation says Escape "Closes active panels, halts active
+/// streams, or clears empty prompts", but not what it does to helpers. A helper
+/// that finishes while the usage screen is open may start agy's main task
+/// behind it. The limits below only limit the harm. They do not make it safe:
+/// - automatic checks run at most once every 15 minutes, even after a restart;
+/// - the usage screen is read and closed as quickly as it can be read reliably;
+/// - after any sign that work was interrupted, automatic checks stop for 24
+///   hours. It is logged, and the operator is told once.
+const AGY_CHECK_SECS: i64 = 15 * 60;
+const AGY_STOP_AFTER_SIGN_SECS: i64 = 24 * 3600;
+fn agy_check_key(peer_id: &str) -> String { format!("usage.agy_check_at.{peer_id}") }
+fn agy_sign_key(peer_id: &str) -> String { format!("usage.interruption_sign_at.{peer_id}") }
+
+fn meta_time_within(conn: &Connection, key: &str, secs: i64) -> bool {
+    get_meta(conn, key).as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|at| (0..secs).contains(&(Utc::now() - at.with_timezone(&Utc)).num_seconds()))
 }
 
 /// How long Claude's screen must stay the same before a usage check types.
@@ -864,10 +884,10 @@ const CLAUDE_STILL: Duration = Duration::from_secs(3);
 /// everything above the prompt whatever it says, the prompt and the footer. Only
 /// recognized background-work text may change. Work that shows nothing, and
 /// changes nothing in that time, is not seen. The other CLIs do not wait.
-fn still_the_same_later(conn: &Connection, peer_id: &str, cli: &str, pane: &PaneProcess, main: &str) -> Result<bool> {
+fn still_the_same_later(cli: &str, pane: &PaneProcess, main: &str) -> Result<bool> {
     if cli != "claude" { return Ok(true); }
     thread::sleep(CLAUDE_STILL);
-    Ok(usage_screen_ready(conn, peer_id, cli, &tmux::capture_pane(&pane.id, 0)?)?.as_deref() == Some(main))
+    Ok(tmux::usage_read_screen(cli, &tmux::capture_pane(&pane.id, 0)?).as_deref() == Some(main))
 }
 
 /// A last look slower than this is too old to act on.
@@ -879,10 +899,7 @@ const LAST_LOOK_LIMIT: Duration = Duration::from_millis(1000);
 /// screen, or None to type nothing. What is left is the time tmux takes to send
 /// the key, the 256 ms between the command and its Enter in `send_tmux_line`,
 /// and the time the CLI takes to read them. This cannot rule out a change then.
-fn last_look(conn: &Connection, peer_id: &str, cli: &str, pane: &PaneProcess, main: &str) -> Result<Option<String>> {
-    // The database comes first. After the look, only its text is checked, and
-    // that alone refuses any helper that agy shows.
-    if usage_screen_ready(conn, peer_id, cli, main)?.is_none() { return Ok(None); }
+fn last_look(cli: &str, pane: &PaneProcess, main: &str) -> Result<Option<String>> {
     let started = std::time::Instant::now();
     let Some(last) = tmux::screen_if_ready_for_keys(pane)? else { return Ok(None); };
     let same = tmux::usage_read_screen(cli, &last).as_deref() == Some(main);
@@ -908,9 +925,45 @@ fn undo_attempt_time(conn: &Connection, (key, mine, previous): &(String, String,
 }
 
 /// The health states in which a usage check may look at the screen. The screen
-/// itself must still pass `usage_screen_ready`.
-fn usage_read_status_ok(status: &str) -> bool {
+/// itself must still pass `tmux::usage_read_screen`. agy counts as busy while
+/// it shows a background command, so busy is allowed only if this same screen
+/// is what makes it busy. If the screen then passes, only that row was.
+fn usage_read_status_ok(cli: &str, status: &str, screen: &str) -> bool {
     matches!(status, "idle" | "waiting" | "quota_exhausted")
+        || (cli == "agy" && status == "busy" && tmux::classify_screen(cli, screen).0 == "busy")
+}
+
+/// Signs that agy's work was interrupted while its usage screen was open. This
+/// is only for telling people. It never decides what is typed.
+fn agy_interruption_sign(before: &str, after: &str, look_again: impl FnOnce() -> Option<String>) -> Option<&'static str> {
+    static WORDS: OnceLock<Regex> = OnceLock::new();
+    let words = WORDS.get_or_init(|| Regex::new(r"(?i)\b(?:interrupted|cancell?ed|aborted)\b").unwrap());
+    if after.lines().any(|l| words.is_match(l) && !before.lines().any(|b| b == l)) {
+        return Some("new text on its screen says that something was interrupted or cancelled");
+    }
+    let helpers = |s: &str| s.lines().filter(|l| l.trim_start().starts_with("● Agent(")).count();
+    if helpers(after) < helpers(before) {
+        // A finished helper normally starts the main task. Still idle a little later is a sign.
+        let later = look_again()?;
+        if tmux::usage_read_screen("agy", &later).is_some() {
+            return Some("a helper finished while its usage screen was open, but its main task did not start");
+        }
+    }
+    None
+}
+
+fn report_agy_interruption(ws: &Workspace, conn: &Connection, peer_id: &str, sign: &str) {
+    let already_told = meta_time_within(conn, &agy_sign_key(peer_id), AGY_STOP_AFTER_SIGN_SECS);
+    let message = format!("{peer_id} may have been interrupted by a usage check: {sign}. PeerSwarm pressed nothing more and did not try to wake it. Its automatic usage checks are off for 24 hours. Please check that it is still working.");
+    append_swarm_log(ws, "WARN", "usage-check", &message);
+    let _ = log_event(conn, "usage.possible_interruption", peer_id, &message, None);
+    if already_told { return; }
+    let _ = set_meta(conn, &agy_sign_key(peer_id), &now_iso());
+    let _ = mail::send_mail(ws, conn, SendMailInput {
+        from_peer: peer_id, to_target: "operator", subject: "A usage check may have interrupted work",
+        body: &message, kind: "chat", priority: "high", item_id: None,
+        tier_hint: None, thread_id: None, artifact_path: None, allow_nudge: true,
+    });
 }
 
 /// Caller holds the peer input lock (also used by explicit CLI rechecks).
@@ -943,8 +996,8 @@ pub(crate) fn probe_peer_usage_locked(
     if peer_cfg.cli == "codex" && !force && tmux::is_codex_subagent_view(&initial_screen) {
         return Ok(None);
     }
-    let main = usage_screen_ready(conn, peer_id, &peer_cfg.cli, &initial_screen)?;
-    if !force && (!usage_read_status_ok(&health.status) || main.is_none()) {
+    let main = tmux::usage_read_screen(&peer_cfg.cli, &initial_screen);
+    if !force && (!usage_read_status_ok(&peer_cfg.cli, &health.status, &initial_screen) || main.is_none()) {
         return Ok(None);
     }
     if peer_cfg.cli == "codex" && force && !tmux::ensure_codex_main_view(&health.tmux_target) {
@@ -960,10 +1013,21 @@ pub(crate) fn probe_peer_usage_locked(
     // Copy mode, a dead pane or a different process: type nothing (a forced check too).
     let Some(pane) = tmux::pane_ready_for_keys(&health.tmux_target) else { return Ok(None); };
     if health.pane_pid != Some(pane.pid) { return Ok(None); }
+    let mut agy_attempt = None;
+    if peer_cfg.cli == "agy" { // with or without a helper in sight: agy can hide its rows
+        if !force && (meta_time_within(conn, &agy_check_key(peer_id), AGY_CHECK_SECS)
+            || meta_time_within(conn, &agy_sign_key(peer_id), AGY_STOP_AFTER_SIGN_SECS)) {
+            return Ok(None);
+        }
+        agy_attempt = Some(save_attempt_time(conn, agy_check_key(peer_id))?);
+    }
     let before = match &main {
         Some(main) if !force => {
-            if !still_the_same_later(conn, peer_id, &peer_cfg.cli, &pane, main)? { return Ok(None); }
-            let Some(before) = last_look(conn, peer_id, &peer_cfg.cli, &pane, main)? else { return Ok(None); };
+            if !still_the_same_later(&peer_cfg.cli, &pane, main)? { return Ok(None); }
+            let Some(before) = last_look(&peer_cfg.cli, &pane, main)? else {
+                if let Some(attempt) = &agy_attempt { undo_attempt_time(conn, attempt)?; }
+                return Ok(None);
+            };
             before
         }
         _ => tmux::capture_pane(&pane.id, 0)?, // forced: not proven idle, as before
@@ -1029,10 +1093,10 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     let Some(_input_guard) = tmux::try_peer_input_lock(ws, peer_id)? else { return Ok(AlreadyRunning); };
     let health = tmux::probe_peer_health(ws, conn, peer_id)?;
     if !health.pane_alive { return Ok(Unavailable); }
-    if !usage_read_status_ok(&health.status) { return Ok(Busy); }
     // Visible screen only: never treat old scrollback /usage as a new reading.
     let before = tmux::capture_pane(&health.tmux_target, 0)?;
-    let Some(main) = usage_screen_ready(conn, peer_id, &peer.cli, &before)? else { return Ok(Busy); };
+    if !usage_read_status_ok(&peer.cli, &health.status, &before) { return Ok(Busy); }
+    let Some(main) = tmux::usage_read_screen(&peer.cli, &before) else { return Ok(Busy); };
     let account_id = crate::accounts::active_account_id(conn, peer_id)?;
     let cooldown_key = format!("budget.refresh.{peer_id}");
     if let Some(last) = get_meta(conn, &cooldown_key).as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()) {
@@ -1043,10 +1107,11 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     // directly in tmux, so do not try to cancel/edit unfamiliar screens.
     let Some(pane) = tmux::pane_ready_for_keys(&health.tmux_target) else { return Ok(Busy); };
     if health.pane_pid != Some(pane.pid) { return Ok(ScreenChanged); }
-    if !still_the_same_later(conn, peer_id, &peer.cli, &pane, &main)? { return Ok(ScreenChanged); }
-    let attempt = save_attempt_time(conn, cooldown_key)?;
-    let Some(before) = last_look(conn, peer_id, &peer.cli, &pane, &main)? else {
-        undo_attempt_time(conn, &attempt)?;
+    if !still_the_same_later(&peer.cli, &pane, &main)? { return Ok(ScreenChanged); }
+    let mut attempts = vec![save_attempt_time(conn, cooldown_key)?];
+    if peer.cli == "agy" { attempts.push(save_attempt_time(conn, agy_check_key(peer_id))?); }
+    let Some(before) = last_look(&peer.cli, &pane, &main)? else {
+        for attempt in &attempts { undo_attempt_time(conn, attempt)?; }
         return Ok(ScreenChanged);
     };
     let reading = match run_usage_command(ws, conn, peer_id, &peer.cli, &pane, cmd, &before, true)? {
@@ -4834,6 +4899,58 @@ mod tests {
         // cut off and there is no spinner line). Its screen can be the same as an idle one, so this is accepted. Only
         // the look 3 seconds later can still refuse it, and only if something above the prompt changes in that time.
         assert!(read(&screen("  Output of a frozen tool", empty, footer, rows)).is_some());
+    }
+
+    /// #131: agy's rows are read only where real ones appear, and only while its footer says it is idle.
+    #[test]
+    fn usage_read_accepts_agys_exact_helper_rows_only_when_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let footer = "? for shortcuts                             Gemini 4 Neon · high · 1 subagent(s)";
+        let screen = |above: &str, prompt: &str, rows: &str, footer: &str| format!("{above}\n────────\n{prompt}\n────────\n{rows}\n────────\n{footer}\n");
+        let item = "  ● Agent(self: Item #999 Example Helper)  Generating · 4h44m3s";
+        let shot = "  ● Agent(self: Example Baseline Runner) · Gemini 4 Neon  Generating · 5h32m13s";
+        let command = "● [09:32:53] sleep 30 running";
+        let read = |s: &str| tmux::usage_read_screen("agy", s);
+        for rows in [item, shot, command, &format!("{item}\n{shot}\n{command}")] {
+            let idle = screen("  Done.", ">", rows, footer);
+            assert!(read(&idle).is_some(), "{rows}");
+            assert!(!tmux::no_work_to_interrupt_proven(&conn, "agy", "agy", &idle).unwrap(), "relaunch must refuse: {rows}");
+        }
+        assert_eq!(read(&screen("  Done.", ">", item, footer)), read(&screen("  Done.", ">", &item.replace("44m3s", "45m57s"), footer)));
+        for (why, refused) in [
+            ("working, real layout", screen("⣯  0/5 steps · Running command... 1s", ">", item, &footer.replace("? for shortcuts", "esc to cancel  "))),
+            ("working, no spinner line", screen("  Done.", ">", item, &footer.replace("? for shortcuts", "esc to cancel  "))),
+            ("draft", screen("  Done.", "> half a message", item, footer)),
+            ("a row inside a draft", format!("  Done.\n────────\n>\n{item}\n────────\n{footer}\n")),
+            ("a command row above the prompt", screen(command, ">", item, footer)),
+            ("a state with no real sample", screen("  Done.", ">", &item.replace("Generating", "Waiting for approval"), footer)),
+            ("an unknown row", screen("  Done.", ">", "  ◆ something else", footer)),
+            ("an unknown footer part", screen("  Done.", ">", item, &format!("{footer} · 2 new"))),
+            ("approval", screen("Permission required: press enter to confirm", ">", item, footer)),
+            ("feedback question", format!("  Done.\n How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n{footer}\n")),
+        ] {
+            assert!(read(&refused).is_none(), "usage must refuse: {why}\n{refused}");
+        }
+        // Busy counts only if this screen is what makes agy busy. That never stands in for the screen check itself.
+        let bg = screen("  Done.", ">", command, "? for shortcuts   Gemini 4 Neon · high");
+        assert!(usage_read_status_ok("agy", "busy", &bg) && read(&bg).is_some());
+        assert!(!usage_read_status_ok("agy", "busy", &screen("  Done.", ">", "", footer)));
+        assert!(!usage_read_status_ok("claude", "busy", &bg));
+        for status in ["asking", "rate_limited", "starting", "dead"] { assert!(!usage_read_status_ok("agy", status, &bg), "{status}"); }
+    }
+
+    #[test]
+    fn agy_interruption_signs_are_reported_but_old_text_is_not() {
+        let idle = |rows: &str, above: &str| format!("{above}\n────────\n>\n────────\n{rows}? for shortcuts   Gemini 4 Neon · high\n");
+        let row = "  ● Agent(self: Example)  Generating · 3s\n";
+        let never = || -> Option<String> { panic!("looked again without a reason") };
+        assert!(agy_interruption_sign(&idle(row, "  Done."), &idle(row, "  Done."), never).is_none());
+        assert!(agy_interruption_sign(&idle(row, "Interrupted"), &idle(row, "Interrupted"), never).is_none(), "old text");
+        assert!(agy_interruption_sign(&idle(row, "  Done."), &idle(row, "  Done.\nInterrupted"), never).is_some());
+        assert!(agy_interruption_sign(&idle(row, "  Done."), &idle("", "  Done."), || Some(idle("", "  Done."))).is_some(), "still idle");
+        let working = idle("", "⣯  Running command... 1s").replace("? for shortcuts", "esc to cancel");
+        assert!(agy_interruption_sign(&idle(row, "  Done."), &idle("", "  Done."), || Some(working)).is_none(), "its main task started");
     }
 
     /// #131: tmux checks the screen and sends the one Escape together. A usage screen that has closed by then gets none.
