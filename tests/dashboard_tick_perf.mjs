@@ -238,7 +238,7 @@ function cut(a, b) {
   const code = [
     cut('function xp(key, head, body', 'function grp(key'),
     cut('function decisionRow(a)', 'function clientDigest()'),
-    cut('function renderNeeds()', '// ---------- NOW: constellation'),
+    cut('function renderNeeds()', '// ---------- Constellation companions'),
     'const ACT = { ' + cut('xp(d, el) {', "'toggle-key'(d)") + ' };',
     cut("document.addEventListener('click', (ev) => {", '// Anything that carries data-copy'),
   ].join('\n');
