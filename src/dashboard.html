@@ -7689,7 +7689,7 @@ async function togglePushNotifications() {
     await operatorPost('/api/push/subscribe', sub.toJSON(), { quiet: true, once: true });
     setInboxNotice('Push is on. Send a test to check it on this device.', false);
   } catch (e) {
-    if (String(e.message) !== 'missing token') setInboxNotice(e.code === 'subscribe_refused' || e.code === 'signin_unavailable' ? e.message : `Push setup error: ${e.message || e}`, true);
+    if (String(e.message) !== 'missing token') setInboxNotice(['subscribe_refused', 'signin_stale', 'signin_unavailable'].includes(e.code) ? e.message : `Push setup error: ${e.message || e}`, true);
   } finally {
     PUSH.busy = false;
     await refreshPushButton();
