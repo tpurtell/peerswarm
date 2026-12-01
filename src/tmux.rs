@@ -3125,6 +3125,12 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     let prompt = lines.iter().rposition(|l| cli_prompt_line(cli, l))?;
     let mut out: Vec<String> = lines[..=prompt].iter().map(|l| l.to_string()).collect();
+    if cli == "claude" {
+        if let Some(below) = claude_idle_with_helper_rows(&lines[prompt + 1..]) {
+            out.extend(below);
+            return Some(out.join("\n"));
+        }
+    }
     for line in &lines[prompt + 1..] {
         out.push(if cli == "claude" && line.contains("bypass permissions on") {
             // Claude's permissions footer also counts its background work.
@@ -3136,6 +3142,36 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
         });
     }
     Some(out.join("\n"))
+}
+
+/// Claude's idle footer with its list of helpers, from a real idle screen:
+///   ⏵⏵ bypass permissions on · 14 background tasks · ⧉ 13 · ← 1 agent · ↓ to ma…
+///   ● main
+///   ◯ general-purpose  Example helper …  4h 38m 4s · ↓ 396.0k tokens
+/// On a real working screen, "esc to interrupt" comes where "← 1 agent" is.
+/// Every part must be there, in this order. Only "↓ to manage" may be cut off.
+/// "● main" also shows while Claude works. It only means that the main view is
+/// open, so this alone never proves that Claude is idle.
+fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
+    static PARTS: OnceLock<[Regex; 5]> = OnceLock::new();
+    let expected = PARTS.get_or_init(|| [
+        r"^⏵⏵ bypass permissions on$", r"^[1-9]\d* background tasks?$", r"^⧉ [1-9]\d*$", r"^← 1 agent$",
+        r"^↓ to (?:manage|m…|ma…|man…|mana…|manag…)$",
+    ].map(|r| Regex::new(r).unwrap()));
+    static ROW: OnceLock<Regex> = OnceLock::new();
+    let row = ROW.get_or_init(|| Regex::new(r"^\s*◯ [a-z][a-z0-9:_-]*\s{2,}\S").unwrap());
+    static ASKS: OnceLock<Regex> = OnceLock::new();
+    let asks = ASKS.get_or_init(|| Regex::new(r"(?i)approv|permission|your input|needs you|\[y/n\]").unwrap());
+    let at = below.iter().position(|l| l.contains("bypass permissions on"))?;
+    let parts: Vec<&str> = below[at].split('·').map(str::trim).collect();
+    if parts.len() != expected.len() || !parts.iter().zip(expected).all(|(part, form)| form.is_match(part)) { return None; }
+    let mut rows = below[at + 1..].iter().filter(|l| !l.trim().is_empty());
+    if rows.next()?.trim() != "● main" { return None; }
+    let rows: Vec<_> = rows.collect();
+    if rows.is_empty() || !rows.iter().all(|l| row.is_match(l) && !asks.is_match(l)) { return None; }
+    let mut kept: Vec<String> = below[..at].iter().map(|l| l.to_string()).collect();
+    kept.push(format!("  {} · {}", parts[0], parts[2]));
+    Some(kept)
 }
 
 /// Claude keeps an empty prompt while it works, and "esc to interrupt" can be

@@ -14777,6 +14777,11 @@ impl FakeUsagePeer {
     }
 }
 
+/// The layout of a real idle Claude screen, with made-up text. Its timers keep changing ({t}).
+fn claude_idle_with_rows() -> String {
+    format!("  Example output\n✻ Waiting for 3 background agents to finish\n                      Example notice    ✔ Update installed · restart to apply\n{RULE}\n❯\u{a0}\n{RULE}\n  person@host:/example/project\n  ⏵⏵ bypass permissions on · 14 background tasks · ⧉ 13 · ← 1 agent · ↓ to ma…\n  ● main\n  ◯ general-purpose  Example helper one …  4h 38m {{t}}s · ↓ 396.0k tokens\n  ◯ general-purpose  waiting on 1 shell · Example two (…\n")
+}
+
 /// Claude and codex idle screens with helpers, shells or other background work listed. (name, cli, recorded helper row, screen)
 fn helper_screens() -> Vec<(&'static str, &'static str, bool, String)> {
     // The layout of a real idle codex screen: the status wraps to a second line and the last line has a warning.
@@ -14785,6 +14790,7 @@ fn helper_screens() -> Vec<(&'static str, &'static str, bool, String)> {
         ("codex idle, helper only in the records", "codex", true, codex),
         ("claude idle, helper only in the records", "claude", true, format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")),
         ("claude idle, 1 shell", "claude", false, format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n")),
+        ("claude idle, its real footer and helper rows", "claude", true, claude_idle_with_rows()),
         ("claude idle, 2 local agents", "claude", true, format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 2 local agents\n")),
     ]
 }
@@ -14958,6 +14964,26 @@ fn test_usage_check_types_nothing_after_a_slow_last_look() {
     assert!(!read, "{outcome}");
     assert_eq!(peer.keys(), "");
     assert_eq!(peerswarm::db::get_meta(&peer.conn, "budget.refresh.agy"), Some(earlier));
+}
+
+/// An idle screen that turns into a working one: once just after the first look, and once after the look 3 seconds
+/// later, so that only the last look before typing can see it. A tmux hook holds that look until the fake CLI has
+/// changed its screen, so this does not depend on timing.
+#[test]
+fn test_usage_check_types_nothing_when_work_starts_before_the_last_look() {
+    let working = claude_idle_with_rows().replace("← 1 agent · ↓ to ma…", "esc to interrupt · …");
+    for (refresh, after) in [(false, 2), (true, 2), (false, 3), (true, 3)] {
+        let peer = FakeUsagePeer::start("claude", &claude_idle_with_rows(), "flip", &working);
+        let hook = peer.dir.join("hook.sh");
+        // The captures of one check: health (1), the first look (2), the look 3 seconds later (3), the last look (4).
+        std::fs::write(&hook, format!("cd '{}' || exit 1\necho x >> captures\nif [ \"$(wc -l < captures)\" = {after} ]; then\n  touch flip; i=0\n  while [ ! -e flipped ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done\n  sleep 0.2\nfi\n", peer.dir.display())).unwrap();
+        peer.tmux(&["set-hook", "-g", "after-capture-pane", &format!("run-shell 'sh {}'", hook.display())]);
+        let (read, outcome) = peer.check(refresh);
+        assert!(peer.dir.join("flipped").exists(), "the screen did not change, so this proves nothing: {outcome}");
+        assert!(peer.log("captures").lines().count() > after, "there was no later look: {outcome}");
+        assert!(!read, "{outcome}");
+        assert_eq!(peer.keys(), "", "refresh={refresh} after={after}: typed after work started: {outcome}");
+    }
 }
 
 /// Escape is sent at most once, only to the usage screen this check opened. If the idle prompt does not come back, the

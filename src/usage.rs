@@ -4668,7 +4668,7 @@ mod tests {
         }
         // A real Claude screen at work (made-up text): an empty prompt, a line above the footer, a cut-off footer and helper rows.
         let working = "❯\u{a0}\n────────\n  person@host:~/example\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  waiting on 3 shells, 1 subagent · Example two …\n  ◯ general-purpose  Running an example ch…    30m 16s · ↓ 762.0k tokens\n";
-        // Without "esc to interrupt" the "…" may still hide it, and no real idle sample shows these rows: both refuse.
+        // Without "esc to interrupt" the "…" may still hide it, so these refuse.
         for screen in [working.to_string(), working.replace(" · esc to interrupt", ""), working.replace(" · esc to interrupt · …", ""),
             ok.replace("1 shell", "1 shell · …"), ok.replace("1 shell", "1 sh…")] {
             assert!(tmux::usage_read_screen("claude", &screen).is_none(), "usage must refuse:\n{screen}");
@@ -4781,6 +4781,59 @@ mod tests {
         let newer = save_attempt_time(&conn, "k".into()).unwrap();
         undo_attempt_time(&conn, &older).unwrap();
         assert_eq!(time(), Some(newer.1), "the newer attempt's time stays");
+    }
+
+    /// #131: Claude's real idle and working screens (made-up text, real layout and bytes). Only the exact idle form reads.
+    #[test]
+    fn usage_read_accepts_only_claudes_exact_idle_footer_with_helper_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let screen = |above: &str, prompt: &str, footer: &str, rows: &str| format!("{above}\n────────\n{prompt}\n────────\n  person@host:/example/project\n  {footer}\n{rows}");
+        let rows = "  ● main\n  ◯ general-purpose  Example helper one …  4h 38m 4s · ↓ 396.0k tokens\n  ◯ general-purpose  Example two… 2h 41m 56s · ↓ 668.6k tokens\n  ◯ general-purpose  waiting on 1 shell · Example three (…\n";
+        let footer = "⏵⏵ bypass permissions on · 14 background tasks · ⧉ 13 · ← 1 agent · ↓ to ma…";
+        // The area above the prompt of a real screen that was very likely idle.
+        let done = "  Example output\n✻ Waiting for 3 background agents to finish\n                      Example notice    ✔ Update installed · restart to apply";
+        let empty = "❯\u{a0}";
+        let read = |s: &str| tmux::usage_read_screen("claude", s);
+        let idle = screen(done, empty, footer, rows);
+        assert!(read(&idle).is_some(), "the real idle layout");
+        for cut in ["↓ to manage", "↓ to manag…", "↓ to mana…", "↓ to man…", "↓ to m…"] { // other widths
+            assert!(read(&idle.replace("↓ to ma…", cut)).is_some(), "{cut}");
+        }
+        // Timers, token counts and the number of tasks may change between two looks; the rest may not.
+        let later = idle.replace("4h 38m 4s", "4h 38m 7s").replace("396.0k", "397.2k").replace("14 background", "15 background");
+        assert_eq!(read(&idle), read(&later));
+        assert_ne!(read(&idle), read(&idle.replace("  Example output", "  New text")));
+        // Switching and relaunch never accept this screen.
+        assert!(!tmux::no_work_to_interrupt_proven(&conn, "claude", "claude", &idle).unwrap());
+        for (why, refused) in [
+            ("working, real layout", idle.replace("← 1 agent · ↓ to ma…", "esc to interrupt · …")),
+            ("working, wide enough to show every hint", idle.replace("← 1 agent", "esc to interrupt")),
+            ("working: spinner above the waiting line and the notice", screen(&format!("✻ Newspapering… (8s · ↓ 592 tokens)\n{done}"), empty, footer, rows)),
+            ("working: waiting line with …", idle.replace("agents to finish", "agents to finish…")),
+            ("working: spinner line, but no interrupt hint", screen("✻ Churning… (12s · ↓ 3.1k tokens)", empty, footer, rows)),
+            ("parts in a different order", idle.replace("14 background tasks · ⧉ 13 · ← 1 agent", "← 1 agent · 14 background tasks · ⧉ 13")),
+            ("plain cut-off", idle.replace("↓ to ma…", "…")),
+            ("cut off before a known hint", idle.replace("← 1 agent · ↓ to ma…", "← 1 ag…")),
+            ("cut off too early to tell", idle.replace("↓ to ma…", "↓ to …")),
+            ("a different hint", idle.replace("↓ to ma…", "↓ to resume subagent")),
+            ("an unknown part", idle.replace("← 1 agent", "← 1 agent · 2 new")),
+            ("a missing part", idle.replace(" · ← 1 agent", "")),
+            ("a plural with no sample", idle.replace("← 1 agent", "← 2 agents")),
+            ("another view is open", idle.replace("● main", "◯ main")),
+            ("no helper rows", screen(done, empty, footer, "  ● main\n")),
+            ("no rows at all", screen(done, empty, footer, "")),
+            ("an unknown row", format!("{idle}  ◆ something else\n")),
+            ("a helper asks for permission", idle.replace("waiting on 1 shell", "needs permission")),
+            ("draft", screen(done, "❯\u{a0}half a message", footer, rows)),
+            ("approval", screen("Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel · Tab to amend", empty, footer, rows)),
+        ] {
+            assert!(read(&refused).is_none(), "usage must refuse: {why}\n{refused}");
+        }
+        // KNOWN LIMIT, not a safe case: the main task is working, but nothing visible shows it ("esc to interrupt" is
+        // cut off and there is no spinner line). Its screen can be the same as an idle one, so this is accepted. Only
+        // the look 3 seconds later can still refuse it, and only if something above the prompt changes in that time.
+        assert!(read(&screen("  Output of a frozen tool", empty, footer, rows)).is_some());
     }
 
     /// #131: tmux checks the screen and sends the one Escape together. A usage screen that has closed by then gets none.
