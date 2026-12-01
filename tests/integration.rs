@@ -29119,3 +29119,24 @@ fn test_screen_time_is_taken_just_before_its_capture() {
     assert!(captured_at >= calls[0].1, "the time is from before the size query ended: {captured_at} {calls:?}");
     assert!(captured_at <= calls[1].1 - 500, "the time is from after the capture: {captured_at} {calls:?}");
 }
+
+/// The usage check sleeps 600 ms before it takes each time and captures the screen. So a reading's time is at least that
+/// long after the capture before it ended. A time taken after the reading's own capture would be only milliseconds after
+/// it ended. tmux finishes the hook, which notes when each capture ended, before it returns the screen.
+/// agy, claude and codex share this capture. codex's own capture after 3 seconds can't be tested like this: /status
+/// saves no time.
+#[test]
+fn test_usage_check_takes_its_time_before_its_capture() {
+    let idle = format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n");
+    let peer = FakeUsagePeer::start("claude", &idle, "normal", "");
+    after_each_capture(&peer, "date +%s%3N >> ended\n");
+    let (read, outcome) = peer.check(true);
+    assert!(read, "{outcome}");
+    let report = serde_json::to_value(peerswarm::usage::compute_budget_report(&peer.ws, &peer.conn).unwrap()).unwrap();
+    let claude = overview_account(&serde_json::json!({ "budget": report }), "claude");
+    assert_eq!(claude["weekly_remaining_pct"].as_f64(), Some(61.5));
+    let at = chrono::DateTime::parse_from_rfc3339(claude["weekly_observed_at"].as_str().unwrap()).unwrap().timestamp_millis();
+    let ended: Vec<i64> = peer.log("ended").lines().map(|t| t.parse().unwrap()).collect();
+    let before = *ended.iter().filter(|t| **t <= at).max().unwrap();
+    assert!(at - before >= 500, "the time is from just after a capture: {at} {ended:?}");
+}
