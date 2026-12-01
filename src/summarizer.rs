@@ -1581,19 +1581,26 @@ const ITEM_COMMENT_AUTHOR_MAX_CHARS: usize = 40;
 const ITEM_COMMENT_BODY_MAX_CHARS: usize = 240;
 const ITEM_COMMENT_MAX_PER_ITEM: usize = 3;
 
-/// Fetch up to the latest 3 usable comments per item in one SQL pass, returning each item's
-/// comments in chronological order. Propagates prepare/query/decode errors so callers can fail
-/// closed instead of replacing valid cached summaries with partial comment data.
+/// Fetch up to the latest 3 usable comments per item in one SQL pass, stopping as soon as every
+/// requested item reaches the cap and returning each item's comments in chronological order.
+/// Propagates prepare/query/decode errors so callers can fail closed instead of replacing valid
+/// cached summaries with partial comment data.
 fn fetch_recent_item_comments(
     conn: &Connection,
     item_ids: &[i64],
     redact: &dyn Fn(&str) -> String,
 ) -> Result<BTreeMap<i64, Vec<String>>> {
     let mut by_item: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    if item_ids.is_empty() {
+    let unique_ids: Vec<i64> = item_ids
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique_ids.is_empty() {
         return Ok(by_item);
     }
-    let placeholders = (1..=item_ids.len())
+    let placeholders = (1..=unique_ids.len())
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -1601,7 +1608,8 @@ fn fetch_recent_item_comments(
         "SELECT item_id, author, body FROM item_comments WHERE item_id IN ({placeholders}) ORDER BY id DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(item_ids.iter().copied()))?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(unique_ids.iter().copied()))?;
+    let mut remaining = unique_ids.len();
     while let Some(row) = rows.next()? {
         let item_id: i64 = row.get(0)?;
         let entry = by_item.entry(item_id).or_default();
@@ -1625,6 +1633,12 @@ fn fetch_recent_item_comments(
             truncate_input(&compact_author, ITEM_COMMENT_AUTHOR_MAX_CHARS)
         };
         entry.push(format!("{bounded_author}: {snippet}"));
+        if entry.len() == ITEM_COMMENT_MAX_PER_ITEM {
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
     }
     for comments in by_item.values_mut() {
         comments.reverse();
@@ -4035,6 +4049,28 @@ mod tests {
         assert!(
             !get_summary(&conn, "item", &item_b.to_string()).unwrap().unwrap().stale,
             "cached summary for sibling item must remain fresh on comment decode failure"
+        );
+
+        // Early-exit check: once every requested item hits 3 usable comments, scanning stops
+        // before stepping into older rows (even with duplicate item_ids in the input slice).
+        for label in ["newer-1", "newer-2", "newer-3"] {
+            conn.execute(
+                "INSERT INTO item_comments (item_id, author, body, created_at) VALUES (?1, 'agy', ?2, ?3)",
+                params![item_a, label, now],
+            )
+            .unwrap();
+        }
+        let early = fetch_recent_item_comments(&conn, &[item_a, item_a], &|s| s.to_string())
+            .expect("early exit must stop after 3 usable comments without stepping older NULL row");
+        assert_eq!(
+            early.get(&item_a).map(Vec::as_slice),
+            Some(
+                &[
+                    "agy: newer-1".to_string(),
+                    "agy: newer-2".to_string(),
+                    "agy: newer-3".to_string(),
+                ][..]
+            )
         );
 
         // Case 2: prepare/missing-table error must also fail closed and log a warning.
