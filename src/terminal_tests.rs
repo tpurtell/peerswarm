@@ -546,13 +546,13 @@ fn nothing_automatic_types_while_someone_has_control() {
     let control = f.take(&who, "claude", false).unwrap();
     for force in [false, true] {
         let out = tmux::maybe_nudge_peer(&f.ws, &f.conn, "claude", Some("example nudge"), force).unwrap();
-        assert_eq!((out.nudged, out.reason.as_str()), (false, tmux::INPUT_BUSY));
+        assert_eq!((out.nudged, out.reason.as_str()), (false, tmux::OPERATOR_IN_CONTROL));
         assert!(crate::usage::probe_peer_usage(&f.ws, &f.conn, "claude", force).unwrap().is_none());
     }
     assert!(matches!(crate::usage::refresh_peer_budget(&f.ws, &f.conn, "claude").unwrap(), crate::usage::BudgetRefreshOutcome::AlreadyRunning));
-    let busy = |e: anyhow::Error| assert_eq!(e.to_string(), tmux::INPUT_BUSY);
-    busy(crate::accounts::recheck_accounts(&f.ws, &f.conn, Some("claude"), true).err().unwrap());
-    busy(crate::accounts::switch_account(&f.ws, &f.conn, "claude", Some("x"), "test", false, false).err().unwrap());
+    let says = |e: anyhow::Error, why: &str| assert_eq!(e.to_string(), why);
+    says(crate::accounts::recheck_accounts(&f.ws, &f.conn, Some("claude"), true).err().unwrap(), tmux::OPERATOR_IN_CONTROL);
+    says(crate::accounts::switch_account(&f.ws, &f.conn, "claude", Some("x"), "test", false, false).err().unwrap(), tmux::INPUT_REFUSED);
     let e = tmux::restart_peers(&f.ws, &f.conn, Some("claude"), true, false, true, "test").err().unwrap();
     assert!(e.to_string().contains("was not restarted"), "{e}");
     assert!(find_pane(&f.ws, "claude").unwrap() == pane, "nothing was stopped");
@@ -932,7 +932,7 @@ fn normal_nudges_wait_for_a_draft_and_then_work_again() {
         // Done
         let control = f.take(&who, peer, false).unwrap();
         keys(&control, 1, json!([{ "text": "half" }]));
-        assert_eq!(f.nudge(peer, false).1, tmux::INPUT_BUSY, "their control comes first");
+        assert_eq!(f.nudge(peer, false).1, tmux::OPERATOR_IN_CONTROL, "their control comes first");
         f.post(&who, "control", json!({ "peer": peer, "action": "end", "control": control })).unwrap();
         assert!(waits() && shown());
         assert!(!may_have_unsent_text(&f.ws, &f.conn, other).unwrap(), "only this coordinator");
@@ -956,7 +956,7 @@ fn normal_nudges_wait_for_a_draft_and_then_work_again() {
         f.set_draft_until(peer, until);
         assert!(waits());
         f.conn.execute_batch("ALTER TABLE schema_meta RENAME TO hidden").unwrap();
-        assert!(may_have_unsent_text(&f.ws, &f.conn, peer).is_err() && !f.nudge(peer, false).0, "wait this time");
+        assert!(may_have_unsent_text(&f.ws, &f.conn, peer).is_err(), "wait this time");
         f.conn.execute_batch("ALTER TABLE hidden RENAME TO schema_meta").unwrap();
 
         // Enter sends it, and nudges work again at once
@@ -1040,4 +1040,39 @@ fn control_is_on_unless_the_config_turns_it_off() {
     let parse = |text: &str| toml::from_str::<crate::config::Config>(&format!("[project]\nname = \"t\"\nmaster = \"codex\"\n{text}")).unwrap().terminal.control;
     assert_eq!([parse(""), parse("[terminal]\n"), parse("[terminal]\ncontrol = true\n"), parse("[terminal]\ncontrol = false\n")], [true, true, true, false]);
     assert!(include_str!("../peerswarm.example.toml").contains("\n[terminal]\n") && toml::from_str::<crate::config::Config>(include_str!("../peerswarm.example.toml")).unwrap().terminal.control);
+}
+
+/// Each reason has its own message. A failed read refuses only that one attempt, and a database that
+/// another process is writing to doesn't stop typing.
+#[test]
+fn a_held_lock_control_and_a_failed_read_each_say_so() {
+    let mut f = fx();
+    f.start_prompt("claude");
+    let lock = |f: &Fx| tmux::peer_input_lock_or_why(&f.ws, &f.conn, "claude").unwrap().err();
+    let held = tmux::try_raw_peer_input_lock(&f.ws, "claude").unwrap().unwrap();
+    for force in [false, true] {
+        assert_eq!((lock(&f), f.nudge("claude", force)), (Some(tmux::INPUT_BUSY), (false, tmux::INPUT_BUSY.into())));
+    }
+    drop(held);
+
+    let who = f.sign_in("s1");
+    let control = f.take(&who, "claude", false).unwrap();
+    assert_eq!((lock(&f), f.nudge("claude", true).1.as_str()), (Some(tmux::OPERATOR_IN_CONTROL), tmux::OPERATOR_IN_CONTROL));
+    f.post(&who, "control", json!({ "peer": "claude", "action": "end", "control": control })).unwrap();
+
+    f.conn.execute_batch("ALTER TABLE schema_meta RENAME TO hidden").unwrap();
+    for force in [false, true] {
+        assert_eq!((lock(&f), f.nudge("claude", force)), (Some(tmux::CONTROL_UNREADABLE), (false, tmux::CONTROL_UNREADABLE.into())));
+    }
+    f.conn.execute_batch("ALTER TABLE hidden RENAME TO schema_meta").unwrap();
+    assert_eq!((lock(&f), f.sent().as_str()), (None, ""), "only those attempts, and nothing was typed");
+
+    let writer = db::open_db(&f.ws.db_path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE; INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('test', 'x');").unwrap();
+    let started = Instant::now();
+    assert_eq!(lock(&f), None);
+    assert!(!may_have_unsent_text(&f.ws, &f.conn, "claude").unwrap() && started.elapsed() < ms(1000), "a writer doesn't hold up the check");
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(f.nudge("claude", false).0);
+    assert_eq!(f.sent(), "example nudge\n");
 }
