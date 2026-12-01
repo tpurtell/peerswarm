@@ -920,6 +920,9 @@ pub(crate) fn handle_connection(
                 Ok(b) => b,
                 Err(err) => return write_upload_error(&mut stream, &err),
             };
+            if let Err(err) = start.check_before_acting(&conn) {
+                return write_auth_error(&mut stream, &err);
+            }
             let fname_opt = if x_filename_hdr.trim().is_empty() {
                 None
             } else {
@@ -1070,6 +1073,9 @@ pub(crate) fn handle_connection(
                 origin_ctx.tailscale_login.as_deref(),
                 origin_ctx.tailscale_name.as_deref(),
             );
+            return write_auth_error(&mut stream, &err);
+        }
+        if let Err(err) = start.check_before_acting(&conn) {
             return write_auth_error(&mut stream, &err);
         }
 
