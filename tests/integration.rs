@@ -8440,12 +8440,12 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
         .trim()
         .to_string();
 
-    let (new_keys, rev_n) = {
+    let (new_keys, locked) = {
         let conn = open_workspace_db(&ws).unwrap();
         push::rotate_operator_token(&ws, &conn).unwrap()
     };
     assert_ne!(new_keys.operator_token, keys.operator_token);
-    assert_eq!(rev_n, 1);
+    assert_eq!((locked.sessions_revoked, locked.auth_epoch), (1, 1), "a token change is a lock, so later sign-ins here carry 1");
 
     // Old cookie & old token are now 401; new token is 200; passkey still exists!
     let (old_ck_h, _) = http_raw(&format!(
@@ -8476,7 +8476,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
             format!("Cookie: {rl_login_cid}\r\n")
         };
         let (opt_h, opt_b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\n{cookie_line}Content-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\n{cookie_line}Content-Length: 2\r\n\r\n{{}}"
         ));
         assert!(opt_h.starts_with("HTTP/1.1 200 OK"), "{opt_h}");
         if rl_login_cid.is_empty() {
@@ -8526,7 +8526,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     // 5. Rate limit: 10 wrong tokens on POST /api/operator/session -> 429 (while GET with valid token still works!)
     for attempt in 1..=10 {
         let (h, b) = http_raw(&format!(
-            "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: wrong-tok-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: wrong-tok-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         if attempt < 10 {
             assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "tok attempt {attempt}: {h}");
@@ -8548,7 +8548,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     let mut got_429 = false;
     for _ in 0..17 {
         let (h, b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {rl_login_cid}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {rl_login_cid}\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         if h.starts_with("HTTP/1.1 429 Too Many Requests") {
             assert!(h.contains("Retry-After:"));
@@ -8559,7 +8559,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     }
     assert!(got_429, "expected 429 after 20 login/options calls for the same login_cid in 1 min");
     let (other_browser_h, _) = http_raw(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(
         other_browser_h.starts_with("HTTP/1.1 200 OK"),
@@ -9149,7 +9149,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
         .trim()
         .to_string();
 
-    // Rotate token out-of-band in operator_keys.json WITHOUT calling revoke_all_sessions
+    // Rotate token out-of-band in operator_keys.json without the lock that changing it does
     let mut rotated_keys = keys.clone();
     rotated_keys.operator_token = "00112233445566778899aabb".to_string();
     std::fs::write(&keys_path, serde_json::to_string_pretty(&rotated_keys).unwrap()).unwrap();
@@ -29960,6 +29960,47 @@ fn test_lock116_routes_number_header_token_header_and_cli_lock() {
     let cli = Command::new(bin_path()).arg("--root").arg(&root).args(["auth", "sessions", "--revoke-all"]).output().expect("spawn peerswarm");
     assert!(!cli.status.success(), "the CLI lock fails too, and says so");
     assert!(reads(&e).contains("200"));
+
+    // both token commands save the new token and then do the whole lock; the running server reads it at once
+    let run = |args: &[&str]| Command::new(bin_path()).arg("--root").arg(&root).args(args).output().expect("spawn peerswarm");
+    let token_works = |t: &str| req("GET", "/api/snapshot", &format!("X-Operator-Token: {t}\r\n")).0.contains("200");
+    let current = || push::ensure_operator_keys(&ws).unwrap().operator_token;
+    let mut old = current();
+    for args in [["auth", "rotate-token"], ["ask", "token"]] {
+        let mut args = args.to_vec();
+        if args[0] == "ask" {
+            args.push("--rotate");
+        }
+        // the number cannot be read, so the lock fails after the new token is saved
+        db::set_meta(&conn, "auth_epoch", "not-a-number").unwrap();
+        add_alerts();
+        let failed = run(&args);
+        let said = format!("{}{}", String::from_utf8_lossy(&failed.stdout), String::from_utf8_lossy(&failed.stderr));
+        assert_eq!(failed.status.code(), Some(1), "{args:?}");
+        assert!(said.contains("The new operator token is saved, but the lock wasn't confirmed"), "{said}");
+        assert!(said.contains("`peerswarm auth sessions --revoke-all`") && said.contains("`peerswarm ask token`"), "{said}");
+        let new = current();
+        assert!(new != old && !said.contains(&new) && !said.contains(&old), "{args:?}: the token changed, and is not shown");
+        assert_eq!(alerts(), 2);
+        assert!(!token_works(&old) && token_works(&new), "the running server already uses the new token");
+        let shown = run(&["ask", "token"]);
+        assert!(shown.status.success() && String::from_utf8_lossy(&shown.stdout).contains(&new), "`ask token` shows the new token");
+        // the command that the error named finishes the job
+        db::set_meta(&conn, "auth_epoch", "10").unwrap();
+        assert!(run(&["auth", "sessions", "--revoke-all"]).status.success());
+        assert_eq!((status_number().as_i64(), alerts()), (Some(11), 0));
+        // and when nothing fails, one command does it all
+        add_alerts();
+        args.push("--json");
+        let changed = run(&args);
+        assert!(changed.status.success(), "{}", String::from_utf8_lossy(&changed.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+        assert_eq!(v["push_subscriptions_removed"], 2, "{args:?}");
+        assert_eq!(v["operator_token"].as_str(), Some(current().as_str()), "success still shows the new token");
+        assert_eq!((status_number().as_i64(), alerts()), (Some(12), 0));
+        assert!(!token_works(&new) && token_works(&current()));
+        old = current();
+    }
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();

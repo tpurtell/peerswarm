@@ -397,7 +397,7 @@ pub enum AskCmd {
     },
     /// Print (or rotate) the Operator Inbox auth token & VAPID public key (for unlocking mobile PWA replies/push)
     Token {
-        /// Generate a fresh operator token and revoke all active dashboard sessions (passkeys stay)
+        /// Generate a fresh operator token and lock: sign out every device and turn off all phone alerts (passkeys stay)
         #[arg(long)]
         rotate: bool,
     },
@@ -424,7 +424,8 @@ pub enum AuthCmd {
         #[command(subcommand)]
         cmd: PasskeyCmd,
     },
-    /// Rotate the operator token and immediately revoke all active dashboard sessions (passkeys stay)
+    /// Rotate the operator token and lock: sign out every device and turn off all phone alerts (passkeys stay).
+    /// If you edit the key file by hand instead, phone alerts stay on until you run `auth sessions --revoke-all`
     RotateToken,
 }
 
