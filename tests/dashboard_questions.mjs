@@ -19,9 +19,16 @@ class El {
   setAttribute(k, v) { this.attrs[k] = v; } getBoundingClientRect() { return { top: 0, bottom: 0 }; } get offsetHeight() { return 0; } focus() { El.focused = this; } scrollIntoView() {}
 }
 const tick = () => new Promise(r => setImmediate(r));
+const ID = /^[0-9]{13}-[0-9a-f]{32}$/;
+function sent(c) { // one request's body: its ID is checked and taken off, and the rest is returned as text to compare
+  const { request_id, ...rest } = c.body;
+  assert.match(String(request_id), ID, 'the request has an ID in the agreed form');
+  assert.ok(Math.abs(Number(request_id.slice(0, 13)) - Date.now()) < 60000, 'whose time is now');
+  return JSON.stringify(rest);
+}
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-function world({ questions = true } = {}) {
+function world({ questions = true, crypto = globalThis.crypto } = {}) {
   const els = {}, on = {}, calls = { fetch: [], ls: [], store: [], auth: 0, status: 0, openRef: [], goTo: [], history: [], timers: [], cleared: [] };
   const made = new Set();   // ids that exist: the fake page only has what was drawn
   const $ = (id) => { if (id.startsWith('itQa') && id !== 'itQa' && !made.has(id)) return null; return els[id] || (els[id] = new El(id)); };
@@ -51,7 +58,7 @@ function world({ questions = true } = {}) {
     fetch: (url, opts) => { let done; const p = new Promise((res, rej) => { done = { res, rej }; }); const c = { url, opts, body: JSON.parse(opts.body), answer: (status, d) => done.res({ status, json: async () => { if (d === undefined) throw new Error('not JSON'); return d; } }), drop: () => done.rej(new Error('network')) };
       opts.signal.addEventListener('abort', () => { c.aborted = true; if (!ctx.deafToStop) done.rej(new Error('aborted')); }); calls.fetch.push(c); return p; },   // deafToStop: a browser whose request finishes although it was told to stop
     setTimeout: (fn, n) => { calls.timers.push([fn, n]); return calls.timers.length; }, clearTimeout: (id) => { calls.cleared.push(id); },
-    AbortController, Date, Math, Number, String, Array, Object, Set, Map, JSON, Promise, Element: El, URL, encodeURIComponent, decodeURIComponent,
+    crypto, AbortController, Date, Math, Number, String, Array, Object, Set, Map, JSON, Promise, Element: El, URL, encodeURIComponent, decodeURIComponent,
   };
   vm.runInNewContext(cut('const ITEM_TABS = [', '// ---------- GitHub Inbound (contract 9.9') + '\n' + cut('function openDoc(d) {', 'function openDetail(') + '\n' + cut('function hideSheet(id) {', 'function closeSheet(') +
     '\nObject.assign(globalThis, { openItem, itemSetTab, itemPanelShell, itemPaint, itemSync, qaPaint, qaSend, qaStop, qaClearAll, qaLeave, qaState, qaSourceTarget, qaAnswerHtml, qaFailure, qaOpenSource, openDoc, hideSheet, docLive, qaGen: () => QA_GEN });',
@@ -93,7 +100,7 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   const w = await opened();
   w.act('qa-toggle');
   const shell = w.$('itQa').innerHTML;
-  assert.match(shell, /This sends your question and text from this item's records to a DeepSeek AI model\. PeerSwarm removes secrets it recognizes first, but it can't catch everything\. Nothing is sent until you press Ask\./);
+  assert.match(shell, /<div class="t3" id="itQaNote">This sends your question and text from this item's records to a DeepSeek AI model\. PeerSwarm removes secrets it recognizes first, but it can't catch everything\. One press can make more than one model call, and any of them may be charged\. Nothing is sent until you press Ask\.<\/div>/, 'the notice, with the cost of one press, is in plain view and not behind a button');
   assert.match(shell, /<details class="qawhat"><summary>What's sent\?<\/summary>.*comments, messages, reviews and linked GitHub text\. It doesn't read job commands or logs, files or screens, but a comment or message might quote them\./s);
   assert.ok(!/deepseek\/|v4/.test(shell), 'no exact model is named before an answer says it');
   assert.equal(w.$('itQaBody').hidden, false); assert.equal(w.$('itQaSend').disabled, true, 'Ask is off while the question is empty');
@@ -112,7 +119,8 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   const c = await asked(w, '  Why is this in progress?  ');
   assert.equal(w.calls.fetch.length, 1);
   assert.equal(c.url, '/api/operator/question');
-  assert.deepEqual(c.body, { about: { kind: 'item', id: 7 }, question: 'Why is this in progress?' });
+  assert.equal(sent(c), '{"about":{"kind":"item","id":7},"question":"Why is this in progress?"}');
+  assert.ok(!c.url.includes(c.body.request_id) && !JSON.stringify(c.opts.headers).includes(c.body.request_id), 'the ID is in the body only');
   assert.equal(c.opts.method, 'POST'); assert.equal(c.opts.keepalive, false); assert.equal(c.opts.cache, 'no-store'); assert.equal(c.opts.credentials, 'same-origin');
   assert.equal(JSON.stringify(c.opts.headers), '{"Content-Type":"application/json","X-PeerSwarm-Session":"1"}');
   assert.equal(w.$('itQaSend').disabled, true);
@@ -127,7 +135,8 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   assert.equal(w.calls.fetch.length, 1);
   assert.equal(w.key(), 1); assert.equal(w.calls.fetch.length, 2, 'Enter sends once');
   const second = w.calls.fetch[1];
-  assert.deepEqual(second.body, { about: { kind: 'item', id: 7 }, question: 'Second question' }, 'an earlier question or answer is never sent again');
+  assert.equal(sent(second), '{"about":{"kind":"item","id":7},"question":"Second question"}', 'an earlier question or answer is never sent again');
+  assert.notEqual(second.body.request_id, c.body.request_id, 'each press has its own ID');
   assert.ok(!JSON.stringify(second.body).includes('It passed'));
   second.answer(200, answer({ answer: 'Second answer.', sources: [], questions_left_this_hour: 16 })); await tick();
   assert.match(w.out(), /Second question.*Second answer\..*Why is this in progress\?.*It passed\./s, 'the newest answer is first, and older ones stay on this page');
@@ -172,6 +181,12 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
     [404, { code: 'not_found', counted: false }, /There is no item with this number\. It did not count\./, false],
     [413, { error: 'too big' }, /too large to send\. It did not count\./, false],
     [503, undefined, /could not be answered \(HTTP 503\)\. It may have counted\./, true],
+    // the two answers to a copy of a press, and "counted: null" (unknown), which is never read as "did not count"
+    [409, { code: 'already_received', counted: null }, /<span>The server had already received this question, so it wasn't asked again\. The answer may have been lost\. It may have counted and been charged\.<\/span>/, true],
+    [409, { code: 'request_expired', counted: null }, /<span>This question was sent too long ago, or this device's clock is wrong, so it wasn't asked\. An earlier copy may have counted\. If the clock is wrong, asking again won't work until it is set right\.<\/span>/, true],
+    [409, { code: 'some_new_code', counted: null }, /could not be answered \(some_new_code\)\. It may have counted\./, false],
+    [429, { code: 'question_busy', counted: null, retry_after_secs: 10 }, /Try again in 10 seconds\. It may have counted\./, true],
+    [500, { code: 'question_failed', counted: null }, /The server could not finish this question\. It may have counted\./, true],
   ];
   for (const [st, d, want, retry] of cases) {
     const w = await opened(); (await asked(w, 'A question')).answer(st, d); await tick();
@@ -180,6 +195,17 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
     assert.equal(w.$('itQaText').value, 'A question', 'the question is kept');
     assert.equal(w.calls.fetch.length, 1, 'no second request by itself');
     if (d && d.code === 'question_limit') assert.equal(w.$('itQaLeft').textContent, '0 questions left this hour');
+    if (d && d.counted === null) assert.ok(!w.out().includes('did not count') && !/twice|again and again|asked two/.test(w.out().replace(/Try again[^<]*/g, '')), 'unknown is never said as "did not count", and nothing says it was asked twice');
+  }
+  // every press has a correct ID of its own; none is used twice
+  const many = await opened(); const ids = [];
+  for (let i = 0; i < 12; i++) { many.act('qa-toggle'); many.act('qa-toggle'); many.type('Question ' + i); many.act(i % 2 ? 'qa-send' : 'qa-send'); const c = many.calls.fetch[i]; sent(c); ids.push(c.body.request_id); c.answer(i % 3 ? 500 : 200, i % 3 ? { code: 'question_failed' } : answer()); await tick(); }
+  assert.equal(new Set(ids).size, 12, 'twelve presses, twelve different IDs');
+  assert.equal(new Set(ids.map(x => x.slice(14))).size, 12, 'and twelve different random parts');
+  // without real random numbers nothing is sent, and no weaker ID is made
+  for (const bad of [null, {}, { getRandomValues: () => { throw new Error('no'); } }, { getRandomValues: () => [1, 2, 3] }]) {
+    const n = await opened({ crypto: bad }); n.act('qa-toggle'); n.type('No random numbers'); n.act('qa-send'); await tick();
+    assert.equal(n.calls.fetch.length, 0, 'nothing is sent without a proper ID'); assert.match(n.out(), /can't make the random number a question needs, so nothing was sent\. It did not count\./);
   }
   const w = await opened(); (await asked(w, 'A question')).drop(); await tick();
   assert.match(w.out(), /No answer arrived\. It may have counted\./); assert.equal(w.$('itQaText').value, 'A question');
@@ -189,9 +215,10 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   const i = [...w.out().matchAll(/data-act="qa-retry" data-e="(\d+)"/g)].map(m => m[1]);
   w.act('qa-retry', { e: i[i.length - 1] });
   assert.equal(w.calls.fetch.length, 3, 'Try again is one new request');
-  assert.deepEqual(w.calls.fetch[2].body, { about: { kind: 'item', id: 7 }, question: 'A question' });
+  assert.equal(sent(w.calls.fetch[2]), '{"about":{"kind":"item","id":7},"question":"A question"}');
+  assert.equal(new Set(w.calls.fetch.map(c => c.body.request_id)).size, 3, 'Try again has a new ID: one is never used twice, even after an error');
   w.act('qa-retry', { e: '0' }); assert.equal(w.calls.fetch.length, 3, 'and not while one is waiting');
-  assert.match(w.out(), /Try again sends the question as a new one, which may count again\./);
+  assert.match(w.out(), /Try again sends the question as a new one, which may count and be charged again\./);
   // the page's own wait limit ends the wait the same way
   const t = await opened(); const c = await asked(t, 'Slow');
   const [fn, ms] = t.calls.timers[t.calls.timers.length - 1]; assert.equal(ms, 60000); fn(); await tick();
@@ -322,6 +349,9 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   } finally { console.log = was; console.warn = wasW; }
   const everywhere = JSON.stringify([w.calls.ls, w.calls.store, w.calls.history, logged, w.location.hash]);
   assert.ok(!/private/.test(everywhere), 'no question, answer or typed text left the page\'s memory');
+  const rid = w.calls.fetch[0].body.request_id, held = JSON.stringify([w.DOC.qa, w.$('itQa').innerHTML, w.out()], (k, v) => (v instanceof AbortController ? undefined : v));
+  assert.match(rid, ID); assert.ok(!everywhere.includes(rid) && !everywhere.includes(rid.slice(14)), 'the request ID is not stored, logged or put in the address');
+  assert.ok(!held.includes(rid) && !held.includes(rid.slice(14)), 'and it is not kept in the page\'s memory or shown after the send');
   assert.deepEqual(w.calls.store, []); assert.deepEqual(w.calls.ls, []);
   const src = cut('// ---------- Questions about an item (#165', '// ---------- GitHub Inbound (contract 9.9');
   for (const banned of ['localStorage', 'sessionStorage', 'LS.set', 'LS.get', 'saveDraft', 'data-draft', 'operatorPost', 'caches', 'sendChat', 'console.', 'replaceState', 'pushState', 'keepalive: true', 'api(']) assert.ok(!src.includes(banned), 'the question code never uses ' + banned);
