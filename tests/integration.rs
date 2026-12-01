@@ -29105,7 +29105,8 @@ fn test_screen_time_is_taken_just_before_its_capture() {
     scratch.preflight_start_scratch_server("screen-time-sentinel").unwrap();
     scratch.track_session("screen-time");
     let (slow, log) = (root.join("slow.sh"), root.join("calls.txt"));
-    std::fs::write(&slow, format!("sleep 0.5\necho \"$1 $(date +%s%3N)\" >> '{}'\n", log.display())).unwrap();
+    // Not %3N: the date on this host (uutils 0.10.0) drops a leading zero from the milliseconds, so .011 can be printed as .119.
+    std::fs::write(&slow, format!("sleep 0.5\necho \"$1 $(date +%s%N)\" >> '{}'\n", log.display())).unwrap();
     let run = |args: &[&str]| assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(args).status().unwrap().success());
     run(&["new-session", "-d", "-s", "screen-time", "sleep 60"]);
     // tmux finishes each hook before it answers, so each of these calls takes at least 0.5 seconds.
@@ -29114,7 +29115,7 @@ fn test_screen_time_is_taken_just_before_its_capture() {
     }
     let captured_at = tmux::capture_pane_ansi("screen-time", 140).unwrap().4.timestamp_millis();
     let calls = std::fs::read_to_string(&log).unwrap();
-    let calls: Vec<(&str, i64)> = calls.lines().map(|l| l.split_once(' ').unwrap()).map(|(n, t)| (n, t.parse().unwrap())).collect();
+    let calls: Vec<(&str, i64)> = calls.lines().map(|l| l.split_once(' ').unwrap()).map(|(n, t)| (n, t.parse::<i64>().unwrap() / 1_000_000)).collect();
     assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), ["size", "capture"], "{calls:?}");
     assert!(captured_at >= calls[0].1, "the time is from before the size query ended: {captured_at} {calls:?}");
     assert!(captured_at <= calls[1].1 - 500, "the time is from after the capture: {captured_at} {calls:?}");
@@ -29129,14 +29130,14 @@ fn test_screen_time_is_taken_just_before_its_capture() {
 fn test_usage_check_takes_its_time_before_its_capture() {
     let idle = format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n");
     let peer = FakeUsagePeer::start("claude", &idle, "normal", "");
-    after_each_capture(&peer, "date +%s%3N >> ended\n");
+    after_each_capture(&peer, "date +%s%N >> ended\n"); // not %3N, as in the test above
     let (read, outcome) = peer.check(true);
     assert!(read, "{outcome}");
     let report = serde_json::to_value(peerswarm::usage::compute_budget_report(&peer.ws, &peer.conn).unwrap()).unwrap();
     let claude = overview_account(&serde_json::json!({ "budget": report }), "claude");
     assert_eq!(claude["weekly_remaining_pct"].as_f64(), Some(61.5));
     let at = chrono::DateTime::parse_from_rfc3339(claude["weekly_observed_at"].as_str().unwrap()).unwrap().timestamp_millis();
-    let ended: Vec<i64> = peer.log("ended").lines().map(|t| t.parse().unwrap()).collect();
+    let ended: Vec<i64> = peer.log("ended").lines().map(|t| t.parse::<i64>().unwrap() / 1_000_000).collect();
     let before = *ended.iter().filter(|t| **t <= at).max().unwrap();
     assert!(at - before >= 500, "the time is from just after a capture: {at} {ended:?}");
 }
