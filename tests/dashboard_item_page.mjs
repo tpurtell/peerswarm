@@ -23,27 +23,27 @@ class El {
   remove() { if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; }
   contains() { return false; } querySelector() { return null; } querySelectorAll() { return []; }
   setAttribute(k, v) { this.attrs[k] = v; } getBoundingClientRect() { return { top: 0, bottom: 0 }; }
-  get offsetHeight() { return 0; } focus() {}
+  get offsetHeight() { return 0; } focus() { El.focused = this; } scrollIntoView() {}
 }
-El.writes = 0; El.moves = 0;
+El.writes = 0; El.moves = 0; El.focused = null;
 
 function world(over = {}) {
-  const els = {}, calls = { api: [], md: 0, ls: [], removed: [], timers: [] };
+  const els = {}, calls = { api: [], md: 0, ls: [], removed: [], timers: [] }, on = {};
   const $ = (id) => els[id] || (els[id] = new El(id));
   $('modalContent').parent = $('scroller'); $('scroller').scrollTop = 0; Object.defineProperty($('modalContent'), 'parentElement', { get() { return $('scroller'); } });
   const ctx = {
     SNAP: { items: [{ id: 7, title: 'Example item', status: 'in_progress', priority: 'p1', kind: 'feature', owner_peer: 'claude', updated_at: '2026-01-02T10:00:00Z' }], operator_asks: [], reviews: [], merges: [], jobs: [], summaries: {}, github_repo: 'example/repo' },
-    DOC: null, C1: {}, CI: {}, CHEV: '', calls, $, El,
+    DOC: null, C1: {}, CI: {}, CHEV: '', calls, $, El, on, X: new Set(),
     LS: { get: () => null, set: (k, v) => calls.ls.push([k, JSON.stringify(v)]) },
-    localStorage: { removeItem: (k) => calls.removed.push(k) }, caches: { delete: async () => true }, window: {},
-    document: { activeElement: null, body: {}, hidden: false, addEventListener() {}, createElement: () => new El() },
+    localStorage: { removeItem: (k) => calls.removed.push(k) }, caches: { delete: async () => true }, window: { addEventListener: (t, f) => { on['window:' + t] = f; } },
+    document: { activeElement: null, body: { classList: { remove() {} } }, hidden: false, addEventListener: (t, f) => { on[t] = f; }, createElement: () => new El(), contains: () => false },
     history: { state: null, replaceState() {} }, location: { hash: '' }, CSS: { escape: (s) => s },
     esc: (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])),
     ms: (s) => { const t = Date.parse(s); return isNaN(t) ? null : t; },
     mdPlain: (s) => String(s ?? '').replace(/\*\*|`/g, ''), mdBody: (s) => { calls.md++; return `<md>${s}</md>`; }, mdLine: (s) => String(s), fmtRefs: (s) => String(s),
     agoWords: () => '1m ago', ago: () => '1m', clock: () => '10:00', fmtDay: () => 'Fri, Jan 2', fmtTok: (n) => String(n),
     tag: (t) => `<tag>${t}</tag>`, pn: (p) => `<pn>${p}</pn>`, pvar: () => 'c', stPill: (k, s) => `<pill>${s}</pill>`, st: (k, s) => ['neu', s], chip: (k, id) => `<chip>${k} ${id}</chip>`,
-    ctxChipHtml: (r) => `<chip>${r.kind} ${r.id} ${r.label} ${r.status}</chip>`, aboutBtn: () => '<about>', aiMark: (n) => `<ai>${n.at}</ai>`,
+    ctxChipHtml: (r) => `<chip data-act="ref" data-type="${r.kind}">${r.kind} ${r.id} ${r.label} ${r.status}</chip>`, aboutBtn: () => '<about>', aiMark: (n) => `<ai>${n.at}</ai>`,
     smNorm: (s) => (s ? { title: s.short_title || '', line: s.summary || '', next: s.next || '', at: s.updated_at || null } : null),
     getSummary: (type, id) => ctx.SNAP.summaries?.[type]?.[String(id)] || ctx.DOC?.itemData?.summaries?.[type]?.[String(id)] || null,
     discKey: (r) => String(r.origin || 'chat') + ':' + r.id, discPeer: () => '', ctxBody: (r, b) => b, attBody: (r) => r.body, attStrip: () => '',
@@ -56,9 +56,16 @@ function world(over = {}) {
     ...over,
   };
   vm.runInNewContext(cut('const ITEM_TABS = [', '// ---------- GitHub Inbound (contract 9.9') +
-    '\nObject.assign(globalThis, { itemLong, itemPreview, itemSorted, itemFound, itemSnippet, itemUpdateRow, itemPatchList, itemHeadHtml, itemAboutHtml, itemTabsHtml, itemSig, itemSync, itemLoad, itemPaint, itemNewView, itemDoc, openItem, ITEM_PREF, ITEM_STEP });', ctx);
+    '\nObject.assign(globalThis, { itemLong, itemPreview, itemSorted, itemFound, itemSnippet, itemUpdateRow, itemPatchList, itemHeadHtml, itemAboutHtml, itemTabsHtml, itemSig, itemSync, itemLoad, itemPaint, itemNewView, itemDoc, openItem, itemSetTab, itemGoTo, itemRecheck, ITEM_PREF, ITEM_STEP });', ctx);
   return ctx;
 }
+const tick = () => new Promise(r => setImmediate(r));
+function act(w, name, d = {}) { // run one entry of the page's own action table
+  const a = page.indexOf(`  '${name}'(`), b = page.indexOf('\n', a); assert.ok(a > 0, 'no action ' + name);
+  w._d = d; return vm.runInNewContext(`({ ${page.slice(a, b).trim().replace(/,$/, '')} })['${name}'](_d)`, w);
+}
+function runTimers(w) { const t = w.calls.timers.splice(0); t.forEach(([fn]) => fn()); return t.length; }
+const shownKeys = (w) => w.$('itList').children.map(e => e.dataset.key).filter(k => !k.startsWith('day:'));
 const long = 'A long comment. ' + 'word '.repeat(200);
 function detail(n = 75) { // an example item with n comments, the newest last (the order the server sends)
   const discussion = Array.from({ length: n }, (_, i) => ({ origin: 'comment', id: i + 1, actor: i % 5 ? 'claude' : 'codex', kind: 'comment', body: i === 0 ? 'The very first note mentions zebra once.' : i === 3 ? long + ' needle <b>here</b>' : `Note ${i + 1}`, created_at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString() }));
@@ -141,8 +148,9 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   assert.match(html, /Needs you<\/span>.*Pick a default/s); assert.ok(!html.includes('Other')); assert.ok(!html.includes('No open decision'));
   d.jobs = [{ id: 5, status: 'running', name: 'gate' }, { id: 6, status: 'failed', name: 'old' }];
   html = w.itemHeadHtml('7', d, '');
-  assert.match(html, /Running<\/span>.*job 5 gate running/s); assert.ok(!html.includes('job 6'));
-  assert.match(w.itemHeadHtml('7', null, 'It could not be loaded.'), /It could not be loaded\..*Try again/s);
+  assert.match(html, /Running<\/span>.*data-act="ref"[^>]*>job 5 gate running/s, 'a job chip opens its log'); assert.ok(!html.includes('job 6'));
+  assert.match(w.itemHeadHtml('7', null, true), /Loading the rest of this item/);
+  assert.ok(!w.itemHeadHtml('7', null, false).includes('Loading'), '"Loading" only while something is loading');
 }
 
 // 5. A section with nothing in it has no tab; the chosen one is marked for screen readers.
@@ -188,7 +196,7 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   doc.iv.at = 0; doc.iv.timer = 0; w.respond = () => ({ ok: false, status: 500 });
   w.itemSync(); await new Promise(r => setImmediate(r));
   assert.equal(w.$('itCount').textContent, '4 updates');
-  assert.match(w.$('itNote').innerHTML, /could not be loaded.*Try again/s);
+  assert.match(w.$('itErr').innerHTML, /could not be loaded.*data-act="item-retry"/s);
   // the page was closed: a late answer draws nothing
   w.respond = () => ({ ok: true, json: async () => detail(9) });
   doc.iv.at = 0; w.SNAP.items[0].updated_at = 'x'; w.itemSync(); w.DOC = null;
@@ -238,6 +246,195 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   vm.runInNewContext(cut('async function purgeLocalData()', '// A read was refused') + '\nglobalThis._p = purgeLocalData();', w);
   await w._p;
   assert.equal(w.DOC.fromItem, null);
+}
+
+// 9. Review #524 (6, 11): a load that fails is said in one place on every tab, with a retry that works. "Loading…" shows
+// only while something is loading, and what was loaded before stays.
+{
+  const w = world(); w.detail = detail(3);
+  w.respond = () => ({ ok: false, status: 500 });
+  w.location.hash = '#item/7/updates';
+  w.openItem('7');
+  assert.equal(w.$('itCount').textContent, 'Loading…', 'while the first request is on its way');
+  await tick();
+  assert.match(w.$('itErr').innerHTML, /could not be loaded \(HTTP 500\).*data-act="item-retry"/s, 'a failed section link says so and offers the retry');
+  assert.equal(w.$('itCount').textContent, '', 'and no longer says it is loading');
+  w.respond = () => ({ ok: true, json: async () => w.detail });
+  act(w, 'item-retry');
+  assert.equal(w.$('itErr').innerHTML, ''); assert.equal(w.$('itCount').textContent, 'Loading…');
+  await tick();
+  assert.equal(w.$('itCount').textContent, '3 updates'); assert.equal(shownKeys(w).length, 3); assert.equal(w.$('itErr').innerHTML, '');
+  // a refresh that fails while the Overview is open is shown there too, and the item stays
+  w.itemSetTab('overview'); await tick();
+  w.respond = () => ({ ok: false, status: 502 }); w.SNAP.items[0].updated_at = 'later'; w.DOC.iv.at = 0;
+  w.itemSync(); await tick();
+  assert.match(w.$('itErr').innerHTML, /newer copy could not be loaded.*data-act="item-retry"/s);
+  assert.match(w.$('itHead').innerHTML, /Example item/);
+}
+
+// 10. Review #524 (9): "No open decision" is said only when the snapshot's list of asks is known to hold every open one.
+{
+  const w = world(), d = detail(2);
+  const open40 = Array.from({ length: 40 }, (_, i) => ({ id: 100 + i, item_id: 900 + i, status: 'open', subject: 'Other ' + i }));
+  w.SNAP.operator_asks = open40;                    // full of open asks for other items: this item's ask may be past the end
+  let html = w.itemHeadHtml('7', d, false);
+  assert.ok(!html.includes('No open decision'), 'a list that may be cut short proves nothing');
+  assert.ok(!html.includes('Needs you'));
+  w.SNAP.operator_asks = open40.slice(0, 5).concat([{ id: 1, item_id: 3, status: 'answered' }]);   // it reaches an answered ask: every open one is here
+  assert.ok(w.itemHeadHtml('7', d, false).includes('No open decision is linked to this item'));
+  w.SNAP.operator_asks = open40.slice(0, 39).concat([{ id: 99, item_id: 7, status: 'open', subject: 'Pick one' }]);
+  html = w.itemHeadHtml('7', d, false);
+  assert.match(html, /Needs you<\/span>.*Pick one/s); assert.ok(!html.includes('No open decision'));
+  delete w.SNAP.operator_asks;
+  assert.ok(!w.itemHeadHtml('7', d, false).includes('No open decision'));
+}
+
+// 11. Review #524 (12): a message about the item, a new file, an event and a rewritten summary each change what the
+// snapshot says about it; and a section that is opened, or a page that comes back, is checked once.
+{
+  const w = world(), sig = () => w.itemSig('7'), s0 = sig();
+  w.SNAP.mail = [{ id: 5, item_id: null, context_refs: [{ kind: 'item', id: '8' }] }]; assert.equal(sig(), s0, 'mail about another item changes nothing');
+  w.SNAP.mail.push({ id: 6, item_id: null, context_refs: [{ kind: 'item', id: '7' }] }); const s1 = sig(); assert.notEqual(s1, s0);
+  w.SNAP.artifacts = [{ id: 2, item_id: 7 }]; const s2 = sig(); assert.notEqual(s2, s1);
+  w.SNAP.events = [{ id: 9, details_json: '{"item_id":7}' }, { id: 10, details_json: 'not json' }, { id: 11, details_json: '{"item_id":70}' }]; const s3 = sig(); assert.notEqual(s3, s2);
+  assert.ok(s3.includes('|9|'), 'only the event about this item counts');
+  w.SNAP.summaries = { item: { 7: { updated_at: 't1' } } }; assert.notEqual(sig(), s3);
+  w.detail = detail(3);
+  await w.openItem('7'); await tick();
+  assert.equal(w.calls.api.length, 1);
+  w.DOC.iv.at = 0; w.itemSetTab('updates'); w.itemSetTab('updates');
+  assert.equal(w.calls.api.length, 2, 'opening a section asks once');
+  await tick();
+  w.DOC.iv.at = 0; w.on.visibilitychange(); w.on['window:online']();
+  assert.equal(w.calls.api.length, 3, 'coming back asks once, one request at a time');
+  await tick();
+  w.itemSync(); w.itemSync(); assert.equal(w.calls.api.length, 3, 'and nothing asks on its own after that');
+  w.document.hidden = true; w.on.visibilitychange(); assert.equal(w.calls.api.length, 3);
+}
+
+// 12. Review #524 (8): when only time has passed, nothing is sorted, searched or built again, even with a search open and
+// a long comment expanded.
+{
+  const w = world(); w.detail = detail(75);
+  w.location.hash = '#item/7/updates';
+  await w.openItem('7'); await tick();
+  const iv = w.DOC.iv; iv.q = 'needle'; iv.open.add('comment:4'); w.itemPaint(w.DOC);
+  assert.deepEqual(shownKeys(w), ['comment:4']);
+  const md = w.calls.md, node = w.$('itList').children.find(e => e.dataset.key === 'comment:4');
+  assert.ok(md >= 1); El.writes = 0;
+  for (const age of [26000, 61000, 3600000]) { iv.painted -= age; iv.built -= age; w.itemSync(); }
+  assert.equal(w.calls.md, md, 'no Markdown is built for the passing of time');
+  assert.equal(El.writes, 0, 'and nothing is written');
+  assert.equal(w.$('itList').children.find(e => e.dataset.key === 'comment:4'), node);
+  assert.equal(w.calls.api.length, 1);
+}
+
+// 13. Review #524 (10, 7): a review or merge chip on the Overview opens the row this page already holds, and the keyboard
+// follows to where the reader lands.
+{
+  const w = world(); w.detail = detail(40);
+  w.detail.reviews = [{ id: 3, status: 'approved', round: 2, reviewer_peer: 'agy', created_at: '2026-01-01T00:00:00Z' }];
+  w.detail.merges = [{ id: 4, status: 'merged', branch: 'work/x', created_at: '2026-01-01T00:00:00Z' }];
+  await w.openItem('7'); await tick();
+  const head = w.$('itHead').innerHTML;
+  assert.match(head, /data-act="item-go" data-tab="reviews" data-key="review:3"[^>]*>review 3 R2 by agy approved/);
+  assert.match(head, /data-act="item-go" data-tab="merges" data-key="merge:4"/);
+  act(w, 'item-go', { tab: 'reviews', key: 'review:3' });
+  assert.equal(w.DOC.iv.tab, 'reviews'); assert.ok(w.X.has('review:3'), 'the row is opened');
+  assert.equal(El.focused, w.$('itList').children.find(e => e.dataset.key === 'review:3'), 'the keyboard is on the row');
+  act(w, 'item-go', { tab: 'updates', key: 'comment:2' });       // the 39th newest of 40: beyond the first 30 rows
+  assert.equal(El.focused.dataset.key, 'comment:2'); assert.ok(shownKeys(w).length > 30);
+  w.itemSetTab('overview');
+  act(w, 'item-tab', { tab: 'updates' });
+  assert.equal(El.focused, w.$('ittab-updates'), 'a section shortcut puts the keyboard on its tab');
+  const before = El.focused;
+  await tick(); w.DOC.iv.at = 0; w.SNAP.items[0].updated_at = 'x'; w.detail = detail(41); w.itemSync(); await tick();
+  assert.equal(w.$('itCount').textContent, '41 updates'); assert.equal(El.focused, before, 'a live update moves no focus');
+}
+
+// 14. Review #524 (3): the item changes again while a request is on its way. Exactly one more request follows, through
+// the page's own timer, and the newest data is what is shown.
+{
+  const w = world(); w.detail = detail(3);
+  w.location.hash = '#item/7/updates';
+  await w.openItem('7'); await tick();
+  let release; w.respond = () => new Promise(r => { release = () => r({ ok: true, json: async () => detail(4) }); });
+  w.SNAP.items[0].updated_at = 'change-1'; w.DOC.iv.at = 0; w.calls.timers.length = 0;
+  w.itemSync();
+  assert.equal(w.calls.api.length, 2);
+  w.SNAP.items[0].updated_at = 'change-2';            // while the request is pending
+  w.itemSync(); w.itemSync();
+  assert.equal(w.calls.api.length, 2, 'one request at a time');
+  w.respond = () => ({ ok: true, json: async () => detail(5) });
+  release(); await tick();
+  assert.equal(w.$('itCount').textContent, '4 updates');
+  assert.equal(w.calls.api.length, 2, 'the follow-up waits out the few seconds');
+  assert.equal(w.calls.timers.length, 1);
+  assert.ok(w.calls.timers[0][1] > 0 && w.calls.timers[0][1] <= 4000);
+  w.DOC.iv.at -= 4001;                               // the few seconds pass
+  assert.equal(runTimers(w), 1); await tick();
+  assert.equal(w.calls.api.length, 3, 'exactly one more request');
+  assert.equal(w.$('itCount').textContent, '5 updates');
+  assert.equal(shownKeys(w)[0], 'comment:5');
+  runTimers(w); w.itemSync(); await tick();
+  assert.equal(w.calls.api.length, 3);
+}
+
+// 15. Review #524 (1): summaries that only GET /api/item returns reach the title and the rows of Reviews and Jobs,
+// through the page's own load, paint and getSummary.
+{
+  const seen = [];
+  const w = world({ smNorm: (s) => (s ? { title: s.short_title || '', line: s.summary || '', next: '', at: null } : null) });
+  vm.runInNewContext(cut('function getSummary(type, id) {', 'function aiTag(sm)'), w);
+  w.reviewRow = (r) => { const t = w.getSummary('review', r.id)?.short_title || 'none'; seen.push(t); return `<review ${t}>`; };
+  w.jobRow = (j) => { const t = w.getSummary('job', j.id)?.short_title || 'none'; seen.push(t); return `<job ${t}>`; };
+  w.detail = detail(2); w.detail.jobs = [{ id: 1, name: 'old-job', status: 'succeeded', started_at: '2026-01-01T00:00:00Z' }];
+  w.detail.summaries = { item: { 7: { short_title: 'Item Summary Title', summary: 'Body' } }, review: { 3: { short_title: 'Old Review Verdict' } }, job: { 1: { short_title: 'Old Job Outcome' } } };
+  await w.openItem('7'); await tick();
+  assert.equal(w.$('modalTitle').textContent, 'Item #7 · Item Summary Title');
+  w.itemSetTab('reviews'); assert.equal(w.$('itList').children[0].innerHTML, '<review Old Review Verdict>');
+  w.itemSetTab('jobs'); assert.equal(w.$('itList').children[0].innerHTML, '<job Old Job Outcome>');
+  assert.deepEqual(seen, ['Old Review Verdict', 'Old Job Outcome']);
+}
+
+// 16. Review #524 (4): Updates mounts the newest 30 of 75; the page's own Show more and Find reach the older ones.
+{
+  const w = world(); w.detail = detail(75);
+  w.location.hash = '#item/7/updates';
+  await w.openItem('7'); await tick();
+  assert.deepEqual(shownKeys(w), Array.from({ length: 30 }, (_, i) => 'comment:' + (75 - i)), 'only the newest 30 rows are mounted');
+  assert.match(w.$('itMore').innerHTML, /data-act="item-show-more"[^>]*>Show 30 more · 45 not shown/);
+  act(w, 'item-show-more');
+  assert.equal(shownKeys(w).length, 60); assert.equal(shownKeys(w)[59], 'comment:16');
+  act(w, 'item-show-more'); assert.equal(shownKeys(w).length, 75); assert.equal(w.$('itMore').innerHTML, '');
+  const box = w.$('itFind'); box.value = 'zebra';
+  w.on.input({ target: box }); assert.equal(runTimers(w), 1);
+  assert.deepEqual(shownKeys(w), ['comment:1'], 'the find box reaches the oldest update');
+  assert.equal(w.$('itCount').textContent, '1 of 75 updates matches');
+  act(w, 'item-find-clear');
+  assert.equal(box.value, ''); assert.equal(shownKeys(w).length, 30);
+}
+
+// 17. Review #524 (5): the job log's own drawing carries the button back, and the sheet's own closing forgets the item.
+{
+  const w = world(); w.detail = detail(40);
+  Object.assign(w, { SHEETS: ['artifactModal'], openSheet() {}, PEER_OPEN: null, CHAT_PEER: null, CHAT_BODY_CACHE: null, LAST_FOCUS: null, sessStop() {} });
+  delete w.renderDoc;
+  vm.runInNewContext(cut('function openDoc(d) {', 'function openDetail(') + '\n' + cut('function renderDoc(reset) {', '// A table wider than its box says so under it.') + '\n' + cut('function hideSheet(id) {', 'function closeSheet(') + '\nglobalThis.hideSheet = hideSheet;', w);
+  w.location.hash = '#item/7/jobs';
+  await w.openItem('7'); await tick();
+  w.$('scroller').scrollTop = 300;
+  w.openDoc({ title: 'Job log', text: 'line 1' });
+  assert.match(w.$('modalTools').innerHTML, /<button class="chip" data-act="item-return" aria-label="Back to item #7">‹ Item #7<\/button>/, 'the job log shows the way back');
+  w.$('scroller').scrollTop = 0;
+  act(w, 'item-return'); await tick();
+  assert.equal(w.DOC.itemId, '7'); assert.equal(w.DOC.iv.tab, 'jobs'); assert.equal(w.$('scroller').scrollTop, 300);
+  w.openDoc({ title: 'Job log', text: 'line 1' }); assert.ok(w.DOC.fromItem);
+  w.hideSheet('artifactModal');
+  assert.equal(w.DOC.fromItem, null, 'closing the sheet forgets the item page');
+  w.SHEETS.push('artifactModal'); w.openDoc({ title: 'Another log', text: 'x' });
+  assert.equal(w.DOC.fromItem, null);
+  assert.ok(!w.$('modalTools').innerHTML.includes('item-return'), 'a sheet opened later has no button back');
 }
 
 console.log('dashboard item page tests passed');
