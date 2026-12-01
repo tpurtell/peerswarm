@@ -1220,6 +1220,10 @@ function refInfo(type, id) {
 }
 const REF_KIND = { item: 'item', review: 'review', merge: 'merge', ask: 'ask', job: 'job', mail: 'mail', thread: 'thread' };
 function chip(type, id, o = {}) { // o: inline (inside running text), word:false (icon only), kind:false (no "item"), name (text after the id), copy (tap copies; for a row's own branch)
+  if (CHAT_BODY_REFS) return chatBodyRef(JSON.stringify(['chip', type, id, o]), () => chipHtml(type, id, o));
+  return chipHtml(type, id, o);
+}
+function chipHtml(type, id, o) {
   if (id == null || id === '') return '';
   if (type === 'peer') return pn(id);
   const r = refInfo(type, id);
@@ -3624,20 +3628,39 @@ function chatRestore(cb, held) { // false when none of them is there any more
 }
 // Parsing the same long Markdown messages on every snapshot stalls typing. Cache only the body HTML;
 // the outer rows (read marks, attachments, context chips, decisions and scroll) still update normally.
-// Message text can contain live reference chips, so a changed reference source invalidates the cache.
-let CHAT_BODY_CACHE = null;
+// Track the actual snapshot-dependent outputs of reference decoration, including failed lookups.
+// Refresh each distinct reference once per render; unrelated rows (including new mail) cannot evict a body.
+let CHAT_BODY_CACHE = null, CHAT_BODY_REFS = null;
+function chatBodyRef(key, read) {
+  if (!CHAT_BODY_REFS) return read();
+  const { values, refs } = CHAT_BODY_REFS;
+  if (!values.has(key)) values.set(key, read());
+  const value = values.get(key);
+  refs.set(key, { read, value });
+  return value;
+}
 function chatBodyRenderer(peer) {
-  const refs = JSON.stringify([SNAP.github_repo, (SNAP.peers || []).map(p => [p.id, p.vendor]),
-    SNAP.items, SNAP.reviews, SNAP.merges, SNAP.operator_asks, SNAP.jobs, SNAP.mail,
-    SNAP.artifacts, SNAP.summaries, cap('job.retry_chain')]);
-  const prev = CHAT_BODY_CACHE?.peer === peer && CHAT_BODY_CACHE.refs === refs ? CHAT_BODY_CACHE.rows : new Map();
-  const rows = new Map();
-  CHAT_BODY_CACHE = { peer, refs, rows }; // keep only the currently rendered thread, not a history of versions
+  const prev = CHAT_BODY_CACHE?.peer === peer ? CHAT_BODY_CACHE.rows : new Map();
+  const rows = new Map(), values = new Map();
+  CHAT_BODY_CACHE = { peer, rows }; // keep only the currently rendered thread, not a history of versions
   return (body, typed) => {
     const key = (typed ? 't' : 'm') + body;
-    const html = rows.get(key) ?? prev.get(key) ?? msgBody(body, typed);
-    rows.set(key, html);
-    return html;
+    if (rows.has(key)) return rows.get(key).html;
+    const old = prev.get(key);
+    if (old && [...old.refs].every(([k, { read, value }]) => {
+      if (!values.has(k)) values.set(k, read());
+      return values.get(k) === value;
+    })) {
+      rows.set(key, old);
+      return old.html;
+    }
+    const refs = new Map(), held = CHAT_BODY_REFS;
+    CHAT_BODY_REFS = { refs, values };
+    try {
+      const html = msgBody(body, typed);
+      rows.set(key, { html, refs });
+      return html;
+    } finally { CHAT_BODY_REFS = held; }
   };
 }
 function renderChat(toEnd) {
@@ -5028,7 +5051,10 @@ function fmtDecor(raw, hold, ctx = {}) {
   const inl = { inline: true, word: !ctx.compact }, inlB = { inline: true, word: false };   // a branch name is long enough: its state is the icon
   const code = (c) => codeRef(c, inl, inlB) || `<code>${c}</code>`;
   const ghA = (href, text) => h(`<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>`);
-  const gh = (n, text, pr) => SNAP?.github_repo ? ghA(`https://github.com/${esc(SNAP.github_repo)}/${pr ? 'pull' : 'issues'}/${n}`, text) : h(text);   // held either way, so no later rule can claim the number
+  const gh = (n, text, pr) => {
+    const repo = chatBodyRef('github_repo', () => SNAP?.github_repo);
+    return repo ? ghA(`https://github.com/${esc(repo)}/${pr ? 'pull' : 'issues'}/${n}`, text) : h(text);
+  };   // held either way, so no later rule can claim the number
   let t = esc(raw)
     .replace(/`([^`\n]+)`/g, (m, c) => h(code(c)))
     .replace(/\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]/g, (m, k) => h(findingChip(k)));
@@ -5036,7 +5062,7 @@ function fmtDecor(raw, hold, ctx = {}) {
   t = t
     .replace(/(^|[\s(])(data\/20\d\d\/[\w.@+\/-]+\.[a-z0-9]{1,6})(?![\w\/])/g, (m, pre, rel) => pre + h(chip('artifact', rel, inl)))
     .replace(/(^|[\s(])((?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}:\d+(?:[-,]\d+)*)/g, (m, pre, f) => pre + h(`<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="${f}" title="Copy path">${f}</span>`))
-    .replace(/(^|[\s(\[]|&#39;|&quot;)(work\/([a-z0-9_-]+)\/[\w.\/-]*[\w-])(?:@([0-9a-f]{7,40})\b)?/g, (m, pre, br, peer, sha) => peerOf(peer) ? pre + h(chip('branch', br + (sha ? '@' + sha : ''), inlB)) : m)
+    .replace(/(^|[\s(\[]|&#39;|&quot;)(work\/([a-z0-9_-]+)\/[\w.\/-]*[\w-])(?:@([0-9a-f]{7,40})\b)?/g, (m, pre, br, peer, sha) => refPeerKnown(peer) ? pre + h(chip('branch', br + (sha ? '@' + sha : ''), inlB)) : m)
     // A reference can be the first of a list ("GH #12/#36", "issues #12, #36 and #40"): every number in the list is that
     // same kind of reference, so the whole list is taken here and none of it is left for the item rule below.
     .replace(/(^|[\s(\[])([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})#(\d{1,7})\b((?:(?:\s*(?:[\/,+]|&amp;)\s*|\s+and\s+)#\d{1,7}\b)*)/g, (m, pre, repo, n, rest) => refNotRepo(repo) ? m
@@ -5109,14 +5135,16 @@ function refCodeArtifact(c) { // a code span that is exactly an artifact path, w
   for (let w = bound >= 2 ? c.lastIndexOf('/work/data/20', bound) : -1; w >= 2; w = c.lastIndexOf('/work/data/20', w - 1)) if (at(w + 6)) return c.slice(w + 6);
   return '';
 }
+function refPeerKnown(peer) { return chatBodyRef('peer:' + peer, () => !!peerOf(peer)); }
 function codeRef(c, inl = { inline: true }, inlB = { inline: true, word: false }) { // `code` that is exactly a finding tag, an artifact or a branch is that thing; '' when it is plain code
   if (/^\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]$/.test(c)) return findingChip(c.slice(1, -1));
   const art = refCodeArtifact(c);
   if (art) return chip('artifact', art, inl);
-  const known = /^[\w.@+-]+\.[a-z0-9]{1,6}$/.test(c) ? (SNAP?.artifacts || []).find(a => a.rel_path.split('/').pop() === c) : null;
-  if (known) return chip('artifact', known.rel_path, inl);
+  const known = /^[\w.@+-]+\.[a-z0-9]{1,6}$/.test(c)
+    ? chatBodyRef('artifact-name:' + c, () => (SNAP?.artifacts || []).find(a => a.rel_path.split('/').pop() === c)?.rel_path) : null;
+  if (known) return chip('artifact', known, inl);
   const br = /^(work\/([a-z0-9_-]+)\/[\w.\/-]*[\w-])(?:@([0-9a-f]{7,40}))?$/.exec(c);
-  if (br && peerOf(br[2])) return chip('branch', br[1] + (br[3] ? '@' + br[3] : ''), inlB);
+  if (br && refPeerKnown(br[2])) return chip('branch', br[1] + (br[3] ? '@' + br[3] : ''), inlB);
   return '';
 }
 function findingChip(kind) {

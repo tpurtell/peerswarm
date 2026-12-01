@@ -23,7 +23,7 @@ function load(file) { // the renderer's functions, cut out of the page and given
   const cut = (a, b) => { const i = s.indexOf(a); if (i < 0) throw new Error('not found in ' + file + ': ' + a); const j = s.indexOf(b, i); if (j < 0) throw new Error('not found in ' + file + ': ' + b); return s.slice(i, j); };
   const src = [
     'const SNAP = { items: [{ id: 1 }, { id: 36 }], artifacts: [], github_repo: "example-org/example-engine" }; const peerOf = (p) => (p === "claude" ? {} : null); const relArtifact = (p) => p;',
-    'const chip = (t, id) => `<chip:${t}:${id}>`;',
+    'const chip = (t, id) => `<chip:${t}:${id}>`; const chatBodyRef = (_, read) => read();',
     'function urlHost(u) { try { return new URL(u).host; } catch { return ""; } }',
     cut('function esc(s) {', 'function fmtTok(n)'),
     cut('function extHtml(md) {', 'function renderGhInbound'),

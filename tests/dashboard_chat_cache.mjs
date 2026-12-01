@@ -1,58 +1,87 @@
-// Regression test of the chat's body-only cache. Load the actual page function without the
-// dashboard's browser/bootstrap or live data. A render counter represents the Markdown work.
+// Regression tests for chat's body-only cache, using the actual Markdown and reference renderers
+// without the browser/bootstrap or live data. Count cached-path body renders and compare to fresh HTML.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 const page = readFileSync(new URL('../src/dashboard.html', import.meta.url), 'utf8');
-const start = page.indexOf('let CHAT_BODY_CACHE = null;');
-const end = page.indexOf('function renderChat(toEnd)', start);
-assert.ok(start >= 0 && end > start);
-const { render, count, update, cache } = new Function(`
-  let SNAP = { peers: [{ id: 'codex', vendor: 'openai', status: 'idle' }], items: [{ id: 12, status: 'open' }] };
-  let calls = 0;
-  const cap = name => SNAP.capabilities?.includes(name) || false;
-  const msgBody = (body, typed) => JSON.stringify([++calls, body, typed]);
-  ${page.slice(start, end)}
-  return { render: chatBodyRenderer, count: () => calls, update: patch => { SNAP = { ...SNAP, ...patch }; },
-    cache: () => CHAT_BODY_CACHE };
-`)();
-
-let body = render('codex');
-const first = body('item #12 **hello**', false);
-const typed = body('item #12 **hello**', true);
-assert.notEqual(typed, first, 'the same text typed by an operator must not be treated as Markdown');
-assert.equal(count(), 2);
-// A fresh snapshot with unchanged reference context is common while the clock/status advances.
-update({ server_time: '2026-12-01T00:00:00Z', peers: [{ id: 'codex', vendor: 'openai', status: 'working' }] });
-body = render('codex');
-assert.equal(body('item #12 **hello**', false), first);
-assert.equal(body('item #12 **hello**', true), typed);
-assert.equal(body('new reply', false), body('new reply', false));
-assert.equal(count(), 3, 'unchanged refresh only parses the new reply');
-for (const patch of [
-  { items: [{ id: 12, status: 'done' }] },
-  { reviews: [{ id: 2, status: 'approved' }] },
-  { merges: [{ id: 3, status: 'merged' }] },
-  { operator_asks: [{ id: 4, status: 'answered' }] },
-  { jobs: [{ id: 5, status: 'running' }] },
-  { mail: [{ id: 6, read_at: '2026-12-01' }] },
-  { artifacts: [{ id: 7, rel_path: 'data/2026/test.md' }] },
-  { summaries: { item: { 12: { short_title: 'New title' } } } },
-  { github_repo: 'example/project' },
-  { capabilities: ['job.retry_chain'] },
-  { peers: [{ id: 'codex', vendor: 'google' }] },
-]) {
-  update(patch);
-  const before = count();
-  const r = render('codex');
-  r('item #12 **hello**', false);
-  assert.equal(count(), before + 1, 'live reference inputs must invalidate old HTML');
-  r('item #12 **hello**', false);
-  assert.equal(count(), before + 1, 'a body is parsed only once in that render');
+function cut(a, b) {
+  const start = page.indexOf(a), end = page.indexOf(b, start);
+  assert.ok(start >= 0 && end > start, a);
+  return page.slice(start, end);
 }
+const { render, count, update, cache, fresh } = new Function([
+  'let SNAP = {}; let calls = 0;',
+  cut('function esc(s)', 'function fmtTok(n)'),
+  cut('function cap(name)', 'function aiTag(sm)'),
+  cut('const PEER_HEX =', 'function chips(type'),
+  cut('function isLinkPath(p)', 'function urlHost(u)'),
+  cut('function relArtifact(p)', '// ---------- State ----------'),
+  cut('function jobById(id)', 'function jobPill(j)'),
+  cut('let CHAT_BODY_CACHE =', 'function renderChat(toEnd)'),
+  cut('let MD_EXTERNAL = false;', 'function jsonTree('),
+  `const original = msgBody;
+   msgBody = (...args) => { calls++; return original(...args); };
+   return { render: chatBodyRenderer, count: () => calls, update: patch => { SNAP = { ...SNAP, ...patch }; },
+     cache: () => CHAT_BODY_CACHE, fresh: original };`,
+].join('\n'))();
+
+const branch = 'work/codex/result@abcdef0';
+const peers = [{ id: 'codex', vendor: 'openai', status: 'idle' }];
+const item = { id: 12, status: 'open', title: 'Original item', owner_peer: 'codex' };
+const job = { id: 5, status: 'failed', name: 'Job', peer_id: 'codex', superseded_by_job_id: 8 };
+const latest = { id: 8, status: 'running', name: 'Retry', peer_id: 'codex' };
+const mail = { id: 6, from_peer: 'codex', to_peer: 'agy', subject: 'Referenced' };
+const unrelated = { id: 99, from_peer: 'agy', to_peer: 'claude', subject: 'Unrelated' };
+const artifact = { rel_path: 'data/2026/test.md', description: 'Original artifact', url: 'https://example.org/old', title: 'Old link' };
+const review = { id: 2, branch: 'work/codex/result', head_sha: 'abcdef01234', status: 'pending', author_peer: 'codex', reviewer_peer: 'agy', round: 1 };
+const merge = { id: 3, branch: 'work/codex/result', head_sha: 'abcdef01234', status: 'pending', summary: 'Merge', submitted_by: 'codex' };
+update({ peers, items: [item], jobs: [job, latest], mail: [mail, unrelated], reviews: [review], merges: [],
+  artifacts: [artifact], operator_asks: [{ id: 4, status: 'open', subject: 'Ask' }], capabilities: ['job.retry_chain'] });
+const bodies = [
+  ['item #12 **hello**', false], ['item #12 **hello**', true], ['plain reply', false],
+  ['job #5 and job #8', false], ['mail #6', false], ['`test.md` and data/2026/test.md', false],
+  [branch, true], ['`' + branch + '`', false], ['work/newpeer/unknown', false], ['PR #7', true],
+  ['review #2 and merge #3 and ask #4', false], ['`missing.md`', false], ['item #404', false],
+];
+function refresh(patch, expectedChanges) {
+  update(patch);
+  const before = count(), body = render('codex');
+  for (const [text, typed] of bodies) {
+    const html = body(text, typed);
+    assert.equal(html, fresh(text, typed), 'stale rendering: ' + text);
+    assert.equal(body(text, typed), html, 'reuse within the same render');
+  }
+  assert.equal(count() - before, expectedChanges);
+}
+refresh({}, bodies.length);
+assert.notEqual(fresh(...bodies[0]), fresh(...bodies[1]), 'typed text is not Markdown');
+refresh({ peers: [{ ...peers[0], status: 'working' }], server_time: '2026-12-01T00:00:00Z',
+  jobs: [{ ...job, description: 'New description', updated_at: 'later' }, { ...latest, started_at: 'later', command: 'new command' }],
+  mail: [mail, { ...unrelated, read_at: 'now' }, { ...unrelated, id: 100, body: 'New unrelated mail' }],
+  items: [{ ...item, body: 'New description', updated_at: 'later' }],
+  artifacts: [artifact, { rel_path: 'data/2026/other.md', description: 'unrelated' }],
+  summaries: { item: { 99: { short_title: 'Unrelated' } }, job: { 5: { summary: 'Long summary not used in chip' } } },
+}, 0);
+refresh({ items: [{ ...item, status: 'done' }] }, 2);
+refresh({ summaries: { item: { 12: { short_title: 'Short title' } } } }, 2);
+refresh({ jobs: [job, { ...latest, status: 'succeeded' }] }, 1);
+refresh({ jobs: [{ ...job, retry_link_source: 'inferred' }, { ...latest, status: 'succeeded' }] }, 1);
+refresh({ capabilities: [] }, 1);
+refresh({ mail: [{ ...mail, read_at: 'now' }] }, 1);
+refresh({ mail: [{ ...mail, read_at: 'later', acked_at: 'later', body: 'unused' }] }, 0);
+refresh({ mail: [{ ...mail, read_at: 'later', subject: 'Updated subject' }] }, 1);
+refresh({ artifacts: [{ ...artifact, url: 'https://example.org/new', title: 'New link' }] }, 1);
+refresh({ artifacts: [{ rel_path: 'data/2026/missing.md' }, artifact] }, 2);
+refresh({ reviews: [{ ...review, status: 'approved' }] }, 3);
+refresh({ merges: [merge] }, 3);
+refresh({ peers: [...peers, { id: 'newpeer', vendor: 'google' }] }, 1);
+refresh({ peers: [{ ...peers[0], vendor: 'google' }, { id: 'newpeer', vendor: 'google' }] }, 7);
+refresh({ github_repo: 'example/project' }, 1);
+refresh({ github_repo: 'example/new-project' }, 1);
+refresh({ items: [{ ...item, status: 'done' }, { id: 404, title: 'Now present', status: 'open' }] }, 1);
 const before = count();
-render('agy')('item #12 **hello**', false);
-assert.equal(count(), before + 1, 'switching threads does not reuse the previous peer cache');
-assert.equal(cache().rows.size, 1, 'only bodies in the current render are retained');
+render('agy')(...bodies[0]);
+assert.equal(count(), before + 1, 'switching threads does not retain previous peer cache');
+assert.equal(cache().rows.size, 1, 'only bodies in current render are retained');
 render('agy')('different', false);
 assert.equal(cache().rows.size, 1, 'a body no longer shown is not retained');
 console.log('Chat body cache regression checks passed');
