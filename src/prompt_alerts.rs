@@ -96,8 +96,11 @@ struct Sent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Paused {
+    // If more than one applies, the first one here is shown.
     CannotRead,
     Dismissed,
+    /// Only DS said this is there, and nothing confirmed it on this pass. It may be fixed.
+    Unconfirmed,
     /// This coordinator's prompt alert is open and sending its own reminders.
     Waiting,
 }
@@ -309,10 +312,11 @@ fn current<'a>(s: &Saved, input: &'a Input) -> Option<&'a Ds> {
     })
 }
 
-fn confirm(a: &mut Alert, d: &Ds, now: i64) {
-    if let Some(by) = &mut a.ds {
-        (by.label, by.confirmed) = (d.label.clone(), now);
-    }
+/// Returns the alert's ID, for this pass only.
+fn confirm(a: &mut Alert, d: &Ds, now: i64) -> Option<String> {
+    let by = a.ds.as_mut()?;
+    (by.label, by.confirmed) = (d.label.clone(), now);
+    Some(a.id.clone())
 }
 
 /// All the rules: what to save, and what to send once it's saved. It only uses what's passed in.
@@ -325,6 +329,9 @@ fn step(mut s: Saved, input: &Input) -> (Saved, Vec<Next>) {
     if let Some(d) = ds.as_ref().filter(|d| s.newest.as_ref().is_none_or(|(at, ..)| d.at >= *at)) {
         s.newest = Some((d.at, d.label.clone(), d.needs_person));
     }
+    // The alert that this pass's evidence confirmed. It's never saved, and it isn't worked out from times: they're whole
+    // seconds, and the clock can go back, so an old confirmation could look like one from this pass.
+    let mut confirmed: Option<String> = None;
     let by_ds = |d: &Ds| Some(ByDs { label: d.label.clone(), pane: d.pane.clone(), confirmed: now });
     // A DS-only alert is only for the process it was about.
     if let Some(live) = &input.process {
@@ -372,9 +379,10 @@ fn step(mut s: Saved, input: &Input) -> (Saved, Vec<Next>) {
                     let (slot, rest) = if is_prompt(&d.label) { (&mut s.prompt, &mut s.other) } else { (&mut s.other, &mut s.prompt) };
                     *rest = None;
                     match slot {
-                        Some(a) if a.ds.as_ref().is_some_and(|by| by.pane == d.pane && (is_prompt(&d.label) || by.label == d.label)) => confirm(a, d, now),
+                        Some(a) if a.ds.as_ref().is_some_and(|by| by.pane == d.pane && (is_prompt(&d.label) || by.label == d.label)) => confirmed = confirm(a, d, now),
                         _ => {
                             let a = Alert::new(process, by_ds(d), None, now);
+                            confirmed = Some(a.id.clone());
                             out.push(Next::Alert(a.id.clone()));
                             *slot = Some(a);
                         }
@@ -403,18 +411,22 @@ fn step(mut s: Saved, input: &Input) -> (Saved, Vec<Next>) {
         // CHECK sees a prompt. DS can't change that, but it can still end or confirm its own other situation.
         match &mut s.other {
             Some(_) if d.needs_person && is_prompt(&d.label) => s.other = None,
-            Some(a) if d.needs_person && a.ds.as_ref().is_some_and(|by| by.label == d.label) => confirm(a, d, now),
+            Some(a) if d.needs_person && a.ds.as_ref().is_some_and(|by| by.label == d.label) => confirmed = confirm(a, d, now),
             _ => {}
         }
     }
     expire(&mut s, now, &mut out);
     let dismissed = asking && input.dismissed;
+    // A DS-only alert may be fixed, so it only reminds on a pass that confirmed it. CHECK's alerts don't need that.
+    let unconfirmed = |a: &Alert| a.ds.is_some() && confirmed.as_ref() != Some(&a.id);
     if let Some(a) = &mut s.prompt {
-        a.remind(dismissed.then_some(Paused::Dismissed), input, &mut out);
+        let paused = if dismissed { Some(Paused::Dismissed) } else { unconfirmed(a).then_some(Paused::Unconfirmed) };
+        a.remind(paused, input, &mut out);
     }
     let waiting = s.prompt.as_ref().is_some_and(|a| a.seen_at.is_none() && !dismissed);
     if let Some(a) = &mut s.other {
-        a.remind(waiting.then_some(Paused::Waiting), input, &mut out);
+        let paused = if unconfirmed(a) { Some(Paused::Unconfirmed) } else { waiting.then_some(Paused::Waiting) };
+        a.remind(paused, input, &mut out);
     }
     (s, out)
 }
@@ -675,6 +687,7 @@ pub(crate) fn alerts_json(ws: &Workspace, conn: &Connection, peer_id: &str) -> R
         "first": shown(&a.first),
         "reminder_count": a.reminder_count,
         "reminders": a.reminders.iter().map(shown).collect::<Vec<_>>(),
+        "paused": a.paused,
         "next_reminder_at": if on && a.seen_at.is_none() && a.paused.is_none() { iso(a.schedule.due) } else { None },
         "seen_at": a.seen_at.and_then(iso),
     })).collect();
@@ -823,6 +836,123 @@ mod tests {
         for n in 1..=24 {
             assert!(rows.iter().any(|r| r.0.split(' ').next() == Some(&n.to_string())), "row {n} has no test");
         }
+
+        // Row 25: a DS-only alert reminds only on a pass where current evidence confirms it. Each row: the checks, the
+        // times of all reminders (both alerts), what's open after, and why the DS alert's reminders are paused.
+        let no_reason = serde_json::Value::Null;
+        let reason = |name: &str| serde_json::json!(name);
+        let mut row_25: Vec<(String, Vec<Input>, Vec<i64>, &str, serde_json::Value)> = Vec::new();
+        for (label, left) in [("quota", "- quota"), ("approval", "approval -")] {
+            let mut add = |why: &str, inputs, times: &[i64], why_paused: &serde_json::Value| {
+                row_25.push((format!("25 {label}: {why}"), inputs, times.to_vec(), left, why_paused.clone()));
+            };
+            let start = || m(at(NONE, 1), label, 0);
+            let stuck = |t| m(at(NONE, t), label, 0);
+            add("the screen changed, with no new result", vec![start(), at(NONE, 130), at(NONE, 700)], &[], &reason("unconfirmed"));
+            add("the screen changed, and its old ok row is still saved", vec![start(), q(at(NONE, 130), label, 0), q(at(NONE, 700), label, 0)], &[], &reason("unconfirmed"));
+            add("the same stuck screen, even if DS is slow or failing", vec![start(), stuck(130), stuck(700)], &[130, 700], &no_reason);
+            add("it comes back: one late reminder, then the usual times",
+                vec![start(), at(NONE, 130), at(NONE, 700), stuck(900), stuck(903), stuck(1798), stuck(1801)], &[900, 1801], &no_reason);
+            add("a changed screen that's confirmed again", vec![start(), at(NONE, 124), q(at(NONE, 130), label, 127), at(NONE, 170)], &[130], &reason("unconfirmed"));
+            add("unclear doesn't confirm it", vec![start(), m(at(NONE, 130), "unclear", 129)], &[], &reason("unconfirmed"));
+            add("not due yet, and not confirmed", vec![start(), at(NONE, 30)], &[], &reason("unconfirmed"));
+            add("can't read the screen comes first", vec![start(), at(Check::CannotRead, 130)], &[], &reason("cannot_read"));
+            add("the clock goes forward, and it's confirmed: one late reminder", vec![start(), stuck(90_000), stuck(90_003)], &[90_000], &no_reason);
+            add("the clock goes back, and it isn't confirmed", vec![m(at(NONE, 9000), label, 9000), at(NONE, 10), at(NONE, 135)], &[], &reason("unconfirmed"));
+        }
+        let mut add = |why: &str, inputs, times: &[i64], left, why_paused: &serde_json::Value| {
+            row_25.push((format!("25 {why}"), inputs, times.to_vec(), left, why_paused.clone()));
+        };
+        let quota = |i, t| m(at(i, t), "quota", 0);
+        add("CHECK's approval doesn't need DS", vec![at(NEW, 0), at(SAME, 130), at(SAME, 700)], &[130, 700], "CHECK -", &no_reason);
+        add("nor does one that DS started", vec![q(at(NONE, 1), "approval", 0), q(at(NEW, 3), "approval", 0), at(SAME, 130)], &[130], "CHECK -", &no_reason);
+        add("CHECK loses it, DS keeps it, then nothing confirms it",
+            vec![at(NEW, 0), m(at(GONE, 15), "approval", 10), at(NONE, 130)], &[], "approval -", &reason("unconfirmed"));
+        // Both reasons apply: unconfirmed comes first. A confirmed one only waits. (CHECK's own reminders are at 130.)
+        add("unconfirmed comes before waiting", vec![quota(NONE, 1), at(NEW, 2), at(SAME, 130)], &[130], "CHECK quota", &reason("unconfirmed"));
+        add("confirmed, but waiting", vec![quota(NONE, 1), at(NEW, 2), quota(SAME, 130)], &[130], "CHECK quota", &reason("waiting"));
+        // These passes have the time of an earlier confirmation, but nothing confirms the alert now. Its reminder is
+        // due, because it was waiting. Only CHECK's own reminder is sent.
+        add("the same second as an earlier confirmation", vec![quota(NONE, 1), at(NEW, 2), quota(SAME, 700), at(GONE, 700)], &[700], "- quota", &reason("unconfirmed"));
+        add("the clock goes back to before a confirmation", vec![quota(NONE, 1), at(NEW, 2), quota(SAME, 700), at(GONE, 650)], &[700], "- quota", &reason("unconfirmed"));
+        let mut wrong = Vec::new();
+        for (why, inputs, times, left, why_paused) in &row_25 {
+            let saved = ["failed", "outdated"].map(|absent| (absent, with_real_rows(inputs, &real, absent)));
+            for (source, inputs) in std::iter::once(("made up", inputs)).chain(saved.iter().map(|(absent, i)| (*absent, i))) {
+                let (mut s, mut sent) = (Saved::default(), Vec::new());
+                for i in inputs {
+                    let (next, out) = run_from(s, std::slice::from_ref(i)); // saved and read again, as after a restart
+                    sent.extend(out.iter().filter(|n| matches!(n, Next::Remind(..))).map(|_| i.now - T));
+                    s = next;
+                }
+                let ds = s.other.as_ref().or(s.prompt.as_ref()).unwrap();
+                let got = (&sent, open(&s), serde_json::to_value(ds.paused).unwrap());
+                if got != (times, left.to_string(), why_paused.clone()) {
+                    wrong.push(format!("{why} ({source}): {got:?}, not {times:?}, {left:?} and {why_paused}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Row 25 with the real code at every step: it saves the rows, reads them, matches the hash, saves the alert and
+    /// answers the endpoint. Only the passes' times are made up.
+    #[test]
+    fn a_ds_alert_reminds_only_while_its_real_row_matches_the_screen() {
+        for (kind, slot) in [("quota", "other"), ("approval", "prompt")] {
+            for case in ["changed", "unchanged"] {
+                let (_tmp, ws, conn, look) = situations::tests::real_row(&live(), kind);
+                let row = || situations::load_screen_state(&conn, "claude").unwrap().unwrap();
+                let start = chrono::DateTime::parse_from_rfc3339(&row().checked_at).unwrap().timestamp();
+                let mut seen = (live(), look);
+                // One pass at `t` seconds. Returns what it would send.
+                let pass = |seen: &(PaneId, tmux::PaneLook), t: i64| {
+                    let ds = read_ds(&ws, &conn, "claude", Some(seen));
+                    let input = Input { ds, now: start + t, ..at(NONE, 0) };
+                    save_same(&conn, "claude", None, &input).unwrap()
+                };
+                let times = |seen: &(PaneId, tmux::PaneLook), list: &[i64]| list.iter().copied()
+                    .filter(|t| reminders(&pass(seen, *t)) == 1).collect::<Vec<i64>>();
+                // The alert, the reason and the next reminder that the endpoint shows.
+                let shown = || {
+                    let v = alerts_json(&ws, &conn, "claude").unwrap();
+                    assert_eq!(v["alerts"].as_array().unwrap().len(), 1, "{kind} {case}");
+                    (v["alerts"][0]["id"].clone(), v["alerts"][0]["paused"].clone(), v["alerts"][0]["next_reminder_at"].is_string())
+                };
+                assert_eq!(alerts(&pass(&seen, 1)), 1, "{kind} {case}");
+                let saved: serde_json::Value = serde_json::from_str(&db::get_meta(&conn, "prompt_alert.claude").unwrap()).unwrap();
+                assert_eq!(saved[slot]["ds"]["label"], kind);
+                let id = shown().0;
+                let working = (id.clone(), serde_json::Value::Null, true);
+                let paused = (id.clone(), serde_json::json!("unconfirmed"), false);
+                assert_eq!(shown(), working);
+                if case == "unchanged" {
+                    // DS fails on the same stuck screen. Its good row stays, and still matches.
+                    situations::tests::real_check_again(&ws, &conn, &live(), &seen.1, None);
+                    assert_eq!(row().result, "ok");
+                    assert_eq!(times(&seen, &[60, 130, 400, 700]), [130, 700], "{kind}: a real stuck screen keeps its reminders");
+                    assert_eq!(shown(), working);
+                    continue;
+                }
+                // It's fixed, so the screen changes. At first the old good row is still saved, then the real code marks it
+                // outdated. There's never a new result.
+                let stuck = seen.1.screen.rows[0].clone();
+                seen.1.screen.rows[0] = "  Example work".into();
+                assert_eq!(row().result, "ok");
+                assert_eq!(times(&seen, &[60, 130, 400]), [0i64; 0], "{kind}: the 2-minute reminder");
+                assert_eq!(shown(), paused);
+                situations::tests::real_look(&ws, &conn, &live(), &seen.1);
+                assert_eq!(row().result, "outdated");
+                assert_eq!(times(&seen, &[700]), [0i64; 0], "{kind}: the 10-minute reminder");
+                assert_eq!(shown(), paused);
+                // The same screen is back, but it's only outdated. A new good result confirms it: one late reminder.
+                seen.1.screen.rows[0] = stuck;
+                assert_eq!(times(&seen, &[800]), [0i64; 0]);
+                situations::tests::real_check_again(&ws, &conn, &live(), &seen.1, Some(kind));
+                assert_eq!(times(&seen, &[900, 903, 1700, 1801, 1804]), [900, 1801], "{kind}: one late, then the usual time");
+                assert_eq!(shown(), working);
+            }
+        }
     }
 
     #[test]
@@ -844,15 +974,16 @@ mod tests {
         assert!(alerts(&out) == 1 && s.prompt.unwrap().seen_at.is_none());
         // While a prompt alert is open, the other one waits. Then it sends one late reminder.
         let (mut s, _) = run(&[says(at(NONE, 1), "quota", 0, false), at(NEW, 2)]);
-        let (both, out) = run_from(s.clone(), &[at(SAME, 130), at(SAME, 700)]);
+        let quota = |i| says(i, "quota", 0, true);
+        let (both, out) = run_from(s.clone(), &[quota(at(SAME, 130)), quota(at(SAME, 700))]);
         assert_eq!((reminders(&out), both.other.as_ref().unwrap().paused), (2, Some(Paused::Waiting)));
-        assert_eq!(reminders(&run_from(both, &[at(GONE, 701), at(NONE, 702)]).1), 1);
+        assert_eq!(reminders(&run_from(both, &[quota(at(GONE, 701)), quota(at(NONE, 702))]).1), 1);
         // If the prompt is seen or dismissed, the other one doesn't wait.
-        let quiet = Input { dismissed: true, ..at(SAME, 130) };
+        let quiet = Input { dismissed: true, ..quota(at(SAME, 130)) };
         let (d, out) = run_from(s.clone(), &[quiet]);
         assert_eq!((reminders(&out), d.prompt.unwrap().paused), (1, Some(Paused::Dismissed)));
         s.prompt.as_mut().unwrap().seen_at = Some(T);
-        assert_eq!(reminders(&run_from(s, &[at(SAME, 130)]).1), 1);
+        assert_eq!(reminders(&run_from(s, &[quota(at(SAME, 130))]).1), 1);
     }
 
     #[test]

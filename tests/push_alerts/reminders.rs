@@ -434,8 +434,9 @@ fn only_a_signed_in_browser_gets_alerts_or_marks_them_seen() {
         assert!(code == 200 && head.contains("Cache-Control: no-store") && !head.contains("Content-Encoding") && head.contains("application/json"), "{head}");
         let v: Value = serde_json::from_str(&body).unwrap();
         let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>().join(" ");
-        assert_eq!((keys(&v), keys(&v["alerts"][0])), ("alerts devices ok peer".into(), "first id label next_reminder_at reminder_count reminders seen_at".into()), "only the agreed fields");
+        assert_eq!((keys(&v), keys(&v["alerts"][0])), ("alerts devices ok peer".into(), "first id label next_reminder_at paused reminder_count reminders seen_at".into()), "only the agreed fields");
         assert_eq!((v["devices"].as_i64(), v["alerts"][0]["label"].as_str(), v["alerts"][0]["first"]["result"].as_str(), v["alerts"].as_array().unwrap().len()), (Some(0), Some("approval"), Some("accepted"), 1));
+        assert!(v["alerts"][0]["paused"].is_null() && v["alerts"][0]["next_reminder_at"].is_string());
         assert!(!body.contains(COMMAND) && !body.contains("QZxj7KVw") && !body.contains("Example"), "{body}");
         println!("APPROVAL alerts reply: {}", body.replace(&claude_id, "EXAMPLE_ID"));
         // Other coordinators, IDs and requests.
