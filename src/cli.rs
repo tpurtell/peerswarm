@@ -410,17 +410,14 @@ pub enum AskCmd {
 
 #[derive(Debug, Subcommand)]
 pub enum AuthCmd {
-    /// List or revoke active operator dashboard sessions
+    /// List active operator dashboard sessions, or lock: sign out every device and turn off all phone alerts
     Sessions {
-        /// List active operator sessions (default when no revoke flag is given)
+        /// List active operator sessions (the default)
         #[arg(long)]
         list: bool,
-        /// Lock: revoke all active operator sessions across all devices and refuse sign-ins already under way
+        /// Lock: sign out every device, turn off phone alerts on all of them, and refuse sign-ins already under way
         #[arg(long)]
         revoke_all: bool,
-        /// Revoke a single operator session by its short display ID (e.g. s_77c1)
-        #[arg(long)]
-        revoke: Option<String>,
     },
     /// List or remove registered operator WebAuthn passkeys
     Passkeys {

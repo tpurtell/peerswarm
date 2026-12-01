@@ -3597,7 +3597,6 @@ pub fn run(cli: Cli) -> Result<i32> {
                 AuthCmd::Sessions {
                     list: _,
                     revoke_all,
-                    revoke,
                 } => {
                     if revoke_all {
                         // The same lock as the dashboard's (#116): the sign-in number goes up with the
@@ -3623,18 +3622,6 @@ pub fn run(cli: Cli) -> Result<i32> {
                             );
                         }
                         Ok(0)
-                    } else if let Some(sid) = revoke {
-                        match auth::revoke_session_by_id(&conn, &sid, "CLI", None) {
-                            Ok(v) => {
-                                if json_mode {
-                                    println!("{}", serde_json::to_string_pretty(&v)?);
-                                } else {
-                                    println!("Revoked session {sid}.");
-                                }
-                                Ok(0)
-                            }
-                            Err(e) => bail!("{}", e.message),
-                        }
                     } else {
                         let sessions = auth::list_active_sessions_raw(&conn)?;
                         if json_mode {

@@ -179,8 +179,8 @@ pub struct CallerAuth {
     /// SHA-256 hex digest of the validated session cookie (used to drop open SSE streams on revoke, Review #38 I2).
     pub session_token_hash: Option<String>,
     pub renew_set_cookie: Option<String>,
-    /// The request carried the cookie of a session that was revoked (by a lock, from another device, with its
-    /// passkey, or after a token change), as opposed to no cookie or one the server never issued. The page
+    /// The request carried the cookie of a session that was revoked (by a lock, with its passkey, or after a
+    /// token change), as opposed to no cookie or one the server never issued. The page
     /// uses it to wait for a press instead of signing in again by itself (#116).
     pub session_revoked: bool,
 }
@@ -3147,44 +3147,6 @@ pub fn remove_passkey(
     ))
 }
 
-/// Revoke a single session by display ID (`POST /api/auth/sessions/<id>/revoke` / CLI).
-pub fn revoke_session_by_id(
-    conn: &Connection,
-    session_id: &str,
-    reason: &str,
-    ctx: Option<&RequestOriginContext>,
-) -> std::result::Result<serde_json::Value, AuthError> {
-    let now = now_iso();
-    let changed = conn
-        .execute(
-            "UPDATE operator_sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-            params![now, session_id],
-        )
-        .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))?;
-    if changed == 0 {
-        return Err(AuthError::new(
-            404,
-            "not_found",
-            format!("unknown or already revoked session '{session_id}'"),
-        ));
-    }
-    let mut extra = serde_json::Map::new();
-    extra.insert("session_id".into(), serde_json::Value::String(session_id.to_string()));
-    extra.insert("reason".into(), serde_json::Value::String(reason.to_string()));
-    let _ = record_event(
-        conn,
-        "auth.logout",
-        Some("operator"),
-        None,
-        &format!("Revoked session {} ({reason})", session_id),
-        Some(&audit_details(ctx, extra)),
-    );
-    Ok(serde_json::json!({
-        "ok": true,
-        "revoked": session_id,
-    }))
-}
-
 /// Revoke all active operator sessions after an operator-token rotation. This is not a lock: it does not raise
 /// the sign-in number (the dashboard and the CLI use `lock_all_sessions`).
 pub fn revoke_all_sessions(
@@ -3851,6 +3813,11 @@ mod lock116_tests {
     fn active(f: &Fx) -> i64 {
         f.conn.query_row("SELECT COUNT(*) FROM operator_sessions WHERE revoked_at IS NULL", [], |r| r.get(0)).unwrap()
     }
+    /// End one session in the database, as removing its passkey does. (Nobody can sign out just one device.)
+    fn revoke_session(f: &Fx, id: &str) {
+        let n = f.conn.execute("UPDATE operator_sessions SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL", params![now_iso(), id]);
+        assert_eq!(n.unwrap(), 1);
+    }
     fn saved_number(f: &Fx) -> Option<String> {
         f.conn
             .query_row("SELECT value FROM schema_meta WHERE key = 'auth_epoch'", [], |r| r.get(0))
@@ -4110,14 +4077,14 @@ mod lock116_tests {
             assert_eq!(status(""), (false, false), "no cookie (expired or cleared): not revoked");
             assert_eq!(status("__Host-peerswarm_session=never-issued-by-this-server"), (false, false), "an unknown cookie: not revoked");
             let id: String = f.conn.query_row("SELECT id FROM operator_sessions", [], |r| r.get(0)).unwrap();
-            revoke_session_by_id(&f.conn, &id, "test", None).unwrap();
-            let one_device = status(&c);
+            revoke_session(&f, &id);
+            let one_session = status(&c);
             let c2 = token_sign_in(&f, "0").unwrap();
             assert_eq!(status(&c2), (true, false), "a press signs in again, with a new cookie");
             lock(&f);
-            (one_device, status(&c2))
+            (one_session, status(&c2))
         };
-        assert_eq!(play(), ((false, true), (false, true)), "revoked from another device, and revoked by a lock");
+        assert_eq!(play(), ((false, true), (false, true)), "one session revoked, and revoked by a lock");
         assert_eq!(without("status_reports_revoked", play), ((false, false), (false, false)), "without it the page cannot tell");
     }
 
@@ -4130,7 +4097,7 @@ mod lock116_tests {
             let active_one = token_sign_in(&f, "0").unwrap();
             let revoked_one = token_sign_in(&f, "0").unwrap();
             let id: String = f.conn.query_row("SELECT id FROM operator_sessions ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
-            revoke_session_by_id(&f.conn, &id, "test", None).unwrap();
+            revoke_session(&f, &id);
             let status = |cookie: &str| {
                 let caller = authenticate_request(&f.conn, &f.keys, &ctx(), "", cookie).unwrap();
                 build_session_status_json(&f.ws, &f.conn, &caller).unwrap()
