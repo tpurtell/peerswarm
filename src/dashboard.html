@@ -6954,7 +6954,7 @@ async function passkeyRemove(id) {
   if (r.status !== 200) { setInboxNotice(r.data.error || `Could not remove it (HTTP ${r.status}).`, true); return; }
   setInboxNotice(`Passkey removed${r.data.sessions_revoked ? `; ${r.data.sessions_revoked} session${r.data.sessions_revoked > 1 ? 's' : ''} signed out` : ''}.`, false);
   if (r.data.logged_out) { try { localStorage.removeItem(EPOCH_KEY); } catch {} AUTH.needPress = true; }   // removing its own passkey signed this browser out: it does not sign in again by itself
-  if (r.data.logged_out && !getOperatorToken()) { await purgeLocalData(); location.reload(); return; }
+  if (r.data.logged_out && !(AUTH.legacy === true && getOperatorToken())) { await purgeLocalData(); location.reload(); return; }   // signed out, whatever token is saved: only on an older server is the token itself the sign-in
   await loadAuthStatus(); loadPasskeys();
 }
 async function unlocked() { // called after a token is saved or a passkey login succeeds
