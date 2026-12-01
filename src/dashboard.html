@@ -174,6 +174,16 @@
   }
   .chip[aria-pressed="true"] { background: var(--accent-bg); border-color: var(--accent-line); color: var(--tx); }
   .chip .ct { color: var(--tx3); font-size: 12px; font-variant-numeric: tabular-nums; }
+  /* The Work board's milestone choices: one large button each, two to a row on a phone. */
+  .mscs { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; padding: 2px 14px 12px; min-width: 0; }
+  .msc {
+    min-height: 48px; min-width: 0; padding: 6px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--surf);
+    color: var(--tx2); font-size: 15px; font-weight: 650; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; text-align: left; cursor: pointer;
+  }
+  .msc[aria-pressed="true"] { background: var(--accent-bg); border-color: var(--accent-line); color: var(--tx); box-shadow: inset 0 0 0 1px var(--accent-line); }
+  .msc-t { flex: 1 1 auto; min-width: 0; overflow: hidden; overflow-wrap: anywhere; line-height: 1.2; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  .msc .ct { flex: none; color: var(--tx3); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .msc .tag { flex: none; }
 
   /* ---------- Cards, rows, expandables ---------- */
   .card { background: var(--surf); border: 1px solid var(--line); border-radius: 16px; min-width: 0; overflow: hidden; }
@@ -1765,6 +1775,7 @@ UI.seg = Object.assign({ swarm: 'peers', work: 'board', hw: 'gpus' }, UI.seg || 
 function saveUI() { LS.set('ps_ui', UI); }
 let PANES_FROZEN = false;
 let SHOW_CLOSED_MILESTONES = false;
+let MS_VIEW = null;         // the board view chosen while this page is open: a milestone's id as text, or 'none'. Never saved; null follows the current milestone
 let JOB_LIMIT = 40, SUB_LIMIT = 30, MAIL_LIMIT = 25, EVENT_LIMIT = 40;
 let PEER_OPEN = null;       // coordinator shown in the coordinator view
 let CHAT_PEER = null;       // coordinator shown in the messages sheet
@@ -2823,32 +2834,61 @@ function eventRefs(e) { // what an event is about, from its recorded details
 function isMilestoneClosed(m) {
   return String(m?.status || '').toLowerCase() === 'closed';
 }
-function milestoneRow(m, link) {
+function milestoneRow(m, link, lead) {
   const closed = isMilestoneClosed(m);
   const open = Number(m.open_count) || 0, ip = Number(m.in_progress_count) || 0, rev = Number(m.review_count) || 0, blk = Number(m.blocked_count) || 0, done = Number(m.done_count) || 0;
   const tot = Math.max(1, open + ip + rev + blk + done);
   const seg = (n, c) => n ? `<i style="flex:${n};background:${c};border-radius:999px;min-width:4px"></i>` : '';
   const bar = `<div style="display:flex;gap:2px;height:8px">${seg(done, 'var(--good)')}${seg(rev, 'var(--viol)')}${seg(ip, 'var(--accent)')}${seg(blk, 'var(--crit-solid)')}${seg(open, 'var(--mute-bg)')}</div>`;
   const head = `<div class="xp-main">
-      <div class="meta nowrap"><b class="t1 clamp1" style="min-width:0">${m.is_active && !closed ? '★ ' : ''}${esc(m.title)}</b>${closed ? tag('closed') : ''}<span class="spacer"></span><span class="num" style="color:var(--tx);font-weight:650;flex:none">${Math.round(done / tot * 100)}% done</span></div>
+      <div class="meta nowrap">${lead ? `<span class="t3" style="flex:none">${esc(lead)}</span>` : ''}<b class="t1 clamp1" style="min-width:0">${m.is_active && !closed ? '★ ' : ''}${esc(m.title)}</b>${closed ? tag('closed') : ''}<span class="spacer"></span><span class="num" style="color:var(--tx);font-weight:650;flex:none">${Math.round(done / tot * 100)}% done</span></div>
       ${bar}
       <div class="t3 dots">${done} done · ${rev} in review · ${ip} in progress${blk ? ` · <span style="color:var(--crit)">${blk} blocked</span>` : ''} · ${open} open</div>
     </div>`;
   if (link) return `<div class="xp-h" role="button" tabindex="0" data-act="go" data-tab="work" data-seg="board">${head}${CHEV}</div>`;
   return `<div class="xp-h" style="cursor:default">${head}</div>`;
 }
-function milestonesListHtml(mss, showClosed) {
-  const all = Array.isArray(mss) ? mss : [];
-  if (!all.length) return '<div class="empty">No milestones yet. Create one with <span class="mono">peerswarm milestone create</span>.</div>';
-  const open = all.filter(m => !isMilestoneClosed(m));
-  const closed = all.filter(isMilestoneClosed);
-  const show = !!showClosed && closed.length > 0;
-  const shown = show ? [...open, ...closed] : open;
-  return shown.length
-    ? `<div class="list" style="border-top:1px solid var(--line)">${shown.map(m => milestoneRow(m, false)).join('')}</div>`
-    : '<div class="empty" style="border-top:1px solid var(--line)">No open milestones.</div>';
+// The board shows one milestone at a time. A view is a milestone's id as text, 'none' (items with no milestone), or
+// 'all', which is only used when there is no open milestone to open on.
+function msKeyOf(it, mss) { return it.milestone_id != null && mss.some(m => String(m.id) === String(it.milestone_id)) ? String(it.milestone_id) : 'none'; }
+function msView(snap = SNAP) {
+  const mss = snap?.milestones || [];
+  if (MS_VIEW === 'none' || (MS_VIEW != null && mss.some(m => String(m.id) === MS_VIEW))) return MS_VIEW;
+  const open = mss.filter(m => !isMilestoneClosed(m)), m = open.find(x => x.is_active) || open[0];
+  return m ? String(m.id) : 'all';
 }
-function renderMilestones(mss, showClosed) {
+function msItems(items, view, mss) { return view === 'all' ? items : items.filter(i => msKeyOf(i, mss) === view); }
+function msCounts(items) { // counted from the items the page has: the snapshot carries every item
+  const n = (...st) => items.filter(i => st.includes(i.status)).length;
+  return { open_count: n('open'), in_progress_count: n('in_progress'), review_count: n('review'), blocked_count: n('blocked'), done_count: n('done') };
+}
+function msName(view, mss) { const m = mss.find(x => String(x.id) === view); return m ? m.title : view === 'none' ? 'No milestone' : 'All items'; }
+function msChoice(key, title, o) {
+  return `<button type="button" class="msc" aria-pressed="${o.on}" data-act="ms-view" data-ms="${esc(key)}" aria-label="${esc(`${title}${o.current ? ', current milestone' : ''}${o.closed ? ', closed' : ''}, ${o.open} open ${o.open === 1 ? 'item' : 'items'}`)}"><span class="msc-t">${o.current ? '★ ' : ''}${esc(title)}</span>${o.closed ? tag('closed') : ''}<span class="ct">${o.open} open</span></button>`;
+}
+function milestonesListHtml(mss, showClosed, items, view) {
+  const all = Array.isArray(mss) ? mss : [], its = Array.isArray(items) ? items : [];
+  if (!all.length) return '<div class="empty">No milestones yet. Create one with <span class="mono">peerswarm milestone create</span>.</div>';
+  if (view == null) view = msView({ milestones: all });
+  const open = all.filter(m => !isMilestoneClosed(m));
+  const cur = open.find(m => m.is_active);
+  // Closed ones only through "Show closed"; the one being viewed always stays, so the view never loses its name.
+  const closed = all.filter(m => isMilestoneClosed(m) && (showClosed || String(m.id) === view));
+  const loose = its.filter(i => msKeyOf(i, all) === 'none');
+  const live = (list) => list.filter(i => i.status !== 'done' && i.status !== 'cancelled').length;
+  const btns = [...(cur ? [cur] : []), ...open.filter(m => m !== cur), ...closed].map(m => {
+    const key = String(m.id);
+    return msChoice(key, m.title, { on: view === key, current: m === cur, closed: isMilestoneClosed(m), open: live(msItems(its, key, all)) });
+  });
+  if (loose.length || view === 'none') btns.push(msChoice('none', 'No milestone', { on: view === 'none', open: live(loose) }));
+  const shown = msItems(its, view, all), m = all.find(x => String(x.id) === view);
+  const detail = view === 'all'
+    ? `<div class="empty">No open milestones. Showing every item.</div>`
+    : !shown.length ? `<div class="empty">Showing ${esc(msName(view, all))}. It has no items.</div>`
+    : `<div class="list">${milestoneRow(Object.assign({ title: 'No milestone' }, m ? { title: m.title, status: m.status, is_active: m.is_active } : {}, msCounts(shown)), false, 'Showing')}</div>`;
+  return `${btns.length ? `<div class="mscs" role="group" aria-label="Milestone shown on the board">${btns.join('')}</div>` : ''}<div style="border-top:1px solid var(--line)">${detail}</div>`;
+}
+function renderMilestones(mss, showClosed, items, view) {
   const all = Array.isArray(mss) ? mss : [];
   const open = all.filter(m => !isMilestoneClosed(m));
   const closed = all.filter(isMilestoneClosed);
@@ -2862,7 +2902,12 @@ function renderMilestones(mss, showClosed) {
     btn.setAttribute('aria-pressed', String(show));
   }
   if (closedCountEl) closedCountEl.textContent = String(closed.length);
-  put('milestonesList', milestonesListHtml(all, show));
+  // A redraw keeps the keyboard on the milestone button it was on.
+  const box = $('milestonesList'), a = document.activeElement, kept = box && a && a !== box && box.contains(a) && a.dataset && a.dataset.act === 'ms-view' ? a.dataset.ms : null;
+  if (put('milestonesList', milestonesListHtml(all, show, items, view)) && kept != null) {
+    const again = [...box.querySelectorAll('[data-act="ms-view"]')].find(b => b.dataset.ms === kept);
+    if (again) again.focus({ preventScroll: true });
+  }
 }
 function itemRow(it, noOwner) {
   const full = FULL['item:' + it.id];
@@ -2973,10 +3018,11 @@ function renderWork() {
   if (seg === 'board') {
     const mss = SNAP.milestones || [];
     if (!mss.some(isMilestoneClosed)) SHOW_CLOSED_MILESTONES = false;
-    renderMilestones(mss, SHOW_CLOSED_MILESTONES);
-    const all = SNAP.items || [];
-    const kinds = [...new Set(all.map(i => i.kind))].sort();
-    if (UI.itemKind !== 'all' && !kinds.includes(UI.itemKind)) UI.itemKind = 'all';
+    const every = SNAP.items || [], view = msView();
+    renderMilestones(mss, SHOW_CLOSED_MILESTONES, every, view);
+    const all = msItems(every, view, mss);   // the milestone comes first: the kind chips, groups, counts and order below only see its items
+    if (UI.itemKind !== 'all' && !every.some(i => i.kind === UI.itemKind)) UI.itemKind = 'all';
+    const kinds = [...new Set(all.map(i => i.kind).concat(UI.itemKind === 'all' ? [] : [UI.itemKind]))].sort();   // a chosen kind stays, at 0, in a milestone that has none
     put('itemFilters', sortChip('board') +
       `<button class="chip" aria-pressed="true" data-act="item-group" title="Change grouping">Group: ${UI.itemGroup === 'owner' ? 'owner' : 'status'}</button>` +
       [['all', 'All', all.length], ...kinds.map(k => [k, k, all.filter(i => i.kind === k).length])].map(([k, l, n]) =>
@@ -2994,7 +3040,8 @@ function renderWork() {
         { key: 'done', title: 'Done', items: list.filter(i => i.status === 'done' || i.status === 'cancelled') }];
     }
     put('kanbanBoard', groups.map(g => grp(`grp:${UI.itemGroup}:${g.key}`, g.title, g.items.length,
-      withPinned(sorted('board', g.items), 40, PIN.item).map(i => itemRow(i)).join('') || '<div class="empty">None</div>')).join(''));
+      ((rows) => (rows.map(i => itemRow(i)).join('') || '<div class="empty">None</div>')
+        + (g.items.length > rows.length ? `<div class="empty">Showing ${rows.length} of ${g.items.length}. Search finds the rest.</div>` : ''))(withPinned(sorted('board', g.items), 40, PIN.item)))).join(''));
   } else if (seg === 'merges') {
     const cl = SNAP.budget?.cluster || {};
     const nOpen = pendingMerges().length;
@@ -6752,6 +6799,8 @@ function showItem(id) {
   SHEETS.slice().reverse().forEach(s => hideSheet(s));
   history.replaceState(null, '', '#work/board');
   UI.itemKind = 'all'; UI.itemGroup = 'status';
+  const mss = SNAP.milestones || [], view = msView(), key = msKeyOf(it, mss);
+  if (view !== 'all' && view !== key) { MS_VIEW = key; toast(`Item #${it.id} is in ${msName(key, mss)}. The board now shows ${msName(key, mss)}.`, { ms: 6000 }); }   // the board shows one milestone: go to the item's, and say so
   const g = it.status === 'in_progress' ? 'in_progress' : (it.status === 'review' || it.status === 'blocked') ? 'review' : it.status === 'open' ? 'open' : 'done';
   X.add('grp:status:' + g); X.add('item:' + it.id); persistOpen();
   PIN.item = it.id;
@@ -9088,6 +9137,7 @@ const ACT = {
   'mail-filter'(d) { UI.mailFilter = d.f; MAIL_LIMIT = 25; saveUI(); renderSwarm(); },
   'job-filter'(d) { UI.jobFilter = d.f; JOB_LIMIT = 40; saveUI(); renderHw(); },
   'item-kind'(d) { UI.itemKind = d.kind; saveUI(); renderWork(); },
+  'ms-view'(d) { MS_VIEW = d.ms; renderWork(); },
   'milestones-closed'() { SHOW_CLOSED_MILESTONES = !SHOW_CLOSED_MILESTONES; renderWork(); },
   'ocr-toggle'() { toggleOcr(); },
   'ocr-fallback-toggle'() { toggleOcrFallback(); },

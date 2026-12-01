@@ -347,10 +347,10 @@ assert.ok(listHtml.includes('backlog'), 'non-active open milestone shown on firs
 assert.ok(!listHtml.includes('>v1<'), 'closed milestone v1 hidden by real default');
 assert.ok(!listHtml.includes('>v2<'), 'closed milestone v2 hidden by real default');
 
-// Board items belonging to closed milestones are NOT unexpectedly hidden.
+// The board opens on the current milestone (#167): only its items are listed.
 assert.ok(kanbanBoard.innerHTML.includes('id="item-101"'));
-assert.ok(kanbanBoard.innerHTML.includes('id="item-102"'), 'open item on closed milestone stays visible on board');
-assert.ok(kanbanBoard.innerHTML.includes('id="item-103"'), 'done item on closed milestone stays visible on board');
+assert.ok(!kanbanBoard.innerHTML.includes('id="item-102"'), 'an item of another milestone is not on the current milestone\'s board');
+assert.ok(!kanbanBoard.innerHTML.includes('id="item-103"'));
 
 // 2. Real delegated click on focused toggle button expands closed milestones while
 //    keeping the EXACT SAME mounted button node attached and focused.
@@ -383,7 +383,7 @@ const updatedMilestones = [
   ...sampleMilestones.map(m => (m.id === 8 ? { ...m, done_count: 5, open_count: 2 } : m)),
   { id: 3, title: 'v3', status: 'closed', is_active: false, open_count: 0, in_progress_count: 0, review_count: 0, blocked_count: 0, done_count: 6 },
 ];
-app.applySnapshot(makeSnapshot(updatedMilestones, sampleItems));
+app.applySnapshot(makeSnapshot(updatedMilestones, [...sampleItems, ...[104, 105, 106, 107, 108].map(id => ({ ...sampleItems[0], id, status: 'done' }))]));
 const btnAfterLive = msBox.querySelector('[data-act="milestones-closed"]');
 assert.equal(btnAfterLive, btnBefore, 'exact same toggle button node stays mounted across live snapshot updates');
 assert.equal(msBox.contains(btnBefore), true);
@@ -439,7 +439,8 @@ app.dispatchClick(btnBefore);
 assert.equal(msCount.textContent, '2');
 assert.ok(msList.innerHTML.includes('>v1<'));
 assert.ok(msList.innerHTML.includes('>v2<'));
-assert.ok(!msList.innerHTML.includes('No open milestones.'));
+assert.ok(msList.innerHTML.includes('No open milestones. Showing every item.'), 'with no open milestone the board shows everything, and says so');
+assert.ok(kanbanBoard.innerHTML.includes('id="item-101"') && kanbanBoard.innerHTML.includes('id="item-102"') && kanbanBoard.innerHTML.includes('id="item-103"'));
 
 // 8. Zero milestones at all: hides header and toggle, shows original creation hint.
 app.applySnapshot(makeSnapshot([], []));
@@ -462,5 +463,113 @@ assert.ok(!xssHtml.includes('NaN'), 'missing counts do not render NaN');
 const linkHtml = app.milestoneRow(sampleMilestones[0], true);
 assert.ok(linkHtml.includes('data-act="go" data-tab="work" data-seg="board"'));
 assert.ok(linkHtml.includes('★ v8'));
+
+// ---------- #167: the board shows one milestone at a time ----------
+{
+  const ms = (id, title, o = {}) => ({ id, title, status: 'open', is_active: false, ...o });
+  const it = (id, milestone_id, o = {}) => ({ id, kind: 'feature', status: 'open', priority: 'p1', title: 'Item ' + id, milestone_id, updated_at: '2026-12-01T10:00:00Z', ...o });
+  const V8 = ms(8, 'v8', { is_active: true }), BL = ms(9, 'backlog'), V7 = ms(7, 'v7', { status: 'closed' });
+  const items = [it(1, 8), it(2, 8, { status: 'in_progress', kind: 'bug' }), it(3, 8, { status: 'done' }), it(4, 8, { status: 'cancelled' }), it(5, 9), it(6, 7, { status: 'done' })];
+  const a = createHarness(makeSnapshot([V8, BL, V7], items));
+  await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r));
+  const list = a.el('milestonesList'), board = a.el('kanbanBoard'), filters = a.el('itemFilters');
+  const has = (id) => board.innerHTML.includes(`id="item-${id}"`);
+  const on = (key) => new RegExp(`aria-pressed="true" data-act="ms-view" data-ms="${key}"`).test(list.innerHTML);
+  const tap = (key) => { const b = a.document.createElement('button'); b.dataset.act = 'ms-view'; b.dataset.ms = key; return a.dispatchClick(b); };
+  const chosen = () => vm.runInContext('MS_VIEW', a.context);
+  const shown = () => [1, 2, 3, 4, 5, 6, 10].filter(has).join(',');
+
+  // Opens on the current milestone, with one button per open milestone and no "No milestone" or closed one.
+  assert.equal(chosen(), null);
+  assert.ok(on('8') && !on('9'), 'the current milestone is the pressed choice');
+  assert.equal(shown(), '1,2,3,4');
+  assert.ok(list.innerHTML.includes('aria-label="v8, current milestone, 2 open items"'), 'the label says which is current, and counts only unfinished items');
+  assert.ok(list.innerHTML.includes('aria-label="backlog, 1 open item"'));
+  assert.ok(!list.innerHTML.includes('data-ms="none"') && !list.innerHTML.includes('data-ms="7"'));
+  assert.ok(/Showing<\/span><b[^>]*>★ v8<\/b>/.test(list.innerHTML), 'the view is named under the choices');
+  assert.ok(list.innerHTML.includes('1 done · 0 in review · 1 in progress · 1 open'), 'the progress line is counted from the same items');
+  // The kind chips count the milestone's items only.
+  assert.ok(/data-kind="all">All<span class="ct">4</.test(filters.innerHTML) && /data-kind="bug">bug<span class="ct">1</.test(filters.innerHTML));
+
+  // A tap shows only that milestone. It stays through live updates, a tab change, and a move of the star.
+  assert.equal(tap('9'), true);
+  assert.ok(on('9') && !on('8'));
+  assert.equal(shown(), '5');
+  a.applySnapshot(makeSnapshot([V8, BL, V7], [...items, it(10, 9)]));
+  assert.equal(shown(), '5,10');
+  a.setTab('now'); a.setTab('work', 'board');
+  assert.equal(shown(), '5,10');
+  // A live update that moves an item between milestones changes the lists and counts, never the view.
+  a.applySnapshot(makeSnapshot([V8, BL, V7], items.map(i => (i.id === 1 ? { ...i, milestone_id: 9 } : i))));
+  assert.ok(on('9'));
+  assert.equal(shown(), '1,5');
+  assert.ok(list.innerHTML.includes('aria-label="v8, current milestone, 1 open item"') && list.innerHTML.includes('aria-label="backlog, 2 open items"'));
+  // An empty milestone is still a choice.
+  a.applySnapshot(makeSnapshot([V8, BL, V7], items.filter(i => i.milestone_id !== 9)));
+  assert.ok(on('9') && list.innerHTML.includes('aria-label="backlog, 0 open items"') && list.innerHTML.includes('Showing backlog. It has no items.'));
+  assert.equal(shown(), '');
+  const V9 = ms(10, 'v9', { is_active: true });
+  a.applySnapshot(makeSnapshot([V9, { ...V8, is_active: false }, BL, V7], items));
+  assert.ok(on('9'), 'a chosen view stays when another milestone becomes current');
+  assert.ok(list.innerHTML.includes('★ v9') && !list.innerHTML.includes('★ v8'), 'and the star label moves');
+  assert.ok(!String(a.context.localStorage.getItem('ps_ui')).includes('ms'), 'the view is not saved');
+
+  // A kind chosen in one milestone stays (at 0) in a milestone that has none of it.
+  tap('8'); a.dispatchClick(Object.assign(a.document.createElement('button'), { dataset: { act: 'item-kind', kind: 'bug' } }));
+  assert.equal(shown(), '2');
+  tap('9');
+  assert.equal(shown(), '');
+  assert.ok(/aria-pressed="true" data-act="item-kind" data-kind="bug">bug<span class="ct">0</.test(filters.innerHTML));
+  a.dispatchClick(Object.assign(a.document.createElement('button'), { dataset: { act: 'item-kind', kind: 'all' } }));
+
+  // With no choice made, the view follows the current milestone.
+  vm.runInContext('MS_VIEW = null', a.context);
+  a.applySnapshot(makeSnapshot([V8, BL, V7], items));
+  assert.ok(on('8'));
+  a.applySnapshot(makeSnapshot([{ ...V8, is_active: false }, { ...BL, is_active: true }, V7], items));
+  assert.ok(on('9') && list.innerHTML.includes('★ backlog'));
+  assert.equal(shown(), '5');
+  // No current milestone: the first open one.
+  a.applySnapshot(makeSnapshot([{ ...V8, is_active: false }, BL, V7], items));
+  assert.ok(on('8') && !list.innerHTML.includes('★'));
+
+  // Items with no milestone get their own choice, only while there are any.
+  a.applySnapshot(makeSnapshot([V8, BL, V7], [...items, it(10, null)]));
+  assert.ok(list.innerHTML.includes('aria-label="No milestone, 1 open item"'));
+  tap('none');
+  assert.equal(shown(), '10');
+  assert.ok(/Showing<\/span><b[^>]*>No milestone<\/b>/.test(list.innerHTML));
+
+  // A link to an item in another view switches to that view and says so; one in this view changes nothing.
+  a.context.showItem(5);
+  assert.equal(chosen(), '9');
+  assert.equal(a.el('toastText').textContent, 'Item #5 is in backlog. The board now shows backlog.');
+  assert.ok(has(5) && on('9'));
+  a.el('toastText').textContent = '';
+  a.context.showItem(10);
+  assert.equal(chosen(), 'none');
+  assert.equal(a.el('toastText').textContent, 'Item #10 is in No milestone. The board now shows No milestone.');
+  a.el('toastText').textContent = '';
+  a.context.showItem(10);
+  assert.equal(a.el('toastText').textContent, '');
+  // ...also into a closed milestone, which is then listed with its label although "Show closed" is off.
+  a.context.showItem(6);
+  assert.equal(shown(), '6');
+  assert.ok(on('7') && /data-ms="7"[^>]*aria-label="v7, closed, 0 open items"/.test(list.innerHTML));
+  assert.equal(a.el('milestonesClosedBtn').getAttribute('aria-pressed'), 'false');
+
+  // The milestone being viewed closes: it stays, labelled closed.
+  tap('9');
+  a.applySnapshot(makeSnapshot([V8, { ...BL, status: 'closed' }, V7], items));
+  assert.ok(on('9') && /data-ms="9"[^>]*aria-label="backlog, closed, 1 open item"/.test(list.innerHTML));
+  assert.equal(shown(), '5');
+  assert.ok(!list.innerHTML.includes('data-ms="7"'), 'other closed milestones stay behind Show closed');
+
+  // An empty milestone says so, and a group longer than 40 says how many it shows.
+  a.applySnapshot(makeSnapshot([V8, BL], Array.from({ length: 45 }, (_, i) => it(100 + i, 8))));
+  assert.ok(list.innerHTML.includes('Showing backlog. It has no items.'));
+  tap('8');
+  assert.ok(board.innerHTML.includes('Showing 40 of 45. Search finds the rest.'));
+}
 
 console.log('Dashboard milestones regression checks passed');
