@@ -433,7 +433,7 @@ fn control_blocks_typing_and_always_ends() {
     // not renewed: it ends by itself, and renewing can't bring it back
     let control = f.take(&who, "claude", false).unwrap();
     let tag = control_tag(&control);
-    let row = |until: i64| serde_json::to_string(&Lease { tag: tag.clone(), session: "s1".into(), until }).unwrap();
+    let row = |until: i64| serde_json::to_string(&Lease { tag: tag.clone(), session: "s1".into(), until, draft: None }).unwrap();
     f.set_row(&row(boot_ms() + 300));
     assert!(f.controlled());
     sleep(ms(350));
@@ -525,7 +525,7 @@ fn a_lease_without_its_control_expires_and_an_old_control_never_ends_a_newer_lea
 
     // this server still has the old control, but another server has saved a newer lease
     let old = f.take(&who, "claude", false).unwrap();
-    let newer = Lease { tag: "newer".into(), session: "s1".into(), until: boot_ms() + LEASE_MS };
+    let newer = Lease { tag: "newer".into(), session: "s1".into(), until: boot_ms() + LEASE_MS, draft: None };
     save_lease(&f.conn, "claude", &newer).unwrap();
     assert_eq!(code(f.post(&who, "control", body("keep", &old))), "control_ended");
     assert_eq!(code(f.send(&who, &f.pane("claude"), &old, 1, json!([{ "key": "enter" }]))), "control_ended");
@@ -759,4 +759,285 @@ fn nothing_typed_or_shown_is_saved_or_logged() {
     let kinds: Vec<&str> = events.iter().map(|e| e.0.as_str()).collect();
     assert_eq!(kinds, ["terminal.control_start", "terminal.control_end"]);
     assert_eq!(serde_json::from_str::<Value>(&events[1].2).unwrap(), json!({ "peer_id": "claude", "result": "closed", "key_actions": 2, "options": [] }));
+}
+
+/// A fake CLI with a prompt. It shows what has been typed, and writes down each line that Enter sends.
+const PROMPT_CLI: &str = r#"stty raw -echo; text=
+draw() {
+  case "$1" in
+    claude) printf '\033[2J\033[H────────────────────\r\n❯\302\240%s\r\n────────────────────\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)' "$text" ;;
+    codex) printf '\033[2J\033[H› %s\r\n\r\n  example model · Context 80%% left' "$text" ;;
+  esac
+}
+draw "$1"
+while b=$(dd bs=4096 count=1 2>/dev/null; printf x); b=${b%x}; [ -n "$b" ]; do
+  printf '%s' "$b" >> keys
+  while [ -n "$b" ]; do
+    case "$b" in
+      *$'\r'*) printf '%s%s\n' "$text" "${b%%$'\r'*}" >> sent; text=; b=${b#*$'\r'} ;;
+      *) text=$text$b; b= ;;
+    esac
+  done
+  draw "$1"
+done"#;
+
+impl Fx {
+    fn start_prompt(&mut self, peer: &str) -> LivePane {
+        std::fs::write(self.path("prompt.sh"), PROMPT_CLI).unwrap();
+        std::fs::write(self.path("sent"), "").unwrap();
+        self.start(peer, &format!("exec bash prompt.sh {peer}"))
+    }
+    fn sent(&self) -> String {
+        sleep(ms(300));
+        std::fs::read_to_string(self.path("sent")).unwrap()
+    }
+    fn shows(&self, peer: &str, text: &str) -> bool {
+        sleep(ms(300));
+        tmux::capture_pane(&self.ws.tmux_target_for(peer), 0).unwrap().contains(text)
+    }
+    fn nudge(&self, peer: &str, force: bool) -> (bool, String) {
+        let out = tmux::maybe_nudge_peer(&self.ws, &self.conn, peer, Some("example nudge"), force).unwrap();
+        (out.nudged, out.reason)
+    }
+}
+
+/// Someone types half a message and taps Done. A normal nudge must not add to it and press Enter. Before the
+/// fix, it did that in claude and codex. (agy's draft never looked idle.)
+#[test]
+fn a_normal_nudge_never_sends_a_draft_they_left() {
+    for peer in ["claude", "codex"] {
+        let mut f = fx();
+        f.start_prompt(peer);
+        let who = f.sign_in("s1");
+        let control = f.take(&who, peer, false).unwrap();
+        let pane = f.pane(peer);
+        let typed = json!({ "peer": peer, "pane": pane, "control": control, "seq": 1, "keys": [{ "text": "half a message" }] });
+        assert_eq!(f.post(&who, "keys", typed).unwrap()["result"], "sent");
+        f.post(&who, "control", json!({ "peer": peer, "action": "end", "control": control })).unwrap();
+        assert!(f.shows(peer, "half a message"));
+        let (nudged, reason) = f.nudge(peer, false);
+        println!("DRAFT {peer}: nudged={nudged} reason={reason:?} sent={:?}", f.sent());
+        assert_eq!((nudged, f.sent().as_str()), (false, ""), "{peer}: {reason}");
+        assert!(f.shows(peer, "half a message") && !f.shows(peer, "example nudge"), "{peer}");
+    }
+}
+
+impl Fx {
+    fn draft(&self, peer: &str) -> Option<Draft> {
+        read_draft(&self.conn, peer).unwrap()
+    }
+    /// Change the saved draft's time, and nothing else in the row.
+    fn set_draft_until(&self, peer: &str, until: i64) {
+        let mut row = read_row(&self.conn, peer).unwrap().unwrap();
+        row.draft.as_mut().expect("a saved draft").until = until;
+        save_lease(&self.conn, peer, &row).unwrap();
+    }
+}
+
+/// What saves the draft time, and what clears it: only plain Enter after the last text, once it's surely sent.
+#[test]
+fn only_a_confirmed_enter_after_the_text_clears_a_draft() {
+    let mut f = fx();
+    let pane = f.start("claude", RECORD);
+    let who = f.sign_in("s1");
+    let control = f.take(&who, "claude", false).unwrap();
+    let opaque = f.pane("claude");
+    let seq = std::cell::Cell::new(0);
+    let send = |keys: Value| {
+        seq.set(seq.get() + 1);
+        f.send(&who, &opaque, &control, seq.get(), keys)
+    };
+    let has_draft = || f.draft("claude").is_some();
+    let k = |key: &str, ctrl: bool, alt: bool| json!({ "key": key, "ctrl": ctrl, "alt": alt });
+    send(json!([{ "key": "up" }, { "key": "enter" }])).unwrap();
+    assert!(!has_draft(), "only text saves one");
+
+    // it's saved before tmux is told to send the text, with a time and the process, and never the text
+    let (ws, seen) = (f.ws.clone(), std::rc::Rc::new(std::cell::RefCell::new(String::new())));
+    let into = seen.clone();
+    TEST_BEFORE_PRESS.with(|t| *t.borrow_mut() = Some(Box::new(move || {
+        *into.borrow_mut() = db::get_meta(&db::open_db(&ws.db_path).unwrap(), &lease_key("claude")).unwrap_or_default();
+    })));
+    let before = boot_ms();
+    send(json!([{ "text": "PRIVATE" }])).unwrap();
+    TEST_BEFORE_PRESS.with(|t| *t.borrow_mut() = None);
+    let saved: Value = serde_json::from_str(&seen.borrow()).unwrap();
+    let until = saved["draft"]["until"].as_i64().unwrap();
+    assert!((before + DRAFT_MS..=boot_ms() + DRAFT_MS).contains(&until), "10 minutes after the text");
+    assert_eq!(saved["draft"], json!({ "until": until, "pane": pane.id, "pid": pane.pid, "start_ticks": pane.start_ticks }));
+    assert!(!seen.borrow().contains("PRIVATE"));
+
+    // other keys never clear it. Newer text makes it last longer
+    for key in [k("backspace", false, false), k("escape", false, false), k("c", true, false), k("enter", false, true), k("m", true, false), k("j", true, false), k("u", true, false)] {
+        send(json!([key])).unwrap();
+        assert!(has_draft(), "{key}");
+    }
+    assert_eq!(f.draft("claude").unwrap().until, until);
+    sleep(ms(20));
+    send(json!([{ "text": "more" }])).unwrap();
+    assert!(f.draft("claude").unwrap().until > until);
+    // plain Enter before the last text doesn't, and after it does, in one request or two
+    send(json!([{ "key": "enter" }, { "text": "next" }])).unwrap();
+    assert!(has_draft());
+    send(json!([{ "key": "enter" }])).unwrap();
+    assert!(!has_draft());
+    send(json!([{ "text": "a" }, { "key": "enter" }])).unwrap();
+    assert!(!has_draft());
+    send(json!([{ "text": "a" }, { "key": "enter" }, { "text": "b" }])).unwrap();
+    assert!(has_draft());
+
+    // an Enter or text whose result isn't known, and one that was refused
+    TEST_LOSE_RESULT.with(|t| t.set(true));
+    assert_eq!(send(json!([{ "key": "enter" }])).unwrap()["result"], "unknown");
+    assert!(has_draft());
+    TEST_LOSE_RESULT.with(|t| t.set(false));
+    send(json!([{ "key": "enter" }])).unwrap();
+    assert!(!has_draft());
+    TEST_LOSE_RESULT.with(|t| t.set(true));
+    assert_eq!(send(json!([{ "text": "c" }, { "key": "enter" }])).unwrap()["result"], "unknown");
+    TEST_LOSE_RESULT.with(|t| t.set(false));
+    assert!(has_draft());
+    f.tmux(&["copy-mode", "-t", &pane.id]);
+    assert_eq!(code(send(json!([{ "key": "enter" }]))), "copy_mode");
+    assert!(has_draft());
+    f.tmux(&["send-keys", "-X", "-t", &pane.id, "cancel"]);
+    send(json!([{ "key": "enter" }])).unwrap();
+    f.tmux(&["copy-mode", "-t", &pane.id]);
+    assert_eq!(code(send(json!([{ "text": "d" }]))), "copy_mode");
+    assert!(has_draft(), "a failed send keeps it");
+
+    // if it can't be saved, the text isn't sent
+    f.tmux(&["send-keys", "-X", "-t", &pane.id, "cancel"]);
+    sleep(ms(100));
+    let got = f.got().len();
+    f.conn.execute_batch("CREATE TRIGGER no_draft BEFORE INSERT ON schema_meta WHEN NEW.value LIKE '%\"draft\"%' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+    f.conn.execute("UPDATE schema_meta SET value = json_remove(value, '$.draft') WHERE key = ?1", params![lease_key("claude")]).unwrap();
+    assert_eq!(code(send(json!([{ "text": "e" }]))), "internal_error");
+    sleep(ms(150));
+    assert_eq!(f.got().len(), got);
+}
+
+/// A draft outlives Done, the lease and a server restart, but not a new process, 10 minutes or a bad time.
+#[test]
+fn normal_nudges_wait_for_a_draft_and_then_work_again() {
+    for peer in ["claude", "codex"] {
+        let mut f = fx();
+        let pane = f.start_prompt(peer);
+        let other = if peer == "claude" { "codex" } else { "claude" };
+        let who = f.sign_in("s1");
+        let keys = |control: &str, seq: u64, keys: Value| f.post(&who, "keys", json!({ "peer": peer, "pane": f.pane(peer), "control": control, "seq": seq, "keys": keys })).unwrap();
+        let shown = || screen(&f.ws, &f.conn, &who, peer, "").unwrap()["unsent_text"].as_bool().unwrap();
+        let waits = || f.nudge(peer, false) == (false, tmux::UNSENT_TEXT.to_string());
+
+        // Done
+        let control = f.take(&who, peer, false).unwrap();
+        keys(&control, 1, json!([{ "text": "half" }]));
+        assert_eq!(f.nudge(peer, false).1, tmux::INPUT_BUSY, "their control comes first");
+        f.post(&who, "control", json!({ "peer": peer, "action": "end", "control": control })).unwrap();
+        assert!(waits() && shown());
+        assert!(!may_have_unsent_text(&f.ws, &f.conn, other).unwrap(), "only this coordinator");
+
+        // they can take control again, and a restart or a lost connection changes nothing
+        let until = f.draft(peer).unwrap().until;
+        let control = f.take(&who, peer, false).unwrap();
+        assert_eq!(f.draft(peer).unwrap().until, until, "taking control keeps it");
+        controls().remove(&slot(&f.ws, peer)).unwrap(); // a server restart, or a connection that never comes back
+        let lease = read_row(&f.conn, peer).unwrap().unwrap();
+        save_lease(&f.conn, peer, &Lease { until: boot_ms() - 1, ..lease }).unwrap(); // and the lease runs out
+        assert_eq!(code(f.post(&who, "control", json!({ "peer": peer, "action": "keep", "control": control }))), "control_ended");
+        assert!(!operator_has_control(&f.conn, peer).unwrap() && waits() && shown());
+        assert_eq!(f.sent(), "", "{peer}: nothing was sent");
+
+        // times that no draft could have, and a row that can't be read
+        for bad in [i64::MAX, i64::MIN, -1, boot_ms() + DRAFT_MS + 60_000] {
+            f.set_draft_until(peer, bad);
+            assert!(!may_have_unsent_text(&f.ws, &f.conn, peer).unwrap() && !shown(), "{bad}");
+        }
+        f.set_draft_until(peer, until);
+        assert!(waits());
+        f.conn.execute_batch("ALTER TABLE schema_meta RENAME TO hidden").unwrap();
+        assert!(may_have_unsent_text(&f.ws, &f.conn, peer).is_err() && !f.nudge(peer, false).0, "wait this time");
+        f.conn.execute_batch("ALTER TABLE hidden RENAME TO schema_meta").unwrap();
+
+        // Enter sends it, and nudges work again at once
+        let control = f.take(&who, peer, false).unwrap();
+        keys(&control, 1, json!([{ "key": "enter" }]));
+        f.post(&who, "control", json!({ "peer": peer, "action": "end", "control": control })).unwrap();
+        assert_eq!(f.sent(), "half\n");
+        assert!(!shown());
+        assert_eq!(f.nudge(peer, false), (true, "sent tmux idle nudge".to_string()));
+        assert_eq!(f.sent(), "half\nexample nudge\n");
+
+        // after 10 minutes a nudge can still send it, as before this change (a known limit)
+        f.conn.execute("UPDATE peers SET last_nudge_at = NULL", []).unwrap();
+        let control = f.take(&who, peer, false).unwrap();
+        keys(&control, 1, json!([{ "text": "old" }]));
+        f.post(&who, "control", json!({ "peer": peer, "action": "end", "control": control })).unwrap();
+        assert!(waits());
+        f.set_draft_until(peer, boot_ms() + 300);
+        assert!(waits());
+        sleep(ms(350));
+        assert!(!shown());
+        assert_eq!(f.nudge(peer, false), (true, "sent tmux idle nudge".to_string()));
+        println!("DRAFT LIMIT {peer}: after it expired, this was sent: {:?}", f.sent().lines().last());
+
+        // a new process doesn't have the old draft, even in the same pane
+        f.conn.execute("UPDATE peers SET last_nudge_at = NULL", []).unwrap();
+        let control = f.take(&who, peer, false).unwrap();
+        keys(&control, 1, json!([{ "text": "gone" }]));
+        f.post(&who, "control", json!({ "peer": peer, "action": "end", "control": control })).unwrap();
+        assert!(waits());
+        f.tmux(&["respawn-pane", "-k", "-t", &pane.id, &format!("cd '{}'; exec bash prompt.sh {peer}", f.tmp.path().display())]);
+        sleep(ms(600));
+        let new = find_pane(&f.ws, peer).unwrap();
+        assert!(new.id == pane.id && new.pid != pane.pid && f.draft(peer).is_some() && !shown());
+        assert_eq!(f.nudge(peer, false), (true, "sent tmux idle nudge".to_string()));
+        assert!(f.sent().ends_with("\nexample nudge\n"), "{peer}: {:?}", f.sent());
+    }
+}
+
+/// Forced nudges, usage checks and Refresh work as before, and neither of the last two types anything.
+#[test]
+fn a_draft_changes_only_normal_nudges() {
+    let mut f = fx();
+    f.start_prompt("claude");
+    let who = f.sign_in("s1");
+    let control = f.take(&who, "claude", false).unwrap();
+    f.send(&who, &f.pane("claude"), &control, 1, json!([{ "text": "half" }])).unwrap();
+    f.post(&who, "control", json!({ "peer": "claude", "action": "end", "control": control })).unwrap();
+    assert!(f.can_type("claude"), "the input lock itself doesn't wait");
+    assert!(crate::usage::probe_peer_usage(&f.ws, &f.conn, "claude", false).unwrap().is_none());
+    assert!(matches!(crate::usage::refresh_peer_budget(&f.ws, &f.conn, "claude").unwrap(), crate::usage::BudgetRefreshOutcome::Busy));
+    assert_eq!((f.sent().as_str(), f.got().as_slice()), ("", &b"half"[..]));
+    assert!(f.nudge("claude", true).0);
+    assert!(f.sent().starts_with("halfexample nudge\n"));
+}
+
+fn nudge_offers(now: &Screen) -> Vec<Offer> {
+    menu_offers(now).into_iter().map(|o| Offer { id: NUDGE_OPTION.into(), ..o }).collect()
+}
+
+#[test]
+fn only_the_nudge_options_enter_clears_a_draft() {
+    for (offers, id, mode, result, cleared) in [
+        (menu_offers as fn(&Screen) -> Vec<Offer>, "choose-2", "works", "done", false),
+        (nudge_offers, NUDGE_OPTION, "works", "done", true),
+        (nudge_offers, NUDGE_OPTION, "ignore", "stopped", false),
+    ] {
+        let (f, who, control, opaque, _) = menu(mode);
+        TEST_OFFERS.with(|o| o.set(Some(offers)));
+        f.send(&who, &opaque, &control, 1, json!([{ "text": "x" }])).unwrap(); // the fake menu ignores it
+        sleep(ms(200));
+        let hash = screen(&f.ws, &f.conn, &who, "claude", "").unwrap()["hash"].clone();
+        let v = f.post(&who, "option", json!({ "peer": "claude", "pane": opaque, "control": control, "seq": 2, "option": id, "hash": hash })).unwrap();
+        assert_eq!((v["result"].as_str(), f.draft("claude").is_none()), (Some(result), cleared), "{id} {mode}");
+        TEST_OFFERS.with(|o| o.set(None));
+    }
+}
+
+#[test]
+fn control_is_on_unless_the_config_turns_it_off() {
+    let parse = |text: &str| toml::from_str::<crate::config::Config>(&format!("[project]\nname = \"t\"\nmaster = \"codex\"\n{text}")).unwrap().terminal.control;
+    assert_eq!([parse(""), parse("[terminal]\n"), parse("[terminal]\ncontrol = true\n"), parse("[terminal]\ncontrol = false\n")], [true, true, true, false]);
+    assert!(include_str!("../peerswarm.example.toml").contains("\n[terminal]\n") && toml::from_str::<crate::config::Config>(include_str!("../peerswarm.example.toml")).unwrap().terminal.control);
 }

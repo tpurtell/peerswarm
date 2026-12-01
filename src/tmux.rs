@@ -3336,6 +3336,8 @@ impl Drop for PeerInputGuard {
 
 pub(crate) const INPUT_BUSY: &str = "something else is typing in this terminal, or the operator has control of it";
 
+pub(crate) const UNSENT_TEXT: &str = "the operator may have unsent text in this terminal, so this waits, for up to 10 minutes after they last typed";
+
 /// For everything that types by itself: the input lock, but not while the operator has control of
 /// this peer's terminal (item #161). Control can only start under this lock, so none can start until
 /// the guard is dropped, and one check covers every key sent before then. If it can't be checked,
@@ -3857,6 +3859,10 @@ pub fn maybe_nudge_peer(
             reason: INPUT_BUSY.to_string(),
         });
     };
+    // Before any look at the screen, so nothing comes between a look and its key. If it can't be read, wait this time.
+    if !force && crate::terminal::may_have_unsent_text(ws, conn, peer_id).unwrap_or(true) {
+        return Ok(NudgeOutcome { peer_id: peer_id.to_string(), nudged: false, reason: UNSENT_TEXT.to_string() });
+    }
     let health = probe_peer_health(ws, conn, peer_id)?;
 
     if !force {
