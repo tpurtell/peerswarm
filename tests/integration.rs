@@ -15454,7 +15454,12 @@ fn nudge_keys(peer: &str, unacked: i64) -> String {
 }
 
 fn nudge_peer(cli: &'static str, screen: &str) -> FakeUsagePeer {
-    let peer = FakeUsagePeer::start(cli, screen, "normal", "");
+    nudge_peer_in((100, 40), cli, screen)
+}
+
+fn nudge_peer_in((width, height): (u16, u16), cli: &'static str, screen: &str) -> FakeUsagePeer {
+    let peer = FakeUsagePeer::start_in((width, height), cli, screen, "normal", "");
+    peer.assert_size(width, height);
     peer.conn.execute("UPDATE peers SET desired_state='running' WHERE id=?1", [cli]).unwrap();
     peer
 }
@@ -15476,6 +15481,13 @@ fn test_nudge_reaches_idle_agy_with_only_a_timer_row() {
     let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
     assert!(out.nudged, "missed nudge: {}", out.reason);
     assert_eq!(peer.keys(), nudge_keys("agy", 1));
+}
+
+/// A full 80x50 agy screen: `old`, then older text, then `last`, then `blank` empty rows.
+fn full_80x50(old: &str, last: &str, blank: usize) -> String {
+    let used = old.lines().count() + last.lines().count() + blank;
+    assert!(used < 50, "{used}");
+    format!("{old}{}{last}", "  older text\n".repeat(50 - used))
 }
 
 /// Every other agy screen with a background row still gets no nudge, and no key at all.
@@ -15508,12 +15520,36 @@ fn test_nudge_types_nothing_on_agys_other_screens_with_a_timer_row() {
         ("/tasks without a count", "? for shortcuts    Gemini 4 Neon · high · /tasks"), ("credits not a number", "? for shortcuts    Gemini 4 Neon · high · AI Credits: low")] {
         screens.push((name, change(footer, to)));
     }
+    let mut screens: Vec<_> = screens.into_iter().map(|(name, screen)| ((100, 40), name, screen)).collect();
+    // All three live windows are 80x50. These follow #141's screens for that size (its job #2280).
+    let end = |above: &str, prompt: &str, footer: &str| format!("{above}{RULE}\n{prompt}\n{RULE}\n{timer}\n{RULE}\n{footer}\n");
+    let busy = footer.replace("? for shortcuts", "esc to cancel  ");
+    let spinner = "⣯  0/5 steps · Running command... 1s\n";
+    let old = end("  Old answer.\n", ">", footer);
+    for (name, screen) in [
+        ("working", full_80x50("", &end(spinner, ">", &busy), 0)),
+        ("working, no spinner", full_80x50("", &end("  Done.\n", ">", &busy), 0)),
+        ("working, spinner only", full_80x50("", &end(spinner, ">", footer), 0)),
+        ("working, old idle screen above", full_80x50(&old, &end(spinner, ">", &busy), 0)),
+        ("working, old idle screen just above", full_80x50("", &format!("{old}{}", end("  Done.\n", ">", &busy)), 0)),
+        ("working, no prompt now, old idle screen just above", full_80x50("", &format!("{old}{spinner}{busy}\n"), 0)),
+        ("the same, no spinner", full_80x50("", &format!("{old}  New output\n{busy}\n"), 0)),
+        ("the same, no footer now", full_80x50("", &format!("{old}{spinner}"), 0)),
+        ("new output only, old idle screen just above", full_80x50("", &format!("{old}  New output\n"), 0)),
+        ("working, blank rows at the bottom", full_80x50(&old, &end("  Done.\n", ">", &busy), 15)),
+        ("working, blank rows around its footer", full_80x50(&old, &end("  Done.\n", ">", &format!("\n\n{busy}")), 5)),
+        ("a draft, old idle screen above", full_80x50(&old, &end("  Done.\n", "> half a message", footer), 0)),
+        ("an approval, old idle screen above", full_80x50(&old, &end("Permission required: press enter to confirm\n", ">", footer), 0)),
+    ] {
+        screens.push(((80, 50), name, screen));
+    }
     let mut problems = Vec::new();
-    for (name, screen) in &screens {
-        let peer = nudge_peer("agy", screen);
+    for (size, name, screen) in &screens {
+        let peer = nudge_peer_in(*size, "agy", screen);
         add_mail(&peer, 1, 60);
         let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
         let keys = peer.keys();
+        let name = format!("{name} {size:?}");
         if out.nudged || !keys.is_empty() { problems.push(format!("{name}: nudged={} keys={keys}", out.nudged)); }
     }
     assert!(problems.is_empty(), "wrong nudge on {} screen(s):\n{}", problems.len(), problems.join("\n"));
@@ -15533,12 +15569,40 @@ fn test_nudge_accepts_agys_other_idle_forms() {
             .replace("33m timer running\n", &format!("33m timer running\n{helper}\n")),
         AGY_TIMER_IDLE.replace("  ● [10:48:40] 33m timer running", helper),
     ];
-    for screen in &screens {
-        let peer = nudge_peer("agy", screen);
+    let mut screens: Vec<_> = screens.into_iter().map(|screen| ((100, 40), screen)).collect();
+    // The same 80x50 layouts as #141's, with old text above and blank rows around the footer.
+    let footer = format!("? for shortcuts    {footer}");
+    let end = |above: &str, prompt: &str, footer: &str| format!("{above}{RULE}\n{prompt}\n{RULE}\n  ● [10:48:40] 33m timer running\n{RULE}\n{footer}\n");
+    let idle = end("  Done. Waiting for reviews.\n", ">", &footer);
+    let old_idle = end("  Old answer.\n", "> an old message", &footer);
+    let old_busy = end("⣯  0/5 steps · Running command... 1s\n", "> an old message", &footer.replace("? for shortcuts", "esc to cancel  "));
+    screens.extend([
+        full_80x50("", AGY_TIMER_IDLE, 0).replace("  older text\n>", &format!("{RULE}\n>")),
+        full_80x50("", &idle, 0),
+        full_80x50(&old_idle, &idle, 0),
+        full_80x50(&old_busy, &idle, 0),
+        full_80x50("", &idle, 20),
+        full_80x50(&"\n".repeat(20), &idle, 0),
+        full_80x50("", &idle.replace(&footer, &format!("\n\n{footer}")), 3),
+    ].map(|screen| ((80, 50), screen)));
+    let mut missed = Vec::new();
+    for (size, screen) in &screens {
+        let peer = nudge_peer_in(*size, "agy", screen);
         add_mail(&peer, 1, 60);
         let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
-        assert!(out.nudged, "missed nudge: {}\n{screen}", out.reason);
-        assert_eq!(peer.keys(), nudge_keys("agy", 1), "{screen}");
+        let keys = peer.keys();
+        if !out.nudged || keys != nudge_keys("agy", 1) { missed.push(format!("{size:?}: {} keys={keys}\n{screen}", out.reason)); }
+    }
+    assert!(missed.is_empty(), "missed nudge on {} screen(s):\n{}", missed.len(), missed.join("\n"));
+    // Only reported: an old idle screen further up can make an idle agy miss a nudge. That is safe, and no wrong key is sent.
+    let old_empty = end("  Old answer.\n", ">", &footer);
+    for (name, screen) in [("far above", full_80x50(&old_empty, &idle, 0)), ("just above", full_80x50("", &format!("{old_empty}{idle}"), 0))] {
+        let peer = nudge_peer_in((80, 50), "agy", &screen);
+        add_mail(&peer, 1, 60);
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
+        let keys = peer.keys();
+        assert_eq!(keys, if out.nudged { nudge_keys("agy", 1) } else { String::new() });
+        println!("REPORT ONLY: idle, old idle screen {name}: nudged={} {}", out.nudged, out.reason);
     }
 }
 
