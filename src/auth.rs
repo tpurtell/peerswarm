@@ -1453,6 +1453,11 @@ fn any_lock_event(conn: &Connection) -> rusqlite::Result<bool> {
 /// The saved number. A value that is not a plain non-negative number is an error, and so is a missing value once
 /// any lock has happened: neither is guessed or reset. A missing value before the first lock is 0.
 pub fn read_auth_epoch(conn: &Connection) -> std::result::Result<i64, AuthError> {
+    read_auth_epoch_row(conn).map(|(n, _)| n)
+}
+
+/// The saved number, and whether its row exists (false: it is 0 because nothing has ever locked).
+fn read_auth_epoch_row(conn: &Connection) -> std::result::Result<(i64, bool), AuthError> {
     let row = conn
         .query_row(
             "SELECT value FROM schema_meta WHERE key = ?1",
@@ -1463,11 +1468,11 @@ pub fn read_auth_epoch(conn: &Connection) -> std::result::Result<i64, AuthError>
         .map_err(|_| auth_epoch_unreadable())?;
     match row {
         Some(v) => match v.parse::<i64>() {
-            Ok(n) if n >= 0 && n.to_string() == v => Ok(n),
+            Ok(n) if n >= 0 && n.to_string() == v => Ok((n, true)),
             _ => Err(auth_epoch_unreadable()),
         },
         None => match any_lock_event(conn) {
-            Ok(false) => Ok(0),
+            Ok(false) => Ok((0, false)),
             _ => Err(auth_epoch_unreadable()),
         },
     }
@@ -1511,13 +1516,20 @@ fn save_session_if_current<T>(
             .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))?;
     }
     let res = (|| {
-        let current = read_auth_epoch(conn)?;
+        let (current, row_exists) = read_auth_epoch_row(conn)?;
         if !test_without("signin_number_check") {
             match started_with {
                 None => return Err(signin_number_missing()),
                 Some(n) if n != current => return Err(signin_stale()),
                 Some(_) => {}
             }
+        }
+        if !row_exists {
+            // The first sign-in writes the 0 that a missing row means before any lock, in this same transaction.
+            // From then on the row is there, and reading the number never has to search the event log again.
+            // (Only when no lock event exists: with one, the read above has already refused. Nothing is reset.)
+            db::set_meta(conn, AUTH_EPOCH_KEY, "0")
+                .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))?;
         }
         test_at("signin_in_txn");
         save()
@@ -3770,8 +3782,9 @@ mod lock116_tests {
     fn number_starts_at_zero_and_a_lock_raises_it_and_revokes_every_session() {
         let f = fx();
         assert_eq!(read_auth_epoch(&f.conn).unwrap(), 0);
-        assert_eq!(saved_number(&f), None, "nothing is written before the first lock");
+        assert_eq!(saved_number(&f), None, "nothing is written before the first sign-in or lock");
         let a = token_sign_in(&f, "0").unwrap();
+        assert_eq!(saved_number(&f).as_deref(), Some("0"), "the first sign-in writes the 0, so later reads need no search of the event log");
         let b = token_sign_in(&f, "0").unwrap();
         assert!(signed_in(&f, &a) && signed_in(&f, &b));
         let out = lock(&f);
@@ -3885,7 +3898,7 @@ mod lock116_tests {
         let c = other(&f);
         assert!(without("commit_succeeds", || lock_all_sessions(&c, "test", None)).is_err());
         assert!(c.is_autocommit(), "no transaction is left open after a failed lock");
-        assert_eq!((saved_number(&f), signed_in(&f, &a)), (None, true), "neither the number nor a revocation was saved");
+        assert_eq!((saved_number(&f).as_deref(), signed_in(&f, &a)), (Some("0"), true), "neither the number nor a revocation was saved");
         age_sessions(&f);
         let r = without("commit_succeeds", || authenticate_request(&f.conn, &f.keys, &ctx(), "", &a)).unwrap();
         assert!(r.session.is_none() && r.renew_set_cookie.is_none(), "a renewal that could not be saved does not authorize the request");
@@ -3906,6 +3919,19 @@ mod lock116_tests {
         let _ = f.conn.execute_batch("ROLLBACK");
     }
 
+    #[test]
+    fn a_refused_first_sign_in_writes_no_number() {
+        // the 0 is written only together with a saved session, and never when a lock event says the row is missing after a lock
+        let f = fx();
+        assert!(token_sign_in(&f, "1").is_err() && token_sign_in(&f, "").is_err());
+        assert_eq!(saved_number(&f), None);
+        let e = without("commit_succeeds", || token_sign_in(&f, "0")).unwrap_err();
+        assert_eq!((e.status, saved_number(&f), active(&f)), (500, None, 0), "a failed save writes neither the 0 nor the session");
+        crate::db::log_event(&f.conn, AUTH_LOCK_EVENT, "operator", "a lock whose number row is gone", None).unwrap();
+        assert_eq!(token_sign_in(&f, "0").unwrap_err().code, "signin_unavailable");
+        assert_eq!(saved_number(&f), None, "a missing number after a lock is never written back");
+    }
+
     // ---- who may lock ----
 
     #[test]
@@ -3919,7 +3945,7 @@ mod lock116_tests {
             assert_eq!(v["locked"], false);
             assert!(v.get("auth_epoch").is_none());
             assert!(clear.unwrap().contains("Max-Age=0"));
-            assert_eq!(saved_number(&f), None);
+            assert_eq!(saved_number(&f).as_deref(), Some("0"));
             assert!(signed_in(&f, &c), "nothing changed");
         }
         let (v, clear) = logout(&f.conn, &token_caller(), &ctx()).unwrap();
@@ -4025,7 +4051,7 @@ mod lock116_tests {
         let a = token_sign_in(&f, "0").unwrap();
         let r = without("lock_save_succeeds", || lock_all_sessions(&other(&f), "test", None));
         assert!(r.is_err());
-        assert_eq!(saved_number(&f), None, "the number written inside the failed transaction is rolled back");
+        assert_eq!(saved_number(&f).as_deref(), Some("0"), "the number written inside the failed transaction is rolled back");
         assert!(signed_in(&f, &a));
         let events: i64 = f.conn.query_row("SELECT COUNT(*) FROM events WHERE kind = 'auth.lock'", [], |r| r.get(0)).unwrap();
         assert_eq!(events, 0);
