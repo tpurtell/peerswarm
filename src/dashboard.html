@@ -459,6 +459,7 @@
   .hero-top h3 { margin: 0; font-size: 22px; font-weight: 800; letter-spacing: 0.02em; display: flex; align-items: center; gap: 9px; }
   .hero-top h3 i { width: 14px; height: 14px; border-radius: 50%; background: var(--pc); box-shadow: 0 0 12px var(--pc); }
   .acts { display: flex; gap: 8px; flex-wrap: wrap; }
+  .lockall { display: flex; flex-direction: column; gap: 8px; } .lockall[hidden] { display: none; }
   .acts .btn { flex: 1 1 0; }
   .toast {
     position: fixed; left: calc(12px + var(--sal)); right: calc(12px + var(--sar)); bottom: calc(var(--tab-h) + var(--sab) + 12px); z-index: 90;
@@ -994,12 +995,17 @@
           <div id="operatorAuthBar" style="display:flex;gap:8px">
             <label class="sr" for="operatorTokenInput">Operator token</label>
             <input class="field" id="operatorTokenInput" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Operator token" />
-            <button class="btn primary" id="btnUnlock" data-act="unlock">Unlock</button>
+            <button class="btn primary" id="btnUnlock" data-act="unlock">Sign in</button>
           </div>
-          <button class="btn primary" id="btnPasskeyLogin" data-act="passkey-login" hidden>Unlock with your passkey</button>
+          <button class="btn primary" id="btnSignInSaved" data-act="signin" hidden>Sign in with the saved token</button>
+          <button class="btn primary" id="btnPasskeyLogin" data-act="passkey-login" hidden>Sign in with your passkey</button>
           <div class="t2" id="authHow" hidden></div>
           <button class="btn" id="btnDropToken" data-act="drop-token" hidden>Remove the stored token from this device</button><!-- only for a device that signed in with a synced passkey and still holds a pasted token -->
-          <button class="btn danger" id="btnClearToken" data-act="lock" hidden>Lock this device</button>
+          <div id="lockAllBox" class="lockall" hidden>
+            <div class="t2" id="lockAllWarn">This signs out every device, including this one. You'll need to press Sign in on each device to use it again.</div>
+            <button class="btn danger" id="btnLockAll" data-act="lock" aria-describedby="lockAllWarn lockAllAlways">Lock and sign out all devices</button>
+            <div class="t3" id="lockAllAlways">Anyone who has the operator token can still use it until it's changed. Locking doesn't change the token. Requests already running may still finish.</div>
+          </div>
         </div>
       </section>
       <section class="card" id="passkeyCard" hidden>
@@ -3055,7 +3061,7 @@ function budgetDraw() { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview
 async function budgetRefresh(peer) {
   const s = BUDGET_RF[peer] || (BUDGET_RF[peer] = {});
   if (s.busy) return;                                    // one request at a time for a tile; the next press starts afresh
-  const stop = new AbortController(), tok = getOperatorToken(), headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
+  const stop = new AbortController(), tok = tokenForRequests(), headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
   if (tok) headers['X-Operator-Token'] = tok;
   Object.assign(s, { busy: true, note: '', bad: false, signIn: false }); budgetDraw(); $('budgetStatus').textContent = '';
   const answer = fetch('/api/operator/budget-refresh', { method: 'POST', credentials: 'same-origin', signal: stop.signal, headers, body: JSON.stringify({ peer_id: peer }) })
@@ -4793,7 +4799,7 @@ function uploadBlob(e, blob, type, retried) {
     xhr.setRequestHeader('Content-Type', type || 'application/octet-stream');
     xhr.setRequestHeader('X-Filename', encodeURIComponent(e.name));
     xhr.setRequestHeader('X-PeerSwarm-Session', '1');
-    if (getOperatorToken()) xhr.setRequestHeader('X-Operator-Token', getOperatorToken());
+    if (tokenForRequests()) xhr.setRequestHeader('X-Operator-Token', tokenForRequests());
     xhr.upload.onprogress = (ev) => { if (ev.lengthComputable) { e.pct = Math.min(99, Math.round(ev.loaded / ev.total * 100)); scheduleTray(); } };
     xhr.onerror = () => reject(new Error(attErrorText(0, {}, e)));
     xhr.onabort = () => reject(new Error('aborted'));
@@ -6488,12 +6494,41 @@ const AUTH = {
   locked: false,       // the server refused a read for lack of a credential
   forbidden: null,     // message when the server refused this origin
   minting: null, lastMint: 0,
+  epoch: null,         // the sign-in number the server said last (null: not read yet, or the server cannot read it)
+  epochApi: null,      // false: the status has no number at all (a server from before #116)
+  gen: 0,              // goes up whenever a sign-in or a lock finishes in this page
+  everSession: false,  // this page had a session at some point, so it may hold data
+  needPress: false,    // no sign-in by itself any more: the user must press Sign in
+  stale: null,         // why the last sign-in was refused (signin_stale, signin_unavailable)
+  locking: false,      // a lock request is under way
 };
-function isUnlocked() { return !!getOperatorToken() || AUTH.session; }
-function applySessionInfo(d) {
+// ---- The sign-in number (#116) ----
+// The server keeps one number that only goes up; "Lock and sign out all devices" raises it. Four rules here keep a
+// lock from being undone by a sign-in that was already under way, in this tab, another tab or another device:
+//  1. A press uses the number this page already has, and never a newer one read during that sign-in. No number, or
+//     the server says it is old: read the new one and ask for another press. Nothing is retried by itself.
+//  2. The number is saved only after a pressed sign-in succeeded, and only the number that sign-in used.
+//  3. The page signs in by itself only while its saved number equals the server's.
+//  4. "Locked" is said only when the server's own answer says it locked and the status then shows no session.
+const EPOCH_KEY = 'peerswarm_auth_epoch';
+function savedEpoch() { try { const v = localStorage.getItem(EPOCH_KEY); return v != null && /^[0-9]{1,15}$/.test(v) ? Number(v) : null; } catch { return null; } }
+function saveEpoch(n) { try { localStorage.setItem(EPOCH_KEY, String(n)); return true; } catch { return false; } }
+function tokenState() { try { return localStorage.getItem('peerswarm_op_token') ? 'saved' : 'none'; } catch { return 'unknown'; } }   // 'unknown': this browser will not let the page look
+// The saved token goes with a pressed sign-in and with a lock, and with nothing else: once a browser is signed out,
+// it does nothing until someone presses Sign in. Only a server from before sessions still gets it on every request.
+function tokenForRequests() { return AUTH.legacy === true ? getOperatorToken() : ''; }
+function isUnlocked() { return AUTH.legacy === true ? !!getOperatorToken() : AUTH.session; }
+// What the last lock in this tab came to, carried over the reload that follows it. Read once.
+let LOCK_NOTE = null; try { LOCK_NOTE = sessionStorage.getItem('peerswarm_lock_note'); sessionStorage.removeItem('peerswarm_lock_note'); } catch {}
+// Other tabs of this browser hear about a confirmed lock and drop what they show. (A tab that misses this is still safe: rule 3.)
+let AUTH_BC = null; try { AUTH_BC = new BroadcastChannel('peerswarm-auth'); AUTH_BC.onmessage = (ev) => { if (ev.data && ev.data.type === 'locked' && !AUTH.locking) { AUTH.session = false; AUTH.gen++; purgeLocalData().then(() => location.reload()); } }; } catch {}
+function applySessionInfo(d, numberOnly) {
   if (!d) return;
+  if ('auth_epoch' in d) { AUTH.epochApi = true; AUTH.epoch = typeof d.auth_epoch !== 'number' ? null : (AUTH.epoch == null ? d.auth_epoch : Math.max(AUTH.epoch, d.auth_epoch)); }   // the number never goes down here
+  else if ('token_valid' in d) AUTH.epochApi = false;
+  if (numberOnly) return;
   const se = d.session || {};
-  AUTH.session = !!se.active;
+  AUTH.session = !!se.active; if (AUTH.session) AUTH.everSession = true;
   AUTH.via = se.active ? (se.via || AUTH.via || 'token') : null;
   AUTH.label = se.label || null; AUTH.passkeyId = se.passkey_id || null;
   if (d.passkeys) AUTH.passkeys = { enabled: !!d.passkeys.enabled, origin: d.passkeys.origin || null, rpId: d.passkeys.rp_id || null, any: !!d.passkeys.any_registered };
@@ -6501,38 +6536,88 @@ function applySessionInfo(d) {
 }
 // Ask the server whether this browser already has a session (the cookie itself is invisible to script).
 async function loadAuthStatus() {
+  const g = AUTH.gen;
   try {
-    const r = await fetch('/api/operator/session', { credentials: 'same-origin', headers: getOperatorToken() ? { 'X-Operator-Token': getOperatorToken() } : {} });
+    const r = await fetch('/api/operator/session', { credentials: 'same-origin', cache: 'no-store', headers: tokenForRequests() ? { 'X-Operator-Token': tokenForRequests() } : {} });
     if (r.status === 404 || r.status === 405) { AUTH.statusApi = false; return; }   // optional endpoint: do not conclude anything about sessions
     if (!r.ok) return;
     AUTH.statusApi = true;
-    applySessionInfo(await r.json());
+    const d = await r.json();
+    applySessionInfo(d, g !== AUTH.gen);   // a sign-in or a lock finished while this read was under way: its session news is old, take only the number
   } catch {}
   renderLock();
 }
-// Turn the stored token into a session cookie. Single-flight; safe to call often.
-function ensureSession(force) {
-  const tok = getOperatorToken();
+// Turn the token into a session cookie. press = { n, tok, typed }: a sign-in the user pressed, with the number the
+// page had at that moment (rule 1). Without press it is the page acting by itself, which rule 3 limits. Safe to call often.
+function ensureSession(force, press) {
+  const tok = press && press.tok ? press.tok : getOperatorToken();
   if (!tok || AUTH.legacy === true) return Promise.resolve(false);
   if (AUTH.session && !force) return Promise.resolve(true);
-  if (AUTH.minting) return AUTH.minting;
-  AUTH.minting = (async () => {
+  if (!press && AUTH.needPress) return Promise.resolve(false);   // nothing is sent by itself until the user presses
+  if (AUTH.minting && !press) return AUTH.minting;
+  const run = (async () => {
     try {
+      let n;
+      if (press) n = press.n;
+      else {
+        await loadAuthStatus();
+        if (AUTH.session) return true;             // the server says this browser has a session: nothing to sign in
+        if (AUTH.statusApi === false) n = 0;       // no status endpoint: the sign-in request itself says whether this is a server from before sessions
+        else {
+          const s = savedEpoch();
+          if (AUTH.epoch == null || s === null || s !== AUTH.epoch) { AUTH.needPress = true; return false; }   // rule 3
+          n = AUTH.epoch;
+        }
+      }
+      if (n == null) { AUTH.needPress = true; return false; }
       const r = await fetch('/api/operator/session', {
         method: 'POST', credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', 'X-Operator-Token': tok, 'X-PeerSwarm-Session': '1' }, body: '{}',
+        headers: { 'Content-Type': 'application/json', 'X-Operator-Token': tok, 'X-PeerSwarm-Session': '1', 'X-PeerSwarm-Auth-Epoch': String(n) }, body: '{}',
       });
       if (r.status === 404 || r.status === 405) { AUTH.legacy = true; return false; }
       AUTH.legacy = false;                       // the endpoint exists, whatever it answers next
-      if (r.status === 401) { tokenRejected(); return false; }
+      if (r.status === 401) { AUTH.tokenRefused = true; tokenRejected(); return false; }
+      if (r.status === 409 || r.status === 503) {
+        const e = await r.clone().json().catch(() => ({}));
+        if (e.code === 'signin_stale' || e.code === 'signin_unavailable') { AUTH.stale = e.code; AUTH.needPress = true; return false; }   // never tried again by itself
+      }
       if (r.status === 403 || r.status === 409) { await noteForbidden(r); return false; }
       if (!r.ok) return false;
       const d = await r.json().catch(() => ({}));
+      AUTH.gen++;
       applySessionInfo({ session: Object.assign({ active: true, via: 'token' }, d.session || {}) });
+      if (press && press.typed) { try { localStorage.setItem('peerswarm_op_token', tok); AUTH.tokenNotStored = false; } catch { AUTH.tokenNotStored = true; } }   // a typed token is stored only once its sign-in has succeeded
+      if (press) saveEpoch(n);                   // rule 2
       return true;
-    } catch { return false; } finally { AUTH.minting = null; AUTH.lastMint = Date.now(); renderLock(); }
+    } catch { return false; } finally { if (AUTH.minting === run) AUTH.minting = null; AUTH.lastMint = Date.now(); renderLock(); }
   })();
-  return AUTH.minting;
+  if (!press) AUTH.minting = run;
+  return run;
+}
+function pressAgainText(why, button) {
+  return AUTH.epochApi === false ? 'This page is newer than the server it is talking to. Reload the page, then sign in again.'
+    : why === 'signin_unavailable' || (AUTH.epochApi === true && AUTH.epoch == null) ? 'The server cannot read its sign-in state, so nobody can sign in until that is repaired on the host.'
+    : AUTH.epoch == null ? `Could not read the sign-in state from the server. Check the connection and press ${button || 'Sign in'} again.`
+    : why === 'read' ? `The sign-in state has been read. Press ${button || 'Sign in'} again.`
+    : `The sign-in state changed since this page last read it. Press ${button || 'Sign in'} again.`;
+}
+// The press. p.tok: a token typed for this press (otherwise the saved one). One sign-in per press, whichever button it was.
+async function signInPress(p) {
+  if (AUTH.signingIn) return 'busy';
+  AUTH.signingIn = true;
+  try { return await signInPressOnce(p || {}); } finally { AUTH.signingIn = false; }
+}
+async function signInPressOnce(p) {
+  const tok = p.tok || getOperatorToken();
+  const n = AUTH.epoch;                          // rule 1: the number the page has at this moment
+  if (!tok) { openSettings('Paste the token from `peerswarm ask token`, or use your passkey.', true); return 'no-token'; }
+  if (n == null && AUTH.legacy !== true) { await loadAuthStatus(); if (AUTH.statusApi !== false) { setInboxNotice(pressAgainText('read'), true); renderLock(); return 'press-again'; } }
+  AUTH.stale = null;
+  const ok = await ensureSession(true, { n: n == null ? 0 : n, tok, typed: !!p.tok });
+  if (!ok && p.tok && AUTH.legacy === true) { try { localStorage.setItem('peerswarm_op_token', tok); } catch {} return 'legacy'; }   // a server from before sessions: the token itself is the credential
+  if (!ok && AUTH.stale) { const why = AUTH.stale; AUTH.stale = null; await loadAuthStatus(); setInboxNotice(pressAgainText(why), true); renderLock(); return 'press-again'; }
+  if (ok) { AUTH.needPress = false; LOCK_NOTE = null; await unlocked(); return 'signed-in'; }
+  return 'failed';
 }
 function tokenRejected() {
   try { localStorage.removeItem('peerswarm_op_token'); } catch {}
@@ -6558,8 +6643,8 @@ async function purgeLocalData() { // nothing readable may stay on a device that 
 // `whole` is true when the refused read was the snapshot itself: then nothing may be shown at all.
 let LOCK_TOLD = 0;
 function authRequired(whole) {
-  const hadSession = AUTH.session;
-  AUTH.session = false;
+  const hadSession = AUTH.session || AUTH.everSession;   // also when the status read of a refused automatic sign-in has already said so
+  AUTH.session = false; AUTH.everSession = false;
   sessStop();
   if (whole) { AUTH.lockAll = true; disconnectSse(); }
   // Only a device that WAS signed in holds data it may no longer show: wipe it by reloading into the locked state.
@@ -6583,21 +6668,30 @@ async function api(url, opts) {
   else if (r.status === 403) noteForbidden(r.clone());   // decides for itself whether this 403 is about the origin
   return r;
 }
+function signedOutWhy() { // what the lock card says: only what this page can tell
+  const s = savedEpoch();
+  if (!AUTH.session && LOCK_NOTE === 'locked') return { h: 'Locked', t: 'Locked. All devices are signed out.', always: true };
+  if (!AUTH.session && LOCK_NOTE === 'unconfirmed') return { h: 'Lock not confirmed', t: lockNotConfirmedText(), always: true, retry: true };
+  if (!AUTH.session && s !== null && AUTH.epoch != null && AUTH.epoch > s) return { h: 'Signed out', t: 'You were signed out because all devices were locked. Press Sign in to continue.', always: true };
+  if (!AUTH.session && AUTH.legacy !== true && tokenState() === 'saved') return { h: 'Signed out', t: 'You\'ve been signed out.' };
+  return { h: 'This device is locked', t: SNAP ? 'Unlock to read mail, sessions and artifacts, and to answer.' : 'Unlock to see the swarm.' };
+}
 function renderLock() {
   const el = $('lockCard'); if (!el) return;
   document.body.classList.toggle('authlock', AUTH.locked && !SNAP);   // locked with nothing to show: only the unlock card
   if (AUTH.locked && !SNAP) put('statusStrip', '<span class="kv warn"><b>Locked</b></span>');
-  if (!AUTH.locked && !AUTH.forbidden) { if (!el.hidden) { el.hidden = true; el.innerHTML = ''; } updateAuthBar(); return; }
+  if (!AUTH.locked && !AUTH.forbidden && !(LOCK_NOTE && !AUTH.session)) { if (!el.hidden) { el.hidden = true; el.innerHTML = ''; } updateAuthBar(); return; }
   el.hidden = false;
   prefetchLogin();
   el.innerHTML = AUTH.forbidden && !AUTH.locked
     ? `<div class="needs-h"><h2>Wrong address</h2></div><div class="card-b t2">${esc(AUTH.forbidden)}</div>`
-    : `<div class="needs-h"><svg class="ic"><use href="#i-lock"/></svg><h2>This device is locked</h2></div>
+    : (() => { const w = signedOutWhy(), tok = tokenState() === 'saved' && AUTH.legacy !== true, pk = passkeyUsable() && AUTH.passkeys.any; return `<div class="needs-h"><svg class="ic"><use href="#i-lock"/></svg><h2>${w.h}</h2></div>
        <div class="card-b" style="display:flex;flex-direction:column;gap:12px">
-         <div class="t2">${SNAP ? 'Unlock to read mail, sessions and artifacts, and to answer.' : 'Unlock to see the swarm.'}${AUTH.forbidden ? ' ' + esc(AUTH.forbidden) : ''}</div>
-         <div class="acts">${passkeyUsable() && AUTH.passkeys.any ? `<button class="btn primary" data-act="passkey-login">${esc(passkeyVerb())}</button>` : ''}
-           <button class="btn ${passkeyUsable() && AUTH.passkeys.any ? '' : 'primary'}" data-act="settings">Use the token</button></div>
-       </div>`;
+         <div class="t2">${esc(w.t)}${AUTH.forbidden ? ' ' + esc(AUTH.forbidden) : ''}</div>
+         <div class="acts">${tok ? `<button class="btn primary" data-act="signin">Sign in</button>` : ''}${pk ? `<button class="btn ${tok ? '' : 'primary'}" data-act="passkey-login">${esc(passkeyVerb())}</button>` : ''}
+           <button class="btn ${tok || pk ? '' : 'primary'}" data-act="settings">Use the token</button>${w.retry && tok ? `<button class="btn danger" data-act="lock">Lock and sign out all devices</button>` : ''}</div>
+         ${w.always ? `<div class="t3">Anyone who has the operator token can still use it until it\'s changed. Locking doesn\'t change the token. Requests already running may still finish.</div>` : ''}
+       </div>`; })();
   updateAuthBar();
 }
 // ---------- Passkeys (WebAuthn): unlock with Face ID instead of fetching the token over SSH ----------
@@ -6622,7 +6716,7 @@ function passkeyWhyNot() { // null when passkeys can be used from this page
 function passkeyUsable() { return passkeyWhyNot() === null; }
 function passkeyVerb() {
   const ua = navigator.userAgent;
-  return /iPhone|iPad|iPod/.test(ua) ? 'Unlock with Face ID' : /Macintosh/.test(ua) ? 'Unlock with Touch ID' : 'Unlock with your passkey';
+  return /iPhone|iPad|iPod/.test(ua) ? 'Sign in with Face ID' : /Macintosh/.test(ua) ? 'Sign in with Touch ID' : 'Sign in with your passkey';
 }
 function creationOptions(pk) { // PublicKeyCredentialCreationOptionsJSON -> what navigator.credentials.create() takes
   return Object.assign({}, pk, {
@@ -6652,9 +6746,10 @@ function credentialJSON(cred) { // base64url everywhere; includes the convenienc
   }
   return out;
 }
-async function authCall(method, path, body) { // the passkey endpoints: returns { status, data } and never throws on an HTTP error
+async function authCall(method, path, body, n) { // the passkey endpoints: returns { status, data } and never throws on an HTTP error. n: the sign-in number a start request carries
   const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
-  if (getOperatorToken()) headers['X-Operator-Token'] = getOperatorToken();
+  if (tokenForRequests()) headers['X-Operator-Token'] = tokenForRequests();
+  if (n != null) headers['X-PeerSwarm-Auth-Epoch'] = String(n);
   const r = await fetch(path, { method, credentials: 'same-origin', headers, body: method === 'GET' ? undefined : JSON.stringify(body || {}) });
   let data = {}; try { data = await r.json(); } catch {}
   return { status: r.status, data };
@@ -6663,13 +6758,15 @@ async function authCall(method, path, body) { // the passkey endpoints: returns 
 const PK = { login: null, loginAt: 0, reg: null, regAt: 0, list: null, busy: false, armed: null };
 async function prefetchLogin() {
   if (!passkeyUsable() || !AUTH.passkeys.any || Date.now() - PK.loginAt < 90000) return;
-  PK.loginAt = Date.now();
-  try { const r = await authCall('POST', '/api/auth/passkey/login/options', {}); PK.login = r.status === 200 ? r.data : null; if (r.status === 404) AUTH.passkeys.any = false; } catch { PK.login = null; }
+  if (AUTH.epoch == null) return;
+  PK.loginAt = Date.now(); const n = AUTH.epoch;   // a challenge fetched ahead carries the number it was fetched with
+  try { const r = await authCall('POST', '/api/auth/passkey/login/options', {}, n); PK.login = r.status === 200 ? Object.assign(r.data, { n }) : null; if (r.status === 404) AUTH.passkeys.any = false; } catch { PK.login = null; }
 }
 async function prefetchRegister() {
   if (!passkeyUsable() || !isUnlocked() || Date.now() - PK.regAt < 90000) return;
-  PK.regAt = Date.now();
-  try { const r = await authCall('POST', '/api/auth/passkey/register/options', {}); PK.reg = r.status === 200 ? r.data : null; } catch { PK.reg = null; }
+  if (AUTH.epoch == null) return;
+  PK.regAt = Date.now(); const n = AUTH.epoch;
+  try { const r = await authCall('POST', '/api/auth/passkey/register/options', {}, n); PK.reg = r.status === 200 ? Object.assign(r.data, { n }) : null; } catch { PK.reg = null; }
 }
 function passkeyError(e) {
   const name = e && e.name;
@@ -6683,11 +6780,15 @@ async function passkeyLogin() {
   const why = passkeyWhyNot();
   if (why) { toast(why, { error: true, ms: 7000 }); return; }
   PK.busy = true;
+  const n = AUTH.epoch;                          // rule 1: the number the page has at the press
+  const again = (why) => toast(pressAgainText(why, 'the passkey button'), { error: true, ms: 8000 });
   try {
-    let opts = PK.login && Date.now() - PK.loginAt < 100000 ? PK.login : null;
+    if (n == null) { await loadAuthStatus(); again('read'); return; }
+    let opts = PK.login && Date.now() - PK.loginAt < 100000 && PK.login.n === n ? PK.login : null;   // a challenge fetched ahead counts only if it carries this number
     PK.login = null; PK.loginAt = 0;
     if (!opts) {
-      const r = await authCall('POST', '/api/auth/passkey/login/options', {});
+      const r = await authCall('POST', '/api/auth/passkey/login/options', {}, n);
+      if ((r.status === 409 && r.data.code === 'signin_stale') || (r.status === 503 && r.data.code === 'signin_unavailable')) { await loadAuthStatus(); again(r.data.code); return; }
       if (r.status === 404) { AUTH.passkeys.any = false; renderLock(); toast('No passkey is registered yet. Use the token, then add one in Settings.', { error: true, ms: 7000 }); return; }
       if (r.status === 429) { toast(`Too many attempts. Try again in ${fmtSecs(r.data.retry_after_secs || 300)}, or use the token.`, { error: true, ms: 8000 }); return; }
       if (r.status !== 200) { toast(r.data.error || 'The server could not start a passkey login.', { error: true }); return; }
@@ -6696,9 +6797,13 @@ async function passkeyLogin() {
     const cred = await navigator.credentials.get({ publicKey: requestOptions(opts.public_key) });
     if (!cred) { toast('No passkey was chosen. Nothing changed.', { error: true }); return; }
     const v = await authCall('POST', '/api/auth/passkey/login/verify', { challenge_id: opts.challenge_id, credential: credentialJSON(cred) });
+    if ((v.status === 409 && v.data.code === 'signin_stale') || (v.status === 503 && v.data.code === 'signin_unavailable')) { await loadAuthStatus(); again(v.data.code); return; }   // never tried again by itself
     if (v.status === 200) {
+      AUTH.gen++;
       applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}) });
-      toast(`Unlocked${AUTH.label ? ' as ' + AUTH.label : ''}.`);
+      saveEpoch(n);                              // rule 2
+      AUTH.needPress = false; LOCK_NOTE = null;
+      toast(`Signed in${AUTH.label ? ' as ' + AUTH.label : ''}.`);
       closeAllSheets();
       await unlocked();
     } else if (v.status === 429) toast(`Too many attempts. Try again in ${fmtSecs(v.data.retry_after_secs || 300)}, or use the token.`, { error: true, ms: 8000 });
@@ -6714,18 +6819,26 @@ async function passkeyRegister() {
   if (!isUnlocked()) { setInboxNotice('Unlock with the token first; a passkey can only be added from a signed-in device.', true); return; }
   PK.busy = true;
   const label = ($('passkeyLabel').value || '').trim().slice(0, 40);
+  const n = AUTH.epoch;                          // rule 1: adding a passkey starts a session too
+  const notAdded = 'The sign-in state changed since this page last read it. No passkey was added. Sign in again, then add the passkey.';
   try {
-    let opts = PK.reg && Date.now() - PK.regAt < 100000 ? PK.reg : null;
+    if (n == null) { await loadAuthStatus(); setInboxNotice(pressAgainText('read', 'Add a passkey'), true); return; }
+    let opts = PK.reg && Date.now() - PK.regAt < 100000 && PK.reg.n === n ? PK.reg : null;
     PK.reg = null; PK.regAt = 0;
     if (!opts) {
-      const r = await authCall('POST', '/api/auth/passkey/register/options', { label });
+      const r = await authCall('POST', '/api/auth/passkey/register/options', { label }, n);
+      if (r.status === 409 && r.data.code === 'signin_stale') { await loadAuthStatus(); setInboxNotice(notAdded, true); return; }
+      if (r.status === 401) { await loadAuthStatus(); setInboxNotice('This device is signed out, so no passkey was added. Sign in again, then add the passkey.', true); return; }
       if (r.status !== 200) { setInboxNotice(r.data.error || `The server refused (HTTP ${r.status}).`, true); return; }
       opts = r.data;
     }
     const cred = await navigator.credentials.create({ publicKey: creationOptions(opts.public_key) });
     if (!cred) { setInboxNotice('No passkey was created. Nothing changed.', true); return; }
     const v = await authCall('POST', '/api/auth/passkey/register/verify', { challenge_id: opts.challenge_id, label, credential: credentialJSON(cred) });
+    if (v.status === 409 && v.data.code === 'signin_stale') { await loadAuthStatus(); setInboxNotice(notAdded, true); return; }
+    if (v.status === 401) { await loadAuthStatus(); setInboxNotice('This device is signed out, so no passkey was added. Sign in again, then add the passkey.', true); return; }
     if (v.status === 201 || v.status === 200) {
+      AUTH.gen++; saveEpoch(n);                  // rule 2
       applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}), passkeys: Object.assign({}, { enabled: true, origin: AUTH.passkeys.origin, rp_id: AUTH.passkeys.rpId }, { any_registered: true }) });
       $('passkeyLabel').value = '';
       // Decided (contract 8.10, 2): once this device has a passkey it no longer keeps the token, the one
@@ -6765,8 +6878,7 @@ function renderPasskeys() {
       : '<div class="t2">No passkey yet. Add one and this device can unlock with Face ID after its storage is cleared.</div>') +
     (others.length ? `<div class="t3" style="margin-top:4px">Signed in elsewhere</div><div class="list" style="border:1px solid var(--line);border-radius:12px;overflow:hidden">${others.map(x => `
       <div class="xp-h" style="cursor:default;align-items:center"><div class="xp-main"><div class="t2">${esc(x.user_agent || 'Unknown device')} · ${x.via === 'passkey' ? 'passkey' : 'token'}</div><div class="t3">last active ${agoWords(x.last_used_at)}</div></div>
-        <button class="btn sm" data-act="session-revoke" data-id="${esc(x.id)}">Sign out</button></div>`).join('')}</div>
-      <button class="btn danger" data-act="logout-all">Sign out everywhere</button>` : ''));
+        <button class="btn sm" data-act="session-revoke" data-id="${esc(x.id)}">Sign out only this device</button></div>`).join('')}</div>` : ''));
   $('btnDropToken').hidden = !(AUTH.session && AUTH.via === 'passkey' && getOperatorToken());
 }
 async function passkeyRemove(id) {
@@ -6794,9 +6906,11 @@ function updateAuthBar() {
   const lbl = $('authStatusLabel');
   lbl.textContent = open ? 'Unlocked' : 'Locked';
   lbl.className = 'pill ' + (open ? 'good' : 'warn');
-  $('operatorAuthBar').hidden = !!getOperatorToken() || AUTH.session;
+  $('operatorAuthBar').hidden = open;            // signed out: the token field is there, saved token or not
+  $('btnSignInSaved').hidden = open || AUTH.legacy === true || tokenState() !== 'saved';
   $('authHelp').hidden = open;
-  $('btnClearToken').hidden = !open;
+  $('lockAllBox').hidden = !(open || tokenState() === 'saved');   // a browser that is signed out but holds the token can still lock
+  const lb = $('btnLockAll'); lb.disabled = AUTH.locking; lb.setAttribute('aria-busy', AUTH.locking ? 'true' : 'false'); lb.textContent = AUTH.locking ? 'Locking…' : 'Lock and sign out all devices';
   $('btnLock').hidden = open;
   const pl = $('btnPasskeyLogin');
   if (pl) { pl.hidden = open || !(passkeyUsable() && AUTH.passkeys.any); pl.textContent = passkeyVerb(); }
@@ -6809,51 +6923,72 @@ function updateAuthBar() {
       : (open ? 'The operator token is stored on this device.' : '');
   }
 }
-async function saveOperatorToken() {
+async function saveOperatorToken() { // a typed token is a press. What was typed stays in the field until its sign-in has an answer.
   const inp = $('operatorTokenInput');
   const val = (inp.value || '').trim();
   if (!val) { setInboxNotice('Paste the token from `peerswarm ask token`.', true); return; }
-  try { localStorage.setItem('peerswarm_op_token', val); } catch {}
-  inp.value = '';
+  if (AUTH.signingIn) return;                    // a sign-in is under way: this press starts nothing
+  AUTH.tokenRefused = false;
+  const pressed = await signInPress({ tok: val });
+  if (pressed === 'press-again' || pressed === 'busy') return;
+  if (pressed === 'signed-in' || pressed === 'legacy' || AUTH.tokenRefused) inp.value = '';
   updateAuthBar();
-  const ok = await ensureSession(true);
-  if (!getOperatorToken()) return;            // the server rejected it; tokenRejected() has said so
-  setInboxNotice(ok ? 'Unlocked. This device is signed in.' : 'Operator token saved on this device.', false);
-  await unlocked();
+  if (pressed === 'legacy') { setInboxNotice('Operator token saved on this device.', false); await unlocked(); }
+  else if (pressed === 'signed-in') setInboxNotice(!AUTH.session ? signedOutWhy().t : AUTH.tokenNotStored ? 'Signed in. This browser could not save the token, so it will ask for it again next time.' : 'Signed in. This device is signed in.', !AUTH.session);
+  else if (!AUTH.tokenRefused && !AUTH.forbidden) setInboxNotice('The sign-in did not finish. Check the connection and press Sign in again; the token you typed is still in the field.', true);
 }
-// End the server session. The server that ships has POST /api/operator/logout and DELETE /api/operator/session;
-// the contract also names POST /api/auth/logout. Try each until one answers 2xx; 404/405 means "not this one".
-async function serverLogout(all) {
+// "Lock and sign out all devices". One request per press, never repeated by itself.
+async function serverLock() { // { answered, status, locked, code }: locked only when the server's own answer says so
   const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
-  if (all && getOperatorToken()) headers['X-Operator-Token'] = getOperatorToken();
-  const tries = [['POST', '/api/operator/logout'], ['DELETE', '/api/operator/session'], ['POST', '/api/auth/logout']];
-  for (const [method, path] of tries) {
-    try {
-      const r = await fetch(path, { method, credentials: 'same-origin', headers, body: method === 'POST' ? JSON.stringify({ all: !!all }) : undefined });
-      if (r.ok) return true;
-      if (r.status !== 404 && r.status !== 405) return false;   // it exists and refused: do not paper over that
-    } catch { return false; }
-  }
-  return null;   // no logout endpoint at all: a server from before sessions
+  const tok = getOperatorToken();
+  if (tok) headers['X-Operator-Token'] = tok;    // so a browser whose session is already gone can still lock
+  try {
+    const r = await fetch('/api/operator/logout', { method: 'POST', credentials: 'same-origin', headers, body: JSON.stringify({ all: true }) });
+    let d = {}; try { d = await r.json(); } catch {}
+    return { answered: true, status: r.status, locked: r.ok && d.locked === true, code: d.code || null };
+  } catch { return { answered: false, locked: false, code: null }; }
 }
-async function clearOperatorToken() { // "Lock this device": forget the token, end the session, leave nothing readable behind
-  const hadSession = AUTH.session;
-  const out = AUTH.legacy === true ? null : await serverLogout(false);
-  if (out === false) { // the cookie is HttpOnly: only the server can clear it. Saying "locked" while it lives would be a lie.
-    setInboxNotice('Could not sign out: the server did not confirm. Check the connection and try again; this device is still signed in.', true);
+async function readStatusFresh() { // the session status straight from the server; null when it cannot be read
+  try { const r = await fetch('/api/operator/session', { credentials: 'same-origin', cache: 'no-store' }); if (!r.ok) return null; const d = await r.json(); return d && d.session ? d : null; } catch { return null; }
+}
+function lockNotConfirmedText(out) { // never "Locked", and nothing about any device being signed out
+  const ts = tokenState();
+  return 'The lock isn\'t confirmed.' + (out && out.code === 'lock_failed' ? ' The server could not save it, so sessions that worked before still work.' : '')
+    + (ts === 'saved' ? ' This browser still has a saved token.' : ts === 'none' ? ' This browser has no saved token.' : ' This page can\'t tell whether this browser still has a saved token.') + ' Try again.';
+}
+async function lockAll() {
+  if (AUTH.locking) return;
+  AUTH.locking = true; updateAuthBar();
+  try { localStorage.removeItem(EPOCH_KEY); } catch {}   // from this press on, this browser does not sign in by itself (rule 3), whether or not the lock is confirmed
+  AUTH.needPress = true;
+  let out = { locked: false }, st = null;
+  try {
+    out = AUTH.legacy === true ? { locked: false } : await serverLock();
+    st = await readStatusFresh();                // rule 4: then read the status, whatever the answer was
+  } finally { AUTH.locking = false; }
+  const confirmed = out.locked && !!st && !st.session.active;
+  if (st) { AUTH.gen++; applySessionInfo(st); }  // what the server says about this browser now, lock or no lock
+  if (AUTH.legacy === true) { // a server from before sessions has nothing to lock: forget the token here, and say only that
+    try { localStorage.removeItem('peerswarm_op_token'); } catch {}
+    updateAuthBar(); setInboxNotice('Operator token cleared from this device. This server has no sessions to lock.', false);
+    HTML_CACHE.lockBar = HTML_CACHE.chatBar = null; if (SNAP) renderAll();
+    return;
+  }
+  if (!confirmed) {
+    if (st && !AUTH.session && AUTH.everSession) { // this browser lost its session all the same: it may not go on showing data
+      try { sessionStorage.setItem('peerswarm_lock_note', 'unconfirmed'); } catch {}
+      await purgeLocalData(); location.reload(); return;
+    }
+    updateAuthBar(); renderLock();
+    setInboxNotice(lockNotConfirmedText(out), true);
     return;
   }
   try { localStorage.removeItem('peerswarm_op_token'); } catch {}
-  AUTH.session = false; AUTH.via = null;
-  if (out === true) {
-    await purgeLocalData();
-    location.reload();   // comes back locked, with nothing from the old session left in the page
-    return;
-  }
-  updateAuthBar();
-  setInboxNotice(hadSession ? 'Signed out and locked on this device.' : 'Operator token cleared from this device.', false);
-  HTML_CACHE.lockBar = HTML_CACHE.chatBar = null;
-  if (SNAP) renderAll();
+  AUTH.via = null;
+  try { sessionStorage.setItem('peerswarm_lock_note', 'locked'); } catch {}
+  try { if (AUTH_BC) AUTH_BC.postMessage({ type: 'locked' }); } catch {}
+  await purgeLocalData();
+  location.reload();   // comes back saying "Locked. All devices are signed out.", with nothing from the old session left in the page
 }
 function openSettings(msg, isError) {
   updateAuthBar();
@@ -6876,9 +7011,9 @@ async function operatorPost(path, payload, opts = {}) {
     throw new Error('missing token');
   }
   const send = () => {
-    const tok = getOperatorToken();
+    const tok = tokenForRequests();
     const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
-    if (tok) headers['X-Operator-Token'] = tok;   // also sent while it is stored, so a pre-session server still accepts the write
+    if (tok) headers['X-Operator-Token'] = tok;   // only for a server from before sessions
     return fetch(path, { method: opts.method || 'POST', keepalive: true, credentials: 'same-origin', headers, body: JSON.stringify(payload || {}) });
   };
   let res;
@@ -6895,8 +7030,8 @@ async function operatorPost(path, payload, opts = {}) {
   try { data = JSON.parse(txt); } catch { data = { error: txt }; }
   if (!res.ok) {
     if (res.status === 401) {
-      if (getOperatorToken()) tokenRejected();
-      else { AUTH.session = false; updateAuthBar(); if (!opts.quiet) openSettings('This device is signed out. Unlock again to continue.', true); }
+      if (tokenForRequests()) tokenRejected();
+      else { AUTH.gen++; authRequired(false); updateAuthBar(); if (!opts.quiet) openSettings(signedOutWhy().t, true); }   // the lock card, and no data left on show
     } else if (res.status === 403 && (data.code === 'foreign_origin' || data.code === 'session_header_required')) {
       noteForbidden(new Response(JSON.stringify(data), { status: 403 }));
     } else if (!opts.quiet) toast(data.error || `HTTP ${res.status}`, { error: true, ms: 6000 });
@@ -7161,14 +7296,10 @@ const ACT = {
   'passkey-login'() { passkeyLogin(); },
   'passkey-add'() { passkeyRegister(); },
   'passkey-remove'(d) { passkeyRemove(d.id); },
-  async 'session-revoke'(d) { const r = await authCall('POST', '/api/auth/sessions/' + encodeURIComponent(d.id) + '/revoke', {}); setInboxNotice(r.status === 200 ? 'That device is signed out.' : (r.data.error || 'Could not sign it out.'), r.status !== 200); loadPasskeys(); },
-  async 'logout-all'() {
-    if (await serverLogout(true) !== true) { setInboxNotice('Could not sign out everywhere: the server did not confirm.', true); return; }
-    try { localStorage.removeItem('peerswarm_op_token'); } catch {}
-    await purgeLocalData(); location.reload();
-  },
+  async 'session-revoke'(d) { const r = await authCall('POST', '/api/auth/sessions/' + encodeURIComponent(d.id) + '/revoke', {}); setInboxNotice(r.status === 200 ? 'Only that device is signed out.' : (r.data.error || 'Could not sign it out.'), r.status !== 200); loadPasskeys(); },
+  signin() { signInPress(); },
   'drop-token'() { try { localStorage.removeItem('peerswarm_op_token'); } catch {} updateAuthBar(); setInboxNotice('Token removed. This device now unlocks with its passkey; the token is only needed again if the passkey stops working.', false); },
-  lock() { clearOperatorToken(); },
+  lock() { lockAll(); },
   'push-toggle'() { togglePushNotifications(); },
   'push-test'() { sendTestPush(); },
   theme(d) { UI.theme = d.theme; saveUI(); applyTheme(); HTML_CACHE.gpuChartNote = null; requestAnimationFrame(() => { if (UI.tab === 'budget') drawTokenChart(); if (UI.tab === 'hw') drawGpuChart(); }); },
@@ -7393,7 +7524,7 @@ async function bootstrap() {
   let live = false;
   if ('caches' in window) {
     // On a server with sessions, cached data is shown only to a browser that holds a credential; otherwise it is deleted.
-    const mayShowCache = AUTH.session || !!getOperatorToken() || (AUTH.legacy !== false && AUTH.statusApi !== true);
+    const mayShowCache = AUTH.session || (AUTH.legacy === true && !!getOperatorToken()) || (AUTH.legacy !== false && AUTH.statusApi !== true);
     if (!mayShowCache) purgeLocalData();
     else caches.match('/api/snapshot').then(r => r && r.json()).then(s => { if (s && !live && !SNAP && !AUTH.locked) applySnapshot(s, { cached: true }); }).catch(() => {});
   }
