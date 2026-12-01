@@ -16,6 +16,7 @@ use crate::push;
 use crate::resource;
 use crate::review;
 use crate::schedule;
+use crate::server_watch;
 use crate::sessions;
 use crate::summarizer;
 use crate::tmux;
@@ -615,6 +616,10 @@ fn collector_loop(
             }
             first_pass = false;
             version.fetch_add(1, Ordering::Relaxed);
+        }
+        // Only this loop writes the heartbeat, and only here, after a full pass. If the loop hangs, it stops.
+        if failed.is_empty() && server_watch::beat(&ws).is_err() {
+            failed.push("write the heartbeat");
         }
         failed.sort_unstable();
         failed.dedup();
