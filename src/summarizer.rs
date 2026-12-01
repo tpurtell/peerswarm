@@ -1577,6 +1577,61 @@ pub fn lookup_or_request_summary(
     }
 }
 
+const ITEM_COMMENT_AUTHOR_MAX_CHARS: usize = 40;
+const ITEM_COMMENT_BODY_MAX_CHARS: usize = 240;
+const ITEM_COMMENT_MAX_PER_ITEM: usize = 3;
+
+/// Fetch up to the latest 3 usable comments per item in one SQL pass, returning each item's
+/// comments in chronological order. Propagates prepare/query/decode errors so callers can fail
+/// closed instead of replacing valid cached summaries with partial comment data.
+fn fetch_recent_item_comments(
+    conn: &Connection,
+    item_ids: &[i64],
+    redact: &dyn Fn(&str) -> String,
+) -> Result<BTreeMap<i64, Vec<String>>> {
+    let mut by_item: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    if item_ids.is_empty() {
+        return Ok(by_item);
+    }
+    let placeholders = (1..=item_ids.len())
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT item_id, author, body FROM item_comments WHERE item_id IN ({placeholders}) ORDER BY id DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(item_ids.iter().copied()))?;
+    while let Some(row) = rows.next()? {
+        let item_id: i64 = row.get(0)?;
+        let entry = by_item.entry(item_id).or_default();
+        if entry.len() >= ITEM_COMMENT_MAX_PER_ITEM {
+            continue;
+        }
+        let raw_author: String = row.get(1)?;
+        let raw_body: String = row.get(2)?;
+        let clean_body = strip_attachment_lines_for_summary(&raw_body, 0);
+        let red_body = redact(&clean_body);
+        let compact_body: String = red_body.split_whitespace().collect::<Vec<_>>().join(" ");
+        if compact_body.is_empty() {
+            continue;
+        }
+        let snippet = truncate_input(&compact_body, ITEM_COMMENT_BODY_MAX_CHARS);
+        let red_author = redact(&raw_author);
+        let compact_author: String = red_author.split_whitespace().collect::<Vec<_>>().join(" ");
+        let bounded_author = if compact_author.is_empty() {
+            "unknown".to_string()
+        } else {
+            truncate_input(&compact_author, ITEM_COMMENT_AUTHOR_MAX_CHARS)
+        };
+        entry.push(format!("{bounded_author}: {snippet}"));
+    }
+    for comments in by_item.values_mut() {
+        comments.reverse();
+    }
+    Ok(by_item)
+}
+
 /// Collect ALL pending summarization jobs across all entity types, ordered by priority:
 ///   0: explicit on-demand `summary_requests` (artifacts/reviews), open asks & failed/stopped jobs
 ///   1: peers
@@ -2055,120 +2110,122 @@ pub fn collect_all_pending_jobs(
              ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'review' THEN 1 WHEN 'blocked' THEN 2 ELSE 3 END, id DESC
              LIMIT 35",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-            ))
-        })?;
-        for r in rows.flatten() {
-            let (id, kind, prio, status, owner, title, body) = r;
-            let eid = id.to_string();
-            let mut blockers = Vec::new();
-            if let Ok(mut b_stmt) = conn.prepare(
-                "SELECT d.blocker_id, i.status, i.title FROM item_deps d JOIN items i ON d.blocker_id = i.id WHERE d.blocked_id = ?1",
-            ) {
-                if let Ok(b_rows) = b_stmt.query_map(params![id], |br| {
-                    Ok(format!(
-                        "#{} ({}) {}",
-                        br.get::<_, i64>(0)?,
-                        br.get::<_, String>(1)?,
-                        redact(&br.get::<_, String>(2)?)
-                    ))
-                }) {
-                    blockers.extend(b_rows.flatten());
+        let items: Vec<_> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?
+            .flatten()
+            .collect();
+        if !items.is_empty() {
+            let item_ids: Vec<i64> = items.iter().map(|r| r.0).collect();
+            match fetch_recent_item_comments(conn, &item_ids, &redact) {
+                Err(e) => {
+                    append_swarm_log(
+                        ws,
+                        "WARN",
+                        "summarizer",
+                        &format!(
+                            "skipping item summary scan: failed to load item comments: {e}"
+                        ),
+                    );
                 }
-            }
-            let mut comments = Vec::new();
-            if let Ok(mut c_stmt) = conn.prepare(
-                "SELECT author, body FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 3",
-            ) {
-                if let Ok(c_rows) = c_stmt.query_map(params![id], |cr| {
-                    Ok((cr.get::<_, String>(0)?, cr.get::<_, String>(1)?))
-                }) {
-                    for (c_author, c_body) in c_rows.flatten() {
-                        let clean_body = strip_attachment_lines_for_summary(&c_body, 0);
-                        let red_comment = redact(&clean_body);
-                        let compact_comment: String = red_comment
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        if compact_comment.is_empty() {
-                            continue;
+                Ok(mut comments_by_item) => {
+                    for (id, kind, prio, status, owner, title, body) in items {
+                        let eid = id.to_string();
+                        let mut blockers = Vec::new();
+                        if let Ok(mut b_stmt) = conn.prepare(
+                            "SELECT d.blocker_id, i.status, i.title FROM item_deps d JOIN items i ON d.blocker_id = i.id WHERE d.blocked_id = ?1",
+                        ) {
+                            if let Ok(b_rows) = b_stmt.query_map(params![id], |br| {
+                                Ok(format!(
+                                    "#{} ({}) {}",
+                                    br.get::<_, i64>(0)?,
+                                    br.get::<_, String>(1)?,
+                                    redact(&br.get::<_, String>(2)?)
+                                ))
+                            }) {
+                                blockers.extend(b_rows.flatten());
+                            }
                         }
-                        let snippet = truncate_input(&compact_comment, 240);
-                        let red_author = redact(c_author.trim());
-                        comments.push(format!("{red_author}: {snippet}"));
+                        let comments = comments_by_item.remove(&id).unwrap_or_default();
+                        let merge_st: Option<String> = conn
+                            .query_row(
+                                "SELECT status FROM merges WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                                params![id],
+                                |rr| rr.get(0),
+                            )
+                            .ok();
+                        let review_st: Option<String> = conn
+                            .query_row(
+                                "SELECT status FROM reviews WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
+                                params![id],
+                                |rr| rr.get(0),
+                            )
+                            .ok();
+                        let red_title = redact(&title);
+                        let red_body = redact(&truncate_input(&body, 700));
+                        let mut src = format!(
+                            "item|{kind}|{status}|{owner}|{red_title}|{red_body}|m:{:?}|r:{:?}|b:{}",
+                            merge_st,
+                            review_st,
+                            blockers.join(",")
+                        );
+                        if status == "blocked" {
+                            src.push_str("|blocked_v2");
+                        }
+                        if !comments.is_empty() {
+                            src.push_str("|c:");
+                            src.push_str(&comments.join("\n"));
+                        }
+                        let h = content_hash(&src);
+                        let source_label = if comments.is_empty() {
+                            "item + status + blockers".to_string()
+                        } else {
+                            "item + status + blockers + comments".to_string()
+                        };
+                        let blocked_guidance = if status == "blocked" {
+                            "\nIMPORTANT: Status is blocked — lead `summary` with the exact current blocker reason established by `Blockers`, `Body`, or `Recent comments`. If the supplied text does not establish a current blocker, lead `summary` with \"Blocked; reason not recorded\"."
+                        } else {
+                            ""
+                        };
+                        let recent_comments = if comments.is_empty() {
+                            "Recent comments: (none)".to_string()
+                        } else {
+                            format!(
+                                "Recent comments:\n{}",
+                                comments
+                                    .iter()
+                                    .map(|c| format!("- {c}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            )
+                        };
+                        maybe_enqueue(
+                            2,
+                            "item",
+                            eid,
+                            h,
+                            source_label,
+                            SYS_ENTITY_PROMPT,
+                            format!(
+                                "Condense this work item for a compact mobile card (what it is, where it stands, and next step):{blocked_guidance}\nItem #{id} [{kind}|{prio}|{status}] Owner: {owner}\nMerge: {:?} | Review: {:?}\nBlockers: {}\nTitle: {red_title}\nBody: {red_body}\n{recent_comments}",
+                                merge_st,
+                                review_st,
+                                blockers.join("; ")
+                            ),
+                            None,
+                        );
                     }
                 }
             }
-            comments.reverse();
-            let merge_st: Option<String> = conn
-                .query_row(
-                    "SELECT status FROM merges WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
-                    params![id],
-                    |rr| rr.get(0),
-                )
-                .ok();
-            let review_st: Option<String> = conn
-                .query_row(
-                    "SELECT status FROM reviews WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
-                    params![id],
-                    |rr| rr.get(0),
-                )
-                .ok();
-            let red_title = redact(&title);
-            let red_body = redact(&truncate_input(&body, 700));
-            let src = format!(
-                "item|{kind}|{status}|{owner}|{red_title}|{red_body}|m:{:?}|r:{:?}|b:{}|c:{}",
-                merge_st,
-                review_st,
-                blockers.join(","),
-                comments.join("\n")
-            );
-            let h = content_hash(&src);
-            let source_label = if comments.is_empty() {
-                "item + status + blockers".to_string()
-            } else {
-                "item + status + blockers + comments".to_string()
-            };
-            let blocked_guidance = if status == "blocked" {
-                "\nIMPORTANT: Status is blocked — lead `summary` with the exact blocker reason from `Blockers` or `Recent comments` (do not omit why it is blocked)."
-            } else {
-                ""
-            };
-            let recent_comments = if comments.is_empty() {
-                "Recent comments: (none)".to_string()
-            } else {
-                format!(
-                    "Recent comments:\n{}",
-                    comments
-                        .iter()
-                        .map(|c| format!("- {c}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                )
-            };
-            maybe_enqueue(
-                2,
-                "item",
-                eid,
-                h,
-                source_label,
-                SYS_ENTITY_PROMPT,
-                format!(
-                    "Condense this work item for a compact mobile card (what it is, where it stands, and next step):{blocked_guidance}\nItem #{id} [{kind}|{prio}|{status}] Owner: {owner}\nMerge: {:?} | Review: {:?}\nBlockers: {}\nTitle: {red_title}\nBody: {red_body}\n{recent_comments}",
-                    merge_st,
-                    review_st,
-                    blockers.join("; ")
-                ),
-                None,
-            );
         }
     }
 
@@ -3683,12 +3740,34 @@ mod tests {
             .find(|j| j.entity_type == "item" && j.entity_id == active_id.to_string())
             .expect("active item job expected");
 
+        // Non-blocked commentless items must preserve the exact legacy source_hash so upgrading
+        // does not churn cached summaries for active/open items.
+        let legacy_active_hash = content_hash(
+            "item|task|in_progress|codex|Normal active item|Steady progress|m:None|r:None|b:",
+        );
+        assert_eq!(
+            active_job.source_hash, legacy_active_hash,
+            "non-blocked item without comments must preserve legacy source_hash"
+        );
+        let legacy_blocked_hash = content_hash(
+            "item|task|blocked|agy|Ship blocked card summaries|Needs blocker surfaced|m:None|r:None|b:",
+        );
+        assert_ne!(
+            blocked_before.source_hash, legacy_blocked_hash,
+            "blocked item hash must refresh for the blocked-reason instruction"
+        );
+
         assert_eq!(blocked_before.source_label, "item + status + blockers");
         assert!(blocked_before.user_prompt.contains("Recent comments: (none)"));
         assert!(
             blocked_before.user_prompt.contains("Status is blocked")
-                && blocked_before.user_prompt.contains("`Blockers` or `Recent comments`"),
-            "blocked item prompt must require leading with blocker reason: {}",
+                && blocked_before
+                    .user_prompt
+                    .contains("`Blockers`, `Body`, or `Recent comments`")
+                && blocked_before
+                    .user_prompt
+                    .contains("\"Blocked; reason not recorded\""),
+            "blocked item prompt must cite Blockers/Body/Recent comments and fallback text: {}",
             blocked_before.user_prompt
         );
         assert!(
@@ -3746,7 +3825,12 @@ mod tests {
         );
         assert!(
             blocked_after.user_prompt.contains("Status is blocked")
-                && blocked_after.user_prompt.contains("`Blockers` or `Recent comments`"),
+                && blocked_after
+                    .user_prompt
+                    .contains("`Blockers`, `Body`, or `Recent comments`")
+                && blocked_after
+                    .user_prompt
+                    .contains("\"Blocked; reason not recorded\""),
             "blocked instruction must remain present after comments added"
         );
         assert!(
@@ -3771,6 +3855,7 @@ mod tests {
         let item_id = conn.last_insert_rowid();
 
         let secret_token = "sk-or-v1-INVALID_ITEM_COMMENT_SECRET_FIXTURE_99";
+        let long_author = format!("alice\n  bob\t{}AUTHOR_TAIL_CLAMPED", "z".repeat(50));
         let long_comment = format!(
             "comment-5-latest {} TAIL_MUST_BE_TRUNCATED_OUT",
             "x".repeat(300)
@@ -3783,10 +3868,10 @@ mod tests {
                 &format!("comment-3-kept leaked {secret_token} and test-primary-key"),
             ),
             (
-                "operator",
+                "operator\n  line2",
                 "comment-4-kept\n  multiline\nAttachment: /tmp/work/data/2026/12/01/operator-uploads/img.png\nstill visible",
             ),
-            ("agy", &long_comment),
+            (&long_author, &long_comment),
         ];
         for (author, body) in fixtures {
             conn.execute(
@@ -3809,6 +3894,7 @@ mod tests {
         assert!(!job.user_prompt.contains("test-primary-key"));
         assert!(!job.user_prompt.contains("operator-uploads/"));
         assert!(!job.user_prompt.contains("TAIL_MUST_BE_TRUNCATED_OUT"));
+        assert!(!job.user_prompt.contains("AUTHOR_TAIL_CLAMPED"));
 
         let pos3 = job
             .user_prompt
@@ -3816,12 +3902,15 @@ mod tests {
             .expect("comment 3 should be included");
         let pos4 = job
             .user_prompt
-            .find("- operator: comment-4-kept multiline still visible")
-            .expect("comment 4 should be included with collapsed whitespace");
+            .find("- operator line2: comment-4-kept multiline still visible")
+            .expect("comment 4 should collapse author & body newlines onto one line");
+        let expected_author5 = truncate_input(&format!("alice bob {}", "z".repeat(50)), 40);
+        assert_eq!(expected_author5.chars().count(), 40);
+        let comment5_prefix = format!("- {expected_author5}: ");
         let pos5 = job
             .user_prompt
-            .find("- agy: comment-5-latest ")
-            .expect("comment 5 should be included");
+            .find(&format!("{comment5_prefix}comment-5-latest "))
+            .expect("comment 5 should clamp author to 40 chars on one line");
         assert!(
             pos3 < pos4 && pos4 < pos5,
             "latest 3 comments must be rendered in chronological order: {}",
@@ -3831,15 +3920,138 @@ mod tests {
         let comment5_line = job
             .user_prompt
             .lines()
-            .find(|l| l.starts_with("- agy: comment-5-latest "))
+            .find(|l| l.starts_with(&comment5_prefix))
             .expect("comment 5 line expected");
         let snippet5 = comment5_line
-            .strip_prefix("- agy: ")
+            .strip_prefix(&comment5_prefix)
             .expect("author prefix expected");
         assert_eq!(
             snippet5.chars().count(),
             240,
             "overlong comment body should be truncated cleanly to 240 chars"
+        );
+    }
+
+    #[test]
+    fn item_comments_single_pass_grouping_and_fail_closed_on_query_error() {
+        let (_tmp, ws, conn) = temp_workspace();
+        let now = crate::models::now_iso();
+        conn.execute(
+            "INSERT INTO items (kind, priority, status, owner_peer, title, body, created_at, updated_at)
+             VALUES ('task', 'p1', 'in_progress', 'agy', 'Item Alpha', 'Alpha body', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let item_a = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (kind, priority, status, owner_peer, title, body, created_at, updated_at)
+             VALUES ('task', 'p1', 'blocked', 'codex', 'Item Beta', 'Beta body', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let item_b = conn.last_insert_rowid();
+
+        // Interleave comments across both items (>3 on A, 2 usable + 1 attachment-only on B).
+        let interleaved = [
+            (item_a, "agy", "alpha-1-dropped"),
+            (item_b, "codex", "beta-1-kept"),
+            (item_a, "agy", "alpha-2-kept"),
+            (item_b, "codex", "Blocked on: beta-2-kept"),
+            (item_a, "claude", "alpha-3-kept"),
+            (item_b, "   \n\t ", "Attachment: /tmp/work/data/2026/12/01/operator-uploads/a.png"),
+            (item_a, "   ", "alpha-4-latest"),
+        ];
+        for (iid, author, body) in interleaved {
+            conn.execute(
+                "INSERT INTO item_comments (item_id, author, body, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![iid, author, body, now],
+            )
+            .unwrap();
+        }
+
+        let jobs = collect_all_pending_jobs(&ws, &conn, &BTreeMap::new(), false).unwrap();
+        let job_a = jobs
+            .iter()
+            .find(|j| j.entity_type == "item" && j.entity_id == item_a.to_string())
+            .expect("item A job expected");
+        let job_b = jobs
+            .iter()
+            .find(|j| j.entity_type == "item" && j.entity_id == item_b.to_string())
+            .expect("item B job expected");
+
+        assert!(!job_a.user_prompt.contains("alpha-1-dropped"));
+        assert!(!job_a.user_prompt.contains("beta-"));
+        assert!(job_a.user_prompt.contains(
+            "Recent comments:\n- agy: alpha-2-kept\n- claude: alpha-3-kept\n- unknown: alpha-4-latest"
+        ));
+
+        assert!(!job_b.user_prompt.contains("alpha-"));
+        assert!(job_b
+            .user_prompt
+            .contains("Recent comments:\n- codex: beta-1-kept\n- codex: Blocked on: beta-2-kept"));
+
+        // Cache valid summaries for both items, then test fail-closed on BOTH row-decode error and
+        // query/prepare error: neither may emit item jobs or mark cached summaries stale.
+        for job in [job_a, job_b] {
+            upsert_summary_full_v2(
+                &conn,
+                "item",
+                &job.entity_id,
+                &job.source_hash,
+                "Cached title",
+                "Cached summary",
+                None,
+                &[],
+                &[],
+                None,
+                Some(&job.source_label),
+                false,
+                "fixture",
+            )
+            .unwrap();
+        }
+
+        // Case 1: row-decode error (NULL body in item_comments) must fail closed.
+        conn.execute_batch(
+            "DROP TABLE item_comments;
+             CREATE TABLE item_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER, author TEXT, body TEXT, created_at TEXT);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO item_comments (item_id, author, body, created_at) VALUES (?1, 'agy', NULL, ?2)",
+            params![item_a, now],
+        )
+        .unwrap();
+        let existing_cached = load_summary_map(&conn).unwrap();
+        let jobs_decode_err = collect_all_pending_jobs(&ws, &conn, &existing_cached, false).unwrap();
+        assert!(
+            !jobs_decode_err.iter().any(|j| j.entity_type == "item"),
+            "row-decode failure must skip item summaries instead of emitting partial comment data"
+        );
+        assert!(
+            !get_summary(&conn, "item", &item_a.to_string()).unwrap().unwrap().stale,
+            "cached summary must remain fresh on comment decode failure"
+        );
+        assert!(
+            !get_summary(&conn, "item", &item_b.to_string()).unwrap().unwrap().stale,
+            "cached summary for sibling item must remain fresh on comment decode failure"
+        );
+
+        // Case 2: prepare/missing-table error must also fail closed and log a warning.
+        conn.execute_batch("DROP TABLE item_comments;").unwrap();
+        let jobs_drop_err = collect_all_pending_jobs(&ws, &conn, &existing_cached, false).unwrap();
+        assert!(
+            !jobs_drop_err.iter().any(|j| j.entity_type == "item"),
+            "query failure must skip item summaries"
+        );
+        assert!(
+            !get_summary(&conn, "item", &item_a.to_string()).unwrap().unwrap().stale,
+            "cached summary must remain fresh when item_comments query fails"
+        );
+        let log_text = std::fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+        assert!(
+            log_text.contains("skipping item summary scan: failed to load item comments"),
+            "expected warning logged to swarm.log, got: {log_text}"
         );
     }
 }
