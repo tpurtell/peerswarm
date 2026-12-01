@@ -61,6 +61,8 @@ struct TokenBucket {
     peer_id: String,
     total_tokens: i64,
     subagent_tokens: i64,
+    total_usd: f64,
+    subagent_usd: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -2743,7 +2745,7 @@ fn build_snapshot_value_opts(
         s.brief = sessions::redact_secrets_with_literals(&s.brief, &secret_literals);
     }
     let token_series = if include_series {
-        load_token_series(&conn, 12)?
+        load_token_series(ws, &conn, 12)?
     } else {
         Vec::new()
     };
@@ -4395,30 +4397,67 @@ fn load_all_deps(conn: &Connection) -> Result<Vec<(i64, i64)>> {
     Ok(out)
 }
 
-fn load_token_series(conn: &Connection, hours: i64) -> Result<Vec<TokenBucket>> {
+fn load_token_series(ws: &Workspace, conn: &Connection, hours: i64) -> Result<Vec<TokenBucket>> {
     let since = (Utc::now() - ChronoDuration::hours(hours))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut stmt = conn.prepare(
-        "SELECT substr(created_at, 1, 15) || '0:00Z' AS bucket, peer_id,
-                SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens) AS total,
-                SUM(CASE WHEN is_subagent = 1 THEN input_tokens + cache_read_tokens + cache_write_tokens + output_tokens ELSE 0 END) AS sub_toks
+        "SELECT substr(created_at, 1, 15) || '0:00Z' AS bucket, peer_id, model,
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(cache_write_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(CASE WHEN is_subagent = 1 THEN input_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_subagent = 1 THEN cache_read_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_subagent = 1 THEN cache_write_tokens ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_subagent = 1 THEN output_tokens ELSE 0 END), 0)
          FROM token_deltas
          WHERE created_at >= ?1
-         GROUP BY bucket, peer_id
-         ORDER BY bucket ASC",
+         GROUP BY bucket, peer_id, model
+         ORDER BY bucket ASC, peer_id ASC",
     )?;
+    let mut agg: std::collections::BTreeMap<(String, String), (i64, i64, f64, f64)> =
+        std::collections::BTreeMap::new();
     let rows = stmt.query_map(params![since], |r| {
-        Ok(TokenBucket {
-            bucket: r.get(0)?,
-            peer_id: r.get(1)?,
-            total_tokens: r.get(2)?,
-            subagent_tokens: r.get(3)?,
-        })
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)?,
+        ))
     })?;
-    let mut out = Vec::new();
     for r in rows {
-        out.push(r?);
+        let (bucket, peer_id, model, inp, cr, cw, outp, s_inp, s_cr, s_cw, s_outp) = r?;
+        let def_model = ws.config.peers.get(&peer_id).map(|p| p.model.as_str());
+        let tot_tok = inp + cr + cw + outp;
+        let sub_tok = s_inp + s_cr + s_cw + s_outp;
+        let tot_usd = usage::token_cost_usd(&peer_id, &model, def_model, inp, cr, cw, outp);
+        let sub_usd = usage::token_cost_usd(&peer_id, &model, def_model, s_inp, s_cr, s_cw, s_outp);
+        let entry = agg.entry((bucket, peer_id)).or_insert((0, 0, 0.0, 0.0));
+        entry.0 += tot_tok;
+        entry.1 += sub_tok;
+        entry.2 += tot_usd;
+        entry.3 += sub_usd;
     }
+    let out = agg
+        .into_iter()
+        .map(|((bucket, peer_id), (total_tokens, subagent_tokens, total_usd, subagent_usd))| {
+            TokenBucket {
+                bucket,
+                peer_id,
+                total_tokens,
+                subagent_tokens,
+                total_usd: (total_usd * 100.0).round() / 100.0,
+                subagent_usd: (subagent_usd * 100.0).round() / 100.0,
+            }
+        })
+        .collect();
     Ok(out)
 }
 

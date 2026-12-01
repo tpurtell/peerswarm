@@ -1042,7 +1042,14 @@
     <section class="tab" id="tab-budget" role="tabpanel" aria-label="Budget">
       <div class="tiles" id="budgetTiles"></div>
       <div class="card"><div class="list" id="budgetGrid"></div></div>
-      <div class="card"><div class="card-h"><div class="card-t">Token burn, last 12 h</div></div><div class="card-b"><canvas class="chart" id="tokenChart"></canvas><div class="meta" id="tokenLegend"></div></div></div>
+      <div class="card">
+        <div class="card-h">
+          <div class="card-t" id="burnChartTitle">API value burn ($), last 12 h</div>
+          <span class="spacer"></span>
+          <button class="chip" id="btnBurnUnit" data-act="burn-unit" aria-label="Toggle burn chart unit between dollars and tokens" title="Switch between API-equivalent dollars ($) and tokens" style="padding:3px 10px;font-size:12.5px;font-weight:700;min-height:28px;display:inline-flex;align-items:center;gap:4px"><span id="burnUnitUsd">$</span><span style="opacity:.4">⇄</span><span id="burnUnitTok">tok</span></button>
+        </div>
+        <div class="card-b"><canvas class="chart" id="tokenChart"></canvas><div class="meta" id="tokenLegend"></div></div>
+      </div>
     </section>
   </main>
 </div>
@@ -1267,6 +1274,14 @@ function fmtTok(n) {
   if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
   if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
   return String(Math.round(n));
+}
+function fmtUsd(n) {
+  const v = Number(n || 0);
+  if (!isFinite(v) || v <= 0) return '$0';
+  if (v >= 1000) return '$' + (v / 1000).toFixed(2) + 'k';
+  if (v >= 100) return '$' + Math.round(v);
+  if (v >= 10) return '$' + v.toFixed(1);
+  return '$' + v.toFixed(2);
 }
 function fmtSecs(sec) {
   sec = Math.max(0, Math.floor(sec));
@@ -1759,7 +1774,7 @@ const SEGS = {
 const UI = Object.assign({
   tab: 'now', seg: { swarm: 'peers', work: 'board', hw: 'gpus' },
   itemKind: 'all', itemGroup: 'status', jobFilter: 'running', mailFilter: 'all',
-  pane: null, consoleMode: 'screen', theme: 'auto', undo: 1,
+  pane: null, consoleMode: 'screen', theme: 'auto', undo: 1, burnUnit: 'usd',
 }, LS.get('ps_ui', {}));
 UI.seg = Object.assign({ swarm: 'peers', work: 'board', hw: 'gpus' }, UI.seg || {});
 function saveUI() { LS.set('ps_ui', UI); }
@@ -2200,8 +2215,11 @@ function renderChrome() {
   bits.push(kv('Queue', String(q), cl.hw_queue_pressure === 'high' ? 'crit' : cl.hw_queue_pressure === 'elevated' ? 'warn' : ''));
   bits.push(kv('WIP', String(cl.active_wip_items || 0)));
   bits.push(kv('Merges', String(cl.pending_merges || 0), cl.rebase_risk === 'high' ? 'crit' : cl.rebase_risk === 'elevated' ? 'warn' : ''));
-  const tot24 = (SNAP.budget?.peers || []).reduce((s, p) => s + (p.tokens_24h || 0), 0);
-  bits.push(kv('24h', fmtTok(tot24)));
+  const bPeers = SNAP.budget?.peers || [];
+  const tot24 = bPeers.reduce((s, p) => s + (p.tokens_24h || 0), 0);
+  const totUsd24 = bPeers.reduce((s, p) => s + (typeof p.usd_24h === 'number' ? p.usd_24h : 0), 0);
+  const stUseUsd = (UI.burnUnit || 'usd') !== 'tok' && bPeers.some(p => typeof p.usd_24h === 'number');
+  bits.push(kv('24h', stUseUsd ? fmtUsd(totUsd24) : fmtTok(tot24)));
   put('statusStrip', bits.join('') + `<span class="more"><svg class="ic"><use href="#i-chev"/></svg></span>`);
 
   ALERTS = computeAlerts();
@@ -3583,7 +3601,9 @@ function accountDetail(a, col, p) {
     ${line('Weekly', n.weekly, meter(n.weekly.shown ? n.weekly.was : null, n.weekly.current ? quotaColor(n.weekly.was, col) : 'var(--tx3)', a.ideal_weekly_remaining_pct))}
     ${line('5-hour', n.five, meter(n.five.shown ? n.five.was : null, 'var(--tx3)', null, true))}
     <dl class="kvs" style="font-size:13.5px">
-      <dt>Burn</dt><dd class="num">${fmtTok(a.tokens_1h)} / 1 h · ${fmtTok(a.tokens_24h)} / 24 h · ${fmtTok(a.tokens_7d)} / 7 d</dd>
+      <dt>Burn</dt><dd class="num">${(UI.burnUnit || 'usd') !== 'tok' && typeof a.usd_24h === 'number'
+        ? `${fmtUsd(a.usd_1h)} / 1 h · ${fmtUsd(a.usd_24h)} / 24 h · ${fmtUsd(a.usd_7d)} / 7 d`
+        : `${fmtTok(a.tokens_1h)} / 1 h · ${fmtTok(a.tokens_24h)} / 24 h · ${fmtTok(a.tokens_7d)} / 7 d`}</dd>
       <dt>Rate</dt><dd class="num" style="display:flex;gap:10px;align-items:baseline;flex-wrap:wrap"><span style="flex:1 0 auto;max-width:100%">${n.weekly.was != null && !n.weekly.current ? 'not known' : rateText(a)}</span>${credits ? `<span style="flex:0 1 auto;min-width:0;color:var(--tx2)">${esc(credits)}</span>` : ''}</dd>
       ${n.paid ? paidCard(n.paid) : ''}
     </dl></div>`;
@@ -3592,6 +3612,9 @@ function rateText(a) { // the long form, for the expanded account
   const r = accountRate(a);
   const left = r.hours == null ? '' : r.hours === Infinity ? 'nothing used yet this week'
     : `about ${r.hours < 10 ? r.hours.toFixed(1) : Math.round(r.hours)} h left${r.outlasts ? ', past the reset' : ''}`;
+  if ((UI.burnUnit || 'usd') !== 'tok' && a.empirical_usd_per_pct > 0) {
+    return `${fmtUsd(a.empirical_usd_per_pct)} API equiv per 1%${left ? ' · ' + left : ''}`;
+  }
   if (r.perPct) return `${fmtTok(r.perPct)} tokens per 1%${left ? ' · ' + left : ''}`;
   if (r.pctPerHour != null) return `${r.pctPerHour.toFixed(2)}% per hour (this week's average)${left ? ' · ' + left : ''}`;
   return 'no rate yet: waiting for the first usage reading';
@@ -3746,7 +3769,10 @@ function budgetRow(p, inSheet) {
   // reading is on the card, becomes when the account was last read.
   const said = routingSaid(p), reason = n.has && /awaiting first \/usage probe/.test(said) ? `Last check saved: ${agoWords(act.last_checked_at)}.` : said;
   const pc = !quotaDoubt(p) && p.pacing && p.pacing.target_rate_pct_per_hr != null ? p.pacing : null;
-  const paceLine = pc ? `<div class="t3 num">Pacing (30m/3h/24h): ${pc.actual_rate_pct_per_hr != null ? pc.actual_rate_pct_per_hr.toFixed(2) : '–'}%/h vs ${pc.target_rate_pct_per_hr.toFixed(2)}%/h target (${Math.round(pc.target_reserve_pct)}% reserve${pc.confidence > 0 ? ` · ${Math.round(pc.confidence * 100)}% conf` : ''})</div>` : '';
+  const usdRateBit = pc && pc.actual_usd_per_hr != null && pc.target_usd_per_hr != null
+    ? ` (${fmtUsd(pc.actual_usd_per_hr)}/${fmtUsd(pc.target_usd_per_hr)}/h)`
+    : '';
+  const paceLine = pc ? `<div class="t3 num">Pacing (30m/3h/24h): ${pc.actual_rate_pct_per_hr != null ? pc.actual_rate_pct_per_hr.toFixed(2) : '–'}%/h vs ${pc.target_rate_pct_per_hr.toFixed(2)}%/h target${usdRateBit} (${Math.round(pc.target_reserve_pct)}% reserve${pc.confidence > 0 ? ` · ${Math.round(pc.confidence * 100)}% conf` : ''})</div>` : '';
   const who = esc(p.peer_id), ovBusy = !!BUDGET_OV_BUSY[p.peer_id];
   const ovBtn = cap('budget.override')
     ? (p.throttle_override
@@ -3758,7 +3784,7 @@ function budgetRow(p, inSheet) {
     <div class="t3">Routing: ${esc(routing)}${p.throttle_override ? ' (override active)' : ''}</div>
     ${paceLine}
     ${(p.accounts || []).map(a => accountDetail(a, col, p)).join('')}
-    <div class="meta" style="flex-wrap:wrap;gap:6px"><span>${esc(p.vendor)}</span>${p.total_plan_usd > 0 ? `<span>· $${p.total_plan_usd}/mo total</span>` : ''}<span>· ${fmtTok(p.tokens_24h)} in 24 h</span>
+    <div class="meta" style="flex-wrap:wrap;gap:6px"><span>${esc(p.vendor)}</span>${p.total_plan_usd > 0 ? `<span>· $${p.total_plan_usd}/mo total</span>` : ''}<span>· ${(UI.burnUnit || 'usd') !== 'tok' && typeof p.usd_24h === 'number' ? `${fmtUsd(p.usd_24h)} equiv` : fmtTok(p.tokens_24h)} in 24 h</span>
       <span class="spacer"></span>${ovBtn}${burstBtn}${inSheet ? '' : `<button class="btn sm ghost" data-act="peer" data-id="${who}">Open ${who}</button>`}</div>`;
   return inSheet ? xp('budget:' + p.peer_id, head, body) : `<div id="budget-${esc(p.peer_id)}">${xp('budget:' + p.peer_id, head, body)}</div>`;
 }
@@ -3766,6 +3792,9 @@ function renderBudget() {
   if (!SNAP) return;
   const b = SNAP.budget || {}, peers = budgetPeers();
   const tot24 = peers.reduce((s, p) => s + (p.tokens_24h || 0), 0);
+  const totUsd24 = peers.reduce((s, p) => s + (typeof p.usd_24h === 'number' ? p.usd_24h : 0), 0);
+  const hasUsd = peers.some(p => typeof p.usd_24h === 'number');
+  const useUsd = (UI.burnUnit || 'usd') !== 'tok' && hasUsd;
   const act = peers.map(p => ({ p, a: (p.accounts || []).find(a => a.is_active) })).filter(x => x.a);
   const tight = act.filter(x => x.a.weekly_remaining_pct != null).sort((x, y) => x.a.weekly_remaining_pct - y.a.weekly_remaining_pct)[0];
   const runway = act.map(x => Object.assign({ r: accountRate(x.a) }, x)).filter(x => x.r.hours != null && isFinite(x.r.hours)).sort((x, y) => x.r.hours - y.r.hours)[0];
@@ -3783,7 +3812,9 @@ function renderBudget() {
       ? tile('Furthest behind', `${Math.abs(behind.a.pace_delta_pct).toFixed(1)} pts`, `${esc(behind.p.peer_id)}, burning faster than an even week${rest}`, behind.a.pace_delta_pct < -10 ? 'warn' : '')
       : unpaced.length ? tile('Pace', 'On track', `${paced.map(x => esc(x.p.peer_id)).join(', ')}: not faster than an even week${rest}`)
       : tile('Pace', 'On track', 'nobody is burning faster than an even week', 'good')) +
-    tile('24 h burn', fmtTok(tot24), b.total_monthly_usd ? `$${Math.round(b.total_monthly_usd)}/mo in plans` : 'tokens'));
+    tile('24 h burn', useUsd ? fmtUsd(totUsd24) : fmtTok(tot24), useUsd
+      ? `${fmtTok(tot24)} tok${b.total_monthly_usd ? ` · $${Math.round(b.total_monthly_usd)}/mo plans` : ''}`
+      : (b.total_monthly_usd ? `$${Math.round(b.total_monthly_usd)}/mo in plans` : 'tokens')));
   put('budgetGrid', peers.map(p => budgetRow(p)).join('') || '<div class="empty">No budget data yet.</div>');
   if (UI.tab === 'budget') drawTokenChart();
 }
@@ -5997,7 +6028,10 @@ function renderStatus() {
   const cl = SNAP.budget?.cluster || {};
   const tile = (k, v, s, nav, cls = '') => `<button class="tile ${cls}" data-act="go" data-tab="${nav[0]}" data-seg="${nav[1] || ''}"><span class="k">${k}</span><span class="v">${v}</span><span class="s">${s}</span></button>`;
   const rv = openReviewList();
-  const tot24 = (SNAP.budget?.peers || []).reduce((s, p) => s + (p.tokens_24h || 0), 0);
+  const bPeers = SNAP.budget?.peers || [];
+  const tot24 = bPeers.reduce((s, p) => s + (p.tokens_24h || 0), 0);
+  const totUsd24 = bPeers.reduce((s, p) => s + (typeof p.usd_24h === 'number' ? p.usd_24h : 0), 0);
+  const stUseUsd = (UI.burnUnit || 'usd') !== 'tok' && bPeers.some(p => typeof p.usd_24h === 'number');
   const wip = Object.entries(cl.active_wip_by_peer || {}).map(([k, v]) => `${k} ${v}`).join(' · ');
   const act = (SNAP.milestones || []).find(m => m.is_active && !isMilestoneClosed(m));
   const sz = SNAP.summarizer;
@@ -6011,7 +6045,7 @@ function renderStatus() {
       ${tile('Work in progress', String(cl.active_wip_items || 0), esc(wip) || 'items', ['work', 'board'])}
       ${tile('Merges waiting', String(cl.pending_merges || 0), `rebase risk ${esc(cl.rebase_risk || 'low')}`, ['work', 'merges'], cl.rebase_risk === 'high' ? 'crit' : '')}
       ${tile('Open reviews', String(rv.open.length), `${rv.open.filter(r => r.blockers_count > 0).length} with blockers`, ['work', 'reviews'])}
-      ${tile('24 h burn', fmtTok(tot24), SNAP.budget?.total_monthly_usd ? `$${Math.round(SNAP.budget.total_monthly_usd)}/mo in plans` : 'tokens', ['budget', ''])}
+      ${tile('24 h burn', stUseUsd ? fmtUsd(totUsd24) : fmtTok(tot24), stUseUsd ? `${fmtTok(tot24)} tok` : (SNAP.budget?.total_monthly_usd ? `$${Math.round(SNAP.budget.total_monthly_usd)}/mo in plans` : 'tokens'), ['budget', ''])}
     </div>
     ${act ? `<div class="card"><div class="list">${milestoneRow(act, true)}</div></div>` : ''}
     <div class="card"><div class="card-b" style="padding-top:12px"><dl class="kvs">
@@ -8115,21 +8149,36 @@ function drawLine(g, pts, color, markEnd = true) {
   ctx.fillStyle = g.surf; ctx.beginPath(); ctx.arc(e[0], e[1], 5, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = color; ctx.beginPath(); ctx.arc(e[0], e[1], 3.2, 0, Math.PI * 2); ctx.fill();
 }
+function paintBurnUnitToggle(useUsd) {
+  const title = $('burnChartTitle'), uUsd = $('burnUnitUsd'), uTok = $('burnUnitTok'), btn = $('btnBurnUnit');
+  if (title) title.textContent = useUsd ? 'API value burn ($), last 12 h' : 'Token burn, last 12 h';
+  if (uUsd) { uUsd.style.color = useUsd ? 'var(--ac)' : ''; uUsd.style.opacity = useUsd ? '1' : '.45'; }
+  if (uTok) { uTok.style.color = useUsd ? '' : 'var(--ac)'; uTok.style.opacity = useUsd ? '.45' : '1'; }
+  if (btn) btn.setAttribute('aria-pressed', String(!useUsd));
+}
 function drawTokenChart() {
   const g = chartSetup('tokenChart'); if (!g) return;
   const tseries = series('token_series');
-  if (!tseries.length) { g.ctx.fillStyle = g.ink; g.ctx.font = `14px ${SANS}`; g.ctx.fillText('Token use will chart here as coordinators run turns.', 8, g.h / 2); put('tokenLegend', ''); return; }
+  const hasUsd = tseries.some(s => typeof s.total_usd === 'number');
+  const useUsd = (UI.burnUnit || 'usd') !== 'tok' && (hasUsd || !tseries.length);
+  paintBurnUnitToggle(useUsd);
+  if (!tseries.length) { g.ctx.fillStyle = g.ink; g.ctx.font = `14px ${SANS}`; g.ctx.fillText(useUsd ? 'API value burn will chart here as coordinators run turns.' : 'Token use will chart here as coordinators run turns.', 8, g.h / 2); put('tokenLegend', ''); return; }
   const buckets = [...new Set(tseries.map(s => s.bucket))].sort();
   const peers = (SNAP.peers || []).map(p => p.id).filter(id => tseries.some(s => s.peer_id === id));
-  const map = {}; let maxVal = 1;
-  for (const s of tseries) { map[s.bucket + '|' + s.peer_id] = s.total_tokens; if (s.total_tokens > maxVal) maxVal = s.total_tokens; }
-  const pad = { l: 46, r: 12, t: 10, b: 24 };
-  const { pw, ph } = chartFrame(g, pad, maxVal, v => fmtTok(Math.round(v)), buckets[0], buckets[buckets.length - 1]);
+  const map = {}; let maxVal = useUsd ? 0.1 : 1;
+  for (const s of tseries) {
+    const val = useUsd ? Number(s.total_usd || 0) : Number(s.total_tokens || 0);
+    map[s.bucket + '|' + s.peer_id] = val;
+    if (val > maxVal) maxVal = val;
+  }
+  const pad = { l: useUsd ? 50 : 46, r: 12, t: 10, b: 24 };
+  const fmtY = useUsd ? v => fmtUsd(v) : v => fmtTok(Math.round(v));
+  const { pw, ph } = chartFrame(g, pad, maxVal, fmtY, buckets[0], buckets[buckets.length - 1]);
   for (const pid of peers) {
     const col = cssVar(pvar(pid).slice(4, -1));
     drawLine(g, buckets.map((bk, i) => [pad.l + (buckets.length <= 1 ? pw / 2 : (i / (buckets.length - 1)) * pw), pad.t + ph * (1 - (map[bk + '|' + pid] || 0) / maxVal)]), col);
   }
-  put('tokenLegend', peers.map(pid => `${pn(pid)}<span class="num">${fmtTok(map[buckets[buckets.length - 1] + '|' + pid] || 0)} in the last 10 min</span>`).join('<span>·</span>'));
+  put('tokenLegend', peers.map(pid => `${pn(pid)}<span class="num">${fmtY(map[buckets[buckets.length - 1] + '|' + pid] || 0)} in the last 10 min</span>`).join('<span>·</span>'));
 }
 // Split at missing minute buckets: no telemetry is not zero utilisation.
 function gpuChartSegments(samples, t0, t1, xy) {
@@ -9053,6 +9102,7 @@ const ACT = {
   'budget-override'(d) { budgetSetOverride(d.id, d.on === '1'); },
   'budget-burst'(d) { openBurstDialog(d.id); },
   'burst-confirm'() { confirmBurst(); },
+  'burn-unit'() { UI.burnUnit = (UI.burnUnit || 'usd') === 'tok' ? 'usd' : 'tok'; saveUI(); renderChrome(); renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); if (SHEETS.includes('statusSheet')) renderStatus(); },
   status() { renderStatus(); openSheet('statusSheet'); },
   'close-sheet'(d, el) { const bg = el.closest('.sheet-bg'); closeSheet(bg ? bg.id : undefined); },
   mode(d) { setMode(d.mode); },

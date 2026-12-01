@@ -3929,13 +3929,19 @@ fn print_budget_full(rep: &usage::BudgetReport) {
                 .target_rate_pct_per_hr
                 .map(|r| format!("{r:.2}"))
                 .unwrap_or_else(|| "-".to_string());
+            let usd_r = match (pc.actual_usd_per_hr, pc.target_usd_per_hr) {
+                (Some(a), Some(t)) => format!(" (${a:.1}/${t:.1}/h)"),
+                (Some(a), None) => format!(" (${a:.1}/h)"),
+                _ => String::new(),
+            };
             println!(
-                "  pacing: mode={} reserve={:.0}%{} | rate={}/{}%/h (conf={:.0}%) | next_reset={} | proj_min={} excess={}",
+                "  pacing: mode={} reserve={:.0}%{} | rate={}/{}%/h{} (conf={:.0}%) | next_reset={} | proj_min={} excess={}",
                 pc.throttle_mode,
                 pc.target_reserve_pct,
                 mult,
                 actual_r,
                 target_r,
+                usd_r,
                 pc.confidence * 100.0,
                 next_h,
                 proj_min,
@@ -3948,23 +3954,28 @@ fn print_budget_full(rep: &usage::BudgetReport) {
                 .pace_delta_pct
                 .map(|d| format!(" pace={:+.1}%", d))
                 .unwrap_or_default();
-            let emp = a
-                .empirical_tokens_per_pct
-                .map(|t| format!(" {}/1%", usage::fmt_tokens(t as i64)))
-                .unwrap_or_default();
+            let emp = match (a.empirical_usd_per_pct, a.empirical_tokens_per_pct) {
+                (Some(u), Some(t)) => format!(" ${u:.2}/1% ({}/1%)", usage::fmt_tokens(t as i64)),
+                (Some(u), None) => format!(" ${u:.2}/1%"),
+                (None, Some(t)) => format!(" {}/1%", usage::fmt_tokens(t as i64)),
+                (None, None) => String::new(),
+            };
             let hrs = a
                 .est_hours_left
                 .map(|h| format!(" ~{h:.1}h left"))
                 .unwrap_or_default();
             println!(
-                "  {act} {:<12} ${:<4.0} weekly={:<6} 5h={:<6}{} | 1h={} 24h={} 7d={}{}{} | resets={}",
+                "  {act} {:<12} ${:<4.0} weekly={:<6} 5h={:<6}{} | 1h=${:.1}({}) 24h=${:.0}({}) 7d=${:.0}({}){}{} | resets={}",
                 a.account_id,
                 a.plan_usd,
                 usage::fmt_opt_pct(a.weekly_remaining_pct),
                 usage::fmt_opt_pct(a.five_hour_remaining_pct),
                 pace,
+                a.usd_1h,
                 usage::fmt_tokens(a.tokens_1h),
+                a.usd_24h,
                 usage::fmt_tokens(a.tokens_24h),
+                a.usd_7d,
                 usage::fmt_tokens(a.tokens_7d),
                 emp,
                 hrs,

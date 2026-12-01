@@ -96,7 +96,11 @@ pub struct AccountBudgetView {
     pub tokens_24h: i64,
     pub tokens_7d: i64,
     pub subagent_tokens_24h: i64,
+    pub usd_1h: f64,
+    pub usd_24h: f64,
+    pub usd_7d: f64,
     pub empirical_tokens_per_pct: Option<f64>,
+    pub empirical_usd_per_pct: Option<f64>,
     pub est_hours_left: Option<f64>,
 }
 
@@ -129,6 +133,8 @@ pub struct PoolPacingSummary {
     pub clearing_rate_pct_per_hr: Option<f64>,
     pub target_rate_pct_per_hr: Option<f64>,
     pub actual_rate_pct_per_hr: Option<f64>,
+    pub target_usd_per_hr: Option<f64>,
+    pub actual_usd_per_hr: Option<f64>,
     pub confidence: f64,
     pub projected_min_remaining_pct: Option<f64>,
     pub projected_excess_above_reserve_pct: Option<f64>,
@@ -156,7 +162,90 @@ pub struct PeerBudgetSummary {
     pub tokens_1h: i64,
     pub tokens_24h: i64,
     pub tokens_7d: i64,
+    pub usd_1h: f64,
+    pub usd_24h: f64,
+    pub usd_7d: f64,
     pub accounts: Vec<AccountBudgetView>,
+}
+
+/// Official API-equivalent per-million-token pricing (USD) used to convert raw
+/// `(input, cache_read, cache_write, output)` token buckets into dollar burn so
+/// quota velocity and charts weight expensive output/cache-write turns properly
+/// against cheap cache-read turns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    pub input_per_mtok: f64,
+    pub cache_read_per_mtok: f64,
+    pub cache_write_per_mtok: f64,
+    pub output_per_mtok: f64,
+}
+
+/// Look up API-equivalent per-million-token pricing (USD) for `(peer_id, model)`.
+/// Falls back to `peer_default_model` (e.g. when Codex logs `"codex"` or Agy logs `"agy"`),
+/// then to the vendor default.
+pub fn pricing_for_model(
+    peer_id: &str,
+    model: &str,
+    peer_default_model: Option<&str>,
+) -> ModelPricing {
+    let raw = model.trim();
+    let effective = if raw.is_empty()
+        || raw.eq_ignore_ascii_case("codex")
+        || raw.eq_ignore_ascii_case("agy")
+        || raw.eq_ignore_ascii_case("claude")
+    {
+        peer_default_model.unwrap_or(raw)
+    } else {
+        raw
+    };
+    let m = effective.to_ascii_lowercase();
+    if m.contains("fable") {
+        ModelPricing { input_per_mtok: 8.0, cache_read_per_mtok: 0.20, cache_write_per_mtok: 10.0, output_per_mtok: 40.0 }
+    } else if m.contains("opus") {
+        ModelPricing { input_per_mtok: 4.0, cache_read_per_mtok: 0.20, cache_write_per_mtok: 5.0, output_per_mtok: 20.0 }
+    } else if m.contains("sonnet") {
+        ModelPricing { input_per_mtok: 2.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 2.5, output_per_mtok: 10.0 }
+    } else if m.contains("haiku") {
+        ModelPricing { input_per_mtok: 1.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 1.25, output_per_mtok: 5.0 }
+    } else if m.contains("astra") {
+        ModelPricing { input_per_mtok: 8.0, cache_read_per_mtok: 0.40, cache_write_per_mtok: 8.0, output_per_mtok: 40.0 }
+    } else if m.contains("sol") {
+        ModelPricing { input_per_mtok: 2.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 2.0, output_per_mtok: 10.0 }
+    } else if m.contains("hydrogen") {
+        ModelPricing { input_per_mtok: 1.5, cache_read_per_mtok: 0.075, cache_write_per_mtok: 1.5, output_per_mtok: 7.5 }
+    } else if m.contains("neon") {
+        ModelPricing { input_per_mtok: 3.0, cache_read_per_mtok: 0.15, cache_write_per_mtok: 3.0, output_per_mtok: 15.0 }
+    } else if m.contains("deepseek") {
+        ModelPricing { input_per_mtok: 0.28, cache_read_per_mtok: 0.028, cache_write_per_mtok: 0.28, output_per_mtok: 0.42 }
+    } else if m.contains("navie") || m.contains("naive") {
+        ModelPricing { input_per_mtok: 0.50, cache_read_per_mtok: 0.05, cache_write_per_mtok: 0.50, output_per_mtok: 2.0 }
+    } else {
+        match peer_id.to_ascii_lowercase().as_str() {
+            "claude" => ModelPricing { input_per_mtok: 4.0, cache_read_per_mtok: 0.20, cache_write_per_mtok: 5.0, output_per_mtok: 20.0 },
+            "agy" => ModelPricing { input_per_mtok: 3.0, cache_read_per_mtok: 0.15, cache_write_per_mtok: 3.0, output_per_mtok: 15.0 },
+            "codex" => ModelPricing { input_per_mtok: 2.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 2.0, output_per_mtok: 10.0 },
+            _ => ModelPricing { input_per_mtok: 2.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 2.5, output_per_mtok: 10.0 },
+        }
+    }
+}
+
+/// Convert disjoint billable token buckets (`input` excluding cached, `cache_read`,
+/// `cache_write`, and `output` including thinking/reasoning) into API-equivalent USD.
+pub fn token_cost_usd(
+    peer_id: &str,
+    model: &str,
+    peer_default_model: Option<&str>,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    output_tokens: i64,
+) -> f64 {
+    let p = pricing_for_model(peer_id, model, peer_default_model);
+    ((input_tokens.max(0) as f64) * p.input_per_mtok
+        + (cache_read_tokens.max(0) as f64) * p.cache_read_per_mtok
+        + (cache_write_tokens.max(0) as f64) * p.cache_write_per_mtok
+        + (output_tokens.max(0) as f64) * p.output_per_mtok)
+        / 1_000_000.0
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3895,6 +3984,7 @@ pub fn tail_codex_jsonl(
     let mut total_new = 0i64;
     let mut rl_updated = 0usize;
     let mut latest_rl: Option<ParsedUsage> = None;
+    let mut current_model = String::from("codex");
     let mut line = String::new();
 
     loop {
@@ -3917,6 +4007,7 @@ pub fn tail_codex_jsonl(
             && line.contains("\"assistant\"")
             && line.contains("\"message\"");
         if !line.contains("\"token_count\"")
+            && !line.contains("\"turn_context\"")
             && !line.contains("\"spawn_agent\"")
             && !line.contains("\"SubAgentActivity\"")
             && !maybe_child_msg
@@ -3929,6 +4020,17 @@ pub fn tail_codex_jsonl(
         let Some(payload) = v.get("payload") else {
             continue;
         };
+        if v.get("type").and_then(|x| x.as_str()) == Some("turn_context") {
+            if let Some(m) = payload
+                .get("model")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                current_model = m.to_string();
+            }
+            continue;
+        }
 
         // Extra timestamp guard for child rollouts resumed mid-stream
         if let Some((_, ref started_at)) = child_sub {
@@ -4236,7 +4338,7 @@ pub fn tail_codex_jsonl(
                                 (peer_id, account_id, model, session_id, is_subagent,
                                  input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                            params![peer_id, account_id, "codex", session_id, is_sub_i, inp, cr, cw, out, think, ts],
+                            params![peer_id, account_id, current_model.as_str(), session_id, is_sub_i, inp, cr, cw, out, think, ts],
                         )?;
                         deltas += 1;
                         total_new += sum;
@@ -5177,7 +5279,13 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
         let mut peer_tok_3h = 0i64;
         let mut peer_tok_24h = 0i64;
         let mut peer_tok_7d = 0i64;
+        let mut peer_usd_30m = 0.0f64;
+        let mut peer_usd_1h = 0.0f64;
+        let mut peer_usd_3h = 0.0f64;
+        let mut peer_usd_24h = 0.0f64;
+        let mut peer_usd_7d = 0.0f64;
         let mut active_empirical_meta: Option<EmpiricalRate> = None;
+        let default_model = Some(peer_cfg.model.as_str());
 
         for (acc, [weekly_at, five_hour_at, credits_at]) in accounts.iter().zip(times) {
             peer_plan_usd += acc.plan_usd;
@@ -5187,11 +5295,21 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             let tok_24h = sum_tokens(conn, peer_id, &acc.account_id, &t_24h, false)?;
             let tok_7d = sum_tokens(conn, peer_id, &acc.account_id, &t_7d, false)?;
             let sub_24h = sum_tokens(conn, peer_id, &acc.account_id, &t_24h, true)?;
+            let usd_30m = sum_usd(conn, peer_id, &acc.account_id, &t_30m, default_model)?;
+            let usd_1h = sum_usd(conn, peer_id, &acc.account_id, &t_1h, default_model)?;
+            let usd_3h = sum_usd(conn, peer_id, &acc.account_id, &t_3h, default_model)?;
+            let usd_24h = sum_usd(conn, peer_id, &acc.account_id, &t_24h, default_model)?;
+            let usd_7d = sum_usd(conn, peer_id, &acc.account_id, &t_7d, default_model)?;
             peer_tok_30m += tok_30m;
             peer_tok_1h += tok_1h;
             peer_tok_3h += tok_3h;
             peer_tok_24h += tok_24h;
             peer_tok_7d += tok_7d;
+            peer_usd_30m += usd_30m;
+            peer_usd_1h += usd_1h;
+            peer_usd_3h += usd_3h;
+            peer_usd_24h += usd_24h;
+            peer_usd_7d += usd_7d;
 
             // Target burn-down curve landing at `target_reserve` (~5%) at reset:
             //   ideal(u) = reserve + (100 - reserve) * u^pace_multiplier
@@ -5209,16 +5327,24 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
                 _ => None,
             };
 
-            let emp_meta = estimate_empirical_rate(conn, peer_id, &acc.account_id, now)?;
+            let emp_meta = estimate_empirical_rate(conn, peer_id, &acc.account_id, default_model, now)?;
             if acc.is_active {
                 active_empirical_meta = emp_meta.clone();
             }
             let empirical = emp_meta.as_ref().map(|e| e.tokens_per_pct);
-            let est_hours_left = match (acc.weekly_remaining_pct, empirical, tok_30m, tok_3h, tok_24h) {
-                (Some(rem), Some(tpp), t30, t3, t24) if tpp > 0.0 && (t30 > 0 || t3 > 0 || t24 > 0) => {
-                    let tok_per_hr = blended_tokens_per_hr(t30, t3, t24);
-                    if tok_per_hr > 0.0 {
-                        Some(((rem * tpp) / tok_per_hr * 10.0).round() / 10.0)
+            let empirical_usd = emp_meta
+                .as_ref()
+                .map(|e| e.usd_per_pct)
+                .filter(|&u| u > 0.0)
+                .map(|u| (u * 100.0).round() / 100.0);
+            let est_hours_left = match (acc.weekly_remaining_pct, emp_meta.as_ref()) {
+                (Some(rem), Some(emp)) => {
+                    let usd_hr = blended_rate_per_hr(usd_30m, usd_3h, usd_24h);
+                    let tok_hr = blended_tokens_per_hr(tok_30m, tok_3h, tok_24h);
+                    if emp.usd_per_pct > 0.0 && usd_hr > 0.0 {
+                        Some(((rem * emp.usd_per_pct) / usd_hr * 10.0).round() / 10.0)
+                    } else if emp.tokens_per_pct > 0.0 && tok_hr > 0.0 {
+                        Some(((rem * emp.tokens_per_pct) / tok_hr * 10.0).round() / 10.0)
                     } else {
                         None
                     }
@@ -5261,7 +5387,11 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
                 tokens_24h: tok_24h,
                 tokens_7d: tok_7d,
                 subagent_tokens_24h: sub_24h,
+                usd_1h: (usd_1h * 100.0).round() / 100.0,
+                usd_24h: (usd_24h * 100.0).round() / 100.0,
+                usd_7d: (usd_7d * 100.0).round() / 100.0,
                 empirical_tokens_per_pct: empirical,
+                empirical_usd_per_pct: empirical_usd,
                 est_hours_left,
             });
         }
@@ -5296,6 +5426,9 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             peer_tok_30m,
             peer_tok_3h,
             peer_tok_24h,
+            peer_usd_30m,
+            peer_usd_3h,
+            peer_usd_24h,
             target_reserve,
             hard_floor,
             budget_cfg.moderate_below_pct,
@@ -5383,6 +5516,9 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             tokens_1h: peer_tok_1h,
             tokens_24h: peer_tok_24h,
             tokens_7d: peer_tok_7d,
+            usd_1h: (peer_usd_1h * 100.0).round() / 100.0,
+            usd_24h: (peer_usd_24h * 100.0).round() / 100.0,
+            usd_7d: (peer_usd_7d * 100.0).round() / 100.0,
             accounts: acc_views,
         });
     }
@@ -5571,6 +5707,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
 #[derive(Debug, Clone)]
 struct EmpiricalRate {
     tokens_per_pct: f64,
+    usd_per_pct: f64,
     net_pct_drop: f64,
     sample_hours: f64,
 }
@@ -5590,15 +5727,23 @@ struct PoolThrottleDecision {
     pacing: PoolPacingSummary,
 }
 
-/// Reactive multi-horizon burn velocity (tokens/hr):
+/// Reactive multi-horizon burn velocity (per hr):
 /// 45% last 30m + 35% last 3h + 20% last 24h.
 /// Keeps all three windows in the weighted average (including zeros) so both sudden bursts
 /// and sudden cool-downs register within minutes instead of sticking to yesterday's 24h mean.
-fn blended_tokens_per_hr(tokens_30m: i64, tokens_3h: i64, tokens_24h: i64) -> f64 {
-    let r30 = tokens_30m.max(0) as f64 * 2.0; // per 0.5h -> per hr
-    let r3 = tokens_3h.max(0) as f64 / 3.0;
-    let r24 = tokens_24h.max(0) as f64 / 24.0;
+fn blended_rate_per_hr(v_30m: f64, v_3h: f64, v_24h: f64) -> f64 {
+    let r30 = v_30m.max(0.0) * 2.0; // per 0.5h -> per hr
+    let r3 = v_3h.max(0.0) / 3.0;
+    let r24 = v_24h.max(0.0) / 24.0;
     0.45 * r30 + 0.35 * r3 + 0.20 * r24
+}
+
+fn blended_tokens_per_hr(tokens_30m: i64, tokens_3h: i64, tokens_24h: i64) -> f64 {
+    blended_rate_per_hr(
+        tokens_30m.max(0) as f64,
+        tokens_3h.max(0) as f64,
+        tokens_24h.max(0) as f64,
+    )
 }
 
 /// Simulate draining a multi-account staggered-reset pool at constant burn rate `rate_pct_per_hr`
@@ -5747,6 +5892,9 @@ fn evaluate_pool_pacing_and_throttle(
     peer_tok_30m: i64,
     peer_tok_3h: i64,
     peer_tok_24h: i64,
+    peer_usd_30m: f64,
+    peer_usd_3h: f64,
+    peer_usd_24h: f64,
     target_reserve: f64,
     hard_floor: f64,
     fallback_moderate_below: f64,
@@ -5822,13 +5970,18 @@ fn evaluate_pool_pacing_and_throttle(
     };
 
     // Estimate live burn rate (%/hr) and confidence [0, 1].
+    // Prefer API-equivalent USD (`usd_per_hr / usd_per_pct`) over raw token counts so quota
+    // velocity tracks real input/cache/output dollar cost rather than cache-read volume.
+    let blended_usd_hr = blended_rate_per_hr(peer_usd_30m, peer_usd_3h, peer_usd_24h);
     let blended_tok_hr = blended_tokens_per_hr(peer_tok_30m, peer_tok_3h, peer_tok_24h);
     let (actual_rate, raw_cal_conf, raw_span_conf) = if let Some(emp) = active_emp {
         let cal = (emp.net_pct_drop / 8.0).clamp(0.0, 1.0);
         let span = (emp.sample_hours / 12.0).clamp(0.15, 1.0);
-        if blended_tok_hr > 0.0 && emp.tokens_per_pct > 0.0 {
+        if blended_usd_hr > 0.0 && emp.usd_per_pct > 0.0 {
+            (Some(blended_usd_hr / emp.usd_per_pct), cal, span)
+        } else if blended_tok_hr > 0.0 && emp.tokens_per_pct > 0.0 {
             (Some(blended_tok_hr / emp.tokens_per_pct), cal, span)
-        } else if peer_tok_30m == 0 && peer_tok_3h == 0 && peer_tok_24h == 0 {
+        } else if peer_tok_30m == 0 && peer_tok_3h == 0 && peer_tok_24h == 0 && blended_usd_hr <= 0.0 {
             (Some(0.0), cal, span)
         } else if emp.sample_hours >= 1.0 && emp.net_pct_drop >= 1.0 {
             (Some(emp.net_pct_drop / emp.sample_hours), cal * 0.75, span)
@@ -5837,6 +5990,16 @@ fn evaluate_pool_pacing_and_throttle(
         }
     } else {
         (None, 0.0, 0.0)
+    };
+
+    let target_usd_hr = match (r_target, active_emp) {
+        (Some(tgt), Some(emp)) if emp.usd_per_pct > 0.0 => Some(tgt * emp.usd_per_pct),
+        _ => None,
+    };
+    let actual_usd_hr = if blended_usd_hr > 0.0 || active_emp.is_some_and(|e| e.usd_per_pct > 0.0) {
+        Some(blended_usd_hr)
+    } else {
+        None
     };
 
     let urgency_factor = next_reset_hours
@@ -5872,6 +6035,8 @@ fn evaluate_pool_pacing_and_throttle(
         clearing_rate_pct_per_hr: r_clear.map(r2),
         target_rate_pct_per_hr: r_target.map(r2),
         actual_rate_pct_per_hr: actual_rate.map(r2),
+        target_usd_per_hr: target_usd_hr.map(r2),
+        actual_usd_per_hr: actual_usd_hr.map(r2),
         confidence: r2(confidence),
         projected_min_remaining_pct: proj_min_rem.map(r1),
         projected_excess_above_reserve_pct: proj_excess.map(r1),
@@ -6180,10 +6345,80 @@ fn sum_tokens(
     Ok(val)
 }
 
+fn sum_usd(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    since_iso: &str,
+    peer_default_model: Option<&str>,
+) -> Result<f64> {
+    let mut stmt = conn.prepare(
+        "SELECT model,
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(cache_write_tokens), 0),
+                COALESCE(SUM(output_tokens), 0)
+         FROM token_deltas
+         WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3
+         GROUP BY model",
+    )?;
+    let mut total = 0.0;
+    let rows = stmt.query_map(params![peer_id, account_id, since_iso], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (model, inp, cr, cw, out) = row?;
+        total += token_cost_usd(peer_id, &model, peer_default_model, inp, cr, cw, out);
+    }
+    Ok(total)
+}
+
+fn sum_usd_between(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    start_iso: &str,
+    end_iso: &str,
+    peer_default_model: Option<&str>,
+) -> Result<f64> {
+    let mut stmt = conn.prepare(
+        "SELECT model,
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(cache_read_tokens), 0),
+                COALESCE(SUM(cache_write_tokens), 0),
+                COALESCE(SUM(output_tokens), 0)
+         FROM token_deltas
+         WHERE peer_id = ?1 AND account_id = ?2 AND created_at >= ?3 AND created_at <= ?4
+         GROUP BY model",
+    )?;
+    let mut total = 0.0;
+    let rows = stmt.query_map(params![peer_id, account_id, start_iso, end_iso], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (model, inp, cr, cw, out) = row?;
+        total += token_cost_usd(peer_id, &model, peer_default_model, inp, cr, cw, out);
+    }
+    Ok(total)
+}
+
 fn estimate_empirical_rate(
     conn: &Connection,
     peer_id: &str,
     account_id: &str,
+    peer_default_model: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<Option<EmpiricalRate>> {
     let since_7d = (now - ChronoDuration::days(7))
@@ -6311,8 +6546,10 @@ fn estimate_empirical_rate(
     if toks <= 0 {
         return Ok(None);
     }
+    let usd = sum_usd_between(conn, peer_id, account_id, &peak_ts, &latest_ts, peer_default_model)?;
     Ok(Some(EmpiricalRate {
         tokens_per_pct: (toks as f64 / net_pct_drop).round(),
+        usd_per_pct: if usd > 0.0 { usd / net_pct_drop } else { 0.0 },
         net_pct_drop,
         sample_hours,
     }))
@@ -6328,7 +6565,7 @@ pub(crate) fn estimate_tokens_per_pct(
     peer_id: &str,
     account_id: &str,
 ) -> Result<Option<f64>> {
-    Ok(estimate_empirical_rate(conn, peer_id, account_id, Utc::now())?.map(|e| e.tokens_per_pct))
+    Ok(estimate_empirical_rate(conn, peer_id, account_id, None, Utc::now())?.map(|e| e.tokens_per_pct))
 }
 
 pub fn fmt_opt_pct(v: Option<f64>) -> String {
@@ -9167,10 +9404,11 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         let acc = mk_acct("codex", "default", 500.0, true, Some(18.0), Some(reset), Some(90.0), None);
         let emp = EmpiricalRate {
             tokens_per_pct: 100_000_000.0,
+            usd_per_pct: 12.0,
             net_pct_drop: 12.0,
             sample_hours: 24.0,
         };
-        // 0.5%/hr = 50M tok/hr -> 25M / 30m, 150M / 3h, 1200M / 24h
+        // 0.5%/hr = 50M tok/hr ($6/hr) -> 25M / 30m ($3), 150M / 3h ($18), 1200M / 24h ($144)
         let dec = evaluate_pool_pacing_and_throttle(
             &[acc.clone()],
             Some(&acc),
@@ -9182,6 +9420,9 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             25_000_000,
             150_000_000,
             1_200_000_000,
+            3.0,
+            18.0,
+            144.0,
             5.0,
             5.0,
             15.0,
@@ -9213,6 +9454,9 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             0,
             0,
             0,
+            0.0,
+            0.0,
+            0.0,
             5.0,
             5.0,
             15.0,
@@ -9237,6 +9481,9 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             0,
             0,
             0,
+            0.0,
+            0.0,
+            0.0,
             5.0,
             5.0,
             15.0,
@@ -9257,11 +9504,13 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         // Same 1.5%/hr burn, low vs high calibration confidence.
         let low_emp = EmpiricalRate {
             tokens_per_pct: 100_000_000.0,
+            usd_per_pct: 20.0,
             net_pct_drop: 3.0,
             sample_hours: 4.0,
         };
         let high_emp = EmpiricalRate {
             tokens_per_pct: 100_000_000.0,
+            usd_per_pct: 20.0,
             net_pct_drop: 10.0,
             sample_hours: 14.0,
         };
@@ -9276,6 +9525,9 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             75_000_000,
             450_000_000,
             3_600_000_000,
+            15.0,
+            90.0,
+            720.0,
             5.0,
             5.0,
             15.0,
@@ -9294,6 +9546,9 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             75_000_000,
             450_000_000,
             3_600_000_000,
+            15.0,
+            90.0,
+            720.0,
             5.0,
             5.0,
             15.0,
@@ -9370,10 +9625,10 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         let reset = (now + ChronoDuration::hours(84)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let acc = mk_acct("agy", "default", 200.0, true, Some(80.0), Some(reset), Some(95.0), None);
         let dec_1 = evaluate_pool_pacing_and_throttle(
-            &[acc.clone()], Some(&acc), Some(80.0), false, &[], false, None, 0, 0, 0, 5.0, 5.0, 15.0, 3.0, 1.0, now,
+            &[acc.clone()], Some(&acc), Some(80.0), false, &[], false, None, 0, 0, 0, 0.0, 0.0, 0.0, 5.0, 5.0, 15.0, 3.0, 1.0, now,
         );
         let dec_fast = evaluate_pool_pacing_and_throttle(
-            &[acc.clone()], Some(&acc), Some(80.0), false, &[], false, None, 0, 0, 0, 5.0, 5.0, 15.0, 3.0, 1.5, now,
+            &[acc.clone()], Some(&acc), Some(80.0), false, &[], false, None, 0, 0, 0, 0.0, 0.0, 0.0, 5.0, 5.0, 15.0, 3.0, 1.5, now,
         );
         assert!(
             dec_fast.pacing.target_rate_pct_per_hr.unwrap() > dec_1.pacing.target_rate_pct_per_hr.unwrap(),
@@ -9530,13 +9785,19 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             [],
         ).unwrap();
 
-        let emp = estimate_empirical_rate(&conn, "codex", "default", now)
+        let emp = estimate_empirical_rate(&conn, "codex", "default", Some("gpt-6.2-sol"), now)
             .unwrap()
             .expect("calibrated empirical rate");
         assert!((emp.net_pct_drop - 61.0).abs() < 1e-6, "expected 78-17=61% drop, got {:?}", emp);
         assert!(
             (emp.tokens_per_pct - 83_500_000.0).abs() < 10_000.0,
             "expected ~83.5M/1% (not 19.9M backfill artifact), got {:?}",
+            emp
+        );
+        // All cache_read on gpt-6.2-sol ($0.10/M) -> 83.5M * $0.10/M = $8.35/1%
+        assert!(
+            (emp.usd_per_pct - 8.35).abs() < 0.05,
+            "expected ~$8.35/1%, got {:?}",
             emp
         );
     }
@@ -9606,5 +9867,72 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         let c3 = rep3.peers.iter().find(|p| p.peer_id == "claude").unwrap();
         assert_eq!(c3.routing_status, "CONSERVE");
         assert!(!c3.throttle_override);
+    }
+
+    #[test]
+    fn model_pricing_and_dollar_cost_weight_input_cache_output_accurately() {
+        // Opus 5.5: $4 in, $0.20 cr, $5 cw, $20 out
+        let opus_cr = token_cost_usd("claude", "claude-opus-5-5", None, 0, 1_000_000, 0, 0);
+        let opus_out = token_cost_usd("claude", "claude-opus-5-5", None, 0, 0, 0, 1_000_000);
+        let opus_mix = token_cost_usd("claude", "claude-opus-5-5", None, 1_000_000, 10_000_000, 1_000_000, 1_000_000);
+        assert!((opus_cr - 0.20).abs() < 1e-6);
+        assert!((opus_out - 20.0).abs() < 1e-6);
+        assert!((opus_mix - 31.0).abs() < 1e-6); // 4 + 2 + 5 + 20 = $31
+
+        // Fable 5.2 ($8/$0.20/$10/$40) is 2x Opus output
+        let fable_out = token_cost_usd("claude", "claude-fable-5-2", None, 0, 0, 0, 1_000_000);
+        assert!((fable_out - 40.0).abs() < 1e-6);
+
+        // Generic "codex" row falls back cleanly to peer_default_model ("gpt-6.2-sol": $2/$0.10/$2/$10)
+        let sol = token_cost_usd("codex", "codex", Some("gpt-6.2-sol"), 1_000_000, 10_000_000, 0, 1_000_000);
+        assert!((sol - 13.0).abs() < 1e-6); // 2 + 1 + 10 = $13
+        let astra = token_cost_usd("codex", "gpt-6.2-astra", Some("gpt-6.2-sol"), 1_000_000, 10_000_000, 0, 1_000_000);
+        assert!((astra - 52.0).abs() < 1e-6); // 8 + 4 + 40 = $52 (4x Sol!)
+
+        // Gemini 4 Neon ($3/$0.15/$3/$15) vs Hydrogen ($1.5/$0.075/$1.5/$7.5)
+        let neon = token_cost_usd("agy", "gemini-4-neon-high", None, 1_000_000, 10_000_000, 0, 1_000_000);
+        let hydro = token_cost_usd("agy", "gemini-4-hydrogen-tiered-xhigh", None, 1_000_000, 10_000_000, 0, 1_000_000);
+        assert!((neon - 19.5).abs() < 1e-6);
+        assert!((hydro - 9.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dollar_weighted_pacing_distinguishes_expensive_output_from_cheap_cache_reads() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 16, 0, 0).unwrap();
+        let reset = (now + ChronoDuration::hours(60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let acc = mk_acct("claude", "vimoin", 200.0, true, Some(50.0), Some(reset), Some(90.0), None);
+        // Target rate to hit 5% reserve in 60h = 45/60 = 0.75%/hr ($22.50/hr at $30/1%).
+        let emp = EmpiricalRate {
+            tokens_per_pct: 100_000_000.0,
+            usd_per_pct: 30.0,
+            net_pct_drop: 20.0,
+            sample_hours: 24.0,
+        };
+        // Exact SAME raw token volume (100M tok/hr: 50M/30m, 300M/3h, 2400M/24h):
+        // Case A: cache-read heavy ($15/hr -> 0.50%/hr <= 0.75%/hr target) -> FULL!
+        let dec_cache = evaluate_pool_pacing_and_throttle(
+            &[acc.clone()], Some(&acc), Some(50.0), false, &[], false, Some(&emp),
+            50_000_000, 300_000_000, 2_400_000_000,
+            7.5, 45.0, 360.0,
+            5.0, 5.0, 15.0, 3.0, 1.0, now,
+        );
+        assert_eq!(dec_cache.routing_status, "FULL", "cheap cache-heavy burn should stay FULL: {:?}", dec_cache);
+        assert!((dec_cache.pacing.actual_rate_pct_per_hr.unwrap() - 0.50).abs() < 0.02);
+        assert!((dec_cache.pacing.actual_usd_per_hr.unwrap() - 15.0).abs() < 0.1);
+
+        // Case B: SAME raw token volume, but output/cache-write heavy ($150/hr -> 5.0%/hr >> 0.75%/hr target) -> CONSERVE!
+        let dec_output = evaluate_pool_pacing_and_throttle(
+            &[acc.clone()], Some(&acc), Some(50.0), false, &[], false, Some(&emp),
+            50_000_000, 300_000_000, 2_400_000_000,
+            75.0, 450.0, 3600.0,
+            5.0, 5.0, 15.0, 3.0, 1.0, now,
+        );
+        assert!(
+            matches!(dec_output.routing_status.as_str(), "CONSERVE" | "MODERATE"),
+            "expensive output-heavy burn must throttle even at identical raw token count: {:?}",
+            dec_output
+        );
+        assert!((dec_output.pacing.actual_rate_pct_per_hr.unwrap() - 5.0).abs() < 0.02);
+        assert!(dec_output.routing_weight < 0.50);
     }
 }
