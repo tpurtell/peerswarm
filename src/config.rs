@@ -377,6 +377,8 @@ pub struct Config {
     #[serde(default)]
     pub watchdog: WatchdogConfig,
     #[serde(default)]
+    pub alerts: AlertsConfig,
+    #[serde(default)]
     pub budget: BudgetConfig,
     #[serde(default)]
     pub dashboard: DashboardConfig,
@@ -541,6 +543,26 @@ fn default_base_backoff_secs() -> u64 {
 }
 fn default_ready_timeout_secs() -> u64 {
     25
+}
+
+/// Item #153. None of these can turn off the first alert for an approval prompt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertsConfig {
+    /// Remind the operator about an open approval prompt until it's seen or gone
+    #[serde(default = "default_true")]
+    pub reminders: bool,
+    /// Use DeepSeek's screen state. When it's off, there are no new checks and its saved rows are ignored
+    #[serde(default = "default_true")]
+    pub screen_check: bool,
+    /// Let `peerswarm server-watch` run. It does nothing until it's started, usually by its own service
+    #[serde(default = "default_true")]
+    pub server_watch: bool,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self { reminders: true, screen_check: true, server_watch: true }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

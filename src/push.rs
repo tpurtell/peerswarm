@@ -875,6 +875,20 @@ pub fn notify_async(
     tag: String,
     ask_id: Option<i64>,
 ) {
+    notify_async_then(ws, title, body, url, tag, ask_id, |_| {});
+}
+
+/// `notify_async`, then `done` with the result, or None if it couldn't be sent at all. `done` never runs if this process
+/// stops first, so until it does, the result isn't known.
+pub fn notify_async_then(
+    ws: &Workspace,
+    title: String,
+    body: String,
+    url: String,
+    tag: String,
+    ask_id: Option<i64>,
+    done: impl FnOnce(Option<&PushDeliverySummary>) + Send + 'static,
+) {
     let hook = test_push_hook_slot()
         .lock()
         .ok()
@@ -888,13 +902,17 @@ pub fn notify_async(
             tag,
             ask_id,
         };
-        if let Err(err) = cb(cap) {
-            append_swarm_log(
-                ws,
-                "WARN",
-                "push",
-                &format!("Web Push '{title}' failed (test hook): {err:#}"),
-            );
+        match cb(cap) {
+            Ok(()) => done(Some(&PushDeliverySummary { attempted: 1, delivered: 1, expired_removed: 0, failed: 0, unclear: 0 })),
+            Err(err) => {
+                append_swarm_log(
+                    ws,
+                    "WARN",
+                    "push",
+                    &format!("Web Push '{title}' failed (test hook): {err:#}"),
+                );
+                done(None);
+            }
         }
         return;
     }
@@ -910,7 +928,9 @@ pub fn notify_async(
                 }
             }))
         });
+        let summary = result.as_ref().ok().cloned();
         finish_pending(id, result);
+        done(summary.as_ref());
     });
     if started.is_err() {
         // This can be the command's own thread, so don't write the log here.
