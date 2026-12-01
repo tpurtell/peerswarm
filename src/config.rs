@@ -569,6 +569,20 @@ pub struct BudgetConfig {
     /// Queued hardware/gate resource ticket depth above which advisor warns to pause spawning GPU/gate-bound tasks
     #[serde(default = "default_max_queued_hw")]
     pub max_queued_hw_before_throttle: usize,
+    /// Minimum settle/cooldown minutes between automatic pacing-surplus scheduling pokes (0 = disabled; recommended 30).
+    /// When enabled, `peerswarm serve` sends one compact scheduling-poke digest to the peer with the largest pacing
+    /// surplus so it can batch-assign/reassign 1-2 items per surplus peer and then let burn rates settle.
+    #[serde(default)]
+    pub pacing_poke_cooldown_mins: u64,
+    /// Minimum projected leftover % at weekly reset (or linear pace surplus %) for a peer to qualify as under-burning (default 5.0).
+    #[serde(default = "default_pacing_poke_min_surplus_pct")]
+    pub pacing_poke_min_surplus_pct: f64,
+    /// Consecutive minutes a pacing-surplus condition must persist before firing a scheduling poke (default 10).
+    #[serde(default = "default_pacing_poke_idle_mins")]
+    pub pacing_poke_idle_mins: u64,
+    /// Maximum unblocked open items included in a scheduling poke candidate shortlist (default 12).
+    #[serde(default = "default_pacing_poke_max_candidates")]
+    pub pacing_poke_max_candidates: usize,
 }
 
 impl Default for BudgetConfig {
@@ -582,6 +596,10 @@ impl Default for BudgetConfig {
             max_concurrent_wip_per_peer: default_max_wip_per_peer(),
             max_pending_merges_before_throttle: default_max_pending_merges(),
             max_queued_hw_before_throttle: default_max_queued_hw(),
+            pacing_poke_cooldown_mins: 0,
+            pacing_poke_min_surplus_pct: default_pacing_poke_min_surplus_pct(),
+            pacing_poke_idle_mins: default_pacing_poke_idle_mins(),
+            pacing_poke_max_candidates: default_pacing_poke_max_candidates(),
         }
     }
 }
@@ -606,6 +624,15 @@ fn default_max_pending_merges() -> usize {
 }
 fn default_max_queued_hw() -> usize {
     4
+}
+fn default_pacing_poke_min_surplus_pct() -> f64 {
+    5.0
+}
+fn default_pacing_poke_idle_mins() -> u64 {
+    10
+}
+fn default_pacing_poke_max_candidates() -> usize {
+    12
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

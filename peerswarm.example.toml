@@ -38,6 +38,11 @@ auto_failover = true
 failover_cooldown_secs = 1800
 max_concurrent_wip_per_peer = 3
 max_pending_merges_before_throttle = 4
+# Zero-token pacing-surplus scheduling poke (0 = disabled; recommended 30m settle cooldown)
+pacing_poke_cooldown_mins = 30
+pacing_poke_min_surplus_pct = 5.0
+pacing_poke_idle_mins = 10
+pacing_poke_max_candidates = 12
 
 [dashboard]
 # Auto-launched in a tmux window whenever `peerswarm launch` runs (read-only LAN web UI + collector)

@@ -3257,9 +3257,11 @@ pub(crate) fn sort_host_disks(disks: &mut [ExternalHostDisk], primary_path: Opti
     });
 }
 
-/// Zero-token GPU-idle watchdog: alerts `master` once per cooldown window when primary compute
-/// GPUs sit below `idle_util_threshold_pct` with no held hardware locks or running durable jobs
-/// for >= `idle_alert_mins` while open work items exist.
+/// Zero-token GPU-idle watchdog: sends a GPU-priority scheduling poke once per cooldown window
+/// when primary compute GPUs sit below `idle_util_threshold_pct` with no held non-CPU hardware
+/// locks or GPU-locked durable jobs for >= `idle_alert_mins` while open work items exist.
+/// Routes to the peer with the largest pacing surplus (falling back to `master` when pacing is
+/// unknown or balanced).
 pub fn evaluate_gpu_idle_alert(ws: &Workspace, conn: &Connection) -> Result<bool> {
     let cfg = &ws.config.telemetry;
     if cfg.idle_alert_mins == 0 {
@@ -3277,19 +3279,10 @@ pub fn evaluate_gpu_idle_alert(ws: &Workspace, conn: &Connection) -> Result<bool
         return Ok(false);
     }
 
-    // Any active non-CPU hardware lock or running durable job?
-    let held_hw: i64 = conn.query_row(
-        "SELECT COUNT(DISTINCT resource) FROM resource_allocations
-         WHERE resource NOT IN ('build', 'cpu-gate')",
-        [],
-        |r| r.get(0),
-    )?;
-    let running_jobs: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM jobs WHERE status = 'running'",
-        [],
-        |r| r.get(0),
-    )?;
-    if held_hw > 0 || running_jobs > 0 {
+    // Only non-CPU hardware locks or GPU-locked durable jobs suppress GPU-idle alerts.
+    // CPU-only `build`, `cpu-gate`, and `maxq-build` jobs must NOT mask idle GPUs!
+    let (held_hw, running_gpu_jobs) = crate::schedule::count_active_gpu_or_hw_work(conn);
+    if held_hw > 0 || running_gpu_jobs > 0 {
         let _ = delete_meta(conn, "gpu_idle_since");
         return Ok(false);
     }
@@ -3332,7 +3325,10 @@ pub fn evaluate_gpu_idle_alert(ws: &Workspace, conn: &Connection) -> Result<bool
         return Ok(false);
     }
 
-    // Respect cooldown between alerts
+    // Respect GPU cooldown, unread-poke dedupe, and shared settle window.
+    if crate::schedule::has_unread_scheduling_poke(conn) {
+        return Ok(false);
+    }
     if let Some(last_dt) = get_meta(conn, "gpu_idle_last_alert")
         .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
         .map(|dt| dt.with_timezone(&Utc))
@@ -3341,40 +3337,24 @@ pub fn evaluate_gpu_idle_alert(ws: &Workspace, conn: &Connection) -> Result<bool
             return Ok(false);
         }
     }
+    let cross_cooldown = if ws.config.budget.pacing_poke_cooldown_mins > 0 {
+        cfg.idle_alert_cooldown_mins
+            .min(ws.config.budget.pacing_poke_cooldown_mins)
+    } else {
+        0
+    };
+    if crate::schedule::recent_poke_cooldown_active(conn, now, cross_cooldown) {
+        return Ok(false);
+    }
 
-    let host_summary: Vec<String> = tracked
-        .iter()
-        .map(|g| format!("{}:gpu{}={:.0}%", g.host, g.gpu_index, g.util_pct))
-        .collect();
-    let msg = format!(
-        "Primary GPUs ({}) have been idle (<{:.0}% util, 0 hardware locks, 0 running durable jobs) for {}m while {} open work item(s) exist. Check `peerswarm item list`, `peerswarm resource status`, and `peerswarm peer health` to keep hardware fed.",
-        host_summary.join(", "),
-        cfg.idle_util_threshold_pct,
-        idle_mins,
-        open_items
-    );
-
-    let _ = mail::send_mail(
+    let plan = crate::schedule::build_scheduling_poke_plan_at(
         ws,
         conn,
-        SendMailInput {
-            from_peer: "operator",
-            to_target: "master",
-            kind: "alert",
-            priority: "high",
-            subject: &format!("GPU idle alert: {}m idle ({} open items)", idle_mins, open_items),
-            body: &msg,
-            item_id: None,
-            tier_hint: None,
-            thread_id: None,
-            artifact_path: None,
-            allow_nudge: true,
-        },
-    );
-    set_meta(conn, "gpu_idle_last_alert", &now_s)?;
-    let _ = log_event(conn, "telemetry.gpu_idle_alert", "operator", &msg, None);
-    append_swarm_log(ws, "WARN", "gpu-idle", &msg);
-    Ok(true)
+        crate::schedule::SchedulingPokeKind::GpuIdle,
+        now,
+        Some(idle_mins),
+    )?;
+    crate::schedule::dispatch_scheduling_poke(ws, conn, &plan, now)
 }
 
 pub fn sample_local_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {

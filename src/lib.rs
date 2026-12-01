@@ -2816,9 +2816,50 @@ pub fn run(cli: Cli) -> Result<i32> {
             title,
             exclude,
             no_probe,
+            poke_preview,
+            poke,
+            gpu_priority,
         } => {
             let conn = db::open_workspace_db(&ws)?;
             let _ = usage::sync_token_usage(&ws, &conn);
+            if poke_preview || poke {
+                let poke_kind = if gpu_priority {
+                    schedule::SchedulingPokeKind::GpuIdle
+                } else {
+                    schedule::SchedulingPokeKind::PacingSurplus
+                };
+                let now = chrono::Utc::now();
+                let plan = schedule::build_scheduling_poke_plan_at(&ws, &conn, poke_kind, now, None)?;
+                let dispatched = if poke {
+                    schedule::dispatch_scheduling_poke(&ws, &conn, &plan, now)?
+                } else {
+                    false
+                };
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "dispatched": dispatched,
+                            "plan": plan,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "=== PeerSwarm Scheduling Poke ({:?}{}) ===",
+                        plan.kind,
+                        if dispatched { " DISPATCHED" } else { " PREVIEW" }
+                    );
+                    println!(
+                        "Selector peer: {} | Surplus: [{}] | Donors: [{}]",
+                        plan.selector_peer.as_deref().unwrap_or("(NONE)"),
+                        plan.surplus_peers.join(", "),
+                        plan.donor_peers.join(", ")
+                    );
+                    println!("Subject: {}\n", plan.subject);
+                    println!("{}", plan.body);
+                }
+                return Ok(0);
+            }
             let advice = schedule::recommend_peer_with_excludes(
                 &ws,
                 &conn,

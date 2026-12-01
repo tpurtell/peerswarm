@@ -14,6 +14,7 @@ use crate::pm;
 use crate::push;
 use crate::resource;
 use crate::review;
+use crate::schedule;
 use crate::sessions;
 use crate::summarizer;
 use crate::tmux;
@@ -323,10 +324,12 @@ pub fn collect_once(
     // 4b. Incremental bounded session-log indexing into separate `sessions.db` (zero peerswarm.db lock!)
     let _ = sessions::index_all_sessions(ws, Some(conn), Some(Duration::from_millis(400)));
 
-    // 5. Fleet GPU sampling (external gpu-powerd-webui DB if configured, else local nvidia-smi) + idle alert
+    // 5. Fleet GPU sampling (external gpu-powerd-webui DB if configured, else local nvidia-smi) +
+    //    zero-token GPU-idle and pacing-surplus scheduling pokes
     if sample_gpus {
         let _ = usage::sample_gpus(ws, conn);
         let _ = usage::evaluate_gpu_idle_alert(ws, conn);
+        let _ = schedule::evaluate_pacing_poke(ws, conn);
     }
 
     // 6. Idle-gated `/usage` probe

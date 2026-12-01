@@ -29167,3 +29167,340 @@ api_key_file = "{ds_key}"
     let _ = TcpStream::connect(addr);
     let _ = handle.join();
 }
+
+#[test]
+fn test_pacing_surplus_and_gpu_idle_scheduling_pokes() {
+    use peerswarm::{db, mail, pm, schedule, usage};
+
+    let (_tmp, root) = setup_temp_repo();
+
+    // Enable pacing poke (30m settle cooldown, 10m persistence, 5% min surplus) and GPU idle poke (15m).
+    let extra_toml = r#"
+[budget]
+moderate_below_pct = 20.0
+conserve_below_pct = 8.0
+max_concurrent_wip_per_peer = 6
+pacing_poke_cooldown_mins = 30
+pacing_poke_min_surplus_pct = 5.0
+pacing_poke_idle_mins = 10
+pacing_poke_max_candidates = 12
+
+[telemetry]
+alert_hosts = ["raptor"]
+idle_alert_mins = 15
+idle_util_threshold_pct = 10.0
+idle_alert_cooldown_mins = 30
+"#;
+    let mut cfg_txt = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    // Strip any existing [budget] / [telemetry] blocks if present? setup_temp_repo has no [telemetry] and default [budget],
+    // wait: let's check by only appending if not already defined; replace existing [budget] or insert keys cleanly.
+    if cfg_txt.contains("[budget]") {
+        cfg_txt = cfg_txt.replace(
+            "[budget]\n",
+            "[budget]\npacing_poke_cooldown_mins = 30\npacing_poke_min_surplus_pct = 5.0\npacing_poke_idle_mins = 10\npacing_poke_max_candidates = 12\n",
+        );
+    } else {
+        cfg_txt.push_str(extra_toml);
+    }
+    if !cfg_txt.contains("[telemetry]") {
+        cfg_txt.push_str(
+            "\n[telemetry]\nalert_hosts = [\"raptor\"]\nidle_alert_mins = 15\nidle_util_threshold_pct = 10.0\nidle_alert_cooldown_mins = 30\n",
+        );
+    }
+    std::fs::write(root.join("peerswarm.toml"), cfg_txt).unwrap();
+
+    let ws = Workspace::load_from_root(root.clone()).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let now = chrono::Utc::now();
+    let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    // Seed realistic usage snapshots matching our live scenario:
+    // - codex: 20% weekly left, resets in 10h (ideal remaining = 10/168 = 6.0% -> pace = +14.0% SURPLUS!)
+    // - claude: 25% weekly left, resets in 108h (ideal = 64.3% -> pace = -39.3% DONOR!)
+    // - agy: 99% weekly left, resets in 165h (ideal = 98.2% -> pace = +0.8%, idle 0 subs/jobs -> SURPLUS #2!)
+    let codex_reset = (now + chrono::Duration::hours(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let claude_reset = (now + chrono::Duration::hours(108)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let agy_reset = (now + chrono::Duration::hours(165)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    usage::record_usage_snapshot(
+        &conn,
+        "codex",
+        "default",
+        &usage::ParsedUsage {
+            weekly_remaining_pct: Some(20.0),
+            weekly_resets_at: Some(codex_reset),
+            source: "test".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    usage::record_usage_snapshot(
+        &conn,
+        "claude",
+        "default",
+        &usage::ParsedUsage {
+            weekly_remaining_pct: Some(25.0),
+            weekly_resets_at: Some(claude_reset),
+            source: "test".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    usage::record_usage_snapshot(
+        &conn,
+        "agy",
+        "default",
+        &usage::ParsedUsage {
+            weekly_remaining_pct: Some(99.0),
+            weekly_resets_at: Some(agy_reset),
+            source: "test".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE peers SET status = 'idle' WHERE id IN ('codex', 'claude', 'agy')",
+        [],
+    )
+    .unwrap();
+
+    // Seed active milestone + diverse items:
+    let ms = pm::create_milestone(&conn, "v8", "Active milestone", true, None, None).unwrap();
+
+    // 1. Reclaimable p1 open item owned by donor `claude` (no pin) -> MUST appear and be tagged donor_owned
+    let it_reclaim = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Fix weekly quota pacing after 5h reset",
+            body: "Pure Rust pacing bug in usage.rs",
+            kind: "bug",
+            priority: "p1",
+            tier: "standard",
+            milestone: Some(&ms.title),
+            parent_id: None,
+            owner_peer: Some("claude"),
+            created_by: "claude",
+            branch: None,
+            labels: "peerswarm,rust",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    pm::add_comment(&conn, it_reclaim.id, "claude", "Confirmed in usage.rs; ready to fix.").unwrap();
+
+    // 2. Vendor-pinned Fable UX item owned by donor `claude` -> MUST BE EXCLUDED from pacing poke when claude is donor!
+    let it_fable = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Dashboard UX polish",
+            body: "Fable UX redesign",
+            kind: "feature",
+            priority: "p0",
+            tier: "premium",
+            milestone: Some(&ms.title),
+            parent_id: None,
+            owner_peer: Some("claude"),
+            created_by: "claude",
+            branch: None,
+            labels: "dashboard,pin:claude",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+
+    // 3. Explicitly held p0 item -> MUST BE EXCLUDED!
+    let it_held = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Paused status-line experiment",
+            body: "Wait for refresh verification",
+            kind: "feature",
+            priority: "p0",
+            tier: "standard",
+            milestone: Some(&ms.title),
+            parent_id: None,
+            owner_peer: None,
+            created_by: "claude",
+            branch: None,
+            labels: "hold",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+
+    // 4. GPU perf item (unowned, p2) -> appears in pacing poke AND rises to #1 in GPU idle poke!
+    let it_gpu = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "ERNIE 5.5 kernel row curves on RTX",
+            body: "GPU benchmark sweep",
+            kind: "perf",
+            priority: "p2",
+            tier: "standard",
+            milestone: Some(&ms.title),
+            parent_id: None,
+            owner_peer: None,
+            created_by: "agy",
+            branch: None,
+            labels: "gpu,bench",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+
+    // 5. Blocked item (with comment) -> MUST appear in blocked_items so selector can check release!
+    let it_blocked = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Schema v24 lock fix",
+            body: "Waiting for v24 freeze lift",
+            kind: "bug",
+            priority: "p1",
+            tier: "standard",
+            milestone: Some(&ms.title),
+            parent_id: None,
+            owner_peer: Some("agy"),
+            created_by: "agy",
+            branch: None,
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    conn.execute("UPDATE items SET status = 'blocked' WHERE id = ?1", rusqlite::params![it_blocked.id]).unwrap();
+    pm::add_comment(&conn, it_blocked.id, "agy", "Blocked on: v24 DB schema freeze.").unwrap();
+
+    // Verify plan selection & filtering
+    let plan = schedule::build_scheduling_poke_plan_at(
+        &ws,
+        &conn,
+        schedule::SchedulingPokeKind::PacingSurplus,
+        now,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        plan.selector_peer.as_deref(),
+        Some("codex"),
+        "codex (+14% pace, 10h urgency) must be chosen as selector over agy/claude: {:?}",
+        plan.peers
+    );
+    assert!(plan.surplus_peers.contains(&"codex".to_string()));
+    assert!(plan.donor_peers.contains(&"claude".to_string()));
+    assert!(!plan.surplus_peers.contains(&"claude".to_string()));
+    assert!(
+        plan.candidates.iter().any(|c| c.id == it_reclaim.id && c.donor_owned),
+        "non-pinned donor item must be surfaced as reclaimable"
+    );
+    assert!(
+        !plan.candidates.iter().any(|c| c.id == it_fable.id),
+        "pin:claude item must be excluded when claude is a donor"
+    );
+    assert!(
+        !plan.candidates.iter().any(|c| c.id == it_held.id),
+        "hold-labeled item must be excluded"
+    );
+    assert_eq!(plan.blocked_items.len(), 1);
+    assert_eq!(plan.blocked_items[0].id, it_blocked.id);
+    assert!(plan.body.contains("Confirmed in usage.rs"));
+    assert!(plan.body.contains("Blocked on: v24 DB schema freeze."));
+
+    // Verify persistence timer + dispatch + unread dedupe + settle cooldown:
+    // First call seeds `pacing_surplus_since` and does NOT fire immediately.
+    assert!(schedule::evaluate_pacing_poke_at(&ws, &conn, now).unwrap().is_none());
+    // 5m later (< 10m persistence) -> still does NOT fire.
+    assert!(
+        schedule::evaluate_pacing_poke_at(&ws, &conn, now + chrono::Duration::minutes(5))
+            .unwrap()
+            .is_none()
+    );
+    // 12m later (>= 10m persistence) -> fires ONCE to codex!
+    let fired = schedule::evaluate_pacing_poke_at(&ws, &conn, now + chrono::Duration::minutes(12))
+        .unwrap()
+        .expect("pacing poke should fire after 10m persistence");
+    assert_eq!(fired.selector_peer.as_deref(), Some("codex"));
+    let codex_inbox = mail::inbox(&conn, "codex", true, 10).unwrap();
+    assert_eq!(codex_inbox.len(), 1);
+    assert!(codex_inbox[0].subject.starts_with("Scheduling poke:"));
+
+    // While poke is unread, even 60m later -> MUST NOT send a duplicate poke!
+    assert!(
+        schedule::evaluate_pacing_poke_at(&ws, &conn, now + chrono::Duration::minutes(72))
+            .unwrap()
+            .is_none(),
+        "must not stack a second poke while prior poke is unread"
+    );
+
+    // Ack the poke, then check 10m later (< 30m settle cooldown) -> MUST NOT fire yet!
+    mail::ack_messages(&conn, &[codex_inbox[0].id], Some("codex")).unwrap();
+    assert!(
+        schedule::evaluate_pacing_poke_at(&ws, &conn, now + chrono::Duration::minutes(22))
+            .unwrap()
+            .is_none(),
+        "settle cooldown must hold for 30m after dispatch"
+    );
+
+    // Verify GPU-idle CPU-job bug fix:
+    // Seed an idle GPU snapshot on raptor + a CPU-only running job (`locks_json = '["build"]'`).
+    conn.execute(
+        "INSERT INTO gpu_snapshots (host, gpu_index, name, util_pct, mem_used_mb, mem_total_mb, temp_c, power_w, created_at)
+         VALUES ('raptor', 0, 'RTX PRO 6000', 0.0, 100, 97887, 38.0, 20.0, ?1)",
+        rusqlite::params![now_s],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+         VALUES ('cpu-compile', 'unit-cpu-1', 'local', 'claude', '/tmp', '[\"build\"]', 'cargo test', '/tmp/c.log', '/tmp/c.exit', 'running', ?1)",
+        rusqlite::params![now_s],
+    )
+    .unwrap();
+    // Clear recent poke cooldown and restore codex's headless-test breaker so codex is healthy again.
+    conn.execute("UPDATE peers SET status = 'idle', breaker_state = 'closed' WHERE id = 'codex'", []).unwrap();
+    db::delete_meta(&conn, "scheduling_poke_last_sent_at").unwrap();
+    // Backdate gpu_idle_since to 20m ago -> CPU-only job MUST NOT suppress GPU idle poke!
+    let old_gpu_idle = (chrono::Utc::now() - chrono::Duration::minutes(20))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    db::set_meta(&conn, "gpu_idle_since", &old_gpu_idle).unwrap();
+    assert!(
+        usage::evaluate_gpu_idle_alert(&ws, &conn).unwrap(),
+        "CPU-only build job must NOT suppress GPU-idle scheduling poke"
+    );
+    let codex_gpu_mail = mail::inbox(&conn, "codex", true, 10).unwrap();
+    assert_eq!(codex_gpu_mail.len(), 1, "GPU poke should route to highest-surplus peer codex");
+    assert!(codex_gpu_mail[0].subject.contains("GPU idle alert"));
+    // GPU-affinity item must rank ahead of p1 CPU bug in GPU-priority plan!
+    let gpu_plan = schedule::build_scheduling_poke_plan_at(
+        &ws,
+        &conn,
+        schedule::SchedulingPokeKind::GpuIdle,
+        now,
+        Some(20),
+    )
+    .unwrap();
+    assert_eq!(
+        gpu_plan.candidates[0].id, it_gpu.id,
+        "GPU-affinity item must rank #1 during a GPU-idle poke"
+    );
+
+    // Conversely, adding a GPU-locked running job (`locks_json = '["gpu0"]'`) MUST suppress GPU-idle!
+    mail::ack_messages(&conn, &[codex_gpu_mail[0].id], Some("codex")).unwrap();
+    db::delete_meta(&conn, "gpu_idle_last_alert").unwrap();
+    db::delete_meta(&conn, "scheduling_poke_last_sent_at").unwrap();
+    db::set_meta(&conn, "gpu_idle_since", &old_gpu_idle).unwrap();
+    conn.execute(
+        "INSERT INTO jobs (name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at)
+         VALUES ('gpu-bench', 'unit-gpu-1', 'local', 'agy', '/tmp', '[\"gpu0\"]', './bench.py', '/tmp/g.log', '/tmp/g.exit', 'running', ?1)",
+        rusqlite::params![now_s],
+    )
+    .unwrap();
+    assert!(
+        !usage::evaluate_gpu_idle_alert(&ws, &conn).unwrap(),
+        "GPU-locked running job MUST suppress GPU-idle poke and clear gpu_idle_since"
+    );
+    assert!(db::get_meta(&conn, "gpu_idle_since").is_none());
+}

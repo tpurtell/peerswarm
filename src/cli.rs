@@ -237,6 +237,15 @@ pub enum Commands {
         /// Use cached DB peer state without live tmux probing
         #[arg(long)]
         no_probe: bool,
+        /// Preview the pacing-surplus / GPU scheduling poke digest without sending mail
+        #[arg(long)]
+        poke_preview: bool,
+        /// Dispatch one scheduling poke immediately to the highest-surplus selector peer
+        #[arg(long)]
+        poke: bool,
+        /// Use GPU-idle priority ordering when running `--poke-preview` or `--poke`
+        #[arg(long)]
+        gpu_priority: bool,
     },
 
     /// Restart-proof durable detached background jobs (systemd-run --user locally or over SSH)
