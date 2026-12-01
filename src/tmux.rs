@@ -2247,6 +2247,18 @@ pub fn send_tmux_key(target: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Health's diagnostic for codex showing a subagent and no prompt.
+const CODEX_SUBAGENT_VIEW: &str = "viewing subagent (direct input disabled)";
+
+/// For normal nudges: codex's subagent view is open, and no prompt shows. A
+/// prompt, even with a draft, means that its chat only quotes that view. The
+/// keys that leave the view could change a draft, so this checks every row.
+fn codex_subagent_view_proven(pane: &PaneProcess) -> bool {
+    matches!(screen_if_ready_for_keys(pane), Ok(Some(screen))
+        if classify_screen("codex", &screen).1.as_deref() == Some(CODEX_SUBAGENT_VIEW)
+            && !screen.lines().any(|l| cli_prompt_line("codex", l)))
+}
+
 /// Detect whether a Codex TUI pane is currently focused inside a child sub-agent view
 /// where direct input is disabled (`This sub-agent is controlled by its parent. Direct input is disabled.`).
 pub fn is_codex_subagent_view(raw_screen: &str) -> bool {
@@ -2265,6 +2277,11 @@ pub fn is_codex_subagent_view(raw_screen: &str) -> bool {
 /// via Alt+arrow agent-switching keys before sending a prompt/nudge.
 /// Returns `true` if the pane is now on an interactive prompt (not a disabled sub-agent view).
 pub fn ensure_codex_main_view(target: &str) -> bool {
+    leave_codex_subagent_view(target, || true)
+}
+
+/// `may_press` is checked just before each key. If it says no, this stops.
+fn leave_codex_subagent_view(target: &str, may_press: impl Fn() -> bool) -> bool {
     let Ok(mut screen) = capture_pane(target, 35) else {
         return false;
     };
@@ -2281,6 +2298,9 @@ pub fn ensure_codex_main_view(target: &str) -> bool {
             break;
         }
         let key = keys[key_idx];
+        if !may_press() {
+            return false;
+        }
         if send_tmux_key(target, key).is_err() {
             key_idx += 1;
             continue;
@@ -2304,10 +2324,13 @@ pub fn ensure_codex_main_view(target: &str) -> bool {
 /// it never looks for agy's usage screen. Crash recovery uses it too: see
 /// `send_tmux_line_outside_usage_screen`.
 pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
-    type_line(target, text, false).map(|_| ())
+    type_line(target, text, false, None).map(|_| ())
 }
 
-/// `send_tmux_line` for nudges (forced ones too), launch and managed restart.
+const NUDGE_REFUSED: &str = "the peer's screen changed or isn't safe to type into, so nothing was typed";
+
+/// `send_tmux_line` for forced nudges, launch and managed restart. A normal
+/// nudge adds its own check just before the text: see `nudge_text_refused`.
 /// For agy, it looks before the text, before Enter and before the second
 /// Enter. Some is the reason it stopped. It never presses Escape. If the
 /// screen cannot be read, it types as before. Looking and typing are separate
@@ -2317,10 +2340,14 @@ pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
 /// usage screen before its prompt box is drawn. Refusing that unclear screen
 /// could stop the recovery prompt. It types only into a new process.
 pub(crate) fn send_tmux_line_outside_usage_screen(cli: &str, target: &str, text: &str) -> Result<Option<&'static str>> {
-    type_line(target, text, cli == "agy")
+    type_line(target, text, cli == "agy", None)
 }
 
-fn type_line(target: &str, text: &str, avoid_agy_usage: bool) -> Result<Option<&'static str>> {
+/// `nudge` is for normal nudges only: the CLI, and the pane and process that
+/// the health check saw. One tmux call reads the screen and checks the pane
+/// just before the text, with nothing in between. The text is a separate tmux
+/// command, so a change in the last moment can still be missed.
+fn type_line(target: &str, text: &str, avoid_agy_usage: bool, nudge: Option<(&str, &PaneProcess)>) -> Result<Option<&'static str>> {
     // A window name could start to mean another pane, so every look and key uses this one pane, in copy mode too.
     let pane = if avoid_agy_usage { tmux_cmd(&["display-message", "-p", "-t", target, "#{pane_id}"]).ok() } else { None }
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -2334,6 +2361,12 @@ fn type_line(target: &str, text: &str, avoid_agy_usage: bool) -> Result<Option<&
     // Scale settle delay with text length so Ratatui/Ink TUIs (especially Codex on long prompts)
     // finish flushing the pasted buffer before Enter arrives instead of swallowing Enter.
     let single_line = text.replace('\r', "").replace('\n', " ");
+    if let Some((cli, pane)) = nudge {
+        match screen_if_ready_for_keys(pane) {
+            Ok(Some(screen)) if !nudge_text_refused(cli, &screen) => {}
+            _ => return Ok(Some(NUDGE_REFUSED)),
+        }
+    }
     let out = tmux_cmd(&["send-keys", "-t", target, "-l", &single_line])?;
     if !out.status.success() {
         bail!(
@@ -2819,7 +2852,7 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
     if cli == "codex" && is_codex_subagent_view(&cleaned) {
         return (
             "idle",
-            Some("viewing subagent (direct input disabled)".to_string()),
+            Some(CODEX_SUBAGENT_VIEW.to_string()),
             None,
         );
     }
@@ -3474,6 +3507,34 @@ fn claude_work_signs() -> &'static [Regex; 2] {
     ].map(|r| Regex::new(r).unwrap()))
 }
 
+/// For normal nudges ONLY (item #149): must the text not be typed? These are
+/// known dangers, by the rules that other checks already use: an approval or
+/// trust prompt, agy's feedback question, agy's or Claude's usage screen, and
+/// codex's subagent view or status row. A screen that shows none of them may
+/// still be unsafe. Unknown footers don't refuse, because missed mail is worse.
+/// codex's replies can start with "• Waiting" or say "2 queued", so only a row
+/// that ends like its status row is work: "• Working (12s • esc to interrupt)".
+fn nudge_danger(cli: &str, screen: &str) -> bool {
+    let codex_works = |screen: &str| screen.lines().rev().filter(|l| !l.trim().is_empty()).take(14)
+        .any(|l| l.trim_end().ends_with("esc to interrupt)"));
+    screen_has_approval_modal(screen)
+        || feedback_question_shown(screen)
+        || cli == "agy" && agy_usage_screen_may_be_open(screen)
+        || crate::usage::usage_overlay(cli, screen)
+        || cli == "codex" && (is_codex_subagent_view(screen) || codex_works(screen))
+}
+
+/// For normal nudges ONLY, just before the text. It must show no known danger,
+/// be idle by the same rule as health, and show no codex draft. codex 0.172.0's
+/// placeholder isn't a draft. Claude's grey suggestions can't be told apart
+/// from drafts in plain text, so they don't refuse.
+fn nudge_text_refused(cli: &str, screen: &str) -> bool {
+    let prompt = screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12).find(|l| cli_prompt_line(cli, l));
+    let codex_draft = cli == "codex" && prompt.is_some_and(|l|
+        !screen_has_empty_prompt(cli, l) && !l.trim_start().trim_start_matches('›').trim_start().starts_with("Ask Codex"));
+    nudge_danger(cli, screen) || codex_draft || classify_screen(cli, screen).0 != "idle"
+}
+
 pub(crate) fn screen_has_approval_modal(screen: &str) -> bool {
     let cleaned = strip_ansi(screen);
     let lines: Vec<&str> = cleaned.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -3552,7 +3613,18 @@ pub fn maybe_nudge_peer(
         bail!("cannot nudge {}: tmux target {} is not running", peer_id, health.tmux_target);
     }
 
-    if health.cli == "codex" && !ensure_codex_main_view(&health.tmux_target) {
+    // A normal nudge only types into the pane and process that the health check saw, and never in copy mode.
+    let pane = pane_ready_for_keys(&health.tmux_target).filter(|p| Some(p.pid) == health.pane_pid);
+    if !force && pane.is_none() {
+        return Ok(NudgeOutcome { peer_id: peer_id.to_string(), nudged: false, reason: NUDGE_REFUSED.to_string() });
+    }
+    let nudge = pane.as_ref().filter(|_| !force);
+    let main_view = match nudge {
+        Some(pane) if health.cli == "codex" => !codex_subagent_view_proven(pane)
+            || leave_codex_subagent_view(&pane.id, || codex_subagent_view_proven(pane)),
+        _ => health.cli != "codex" || ensure_codex_main_view(&health.tmux_target),
+    };
+    if !main_view {
         return Ok(NudgeOutcome {
             peer_id: peer_id.to_string(),
             nudged: false,
@@ -3568,7 +3640,11 @@ pub fn maybe_nudge_peer(
                 health.unacked_count.max(1)
             )
         });
-    if let Some(reason) = send_tmux_line_outside_usage_screen(&health.cli, &health.tmux_target, &text)? {
+    let refused = match nudge {
+        Some(pane) => type_line(&pane.id, &text, health.cli == "agy", Some((&health.cli, pane)))?,
+        None => send_tmux_line_outside_usage_screen(&health.cli, &health.tmux_target, &text)?,
+    };
+    if let Some(reason) = refused {
         return Ok(NudgeOutcome { peer_id: peer_id.to_string(), nudged: false, reason: reason.to_string() });
     }
 
