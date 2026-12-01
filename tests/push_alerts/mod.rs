@@ -736,6 +736,7 @@ fn a_restarted_server_alerts_only_for_new_prompts() {
     checks(2);
     show_screen(&peer, 'A');
     wait("no first alert", &|| receiver.paths().len() == 1);
+    wait("the first alert was never logged", &|| push_log(&peer.ws).len() == 1);
     running.terminate_and_wait();
     other_check();
     let mut running = serve();
