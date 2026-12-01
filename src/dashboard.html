@@ -2407,13 +2407,23 @@ function budgetNotices() {
     failover: (n) => `${n.peer} switched to ${n.to || 'its backup account'}`,
     failover_return: (n) => `${n.peer} is back on ${n.to || 'its main account'}`,
   };
+  const livePeers = Object.create(null);
+  for (const p of (SNAP?.budget?.peers || [])) if (p && p.peer_id) livePeers[p.peer_id] = p;
+  const seenThrottled = new Set();
   return raw.map(x => {
     const n = { id: x.id, kind: String(x.transition || x.kind || ''), peer: x.peer_id || '', account: x.account || '', from: x.old_state || '', to: x.new_state || '',
       body: x.body || '', at: x.created_at, read: !!x.read_at, url: typeof x.url === 'string' && x.url.startsWith('/#') ? x.url.slice(1) : '' };
     n.sev = ['info', 'warn', 'crit'].includes(x.severity) ? x.severity : n.kind === 'exhausted' ? 'crit' : /throttl|credits/.test(n.kind) ? 'warn' : 'info';
     n.title = x.title || (titles[n.kind] ? titles[n.kind](n) : `${n.peer || 'Swarm'}: ${n.kind.replace(/_/g, ' ')}`);
     return n;
-  }).filter(n => n.id != null && !n.read && !BN_SEEN.has(String(n.id))).sort((a, b) => ms2(b.at) - ms2(a.at)).slice(0, 6);
+  }).filter(n => n.id != null && !n.read && !BN_SEEN.has(String(n.id))).sort((a, b) => ms2(b.at) - ms2(a.at)).filter(n => {
+    if (n.kind !== 'throttled') return true;
+    const lp = livePeers[n.peer];
+    if (lp && (lp.throttle_override || lp.routing_status === 'FULL')) return false;
+    if (seenThrottled.has(n.peer)) return false;
+    seenThrottled.add(n.peer);
+    return true;
+  }).slice(0, 6);
 }
 function dismissBudgetNotice(id) {
   BN_SEEN.add(String(id)); LS.set('ps_bn_seen', [...BN_SEEN].slice(-200));

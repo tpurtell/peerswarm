@@ -5224,12 +5224,20 @@ pub fn set_throttle_override(
     }
     let key = throttle_override_key(peer_id);
     if enabled {
+        let now_s = now_iso();
         let payload = serde_json::json!({
             "enabled": true,
-            "updated_at": now_iso(),
+            "updated_at": now_s,
             "reason": reason.map(str::trim).filter(|s| !s.is_empty()),
         });
         set_meta(conn, &key, &payload.to_string())?;
+        // Immediately auto-dismiss any unread throttling notices for this peer.
+        let _ = conn.execute(
+            "UPDATE operator_notices SET read_at = ?1
+             WHERE kind = 'budget_notice' AND peer_id = ?2
+               AND transition = 'throttled' AND read_at IS NULL",
+            params![now_s, peer_id],
+        );
     } else {
         delete_meta(conn, &key)?;
     }
@@ -5478,19 +5486,28 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             None
         };
 
-        // Finalize per-account `budget_state` now that peer `routing_status` is known (§9.1)
+        // Finalize per-account `budget_state` now that peer `routing_status` is known (§9.1).
+        // Routine narrow-band predictive pacing (>20% remaining, weight > 0.65) stays calm
+        // (`healthy`) instead of lighting up orange warning pills on every pacing wiggle.
+        let is_material_peer_throttle = is_material_throttle_state(
+            &routing_status,
+            routing_weight,
+            &pool_pacing.throttle_mode,
+            throttle_override,
+            active_eff_rem,
+        );
         for av in &mut acc_views {
             av.budget_state = compute_account_budget_state(
                 av.consuming_credits,
                 av.exhausted,
                 av.weekly_remaining_pct,
                 av.credits_balance,
-                av.is_active && matches!(routing_status.as_str(), "MODERATE" | "CONSERVE"),
+                av.is_active && is_material_peer_throttle,
             )
             .to_string();
         }
 
-        if matches!(routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED") {
+        if routing_status == "EXHAUSTED" || is_material_peer_throttle {
             recommendations.push(format!(
                 "{peer_id} ({}): {routing_status} — {routing_reason}",
                 peer_cfg.vendor
@@ -6867,6 +6884,112 @@ const CREDITS_REARM_WEEKLY_PCT: f64 = 5.0;
 const CREDITS_REARM_UNCHANGED_SECS: i64 = 1800; // 30 min
 const THROTTLED_REARM_PCT: f64 = 25.0;
 const EXHAUSTED_REARM_PCT: f64 = 5.0;
+/// Predictive pacing above 20% remaining with weight > 0.65 is routine closed-loop control
+/// noise — keep it quiet (no warning badge, no operator notice, no push alert).
+const PREDICTIVE_LOW_QUOTA_PCT: f64 = 20.0;
+const PREDICTIVE_MATERIAL_WEIGHT_MAX: f64 = 0.65;
+/// Heavy predictive over-burn (>20% remaining, weight <= 0.65) must persist at least 30 min
+/// (and not already be rapidly cooling off) before emitting a throttling notice.
+const PREDICTIVE_NOTICE_SUSTAIN_SECS: i64 = 1800; // 30 min
+/// Predictive throttling must remain clear at least 30 min before re-arming.
+const PREDICTIVE_REARM_CLEAR_SECS: i64 = 1800; // 30 min
+/// Minimum cooldown between repeat predictive throttling notices per account.
+const PREDICTIVE_NOTICE_COOLDOWN_SECS: i64 = 7200; // 2 hours
+
+fn is_low_quota_or_hard_throttle(
+    routing_status: &str,
+    throttle_mode: &str,
+    throttle_override: bool,
+    eff_rem: Option<f64>,
+) -> bool {
+    if throttle_override || !matches!(routing_status, "MODERATE" | "CONSERVE") {
+        return false;
+    }
+    routing_status == "CONSERVE"
+        || matches!(throttle_mode, "hard_floor" | "undated_fallback")
+        || eff_rem.is_some_and(|r| r <= PREDICTIVE_LOW_QUOTA_PCT)
+}
+
+fn is_material_throttle_state(
+    routing_status: &str,
+    routing_weight: f64,
+    throttle_mode: &str,
+    throttle_override: bool,
+    eff_rem: Option<f64>,
+) -> bool {
+    if throttle_override || !matches!(routing_status, "MODERATE" | "CONSERVE") {
+        return false;
+    }
+    is_low_quota_or_hard_throttle(routing_status, throttle_mode, throttle_override, eff_rem)
+        || routing_weight <= PREDICTIVE_MATERIAL_WEIGHT_MAX
+}
+
+fn throttle_since_key(peer_id: &str, account_id: &str) -> String {
+    format!("budget.notice_throttle_since.{peer_id}.{account_id}")
+}
+
+fn throttle_clear_key(peer_id: &str, account_id: &str) -> String {
+    format!("budget.notice_throttle_clear_since.{peer_id}.{account_id}")
+}
+
+fn throttle_last_sent_key(peer_id: &str, account_id: &str) -> String {
+    format!("budget.notice_throttle_last_sent.{peer_id}.{account_id}")
+}
+
+fn throttle_kind_key(peer_id: &str, account_id: &str) -> String {
+    format!("budget.notice_throttle_kind.{peer_id}.{account_id}")
+}
+
+fn auto_dismiss_throttled_notices_tx(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    now_str: &str,
+) -> Result<usize> {
+    let n = conn.execute(
+        "UPDATE operator_notices SET read_at = ?1
+         WHERE kind = 'budget_notice' AND peer_id = ?2 AND account = ?3
+           AND transition = 'throttled' AND read_at IS NULL",
+        params![now_str, peer_id, account_id],
+    )?;
+    Ok(n)
+}
+
+fn refresh_unread_throttled_notice_tx(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    title: &str,
+    body: &str,
+    details: &serde_json::Value,
+    now_str: &str,
+) -> Result<bool> {
+    let latest_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM operator_notices
+             WHERE kind = 'budget_notice' AND peer_id = ?1 AND account = ?2
+               AND transition = 'throttled' AND read_at IS NULL
+             ORDER BY id DESC LIMIT 1",
+            params![peer_id, account_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = latest_id else {
+        return Ok(false);
+    };
+    conn.execute(
+        "UPDATE operator_notices SET title = ?1, body = ?2, details_json = ?3 WHERE id = ?4",
+        params![title, body, details.to_string(), id],
+    )?;
+    // Supersede any older duplicate unread throttling rows for this account so stacks never form.
+    conn.execute(
+        "UPDATE operator_notices SET read_at = ?1
+         WHERE kind = 'budget_notice' AND peer_id = ?2 AND account = ?3
+           AND transition = 'throttled' AND read_at IS NULL AND id < ?4",
+        params![now_str, peer_id, account_id, id],
+    )?;
+    Ok(true)
+}
 
 #[derive(Debug, Clone)]
 struct BudgetNoticeStateRow {
@@ -7195,9 +7318,16 @@ pub fn evaluate_budget_notices(
     ws: &Workspace,
     conn: &Connection,
 ) -> Result<Vec<OperatorNoticeRecord>> {
+    evaluate_budget_notices_at(ws, conn, Utc::now())
+}
+
+pub fn evaluate_budget_notices_at(
+    ws: &Workspace,
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<Vec<OperatorNoticeRecord>> {
     let report = compute_budget_report(ws, conn)?;
-    let now = Utc::now();
-    let now_str = now_iso();
+    let now_str = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut emitted = Vec::new();
 
     for peer in &report.peers {
@@ -7243,8 +7373,27 @@ pub fn evaluate_budget_notices(
                 .map(|r| r <= 0.0)
                 .unwrap_or(false)
                 && acc.credits_balance.map(|c| c > 0.0).unwrap_or(false);
+            let throttle_mode = peer
+                .pacing
+                .as_ref()
+                .map(|p| p.throttle_mode.as_str())
+                .unwrap_or("");
+            let is_low_quota_throttled = acc.is_active
+                && is_low_quota_or_hard_throttle(
+                    &peer.routing_status,
+                    throttle_mode,
+                    peer.throttle_override,
+                    eff_rem,
+                );
             let is_throttled_now = acc.is_active
-                && matches!(peer.routing_status.as_str(), "MODERATE" | "CONSERVE");
+                && is_material_throttle_state(
+                    &peer.routing_status,
+                    peer.routing_weight,
+                    throttle_mode,
+                    peer.throttle_override,
+                    eff_rem,
+                );
+            let is_heavy_predictive = is_throttled_now && !is_low_quota_throttled;
             // Pane classification is a health signal, not provider usage evidence.
             let is_exhausted_raw = acc.exhausted || eff_rem.map(|r| r <= 0.0).unwrap_or(false);
 
@@ -7368,26 +7517,46 @@ pub fn evaluate_budget_notices(
                     }
                 }
 
-                // 2. `throttled` transition + hysteresis (>25% re-arm)
+                // 2. `throttled` transition + narrow-band noise filter + sustain/cooldown + auto-dismiss/replace
+                let since_key = throttle_since_key(&peer.peer_id, &acc.account_id);
+                let clear_key = throttle_clear_key(&peer.peer_id, &acc.account_id);
+                let sent_key = throttle_last_sent_key(&peer.peer_id, &acc.account_id);
+                let kind_key = throttle_kind_key(&peer.peer_id, &acc.account_id);
+                let build_throttle_copy = || {
+                    let title = format!(
+                        "{peer_title} entered {} throttling",
+                        peer.routing_status
+                    );
+                    let body = format!(
+                        "Account '{}' is at {} remaining with no standby account available ({}).",
+                        acc.account_id,
+                        fmt_opt_pct(eff_rem),
+                        peer.routing_reason
+                    );
+                    let details = serde_json::json!({
+                        "routing_status": peer.routing_status,
+                        "routing_weight": peer.routing_weight,
+                        "effective_remaining_pct": eff_rem,
+                        "weekly_remaining_pct": acc.weekly_remaining_pct,
+                        "five_hour_remaining_pct": acc.five_hour_remaining_pct,
+                    });
+                    (title, body, details)
+                };
+
                 if !st.throttled_active {
-                    if is_throttled_now {
+                    if is_low_quota_throttled {
+                        let _ = delete_meta(conn, &since_key);
+                        let _ = delete_meta(conn, &clear_key);
+                        let _ = set_meta(conn, &kind_key, "low_quota");
+                        // Replace any lingering unread throttling notice so stacks never form.
+                        let _ = auto_dismiss_throttled_notices_tx(
+                            conn,
+                            &peer.peer_id,
+                            &acc.account_id,
+                            &now_str,
+                        )?;
                         st.throttled_active = true;
-                        let title = format!(
-                            "{peer_title} entered {} throttling",
-                            peer.routing_status
-                        );
-                        let body = format!(
-                            "Account '{}' is at {} remaining with no standby account available ({}).",
-                            acc.account_id,
-                            fmt_opt_pct(eff_rem),
-                            peer.routing_reason
-                        );
-                        let details = serde_json::json!({
-                            "routing_status": peer.routing_status,
-                            "effective_remaining_pct": eff_rem,
-                            "weekly_remaining_pct": acc.weekly_remaining_pct,
-                            "five_hour_remaining_pct": acc.five_hour_remaining_pct,
-                        });
+                        let (title, body, details) = build_throttle_copy();
                         let rec = insert_budget_notice_tx(
                             conn,
                             "warn",
@@ -7402,18 +7571,168 @@ pub fn evaluate_budget_notices(
                             details,
                         )?;
                         acct_emitted.push(rec);
+                    } else if is_heavy_predictive {
+                        let _ = delete_meta(conn, &clear_key);
+                        let in_cooldown = meta_time_within_at(
+                            conn,
+                            &sent_key,
+                            PREDICTIVE_NOTICE_COOLDOWN_SECS,
+                            now,
+                        );
+                        if !in_cooldown {
+                            let prev_since = get_meta(conn, &since_key)
+                                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+                            let should_fire = match prev_since {
+                                None => {
+                                    let seed = serde_json::json!({
+                                        "since": now_str,
+                                        "weight": peer.routing_weight,
+                                        "rem": eff_rem,
+                                    });
+                                    let _ = set_meta(conn, &since_key, &seed.to_string());
+                                    false
+                                }
+                                Some(v) => {
+                                    let started = v
+                                        .get("since")
+                                        .and_then(|s| s.as_str())
+                                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                                        .map(|dt| dt.with_timezone(&Utc));
+                                    let start_w = v
+                                        .get("weight")
+                                        .and_then(|x| x.as_f64())
+                                        .unwrap_or(peer.routing_weight);
+                                    let start_rem = v.get("rem").and_then(|x| x.as_f64());
+                                    let sustained = started
+                                        .is_some_and(|dt| (now - dt).num_seconds() >= PREDICTIVE_NOTICE_SUSTAIN_SECS);
+                                    let not_improving = peer.routing_weight <= start_w + 0.05
+                                        || eff_rem.zip(start_rem).is_some_and(|(cur, prev)| cur < prev);
+                                    sustained && not_improving
+                                }
+                            };
+                            if should_fire {
+                                let _ = delete_meta(conn, &since_key);
+                                let _ = set_meta(conn, &sent_key, &now_str);
+                                let _ = set_meta(conn, &kind_key, "predictive");
+                                let _ = auto_dismiss_throttled_notices_tx(
+                                    conn,
+                                    &peer.peer_id,
+                                    &acc.account_id,
+                                    &now_str,
+                                )?;
+                                st.throttled_active = true;
+                                let (title, body, details) = build_throttle_copy();
+                                let rec = insert_budget_notice_tx(
+                                    conn,
+                                    "warn",
+                                    &peer.peer_id,
+                                    &peer.vendor,
+                                    &acc.account_id,
+                                    "throttled",
+                                    prev_budget_state,
+                                    "throttled",
+                                    &title,
+                                    &body,
+                                    details,
+                                )?;
+                                acct_emitted.push(rec);
+                            }
+                        }
+                    } else {
+                        // Not materially throttled -> reset sustain timer and auto-dismiss stale notices.
+                        let _ = delete_meta(conn, &since_key);
+                        let _ = auto_dismiss_throttled_notices_tx(
+                            conn,
+                            &peer.peer_id,
+                            &acc.account_id,
+                            &now_str,
+                        )?;
                     }
+                } else if is_throttled_now {
+                    // Already active and still materially throttled: refresh the single unread
+                    // notice in-place with latest numbers (no new row, no duplicate push).
+                    let _ = delete_meta(conn, &clear_key);
+                    if is_low_quota_throttled {
+                        let _ = set_meta(conn, &kind_key, "low_quota");
+                    }
+                    let (title, body, details) = build_throttle_copy();
+                    let _ = refresh_unread_throttled_notice_tx(
+                        conn,
+                        &peer.peer_id,
+                        &acc.account_id,
+                        &title,
+                        &body,
+                        &details,
+                        &now_str,
+                    )?;
                 } else {
-                    // Re-arm ONLY when no longer throttled AND (remaining > 25% OR routing returned FULL)
-                    let recovered = !is_throttled_now
-                        && (eff_rem.map(|r| r > THROTTLED_REARM_PCT).unwrap_or(false)
+                    // Exited material throttling: auto-dismiss once recovered / overridden / superseded.
+                    let _ = delete_meta(conn, &since_key);
+                    let was_predictive = get_meta(conn, &kind_key).as_deref() == Some("predictive");
+                    if peer.throttle_override {
+                        st.throttled_active = false;
+                        let _ = delete_meta(conn, &clear_key);
+                        let _ = delete_meta(conn, &kind_key);
+                        let _ = auto_dismiss_throttled_notices_tx(
+                            conn,
+                            &peer.peer_id,
+                            &acc.account_id,
+                            &now_str,
+                        )?;
+                    } else if peer.routing_status == "EXHAUSTED" {
+                        // Exhausted supersedes any unread throttling banner, while keeping
+                        // `throttled_active = true` latched so 0% <-> 3%..10% flickers do not
+                        // re-fire `throttled` until quota truly recovers above 25%.
+                        let _ = delete_meta(conn, &clear_key);
+                        let _ = set_meta(conn, &kind_key, "low_quota");
+                        let _ = auto_dismiss_throttled_notices_tx(
+                            conn,
+                            &peer.peer_id,
+                            &acc.account_id,
+                            &now_str,
+                        )?;
+                    } else if was_predictive {
+                        // Immediately auto-dismiss the unread predictive notice once pressure clears,
+                        // and require 30m clear before re-arming so boundary wiggles cannot re-fire.
+                        let _ = auto_dismiss_throttled_notices_tx(
+                            conn,
+                            &peer.peer_id,
+                            &acc.account_id,
+                            &now_str,
+                        )?;
+                        let clear_since = get_meta(conn, &clear_key)
+                            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+                            .map(|dt| dt.with_timezone(&Utc));
+                        match clear_since {
+                            None => {
+                                let _ = set_meta(conn, &clear_key, &now_str);
+                            }
+                            Some(dt) if (now - dt).num_seconds() >= PREDICTIVE_REARM_CLEAR_SECS => {
+                                st.throttled_active = false;
+                                let _ = delete_meta(conn, &clear_key);
+                                let _ = delete_meta(conn, &kind_key);
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        // Low-quota hysteresis: stay latched inside 20..25% bounce band, re-arm + auto-dismiss > 25% or FULL.
+                        let recovered = eff_rem.map(|r| r > THROTTLED_REARM_PCT).unwrap_or(false)
                             || acc
                                 .weekly_remaining_pct
                                 .map(|r| r > THROTTLED_REARM_PCT)
                                 .unwrap_or(false)
-                            || peer.routing_status == "FULL");
-                    if recovered {
-                        st.throttled_active = false;
+                            || peer.routing_status == "FULL";
+                        if recovered {
+                            st.throttled_active = false;
+                            let _ = delete_meta(conn, &clear_key);
+                            let _ = delete_meta(conn, &kind_key);
+                            let _ = auto_dismiss_throttled_notices_tx(
+                                conn,
+                                &peer.peer_id,
+                                &acc.account_id,
+                                &now_str,
+                            )?;
+                        }
                     }
                 }
 
@@ -9725,40 +10044,86 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             "UPDATE accounts SET weekly_remaining_pct = 95.0, five_hour_remaining_pct = 95.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'default'",
             params![reset, now_iso()],
         ).unwrap();
-        assert!(evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+        assert!(evaluate_budget_notices_at(&ws, &conn, now).unwrap().is_empty());
 
-        // Add calibrated snapshots + fast token burn so agy enters predictive MODERATE while still at 70% (> 25%)!
+        // 1. Narrow-band predictive MODERATE (86% remaining, weight ~0.80 > 0.65):
+        //    must stay quiet (budget_state = healthy, ZERO notices even after 2h!).
         let t_old = (now - ChronoDuration::hours(14)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let t_now = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         conn.execute(
-            "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, five_hour_remaining_pct, weekly_resets_at, source, created_at) VALUES ('agy', 'default', 82.0, 90.0, ?1, 'usage_cmd', ?2)",
+            "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, five_hour_remaining_pct, weekly_resets_at, source, created_at) VALUES ('agy', 'default', 94.0, 90.0, ?1, 'usage_cmd', ?2)",
             params![reset, t_old],
         ).unwrap();
+        conn.execute(
+            "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, five_hour_remaining_pct, weekly_resets_at, source, created_at) VALUES ('agy', 'default', 86.0, 90.0, ?1, 'usage_cmd', ?2)",
+            params![reset, t_now],
+        ).unwrap();
+        // ~1.0%/hr mild over-burn vs 0.54%/hr target -> gentle weight ~0.70..0.85 (> 0.65)
+        conn.execute(
+            "INSERT INTO token_deltas (peer_id, account_id, model, session_id, is_subagent, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at) VALUES ('agy', 'default', 'gemini-4-neon-high', 's0', 0, 50000000, 0, 0, 0, 0, ?1), ('agy', 'default', 'gemini-4-neon-high', 's0', 0, 7000000, 0, 0, 0, 0, ?2)",
+            params![(now - ChronoDuration::hours(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true), (now - ChronoDuration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)],
+        ).unwrap();
+        conn.execute("UPDATE accounts SET weekly_remaining_pct = 86.0 WHERE peer_id = 'agy' AND account_id = 'default'", []).unwrap();
+        let rep_mild = compute_budget_report(&ws, &conn).unwrap();
+        let agy_mild = rep_mild.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+        assert_eq!(agy_mild.routing_status, "MODERATE", "expected gentle predictive MODERATE: {:?}", agy_mild);
+        assert!(agy_mild.routing_weight > PREDICTIVE_MATERIAL_WEIGHT_MAX, "expected gentle weight > 0.65: {:?}", agy_mild);
+        assert_eq!(agy_mild.accounts[0].budget_state, "healthy", "narrow-band pacing must not highlight card as warning");
+        assert!(evaluate_budget_notices_at(&ws, &conn, now).unwrap().is_empty());
+        assert!(evaluate_budget_notices_at(&ws, &conn, now + ChronoDuration::hours(2)).unwrap().is_empty());
+
+        // 2. Heavy predictive over-burn (70% remaining, weight <= 0.65):
+        //    must wait >= 30m sustained before firing ONCE, update in-place without stacking,
+        //    auto-dismiss on override/recovery, and respect 2h cooldown against overnight flapping.
         conn.execute(
             "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, five_hour_remaining_pct, weekly_resets_at, source, created_at) VALUES ('agy', 'default', 70.0, 90.0, ?1, 'usage_cmd', ?2)",
             params![reset, t_now],
         ).unwrap();
         conn.execute(
             "INSERT INTO token_deltas (peer_id, account_id, model, session_id, is_subagent, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at) VALUES ('agy', 'default', 'gemini-4-neon-high', 's1', 0, 100000000, 1000000000, 0, 100000000, 0, ?1)",
-            params![(now - ChronoDuration::minutes(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)],
+            params![(now - ChronoDuration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)],
         ).unwrap();
-        conn.execute(
-            "UPDATE accounts SET weekly_remaining_pct = 70.0 WHERE peer_id = 'agy' AND account_id = 'default'",
-            [],
-        ).unwrap();
+        conn.execute("UPDATE accounts SET weekly_remaining_pct = 70.0 WHERE peer_id = 'agy' AND account_id = 'default'", []).unwrap();
 
         let rep = compute_budget_report(&ws, &conn).unwrap();
         let agy = rep.peers.iter().find(|p| p.peer_id == "agy").unwrap();
-        assert_eq!(agy.routing_status, "MODERATE", "expected predictive MODERATE at 70%: {:?}", agy);
+        assert_eq!(agy.routing_status, "MODERATE", "expected heavy predictive MODERATE at 70%: {:?}", agy);
+        assert!(agy.routing_weight <= PREDICTIVE_MATERIAL_WEIGHT_MAX, "expected heavy weight <= 0.65: {:?}", agy);
+        assert_eq!(agy.accounts[0].budget_state, "throttled");
 
-        let n1 = evaluate_budget_notices(&ws, &conn).unwrap();
+        // At t=0 and t=+15m: sustain timer not met -> 0 notices!
+        assert!(evaluate_budget_notices_at(&ws, &conn, now).unwrap().is_empty());
+        assert!(evaluate_budget_notices_at(&ws, &conn, now + ChronoDuration::minutes(15)).unwrap().is_empty());
+
+        // At t=+31m: sustained heavy over-burn -> emits EXACTLY 1 notice!
+        let n1 = evaluate_budget_notices_at(&ws, &conn, now + ChronoDuration::minutes(31)).unwrap();
         assert_eq!(n1.len(), 1);
         assert_eq!(n1[0].transition, "throttled");
-        // Subsequent evaluations while STILL predictive MODERATE above 25% must NEVER re-fire!
+
+        // Still heavy at 68% -> updates existing unread notice in-place (0 new notices, 1 unread row!)
         conn.execute("UPDATE accounts SET weekly_remaining_pct = 68.0 WHERE peer_id = 'agy' AND account_id = 'default'", []).unwrap();
-        assert!(evaluate_budget_notices(&ws, &conn).unwrap().is_empty(), "predictive MODERATE above 25% must not flap");
-        conn.execute("UPDATE accounts SET weekly_remaining_pct = 66.0 WHERE peer_id = 'agy' AND account_id = 'default'", []).unwrap();
-        assert!(evaluate_budget_notices(&ws, &conn).unwrap().is_empty(), "predictive MODERATE above 25% must stay latched");
+        assert!(evaluate_budget_notices_at(&ws, &conn, now + ChronoDuration::minutes(35)).unwrap().is_empty());
+        let (unread_cnt, latest_body): (i64, String) = conn.query_row(
+            "SELECT COUNT(*), MAX(body) FROM operator_notices WHERE peer_id='agy' AND transition='throttled' AND read_at IS NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(unread_cnt, 1, "must never stack unread throttling notices");
+        assert!(latest_body.contains("68.0%"), "in-place refresh should show latest %: {latest_body}");
+
+        // Enabling Ignore Throttle auto-dismisses the unread notice immediately!
+        set_throttle_override(&ws, &conn, "agy", true, Some("test")).unwrap();
+        let unread_after_ov: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM operator_notices WHERE peer_id='agy' AND transition='throttled' AND read_at IS NULL",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(unread_after_ov, 0, "throttle override must auto-dismiss unread throttling notices");
+
+        // Restoring override during 2h cooldown must NOT immediately spam another predictive alert.
+        assert!(evaluate_budget_notices_at(&ws, &conn, now + ChronoDuration::minutes(36)).unwrap().is_empty());
+        set_throttle_override(&ws, &conn, "agy", false, None).unwrap();
+        assert!(evaluate_budget_notices_at(&ws, &conn, now + ChronoDuration::minutes(40)).unwrap().is_empty());
     }
 
     #[test]

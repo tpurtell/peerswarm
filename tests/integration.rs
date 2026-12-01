@@ -9485,6 +9485,12 @@ fn test_budget_notices_hysteresis_transitions_and_read_dismissal() {
 
     let notices = snap_v["operator_notices"].as_array().unwrap();
     assert_eq!(notices.len(), 7, "expected 7 notices (1 cred + 2 thr + 2 exh + 1 fo + 1 ret)");
+    // Both historical `throttled` notices were auto-dismissed on recovery (28%) and exhaustion (0%).
+    let auto_dismissed_thr = notices
+        .iter()
+        .filter(|n| n["transition"] == "throttled" && n["read_at"].is_string())
+        .count();
+    assert_eq!(auto_dismissed_thr, 2, "recovered/superseded throttled notices must auto-dismiss");
     assert_eq!(notices[0]["transition"], "failover_return", "newest first");
     assert!(notices[0]["read_at"].is_null());
     let newest_id = notices[0]["id"].as_i64().unwrap();
@@ -9503,7 +9509,7 @@ fn test_budget_notices_hysteresis_transitions_and_read_dismissal() {
     let r1_v: serde_json::Value = serde_json::from_slice(&r1_b).unwrap();
     assert_eq!(r1_v["marked"], 1);
 
-    // Mark all remaining notices read (`scope: "notices"`)
+    // Mark all remaining unread notices read (`scope: "notices"`): 4 remaining (1 cred + 2 exh + 1 fo)
     let all_body = serde_json::json!({"scope": "notices", "up_to_id": newest_id}).to_string();
     let (r2_h, r2_b) = http_raw(&format!(
         "POST /api/operator/read HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
@@ -9515,7 +9521,7 @@ fn test_budget_notices_hysteresis_transitions_and_read_dismissal() {
     ));
     assert!(r2_h.starts_with("HTTP/1.1 200 OK"), "{r2_h}");
     let r2_v: serde_json::Value = serde_json::from_slice(&r2_b).unwrap();
-    assert_eq!(r2_v["marked"], 6);
+    assert_eq!(r2_v["marked"], 4);
 
     // Verify all notices now have non-null read_at in /api/snapshot
     let (_, snap2_b) = http_raw(&format!(
