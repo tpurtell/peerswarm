@@ -2063,8 +2063,9 @@ pub fn capture_pane(target: &str, lines: usize) -> Result<String> {
 }
 
 /// Capture read-only live terminal screen preserving ANSI color escape sequences (`-e`)
-/// and exact pane dimensions, without attaching or resizing tmux.
-pub fn capture_pane_ansi(target: &str, lines: usize) -> Result<(String, String, i64, i64)> {
+/// and exact pane dimensions, without attaching or resizing tmux. The time is from just before the screen is
+/// captured, after the size is known. It can't be later than the capture, so an old value can't look new.
+pub fn capture_pane_ansi(target: &str, lines: usize) -> Result<(String, String, i64, i64, chrono::DateTime<chrono::Utc>)> {
     let dims = tmux_cmd(&["display-message", "-p", "-t", target, "#{pane_width}:#{pane_height}"])
         .ok()
         .filter(|o| o.status.success())
@@ -2075,6 +2076,7 @@ pub fn capture_pane_ansi(target: &str, lines: usize) -> Result<(String, String, 
         })
         .unwrap_or((140, 45));
     let start = format!("-{lines}");
+    let captured_at = chrono::Utc::now();
     let out = tmux_cmd(&["capture-pane", "-e", "-p", "-t", target, "-S", &start])?;
     if !out.status.success() {
         bail!(
@@ -2085,7 +2087,7 @@ pub fn capture_pane_ansi(target: &str, lines: usize) -> Result<(String, String, 
     }
     let ansi = String::from_utf8_lossy(&out.stdout).to_string();
     let plain = strip_ansi(&ansi);
-    Ok((ansi, plain, dims.0, dims.1))
+    Ok((ansi, plain, dims.0, dims.1, captured_at))
 }
 
 /// One pane and the process in it. tmux keeps a pane's ID when it is respawned,
