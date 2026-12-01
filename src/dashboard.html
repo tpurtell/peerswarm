@@ -3054,50 +3054,93 @@ function reviewWorks(snap = SNAP) {
   const itemById = new Map(items.map(i => [String(i.id), i])), mergeById = new Map(merges.map(m => [String(m.id), m]));
   const capped = reviews.length >= RV_CAP, works = new Map();
   const work = (key, o) => { if (!works.has(key)) works.set(key, Object.assign({ key, item: null, merge: null, reviews: [] }, o)); return works.get(key); };
+  // A merge that names no item is linked to an item only by that item's own reviews: merge id -> (item id -> the review).
+  const named = new Map();
   for (const it of items) if (it.status === 'review') work('item:' + it.id, { item: it });
   for (const r of reviews) {
     const m = r.merge_id != null ? mergeById.get(String(r.merge_id)) : null;
+    // The review's own item comes first. Only a review with no item goes with its merge's item.
     const iid = r.item_id != null ? r.item_id : m && m.item_id != null ? m.item_id : null;
     const it = iid != null ? itemById.get(String(iid)) : null;
     (it ? work('item:' + it.id, { item: it }) : m ? work('merge:' + m.id, { merge: m }) : work('review:' + r.id, {})).reviews.push(r);
+    if (it && m && m.item_id == null && r.item_id != null) { const k = String(m.id); if (!named.has(k)) named.set(k, new Map()); if (!named.get(k).has(String(it.id))) named.get(k).set(String(it.id), r.id); }
   }
   for (const w of works.values()) {
     w.reviews.sort((a, b) => b.id - a.id);
-    w.merges = w.item ? merges.filter(m => m.item_id != null && String(m.item_id) === String(w.item.id)) : w.merge ? [w.merge] : [];
+    // An item's merges: those that name it, and those that name no item and are named by reviews of this item only.
+    // A merge that names another item, or that reviews of two items name, is never used here.
+    w.via = {};
+    w.merges = !w.item ? (w.merge ? [w.merge] : []) : merges.filter(m => {
+      if (m.item_id != null) return String(m.item_id) === String(w.item.id);
+      const by = named.get(String(m.id)); if (!by || by.size !== 1 || !by.has(String(w.item.id))) return false;
+      w.via[m.id] = by.get(String(w.item.id)); return true;
+    });
     w.landed = w.merges.filter(m => m.status === 'merged');     // proof that a linked merge landed on its branch; nothing more
     w.openMerges = w.merges.filter(MERGE_OPEN);
     w.live = !!w.item && hasLabel(w.item, 'live');              // the one agreed label, exactly
-    w.latest = w.reviews.find(r => r.kind !== 'design') || w.reviews[0] || null;   // the newest code review, else the newest design review
+    // The newest review, and the newest of the other kind (code or design), so that neither hides the other.
+    const newest = w.reviews[0] || null, other = newest ? w.reviews.find(r => (r.kind === 'design') !== (newest.kind === 'design')) || null : null;
+    w.latest = newest; w.shown = [newest, other].filter(Boolean);
     // Done only when saved data says so. Anything unclear stays unfinished.
-    w.done = w.item ? ['done', 'cancelled'].includes(w.item.status) : w.merge ? !MERGE_OPEN(w.merge) : !!w.latest && w.latest.status === 'cancelled';
-    w.line = reviewWorkLine(w, capped);
-    w.p = w.latest || { id: 0, status: '', updated_at: w.item ? w.item.updated_at : null, blockers_count: 0, important_count: 0, nits_count: 0 };   // what the order of reviews compares
+    w.done = w.item ? ['done', 'cancelled'].includes(w.item.status) : w.merge ? !MERGE_OPEN(w.merge) : !!newest && newest.status === 'cancelled';
+    w.lines = reviewWorkLines(w, capped, mergeById);
+    w.note = reviewMergeNote(w);
+    // The order of reviews compares the shown review that most needs someone, then the newest.
+    w.p = w.shown.slice().sort((x, y) => REVIEW_RANK(x) - REVIEW_RANK(y) || y.id - x.id)[0]
+      || { id: 0, status: '', updated_at: w.item ? w.item.updated_at : null, blockers_count: 0, important_count: 0, nits_count: 0 };
   }
   return { works: [...works.values()], capped };
 }
-function reviewWorkLine(w, capped) { // what the saved data shows, and no more
-  const L = w.latest;
-  if (w.done) return w.item ? (w.item.status === 'cancelled' ? 'Item cancelled' : 'Item done') : w.merge ? 'Merge ' + st('merge', w.merge.status)[1] : 'Review cancelled';
-  if (!L) return capped ? `No review in the newest ${RV_CAP}` : 'No review recorded';
-  if (!w.item && !w.merge) return 'Not linked to an item';
-  const d = L.kind === 'design' ? 'Design review: ' : '', low = (t) => (d ? t.charAt(0).toLowerCase() + t.slice(1) : t), when = agoWords(L.updated_at);
-  const om = w.openMerges[0];
-  const merge = om ? `merge #${om.id} ${st('merge', om.status)[1]}` : w.landed.length ? 'a linked merge landed' : 'no landed merge recorded';
-  // The snapshot's reviews are the newest ones, so nothing newer than its latest round exists.
-  const t = L.status === 'pending' ? `Waiting for ${L.reviewer_peer} to review, asked ${agoWords(L.created_at)}`
-    : L.status === 'in_progress' ? `${L.reviewer_peer} is reviewing`
-    : L.status === 'changes_requested' ? `Changes requested ${when} · no newer round${w.landed.length ? ' · a linked merge landed' : ''}`
-    : L.status === 'approved' ? `Approved ${when} · ${merge}`
-    : L.status === 'waived' ? `Review waived ${when} · ${merge}`
-    : L.status === 'commented' ? `Reviewer commented ${when} · no verdict`
-    : L.status === 'cancelled' ? `Not clear · the latest review was cancelled ${when}`
+function mergeWord(m) { return m.status === 'merged' ? 'landed' : (MERGE_OPEN(m) ? 'is ' : 'was ') + st('merge', m.status)[1]; }
+// One review in words. What follows its verdict is only about that review's own merge. "No newer ..." is about its own
+// kind, and holds because the page has the newest reviews and this is the newest of its kind here.
+function reviewVerdict(r, mergeById, item) {
+  const k = r.kind === 'design' ? 'Design review' : 'Code review', kl = k.toLowerCase(), when = agoWords(r.updated_at);
+  const m = r.merge_id != null ? mergeById.get(String(r.merge_id)) : null;
+  const elsewhere = m && item && m.item_id != null && String(m.item_id) !== String(item.id) ? `, which belongs to item #${m.item_id},` : '';   // then it is no proof for this item
+  const its = r.merge_id == null ? '' : m ? ` · its merge #${m.id}${elsewhere} ${mergeWord(m)}` : ` · its merge #${r.merge_id} isn't on this page`;
+  return r.status === 'pending' ? `${k} waiting for ${r.reviewer_peer}, asked ${agoWords(r.created_at)}${its}`
+    : r.status === 'in_progress' ? `${r.reviewer_peer} is doing the ${kl}${its}`
+    : r.status === 'changes_requested' ? `${k} asked for changes ${when} · no newer ${kl}${its}`
+    : r.status === 'approved' ? `${k} approved ${when}${its}`
+    : r.status === 'waived' ? `${k} waived ${when}${its}`
+    : r.status === 'commented' ? `${k} commented ${when} · no verdict${its}`
+    : r.status === 'cancelled' ? `Not clear · the latest ${kl} was cancelled ${when}`
     : 'Not clear';
-  return d + low(t);
+}
+function reviewWorkLines(w, capped, mergeById) { // what the saved data shows, and no more
+  if (w.done) return [w.item ? (w.item.status === 'cancelled' ? 'Item cancelled' : 'Item done') : w.merge ? 'Merge ' + st('merge', w.merge.status)[1] : 'Review cancelled'];
+  if (!w.latest) return [capped ? `No review in the newest ${RV_CAP}` : 'No review recorded'];
+  if (!w.item && !w.merge) return ['Not linked to an item'];
+  return w.shown.map(r => reviewVerdict(r, mergeById, w.item));
+}
+function reviewMergeNote(w) { // linked merges that no shown review's own text covers, said separately and all of them
+  if (!w.item) return '';
+  const told = w.done ? [] : w.shown.filter(r => r.merge_id != null).map(r => String(r.merge_id));
+  const rest = w.merges.filter(m => !told.includes(String(m.id)));
+  if (w.done && !w.openMerges.length) return '';   // finished work: only said when a linked merge is still open
+  if (!rest.length) return !w.done && !told.length ? 'No merge is linked.' : '';
+  if (rest.length === 1) return `${told.length ? 'Another linked merge' : 'A linked merge'}, #${rest[0].id}, ${mergeWord(rest[0])}.`;
+  return `${told.length ? 'Other linked merges' : 'Linked merges'}: ${rest.map(m => `#${m.id} ${mergeWord(m)}`).join(', ')}.`;
 }
 function reviewChecks(w) { // the only two green checks, each saying what it proves
   const m = w.landed[0];
-  return (m ? `<span class="pill good shipped" role="img" aria-label="${esc(`Landed: merge #${m.id} is recorded as merged into ${m.base_branch}. This shows that merge landed, not that all of the work did or that it is running.${w.openMerges.length ? ' Another merge for this item is still open.' : ''}`)}">✓ Landed</span>` : '')
+  const how = !m ? '' : !w.item ? '' : m.item_id != null ? ' The merge names this item.' : ` The merge names no item; review #${w.via[m.id]} of this item names the merge.`;
+  return (m ? `<span class="pill good shipped" role="img" aria-label="${esc(`Landed: merge #${m.id} is recorded as merged into ${m.base_branch}.${how} This shows that merge landed, not that all of the work did or that it is running.${w.openMerges.length ? ' Another linked merge is still open.' : ''}`)}">✓ Landed</span>` : '')
     + (w.live ? `<span class="pill good shipped" role="img" aria-label="Live: a coordinator recorded this as running, with the label live, after an approved live plan.">✓ Live</span>` : '');
+}
+// After "Show more" from the keyboard: the first row that was not shown before; else the button; else the last row.
+function reviewFocusAfterMore(before, after, hasMore) {
+  const first = after.find(k => !before.includes(k));
+  return first ? ['row', first] : hasMore ? ['more', ''] : after.length ? ['row', after[after.length - 1]] : ['view', ''];
+}
+function reviewRowKeys() { const l = document.querySelector('#reviewsBox > .list'); return l ? [...l.children].map(c => (c.dataset.xk ? c : c.querySelector('[data-xk]'))?.dataset.xk).filter(Boolean) : []; }
+function reviewFocus(to) { // puts the keyboard on a control of the Reviews list; never leaves it on nothing
+  const box = $('reviewsBox'); if (!box || !to) return;
+  const row = (k) => { const e = [...box.querySelectorAll('[data-xk]')].find(x => x.dataset.xk === k); return e ? e.querySelector(':scope > .xp-h') : null; };
+  const el = (to[0] === 'row' || to[0] === 'xp' ? row(to[1]) : to[0] === 'more' ? box.querySelector('[data-act="more-reviews"]') : to[0] === 'rw' ? [...box.querySelectorAll('[data-act="rw"]')].find(e => e.dataset.k === to[1])
+    : to[0] === 'rv-view' ? box.querySelector(`.msc[data-v="${CSS.escape(to[1])}"]`) : null) || box.querySelector('.msc[aria-pressed="true"]');
+  if (el) el.focus({ preventScroll: true });
 }
 function reviewWorkRow(w, capped) {
   if (!w.item && !w.merge) return `<div><div class="t3" style="padding:10px 14px 0">Not linked to an item</div>${reviewRow(w.reviews[0])}</div>`;   // the review row itself, as before
@@ -3106,8 +3149,8 @@ function reviewWorkRow(w, capped) {
       <div class="meta">${it ? `<span class="tag mono" data-copy="item #${it.id}">#${it.id}</span>${stPill('item', it.status)}` : `<span class="tag mono" data-copy="merge #${w.merge.id}">merge #${w.merge.id}</span>${w.landed.length ? '' : stPill('merge', w.merge.status)}`}${reviewChecks(w)}
         <span class="spacer"></span>${w.latest ? `<span style="flex:none">${ago(w.latest.updated_at)}</span>` : ''}</div>
       <div class="t1 clamp2">${it ? fmtRefs(n?.title || it.title, CI1) : esc(`${String(w.merge.branch).replace(/^work\//, '')} → ${w.merge.base_branch}`)}</div>
-      <div class="t2">${esc(w.line)}</div>
-      ${w.landed.length && w.openMerges.length ? `<div class="t3">One linked merge landed. Merge #${w.openMerges[0].id} is still open.</div>` : ''}
+      ${w.lines.map(l => `<div class="t2">${esc(l)}</div>`).join('')}
+      ${w.note ? `<div class="t3">${esc(w.note)}</div>` : ''}
     </div>`;
   // The rounds are only built for an open row.
   const body = !open ? '' : `<div class="meta">${it ? chip('item', it.id) : ''}${chips('merge', w.merges.map(m => m.id))}</div>
@@ -3213,11 +3256,12 @@ function renderWork() {
       }
     }
     // A redraw keeps the keyboard on the view button, "Show more" or the row it was on.
-    const fa = document.activeElement, fk = fa && fa.dataset && ['rv-view', 'more-reviews', 'rw'].includes(fa.dataset.act) ? [fa.dataset.act, fa.dataset.v || fa.dataset.k || ''] : null;
+    const fa = document.activeElement, rbox = $('reviewsBox'), fd = fa && fa.dataset && rbox && rbox.contains(fa) ? fa.dataset : null;
+    const fk = !fd ? null : fd.act === 'rv-view' ? ['rv-view', fd.v] : fd.act === 'more-reviews' ? ['more', ''] : fd.act === 'rw' ? ['rw', fd.k] : fd.act === 'xp' && fa.parentElement && fa.parentElement.dataset.xk ? ['xp', fa.parentElement.dataset.xk] : null;
     const drawn = put('reviewsBox', `<div class="card-h"${fbConfigured ? ' style="align-items:flex-start"' : ''}><div class="card-t">Reviews</div><span class="spacer"></span>${ocrSwitches}</div>
       ${ocrNotes.length ? `<div class="card-b meta" style="padding-bottom:8px">${ocrNotes.join('')}</div>` : ''}
       ${reviewWorkListHtml()}`);
-    if (drawn && fk) [...$('reviewsBox').querySelectorAll(`[data-act="${fk[0]}"]`)].find(e => (e.dataset.v || e.dataset.k || '') === fk[1])?.focus({ preventScroll: true });
+    if (drawn && fk) reviewFocus(fk);
   } else if (seg === 'artifacts') {
     put('artifactSort', sortChip('artifacts'));
     put('artifactList', sorted('artifacts', SNAP.artifacts || []).map(a => isLinkArtifact(a) ? linkArtifactRow(a) : `<div class="xp-h" role="button" tabindex="0" data-act="artifact" data-path="${esc(a.rel_path)}">
@@ -9301,7 +9345,11 @@ const ACT = {
   'item-kind'(d) { UI.itemKind = d.kind; saveUI(); renderWork(); },
   'ms-view'(d) { MS_VIEW = d.ms; renderWork(); },
   'rv-view'(d) { RV_VIEW = d.v; renderWork(); },
-  'more-reviews'() { RV_SHOWN[RV_VIEW] = (RV_SHOWN[RV_VIEW] || 40) + 40; renderWork(); },
+  'more-reviews'(d, el, ev) {
+    const byKey = !!ev && ev.detail === 0 && document.activeElement === el, before = reviewRowKeys();   // a press from the keyboard, not a mouse or a finger
+    RV_SHOWN[RV_VIEW] = (RV_SHOWN[RV_VIEW] || 40) + 40; renderWork();
+    if (byKey) reviewFocus(reviewFocusAfterMore(before, reviewRowKeys(), !!document.querySelector('#reviewsBox [data-act="more-reviews"]')));
+  },
   rw(d) { if (X.has(d.k)) X.delete(d.k); else X.add(d.k); renderWork(); },   // an open row's rounds are built when it opens
   'more-board'(d, el) {
     const had = document.activeElement === el;
