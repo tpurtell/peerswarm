@@ -29908,6 +29908,21 @@ fn test_lock116_routes_number_header_token_header_and_cli_lock() {
 
     // the CLI's revoke-all is the same lock: it raises the number with the revocations
     let d = cookie_of(&sign_in("X-PeerSwarm-Auth-Epoch: 3\r\n").1).expect("session cookie");
+    let add_alerts = || {
+        for n in 1..=2 {
+            open_workspace_db(&ws)
+                .unwrap()
+                .execute(
+                    "INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at) VALUES (?1, 'k', 'a', '2026-12-01T00:00:00Z')",
+                    [format!("https://push.example.test/{n}")],
+                )
+                .unwrap();
+        }
+    };
+    let alerts = || -> i64 {
+        open_workspace_db(&ws).unwrap().query_row("SELECT COUNT(*) FROM push_subscriptions", [], |r| r.get(0)).unwrap()
+    };
+    add_alerts();
     let out = Command::new(bin_path())
         .arg("--root").arg(&root)
         .args(["auth", "sessions", "--revoke-all", "--json"])
@@ -29916,6 +29931,7 @@ fn test_lock116_routes_number_header_token_header_and_cli_lock() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let cli_v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!((cli_v["locked"].as_bool(), cli_v["auth_epoch"].as_i64(), cli_v["sessions_revoked"].as_i64()), (Some(true), Some(4), Some(1)));
+    assert_eq!((cli_v["push_subscriptions_removed"].as_i64(), alerts()), (Some(2), 0), "and it turns off phone alerts");
     assert!(reads(&d).contains("401"));
     assert!(sign_in("X-PeerSwarm-Auth-Epoch: 3\r\n").0.contains("409"));
     let e = cookie_of(&sign_in("X-PeerSwarm-Auth-Epoch: 4\r\n").1).expect("session cookie");

@@ -3611,11 +3611,16 @@ pub fn run(cli: Cli) -> Result<i32> {
                                     "ok": true,
                                     "locked": true,
                                     "auth_epoch": out.auth_epoch,
-                                    "sessions_revoked": n
+                                    "sessions_revoked": n,
+                                    "push_subscriptions_removed": out.push_removed
                                 }))?
                             );
                         } else {
-                            println!("Locked: revoked {n} active operator session(s). Each device must press Sign in again.");
+                            println!(
+                                "Locked: revoked {n} active operator session(s) and turned off phone alerts on {} device(s). \
+                                 Each device must press Sign in, then turn its alerts back on.",
+                                out.push_removed
+                            );
                         }
                         Ok(0)
                     } else if let Some(sid) = revoke {

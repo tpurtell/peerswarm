@@ -1009,9 +1009,9 @@
           <div class="t2" id="authHow" hidden></div>
           <button class="btn" id="btnDropToken" data-act="drop-token" hidden>Remove the stored token from this device</button><!-- only for a device that signed in with a synced passkey and still holds a pasted token -->
           <div id="lockAllBox" class="lockall" hidden>
-            <div class="t2" id="lockAllWarn">This signs out every device, including this one. You'll need to press Sign in on each device to use it again.</div>
+            <div class="t2" id="lockAllWarn">This signs out every device, including this one, and turns off phone alerts on all of them. On each device, you'll need to press Sign in, then turn its alerts back on.</div>
             <button class="btn danger" id="btnLockAll" data-act="lock" aria-describedby="lockAllWarn lockAllAlways">Lock and sign out all devices</button>
-            <div class="t3" id="lockAllAlways">Anyone who has the operator token can still use it until it's changed. Locking doesn't change the token. Requests already running may still finish.</div>
+            <div class="t3" id="lockAllAlways">Anyone who has the operator token can still use it until it's changed. Locking doesn't change the token. Requests already running may still finish. An alert that's already being sent may still arrive, and alerts already on a phone stay there.</div>
           </div>
         </div>
       </section>
@@ -1032,7 +1032,7 @@
         <div class="card-h"><div class="card-t">Notifications</div><span class="spacer"></span><span class="pill" id="pushStatePill">–</span></div>
         <div class="card-b" style="display:flex;flex-direction:column;gap:10px">
           <div class="t2" id="pushHelp">Web Push tells this device when a coordinator needs a decision.</div>
-          <div class="acts"><button class="btn" id="btnPushToggle" data-act="push-toggle">Enable push</button><button class="btn" id="btnPushTest" data-act="push-test" hidden>Send a test</button></div>
+          <div class="acts"><button class="btn" id="btnPushToggle" data-act="push-toggle">Check again</button><button class="btn" id="btnPushTest" data-act="push-test" hidden>Send a test</button></div>
         </div>
       </section>
       <section class="card">
@@ -6718,9 +6718,9 @@ async function api(url, opts) {
 }
 function signedOutWhy() { // what the lock card says: only what this page can tell
   const s = savedEpoch();
-  if (!AUTH.session && LOCK_NOTE === 'locked') return { h: 'Locked', t: 'Locked. All devices are signed out.', always: true };
+  if (!AUTH.session && LOCK_NOTE === 'locked') return { h: 'Locked', t: 'Locked. All devices are signed out, and their phone alerts are off. After you sign in on a device, turn its alerts back on in Settings.', always: true };
   if (!AUTH.session && LOCK_NOTE === 'unconfirmed') return { h: 'Lock not confirmed', t: lockNotConfirmedText(), always: true, retry: true };
-  if (!AUTH.session && s !== null && AUTH.epoch != null && AUTH.epoch > s) return { h: 'Signed out', t: 'You were signed out because all devices were locked. Press Sign in to continue.', always: true };
+  if (!AUTH.session && s !== null && AUTH.epoch != null && AUTH.epoch > s) return { h: 'Signed out', t: 'You were signed out because all devices were locked. That also turned off phone alerts. Press Sign in to continue, then turn alerts back on in Settings.', always: true };
   if (!AUTH.session && AUTH.legacy !== true && tokenState() === 'saved') return { h: 'Signed out', t: 'You\'ve been signed out.' };
   return { h: 'This device is locked', t: SNAP ? 'Unlock to read mail, sessions and artifacts, and to answer.' : 'Unlock to see the swarm.' };
 }
@@ -6738,7 +6738,7 @@ function renderLock() {
          <div class="t2">${esc(w.t)}${AUTH.forbidden ? ' ' + esc(AUTH.forbidden) : ''}</div>
          <div class="acts">${tok ? `<button class="btn primary" data-act="signin">Sign in</button>` : ''}${pk ? `<button class="btn ${tok ? '' : 'primary'}" data-act="passkey-login">${esc(passkeyVerb())}</button>` : ''}
            <button class="btn ${tok || pk ? '' : 'primary'}" data-act="settings">Use the token</button>${w.retry && tok ? `<button class="btn danger" data-act="lock">Lock and sign out all devices</button>` : ''}</div>
-         ${w.always ? `<div class="t3">Anyone who has the operator token can still use it until it\'s changed. Locking doesn\'t change the token. Requests already running may still finish.</div>` : ''}
+         ${w.always ? `<div class="t3">Anyone who has the operator token can still use it until it\'s changed. Locking doesn\'t change the token. Requests already running may still finish. An alert that\'s already being sent may still arrive, and alerts already on a phone stay there.</div>` : ''}
        </div>`; })();
   updateAuthBar();
 }
@@ -7055,7 +7055,7 @@ async function lockAll() {
   try { sessionStorage.setItem('peerswarm_lock_note', 'locked'); } catch {}
   try { if (AUTH_BC) AUTH_BC.postMessage({ type: 'locked' }); } catch {}
   await purgeLocalData();
-  location.reload();   // comes back saying "Locked. All devices are signed out.", with nothing from the old session left in the page
+  location.reload();   // comes back saying that all devices are signed out and their alerts are off, with nothing from the old session left in the page
 }
 function openSettings(msg, isError) {
   updateAuthBar();
@@ -7088,7 +7088,8 @@ async function operatorPost(path, payload, opts = {}) {
   try {
     res = await send();
     // The session may have been revoked or never minted: make one from the token and try once more.
-    if (res.status === 401 && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) res = await send();
+    // (once: what the press asked for is sent one time only, whatever the answer.)
+    if (res.status === 401 && !opts.once && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) res = await send();
   } catch (e) {
     if (!opts.quiet) toast('Not sent: no connection. Your text is kept.', { error: true, ms: 6000 });
     throw e;
@@ -7202,8 +7203,15 @@ function urlBase64ToUint8Array(base64String) {
   for (let i = 0; i < raw.length; ++i) out[i] = raw.charCodeAt(i);
   return out;
 }
+// Alerts are on here only if the server has this browser's registration. A lock deletes every registration, but each
+// browser keeps its own old subscription, so that alone says nothing. Nothing here ever turns alerts on without a press.
+const PUSH = { shown: null, checks: 0, busy: false };   // shown: what the button says now: 'on', 'off', 'unknown', or null before the first check
+async function pushRegistered(sub) { // asks the server about this browser's own subscription only; null: could not be checked
+  if (!isUnlocked()) return null;
+  try { const d = await operatorPost('/api/push/status', { endpoint: sub.endpoint }, { quiet: true }); return typeof d.subscribed === 'boolean' ? d.subscribed : null; } catch { return null; }
+}
 async function refreshPushButton() {
-  const btn = $('btnPushToggle'), testBtn = $('btnPushTest'), pl = $('pushStatePill'), help = $('pushHelp');
+  const btn = $('btnPushToggle'), testBtn = $('btnPushTest'), pl = $('pushStatePill'), help = $('pushHelp'), check = ++PUSH.checks;
   const set = (state, cls, label, helpText, test) => { pl.textContent = state; pl.className = 'pill ' + cls; btn.textContent = label; help.textContent = helpText; testBtn.hidden = !test; };
   if (!('serviceWorker' in navigator) || !('PushManager' in window) || !window.isSecureContext) {
     const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent);
@@ -7212,40 +7220,50 @@ async function refreshPushButton() {
     else set('Unavailable', '', 'Push unavailable', window.isSecureContext ? 'This browser does not support Web Push.' : 'Web Push needs HTTPS. Open the dashboard through its tailnet HTTPS address.', false);
     return;
   }
+  let registered = null;
   try {
     if (!SW_REG) SW_REG = await navigator.serviceWorker.ready;
     const sub = await SW_REG.pushManager.getSubscription();
-    if (sub) set('On', 'good', 'Turn push off', 'This device gets a notification when a coordinator needs a decision.', true);
-    else set('Off', 'warn', 'Enable push', 'Web Push tells this device when a coordinator needs a decision.', false);
-  } catch { set('Off', 'warn', 'Enable push', 'Web Push tells this device when a coordinator needs a decision.', false); }
+    registered = sub ? await pushRegistered(sub) : false;
+  } catch {}
+  if (check !== PUSH.checks) return;             // a newer check has started: its answer is the one to show
+  PUSH.shown = registered === null ? 'unknown' : registered ? 'on' : 'off';
+  if (PUSH.shown === 'on') set('On', 'good', 'Turn push off', 'This device gets a notification when a coordinator needs a decision.', true);
+  else if (PUSH.shown === 'off') set('Off', 'warn', 'Enable push', 'Web Push tells this device when a coordinator needs a decision. Locking turns it off on every device.', false);
+  else set('Unknown', 'warn', 'Check again', isUnlocked() ? 'Could not check whether push is on for this device. Check the connection and try again.' : 'Sign in to see whether push is on for this device.', false);
 }
 async function togglePushNotifications() {
   if (!window.isSecureContext) { setInboxNotice('Web Push needs HTTPS. Open the dashboard through its tailnet HTTPS address.', true); return; }
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
     setInboxNotice('On iPhone: tap Share, then “Add to Home Screen”, open the PeerSwarm icon and enable push there.', true); return;
   }
+  if (PUSH.busy) return;
+  PUSH.busy = true;
+  const shown = PUSH.shown;                      // the press does what the button said, and nothing else
   try {
     if (!SW_REG) SW_REG = await navigator.serviceWorker.register('/sw.js');
     await navigator.serviceWorker.ready;
     const existing = await SW_REG.pushManager.getSubscription();
-    if (existing) {
+    if (shown === 'on' && existing) {
       await operatorPost('/api/push/unsubscribe', { endpoint: existing.endpoint });
       await existing.unsubscribe();
       setInboxNotice('Push notifications are off on this device.', false);
-      await refreshPushButton();
       return;
     }
     if (!isUnlocked()) { setInboxNotice('Unlock this device first.', true); return; }
+    if (shown !== 'off') return;                 // not known, or not what the button said any more: only check again
     const perm = await Notification.requestPermission();
     if (perm !== 'granted') { setInboxNotice('Notification permission was denied. Allow notifications for PeerSwarm in the phone settings.', true); return; }
     const vapid = SNAP?.vapid_public_key;
     if (!vapid) { setInboxNotice('The server did not provide a VAPID public key.', true); return; }
-    const sub = await SW_REG.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(vapid) });
-    await operatorPost('/api/push/subscribe', sub.toJSON());
+    const sub = existing || await SW_REG.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(vapid) });
+    await operatorPost('/api/push/subscribe', sub.toJSON(), { quiet: true, once: true });
     setInboxNotice('Push is on. Send a test to check it on this device.', false);
-    await refreshPushButton();
   } catch (e) {
-    if (String(e.message) !== 'missing token') setInboxNotice(`Push setup error: ${e.message || e}`, true);
+    if (String(e.message) !== 'missing token') setInboxNotice(e.code === 'subscribe_refused' || e.code === 'signin_unavailable' ? e.message : `Push setup error: ${e.message || e}`, true);
+  } finally {
+    PUSH.busy = false;
+    await refreshPushButton();
   }
 }
 async function sendTestPush() {
