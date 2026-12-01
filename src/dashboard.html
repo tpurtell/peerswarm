@@ -5270,11 +5270,31 @@ function qaAnswerHtml(doc, e, i) {
   const d = e.d, cov = d.coverage && typeof d.coverage === 'object' ? d.coverage : {}, srcs = (Array.isArray(d.sources) ? d.sources : []).filter(s => s && Number.isInteger(s.n));
   const byN = new Map(srcs.map(s => [s.n, s]));
   // The answer's own text goes through the outside-text viewer. Only then are the server's marks (never the model's:
-  // the server strips those) made into buttons, and only where they stand in text, never inside a tag. A mark in a
-  // link's own text stays a plain number: a button cannot be inside a link. Its source opens from the Sources list.
-  let inLink = 0;
-  const body = extHtml(String(d.answer || '')).split(/(<[^>]*>)/).map(part => { if (part.startsWith('<')) { if (/^<a[\s>]/i.test(part)) inLink++; else if (/^<\/a>/i.test(part)) inLink = Math.max(0, inLink - 1); return part; }
-    return part.replace(/⟦(\d{1,3})⟧/g, (m, n) => { const s = byN.get(Number(n)); return !s ? '' : !inLink && qaSourceTarget(doc, s) && !qaSourceTarget(doc, s).url ? `<button class="qamark" data-act="qa-src" data-e="${i}" data-n="${s.n}" aria-label="Source ${s.n}: ${esc(s.label || s.kind || '')}">${s.n}</button>` : `<span class="qamark plain" aria-label="Source ${s.n}">${s.n}</span>`; }); }).join('');
+  // the server strips those) made into buttons, and only where they stand in text, never inside a tag.
+  // A mark in a link's own text is moved to just after the link, and after its "(host ↗)" label when it has one, in
+  // the order the marks came: a button cannot be inside a link, and a number left in the link would open the link.
+  // A link whose only text was marks is not drawn at all; its marks are.
+  const mark = (n) => { const s = byN.get(Number(n)); return !s ? '' : qaSourceTarget(doc, s) && !qaSourceTarget(doc, s).url ? `<button class="qamark" data-act="qa-src" data-e="${i}" data-n="${s.n}" aria-label="Source ${s.n}: ${esc(s.label || s.kind || '')}">${s.n}</button>` : `<span class="qamark plain" aria-label="Source ${s.n}">${s.n}</span>`; };
+  const parts = extHtml(String(d.answer || '')).split(/(<[^>]*>)/), out = [];
+  let depth = 0, openAt = -1, linkText = '', held = [];
+  const putHeld = () => { if (held.length) out.push(' ' + held.join(' ')); held = []; };
+  for (let k = 0; k < parts.length; k++) {
+    const part = parts[k];
+    if (!part.startsWith('<')) {
+      if (!depth) { out.push(part.replace(/⟦(\d{1,3})⟧/g, (m, n) => mark(n))); continue; }
+      const t = part.replace(/\s*⟦(\d{1,3})⟧/g, (m, n) => { const h = mark(n); if (h) held.push(h); return ''; });
+      linkText += t; out.push(t); continue;
+    }
+    if (/^<a[\s>]/i.test(part)) { if (!depth++) { openAt = out.length; linkText = ''; } out.push(part); continue; }
+    if (!depth || !/^<\/a>/i.test(part)) { out.push(part); continue; }
+    if (--depth) { out.push(part); continue; }             // a link inside a link: wait for the outer one to close
+    const empty = !linkText.trim(); if (empty) out[openAt] = ''; else out.push(part);
+    const label = parts[k + 1] != null && !parts[k + 1].trim() && /^<span class="exthost">/.test(parts[k + 2] || '') ? parts.indexOf('</span>', k + 3) : -1;
+    if (label > 0) { if (!empty) out.push(...parts.slice(k + 1, label + 1)); k = label; }   // the label stays next to its link, and goes with it
+    putHeld();
+  }
+  putHeld();                                               // a link that never closed
+  const body = out.join('');
   const said = d.result === 'not_found' ? 'Not found in what it read.' : d.result === 'partly' ? 'Partly answered.' : '';
   const src = srcs.map(s => {
     const t = qaSourceTarget(doc, s), label = `${esc(s.label || s.kind || 'source')}${s.at ? ` · ${esc(agoWords(s.at))}` : ''}`;

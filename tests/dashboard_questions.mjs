@@ -342,17 +342,41 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   assert.ok(!/<img|<script|<i onclick|<b>model|<u>files/.test(o), 'nothing from the model or the labels is drawn as HTML');
   assert.ok(o.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;') && o.includes('&lt;b&gt;model&lt;/b&gt;') && o.includes('&lt;u&gt;files&lt;/u&gt;'));
   assert.ok(o.includes('href="https://example.org/?q=⟦1⟧" title="⟦1⟧"'), 'a mark inside a tag is left exactly as it was');
-  assert.equal(o.split('<button class="qamark"').length - 1, 1, 'the mark in plain text became a button');
-  const link = o.slice(o.indexOf('<a href="https://example.org'), o.indexOf('</a>'));
-  assert.ok(!/<button|data-act/.test(link), 'a mark in a link\'s own text is never a button: a button cannot be inside a link');
-  assert.ok(link.endsWith('link <span class="qamark plain" aria-label="Source 1">1</span>'), 'it is a plain number there');
-  assert.match(o, /<li><span class="qan">1<\/span><button class="btn sm ghost qasrc" data-act="qa-src" data-e="0" data-n="1">/, 'and its source still opens from the Sources list');
-  w.act('qa-src', { e: '0', n: '1' }); assert.equal(w.DOC.iv.tab, 'updates');
-  // after the link has closed, a mark is a button again; a link inside other tags is still a link
-  const n = await opened(); n.extHtml = () => '<p><a href="https://example.org/"><strong>in ⟦1⟧</strong> link</a> (example.org ↗) after ⟦1⟧</p>';
-  (await asked(n)).answer(200, answer()); await tick();
-  assert.match(n.out(), /<strong>in <span class="qamark plain" aria-label="Source 1">1<\/span><\/strong> link<\/a> \(example\.org ↗\) after <button class="qamark" data-act="qa-src" data-e="0" data-n="1"/);
-  assert.ok(o.includes('aria-label="Source 1: &lt;i onclick=&quot;x()&quot;&gt;label&lt;/i&gt;"'));
+  assert.equal(o.split('<button class="qamark"').length - 1, 2, 'both marks in text became buttons');
+  const link = o.slice(o.indexOf('<a href="https://example.org'), o.indexOf('</a>') + 4);
+  assert.ok(link.endsWith('title="⟦1⟧">link</a>'), 'the link keeps its own text and address, and has no mark in it');
+  assert.ok(o.includes('link</a> <button class="qamark" data-act="qa-src" data-e="0" data-n="1"'), 'the mark from the link\'s text is a button just after the link');
+  assert.match(o, /<li><span class="qan">1<\/span><button class="btn sm ghost qasrc" data-act="qa-src" data-e="0" data-n="1">/, 'the Sources list is as before');
+  // Marks in a link's own text. Sources: 1 and 2 open a row of this page; 3 has nothing to open, so it is a plain number.
+  const B = (n) => `<button class="qamark" data-act="qa-src" data-e="0" data-n="${n}" aria-label="Source ${n}: S${n}">${n}</button>`, P = (n) => `<span class="qamark plain" aria-label="Source ${n}">${n}</span>`;
+  const A = '<a href="https://example.org/x" target="_blank" rel="noopener noreferrer">', H = ' <span class="exthost">(example.org ↗)</span>';
+  const srcs = [{ n: 1, kind: 'comment', id: 2, label: 'S1' }, { n: 2, kind: 'review', id: 23, label: 'S2' }, { n: 3, kind: 'comment', id: 999, label: 'S3' }];
+  const drawn = async (html) => { const x = await opened(); x.extHtml = () => html; (await asked(x)).answer(200, answer({ sources: srcs })); await tick(); const t = x.out(); return t.slice(t.indexOf('<div class="qaans">') + 19, t.indexOf('</div>', t.indexOf('<div class="qaans">'))); };
+  const nothingInLinks = (t) => { for (const m of t.matchAll(/<a[\s>][\s\S]*?<\/a>/g)) assert.ok(!/qamark|<button|data-act/.test(m[0]), 'no mark or button inside a link: ' + m[0]); };
+  // a normal link, as the page draws it: the mark goes after the link and its host label
+  let t = await drawn(`<p>See ${A}the page ⟦1⟧</a>${H} now. ⟦2⟧</p>`); nothingInLinks(t);
+  assert.equal(t, `<p>See ${A}the page</a>${H} ${B(1)} now. ${B(2)}</p>`, 'a mark in a normal link is a button after the link and its label');
+  // several marks in one link keep their order; one that cannot be opened is a plain number, also outside the link
+  t = await drawn(`<p>${A}a ⟦2⟧ b ⟦3⟧ c ⟦1⟧</a>${H}.</p>`); nothingInLinks(t);
+  assert.equal(t, `<p>${A}a b c</a>${H} ${B(2)} ${P(3)} ${B(1)}.</p>`);
+  // a link with only a mark is not drawn: no empty link and no label for it, only the mark
+  t = await drawn(`<p>Said here: ${A}⟦1⟧</a>${H} and ${A}<strong> ⟦2⟧ </strong></a>${H}.</p>`);
+  assert.ok(!t.includes('<a') && !t.includes('</a>') && !t.includes('exthost'), 'no empty link is left');
+  assert.equal(t, `<p>Said here:  ${B(1)} and <strong> </strong> ${B(2)}.</p>`);
+  // formatting inside the link, and a link with no host label
+  t = await drawn(`<p>${A}<strong>in ⟦1⟧</strong> <em>link</em></a> then ⟦2⟧</p>`); nothingInLinks(t);
+  assert.equal(t, `<p>${A}<strong>in</strong> <em>link</em></a> ${B(1)} then ${B(2)}</p>`);
+  // a mark with no source from the server is removed in a link too, and a link without marks is left exactly as it was
+  t = await drawn(`<p>${A}x ⟦9⟧ y</a>${H} and ${A}plain</a>${H}</p>`);
+  assert.equal(t, `<p>${A}x y</a>${H} and ${A}plain</a>${H}</p>`);
+  // unusual HTML: a link that never closes, a link inside a link, a closing tag with no link
+  t = await drawn(`<p>${A}never closed ⟦1⟧ more`); assert.equal(t, `<p>${A}never closed more ${B(1)}`, 'its mark is put at the end, outside nothing it could be inside');
+  t = await drawn(`<p>${A}outer ⟦1⟧ <a href="https://example.org/y">inner ⟦2⟧</a> tail ⟦3⟧</a> after</p>`);
+  assert.equal(t, `<p>${A}outer <a href="https://example.org/y">inner</a> tail</a> ${B(1)} ${B(2)} ${P(3)} after</p>`);
+  t = await drawn(`<p>stray</a> ⟦1⟧</p>`); assert.equal(t, `<p>stray</a> ${B(1)}</p>`);
+  // pressing a moved mark opens its source on the item page
+  const n = await opened(); n.extHtml = () => `<p>${A}the page ⟦1⟧</a>${H}</p>`; (await asked(n)).answer(200, answer({ sources: srcs })); await tick();
+  assert.ok(n.out().includes(`</a>${H} ${B(1)}`)); n.act('qa-src', { e: '0', n: '1' }); assert.equal(n.DOC.iv.tab, 'updates'); assert.equal(n.calls.openRef.length, 0);
 }
 
 // 10. Nothing is saved or put in the address, a draft, a log or a chat: page memory only.
