@@ -877,7 +877,14 @@
     <section class="tab" id="tab-work" role="tabpanel" aria-label="Work">
       <div class="segbar" role="tablist" id="segbar-work"></div>
       <div class="seg" data-seg="board">
-        <div class="card" id="milestonesBox"></div>
+        <div class="card" id="milestonesBox">
+          <div class="card-h" id="milestonesHead" hidden>
+            <div class="card-t">Milestones <span class="t3" id="milestonesCount" style="font-weight:700">0</span></div>
+            <span class="spacer"></span>
+            <button type="button" class="chip" id="milestonesClosedBtn" aria-pressed="false" data-act="milestones-closed" hidden>Show closed<span class="ct" id="milestonesClosedCount">0</span></button>
+          </div>
+          <div id="milestonesList"></div>
+        </div>
         <div class="chips" id="itemFilters"></div>
         <div class="board" id="kanbanBoard"></div>
       </div>
@@ -2553,21 +2560,32 @@ function milestoneRow(m, link) {
   if (link) return `<div class="xp-h" role="button" tabindex="0" data-act="go" data-tab="work" data-seg="board">${head}${CHEV}</div>`;
   return `<div class="xp-h" style="cursor:default">${head}</div>`;
 }
-function milestonesBoxHtml(mss, showClosed) {
+function milestonesListHtml(mss, showClosed) {
   const all = Array.isArray(mss) ? mss : [];
   if (!all.length) return '<div class="empty">No milestones yet. Create one with <span class="mono">peerswarm milestone create</span>.</div>';
   const open = all.filter(m => !isMilestoneClosed(m));
   const closed = all.filter(isMilestoneClosed);
   const show = !!showClosed && closed.length > 0;
   const shown = show ? [...open, ...closed] : open;
-  const toggle = closed.length
-    ? `<button type="button" class="chip" aria-pressed="${show}" data-act="milestones-closed">Show closed<span class="ct">${closed.length}</span></button>`
-    : '';
-  const head = `<div class="card-h"><div class="card-t">Milestones <span class="t3" style="font-weight:700">${shown.length}</span></div><span class="spacer"></span>${toggle}</div>`;
-  const body = shown.length
+  return shown.length
     ? `<div class="list" style="border-top:1px solid var(--line)">${shown.map(m => milestoneRow(m, false)).join('')}</div>`
     : '<div class="empty" style="border-top:1px solid var(--line)">No open milestones.</div>';
-  return head + body;
+}
+function renderMilestones(mss, showClosed) {
+  const all = Array.isArray(mss) ? mss : [];
+  const open = all.filter(m => !isMilestoneClosed(m));
+  const closed = all.filter(isMilestoneClosed);
+  const show = !!showClosed && closed.length > 0;
+  const shownCount = show ? open.length + closed.length : open.length;
+  const head = $('milestonesHead'), countEl = $('milestonesCount'), btn = $('milestonesClosedBtn'), closedCountEl = $('milestonesClosedCount');
+  if (head) head.hidden = !all.length;
+  if (countEl) countEl.textContent = String(shownCount);
+  if (btn) {
+    btn.hidden = !closed.length;
+    btn.setAttribute('aria-pressed', String(show));
+  }
+  if (closedCountEl) closedCountEl.textContent = String(closed.length);
+  put('milestonesList', milestonesListHtml(all, show));
 }
 function itemRow(it, noOwner) {
   const full = FULL['item:' + it.id];
@@ -2678,11 +2696,7 @@ function renderWork() {
   if (seg === 'board') {
     const mss = SNAP.milestones || [];
     if (!mss.some(isMilestoneClosed)) SHOW_CLOSED_MILESTONES = false;
-    const msBox = $('milestonesBox');
-    const msToggleFocused = !!msBox && document.activeElement?.dataset?.act === 'milestones-closed' && msBox.contains(document.activeElement);
-    if (put('milestonesBox', milestonesBoxHtml(mss, SHOW_CLOSED_MILESTONES)) && msToggleFocused) {
-      msBox.querySelector('[data-act="milestones-closed"]')?.focus({ preventScroll: true });
-    }
+    renderMilestones(mss, SHOW_CLOSED_MILESTONES);
     const all = SNAP.items || [];
     const kinds = [...new Set(all.map(i => i.kind))].sort();
     if (UI.itemKind !== 'all' && !kinds.includes(UI.itemKind)) UI.itemKind = 'all';
@@ -7282,6 +7296,7 @@ $('peerBody').addEventListener('scroll', onPeerScroll, { passive: true });
 function applySnapshot(snap, opts = {}) {
   const firstLoad = !SNAP;
   SNAP = snap;
+  if (!(snap?.milestones || []).some(isMilestoneClosed)) SHOW_CLOSED_MILESTONES = false;
   SNAP_FROM_CACHE = !!opts.cached;
   if (!opts.cached) SNAP_AT = Date.now();
   if (MODE === 'live') {
