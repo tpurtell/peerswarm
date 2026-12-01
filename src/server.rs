@@ -296,7 +296,7 @@ pub fn collect_once(
         // since returned to idle with unread mail and no active `peerswarm wait`, wake it cleanly.
         if ws.config.health.auto_nudge_on_mail
             && health.pane_alive
-            && health.status == "idle"
+            && health.idle_for_nudge
             && !health.waiter_alive
             && health.breaker_state != "open"
             && health.unacked_count > 0
@@ -3748,6 +3748,7 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
             status_evidence,
             status_evidence_hash,
             status_dismissed,
+            idle_for_nudge: false, // saved state only: never used to nudge
         });
     }
     Ok(out)

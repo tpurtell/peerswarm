@@ -610,6 +610,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                             status_evidence,
                             status_evidence_hash,
                             status_dismissed,
+                            idle_for_nudge: false, // saved state only: never used to nudge
                         }
                     })
                     .collect()

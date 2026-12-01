@@ -15427,6 +15427,151 @@ fn test_account_switch_still_refuses_while_helpers_run() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Item #144: an idle agy can get stuck without any wake-ups
+// ---------------------------------------------------------------------------
+
+/// The two real agy screens from item #144, in full.
+const AGY_TIMER_IDLE: &str = ">
+────────────────────────────────────────────────────────────────────────────────
+  ● [10:48:40] 33m timer running
+────────────────────────────────────────────────────────────────────────────────
+? for shortcuts    Gemini 4 Neon · high · 1 task(s) · /tasks · AI Credits: 17136
+";
+const AGY_TIMER_WORKING: &str = "⣟  Generating...
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  ● [10:48:40] 33m timer running
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel      Gemini 4 Neon · high · 1 task(s) · /tasks · AI Credits: 16775
+";
+
+/// The bytes of one default nudge, as the fake CLI logs them.
+fn nudge_keys(peer: &str, unacked: i64) -> String {
+    format!("You have {unacked} unread peerswarm message(s). Run `peerswarm mail inbox --peer {peer} --unread`.\r")
+        .bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+fn nudge_peer(cli: &'static str, screen: &str) -> FakeUsagePeer {
+    let peer = FakeUsagePeer::start(cli, screen, "normal", "");
+    peer.conn.execute("UPDATE peers SET desired_state='running' WHERE id=?1", [cli]).unwrap();
+    peer
+}
+
+/// Unacknowledged mail, `age` seconds old. The test limits are 3 messages or 600 seconds.
+fn add_mail(peer: &FakeUsagePeer, count: usize, age: i64) {
+    let at = (chrono::Utc::now() - chrono::Duration::seconds(age)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for _ in 0..count {
+        peer.conn.execute("INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at) VALUES('t','operator',?1,'status','normal','s','b',?2)",
+            rusqlite::params![peer.cli, at]).unwrap();
+    }
+}
+
+/// Cause 1: a timer row alone stops the nudge of an idle agy.
+#[test]
+fn test_nudge_reaches_idle_agy_with_only_a_timer_row() {
+    let peer = nudge_peer("agy", AGY_TIMER_IDLE);
+    add_mail(&peer, 1, 60);
+    let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
+    assert!(out.nudged, "missed nudge: {}", out.reason);
+    assert_eq!(peer.keys(), nudge_keys("agy", 1));
+}
+
+/// Every other agy screen with a background row still gets no nudge, and no key at all.
+#[test]
+fn test_nudge_types_nothing_on_agys_other_screens_with_a_timer_row() {
+    let timer = "  ● [10:48:40] 33m timer running";
+    let footer = "? for shortcuts    Gemini 4 Neon · high · 1 task(s) · /tasks · AI Credits: 17136";
+    assert!(AGY_TIMER_IDLE.contains(timer) && AGY_TIMER_IDLE.contains(footer));
+    let change = |from: &str, to: &str| AGY_TIMER_IDLE.replace(from, to);
+    let mut screens = vec![
+        ("the real working screen", AGY_TIMER_WORKING.to_string()),
+        ("spinner, idle footer", format!("⣟  Generating...\n{RULE}\n{AGY_TIMER_IDLE}")),
+        ("esc to cancel", change("? for shortcuts", "esc to cancel  ")),
+        ("another command", change("33m timer running", "cargo build running")),
+        ("a command named like a timer", change("33m timer running", "./run 33m timer running")),
+        ("a timer and another command", change(timer, &format!("{timer}\n  ● [10:49:02] sleep 30 running"))),
+        ("an unknown row", change(timer, &format!("{timer}\n  ● Something new"))),
+        ("a draft", change(">\n", "> half a message\n")),
+        ("a draft on the second line", change(">\n", ">\n  half a message\n")),
+        ("a draft whose last line is empty", format!("> half a message\n{AGY_TIMER_IDLE}")),
+        ("an approval", format!("Do you want to proceed?\n  1. Yes\n  2. No\n{RULE}\n{AGY_TIMER_IDLE}")),
+        ("permission", format!("Permission required\n{RULE}\n{AGY_TIMER_IDLE}")),
+        ("the feedback question", format!(" How's the CLI experience so far? Help us improve:\n{RULE}\n{AGY_TIMER_IDLE}")),
+        ("no line under the prompt", AGY_TIMER_IDLE.replacen("────────────────────────────────────────────────────────────────────────────────\n", "", 1)),
+        ("text after the footer", format!("{AGY_TIMER_IDLE}Something new\n")),
+        ("no footer", change(footer, "")),
+    ];
+    for (name, to) in [("cut off", "? for shortcuts    Gemini 4 Neon · high · 1 task(s) · /tas…"), ("no shortcuts part", "Gemini 4 Neon · high"),
+        ("no model", "? for shortcuts    high · 1 task(s) · /tasks"), ("unknown part", "? for shortcuts    Gemini 4 Neon · high · 1 worker(s)"),
+        ("/tasks without a count", "? for shortcuts    Gemini 4 Neon · high · /tasks"), ("credits not a number", "? for shortcuts    Gemini 4 Neon · high · AI Credits: low")] {
+        screens.push((name, change(footer, to)));
+    }
+    let mut problems = Vec::new();
+    for (name, screen) in &screens {
+        let peer = nudge_peer("agy", screen);
+        add_mail(&peer, 1, 60);
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
+        let keys = peer.keys();
+        if out.nudged || !keys.is_empty() { problems.push(format!("{name}: nudged={} keys={keys}", out.nudged)); }
+    }
+    assert!(problems.is_empty(), "wrong nudge on {} screen(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+/// Long timers, missing optional footer parts and helper rows are still idle. Helper rows alone never made agy busy.
+#[test]
+fn test_nudge_accepts_agys_other_idle_forms() {
+    let helper = "  ● Agent(self: Example Schema Helper)  Generating · 4h45m57s";
+    let footer = "Gemini 4 Neon · high · 1 task(s) · /tasks · AI Credits: 17136";
+    let timer = |t: &str| AGY_TIMER_IDLE.replace("33m timer", &format!("{t} timer"));
+    let screens = [
+        timer("45s"), timer("12h"), timer("26h5m"), timer("1h30m10s"),
+        format!("  Done.\n{RULE}\n{AGY_TIMER_IDLE}"),
+        AGY_TIMER_IDLE.replace(footer, "Gemini 4 Neon · high"),
+        AGY_TIMER_IDLE.replace(footer, "Gemini 4 Neon · high · 1 subagent(s) · 2 task(s) · /tasks")
+            .replace("33m timer running\n", &format!("33m timer running\n{helper}\n")),
+        AGY_TIMER_IDLE.replace("  ● [10:48:40] 33m timer running", helper),
+    ];
+    for screen in &screens {
+        let peer = nudge_peer("agy", screen);
+        add_mail(&peer, 1, 60);
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
+        assert!(out.nudged, "missed nudge: {}\n{screen}", out.reason);
+        assert_eq!(peer.keys(), nudge_keys("agy", 1), "{screen}");
+    }
+}
+
+/// The nudge check changes nothing else: on the real idle screen, the status, classify_screen, launch's ready check
+/// and account switching give the same results as before. The rule for relaunch is tested in tmux.rs. Usage checks
+/// use #141's rule, tested there.
+#[test]
+fn test_agy_timer_row_still_counts_as_work_everywhere_else() {
+    use peerswarm::{accounts, usage};
+    let mut peer = nudge_peer("agy", AGY_TIMER_IDLE);
+    assert_eq!(tmux::classify_screen("agy", AGY_TIMER_IDLE).0, "busy");
+    let health = tmux::probe_peer_health(&peer.ws, &peer.conn, "agy").unwrap();
+    assert_eq!((health.status.as_str(), health.idle_for_nudge), ("busy", true));
+    assert!(serde_json::to_value(&health).unwrap().get("idle_for_nudge").is_none(), "not on the page");
+    assert!(!tmux::wait_until_pane_ready(&peer.target, "agy", 2), "launch");
+
+    let mut agy = peer.ws.config.peers["agy"].clone();
+    agy.accounts = ["one", "two"].iter().map(|id| toml::from_str::<peerswarm::config::AccountConfig>(&format!("id = \"{id}\"")).unwrap()).collect();
+    peer.ws.config.peers.insert("agy".to_string(), agy);
+    peerswarm::db::sync_configured_peers(&peer.conn, &peer.ws).unwrap();
+    peer.conn.execute("UPDATE accounts SET is_active=(account_id='one') WHERE peer_id='agy'", []).unwrap();
+    let reset = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    usage::set_account_quota(&peer.conn, "agy", "one", Some(0.0), None, Some(reset.clone())).unwrap();
+    usage::set_account_quota(&peer.conn, "agy", "two", Some(80.0), None, Some(reset)).unwrap();
+    let pid = tmux::pane_info(&peer.target).unwrap().1;
+    assert!(accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().is_empty(), "a switch that should be refused");
+    assert_eq!(accounts::active_account_id(&peer.conn, "agy").unwrap(), "one", "a switch that should be refused");
+    assert_eq!(tmux::pane_info(&peer.target).unwrap().1, pid, "a relaunch that should be refused");
+    let deferred: i64 = peer.conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
+    assert_eq!(deferred, 1, "the switch was not even tried, so this proves nothing");
+    assert_eq!(peer.keys(), "");
+}
+
 // Isolated read-only GH intake: no collector, no resource/job/tmux startup, no GH calls.
 // All writes go to a unique fixture DB and proposal mail is local to that fixture.
 #[test]

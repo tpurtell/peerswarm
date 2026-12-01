@@ -54,6 +54,9 @@ pub struct PeerHealth {
     /// True only when operator dismissed this exact `(peer_id, status, status_evidence_hash)` tuple.
     #[serde(default)]
     pub status_dismissed: bool,
+    /// For normal nudges ONLY (item #144), from the same screen as `status`: idle, or `agy_idle_except_timer`.
+    #[serde(skip)]
+    pub idle_for_nudge: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2738,6 +2741,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds().max(0));
 
+    let mut agy_only_timer = false;
     let (pane_alive, pane_pid, child_count, mut status, mut diagnostic, mut status_evidence) =
         if let Some((dead, pid)) = pane_info(&target) {
             if dead {
@@ -2754,6 +2758,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
                 let children = tree.len().saturating_sub(1);
                 let screen = capture_pane(&target, 120).unwrap_or_default();
                 let (cls, diag, ev) = classify_screen_with_evidence(&peer_cfg.cli, &screen);
+                agy_only_timer = cls == "busy" && peer_cfg.cli == "agy" && agy_idle_except_timer(&screen);
                 (true, Some(pid), children, cls.to_string(), diag, ev)
             }
         } else {
@@ -2912,6 +2917,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         )?;
     }
 
+    let idle_for_nudge = status == "idle" || (status == "busy" && agy_only_timer);
     Ok(PeerHealth {
         id: peer_id.to_string(),
         vendor: peer_cfg.vendor.clone(),
@@ -2942,6 +2948,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         status_evidence: stored_evidence,
         status_evidence_hash: evidence_hash,
         status_dismissed,
+        idle_for_nudge,
     })
 }
 
@@ -3263,6 +3270,57 @@ pub(crate) fn screen_has_approval_modal(screen: &str) -> bool {
     detect_active_approval_modal(tail).is_some() || tail.iter().any(|l| trust.is_match(l))
 }
 
+/// For normal nudges ONLY (item #144), never for switching, relaunch or
+/// anything else that could stop work: those still count the timer as work.
+/// `classify_screen` calls agy busy while this row shows, even at its prompt:
+///   ● [10:48:40] 33m timer running
+/// True if the screen is agy's whole idle screen and only that row, and any
+/// helper rows, are added: an empty prompt in its box, the rows, a line, and
+/// the idle footer as the last line. Any other row or text refuses.
+/// KNOWN LIMIT: "33m" is the only length seen on a real screen. Other whole
+/// numbers of hours, minutes and seconds are accepted in the same form.
+fn agy_idle_except_timer(screen: &str) -> bool {
+    static FORMS: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [rule, timer, helper] = FORMS.get_or_init(|| [
+        r"^─{8,}$",
+        r"^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\] (?:\d+h(?: ?\d+m)?(?: ?\d+s)?|\d+m(?: ?\d+s)?|\d+s) timer running$",
+        // The same helper row as in without_known_background_text.
+        r"^\s*● Agent\([^:()]+: .+\)(?: · Gemini \d+(?:\.\d+)? (?:Neon|Carbon|Hydrogen))?\s{2,}Generating · (?:\d+h)?(?:\d+m)?\d+s$",
+    ].map(|r| Regex::new(r).unwrap()));
+    let cleaned = strip_ansi(screen);
+    let lines: Vec<&str> = cleaned.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let Some(prompt) = lines.iter().rposition(|l| cli_prompt_line("agy", l)) else { return false; };
+    let [under, rows @ .., end, footer] = &lines[prompt + 1..] else { return false; };
+    if (prompt > 0 && !rule.is_match(lines[prompt - 1])) || !rule.is_match(under) || !rule.is_match(end)
+        || !footer.starts_with("? for shortcuts")
+        || !rows.iter().any(|r| timer.is_match(r))
+        || !rows.iter().all(|r| timer.is_match(r) || helper.is_match(r)) {
+        return false;
+    }
+    // Everything else must pass the strict idle rule, without those rows.
+    let footer = agy_footer_without_counts(footer);
+    let main = [&lines[..=prompt], &[*under, *end, footer.as_str()]].concat().join("\n");
+    main_task_idle_proven("agy", &main) && !feedback_question_shown(&main)
+}
+
+/// agy's idle footer without its task, helper and credit parts. These are item
+/// #141's exact patterns: "... · high · 1 task(s) · /tasks · AI Credits: 17136"
+fn agy_footer_without_counts(line: &str) -> String {
+    static AGY_COUNT: OnceLock<Regex> = OnceLock::new();
+    let agy_count = AGY_COUNT.get_or_init(|| Regex::new(r"^[1-9]\d* subagent\(s\)$").unwrap());
+    static AGY_TASKS: OnceLock<Regex> = OnceLock::new();
+    let agy_tasks = AGY_TASKS.get_or_init(|| Regex::new(r"^[1-9]\d* task\(s\)$").unwrap());
+    static AGY_CREDITS: OnceLock<Regex> = OnceLock::new();
+    let agy_credits = AGY_CREDITS.get_or_init(|| Regex::new(r"^AI Credits: \d+$").unwrap());
+    let mut after_tasks = false; // "/tasks" is accepted only right after the task count
+    line.split('·').map(str::trim).filter(|piece| {
+        let tasks = agy_tasks.is_match(piece);
+        let listed = tasks || agy_count.is_match(piece) || after_tasks && *piece == "/tasks" || agy_credits.is_match(piece);
+        after_tasks = tasks;
+        !listed
+    }).collect::<Vec<_>>().join(" · ")
+}
+
 pub fn maybe_nudge_peer(
     ws: &Workspace,
     conn: &Connection,
@@ -3304,7 +3362,7 @@ pub fn maybe_nudge_peer(
                 reason: "peer tmux pane is not alive".to_string(),
             });
         }
-        if health.status != "idle" {
+        if !health.idle_for_nudge {
             return Ok(NudgeOutcome {
                 peer_id: peer_id.to_string(),
                 nudged: false,
@@ -3519,6 +3577,24 @@ pub fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item #144: relaunch and switching use this strict rule, and only nudges use the other one.
+    #[test]
+    fn agy_timer_row_is_idle_for_nudges_only() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE subagents(peer_id TEXT, status TEXT)").unwrap();
+        let rule = "─".repeat(80);
+        let screen = |row: &str, footer: &str| format!(">\n{rule}\n{row}{rule}\n? for shortcuts    Gemini 4 Neon · high{footer}\n");
+        let strict = |s: &str| no_work_to_interrupt_proven(&conn, "agy", "agy", s).unwrap();
+        for footer in ["", " · 1 task(s) · /tasks · AI Credits: 17136"] {
+            let timer = screen("  ● [10:48:40] 33m timer running\n", footer);
+            assert!(agy_idle_except_timer(&timer), "{timer}");
+            assert!(!strict(&timer), "a relaunch that should be refused: {timer}");
+            assert!(!main_task_idle_proven("agy", &timer), "{timer}");
+        }
+        assert!(strict(&screen("", "")), "without the row, the strict rule does accept this screen");
+        assert!(!agy_idle_except_timer(&screen("", "")), "no timer row, so nothing to excuse");
+    }
 
     #[test]
     fn test_validate_test_tmux_socket_rejects_unsafe_paths_and_accepts_private_scratch() {
