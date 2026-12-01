@@ -668,11 +668,17 @@ pub struct DashboardConfig {
 }
 
 /// `[terminal]`: the dashboard's full-screen terminal.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalConfig {
-    /// Let signed-in operators send keys to the coordinators' terminals (default false: view only).
-    #[serde(default)]
+    /// Let signed-in operators send keys to the coordinators' terminals (default true; false is view only).
+    #[serde(default = "default_true")]
     pub control: bool,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self { control: true }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
