@@ -6961,7 +6961,7 @@ fn test_r2_security_cors_host_allowlist_origin_cookie_auth_and_logout() {
 
     // 5. POST /api/operator/session with pinned MagicDNS Host sets Secure; HttpOnly; SameSite=Strict cookie
     let (sess_h, sess_b) = http_req(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: raptor.tailtest.ts.net:7788\r\nX-Operator-Token: {}\r\nContent-Length: 0\r\n\r\n",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: raptor.tailtest.ts.net:7788\r\nX-Operator-Token: {}\r\nContent-Length: 0\r\n\r\n",
         keys.operator_token
     ));
     assert!(sess_h.starts_with("HTTP/1.1 200 OK"), "session login failed: {sess_h} {sess_b}");
@@ -7942,7 +7942,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
 
     // 4. Plain LAN HTTP cookie mint refused with 409 insecure_origin; localhost gets non-__Host- cookie; public HTTPS gets __Host- cookie
     let (lan_h, lan_b) = http_req(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: 192.168.1.50:7788\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: 192.168.1.50:7788\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     assert!(lan_h.starts_with("HTTP/1.1 409 Conflict"), "LAN HTTP must return 409: {lan_h} {lan_b}");
@@ -7950,7 +7950,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
     assert!(!lan_h.to_ascii_lowercase().contains("set-cookie:"));
 
     let (loc_h, _) = http_req(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: localhost:7788\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: localhost:7788\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     assert!(loc_h.starts_with("HTTP/1.1 200 OK"));
@@ -7960,7 +7960,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
     // Mint public HTTPS session with Tailscale identity headers
     let tok_body = r#"{"label":"TJ's Mac"}"#;
     let (tok_h, tok_b) = http_req(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0 Safari/537.36\r\nTailscale-User-Login: tj@example.com\r\nTailscale-User-Name: TJ\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0 Safari/537.36\r\nTailscale-User-Login: tj@example.com\r\nTailscale-User-Name: TJ\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
         keys.operator_token,
         tok_body.len(),
         tok_body
@@ -7974,7 +7974,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
 
     // 5. Cookie-only POST without X-PeerSwarm-Session: 1 -> 403 session_header_required
     let (no_hdr_h, no_hdr_b) = http_req(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(no_hdr_h.starts_with("HTTP/1.1 403 Forbidden"), "{no_hdr_h} {no_hdr_b}");
     assert_eq!(serde_json::from_str::<serde_json::Value>(&no_hdr_b).unwrap()["code"], "session_header_required");
@@ -8007,7 +8007,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
     // 6. Registration negative check: missing UV flag fails with 401 AND consumes challenge (replay -> 410)
     let reg_opt_body = r#"{"label":"TJ's iPhone"}"#;
     let (ro1_h, ro1_b) = http_req(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
         reg_opt_body.len(),
         reg_opt_body
     ));
@@ -8055,7 +8055,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
 
     // 7. Real valid ES256 registration (UP|UV|BE|BS|AT = 0x5d, signCount=5) -> 201 + fresh Set-Cookie
     let (ro2_h, ro2_b) = http_req(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: {}\r\n\r\n{}",
         reg_opt_body.len(),
         reg_opt_body
     ));
@@ -8097,7 +8097,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
 
     // Duplicate registration of same credential -> 409 already_registered
     let (_, ro3_b) = http_req(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tok_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     let ro3_v: serde_json::Value = serde_json::from_str(&ro3_b).unwrap();
     assert_eq!(ro3_v["public_key"]["excludeCredentials"][0]["id"], cred_id_b64);
@@ -8155,7 +8155,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
     };
 
     let (lo_h, lo_b) = http_req(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(lo_h.starts_with("HTTP/1.1 200 OK"), "{lo_h} {lo_b}");
     let login_cid_cookie = extract_cookie(&lo_h);
@@ -8178,7 +8178,7 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
 
     // 9. Sign-counter replay rejection (signCount=6 <= stored 6 -> 401 verification_failed)
     let (lo2_h, lo2_b) = http_req(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {login_cid_cookie}\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {login_cid_cookie}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(lo2_h.starts_with("HTTP/1.1 200 OK"), "{lo2_h} {lo2_b}");
     let lo2_v: serde_json::Value = serde_json::from_str(&lo2_b).unwrap();
@@ -8422,7 +8422,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
 
     // 3. Mint a valid session, then rotate operator token -> revokes all sessions while passkeys stay!
     let (s_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     assert!(s_h.starts_with("HTTP/1.1 200 OK"));
@@ -8476,7 +8476,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
             format!("Cookie: {rl_login_cid}\r\n")
         };
         let (opt_h, opt_b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\n{cookie_line}Content-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\n{cookie_line}Content-Length: 2\r\n\r\n{{}}"
         ));
         assert!(opt_h.starts_with("HTTP/1.1 200 OK"), "{opt_h}");
         if rl_login_cid.is_empty() {
@@ -8526,7 +8526,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     // 5. Rate limit: 10 wrong tokens on POST /api/operator/session -> 429 (while GET with valid token still works!)
     for attempt in 1..=10 {
         let (h, b) = http_raw(&format!(
-            "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: wrong-tok-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: wrong-tok-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         if attempt < 10 {
             assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "tok attempt {attempt}: {h}");
@@ -8548,7 +8548,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     let mut got_429 = false;
     for _ in 0..17 {
         let (h, b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {rl_login_cid}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {rl_login_cid}\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         if h.starts_with("HTTP/1.1 429 Too Many Requests") {
             assert!(h.contains("Retry-After:"));
@@ -8559,7 +8559,7 @@ fn test_passkey_rate_limits_token_rotation_cli_auth_and_artifact_raw() {
     }
     assert!(got_429, "expected 429 after 20 login/options calls for the same login_cid in 1 min");
     let (other_browser_h, _) = http_raw(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(
         other_browser_h.starts_with("HTTP/1.1 200 OK"),
@@ -8755,7 +8755,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     let ua_iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Safari/604.1";
     let tok_body = r#"{"label":"TJ iPhone"}"#;
     let (s1_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: {ua_iphone}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{tok_body}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: {ua_iphone}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{tok_body}",
         keys.operator_token,
         tok_body.len()
     ));
@@ -8764,7 +8764,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
 
     // Second token sign-in with the EXACT SAME UA & label MUST still queue a security push!
     let (s2_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: {ua_iphone}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{tok_body}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nUser-Agent: {ua_iphone}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{tok_body}",
         keys.operator_token,
         tok_body.len()
     ));
@@ -8777,7 +8777,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
 
     // --- [N1] Crafted 2^64 CBOR attestationObject returns 400 without panicking ---
     let (_, ro_b) = http_raw(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     let ro_v: serde_json::Value = serde_json::from_slice(&ro_b).unwrap();
@@ -8816,7 +8816,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     let cred_id_raw = b"cred-r38-main-key";
     let cred_id_b64 = URL_SAFE_NO_PAD.encode(cred_id_raw);
     let (_, ro_n5_b) = http_raw(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     let ro_n5_v: serde_json::Value = serde_json::from_slice(&ro_n5_b).unwrap();
@@ -8858,7 +8858,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
 
     // --- [N3] Register challenge survives a flood of 18 open login/options requests ---
     let (_, ro_ok_b) = http_raw(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     let ro_ok_v: serde_json::Value = serde_json::from_slice(&ro_ok_b).unwrap();
@@ -8908,14 +8908,14 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
             .to_string()
     };
     let (_, ro_n3_b) = http_raw(&format!(
-        "POST /api/auth/passkey/register/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/auth/passkey/register/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     let ro_n3_v: serde_json::Value = serde_json::from_slice(&ro_n3_b).unwrap();
 
     // Operator fetches a login challenge BEFORE the 25-request 127.0.0.1 flood (Review #56 I2)
     let (op_pre_h, op_pre_b) = http_raw(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(op_pre_h.starts_with("HTTP/1.1 200 OK"), "{op_pre_h}");
     let op_pre_cid = extract_set_cookie_pair(&op_pre_h);
@@ -8924,7 +8924,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     // Attacker sends 25 cookieless login/options from 127.0.0.1 without operator's login_cid cookie
     for _ in 0..25 {
         let (lh, _) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: flood@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: flood@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         assert!(lh.starts_with("HTTP/1.1 200 OK"), "{lh}");
     }
@@ -8985,7 +8985,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     // N4 above was already failure #1 on 127.0.0.1, so 4 more bad assertions lock 127.0.0.1 (5th = 429)
     for attempt in 2..=6 {
         let (opt_h, opt_b) = http_raw(&format!(
-            "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker-{attempt}@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: attacker-{attempt}@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         assert!(opt_h.starts_with("HTTP/1.1 200 OK"), "{opt_h}");
         let att_cid = extract_set_cookie_pair(&opt_h);
@@ -9017,7 +9017,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
             format!("spray-{attempt}@tailnet")
         };
         let (h, _) = http_raw(&format!(
-            "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: {spoof}\r\nX-Operator-Token: bad-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
+            "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: {spoof}\r\nX-Operator-Token: bad-{attempt}\r\nContent-Length: 2\r\n\r\n{{}}"
         ));
         if attempt < 10 {
             assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "spray {attempt}: {h}");
@@ -9030,7 +9030,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     // for BOTH a valid passkey assertion (counter 6) AND the valid operator token (credential-first)!
     let push_before_pk_login = auth::security_push_queued_count(&ws);
     let (tj_opt_h, tj_opt_b) = http_raw(&format!(
-        "POST /api/auth/passkey/login/options HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {op_pre_cid}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
+        "POST /api/auth/passkey/login/options HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {op_pre_cid}\r\nTailscale-User-Login: tj@tailnet\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
     assert!(tj_opt_h.starts_with("HTTP/1.1 200 OK"), "I1+I2: tj login/options must succeed: {tj_opt_h}");
     let tj_opt_v: serde_json::Value = serde_json::from_slice(&tj_opt_b).unwrap();
@@ -9069,7 +9069,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
         .to_string();
 
     let (tj_tok_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: tj@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     assert!(
@@ -9103,7 +9103,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
     }
     assert!(got_snapshot, "expected initial SSE snapshot frame");
 
-    // Revoke TJ's session via logout
+    // Revoke TJ's session via logout (a lock since #116: the sign-in number goes from 0 to 1, so later sign-ins here carry 1)
     let (lo_h, _) = http_raw(&format!(
         "POST /api/auth/logout HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {tj_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
@@ -9131,7 +9131,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
 
     // --- [N2] Out-of-band token rotation revokes ONLY stale sessions, preserving post-rotation sessions ---
     let (old_s_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: n2@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: n2@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         keys.operator_token
     ));
     assert!(old_s_h.starts_with("HTTP/1.1 200 OK"));
@@ -9156,7 +9156,7 @@ fn test_review38_security_hardening_rate_limits_sse_revoke_atomic_keys_push_and_
 
     // Mint a fresh session under the NEW token
     let (new_s_h, _) = http_raw(&format!(
-        "POST /api/operator/session HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: n2@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nTailscale-User-Login: n2@tailnet\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
         rotated_keys.operator_token
     ));
     assert!(new_s_h.starts_with("HTTP/1.1 200 OK"));
@@ -13382,7 +13382,7 @@ fn test_chat_attachments_upload_serve_thumbnails_files_chat_and_summarizer() {
     // Use a separate operator session cookie for rejection & rate-limit probes so token bucket stays fresh
     let (sess_h, _) = http_bytes(
         &format!(
-            "POST /api/operator/session HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+            "POST /api/operator/session HTTP/1.1\r\nX-PeerSwarm-Auth-Epoch: 0\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
             addr.port(),
             addr.port(),
             keys.operator_token
@@ -29803,4 +29803,141 @@ fn test_item134_landing_record_never_changes_set_status() {
             assert!(details.get("row_updated_at").is_none(), "{extra:?}");
         }
     }
+}
+
+/// #116 over real HTTP: every logout route is the one lock, the number travels in `X-PeerSwarm-Auth-Epoch`, a lock
+/// that cannot be saved is answered as a failure, token-header requests still work, and the CLI's
+/// `auth sessions --revoke-all` is the same lock. (The races themselves are played in `auth::lock116_tests`.)
+#[test]
+fn test_lock116_routes_number_header_token_header_and_cli_lock() {
+    use peerswarm::{db, push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let handle = {
+        let (ws_bg, stop_bg, ver_bg) = (ws.clone(), Arc::clone(&stop), Arc::clone(&ver));
+        thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+        })
+    };
+    // one request: (status line, all headers, parsed JSON body)
+    let req = |method: &str, path: &str, extra: &str| -> (String, String, serde_json::Value) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let body = if method == "GET" || method == "DELETE" { "" } else { "{}" };
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost:7788\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(raw.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let (h, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = h.lines().next().unwrap_or("").to_string();
+        (status, h.to_string(), serde_json::from_str(b).unwrap_or(serde_json::Value::Null))
+    };
+    let cookie_of = |hdrs: &str| -> Option<String> {
+        hdrs.lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:") && !l.contains("Max-Age=0"))
+            .map(|l| l.split_once(':').unwrap().1.trim().split(';').next().unwrap().trim().to_string())
+    };
+    let tok = format!("X-Operator-Token: {}\r\n", keys.operator_token);
+    let sign_in = |number: &str| req("POST", "/api/operator/session", &format!("{tok}{number}"));
+    let reads = |cookie: &str| req("GET", "/api/snapshot", &format!("Cookie: {cookie}\r\n")).0;
+    let status_number = || req("GET", "/api/operator/session", "").2["auth_epoch"].clone();
+
+    // the number starts at 0 and the status says it
+    assert_eq!(status_number(), 0);
+    // a sign-in with no number is a page from before this change: refused with the code that page turns into "Reload the page"
+    let (st, h, v) = sign_in("");
+    assert!(st.contains("403"), "{st}");
+    assert_eq!(v["code"], "session_header_required");
+    assert!(v["error"].as_str().unwrap().contains("Reload the page"));
+    assert!(cookie_of(&h).is_none(), "no session cookie on a refused sign-in");
+    let (st, h, _) = sign_in("X-PeerSwarm-Auth-Epoch: 0\r\n");
+    assert!(st.contains("200"), "{st}");
+    let a = cookie_of(&h).expect("session cookie");
+    let b = cookie_of(&sign_in("X-PeerSwarm-Auth-Epoch: 0\r\n").1).expect("session cookie");
+    assert!(reads(&a).contains("200") && reads(&b).contains("200"));
+
+    // who may lock: nobody without a credential, and never a bare cookie (CSRF), on any route
+    let (st, h, v) = req("POST", "/api/auth/logout", "");
+    assert!(st.contains("200") && h.contains("Max-Age=0"), "{st}");
+    assert_eq!((v["locked"].as_bool(), v["sessions_revoked"].as_i64()), (Some(false), Some(0)));
+    for (m, p) in [("POST", "/api/operator/logout"), ("POST", "/api/auth/logout"), ("DELETE", "/api/operator/session")] {
+        let (st, h, v) = req(m, p, &format!("Cookie: {a}\r\n"));
+        assert!(st.contains("403"), "{m} {p}: {st}");
+        assert_eq!(v["code"], "session_header_required");
+        assert!(!h.to_ascii_lowercase().contains("set-cookie"), "a refused lock leaves the cookie alone");
+    }
+    assert_eq!(status_number(), 0);
+    assert!(reads(&a).contains("200") && reads(&b).contains("200"), "nothing was locked");
+
+    // the lock, from A's browser: the number goes up, every session ends, the cookie is cleared, the answer says so
+    let (st, h, v) = req("POST", "/api/operator/logout", &format!("Cookie: {a}\r\nX-PeerSwarm-Session: 1\r\n"));
+    assert!(st.contains("200") && h.contains("Max-Age=0"), "{st}");
+    assert_eq!((v["locked"].as_bool(), v["auth_epoch"].as_i64(), v["sessions_revoked"].as_i64()), (Some(true), Some(1), Some(2)));
+    assert!(reads(&a).contains("401") && reads(&b).contains("401"));
+    assert_eq!(status_number(), 1);
+    // a request with the operator token header still works after the lock
+    assert!(req("GET", "/api/snapshot", &tok).0.contains("200"));
+    // a sign-in that started before the lock is refused and gets no cookie; one started after it works
+    let (st, h, v) = sign_in("X-PeerSwarm-Auth-Epoch: 0\r\n");
+    assert!(st.contains("409"), "{st}");
+    assert_eq!(v["code"], "signin_stale");
+    assert!(cookie_of(&h).is_none());
+    let c = cookie_of(&sign_in("X-PeerSwarm-Auth-Epoch: 1\r\n").1).expect("session cookie");
+    assert!(reads(&c).contains("200"));
+    // the other two routes are the same lock (here with the token header, from a browser with no session)
+    let (_, _, v) = req("DELETE", "/api/operator/session", &tok);
+    assert_eq!((v["locked"].as_bool(), v["auth_epoch"].as_i64(), v["sessions_revoked"].as_i64()), (Some(true), Some(2), Some(1)));
+    assert!(reads(&c).contains("401"));
+    let (_, _, v) = req("POST", "/api/auth/logout", &tok);
+    assert_eq!((v["locked"].as_bool(), v["auth_epoch"].as_i64()), (Some(true), Some(3)));
+
+    // the CLI's revoke-all is the same lock: it raises the number with the revocations
+    let d = cookie_of(&sign_in("X-PeerSwarm-Auth-Epoch: 3\r\n").1).expect("session cookie");
+    let out = Command::new(bin_path())
+        .arg("--root").arg(&root)
+        .args(["auth", "sessions", "--revoke-all", "--json"])
+        .output()
+        .expect("spawn peerswarm");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let cli_v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((cli_v["locked"].as_bool(), cli_v["auth_epoch"].as_i64(), cli_v["sessions_revoked"].as_i64()), (Some(true), Some(4), Some(1)));
+    assert!(reads(&d).contains("401"));
+    assert!(sign_in("X-PeerSwarm-Auth-Epoch: 3\r\n").0.contains("409"));
+    let e = cookie_of(&sign_in("X-PeerSwarm-Auth-Epoch: 4\r\n").1).expect("session cookie");
+
+    // a number the server cannot read: no sign-in, and a lock is answered as a failure that changed nothing
+    let conn = open_workspace_db(&ws).unwrap();
+    db::set_meta(&conn, "auth_epoch", "not-a-number").unwrap();
+    assert!(status_number().is_null());
+    let (st, h, v) = sign_in("X-PeerSwarm-Auth-Epoch: 4\r\n");
+    assert!(st.contains("503"), "{st}");
+    assert_eq!(v["code"], "signin_unavailable");
+    assert!(cookie_of(&h).is_none());
+    let (st, h, v) = req("POST", "/api/operator/logout", &format!("Cookie: {e}\r\nX-PeerSwarm-Session: 1\r\n"));
+    assert!(st.contains("500"), "{st}");
+    assert_eq!(v["code"], "lock_failed");
+    assert!(!h.to_ascii_lowercase().contains("set-cookie"), "a failed lock does not clear the cookie");
+    assert!(reads(&e).contains("200"), "sessions that worked before still work");
+    assert_eq!(db::get_meta(&conn, "auth_epoch").as_deref(), Some("not-a-number"), "the value is not reset");
+    let cli = Command::new(bin_path()).arg("--root").arg(&root).args(["auth", "sessions", "--revoke-all"]).output().expect("spawn peerswarm");
+    assert!(!cli.status.success(), "the CLI lock fails too, and says so");
+    assert!(reads(&e).contains("200"));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
 }

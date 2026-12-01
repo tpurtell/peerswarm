@@ -3600,17 +3600,22 @@ pub fn run(cli: Cli) -> Result<i32> {
                     revoke,
                 } => {
                     if revoke_all {
-                        let n = auth::revoke_all_sessions(&conn, "CLI", None)?;
+                        // The same lock as the dashboard's (#116): the sign-in number goes up with the
+                        // revocations, so a sign-in already under way cannot outlive them.
+                        let out = auth::lock_all_sessions(&conn, "CLI", None)?;
+                        let n = out.sessions_revoked;
                         if json_mode {
                             println!(
                                 "{}",
                                 serde_json::to_string_pretty(&serde_json::json!({
                                     "ok": true,
+                                    "locked": true,
+                                    "auth_epoch": out.auth_epoch,
                                     "sessions_revoked": n
                                 }))?
                             );
                         } else {
-                            println!("Revoked {n} active operator session(s).");
+                            println!("Locked: revoked {n} active operator session(s). Each device must press Sign in again.");
                         }
                         Ok(0)
                     } else if let Some(sid) = revoke {
