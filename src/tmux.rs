@@ -3530,7 +3530,34 @@ fn nudge_text_refused(cli: &str, screen: &str) -> bool {
     let prompt = screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12).find(|l| cli_prompt_line(cli, l));
     let codex_draft = cli == "codex" && prompt.is_some_and(|l|
         !screen_has_empty_prompt(cli, l) && !l.trim_start().trim_start_matches('›').trim_start().starts_with("Ask Codex"));
-    nudge_danger(cli, screen) || codex_draft || classify_screen(cli, screen).0 != "idle"
+    nudge_danger(cli, screen) || codex_draft
+        || classify_screen(cli, screen).0 != "idle" && !agy_idle_except_timer(cli, screen)
+}
+
+/// For normal nudges ONLY (item #144). Health calls agy busy for any running
+/// row below its prompt. A timer isn't work. This is the row in #4432's idle
+/// screen, where only the minutes can change:
+///   ● [10:48:40] 33m timer running
+/// The rest must be idle by the rules for a usage read, and by health's rule
+/// without that row. So a command's row, or any other sign of work, refuses.
+/// Health, usage reads, switching, relaunch and Escape don't use this.
+fn agy_idle_except_timer(cli: &str, screen: &str) -> bool {
+    if cli != "agy" || usage_read_screen(cli, screen).is_none() { return false; }
+    static TIMER: OnceLock<Regex> = OnceLock::new();
+    let timer = TIMER.get_or_init(|| Regex::new(r"^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\] [1-9][0-9]*m timer running$").unwrap());
+    let rest: Vec<&str> = screen.lines().filter(|l| !timer.is_match(l.trim_end())).collect();
+    classify_screen(cli, &rest.join("\n")).0 == "idle"
+}
+
+/// For normal nudges and the server's catch-up: idle, or an agy that only its
+/// timer row makes busy. The breaker's age limit skips a busy peer, so this
+/// checks it. Otherwise, old mail could cause a nudge after every cooldown,
+/// forever. The cooldown and the breaker's message limit apply as usual.
+pub(crate) fn idle_for_nudge(ws: &Workspace, health: &PeerHealth) -> bool {
+    health.status == "idle"
+        || health.cli == "agy" && health.status == "busy"
+            && health.oldest_unacked_age_secs.unwrap_or(0) < ws.config.health.max_unacked_age_secs
+            && capture_pane(&health.tmux_target, 0).is_ok_and(|screen| agy_idle_except_timer("agy", &screen))
 }
 
 pub(crate) fn screen_has_approval_modal(screen: &str) -> bool {
@@ -3583,7 +3610,7 @@ pub fn maybe_nudge_peer(
                 reason: "peer tmux pane is not alive".to_string(),
             });
         }
-        if health.status != "idle" {
+        if !idle_for_nudge(ws, &health) {
             return Ok(NudgeOutcome {
                 peer_id: peer_id.to_string(),
                 nudged: false,
