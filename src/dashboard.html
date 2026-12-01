@@ -7277,6 +7277,7 @@ function termShow(T, d, started) {
     if (!T.tab) T.tab = opts.length ? 'options' : 'keys';   // chosen once, so the panel never changes under a thumb
   }
   const tag = d.control && d.control.known ? d.control.tag : undefined;
+  if (tag === null && !T.control && !T.busy) T.lost = false;   // nobody has control now
   if (T.control && tag !== undefined && tag !== T.control.tag && started > T.control.at) {
     T.lost = !!tag;
     termEnded(tag ? 'Another device took control.' : 'Your control ended. Your next key takes it again.');
@@ -8877,7 +8878,7 @@ async function bootstrap() {
   if (urlTok || hasInbox) {
     params.delete('token'); params.delete('inbox');
     const clean = params.toString();
-    window.history.replaceState({}, '', window.location.pathname + (clean ? '?' + clean : '') + (wantInbox && !window.location.hash.startsWith('#terminal/') ? '#now' : window.location.hash));
+    window.history.replaceState({}, '', window.location.pathname + (clean ? '?' + clean : '') + (wantInbox ? '#now' : window.location.hash));
   }
   updateAuthBar();
   document.body.dataset.tab = UI.tab;
