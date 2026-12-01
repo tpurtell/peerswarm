@@ -504,6 +504,17 @@ pub fn item_has_gpu_affinity(kind: &str, labels: &str) -> bool {
 pub enum SchedulingPokeKind {
     PacingSurplus,
     GpuIdle,
+    Burst,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BurstDispatchOutcome {
+    pub peer_id: String,
+    pub mail_id: i64,
+    pub subject: String,
+    pub throttle_override: bool,
+    pub candidates_count: usize,
+    pub nudged: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -745,9 +756,12 @@ pub fn build_scheduling_poke_plan_at(
 
         // Strictly aligned with budget throttling: any throttled/exhausted/hard-floor peer
         // (MODERATE/CONSERVE/EXHAUSTED) is a DONOR (non-pinned open items reclaimable by SURPLUS
-        // peers), never a SURPLUS or selector target.
-        let at_hard_floor = weekly_rem.is_some_and(|w| w <= conserve_below) && standby_ready == 0;
+        // peers), never a SURPLUS or selector target — unless the operator enabled throttle override.
+        let throttle_override = peer_budget.map(|b| b.throttle_override).unwrap_or(false);
+        let at_hard_floor =
+            !throttle_override && weekly_rem.is_some_and(|w| w <= conserve_below) && standby_ready == 0;
         let is_donor = ineligible_reason.is_none()
+            && !throttle_override
             && (matches!(routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED")
                 || at_hard_floor
                 || (standby_ready == 0 && projected_leftover.is_some_and(|l| l <= -min_surplus)));
@@ -1134,7 +1148,7 @@ pub fn build_scheduling_poke_plan_at(
             raw_candidates.len(),
             blocked_items.len()
         ),
-        SchedulingPokeKind::PacingSurplus => format!(
+        SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => format!(
             "Scheduling poke: pacing surplus on [{}] ({} ready candidates)",
             if surplus_peers.is_empty() {
                 "none".to_string()
@@ -1158,7 +1172,7 @@ pub fn build_scheduling_poke_plan_at(
                 budget.cluster.rebase_risk
             ));
         }
-        SchedulingPokeKind::PacingSurplus => {
+        SchedulingPokeKind::PacingSurplus | SchedulingPokeKind::Burst => {
             body.push_str(&format!(
                 "Zero-token pacing-surplus scheduling poke (held_hw_locks={}, running_gpu_jobs={}, gpu_avg={}, rebase_risk={}).\n\n",
                 held_hw_locks,
@@ -1301,8 +1315,12 @@ pub fn dispatch_scheduling_poke(
     };
     let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let priority = match plan.kind {
-        SchedulingPokeKind::GpuIdle => "high",
+        SchedulingPokeKind::GpuIdle | SchedulingPokeKind::Burst => "high",
         SchedulingPokeKind::PacingSurplus => "normal",
+    };
+    let mail_kind = match plan.kind {
+        SchedulingPokeKind::Burst => "assign",
+        _ => "alert",
     };
     let _ = mail::send_mail(
         ws,
@@ -1310,7 +1328,7 @@ pub fn dispatch_scheduling_poke(
         SendMailInput {
             from_peer: "operator",
             to_target: target,
-            kind: "alert",
+            kind: mail_kind,
             priority,
             subject: &plan.subject,
             body: &plan.body,
@@ -1321,8 +1339,28 @@ pub fn dispatch_scheduling_poke(
             allow_nudge: true,
         },
     )?;
-    set_meta(conn, "scheduling_poke_last_sent_at", &now_s)?;
+    if plan.kind != SchedulingPokeKind::Burst {
+        set_meta(conn, "scheduling_poke_last_sent_at", &now_s)?;
+    }
     match plan.kind {
+        SchedulingPokeKind::Burst => {
+            let _ = log_event(
+                conn,
+                "schedule.burst_poke",
+                "operator",
+                &format!("{} -> {}", plan.subject, target),
+                Some(&serde_json::json!({
+                    "target_peer": target,
+                    "candidates": plan.candidates.len(),
+                })),
+            );
+            append_swarm_log(
+                ws,
+                "INFO",
+                "schedule-burst",
+                &format!("{} -> target '{}'", plan.subject, target),
+            );
+        }
         SchedulingPokeKind::GpuIdle => {
             set_meta(conn, "gpu_idle_last_alert", &now_s)?;
             let _ = log_event(
@@ -1366,6 +1404,209 @@ pub fn dispatch_scheduling_poke(
         }
     }
     Ok(true)
+}
+
+/// Build an operator-initiated Burst Mode scheduling directive targeting `target_peer`.
+/// Raises concurrency guidance explicitly (up to `max_wip + 4`) and optionally incorporates
+/// free-text operator `goal` instructions to steer how the coordinator uses `peerswarm schedule`
+/// and spawns parallel subagents/lanes to burn available quota productively.
+pub fn build_burst_poke_plan_at(
+    ws: &Workspace,
+    conn: &Connection,
+    target_peer: &str,
+    goal: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<SchedulingPokePlan> {
+    if !ws.config.peers.contains_key(target_peer) {
+        anyhow::bail!("unknown peer '{target_peer}'");
+    }
+    let rec = tmux::get_peer_record(conn, target_peer)?;
+    if rec.desired_state == "stopped" || rec.status == "dead" {
+        anyhow::bail!(
+            "peer '{target_peer}' is {} (desired_state={}); start it before sending a burst directive",
+            rec.status,
+            rec.desired_state
+        );
+    }
+
+    let mut plan = build_scheduling_poke_plan_at(ws, conn, SchedulingPokeKind::PacingSurplus, now, None)?;
+    plan.kind = SchedulingPokeKind::Burst;
+    plan.selector_peer = Some(target_peer.to_string());
+
+    let burst_wip = ws.config.budget.max_concurrent_wip_per_peer.max(1) + 4;
+    let override_on = usage::is_throttle_override_enabled(conn, target_peer);
+    let mut target_summary = String::new();
+    for p in &mut plan.peers {
+        if p.peer_id == target_peer {
+            p.max_wip = burst_wip;
+            p.role = "burst".to_string();
+            let rem_s = p
+                .weekly_remaining_pct
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "-".to_string());
+            let hrs_s = p
+                .hours_to_reset
+                .map(|h| format!("{h:.1}h"))
+                .unwrap_or_else(|| "-".to_string());
+            let rate_s = match (p.actual_pct_per_hr, p.target_pct_per_hr) {
+                (Some(a), Some(t)) => format!("burn {a:.2}%/h vs {t:.2}%/h target"),
+                _ => "rate calibrating".to_string(),
+            };
+            target_summary = format!(
+                "weekly={rem_s}, next_reset={hrs_s}, {rate_s}, wip={}/{burst_wip}, throttle_override={}",
+                p.active_wip,
+                if override_on { "ON" } else { "off" }
+            );
+            p.note = format!("OPERATOR BURST TARGET ({target_summary})");
+        }
+    }
+
+    let clean_goal: Option<String> = goal
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(1200).collect());
+
+    let subject = match &clean_goal {
+        Some(g) => {
+            let short: String = g.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect();
+            format!("Burst mode for {target_peer}: {short}")
+        }
+        None => format!(
+            "Burst mode for {target_peer}: raise concurrency ({} ready candidates)",
+            plan.candidates.len()
+        ),
+    };
+
+    let mut body = String::new();
+    body.push_str(&format!(
+        "### Operator BURST Directive for `{target_peer}` (raise concurrency)\n\
+         The operator manually triggered **Burst Mode** on `{target_peer}` to accelerate quota usage and throughput ({target_summary}; held_hw_locks={}, running_gpu_jobs={}, gpu_avg={}, rebase_risk={}).\n\n",
+        plan.held_hw_locks,
+        plan.running_gpu_jobs,
+        plan.gpu_avg_util_pct
+            .map(|u| format!("{u:.0}%"))
+            .unwrap_or_else(|| "?".to_string()),
+        plan.rebase_risk
+    ));
+
+    if let Some(ref g) = clean_goal {
+        body.push_str("### Operator Burst Goal (HIGHEST PRIORITY)\n");
+        for line in g.lines() {
+            body.push_str(&format!("> {line}\n"));
+        }
+        body.push_str(&format!(
+            "\nPrioritize work that directly advances the goal above FIRST (split into parallel non-overlapping subagents/worktrees or create/claim sub-items as needed), then fill any remaining concurrency headroom up to `wip={burst_wip}` using `peerswarm schedule` and the candidates below.\n\n"
+        ));
+    } else {
+        body.push_str(&format!(
+            "No specific goal was restricted — raise active concurrency aggressively on `{target_peer}` (launch **2–4+ parallel non-overlapping lanes/subagents**, up to `wip={burst_wip}`) using `peerswarm schedule` and the highest-priority candidates below.\n\n"
+        ));
+    }
+
+    // Re-embed the pacing, candidates, and blocked sections from the base plan (dropping its header/default playbook).
+    if let Some(idx) = plan.body.find("### Peer Pacing & Capacity") {
+        let mid = &plan.body[idx..];
+        let trimmed = match mid.find("\n### Selector Playbook") {
+            Some(pidx) => &mid[..pidx],
+            None => mid,
+        };
+        body.push_str(trimmed);
+        body.push('\n');
+    }
+
+    body.push_str("\n### Burst Playbook\n");
+    body.push_str(&format!(
+        "1. **Raise concurrency now** on `{target_peer}`: launch **2–4 parallel non-overlapping worktrees/subagents** (up to `wip={burst_wip}`) in this single turn so token burn climbs quickly and productively.\n"
+    ));
+    body.push_str(
+        "2. Use `peerswarm schedule --kind <kind> --tier <tier>` if delegating across peers, or claim/reassign unblocked open items directly onto yourself (`peerswarm item update <id> --owner <peer> --status in_progress`) — including non-pinned items from `DONOR` peers — respecting vendor pins (`pin:<peer>`, Fable UX -> `claude`, Astra kernels -> `codex`, duels/RFCs).\n",
+    );
+    body.push_str(
+        "3. Parallelize large in-progress items into independent read-only audits, test harnesses, benchmarks, or disjoint file slices (separate worktrees; respect hardware locks).\n",
+    );
+    body.push_str(
+        "4. Check the Blocked Items list for any cleared blockers, skip items whose latest comment indicates hold/paused, and report back briefly with the lanes you launched.\n",
+    );
+
+    plan.subject = subject;
+    plan.body = body;
+    Ok(plan)
+}
+
+/// Optionally enable throttle override and immediately dispatch an operator Burst Mode directive
+/// to `target_peer` (nudging it via tmux).
+pub fn dispatch_burst_poke(
+    ws: &Workspace,
+    conn: &Connection,
+    target_peer: &str,
+    goal: Option<&str>,
+    enable_ignore_throttle: bool,
+) -> Result<BurstDispatchOutcome> {
+    if !ws.config.peers.contains_key(target_peer) {
+        anyhow::bail!("unknown peer '{target_peer}'");
+    }
+    let rec = tmux::get_peer_record(conn, target_peer)?;
+    if rec.desired_state == "stopped" || rec.status == "dead" {
+        anyhow::bail!(
+            "peer '{target_peer}' is {} (desired_state={}); start it before sending a burst directive",
+            rec.status,
+            rec.desired_state
+        );
+    }
+    if enable_ignore_throttle {
+        usage::set_throttle_override(ws, conn, target_peer, true, Some("burst mode"))?;
+    }
+    let now = Utc::now();
+    let plan = build_burst_poke_plan_at(ws, conn, target_peer, goal, now)?;
+    let sent = mail::send_mail(
+        ws,
+        conn,
+        SendMailInput {
+            from_peer: "operator",
+            to_target: target_peer,
+            kind: "assign",
+            priority: "high",
+            subject: &plan.subject,
+            body: &plan.body,
+            item_id: None,
+            tier_hint: None,
+            thread_id: None,
+            artifact_path: None,
+            allow_nudge: true,
+        },
+    )?;
+    let mail_id = sent.messages.first().map(|m| m.id).unwrap_or(0);
+    let nudged = sent.nudges.iter().any(|n| n.nudged);
+    let throttle_override = usage::is_throttle_override_enabled(conn, target_peer);
+    let _ = log_event(
+        conn,
+        "schedule.burst_poke",
+        "operator",
+        &format!("{} -> {} (mail #{mail_id})", plan.subject, target_peer),
+        Some(&serde_json::json!({
+            "target_peer": target_peer,
+            "mail_id": mail_id,
+            "throttle_override": throttle_override,
+            "has_goal": goal.map(str::trim).is_some_and(|s| !s.is_empty()),
+            "candidates": plan.candidates.len(),
+        })),
+    );
+    append_swarm_log(
+        ws,
+        "INFO",
+        "schedule-burst",
+        &format!(
+            "Operator burst sent to '{target_peer}' (mail #{mail_id}, override={throttle_override}, nudged={nudged})"
+        ),
+    );
+    Ok(BurstDispatchOutcome {
+        peer_id: target_peer.to_string(),
+        mail_id,
+        subject: plan.subject,
+        throttle_override,
+        candidates_count: plan.candidates.len(),
+        nudged,
+    })
 }
 
 /// Zero-token pacing-surplus watchdog called from `peerswarm serve`.
@@ -1562,5 +1803,84 @@ model = "gpt-6.2-sol"
             "poke digest should flag expiring <12h quota: {}",
             plan.body
         );
+    }
+
+    #[test]
+    fn burst_mode_dispatches_high_concurrency_directive_with_optional_goal_and_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let reset = (now + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, five_hour_remaining_pct = 80.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'claude' AND account_id = 'default'",
+            params![reset, now_s],
+        ).unwrap();
+        conn.execute(
+            "UPDATE peers SET status = 'idle', desired_state = 'running', schedule_state = 'active', last_seen_at = ?1 WHERE id = 'claude'",
+            params![now_s],
+        ).unwrap();
+        conn.execute(
+            "UPDATE peers SET status = 'dead', desired_state = 'stopped', schedule_state = 'active', last_seen_at = ?1 WHERE id = 'agy'",
+            params![now_s],
+        ).unwrap();
+
+        // Refuses dead/stopped peer cleanly without mutating throttle_override.
+        assert!(dispatch_burst_poke(&ws, &conn, "agy", Some("test"), true).is_err());
+        assert!(!usage::is_throttle_override_enabled(&conn, "agy"));
+
+        // Without goal: builds default burst directive raising WIP ceiling (+4 => 10).
+        let no_goal = build_burst_poke_plan_at(&ws, &conn, "claude", None, now).unwrap();
+        assert_eq!(no_goal.kind, SchedulingPokeKind::Burst);
+        assert_eq!(no_goal.selector_peer.as_deref(), Some("claude"));
+        assert!(no_goal.body.contains("wip=10"));
+        assert!(!no_goal.body.contains("Operator Burst Goal"));
+
+        // With goal + ignore_throttle: enables override and sends high-priority assign mail.
+        let out = dispatch_burst_poke(
+            &ws,
+            &conn,
+            "claude",
+            Some("Burn remaining quota on #69 Hy4-flash audit and P1 bug queue"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.peer_id, "claude");
+        assert!(out.mail_id > 0);
+        assert!(out.throttle_override);
+        assert!(usage::is_throttle_override_enabled(&conn, "claude"));
+
+        let (kind, priority, subject, body): (String, String, String, String) = conn
+            .query_row(
+                "SELECT kind, priority, subject, body FROM messages WHERE id = ?1",
+                params![out.mail_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "assign");
+        assert_eq!(priority, "high");
+        assert!(subject.contains("Burst mode for claude"));
+        assert!(body.contains("Operator Burst Goal (HIGHEST PRIORITY)"));
+        assert!(body.contains("#69 Hy4-flash audit"));
+        assert!(body.contains("throttle_override=ON"));
     }
 }

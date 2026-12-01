@@ -958,6 +958,8 @@ pub(crate) fn handle_connection(
                     | "/api/operator/attachments"
                     | "/api/operator/read"
                     | "/api/operator/budget-refresh"
+                    | "/api/operator/budget-override"
+                    | "/api/operator/budget-burst"
                     | "/api/operator/ocr"
                     | "/api/operator/prompt/alerts"
                     | "/api/operator/prompt/seen"
@@ -2818,6 +2820,8 @@ fn build_snapshot_value_opts(
         "auth.session",
         "budget.notices",
         "budget.refresh",
+        "budget.override",
+        "budget.burst",
         "budget.execution_bias",
         "lease.holder",
         "peer.health_dismiss",
@@ -3085,6 +3089,85 @@ fn handle_operator_post(
             };
             let body = payload.to_string();
             write_response_with_opt_cookie(stream, status, reason, "application/json", body.as_bytes(), accept_gzip, renew_cookie)
+        }
+        "/api/operator/budget-override" => {
+            let Some(peer_id) = v.get("peer_id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                return write_json_error(stream, 400, "missing or invalid peer_id");
+            };
+            let Some(ignore_throttle) = v.get("ignore_throttle").and_then(|x| x.as_bool()) else {
+                return write_json_error(stream, 400, "missing or invalid ignore_throttle boolean");
+            };
+            if !ws.config.peers.contains_key(peer_id) {
+                return write_json_error(stream, 404, "unknown peer");
+            }
+            let reason = v.get("reason").and_then(|x| x.as_str());
+            match usage::set_throttle_override(ws, &conn, peer_id, ignore_throttle, reason) {
+                Ok(enabled) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "peer_id": peer_id,
+                        "throttle_override": enabled,
+                    })
+                    .to_string();
+                    write_response_with_opt_cookie(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    )
+                }
+                Err(e) => write_json_error(stream, 500, &e.to_string()),
+            }
+        }
+        "/api/operator/budget-burst" => {
+            let Some(peer_id) = v.get("peer_id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+                return write_json_error(stream, 400, "missing or invalid peer_id");
+            };
+            if !ws.config.peers.contains_key(peer_id) {
+                return write_json_error(stream, 404, "unknown peer");
+            }
+            let goal = v.get("goal").and_then(|x| x.as_str());
+            let ignore_throttle = v
+                .get("ignore_throttle")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            match crate::schedule::dispatch_burst_poke(ws, &conn, peer_id, goal, ignore_throttle) {
+                Ok(out) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "peer_id": out.peer_id,
+                        "mail_id": out.mail_id,
+                        "subject": out.subject,
+                        "throttle_override": out.throttle_override,
+                        "candidates_count": out.candidates_count,
+                        "nudged": out.nudged,
+                    })
+                    .to_string();
+                    write_response_with_opt_cookie(
+                        stream,
+                        200,
+                        "OK",
+                        "application/json",
+                        body.as_bytes(),
+                        accept_gzip,
+                        renew_cookie,
+                    )
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    let status = if msg.contains("desired_state=") || msg.contains("is dead") {
+                        409
+                    } else {
+                        500
+                    };
+                    write_json_error(stream, status, &msg)
+                }
+            }
         }
         "/api/operator/github-intake/work-item" => {
             if !ws.config.github.intake_enabled {

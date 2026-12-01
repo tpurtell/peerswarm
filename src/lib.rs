@@ -2738,8 +2738,19 @@ pub fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
 
-        Commands::Budget { probe, force_probe } => {
+        Commands::Budget {
+            probe,
+            force_probe,
+            ignore_throttle,
+            restore_throttle,
+        } => {
             let conn = db::open_workspace_db(&ws)?;
+            if let Some(peer) = ignore_throttle.as_deref() {
+                usage::set_throttle_override(&ws, &conn, peer, true, Some("cli --ignore-throttle"))?;
+            }
+            if let Some(peer) = restore_throttle.as_deref() {
+                usage::set_throttle_override(&ws, &conn, peer, false, None)?;
+            }
             if probe || force_probe {
                 let _ = usage::sync_token_usage(&ws, &conn);
                 let _ = usage::sample_gpus(&ws, &conn);
@@ -2887,9 +2898,59 @@ pub fn run(cli: Cli) -> Result<i32> {
             poke_preview,
             poke,
             gpu_priority,
+            burst,
+            goal,
+            ignore_throttle,
         } => {
             let conn = db::open_workspace_db(&ws)?;
             let _ = usage::sync_token_usage(&ws, &conn);
+            if let Some(target_peer) = burst.as_deref() {
+                let now = chrono::Utc::now();
+                if poke_preview {
+                    let plan = schedule::build_burst_poke_plan_at(
+                        &ws,
+                        &conn,
+                        target_peer,
+                        goal.as_deref(),
+                        now,
+                    )?;
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "dispatched": false,
+                                "plan": plan,
+                            }))?
+                        );
+                    } else {
+                        println!("=== PeerSwarm Burst Mode (PREVIEW -> {target_peer}) ===");
+                        println!("Subject: {}\n", plan.subject);
+                        println!("{}", plan.body);
+                    }
+                } else {
+                    let out = schedule::dispatch_burst_poke(
+                        &ws,
+                        &conn,
+                        target_peer,
+                        goal.as_deref(),
+                        ignore_throttle,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&out)?);
+                    } else {
+                        println!(
+                            "Dispatched Burst Mode to {} (mail #{}, throttle_override={}, nudged={}, candidates={}): {}",
+                            out.peer_id,
+                            out.mail_id,
+                            out.throttle_override,
+                            out.nudged,
+                            out.candidates_count,
+                            out.subject
+                        );
+                    }
+                }
+                return Ok(0);
+            }
             if poke_preview || poke {
                 let poke_kind = if gpu_priority {
                     schedule::SchedulingPokeKind::GpuIdle
@@ -3832,9 +3893,14 @@ fn print_budget_full(rep: &usage::BudgetReport) {
         rep.total_monthly_usd
     );
     for p in &rep.peers {
+        let ov_tag = if p.throttle_override {
+            " [THROTTLE OVERRIDE]"
+        } else {
+            ""
+        };
         println!(
-            "\n{} ({} | {} | ${:.0}/mo) -> {} (weight={:.2})",
-            p.peer_id, p.vendor, p.model, p.total_plan_usd, p.routing_status, p.routing_weight
+            "\n{} ({} | {} | ${:.0}/mo) -> {} (weight={:.2}){}",
+            p.peer_id, p.vendor, p.model, p.total_plan_usd, p.routing_status, p.routing_weight, ov_tag
         );
         println!("  reason: {}", p.routing_reason);
         if let Some(pc) = &p.pacing {

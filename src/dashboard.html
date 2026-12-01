@@ -1100,6 +1100,29 @@
   </div>
 </div>
 
+<!-- Burst mode confirmation dialog -->
+<div class="sheet-bg" id="burstSheet" data-sheet="burst">
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="burstTitle">
+    <div class="sheet-h"><h2 id="burstTitle">Burst mode</h2><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
+    <div class="sheet-b" style="display:flex;flex-direction:column;gap:12px">
+      <div class="t2" id="burstSummary"></div>
+      <div style="display:flex;flex-direction:column;gap:6px">
+        <label class="t2" for="burstGoalInput" style="font-weight:600">Scheduler goal (optional)</label>
+        <textarea class="field" id="burstGoalInput" rows="3" maxlength="1200" placeholder="Leave blank to pick highest-priority backlog items, or specify a focus (e.g. burn quota on #69 kernels or clear P1 bugs)…"></textarea>
+        <div class="t3">Sends a high-priority Burst Mode directive directly to this coordinator to raise concurrency and steer how it uses the scheduler.</div>
+      </div>
+      <label id="burstOverrideRow" class="meta" style="gap:8px;cursor:pointer" hidden>
+        <input type="checkbox" id="burstOverrideChk" />
+        <span class="t2" id="burstOverrideLbl">Also ignore throttle on this coordinator</span>
+      </label>
+      <div class="meta" style="justify-content:flex-end;gap:8px;margin-top:4px">
+        <button class="btn ghost" data-act="close-sheet">Cancel</button>
+        <button class="btn primary" id="btnBurstConfirm" data-act="burst-confirm">Send burst</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <!-- Settings: operator token, push, theme -->
 <div class="sheet-bg" id="settingsSheet" data-sheet="settings">
   <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
@@ -3597,6 +3620,63 @@ async function budgetRefresh(peer) {
   Object.assign(s, { busy: false }, out || { note: 'No answer came back, so the result is not known. It was not sent again.', bad: true });
   budgetDraw(); $('budgetStatus').textContent = `${peer}: ${s.note}`;
 }
+let BURST_PEER = '';
+const BUDGET_OV_BUSY = Object.create(null);
+async function budgetSetOverride(peer, on) {
+  if (!peer || BUDGET_OV_BUSY[peer]) return;
+  BUDGET_OV_BUSY[peer] = true; budgetDraw();
+  try {
+    await operatorPost('/api/operator/budget-override', { peer_id: peer, ignore_throttle: !!on, reason: on ? 'dashboard override' : '' });
+    toast(on ? `Throttle ignored for ${peer}` : `Automatic throttling restored for ${peer}`);
+    if (typeof refreshSnapshot === 'function') refreshSnapshot().catch(() => {});
+  } catch {}
+  BUDGET_OV_BUSY[peer] = false; budgetDraw();
+}
+function openBurstDialog(peer) {
+  if (!peer) return;
+  const p = budgetPeers().find(x => x.peer_id === peer);
+  BURST_PEER = peer;
+  $('burstTitle').textContent = `Burst ${peer}`;
+  const bits = [];
+  if (p) {
+    const act = activeAccount(p), { wk, said } = weeklyLeft(p, act);
+    if (said) bits.push(`${said} weekly`);
+    const rs = wk.state !== 'reset' ? resetText(wk, 'resets ') : '';
+    if (rs) bits.push(rs);
+    bits.push(`routing: ${String(p.routing_status || '').toLowerCase()}${p.throttle_override ? ' (throttle ignored)' : ''}`);
+  }
+  $('burstSummary').textContent = bits.length
+    ? `Raise concurrency on ${peer} (${bits.join(' · ')}).`
+    : `Raise concurrency on ${peer} via a Burst Mode scheduler directive.`;
+  $('burstGoalInput').value = '';
+  const throttled = !!(p && !p.throttle_override && (p.routing_status === 'MODERATE' || p.routing_status === 'CONSERVE'));
+  const ovRow = $('burstOverrideRow'), ovChk = $('burstOverrideChk');
+  ovRow.hidden = !(cap('budget.override') && throttled);
+  ovChk.checked = throttled;
+  $('burstOverrideLbl').textContent = `Also ignore throttle on ${peer} (${p ? p.routing_status.toLowerCase() : 'throttled'})`;
+  $('btnBurstConfirm').disabled = false;
+  $('btnBurstConfirm').textContent = `Burst ${peer}`;
+  openSheet('burstSheet');
+  setTimeout(() => { try { $('burstGoalInput').focus(); } catch {} }, 60);
+}
+async function confirmBurst() {
+  const peer = BURST_PEER;
+  if (!peer) return;
+  const btn = $('btnBurstConfirm');
+  if (btn.disabled) return;
+  const goal = ($('burstGoalInput').value || '').trim();
+  const ignore_throttle = !$('burstOverrideRow').hidden && !!$('burstOverrideChk').checked;
+  btn.disabled = true; btn.textContent = 'Sending…';
+  try {
+    const d = await operatorPost('/api/operator/budget-burst', { peer_id: peer, goal: goal || null, ignore_throttle });
+    closeSheet('burstSheet');
+    const note = `Burst sent to ${peer}${d && d.mail_id ? ` (mail #${d.mail_id})` : ''}${d && d.nudged ? ' · nudged' : ''}`;
+    toast(note);
+    if (typeof refreshSnapshot === 'function') refreshSnapshot().catch(() => {});
+  } catch {
+    btn.disabled = false; btn.textContent = `Burst ${peer}`;
+  }
+}
 // What is left of the week, for the Budget card and for the coordinator's header, so that both always say the same.
 function weeklyLeft(p, act) {
   const n = act.now || acctNow(act), wk = n.weekly, unknown = wk.was != null && !wk.shown;   // there is a weekly reading, and it is old or from before a reset
@@ -3623,18 +3703,28 @@ function budgetRow(p, inSheet) {
   if (h && h.restart_count > 0) bits.push(`<span title="Restarts and failovers">↻${h.restart_count}</span>`);
   if (p.standby_accounts_ready > 0) bits.push(`${p.standby_accounts_ready} standby`);
   const head = `<div class="xp-main">
-      <div class="meta nowrap"><span class="pn" style="--pc:${col};font-size:16px;letter-spacing:.03em"><i></i>${esc(p.peer_id.toUpperCase())}</span><span class="clamp1" style="min-width:0">${esc(p.model)}</span><span class="spacer"></span>${state ? pill(state[1], state[0]) : `<span class="pill ${stCls === 'good' ? 'rt-ok' : stCls}">Routing: ${esc(routing)}</span>`}</div>
+      <div class="meta nowrap"><span class="pn" style="--pc:${col};font-size:16px;letter-spacing:.03em"><i></i>${esc(p.peer_id.toUpperCase())}</span><span class="clamp1" style="min-width:0">${esc(p.model)}</span><span class="spacer"></span>${p.throttle_override ? pill('Throttle off', 'viol') : ''}${state ? pill(state[1], state[0]) : `<span class="pill ${stCls === 'good' ? 'rt-ok' : stCls}">Routing: ${esc(routing)}</span>`}</div>
       <div class="meta nowrap"><span style="flex:1;min-width:0">${meter(w, wk.state === 'undated' ? 'var(--tx3)' : quotaColor(w, col), act.ideal_weekly_remaining_pct)}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${left}</b></div>
       <div class="meta nowrap" style="align-items:flex-start${paid ? ';flex-wrap:wrap' : ''}"><span class="t3 dots" style="flex:1${paid ? ' 1 9em' : ''}">${bits.join(' · ') || 'awaiting the first usage probe'}</span>${paid ? `<span class="t3 num" style="flex:0 1 auto;margin-left:auto;text-align:right;color:var(--tx${paid.current && !paid.passed ? '2' : '3'})">${esc(paidTile(paid))}</span>` : act.credits_balance != null ? `<span class="t3 num" style="flex:none;white-space:nowrap;color:var(--tx2)">${creditsText(act)}</span>` : ''}</div>
     </div>`;
   // The server's routing reason, when it can be shown (routingSaid). Its "awaiting first /usage probe", said while a
   // reading is on the card, becomes when the account was last read.
   const said = routingSaid(p), reason = n.has && /awaiting first \/usage probe/.test(said) ? `Last check saved: ${agoWords(act.last_checked_at)}.` : said;
+  const pc = !quotaDoubt(p) && p.pacing && p.pacing.target_rate_pct_per_hr != null ? p.pacing : null;
+  const paceLine = pc ? `<div class="t3 num">Pacing (30m/3h/24h): ${pc.actual_rate_pct_per_hr != null ? pc.actual_rate_pct_per_hr.toFixed(2) : '–'}%/h vs ${pc.target_rate_pct_per_hr.toFixed(2)}%/h target (${Math.round(pc.target_reserve_pct)}% reserve${pc.confidence > 0 ? ` · ${Math.round(pc.confidence * 100)}% conf` : ''})</div>` : '';
+  const who = esc(p.peer_id), ovBusy = !!BUDGET_OV_BUSY[p.peer_id];
+  const ovBtn = cap('budget.override')
+    ? (p.throttle_override
+      ? `<button class="btn sm" style="border-color:var(--viol);color:var(--viol)" data-act="budget-override" data-id="${who}" data-on="0"${ovBusy ? ' disabled' : ''}>Throttle ignored · Restore</button>`
+      : `<button class="btn sm ghost" data-act="budget-override" data-id="${who}" data-on="1"${ovBusy ? ' disabled' : ''}>Ignore throttle</button>`)
+    : '';
+  const burstBtn = cap('budget.burst') ? `<button class="btn sm" data-act="budget-burst" data-id="${who}">Burst</button>` : '';
   const body = `${state || reason ? `<div class="t2">${state ? `<b>${esc(state[0][0].toUpperCase() + state[0].slice(1))}.</b> ` : ''}${esc(reason)}</div>` : ''}
-    <div class="t3">Routing: ${esc(routing)}</div>
+    <div class="t3">Routing: ${esc(routing)}${p.throttle_override ? ' (override active)' : ''}</div>
+    ${paceLine}
     ${(p.accounts || []).map(a => accountDetail(a, col, p)).join('')}
-    <div class="meta"><span>${esc(p.vendor)}</span>${p.total_plan_usd > 0 ? `<span>· $${p.total_plan_usd}/mo total</span>` : ''}<span>· ${fmtTok(p.tokens_24h)} in 24 h</span>
-      ${inSheet ? '' : `<span class="spacer"></span><button class="btn sm ghost" data-act="peer" data-id="${esc(p.peer_id)}">Open ${esc(p.peer_id)}</button>`}</div>`;
+    <div class="meta" style="flex-wrap:wrap;gap:6px"><span>${esc(p.vendor)}</span>${p.total_plan_usd > 0 ? `<span>· $${p.total_plan_usd}/mo total</span>` : ''}<span>· ${fmtTok(p.tokens_24h)} in 24 h</span>
+      <span class="spacer"></span>${ovBtn}${burstBtn}${inSheet ? '' : `<button class="btn sm ghost" data-act="peer" data-id="${who}">Open ${who}</button>`}</div>`;
   return inSheet ? xp('budget:' + p.peer_id, head, body) : `<div id="budget-${esc(p.peer_id)}">${xp('budget:' + p.peer_id, head, body)}</div>`;
 }
 function renderBudget() {
@@ -8596,6 +8686,9 @@ const ACT = {
   'att-open'(d) { openAttText(d.id); },
   settings() { openSettings(); },
   'budget-refresh'(d) { budgetRefresh(d.id); },
+  'budget-override'(d) { budgetSetOverride(d.id, d.on === '1'); },
+  'budget-burst'(d) { openBurstDialog(d.id); },
+  'burst-confirm'() { confirmBurst(); },
   status() { renderStatus(); openSheet('statusSheet'); },
   'close-sheet'(d, el) { const bg = el.closest('.sheet-bg'); closeSheet(bg ? bg.id : undefined); },
   mode(d) { setMode(d.mode); },

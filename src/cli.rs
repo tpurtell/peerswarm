@@ -212,6 +212,12 @@ pub enum Commands {
         /// Force `/usage` probe even on non-idle panes
         #[arg(long)]
         force_probe: bool,
+        /// Enable throttle override (ignore MODERATE/CONSERVE/hard-floor) for a peer
+        #[arg(long)]
+        ignore_throttle: Option<String>,
+        /// Disable throttle override (restore automatic pacing) for a peer
+        #[arg(long)]
+        restore_throttle: Option<String>,
     },
 
     /// Manage multi-account pools, bidirectional failover, and manual quota rechecks
@@ -246,6 +252,15 @@ pub enum Commands {
         /// Use GPU-idle priority ordering when running `--poke-preview` or `--poke`
         #[arg(long)]
         gpu_priority: bool,
+        /// Send a high-concurrency Burst Mode directive directly to this peer (combine with --poke-preview to dry-run)
+        #[arg(long)]
+        burst: Option<String>,
+        /// Optional free-text goal to include in a `--burst <peer>` directive
+        #[arg(long)]
+        goal: Option<String>,
+        /// Also enable ignore-throttle override on the `--burst <peer>` target
+        #[arg(long)]
+        ignore_throttle: bool,
     },
 
     /// Restart-proof durable detached background jobs (systemd-run --user locally or over SSH)

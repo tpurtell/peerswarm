@@ -147,6 +147,7 @@ pub struct PeerBudgetSummary {
     pub aggregate_remaining_pct: Option<f64>,
     pub routing_status: String,
     pub routing_weight: f64,
+    pub throttle_override: bool,
     pub execution_bias: crate::schedule::BudgetExecutionBias,
     pub standby_accounts_ready: usize,
     pub routing_reason: String,
@@ -5086,9 +5087,67 @@ pub fn latest_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
     Ok(out)
 }
 
+/// Per-peer operator override that ignores budget throttling (MODERATE/CONSERVE/hard floor)
+/// while still respecting true exhaustion (`EXHAUSTED`) and standby failover (`FAILOVER_READY`).
+fn throttle_override_key(peer_id: &str) -> String {
+    format!("budget.throttle_override.{peer_id}")
+}
+
+pub fn is_throttle_override_enabled(conn: &Connection, peer_id: &str) -> bool {
+    let Some(raw) = get_meta(conn, &throttle_override_key(peer_id)) else {
+        return false;
+    };
+    if raw == "1" || raw.eq_ignore_ascii_case("true") {
+        return true;
+    }
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("enabled").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+pub fn set_throttle_override(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    enabled: bool,
+    reason: Option<&str>,
+) -> Result<bool> {
+    if !ws.config.peers.contains_key(peer_id) {
+        anyhow::bail!("unknown peer '{peer_id}'");
+    }
+    let key = throttle_override_key(peer_id);
+    if enabled {
+        let payload = serde_json::json!({
+            "enabled": true,
+            "updated_at": now_iso(),
+            "reason": reason.map(str::trim).filter(|s| !s.is_empty()),
+        });
+        set_meta(conn, &key, &payload.to_string())?;
+    } else {
+        delete_meta(conn, &key)?;
+    }
+    let summary = if enabled {
+        format!(
+            "Throttle override ENABLED for {peer_id}{}",
+            reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default()
+        )
+    } else {
+        format!("Throttle override DISABLED for {peer_id} (restored automatic pacing)")
+    };
+    let _ = log_event(conn, "budget.throttle_override", "operator", &summary, None);
+    append_swarm_log(ws, "INFO", "budget", &summary);
+    Ok(enabled)
+}
+
 /// Compute comprehensive subscription budget, pacing, GPU utilization, and scheduling advice.
 pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<BudgetReport> {
     let now = Utc::now();
+    let t_30m = (now - ChronoDuration::minutes(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let t_1h = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let t_3h = (now - ChronoDuration::hours(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let t_24h = (now - ChronoDuration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -5109,9 +5168,11 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             .map(|a| a.account_id.clone())
             .unwrap_or_else(|| "default".to_string());
         let pace_mult = peer_cfg.pace_multiplier.clamp(0.25, 3.0);
+        let throttle_override = is_throttle_override_enabled(conn, peer_id);
 
         let mut acc_views = Vec::new();
         let mut peer_plan_usd = 0.0;
+        let mut peer_tok_30m = 0i64;
         let mut peer_tok_1h = 0i64;
         let mut peer_tok_3h = 0i64;
         let mut peer_tok_24h = 0i64;
@@ -5120,11 +5181,13 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
 
         for (acc, [weekly_at, five_hour_at, credits_at]) in accounts.iter().zip(times) {
             peer_plan_usd += acc.plan_usd;
+            let tok_30m = sum_tokens(conn, peer_id, &acc.account_id, &t_30m, false)?;
             let tok_1h = sum_tokens(conn, peer_id, &acc.account_id, &t_1h, false)?;
             let tok_3h = sum_tokens(conn, peer_id, &acc.account_id, &t_3h, false)?;
             let tok_24h = sum_tokens(conn, peer_id, &acc.account_id, &t_24h, false)?;
             let tok_7d = sum_tokens(conn, peer_id, &acc.account_id, &t_7d, false)?;
             let sub_24h = sum_tokens(conn, peer_id, &acc.account_id, &t_24h, true)?;
+            peer_tok_30m += tok_30m;
             peer_tok_1h += tok_1h;
             peer_tok_3h += tok_3h;
             peer_tok_24h += tok_24h;
@@ -5151,9 +5214,9 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
                 active_empirical_meta = emp_meta.clone();
             }
             let empirical = emp_meta.as_ref().map(|e| e.tokens_per_pct);
-            let est_hours_left = match (acc.weekly_remaining_pct, empirical, tok_3h, tok_24h) {
-                (Some(rem), Some(tpp), t3, t24) if tpp > 0.0 && (t3 > 0 || t24 > 0) => {
-                    let tok_per_hr = blended_tokens_per_hr(t3, t24);
+            let est_hours_left = match (acc.weekly_remaining_pct, empirical, tok_30m, tok_3h, tok_24h) {
+                (Some(rem), Some(tpp), t30, t3, t24) if tpp > 0.0 && (t30 > 0 || t3 > 0 || t24 > 0) => {
+                    let tok_per_hr = blended_tokens_per_hr(t30, t3, t24);
                     if tok_per_hr > 0.0 {
                         Some(((rem * tpp) / tok_per_hr * 10.0).round() / 10.0)
                     } else {
@@ -5230,6 +5293,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             &standby_ready,
             standby_above_floor,
             active_empirical_meta.as_ref(),
+            peer_tok_30m,
             peer_tok_3h,
             peer_tok_24h,
             target_reserve,
@@ -5239,10 +5303,25 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             pace_mult,
             now,
         );
-        let routing_status = pool_decision.routing_status;
-        let routing_weight = pool_decision.routing_weight;
-        let routing_reason = pool_decision.routing_reason;
-        let pool_pacing = pool_decision.pacing;
+        let mut routing_status = pool_decision.routing_status;
+        let mut routing_weight = pool_decision.routing_weight;
+        let mut routing_reason = pool_decision.routing_reason;
+        let mut pool_pacing = pool_decision.pacing;
+
+        // Operator throttle override: ignore MODERATE/CONSERVE (including 5% hard floor) so the
+        // operator can deliberately burn down quota (e.g. ahead of a reset), while preserving
+        // true EXHAUSTED and FAILOVER_READY safety states.
+        if throttle_override && matches!(routing_status.as_str(), "MODERATE" | "CONSERVE") {
+            routing_reason = format!(
+                "throttle override active (ignoring {}: {})",
+                routing_status, routing_reason
+            );
+            routing_status = "FULL".to_string();
+            routing_weight = 1.0;
+            pool_pacing.throttle_mode = "override".to_string();
+        } else if throttle_override && routing_status == "FULL" {
+            pool_pacing.throttle_mode = "override".to_string();
+        }
 
         // Aggregate remaining % across all accounts for this peer
         let mut known_w = 0.0;
@@ -5295,6 +5374,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             aggregate_remaining_pct,
             routing_status,
             routing_weight,
+            throttle_override,
             execution_bias: crate::schedule::budget_execution_bias(routing_weight,
                 acc_views.iter().find(|a| a.is_active).and_then(|a| a.pace_delta_pct), standby_ready.len()),
             standby_accounts_ready: standby_ready.len(),
@@ -5510,16 +5590,15 @@ struct PoolThrottleDecision {
     pacing: PoolPacingSummary,
 }
 
-fn blended_tokens_per_hr(tokens_3h: i64, tokens_24h: i64) -> f64 {
+/// Reactive multi-horizon burn velocity (tokens/hr):
+/// 45% last 30m + 35% last 3h + 20% last 24h.
+/// Keeps all three windows in the weighted average (including zeros) so both sudden bursts
+/// and sudden cool-downs register within minutes instead of sticking to yesterday's 24h mean.
+fn blended_tokens_per_hr(tokens_30m: i64, tokens_3h: i64, tokens_24h: i64) -> f64 {
+    let r30 = tokens_30m.max(0) as f64 * 2.0; // per 0.5h -> per hr
     let r3 = tokens_3h.max(0) as f64 / 3.0;
     let r24 = tokens_24h.max(0) as f64 / 24.0;
-    if tokens_24h > 0 && tokens_3h > 0 {
-        0.65 * r3 + 0.35 * r24
-    } else if tokens_3h > 0 {
-        r3
-    } else {
-        r24
-    }
+    0.45 * r30 + 0.35 * r3 + 0.20 * r24
 }
 
 /// Simulate draining a multi-account staggered-reset pool at constant burn rate `rate_pct_per_hr`
@@ -5665,6 +5744,7 @@ fn evaluate_pool_pacing_and_throttle(
     standby_ready: &[&AccountRecord],
     standby_above_floor: bool,
     active_emp: Option<&EmpiricalRate>,
+    peer_tok_30m: i64,
     peer_tok_3h: i64,
     peer_tok_24h: i64,
     target_reserve: f64,
@@ -5742,13 +5822,13 @@ fn evaluate_pool_pacing_and_throttle(
     };
 
     // Estimate live burn rate (%/hr) and confidence [0, 1].
-    let blended_tok_hr = blended_tokens_per_hr(peer_tok_3h, peer_tok_24h);
+    let blended_tok_hr = blended_tokens_per_hr(peer_tok_30m, peer_tok_3h, peer_tok_24h);
     let (actual_rate, raw_cal_conf, raw_span_conf) = if let Some(emp) = active_emp {
         let cal = (emp.net_pct_drop / 8.0).clamp(0.0, 1.0);
         let span = (emp.sample_hours / 12.0).clamp(0.15, 1.0);
         if blended_tok_hr > 0.0 && emp.tokens_per_pct > 0.0 {
             (Some(blended_tok_hr / emp.tokens_per_pct), cal, span)
-        } else if peer_tok_3h == 0 && peer_tok_24h == 0 {
+        } else if peer_tok_30m == 0 && peer_tok_3h == 0 && peer_tok_24h == 0 {
             (Some(0.0), cal, span)
         } else if emp.sample_hours >= 1.0 && emp.net_pct_drop >= 1.0 {
             (Some(emp.net_pct_drop / emp.sample_hours), cal * 0.75, span)
@@ -6109,37 +6189,105 @@ fn estimate_empirical_rate(
     let since_7d = (now - ChronoDuration::days(7))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut stmt = conn.prepare(
-        "SELECT weekly_remaining_pct, created_at
+        "SELECT weekly_remaining_pct, created_at, weekly_resets_at
          FROM usage_snapshots
          WHERE peer_id = ?1 AND account_id = ?2
            AND weekly_remaining_pct IS NOT NULL
            AND created_at >= ?3
-         ORDER BY id DESC",
+         ORDER BY created_at ASC, id ASC",
     )?;
-    let rows: Vec<(f64, String)> = stmt
+    let raw_rows: Vec<(f64, String, Option<String>)> = stmt
         .query_map(params![peer_id, account_id, since_7d], |r| {
-            Ok((r.get(0)?, r.get(1)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .filter_map(|r| r.ok())
+        .collect();
+    if raw_rows.len() < 2 {
+        return Ok(None);
+    }
+
+    let parse_ts = |s: &str| DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.with_timezone(&Utc));
+    let latest_reset = raw_rows
+        .iter()
+        .rev()
+        .find_map(|(_, _, r)| r.as_deref().and_then(parse_ts));
+    let same_reset = |r: Option<&str>| -> bool {
+        match (latest_reset, r.and_then(parse_ts)) {
+            (Some(lr), Some(cr)) => (lr - cr).num_seconds().abs() <= 6 * 3600,
+            _ => true,
+        }
+    };
+
+    // Keep rows matching the active reset cycle (within ±6h of latest `weekly_resets_at`, or rows
+    // with no stored `weekly_resets_at` such as `status_bar` readings).
+    let rows: Vec<&(f64, String, Option<String>)> = raw_rows
+        .iter()
+        .filter(|(_, _, r)| same_reset(r.as_deref()))
         .collect();
     if rows.len() < 2 {
         return Ok(None);
     }
-    // Walk backward from newest until a weekly reset jump (`newer > older + 5.0`),
-    // anchoring token summation at the peak snapshot timestamp (Review #43 N1).
-    let latest_pct = rows[0].0;
-    let latest_ts = rows[0].1.clone();
-    let mut peak_older_pct = latest_pct;
-    let mut peak_ts = rows[0].1.clone();
-    for pair in rows.windows(2) {
-        let newer = pair[0].0;
-        let older = pair[1].0;
-        if newer > older + 5.0 {
-            break; // weekly reset boundary
+
+    // Walk chronologically forward (`oldest -> newest`) to isolate the active weekly cycle and
+    // reject out-of-order backfills / transient spikes (e.g., midnight JSONL backfills that share
+    // the exact same `weekly_resets_at` while jumping upward above an already-reached minimum).
+    let mut running_min = rows[0].0;
+    let mut seen_current_reset = latest_reset.is_some()
+        && rows[0].2.as_deref().and_then(parse_ts).is_some();
+    let mut valid_indices: Vec<usize> = vec![0];
+
+    for i in 1..rows.len() {
+        let pct = rows[i].0;
+        let has_matching_reset = latest_reset.is_some()
+            && rows[i].2.as_deref().and_then(parse_ts).is_some();
+
+        if pct > running_min + 5.0 {
+            if seen_current_reset && has_matching_reset {
+                // Already saw a lower remaining % inside THIS exact reset cycle -> stale backfill; skip.
+                continue;
+            }
+            if !seen_current_reset && has_matching_reset {
+                // First snapshot carrying the new reset cycle -> real weekly reset boundary.
+                running_min = pct;
+                seen_current_reset = true;
+                valid_indices.clear();
+                valid_indices.push(i);
+                continue;
+            }
+            // No reset timestamp on this row: accept as a real weekly reset only if sustained
+            // (not a 1-2 row glitch that immediately returns near `running_min`).
+            let sustained = rows[i..]
+                .iter()
+                .take(3)
+                .all(|r| r.0 > running_min + 3.0);
+            if sustained {
+                running_min = pct;
+                valid_indices.clear();
+                valid_indices.push(i);
+            }
+            continue;
         }
-        if older >= peak_older_pct {
-            peak_older_pct = older;
-            peak_ts = pair[1].1.clone();
+        if has_matching_reset {
+            seen_current_reset = true;
+        }
+        if pct < running_min {
+            running_min = pct;
+        }
+        valid_indices.push(i);
+    }
+    if valid_indices.len() < 2 {
+        return Ok(None);
+    }
+
+    let latest_idx = *valid_indices.last().unwrap();
+    let latest_pct = rows[latest_idx].0;
+    let latest_ts = rows[latest_idx].1.clone();
+    let mut peak_older_pct = latest_pct;
+    let mut peak_ts = latest_ts.clone();
+    for &idx in &valid_indices {
+        if rows[idx].0 > peak_older_pct {
+            peak_older_pct = rows[idx].0;
+            peak_ts = rows[idx].1.clone();
         }
     }
     let net_pct_drop = peak_older_pct - latest_pct;
@@ -9022,7 +9170,7 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             net_pct_drop: 12.0,
             sample_hours: 24.0,
         };
-        // 0.5%/hr = 50M tok/hr -> 150M / 3h, 1200M / 24h
+        // 0.5%/hr = 50M tok/hr -> 25M / 30m, 150M / 3h, 1200M / 24h
         let dec = evaluate_pool_pacing_and_throttle(
             &[acc.clone()],
             Some(&acc),
@@ -9031,6 +9179,7 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             &[],
             false,
             Some(&emp),
+            25_000_000,
             150_000_000,
             1_200_000_000,
             5.0,
@@ -9063,6 +9212,7 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             None,
             0,
             0,
+            0,
             5.0,
             5.0,
             15.0,
@@ -9084,6 +9234,7 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             &[&standby],
             true,
             None,
+            0,
             0,
             0,
             5.0,
@@ -9122,6 +9273,7 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             &[],
             false,
             Some(&low_emp),
+            75_000_000,
             450_000_000,
             3_600_000_000,
             5.0,
@@ -9139,6 +9291,7 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
             &[],
             false,
             Some(&high_emp),
+            75_000_000,
             450_000_000,
             3_600_000_000,
             5.0,
@@ -9217,10 +9370,10 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         let reset = (now + ChronoDuration::hours(84)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let acc = mk_acct("agy", "default", 200.0, true, Some(80.0), Some(reset), Some(95.0), None);
         let dec_1 = evaluate_pool_pacing_and_throttle(
-            &[acc.clone()], Some(&acc), Some(80.0), false, &[], false, None, 0, 0, 5.0, 5.0, 15.0, 3.0, 1.0, now,
+            &[acc.clone()], Some(&acc), Some(80.0), false, &[], false, None, 0, 0, 0, 5.0, 5.0, 15.0, 3.0, 1.0, now,
         );
         let dec_fast = evaluate_pool_pacing_and_throttle(
-            &[acc.clone()], Some(&acc), Some(80.0), false, &[], false, None, 0, 0, 5.0, 5.0, 15.0, 3.0, 1.5, now,
+            &[acc.clone()], Some(&acc), Some(80.0), false, &[], false, None, 0, 0, 0, 5.0, 5.0, 15.0, 3.0, 1.5, now,
         );
         assert!(
             dec_fast.pacing.target_rate_pct_per_hr.unwrap() > dec_1.pacing.target_rate_pct_per_hr.unwrap(),
@@ -9339,5 +9492,119 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         assert!(evaluate_budget_notices(&ws, &conn).unwrap().is_empty(), "predictive MODERATE above 25% must not flap");
         conn.execute("UPDATE accounts SET weekly_remaining_pct = 66.0 WHERE peer_id = 'agy' AND account_id = 'default'", []).unwrap();
         assert!(evaluate_budget_notices(&ws, &conn).unwrap().is_empty(), "predictive MODERATE above 25% must stay latched");
+    }
+
+    #[test]
+    fn estimate_empirical_rate_rejects_same_cycle_backfill_and_wrong_cycle_spikes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 15, 25, 0).unwrap();
+        let cur_reset = "2026-12-01T19:41:15Z";
+        let wrong_reset = "2026-11-30T13:57:34Z";
+
+        // Reproduces exact live Codex failure mode:
+        // 78% (status_bar) -> 77% -> 67% -> stray 100% (wrong reset) -> 24% ->
+        // midnight backfilled jsonl rows (54%..30% sharing cur_reset!) -> 17%.
+        let snaps: &[(&str, f64, Option<&str>, &str)] = &[
+            ("2026-11-29T06:21:35Z", 78.0, None, "status_bar"),
+            ("2026-11-29T08:41:17Z", 77.0, Some(cur_reset), "jsonl"),
+            ("2026-11-30T13:43:40Z", 67.0, Some(cur_reset), "jsonl"),
+            ("2026-11-30T13:57:59Z", 100.0, Some(wrong_reset), "jsonl"),
+            ("2026-11-30T23:52:14Z", 24.0, Some(cur_reset), "jsonl"),
+            ("2026-12-01T00:00:00Z", 54.0, Some(cur_reset), "jsonl"),
+            ("2026-12-01T00:00:00Z", 48.0, Some(cur_reset), "jsonl"),
+            ("2026-12-01T00:00:00Z", 34.0, Some(cur_reset), "jsonl"),
+            ("2026-12-01T00:00:00Z", 30.0, Some(cur_reset), "jsonl"),
+            ("2026-12-01T01:28:36Z", 22.0, Some(cur_reset), "jsonl"),
+            ("2026-12-01T15:24:02Z", 17.0, None, "status_bar"),
+        ];
+        for (ts, pct, rst, src) in snaps {
+            conn.execute(
+                "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, weekly_resets_at, source, created_at) VALUES ('codex', 'default', ?1, ?2, ?3, ?4)",
+                params![pct, rst, src, ts],
+            ).unwrap();
+        }
+        // Total tokens across Nov 29..Dec 01 = 5.0935B; only 737M after midnight Dec 01.
+        conn.execute(
+            "INSERT INTO token_deltas (peer_id, account_id, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at) VALUES ('codex', 'default', 0, 4356500000, 0, 0, 0, '2026-11-30T18:00:00Z'), ('codex', 'default', 0, 737000000, 0, 0, 0, '2026-12-01T12:00:00Z')",
+            [],
+        ).unwrap();
+
+        let emp = estimate_empirical_rate(&conn, "codex", "default", now)
+            .unwrap()
+            .expect("calibrated empirical rate");
+        assert!((emp.net_pct_drop - 61.0).abs() < 1e-6, "expected 78-17=61% drop, got {:?}", emp);
+        assert!(
+            (emp.tokens_per_pct - 83_500_000.0).abs() < 10_000.0,
+            "expected ~83.5M/1% (not 19.9M backfill artifact), got {:?}",
+            emp
+        );
+    }
+
+    #[test]
+    fn reactive_30m_3h_24h_blend_responds_to_bursts_and_cooldowns() {
+        // Steady 100M/hr across all windows -> exact 100M/hr
+        let steady = blended_tokens_per_hr(50_000_000, 300_000_000, 2_400_000_000);
+        assert!((steady - 100_000_000.0).abs() < 1.0, "steady={steady}");
+        // Sudden cool-down (idle for 30m) drops immediately by >45%
+        let cooled = blended_tokens_per_hr(0, 250_000_000, 2_350_000_000);
+        assert!(cooled < 52_000_000.0, "cooled={cooled}");
+        // Idle for 3h drops by 80% (never snaps back up to 100% of stale 24h mean!)
+        let idle_3h = blended_tokens_per_hr(0, 0, 2_400_000_000);
+        assert!((idle_3h - 20_000_000.0).abs() < 1.0, "idle_3h={idle_3h}");
+        // Sudden burst from cold idle spikes above 100M/hr within 30m
+        let burst = blended_tokens_per_hr(100_000_000, 100_000_000, 100_000_000);
+        assert!(burst > 100_000_000.0, "burst={burst}");
+    }
+
+    #[test]
+    fn throttle_override_unlocks_moderate_and_conserve_but_preserves_exhausted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"claude\"\n\n[peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"opus\"\n";
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let reset = (Utc::now() + ChronoDuration::hours(48)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // At 4% (hard 5% floor) -> CONSERVE normally
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, five_hour_remaining_pct = 90.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'claude' AND account_id = 'default'",
+            params![reset, now_iso()],
+        ).unwrap();
+        let rep0 = compute_budget_report(&ws, &conn).unwrap();
+        let c0 = rep0.peers.iter().find(|p| p.peer_id == "claude").unwrap();
+        assert_eq!(c0.routing_status, "CONSERVE");
+        assert!(!c0.throttle_override);
+
+        // Enable override -> FULL (weight=1.0), mode="override"
+        set_throttle_override(&ws, &conn, "claude", true, Some("burn before saved reset")).unwrap();
+        let rep1 = compute_budget_report(&ws, &conn).unwrap();
+        let c1 = rep1.peers.iter().find(|p| p.peer_id == "claude").unwrap();
+        assert_eq!(c1.routing_status, "FULL");
+        assert!((c1.routing_weight - 1.0).abs() < 1e-6);
+        assert!(c1.throttle_override);
+        assert_eq!(c1.pacing.as_ref().unwrap().throttle_mode, "override");
+
+        // True exhaustion (0%) is NEVER overridden
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 0.0, exhausted = 1 WHERE peer_id = 'claude' AND account_id = 'default'",
+            [],
+        ).unwrap();
+        let rep2 = compute_budget_report(&ws, &conn).unwrap();
+        let c2 = rep2.peers.iter().find(|p| p.peer_id == "claude").unwrap();
+        assert_eq!(c2.routing_status, "EXHAUSTED");
+        assert!((c2.routing_weight - 0.0).abs() < 1e-6);
+
+        // Restore throttle override off -> back to CONSERVE at 4%
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, exhausted = 0 WHERE peer_id = 'claude' AND account_id = 'default'",
+            [],
+        ).unwrap();
+        set_throttle_override(&ws, &conn, "claude", false, None).unwrap();
+        let rep3 = compute_budget_report(&ws, &conn).unwrap();
+        let c3 = rep3.peers.iter().find(|p| p.peer_id == "claude").unwrap();
+        assert_eq!(c3.routing_status, "CONSERVE");
+        assert!(!c3.throttle_override);
     }
 }
