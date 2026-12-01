@@ -3046,10 +3046,22 @@ function winDoubt(w) { return w.was != null && !w.current; }
 // 5-hour value of every account is current or missing. The server's routing reason, its advice and its combined figure
 // are worked out from all of them (the lower of an account's two windows, and the standby accounts' too), without
 // looking at their age. So each of the three is shown only when this is null. The routing status is always shown.
+// One exception, account by account: a value that is current and exactly 0. The lower of the two is then 0 whatever
+// the other window says, so the other window of THAT account cannot make the server's figure or sentences wrong and
+// is not counted here (zeroNow). It is still shown as old or not known in its own row. An old 0, a 0 from before its
+// reset or one with no time excuses nothing, and neither does a 0 on another account.
+// A standby account at a current 0 is not one the server can hold ready. When the server's count of ready standby
+// accounts is too high for that (it drops an account's readings once its weekly reset has passed), its reason and
+// advice may call such an account available: then a standby account's 0 excuses nothing, and the page's own line
+// about the reading that is not current is shown instead. This goes by the server's count, never by its wording.
+function zeroNow(n) { return [n.weekly, n.five].some(w => w.current && w.was === 0); }
 function quotaDoubt(p) {
   const accts = (p.accounts || []).slice().sort((x, y) => (y.is_active ? 1 : 0) - (x.is_active ? 1 : 0));
+  const standby = accts.filter(a => !a.is_active), zeros = standby.filter(a => zeroNow(a.now || acctNow(a))).length;
+  const readyClash = Number(p.standby_accounts_ready) > standby.length - zeros;
   for (const a of accts) {
     const n = a.now || acctNow(a);
+    if (zeroNow(n) && (a.is_active || !readyClash)) continue;
     for (const [name, w] of [['weekly', n.weekly], ['5-hour', n.five]]) if (winDoubt(w)) return { a, name, w };
   }
   return null;
@@ -3059,7 +3071,12 @@ function budgetView(p, now) {
   // The combined figure is the server's, over all of the coordinator's accounts, standby ones too, from the lower of
   // each account's weekly and 5-hour values. The page does not work out its own: the figure is used only when none
   // of those values is old, undated or from before a reset. No window's time stands in for another's.
-  return Object.assign({}, p, { accounts, next: Math.min(Infinity, ...accounts.map(a => a.now.next)) }, quotaDoubt({ accounts }) ? { aggregate_remaining_pct: null } : null);
+  // Where a current 0 has excused the other window of an account (zeroNow), the figure must itself be exactly 0 to be
+  // used: the server can leave such an account out (it drops an account's readings when its weekly reset has passed),
+  // and the page neither copies that rule nor works out a figure of its own.
+  const excused = accounts.some(a => zeroNow(a.now) && [a.now.weekly, a.now.five].some(winDoubt));
+  const use = !quotaDoubt(Object.assign({}, p, { accounts })) && (!excused || p.aggregate_remaining_pct === 0);
+  return Object.assign({}, p, { accounts, next: Math.min(Infinity, ...accounts.map(a => a.now.next)) }, use ? null : { aggregate_remaining_pct: null });
 }
 // Every reader of the budget goes through budgetPeers(). The view is worked out once for a snapshot and kept until
 // the snapshot's budget changes or the next moment a value turns old or a reset time passes (the map draws many times
