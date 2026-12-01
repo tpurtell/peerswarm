@@ -1,5 +1,5 @@
 use crate::config::Workspace;
-use crate::db::append_swarm_log;
+use crate::db::{append_swarm_log, open_existing_workspace_db};
 use crate::models::now_iso;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
@@ -19,7 +19,9 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperatorKeys {
@@ -477,14 +479,106 @@ pub fn send_push_to_all(
     tag: &str,
     ask_id: Option<i64>,
 ) -> Result<PushDeliverySummary> {
+    let summary = send_to_devices(ws, conn, title, body, url, tag, ask_id, &mut |_| {})?;
+    log_summary(ws, &log_name(tag, ask_id), &summary, "");
+    Ok(summary)
+}
+
+/// What the log calls an alert. Never its text, and never a tag as it is (sign-in tags have a session ID).
+fn log_name(tag: &str, ask_id: Option<i64>) -> String {
+    if let Some(id) = ask_id {
+        return format!("ask #{id}");
+    }
+    ["chat", "asking", "budget", "auth", "test"]
+        .into_iter()
+        .find(|kind| tag.strip_prefix("peerswarm-").is_some_and(|rest| rest.starts_with(kind)))
+        .unwrap_or("other")
+        .to_string()
+}
+
+/// `accepted` means the push service took it, not that a phone showed it.
+fn log_summary(ws: &Workspace, name: &str, s: &PushDeliverySummary, note: &str) {
+    if s.attempted == 0 {
+        return;
+    }
+    let unknown = s.attempted.saturating_sub(s.delivered + s.expired_removed + s.failed);
+    append_swarm_log(
+        ws,
+        if unknown > 0 { "WARN" } else { "INFO" },
+        "push",
+        &format!(
+            "Web Push {name}: accepted={}/{} expired={} failed={} unknown={unknown}{note}",
+            s.delivered, s.attempted, s.expired_removed, s.failed
+        ),
+    );
+}
+
+enum DeviceResult {
+    Accepted,
+    Expired,
+    Failed(String),
+}
+
+fn post_to_device(agent: &ureq::Agent, endpoint: &str, auth_hdr: &str, encrypted: &[u8]) -> DeviceResult {
+    #[cfg(debug_assertions)]
+    let test_url = test_receiver_url(endpoint);
+    #[cfg(debug_assertions)]
+    let endpoint = test_url.as_deref().unwrap_or(endpoint);
+    let resp = agent
+        .post(endpoint)
+        .set("Authorization", auth_hdr)
+        .set("TTL", "86400")
+        .set("Urgency", "high")
+        .set("Content-Encoding", "aes128gcm")
+        .set("Content-Type", "application/octet-stream")
+        .send_bytes(encrypted);
+    match resp {
+        Ok(r) if (200..300).contains(&r.status()) => DeviceResult::Accepted,
+        Ok(r) => DeviceResult::Failed(format!("HTTP {}", r.status())),
+        Err(ureq::Error::Status(404 | 410, _)) => DeviceResult::Expired,
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = resp.into_string().unwrap_or_default();
+            DeviceResult::Failed(format!("HTTP {code}: {}", detail.trim()))
+        }
+        Err(e) => DeviceResult::Failed(format!("{e}")),
+    }
+}
+
+/// Debug builds only, and only with tmux test isolation on (which refuses any workspace outside a private test
+/// folder): a loopback HTTP server that stands in for the push services, so tests can run the real CLI program.
+/// Release builds have none of this. Addresses and TLS are always checked as usual there.
+#[cfg(debug_assertions)]
+fn test_receiver_url(endpoint: &str) -> Option<String> {
+    if !crate::tmux::is_test_tmux_isolation_active() {
+        return None;
+    }
+    let addr: std::net::SocketAddr = std::env::var("PEERSWARM_TEST_PUSH_RECEIVER").ok()?.parse().ok()?;
+    let path = url::Url::parse(endpoint).ok()?.path().to_string();
+    addr.ip().is_loopback().then(|| format!("http://{addr}{path}"))
+}
+
+/// Send to every device at the same time, so one slow device can't hold up another. `progress` gets the counts as
+/// each result arrives, before any database write.
+#[allow(clippy::too_many_arguments)]
+fn send_to_devices(
+    ws: &Workspace,
+    conn: &Connection,
+    title: &str,
+    body: &str,
+    url: &str,
+    tag: &str,
+    ask_id: Option<i64>,
+    progress: &mut dyn FnMut(&PushDeliverySummary),
+) -> Result<PushDeliverySummary> {
     let subs = list_subscriptions(conn)?;
+    let mut summary = PushDeliverySummary {
+        attempted: subs.len(),
+        delivered: 0,
+        expired_removed: 0,
+        failed: 0,
+    };
     if subs.is_empty() {
-        return Ok(PushDeliverySummary {
-            attempted: 0,
-            delivered: 0,
-            expired_removed: 0,
-            failed: 0,
-        });
+        return Ok(summary);
     }
     let keys = ensure_operator_keys(ws)?;
     let mut payload_val = serde_json::json!({
@@ -504,95 +598,48 @@ pub fn send_push_to_all(
         .timeout_write(Duration::from_secs(10))
         .build();
 
-    let mut summary = PushDeliverySummary {
-        attempted: subs.len(),
-        delivered: 0,
-        expired_removed: 0,
-        failed: 0,
-    };
-
+    progress(&summary);
+    let (tx, rx) = std::sync::mpsc::channel();
     for sub in subs {
-        let encrypted = match encrypt_web_push_payload(&sub.p256dh, &sub.auth, payload_json.as_bytes()) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = conn.execute(
-                    "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
-                    params![format!("encrypt error: {e}"), sub.id],
-                );
-                summary.failed += 1;
-                continue;
-            }
-        };
-        let auth_hdr = match build_vapid_auth_header(&sub.endpoint, &keys) {
-            Ok(h) => h,
-            Err(e) => {
-                let _ = conn.execute(
-                    "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
-                    params![format!("vapid error: {e}"), sub.id],
-                );
-                summary.failed += 1;
-                continue;
-            }
-        };
-
-        let resp = agent
-            .post(&sub.endpoint)
-            .set("Authorization", &auth_hdr)
-            .set("TTL", "86400")
-            .set("Urgency", "high")
-            .set("Content-Encoding", "aes128gcm")
-            .set("Content-Type", "application/octet-stream")
-            .send_bytes(&encrypted);
-
-        match resp {
-            Ok(r) if (200..300).contains(&r.status()) => {
-                let _ = conn.execute(
-                    "UPDATE push_subscriptions SET last_sent_at = ?1, last_error = NULL WHERE id = ?2",
-                    params![now_iso(), sub.id],
-                );
-                summary.delivered += 1;
-            }
-            Ok(r) => {
-                let msg = format!("HTTP {}", r.status());
-                let _ = conn.execute(
-                    "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
-                    params![msg, sub.id],
-                );
-                summary.failed += 1;
-            }
-            Err(ureq::Error::Status(code, _)) if code == 404 || code == 410 => {
-                let _ = conn.execute("DELETE FROM push_subscriptions WHERE id = ?1", params![sub.id]);
-                summary.expired_removed += 1;
-            }
-            Err(ureq::Error::Status(code, resp)) => {
-                let detail = resp.into_string().unwrap_or_default();
-                let msg = format!("HTTP {code}: {}", detail.trim());
-                let _ = conn.execute(
-                    "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
-                    params![msg, sub.id],
-                );
-                summary.failed += 1;
-            }
-            Err(e) => {
-                let msg = format!("{e}");
-                let _ = conn.execute(
-                    "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
-                    params![msg, sub.id],
-                );
-                summary.failed += 1;
-            }
+        let (agent, tx, keys, payload) = (agent.clone(), tx.clone(), keys.clone(), payload_json.clone());
+        let id = sub.id;
+        let device_tx = tx.clone();
+        let started = std::thread::Builder::new().spawn(move || {
+            let result = match (
+                encrypt_web_push_payload(&sub.p256dh, &sub.auth, payload.as_bytes()),
+                build_vapid_auth_header(&sub.endpoint, &keys),
+            ) {
+                (Err(e), _) => DeviceResult::Failed(format!("encrypt error: {e}")),
+                (_, Err(e)) => DeviceResult::Failed(format!("vapid error: {e}")),
+                (Ok(encrypted), Ok(auth_hdr)) => post_to_device(&agent, &sub.endpoint, &auth_hdr, &encrypted),
+            };
+            let _ = device_tx.send((id, result));
+        });
+        if let Err(e) = started {
+            let _ = tx.send((id, DeviceResult::Failed(format!("thread error: {e}"))));
         }
     }
+    drop(tx);
 
-    append_swarm_log(
-        ws,
-        "INFO",
-        "push",
-        &format!(
-            "Web Push '{}': delivered={}/{} expired={} failed={}",
-            title, summary.delivered, summary.attempted, summary.expired_removed, summary.failed
-        ),
-    );
+    for (id, result) in rx {
+        match &result {
+            DeviceResult::Accepted => summary.delivered += 1,
+            DeviceResult::Expired => summary.expired_removed += 1,
+            DeviceResult::Failed(_) => summary.failed += 1,
+        }
+        progress(&summary);
+        let _ = match result {
+            DeviceResult::Accepted => conn.execute(
+                "UPDATE push_subscriptions SET last_sent_at = ?1, last_error = NULL WHERE id = ?2",
+                params![now_iso(), id],
+            ),
+            DeviceResult::Expired => conn.execute("DELETE FROM push_subscriptions WHERE id = ?1", params![id]),
+            DeviceResult::Failed(msg) => conn.execute(
+                "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
+                params![msg, id],
+            ),
+        };
+    }
     Ok(summary)
 }
 
@@ -639,12 +686,65 @@ where
     TestPushHookGuard
 }
 
-/// Fire-and-forget async Web Push delivery on a detached thread so CLI calls never stall.
+/// Alerts this process is still sending. Whoever removes one logs its result, so each is logged once.
+struct PendingPush {
+    id: u64,
+    ws: Workspace,
+    name: String,
+    /// None until the devices are known.
+    sent: Option<PushDeliverySummary>,
+}
+
+static PENDING: Mutex<Vec<PendingPush>> = Mutex::new(Vec::new());
+static PENDING_DONE: Condvar = Condvar::new();
+
+fn pending() -> MutexGuard<'static, Vec<PendingPush>> {
+    PENDING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn finish_pending(id: u64, result: Result<PushDeliverySummary>) {
+    let mut list = pending();
+    if let Some(at) = list.iter().position(|p| p.id == id) {
+        let p = list.remove(at);
+        match result {
+            Ok(summary) => log_summary(&p.ws, &p.name, &summary, ""),
+            // The error can include a path, so it isn't logged.
+            Err(_) => append_swarm_log(&p.ws, "WARN", "push", &format!("Web Push {}: not sent, because the devices or push keys couldn't be read", p.name)),
+        }
+    }
+    PENDING_DONE.notify_all();
+}
+
+/// The longest a CLI command can wait for its alerts, however many there are.
+pub const EXIT_WAIT: Duration = Duration::from_secs(3);
+
+/// Call once, just before a CLI command exits, when its work is saved and its output is printed. Waits only if this
+/// process is still sending alerts, and never longer than `limit`. An alert with no result by then is logged as
+/// unknown. It isn't retried, because it may have been sent.
+pub fn wait_before_exit(limit: Duration) {
+    let start = Instant::now();
+    let mut list = pending();
+    while !list.is_empty() {
+        let left = limit.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        list = PENDING_DONE.wait_timeout(list, left).unwrap_or_else(PoisonError::into_inner).0;
+    }
+    for p in list.drain(..) {
+        let note = "; the command stopped waiting, and unknown results aren't retried";
+        match &p.sent {
+            Some(sent) => log_summary(&p.ws, &p.name, sent, note),
+            None => append_swarm_log(&p.ws, "WARN", "push", &format!("Web Push {}: result unknown{note}", p.name)),
+        }
+    }
+}
+
+/// Send a Web Push on its own thread, so the caller never waits for it. A CLI command then gives its alerts a short,
+/// limited time to finish before it exits (`wait_before_exit`).
 ///
-/// Retry semantics (Review #241 I1): `notify_async` returns before HTTP delivery completes.
-/// The caller's saved DB message is NEVER rolled back or deleted if Web Push delivery fails;
-/// push failures are logged to `swarm.log` and recorded on `push_subscriptions.last_error`,
-/// and are NOT retried by duplicating the DB chat message on subsequent polls.
+/// The caller's saved message is NEVER rolled back or deleted if the push fails (Review #241 I1). Results are logged
+/// to `swarm.log` and `push_subscriptions.last_error`, and are NOT retried.
 pub fn notify_async(
     ws: &Workspace,
     title: String,
@@ -652,6 +752,19 @@ pub fn notify_async(
     url: String,
     tag: String,
     ask_id: Option<i64>,
+) {
+    notify_async_then(ws, title, body, url, tag, ask_id, || {});
+}
+
+/// `notify_async`, then run `done` once the attempt is over, whether or not any device accepted it.
+pub fn notify_async_then(
+    ws: &Workspace,
+    title: String,
+    body: String,
+    url: String,
+    tag: String,
+    ask_id: Option<i64>,
+    done: impl FnOnce() + Send + 'static,
 ) {
     let hook = test_push_hook_slot()
         .lock()
@@ -674,12 +787,25 @@ pub fn notify_async(
                 &format!("Web Push '{title}' failed (test hook): {err:#}"),
             );
         }
+        done();
         return;
     }
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    pending().push(PendingPush { id, ws: ws.clone(), name: log_name(&tag, ask_id), sent: None });
     let ws_c = ws.clone();
-    std::thread::spawn(move || {
-        if let Ok(conn) = crate::db::open_workspace_db(&ws_c) {
-            let _ = send_push_to_all(&ws_c, &conn, &title, &body, &url, &tag, ask_id);
-        }
+    let started = std::thread::Builder::new().spawn(move || {
+        let result = open_existing_workspace_db(&ws_c).and_then(|conn| {
+            send_to_devices(&ws_c, &conn, &title, &body, &url, &tag, ask_id, &mut |sent| {
+                if let Some(p) = pending().iter_mut().find(|p| p.id == id) {
+                    p.sent = Some(sent.clone());
+                }
+            })
+        });
+        finish_pending(id, result);
+        done();
     });
+    if let Err(e) = started {
+        finish_pending(id, Err(e.into()));
+    }
 }
