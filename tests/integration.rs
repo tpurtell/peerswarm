@@ -14634,6 +14634,191 @@ done
     assert_eq!(current.source.as_deref(), Some("usage_cmd"));
 }
 
+// ---------------------------------------------------------------------------
+// Item #131: usage checks while helpers run
+// ---------------------------------------------------------------------------
+
+/// A fake coordinator CLI. It never talks to a provider. It draws the screens it is given, writes every byte it
+/// receives to keys.log (in hex), and keeps a "helper" running that adds to helper.log. An Escape while its usage
+/// screen is not open is treated as stopping its work: it is written to outside.log and ends the helper.
+const FAKE_USAGE_CLI: &str = r#"#!/usr/bin/env python3
+import os, select, sys, time, tty
+d = sys.argv[1]
+def read(name):
+    with open(os.path.join(d, name)) as f: return f.read()
+def add(name, text):
+    with open(os.path.join(d, name), "a") as f: f.write(text)
+mode = read("mode").strip()
+tty.setraw(0)
+def draw(text):
+    text = text.replace("{t}", str(int(time.time() * 5) % 60))
+    os.write(1, ("\x1b[2J\x1b[3J\x1b[H" + text.rstrip("\n").replace("\n", "\r\n")).encode())
+state, typed, helper, changed = "idle", "", True, time.time()
+shown = read("idle")
+draw(shown)
+add("ready.log", "ready\n")
+while True:
+    ready, _, _ = select.select([0], [], [], 0.1)
+    now = time.time()
+    if helper: add("helper.log", "x")
+    if ready:
+        data = os.read(0, 4096)
+        if not data: break
+        add("keys.log", data.hex())
+        for b in data:
+            if b == 0x1b:
+                if state == "usage":
+                    if mode != "stuck": state, shown, changed = "idle", read("idle"), now
+                elif state != "idle" or helper:
+                    add("outside.log", state + "\n"); helper = False
+            elif b == 0x0d:
+                if typed == "/usage":
+                    state, changed = "usage", now
+                    shown = read("usage")
+                    if mode == "approval": state, shown = "approval", read("other")
+                elif typed == "/status":
+                    shown = read("usage") + read("idle")
+                typed = ""
+            else:
+                typed += chr(b)
+        draw(shown)
+    elif "{t}" in shown:
+        draw(shown)
+    if state == "usage" and mode == "closes" and now - changed > 0.2:
+        state, shown = "working", read("other")
+        draw(shown)
+"#;
+
+const RULE: &str = "────────────────────────────────────────────────────────────────";
+
+/// Text of a made-up usage screen (or, for codex, a /status block) in each CLI's saved layout.
+fn fake_usage_screen(cli: &str) -> &'static str {
+    match cli {
+        "agy" => "└ Models & Quota\n\n  Account: person@example.com\n\nGEMINI MODELS\n  Models within this group: Gemini 4 Neon, Gemini 4 Carbon\n\n  Weekly Limit Remaining\n    [█████░░░░░] 61.50%\n    Refreshes in 5d 18h 30m\n\n  Five Hour Limit Remaining\n    [███████░░░] 72.25%\n    Refreshes in 30m\n",
+        "claude" => "   Settings  Status   Config   Usage   Stats\n\n   Current week (all models)\n   ████████      38.5% used\n   Resets Dec 8, 10am (UTC)\n",
+        _ => "› /status\n  Account:             person@example.com (Example)\n  Weekly limit:        [████████░░] 61.5% left\n",
+    }
+}
+
+struct FakeUsagePeer {
+    cli: &'static str,
+    ws: Workspace,
+    conn: rusqlite::Connection,
+    dir: PathBuf,
+    target: String,
+    tmux: tmux::ScopedTestTmuxSocket,
+    _tmp: TempDir,
+}
+
+impl FakeUsagePeer {
+    fn start(cli: &'static str, idle: &str, mode: &str, other: &str) -> Self {
+        let (tmp, root) = setup_temp_repo();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        state::init_workspace(&ws, true).unwrap();
+        let conn = open_workspace_db(&ws).unwrap();
+        let dir = root.join("fake-usage");
+        std::fs::create_dir(&dir).unwrap();
+        for (name, text) in [("cli.py", FAKE_USAGE_CLI), ("idle", idle), ("usage", fake_usage_screen(cli)), ("mode", mode),
+            ("other", other), ("keys.log", ""), ("outside.log", ""), ("helper.log", "")] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let mut scratch = tmux::ScopedTestTmuxSocket::new().unwrap();
+        scratch.preflight_start_scratch_server("usage-check-sentinel").unwrap();
+        let (session, window) = ws.tmux_session_for(cli);
+        scratch.track_session(&session);
+        let mut launch = Command::new("tmux");
+        launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-x", "100", "-y", "40", "-s", &session]);
+        if let Some(window) = &window { launch.args(["-n", window]); }
+        assert!(launch.arg(format!("exec python3 '{}' '{}'", dir.join("cli.py").display(), dir.display())).status().unwrap().success());
+        let target = ws.tmux_target_for(cli);
+        let peer = Self { cli, ws, conn, dir, target, tmux: scratch, _tmp: tmp };
+        let started = Instant::now();
+        while !peer.dir.join("ready.log").exists() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{cli}: the fake CLI did not start");
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_millis(250));
+        peer
+    }
+    fn tmux(&self, args: &[&str]) {
+        assert!(Command::new("tmux").arg("-S").arg(self.tmux.socket_path()).args(args).status().unwrap().success(), "{args:?}");
+    }
+    /// A helper the way PeerSwarm records one.
+    fn record_helper(&self) {
+        let now = peerswarm::models::now_iso();
+        self.conn.execute("INSERT INTO subagents(id,peer_id,status,started_at,last_seen_at) VALUES('usage-check-helper',?1,'running',?2,?2)",
+            rusqlite::params![self.cli, now]).unwrap();
+    }
+    fn log(&self, name: &str) -> String { std::fs::read_to_string(self.dir.join(name)).unwrap() }
+    fn keys(&self) -> String { thread::sleep(Duration::from_millis(400)); self.log("keys.log") }
+    /// The exact bytes of one whole check: the command, Enter, and (agy and claude) one Escape.
+    fn one_check(&self) -> String {
+        let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        if self.cli == "codex" { hex("/status\r") } else { hex("/usage\r\x1b") }
+    }
+    fn saved_weekly(&self) -> Option<f64> {
+        peerswarm::accounts::list_accounts(&self.conn, Some(self.cli)).unwrap().into_iter().find(|a| a.is_active).unwrap().weekly_remaining_pct
+    }
+    /// Runs one check, automatic or Refresh. Ok(true) means it took a reading.
+    fn check(&self, refresh: bool) -> (bool, String) {
+        use peerswarm::usage;
+        if refresh {
+            let out = usage::refresh_peer_budget(&self.ws, &self.conn, self.cli).unwrap();
+            (matches!(out, usage::BudgetRefreshOutcome::Refreshed { .. }), format!("{out:?}"))
+        } else {
+            let out = usage::probe_peer_usage(&self.ws, &self.conn, self.cli, false).unwrap();
+            (out.is_some(), format!("{out:?}"))
+        }
+    }
+}
+
+/// Idle screens with helpers, shells or other background work listed. (name, cli, recorded helper row, screen)
+fn helper_screens() -> Vec<(&'static str, &'static str, bool, String)> {
+    let agy = |rows: &str, footer: &str| format!("  Done. Waiting for reviews.\n{RULE}\n>\n{RULE}\n{rows}{footer}\n");
+    // The layout of a real idle codex screen: the status wraps to a second line and the last line has a warning.
+    let codex = "  Done.\n\n› Ask Codex to do anything\n  GPT-6.2-Sol high · ~/example/project/peers/codex/main ·\n  Context 31% left · weekly 44% left · 1.23M used · 0.45M out · Main [default]\n  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view\n".to_string();
+    vec![
+        ("codex idle, helper only in the records", "codex", true, codex),
+        ("claude idle, helper only in the records", "claude", true, format!("  Done.\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")),
+        ("claude idle, 1 shell", "claude", false, format!("  Done.\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n")),
+        ("claude idle, 2 local agents", "claude", true, format!("  Done.\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ bypass permissions on · 2 local agents\n")),
+        // The real agy screen from the item, with a made-up helper name.
+        ("agy idle, helper row and 1 subagent(s)", "agy", true, agy(
+            &format!("  ● Agent(self: Example Schema Helper)  Generating · 4h44m3s\n{RULE}\n"),
+            "? for shortcuts                             Gemini 4 Neon · high · 1 subagent(s)")),
+        // The helper row of the real agy screen in docs/screenshots/phone-consoles.png.
+        ("agy idle, helper row with its model", "agy", true, agy(
+            &format!("  ● Agent(self: Example Baseline Runner) · Gemini 4 Neon  Generating · 5h32m13s\n{RULE}\n"),
+            "? for shortcuts                             Gemini 4 Neon · high · 1 subagent(s)")),
+        ("agy idle, background command row", "agy", false, agy(
+            &format!("● [09:32:53] sleep 30 running\n{RULE}\n"), "? for shortcuts                             Gemini 4 Neon · high")),
+    ]
+}
+
+/// The cause of #131: with helpers running at an idle prompt, both kinds of check must still take a reading, type only
+/// the command and one Escape, and leave the helper running.
+#[test]
+fn test_usage_check_reads_while_helpers_run() {
+    let mut problems = Vec::new();
+    for (name, cli, recorded, screen) in helper_screens() {
+        for refresh in [false, true] {
+            let peer = FakeUsagePeer::start(cli, &screen, "normal", "");
+            if recorded { peer.record_helper(); }
+            let (read, outcome) = peer.check(refresh);
+            let kind = if refresh { "Refresh" } else { "automatic" };
+            let (keys, outside) = (peer.keys(), peer.log("outside.log"));
+            let before = peer.log("helper.log").len();
+            thread::sleep(Duration::from_millis(400));
+            let helper_runs = peer.log("helper.log").len() > before;
+            let saved = peer.saved_weekly();
+            if !read || saved != Some(61.5) || keys != peer.one_check() || !outside.is_empty() || !helper_runs {
+                problems.push(format!("{kind} / {name}: read={read} saved={saved:?} keys={keys} outside={outside:?} helper_runs={helper_runs} outcome={outcome}"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{} check(s) went wrong:\n{}", problems.len(), problems.join("\n"));
+}
+
 // Isolated read-only GH intake: no collector, no resource/job/tmux startup, no GH calls.
 // All writes go to a unique fixture DB and proposal mail is local to that fixture.
 #[test]
