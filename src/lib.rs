@@ -33,6 +33,7 @@ pub mod sessions;
 pub mod situations;
 pub mod state;
 pub mod summarizer;
+pub(crate) mod terminal;
 pub mod tmux;
 pub mod usage;
 pub mod worker_compat;
