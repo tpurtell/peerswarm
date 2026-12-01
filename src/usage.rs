@@ -5178,8 +5178,14 @@ mod tests {
         let later = idle.replace("4h 38m 4s", "4h 38m 7s").replace("396.0k", "397.2k").replace("14 background", "15 background");
         assert_eq!(read(&idle), read(&later));
         assert_ne!(read(&idle), read(&idle.replace("  Example output", "  New text")));
-        // Switching and relaunch never accept this screen.
-        assert!(!tmux::no_work_to_interrupt_proven(&conn, "claude", "claude", &idle).unwrap());
+        // #141: a last row that counts the helpers that are not shown. The count may change too.
+        let more = format!("{idle}  ↓ 9 more\n");
+        assert_eq!(read(&more), read(&idle));
+        assert_eq!(read(&more), read(&more.replace("↓ 9 more", "↓ 12 more")));
+        // Switching and relaunch never accept these screens.
+        for screen in [&idle, &more] {
+            assert!(!tmux::no_work_to_interrupt_proven(&conn, "claude", "claude", screen).unwrap());
+        }
         for (why, refused) in [
             ("working, real layout", idle.replace("← 1 agent · ↓ to ma…", "esc to interrupt · …")),
             ("working, wide enough to show every hint", idle.replace("← 1 agent", "esc to interrupt")),

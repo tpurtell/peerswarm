@@ -3178,7 +3178,11 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
 ///   ● main
 ///   ◯ general-purpose  Example helper …  4h 38m 4s · ↓ 396.0k tokens
 /// On a real working screen, "esc to interrupt" comes where "← 1 agent" is.
+///   ↓ 9 more
 /// Every part must be there, in this order. Only "↓ to manage" may be cut off.
+/// "↓ 9 more" (item #141) counts helpers that are not shown. It is optional,
+/// and only allowed as the very last row, after at least one helper row.
+/// KNOWN LIMIT: what those helpers are doing, or asking for, cannot be seen.
 /// "● main" also shows while Claude works. It only means that the main view is
 /// open, so this alone never proves that Claude is idle.
 fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
@@ -3196,7 +3200,10 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
     if parts.len() != expected.len() || !parts.iter().zip(expected).all(|(part, form)| form.is_match(part)) { return None; }
     let mut rows = below[at + 1..].iter().filter(|l| !l.trim().is_empty());
     if rows.next()?.trim() != "● main" { return None; }
-    let rows: Vec<_> = rows.collect();
+    let mut rows: Vec<_> = rows.collect();
+    static MORE: OnceLock<Regex> = OnceLock::new();
+    let more = MORE.get_or_init(|| Regex::new(r"^\s*↓ [1-9]\d* more$").unwrap());
+    if rows.last().is_some_and(|l| more.is_match(l.trim_end())) { rows.pop(); }
     if rows.is_empty() || !rows.iter().all(|l| row.is_match(l) && !asks.is_match(l)) { return None; }
     let mut kept: Vec<String> = below[..at].iter().map(|l| l.to_string()).collect();
     kept.push(format!("  {} · {}", parts[0], parts[2]));
