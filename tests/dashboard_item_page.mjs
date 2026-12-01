@@ -236,7 +236,8 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   assert.equal(w.DOC.itemId, '7'); assert.equal(w.DOC.iv.tab, 'updates'); assert.ok(w.DOC.iv.open.has('comment:4'));
   assert.equal(w.$('scroller').scrollTop, 420, 'back at the place it was left');
   assert.equal(w.DOC.fromItem, null);
-  assert.equal(w.calls.api.length, 1, 'nothing changed meanwhile: the item is not asked for again');
+  assert.equal(w.calls.api.length, 1, 'coming back does not ask sooner than the few seconds allow');
+  assert.equal(w.calls.timers.length, 1, 'the check that coming back always makes is waiting its turn');
   // closing the page: the next sheet has no way back to it
   w.openDoc({ title: 'Job log' }); assert.ok(w.DOC.fromItem);
   w.SHEETS.length = 0;
@@ -486,6 +487,57 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   assert.equal(back.itemData.discussion.length, 6);
   runTimers(w); w.itemSync(); await tick();
   assert.equal(w.calls.api.length, 3);
+}
+
+// 19. Going back keeps the warning of a refresh that failed, and always checks once more: a check the left page had
+// not finished is not lost, even when the snapshot says nothing changed.
+{
+  const setup = async () => {
+    const w = world(); w.detail = detail(3);
+    w.SHEETS = ['artifactModal']; w.openSheet = () => {};
+    vm.runInNewContext(cut('function openDoc(d) {', 'function openDetail(') + '\n' + cut('function itemKeep(doc)', "document.addEventListener('input'"), w);
+    w.location.hash = '#item/7/updates';
+    await w.openItem('7'); await tick();
+    return w;
+  };
+  { // a refresh failed; a log is opened; back
+    const w = await setup();
+    w.respond = () => ({ ok: false, status: 500 }); w.SNAP.items[0].updated_at = 'changed'; w.DOC.iv.at = 0;
+    w.itemSync(); await tick();
+    assert.match(w.$('itErr').innerHTML, /newer copy could not be loaded/); assert.equal(w.calls.api.length, 2);
+    w.openDoc({ title: 'Job log', text: 'x' });
+    w.calls.timers.length = 0;
+    act(w, 'item-return');
+    assert.match(w.$('itErr').innerHTML, /newer copy could not be loaded.*data-act="item-retry"/s, 'the warning is still there');
+    assert.equal(w.calls.api.length, 2, 'not before the few seconds have passed'); assert.equal(w.calls.timers.length, 1);
+    w.respond = () => ({ ok: true, json: async () => detail(4) });
+    w.DOC.iv.at -= 4001; assert.equal(runTimers(w), 1); await tick();
+    assert.equal(w.calls.api.length, 3, 'exactly one more request');
+    assert.equal(w.$('itErr').innerHTML, '', 'a load that works takes the warning away'); assert.equal(w.$('itCount').textContent, '4 updates');
+    runTimers(w); w.itemSync(); w.itemSync(); await tick();
+    assert.equal(w.calls.api.length, 3);
+  }
+  { // a section was opened (same signature) and its check is on its way; a log is opened; back
+    const w = await setup();
+    const held = []; w.respond = () => new Promise(r => held.push((n) => r({ ok: true, json: async () => detail(n) })));
+    w.DOC.iv.at = 0; w.itemSetTab('reviews');
+    assert.equal(w.calls.api.length, 2); assert.equal(held.length, 1, 'the section\'s check is on its way');
+    const sig = w.itemSig('7');
+    w.openDoc({ title: 'Job log', text: 'x' });
+    w.calls.timers.length = 0;
+    act(w, 'item-return');
+    const back = w.DOC;
+    assert.equal(w.itemSig('7'), sig); assert.equal(back.iv.sig, sig, 'the snapshot says nothing changed');
+    assert.equal(w.calls.api.length, 2); assert.equal(w.calls.timers.length, 1, 'the check is waiting its turn');
+    back.iv.at -= 4001; assert.equal(runTimers(w), 1);
+    assert.equal(w.calls.api.length, 3, 'the page that came back checks once itself'); assert.equal(held.length, 2);
+    held[0](9); await tick();                        // the left page's answer
+    assert.equal(back.itemData.discussion.length, 3, 'the old answer changes nothing'); assert.equal(back.iv.busy, true);
+    held[1](5); await tick();
+    assert.equal(back.itemData.discussion.length, 5); assert.equal(back.iv.busy, false);
+    back.iv.at -= 4001; runTimers(w); w.itemSync(); w.itemSync(); await tick();
+    assert.equal(w.calls.api.length, 3, 'exactly once');
+  }
 }
 
 console.log('dashboard item page tests passed');
