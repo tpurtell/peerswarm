@@ -688,42 +688,83 @@ struct Raw {
 const MAIL_OF_ITEM: &str = "(m.item_id = ?1 OR EXISTS (SELECT 1 FROM message_context_refs r
     WHERE r.message_id = m.id AND r.ref_kind = 'item' AND r.ref_id = CAST(?1 AS TEXT)))";
 
-/// Each kind's query for the IDs, times and lengths of one item's records. It copies no text.
+/// Everyone who got a message.
+const MAIL_TO: &str = "COALESCE((SELECT group_concat(g.to_peer, ', ') FROM messages g
+    WHERE g.send_group_id = NULLIF(m.send_group_id, '')), m.to_peer)";
+
+/// A related item's stored fields.
+const RELATED: [&str; 2] = ["title", "status"];
+
+/// Where one record of each kind is, and every stored field that's read, in `compose`'s order. Sizes use the same list,
+/// so each field that's read counts.
+fn stored(kind: &str) -> (&'static str, &'static [&'static str]) {
+    match kind {
+        "comment" => ("item_comments WHERE id", &["author", "body"]),
+        "mail" => ("messages m WHERE m.id", &["m.from_peer", MAIL_TO, "m.kind", "m.subject", "m.body"]),
+        "review" => ("reviews WHERE id",
+            &["status", "reviewer_peer", "round", "blockers_count", "important_count", "nits_count", "summary", "waive_reason"]),
+        "merge" => ("merges WHERE id", &["status", "branch", "gh_pr_number", "summary", "note"]),
+        "job" => ("jobs WHERE id", &["name", "host", "status", "exit_code", "started_at", "finished_at"]),
+        "ask" => ("operator_asks WHERE id", &["from_peer", "subject", "body", "options_json", "recommendation", "status", "answer"]),
+        _ => ("gh_intake g JOIN gh_intake_work_items l ON g.repo = l.repo COLLATE NOCASE AND g.number = l.number WHERE g.id",
+            &["g.repo", "g.number", "l.source_kind", "g.author_login", "g.state", "g.title", "g.body"]),
+    }
+}
+
+/// SQL for how many bytes these fields have. That's never fewer than their characters.
+fn bytes(fields: &[&str]) -> String {
+    fields.iter().map(|f| format!("COALESCE(length(CAST({f} AS BLOB)), 0)")).collect::<Vec<_>>().join(" + ")
+}
+
+/// SQL for a size that's never less than the characters in a record's text: its fields' bytes, then its labels and
+/// separators. Those come from the same code as its text, with every field filled in. (`["-"]` is also valid as options.
+/// Saved options are never shorter than their text.)
+fn size(kind: &'static str) -> String {
+    let (_, fields) = stored(kind);
+    let labels = compose(kind, 0, String::new(), &vec![r#"["-"]"#.to_string(); fields.len()]).map_or(0, |r| r.text.len());
+    format!("{} + {labels}", bytes(fields))
+}
+
+/// Each kind's query for the IDs, times and sizes of one item's records. It copies no text.
 fn index_queries(github: bool) -> Vec<(&'static str, String)> {
     let mut out: Vec<(&'static str, String)> = vec![
-        ("comment", "SELECT id, created_at, length(body) FROM item_comments WHERE item_id = ?1".into()),
+        ("comment", format!("SELECT id, created_at, {} FROM item_comments WHERE item_id = ?1", size("comment"))),
         // A message sent to several coordinators is one record. With one MIN, SQLite takes the other columns from its row.
-        ("mail", format!("SELECT MIN(m.id), m.created_at, length(m.subject) + length(m.body) FROM messages m
-            WHERE {MAIL_OF_ITEM} GROUP BY COALESCE('g' || NULLIF(m.send_group_id, ''), 'm' || m.id)")),
-        ("review", "SELECT id, updated_at, length(summary) + length(COALESCE(waive_reason, '')) FROM reviews WHERE item_id = ?1".into()),
-        ("merge", "SELECT id, updated_at, length(summary) + length(COALESCE(note, '')) FROM merges WHERE item_id = ?1".into()),
-        ("job", "SELECT id, COALESCE(finished_at, started_at), length(name) FROM jobs WHERE item_id = ?1".into()),
-        ("ask", "SELECT id, updated_at, length(subject) + length(body) + length(options_json) + length(COALESCE(recommendation, ''))
-            + length(COALESCE(answer, '')) FROM operator_asks WHERE item_id = ?1".into()),
+        ("mail", format!("SELECT MIN(m.id), m.created_at, {} FROM messages m
+            WHERE {MAIL_OF_ITEM} GROUP BY COALESCE('g' || NULLIF(m.send_group_id, ''), 'm' || m.id)", size("mail"))),
+        ("review", format!("SELECT id, updated_at, {} FROM reviews WHERE item_id = ?1", size("review"))),
+        ("merge", format!("SELECT id, updated_at, {} FROM merges WHERE item_id = ?1", size("merge"))),
+        ("job", format!("SELECT id, COALESCE(finished_at, started_at), {} FROM jobs WHERE item_id = ?1", size("job"))),
+        ("ask", format!("SELECT id, updated_at, {} FROM operator_asks WHERE item_id = ?1", size("ask"))),
     ];
     if github {
-        out.push(("github", "SELECT g.id, g.updated_at, length(g.title) + length(g.body) FROM gh_intake_work_items l
-            JOIN gh_intake g ON g.repo = l.repo COLLATE NOCASE AND g.number = l.number WHERE l.item_id = ?1".into()));
+        out.push(("github", format!("SELECT g.id, g.updated_at, {} FROM gh_intake_work_items l
+            JOIN gh_intake g ON g.repo = l.repo COLLATE NOCASE AND g.number = l.number WHERE l.item_id = ?1", size("github"))));
     }
     out
 }
 
-/// One row as text. NULL is empty.
-fn columns<const N: usize>(conn: &Connection, sql: &str, id: i64) -> rusqlite::Result<Option<[String; N]>> {
+/// One row as text. NULL is empty. So is a number that isn't whole, which no field should have: our text for one can be
+/// longer than SQLite's, so its size could be too low.
+fn row(conn: &Connection, sql: &str, id: i64) -> rusqlite::Result<Option<Vec<String>>> {
     conn.prepare_cached(sql)?
         .query_row([id], |r| {
-            let mut out = std::array::from_fn(|_| String::new());
-            for (i, text) in out.iter_mut().enumerate() {
-                *text = match r.get_ref(i)? {
-                    ValueRef::Null | ValueRef::Blob(_) => String::new(),
+            let text = |i| -> rusqlite::Result<String> {
+                Ok(match r.get_ref(i)? {
+                    ValueRef::Null | ValueRef::Blob(_) | ValueRef::Real(_) => String::new(),
                     ValueRef::Integer(n) => n.to_string(),
-                    ValueRef::Real(n) => n.to_string(),
                     ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
-                };
-            }
-            Ok(out)
+                })
+            };
+            (0..r.as_ref().column_count()).map(text).collect()
         })
         .optional()
+}
+
+/// The same, for a fixed number of columns.
+fn columns<const N: usize>(conn: &Connection, sql: &str, id: i64) -> Result<Option<[String; N]>> {
+    let row = row(conn, sql, id)?.map(|row| row.try_into().map_err(|_| anyhow::anyhow!("wrong number of columns")));
+    row.transpose()
 }
 
 /// "Name: value" lines for the fields that aren't empty, then the longer texts.
@@ -736,73 +777,61 @@ fn all_fields(fields: &[(&str, &str)], texts: &[&str]) -> String {
 /// One record that an index query found, in the same transaction. Jobs have no command, path or log, and no kind
 /// reads a file.
 fn read_record(conn: &Connection, kind: &'static str, id: i64, at: String) -> Result<Raw> {
+    let (place, fields) = stored(kind);
+    let row = row(conn, &format!("SELECT {} FROM {place} = ?1", fields.join(", ")), id)?;
+    row.and_then(|row| compose(kind, id, at, &row)).with_context(|| format!("{kind} record"))
+}
+
+/// Make a record from its stored fields. None if they aren't the ones in `stored`.
+fn compose(kind: &'static str, id: i64, at: String, fields: &[String]) -> Option<Raw> {
     let mut out = Raw { kind, id, at, who: String::new(), label: String::new(), url: None, open: false, text: String::new() };
-    let gone = || format!("{kind} record");
-    match kind {
-        "comment" => {
-            let [author, body] = columns(conn, "SELECT author, body FROM item_comments WHERE id = ?1", id)?.with_context(gone)?;
+    match (kind, fields) {
+        ("comment", [author, body]) => {
             out.label = format!("Comment by {author}");
-            out.text = all_fields(&[("Comment by", &author)], &[&body]);
-            out.who = author;
+            out.text = all_fields(&[("Comment by", author)], &[body]);
+            out.who = author.clone();
         }
-        "mail" => {
-            let [from, to, mail_kind, subject, body] = columns(conn,
-                "SELECT m.from_peer, COALESCE((SELECT group_concat(g.to_peer, ', ') FROM messages g
-                    WHERE g.send_group_id = NULLIF(m.send_group_id, '')), m.to_peer), m.kind, m.subject, m.body
-                 FROM messages m WHERE m.id = ?1", id)?.with_context(gone)?;
+        ("mail", [from, to, mail_kind, subject, body]) => {
             out.label = format!("Mail from {from} to {to}");
-            out.text = all_fields(&[("Mail from", &from), ("To", &to), ("Kind", &mail_kind), ("Subject", &subject)], &[&body]);
-            out.who = from;
+            out.text = all_fields(&[("Mail from", from), ("To", to), ("Kind", mail_kind), ("Subject", subject)], &[body]);
+            out.who = from.clone();
         }
-        "review" => {
-            let [status, reviewer, round, blockers, important, nits, summary, waived] = columns(conn,
-                "SELECT status, reviewer_peer, round, blockers_count, important_count, nits_count, summary, waive_reason
-                 FROM reviews WHERE id = ?1", id)?.with_context(gone)?;
+        ("review", [status, reviewer, round, blockers, important, nits, summary, waived]) => {
             out.label = format!("Review #{id} by {reviewer}");
             let found = format!("{blockers} blocking, {important} important, {nits} small");
-            out.text = all_fields(&[("Review by", &reviewer), ("State", &status), ("Round", &round), ("Findings", &found),
-                ("Waived because", &waived)], &[&summary]);
-            out.who = reviewer;
+            out.text = all_fields(&[("Review by", reviewer), ("State", status), ("Round", round), ("Findings", &found),
+                ("Waived because", waived)], &[summary]);
+            out.who = reviewer.clone();
         }
-        "merge" => {
-            let [status, branch, pr, summary, note] =
-                columns(conn, "SELECT status, branch, gh_pr_number, summary, note FROM merges WHERE id = ?1", id)?.with_context(gone)?;
+        ("merge", [status, branch, pr, summary, note]) => {
             out.label = format!("Merge #{id}");
-            out.text = all_fields(&[("Merge state", &status), ("Branch", &branch), ("GitHub PR", &pr), ("Note", &note)], &[&summary]);
+            out.text = all_fields(&[("Merge state", status), ("Branch", branch), ("GitHub PR", pr), ("Note", note)], &[summary]);
         }
-        "job" => {
-            let [name, host, status, exit, started, finished] =
-                columns(conn, "SELECT name, host, status, exit_code, started_at, finished_at FROM jobs WHERE id = ?1", id)?.with_context(gone)?;
+        ("job", [name, host, status, exit, started, finished]) => {
             out.label = format!("Job #{id}: {name}");
-            out.text = all_fields(&[("Job", &name), ("Host", &host), ("State", &status), ("Exit code", &exit),
-                ("Started", &started), ("Finished", &finished)], &[]);
-            out.who = host;
+            out.text = all_fields(&[("Job", name), ("Host", host), ("State", status), ("Exit code", exit),
+                ("Started", started), ("Finished", finished)], &[]);
+            out.who = host.clone();
         }
-        "ask" => {
-            let [from, subject, body, options, recommended, status, answer] = columns(conn,
-                "SELECT from_peer, subject, body, options_json, recommendation, status, answer FROM operator_asks WHERE id = ?1",
-                id)?.with_context(gone)?;
+        ("ask", [from, subject, body, options, recommended, status, answer]) => {
             out.label = format!("Ask #{id} from {from}");
             out.open = status == "open";
             // They're saved as JSON, which can hide a secret. Make them normal text before secrets are removed.
-            let options = serde_json::from_str::<Vec<String>>(&options).unwrap_or_default().join(" | ");
-            out.text = all_fields(&[("Question for the operator, from", &from), ("State", &status), ("Subject", &subject),
-                ("Options", &options), ("Recommended", &recommended), ("The operator's answer", &answer)], &[&body]);
-            out.who = from;
+            let options = serde_json::from_str::<Vec<String>>(options).unwrap_or_default().join(" | ");
+            out.text = all_fields(&[("Question for the operator, from", from), ("State", status), ("Subject", subject),
+                ("Options", &options), ("Recommended", recommended), ("The operator's answer", answer)], &[body]);
+            out.who = from.clone();
         }
-        _ => {
-            let [repo, number, source_kind, author, state, title, body] = columns(conn,
-                "SELECT g.repo, g.number, l.source_kind, g.author_login, g.state, g.title, g.body FROM gh_intake g
-                 JOIN gh_intake_work_items l ON g.repo = l.repo COLLATE NOCASE AND g.number = l.number WHERE g.id = ?1",
-                id)?.with_context(gone)?;
+        ("github", [repo, number, source_kind, author, state, title, body]) => {
             out.label = format!("GitHub #{number}, by {author}");
-            out.url = github_url(&repo, &number, &source_kind);
-            out.text = all_fields(&[("GitHub", &format!("{repo} #{number}")), ("By", &author),
-                ("State", &state), ("Title", &title)], &[&body]);
-            out.who = author;
+            out.url = github_url(repo, number, source_kind);
+            out.text = all_fields(&[("GitHub", &format!("{repo} #{number}")), ("By", author),
+                ("State", state), ("Title", title)], &[body]);
+            out.who = author.clone();
         }
+        _ => return None,
     }
-    Ok(out)
+    Some(out)
 }
 
 fn github_url(repo: &str, number: &str, kind: &str) -> Option<String> {
@@ -840,22 +869,25 @@ fn load_item(ws: &Workspace, conn: &Connection, id: i64, clean: &dyn Fn(&str) ->
         }
     }
     related.remove(&id);
+    // The item always loads in full. Every other record's size is over 0, so if the item is at or over the limit,
+    // nothing else fits.
     let mut chars = raw[0].text.chars().count();
     let mut left_out = 0;
+    let (related_size, related_text) = (
+        format!("SELECT {} FROM items WHERE id = ?1", bytes(&RELATED)),
+        format!("SELECT {} FROM items WHERE id = ?1", RELATED.join(", ")),
+    );
     for (other, how) in related {
         let how = how.join(", ");
         let text = |title: &str, status: &str| all_fields(&[("Related item", title), ("It is", &how), ("State", status)], &[]);
         // Its size is in bytes, with all its labels, so it's never less than the characters it adds.
-        let Some([size]) = columns(&tx, "SELECT length(CAST(title AS BLOB)) + length(CAST(status AS BLOB)) FROM items WHERE id = ?1", other)?
-        else {
-            continue;
-        };
+        let Some([size]) = columns(&tx, &related_size, other)? else { continue };
         let size = size.parse::<usize>()? + text("-", "-").len();
         if raw.len() >= MAX_RECORDS || chars + size > MAX_LOADED {
             left_out += 1;
             continue;
         }
-        let [title, status] = columns(&tx, "SELECT title, status FROM items WHERE id = ?1", other)?.context("related item")?;
+        let [title, status] = columns(&tx, &related_text, other)?.context("related item")?;
         chars += size;
         raw.push(Raw {
             kind: "item", id: other, at: String::new(), who: String::new(), label: format!("Item #{other}"), url: None, open: false,
@@ -885,7 +917,8 @@ fn load_item(ws: &Workspace, conn: &Connection, id: i64, clean: &dyn Fn(&str) ->
             let text = without_tags(&clean(&r.text));
             Record {
                 kind: r.kind, id: r.id, at: short(&r.at, 40), who: short(&r.who, 60), label: short(&r.label, 120),
-                url: r.url, open: r.open, chars: text.chars().count(), text,
+                // A link with a secret in it is left out, not changed.
+                url: r.url.filter(|url| clean(url) == *url), open: r.open, chars: text.chars().count(), text,
             }
         })
         .collect();
@@ -1372,12 +1405,14 @@ struct Reply {
 
 impl Reply {
     /// A reply is used only if it's complete, or was cut at the length limit. Otherwise, an error has a reason if the
-    /// provider failed. A reason that's missing, unknown or `content_filter` doesn't prove that, so it has none.
+    /// provider failed. A finish reason that's given but not supported doesn't prove that, and neither does a missing
+    /// one if there's a message. Those errors have no reason.
     fn read(reply: Option<&Value>) -> std::result::Result<Reply, Option<String>> {
         let provider_failed = |why: &str| Err(Some(why.to_string()));
         let Some(reply) = reply else { return provider_failed("the reply wasn't JSON") };
         let choice = &reply["choices"][0];
-        let finish = choice["finish_reason"].as_str().unwrap_or_default();
+        let given = &choice["finish_reason"];
+        let finish = given.as_str().unwrap_or_default();
         if !reply["error"].is_null() || !choice["error"].is_null() {
             return provider_failed("the reply had an error");
         }
@@ -1386,7 +1421,8 @@ impl Reply {
         }
         let message = &choice["message"];
         if !message.is_object() {
-            return if finish == "content_filter" { Err(None) } else { provider_failed("the reply had no message") };
+            let allowed = given.is_null() || matches!(finish, "stop" | "tool_calls" | "length");
+            return if allowed { provider_failed("the reply had no message") } else { Err(None) };
         }
         // If the reply was cut off, its tool calls are ignored.
         let calls = message["tool_calls"].as_array().filter(|_| finish != "length").map(Vec::as_slice).unwrap_or_default();

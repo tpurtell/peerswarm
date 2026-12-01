@@ -493,6 +493,28 @@ fn secrets_in_an_asks_options_are_removed_from_their_normal_text() {
     }
 }
 
+/// A GitHub repository's name can look like a token. Its link would have all of it, so there's no link.
+#[test]
+fn a_github_link_with_a_secret_in_it_is_left_out() {
+    let f = fx();
+    let repo = format!("demo/{}", secret(45));
+    assert!(github_url(&repo, "12", "pr").is_some_and(|url| url.contains(&repo)), "its form is allowed");
+    let ids = [12, 13].map(|number| f.github(ITEM, number, "someone", "A title", "A body"));
+    for table in ["gh_intake", "gh_intake_work_items"] {
+        f.sql(&format!("UPDATE {table} SET repo = ?1 WHERE number = 12"), &[&repo]);
+    }
+    let (result, sent) = f.ask_all("Which?", vec![says(&format!("Result: answered\nThese [github:{}] [github:{}].", ids[0], ids[1]))]);
+    let got = result.unwrap();
+    assert!(!leaks(&got.to_string()), "the reply has part of a secret");
+    assert!(!leaks(&sent[0].to_string()) && !leaks(&f.logged()), "the request or log has part of a secret");
+    let sources: Vec<_> = got["sources"].as_array().unwrap().iter().map(|s| (&s["id"], &s["label"], &s["url"])).collect();
+    assert_eq!(sources, [
+        (&json!(ids[0]), &json!("GitHub #12, by someone"), &Value::Null),
+        (&json!(ids[1]), &json!("GitHub #13, by someone"), &json!("https://github.com/demo/project/pull/13")),
+    ]);
+    assert_eq!((&got["result"], &got["sources_removed"]), (&json!("answered"), &json!(0)), "it's still a source");
+}
+
 // ---------- One item only ----------
 
 #[test]
@@ -836,6 +858,144 @@ fn related_items_stay_within_the_record_limits() {
     f.sql("UPDATE items SET body = ?1 WHERE id = 7", &[&"x".repeat(MAX_LOADED + 1)]);
     let big_item = load();
     assert_eq!((many, big, big_item), ((MAX_RECORDS, MAX_RECORDS + 7, true), (4, 5, true), (1, 5, false)));
+}
+
+/// The size of each of the item's records, as the index gives it: its kind, ID and size.
+fn sizes(f: &Fx) -> Vec<(&'static str, i64, usize)> {
+    let mut out = Vec::new();
+    for (kind, sql) in index_queries(true) {
+        let mut query = f.conn.prepare(&sql).unwrap();
+        let rows = query.query_map([ITEM], |r| Ok((kind, r.get(0)?, r.get::<_, i64>(2)? as usize))).unwrap();
+        out.extend(rows.map(|r| r.unwrap()));
+    }
+    out
+}
+
+/// Every stored field that's read, apart from GitHub's issue or PR kind, which can only be one of two words.
+const FIELDS: [(&str, &[&str], &[&str]); 8] = [
+    ("item_comments", &["author", "body"], &[]),
+    ("messages", &["from_peer", "to_peer", "kind", "subject", "body"], &[]),
+    ("reviews", &["status", "reviewer_peer", "summary", "waive_reason"], &["round", "blockers_count", "important_count", "nits_count"]),
+    ("merges", &["status", "branch", "summary", "note"], &["gh_pr_number"]),
+    ("jobs", &["name", "host", "status", "started_at", "finished_at"], &["exit_code"]),
+    ("operator_asks", &["from_peer", "subject", "body", "options_json", "recommendation", "status", "answer"], &[]),
+    ("gh_intake", &["repo", "author_login", "state", "title", "body"], &[]),
+    ("gh_intake_work_items", &["repo"], &[]),
+];
+
+/// A record's size is never less than the text it adds. Each text field is long, so a size that leaves one out is too low.
+#[test]
+fn every_records_size_covers_all_its_text() {
+    let long = "x".repeat(5_000);
+    let mut wrong = Vec::new();
+    for (name, text) in [
+        ("plain", long.clone()),
+        ("not ASCII", "é€😀".repeat(1_000)),
+        ("after a NUL", format!("a\0{long}")),
+        ("short", "x".to_string()),
+        ("empty", String::new()),
+    ] {
+        let f = fx();
+        f.one_of_each(ITEM, "x");
+        for to in ["claude", "codex", "agy"] {
+            f.mail(Some(ITEM), to, "sent to three", "", Some("g1"));
+        }
+        for (table, texts, numbers) in FIELDS {
+            for field in texts {
+                f.sql(&format!("UPDATE {table} SET {field} = ?1"), &[&text]);
+            }
+            for field in numbers {
+                f.sql(&format!("UPDATE {table} SET {field} = ?1"), &[&i64::MIN]);
+            }
+        }
+        if name != "empty" {
+            let options = serde_json::to_string(&[&text, "\n\t\"\\", &text]).unwrap();
+            f.sql("UPDATE operator_asks SET options_json = ?1", &[&options]);
+        } else {
+            for (table, fields) in [("reviews", "waive_reason"), ("merges", "note"), ("merges", "gh_pr_number"), ("jobs", "exit_code"),
+                ("jobs", "finished_at"), ("operator_asks", "recommendation"), ("operator_asks", "answer"), ("gh_intake", "author_login"),
+                ("gh_intake", "state")] {
+                f.sql(&format!("UPDATE {table} SET {fields} = NULL"), &[]);
+            }
+        }
+        let all = sizes(&f);
+        let mut kinds: Vec<&str> = all.iter().map(|(kind, ..)| *kind).collect();
+        kinds.dedup();
+        assert_eq!((all.len(), kinds), (8, KINDS[1..].to_vec()), "{name}: one of each kind, and the mail sent to three");
+        for (kind, id, size) in all {
+            let chars = read_record(&f.conn, kind, id, String::new()).unwrap().text.chars().count();
+            if size < chars {
+                wrong.push((name, kind, size, chars));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "(text, kind, size, characters): {wrong:?}");
+}
+
+/// Set the item's body so that its own text has this many characters.
+fn fill_item(f: &Fx, chars: usize) {
+    f.sql("UPDATE items SET body = 'x' WHERE id = 7", &[]);
+    let subject = load_item(&f.ws, &f.conn, ITEM, &|s: &str| s.to_string()).unwrap().unwrap();
+    let now = subject.records[subject.find("item:7").unwrap()].chars;
+    f.sql("UPDATE items SET body = ?1 WHERE id = 7", &[&"x".repeat(chars - now + 1)]);
+}
+
+#[test]
+fn records_never_go_over_the_size_limit_and_the_item_always_loads() {
+    let load = |f: &Fx| {
+        let subject = load_item(&f.ws, &f.conn, ITEM, &|s: &str| s.to_string()).unwrap().unwrap();
+        let item = subject.records[subject.find("item:7").unwrap()].chars;
+        let chars: usize = subject.records.iter().map(|r| r.chars).sum();
+        (subject.records.len(), subject.total, item, chars <= MAX_LOADED.max(item))
+    };
+    // There's room for 50,000 characters, and a short field has 60,000.
+    let mut got = Vec::new();
+    for (kind, change) in [
+        ("comment", "UPDATE item_comments SET author = ?1"),
+        ("mail", "UPDATE messages SET to_peer = ?1"),
+        ("review", "UPDATE reviews SET reviewer_peer = ?1"),
+        ("merge", "UPDATE merges SET branch = ?1"),
+        ("job", "UPDATE jobs SET host = ?1"),
+        ("ask", "UPDATE operator_asks SET from_peer = ?1"),
+        ("github", "UPDATE gh_intake SET author_login = ?1"),
+    ] {
+        let f = fx();
+        f.one_of_each(ITEM, "x");
+        for (table, name) in [("item_comments", "comment"), ("messages", "mail"), ("reviews", "review"), ("merges", "merge"),
+            ("jobs", "job"), ("operator_asks", "ask"), ("gh_intake", "github")] {
+            if name != kind {
+                f.sql(&format!("DELETE FROM {table}"), &[]);
+            }
+        }
+        f.sql(change, &[&"x".repeat(60_000)]);
+        fill_item(&f, MAX_LOADED - 50_000);
+        got.push((kind, load(&f)));
+    }
+    let skipped = (1, 2, MAX_LOADED - 50_000, true);
+    let too_long: Vec<_> = got.into_iter().filter(|(_, found)| *found != skipped).collect();
+
+    // One comment fits exactly, but not with 1 more character.
+    let f = fx();
+    f.comment(ITEM, "codex", "é");
+    let size = sizes(&f)[0].2;
+    let exact = [size, size - 1].map(|room| {
+        fill_item(&f, MAX_LOADED - room);
+        load(&f)
+    });
+
+    // A related item, and a comment with no body. Nothing else loads if the item is at the limit or over it.
+    let f = fx();
+    f.sql("INSERT INTO item_deps(blocker_id, blocked_id) VALUES(8, 7)", &[]);
+    f.comment(ITEM, "codex", "");
+    let item = [MAX_LOADED + 1, MAX_LOADED, MAX_LOADED - 1, MAX_LOADED - 1_000].map(|chars| {
+        fill_item(&f, chars);
+        (chars, load(&f))
+    });
+
+    assert!(too_long.is_empty(), "(kind, (records, total, the item's characters, within the limit)): {too_long:?}");
+    assert_eq!(exact, [(2, 2, MAX_LOADED - size, true), (1, 2, MAX_LOADED - size + 1, true)], "exactly fits, then 1 over");
+    let want = [(MAX_LOADED + 1, 1), (MAX_LOADED, 1), (MAX_LOADED - 1, 1), (MAX_LOADED - 1_000, 3)];
+    assert_eq!(item, want.map(|(chars, records)| (chars, (records, 3, chars, true))), "the item's own size");
 }
 
 #[test]
@@ -1761,6 +1921,61 @@ fn only_a_provider_failure_on_the_first_call_switches_routes_once() {
     let day = f.day();
     assert_eq!((day.all.failures, day.all.calls_without_usage, day.routes.len()), (1, 2, 2));
     assert!(day.routes.values().all(|r| (r.questions, r.calls, r.failures) == (1, 1, 1)));
+}
+
+/// Section 8's no-message rule doesn't apply if the provider gave another finish reason. This counts the real calls.
+#[test]
+fn a_finish_reason_that_is_given_but_not_supported_never_switches_routes() {
+    let message = json!({ "content": "Result: answered\nPARTIAL [item:7]" });
+    let missing = || json!("MISSING");
+    let unsupported = || [json!("something_new"), json!("content_filter"), json!(""), json!(5), json!(true), json!(["stop"]), json!({ "a": 1 })];
+    let no_switch = (1, "provider_failed".to_string());
+    let switch = (2, "answered".to_string());
+    let mut cases = Vec::new(); // its name, finish reason, message and error field, and (calls, result)
+    for reason in unsupported() {
+        cases.push(("no message", reason.clone(), None, "", &no_switch));
+        cases.push(("with a message", reason, Some(&message), "", &no_switch));
+    }
+    for reason in [missing(), Value::Null, json!("stop"), json!("tool_calls"), json!("length")] {
+        cases.push(("no message", reason, None, "", &switch));
+    }
+    for reason in ["error", "insufficient_system_resource", "aborted"] {
+        cases.push(("a failed call", json!(reason), None, "", &switch));
+        cases.push(("a failed call with a message", json!(reason), Some(&message), "", &switch));
+    }
+    for reason in [missing(), Value::Null] {
+        cases.push(("with a message", reason, Some(&message), "", &no_switch));
+    }
+    // An error field is a failed call, whatever the finish reason is.
+    for reason in [json!("something_new"), json!(5)] {
+        cases.push(("an error field and an unsupported reason", reason.clone(), None, "choice", &switch));
+        cases.push(("an error field and an unsupported reason", reason, Some(&message), "top", &switch));
+    }
+    let mut wrong = Vec::new();
+    for (name, reason, message, error, want) in cases {
+        let mut choice = json!({});
+        if reason != missing() {
+            choice["finish_reason"] = reason.clone();
+        }
+        if let Some(message) = message {
+            choice["message"] = message.clone();
+        }
+        if error == "choice" {
+            choice["error"] = json!({ "code": 502 });
+        }
+        let mut first = json!({ "choices": [choice] });
+        if error == "top" {
+            first["error"] = json!({ "code": 502 });
+        }
+        let f = with_fallbacks(&[(DIRECT, "deepseek-direct", "example.key")]);
+        let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |n| if n == 1 { Ok(first.to_string()) } else { good() });
+        assert!(!f.logged().contains("PARTIAL") && f.days().calls == sent.len() as i64, "{name}: {reason}");
+        let got = (sent.len(), result.map_or_else(|e| e.code.to_string(), |got| got["result"].as_str().unwrap().to_string()));
+        if got != *want {
+            wrong.push((name, reason, got));
+        }
+    }
+    assert!(wrong.is_empty(), "(case, finish reason, (calls, result)): {wrong:?}");
 }
 
 #[test]
