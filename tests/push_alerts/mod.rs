@@ -499,6 +499,8 @@ fn show_screen(peer: &FakeUsagePeer, what: char) {
     }
 }
 
+/// Fewer alerts now than before means fewer repeats for a prompt that's still open, not a missed new prompt. The one
+/// known gap is marked "limit".
 /// (steps, alerts now, alerts before this fix, why). PUSH_ALERTS_COMPARE runs the old code and checks the second number.
 const APPROVALS: &[(&str, usize, usize, &str)] = &[
     ("SA", 1, 1, "only the server checks"),
@@ -530,7 +532,12 @@ const APPROVALS: &[(&str, usize, usize, &str)] = &[
     ("CA D SA S- CA SA", 1, 0, "the same, another check first"),
     ("SA D SB", 2, 2, "dismissed, then a different reason"),
     ("CA D SA CB SB", 1, 0, "the same, another check first"),
+    // A dismissed prompt stays quiet while it's open, even if `peerswarm wait` ends the dismissal. Once the server sees
+    // that it's gone, the next prompt alerts, even with the same reason.
     ("CA D SA W SA", 0, 1, "`peerswarm wait` ends a dismissal while the prompt is open"),
+    ("SA D SA W CA SA W SA", 1, 2, "the same after its alert, with another check and a second wait"),
+    ("CA D SA W SA S- SA", 1, 2, "then the prompt goes away and a new one has the same reason"),
+    ("CA D SA W SA S- CA SA", 1, 1, "the same, but another check sees the new prompt first"),
     ("SA W SA", 1, 2, "`peerswarm wait` changes the status while the prompt is open"),
 ];
 
