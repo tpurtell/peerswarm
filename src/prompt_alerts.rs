@@ -818,7 +818,8 @@ mod tests {
             ("20 a CHECK prompt stays open when it can't be read", vec![at(NEW, 0), m(at(Check::CannotRead, 90_000), "idle", 90_000)], 1, "CHECK -"),
             ("21 a new process ends DS's alert", vec![q(at(NONE, 1), "login", 0), other_process(at(NONE, 5))], 1, "- -"),
             ("21 a new process with the same prompt", vec![at(NEW, 0), other_process(at(NEW, 5))], 2, "CHECK -"),
-            ("22 the clock goes back: new results still count", vec![at(NEW, 9000), at(GONE, 9003), q(at(NONE, 10), "login", 9)], 2, "- login"),
+            ("22 the clock goes back: new results still count", vec![at(NEW, 9000), at(GONE, 9003), at(NONE, 5), q(at(NONE, 10), "login", 9)], 2, "- login"),
+            ("22 a result from before the first check after that doesn't", vec![at(NEW, 9000), at(GONE, 9003), q(at(NONE, 10), "login", 9)], 1, "- -"),
             ("23 dismissed: no alert, and DS can't start one", vec![dismissed(at(NEW, 0)), m(dismissed(at(SAME, 12)), "approval", 10), m(at(SAME, 40), "approval", 10)], 0, "- -"),
             ("24 another status is dismissed: DS still alerts", vec![q(dismissed(at(NONE, 1)), "quota", 0)], 1, "- quota"),
         ];
