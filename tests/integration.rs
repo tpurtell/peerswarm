@@ -2145,10 +2145,19 @@ env = { CLAUDE_SECURESTORAGE_CONFIG_DIR = "~/.claude-vimoin" }
     let (session, window) = ws.tmux_session_for("claude");
     guard.track_session(&session);
     let mut launch = Command::new("tmux");
-    launch.arg("-S").arg(guard.socket_path()).args(["new-session", "-d", "-s", &session]);
+    launch.arg("-S").arg(guard.socket_path()).args(["new-session", "-d", "-P", "-F", "#{session_id} #{window_id} #{pane_id}", "-s", &session]);
     if let Some(window) = &window { launch.args(["-n", window]); }
     let root_q = tmux::shell_quote(&ws.repo_root.display().to_string());
-    assert!(launch.arg(format!("export PEERSWARM_ROOT={root_q} PEERSWARM_PEER=claude; printf 'You have reached your weekly limit.\n2 background tasks\n❯ '; sleep 30")).status().unwrap().success());
+    let launch_out = launch.arg(format!("export PEERSWARM_ROOT={root_q} PEERSWARM_PEER=claude; printf 'You have reached your weekly limit.\n2 background tasks\n❯ '; sleep 30")).output().unwrap();
+    assert!(launch_out.status.success());
+    let ids: Vec<String> = String::from_utf8_lossy(&launch_out.stdout).split_whitespace().map(str::to_string).collect();
+    let target = ws.tmux_target_for("claude");
+    assert!(Command::new("tmux").arg("-S").arg(guard.socket_path()).args(["set-option", "-p", "-t", &ids[2], "@peerswarm_target", &target]).status().unwrap().success());
+    if window.is_none() {
+        assert!(Command::new("tmux").arg("-S").arg(guard.socket_path()).args(["set-option", "-t", &ids[0], "@peerswarm_managed_target", &target]).status().unwrap().success());
+    } else {
+        assert!(Command::new("tmux").arg("-S").arg(guard.socket_path()).args(["set-option", "-w", "-t", &ids[1], "@peerswarm_managed_target", &target]).status().unwrap().success());
+    }
     thread::sleep(Duration::from_millis(300));
     conn.execute("INSERT INTO subagents(id,peer_id,status,started_at,last_seen_at) VALUES('quota-fixture','claude','running',?1,?1)", [&flag_time]).unwrap();
     assert!(accounts::evaluate_auto_failover(&ws, &conn).unwrap().is_empty());
@@ -14739,10 +14748,18 @@ impl FakeUsagePeer {
         let (session, window) = ws.tmux_session_for(cli);
         scratch.track_session(&session);
         let mut launch = Command::new("tmux");
-        launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-x", &width.to_string(), "-y", &height.to_string(), "-s", &session]);
+        launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-P", "-F", "#{session_id} #{window_id} #{pane_id}", "-x", &width.to_string(), "-y", &height.to_string(), "-s", &session]);
         if let Some(window) = &window { launch.args(["-n", window]); }
-        assert!(launch.arg(format!("export PEERSWARM_ROOT={} PEERSWARM_PEER={}; exec python3 '{}' '{}'", tmux::shell_quote(&ws.repo_root.display().to_string()), tmux::shell_quote(cli), dir.join("cli.py").display(), dir.display())).status().unwrap().success());
+        let launch_out = launch.arg(format!("export PEERSWARM_ROOT={} PEERSWARM_PEER={}; exec python3 '{}' '{}'", tmux::shell_quote(&ws.repo_root.display().to_string()), tmux::shell_quote(cli), dir.join("cli.py").display(), dir.display())).output().unwrap();
+        assert!(launch_out.status.success());
         let target = ws.tmux_target_for(cli);
+        let ids: Vec<String> = String::from_utf8_lossy(&launch_out.stdout).split_whitespace().map(str::to_string).collect();
+        assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(["set-option", "-p", "-t", &ids[2], "@peerswarm_target", &target]).status().unwrap().success());
+        if window.is_none() {
+            assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(["set-option", "-t", &ids[0], "@peerswarm_managed_target", &target]).status().unwrap().success());
+        } else {
+            assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(["set-option", "-w", "-t", &ids[1], "@peerswarm_managed_target", &target]).status().unwrap().success());
+        }
         let peer = Self { cli, ws, conn, dir, target, tmux: scratch, _tmp: tmp };
         let started = Instant::now();
         while !peer.dir.join("ready.log").exists() {
@@ -30336,7 +30353,7 @@ yolo = true
     );
     let _ = run_raw(&["kill-session", "-t", &format!("={dash_sess}")]);
 
-    // --- Finding 5: Legacy untagged sole pane ownership proof + explicit adoption ---
+    // --- Finding 5 & R2 Finding 8: Legacy untagged sole pane ownership proof + explicit adoption ---
     // (a) Stray untagged user shell (NO `@peerswarm_target`, NO `PEERSWARM_ROOT`/`PEERSWARM_PEER`):
     //     ALL destructive ops + adopt MUST refuse and leave the user shell untouched!
     let stray_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &codex_sess, "sleep 60"]);
@@ -30357,10 +30374,34 @@ yolo = true
     assert_eq!(tmux::pane_info(&stray_id), Some((false, stray_pid)), "unverified user shell must never be signaled or respawned");
     let _ = run_raw(&["kill-session", "-t", &format!("={codex_sess}")]);
 
-    // (b) Verified pre-upgrade legacy coordinator (untagged, launched with PEERSWARM_ROOT + PEERSWARM_PEER):
-    //     `launch_peers` skips relaunch AND adopts/tags it so closing it later never lets a remaining shell be hijacked!
+    // (a2) R2 Finding 8: non-coordinator (`sleep 60`) that ALSO has `PEERSWARM_ROOT` + `PEERSWARM_PEER`
+    //      exported (e.g. an inherited child tool) MUST STILL BE REJECTED because executable does not match!
     let root_q = tmux::shell_quote(&ws.repo_root.display().to_string());
-    let legacy_cmd = format!("bash -lc {}", tmux::shell_quote(&format!("export PEERSWARM_ROOT={root_q}; export PEERSWARM_PEER=codex; sleep 60")));
+    let env_only_cmd = format!(
+        "bash -lc {}",
+        tmux::shell_quote(&format!("export PEERSWARM_ROOT={root_q}; export PEERSWARM_PEER=codex; exec sleep 60"))
+    );
+    let env_only_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &codex_sess, &env_only_cmd]);
+    assert!(env_only_out.status.success());
+    let (env_only_id, env_only_pid) = {
+        let s = String::from_utf8_lossy(&env_only_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    thread::sleep(Duration::from_millis(200));
+    assert!(tmux::adopt_legacy_peer_pane(&ws, "codex").is_err(), "non-coordinator with matching env vars must be rejected");
+    assert!(tmux::restart_peers(&ws, &conn, Some("codex"), true, false, false, "env-only").is_err());
+    assert!(tmux::stop_peers(&ws, &conn, Some("codex"), false, true).is_err());
+    assert_eq!(tmux::pane_info(&env_only_id), Some((false, env_only_pid)), "env-only non-coordinator must survive untouched");
+    let _ = run_raw(&["kill-session", "-t", &format!("={codex_sess}")]);
+
+    // (b) Verified pre-upgrade legacy coordinator (untagged, launched with PEERSWARM_ROOT + PEERSWARM_PEER + configured executable):
+    //     `launch_peers` skips relaunch AND adopts/tags it so closing it later never lets a remaining shell be hijacked!
+    let exe_q = tmux::shell_quote(&fake_cli.display().to_string());
+    let legacy_cmd = format!(
+        "bash -lc {}",
+        tmux::shell_quote(&format!("export PEERSWARM_ROOT={root_q}; export PEERSWARM_PEER=codex; exec {exe_q}"))
+    );
     let leg_out = run_raw(&["new-session", "-d", "-P", "-F", "#{window_id}:#{pane_id}:#{pane_pid}", "-s", &codex_sess, &legacy_cmd]);
     assert!(leg_out.status.success());
     let leg_stdout = String::from_utf8_lossy(&leg_out.stdout);
@@ -30370,7 +30411,7 @@ yolo = true
         leg_parts[1].to_string(),
         leg_parts[2].parse::<i64>().unwrap(),
     );
-    thread::sleep(Duration::from_millis(200));
+    thread::sleep(Duration::from_millis(250));
 
     // `launch_peers` verifies ownership, adopts/tags the pane + session, and leaves it running!
     tmux::launch_peers(&ws, &conn, Some("codex"), false, false, false, true).unwrap();
@@ -30400,4 +30441,167 @@ yolo = true
     let (_, new_codex_pid) = tmux::pane_info(&codex_sess).expect("fresh codex coordinator must exist");
     assert_ne!(new_codex_pid, op_pid);
     assert_eq!(tmux::pane_info(&op_id), Some((false, op_pid)), "operator shell must remain untouched");
+    let _ = run_raw(&["kill-session", "-t", &format!("={codex_sess}")]);
+
+    // --- R2 Finding 7: `--kill-session` on `NotFound` MUST NOT kill an unrelated session by name alone ---
+    // Create a session whose exact name matches `codex_sess`, but whose pane belongs to another target
+    // (so `resolve_exact_pane(&codex_sess)` returns `NotFound` and session has no ownership proof for `codex_sess`).
+    let foreign_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &codex_sess, "sleep 60"]);
+    assert!(foreign_out.status.success());
+    let (foreign_id, foreign_pid) = {
+        let s = String::from_utf8_lossy(&foreign_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    assert!(run_raw(&["set-option", "-p", "-t", &foreign_id, "@peerswarm_target", "other-ws-peer"]).status.success());
+    tmux::stop_peers(&ws, &conn, Some("codex"), true, true).unwrap();
+    assert_eq!(
+        tmux::pane_info(&foreign_id),
+        Some((false, foreign_pid)),
+        "stop --kill-session must NOT kill an unrelated session by name when resolve_exact_pane returns NotFound"
+    );
+    let _ = run_raw(&["kill-session", "-t", &format!("={codex_sess}")]);
+
+    // Same for dashboard branch of `stop_peers(..., None, kill_session=true, ...)`:
+    let foreign_dash_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &dash_sess, "sleep 60"]);
+    assert!(foreign_dash_out.status.success());
+    let (foreign_dash_id, foreign_dash_pid) = {
+        let s = String::from_utf8_lossy(&foreign_dash_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    assert!(run_raw(&["set-option", "-p", "-t", &foreign_dash_id, "@peerswarm_target", "other-ws-dashboard"]).status.success());
+    tmux::stop_peers(&ws, &conn, None, true, true).unwrap();
+    assert_eq!(
+        tmux::pane_info(&foreign_dash_id),
+        Some((false, foreign_dash_pid)),
+        "stop --kill-session must NOT kill an unrelated dashboard session by name when NotFound"
+    );
+    let _ = run_raw(&["kill-session", "-t", &format!("={dash_sess}")]);
+
+    // --- R2 Finding 9: Non-PeerSwarm `serve` process with `PEERSWARM_ROOT` set MUST be rejected by dashboard ops ---
+    let fake_serve_script = root.join("not-peerswarm.sh");
+    std::fs::write(&fake_serve_script, "#!/usr/bin/env bash\nsleep 60\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_serve_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let fake_dash_cmd = format!(
+        "bash -lc {}",
+        tmux::shell_quote(&format!(
+            "export PEERSWARM_ROOT={root_q}; exec {} serve --bind 127.0.0.1 --port 18947",
+            tmux::shell_quote(&fake_serve_script.display().to_string())
+        ))
+    );
+    let fdash_out = run_raw(&["new-session", "-d", "-P", "-F", "#{pane_id}:#{pane_pid}", "-s", &dash_sess, &fake_dash_cmd]);
+    assert!(fdash_out.status.success());
+    let (fdash_id, fdash_pid) = {
+        let s = String::from_utf8_lossy(&fdash_out.stdout);
+        let (a, b) = s.trim().split_once(':').unwrap();
+        (a.to_string(), b.parse::<i64>().unwrap())
+    };
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        tmux::ensure_dashboard_window(&ws).is_err(),
+        "ensure_dashboard_window must reject non-PeerSwarm `serve` binary even with PEERSWARM_ROOT"
+    );
+    assert!(
+        tmux::stop_peers(&ws, &conn, None, false, true).is_err(),
+        "stop_peers must reject stopping non-PeerSwarm `serve` binary even with PEERSWARM_ROOT"
+    );
+    assert_eq!(tmux::pane_info(&fdash_id), Some((false, fdash_pid)));
+    let _ = run_raw(&["kill-session", "-t", &format!("={dash_sess}")]);
+
+    // --- R2 Finding 10: Legacy pane verified ONLY via live process tree (not `pane_start_command`)
+    //     MUST be adopted BEFORE `terminate_pane_pid` so `restart_peers` respawns the dead pane cleanly! ---
+    let live_only_out = run_raw(&["new-session", "-d", "-P", "-F", "#{window_id}:#{pane_id}", "-s", &codex_sess, "bash"]);
+    assert!(live_only_out.status.success());
+    let live_only_stdout = String::from_utf8_lossy(&live_only_out.stdout);
+    let (live_win_id, live_pane_id) = live_only_stdout.trim().split_once(':').unwrap();
+    assert!(run_raw(&["set-window-option", "-t", live_win_id, "remain-on-exit", "on"]).status.success());
+    // Launch the real coordinator executable inside the plain bash pane so ONLY live `/proc/<pid>`
+    // has `PEERSWARM_ROOT` + `PEERSWARM_PEER` + `fake_cli`, while `pane_start_command` is plain `"bash"`.
+    tmux::send_tmux_line(
+        live_pane_id,
+        &format!("export PEERSWARM_ROOT={root_q} PEERSWARM_PEER=codex; exec {exe_q}"),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(450));
+    let (_, before_live_pid) = tmux::pane_info(&codex_sess).unwrap();
+    tmux::restart_peers(&ws, &conn, Some("codex"), true, false, false, "live-tree-only legacy restart").unwrap();
+    thread::sleep(Duration::from_millis(350));
+    let (after_dead, after_live_pid) = tmux::pane_info(&codex_sess).expect("live-tree-only legacy pane must restart cleanly");
+    assert!(!after_dead && after_live_pid != before_live_pid);
+    let _ = run_raw(&["kill-session", "-t", &format!("={codex_sess}")]);
+
+    // --- R2 Finding 5: Dead legacy pane in a workspace path WITH SPACES (double `shell_quote`) ---
+    let spaced_root = root.join("my spaced workspace");
+    std::fs::create_dir_all(&spaced_root).unwrap();
+    let spaced_cli = spaced_root.join("spaced peer.sh");
+    std::fs::write(&spaced_cli, "#!/usr/bin/env bash\nprintf 'SPACED READY\\n'\nsleep 60\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&spaced_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let spaced_base = format!("ps-sp-{}", std::process::id());
+    let spaced_sess = format!("{spaced_base}-codex");
+    tmux_guard.track_session(&spaced_sess);
+    let spaced_cfg = format!(
+        r#"
+[project]
+name = "spaced"
+integration_branch = "dev"
+state_dir = "peerswarm.state"
+master = "codex"
+
+[tmux]
+layout = "sessions"
+session_name = "{spaced_base}"
+remain_on_exit = true
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+executable = "{}"
+model = "fake-sol"
+yolo = true
+"#,
+        spaced_cli.display()
+    );
+    std::fs::write(spaced_root.join("peerswarm.toml"), spaced_cfg).unwrap();
+    let spaced_ws = Workspace::discover(Some(&spaced_root)).unwrap();
+    state::init_workspace(&spaced_ws, true).unwrap();
+    let spaced_conn = open_workspace_db(&spaced_ws).unwrap();
+
+    // Start an untagged legacy pane using the exact double-shell_quote `bash -lc '...'` form
+    // with `exit 0` so it immediately becomes a DEAD legacy pane (`remain-on-exit on`).
+    let sp_root_q = tmux::shell_quote(&spaced_ws.repo_root.display().to_string());
+    let sp_exe_q = tmux::shell_quote(&spaced_cli.display().to_string());
+    let sp_inner = format!(
+        "export PEERSWARM_ROOT={sp_root_q}; export PEERSWARM_PEER=codex; false && exec {sp_exe_q}"
+    );
+    let sp_outer = format!("bash -lc {}", tmux::shell_quote(&sp_inner));
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "on"]).status.success());
+    let sp_out = run_raw(&["new-session", "-d", "-P", "-F", "#{window_id}:#{pane_id}", "-s", &spaced_sess, &sp_outer]);
+    assert!(sp_out.status.success());
+    let sp_stdout = String::from_utf8_lossy(&sp_out.stdout);
+    let (sp_win_id, sp_pane_id) = sp_stdout.trim().split_once(':').unwrap();
+    assert!(run_raw(&["set-window-option", "-t", sp_win_id, "remain-on-exit", "on"]).status.success());
+    assert!(run_raw(&["set-option", "-g", "remain-on-exit", "off"]).status.success());
+    let wait_dead = Instant::now();
+    while tmux::pane_info(sp_pane_id).is_some_and(|(d, _)| !d) {
+        assert!(wait_dead.elapsed() < Duration::from_secs(5), "spaced dead legacy pane never exited");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matches!(tmux::pane_info(&spaced_sess), Some((true, _))));
+
+    // Restarting MUST verify the double-quoted `pane_start_command` (with spaces!) and respawn it alive!
+    tmux::restart_peers(&spaced_ws, &spaced_conn, Some("codex"), true, false, false, "spaced dead legacy").unwrap();
+    thread::sleep(Duration::from_millis(350));
+    assert!(
+        tmux::pane_info(&spaced_sess).is_some_and(|(d, _)| !d),
+        "dead legacy pane in workspace path with spaces must be verified and respawned"
+    );
 }

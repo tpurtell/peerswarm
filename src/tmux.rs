@@ -795,21 +795,41 @@ fn is_tmux_session_id(s: &str) -> bool {
 }
 
 fn tmux_no_server_stderr(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    lower.contains("no server running")
-        || lower.contains("no sessions")
-        || lower.contains("no current client")
-        || (lower.contains("error connecting to")
-            && (lower.contains("no such file or directory")
-                || lower.contains("connection refused")))
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return false;
+    }
+    lines.iter().all(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower == "no sessions"
+            || lower == "no current client"
+            || lower.starts_with("no server running")
+            || (lower.starts_with("error connecting to ")
+                && (lower.ends_with("(no such file or directory)")
+                    || lower.ends_with("(connection refused)")))
+    })
 }
 
 fn tmux_target_gone_stderr(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    tmux_no_server_stderr(stderr)
-        || lower.contains("can't find pane")
-        || lower.contains("can't find window")
-        || lower.contains("can't find session")
+    if tmux_no_server_stderr(stderr) {
+        return true;
+    }
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    !lines.is_empty()
+        && lines.iter().all(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("can't find pane:")
+                || lower.starts_with("can't find window:")
+                || lower.starts_with("can't find session:")
+        })
 }
 
 /// List every session on the tmux server with NO `-t` filter so tmux never performs prefix,
@@ -1041,34 +1061,220 @@ fn select_exact_pane_from_candidates(target: &str, candidates: &[&TmuxPane]) -> 
     }
 }
 
-fn has_env_assignment_in_command(cmd: &str, key: &str, val: &str) -> bool {
-    let mut candidates = vec![
-        format!("{key}={val}"),
-        format!("{key}='{val}'"),
-        format!("{key}=\"{val}\""),
-    ];
-    let quoted = shell_quote(val);
-    let q_cand = format!("{key}={quoted}");
-    if !candidates.contains(&q_cand) {
-        candidates.push(q_cand);
-    }
-    let is_left_boundary = |b: u8| matches!(b, b' ' | b'\t' | b';' | b'\'' | b'"' | b'\n');
-    let is_right_boundary = |b: u8| matches!(b, b' ' | b'\t' | b';' | b'\'' | b'"' | b'\n' | b'&' | b'|');
-    let bytes = cmd.as_bytes();
-    for needle in candidates {
-        let mut search_from = 0usize;
-        while let Some(rel) = cmd[search_from..].find(&needle) {
-            let start = search_from + rel;
-            let end = start + needle.len();
-            let left_ok = start == 0 || is_left_boundary(bytes[start - 1]);
-            let right_ok = end == bytes.len() || is_right_boundary(bytes[end]);
-            if left_ok && right_ok {
-                return true;
+/// Unquote tmux's `#{pane_start_command}` outer double-quoted stringification (where tmux wraps
+/// single-arg shell commands in `"..."` and backslash-escapes `'`, `"`, and `\`).
+fn unquote_tmux_start_command(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                } else {
+                    out.push('\\');
+                }
+            } else {
+                out.push(c);
             }
-            search_from = start + 1;
+        }
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Tokenize a single POSIX shell command/statement into words, honoring `'...'`, `"..."` (with
+/// `\"`, `\\`, `\$`, `` \` ``), and unquoted `\x` escapes.
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                        chars.next();
+                        if next != '\n' {
+                            cur.push(next);
+                        }
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push('\\');
+                }
+            } else {
+                cur.push(c);
+            }
+        } else {
+            match c {
+                '\'' => {
+                    in_single = true;
+                    in_word = true;
+                }
+                '"' => {
+                    in_double = true;
+                    in_word = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        if next != '\n' {
+                            cur.push(next);
+                            in_word = true;
+                        }
+                    }
+                }
+                w if w.is_ascii_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                other => {
+                    cur.push(other);
+                    in_word = true;
+                }
+            }
         }
     }
-    false
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
+/// Split a shell script into top-level statements separated by unquoted `;`, `&&`, `||`, or `\n`,
+/// then tokenize each statement with `split_shell_words`.
+fn parse_shell_statements(script: &str) -> Vec<Vec<String>> {
+    let mut raw_stmts = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            cur.push(c);
+        } else if in_double {
+            if c == '\\' {
+                cur.push(c);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                if c == '"' {
+                    in_double = false;
+                }
+                cur.push(c);
+            }
+        } else {
+            match c {
+                '\'' => {
+                    in_single = true;
+                    cur.push(c);
+                }
+                '"' => {
+                    in_double = true;
+                    cur.push(c);
+                }
+                '\\' => {
+                    cur.push(c);
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                ';' | '\n' => {
+                    let s = std::mem::take(&mut cur);
+                    if !s.trim().is_empty() {
+                        raw_stmts.push(s);
+                    }
+                }
+                '&' if chars.peek() == Some(&'&') => {
+                    chars.next();
+                    let s = std::mem::take(&mut cur);
+                    if !s.trim().is_empty() {
+                        raw_stmts.push(s);
+                    }
+                }
+                '|' if chars.peek() == Some(&'|') => {
+                    chars.next();
+                    let s = std::mem::take(&mut cur);
+                    if !s.trim().is_empty() {
+                        raw_stmts.push(s);
+                    }
+                }
+                other => cur.push(other),
+            }
+        }
+    }
+    if !cur.trim().is_empty() {
+        raw_stmts.push(cur);
+    }
+    raw_stmts
+        .into_iter()
+        .map(|s| split_shell_words(&s))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Unwrap tmux's saved `#{pane_start_command}` (including PeerSwarm's `bash -lc '...'` wrapper)
+/// into parsed shell statements, handling nested single-quote escapes (`'\''`) and paths with spaces.
+fn parse_saved_launcher_statements(raw_start_command: &str) -> Vec<Vec<String>> {
+    let unquoted = unquote_tmux_start_command(raw_start_command);
+    if unquoted.is_empty() {
+        return Vec::new();
+    }
+    let outer = split_shell_words(&unquoted);
+    if outer.len() >= 3 {
+        let base = Path::new(&outer[0])
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&outer[0]);
+        if matches!(base, "bash" | "sh") && matches!(outer[1].as_str(), "-c" | "-lc" | "-cl") {
+            return parse_shell_statements(&outer[2]);
+        }
+    }
+    parse_shell_statements(&unquoted)
+}
+
+fn statements_env_value(stmts: &[Vec<String>], key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    let mut found = None;
+    for stmt in stmts {
+        if stmt.first().map(String::as_str) == Some("export") {
+            for arg in &stmt[1..] {
+                if let Some(v) = arg.strip_prefix(&prefix) {
+                    found = Some(v.to_string());
+                }
+            }
+        } else {
+            for arg in stmt {
+                if let Some(v) = arg.strip_prefix(&prefix) {
+                    found = Some(v.to_string());
+                } else if arg != "env" {
+                    break;
+                }
+            }
+        }
+    }
+    found
 }
 
 fn workspace_root_variants(ws: &Workspace) -> Vec<String> {
@@ -1080,6 +1286,127 @@ fn workspace_root_variants(ws: &Workspace) -> Vec<String> {
         }
     }
     roots
+}
+
+fn expected_peer_executables(peer_cfg: &PeerConfig) -> Vec<String> {
+    let mut exes = Vec::new();
+    if let Some(exe) = &peer_cfg.executable {
+        let trimmed = exe.trim();
+        if !trimmed.is_empty() {
+            exes.push(trimmed.to_string());
+        }
+    }
+    for acc in &peer_cfg.accounts {
+        if let Some(exe) = &acc.executable {
+            let trimmed = exe.trim();
+            if !trimmed.is_empty() && !exes.iter().any(|e| e == trimmed) {
+                exes.push(trimmed.to_string());
+            }
+        }
+    }
+    if peer_cfg.cli != "custom" && !peer_cfg.cli.trim().is_empty() {
+        let cli = peer_cfg.cli.trim().to_string();
+        if !exes.contains(&cli) {
+            exes.push(cli);
+        }
+    }
+    exes
+}
+
+fn strip_exec_env_prefix(argv: &[String]) -> &[String] {
+    let mut idx = 0usize;
+    while idx < argv.len() {
+        let tok = argv[idx].as_str();
+        if tok == "exec" || tok == "env" {
+            idx += 1;
+        } else if tok.contains('=') && !tok.starts_with('/') && !tok.starts_with('.') {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    &argv[idx..]
+}
+
+fn path_matches_expected(actual: &str, expected: &str) -> bool {
+    if actual == expected {
+        return true;
+    }
+    if expected.contains('/') {
+        let ap = Path::new(actual);
+        let ep = Path::new(expected);
+        if let (Ok(ac), Ok(ec)) = (ap.canonicalize(), ep.canonicalize()) {
+            return ac == ec;
+        }
+        false
+    } else {
+        Path::new(actual)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name == expected)
+    }
+}
+
+fn argv_matches_peer_executable(argv: &[String], expected_exes: &[String]) -> bool {
+    let cmd = strip_exec_env_prefix(argv);
+    let Some(prog) = cmd.first() else {
+        return false;
+    };
+    if expected_exes.iter().any(|exp| path_matches_expected(prog, exp)) {
+        return true;
+    }
+    // Interpreted wrapper scripts (e.g. `#!/usr/bin/env bash` or `python3 <script>`) appear in
+    // `/proc/<pid>/cmdline` as `[interpreter, script_path, ...]`: allow matching an explicit path
+    // in `expected_exes` against `cmd[1]` (or `cmd[2]` for `/usr/bin/env bash <script>`).
+    let prog_base = Path::new(prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(prog);
+    if matches!(prog_base, "bash" | "sh" | "dash" | "zsh" | "python" | "python3" | "node" | "env") {
+        for arg in cmd.iter().skip(1).take(2) {
+            if expected_exes
+                .iter()
+                .filter(|exp| exp.contains('/'))
+                .any(|exp| path_matches_expected(arg, exp))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_peerswarm_serve_argv(argv: &[String]) -> bool {
+    let cmd = strip_exec_env_prefix(argv);
+    let Some(prog) = cmd.first() else {
+        return false;
+    };
+    let mut expected_bins = vec!["peerswarm".to_string()];
+    if let Ok(cur) = std::env::current_exe() {
+        expected_bins.push(cur.display().to_string());
+    }
+    let is_ps_bin = expected_bins.iter().any(|exp| path_matches_expected(prog, exp));
+    if !is_ps_bin {
+        return false;
+    }
+    // Require `serve` as the CLI subcommand (allowing leading global flags such as `--root <dir>`).
+    let mut i = 1usize;
+    while i < cmd.len() {
+        let arg = cmd[i].as_str();
+        if arg == "serve" {
+            return true;
+        }
+        if matches!(arg, "--root" | "--state-dir" | "--config") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    false
 }
 
 fn proc_environ_matches(pid: i64, required_pairs: &[(&str, &[String])]) -> bool {
@@ -1111,33 +1438,33 @@ fn proc_environ_matches(pid: i64, required_pairs: &[(&str, &[String])]) -> bool 
     }
 }
 
-fn proc_cmdline_has_serve(pid: i64) -> bool {
+fn proc_cmdline_args(pid: i64) -> Option<Vec<String>> {
     #[cfg(target_os = "linux")]
     {
         if pid <= 0 {
-            return false;
+            return None;
         }
-        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-            return false;
-        };
-        let args: Vec<&str> = raw
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let args: Vec<String> = raw
             .split(|&b| b == 0)
             .filter_map(|slice| std::str::from_utf8(slice).ok())
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .collect();
-        args.iter().any(|a| *a == "serve")
+        (!args.is_empty()).then_some(args)
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = pid;
-        false
+        None
     }
 }
 
 /// Positive ownership proof for a peer pane. Tagged panes (`@peerswarm_target == target`) pass
-/// immediately. Legacy untagged panes MUST prove they were launched for `(ws.repo_root, peer_id)`
-/// via `PEERSWARM_ROOT` + `PEERSWARM_PEER` in `pane_start_command` or the live process tree's
-/// `/proc/<pid>/environ`, preventing destructive ops on an unrelated shell left in the session.
+/// immediately. Legacy untagged panes MUST prove BOTH `(PEERSWARM_ROOT, PEERSWARM_PEER)` AND the
+/// configured coordinator executable (either in the unquoted/parsed `pane_start_command` or in a
+/// live process of the pane's process tree), rejecting unrelated shells or child tools even if
+/// they inherited PeerSwarm env vars.
 fn peer_pane_has_ownership_proof(ws: &Workspace, peer_id: &str, pane: &TmuxPane) -> bool {
     let target = ws.tmux_target_for(peer_id);
     if pane.owner_tag == target {
@@ -1146,21 +1473,35 @@ fn peer_pane_has_ownership_proof(ws: &Workspace, peer_id: &str, pane: &TmuxPane)
     if !pane.owner_tag.is_empty() {
         return false;
     }
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        return false;
+    };
+    let expected_exes = expected_peer_executables(peer_cfg);
+    if expected_exes.is_empty() {
+        return false;
+    }
     let roots = workspace_root_variants(ws);
     let peer_vals = [peer_id.to_string()];
-    if has_env_assignment_in_command(&pane.start_command, "PEERSWARM_PEER", peer_id)
-        && roots
-            .iter()
-            .any(|r| has_env_assignment_in_command(&pane.start_command, "PEERSWARM_ROOT", r))
+
+    // 1. Saved `pane_start_command` proof (works for alive AND dead legacy panes, including spaces).
+    let stmts = parse_saved_launcher_statements(&pane.start_command);
+    if statements_env_value(&stmts, "PEERSWARM_PEER").as_deref() == Some(peer_id)
+        && statements_env_value(&stmts, "PEERSWARM_ROOT")
+            .is_some_and(|r| roots.iter().any(|allowed| allowed == &r))
+        && stmts.iter().any(|s| argv_matches_peer_executable(s, &expected_exes))
     {
         return true;
     }
+
+    // 2. Live process tree proof: a live process must have BOTH matching env vars AND expected exe.
     if !pane.dead && pane.pid > 0 {
         for p in process_tree(pane.pid) {
             if proc_environ_matches(
                 p.pid,
                 &[("PEERSWARM_PEER", &peer_vals), ("PEERSWARM_ROOT", &roots)],
-            ) {
+            ) && proc_cmdline_args(p.pid)
+                .is_some_and(|args| argv_matches_peer_executable(&args, &expected_exes))
+            {
                 return true;
             }
         }
@@ -1174,7 +1515,7 @@ fn verify_peer_pane_ownership(ws: &Workspace, peer_id: &str, pane: &TmuxPane, ac
     }
     let target = ws.tmux_target_for(peer_id);
     bail!(
-        "refusing to {action} {peer_id}: pane {} in tmux target '{target}' lacks {PEERSWARM_TARGET_OPT} tag and verified PeerSwarm ownership proof (PEERSWARM_ROOT/PEERSWARM_PEER)",
+        "refusing to {action} {peer_id}: pane {} in tmux target '{target}' lacks {PEERSWARM_TARGET_OPT} tag and verified PeerSwarm ownership proof (PEERSWARM_ROOT/PEERSWARM_PEER + coordinator executable)",
         pane.pane_id
     )
 }
@@ -1188,23 +1529,95 @@ fn dashboard_pane_has_ownership_proof(ws: &Workspace, pane: &TmuxPane) -> bool {
         return false;
     }
     let roots = workspace_root_variants(ws);
-    let cmd_has_root = roots
-        .iter()
-        .any(|r| has_env_assignment_in_command(&pane.start_command, "PEERSWARM_ROOT", r));
-    let cmd_has_serve = pane.start_command.contains(" serve --bind ")
-        || pane.start_command.contains(" serve --port ")
-        || pane.start_command.ends_with(" serve");
-    if cmd_has_root && cmd_has_serve {
+    let stmts = parse_saved_launcher_statements(&pane.start_command);
+    if statements_env_value(&stmts, "PEERSWARM_ROOT")
+        .is_some_and(|r| roots.iter().any(|allowed| allowed == &r))
+        && stmts.iter().any(|s| is_peerswarm_serve_argv(s))
+    {
         return true;
     }
     if !pane.dead && pane.pid > 0 {
         for p in process_tree(pane.pid) {
-            if proc_environ_matches(p.pid, &[("PEERSWARM_ROOT", &roots)]) && proc_cmdline_has_serve(p.pid) {
+            if proc_environ_matches(p.pid, &[("PEERSWARM_ROOT", &roots)])
+                && proc_cmdline_args(p.pid).is_some_and(|args| is_peerswarm_serve_argv(&args))
+            {
                 return true;
             }
         }
     }
     false
+}
+
+/// Positive ownership check for killing an entire session (`--kill-session`) when `resolve_exact_pane`
+/// returned `NotFound`. Refuses to kill an unrelated session by name alone: requires either a
+/// matching `@peerswarm_managed_target` / `@peerswarm_target` tag or a verified owned pane inside
+/// that exact `$session_id`.
+fn session_has_ownership_proof(
+    ws: &Workspace,
+    session_id: &str,
+    peer_id: Option<&str>,
+) -> Result<bool> {
+    let panes: Vec<TmuxPane> = list_all_panes()?
+        .into_iter()
+        .filter(|p| p.session_id == session_id)
+        .collect();
+    if panes.is_empty() {
+        return Ok(false);
+    }
+    match peer_id {
+        Some(id) => {
+            let target = ws.tmux_target_for(id);
+            let is_windows_layout = ws.tmux_session_for(id).1.is_some();
+            if panes
+                .iter()
+                .any(|p| p.managed_tag == target || p.owner_tag == target || peer_pane_has_ownership_proof(ws, id, p))
+            {
+                return Ok(true);
+            }
+            if is_windows_layout {
+                // In `windows` layout, all peers and the dashboard share one session; verify the
+                // session belongs to THIS workspace (another peer or dashboard window is owned).
+                let dash_target = ws.dashboard_tmux_target();
+                let owned_by_ws = panes.iter().any(|p| {
+                    p.managed_tag == dash_target
+                        || p.owner_tag == dash_target
+                        || dashboard_pane_has_ownership_proof(ws, p)
+                        || ws.config.peers.keys().any(|other| {
+                            let ot = ws.tmux_target_for(other);
+                            p.managed_tag == ot
+                                || p.owner_tag == ot
+                                || peer_pane_has_ownership_proof(ws, other, p)
+                        })
+                });
+                return Ok(owned_by_ws);
+            }
+            Ok(false)
+        }
+        None => {
+            // Dashboard session check (or shared session in `windows` layout).
+            let dash_target = ws.dashboard_tmux_target();
+            let is_windows_layout = ws.dashboard_tmux_session().1.is_some();
+            if panes.iter().any(|p| {
+                p.managed_tag == dash_target
+                    || p.owner_tag == dash_target
+                    || dashboard_pane_has_ownership_proof(ws, p)
+            }) {
+                return Ok(true);
+            }
+            if is_windows_layout {
+                let owned_by_ws = panes.iter().any(|p| {
+                    ws.config.peers.keys().any(|other| {
+                        let ot = ws.tmux_target_for(other);
+                        p.managed_tag == ot
+                            || p.owner_tag == ot
+                            || peer_pane_has_ownership_proof(ws, other, p)
+                    })
+                });
+                return Ok(owned_by_ws);
+            }
+            Ok(false)
+        }
+    }
 }
 
 /// Explicitly adopt a verified legacy (pre-upgrade, untagged) coordinator pane by writing both
@@ -1225,12 +1638,14 @@ pub fn adopt_legacy_peer_pane(ws: &Workspace, peer_id: &str) -> Result<bool> {
                 return Ok(true);
             }
             verify_peer_pane_ownership(ws, peer_id, &pane, "adopt")?;
+            let prior = (!pane.owner_tag.is_empty()).then_some(pane.owner_tag.as_str());
             tag_managed_pane(
                 &pane.pane_id,
                 &pane.session_id,
                 &pane.window_id,
                 &target,
                 win.is_none(),
+                prior,
             )?;
             Ok(true)
         }
@@ -1269,25 +1684,45 @@ fn tag_managed_pane(
     window_id: &str,
     target_tag: &str,
     is_sessions_layout: bool,
+    prior_pane_tag: Option<&str>,
 ) -> Result<()> {
-    let pane_out = tmux_cmd(&["set-option", "-p", "-t", pane_id, PEERSWARM_TARGET_OPT, target_tag])?;
-    if !pane_out.status.success() {
-        bail!(
-            "tmux failed setting {PEERSWARM_TARGET_OPT} on pane {pane_id} for '{target_tag}': {}",
-            String::from_utf8_lossy(&pane_out.stderr).trim()
-        );
-    }
-    let container_out = if is_sessions_layout {
-        tmux_cmd(&["set-option", "-t", session_id, PEERSWARM_MANAGED_OPT, target_tag])?
+    let wrote_pane_tag = if prior_pane_tag == Some(target_tag) {
+        false
     } else {
-        tmux_cmd(&["set-option", "-w", "-t", window_id, PEERSWARM_MANAGED_OPT, target_tag])?
+        let pane_out = tmux_cmd(&["set-option", "-p", "-t", pane_id, PEERSWARM_TARGET_OPT, target_tag])?;
+        if !pane_out.status.success() {
+            bail!(
+                "tmux failed setting {PEERSWARM_TARGET_OPT} on pane {pane_id} for '{target_tag}': {}",
+                String::from_utf8_lossy(&pane_out.stderr).trim()
+            );
+        }
+        true
     };
-    if !container_out.status.success() {
-        let _ = tmux_cmd(&["set-option", "-p", "-u", "-t", pane_id, PEERSWARM_TARGET_OPT]);
+    let container_res = if is_sessions_layout {
+        tmux_cmd(&["set-option", "-t", session_id, PEERSWARM_MANAGED_OPT, target_tag])
+    } else {
+        tmux_cmd(&["set-option", "-w", "-t", window_id, PEERSWARM_MANAGED_OPT, target_tag])
+    };
+    let container_err = match &container_res {
+        Ok(out) if out.status.success() => None,
+        Ok(out) => Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Err(err) => Some(err.to_string()),
+    };
+    if let Some(reason) = container_err {
+        // Restore or undo ONLY a pane tag that THIS call changed (never clobber a pre-existing tag).
+        if wrote_pane_tag {
+            match prior_pane_tag {
+                Some(prev) => {
+                    let _ = tmux_cmd(&["set-option", "-p", "-t", pane_id, PEERSWARM_TARGET_OPT, prev]);
+                }
+                None => {
+                    let _ = tmux_cmd(&["set-option", "-p", "-u", "-t", pane_id, PEERSWARM_TARGET_OPT]);
+                }
+            }
+        }
         bail!(
-            "tmux failed setting {PEERSWARM_MANAGED_OPT} on {} for '{target_tag}': {}",
-            if is_sessions_layout { session_id } else { window_id },
-            String::from_utf8_lossy(&container_out.stderr).trim()
+            "tmux failed setting {PEERSWARM_MANAGED_OPT} on {} for '{target_tag}': {reason}",
+            if is_sessions_layout { session_id } else { window_id }
         );
     }
     Ok(())
@@ -1356,13 +1791,17 @@ fn create_exact_session(
         let _ = tmux_cmd(&["set-option", "-t", &created.session_id, "remain-on-exit", "on"]);
         let _ = tmux_cmd(&["set-window-option", "-t", &created.window_id, "remain-on-exit", "on"]);
     }
-    tag_managed_pane(
+    if let Err(err) = tag_managed_pane(
         &created.pane_id,
         &created.session_id,
         &created.window_id,
         target_tag,
         win_name.is_none(),
-    )?;
+        None,
+    ) {
+        let _ = kill_exact_pane(&created.pane_id, label);
+        return Err(err);
+    }
     Ok(created)
 }
 
@@ -1406,13 +1845,17 @@ fn create_exact_window(
     if remain_on_exit {
         let _ = tmux_cmd(&["set-window-option", "-t", &created.window_id, "remain-on-exit", "on"]);
     }
-    tag_managed_pane(
+    if let Err(err) = tag_managed_pane(
         &created.pane_id,
         &created.session_id,
         &created.window_id,
         target_tag,
         win_name.is_none(),
-    )?;
+        None,
+    ) {
+        let _ = kill_exact_pane(&created.pane_id, label);
+        return Err(err);
+    }
     Ok(created)
 }
 
@@ -1443,13 +1886,21 @@ fn respawn_exact_pane(
     if remain_on_exit {
         let _ = tmux_cmd(&["set-window-option", "-t", &pane.window_id, "remain-on-exit", "on"]);
     }
+    let prior_pane_tag = (!pane.owner_tag.is_empty()).then_some(pane.owner_tag.as_str());
     tag_managed_pane(
         &pane.pane_id,
         &pane.session_id,
         &pane.window_id,
         target_tag,
         is_sessions_layout,
-    )?;
+        prior_pane_tag,
+    )
+    .with_context(|| {
+        format!(
+            "pane {} for {label} was respawned (prior process replaced), but ownership tagging failed",
+            pane.pane_id
+        )
+    })?;
     Ok(())
 }
 
@@ -1810,12 +2261,14 @@ pub fn launch_peers(
                         // Adopt verified pre-upgrade/legacy live coordinator panes so later
                         // extra windows or closed panes cannot cause mis-targeting.
                         if pane.owner_tag != plan.tmux_target || pane.managed_tag != plan.tmux_target {
+                            let prior = (!pane.owner_tag.is_empty()).then_some(pane.owner_tag.as_str());
                             tag_managed_pane(
                                 &pane.pane_id,
                                 &pane.session_id,
                                 &pane.window_id,
                                 &plan.tmux_target,
                                 win_name.is_none(),
+                                prior,
                             )?;
                         }
                         eprintln!(
@@ -2082,9 +2535,23 @@ pub fn restart_peers(
                 .map(|s| s.eq_ignore_ascii_case("SIGKILL") || s == "9")
                 .unwrap_or(peer_cfg.cli == "claude");
 
+        let (_sess, win_name) = ws.tmux_session_for(&peer_id);
         match resolve_exact_pane(&target)? {
             ExactPaneLookup::Found(pane) => {
                 verify_peer_pane_ownership(ws, &peer_id, &pane, "restart")?;
+                // Adopt/persist ownership tags BEFORE terminating the live process so a legacy
+                // pane verified via its live process tree remains recognized after death.
+                if pane.owner_tag != target || pane.managed_tag != target {
+                    let prior = (!pane.owner_tag.is_empty()).then_some(pane.owner_tag.as_str());
+                    tag_managed_pane(
+                        &pane.pane_id,
+                        &pane.session_id,
+                        &pane.window_id,
+                        &target,
+                        win_name.is_none(),
+                        prior,
+                    )?;
+                }
                 if !pane.dead {
                     terminate_pane_pid(peer_cfg, pane.pid, force_kill, true);
                 }
@@ -2570,12 +3037,14 @@ pub fn ensure_dashboard_window(ws: &Workspace) -> Result<()> {
             }
             if !pane.dead {
                 if pane.owner_tag != target || pane.managed_tag != target {
+                    let prior = (!pane.owner_tag.is_empty()).then_some(pane.owner_tag.as_str());
                     tag_managed_pane(
                         &pane.pane_id,
                         &pane.session_id,
                         &pane.window_id,
                         &target,
                         win.is_none(),
+                        prior,
                     )?;
                 }
                 return Ok(()); // already running
@@ -2679,15 +3148,26 @@ pub fn stop_peers(
             }
         };
         let exact_session = if kill_session {
-            find_exact_session(&sess)?
+            match find_exact_session(&sess)? {
+                Some(s) => {
+                    if exact_pane.is_some()
+                        || session_has_ownership_proof(ws, &s.session_id, Some(&id))?
+                    {
+                        Some(s)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
         } else {
             None
         };
 
-        // Mark desired_state='stopped' right before teardown so watchdog never races an
-        // intentional stop, only after target resolution and ownership validation succeed.
+        // Mark ONLY desired_state='stopped' before teardown so watchdog never races an
+        // intentional stop, while leaving observed `status`/`pane_pid` untouched if teardown fails.
         conn.execute(
-            "UPDATE peers SET desired_state = 'stopped', status = 'dead', pane_pid = NULL, waiter_pid = NULL WHERE id = ?1",
+            "UPDATE peers SET desired_state = 'stopped' WHERE id = ?1",
             params![id],
         )?;
         if let (Some(peer_cfg), Some(pane)) = (ws.config.peers.get(&id), exact_pane.as_ref()) {
@@ -2700,6 +3180,10 @@ pub fn stop_peers(
         } else if let Some(pane) = exact_pane {
             kill_exact_pane(&pane.pane_id, &id)?;
         }
+        conn.execute(
+            "UPDATE peers SET status = 'dead', pane_pid = NULL, waiter_pid = NULL WHERE id = ?1",
+            params![id],
+        )?;
         log_event(conn, "peer.stop", &id, &format!("Stopped tmux target {target}"), None)?;
         stopped.push(id);
     }
@@ -2723,7 +3207,11 @@ pub fn stop_peers(
         };
         if kill_session {
             if let Some(s) = find_exact_session(&dsess)? {
-                kill_exact_session(&s.session_id, "dashboard")?;
+                if dash_pane.is_some()
+                    || session_has_ownership_proof(ws, &s.session_id, None)?
+                {
+                    kill_exact_session(&s.session_id, "dashboard")?;
+                }
             }
         } else if let Some(pane) = dash_pane {
             kill_exact_pane(&pane.pane_id, "dashboard")?;
@@ -4669,7 +5157,7 @@ mod tests {
         assert!(resize_exact_window("ps:agy", 80, 50).is_err());
 
         // Tagging the original pane disambiguates cleanly
-        tag_managed_pane(&agy_pane.pane_id, &agy_pane.session_id, &agy_pane.window_id, "ps:agy", false).unwrap();
+        tag_managed_pane(&agy_pane.pane_id, &agy_pane.session_id, &agy_pane.window_id, "ps:agy", false, None).unwrap();
         assert_eq!(require_exact_pane("ps:agy").unwrap().pane_id, agy_pane.pane_id);
 
         // --- 2. Sessions layout: prefix-similar session + extra selected window ---
@@ -4714,7 +5202,7 @@ mod tests {
         assert!(resize_exact_window("ps-claude", 90, 40).is_err());
 
         // Tagging the coordinator pane resolves ONLY the coordinator pane even while `extra` stays selected
-        tag_managed_pane(&created.pane_id, &created.session_id, &created.window_id, "ps-claude", true).unwrap();
+        tag_managed_pane(&created.pane_id, &created.session_id, &created.window_id, "ps-claude", true, None).unwrap();
         let resolved = require_exact_pane("ps-claude").unwrap();
         assert_eq!(resolved.pane_id, created.pane_id);
         let screen = capture_pane("ps-claude", 20).unwrap();
@@ -4739,13 +5227,22 @@ mod tests {
     fn linked_window_and_connection_errors_and_tag_failures_review497() {
         assert!(tmux_available(), "tmux is required for private-socket review #497 tests");
 
-        // Finding 3: absent-server stderr vs unreachable-server stderr classification
+        // Finding 3 & R2 Finding 6: anchored absent-server stderr vs unreachable-server / hostile socket paths
         assert!(tmux_no_server_stderr("no server running on /tmp/x/s.sock"));
+        assert!(tmux_no_server_stderr("no sessions\n"));
         assert!(tmux_no_server_stderr("error connecting to /tmp/x/s.sock (No such file or directory)"));
         assert!(tmux_no_server_stderr("error connecting to /tmp/x/s.sock (Connection refused)"));
         assert!(!tmux_no_server_stderr("error connecting to /tmp/x/s.sock (Permission denied)"));
         assert!(!tmux_no_server_stderr("error connecting to /tmp/x/s.sock (Not a directory)"));
         assert!(!tmux_no_server_stderr("error connecting to /tmp/x/s.sock (Operation not permitted)"));
+        assert!(
+            !tmux_no_server_stderr(
+                "error connecting to /tmp/no sessions/no server running/(No such file or directory)/s.sock (Permission denied)"
+            ),
+            "hostile socket path containing absent-server phrases must NOT mask Permission denied"
+        );
+        assert!(tmux_target_gone_stderr("can't find pane: %99\n"));
+        assert!(!tmux_target_gone_stderr("error connecting to /tmp/can't find session/s.sock (Permission denied)"));
 
         let mut guard = ScopedTestTmuxSocket::new().unwrap();
         guard.preflight_start_scratch_server("r497-sentinel").unwrap();
@@ -4799,44 +5296,75 @@ mod tests {
         thread::sleep(Duration::from_millis(250));
         assert!(capture_pane(&a_pane.pane_id, 20).unwrap().contains("ECHO:LINKED_PING"));
 
-        // Finding 6: ownership tag write failures propagate (never swallowed) and roll back partial tag!
+        // Finding 6 & R2 Finding 1: ownership tag write failures propagate and roll back ONLY tags
+        // added by THIS call without clobbering a pre-existing pane tag!
         assert!(
-            tag_managed_pane("%999999", "$999999", "@999999", "link-a:agy", false).is_err(),
+            tag_managed_pane("%999999", "$999999", "@999999", "link-a:agy", false, None).is_err(),
             "missing pane tag write must fail"
         );
         assert!(
-            tag_managed_pane(&a_pane.pane_id, "$999999", "@999999", "link-a:agy", true).is_err(),
+            tag_managed_pane(&a_pane.pane_id, "$999999", "@999999", "link-a:agy", true, None).is_err(),
             "failed container tag write must propagate error"
         );
         let after_rollback = require_exact_pane(&a_pane.pane_id).unwrap();
         assert!(
             after_rollback.owner_tag.is_empty(),
-            "pane tag must be rolled back when container tag write fails, got '{}'",
+            "pane tag added by this call must be rolled back when container tag write fails, got '{}'",
             after_rollback.owner_tag
         );
 
-        // Finding 3 (live socket): Permission denied on tmux socket propagates as Err (NOT empty/NotFound)!
+        // Pre-existing pane tag MUST NOT be clobbered when a subsequent container tag write fails!
+        assert!(run_raw(&["set-option", "-p", "-t", &a_pane.pane_id, PEERSWARM_TARGET_OPT, "link-a:agy"]).status.success());
+        assert!(
+            tag_managed_pane(&a_pane.pane_id, "$999999", "@999999", "link-a:agy", true, Some("link-a:agy")).is_err()
+        );
+        let preserved = require_exact_pane(&a_pane.pane_id).unwrap();
+        assert_eq!(
+            preserved.owner_tag, "link-a:agy",
+            "pre-existing pane tag must be preserved when container tag write fails"
+        );
+        // And if prior tag was different, rollback restores the prior value!
+        assert!(
+            tag_managed_pane(&a_pane.pane_id, "$999999", "@999999", "link-b:agy", true, Some("link-a:agy")).is_err()
+        );
+        let restored = require_exact_pane(&a_pane.pane_id).unwrap();
+        assert_eq!(
+            restored.owner_tag, "link-a:agy",
+            "prior pane tag must be restored when container tag write fails"
+        );
+
+        // Finding 3 & R2 Finding 4 (live socket): Permission denied on tmux socket propagates as Err
+        // (skip only when running as root / CAP_DAC_OVERRIDE where the kernel bypasses 000 perms).
         #[cfg(unix)]
-        {
+        if unsafe { libc::geteuid() } != 0 {
             use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::UnixStream;
             let orig_mode = std::fs::metadata(&sock).unwrap().permissions().mode();
             std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o000)).unwrap();
-            let sess_err = list_all_sessions();
-            let pane_err = list_all_panes();
-            let resolve_err = resolve_exact_pane("link-a:agy");
+            let dac_enforced = matches!(
+                UnixStream::connect(&sock),
+                Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+            );
+            let (sess_err, pane_err, resolve_err) = if dac_enforced {
+                (list_all_sessions(), list_all_panes(), resolve_exact_pane("link-a:agy"))
+            } else {
+                (Ok(Vec::new()), Ok(Vec::new()), Ok(ExactPaneLookup::NotFound))
+            };
             std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(orig_mode)).unwrap();
-            assert!(
-                sess_err.as_ref().is_err_and(|e| e.to_string().contains("Permission denied")),
-                "Permission denied on socket must propagate in list_all_sessions, got {sess_err:?}"
-            );
-            assert!(
-                pane_err.as_ref().is_err_and(|e| e.to_string().contains("Permission denied")),
-                "Permission denied on socket must propagate in list_all_panes, got {pane_err:?}"
-            );
-            assert!(
-                resolve_err.as_ref().is_err_and(|e| e.to_string().contains("Permission denied")),
-                "Permission denied on socket must propagate in resolve_exact_pane, got {resolve_err:?}"
-            );
+            if dac_enforced {
+                assert!(
+                    sess_err.as_ref().is_err_and(|e| e.to_string().contains("Permission denied")),
+                    "Permission denied on socket must propagate in list_all_sessions, got {sess_err:?}"
+                );
+                assert!(
+                    pane_err.as_ref().is_err_and(|e| e.to_string().contains("Permission denied")),
+                    "Permission denied on socket must propagate in list_all_panes, got {pane_err:?}"
+                );
+                assert!(
+                    resolve_err.as_ref().is_err_and(|e| e.to_string().contains("Permission denied")),
+                    "Permission denied on socket must propagate in resolve_exact_pane, got {resolve_err:?}"
+                );
+            }
         }
     }
 }
