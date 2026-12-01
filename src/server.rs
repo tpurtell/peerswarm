@@ -487,10 +487,13 @@ fn collector_loop(
     let gh_watch_every = Duration::from_secs(ws.config.github.watch_interval_secs.max(60));
     let usage_startup_grace = Duration::from_secs(20);
     let usage_retry_backoff = Duration::from_secs(90);
+    let standby_startup_grace = Duration::from_secs(60);
+    let standby_check_every = Duration::from_secs(300);
 
     let started_at = Instant::now();
     let mut last_gpu = Instant::now() - gpu_every;
     let mut last_gh_watch = Instant::now() - gh_watch_every;
+    let mut last_standby_check = Instant::now() - standby_check_every;
     let mut usage_retry_after: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
     let mut usage_waiting_idle: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut last_mirrored_event_id: i64 = db::open_workspace_db(&ws)
@@ -588,6 +591,45 @@ fn collector_loop(
                                 &format!("Readiness check failed for {peer_id}: {err}"),
                             );
                         }
+                    }
+                }
+            }
+
+            if opts.enable_usage_probe
+                && started_at.elapsed() >= standby_startup_grace
+                && last_standby_check.elapsed() >= standby_check_every
+                && ws.config.budget.standby_probe_interval_secs > 0
+            {
+                last_standby_check = Instant::now();
+                match usage::probe_due_standby_accounts(&ws, &conn, None, None, false) {
+                    Ok(outcomes) => {
+                        for o in outcomes {
+                            let lvl = if o.probed { "INFO" } else { "WARN" };
+                            db::append_swarm_log(
+                                &ws,
+                                lvl,
+                                "standby-probe",
+                                &format!(
+                                    "Standby {}[{}]: probed={} weekly={} 5h={} resets={} paid={} ({})",
+                                    o.peer_id,
+                                    o.account_id,
+                                    o.probed,
+                                    usage::fmt_opt_pct(o.weekly_remaining_pct),
+                                    usage::fmt_opt_pct(o.five_hour_remaining_pct),
+                                    o.weekly_resets_at.as_deref().unwrap_or("-"),
+                                    o.paid_captured,
+                                    o.note
+                                ),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        db::append_swarm_log(
+                            &ws,
+                            "WARN",
+                            "standby-probe",
+                            &format!("Standby probe sweep failed: {err}"),
+                        );
                     }
                 }
             }

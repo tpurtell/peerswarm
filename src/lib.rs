@@ -2845,6 +2845,35 @@ pub fn run(cli: Cli) -> Result<i32> {
                         );
                     }
                 }
+                AccountCmd::ProbeStandby { peer, account } => {
+                    let outcomes = usage::probe_due_standby_accounts(
+                        &ws,
+                        &conn,
+                        peer.as_deref(),
+                        account.as_deref(),
+                        true,
+                    )?;
+                    if json_mode {
+                        println!("{}", serde_json::to_string_pretty(&outcomes)?);
+                    } else if outcomes.is_empty() {
+                        println!("No standby accounts matched.");
+                    } else {
+                        for o in &outcomes {
+                            println!(
+                                "Standby probe {}[{}]: probed={} skipped={} weekly={} 5h={} resets={} paid={} ({})",
+                                o.peer_id,
+                                o.account_id,
+                                o.probed,
+                                o.skipped,
+                                usage::fmt_opt_pct(o.weekly_remaining_pct),
+                                usage::fmt_opt_pct(o.five_hour_remaining_pct),
+                                o.weekly_resets_at.as_deref().unwrap_or("-"),
+                                o.paid_captured,
+                                o.note
+                            );
+                        }
+                    }
+                }
             }
             Ok(0)
         }
@@ -3808,6 +3837,45 @@ fn print_budget_full(rep: &usage::BudgetReport) {
             p.peer_id, p.vendor, p.model, p.total_plan_usd, p.routing_status, p.routing_weight
         );
         println!("  reason: {}", p.routing_reason);
+        if let Some(pc) = &p.pacing {
+            let mult = if (pc.pace_multiplier - 1.0).abs() > 0.01 {
+                format!(" | mult={:.2}x", pc.pace_multiplier)
+            } else {
+                String::new()
+            };
+            let next_h = pc
+                .next_reset_hours
+                .map(|h| format!("{h:.1}h"))
+                .unwrap_or_else(|| "-".to_string());
+            let proj_min = pc
+                .projected_min_remaining_pct
+                .map(|v| format!("{v:.1}%"))
+                .unwrap_or_else(|| "-".to_string());
+            let excess = pc
+                .projected_excess_above_reserve_pct
+                .map(|v| format!("{v:+.1}%"))
+                .unwrap_or_else(|| "-".to_string());
+            let actual_r = pc
+                .actual_rate_pct_per_hr
+                .map(|r| format!("{r:.2}"))
+                .unwrap_or_else(|| "-".to_string());
+            let target_r = pc
+                .target_rate_pct_per_hr
+                .map(|r| format!("{r:.2}"))
+                .unwrap_or_else(|| "-".to_string());
+            println!(
+                "  pacing: mode={} reserve={:.0}%{} | rate={}/{}%/h (conf={:.0}%) | next_reset={} | proj_min={} excess={}",
+                pc.throttle_mode,
+                pc.target_reserve_pct,
+                mult,
+                actual_r,
+                target_r,
+                pc.confidence * 100.0,
+                next_h,
+                proj_min,
+                excess,
+            );
+        }
         for a in &p.accounts {
             let act = if a.is_active { "*" } else { " " };
             let pace = a

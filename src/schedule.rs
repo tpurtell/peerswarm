@@ -686,108 +686,147 @@ pub fn build_scheduling_poke_plan_at(
         let active_acc = peer_budget.and_then(|b| b.accounts.iter().find(|a| a.is_active));
         let weekly_rem = active_acc.and_then(|a| a.weekly_remaining_pct);
         let pace_delta = active_acc.and_then(|a| a.pace_delta_pct);
-        let hours_to_reset = active_acc
-            .and_then(|a| a.weekly_resets_at.as_deref())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds() as f64 / 3600.0)
-            .filter(|h| *h > 0.25);
+        let pool_pacing = peer_budget.and_then(|b| b.pacing.as_ref());
+        let routing_weight = peer_budget.map(|b| b.routing_weight).unwrap_or(1.0);
+        let target_reserve = ws.config.budget.target_reserve_pct.clamp(0.0, 40.0);
 
-        let target_pct_per_hr = match (weekly_rem, hours_to_reset) {
-            (Some(rem), Some(hrs)) if hrs > 0.25 => Some(rem / hrs),
-            _ => None,
-        };
-        let actual_pct_per_hr = if let Some(acc) = active_acc {
-            if let Some(emp) = acc.empirical_tokens_per_pct.filter(|e| *e > 0.0) {
-                Some((tokens_3h as f64 / 3.0) / emp)
-            } else if let (Some(rem), Some(est_h)) = (weekly_rem, acc.est_hours_left.filter(|h| *h > 0.0)) {
-                Some(rem / est_h)
-            } else if tokens_3h == 0 && running_subagents == 0 && running_jobs == 0 {
-                Some(0.0)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let projected_leftover = match (weekly_rem, actual_pct_per_hr, hours_to_reset) {
-            (Some(rem), Some(rate), Some(hrs)) => Some((rem - rate * hrs).clamp(-200.0, 100.0)),
-            _ => None,
-        };
+        // Pull pool-wide EDF staggered-reset pacing directly from `usage::compute_budget_report`
+        // so throttling and auto-scheduling always share ONE unified 5%-reserve calculation.
+        let hours_to_reset = pool_pacing
+            .and_then(|p| p.next_reset_hours)
+            .filter(|h| *h > 0.25)
+            .or_else(|| {
+                active_acc
+                    .and_then(|a| a.weekly_resets_at.as_deref())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds() as f64 / 3600.0)
+                    .filter(|h| *h > 0.25)
+            });
+
+        let target_pct_per_hr = pool_pacing
+            .and_then(|p| p.target_rate_pct_per_hr)
+            .or_else(|| match (weekly_rem, hours_to_reset) {
+                (Some(rem), Some(hrs)) if hrs > 0.25 => {
+                    Some(((rem - target_reserve).max(0.0)) / hrs)
+                }
+                _ => None,
+            });
+
+        let actual_pct_per_hr = pool_pacing
+            .and_then(|p| p.actual_rate_pct_per_hr)
+            .or_else(|| {
+                if tokens_3h == 0 && running_subagents == 0 && running_jobs == 0 {
+                    Some(0.0)
+                } else {
+                    None
+                }
+            });
+
+        // Excess % projected ABOVE `target_reserve` (~5%) at the binding reset checkpoint.
+        let projected_leftover = pool_pacing
+            .and_then(|p| p.projected_excess_above_reserve_pct)
+            .or_else(|| match (weekly_rem, actual_pct_per_hr, hours_to_reset) {
+                (Some(rem), Some(rate), Some(hrs)) => {
+                    Some(((rem - target_reserve) - rate * hrs).clamp(-200.0, 200.0))
+                }
+                _ => None,
+            });
+        let projected_waste = pool_pacing
+            .and_then(|p| p.projected_waste_at_next_reset_pct)
+            .unwrap_or(0.0);
 
         let ineligible_reason = if rec.schedule_state != "active" {
             Some(format!("schedule_state={}", rec.schedule_state))
         } else if rec.breaker_state == "open" {
             Some("breaker open".to_string())
-        } else if routing_status == "EXHAUSTED" {
-            Some("exhausted".to_string())
-        } else if weekly_rem.is_some_and(|w| w <= conserve_below) && standby_ready == 0 {
-            Some(format!("weekly <= {:.0}% conserve floor", conserve_below))
         } else {
             None
         };
 
+        // Strictly aligned with budget throttling: any throttled/exhausted/hard-floor peer
+        // (MODERATE/CONSERVE/EXHAUSTED) is a DONOR (non-pinned open items reclaimable by SURPLUS
+        // peers), never a SURPLUS or selector target.
+        let at_hard_floor = weekly_rem.is_some_and(|w| w <= conserve_below) && standby_ready == 0;
         let is_donor = ineligible_reason.is_none()
-            && standby_ready == 0
-            && (pace_delta.is_some_and(|d| d <= -min_surplus)
-                || projected_leftover.is_some_and(|l| l <= -min_surplus));
+            && (matches!(routing_status.as_str(), "MODERATE" | "CONSERVE" | "EXHAUSTED")
+                || at_hard_floor
+                || (standby_ready == 0 && projected_leftover.is_some_and(|l| l <= -min_surplus)));
 
         let under_target_rate = match (actual_pct_per_hr, target_pct_per_hr) {
-            (Some(act), Some(tgt)) if tgt > 0.0 => act < tgt * 0.75,
+            (Some(act), Some(tgt)) if tgt > 0.0 => act < tgt * 0.85,
             _ => false,
         };
 
-        // Closed-loop reset-projection rule: when we have a valid burn-rate projection
-        // (`projected_leftover`), use it directly so once a peer's burn rate climbs enough to
-        // consume its remaining quota before reset (`proj_left < min_surplus`), it transitions
-        // to `balanced` and stops getting poked even if historical `pace_delta` is still positive!
-        // Fall back to `pace_delta` only when empirical burn rate is unavailable.
+        // Closed-loop reset-projection rule targeting `target_reserve` (~5% remaining at reset):
+        // qualify as surplus when projected excess above reserve (or expiring waste on the soonest
+        // staggered account) >= `min_surplus` AND current burn rate is below 85% of target rate.
         let will_outlast_reset = match projected_leftover {
-            Some(left) => left >= min_surplus && under_target_rate,
+            Some(excess) => (excess >= min_surplus || projected_waste >= min_surplus) && under_target_rate,
             None => pace_delta.is_some_and(|d| d >= min_surplus),
         };
 
+        let urgent_expiring = hours_to_reset.is_some_and(|h| h <= 12.0)
+            && (projected_leftover.is_some_and(|l| l >= min_surplus) || projected_waste >= min_surplus);
+        let eff_max_wip = if urgent_expiring { max_wip + 2 } else { max_wip };
+
         let is_surplus = ineligible_reason.is_none()
             && !is_donor
-            && active_wip < max_wip
+            && active_wip < eff_max_wip
             && (will_outlast_reset
                 || (standby_ready > 0 && running_subagents == 0 && running_jobs == 0));
 
         let (role, note) = if let Some(why) = ineligible_reason {
             ("ineligible".to_string(), why)
         } else if is_donor {
-            (
-                "donor".to_string(),
-                "over-burning relative to reset — do not add work; non-pinned open items reclaimable".to_string(),
-            )
-        } else if is_surplus {
-            let reason = if let (Some(rem), Some(hrs)) = (weekly_rem, hours_to_reset) {
+            let donor_why = if routing_status == "EXHAUSTED" {
+                "exhausted — non-pinned open items reclaimable".to_string()
+            } else if at_hard_floor {
                 format!(
-                    "will outlast reset ({:.1}% left, {:.1}h to reset, wip={}/{}, subs={}, jobs={})",
-                    rem, hrs, active_wip, max_wip, running_subagents, running_jobs
+                    "{} (w={:.2}) — <= {:.0}% hard floor; non-pinned open items reclaimable",
+                    routing_status, routing_weight, conserve_below
                 )
             } else {
                 format!(
-                    "spare capacity (standby={}, wip={}/{}, subs={}, jobs={})",
-                    standby_ready, active_wip, max_wip, running_subagents, running_jobs
+                    "{} (w={:.2}) — over-burning vs {:.0}% reserve target; non-pinned open items reclaimable",
+                    routing_status, routing_weight, target_reserve
+                )
+            };
+            ("donor".to_string(), donor_why)
+        } else if is_surplus {
+            let rate_str = match (actual_pct_per_hr, target_pct_per_hr) {
+                (Some(a), Some(t)) => format!("burn {a:.2}%/h vs {t:.2}%/h target"),
+                _ => "idle/under-burning".to_string(),
+            };
+            let urgent_tag = if urgent_expiring { "URGENT <12h reset: " } else { "" };
+            let reason = if let (Some(rem), Some(hrs)) = (weekly_rem, hours_to_reset) {
+                format!(
+                    "{urgent_tag}will waste above {:.0}% reserve ({:.1}% left, {:.1}h to next reset, {}, wip={}/{}, subs={}, jobs={})",
+                    target_reserve, rem, hrs, rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
+                )
+            } else {
+                format!(
+                    "spare capacity (standby={}, {}, wip={}/{}, subs={}, jobs={})",
+                    standby_ready, rate_str, active_wip, eff_max_wip, running_subagents, running_jobs
                 )
             };
             ("surplus".to_string(), reason)
         } else {
             (
                 "balanced".to_string(),
-                format!("wip={}/{}, subs={}, jobs={}", active_wip, max_wip, running_subagents, running_jobs),
+                format!("{} (w={:.2}) wip={}/{}, subs={}, jobs={}", routing_status, routing_weight, active_wip, max_wip, running_subagents, running_jobs),
             )
         };
 
         let urgency_bonus = match (hours_to_reset, projected_leftover) {
-            (Some(hrs), Some(left)) if left >= min_surplus && hrs <= 24.0 => 10.0,
-            (Some(hrs), Some(left)) if left >= min_surplus && hrs <= 48.0 => 5.0,
+            (Some(hrs), Some(left)) if (left >= min_surplus || projected_waste >= min_surplus) && hrs <= 12.0 => 15.0,
+            (Some(hrs), Some(left)) if (left >= min_surplus || projected_waste >= min_surplus) && hrs <= 24.0 => 10.0,
+            (Some(hrs), Some(left)) if (left >= min_surplus || projected_waste >= min_surplus) && hrs <= 48.0 => 5.0,
             _ => 0.0,
         };
         let standby_bonus = if standby_ready > 0 { 8.0 } else { 0.0 };
-        let wip_pen = (active_wip as f64 / max_wip as f64) * 10.0;
+        let wip_pen = (active_wip as f64 / eff_max_wip as f64) * 10.0;
         let surplus_score = pace_delta.unwrap_or(0.0)
-            + (projected_leftover.unwrap_or(0.0) * 0.25).clamp(-10.0, 20.0)
+            + (projected_leftover.unwrap_or(0.0).max(projected_waste) * 0.25).clamp(-10.0, 20.0)
             + urgency_bonus
             + standby_bonus
             - wip_pen;
@@ -799,7 +838,7 @@ pub fn build_scheduling_poke_plan_at(
             schedule_state: rec.schedule_state,
             routing_status,
             active_wip,
-            max_wip,
+            max_wip: eff_max_wip,
             running_subagents,
             running_jobs,
             weekly_remaining_pct: weekly_rem,
@@ -1130,7 +1169,7 @@ pub fn build_scheduling_poke_plan_at(
         }
     }
 
-    body.push_str("### Peer Pacing & Capacity\n");
+    body.push_str("### Peer Pacing & Capacity (target: ~5% remaining at reset)\n");
     for p in &peers {
         let w = p
             .weekly_remaining_pct
@@ -1148,15 +1187,21 @@ pub fn build_scheduling_poke_plan_at(
             .projected_leftover_pct
             .map(|l| format!("{l:+.0}%"))
             .unwrap_or_else(|| "-".to_string());
+        let rates = match (p.actual_pct_per_hr, p.target_pct_per_hr) {
+            (Some(a), Some(t)) => format!(" rate={a:.2}/{t:.2}%/h"),
+            _ => String::new(),
+        };
         body.push_str(&format!(
-            "- **{}** [{}|{}]: weekly={} reset={} pace={} proj_left={} wip={}/{} subs={} jobs={} ({})\n",
+            "- **{}** [{}|{}|{}]: weekly={} next_reset={} pace={} excess_above_reserve={}{} wip={}/{} subs={} jobs={} ({})\n",
             p.peer_id,
             p.role.to_ascii_uppercase(),
             p.status,
+            p.routing_status,
             w,
             hrs,
             pace,
             left,
+            rates,
             p.active_wip,
             p.max_wip,
             p.running_subagents,
@@ -1222,7 +1267,7 @@ pub fn build_scheduling_poke_plan_at(
     }
 
     body.push_str("\n### Selector Playbook (batch decisions in one turn, then let rates settle)\n");
-    body.push_str("1. Make a small batch of high-value decisions in this single turn: pick **1-2 clean items per SURPLUS peer** (prioritizing GPU-ready work if GPUs are idle), then stop so burn rates can climb and settle before the next poke.\n");
+    body.push_str("1. Make a small batch of high-value decisions in this single turn: pick **1-2 clean items per SURPLUS peer** (or **2-4 non-overlapping lanes** for any `URGENT <12h reset` surplus peer about to lose expiring quota; prioritize GPU-ready work if GPUs are idle), then stop so burn rates can climb and settle before the next poke.\n");
     body.push_str("2. You may reassign non-executing `open` items away from `DONOR` (over-burning) peers via `peerswarm item update <id> --owner <peer>` + a 1-line comment + `peerswarm mail send --kind assign` — **except** items pinned to a specific vendor (`pin:<peer>`, Fable UX -> `claude`, Astra kernels -> `codex`, duels/RFCs).\n");
     body.push_str("3. Skip items whose latest comment shows a soft-hold, pause, or already-landed state (tag them with `--labels hold` or close stale items so future pokes stay clean); never disturb `DONOR` peers.\n");
     body.push_str("4. If any `blocked` item's blocker has cleared, move it back to `open` (or claim/assign it).\n");
@@ -1430,5 +1475,92 @@ mod tests {
         assert!(!is_cpu_only_resource_lock("gpu0"));
         assert!(!is_cpu_only_resource_lock("sparks"));
         assert!(!is_cpu_only_resource_lock("maxq"));
+    }
+
+    #[test]
+    fn pacing_poke_aligned_with_5pct_reserve_and_urgent_expiring_quota() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = r#"[project]
+name = "test"
+state_dir = "peerswarm.state"
+master = "agy"
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini-4-neon-high"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "gpt-6.2-sol"
+"#;
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let soon_reset = (now + chrono::Duration::hours(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let long_reset = (now + chrono::Duration::hours(100)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let now_s = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+        // Codex: 18% left, resets in 5h (previously falsely throttled at <= 20%!) -> FULL + URGENT SURPLUS!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 18.0, five_hour_remaining_pct = 90.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'codex' AND account_id = 'default'",
+            params![soon_reset, now_s],
+        ).unwrap();
+        // Claude: 4% left, resets in 100h -> CONSERVE + DONOR!
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 4.0, five_hour_remaining_pct = 80.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'claude' AND account_id = 'default'",
+            params![long_reset, now_s],
+        ).unwrap();
+        // Agy: 60% left, resets in 100h (ideal 61.5%) -> balanced, neither surplus nor donor.
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 60.0, five_hour_remaining_pct = 90.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'default'",
+            params![long_reset, now_s],
+        ).unwrap();
+        // Mark all peers healthy/idle and add one open candidate item so poke plan builds cleanly.
+        for peer in ["agy", "claude", "codex"] {
+            conn.execute(
+                "UPDATE peers SET status = 'idle', desired_state = 'running', schedule_state = 'active', last_seen_at = ?2 WHERE id = ?1",
+                params![peer, now_s],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO items (title, kind, status, priority, tier, owner_peer, created_at, updated_at) VALUES ('Urgent kernel task', 'perf', 'open', 'p1', 'standard', 'claude', ?1, ?1)",
+            params![now_s],
+        ).unwrap();
+
+        let plan = build_scheduling_poke_plan_at(&ws, &conn, SchedulingPokeKind::PacingSurplus, now, None).unwrap();
+        assert!(
+            plan.surplus_peers.contains(&"codex".to_string()),
+            "codex at 18% / 5h left must be SURPLUS: {:?}",
+            plan.peers
+        );
+        assert!(
+            !plan.donor_peers.contains(&"codex".to_string()),
+            "codex must NOT be DONOR while SURPLUS"
+        );
+        assert!(
+            plan.donor_peers.contains(&"claude".to_string()),
+            "claude at 4% hard floor must be DONOR: {:?}",
+            plan.peers
+        );
+        assert!(
+            !plan.surplus_peers.contains(&"claude".to_string()),
+            "DONOR peer can never also be SURPLUS"
+        );
+        assert_eq!(plan.selector_peer.as_deref(), Some("codex"));
+        assert!(
+            plan.body.contains("URGENT <12h reset"),
+            "poke digest should flag expiring <12h quota: {}",
+            plan.body
+        );
     }
 }

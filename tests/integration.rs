@@ -30013,7 +30013,7 @@ fn test_reading_times_do_not_affect_routing_pace_warnings_or_account_choice() {
                 "notices": notices, "choice": choice, "remaining": remaining, "advice": advice}));
         }
         assert!(out.iter().any(|o| !o["notices"].as_array().unwrap().is_empty()), "no warning was sent, so this proves nothing about them");
-        assert!(out.iter().any(|o| o["peers"].to_string().contains("FAILOVER_READY")) && out.iter().any(|o| o["peers"].to_string().contains("\"pace_delta_pct\":30")), "{out:?}");
+        assert!(out.iter().any(|o| o["peers"].to_string().contains("FAILOVER_READY")) && out.iter().any(|o| o["peers"].to_string().contains("\"pace_delta_pct\":27.5")), "{out:?}");
         results.push(out);
     }
     for other in &results[1..] { assert_eq!(other, &results[0]); }

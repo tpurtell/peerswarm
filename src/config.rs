@@ -571,10 +571,16 @@ impl Default for AlertsConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BudgetConfig {
-    /// Enter MODERATE routing when a vendor's LAST available account drops to or below this % remaining
+    /// Target remaining % to arrive at when each weekly reset occurs (default 5.0).
+    /// Drives BOTH predictive scaling throttling (when projected end-of-cycle remaining < target_reserve_pct)
+    /// and auto-scheduling surplus pokes (when projected remaining > target_reserve_pct + pacing_poke_min_surplus_pct).
+    #[serde(default = "default_target_reserve_pct")]
+    pub target_reserve_pct: f64,
+    /// Fallback MODERATE threshold when reset horizon is unknown (default 10.0; when reset times are known,
+    /// predictive burn-down against `target_reserve_pct` governs scaling throttle instead of a fixed cutoff).
     #[serde(default = "default_moderate_below_pct")]
     pub moderate_below_pct: f64,
-    /// Enter CONSERVE routing when the last available account drops to or below this % remaining
+    /// Hard CONSERVE floor when a vendor's LAST usable account drops to or below this % remaining (default 5.0)
     #[serde(default = "default_conserve_below_pct")]
     pub conserve_below_pct: f64,
     /// Trigger automatic account failover (if another account is available) at or below this % remaining
@@ -586,6 +592,10 @@ pub struct BudgetConfig {
     /// Cooldown seconds before trying to failover back to an account recently proven exhausted
     #[serde(default = "default_failover_cooldown_secs")]
     pub failover_cooldown_secs: u64,
+    /// How often (in seconds) to briefly spawn an isolated ephemeral CLI to refresh each standby/secondary
+    /// account's quota, reset time, and credits without leaving it running (default 21600 = 6h; 0 disables).
+    #[serde(default = "default_standby_probe_interval_secs")]
+    pub standby_probe_interval_secs: u64,
     /// Suggested WIP target per coordinator peer when budgets and hardware queues are clear
     #[serde(default = "default_max_wip_per_peer")]
     pub max_concurrent_wip_per_peer: usize,
@@ -600,7 +610,7 @@ pub struct BudgetConfig {
     /// surplus so it can batch-assign/reassign 1-2 items per surplus peer and then let burn rates settle.
     #[serde(default)]
     pub pacing_poke_cooldown_mins: u64,
-    /// Minimum projected leftover % at weekly reset (or linear pace surplus %) for a peer to qualify as under-burning (default 5.0).
+    /// Minimum projected excess % above `target_reserve_pct` at reset for a peer to qualify as under-burning (default 5.0).
     #[serde(default = "default_pacing_poke_min_surplus_pct")]
     pub pacing_poke_min_surplus_pct: f64,
     /// Consecutive minutes a pacing-surplus condition must persist before firing a scheduling poke (default 10).
@@ -614,11 +624,13 @@ pub struct BudgetConfig {
 impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
+            target_reserve_pct: default_target_reserve_pct(),
             moderate_below_pct: default_moderate_below_pct(),
             conserve_below_pct: default_conserve_below_pct(),
             failover_below_pct: default_failover_below_pct(),
             auto_failover: true,
             failover_cooldown_secs: default_failover_cooldown_secs(),
+            standby_probe_interval_secs: default_standby_probe_interval_secs(),
             max_concurrent_wip_per_peer: default_max_wip_per_peer(),
             max_pending_merges_before_throttle: default_max_pending_merges(),
             max_queued_hw_before_throttle: default_max_queued_hw(),
@@ -630,17 +642,23 @@ impl Default for BudgetConfig {
     }
 }
 
+fn default_target_reserve_pct() -> f64 {
+    5.0
+}
 fn default_moderate_below_pct() -> f64 {
-    20.0
+    15.0
 }
 fn default_conserve_below_pct() -> f64 {
-    8.0
+    5.0
 }
 fn default_failover_below_pct() -> f64 {
     3.0
 }
 fn default_failover_cooldown_secs() -> u64 {
     1800
+}
+fn default_standby_probe_interval_secs() -> u64 {
+    21600
 }
 fn default_max_wip_per_peer() -> usize {
     6
@@ -1222,9 +1240,18 @@ pub struct PeerConfig {
     /// Optional task-kind affinity boost for `peerswarm schedule` (e.g. ["perf", "duel", "research"])
     #[serde(default)]
     pub affinity_kinds: Vec<String>,
+    /// Optional per-vendor burn-pace multiplier (default 1.0, clamped 0.25..=3.0).
+    /// Values > 1.0 bias faster early-cycle burn (u^M curve) while still converging smoothly to
+    /// `budget.target_reserve_pct` (~5%) at expiration; values < 1.0 conserve more early in the cycle.
+    #[serde(default = "default_pace_multiplier")]
+    pub pace_multiplier: f64,
     /// Optional multi-account pool (e.g. multiple Claude subscriptions with distinct credential dirs)
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+}
+
+fn default_pace_multiplier() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1307,6 +1307,13 @@ pub enum AccountCmd {
         #[arg(long)]
         auto_switch: bool,
     },
+    /// Briefly spawn an isolated CLI for standby/secondary account(s) to refresh quota, reset time, and credits
+    ProbeStandby {
+        /// Optional peer ID filter (defaults to all multi-account peers)
+        peer: Option<String>,
+        /// Optional standby account ID filter (requires `peer`)
+        account: Option<String>,
+    },
     /// Manually record an account's remaining quota % (operator override / calibration)
     SetQuota {
         peer: String,

@@ -433,7 +433,7 @@ pub fn recheck_accounts(
 fn confirmed_depleted(acc: &AccountRecord, threshold: f64, now: DateTime<Utc>) -> bool {
     // Only numerical provider readings or explicit operator calibration
     // authorize automatic quota failover, never a pane-classifier flag.
-    matches!(acc.source.as_deref(), Some("usage_cmd" | "claude_cache" | "jsonl" | "manual"))
+    matches!(acc.source.as_deref(), Some("usage_cmd" | "claude_cache" | "standby_probe" | "jsonl" | "manual"))
         && effective_remaining(acc, now).is_some_and(|remaining| remaining <= threshold)
 }
 
@@ -455,7 +455,7 @@ pub fn reconcile_legacy_quota_flags(conn: &Connection) -> Result<usize> {
                  WHERE peer_id=a.peer_id AND account_id=a.account_id ORDER BY id DESC LIMIT 1)
              WHERE a.exhausted=1 AND a.exhausted_at IS NOT NULL AND a.last_checked_at=a.exhausted_at
                AND s.created_at<=a.exhausted_at
-               AND a.source IN ('usage_cmd','claude_cache','jsonl','manual') AND s.source IN ('usage_cmd','claude_cache','jsonl','manual')
+               AND a.source IN ('usage_cmd','claude_cache','standby_probe','jsonl','manual') AND s.source IN ('usage_cmd','claude_cache','standby_probe','jsonl','manual')
                AND a.weekly_remaining_pct IS s.weekly_remaining_pct
                AND a.five_hour_remaining_pct IS s.five_hour_remaining_pct
                AND (a.weekly_remaining_pct IS NULL OR a.weekly_remaining_pct>0.5)

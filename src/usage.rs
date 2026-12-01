@@ -120,6 +120,23 @@ pub struct OperatorNoticeRecord {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PoolPacingSummary {
+    pub target_reserve_pct: f64,
+    pub pace_multiplier: f64,
+    pub next_reset_hours: Option<f64>,
+    pub pool_usable_above_reserve_pct: f64,
+    pub sustainable_rate_pct_per_hr: Option<f64>,
+    pub clearing_rate_pct_per_hr: Option<f64>,
+    pub target_rate_pct_per_hr: Option<f64>,
+    pub actual_rate_pct_per_hr: Option<f64>,
+    pub confidence: f64,
+    pub projected_min_remaining_pct: Option<f64>,
+    pub projected_excess_above_reserve_pct: Option<f64>,
+    pub projected_waste_at_next_reset_pct: Option<f64>,
+    pub throttle_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PeerBudgetSummary {
     pub peer_id: String,
     pub vendor: String,
@@ -133,6 +150,8 @@ pub struct PeerBudgetSummary {
     pub execution_bias: crate::schedule::BudgetExecutionBias,
     pub standby_accounts_ready: usize,
     pub routing_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pacing: Option<PoolPacingSummary>,
     pub tokens_1h: i64,
     pub tokens_24h: i64,
     pub tokens_7d: i64,
@@ -773,13 +792,23 @@ struct ReadingTimes {
 }
 
 fn reading_times(conn: &Connection, peer_id: &str, account_id: &str, parsed: &ParsedUsage) -> Result<ReadingTimes> {
-    let (active, rows): (bool, i64) = conn.query_row(
-        "SELECT COALESCE(MAX(is_active = 1 AND account_id = ?2), 0), COUNT(*) FROM accounts WHERE peer_id = ?1",
+    let (active, exists, rows): (bool, bool, i64) = conn.query_row(
+        "SELECT COALESCE(MAX(is_active = 1 AND account_id = ?2), 0),
+                COALESCE(MAX(account_id = ?2), 0),
+                COUNT(*)
+         FROM accounts WHERE peer_id = ?1",
         params![peer_id, account_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     // The status bar doesn't say which account it is for, and it is read without the peer input lock.
-    let proven = active && (parsed.source != "status_bar" || rows == 1);
+    // A dedicated isolated `standby_probe` runs exclusively under the target standby account's credentials.
+    let standby_proven = parsed.source == "standby_probe"
+        && exists
+        && parsed
+            .account_label
+            .as_deref()
+            .map_or(true, |lbl| account_label_matches_account_id(lbl, account_id));
+    let proven = (active && (parsed.source != "status_bar" || rows == 1)) || standby_proven;
     Ok(ReadingTimes {
         percent: parsed.observed_at.filter(|_| proven),
         credits: parsed.credits_observed_at.filter(|_| proven && parsed.credits_balance.is_some_and(f64::is_finite)),
@@ -865,6 +894,19 @@ fn account_label_matches_account_id(label: &str, account_id: &str) -> bool {
 /// Claude's screen names none. As for quota, its process was started on the active account, but `/login` in it could
 /// change that, and nothing here would see it.
 fn paid_is_this_accounts(conn: &Connection, peer_id: &str, account_id: &str, paid: &PaidReading, label: Option<&str>) -> Result<bool> {
+    let from_standby = matches!(
+        paid,
+        PaidReading::Balance { source, .. } | PaidReading::Spending { source, .. } if source == "standby_probe"
+    );
+    if from_standby {
+        let exists: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
+            params![peer_id, account_id],
+            |r| r.get(0),
+        )?;
+        let named = label.map_or(true, |l| account_label_matches_account_id(l, account_id));
+        return Ok(exists && named);
+    }
     let (active, rows, last_label): (bool, i64, Option<String>) = conn.query_row(
         "SELECT COALESCE(SUM(is_active), 0) = 1 AND COALESCE(MAX(is_active = 1 AND account_id = ?2), 0), COUNT(*),
                 MAX(CASE WHEN account_id = ?2 THEN raw_note END)
@@ -970,22 +1012,38 @@ fn save_reading(conn: &Connection, peer_id: &str, account_id: &str, parsed: &Par
         _ => None,
     };
     // Load previous state to preserve fields not present in a partial status-bar read
-    let prev: Option<(Option<f64>, Option<f64>, Option<f64>)> = conn
+    let prev: Option<(Option<f64>, Option<f64>, Option<f64>, Option<String>)> = conn
         .query_row(
-            "SELECT five_hour_remaining_pct, weekly_remaining_pct, credits_balance
+            "SELECT five_hour_remaining_pct, weekly_remaining_pct, credits_balance, five_hour_resets_at
              FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
             params![peer_id, account_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let (five_hour_before, weekly_before, credits_before) = prev.unwrap_or_default();
+    let (five_hour_before, weekly_before, credits_before, five_hour_resets_before) =
+        prev.unwrap_or_default();
+
+    let ref_dt = parsed.observed_at.unwrap_or_else(|| {
+        DateTime::parse_from_rfc3339(&now)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now)
+    });
+    let five_hour_before_expired = five_hour_resets_before
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|dt| dt.with_timezone(&Utc) <= ref_dt);
 
     let eff_weekly = parsed
         .weekly_remaining_pct
         .or(weekly_before);
-    let eff_5h = parsed
-        .five_hour_remaining_pct
-        .or(five_hour_before);
+    let eff_5h = parsed.five_hour_remaining_pct.or_else(|| {
+        if five_hour_before_expired {
+            None
+        } else {
+            five_hour_before
+        }
+    });
     let is_exhausted = parsed.exhausted
         || eff_weekly.map(|p| p <= 0.5).unwrap_or(false)
         || eff_5h.map(|p| p <= 0.5).unwrap_or(false);
@@ -1554,9 +1612,15 @@ const AGY_STOP_AFTER_SIGN_SECS: i64 = 24 * 3600;
 fn agy_check_key(peer_id: &str) -> String { format!("usage.agy_check_at.{peer_id}") }
 fn agy_sign_key(peer_id: &str) -> String { format!("usage.interruption_sign_at.{peer_id}") }
 
+fn meta_time_within_at(conn: &Connection, key: &str, secs: i64, now: DateTime<Utc>) -> bool {
+    get_meta(conn, key)
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|at| (0..secs).contains(&(now - at.with_timezone(&Utc)).num_seconds()))
+}
+
 fn meta_time_within(conn: &Connection, key: &str, secs: i64) -> bool {
-    get_meta(conn, key).as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .is_some_and(|at| (0..secs).contains(&(Utc::now() - at.with_timezone(&Utc)).num_seconds()))
+    meta_time_within_at(conn, key, secs, Utc::now())
 }
 
 /// How long Claude's screen must stay the same before a usage check types.
@@ -2188,6 +2252,663 @@ pub fn sync_claude_cached_usage(ws: &Workspace, conn: &Connection, peer_id: &str
         }
     }
     Ok(updated)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StandbyProbeOutcome {
+    pub peer_id: String,
+    pub account_id: String,
+    pub probed: bool,
+    pub skipped: bool,
+    pub weekly_remaining_pct: Option<f64>,
+    pub five_hour_remaining_pct: Option<f64>,
+    pub weekly_resets_at: Option<String>,
+    pub paid_captured: bool,
+    pub note: String,
+}
+
+fn standby_probe_key(peer_id: &str, account_id: &str) -> String {
+    format!("usage.standby_probe_at.{peer_id}.{account_id}")
+}
+
+fn standby_attempt_key(peer_id: &str, account_id: &str) -> String {
+    format!("usage.standby_attempt_at.{peer_id}.{account_id}")
+}
+
+struct StandbyScratchGuard {
+    socket: PathBuf,
+    dir: PathBuf,
+}
+
+impl Drop for StandbyScratchGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("tmux")
+            .arg("-S")
+            .arg(&self.socket)
+            .arg("kill-server")
+            .env_remove("TMUX")
+            .env_remove("TMUX_TMPDIR")
+            .output();
+        for _ in 0..6 {
+            if !self.dir.exists() {
+                break;
+            }
+            if std::fs::remove_dir_all(&self.dir).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+}
+
+fn run_standby_tmux(socket: &Path, args: &[&str]) -> Result<std::process::Output> {
+    std::process::Command::new("tmux")
+        .arg("-S")
+        .arg(socket)
+        .args(args)
+        .env_remove("TMUX")
+        .env_remove("TMUX_TMPDIR")
+        .output()
+        .map_err(|e| anyhow::anyhow!("running standby tmux {:?}: {e}", args))
+}
+
+fn standby_account_due(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    let interval = ws.config.budget.standby_probe_interval_secs as i64;
+    if interval <= 0 {
+        return false;
+    }
+    if crate::accounts::active_account_id(conn, peer_id)
+        .map(|a| a == account_id)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let retry_backoff = interval.min(3600).max(300);
+    if meta_time_within_at(conn, &standby_attempt_key(peer_id, account_id), retry_backoff, now) {
+        return false;
+    }
+    let row: Option<(Option<f64>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT weekly_remaining_pct, weekly_resets_at, last_checked_at
+             FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
+            params![peer_id, account_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((weekly_val, weekly_resets_at, last_checked_at)) = row else {
+        return true;
+    };
+    // If the standby account's reset window already passed, probe promptly so its fresh
+    // quota and new reset timestamp enter the multi-account pacing pool immediately.
+    if weekly_resets_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|dt| dt.with_timezone(&Utc) <= now)
+    {
+        return true;
+    }
+    if meta_time_within_at(conn, &standby_probe_key(peer_id, account_id), interval, now) {
+        return false;
+    }
+    if weekly_val.is_none() {
+        return true;
+    }
+    let last_fresh = observed_time(conn, &observed_key(peer_id, account_id, "weekly"), weekly_val)
+        .or_else(|| {
+            last_checked_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+        });
+    match last_fresh {
+        Some(at) => (now - at).num_seconds() >= interval,
+        None => true,
+    }
+}
+
+fn expand_standby_env_value(raw: &str, home: &Path) -> String {
+    if raw.starts_with("~/") || raw == "~" {
+        expand_tilde_path(raw, home).display().to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn build_standby_shell_cmd(
+    peer_cfg: &crate::config::PeerConfig,
+    acc: &crate::config::AccountConfig,
+    tmp_dir: &Path,
+    claude_cfg_dir: &Path,
+) -> Result<String> {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root"));
+    let mut parts: Vec<String> = vec![
+        "unset TMUX TMUX_TMPDIR PEERSWARM_TMUX_SOCKET".to_string(),
+    ];
+    for (k, v) in &peer_cfg.env {
+        parts.push(format!(
+            "export {}={}",
+            k,
+            tmux::shell_quote(&expand_standby_env_value(v, &home))
+        ));
+    }
+    if !acc.unset_env.is_empty() {
+        parts.push(format!("unset {}", acc.unset_env.join(" ")));
+    }
+    for (k, v) in &acc.env {
+        if peer_cfg.cli == "claude" && k == "CLAUDE_CONFIG_DIR" {
+            continue;
+        }
+        parts.push(format!(
+            "export {}={}",
+            k,
+            tmux::shell_quote(&expand_standby_env_value(v, &home))
+        ));
+    }
+
+    let argv: Vec<&str> = match peer_cfg.cli.as_str() {
+        "claude" => {
+            std::fs::create_dir_all(claude_cfg_dir)?;
+            let seed = serde_json::json!({
+                "hasCompletedOnboarding": true,
+                "theme": "dark",
+                "bypassPermissionsModeAccepted": true,
+                "projects": {
+                    tmp_dir.display().to_string(): {
+                        "hasTrustDialogAccepted": true
+                    }
+                }
+            });
+            std::fs::write(
+                claude_cfg_dir.join(".claude.json"),
+                serde_json::to_string(&seed)?,
+            )?;
+            let creds_dir = acc
+                .env
+                .get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+                .or_else(|| acc.env.get("CLAUDE_CONFIG_DIR"))
+                .map(|v| expand_tilde_path(v, &home))
+                .unwrap_or_else(|| home.join(".claude"));
+            parts.push(format!(
+                "export CLAUDE_CONFIG_DIR={} CLAUDE_SECURESTORAGE_CONFIG_DIR={}",
+                tmux::shell_quote(&claude_cfg_dir.display().to_string()),
+                tmux::shell_quote(&creds_dir.display().to_string()),
+            ));
+            vec!["claude", "--dangerously-skip-permissions"]
+        }
+        "agy" => {
+            if peer_cfg.yolo {
+                vec!["agy", "--dangerously-skip-permissions"]
+            } else {
+                vec!["agy"]
+            }
+        }
+        "codex" => {
+            if peer_cfg.yolo {
+                vec!["codex", "--dangerously-skip-permissions"]
+            } else {
+                vec!["codex"]
+            }
+        }
+        other => anyhow::bail!("standby probe unsupported for cli '{other}'"),
+    };
+
+    let cmd_str = argv
+        .iter()
+        .map(|a| tmux::shell_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    parts.push(format!(
+        "cd {} && exec {cmd_str}",
+        tmux::shell_quote(&tmp_dir.display().to_string())
+    ));
+    let inner = parts.join("; ");
+    Ok(format!("bash -lc {}", tmux::shell_quote(&inner)))
+}
+
+fn tag_standby_source(parsed: &mut ParsedUsage, now: DateTime<Utc>) {
+    parsed.source = "standby_probe".to_string();
+    if parsed.observed_at.is_none() {
+        parsed.observed_at = Some(now);
+    }
+    if let Some(ref mut paid) = parsed.paid {
+        match paid {
+            PaidReading::Balance { source, .. } => *source = "standby_probe".to_string(),
+            PaidReading::Spending { source, .. } => *source = "standby_probe".to_string(),
+        }
+    }
+}
+
+fn merge_claude_standby_readings(
+    cache: Option<ParsedUsage>,
+    screen: Option<ParsedUsage>,
+) -> Option<ParsedUsage> {
+    match (cache, screen) {
+        (Some(mut c), Some(s)) => {
+            if c.weekly_remaining_pct.is_none() {
+                c.weekly_remaining_pct = s.weekly_remaining_pct;
+            }
+            if c.weekly_resets_at.is_none() {
+                c.weekly_resets_at = s.weekly_resets_at;
+            }
+            if c.five_hour_remaining_pct.is_none() {
+                c.five_hour_remaining_pct = s.five_hour_remaining_pct;
+            }
+            if c.five_hour_resets_at.is_none() {
+                c.five_hour_resets_at = s.five_hour_resets_at;
+            }
+            if c.secondary_pool_remaining_pct.is_none() {
+                c.secondary_pool_remaining_pct = s.secondary_pool_remaining_pct;
+            }
+            match (&mut c.paid, s.paid) {
+                (None, Some(sp)) => c.paid = Some(sp),
+                (
+                    Some(PaidReading::Spending { reset_at, .. }),
+                    Some(PaidReading::Spending {
+                        reset_at: Some(sr), ..
+                    }),
+                ) if reset_at.is_none() => {
+                    *reset_at = Some(sr);
+                }
+                _ => {}
+            }
+            Some(c)
+        }
+        (Some(c), None) => Some(c),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
+fn standby_screen_needs_login(screen: &str) -> bool {
+    let lower = screen.to_ascii_lowercase();
+    lower.contains("select login method")
+        || lower.contains("paste code here")
+        || lower.contains("sign in with")
+        || lower.contains("not logged in")
+        || lower.contains("please run /login")
+}
+
+fn standby_screen_is_ready(cli: &str, screen: &str) -> bool {
+    if standby_screen_needs_login(screen) {
+        return false;
+    }
+    match cli {
+        "claude" => screen
+            .lines()
+            .any(|l| l.trim_start().starts_with('❯')),
+        "agy" => {
+            agy_usage_screen_closed(screen)
+                || screen.lines().any(|l| {
+                    let t = l.trim_start();
+                    t == ">" || t == "❯" || t.starts_with("> ") || t.starts_with("❯ ")
+                })
+        }
+        "codex" => screen.lines().any(|l| {
+            let t = l.trim_start();
+            t.starts_with('›') || t.starts_with('❯')
+        }),
+        _ => false,
+    }
+}
+
+fn standby_screen_has_trust_dialog(screen: &str) -> bool {
+    let lower = screen.to_ascii_lowercase();
+    lower.contains("yes, i trust this folder")
+        || lower.contains("do you trust the contents of this directory")
+        || lower.contains("trust this folder")
+}
+
+/// Briefly spawns an isolated ephemeral CLI inside a private scratch tmux server for a single
+/// inactive (standby) account, reads its live quota + reset timestamp + credits, persists them
+/// with `source = "standby_probe"`, and unconditionally tears down the ephemeral server.
+/// Never touches the live coordinator session or host `~/.claude.json`.
+pub fn probe_standby_account(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> Result<StandbyProbeOutcome> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+        anyhow::bail!("unknown peer '{peer_id}'");
+    };
+    if !matches!(peer_cfg.cli.as_str(), "claude" | "agy" | "codex") {
+        return Ok(StandbyProbeOutcome {
+            peer_id: peer_id.to_string(),
+            account_id: account_id.to_string(),
+            probed: false,
+            skipped: true,
+            weekly_remaining_pct: None,
+            five_hour_remaining_pct: None,
+            weekly_resets_at: None,
+            paid_captured: false,
+            note: format!("unsupported cli '{}'", peer_cfg.cli),
+        });
+    }
+    let accounts = peer_cfg.effective_accounts();
+    let Some(acc) = accounts.iter().find(|a| a.id == account_id) else {
+        anyhow::bail!("unknown account '{account_id}' for peer '{peer_id}'");
+    };
+    if crate::accounts::active_account_id(conn, peer_id)? == account_id {
+        return Ok(StandbyProbeOutcome {
+            peer_id: peer_id.to_string(),
+            account_id: account_id.to_string(),
+            probed: false,
+            skipped: true,
+            weekly_remaining_pct: None,
+            five_hour_remaining_pct: None,
+            weekly_resets_at: None,
+            paid_captured: false,
+            note: "account is currently active; use live usage refresh instead".to_string(),
+        });
+    }
+
+    let _ = set_meta(conn, &standby_attempt_key(peer_id, account_id), &now_iso());
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "peerswarm-standby-{}-{}-{}",
+        peer_id,
+        account_id,
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir)?;
+    let socket = tmp_dir.join("standby.sock");
+    let claude_cfg_dir = tmp_dir.join("claude-cfg");
+    let _guard = StandbyScratchGuard {
+        socket: socket.clone(),
+        dir: tmp_dir.clone(),
+    };
+
+    let shell_cmd = build_standby_shell_cmd(peer_cfg, acc, &tmp_dir, &claude_cfg_dir)?;
+    let spawn_out = run_standby_tmux(
+        &socket,
+        &[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-x",
+            "90",
+            "-y",
+            "50",
+            "-s",
+            "standby",
+            &shell_cmd,
+        ],
+    )?;
+    if !spawn_out.status.success() {
+        let stderr = String::from_utf8_lossy(&spawn_out.stderr).trim().to_string();
+        anyhow::bail!("failed to spawn standby tmux session: {stderr}");
+    }
+
+    // 1. Wait for interactive prompt (max 18s).
+    let start = std::time::Instant::now();
+    let mut ready = false;
+    let mut trust_acked = false;
+    while start.elapsed() < Duration::from_secs(18) {
+        thread::sleep(Duration::from_millis(350));
+        let cap = run_standby_tmux(&socket, &["capture-pane", "-p", "-t", "standby"])?;
+        if !cap.status.success() {
+            return Ok(StandbyProbeOutcome {
+                peer_id: peer_id.to_string(),
+                account_id: account_id.to_string(),
+                probed: false,
+                skipped: false,
+                weekly_remaining_pct: None,
+                five_hour_remaining_pct: None,
+                weekly_resets_at: None,
+                paid_captured: false,
+                note: "standby CLI exited before prompt became ready".to_string(),
+            });
+        }
+        let screen = String::from_utf8_lossy(&cap.stdout).to_string();
+        if standby_screen_needs_login(&screen) {
+            return Ok(StandbyProbeOutcome {
+                peer_id: peer_id.to_string(),
+                account_id: account_id.to_string(),
+                probed: false,
+                skipped: false,
+                weekly_remaining_pct: None,
+                five_hour_remaining_pct: None,
+                weekly_resets_at: None,
+                paid_captured: false,
+                note: "standby account credentials require login".to_string(),
+            });
+        }
+        if !trust_acked && standby_screen_has_trust_dialog(&screen) {
+            let _ = run_standby_tmux(&socket, &["send-keys", "-t", "standby", "Enter"]);
+            trust_acked = true;
+            continue;
+        }
+        if standby_screen_is_ready(&peer_cfg.cli, &screen) {
+            ready = true;
+            break;
+        }
+    }
+    if !ready {
+        return Ok(StandbyProbeOutcome {
+            peer_id: peer_id.to_string(),
+            account_id: account_id.to_string(),
+            probed: false,
+            skipped: false,
+            weekly_remaining_pct: None,
+            five_hour_remaining_pct: None,
+            weekly_resets_at: None,
+            paid_captured: false,
+            note: "timed out waiting for standby CLI prompt".to_string(),
+        });
+    }
+
+    // 2. Send `/usage` (claude/agy) or `/status` (codex).
+    let usage_cmd = if peer_cfg.cli == "codex" {
+        "/status"
+    } else {
+        "/usage"
+    };
+    let _ = run_standby_tmux(&socket, &["send-keys", "-t", "standby", "-l", usage_cmd])?;
+    thread::sleep(Duration::from_millis(250));
+    let _ = run_standby_tmux(&socket, &["send-keys", "-t", "standby", "Enter"])?;
+
+    // 3. Poll for parsed reading (max 12s).
+    let read_start = std::time::Instant::now();
+    let tmp_dir_str = tmp_dir.display().to_string();
+    let mut parsed_opt: Option<ParsedUsage> = None;
+    let mut screen_fallback: Option<ParsedUsage> = None;
+
+    while read_start.elapsed() < Duration::from_secs(12) {
+        thread::sleep(Duration::from_millis(400));
+        let captured_at = Utc::now();
+        let cap = run_standby_tmux(&socket, &["capture-pane", "-p", "-t", "standby"])?;
+        if !cap.status.success() {
+            break;
+        }
+        let screen = String::from_utf8_lossy(&cap.stdout).to_string();
+        match peer_cfg.cli.as_str() {
+            "claude" => {
+                let refreshing = screen.contains("Refreshing usage")
+                    || screen.contains("Loading usage data");
+                if refreshing && read_start.elapsed() < Duration::from_secs(8) {
+                    continue;
+                }
+                let scr = parse_claude_usage(&screen, captured_at).map(|mut r| {
+                    r.paid = claude_spending(&screen, captured_at);
+                    r
+                });
+                let cache = std::fs::read_to_string(claude_cfg_dir.join(".claude.json"))
+                    .ok()
+                    .and_then(|raw| {
+                        parse_claude_cached_usage_json(
+                            &raw,
+                            account_id,
+                            true,
+                            &[tmp_dir_str.clone()],
+                            Utc::now(),
+                        )
+                    });
+                if cache.is_some() {
+                    parsed_opt = merge_claude_standby_readings(cache, scr);
+                    break;
+                }
+                if scr.is_some() {
+                    // Give Claude one short beat to flush `.claude.json` with exact RFC3339 timestamps.
+                    if screen_fallback.is_some() || read_start.elapsed() >= Duration::from_secs(6) {
+                        parsed_opt = scr;
+                        break;
+                    }
+                    screen_fallback = scr;
+                }
+            }
+            "agy" => {
+                let reading = agy_usage_screen(&screen)
+                    .and_then(|u| agy_screen_reading(&u.text, captured_at))
+                    .or_else(|| {
+                        parse_agy_usage(&screen, captured_at).map(|r| ParsedUsage {
+                            paid: agy_screen_credits(&screen, captured_at),
+                            ..r
+                        })
+                    });
+                if let Some(r) = reading {
+                    parsed_opt = Some(r);
+                    break;
+                }
+            }
+            "codex" => {
+                if let Some(r) = parse_codex_usage(&screen, captured_at) {
+                    parsed_opt = Some(r);
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let Some(mut parsed) = parsed_opt.or(screen_fallback) else {
+        return Ok(StandbyProbeOutcome {
+            peer_id: peer_id.to_string(),
+            account_id: account_id.to_string(),
+            probed: false,
+            skipped: false,
+            weekly_remaining_pct: None,
+            five_hour_remaining_pct: None,
+            weekly_resets_at: None,
+            paid_captured: false,
+            note: format!("no quota reading parsed after {usage_cmd}"),
+        });
+    };
+
+    let now = Utc::now();
+    tag_standby_source(&mut parsed, now);
+    record_usage_snapshot_at(conn, peer_id, account_id, &parsed, now_iso())?;
+    set_meta(conn, &standby_probe_key(peer_id, account_id), &now_iso())?;
+    let msg = format!(
+        "Standby probe for {peer_id}[{account_id}]: weekly={} 5h={} resets={} paid={}",
+        fmt_opt_pct(parsed.weekly_remaining_pct),
+        fmt_opt_pct(parsed.five_hour_remaining_pct),
+        parsed.weekly_resets_at.as_deref().unwrap_or("-"),
+        parsed.paid.is_some(),
+    );
+    let _ = log_event(conn, "usage.standby_probe", peer_id, &msg, None);
+
+    Ok(StandbyProbeOutcome {
+        peer_id: peer_id.to_string(),
+        account_id: account_id.to_string(),
+        probed: true,
+        skipped: false,
+        weekly_remaining_pct: parsed.weekly_remaining_pct,
+        five_hour_remaining_pct: parsed.five_hour_remaining_pct,
+        weekly_resets_at: parsed.weekly_resets_at,
+        paid_captured: parsed.paid.is_some(),
+        note: "ok".to_string(),
+    })
+}
+
+/// Probes all configured standby (non-active) accounts that are due (or all matching accounts when
+/// `force = true`), briefly spawning each CLI in an isolated scratch tmux server and tearing it
+/// down immediately after reading quota/credits.
+pub fn probe_due_standby_accounts(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_filter: Option<&str>,
+    account_filter: Option<&str>,
+    force: bool,
+) -> Result<Vec<StandbyProbeOutcome>> {
+    if !force && ws.config.budget.standby_probe_interval_secs == 0 {
+        return Ok(Vec::new());
+    }
+    let mut outcomes = Vec::new();
+    let now = Utc::now();
+    let mut peer_ids: Vec<&String> = ws.config.peers.keys().collect();
+    peer_ids.sort();
+
+    for peer_id in peer_ids {
+        if let Some(pf) = peer_filter {
+            if peer_id != pf {
+                continue;
+            }
+        }
+        let Some(peer_cfg) = ws.config.peers.get(peer_id) else {
+            continue;
+        };
+        if !matches!(peer_cfg.cli.as_str(), "claude" | "agy" | "codex") {
+            continue;
+        }
+        let accounts = peer_cfg.effective_accounts();
+        if accounts.len() <= 1 && account_filter.is_none() {
+            continue;
+        }
+        let active_id = crate::accounts::active_account_id(conn, peer_id)?;
+        for acc in &accounts {
+            if let Some(af) = account_filter {
+                if acc.id != af {
+                    continue;
+                }
+            }
+            if acc.id == active_id {
+                if account_filter.is_some() {
+                    outcomes.push(StandbyProbeOutcome {
+                        peer_id: peer_id.clone(),
+                        account_id: acc.id.clone(),
+                        probed: false,
+                        skipped: true,
+                        weekly_remaining_pct: None,
+                        five_hour_remaining_pct: None,
+                        weekly_resets_at: None,
+                        paid_captured: false,
+                        note: "account is currently active; use live usage refresh instead"
+                            .to_string(),
+                    });
+                }
+                continue;
+            }
+            if !force && !standby_account_due(ws, conn, peer_id, &acc.id, now) {
+                continue;
+            }
+            match probe_standby_account(ws, conn, peer_id, &acc.id) {
+                Ok(out) => outcomes.push(out),
+                Err(err) => outcomes.push(StandbyProbeOutcome {
+                    peer_id: peer_id.clone(),
+                    account_id: acc.id.clone(),
+                    probed: false,
+                    skipped: false,
+                    weekly_remaining_pct: None,
+                    five_hour_remaining_pct: None,
+                    weekly_resets_at: None,
+                    paid_captured: false,
+                    note: format!("error: {err}"),
+                }),
+            }
+        }
+    }
+    Ok(outcomes)
 }
 
 /// Incrementally tail local CLI session JSONL files for all configured peers.
@@ -4369,10 +5090,13 @@ pub fn latest_gpus(conn: &Connection) -> Result<Vec<GpuSnapshotRecord>> {
 pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<BudgetReport> {
     let now = Utc::now();
     let t_1h = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let t_3h = (now - ChronoDuration::hours(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let t_24h = (now - ChronoDuration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let t_7d = (now - ChronoDuration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let budget_cfg = &ws.config.budget;
+    let target_reserve = budget_cfg.target_reserve_pct.clamp(0.0, 40.0);
+    let hard_floor = budget_cfg.conserve_below_pct.clamp(0.0, 40.0);
     let mut peer_summaries = Vec::new();
     let mut total_monthly_usd = 0.0;
     let mut recommendations = Vec::new();
@@ -4384,41 +5108,57 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             .find(|a| a.is_active)
             .map(|a| a.account_id.clone())
             .unwrap_or_else(|| "default".to_string());
+        let pace_mult = peer_cfg.pace_multiplier.clamp(0.25, 3.0);
 
         let mut acc_views = Vec::new();
         let mut peer_plan_usd = 0.0;
         let mut peer_tok_1h = 0i64;
+        let mut peer_tok_3h = 0i64;
         let mut peer_tok_24h = 0i64;
         let mut peer_tok_7d = 0i64;
+        let mut active_empirical_meta: Option<EmpiricalRate> = None;
 
         for (acc, [weekly_at, five_hour_at, credits_at]) in accounts.iter().zip(times) {
             peer_plan_usd += acc.plan_usd;
             let tok_1h = sum_tokens(conn, peer_id, &acc.account_id, &t_1h, false)?;
+            let tok_3h = sum_tokens(conn, peer_id, &acc.account_id, &t_3h, false)?;
             let tok_24h = sum_tokens(conn, peer_id, &acc.account_id, &t_24h, false)?;
             let tok_7d = sum_tokens(conn, peer_id, &acc.account_id, &t_7d, false)?;
             let sub_24h = sum_tokens(conn, peer_id, &acc.account_id, &t_24h, true)?;
             peer_tok_1h += tok_1h;
+            peer_tok_3h += tok_3h;
             peer_tok_24h += tok_24h;
             peer_tok_7d += tok_7d;
 
+            // Target burn-down curve landing at `target_reserve` (~5%) at reset:
+            //   ideal(u) = reserve + (100 - reserve) * u^pace_multiplier
             let ideal_weekly = acc
                 .weekly_resets_at
                 .as_deref()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| {
                     let secs_left = (dt.with_timezone(&Utc) - now).num_seconds().max(0) as f64;
-                    (secs_left / (7.0 * 86400.0) * 100.0).clamp(0.0, 100.0)
+                    let u = (secs_left / (7.0 * 86400.0)).clamp(0.0, 1.0);
+                    (target_reserve + (100.0 - target_reserve) * u.powf(pace_mult)).clamp(0.0, 100.0)
                 });
             let pace_delta = match (acc.weekly_remaining_pct, ideal_weekly) {
                 (Some(actual), Some(ideal)) => Some(((actual - ideal) * 10.0).round() / 10.0),
                 _ => None,
             };
 
-            let empirical = estimate_tokens_per_pct(conn, peer_id, &acc.account_id)?;
-            let est_hours_left = match (acc.weekly_remaining_pct, empirical, tok_24h) {
-                (Some(rem), Some(tpp), t24) if t24 > 0 && tpp > 0.0 => {
-                    let tok_per_hr = t24 as f64 / 24.0;
-                    Some(((rem * tpp) / tok_per_hr * 10.0).round() / 10.0)
+            let emp_meta = estimate_empirical_rate(conn, peer_id, &acc.account_id, now)?;
+            if acc.is_active {
+                active_empirical_meta = emp_meta.clone();
+            }
+            let empirical = emp_meta.as_ref().map(|e| e.tokens_per_pct);
+            let est_hours_left = match (acc.weekly_remaining_pct, empirical, tok_3h, tok_24h) {
+                (Some(rem), Some(tpp), t3, t24) if tpp > 0.0 && (t3 > 0 || t24 > 0) => {
+                    let tok_per_hr = blended_tokens_per_hr(t3, t24);
+                    if tok_per_hr > 0.0 {
+                        Some(((rem * tpp) / tok_per_hr * 10.0).round() / 10.0)
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -4465,8 +5205,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
 
         total_monthly_usd += peer_plan_usd;
 
-        // Multi-account headroom & routing calculation:
-        // Moderate ONLY when the LAST available account drops <= moderate_below_pct!
+        // Unified multi-account staggered-reset pacing & confidence-scaled throttling.
         let active_acc = accounts.iter().find(|a| a.is_active);
         let active_eff_rem = active_acc.and_then(|a| effective_remaining(a, now));
         let active_exhausted = active_acc
@@ -4477,87 +5216,33 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             .iter()
             .filter(|a| !a.is_active && is_standby_available(a, budget_cfg.failover_below_pct, now))
             .collect();
-        let standby_above_mod = standby_ready.iter().any(|a| {
+        let standby_above_floor = standby_ready.iter().any(|a| {
             effective_remaining(a, now)
-                .map(|r| r > budget_cfg.moderate_below_pct)
+                .map(|r| r > hard_floor)
                 .unwrap_or(true) // unchecked standby assumed fresh ("try switch and see")
         });
 
-        let (routing_status, routing_weight, routing_reason) = if active_exhausted {
-            if !standby_ready.is_empty() {
-                (
-                    "FAILOVER_READY".to_string(),
-                    1.0,
-                    format!(
-                        "{} exhausted; {} standby account(s) ready ({})",
-                        active_id,
-                        standby_ready.len(),
-                        standby_ready
-                            .iter()
-                            .map(|a| a.account_id.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                )
-            } else {
-                (
-                    "EXHAUSTED".to_string(),
-                    0.0,
-                    "active quota exhausted and no standby account above reserve; wait for reset or run `peerswarm account recheck`"
-                        .to_string(),
-                )
-            }
-        } else if let Some(rem) = active_eff_rem {
-            if rem <= budget_cfg.failover_below_pct && !standby_ready.is_empty() {
-                (
-                    "FAILOVER_READY".to_string(),
-                    1.0,
-                    format!(
-                        "{} at {:.1}% left; auto-failover queued to {}",
-                        active_id, rem, standby_ready[0].account_id
-                    ),
-                )
-            } else if standby_above_mod {
-                (
-                    "FULL".to_string(),
-                    1.0,
-                    format!(
-                        "{} at {:.1}% left; standby account available (no throttling needed)",
-                        active_id, rem
-                    ),
-                )
-            } else if rem <= budget_cfg.conserve_below_pct {
-                (
-                    "CONSERVE".to_string(),
-                    0.25,
-                    format!(
-                        "last available account {} at {:.1}% <= {:.0}% conserve threshold",
-                        active_id, rem, budget_cfg.conserve_below_pct
-                    ),
-                )
-            } else if rem <= budget_cfg.moderate_below_pct {
-                (
-                    "MODERATE".to_string(),
-                    0.5,
-                    format!(
-                        "last available account {} at {:.1}% <= {:.0}% moderate threshold",
-                        active_id, rem, budget_cfg.moderate_below_pct
-                    ),
-                )
-            } else {
-                (
-                    "FULL".to_string(),
-                    1.0,
-                    format!("{} healthy at {:.1}% remaining", active_id, rem),
-                )
-            }
-        } else {
-            (
-                "FULL".to_string(),
-                1.0,
-                format!("{} awaiting first /usage probe", active_id),
-            )
-        };
+        let pool_decision = evaluate_pool_pacing_and_throttle(
+            &accounts,
+            active_acc,
+            active_eff_rem,
+            active_exhausted,
+            &standby_ready,
+            standby_above_floor,
+            active_empirical_meta.as_ref(),
+            peer_tok_3h,
+            peer_tok_24h,
+            target_reserve,
+            hard_floor,
+            budget_cfg.moderate_below_pct,
+            budget_cfg.failover_below_pct,
+            pace_mult,
+            now,
+        );
+        let routing_status = pool_decision.routing_status;
+        let routing_weight = pool_decision.routing_weight;
+        let routing_reason = pool_decision.routing_reason;
+        let pool_pacing = pool_decision.pacing;
 
         // Aggregate remaining % across all accounts for this peer
         let mut known_w = 0.0;
@@ -4614,6 +5299,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
                 acc_views.iter().find(|a| a.is_active).and_then(|a| a.pace_delta_pct), standby_ready.len()),
             standby_accounts_ready: standby_ready.len(),
             routing_reason,
+            pacing: Some(pool_pacing),
             tokens_1h: peer_tok_1h,
             tokens_24h: peer_tok_24h,
             tokens_7d: peer_tok_7d,
@@ -4802,34 +5488,574 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
     })
 }
 
+#[derive(Debug, Clone)]
+struct EmpiricalRate {
+    tokens_per_pct: f64,
+    net_pct_drop: f64,
+    sample_hours: f64,
+}
+
+#[derive(Debug, Clone)]
+struct PoolAccountInput {
+    weight: f64,
+    remaining_pct: f64,
+    reset_hours: Option<f64>,
+}
+
+#[derive(Debug)]
+struct PoolThrottleDecision {
+    routing_status: String,
+    routing_weight: f64,
+    routing_reason: String,
+    pacing: PoolPacingSummary,
+}
+
+fn blended_tokens_per_hr(tokens_3h: i64, tokens_24h: i64) -> f64 {
+    let r3 = tokens_3h.max(0) as f64 / 3.0;
+    let r24 = tokens_24h.max(0) as f64 / 24.0;
+    if tokens_24h > 0 && tokens_3h > 0 {
+        0.65 * r3 + 0.35 * r24
+    } else if tokens_3h > 0 {
+        r3
+    } else {
+        r24
+    }
+}
+
+/// Simulate draining a multi-account staggered-reset pool at constant burn rate `rate_pct_per_hr`
+/// (in active-account-equivalent %/hr) using Earliest-Deadline-First (burn the soonest-resetting
+/// account first so expiring quota is consumed before reset).
+///
+/// Returns `(min_margin_pct, next_reset_waste_pct)`:
+/// - `min_margin_pct`: lowest pool slack above `reserve_pct` right before any reset in the pool
+///   (positive = pool stays above `reserve_pct` everywhere; negative = runs below `reserve_pct`).
+/// - `next_reset_waste_pct`: usable quota above `reserve_pct` on the soonest-resetting account
+///   that expires unused at `r_1`.
+fn simulate_edf_pool(
+    entries: &[PoolAccountInput],
+    rate_pct_per_hr: f64,
+    reserve_pct: f64,
+) -> (f64, f64) {
+    let mut bal: Vec<f64> = entries
+        .iter()
+        .map(|e| (e.remaining_pct - reserve_pct).max(0.0) * e.weight)
+        .collect();
+    let mut deadlines: Vec<f64> = entries
+        .iter()
+        .map(|e| e.reset_hours.unwrap_or(168.0).clamp(0.1, 168.0))
+        .collect();
+    let mut events: Vec<(usize, f64)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| e.reset_hours.map(|r| (i, r.clamp(0.1, 168.0))))
+        .collect();
+    events.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    if events.is_empty() {
+        return (bal.iter().sum(), 0.0);
+    }
+
+    let mut t = 0.0;
+    let mut min_margin = f64::INFINITY;
+    let mut next_reset_waste = 0.0;
+
+    for (ev_idx, &(acc_idx, r_k)) in events.iter().enumerate() {
+        let dt = (r_k - t).max(0.0);
+        let mut rem_need = rate_pct_per_hr.max(0.0) * dt;
+        // Drain accounts in ascending order of their current reset deadline (EDF).
+        let mut order: Vec<usize> = (0..bal.len()).collect();
+        order.sort_by(|&a, &b| {
+            deadlines[a]
+                .partial_cmp(&deadlines[b])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for i in order {
+            if rem_need <= 0.0 {
+                break;
+            }
+            let take = bal[i].min(rem_need);
+            bal[i] -= take;
+            rem_need -= take;
+        }
+        let slack = if rem_need > 0.0 {
+            -rem_need
+        } else {
+            bal.iter().sum()
+        };
+        if slack < min_margin {
+            min_margin = slack;
+        }
+        if ev_idx == 0 {
+            next_reset_waste = bal[acc_idx].max(0.0);
+        }
+        // Account `acc_idx` resets at `r_k`: leftover expires, fresh `(100 - reserve)` enters.
+        bal[acc_idx] = (100.0 - reserve_pct).max(0.0) * entries[acc_idx].weight;
+        deadlines[acc_idx] = r_k + 168.0;
+        t = r_k;
+    }
+
+    (if min_margin.is_finite() { min_margin } else { 0.0 }, next_reset_waste)
+}
+
+/// Binary-search the exact maximum constant burn rate `R_safe` (%/hr) that keeps the staggered
+/// multi-account pool >= `reserve_pct` before every upcoming reset checkpoint.
+fn compute_edf_sustainable_rate(entries: &[PoolAccountInput], reserve_pct: f64) -> Option<f64> {
+    let min_reset = entries
+        .iter()
+        .filter_map(|e| e.reset_hours)
+        .map(|h| h.clamp(0.1, 168.0))
+        .fold(f64::INFINITY, f64::min);
+    if !min_reset.is_finite() {
+        return None;
+    }
+    let total_usable: f64 = entries
+        .iter()
+        .map(|e| (e.remaining_pct - reserve_pct).max(0.0) * e.weight)
+        .sum();
+    if total_usable <= 0.0 {
+        return Some(0.0);
+    }
+    let mut lo = 0.0;
+    let mut hi = (total_usable / min_reset).max(0.01) * 1.05;
+    for _ in 0..28 {
+        let mid = 0.5 * (lo + hi);
+        let (margin, _) = simulate_edf_pool(entries, mid, reserve_pct);
+        if margin >= 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some(lo)
+}
+
+/// Minimum constant burn rate needed so zero usable quota above `reserve_pct` expires unused at
+/// any account's upcoming reset deadline.
+fn compute_edf_clearing_rate(entries: &[PoolAccountInput], reserve_pct: f64) -> Option<f64> {
+    let mut dated: Vec<(f64, f64)> = entries
+        .iter()
+        .filter_map(|e| {
+            e.reset_hours.map(|r| {
+                (
+                    r.clamp(0.1, 168.0),
+                    (e.remaining_pct - reserve_pct).max(0.0) * e.weight,
+                )
+            })
+        })
+        .collect();
+    if dated.is_empty() {
+        return None;
+    }
+    dated.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut cum_usable = 0.0;
+    let mut max_rate = 0.0f64;
+    for (r_k, u_k) in dated {
+        cum_usable += u_k;
+        max_rate = max_rate.max(cum_usable / r_k);
+    }
+    Some(max_rate)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_pool_pacing_and_throttle(
+    accounts: &[AccountRecord],
+    active_acc: Option<&AccountRecord>,
+    active_eff_rem: Option<f64>,
+    active_exhausted: bool,
+    standby_ready: &[&AccountRecord],
+    standby_above_floor: bool,
+    active_emp: Option<&EmpiricalRate>,
+    peer_tok_3h: i64,
+    peer_tok_24h: i64,
+    target_reserve: f64,
+    hard_floor: f64,
+    fallback_moderate_below: f64,
+    failover_below: f64,
+    pace_mult: f64,
+    now: DateTime<Utc>,
+) -> PoolThrottleDecision {
+    let active_id = active_acc
+        .map(|a| a.account_id.as_str())
+        .unwrap_or("default");
+    let base_plan = active_acc
+        .map(|a| a.plan_usd)
+        .filter(|&p| p > 0.0)
+        .unwrap_or(200.0);
+
+    // Build normalized pool entries across ALL accounts for this vendor peer.
+    let mut entries = Vec::new();
+    let mut total_weight = 0.0;
+    for a in accounts {
+        let w = if a.plan_usd > 0.0 { a.plan_usd / base_plan } else { 1.0 };
+        total_weight += w;
+        let w_past = weekly_past_reset(a, now);
+        let reset_hours = if w_past {
+            Some(168.0)
+        } else {
+            a.weekly_resets_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds() as f64 / 3600.0)
+                .filter(|&h| h > 0.05)
+                .map(|h| h.min(168.0))
+        };
+        let remaining_pct = if w_past {
+            100.0
+        } else if a.exhausted && !account_past_reset(a, now) {
+            0.0
+        } else if let Some(w_rem) = a.weekly_remaining_pct {
+            w_rem.clamp(0.0, 100.0)
+        } else if !a.is_active && is_standby_available(a, failover_below, now) {
+            100.0 // unchecked standby assumed full
+        } else if let Some(r) = effective_remaining(a, now) {
+            r.clamp(0.0, 100.0)
+        } else {
+            continue;
+        };
+        entries.push(PoolAccountInput {
+            weight: w,
+            remaining_pct,
+            reset_hours,
+        });
+    }
+    if total_weight <= 0.0 {
+        total_weight = 1.0;
+    }
+
+    let pool_usable: f64 = entries
+        .iter()
+        .map(|e| (e.remaining_pct - target_reserve).max(0.0) * e.weight)
+        .sum();
+    let next_reset_hours = entries
+        .iter()
+        .filter_map(|e| e.reset_hours)
+        .fold(f64::INFINITY, f64::min);
+    let next_reset_hours = next_reset_hours.is_finite().then_some(next_reset_hours);
+
+    let r_safe = compute_edf_sustainable_rate(&entries, target_reserve);
+    let r_clear = compute_edf_clearing_rate(&entries, target_reserve);
+    let steady_rate = total_weight * (100.0 - target_reserve).max(0.0) / 168.0;
+    let r_target = match (r_safe, r_clear) {
+        (Some(safe), Some(clear)) => Some(clear.max(steady_rate).min(safe) * pace_mult),
+        (Some(safe), None) => Some(steady_rate.min(safe) * pace_mult),
+        _ => None,
+    };
+
+    // Estimate live burn rate (%/hr) and confidence [0, 1].
+    let blended_tok_hr = blended_tokens_per_hr(peer_tok_3h, peer_tok_24h);
+    let (actual_rate, raw_cal_conf, raw_span_conf) = if let Some(emp) = active_emp {
+        let cal = (emp.net_pct_drop / 8.0).clamp(0.0, 1.0);
+        let span = (emp.sample_hours / 12.0).clamp(0.15, 1.0);
+        if blended_tok_hr > 0.0 && emp.tokens_per_pct > 0.0 {
+            (Some(blended_tok_hr / emp.tokens_per_pct), cal, span)
+        } else if peer_tok_3h == 0 && peer_tok_24h == 0 {
+            (Some(0.0), cal, span)
+        } else if emp.sample_hours >= 1.0 && emp.net_pct_drop >= 1.0 {
+            (Some(emp.net_pct_drop / emp.sample_hours), cal * 0.75, span)
+        } else {
+            (None, 0.0, 0.0)
+        }
+    } else {
+        (None, 0.0, 0.0)
+    };
+
+    let urgency_factor = next_reset_hours
+        .map(|h| 1.0 - (h / 168.0).clamp(0.0, 1.0) * 0.45)
+        .unwrap_or(0.65);
+    let confidence = if actual_rate.is_some() {
+        (raw_cal_conf * raw_span_conf * urgency_factor).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let (proj_min_rem, proj_excess, proj_waste) = match (actual_rate, next_reset_hours) {
+        (Some(rate), Some(_)) => {
+            let (margin, waste) = simulate_edf_pool(&entries, rate, target_reserve);
+            (
+                Some((target_reserve + margin).clamp(0.0, 100.0)),
+                Some(margin.clamp(-200.0, 200.0)),
+                Some(waste.max(0.0)),
+            )
+        }
+        _ => (None, None, None),
+    };
+
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let r1 = |v: f64| (v * 10.0).round() / 10.0;
+
+    let make_pacing = |mode: &str| PoolPacingSummary {
+        target_reserve_pct: r1(target_reserve),
+        pace_multiplier: r2(pace_mult),
+        next_reset_hours: next_reset_hours.map(r1),
+        pool_usable_above_reserve_pct: r1(pool_usable),
+        sustainable_rate_pct_per_hr: r_safe.map(r2),
+        clearing_rate_pct_per_hr: r_clear.map(r2),
+        target_rate_pct_per_hr: r_target.map(r2),
+        actual_rate_pct_per_hr: actual_rate.map(r2),
+        confidence: r2(confidence),
+        projected_min_remaining_pct: proj_min_rem.map(r1),
+        projected_excess_above_reserve_pct: proj_excess.map(r1),
+        projected_waste_at_next_reset_pct: proj_waste.map(r1),
+        throttle_mode: mode.to_string(),
+    };
+
+    // 1. Exhausted / immediate failover checks
+    if active_exhausted {
+        if !standby_ready.is_empty() {
+            return PoolThrottleDecision {
+                routing_status: "FAILOVER_READY".to_string(),
+                routing_weight: 1.0,
+                routing_reason: format!(
+                    "{} exhausted; {} standby account(s) ready ({})",
+                    active_id,
+                    standby_ready.len(),
+                    standby_ready
+                        .iter()
+                        .map(|a| a.account_id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                pacing: make_pacing("failover_ready"),
+            };
+        }
+        return PoolThrottleDecision {
+            routing_status: "EXHAUSTED".to_string(),
+            routing_weight: 0.0,
+            routing_reason: "active quota exhausted and no standby account above reserve; wait for reset or run `peerswarm account recheck`"
+                .to_string(),
+            pacing: make_pacing("exhausted"),
+        };
+    }
+
+    let Some(rem) = active_eff_rem else {
+        return PoolThrottleDecision {
+            routing_status: "FULL".to_string(),
+            routing_weight: 1.0,
+            routing_reason: format!("{} awaiting first /usage probe", active_id),
+            pacing: make_pacing("none"),
+        };
+    };
+
+    if rem <= failover_below && !standby_ready.is_empty() {
+        return PoolThrottleDecision {
+            routing_status: "FAILOVER_READY".to_string(),
+            routing_weight: 1.0,
+            routing_reason: format!(
+                "{} at {:.1}% left; auto-failover queued to {}",
+                active_id, rem, standby_ready[0].account_id
+            ),
+            pacing: make_pacing("failover_ready"),
+        };
+    }
+
+    // 2. Hard 5% floor (on the LAST available account, or active 5-hour window <= 5%)
+    let active_5h_below_floor = active_acc
+        .filter(|a| !five_hour_past_reset(a, now))
+        .and_then(|a| a.five_hour_remaining_pct)
+        .is_some_and(|h| h <= hard_floor);
+    if (!standby_above_floor && rem <= hard_floor) || (standby_ready.is_empty() && active_5h_below_floor) {
+        return PoolThrottleDecision {
+            routing_status: "CONSERVE".to_string(),
+            routing_weight: 0.25,
+            routing_reason: format!(
+                "last available account {} at {:.1}% <= {:.0}% hard floor",
+                active_id, rem, hard_floor
+            ),
+            pacing: make_pacing("hard_floor"),
+        };
+    }
+
+    // 3. Predictive confidence-scaled throttle (aligned with target_reserve_pct ~5% at reset)
+    if let (Some(tgt), Some(safe), Some(next_h)) = (r_target, r_safe, next_reset_hours) {
+        if let (Some(act), Some(excess)) = (actual_rate, proj_excess) {
+            if excess >= 0.0 || act <= tgt {
+                return PoolThrottleDecision {
+                    routing_status: "FULL".to_string(),
+                    routing_weight: 1.0,
+                    routing_reason: format!(
+                        "{} at {:.1}% (next reset {:.1}h; proj {:.1}% >= {:.0}% target; burn {:.2}%/h vs {:.2}%/h target)",
+                        active_id,
+                        rem,
+                        next_h,
+                        proj_min_rem.unwrap_or(rem),
+                        target_reserve,
+                        act,
+                        tgt
+                    ),
+                    pacing: make_pacing("none"),
+                };
+            }
+            // Projected to drop below `target_reserve` before next reset: scale weight by deficit & confidence.
+            let ideal_ratio = if act > 0.0 {
+                (tgt / act).clamp(0.25, 1.0)
+            } else {
+                1.0
+            };
+            let scaled = r2((1.0 - confidence * (1.0 - ideal_ratio)).clamp(0.25, 1.0));
+            // Deadband: tiny over-burn or very low confidence stays FULL.
+            let minor_blip = scaled > 0.90 || (act <= tgt * 1.15 && excess >= -3.0);
+            if minor_blip {
+                return PoolThrottleDecision {
+                    routing_status: "FULL".to_string(),
+                    routing_weight: 1.0,
+                    routing_reason: format!(
+                        "{} at {:.1}% (next reset {:.1}h; burn {:.2}%/h vs {:.2}%/h target, conf {:.0}%)",
+                        active_id,
+                        rem,
+                        next_h,
+                        act,
+                        tgt,
+                        confidence * 100.0
+                    ),
+                    pacing: make_pacing("none"),
+                };
+            }
+            let status = if scaled <= 0.35 { "CONSERVE" } else { "MODERATE" };
+            return PoolThrottleDecision {
+                routing_status: status.to_string(),
+                routing_weight: scaled,
+                routing_reason: format!(
+                    "projected {:.1}% < {:.0}% reserve before reset ({:.1}h): burn {:.2}%/h vs {:.2}%/h target (conf {:.0}%, weight {:.2})",
+                    proj_min_rem.unwrap_or(0.0),
+                    target_reserve,
+                    next_h,
+                    act,
+                    tgt,
+                    confidence * 100.0,
+                    scaled
+                ),
+                pacing: make_pacing("predictive"),
+            };
+        }
+
+        // Known reset horizon, but no empirical token burn rate yet:
+        // compare sustainable pool rate `R_safe` against steady-state rate `steady_rate * pace_mult`.
+        if standby_above_floor && safe >= steady_rate * 0.75 {
+            return PoolThrottleDecision {
+                routing_status: "FULL".to_string(),
+                routing_weight: 1.0,
+                routing_reason: format!(
+                    "{} at {:.1}% left; standby account available (pool sustainable {:.2}%/h)",
+                    active_id, rem, safe
+                ),
+                pacing: make_pacing("none"),
+            };
+        }
+        let steady_target = steady_rate * pace_mult;
+        if safe >= steady_target || (standby_above_floor && rem > hard_floor) {
+            return PoolThrottleDecision {
+                routing_status: "FULL".to_string(),
+                routing_weight: 1.0,
+                routing_reason: format!(
+                    "{} healthy at {:.1}% ({:.1}h to reset; sustainable {:.2}%/h >= {:.2}%/h steady)",
+                    active_id, rem, next_h, safe, steady_target
+                ),
+                pacing: make_pacing("none"),
+            };
+        }
+        let ratio = if steady_target > 0.0 {
+            (safe / steady_target).clamp(0.25, 1.0)
+        } else {
+            1.0
+        };
+        let prior_conf = 0.67;
+        let scaled = r2((1.0 - prior_conf * (1.0 - ratio)).clamp(0.25, 1.0));
+        if ratio >= 0.80 || scaled > 0.85 {
+            return PoolThrottleDecision {
+                routing_status: "FULL".to_string(),
+                routing_weight: 1.0,
+                routing_reason: format!(
+                    "{} at {:.1}% ({:.1}h to reset; sustainable {:.2}%/h)",
+                    active_id, rem, next_h, safe
+                ),
+                pacing: make_pacing("none"),
+            };
+        }
+        let status = if scaled <= 0.35 { "CONSERVE" } else { "MODERATE" };
+        return PoolThrottleDecision {
+            routing_status: status.to_string(),
+            routing_weight: scaled,
+            routing_reason: format!(
+                "behind pace for {:.0}% reserve ({:.1}h to reset; sustainable {:.2}%/h vs {:.2}%/h steady, weight {:.2})",
+                target_reserve, next_h, safe, steady_target, scaled
+            ),
+            pacing: make_pacing("predictive"),
+        };
+    }
+
+    // 4. Fallback when NO reset horizon is known (undated accounts / synthetic fixtures)
+    if standby_above_floor {
+        PoolThrottleDecision {
+            routing_status: "FULL".to_string(),
+            routing_weight: 1.0,
+            routing_reason: format!(
+                "{} at {:.1}% left; standby account available (no throttling needed)",
+                active_id, rem
+            ),
+            pacing: make_pacing("none"),
+        }
+    } else if rem <= fallback_moderate_below {
+        PoolThrottleDecision {
+            routing_status: "MODERATE".to_string(),
+            routing_weight: 0.5,
+            routing_reason: format!(
+                "last available account {} at {:.1}% <= {:.0}% fallback threshold (reset time unknown)",
+                active_id, rem, fallback_moderate_below
+            ),
+            pacing: make_pacing("predictive"),
+        }
+    } else {
+        PoolThrottleDecision {
+            routing_status: "FULL".to_string(),
+            routing_weight: 1.0,
+            routing_reason: format!("{} healthy at {:.1}% remaining", active_id, rem),
+            pacing: make_pacing("none"),
+        }
+    }
+}
+
+fn weekly_past_reset(acc: &AccountRecord, now: DateTime<Utc>) -> bool {
+    acc.weekly_resets_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| now >= dt.with_timezone(&Utc))
+        .unwrap_or(false)
+}
+
+fn five_hour_past_reset(acc: &AccountRecord, now: DateTime<Utc>) -> bool {
+    acc.five_hour_resets_at
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| now >= dt.with_timezone(&Utc))
+        .unwrap_or(false)
+}
+
 pub fn account_past_reset(acc: &AccountRecord, now: DateTime<Utc>) -> bool {
-    let weekly_past = acc
-        .weekly_resets_at
-        .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| now >= dt.with_timezone(&Utc))
-        .unwrap_or(false);
-    let fiveh_past = acc
-        .five_hour_resets_at
-        .as_deref()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| now >= dt.with_timezone(&Utc))
-        .unwrap_or(false);
-    // If only 5h was exhausted and 5h reset passed, or weekly reset passed
-    if weekly_past {
+    if weekly_past_reset(acc, now) {
         return true;
     }
-    if fiveh_past && acc.weekly_remaining_pct.map(|w| w > 2.0).unwrap_or(true) {
+    // Only treat a passed 5-hour reset as unlocking an exhausted 5-hour window;
+    // never discard a healthy/low weekly reading just because the 5h window rolled over (#152).
+    if acc.exhausted
+        && five_hour_past_reset(acc, now)
+        && acc.weekly_remaining_pct.map(|w| w > 2.0).unwrap_or(true)
+    {
         return true;
     }
     false
 }
 
 pub fn effective_remaining(acc: &AccountRecord, now: DateTime<Utc>) -> Option<f64> {
-    if account_past_reset(acc, now) {
-        return None; // stale reading from prior window; needs fresh check
+    if weekly_past_reset(acc, now) {
+        return None; // stale weekly reading from prior cycle; needs fresh check
     }
-    match (acc.weekly_remaining_pct, acc.five_hour_remaining_pct) {
+    let weekly = acc.weekly_remaining_pct;
+    let five_hour = if five_hour_past_reset(acc, now) {
+        None // 5h window rolled over; retain still-valid weekly reading (#152)
+    } else {
+        acc.five_hour_remaining_pct
+    };
+    match (weekly, five_hour) {
         (Some(w), Some(f)) => Some(w.min(f)),
         (Some(w), None) => Some(w),
         (None, Some(f)) => Some(f),
@@ -4874,16 +6100,13 @@ fn sum_tokens(
     Ok(val)
 }
 
-/// Empirically estimate tokens consumed per 1% of weekly quota across the full current weekly
-/// cycle (up to 7 days back to the last weekly reset jump), using monotonic net drop
-/// `peak_older_pct - latest_pct` so ±1% `status_bar` vs `jsonl` rounding jitter never inflates
-/// or zeroes the rate (§9.1).
-pub(crate) fn estimate_tokens_per_pct(
+fn estimate_empirical_rate(
     conn: &Connection,
     peer_id: &str,
     account_id: &str,
-) -> Result<Option<f64>> {
-    let since_7d = (Utc::now() - ChronoDuration::days(7))
+    now: DateTime<Utc>,
+) -> Result<Option<EmpiricalRate>> {
+    let since_7d = (now - ChronoDuration::days(7))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut stmt = conn.prepare(
         "SELECT weekly_remaining_pct, created_at
@@ -4923,6 +6146,13 @@ pub(crate) fn estimate_tokens_per_pct(
     if net_pct_drop < 1.0 {
         return Ok(None);
     }
+    let sample_hours = match (
+        DateTime::parse_from_rfc3339(&peak_ts).ok(),
+        DateTime::parse_from_rfc3339(&latest_ts).ok(),
+    ) {
+        (Some(a), Some(b)) => ((b - a).num_seconds().max(60) as f64) / 3600.0,
+        _ => 1.0,
+    };
     let toks: i64 = conn.query_row(
         "SELECT COALESCE(SUM(input_tokens + cache_read_tokens + cache_write_tokens + output_tokens), 0)
          FROM token_deltas
@@ -4933,7 +6163,24 @@ pub(crate) fn estimate_tokens_per_pct(
     if toks <= 0 {
         return Ok(None);
     }
-    Ok(Some((toks as f64 / net_pct_drop).round()))
+    Ok(Some(EmpiricalRate {
+        tokens_per_pct: (toks as f64 / net_pct_drop).round(),
+        net_pct_drop,
+        sample_hours,
+    }))
+}
+
+/// Empirically estimate tokens consumed per 1% of weekly quota across the full current weekly
+/// cycle (up to 7 days back to the last weekly reset jump), using monotonic net drop
+/// `peak_older_pct - latest_pct` so ±1% `status_bar` vs `jsonl` rounding jitter never inflates
+/// or zeroes the rate (§9.1).
+#[allow(dead_code)]
+pub(crate) fn estimate_tokens_per_pct(
+    conn: &Connection,
+    peer_id: &str,
+    account_id: &str,
+) -> Result<Option<f64>> {
+    Ok(estimate_empirical_rate(conn, peer_id, account_id, Utc::now())?.map(|e| e.tokens_per_pct))
 }
 
 pub fn fmt_opt_pct(v: Option<f64>) -> String {
@@ -5760,13 +7007,14 @@ pub fn evaluate_budget_notices(
                         acct_emitted.push(rec);
                     }
                 } else {
-                    // Re-arm ONLY when remaining > 25.0% (or weekly reset pushed weekly > 25.0%)
-                    let recovered = eff_rem.map(|r| r > THROTTLED_REARM_PCT).unwrap_or(false)
-                        || (acc
-                            .weekly_remaining_pct
-                            .map(|r| r > THROTTLED_REARM_PCT)
-                            .unwrap_or(false)
-                            && !is_throttled_now);
+                    // Re-arm ONLY when no longer throttled AND (remaining > 25% OR routing returned FULL)
+                    let recovered = !is_throttled_now
+                        && (eff_rem.map(|r| r > THROTTLED_REARM_PCT).unwrap_or(false)
+                            || acc
+                                .weekly_remaining_pct
+                                .map(|r| r > THROTTLED_REARM_PCT)
+                                .unwrap_or(false)
+                            || peer.routing_status == "FULL");
                     if recovered {
                         st.throttled_active = false;
                     }
@@ -7731,5 +8979,365 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         assert_eq!(found.len(), 2, "got {found:?}");
         assert!(found.contains(&(root_tr, false)), "live root must be main (is_sub=false)");
         assert!(found.contains(&(sub_tr, true)), "descendant must be subagent (is_sub=true)");
+    }
+
+    fn mk_acct(
+        peer_id: &str,
+        account_id: &str,
+        plan_usd: f64,
+        is_active: bool,
+        weekly: Option<f64>,
+        weekly_resets_at: Option<String>,
+        five_hour: Option<f64>,
+        five_hour_resets_at: Option<String>,
+    ) -> AccountRecord {
+        AccountRecord {
+            peer_id: peer_id.to_string(),
+            account_id: account_id.to_string(),
+            plan_usd,
+            is_active,
+            five_hour_remaining_pct: five_hour,
+            five_hour_resets_at,
+            weekly_remaining_pct: weekly,
+            weekly_resets_at,
+            secondary_pool_remaining_pct: None,
+            credits_balance: None,
+            exhausted: false,
+            exhausted_at: None,
+            last_checked_at: None,
+            last_switched_at: None,
+            source: Some("usage_cmd".to_string()),
+            raw_note: None,
+        }
+    }
+
+    #[test]
+    fn edf_single_account_near_reset_stays_full_and_not_throttled() {
+        // Codex at 18% remaining with 5.1h left, burning 0.5%/hr -> projects 15.5% (>= 5% reserve) -> FULL!
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 14, 30, 0).unwrap();
+        let reset = (now + ChronoDuration::minutes(306)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let acc = mk_acct("codex", "default", 500.0, true, Some(18.0), Some(reset), Some(90.0), None);
+        let emp = EmpiricalRate {
+            tokens_per_pct: 100_000_000.0,
+            net_pct_drop: 12.0,
+            sample_hours: 24.0,
+        };
+        // 0.5%/hr = 50M tok/hr -> 150M / 3h, 1200M / 24h
+        let dec = evaluate_pool_pacing_and_throttle(
+            &[acc.clone()],
+            Some(&acc),
+            Some(18.0),
+            false,
+            &[],
+            false,
+            Some(&emp),
+            150_000_000,
+            1_200_000_000,
+            5.0,
+            5.0,
+            15.0,
+            3.0,
+            1.0,
+            now,
+        );
+        assert_eq!(dec.routing_status, "FULL", "18% with 5.1h left must NOT be throttled: {:?}", dec);
+        assert!((dec.routing_weight - 1.0).abs() < 1e-6);
+        assert_eq!(dec.pacing.throttle_mode, "none");
+        assert!(dec.pacing.projected_min_remaining_pct.unwrap() > 14.5);
+        assert!(dec.pacing.projected_excess_above_reserve_pct.unwrap() > 9.5);
+        assert!(dec.pacing.projected_waste_at_next_reset_pct.unwrap() > 9.5);
+    }
+
+    #[test]
+    fn edf_hard_floor_triggers_conserve_at_5_pct() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 14, 30, 0).unwrap();
+        let reset = (now + ChronoDuration::hours(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let acc = mk_acct("codex", "default", 500.0, true, Some(4.5), Some(reset.clone()), Some(80.0), None);
+        let dec = evaluate_pool_pacing_and_throttle(
+            &[acc.clone()],
+            Some(&acc),
+            Some(4.5),
+            false,
+            &[],
+            false,
+            None,
+            0,
+            0,
+            5.0,
+            5.0,
+            15.0,
+            3.0,
+            1.0,
+            now,
+        );
+        assert_eq!(dec.routing_status, "CONSERVE");
+        assert!((dec.routing_weight - 0.25).abs() < 1e-6);
+        assert_eq!(dec.pacing.throttle_mode, "hard_floor");
+
+        // When a healthy standby account exists above floor, do NOT hard-floor at 4.5%.
+        let standby = mk_acct("claude", "vimoin", 200.0, false, Some(65.0), Some(reset), Some(100.0), None);
+        let dec_pool = evaluate_pool_pacing_and_throttle(
+            &[acc.clone(), standby.clone()],
+            Some(&acc),
+            Some(4.5),
+            false,
+            &[&standby],
+            true,
+            None,
+            0,
+            0,
+            5.0,
+            5.0,
+            15.0,
+            3.0,
+            1.0,
+            now,
+        );
+        assert_ne!(dec_pool.pacing.throttle_mode, "hard_floor");
+        assert_eq!(dec_pool.routing_status, "FULL");
+    }
+
+    #[test]
+    fn edf_predictive_throttle_scales_smoothly_with_confidence() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 14, 30, 0).unwrap();
+        let reset = (now + ChronoDuration::hours(159)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let acc = mk_acct("agy", "default", 200.0, true, Some(89.7), Some(reset), Some(95.0), None);
+
+        // Same 1.5%/hr burn, low vs high calibration confidence.
+        let low_emp = EmpiricalRate {
+            tokens_per_pct: 100_000_000.0,
+            net_pct_drop: 3.0,
+            sample_hours: 4.0,
+        };
+        let high_emp = EmpiricalRate {
+            tokens_per_pct: 100_000_000.0,
+            net_pct_drop: 10.0,
+            sample_hours: 14.0,
+        };
+        let dec_low = evaluate_pool_pacing_and_throttle(
+            &[acc.clone()],
+            Some(&acc),
+            Some(89.7),
+            false,
+            &[],
+            false,
+            Some(&low_emp),
+            450_000_000,
+            3_600_000_000,
+            5.0,
+            5.0,
+            15.0,
+            3.0,
+            1.0,
+            now,
+        );
+        let dec_high = evaluate_pool_pacing_and_throttle(
+            &[acc.clone()],
+            Some(&acc),
+            Some(89.7),
+            false,
+            &[],
+            false,
+            Some(&high_emp),
+            450_000_000,
+            3_600_000_000,
+            5.0,
+            5.0,
+            15.0,
+            3.0,
+            1.0,
+            now,
+        );
+        assert!(dec_high.pacing.confidence > dec_low.pacing.confidence);
+        assert_eq!(dec_high.routing_status, "MODERATE");
+        assert_eq!(dec_high.pacing.throttle_mode, "predictive");
+        assert!(
+            dec_high.routing_weight < dec_low.routing_weight,
+            "higher confidence should throttle more firmly: high={} low={}",
+            dec_high.routing_weight,
+            dec_low.routing_weight
+        );
+        assert!(dec_high.routing_weight > 0.35 && dec_high.routing_weight < 0.85);
+    }
+
+    #[test]
+    fn edf_multi_account_staggered_resets_slightly_and_widely_spaced() {
+        // Case A: Slightly staggered Claude pool (tpurtell 2% / 83.4h, vimoin 14% / 96.4h)
+        let claude_pool = vec![
+            PoolAccountInput { weight: 1.0, remaining_pct: 2.0, reset_hours: Some(83.4) },
+            PoolAccountInput { weight: 1.0, remaining_pct: 14.0, reset_hours: Some(96.4) },
+        ];
+        let r_safe_claude = compute_edf_sustainable_rate(&claude_pool, 5.0).unwrap();
+        // tpurtell (2%) is already below the 5% reserve floor (0% usable); vimoin has 14% - 5% = 9% usable across 83.4h -> ~0.108%/hr!
+        assert!(
+            (r_safe_claude - (9.0 / 83.4)).abs() < 0.01,
+            "expected ~0.108%/hr, got {r_safe_claude}"
+        );
+        let (margin_burn, _waste) = simulate_edf_pool(&claude_pool, 2.2, 5.0);
+        assert!(margin_burn < -5.0, "burning 2.2%/hr with 16% over 83.4h must project severe deficit");
+
+        // Case B: Significantly staggered future 2x Google pool (acct1 60% / 48h, acct2 80% / 132h)
+        let google_pool = vec![
+            PoolAccountInput { weight: 1.0, remaining_pct: 60.0, reset_hours: Some(48.0) },
+            PoolAccountInput { weight: 1.0, remaining_pct: 80.0, reset_hours: Some(132.0) },
+        ];
+        let r_clear = compute_edf_clearing_rate(&google_pool, 5.0).unwrap();
+        // Clearing acct1 (60% -> 5% in 48h) requires 55 / 48 = 1.1458 %/hr!
+        assert!((r_clear - (55.0 / 48.0)).abs() < 0.02, "expected ~1.146%/hr, got {r_clear}");
+        let r_safe_google = compute_edf_sustainable_rate(&google_pool, 5.0).unwrap();
+        assert!(
+            r_safe_google >= r_clear,
+            "2-account pool sustainable rate ({r_safe_google}) must support clearing acct1 ({r_clear})"
+        );
+        // At clearing rate, EDF finishes acct1 cleanly at 5% with zero waste and >=5% margin across 132h!
+        let (margin_clear, waste_clear) = simulate_edf_pool(&google_pool, r_clear, 5.0);
+        assert!(margin_clear >= -0.1, "clearing rate must remain >= 5% reserve: margin={margin_clear}");
+        assert!(waste_clear < 0.5, "clearing rate should leave ~0 waste at 48h: waste={waste_clear}");
+        // At slow burn 0.40%/hr, EDF projects large expiring waste at acct1's 48h reset!
+        let (margin_slow, waste_slow) = simulate_edf_pool(&google_pool, 0.40, 5.0);
+        assert!(margin_slow > 20.0);
+        assert!((waste_slow - (60.0 - 0.40 * 48.0 - 5.0)).abs() < 0.5, "got waste={waste_slow}");
+    }
+
+    #[test]
+    fn pace_multiplier_slider_converges_to_target_reserve_at_reset() {
+        let reserve = 5.0;
+        for m in [0.5_f64, 1.0, 1.5, 2.0] {
+            let at_start = reserve + (100.0 - reserve) * 1.0_f64.powf(m);
+            let at_reset = reserve + (100.0 - reserve) * 0.0_f64.powf(m);
+            assert!((at_start - 100.0).abs() < 1e-6);
+            assert!((at_reset - reserve).abs() < 1e-6, "m={m} must land at 5% reserve at reset");
+        }
+        // Higher pace_multiplier targets lower remaining mid-week (burn faster early, still end at 5%).
+        let mid_normal = reserve + (100.0 - reserve) * 0.5_f64.powf(1.0);
+        let mid_fast = reserve + (100.0 - reserve) * 0.5_f64.powf(1.5);
+        assert!(mid_fast < mid_normal, "fast slider ({mid_fast}) should burn faster mid-week than 1.0 ({mid_normal})");
+
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 14, 30, 0).unwrap();
+        let reset = (now + ChronoDuration::hours(84)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let acc = mk_acct("agy", "default", 200.0, true, Some(80.0), Some(reset), Some(95.0), None);
+        let dec_1 = evaluate_pool_pacing_and_throttle(
+            &[acc.clone()], Some(&acc), Some(80.0), false, &[], false, None, 0, 0, 5.0, 5.0, 15.0, 3.0, 1.0, now,
+        );
+        let dec_fast = evaluate_pool_pacing_and_throttle(
+            &[acc.clone()], Some(&acc), Some(80.0), false, &[], false, None, 0, 0, 5.0, 5.0, 15.0, 3.0, 1.5, now,
+        );
+        assert!(
+            dec_fast.pacing.target_rate_pct_per_hr.unwrap() > dec_1.pacing.target_rate_pct_per_hr.unwrap(),
+            "pace_multiplier=1.5 should raise target_rate"
+        );
+    }
+
+    #[test]
+    fn effective_remaining_preserves_weekly_when_five_hour_expired_issue_152() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 14, 30, 0).unwrap();
+        let future_w = (now + ChronoDuration::hours(100)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let past_5h = (now - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let acc = mk_acct("agy", "default", 200.0, true, Some(85.0), Some(future_w), Some(0.0), Some(past_5h));
+        assert_eq!(effective_remaining(&acc, now), Some(85.0));
+        assert!(!weekly_past_reset(&acc, now));
+        assert!(five_hour_past_reset(&acc, now));
+    }
+
+    #[test]
+    fn standby_probe_persists_observation_and_paid_for_inactive_account() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"claude\"\n\n[peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"opus\"\n[[peers.claude.accounts]]\nid = \"tpurtell\"\nplan_usd = 200\n[[peers.claude.accounts]]\nid = \"vimoin\"\nplan_usd = 200\n";
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        // Make vimoin active, tpurtell standby.
+        conn.execute("UPDATE accounts SET is_active = CASE WHEN account_id='vimoin' THEN 1 ELSE 0 END WHERE peer_id='claude'", []).unwrap();
+
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 14, 0, 0).unwrap();
+        let reset = (t0 + ChronoDuration::hours(80)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut reading = ParsedUsage {
+            weekly_remaining_pct: Some(2.0),
+            weekly_resets_at: Some(reset.clone()),
+            secondary_pool_remaining_pct: Some(9.0),
+            account_label: Some("tpurtell@gmail.com".to_string()),
+            paid: Some(PaidReading::Spending {
+                spent: 0.0,
+                limit: 50.0,
+                unit: "USD".into(),
+                source: "claude_cache".into(),
+                observed_at: observed_iso(t0),
+                reset_at: Some("2027-01-01".into()),
+            }),
+            source: "claude_cache".into(),
+            observed_at: Some(t0),
+            ..Default::default()
+        };
+        tag_standby_source(&mut reading, t0);
+        assert_eq!(reading.source, "standby_probe");
+        record_usage_snapshot_at(&conn, "claude", "tpurtell", &reading, observed_iso(t0)).unwrap();
+        set_meta(&conn, &standby_probe_key("claude", "tpurtell"), &observed_iso(t0)).unwrap();
+
+        // Standby row + observed_at + paid persisted; active vimoin untouched.
+        let tp = account(&conn, "claude", "tpurtell");
+        assert_eq!(tp.weekly_remaining_pct, Some(2.0));
+        assert_eq!(tp.source.as_deref(), Some("standby_probe"));
+        assert!(observed_time(&conn, &observed_key("claude", "tpurtell", "weekly"), tp.weekly_remaining_pct).is_some());
+        assert!(saved_paid(&conn, "claude", "tpurtell").is_some());
+        assert_eq!(account(&conn, "claude", "vimoin").weekly_remaining_pct, None);
+
+        // Due checks: active account never due; freshly probed standby not due; overdue or post-reset standby due.
+        assert!(!standby_account_due(&ws, &conn, "claude", "vimoin", t0 + ChronoDuration::hours(10)));
+        assert!(!standby_account_due(&ws, &conn, "claude", "tpurtell", t0 + ChronoDuration::hours(2)));
+        assert!(standby_account_due(&ws, &conn, "claude", "tpurtell", t0 + ChronoDuration::hours(7)));
+        assert!(standby_account_due(&ws, &conn, "claude", "tpurtell", t0 + ChronoDuration::hours(81)));
+    }
+
+    #[test]
+    fn predictive_moderate_above_25_pct_does_not_flap_notices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini-4-neon-high\"\n";
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+
+        let now = Utc::now();
+        let reset = (now + ChronoDuration::hours(150)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // Baseline healthy observation at 95%
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 95.0, five_hour_remaining_pct = 95.0, weekly_resets_at = ?1, last_checked_at = ?2 WHERE peer_id = 'agy' AND account_id = 'default'",
+            params![reset, now_iso()],
+        ).unwrap();
+        assert!(evaluate_budget_notices(&ws, &conn).unwrap().is_empty());
+
+        // Add calibrated snapshots + fast token burn so agy enters predictive MODERATE while still at 70% (> 25%)!
+        let t_old = (now - ChronoDuration::hours(14)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let t_now = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        conn.execute(
+            "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, five_hour_remaining_pct, weekly_resets_at, source, created_at) VALUES ('agy', 'default', 82.0, 90.0, ?1, 'usage_cmd', ?2)",
+            params![reset, t_old],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO usage_snapshots (peer_id, account_id, weekly_remaining_pct, five_hour_remaining_pct, weekly_resets_at, source, created_at) VALUES ('agy', 'default', 70.0, 90.0, ?1, 'usage_cmd', ?2)",
+            params![reset, t_now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO token_deltas (peer_id, account_id, model, session_id, is_subagent, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens, created_at) VALUES ('agy', 'default', 'gemini-4-neon-high', 's1', 0, 100000000, 1000000000, 0, 100000000, 0, ?1)",
+            params![(now - ChronoDuration::minutes(30)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)],
+        ).unwrap();
+        conn.execute(
+            "UPDATE accounts SET weekly_remaining_pct = 70.0 WHERE peer_id = 'agy' AND account_id = 'default'",
+            [],
+        ).unwrap();
+
+        let rep = compute_budget_report(&ws, &conn).unwrap();
+        let agy = rep.peers.iter().find(|p| p.peer_id == "agy").unwrap();
+        assert_eq!(agy.routing_status, "MODERATE", "expected predictive MODERATE at 70%: {:?}", agy);
+
+        let n1 = evaluate_budget_notices(&ws, &conn).unwrap();
+        assert_eq!(n1.len(), 1);
+        assert_eq!(n1[0].transition, "throttled");
+        // Subsequent evaluations while STILL predictive MODERATE above 25% must NEVER re-fire!
+        conn.execute("UPDATE accounts SET weekly_remaining_pct = 68.0 WHERE peer_id = 'agy' AND account_id = 'default'", []).unwrap();
+        assert!(evaluate_budget_notices(&ws, &conn).unwrap().is_empty(), "predictive MODERATE above 25% must not flap");
+        conn.execute("UPDATE accounts SET weekly_remaining_pct = 66.0 WHERE peer_id = 'agy' AND account_id = 'default'", []).unwrap();
+        assert!(evaluate_budget_notices(&ws, &conn).unwrap().is_empty(), "predictive MODERATE above 25% must stay latched");
     }
 }
