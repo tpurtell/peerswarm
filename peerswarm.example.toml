@@ -29,6 +29,15 @@ restart_window_secs = 900
 base_backoff_secs = 15
 ready_timeout_secs = 25
 
+[alerts]
+# None of these can turn off the first alert for an approval prompt.
+# Remind you 2, 10 and 30 minutes after that alert, then every hour, until you tap Seen or the prompt is gone
+reminders = true
+# Use DeepSeek's check of each coordinator's screen. When it's off, its saved results are ignored
+screen_check = true
+# Let `peerswarm server-watch` run. It does nothing until you start it, usually as its own service
+server_watch = true
+
 [budget]
 # Moderate vendor load only when its LAST available account drops <= 20% remaining
 moderate_below_pct = 20.0
