@@ -1766,9 +1766,35 @@ function peerActivity(id) { // one line on what a coordinator is doing: AI summa
   if (it) { const ism = getSummary('item', it.id), t = ism?.short_title || it.title; return { text: `#${it.id} ${t}`, html: `${chip('item', it.id, { inline: true, word: false })} ${esc(t)}`, sm: null }; }
   return { text: p ? (p.diagnostic || 'No active item') : '', sm: null };
 }
+// ---------- A coordinator that may have stopped (item #129) ----------
+// peers[].stopped_reason and stopped_since: PeerSwarm saw agy's out-of-quota message or its feedback question on the
+// screen. It is a reading of the screen and can be wrong either way, so the label says "May be stopped". A missing or
+// unknown reason changes nothing. It says nothing about an account, so the Budget tab does not show it.
+const STOP_LABEL = 'May be stopped', STOP_WHY = { out_of_quota: 'out of quota', feedback_question: 'feedback question' };
+function stoppedOf(p) {
+  const r = p ? p.stopped_reason : null;
+  if (typeof r !== 'string' || !Object.hasOwn(STOP_WHY, r) || !p.pane_alive || p.status === 'dead') return null;
+  const at = typeof p.stopped_since === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(p.stopped_since) ? ms(p.stopped_since) : null;
+  return { reason: r, why: STOP_WHY[r], since: at != null && at - Date.now() <= READ_AHEAD_MS ? at : null };
+}
+function statusWord(p) { return stoppedOf(p) ? STOP_LABEL : String(p.status).replace(/_/g, ' '); }
+function stoppedCard(peer, s, alone) {
+  const said = s.reason === 'out_of_quota'
+    ? `${esc(peer)}'s out-of-quota message is the last thing on its screen. That doesn't prove that its quota or credits are at 0.`
+    : `A feedback question covers ${esc(peer)}'s prompt.`;
+  const when = s.since == null ? '' : new Date(s.since).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  return `<div class="card" data-stopped="${esc(s.reason)}" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+      <div class="meta" style="font-size:14px;flex-wrap:wrap">${pn(peer)}<span class="pill warn" style="white-space:normal;height:auto;min-height:24px;padding:3px 9px;flex:0 1 auto">${STOP_LABEL} · ${s.why}</span></div>
+      <div class="t2">${said}</div>
+      ${when ? `<div class="t3" data-since>Since ${esc(when)} · ${esc(agoWords(new Date(s.since).toISOString()))} · it may have started earlier</div>` : ''}
+      <div class="t3">PeerSwarm reads this from the screen and can be wrong: ${esc(peer)} may be working. PeerSwarm won't press anything to clear it.</div>
+      ${alone ? `<div class="acts"><button class="btn" data-act="peer" data-id="${esc(peer)}">Open ${esc(peer)}</button><button class="btn" data-act="peer-console" data-id="${esc(peer)}">Console</button></div>` : ''}
+    </div>`;
+}
 function statusPill(p) {
   if (!p) return '';
   if (!p.pane_alive || p.status === 'dead') return pill('crit', 'down');
+  if (stoppedOf(p)) return pill('warn', STOP_LABEL);
   if (p.breaker_state === 'open') return pill('crit', 'breaker open');
   if (p.schedule_state === 'paused') return pill('warn', 'paused');
   if (p.schedule_state === 'draining') return pill('warn', 'draining');
@@ -1901,10 +1927,11 @@ function terminalMatches(peer, e) { // when all there is is a recorded reason: l
   return { needle: needle.trim(), lines: readerText(text).split('\n').filter(l => l.toLowerCase().includes(n)).slice(-3) };
 }
 function statusDoc(peer) {
-  const p = peerOf(peer), e = statusEvidence(p);
+  const p = peerOf(peer), e = statusEvidence(p), stop = stoppedOf(p);
+  if (!e && stop) return { title: `${peer} · ${STOP_LABEL.toLowerCase()}`, statusPeer: peer, text: '', html: stoppedCard(peer, stop, true) };
   if (!e) return { title: `${peer} is fine`, statusPeer: peer, text: '', html: `<div class="card" style="padding:14px"><div class="meta">${pn(peer)}${statusPill(p)}</div><div class="t2" style="margin-top:8px">Nothing is flagged for ${esc(peer)} now.</div></div>` };
   const tm = e.exact ? { needle: '', lines: [] } : terminalMatches(peer, e);
-  const html = `<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
+  const html = `${stop ? stoppedCard(peer, stop, false) : ''}<div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
       <div class="meta" style="font-size:14px">${pn(peer)}${pill(e.sev === 'crit' ? 'crit' : 'warn', e.label)}${e.dismissed ? tag('dismissed') : ''}</div>
       <div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">${e.exact ? 'The line that set it off' : 'The reason on record'}</div>
       ${e.line ? `<pre class="md-code" style="white-space:pre-wrap;overflow-wrap:anywhere" data-copy="${esc(e.line)}" tabindex="0"><mark>${esc(e.line)}</mark></pre>
@@ -2007,7 +2034,7 @@ function renderChrome() {
   const openAsks = (SNAP.operator_asks || []).filter(a => a.status === 'open').length;
   const counts = {};
   for (const a of ALERTS) { const t = a.nav.tab; if (!t) continue; (counts[t] ||= { n: 0, sev: 'info' }).n++; if (a.sev === 'crit') counts[t].sev = 'crit'; else if (a.sev === 'warn' && counts[t].sev !== 'crit') counts[t].sev = 'warn'; }
-  for (const n of budgetNotices()) if (n.sev !== 'info') { (counts.budget ||= { n: 0, sev: 'info' }).n++; counts.budget.sev = n.sev === 'crit' || counts.budget.sev === 'crit' ? 'crit' : 'warn'; }
+  for (const n of budgetNotices()) if (n.sev !== 'info' && !n.stop) { (counts.budget ||= { n: 0, sev: 'info' }).n++; counts.budget.sev = n.sev === 'crit' || counts.budget.sev === 'crit' ? 'crit' : 'warn'; }
   for (const t of TABS) {
     const b = $('badge-' + t); if (!b) continue;
     let n = 0, cls = '';
@@ -2128,7 +2155,45 @@ function serverDigest() {
 // Operator notices (contract §9.2): informational entries, never decision asks. Today they are budget transitions:
 // credits starting, throttling, exhaustion, failover to a backup account and back. The server sends them as
 // `operator_notices` once it has them; until then there are none and nothing is drawn.
-const BN_SEEN = new Set(LS.get('ps_bn_seen', []));
+// A stop notice (kind "peer_notice", item #129) is not a budget notice, and its row can open again under the same id:
+// details.open_seq counts the openings. A dismissal on this device is kept as the id and that count, and hides the stop
+// notice only while the count is the same. read_at still hides any notice, so a dismissal on one device reaches the
+// others. Saved as "id" (count 1, which is also what an id saved by an older page means), "id:count", or "id:count:?"
+// while the server has not been seen to take the dismissal.
+function noticeSeq(x) { // 1 when it is missing; 0 when it cannot be read, which no dismissal matches
+  const d = x ? x.details : null;
+  if (d == null) return 1;
+  if (typeof d !== 'object' || Array.isArray(d)) return 0;
+  return d.open_seq == null ? 1 : Number.isSafeInteger(d.open_seq) && d.open_seq >= 1 ? d.open_seq : 0;
+}
+function bnSeenLoad() { // anything saved that is not a list of ids is read as nothing saved
+  const m = new Map(), raw = LS.get('ps_bn_seen', []);
+  for (const e of Array.isArray(raw) ? raw : []) {
+    if (typeof e !== 'string' && typeof e !== 'number') continue;
+    const r = /^(\d+):([1-9]\d{0,14})(:\?)?$/.exec(String(e)), id = r ? r[1] : String(e);
+    m.delete(id); m.set(id, { seq: r ? Number(r[2]) : 1, unsure: !!(r && r[3]) });
+  }
+  return m;
+}
+const BN_SEEN = bnSeenLoad();   // id -> { seq, unsure }
+const BN_WAIT = new Map();      // id -> the dismissal that has no answer yet
+function bnSeenSave() { LS.set('ps_bn_seen', [...BN_SEEN].slice(-200).map(([id, s]) => s.seq === 1 && !s.unsure ? id : `${id}:${s.seq}${s.unsure ? ':?' : ''}`)); }
+function bnSeenSet(id, seq, unsure) { BN_SEEN.delete(id); BN_SEEN.set(id, { seq, unsure }); bnSeenSave(); }
+function noticeHidden(n) { // a stop notice: only by a dismissal of this same opening. Any other notice: by its id, as before
+  const s = BN_SEEN.get(String(n.id));
+  return !!s && (!n.stop || s.seq === n.seq);
+}
+function settleNotices() { // with each snapshot from the server: a stop notice it did not mark as read is shown again
+  let changed = false;
+  for (const [id, s] of [...BN_SEEN]) {
+    if (!s.unsure || BN_WAIT.has(id)) continue;
+    const x = (Array.isArray(SNAP?.operator_notices) ? SNAP.operator_notices : []).find(y => y && String(y.id) === id);
+    if (!x) continue;
+    if (x.read_at) s.unsure = false; else BN_SEEN.delete(id);   // unread with this count: not taken. With another count: it opened again
+    changed = true;
+  }
+  if (changed) bnSeenSave();
+}
 function budgetNotices() {
   const raw = Array.isArray(SNAP?.operator_notices) ? SNAP.operator_notices : [];
   const titles = {
@@ -2140,20 +2205,41 @@ function budgetNotices() {
   };
   return raw.map(x => {
     const n = { id: x.id, kind: String(x.transition || x.kind || ''), peer: x.peer_id || '', account: x.account || '', from: x.old_state || '', to: x.new_state || '',
-      body: x.body || '', at: x.created_at, read: !!x.read_at, url: typeof x.url === 'string' && x.url.startsWith('/#') ? x.url.slice(1) : '' };
+      body: x.body || '', at: x.created_at, read: !!x.read_at, stop: x.kind === 'peer_notice', seq: noticeSeq(x), url: typeof x.url === 'string' && x.url.startsWith('/#') ? x.url.slice(1) : '' };
     n.sev = ['info', 'warn', 'crit'].includes(x.severity) ? x.severity : n.kind === 'exhausted' ? 'crit' : /throttl|credits/.test(n.kind) ? 'warn' : 'info';
     n.title = x.title || (titles[n.kind] ? titles[n.kind](n) : `${n.peer || 'Swarm'}: ${n.kind.replace(/_/g, ' ')}`);
     return n;
-  }).filter(n => n.id != null && !n.read && !BN_SEEN.has(String(n.id))).sort((a, b) => ms2(b.at) - ms2(a.at)).slice(0, 6);
+  }).filter(n => n.id != null && !n.read && !noticeHidden(n)).sort((a, b) => ms2(b.at) - ms2(a.at)).slice(0, 6);
 }
-function dismissBudgetNotice(id) {
-  BN_SEEN.add(String(id)); LS.set('ps_bn_seen', [...BN_SEEN].slice(-200));
+function dismissStopNotice(id, seq) { // seq is the count this page drew, never a newer one it has not seen
+  if (!Number.isSafeInteger(seq) || seq < 1) { toast('This notice has no readable count, so it stays until the stop ends.', { error: true }); return; }
+  if (!isUnlocked()) { openSettings('Unlock this device to dismiss.', true); return; }
+  const post = cap('budget.notices') && /^\d+$/.test(id), mine = {};
+  bnSeenSet(id, seq, post);
+  if (post) {
+    BN_WAIT.set(id, mine);
+    operatorPost('/api/operator/read', { scope: 'notice', notice_id: Number(id), open_seq: seq }, { quiet: true }).then(r => !!r && r.marked > 0, () => false).then(async (marked) => {
+      const s = BN_SEEN.get(id), done = () => { if (BN_WAIT.get(id) === mine) BN_WAIT.delete(id); };
+      if (marked) { if (s && s.seq === seq) { s.unsure = false; bnSeenSave(); } done(); return; }
+      // Not marked (an old count, or already read), refused, or no answer at all. It is not sent again. Only a snapshot
+      // asked for after this point can say which: if that one cannot be had, the next one from the server decides.
+      let snap = null;
+      try { const r = await api(SNAPSHOT_URL); if (r.ok && !fromSwCache(r)) snap = await r.json(); } catch {}
+      done();
+      if (snap) applySnapshot(snap);
+    });
+  }
+  HTML_CACHE.noticeList = null; renderNeeds(); renderChrome();
+}
+function dismissBudgetNotice(id, seq) {
+  if (seq !== undefined) { dismissStopNotice(String(id), Number(seq)); return; }
+  bnSeenSet(String(id), 1, false);
   if (cap('budget.notices') && isUnlocked() && /^\d+$/.test(String(id))) operatorPost('/api/operator/read', { scope: 'notice', notice_id: Number(id) }, { quiet: true }).catch(() => {});
   HTML_CACHE.noticeList = null; renderNeeds(); renderChrome();
 }
 function openNotice(id) { // a notice's own link when it has one (/#budget/codex), else the Budget tab for its coordinator
   const n = budgetNotices().find(x => String(x.id) === String(id));
-  if (n && n.peer && peerOf(n.peer) && /rate.?limit|breaker|health|quota_exhausted|peer_down|asking/.test(n.kind)) { openStatusEvidence(n.peer); return; }
+  if (n && n.peer && peerOf(n.peer) && (n.stop || /rate.?limit|breaker|health|quota_exhausted|peer_down|asking/.test(n.kind))) { openStatusEvidence(n.peer); return; }
   if (n && n.url) { closeAllSheets(); history.replaceState(null, '', n.url); applyRoute(); }
   else focusBudget(n ? n.peer : '');
 }
@@ -2208,9 +2294,9 @@ function renderNeeds() {
       <span class="sev" aria-hidden="true">${n.sev === 'info' ? 'i' : '!'}</span>
       <span class="xp-main" role="button" tabindex="0" data-act="notice-open" data-id="${esc(n.id)}" style="cursor:pointer">
         <span class="t1" style="font-size:15.5px">${esc(n.title)}</span>
-        ${n.body ? `<span class="t2">${mdPreview(n.body, C1)}</span>` : ''}
-        <span class="t3">Budget · ${agoWords(n.at)} · tap for the detail</span></span>
-      <button class="btn sm ghost" data-act="notice-seen" data-id="${esc(n.id)}" aria-label="Dismiss this notice">Got it</button>
+        ${n.body ? `<span class="t2"${n.stop ? ' style="overflow-wrap:anywhere"' : ''}>${n.stop ? esc(n.body) : mdPreview(n.body, C1)}</span>` : ''}
+        <span class="t3">${n.stop ? 'Coordinator stopped' : 'Budget'} · ${agoWords(n.at)} · tap for ${n.stop ? 'its status' : 'the detail'}</span></span>
+      <button class="btn sm ghost" data-act="notice-seen" data-id="${esc(n.id)}"${n.stop ? ` data-seq="${esc(n.seq)}"` : ''} aria-label="Dismiss this notice">Got it</button>
     </div>`).join(''));
   const alerts = ALERTS.map((a, i) => `
     <div class="alert ${a.sev}" role="button" tabindex="0" data-act="alert" data-i="${i}" style="cursor:pointer">
@@ -2235,10 +2321,10 @@ function renderNow() {
   if (!SNAP) return;
   const peers = SNAP.peers || [];
   put('peerChips', peers.map(p => {
-    const st = (!p.pane_alive || p.status === 'dead') ? 'down' : p.schedule_state !== 'active' && p.schedule_state ? p.schedule_state : String(p.status).replace(/_/g, ' ');
+    const st = (!p.pane_alive || p.status === 'dead') ? 'down' : stoppedOf(p) ? STOP_LABEL : p.schedule_state !== 'active' && p.schedule_state ? p.schedule_state : String(p.status).replace(/_/g, ' ');
     return `<button class="peerchip" style="--pc:${peerHex(p.id, p.vendor)}" data-act="peer" data-id="${esc(p.id)}" aria-label="Open ${esc(p.id)}">
       <b>${esc(p.id.toUpperCase())}${p.role === 'master' ? ' ★' : ''}</b>
-      <span>${esc(st)}${p.active_item_id ? ' · #' + p.active_item_id : ''}</span></button>`;
+      <span${stoppedOf(p) ? ' style="color:var(--warn)"' : ''}>${esc(st)}${p.active_item_id ? ' · #' + p.active_item_id : ''}</span></button>`;
   }).join(''));
 
   const res = SNAP.resources?.resources || [];
@@ -2459,7 +2545,7 @@ function renderConsoles(force) {
   }
   shown.forEach(p => {
     const s = PANES[p.id], el = $('term-' + p.id), key = `term:${p.id}:${mode}`;
-    $('termst-' + p.id).textContent = String(p.status).replace(/_/g, ' ');
+    $('termst-' + p.id).textContent = statusWord(p);
     $('termat-' + p.id).textContent = s ? `${s.width}×${s.height} · ${agoWords(s.updated_at)}` : 'offline';
     const sig = s ? s.content_hash : '-';
     if (el._sig === sig) return;
@@ -3821,7 +3907,7 @@ function renderChat(toEnd) {
   const cb = $('chatBody'), wasTop = cb.scrollTop;
   const held = streamState(chatKey()).follow ? null : chatHold(cb);
   const changed = putKeep('chatInner', top + (html || `<div class="empty" style="text-align:center">No messages with ${esc(peer === 'all' ? 'everyone' : peer)} yet.</div>`) +
-    (awaiting && pe ? `<div class="ev-notice">Waiting for ${esc(peer)} · ${esc(String(pe.status).replace(/_/g, ' '))}</div>` : ''));
+    (awaiting && pe ? `<div class="ev-notice">Waiting for ${esc(peer)} · ${esc(statusWord(pe))}</div>` : ''));
   const pin = chatPin(toEnd === 'open' ? true : null);   // opening or sending pins; otherwise the state decides, not where the view happens to be
   if (!pin.follow && changed && !chatRestore(cb, held)) setScroll(cb, wasTop);   // reading back: an update does not move the view
   pin.held = pin.follow ? null : chatHold(cb);
@@ -7221,7 +7307,7 @@ const ACT = {
   'peer-status'(d) { openStatusEvidence(d.id); },
   'status-dismiss'(d) { dismissStatus(d.peer, !!d.undo); },
   'digest-seen'() { markDigestSeen(); },
-  'notice-seen'(d) { dismissBudgetNotice(d.id); },
+  'notice-seen'(d) { dismissBudgetNotice(d.id, d.seq); },
   'notice-open'(d) { openNotice(d.id); },
   sort(d, el) { // two orders: the chip switches between them. More: it opens the menu.
     const o = SORTS[d.list].opts;
@@ -7357,6 +7443,7 @@ function applySnapshot(snap, opts = {}) {
   const firstLoad = !SNAP;
   SNAP = snap;
   SNAP_FROM_CACHE = !!opts.cached;
+  if (!opts.cached) settleNotices();
   if (!opts.cached) SNAP_AT = Date.now();
   if (MODE === 'live') {
     for (const m of (snap.mail || []).slice(0, 15).reverse()) {
