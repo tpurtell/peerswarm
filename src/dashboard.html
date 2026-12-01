@@ -3131,7 +3131,9 @@ function budgetRefreshSaid(peer, r, d) { // what one answer means, in one short 
     return { note: `The server is limiting refreshes${isFinite(wait) && wait > 0 ? `. Try again in ${fmtSecs(Math.ceil(wait))}` : ', and did not say for how long'}.`, bad: true };
   }
   if (r.status === 403) return { note: `The server refused this request${d && d.error ? `: ${String(d.error).slice(0, 160)}` : ''}.`, bad: true };
-  const typed = ' Nothing was typed.';
+  // "Nothing was typed" only with `peer_busy`, which the server gives before it sends a key. After a check that may have
+  // typed, or where the page cannot tell, no line says that none were sent, and the line of such a code wins over a reason.
+  const typed = code === 'peer_busy' ? ' Nothing was typed.' : '', sent = ['screen_changed', 'no_reading', 'refresh_failed'].includes(code);
   const by = {
     out_of_quota: `${peer} is out of quota, so its usage cannot be read.${typed}`,
     feedback_question: `${peer} is showing a feedback question.${typed}`,
@@ -3139,7 +3141,7 @@ function budgetRefreshSaid(peer, r, d) { // what one answer means, in one short 
     main_task_working: `${peer} is working on its main task.${typed}`,
     unknown_screen: `${peer} is not at an empty prompt.${typed}`,
     helper_running: `${peer} has a helper running, and Refresh would press keys in its terminal.${typed}`,
-    screen_changed: `${peer}’s screen changed during the refresh, so no more keys were sent.`,
+    screen_changed: 'The terminal changed during the check. PeerSwarm stopped when it noticed, but it may already have sent keys.',
     peer_busy: `${peer} is working, or not at an empty prompt.${typed}`,
     refresh_in_progress: `Something else is using ${peer}’s terminal right now. Try again shortly.`,
     unknown_peer: `The server has no coordinator called ${peer}.`,
@@ -3148,8 +3150,8 @@ function budgetRefreshSaid(peer, r, d) { // what one answer means, in one short 
     no_reading: 'No new reading came back in time.',
     refresh_failed: 'The refresh failed on the server.',
   };
-  const known = (Object.hasOwn(by, reason) && by[reason]) || (Object.hasOwn(by, code) && by[code]);
-  return { note: known || `Refresh could not run right now (${reason || code || 'HTTP ' + r.status}). It was not sent again.`, bad: true };
+  const known = (!sent && Object.hasOwn(by, reason) && by[reason]) || (Object.hasOwn(by, code) && by[code]);
+  return { note: known || `Refresh did not finish (${reason || code || 'HTTP ' + r.status}). It was not sent again.`, bad: true };
 }
 function budgetDraw() { renderBudget(); if (PEER_OPEN && PEER_MODE === 'overview') renderPeer(); }
 async function budgetRefresh(peer) {
