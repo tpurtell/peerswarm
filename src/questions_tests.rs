@@ -596,6 +596,7 @@ fn only_records_that_were_sent_can_be_sources() {
         ("Result: partly\nSome [item:7].", "partly"),
         ("Result: not found\nThe records don't say.", "not_found"),
         ("**Result:** Not found.\n\nIt isn't there.", "not_found"),
+        ("Result: not found\nNot there, made up [comment:999].", "not_found"),
     ] {
         let got = answer(text);
         assert_eq!(got["result"], result, "{text}");
@@ -609,9 +610,19 @@ fn only_records_that_were_sent_can_be_sources() {
         assert_eq!((got["answer"].as_str().unwrap().chars().count(), sources(&got)), (left, kept), "{filler}");
         assert_eq!((&got["cut_short"], &got["result"]), (&json!(true), &json!("partly")));
     }
-    let (result, _) = f.ask_all("Why?", vec![reply(json!({ "content": "Result: answered\nYes [item:7]" }), "length")]);
-    let got = result.unwrap();
-    assert_eq!((&got["cut_short"], &got["result"]), (&json!(true), &json!("partly")));
+    // Any result is `partly` if the answer was cut. One that's complete at exactly 4,000 characters isn't.
+    let mut wrong = Vec::new();
+    for (said, complete) in [("answered", "answered"), ("not found", "not_found")] {
+        for (chars, finish, cut) in [(10, "stop", false), (MAX_ANSWER, "stop", false), (MAX_ANSWER + 1, "stop", true), (10, "length", true)] {
+            f.sql("DELETE FROM schema_meta WHERE key = 'questions_asked'", &[]);
+            let text = format!("Result: {said}\n[item:7]{}", "x".repeat(chars - "⟦1⟧".chars().count()));
+            let got = f.ask_all("Why?", vec![reply(json!({ "content": text }), finish)]).0.unwrap();
+            if (&got["result"], &got["cut_short"]) != (&json!(if cut { "partly" } else { complete }), &json!(cut)) {
+                wrong.push((said, chars, finish, got["result"].clone(), got["cut_short"].clone()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "(said, characters, finish, result, cut_short): {wrong:?}");
 }
 
 #[test]
@@ -642,6 +653,44 @@ fn a_record_the_tools_never_showed_is_not_a_source_and_pages_add_up() {
     let full = |v: &Value| v["coverage"]["read_in_full"].as_i64().unwrap();
     let (one, two) = (run(1, long), run(2, long));
     assert_eq!((one["sources"][0]["id"].as_i64(), full(&one), full(&two)), (Some(long), full(&none), full(&none) + 1));
+}
+
+/// Nothing is sent from a record's end on, so a read there doesn't make the record a source or fully read.
+#[test]
+fn a_read_past_the_end_shows_nothing() {
+    let f = fx();
+    f.make_big();
+    let hidden = f.conn.query_row("SELECT MIN(id) FROM item_comments", [], |r| r.get::<_, i64>(0)).unwrap();
+    let tag = format!("comment:{hidden}");
+    let load = || load_item(&f.ws, &f.conn, ITEM, &|s: &str| s.to_string()).unwrap().unwrap();
+    let subject = load();
+    let end = subject.records[subject.find(&tag).unwrap()].chars;
+    let read = |froms: &[usize]| {
+        f.sql("DELETE FROM schema_meta WHERE key = 'questions_asked'", &[]);
+        let (mut round, mut shown) = (0, Vec::new());
+        let (result, _) = f.ask_fn("Why?", |body, _| {
+            round += 1;
+            if round == 1 {
+                let reads: Vec<_> = froms.iter().map(|from| ("read_records", json!({ "tags": [tag], "from": from }))).collect();
+                return Ok(calls(&reads));
+            }
+            shown = results(body).iter().map(|r| r["error"] == BAD_ARGS).collect();
+            Ok(says(&format!("Result: answered\nYes [{tag}]")))
+        });
+        let got = result.unwrap();
+        (shown, got["sources_removed"].as_i64().unwrap(), got["coverage"]["read_in_full"].as_i64().unwrap())
+    };
+    let (_, _, full) = read(&[end - 1]); // its last character, so it's a source but not read in full
+    let got = [end, end + 1, usize::MAX].map(|from| read(&[from]));
+    let after_a_real_read = read(&[0, end]);
+    // Only an empty record can be read from its end, which is 0.
+    let empty = f.comment(ITEM, "", "");
+    let subject = load();
+    let run = |from| Tool::Read(ReadArgs { tags: vec![format!("comment:{empty}")], from }).run(&subject, ONE_RESULT).1 .0.len();
+    let empty_reads = [None, Some(0), Some(1)].map(run);
+    assert_eq!(got, [(); 3].map(|_| (vec![true], 1, full)), "(refused, sources removed, read in full)");
+    assert_eq!(after_a_real_read, (vec![false, true], 0, full + 1), "an earlier read still counts");
+    assert_eq!(empty_reads, [1, 1, 0], "an empty record is shown only from its start");
 }
 
 // ---------- Limits ----------
@@ -755,6 +804,40 @@ fn tool_results_calls_and_bodies_stay_within_their_limits() {
     assert_eq!(result.unwrap()["coverage"]["complete"], false);
 }
 
+/// Related items come first, but have the same limits. Any that are left out still count, and the item always loads.
+#[test]
+fn related_items_stay_within_the_record_limits() {
+    let f = fx();
+    let load = || {
+        let subject = load_item(&f.ws, &f.conn, ITEM, &|s: &str| s.to_string()).unwrap().unwrap();
+        assert!(subject.find("item:7").is_some());
+        let chars: usize = subject.records.iter().map(|r| r.chars).sum();
+        (subject.records.len(), subject.total, chars <= MAX_LOADED)
+    };
+    let related = |id: i64, title: &str| {
+        f.item(id, title, "");
+        f.sql("INSERT INTO item_deps(blocker_id, blocked_id) VALUES(?1, 7)", &[&id]);
+    };
+    f.comment(ITEM, "codex", "small");
+    let tx = f.conn.unchecked_transaction().unwrap();
+    for id in 0..MAX_RECORDS as i64 + 5 {
+        related(100 + id, "Related");
+    }
+    tx.commit().unwrap();
+    let many = load();
+    let got = f.ask_all("Why?", vec![says("Result: not found\nNo.")]).0.unwrap();
+    assert_eq!((&got["coverage"]["complete"], &got["coverage"]["records_total"]), (&json!(false), &json!(MAX_RECORDS + 7)));
+    f.sql("DELETE FROM item_deps", &[]);
+    // Each is 900,000 bytes, so only two fit, and then the comment. The first has half as many characters.
+    for (id, title) in [(10, "é".repeat(450_000)), (11, "x".repeat(900_000)), (12, "x".repeat(900_000))] {
+        related(id, &title);
+    }
+    let big = load();
+    f.sql("UPDATE items SET body = ?1 WHERE id = 7", &[&"x".repeat(MAX_LOADED + 1)]);
+    let big_item = load();
+    assert_eq!((many, big, big_item), ((MAX_RECORDS, MAX_RECORDS + 7, true), (4, 5, true), (1, 5, false)));
+}
+
 #[test]
 fn two_questions_run_at_once_and_the_hourly_limit_survives_a_restart() {
     let mut f = fx();
@@ -846,6 +929,92 @@ fn failures_are_fixed_errors_with_no_retry_and_leave_the_summaries_alone() {
     assert!(f.logged().contains("Could not save a question's token use"));
 }
 
+/// A normal reply, but with this usage.
+fn with_usage(usage: Value) -> String {
+    let mut reply: Value = serde_json::from_str(&says("Result: answered\nYes [item:7]")).unwrap();
+    reply["usage"] = usage;
+    reply.to_string()
+}
+
+/// Before, large token counts could overflow the totals. Two large costs could add up to infinity, which is saved as
+/// null, so the totals couldn't be read again and every later question failed.
+#[test]
+fn a_bad_reply_or_a_full_total_never_blocks_a_later_question() {
+    let normal = || says("Result: answered\nYes [item:7]");
+    let count = |n: i64| with_usage(json!({ "prompt_tokens": n, "completion_tokens": n, "prompt_cache_hit_tokens": n }));
+    let cost = |n: f64| with_usage(json!({ "prompt_tokens": 1, "completion_tokens": 1, "cost": n }));
+    let full = json!({ today(): { "questions": i64::MAX, "calls": i64::MAX, "failures": i64::MAX, "input_tokens": i64::MAX, "output_tokens": 7,
+        "cached_tokens": i64::MAX, "calls_with_cached": 3, "cost": 1e300, "calls_with_cost": 3 } });
+    let mut outcomes = Vec::new();
+    for (why, saved, replies) in [
+        ("token counts", None, [count(i64::MAX), normal(), normal()]),
+        ("costs", None, [cost(f64::MAX), cost(f64::MAX), normal()]),
+        // This isn't valid JSON, so that call fails.
+        ("a cost that's too big for a number", None, [normal().replace("\"cost\":0.5", "\"cost\":1e999"), normal(), normal()]),
+        ("full totals", Some(&full), [normal(), normal(), normal()]),
+    ] {
+        let f = fx();
+        if let Some(saved) = saved {
+            db::set_meta(&f.conn, USAGE_KEY, &saved.to_string()).unwrap();
+        }
+        let codes = replies.map(|reply| {
+            let ask = std::panic::AssertUnwindSafe(|| f.ask_all("Why?", vec![reply]).0.map_or_else(|e| e.code.to_string(), |got| got["result"].as_str().unwrap().into()));
+            std::panic::catch_unwind(ask).unwrap_or_else(|_| "crashed".into())
+        });
+        if saved.is_some() && !codes.contains(&"crashed".to_string()) {
+            let day = f.day();
+            // What was full hasn't changed. Its usage is unknown, and the route's own totals still have room.
+            let want = Totals {
+                questions: i64::MAX, calls: i64::MAX, failures: i64::MAX, input_tokens: i64::MAX, output_tokens: 7, calls_without_usage: 3,
+                cached_tokens: i64::MAX, calls_with_cached: 3, cost: 1e300, calls_with_cost: 3,
+            };
+            let route = Totals { questions: 3, calls: 3, input_tokens: 3000, output_tokens: 150, cached_tokens: 300, calls_with_cached: 3,
+                cost: 1.5, calls_with_cost: 3, ..Totals::default() };
+            assert!(day.all == want && day.routes.values().eq([&route]), "{day:?}");
+        }
+        outcomes.push((why, codes));
+    }
+    let all = ["answered"; 3].map(String::from);
+    let one_failed = ["provider_failed", "answered", "answered"].map(String::from);
+    assert_eq!(outcomes, [("token counts", all.clone()), ("costs", all.clone()), ("a cost that's too big for a number", one_failed), ("full totals", all)]);
+}
+
+/// Only the impossible part is unknown, and it's never 0. The input and output share one count, so if either is
+/// unknown, both are. Cached tokens are part of the input, so without it they're unknown too.
+#[test]
+fn impossible_usage_is_unknown() {
+    let (most, cost) = (10_000_000, 1_000.0);
+    let usage = |input: Value, output: Value, cached: Value, cost: Value| {
+        json!({ "prompt_tokens": input, "completion_tokens": output, "prompt_tokens_details": { "cached_tokens": cached }, "cost": cost })
+    };
+    let mut wrong = Vec::new();
+    for (why, usage, tokens, cached, cost) in [
+        ("the highest that's allowed", usage(json!(most), json!(most), json!(most), json!(cost)), Some((most, most)), Some(most), Some(cost)),
+        ("real zeros", usage(json!(0), json!(0), json!(0), json!(0)), Some((0, 0)), Some(0), Some(0.0)),
+        ("input too high", usage(json!(most + 1), json!(5), json!(5), json!(0.25)), None, None, Some(0.25)),
+        ("output too high", usage(json!(10), json!(most + 1), json!(4), json!(0.25)), None, Some(4), Some(0.25)),
+        ("more cached than input, and too high a cost", usage(json!(10), json!(5), json!(11), json!(cost + 0.5)), Some((10, 5)), None, None),
+        ("negative", usage(json!(-1), json!(5), json!(-1), json!(-1.0)), None, None, None),
+        ("negative cached tokens and cost", usage(json!(10), json!(5), json!(-1), json!(-0.5)), Some((10, 5)), None, None),
+        ("far too high", usage(json!(u64::MAX), json!(i64::MAX), json!(i64::MAX), json!(f64::MAX)), None, None, None),
+        ("not numbers", usage(json!("10"), json!(5), json!("NaN"), json!("NaN")), None, None, None),
+    ] {
+        let f = fx();
+        let got = f.ask_all("Why?", vec![with_usage(usage)]).0.unwrap();
+        let want = Totals {
+            questions: 1, calls: 1, calls_without_usage: i64::from(tokens.is_none()), input_tokens: tokens.unwrap_or_default().0,
+            output_tokens: tokens.unwrap_or_default().1, cached_tokens: cached.unwrap_or(0), calls_with_cached: i64::from(cached.is_some()),
+            cost: cost.unwrap_or(0.0), calls_with_cost: i64::from(cost.is_some()), ..Totals::default()
+        };
+        let shown = json!({ "calls": 1, "input_tokens": tokens.map(|t| t.0), "output_tokens": tokens.map(|t| t.1) });
+        if f.days() != want || got["usage"] != shown {
+            wrong.push((why, got["usage"].clone(), f.days()));
+        }
+        assert_eq!(f.ask_all("Why?", vec![says("Result: answered\nYes [item:7]")]).0.unwrap()["result"], "answered", "{why}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn a_question_ends_within_45_seconds() {
     let f = fx();
@@ -870,6 +1039,67 @@ fn a_question_ends_within_45_seconds() {
     assert_eq!(run(&[20_000, 45_000], true), (Err((504, "timed_out", true)), vec![25_000]));
     assert_eq!(run(&[0, 37_001, 45_000], false).0, Err((504, "timed_out", true)), "too little time for another call");
     assert_eq!(run(&[37_001], false), (Err((504, "timed_out", false)), vec![]), "loading took too long, so nothing was sent");
+}
+
+/// Saving a call can wait for the database. Here, the clock jumps as soon as a call is saved, which leaves 7 seconds.
+#[test]
+fn a_call_is_not_sent_if_saving_it_left_too_little_time() {
+    let mut outcomes = Vec::new();
+    for saved in [1, 2] {
+        let f = with_fallbacks(&[(DIRECT, "deepseek-direct", "second.key")]);
+        std::fs::write(f.ws.repo_root.join("second.key"), "second").unwrap();
+        if saved == 2 {
+            f.make_big();
+        }
+        let clock = || Duration::from_secs(if f.days().calls >= saved { 38 } else { 0 });
+        let (result, sent) = ask_routes(&f, &clock, |_| Ok(calls(&[("list_records", json!({}))])));
+        let failure = result.unwrap_err();
+        outcomes.push((sent.len(), failure.code, failure.counted));
+        if sent.len() as i64 == saved - 1 {
+            // The saved call's usage and cost stay unknown. Only an earlier call that was sent has any.
+            let n = saved - 1;
+            let want = Totals {
+                questions: 1, calls: saved, failures: 1, input_tokens: 1000 * n, output_tokens: 50 * n, calls_without_usage: 1,
+                cached_tokens: 100 * n, calls_with_cached: n, cost: 0.5 * n as f64, calls_with_cost: n,
+            };
+            let day = f.day();
+            assert!(day.all == want && day.routes.len() == 1 && day.routes.values().all(|t| *t == want), "{day:?}");
+            assert!(f.logged().contains(&format!("timed_out, {saved} call(s), unknown tokens")), "{}", f.logged());
+        }
+    }
+    assert_eq!(outcomes, [(0, "timed_out", Some(true)), (1, "timed_out", Some(true))], "(calls sent, code, counted)");
+}
+
+/// A reply that was cut off can still have tool calls. They never run, even if the reply has no text.
+#[test]
+fn a_cut_off_reply_never_runs_its_tools() {
+    let mut outcomes = Vec::new();
+    // A small item's only call is its last one.
+    for (big, cut_at) in [(false, 1), (true, 1), (true, 4)] {
+        for text in ["Result: answered\nYes [item:7]", "", "Result: answered"] {
+            let f = fx();
+            if big {
+                f.make_big();
+            }
+            let tool = json!([{ "id": "MODELID", "type": "function", "function": { "name": "list_records", "arguments": "{}" } }]);
+            let mut round = 0;
+            let (result, sent) = f.ask_fn("Why?", |_, _| {
+                round += 1;
+                Ok(match round {
+                    n if n < cut_at => calls(&[("list_records", json!({}))]),
+                    n if n == cut_at => reply(json!({ "content": text, "tool_calls": tool }), "length"),
+                    _ => says("Result: answered\nLater [item:7]"),
+                })
+            });
+            let got = result.map_or_else(|e| e.code.to_string(), |got| format!("{} {} {}", got["result"], got["cut_short"], got["answer"]));
+            outcomes.push((big, cut_at, sent.len(), got));
+        }
+    }
+    let want: Vec<_> = [(false, 1), (true, 1), (true, 4)]
+        .into_iter()
+        .flat_map(|(big, n)| ["\"partly\" true \"Yes ⟦1⟧\"", "provider_failed", "provider_failed"].map(|got| (big, n, n, got.to_string())))
+        .collect();
+    assert_eq!(outcomes, want, "(big, the cut-off call, calls sent, result)");
 }
 
 #[test]

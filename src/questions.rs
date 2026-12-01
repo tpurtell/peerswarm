@@ -85,6 +85,14 @@ const ID_WINDOW_MS: i64 = 60 * 60 * 1000;
 const KEEP_ASKED_SECS: i64 = 3 * 60 * 60;
 const MAX_ASKED: usize = 180;
 
+/// A call that says it used more than this is wrong, so that part of its usage is unknown. A call is at most 110,000
+/// characters and 900 output tokens, and the highest estimate for a whole question was $0.088.
+const MAX_CALL_TOKENS: i64 = 10_000_000;
+const MAX_CALL_COST: f64 = 1_000.0;
+/// A saved total can't pass this: 60 questions an hour, with 4 calls each at `MAX_CALL_COST`, is under 6 million a day.
+/// It's also small enough that adding a call's normal cost still changes it.
+const MAX_SAVED_COST: f64 = 1e9;
+
 const HOUR_KEY: &str = "questions_asked";
 const USAGE_KEY: &str = "questions_usage";
 const USAGE_DAYS: i64 = 30;
@@ -229,6 +237,7 @@ struct Spent {
     item: Option<i64>,
     counted: bool,
     left_this_hour: usize,
+    /// The saved calls. The last one may not have been sent.
     calls: usize,
     /// None once any call's usage is missing.
     tokens: Option<(i64, i64)>,
@@ -333,6 +342,12 @@ fn answer(
             return Err(Failure::timed_out());
         }
         save_before_call(ws, conn, spent, &route, &hash, clock.now_ms / 1000)?;
+        // Saving can wait for the database. Undoing it could wait again, so a call that isn't sent now stays counted,
+        // and its usage stays unknown.
+        if left() < MIN_CALL_TIME {
+            spent.tokens = None;
+            return Err(Failure::timed_out());
+        }
         chat.calls_left -= 1;
         let raw = model(&route, &body, left().min(CALL_TIME));
         let reply: Option<Value> = raw.as_ref().ok().and_then(|r| serde_json::from_str(r).ok());
@@ -432,11 +447,11 @@ fn save_before_call(
     let route = format!("{} {}", route.api_base.trim_end_matches('/'), route.model);
     let new_route = spent.route != route;
     update_usage(conn, &spent.day, |d| {
-        d.all.questions += i64::from(first);
-        d.route(&route).questions += i64::from(new_route);
+        add(&mut d.all.questions, first);
+        add(&mut d.route(&route).questions, new_route);
         d.both(&route, |t| {
-            t.calls += 1;
-            t.calls_without_usage += 1;
+            add(&mut t.calls, true);
+            add(&mut t.calls_without_usage, true);
         });
     })
     .map_err(|_| Failure::failed())?;
@@ -448,9 +463,9 @@ fn save_before_call(
 /// Add a failure to its route's totals, and to the question totals if the question failed too.
 fn save_failure(ws: &Workspace, conn: &Connection, spent: &Spent, question: bool) {
     let saved = update_usage(conn, &spent.day, |d| {
-        d.all.failures += i64::from(question);
+        add(&mut d.all.failures, question);
         if !spent.route.is_empty() {
-            d.route(&spent.route).failures += 1;
+            add(&mut d.route(&spent.route).failures, true);
         }
     });
     if saved.is_err() {
@@ -512,7 +527,8 @@ fn saved<T: DeserializeOwned + Default>(conn: &Connection, key: &str) -> Result<
     Ok(raw.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default())
 }
 
-/// One UTC day's totals, for all routes together and for each one. They aren't a bill: a crash can lose a call's usage.
+/// One UTC day's totals, for all routes together and for each one. They aren't a bill: a crash can lose a call's usage,
+/// and a saved call isn't always sent.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Day {
@@ -550,6 +566,30 @@ struct Totals {
     calls_with_cost: i64,
 }
 
+impl Totals {
+    /// Add one call's usage. A part that's unknown, or that its total has no room for, changes nothing. So it's still
+    /// counted as unknown. The input and output share one count, so they're only added together.
+    fn add_usage(&mut self, tokens: Option<(i64, i64)>, cached: Option<i64>, cost: Option<f64>) {
+        let tokens = tokens.and_then(|(i, o)| self.input_tokens.checked_add(i).zip(self.output_tokens.checked_add(o)));
+        if let Some((input, output)) = tokens {
+            (self.input_tokens, self.output_tokens) = (input, output);
+            self.calls_without_usage = self.calls_without_usage.saturating_sub(1);
+        }
+        if let Some((cached, calls)) = cached.and_then(|c| self.cached_tokens.checked_add(c)).zip(self.calls_with_cached.checked_add(1)) {
+            (self.cached_tokens, self.calls_with_cached) = (cached, calls);
+        }
+        let cost = cost.map(|c| self.cost + c).filter(|total| *total <= MAX_SAVED_COST);
+        if let Some((cost, calls)) = cost.zip(self.calls_with_cost.checked_add(1)) {
+            (self.cost, self.calls_with_cost) = (cost, calls);
+        }
+    }
+}
+
+/// Add one to a count, if it applies. A full count stays as it is.
+fn add(count: &mut i64, applies: bool) {
+    *count = count.saturating_add(i64::from(applies));
+}
+
 fn today() -> String {
     Utc::now().format("%Y-%m-%d").to_string()
 }
@@ -565,29 +605,22 @@ fn update_usage(conn: &Connection, day: &str, change: impl FnOnce(&mut Day)) -> 
     Ok(())
 }
 
-/// Add a reply's usage. If it's missing, the call stays counted without any.
+/// Add a reply's usage. Any part that's missing or impossible stays unknown.
 fn save_usage(ws: &Workspace, conn: &Connection, spent: &mut Spent, reply: Option<&Value>) {
     let usage = reply.map(|r| &r["usage"]).unwrap_or(&Value::Null);
-    let count = |v: &Value| v.as_i64().filter(|n| *n >= 0);
-    let Some((input, output)) = count(&usage["prompt_tokens"]).zip(count(&usage["completion_tokens"])) else {
-        spent.tokens = None;
+    let count = |v: &Value| v.as_i64().filter(|n| (0..=MAX_CALL_TOKENS).contains(n));
+    let input = count(&usage["prompt_tokens"]);
+    let tokens = input.zip(count(&usage["completion_tokens"]));
+    spent.tokens = spent.tokens.zip(tokens).and_then(|((i, o), (input, output))| i.checked_add(input).zip(o.checked_add(output)));
+    // DeepSeek's own field, then OpenRouter's. They're part of the input, so they can't be more than it.
+    let cached = count(&usage["prompt_cache_hit_tokens"])
+        .or_else(|| count(&usage["prompt_tokens_details"]["cached_tokens"]))
+        .filter(|cached| input.is_some_and(|input| *cached <= input));
+    let cost = usage["cost"].as_f64().filter(|c| (0.0..=MAX_CALL_COST).contains(c));
+    if tokens.is_none() && cached.is_none() && cost.is_none() {
         return;
-    };
-    spent.tokens = spent.tokens.map(|(i, o)| (i + input, o + output));
-    // DeepSeek's own field, then OpenRouter's.
-    let cached = count(&usage["prompt_cache_hit_tokens"]).or_else(|| count(&usage["prompt_tokens_details"]["cached_tokens"]));
-    let cost = usage["cost"].as_f64().filter(|c| *c >= 0.0);
-    let done = update_usage(conn, &spent.day, |d| {
-        d.both(&spent.route, |t| {
-            t.calls_without_usage -= 1;
-            t.input_tokens += input;
-            t.output_tokens += output;
-            t.cached_tokens += cached.unwrap_or(0);
-            t.calls_with_cached += i64::from(cached.is_some());
-            t.cost += cost.unwrap_or(0.0);
-            t.calls_with_cost += i64::from(cost.is_some());
-        })
-    });
+    }
+    let done = update_usage(conn, &spent.day, |d| d.both(&spent.route, |t| t.add_usage(tokens, cached, cost)));
     if done.is_err() {
         log(ws, "WARN", "Could not save a question's token use");
     }
@@ -807,13 +840,27 @@ fn load_item(ws: &Workspace, conn: &Connection, id: i64, clean: &dyn Fn(&str) ->
         }
     }
     related.remove(&id);
+    let mut chars = raw[0].text.chars().count();
+    let mut left_out = 0;
     for (other, how) in related {
-        if let Some([title, status]) = columns(&tx, "SELECT title, status FROM items WHERE id = ?1", other)? {
-            raw.push(Raw {
-                kind: "item", id: other, at: String::new(), who: String::new(), label: format!("Item #{other}"), url: None, open: false,
-                text: all_fields(&[("Related item", &title), ("It is", &how.join(", ")), ("State", &status)], &[]),
-            });
+        let how = how.join(", ");
+        let text = |title: &str, status: &str| all_fields(&[("Related item", title), ("It is", &how), ("State", status)], &[]);
+        // Its size is in bytes, with all its labels, so it's never less than the characters it adds.
+        let Some([size]) = columns(&tx, "SELECT length(CAST(title AS BLOB)) + length(CAST(status AS BLOB)) FROM items WHERE id = ?1", other)?
+        else {
+            continue;
+        };
+        let size = size.parse::<usize>()? + text("-", "-").len();
+        if raw.len() >= MAX_RECORDS || chars + size > MAX_LOADED {
+            left_out += 1;
+            continue;
         }
+        let [title, status] = columns(&tx, "SELECT title, status FROM items WHERE id = ?1", other)?.context("related item")?;
+        chars += size;
+        raw.push(Raw {
+            kind: "item", id: other, at: String::new(), who: String::new(), label: format!("Item #{other}"), url: None, open: false,
+            text: text(&title, &status),
+        });
     }
     let mut found: Vec<(String, &'static str, i64, usize)> = Vec::new();
     for (kind, sql) in index_queries(ws.config.github.intake_enabled) {
@@ -822,8 +869,7 @@ fn load_item(ws: &Workspace, conn: &Connection, id: i64, clean: &dyn Fn(&str) ->
         }
     }
     found.sort_unstable_by(|a, b| b.cmp(a));
-    let total = raw.len() + found.len();
-    let mut chars: usize = raw.iter().map(|r| r.text.chars().count()).sum();
+    let total = raw.len() + left_out + found.len();
     for (at, kind, id, size) in found {
         if raw.len() < MAX_RECORDS && chars + size <= MAX_LOADED {
             chars += size;
@@ -1146,7 +1192,14 @@ impl Tool {
                 for tag in &a.tags {
                     // Keep room to say that a record wasn't read.
                     let added = match subject.find(tag) {
-                        Some(record) => out.text(record, a.from.unwrap_or(0).min(subject.records[record].chars), usize::MAX),
+                        Some(record) => {
+                            let from = a.from.unwrap_or(0);
+                            // There's nothing to show from there on. Only a call with one tag can have `from`.
+                            if from > 0 && from >= subject.records[record].chars {
+                                return tool_error(BAD_ARGS);
+                            }
+                            out.text(record, from, usize::MAX)
+                        }
                         None => out.push(json!({ "tag": tag, "error": NOT_HERE })),
                     };
                     if !added && !out.push(json!({ "tag": tag, "error": "No room. Read it in another call." })) {
@@ -1335,7 +1388,8 @@ impl Reply {
         if !message.is_object() {
             return if finish == "content_filter" { Err(None) } else { provider_failed("the reply had no message") };
         }
-        let calls = message["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+        // If the reply was cut off, its tool calls are ignored.
+        let calls = message["tool_calls"].as_array().filter(|_| finish != "length").map(Vec::as_slice).unwrap_or_default();
         if !(matches!(finish, "stop" | "length") || (finish == "tool_calls" && !calls.is_empty())) {
             return Err(None);
         }
@@ -1417,7 +1471,7 @@ fn tidy_answer(reply: &Reply, subject: &Subject, seen: &Seen, clean: &dyn Fn(&st
             json!({ "n": n + 1, "kind": r.kind, "id": r.id, "label": r.label, "at": at, "url": r.url })
         })
         .collect();
-    if result == "answered" && (sources.is_empty() || removed > 0 || cut) {
+    if cut || (result == "answered" && (sources.is_empty() || removed > 0)) {
         result = "partly";
     }
     Some(Tidy { result, text, sources, removed, cut })
