@@ -717,6 +717,40 @@
   .bub .ctxrow { margin-top: 6px; }
   .disc { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
   .disc .bub { max-width: 92%; }
+  /* The item page (#164): a row of tabs that stays in view, and one section at a time. */
+  .itpage { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .ittabs-box { position: sticky; top: -12px; z-index: 3; margin: -12px -12px 0; background: var(--bg); border-bottom: 1px solid var(--line); min-width: 0; }
+  .ittabs { display: flex; gap: 6px; padding: 8px 12px; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; }
+  .ittabs::-webkit-scrollbar { display: none; }
+  .ittabs [role="tab"] { flex: none; min-height: 44px; padding: 0 13px; border-radius: 999px; border: 1px solid var(--line); background: var(--surf); color: var(--tx2); font-size: 14px; font-weight: 650; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+  .ittabs [role="tab"][aria-selected="true"] { background: var(--accent-bg); border-color: var(--accent-line); color: var(--tx); }
+  .ittabs [role="tab"]:focus-visible { outline-offset: -2px; border-radius: 999px; }
+  .ittabs .ct { color: var(--tx3); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  /* More tabs than fit: the side that has more fades out under an arrow. */
+  .ittabs-box::before, .ittabs-box::after { position: absolute; top: 0; bottom: 1px; width: 40px; pointer-events: none; opacity: 0; z-index: 1; display: flex; align-items: center; color: var(--tx); font-size: 22px; font-weight: 700; }
+  .ittabs-box::before { content: "‹"; left: 0; padding-left: 5px; background: linear-gradient(to right, var(--bg) 45%, transparent); }
+  .ittabs-box::after { content: "›"; right: 0; padding-right: 5px; justify-content: flex-end; background: linear-gradient(to left, var(--bg) 45%, transparent); }
+  .ittabs-box.more-l::before, .ittabs-box.more-r::after { opacity: 1; }
+  .itpanel { display: flex; flex-direction: column; gap: 12px; min-width: 0; outline: none; }
+  .itcard { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .ittitle { margin: 0; font-size: 18px; line-height: 1.3; font-weight: 700; color: var(--tx); overflow-wrap: anywhere; }
+  .itline { font-size: 14.5px; line-height: 1.42; color: var(--tx); overflow-wrap: anywhere; min-width: 0; }
+  .itk { display: inline-block; margin-right: 8px; font-size: 11.5px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: var(--tx3); }
+  .itchips { display: inline-flex; vertical-align: middle; max-width: 100%; }
+  .itlatest { cursor: pointer; padding: 8px 10px; border-radius: 10px; background: var(--surf2); }
+  .itlatest-t { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; color: var(--tx2); margin-top: 2px; }
+  .itneed { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 10px; border-radius: 10px; background: var(--warn-bg); color: var(--warn); cursor: pointer; font-weight: 650; }
+  .itneed .itk { color: inherit; flex: none; margin: 0; }
+  .itneed-t { flex: 1; min-width: 0; color: var(--tx); overflow-wrap: anywhere; }
+  .itprev { font-size: 14.5px; line-height: 1.45; color: var(--tx2); overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+  .itprev.hit { -webkit-line-clamp: 6; }
+  .itprev mark { background: var(--warn-bg); color: var(--tx); border-radius: 3px; padding: 0 1px; font-weight: 700; }
+  .itmore { min-height: 44px; padding: 0 4px; }
+  .itbar { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .itrow { min-width: 0; scroll-margin-top: 72px; }
+  .itupd { padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; min-width: 0; box-shadow: inset 3px 0 0 var(--pc); }
+  .itday { padding: 6px 14px; font-size: 12px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--tx3); background: var(--surf2); }
+  .itsec { align-items: center; min-height: 48px; }
   .secth { font-size: 12.5px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--tx3); padding: 2px 2px 0; }
   /* GitHub Inbound (contract 9.9): text from outside the swarm. Who wrote it is always in view. */
   .ghrole { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 999px; font-size: 12.5px; font-weight: 700; white-space: nowrap; flex: none; }
@@ -1246,11 +1280,9 @@ function fmtDay(t) { return FMT_CHAT_DAY ? FMT_CHAT_DAY.format(t) : new Date(t).
 function clock(iso) { const t = ms(iso); return t == null ? '' : fmtTime(t, FMT_CLOCK, { hour: 'numeric', minute: '2-digit' }); }
 function pct(v, d = 0) { return v == null ? '–' : `${Number(v).toFixed(d)}%`; }
 function cap(name) { return Array.isArray(SNAP?.capabilities) && SNAP.capabilities.includes(name); }
-let ITEM_DETAIL_SUMMARIES = null;
 function getSummary(type, id) {
   const k = String(id);
   return SNAP?.summaries?.[type]?.[k]
-    || ITEM_DETAIL_SUMMARIES?.[type]?.[k]
     || (typeof DOC !== 'undefined' && DOC?.itemData?.summaries?.[type]?.[k])
     || null;
 }
@@ -3692,6 +3724,7 @@ function renderAll() {
   if (SHEETS.includes('statusSheet')) renderStatus();
   if (DOC && DOC.linkPath && SHEETS.includes('artifactModal')) { const a = artifactByPath(DOC.linkPath), d = linkArtifactDoc(isLinkArtifact(a) ? a : null, DOC.linkPath); if (d.html !== DOC.html) { Object.assign(DOC, d); renderDoc(); } }
   if (DOC && DOC.gh === 'list' && docLive(DOC)) ghSync();
+  if (DOC && DOC.itemId) itemSync();
   if (DOC && DOC.statusPeer && SHEETS.includes('artifactModal')) { const d = statusDoc(DOC.statusPeer); if (d.html !== DOC.html) { Object.assign(DOC, d); renderDoc(); } }   // the evidence sheet follows the state
 }
 
@@ -4419,65 +4452,336 @@ function openDiscussion(kind, id) { // for things that are rows, not sheets (a r
   openDoc({ title: 'Discussion', kind: 'log', text: '', meta: '', html: `<div class="meta">${ctxChipHtml(r)}</div>` });
   docDiscussion(DOC, kind, r.id);
 }
-// ---------- The item page (#item/<id>) ----------
+// ---------- The item page (#item/<id>, #item/<id>/<section>) ----------
+// A long item (hundreds of comments, reviews and jobs) used to be one page hundreds of screens tall. Now:
+//   The first screen is the Overview: status and owner, the title, anything that waits on the operator, the saved
+//   summary and its "Next" (marked as AI, with its age), the latest update, and what is running or open right now.
+//   Everything else is a section behind the row of tabs that stays at the top: Updates (comments and messages),
+//   Reviews, Jobs, Merges, Files, History (events). A section with nothing in it has no tab.
+//   A section is built when it is opened, 30 rows at a time, newest first (the order is a choice kept on this device).
+//   A long comment is a few lines of plain words until it is opened; its Markdown is not built before that.
+//   "Find in updates" searches every update the server sent, not only the rows drawn.
+// While the page is open it follows the item. The snapshot says when something about the item changed (itemSig); only
+// then is the item asked for again, one request at a time. What is drawn is patched row by row (itemPatchList): a row
+// whose text did not change is not touched, so the section, the opened rows, the order, the scroll position, the
+// keyboard focus and anything typed all stay as they are. GET /api/item only reads.
+// A job log or a file opened from here takes this sheet; it carries a button back to the item, as it was left.
+const ITEM_TABS = [['overview', 'Overview', ''], ['updates', 'Updates', 'update'], ['reviews', 'Reviews', 'review'], ['jobs', 'Jobs', 'job'], ['merges', 'Merges', 'merge'], ['files', 'Files', 'file'], ['history', 'History', 'event']];
+const ITEM_STEP = 30;
+const ITEM_CAPS = { reviews: 100, jobs: 100, merges: 100, files: 100, history: 50 };   // how many of each the server sends at most
+const ITEM_PREF = { order: (LS.get('ps_item_view', null) || {}).order === 'old' ? 'old' : 'new' };   // a view choice only; purgeLocalData removes it
 function artifactRowHtml(a) {
   return isLinkArtifact(a) ? linkArtifactRow(a) : `<div class="xp-h" role="button" tabindex="0" data-act="artifact" data-path="${esc(a.rel_path)}"><div class="xp-main">
     <div class="meta nowrap">${tag(a.kind)}${a.peer_id ? pn(a.peer_id) : ''}<span class="spacer"></span><span class="num">${fmtTok(a.size_bytes)}B · ${ago(a.created_at)}</span></div>
     <div class="t1 clamp2" style="font-size:15px">${esc(a.description || String(a.rel_path || '').split('/').pop())}</div><div class="t3 mono clamp1">${esc(a.rel_path)}</div></div>${CHEV}</div>`;
 }
-function itemDoc(id, d, err) { // d: GET /api/item (rich), or null while it loads / when the server has no item.detail. err: why it did not load
-  const prevItemSums = ITEM_DETAIL_SUMMARIES;
-  ITEM_DETAIL_SUMMARIES = d?.summaries || null;
-  try {
+function itemNewView() { return { tab: 'overview', shown: {}, open: new Set(), q: '', top: {}, sig: null, at: 0, painted: 0, busy: false, timer: 0, stale: '', err: '' }; }
+function itemLong(text) { const s = String(text || ''); return s.length > 480 || s.split('\n').length > 9; }
+function itemPreview(text, n) { // plain words for a closed row: no Markdown is built until the row is opened
+  const s = mdPlain(String(text || '').replace(/```[\s\S]*?(```|$)/g, ' ').replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/\|/g, ' ')).replace(/\s+/g, ' ').trim();
+  return s.length > n ? s.slice(0, n).replace(/\s+\S*$/, '') + '…' : s;
+}
+function itemRowsOf(d, tab) { // the rows of one section as the server sent them: [{ key, t, r }]
+  if (!d) return [];
+  if (tab === 'updates') return (d.discussion || []).map(r => ({ key: discKey(r), t: r.created_at, r }));
+  if (tab === 'reviews') return (d.reviews || []).map(r => ({ key: 'review:' + r.id, t: r.created_at, r }));
+  if (tab === 'jobs') return (d.jobs || []).map(r => ({ key: 'job:' + r.id, t: r.started_at, r }));
+  if (tab === 'merges') return (d.merges || []).map(r => ({ key: 'merge:' + r.id, t: r.created_at, r }));
+  if (tab === 'files') return (d.artifacts || []).map(r => ({ key: 'artifact:' + (r.id ?? r.rel_path), t: r.created_at, r }));
+  if (tab === 'history') return (d.events || []).map(r => ({ key: 'event:' + r.id, t: r.created_at, r }));
+  return [];
+}
+function itemSorted(d, tab) { // in the chosen order; rows of the same moment keep the order of their ids
+  const rows = itemRowsOf(d, tab).map((x, i) => [x, ms(x.t) || 0, Number(x.r.id) || i]);
+  rows.sort((a, b) => a[1] - b[1] || a[2] - b[2]);
+  if (ITEM_PREF.order === 'new') rows.reverse();
+  return rows.map(x => x[0]);
+}
+function itemUpdText(r) { return String(ctxBody(r, attBody(r)) ?? ''); }
+function itemUpdActor(r) { return r.actor || r.from || r.from_peer || r.author || ''; }
+function itemFound(d, q) { // "Find in updates": every update the server sent whose text, subject or author holds the words
+  const rows = itemSorted(d, 'updates'), words = String(q || '').toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return rows;
+  return rows.filter(x => { const hay = (itemUpdActor(x.r) + ' ' + (x.r.to || '') + ' ' + (x.r.subject || '') + ' ' + itemUpdText(x.r)).toLowerCase(); return words.every(w => hay.includes(w)); });
+}
+function itemSnippet(text, q) { // the words around the first match, so a match deep in a long comment is on screen
+  const s = itemPreview(text, 1e9), w = String(q || '').toLowerCase().split(/\s+/).filter(Boolean)[0] || '', at = w ? s.toLowerCase().indexOf(w) : -1;
+  if (at < 0) return esc(itemPreview(text, 280));
+  const a = Math.max(0, at - 90), b = Math.min(s.length, at + w.length + 170);
+  return `${a ? '…' : ''}${esc(s.slice(a, at))}<mark>${esc(s.slice(at, at + w.length))}</mark>${esc(s.slice(at + w.length, b))}${b < s.length ? '…' : ''}`;
+}
+function itemWhen(iso, withClock) { const t = ms(iso); return `<span class="num itago" data-ago="${esc(iso || '')}"${withClock ? ' data-clock="1"' : ''} title="${t == null ? '' : esc(fmtDay(t) + ', ' + clock(iso))}"></span>`; }   // the words are filled in by itemAgo, so a row's text does not change as time passes
+function itemAgo(root) { root.querySelectorAll('[data-ago]').forEach(el => { const w = (el.dataset.clock ? clock(el.dataset.ago) + ' · ' : '') + agoWords(el.dataset.ago); if (el.textContent !== w) el.textContent = w; }); }
+function itemUpdateRow(x, iv) { // one comment or message: who, when, and its text (a long one closed to a few lines)
+  const r = x.r, actor = itemUpdActor(r), me = actor === 'operator', comment = r.origin === 'comment', body = itemUpdText(r);
+  const long = itemLong(body), open = !long || iv.open.has(x.key);
+  const mid = r.message_id ?? (comment ? null : r.id), peer = mid != null ? discPeer(r) : '';
+  const text = !body ? '' : open ? (me && !comment ? `<div class="bub-t">${fmtRefs(body)}</div>` : mdBody(body, comment ? CI : null))
+    : `<div class="itprev${iv.tab === 'updates' && iv.q ? ' hit' : ''}">${iv.tab === 'updates' && iv.q ? itemSnippet(body, iv.q) : esc(itemPreview(body, 280))}</div>`;
+  return `<div class="itupd${me ? ' me' : ''}" style="--pc:${me ? 'var(--accent)' : pvar(actor)}">
+    <div class="meta nowrap">${me ? '<b class="t1" style="font-size:14px">you</b>' : actor ? pn(actor) : '<span>someone</span>'}${r.to && r.to !== 'operator' ? `<span class="clamp1">→ ${esc(r.to)}</span>` : ''}${comment ? '' : tag(r.kind && r.kind !== 'chat' ? r.kind : 'message')}<span class="spacer"></span>${itemWhen(r.created_at, true)}</div>
+    ${r.subject && body && !body.startsWith(String(r.subject).slice(0, 40)) ? `<div style="font-weight:700">${fmtRefs(r.subject)}</div>` : ''}${text}${attStrip(r.attachments)}
+    ${long || peer ? `<div class="meta">${long ? `<button class="btn sm ghost itmore" data-act="item-more" data-key="${esc(x.key)}" aria-expanded="${open}">${open ? 'Show less' : `Show all · ${body.length.toLocaleString()} characters`}</button>` : ''}
+      ${peer ? `<button class="btn sm ghost itmore" data-act="disc-jump" data-mid="${esc(mid)}" data-peer="${esc(peer)}">Open in its thread</button>` : ''}</div>` : ''}</div>`;
+}
+function itemEventRow(e) {
+  return `<div class="xp-h" style="cursor:default"><div class="xp-main"><div class="meta nowrap">${tag(e.kind, 'mono')}${e.actor ? pn(e.actor) : ''}<span class="spacer"></span>${itemWhen(e.created_at)}</div><div class="t2">${mdLine(e.summary || '', C1)}</div></div></div>`;
+}
+function itemRowHtml(tab, x, iv) {
+  return tab === 'updates' ? itemUpdateRow(x, iv) : tab === 'reviews' ? reviewRow(x.r) : tab === 'jobs' ? jobRow(x.r) : tab === 'merges' ? mergeRow(x.r) : tab === 'files' ? artifactRowHtml(x.r) : itemEventRow(x.r);
+}
+// What is on screen keeps its nodes. Each region remembers the text it was drawn from (el._h); the same text again
+// touches nothing. A region that is drawn again gives the keyboard back to the control that had it.
+function itemFocusKey(root) { const a = document.activeElement; return a && a !== document.body && root.contains(a) ? [a.dataset.act || '', a.dataset.id || a.dataset.key || a.dataset.tab || '', a.id || ''] : null; }
+function itemRefocus(root, k) {
+  if (!k) return;
+  const el = (k[2] && root.querySelector('#' + CSS.escape(k[2]))) || [...root.querySelectorAll('[data-act]')].find(e => (e.dataset.act || '') === k[0] && (e.dataset.id || e.dataset.key || e.dataset.tab || '') === k[1]) || root.querySelector('[data-act]');
+  if (el) el.focus({ preventScroll: true });
+}
+function itemPut(el, html) {
+  if (!el || el._h === html) return false;
+  const k = itemFocusKey(el); el._h = html; el.innerHTML = html; itemRefocus(el, k);
+  if (html.includes('md-tablebox')) markTableOverflow(el);
+  return true;
+}
+function itemPatchList(box, want) { // want: [[key, html]] in order. Rows are added, moved, replaced or removed; the rest stay as they are.
+  const have = new Map(); for (const el of box.children) have.set(el.dataset.key, el);
+  let prev = null, changed = 0;
+  for (const [key, html] of want) {
+    let el = have.get(key); have.delete(key);
+    if (!el || el._h !== html) {
+      const neu = document.createElement('div'); neu.className = 'itrow'; neu.dataset.key = key; neu._h = html; neu.innerHTML = html;
+      if (el) { const k = itemFocusKey(el); el.replaceWith(neu); itemRefocus(neu, k); } else neu.dataset.fresh = '1';
+      if (html.includes('md-tablebox')) markTableOverflow(neu);
+      el = neu; changed++;
+    }
+    const at = prev ? prev.nextSibling : box.firstChild;
+    if (at !== el) box.insertBefore(el, at);
+    prev = el;
+  }
+  for (const el of have.values()) { el.remove(); changed++; }
+  return changed;
+}
+function itemScroller() { return $('modalContent').parentElement; }
+function itemBarHeight() { const t = $('itTabs'); return t ? t.offsetHeight : 0; }
+function itemAnchor(box) { // the first row the reader can see, and where it sits: rows that arrive above it must not move it
+  const sc = itemScroller(), top = sc.getBoundingClientRect().top + itemBarHeight();
+  if (sc.scrollTop < 4) return null;
+  for (const el of box.children) { const r = el.getBoundingClientRect(); if (r.bottom > top) return { el, off: r.top }; }
+  return null;
+}
+function itemHold(a) { if (a && a.el.isConnected) { const d = a.el.getBoundingClientRect().top - a.off; if (Math.abs(d) > 1) itemScroller().scrollTop += d; } }
+// ----- the Overview -----
+function itemFacts(id, d) { // from the snapshot and the loaded item: the item row itself, its links, and what is going on right now
   const snap = (SNAP.items || []).find(i => String(i.id) === String(id)) || {};
   const it = Object.assign({}, snap, d && d.item ? d.item : d || {});
-  const titleOf = (x) => { const y = (SNAP.items || []).find(i => String(i.id) === String(x)); return y ? (getSummary('item', y.id)?.short_title || y.title) : String(x) === String(it.parent_id) ? (it.parent_title || '') : ''; };
   const depIds = (k, fallback) => (d && Array.isArray(d[k]) ? d[k] : fallback.map(x => x.id));
-  const waits = depIds('blocked_by', blockersOf(Number(id))), blocks = depIds('blocks', blocksOf(Number(id)));
-  const lines = (ids) => `<div class="reflist">${ids.map(x => `<div>${chip('item', x, { kind: false })}<span class="rt">${esc(titleOf(x))}</span></div>`).join('')}</div>`;
-  const sect = (title, n, inner) => n ? `<section class="card"><div class="card-h"><div class="card-t">${esc(title)}</div><span class="spacer"></span><span class="t3">${n}</span></div><div class="list" style="border-top:1px solid var(--line)">${inner}</div></section>` : '';
-  const sm = smNorm(getSummary('item', id)), gh = SNAP.github_repo;
-  const rich = !!d, hist = rich ? [...(d.events || []).map(e => ({ t: e.created_at, html: `<div class="xp-h" style="cursor:default"><div class="xp-main"><div class="meta nowrap">${tag(e.kind, 'mono')}${e.actor ? pn(e.actor) : ''}<span class="spacer"></span><span>${agoWords(e.created_at)}</span></div><div class="t2">${mdLine(e.summary || '', C1)}</div></div></div>` })),
-      ...(d.comments || []).map(c => ({ t: c.created_at, html: `<div class="xp-h" style="cursor:default"><div class="xp-main"><div class="meta nowrap">${tag('comment')}${c.author_peer || c.author || c.actor ? pn(c.author_peer || c.author || c.actor) : ''}<span class="spacer"></span><span>${agoWords(c.created_at)}</span></div>${mdBody(c.body || '', CI, 'dim')}</div></div>` }))]
-      .sort((a, b) => (ms(b.t) || 0) - (ms(a.t) || 0)) : [];
-  const html = `<section class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
-      <div class="meta"><span class="tag mono" data-copy="item #${esc(id)}">#${esc(id)}</span>${it.status ? stPill('item', it.status) : ''}${it.priority ? tag(it.priority, it.priority) : ''}${it.kind ? tag(it.kind) : ''}<span class="spacer"></span>${it.owner_peer ? pn(it.owner_peer) : (it.status && !['done', 'cancelled'].includes(it.status) ? tag('unassigned', 'unassigned') : '')}</div>
-      ${sm && sm.line ? `<div class="ai">${mdLine(sm.line, CI)} ${aiMark(sm)}</div>` : ''}
-      ${it.body ? mdBody(it.body, CI) : (rich || err ? '' : '<div class="t3">Loading the description…</div>')}
-      <dl class="kvs">${it.updated_at ? `<dt>Updated</dt><dd>${agoWords(it.updated_at)}</dd>` : ''}
-        ${it.milestone_title ? `<dt>Milestone</dt><dd>${esc(it.milestone_title)}</dd>` : ''}
-        ${it.branch ? `<dt>Branch</dt><dd>${chip('branch', it.branch)}</dd>` : ''}
-        ${it.parent_id ? `<dt>Parent</dt><dd>${lines([it.parent_id])}</dd>` : ''}
-        ${waits.length ? `<dt>Waits on</dt><dd>${lines(waits)}</dd>` : ''}
-        ${blocks.length ? `<dt>Blocks</dt><dd>${lines(blocks)}</dd>` : ''}</dl>
-      <div class="meta">${aboutBtn('item', id, 'btn sm primary')}${it.gh_issue_number && gh ? `<a class="tag mono" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(gh)}/issues/${it.gh_issue_number}">GH #${it.gh_issue_number}</a>` : ''}${it.gh_pr_number && gh ? `<a class="tag mono" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(gh)}/pull/${it.gh_pr_number}">PR #${it.gh_pr_number}</a>` : ''}
-        <button class="btn sm" data-act="item" data-id="${esc(id)}">Show on the board</button></div>
-    </section>
-    ${!rich ? (err ? `<div class="empty">${esc(err)}</div>` : cap('item.detail') ? '<div class="empty">Loading reviews, merges, jobs and the discussion…</div>' : '') : `
-    ${sect('Reviews', (d.reviews || []).length, (d.reviews || []).map(reviewRow).join(''))}
-    ${sect('Merges', (d.merges || []).length, (d.merges || []).map(mergeRow).join(''))}
-    ${sect('Jobs', (d.jobs || []).length, (d.jobs || []).map(j => jobRow(j)).join(''))}
-    ${sect('Artifacts', (d.artifacts || []).length, (d.artifacts || []).map(artifactRowHtml).join(''))}
-    ${discSection('item', id, d.discussion || [])}
-    ${sect('History', hist.length, hist.map(h => h.html).join(''))}`}`;
-  return { title: `Item #${id}${it.title ? ' · ' + (sm?.title || it.title) : ''}`, kind: 'log', text: '', meta: '', html, itemId: String(id), ctx: { kind: 'item', id: String(id) } };
-  } finally { ITEM_DETAIL_SUMMARIES = prevItemSums; }
+  const asks = (SNAP.operator_asks || []).filter(a => String(a.item_id) === String(id) && (a.status || 'open') === 'open');
+  const disc = d ? d.discussion || [] : [], latest = disc.reduce((m, r) => (!m || (ms(r.created_at) || 0) >= (ms(m.created_at) || 0) ? r : m), null);
+  return { it, asks, latest, waits: depIds('blocked_by', blockersOf(Number(id))), blocks: depIds('blocks', blocksOf(Number(id))),
+    running: d ? (d.jobs || []).filter(j => j.status === 'running') : (SNAP.jobs || []).filter(j => String(j.item_id) === String(id) && j.status === 'running'),
+    reviewing: (d ? d.reviews || [] : (SNAP.reviews || []).filter(r => String(r.item_id) === String(id))).filter(r => r.status === 'pending' || r.status === 'in_progress'),
+    lastReview: d ? (d.reviews || []).reduce((m, r) => (!m || r.id > m.id ? r : m), null) : null, lastMerge: d ? (d.merges || []).reduce((m, r) => (!m || r.id > m.id ? r : m), null) : null };
 }
-async function openItem(id) { // the item page
-  if (!SNAP) return;
-  if (!cap('item.detail')) { showItem(id); return; }           // an older server: the board row is the item's page
-  openDoc(itemDoc(id, null));
-  history.replaceState(history.state, '', '#item/' + encodeURIComponent(id));
-  const doc = DOC;
-  const failed = (why) => { if (docLive(doc)) { Object.assign(doc, itemDoc(id, null, why)); renderDoc(); } };
+function itemRefChip(kind, r) { // a chip for a row of the loaded item, which the snapshot may no longer list
+  const label = kind === 'job' ? r.name : kind === 'review' ? `R${r.round ?? '?'} by ${r.reviewer_peer || 'nobody yet'}` : kind === 'merge' ? String(r.branch || '').replace(/^work\//, '') : '';
+  return ctxChipHtml({ kind, id: String(r.id), label: label || kind, status: r.status });
+}
+function itemHeadHtml(id, d, err) {
+  const f = itemFacts(id, d), it = f.it, sm = smNorm(getSummary('item', id)), gh = SNAP.github_repo, rich = !!d;
+  const stillOpen = (x) => { const y = (SNAP.items || []).find(i => String(i.id) === String(x)); return !y || !['done', 'cancelled'].includes(y.status); };
+  const waiting = f.waits.filter(stillOpen);
+  const some = (list, kind, tab) => list.slice(0, 3).map(r => itemRefChip(kind, r)).join('') + (list.length > 3 ? `<button class="btn sm ghost itmore" data-act="item-tab" data-tab="${tab}">and ${list.length - 3} more</button>` : '');
+  // The saved summary was written at one moment. When something was said after that, the page says so, and the facts
+  // below it (asks, jobs, reviews, merges) are the live ones.
+  const behind = sm && f.latest && ms(sm.at) != null && (ms(f.latest.created_at) || 0) > ms(sm.at) ? '<span class="t3"> · written before the latest update</span>' : '';
+  const lu = f.latest, luActor = lu ? itemUpdActor(lu) : '';
+  return `<div class="meta"><span class="tag mono" data-copy="item #${esc(id)}">#${esc(id)}</span>${it.status ? stPill('item', it.status) : ''}${it.priority ? tag(it.priority, it.priority) : ''}${it.kind ? tag(it.kind) : ''}<span class="spacer"></span>${it.owner_peer ? pn(it.owner_peer) : (it.status && !['done', 'cancelled'].includes(it.status) ? tag('unassigned', 'unassigned') : '')}</div>
+    ${it.title ? `<h3 class="ittitle">${fmtRefs(it.title)}</h3>` : ''}
+    ${f.asks.map(a => `<div class="itneed" role="button" tabindex="0" data-act="ask" data-id="${esc(a.id)}"><span class="itk">Needs you</span><span class="itneed-t">${fmtRefs(a.subject || 'A decision is waiting')}</span>${CHEV}</div>`).join('')}
+    ${!f.asks.length && Array.isArray(SNAP.operator_asks) ? '<div class="t3">No open decision is linked to this item.</div>' : ''}
+    ${sm && sm.line ? `<div class="itline"><span class="itk">Summary</span>${mdLine(sm.line, CI)} ${aiMark(sm)}${behind}</div>` : ''}
+    ${sm && sm.next ? `<div class="itline"><span class="itk">Next</span>${mdLine(sm.next, CI)} ${aiMark(sm)}${behind}</div>` : ''}
+    ${lu ? `<div class="itline itlatest" role="button" tabindex="0" data-act="item-go" data-tab="updates" data-key="${esc(discKey(lu))}" aria-label="Latest update, from ${esc(luActor === 'operator' ? 'you' : luActor || 'someone')}. Open it.">
+        <span class="itk">Latest</span><b>${esc(luActor === 'operator' ? 'you' : luActor || 'someone')}</b> · ${itemWhen(lu.created_at)}<span class="itlatest-t">${esc(itemPreview(itemUpdText(lu) || lu.subject || '', 200))}</span></div>` : ''}
+    ${f.running.length ? `<div class="itline"><span class="itk">Running</span><span class="meta itchips">${some(f.running, 'job', 'jobs')}</span></div>` : ''}
+    ${f.reviewing.length ? `<div class="itline"><span class="itk">In review</span><span class="meta itchips">${some(f.reviewing, 'review', 'reviews')}</span></div>` : ''}
+    ${waiting.length ? `<div class="itline"><span class="itk">Waits on</span><span class="meta itchips">${waiting.slice(0, 4).map(x => chip('item', x, { kind: false })).join('')}</span></div>` : ''}
+    ${f.lastReview && !f.reviewing.includes(f.lastReview) || f.lastMerge ? `<div class="itline"><span class="itk">Last</span><span class="meta itchips">${f.lastReview && !f.reviewing.includes(f.lastReview) ? itemRefChip('review', f.lastReview) : ''}${f.lastMerge ? itemRefChip('merge', f.lastMerge) : ''}</span></div>` : ''}
+    ${!rich ? (err ? `<div class="banner crit" style="border-radius:10px">${esc(err)}</div><button class="btn sm" data-act="item-retry" style="align-self:flex-start">Try again</button>` : '<div class="t3">Loading the rest of this item…</div>') : ''}
+    <div class="meta">${aboutBtn('item', id, 'btn sm primary')}${it.gh_issue_number && gh ? `<a class="tag mono" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(gh)}/issues/${it.gh_issue_number}">GH #${it.gh_issue_number}</a>` : ''}${it.gh_pr_number && gh ? `<a class="tag mono" target="_blank" rel="noopener noreferrer" href="https://github.com/${esc(gh)}/pull/${it.gh_pr_number}">PR #${it.gh_pr_number}</a>` : ''}
+      <button class="btn sm" data-act="item" data-id="${esc(id)}">Show on the board</button></div>`;
+}
+function itemAboutHtml(id, d, iv) { // the description (a long one closed to a few lines) and the item's links
+  const f = itemFacts(id, d), it = f.it;
+  const titleOf = (x) => { const y = (SNAP.items || []).find(i => String(i.id) === String(x)); return y ? (getSummary('item', y.id)?.short_title || y.title) : String(x) === String(it.parent_id) ? (it.parent_title || '') : ''; };
+  const lines = (ids) => `<div class="reflist">${ids.map(x => `<div>${chip('item', x, { kind: false })}<span class="rt">${esc(titleOf(x))}</span></div>`).join('')}</div>`;
+  const body = String(it.body || ''), long = itemLong(body), open = !long || iv.open.has('desc');
+  return `<div class="secth">Description</div>
+    ${body ? (open ? mdBody(body, CI) : `<div class="itprev">${esc(itemPreview(body, 280))}</div>`) : `<div class="t3">${d ? 'This item has no description.' : 'Loading the description…'}</div>`}
+    ${long ? `<button class="btn sm ghost itmore" data-act="item-more" data-key="desc" aria-expanded="${open}" style="align-self:flex-start">${open ? 'Show less' : `Show all · ${body.length.toLocaleString()} characters`}</button>` : ''}
+    <dl class="kvs">${it.updated_at ? `<dt>Updated</dt><dd>${itemWhen(it.updated_at)}</dd>` : ''}
+      ${it.milestone_title ? `<dt>Milestone</dt><dd>${esc(it.milestone_title)}</dd>` : ''}
+      ${it.branch ? `<dt>Branch</dt><dd>${chip('branch', it.branch)}</dd>` : ''}
+      ${it.parent_id ? `<dt>Parent</dt><dd>${lines([it.parent_id])}</dd>` : ''}
+      ${f.waits.length ? `<dt>Waits on</dt><dd>${lines(f.waits)}</dd>` : ''}
+      ${f.blocks.length ? `<dt>Blocks</dt><dd>${lines(f.blocks)}</dd>` : ''}</dl>`;
+}
+function itemCount(d, tab) { return itemRowsOf(d, tab).length; }
+function itemCountWord(tab, n) { const w = ITEM_TABS.find(t => t[0] === tab)[2]; return `${n.toLocaleString()} ${w}${n === 1 ? '' : 's'}`; }
+function itemSectionsHtml(d) { // every other section as one row: what it holds, in a few words
+  const say = {
+    updates: () => { const l = (d.discussion || []).reduce((m, r) => (!m || (ms(r.created_at) || 0) >= (ms(m.created_at) || 0) ? r : m), null); return l ? `latest ${agoWords(l.created_at)}` : ''; },
+    reviews: () => { const n = (d.reviews || []).filter(r => r.status === 'pending' || r.status === 'in_progress').length; return n ? `${n} waiting or running` : 'none waiting'; },
+    jobs: () => { const n = (d.jobs || []).filter(j => j.status === 'running').length; return n ? `${n} running` : 'none running'; },
+    merges: () => { const m = (d.merges || []).reduce((a, r) => (!a || r.id > a.id ? r : a), null); return m ? `latest ${st('merge', m.status)[1]}` : ''; },
+    files: () => '', history: () => '',
+  };
+  const rows = ITEM_TABS.slice(1).filter(t => itemCount(d, t[0])).map(([tab, label]) => `<div class="xp-h itsec" role="button" tabindex="0" data-act="item-tab" data-tab="${tab}"><div class="xp-main"><div class="meta nowrap"><b class="t1" style="font-size:15px">${label}</b><span class="tag">${itemCount(d, tab)}</span><span class="spacer"></span><span class="clamp1">${esc(say[tab]())}</span></div></div>${CHEV}</div>`).join('');
+  return rows ? `<div class="list">${rows}</div>` : '';
+}
+// ----- drawing -----
+function itemTabsHtml(d, iv) {
+  return ITEM_TABS.filter(([tab]) => tab === 'overview' || tab === iv.tab || itemCount(d, tab)).map(([tab, label]) => {
+    const n = tab === 'overview' ? null : itemCount(d, tab), on = tab === iv.tab;
+    return `<button role="tab" id="ittab-${tab}" aria-selected="${on}" aria-controls="itPanel" tabindex="${on ? 0 : -1}" data-act="item-tab" data-tab="${tab}"${n != null ? ` aria-label="${label}, ${itemCountWord(tab, n)}"` : ''}>${label}${n != null ? `<span class="ct">${n}</span>` : ''}</button>`;
+  }).join('');
+}
+function itemTabIntoView() { // the chosen tab is always on screen, and the row shows on which side there is more
+  const bar = $('itTabs'), on = bar && bar.querySelector('[aria-selected="true"]'); if (!on) return;
+  const l = on.offsetLeft - 28, r = on.offsetLeft + on.offsetWidth + 28;
+  if (l < bar.scrollLeft) bar.scrollLeft = Math.max(0, l); else if (r > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = r - bar.clientWidth;
+  itemTabEdges();
+}
+function itemTabEdges() { const bar = $('itTabs'), box = bar && bar.parentElement; if (!box) return; box.classList.toggle('more-l', bar.scrollLeft > 4); box.classList.toggle('more-r', bar.scrollLeft + bar.clientWidth < bar.scrollWidth - 4); }
+function itemOrderBtn() { const neu = ITEM_PREF.order === 'new'; return `<svg class="ic" aria-hidden="true"><use href="#i-sort"/></svg>${neu ? 'Newest' : 'Oldest'}<span class="ar" aria-hidden="true">${neu ? '↓' : '↑'}</span>`; }
+function itemPanelShell(tab) { // the fixed parts of a section. They are drawn once: the find box and the order button are never replaced by an update.
+  if (tab === 'overview') return '<section class="card itcard" id="itHead"></section><section class="card itcard" id="itAbout"></section><section class="card" id="itSecs"></section>';
+  return `${tab === 'updates' ? '<input class="field" id="itFind" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Find in updates" aria-label="Find in updates: searches every comment and message on this item" />' : ''}
+    <div class="itbar"><span class="t2" id="itCount" role="status" aria-live="polite"></span><span class="spacer"></span><button class="chip sortchip" id="itOrder" data-act="item-order"></button></div>
+    <div id="itNote"></div><section class="card"><div class="list" id="itList"></div></section><div id="itMore"></div>`;
+}
+function itemPaint(doc, o = {}) { // draw, or bring up to date, what is on screen for this item. Nothing that is unchanged is touched.
+  if (!docLive(doc) || !doc.iv) return;
+  if (!$('itPanel')) renderDoc();
+  const id = doc.itemId, d = doc.itemData || null, iv = doc.iv, panel = $('itPanel'), bar = $('itTabs');
+  const it = itemFacts(id, d).it, sm = smNorm(getSummary('item', id)), title = `Item #${id}${it.title ? ' · ' + (sm?.title || it.title) : ''}`;
+  if (doc.title !== title) { doc.title = title; $('modalTitle').textContent = title; }
+  if (itemPut(bar, itemTabsHtml(d, iv))) itemTabIntoView();
+  if (panel.dataset.tab !== iv.tab) { panel.dataset.tab = iv.tab; panel.setAttribute('aria-labelledby', 'ittab-' + iv.tab); panel.innerHTML = itemPanelShell(iv.tab); const q = $('itFind'); if (q) q.value = iv.q; }
+  iv.painted = Date.now();
+  if (iv.tab === 'overview') {
+    itemPut($('itHead'), itemHeadHtml(id, d, iv.err));
+    itemPut($('itAbout'), itemAboutHtml(id, d, iv));
+    const secs = d ? itemSectionsHtml(d) : ''; $('itSecs').hidden = !secs; itemPut($('itSecs'), secs);
+  } else {
+    const tab = iv.tab, all = itemRowsOf(d, tab).length, rows = tab === 'updates' ? itemFound(d, iv.q) : itemSorted(d, tab), shown = Math.max(ITEM_STEP, iv.shown[tab] || 0), list = $('itList');
+    const want = []; let day = '';
+    for (const x of rows.slice(0, shown)) {
+      if (tab === 'updates') { const t = ms(x.t), dk = t == null ? '' : new Date(t).toDateString(); if (dk && dk !== day) { day = dk; want.push(['day:' + dk, `<div class="itday">${esc(fmtDay(t))}</div>`]); } }
+      want.push([x.key, itemRowHtml(tab, x, iv)]);
+    }
+    const anchor = o.top ? null : itemAnchor(list);
+    itemPatchList(list, want);
+    itemHold(anchor);
+    const cap = ITEM_CAPS[tab], capped = cap && all >= cap, chats = tab === 'updates' ? (d?.discussion || []).filter(r => r.origin !== 'comment').length : 0;
+    $('itCount').textContent = !d ? 'Loading…' : tab === 'updates' && iv.q ? `${rows.length} of ${itemCountWord(tab, all)} ${rows.length === 1 ? 'matches' : 'match'}` : capped ? `The latest ${itemCountWord(tab, all)}` : itemCountWord(tab, all);
+    const ob = $('itOrder'); if (itemPut(ob, itemOrderBtn())) ob.setAttribute('aria-label', `Order: ${ITEM_PREF.order === 'new' ? 'newest' : 'oldest'} first. Tap to switch.`);
+    itemPut($('itNote'), `${iv.stale ? `<div class="ghnote"><span>${esc(iv.stale)}</span><button class="btn sm" data-act="item-retry">Try again</button></div>` : ''}
+      ${capped ? `<div class="t3">The server sends the latest ${cap} here. Older ones are not on this page.</div>` : ''}${tab === 'updates' && chats >= 200 ? '<div class="t3">Every comment is here. Of the messages about this item, the server sends the latest 200; older ones are not searched.</div>' : ''}
+      ${d && !rows.length ? `<div class="empty">${tab === 'updates' && iv.q ? `Nothing in the ${itemCountWord(tab, all)} on this item matches. <button class="btn sm" data-act="item-find-clear">Clear</button>` : 'Nothing here.'}</div>` : ''}`);
+    const left = rows.length - Math.min(shown, rows.length);
+    itemPut($('itMore'), left > 0 ? `<button class="btn" data-act="item-show-more" style="width:100%">Show ${Math.min(ITEM_STEP, left)} more · ${left.toLocaleString()} not shown</button>` : '');
+  }
+  itemAgo(panel);
+  if (o.top) itemScroller().scrollTop = 0;
+}
+function itemDoc(id) { // the sheet: the row of tabs and one panel. itemPaint fills them.
+  return { title: `Item #${id}`, kind: 'log', text: '', meta: '', itemId: String(id), ctx: { kind: 'item', id: String(id) },
+    html: '<div class="itpage"><div class="ittabs-box"><div class="ittabs" id="itTabs" role="tablist" aria-label="Sections of this item"></div></div><div class="itpanel" id="itPanel" role="tabpanel" tabindex="-1"></div></div>' };
+}
+function itemHash(doc) { history.replaceState(history.state, '', '#item/' + encodeURIComponent(doc.itemId) + (doc.iv.tab === 'overview' ? '' : '/' + doc.iv.tab)); }
+function itemSetTab(tab, o = {}) {
+  const doc = DOC; if (!docLive(doc) || !doc.iv || !ITEM_TABS.some(t => t[0] === tab)) return;
+  const iv = doc.iv, sc = itemScroller();
+  if (tab === iv.tab && !o.force) return;
+  iv.top[iv.tab] = sc.scrollTop; iv.tab = tab;
+  itemPaint(doc); itemTabIntoView(); itemHash(doc);
+  sc.scrollTop = o.keepTop === false ? 0 : (iv.top[tab] || 0);
+  if (o.focus) { const b = $('ittab-' + tab); if (b) b.focus({ preventScroll: true }); }
+}
+function itemGoTo(tab, key) { // open a section at one row: the row is drawn if it was not yet, a long comment is opened, and it is brought into view
+  const doc = DOC; if (!docLive(doc) || !doc.iv) return;
+  const iv = doc.iv;
+  if (tab === 'updates' && iv.q) { iv.q = ''; const q = $('itFind'); if (q) q.value = ''; }
+  const at = itemSorted(doc.itemData, tab).findIndex(x => x.key === key);
+  if (at >= 0) { iv.shown[tab] = Math.max(iv.shown[tab] || 0, Math.ceil((at + 1) / ITEM_STEP) * ITEM_STEP); iv.open.add(key); }
+  iv.top[tab] = 0; itemSetTab(tab, { force: true });
+  const el = at >= 0 ? [...$('itList').children].find(e => e.dataset.key === key) : null;
+  if (el) { el.scrollIntoView({ block: 'start' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 2000); }
+}
+// ----- loading, and following the item while the page is open -----
+function itemSig(id) { // what the snapshot knows about this item, as one short text. The item is asked for again only when this changes.
+  const S = SNAP || {}, of = (list, f) => (list || []).filter(x => String(x.item_id) === String(id)).map(f).join(',');
+  const it = (S.items || []).find(i => String(i.id) === String(id));
+  return [it ? [it.status, it.updated_at, it.owner_peer, it.priority].join('@') : '', of(S.reviews, r => r.id + ':' + r.status + ':' + (r.updated_at || '')), of(S.merges, m => m.id + ':' + m.status), of(S.jobs, j => j.id + ':' + j.status)].join('|');
+}
+async function itemLoad(doc) { // one request at a time. A refresh that fails keeps what is on screen and says so.
+  const iv = doc.iv, id = doc.itemId; if (iv.busy) return;
+  iv.busy = true; iv.at = Date.now(); clearTimeout(iv.timer); iv.timer = 0;
+  const sig = itemSig(id), first = !doc.itemData;
+  let d = null, why = '';
   try {
     const r = await api('/api/item?id=' + encodeURIComponent(id));
-    if (!r.ok) return failed(r.status === 404 ? 'There is no item with this number.' : r.status === 401 ? 'This device is locked. Unlock to read the rest of this item.' : `The rest of this item could not be loaded (HTTP ${r.status}).`);
-    const d = await r.json();
-    if (!docLive(doc)) return;
-    doc.itemData = d; Object.assign(doc, itemDoc(id, d)); renderDoc();
-  } catch { failed('The rest of this item could not be loaded. Check the connection, then open it again.'); }
+    if (r.ok) d = await r.json();
+    else why = r.status === 404 ? 'There is no item with this number.' : r.status === 401 ? 'This device is locked. Unlock to read the rest of this item.' : `The rest of this item could not be loaded (HTTP ${r.status}).`;
+  } catch { why = 'The rest of this item could not be loaded. Check the connection, then try again.'; }
+  iv.busy = false;
+  if (!docLive(doc)) return;
+  if (d) { doc.itemData = d; iv.sig = sig; iv.err = ''; iv.stale = ''; }
+  else if (first) iv.err = why;
+  else { iv.sig = sig; iv.stale = `This item changed, and the newer copy could not be loaded. Showing what was loaded at ${clock(new Date(iv.loaded || Date.now()).toISOString())}.`; }
+  if (d) iv.loaded = Date.now();
+  itemPaint(doc);
+  itemSync();                                               // something may have changed while the request was on its way
 }
+function itemSync() { // called whenever the page is drawn (a snapshot arrived, or the half-minute tick)
+  const doc = DOC; if (!doc || !doc.itemId || !doc.iv || !docLive(doc) || document.hidden) return;
+  const iv = doc.iv;
+  if (!doc.itemData) { if (iv.tab === 'overview' && !iv.busy) itemPaint(doc); return; }
+  if (itemSig(doc.itemId) !== iv.sig && !iv.busy) {
+    const wait = 4000 - (Date.now() - iv.at);                // a busy item changes many times a minute: at most one request every few seconds
+    if (wait <= 0) itemLoad(doc); else if (!iv.timer) iv.timer = setTimeout(() => { iv.timer = 0; itemSync(); }, wait);
+  } else if (iv.tab === 'overview' || Date.now() - iv.painted > 25000) itemPaint(doc);   // the asks and states on the Overview come from the snapshot; elsewhere only the clock words age
+}
+async function openItem(id, keep) { // the item page. keep: the page as it was left when a job log or a file was opened from it
+  if (!SNAP) return;
+  if (!cap('item.detail')) { showItem(id); return; }           // an older server: the board row is the item's page
+  const m = /^#item\/([^/]+)\/([a-z]+)$/.exec(location.hash), want = m && ITEM_TABS.some(t => t[0] === m[2]) ? m : null;
+  let asked = ''; try { asked = want ? decodeURIComponent(want[1]) : ''; } catch {}
+  openDoc(itemDoc(id));
+  const doc = DOC;
+  if (keep && String(keep.id) === String(id)) { doc.itemData = keep.data; doc.iv = Object.assign(keep.iv, { busy: false, timer: 0 }); }
+  else { doc.iv = itemNewView(); if (asked === String(id)) doc.iv.tab = want[2]; }
+  itemHash(doc);
+  itemPaint(doc);
+  if (doc.itemData) { itemScroller().scrollTop = keep.top || 0; const b = $('ittab-' + doc.iv.tab); if (b) b.focus({ preventScroll: true }); itemSync(); }
+  else itemLoad(doc);
+}
+function itemKeep(doc) { return { id: doc.itemId, data: doc.itemData, iv: doc.iv, top: itemScroller().scrollTop }; }
+document.addEventListener('input', (e) => { // "Find in updates": the list follows what is typed; the box itself is never redrawn
+  const t = e.target; if (!t || t.id !== 'itFind' || !docLive(DOC) || !DOC.iv) return;
+  const doc = DOC; clearTimeout(doc.iv.findT);
+  doc.iv.findT = setTimeout(() => { if (!docLive(doc) || doc.iv.q === t.value.trim()) return; doc.iv.q = t.value.trim(); doc.iv.shown.updates = 0; itemPaint(doc); }, 140);
+});
+document.addEventListener('keydown', (e) => { // the row of tabs: arrow keys, Home and End move between sections
+  const t = e.target instanceof Element ? e.target.closest('#itTabs [role="tab"]') : null; if (!t || e.altKey || e.metaKey || e.ctrlKey) return;
+  const tabs = [...$('itTabs').querySelectorAll('[role="tab"]')], i = tabs.indexOf(t);
+  const j = e.key === 'ArrowRight' ? (i + 1) % tabs.length : e.key === 'ArrowLeft' ? (i - 1 + tabs.length) % tabs.length : e.key === 'Home' ? 0 : e.key === 'End' ? tabs.length - 1 : -1;
+  if (j < 0) return;
+  e.preventDefault(); itemSetTab(tabs[j].dataset.tab, { focus: true });
+});
+document.addEventListener('scroll', (e) => { if (e.target instanceof Element && e.target.id === 'itTabs') itemTabEdges(); }, { capture: true, passive: true });
 // ---------- GitHub Inbound (contract 9.9 and 9.10: "github.intake", "github.intake.threads") ----------
 // Issues and pull requests on the watched repositories, with their comments, read from the server's cache. It is text
 // from outside the swarm and is treated as such: titles and names are plain text; a comment goes through the safe
@@ -6141,7 +6445,8 @@ function docKind(path, text) {
   return /^\s*#{1,3}\s|\n#{1,3}\s|\n[-*] /.test(String(text || '').slice(0, 4000)) ? 'md' : 'log';
 }
 function openDoc(d) {
-  DOC = Object.assign({ title: 'Detail', path: null, kind: 'log', text: '', mode: 'rendered', wrap: true, meta: '', sum: null, sumState: 'none', loading: false, tail: false }, d);
+  const from = !d.itemId && docLive(DOC) ? (DOC.itemId && DOC.iv ? itemKeep(DOC) : DOC.fromItem) : null;   // opened from an item page: the way back to it, as it was left
+  DOC = Object.assign({ fromItem: from || null,  title: 'Detail', path: null, kind: 'log', text: '', mode: 'rendered', wrap: true, meta: '', sum: null, sumState: 'none', loading: false, tail: false }, d);
   openSheet('artifactModal');
   renderDoc(true);
 }
@@ -6168,6 +6473,7 @@ function renderDoc(reset) {
   const canRender = d.kind === 'md' || d.kind === 'json' || d.kind === 'image';
   const raw = d.mode === 'raw' || !canRender;
   $('modalTools').innerHTML = d.loading ? '' :
+    (d.fromItem ? `<button class="chip" data-act="item-return" aria-label="Back to item #${esc(d.fromItem.id)}">‹ Item #${esc(d.fromItem.id)}</button>` : '') +
     (canRender ? `<button class="chip" aria-pressed="${!raw}" data-act="doc-mode" data-mode="rendered">${d.kind === 'json' ? 'Tree' : d.kind === 'image' ? 'Image' : 'Formatted'}</button><button class="chip" aria-pressed="${raw}" data-act="doc-mode" data-mode="raw">Raw</button>` : '') +
     (raw && d.kind !== 'image' && d.html == null ? `<button class="chip" aria-pressed="${d.wrap}" data-act="doc-wrap">Wrap lines</button>` : '') +
     (d.text ? `<button class="chip" data-act="doc-copy">Copy</button>` : '') +
@@ -7927,6 +8233,7 @@ async function noteForbidden(res) {
 async function purgeLocalData() { // nothing readable may stay on a device that is no longer signed in
   termSignedOut();   // at once, not only after the reload
   if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
+  try { localStorage.removeItem('ps_item_view'); } catch {}   // the item page's order choice
 }
 // A read was refused for lack of a credential, and the stored token (if any) could not fix it.
 // `whole` is true when the refused read was the snapshot itself: then nothing may be shown at all.
@@ -8590,6 +8897,14 @@ const ACT = {
   'disc-retry'() { if (DOC && DOC.ctx && !DOC.itemId) docDiscussion(DOC, DOC.ctx.kind, DOC.ctx.id); },
   'disc-jump'(d) { openChatAt(d.peer, d.mid); },
   'item-page'(d) { openItem(d.id); },
+  'item-tab'(d) { itemSetTab(d.tab); },
+  'item-go'(d) { itemGoTo(d.tab, d.key); },
+  'item-more'(d) { const iv = docLive(DOC) && DOC.iv; if (!iv) return; if (iv.open.has(d.key)) iv.open.delete(d.key); else iv.open.add(d.key); itemPaint(DOC); },
+  'item-show-more'() { const iv = docLive(DOC) && DOC.iv; if (!iv) return; iv.shown[iv.tab] = Math.max(ITEM_STEP, iv.shown[iv.tab] || 0) + ITEM_STEP; itemPaint(DOC); },
+  'item-order'() { ITEM_PREF.order = ITEM_PREF.order === 'new' ? 'old' : 'new'; LS.set('ps_item_view', ITEM_PREF); if (docLive(DOC) && DOC.iv) { DOC.iv.shown[DOC.iv.tab] = 0; itemPaint(DOC, { top: true }); } },
+  'item-find-clear'() { const iv = docLive(DOC) && DOC.iv, q = $('itFind'); if (!iv) return; iv.q = ''; if (q) q.value = ''; itemPaint(DOC); if (q) q.focus({ preventScroll: true }); },
+  'item-retry'() { if (docLive(DOC) && DOC.iv) { DOC.iv.err = ''; DOC.iv.stale = ''; itemPaint(DOC); itemLoad(DOC); } },
+  'item-return'() { const k = DOC && DOC.fromItem; if (k) openItem(k.id, k); },
   'chat-attach'() { if (!isUnlocked()) { openSettings('Unlock this device to attach.', true); return; } $('chatFile').click(); },
   'att-remove'(d) { removeAttachment(d.key); },
   'att-view'(d) { openImage(d.id); },
