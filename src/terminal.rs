@@ -28,6 +28,11 @@ const LEASE_MS: i64 = 15_000;
 /// Control also ends this long after the last key, so an open page that nobody uses never holds up
 /// mail for long. It leaves time to stop and read in the middle of a message.
 const IDLE_MS: i64 = 120_000;
+/// After the operator's last text, normal nudges wait this long unless Enter has sent it. A nudge
+/// types text and Enter, so it would send a draft they left.
+const DRAFT_MS: i64 = 10 * 60_000;
+/// The one option whose Enter sends a draft that is all PeerSwarm's own text.
+const NUDGE_OPTION: &str = "send-nudge";
 /// How long a request waits for something automatic to finish typing. The page can ask again.
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 /// How long each step of an option may take to show its expected screen.
@@ -54,6 +59,19 @@ struct Lease {
     session: String,
     /// In `boot_ms` time. After control ends, this says when.
     until: i64,
+    /// Text that the operator may not have sent. It outlives their control and a server restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    draft: Option<Draft>,
+}
+
+/// Only a time and where it was typed, never the text. A new process doesn't have the old draft.
+#[derive(Clone, Serialize, Deserialize)]
+struct Draft {
+    /// In `boot_ms` time.
+    until: i64,
+    pane: String,
+    pid: i64,
+    start_ticks: i64,
 }
 
 fn lease_key(peer: &str) -> String {
@@ -69,15 +87,41 @@ pub(crate) fn boot_ms() -> i64 {
     t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000
 }
 
-/// The saved lease. A row that isn't a lease, or has a time no lease could have (such as from
-/// before a restart of this host), counts as none. So nothing can hold a peer forever.
-fn read_lease(conn: &Connection, peer: &str) -> rusqlite::Result<Option<Lease>> {
+fn read_row(conn: &Connection, peer: &str) -> rusqlite::Result<Option<Lease>> {
     let row: Option<String> = conn
         .query_row("SELECT value FROM schema_meta WHERE key = ?1", params![lease_key(peer)], |r| r.get(0))
         .optional()?;
-    Ok(row
-        .and_then(|v| serde_json::from_str::<Lease>(&v).ok())
-        .filter(|l| l.until <= boot_ms() + LEASE_MS))
+    Ok(row.and_then(|v| serde_json::from_str::<Lease>(&v).ok()))
+}
+
+/// The saved lease. A row that isn't a lease, or has a time no lease could have (such as from
+/// before a restart of this host), counts as none. So nothing can hold a peer forever.
+fn read_lease(conn: &Connection, peer: &str) -> rusqlite::Result<Option<Lease>> {
+    Ok(read_row(conn, peer)?.filter(|l| l.until <= boot_ms() + LEASE_MS))
+}
+
+/// The saved draft, if its time hasn't passed. A time that no draft could have counts as none too.
+fn read_draft(conn: &Connection, peer: &str) -> rusqlite::Result<Option<Draft>> {
+    let now = boot_ms();
+    Ok(read_row(conn, peer)?.and_then(|l| l.draft).filter(|d| d.until > now && d.until <= now + DRAFT_MS))
+}
+
+fn save_draft(conn: &Connection, peer: &str, draft: Option<Draft>) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let Some(lease) = read_row(&tx, peer)? else { bail!("there is no lease to save it with") };
+    save_lease(&tx, peer, &Lease { draft, ..lease })?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// For normal nudges, under the input lock and before they look at the screen. It says what the
+/// server sent, and doesn't look for a draft on the screen. An error means it cannot be known.
+pub(crate) fn may_have_unsent_text(ws: &Workspace, conn: &Connection, peer: &str) -> Result<bool> {
+    let Some(d) = read_draft(conn, peer)? else { return Ok(false) };
+    Ok(match find_pane(ws, peer) {
+        Ok(now) => now.has_draft(&d),
+        Err(_) => is_process_alive(d.pid, d.start_ticks),
+    })
 }
 
 fn lease_active(conn: &Connection, lease: &Lease) -> rusqlite::Result<bool> {
@@ -229,6 +273,9 @@ impl LivePane {
     /// What the page gets instead: the same only for this peer, pane and process, on this server.
     fn opaque(&self, peer: &str) -> String {
         run_hash(&["pane", peer, &self.id, &self.pid.to_string(), &self.start_ticks.to_string()])
+    }
+    fn has_draft(&self, d: &Draft) -> bool {
+        self.id == d.pane && self.pid == d.pid && self.start_ticks == d.start_ticks
     }
     fn same_process(&self) -> bool {
         read_proc_stat(self.pid).is_some_and(|s| s.start_ticks == self.start_ticks)
@@ -471,12 +518,18 @@ fn press(pane: &LivePane, commands: &str, in_copy_mode: bool) -> Pressed {
     } else {
         "#{==:#{pane_in_mode}#{pane_synchronized}#{pane_input_off},000}"
     };
+    #[cfg(test)]
+    TEST_BEFORE_PRESS.with(|f| f.borrow().iter().for_each(|f| f()));
     let ready = format!("#{{&&:{mode},#{{==:#{{pane_dead}} #{{pane_pid}},0 {}}}}}", pane.pid);
     let out = tmux::tmux_cmd(&[
         "if-shell", "-F", "-t", &pane.id, &ready,
         &format!("{commands} ; display-message -p sent"),
         &format!("display-message -p -t {} 'refused #{{pane_dead}} #{{pane_pid}} #{{pane_in_mode}}'", pane.id),
     ]);
+    #[cfg(test)]
+    if TEST_LOSE_RESULT.with(std::cell::Cell::get) {
+        return Pressed::Unknown;
+    }
     let Ok(out) = out else { return Pressed::Unknown };
     if !out.status.success() {
         return Pressed::Unknown;
@@ -573,6 +626,7 @@ pub(crate) fn screen(ws: &Workspace, conn: &Connection, _who: &Operator, peer: &
         "dead": seen.dead,
         "input_unsafe": seen.input_unsafe,
         "control": control,
+        "unsent_text": read_draft(conn, peer).is_ok_and(|d| d.is_some_and(|d| pane.has_draft(&d))),
     });
     if have != seen.hash {
         let options: Vec<Value> = if ws.config.terminal.control && can_offer(&seen) {
@@ -681,7 +735,8 @@ fn take(ws: &Workspace, conn: &Connection, who: &Operator, r: &ControlRequest) -
         if !r.from_other && active_lease(&tx, &r.peer)?.is_some_and(|l| l.session != who.session_id) {
             return Ok(false);
         }
-        save_lease(&tx, &r.peer, &Lease { tag: tag.clone(), session: who.session_id.clone(), until: boot_ms() + LEASE_MS })?;
+        let draft = read_row(&tx, &r.peer)?.and_then(|l| l.draft); // it may still be there
+        save_lease(&tx, &r.peer, &Lease { tag: tag.clone(), session: who.session_id.clone(), until: boot_ms() + LEASE_MS, draft })?;
         tx.commit()?;
         Ok(true)
     };
@@ -850,8 +905,19 @@ fn keys(ws: &Workspace, conn: &Connection, who: &Operator, r: KeysRequest) -> Re
     } else {
         sends.iter().map(|s| send_command(&pane, s)).collect::<Vec<_>>().join(" ; ")
     };
+    // Saved before the text goes to tmux, so a crash can't lose it. It stays if the send fails or
+    // its result isn't known. Only plain Enter after the last text clears it, once it's surely sent.
+    let last_text = r.keys.iter().rposition(|k| k.text.is_some());
+    let last_enter = sends.iter().rposition(|s| *s == Send::Named("Enter".to_string()));
+    if last_text.is_some() {
+        let draft = Draft { until: boot_ms() + DRAFT_MS, pane: pane.id.clone(), pid: pane.pid, start_ticks: pane.start_ticks };
+        save_draft(conn, &r.peer, Some(draft)).map_err(|_| internal("that you may have unsent text could not be saved, so nothing was sent"))?;
+    }
     match press(&pane, &commands, r.leave_copy_mode) {
         Pressed::Sent => {
+            if last_enter > last_text {
+                let _ = save_draft(conn, &r.peer, None); // if it can't be cleared, it just lasts longer
+            }
             turn.count(sends.len().max(1), None);
             Ok(json!({ "result": "sent" }))
         }
@@ -881,6 +947,14 @@ impl From<KnownOption> for Offer {
         let steps = o.steps.into_iter().map(|s| (s.action, Box::new(move |after: &Screen| s.matches(after)) as Matches)).collect();
         Offer { id: o.id, label: o.label, steps }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests look at what has been saved just before tmux is told to send anything.
+    static TEST_BEFORE_PRESS: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    /// Tests lose tmux's answer after it has run the command.
+    static TEST_LOSE_RESULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -962,6 +1036,9 @@ fn option(ws: &Workspace, conn: &Connection, who: &Operator, r: OptionRequest) -
         if result != "done" {
             break;
         }
+    }
+    if result == "done" && r.option == NUDGE_OPTION {
+        let _ = save_draft(conn, &r.peer, None); // the whole draft was PeerSwarm's, and it's sent
     }
     turn.count(sent.len() + usize::from(result == "unknown"), Some(&r.option));
     // Which keys were sent goes only to the operator, never to a log.
