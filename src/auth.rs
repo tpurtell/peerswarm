@@ -5196,4 +5196,34 @@ mod lock116_tests {
         let a = held.finish("Example text.");
         assert_eq!(a.status, 201, "{}", a.text);
     }
+
+    // ---- review #517 ----
+
+    #[test]
+    fn a_passkey_delete_that_a_lock_or_a_token_change_overtakes_removes_nothing() {
+        for which in CREDENTIALS {
+            for token_change in [false, true] {
+                let f = fx();
+                let cookie = token_sign_in(&f, "0").unwrap();
+                registered(&f);
+                let id: String = f.conn.query_row("SELECT id FROM operator_passkeys", [], |r| r.get(0)).unwrap();
+                let path = format!("/api/auth/passkeys/{id}");
+                let (lock, change) = (lock_now(&f), change_token_now(&f));
+                let a = request(&f, "DELETE", &path, &credentials(&f, which, &cookie), "", "write_after_auth", move || {
+                    if token_change { change() } else { lock() }
+                });
+                assert_eq!((a.status, a.json["code"].as_str(), passkeys(&f)), (409, Some("signin_stale"), 1), "{which}, token change {token_change}: {}", a.text);
+            }
+        }
+        // with no lock it still works, and the lock's own DELETE still locks after another lock
+        let f = fx();
+        let cookie = token_sign_in(&f, "0").unwrap();
+        registered(&f);
+        let id: String = f.conn.query_row("SELECT id FROM operator_passkeys", [], |r| r.get(0)).unwrap();
+        let mine = credentials(&f, "session", &cookie);
+        let a = request(&f, "DELETE", &format!("/api/auth/passkeys/{id}"), &mine, "", "", || {});
+        assert_eq!((a.status, passkeys(&f)), (200, 0), "{}", a.text);
+        let a = request(&f, "DELETE", "/api/operator/session", &credentials(&f, "token", ""), "", "write_after_auth", lock_now(&f));
+        assert_eq!((a.status, a.json["locked"].as_bool(), saved_number(&f).as_deref()), (200, Some(true), Some("2")), "{}", a.text);
+    }
 }
