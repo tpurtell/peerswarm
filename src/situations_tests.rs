@@ -557,9 +557,33 @@ sys.stdout.write("".join("history %d\r\n" % i for i in range(60)) + "x" * 100 + 
     assert!(s.rows[21] == "x".repeat(80) && s.rows[22] == "x".repeat(20), "wrapped rows stay apart");
     assert!(look.with_history.starts_with("history 0\n") && look.with_history.ends_with(&s.text()));
     assert!(look.joined.contains(&"x".repeat(100)));
-    // Blank rows at the bottom are kept.
-    let pane = Pane::start("short", 24, "import time\nprint('one row', flush=True)\ntime.sleep(60)\n");
-    assert!(pane.wait("short", |s| s.rows[0] == "one row").rows.len() == 24);
+    // Every blank row at the bottom is kept, with no extra one: none, one, several, or a completely blank screen.
+    for (height, scrollback) in SIZES.iter().flat_map(|h| [(*h, false), (*h, true)]) {
+        for blank in [0, 1, 3, height as usize] {
+            let name = format!("rows-{height}-{scrollback}-{blank}");
+            let want: Vec<String> = (0..height as usize).map(|i| if i + blank < height as usize { format!("row {i}") } else { String::new() }).collect();
+            let script = r#"
+import os, sys, time
+d = sys.argv[1]
+if HISTORY: sys.stdout.write("".join("history %d\r\n" % i for i in range(90)))
+sys.stdout.write("\x1b[H\x1b[2J" + "".join("\x1b[%d;1H%s" % (i + 1, r) for i, r in enumerate(ROWS)) + "\x1b[1;1H"); sys.stdout.flush()
+open(os.path.join(d, "keys"), "w").write("ready"); time.sleep(60)
+"#.replace("HISTORY", if scrollback { "True" } else { "False" }).replace("ROWS", &json!(want).to_string());
+            let pane = Pane::start(&name, height, &script);
+            for _ in 0..100 { if pane.keys() == "ready" { break; } sleep(Duration::from_millis(100)); }
+            assert_eq!(pane.keys(), "ready", "{name}");
+            pane.wait(&name, |s| s.rows == want);
+            let look = pane.look(&name).unwrap();
+            let all: Vec<&str> = look.with_history.split('\n').collect();
+            assert!(look.screen.rows == want && look.screen.rows.len() == height as usize, "{name}");
+            assert!(all[all.len() - height as usize..] == want[..], "{name}: the history ends with the same rows");
+            assert_eq!((all.len() > height as usize, look.with_history.contains("history 5")), (scrollback, scrollback), "{name}");
+            // The redaction comparison must accept it too. There's nothing to send if it's all blank.
+            let sent = redacted_screen(&look.screen.text(), &look.with_history, &look.joined, &|s| sessions::redact_secrets(s, None));
+            assert_eq!(sent.is_some(), blank < height as usize, "{name}");
+            assert!(sent.is_none_or(|t| t.trim_end() == want.join("\n").trim_end()), "{name}");
+        }
+    }
 }
 
 // ---------- The saved hash ----------
