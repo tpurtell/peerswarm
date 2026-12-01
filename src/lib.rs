@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod alert_key;
 pub mod artifact;
 pub mod auth;
 #[cfg(test)]
