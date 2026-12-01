@@ -1,5 +1,5 @@
-// An alert's link (item #153): the service worker opens or passes on only this page's own links. Until the terminal
-// (item #161) is here, #terminal/<peer> opens that coordinator in Consoles. It never presses or picks anything.
+// An alert's link (item #153): the service worker opens or passes on only this page's own links. #terminal/<peer> opens
+// that coordinator's terminal (item #161). It never presses or picks anything.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -62,9 +62,6 @@ const did = (c, name) => c.calls.filter((x) => x[0] === name).map((x) => x[1]);
 
 // A new window: the link's hash is in its address. An open dashboard: the service worker sends the link.
 for (const open of [(c) => { c.location.hash = '#terminal/claude'; c.route(); }, (c) => c.message({ data: { type: 'open-inbox', url: LINK, ask_id: null } })]) {
-  const before = pageWith({});
-  open(before);
-  assert.deepEqual(did(before, 'console'), ['claude'], 'Consoles, until the terminal is here');
   const opened = [];
   const after = pageWith({ openTerminal: (...args) => opened.push(args) });
   open(after);
@@ -77,7 +74,7 @@ for (const name of ['nobody', '%3Cimg%20src%3Dx%3E', '%', '__proto__']) {
   assert.deepEqual([did(c, 'console').length, did(c, 'toast').length], [0, 1], name);
 }
 // Opened before its data arrives: it waits, and the page routes again when it has the data.
-const early = pageWith({}, false);
+const early = pageWith({ openTerminal: () => assert.fail('opened') }, false);
 early.message({ data: { type: 'open-inbox', url: LINK } });
 assert.deepEqual([early.location.hash, did(early, 'console')], ['#terminal/claude', []]);
 
@@ -94,12 +91,12 @@ function start(link) {
     peerOf: (id) => (id === 'claude' ? { id } : null), location,
     window: { location, history: { replaceState: (_s, _t, to) => { const u = new URL(to, 'https://example.test'); Object.assign(location, { search: u.search, hash: u.hash }); } } },
     localStorage: { setItem: () => did.push('saved a token') }, toast: () => did.push('toast'), setTab: (t) => did.push(`tab ${t}`),
-    focusAsk: () => did.push('needs-you'), ACT: { 'peer-console': (d) => did.push(`console ${d.id}`) },
+    focusAsk: () => did.push('needs-you'), openTerminal: (id) => did.push(`terminal ${id}`), ACT: { 'peer-console': (d) => did.push(`console ${d.id}`) },
   });
   return { did, search: location.search, hash: location.hash };
 }
 let began = start(LINK);
-assert.deepEqual([began.did, began.search, began.hash], [['console claude'], '', '#terminal/claude'], 'a new window opens the coordinator');
+assert.deepEqual([began.did, began.search, began.hash], [['tab now', 'terminal claude'], '', '#terminal/claude'], 'a new window opens the coordinator');
 for (const other of ['/?inbox=1', '/?inbox=1#now', '/?inbox=1#ask/6', '/?inbox=1#terminalx/claude']) {
   began = start(other);
   assert.deepEqual([began.did.at(-1), began.search, began.hash], ['needs-you', '', '#now'], other);

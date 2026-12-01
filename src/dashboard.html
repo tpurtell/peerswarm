@@ -1747,15 +1747,13 @@ function applyRoute() {
   else if (a === 'terminal' && b) openTerminalLink(b);
   else if (a === 'github') { setTab('now', null, { keepHash: true }); if (cap('github.intake')) openGhInbound(); }
   else if (a === 'item' && b) { setTab('work', 'board', { keepHash: true }); openItem(b); }
-  else if (a === 'terminal' && b) { setTab(UI.tab, null, { keepHash: true }); openTerminal(b); }   // only opens it; nothing is ever pressed
   else setTab(UI.tab);
 }
-// An alert's link, #terminal/<peer>. It only opens the screen, and never presses or picks anything. Until the terminal
-// (item #161) is here and defines openTerminal, it opens that coordinator in Consoles.
+// An alert's link, #terminal/<peer>. It only opens the terminal, and never presses or picks anything.
 function openTerminalLink(peer) {
   if (!peerOf(peer)) { setTab('now'); toast('No coordinator with that name', { error: true }); return; }
-  if (typeof openTerminal === 'function') { setTab(UI.tab, null, { keepHash: true }); openTerminal(peer); return; }
-  ACT['peer-console']({ id: peer });
+  setTab(UI.tab, null, { keepHash: true });
+  openTerminal(peer);
 }
 function focusAsk(id) {
   setTab('now');
@@ -7412,6 +7410,13 @@ async function termPick(id, hash) {
     if (T === TERM) { if (T.queue.length) termPump(); termPaint(); clearTimeout(T.timer); termPoll(); }
   }
 }
+const TERM_PAUSED = {
+  cannot_read: "Can't read the screen, so reminders are paused.",
+  dismissed: 'Dismissed, so reminders are paused.',
+  unconfirmed: "We can't confirm this is still happening, so reminders are paused.",
+  waiting: 'Waiting for the other alert.',
+};
+function termPaused(p) { return p == null ? '' : Object.hasOwn(TERM_PAUSED, p) ? TERM_PAUSED[p] : 'Reminders are paused.'; }
 async function termAlerts() { // the alerts part may not be there yet: the terminal works the same without it
   const T = TERM; if (!T || T.alerts === false || document.hidden) return;
   try {
@@ -7453,7 +7458,7 @@ function termPaintNotes() {
   if (T.info && T.info.unsent_text && !T.control) rows.push('<div class="tm-note info"><span>You may have unsent text. Reminders wait up to 10 minutes.</span></div>');
   if (T.note) rows.push(`<div class="tm-note ${T.note.bad ? '' : 'info'}"><span>${esc(T.note.text)}</span><button class="btn sm" data-act="term-note-x" aria-label="Hide this message">OK</button></div>`);
   if (T.alerts && T.alerts.list) T.alerts.list.filter(a => a && !a.seen_at).slice(0, 2).forEach(a => rows.push(
-    `<div class="tm-note info"><span>Alert: ${esc(a.label || 'needs you')}${a.first && a.first.at ? ` · ${esc(agoWords(a.first.at))}` : ''}</span><button class="btn sm" data-act="term-seen" data-id="${esc(a.id)}">Mark seen</button></div>`));
+    `<div class="tm-note info"><span>Alert: ${esc(a.label || 'needs you')}${a.first && a.first.at ? ` · ${esc(agoWords(a.first.at))}` : ''}${a.paused != null ? `. ${esc(termPaused(a.paused))}` : ''}</span><button class="btn sm" data-act="term-seen" data-id="${esc(a.id)}">Mark seen</button></div>`));
   put('tmNotes', rows.join(''));
 }
 function termPaintPanel() {

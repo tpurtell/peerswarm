@@ -266,6 +266,29 @@ for (const [why, info] of [['view only', { control_on: false }], ['not running',
   p.s.screen = screen({ unsent_text: false }); p.env.now += 10; p.api.termPoll(); await settle();
   assert.ok(!notes().includes(text));
 }
+{ // why reminders are paused, in plain words. An unconfirmed alert is never called fixed
+  const said = async (paused) => {
+    const p = await open({ alerts: { json: { ok: true, peer: 'claude', devices: 1, alerts: [{ id: 'a1', label: 'approval', first: { at: 'x', result: 'sent' }, reminder_count: 0, reminders: [], paused, next_reminder_at: null, seen_at: null }] } } });
+    await settle();
+    return p.el('tmNotes').innerHTML;
+  };
+  for (const [paused, text] of [['cannot_read', 'read the screen, so reminders are paused.'], ['dismissed', 'Dismissed, so reminders are paused.'],
+    ['unconfirmed', 'confirm this is still happening, so reminders are paused.'], ['waiting', 'Waiting for the other alert.'],
+    ['something_new', 'Reminders are paused.'], ['toString', 'Reminders are paused.'], ['<img src=x>', 'Reminders are paused.']]) {
+    const html = await said(paused);
+    assert.ok(html.includes(text) && html.includes('Mark seen') && !/<img|fixed|undefined|native code/.test(html), `${paused}: ${html}`);
+  }
+  assert.ok(!/paused|Waiting/.test(await said(null)));
+}
+{ // a key refused because the lock is busy: nothing was sent. It's never sent again, and control stays
+  const p = await open({ keys: () => ({ status: 409, json: { code: 'peerswarm_typing', error: 'PeerSwarm is typing here, so nothing was sent.' } }) });
+  p.api.termPress('y'); await settle();
+  assert.deepEqual([p.to('/keys').length, p.api.T().control.id], [1, 'id1']);
+  assert.ok(p.el('tmNotes').innerHTML.includes('so nothing was sent') && !p.el('tmNotes').innerHTML.includes('may have been sent'));
+  p.s.keys = null;
+  p.api.termPress('n'); await settle();
+  assert.deepEqual(p.to('/keys').map(b => [b.seq, b.keys[0].text]), [[1, 'y'], [2, 'n']], 'the next key is a new request');
+}
 { // closing, hiding, signing out and another coordinator
   const p = await open();
   p.api.termPress('a'); await settle();
@@ -398,7 +421,7 @@ const links = {
   async 'an unknown coordinator'() {
     const s = await start({ hash: '#terminal/nobody' });
     assert.deepEqual([s.open(), s.run('SHEETS.length')], [null, 0]);
-    assert.ok(s.run(`$('toastText').textContent`).includes('nobody') && !s.calls.some(c => c.includes('/api/terminal/')));
+    assert.ok(s.run(`$('toastText').textContent`).includes('No coordinator with that name') && !s.calls.some(c => c.includes('/api/terminal/')));
     return s;
   },
   async 'Back'() {
@@ -410,9 +433,8 @@ const links = {
     return s;
   },
 };
-// The startup fix for this case is in the #153 branch (7f2d23767ed5). It must fail until the branches are combined.
-// When it passes, this test fails until it is taken off this list. Then it must always pass.
-const WAITING = ['a new window with ?inbox=1'];
+// Cases that wait for another branch. Each must fail until it's here, and then be taken off this list.
+const WAITING = [];
 for (const [name, run] of Object.entries(links)) {
   let failed = null, s = null;
   try { s = await run(); } catch (e) { failed = e; }
