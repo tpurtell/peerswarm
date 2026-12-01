@@ -105,7 +105,7 @@ assert.ok(h.includes('aria-label="Landed: merge #10 is recorded as merged into d
 assert.ok(h.includes('<div class="t3">Another linked merge, #11, is testing.</div>'));
 s = load([item(1, 'review')], [rev(32, { item_id: 1, merge_id: 99 })], [merge(10, 1, 'pending')]);
 same(s.by['item:1'].lines, ['Code review approved 2h ago · its merge #99 isn\'t on this page'], 'a merge the page does not have is said so; another one is not used');
-assert.equal(s.by['item:1'].note, 'Another linked merge, #10, is pending.');
+assert.equal(s.by['item:1'].note, 'A linked merge, #10, is pending.', 'and #10 is not "another": #99 is not a linked merge');
 s = load([item(1, 'review')], [rev(33, { item_id: 1 })], [merge(10, 1, 'merged')]);
 same(s.by['item:1'].lines, ['Code review approved 2h ago'], 'no merge_id: the verdict covers no merge');
 assert.equal(s.by['item:1'].note, 'A linked merge, #10, landed.');
@@ -121,6 +121,46 @@ s = load([item(1, 'review')], [rev(38, { item_id: 1 }), rev(39, { item_id: 1, ki
 same(s.by['item:1'].lines, ['Design review waiting for codex, asked 2h ago', 'Code review approved 2h ago'], 'a newer design review is shown as its own line');
 assert.ok(!s.by['item:1'].lines.join(' ').includes('no newer'), 'and nothing claims there is no newer review');
 assert.equal(s.by['item:1'].p.id, 39);
+
+// "Another" and "other" count only merges that are really this item's (#168 wording): a review's merge that belongs to
+// another item, or that the page does not have, is not one of them. Every linked merge is still listed once.
+s = load([item(1, 'review'), item(2, 'done')], [rev(61, { item_id: 1, merge_id: 9 })], [merge(9, 2, 'merged'), merge(10, 1, 'pending')]);
+same(s.by['item:1'].lines, ['Code review approved 2h ago · its merge #9, which belongs to item #2, landed']);
+assert.equal(s.by['item:1'].note, 'A linked merge, #10, is pending.', 'one linked merge: not "another"');
+s = load([item(1, 'review'), item(2, 'done')], [rev(62, { item_id: 1, merge_id: 9 })], [merge(9, 2, 'merged'), merge(10, 1, 'pending'), merge(11, 1, 'merged')]);
+assert.equal(s.by['item:1'].note, 'Linked merges: #10 is pending, #11 landed.', 'two linked merges: not "other"');
+s = load([item(1, 'review'), item(2, 'done')], [rev(63, { item_id: 1, merge_id: 9 })], [merge(9, 2, 'merged')]);
+assert.equal(s.by['item:1'].note, 'No merge is linked.', 'none of its own');
+s = load([item(1, 'review')], [rev(64, { item_id: 1, merge_id: 99 })], [merge(10, 1, 'pending')]);
+same([s.by['item:1'].lines[0], s.by['item:1'].note], ['Code review approved 2h ago · its merge #99 isn\'t on this page', 'A linked merge, #10, is pending.'], 'a missing merge is not a linked one');
+s = load([item(1, 'review')], [rev(65, { item_id: 1, merge_id: 99 })], [merge(10, 1, 'pending'), merge(11, 1, 'testing')]);
+assert.equal(s.by['item:1'].note, 'Linked merges: #10 is pending, #11 is testing.');
+s = load([item(1, 'review')], [rev(66, { item_id: 1, merge_id: 99 })], []);
+assert.equal(s.by['item:1'].note, 'No merge is linked.');
+s = load([item(1, 'review')], [rev(67, { item_id: 1, merge_id: 10 })], [merge(10, 1, 'merged'), merge(11, 1, 'pending'), merge(12, 1, 'testing')]);
+assert.equal(s.by['item:1'].note, 'Other linked merges: #11 is pending, #12 is testing.', 'still "other" when the told merge is this item\'s');
+
+// The page has every merge but only the newest 60 reviews: at the limit it claims less (#168 wording).
+const filler = (n) => Array.from({ length: n }, (_, i) => rev(500 + i, { item_id: 77 }));
+s = load([item(1, 'review'), item(2, 'review')], [rev(900, { item_id: 2, merge_id: 20 }), ...filler(58)], [merge(20, null, 'merged')]);
+assert.equal(ctx.SNAP.reviews.length, 59);
+assert.equal(s.capped, false);
+assert.equal(s.by['item:1'].note, 'No merge is linked.', '59 reviews: the page has them all');
+h = html('unfinished');
+assert.ok(h.includes('review #900 of this item names the merge. This shows that merge landed') && !h.includes('Older reviews'), '59: the label adds nothing');
+s = load([item(1, 'review'), item(2, 'review')], [rev(900, { item_id: 2, merge_id: 20 }), ...filler(59)], [merge(20, null, 'merged')]);
+assert.equal(ctx.SNAP.reviews.length, 60);
+assert.equal(s.capped, true);
+assert.equal(s.by['item:1'].note, 'No linked merge found here. Older reviews aren\'t on this page.', '60 reviews: an older review could link a merge');
+same(s.by['item:1'].lines, ['No review in the newest 60']);
+h = html('unfinished');
+assert.ok(part(h, 'item:2').includes('✓ Landed'), 'the check stays at the limit');
+assert.ok(h.includes("aria-label=\"Landed: merge #20 is recorded as merged into dev. The merge names no item; review #900 of this item names the merge. Older reviews aren't on this page, so they weren't checked for another item. This shows that merge landed, not that all of the work did or that it is running.\""), 'and its label says what was not checked');
+s = load([item(1, 'review')], [rev(901, { item_id: 1, merge_id: 10 }), ...filler(59)], [merge(10, 1, 'merged')]);
+h = html('unfinished');
+assert.ok(h.includes('aria-label="Landed: merge #10 is recorded as merged into dev. The merge names this item. This shows that merge landed') && !part(h, 'item:1').includes('Older reviews'), 'a merge that names the item needs no review, so the limit changes nothing');
+s = load([item(1, 'done')], [rev(902, { item_id: 1 }), ...filler(59)], []);
+assert.equal(s.by['item:1'].note, '', 'finished work makes no claim about merges at the limit either');
 
 // 5. Waived and cancelled reviews.
 s = load([item(1, 'review'), item(2, 'review')], [rev(41, { item_id: 1, status: 'waived' }), rev(42, { item_id: 2, status: 'cancelled' })]);

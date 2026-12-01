@@ -3084,7 +3084,7 @@ function reviewWorks(snap = SNAP) {
     // Done only when saved data says so. Anything unclear stays unfinished.
     w.done = w.item ? ['done', 'cancelled'].includes(w.item.status) : w.merge ? !MERGE_OPEN(w.merge) : !!newest && newest.status === 'cancelled';
     w.lines = reviewWorkLines(w, capped, mergeById);
-    w.note = reviewMergeNote(w);
+    w.note = reviewMergeNote(w, capped);
     // The order of reviews compares the shown review that most needs someone, then the newest.
     w.p = w.shown.slice().sort((x, y) => REVIEW_RANK(x) - REVIEW_RANK(y) || y.id - x.id)[0]
       || { id: 0, status: '', updated_at: w.item ? w.item.updated_at : null, blockers_count: 0, important_count: 0, nits_count: 0 };
@@ -3114,18 +3114,20 @@ function reviewWorkLines(w, capped, mergeById) { // what the saved data shows, a
   if (!w.item && !w.merge) return ['Not linked to an item'];
   return w.shown.map(r => reviewVerdict(r, mergeById, w.item));
 }
-function reviewMergeNote(w) { // linked merges that no shown review's own text covers, said separately and all of them
+function reviewMergeNote(w, capped) { // linked merges that no shown review's own text covers, said separately and all of them
   if (!w.item) return '';
   const told = w.done ? [] : w.shown.filter(r => r.merge_id != null).map(r => String(r.merge_id));
   const rest = w.merges.filter(m => !told.includes(String(m.id)));
+  const more = w.merges.length > rest.length;   // "another" only when a merge told above really is one of this item's
   if (w.done && !w.openMerges.length) return '';   // finished work: only said when a linked merge is still open
-  if (!rest.length) return !w.done && !told.length ? 'No merge is linked.' : '';
-  if (rest.length === 1) return `${told.length ? 'Another linked merge' : 'A linked merge'}, #${rest[0].id}, ${mergeWord(rest[0])}.`;
-  return `${told.length ? 'Other linked merges' : 'Linked merges'}: ${rest.map(m => `#${m.id} ${mergeWord(m)}`).join(', ')}.`;
+  // The page has every merge but only the newest reviews, so an older review could be a merge's only link.
+  if (!rest.length) return w.done || w.merges.length ? '' : capped ? "No linked merge found here. Older reviews aren't on this page." : 'No merge is linked.';
+  if (rest.length === 1) return `${more ? 'Another linked merge' : 'A linked merge'}, #${rest[0].id}, ${mergeWord(rest[0])}.`;
+  return `${more ? 'Other linked merges' : 'Linked merges'}: ${rest.map(m => `#${m.id} ${mergeWord(m)}`).join(', ')}.`;
 }
-function reviewChecks(w) { // the only two green checks, each saying what it proves
+function reviewChecks(w, capped) { // the only two green checks, each saying what it proves
   const m = w.landed[0];
-  const how = !m ? '' : !w.item ? '' : m.item_id != null ? ' The merge names this item.' : ` The merge names no item; review #${w.via[m.id]} of this item names the merge.`;
+  const how = !m ? '' : !w.item ? '' : m.item_id != null ? ' The merge names this item.' : ` The merge names no item; review #${w.via[m.id]} of this item names the merge.${capped ? " Older reviews aren't on this page, so they weren't checked for another item." : ''}`;
   return (m ? `<span class="pill good shipped" role="img" aria-label="${esc(`Landed: merge #${m.id} is recorded as merged into ${m.base_branch}.${how} This shows that merge landed, not that all of the work did or that it is running.${w.openMerges.length ? ' Another linked merge is still open.' : ''}`)}">✓ Landed</span>` : '')
     + (w.live ? `<span class="pill good shipped" role="img" aria-label="Live: a coordinator recorded this as running, with the label live, after an approved live plan.">✓ Live</span>` : '');
 }
@@ -3146,7 +3148,7 @@ function reviewWorkRow(w, capped) {
   if (!w.item && !w.merge) return `<div><div class="t3" style="padding:10px 14px 0">Not linked to an item</div>${reviewRow(w.reviews[0])}</div>`;   // the review row itself, as before
   const key = 'rw:' + w.key, open = X.has(key), it = w.item, n = it ? smNorm(getSummary('item', it.id)) : null;
   const head = `<div class="xp-main">
-      <div class="meta">${it ? `<span class="tag mono" data-copy="item #${it.id}">#${it.id}</span>${stPill('item', it.status)}` : `<span class="tag mono" data-copy="merge #${w.merge.id}">merge #${w.merge.id}</span>${w.landed.length ? '' : stPill('merge', w.merge.status)}`}${reviewChecks(w)}
+      <div class="meta">${it ? `<span class="tag mono" data-copy="item #${it.id}">#${it.id}</span>${stPill('item', it.status)}` : `<span class="tag mono" data-copy="merge #${w.merge.id}">merge #${w.merge.id}</span>${w.landed.length ? '' : stPill('merge', w.merge.status)}`}${reviewChecks(w, capped)}
         <span class="spacer"></span>${w.latest ? `<span style="flex:none">${ago(w.latest.updated_at)}</span>` : ''}</div>
       <div class="t1 clamp2">${it ? fmtRefs(n?.title || it.title, CI1) : esc(`${String(w.merge.branch).replace(/^work\//, '')} → ${w.merge.base_branch}`)}</div>
       ${w.lines.map(l => `<div class="t2">${esc(l)}</div>`).join('')}
