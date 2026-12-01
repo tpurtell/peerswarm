@@ -211,17 +211,22 @@ pub fn ensure_operator_keys(ws: &Workspace) -> Result<OperatorKeys> {
     Ok(keys)
 }
 
-/// Rotate the operator token in `operator_keys.json` (preserving VAPID keys & passkey handle)
-/// and immediately revoke all active operator sessions (passkeys stay, per §8.5 / TJ Decision 6).
-pub fn rotate_operator_token(ws: &Workspace, conn: &Connection) -> Result<(OperatorKeys, usize)> {
-    let mut keys = ensure_operator_keys(ws)?;
+/// Change the operator token (VAPID keys and passkeys stay), then lock: sign out every device and turn off all phone
+/// alerts. The new token is saved first, so nobody can sign in with the old one after the lock. Nothing is undone or
+/// tried again here. An error says whether the token changed, and never contains a token.
+pub fn rotate_operator_token(ws: &Workspace, conn: &Connection) -> Result<(OperatorKeys, crate::auth::LockOutcome)> {
+    let not_changed = "The operator token was not changed, and nothing was locked";
+    let mut keys = ensure_operator_keys(ws).context(not_changed)?;
     let mut tok_bytes = [0u8; 12];
     OsRng.fill_bytes(&mut tok_bytes);
     keys.operator_token = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();
     let path = operator_keys_path(ws);
-    write_operator_keys(&path, &keys)?;
-    let revoked = crate::auth::revoke_all_sessions(conn, "token rotated", None)?;
-    Ok((keys, revoked))
+    write_operator_keys(&path, &keys).context(not_changed)?;
+    let locked = crate::auth::lock_after_token_change(conn).context(
+        "The new operator token is saved, but the lock wasn't confirmed: old sessions and phone alerts may still be active. \
+         Run `peerswarm auth sessions --revoke-all` to lock. Run `peerswarm ask token` to see the new token",
+    )?;
+    Ok((keys, locked))
 }
 
 /// Adds or updates one subscription, inside the transaction that checked its request (see `auth::CheckedSubscribe`).
