@@ -7894,9 +7894,10 @@ async function bootstrap() {
   // One-tap onboarding: /?token=<tok> is saved on the device and removed from the address bar.
   const params = new URLSearchParams(window.location.search);
   const urlTok = params.get('token');
-  const wantInbox = params.has('inbox');
+  const hasInbox = params.has('inbox');
+  const wantInbox = hasInbox && !window.location.hash.startsWith('#terminal/');   // an alert's link opens its coordinator, not Needs-you
   if (urlTok) { try { localStorage.setItem('peerswarm_op_token', urlTok.trim()); } catch {} }
-  if (urlTok || wantInbox) {
+  if (urlTok || hasInbox) {
     params.delete('token'); params.delete('inbox');
     const clean = params.toString();
     window.history.replaceState({}, '', window.location.pathname + (clean ? '?' + clean : '') + (wantInbox ? '#now' : window.location.hash));
