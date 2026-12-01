@@ -321,7 +321,7 @@ for (const [why, info] of [['view only', { control_on: false }], ['not running',
 // ---- links, with the page's real startup code: the whole script, as a browser runs it ----
 const script = page.slice(page.indexOf('<script>') + '<script>'.length, page.lastIndexOf('</script>'));
 async function start({ search = '', hash = '', session = true, openSnapshot = false } = {}) {
-  const s = { session, calls: [], toasts: [], sw: [], win: {}, every: [] };
+  const s = { session, calls: [], toasts: [], sw: [], win: {}, every: [], reloads: 0 };
   class El {
     constructor(id = '') { Object.assign(this, { id, dataset: {}, style: { setProperty() {} }, children: [], value: '', innerHTML: '', textContent: '', hidden: false, clientWidth: 400, clientHeight: 300 });
       this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false }; }
@@ -333,7 +333,7 @@ async function start({ search = '', hash = '', session = true, openSnapshot = fa
     addEventListener() {} removeEventListener() {} setAttribute() {} getAttribute() { return null; } removeAttribute() {} insertAdjacentHTML() { this.children.push(new El()); } appendChild() {} remove() {} focus() {} blur() {} scrollIntoView() {} setPointerCapture() {}
   }
   const els = new Map(), el = (id) => { if (!els.has(id)) els.set(id, new El(id)); return els.get(id); };
-  const location = { pathname: '/', search, hash, origin: 'http://localhost:7788', host: 'localhost:7788', reload() { s.reloaded = true; } };
+  const location = { pathname: '/', search, hash, origin: 'http://localhost:7788', host: 'localhost:7788', reload() { s.reloads++; s.atReload = s.run(`[TERM === null, SHEETS.includes('termSheet'), $('tmPanel').innerHTML, TERM_VIEW.rows.length]`); } };
   const at = (url) => { const u = new URL(String(url || '') || location.hash, 'http://localhost:7788/' + location.search + location.hash); location.search = u.search; location.hash = u.hash; };
   const stack = [{ state: null, url: location.search + hash }]; let i = 0;
   const history = {
@@ -349,6 +349,7 @@ async function start({ search = '', hash = '', session = true, openSnapshot = fa
     navigator: { onLine: true, userAgent: 'test', serviceWorker: { register: async () => ({}), addEventListener: (n, f) => { if (n === 'message') s.sw.push(f); } } },
     isSecureContext: true, innerWidth: 400, innerHeight: 800, devicePixelRatio: 1, CSS: { escape: String }, getComputedStyle: () => ({ getPropertyValue: () => '' }),
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, matchMedia: () => ({ matches: false, addEventListener() {} }),
+    BroadcastChannel: class { constructor() { s.tabs = this; } postMessage() {} },
     EventSource: class { constructor() { s.on = {}; } addEventListener(n, f) { s.on[n] = f; } close() {} }, requestAnimationFrame: () => 0, cancelAnimationFrame() {}, scrollTo() {},
     setTimeout: () => 0, clearTimeout() {}, setInterval: (f) => s.every.push(f), clearInterval: (n) => { if (n) s.every[n - 1] = null; },
     addEventListener: (n, f) => (s.win[n] ||= []).push(f), removeEventListener() {},
@@ -358,7 +359,8 @@ async function start({ search = '', hash = '', session = true, openSnapshot = fa
       const reply = (status, json) => ({ ok: status < 400, status, headers: { get: () => null }, json: async () => json, text: async () => '', clone() { return this; } });
       if (path === '/api/operator/session') return reply(200, { session: { active: s.session, via: s.session ? 'passkey' : null }, passkeys: { enabled: false } });
       if (path === '/api/snapshot') return s.session || openSnapshot ? reply(200, { server_time: new Date().toISOString(), project: 'test', master: 'agy', capabilities: [], peers }) : reply(401, {});
-      if (path === '/api/terminal/screen') return reply(200, screen({ peer: 'x' }));
+      if (path === '/api/operator/logout') { s.session = false; return reply(200, { ok: true, locked: true, auth_epoch: 1, sessions_revoked: 1 }); }
+      if (path === '/api/terminal/screen') return s.session ? reply(200, screen({ peer: 'x' })) : reply(401, { code: 'auth_required' });
       return reply(404, {});
     },
   };
@@ -458,6 +460,16 @@ const links = {
   assert.equal(s.every.filter(Boolean).length, timers + 1, 'reading mode has one timer');
   s.run("hideSheet('readSheet')");
   assert.equal(s.every.filter(Boolean).length, timers, 'and it stops when reading mode closes');
+}
+
+// Lock with the terminal open: here, in another tab, or on another device. It's closed and cleared before the page reloads.
+for (const [where, lock] of [['here', (s) => s.run('lockAll()')], ['in another tab', (s) => s.tabs.onmessage({ data: { type: 'locked' } })],
+  ['on another device', (s) => { s.session = false; return s.run('termPoll()'); }]]) {
+  const s = await start({ hash: '#terminal/claude' });
+  assert.ok(s.open() === 'claude' && s.run('TERM_VIEW.rows.length') > 0, where);
+  await lock(s);
+  await s.wait();
+  assert.deepEqual([s.reloads, Array.from(s.atReload)], [1, [true, false, '', 0]], `Lock ${where}`);
 }
 
 // Cases that wait for another branch. Each must fail until it's here, and then be taken off this list.

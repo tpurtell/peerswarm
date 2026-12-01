@@ -7916,6 +7916,7 @@ async function noteForbidden(res) {
   toast(AUTH.forbidden, { error: true, ms: 8000 });
 }
 async function purgeLocalData() { // nothing readable may stay on a device that is no longer signed in
+  termSignedOut();   // at once, not only after the reload
   if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
 }
 // A read was refused for lack of a credential, and the stored token (if any) could not fix it.
@@ -7925,7 +7926,6 @@ function authRequired(whole) {
   const hadSession = AUTH.session || AUTH.everSession;   // also when the status read of a refused automatic sign-in has already said so
   AUTH.session = false; AUTH.everSession = false;
   sessStop();
-  termSignedOut();
   if (whole) { AUTH.lockAll = true; disconnectSse(); }
   // Only a device that WAS signed in holds data it may no longer show: wipe it by reloading into the locked state.
   // A device that never had a session (a server that leaves the snapshot open) just gets the lock card: no reload, no loop.
