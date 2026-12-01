@@ -496,6 +496,7 @@ fn handle_connection(
     let mut x_filename_hdr = String::new();
     let mut transfer_encoding_hdr = String::new();
     let mut operator_token_hdr = String::new();
+    let mut auth_epoch_hdr = String::new();
     let mut cookie_hdr = String::new();
     let mut host_hdr = String::new();
     let mut origin_hdr = String::new();
@@ -537,6 +538,9 @@ fn handle_connection(
                 }
                 "x-operator-token" => {
                     operator_token_hdr = vt.to_string();
+                }
+                auth::AUTH_EPOCH_HEADER => {
+                    auth_epoch_hdr = vt.to_string();
                 }
                 "x-peerswarm-session" => {
                     peerswarm_session_hdr = vt.to_string();
@@ -668,17 +672,7 @@ fn handle_connection(
     // DELETE routes (§8.7)
     if method == "DELETE" {
         if path == "/api/operator/session" {
-            let (resp, clear_cookie) = auth::logout(&conn, &caller, &origin_ctx, false)?;
-            let body = resp.to_string();
-            return write_response_with_opt_cookie(
-                &mut stream,
-                200,
-                "OK",
-                "application/json",
-                body.as_bytes(),
-                accept_gzip,
-                clear_cookie.as_deref(),
-            );
+            return write_lock_response(&mut stream, &conn, &caller, &origin_ctx, has_session_header, accept_gzip);
         }
         if let Some(pk_id_raw) = path.strip_prefix("/api/auth/passkeys/") {
             let pk_id = url_decode(pk_id_raw);
@@ -867,6 +861,7 @@ fn handle_connection(
                     &keys,
                     &origin_ctx,
                     &operator_token_hdr,
+                    &auth_epoch_hdr,
                     &body_v,
                 ) {
                     Ok((resp, set_cookie)) => {
@@ -885,37 +880,11 @@ fn handle_connection(
                 };
             }
             "/api/auth/logout" | "/api/operator/logout" => {
-                let body_v: serde_json::Value = if body_buf.is_empty() {
-                    serde_json::json!({})
-                } else {
-                    serde_json::from_slice(&body_buf).unwrap_or_else(|_| serde_json::json!({}))
-                };
-                let all = body_v.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
-                // If caller asks for `all: true` via cookie without X-PeerSwarm-Session: 1, still guard CSRF!
-                if all && caller.session.is_some() && caller.token_valid != Some(true) && !has_session_header {
-                    return write_auth_error(
-                        &mut stream,
-                        &auth::AuthError::new(
-                            403,
-                            "session_header_required",
-                            "missing required X-PeerSwarm-Session: 1 header",
-                        ),
-                    );
-                }
-                let (resp, clear_cookie) = auth::logout(&conn, &caller, &origin_ctx, all)?;
-                let body = resp.to_string();
-                return write_response_with_opt_cookie(
-                    &mut stream,
-                    200,
-                    "OK",
-                    "application/json",
-                    body.as_bytes(),
-                    accept_gzip,
-                    clear_cookie.as_deref(),
-                );
+                // The body is not read for a choice any more: every logout call is the one lock (#116).
+                return write_lock_response(&mut stream, &conn, &caller, &origin_ctx, has_session_header, accept_gzip);
             }
             "/api/auth/passkey/login/options" => {
-                return match auth::passkey_login_options(&ws, &conn, &origin_ctx, &cookie_hdr) {
+                return match auth::passkey_login_options(&ws, &conn, &origin_ctx, &cookie_hdr, &auth_epoch_hdr) {
                     Ok((resp, set_cookie)) => {
                         let body = resp.to_string();
                         write_response_with_opt_cookie(
@@ -1001,7 +970,7 @@ fn handle_connection(
                     }
                 }
             };
-            return match auth::passkey_register_options(&ws, &conn, &keys, &body_v) {
+            return match auth::passkey_register_options(&ws, &conn, &keys, &auth_epoch_hdr, &body_v) {
                 Ok(resp) => {
                     let body = resp.to_string();
                     write_response_with_opt_cookie(
@@ -4367,6 +4336,55 @@ fn handle_get_operator_attachment(
     stream.write_all(&bytes)?;
     stream.flush()?;
     Ok(())
+}
+
+/// "Lock and sign out all devices" (#116), for every logout route. A lock that could not be saved is answered
+/// `500 lock_failed` with the cookie left alone, so the page never takes it for a lock.
+fn write_lock_response(
+    stream: &mut TcpStream,
+    conn: &rusqlite::Connection,
+    caller: &auth::CallerAuth,
+    origin_ctx: &auth::RequestOriginContext,
+    has_session_header: bool,
+    accept_gzip: bool,
+) -> Result<()> {
+    // A lock signs out every device, so a cookie alone never starts one: guard CSRF on every route.
+    if caller.session.is_some() && caller.token_valid != Some(true) && !has_session_header {
+        return write_auth_error(
+            stream,
+            &auth::AuthError::new(
+                403,
+                "session_header_required",
+                "missing required X-PeerSwarm-Session: 1 header",
+            ),
+        );
+    }
+    match auth::logout(conn, caller, origin_ctx) {
+        Ok((resp, clear_cookie)) => {
+            let body = resp.to_string();
+            write_response_with_opt_cookie(
+                stream,
+                200,
+                "OK",
+                "application/json",
+                body.as_bytes(),
+                accept_gzip,
+                clear_cookie.as_deref(),
+            )
+        }
+        Err(e) => {
+            // The reason stays on the host (the answer to the browser does not carry it).
+            eprintln!("peerswarm serve: lock failed, nothing was changed: {e:#}");
+            write_auth_error(
+                stream,
+                &auth::AuthError::new(
+                    500,
+                    "lock_failed",
+                    "The lock could not be saved. Nothing was changed: sessions that worked before still work.",
+                ),
+            )
+        }
+    }
 }
 
 fn write_auth_error(stream: &mut TcpStream, err: &auth::AuthError) -> Result<()> {
