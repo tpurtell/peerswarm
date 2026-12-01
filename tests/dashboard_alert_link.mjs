@@ -80,4 +80,28 @@ for (const name of ['nobody', '%3Cimg%20src%3Dx%3E', '%', '__proto__']) {
 const early = pageWith({}, false);
 early.message({ data: { type: 'open-inbox', url: LINK } });
 assert.deepEqual([early.location.hash, did(early, 'console')], ['#terminal/claude', []]);
+
+// Startup in a new window: the page's own code for ?inbox=1, then its route and its last step. An alert's link must
+// reach its coordinator. Every other ?inbox=1 link still opens Needs-you, and the address keeps no "inbox" or token.
+const startup = part("const params = new URLSearchParams(window.location.search);", "\n  updateAuthBar();").replace(/updateAuthBar\(\);$/, '');
+const last = part('if (wantInbox && SNAP) focusAsk(null);', '\n');
+function start(link) {
+  const url = new URL(link, 'https://example.test');
+  const location = { search: url.search, pathname: url.pathname, hash: url.hash };
+  const did = [];
+  vm.runInNewContext(`${startup}\n${route}\napplyRoute();\n${last}`, {
+    URLSearchParams, decodeURIComponent, TABS: ['now', 'swarm'], UI: { tab: 'now' }, SNAP: {},
+    peerOf: (id) => (id === 'claude' ? { id } : null), location,
+    window: { location, history: { replaceState: (_s, _t, to) => { const u = new URL(to, 'https://example.test'); Object.assign(location, { search: u.search, hash: u.hash }); } } },
+    localStorage: { setItem: () => did.push('saved a token') }, toast: () => did.push('toast'), setTab: (t) => did.push(`tab ${t}`),
+    focusAsk: () => did.push('needs-you'), ACT: { 'peer-console': (d) => did.push(`console ${d.id}`) },
+  });
+  return { did, search: location.search, hash: location.hash };
+}
+let began = start(LINK);
+assert.deepEqual([began.did, began.search, began.hash], [['console claude'], '', '#terminal/claude'], 'a new window opens the coordinator');
+for (const other of ['/?inbox=1', '/?inbox=1#now', '/?inbox=1#ask/6', '/?inbox=1#terminalx/claude']) {
+  began = start(other);
+  assert.deepEqual([began.did.at(-1), began.search, began.hash], ['needs-you', '', '#now'], other);
+}
 console.log('Alert link checks passed');
