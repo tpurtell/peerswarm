@@ -802,6 +802,9 @@ mod tests {
             ("16 our unsent nudge, then an ordinary draft", vec![m(at(NONE, 1), "draft", 0), q(at(NONE, 40), "ordinary draft", 39)], 1, "- -"),
             ("16 an ordinary draft never alerts", vec![m(at(NONE, 1), "ordinary draft", 0)], 0, "- -"),
             ("16 our unsent nudge, with a later failed check", vec![m(at(NONE, 1), "draft", 0), at(NONE, 40)], 1, "- draft"),
+            ("16 our unsent nudge, found by code while model calls fail or wait", vec![q(at(NONE, 1), "draft", 0), at(NONE, 40), at(NONE, 600), at(NONE, 1700)], 1, "- draft"),
+            ("16 our unsent nudge still on the screen after an hour", vec![m(at(NONE, 1), "draft", 0), at(NONE, 1000), m(at(NONE, 1700), "draft", 0), at(NONE, 3400)], 1, "- draft"),
+            ("16 our unsent nudge, not confirmed for 30 minutes", vec![q(at(NONE, 1), "draft", 0), at(NONE, 1801)], 1, "- -"),
             ("16 our unsent nudge, then a prompt", vec![m(at(NONE, 1), "draft", 0), at(NEW, 10), q(at(SAME, 40), "approval", 39)], 2, "CHECK -"),
             ("17 unclear changes nothing", vec![q(at(NONE, 1), "error", 0), m(at(NONE, 40), "unclear", 39), m(at(NONE, 1790), "unclear", 1789)], 1, "- error"),
             ("17 unclear doesn't confirm it", vec![q(at(NONE, 1), "error", 0), m(at(NONE, 1801), "unclear", 1800)], 1, "- -"),
@@ -888,6 +891,12 @@ mod tests {
             ("start_ticks", "71"), ("start_ticks", "0"), ("screen_hash", "\"AB\""), ("checked_at", "\"today\""), ("extra", "1")] {
             assert!(read(&changed(key, serde_json::from_str(value).unwrap()), Some(&hash)).is_none(), "{key}={value}");
         }
+        // The same row format, whether code or the model found it. Only `needs_person` makes a draft an alert.
+        let nudge = read(&changed("state", "draft".into()), Some(&hash)).unwrap();
+        assert!(nudge.label == "draft" && nudge.needs_person && nudge.matches);
+        let mut ordinary = changed("state", "draft".into());
+        ordinary["needs_person"] = false.into();
+        assert!(!read(&ordinary, Some(&hash)).unwrap().needs_person);
         for label in ["working", "idle", "unclear"] {
             assert!(!read(&changed("state", label.into()), None).unwrap().needs_person, "{label}");
         }
