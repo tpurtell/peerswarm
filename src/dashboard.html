@@ -2678,7 +2678,11 @@ function renderWork() {
   if (seg === 'board') {
     const mss = SNAP.milestones || [];
     if (!mss.some(isMilestoneClosed)) SHOW_CLOSED_MILESTONES = false;
-    put('milestonesBox', milestonesBoxHtml(mss, SHOW_CLOSED_MILESTONES));
+    const msBox = $('milestonesBox');
+    const msToggleFocused = !!msBox && document.activeElement?.dataset?.act === 'milestones-closed' && msBox.contains(document.activeElement);
+    if (put('milestonesBox', milestonesBoxHtml(mss, SHOW_CLOSED_MILESTONES)) && msToggleFocused) {
+      msBox.querySelector('[data-act="milestones-closed"]')?.focus({ preventScroll: true });
+    }
     const all = SNAP.items || [];
     const kinds = [...new Set(all.map(i => i.kind))].sort();
     if (UI.itemKind !== 'all' && !kinds.includes(UI.itemKind)) UI.itemKind = 'all';
@@ -7162,12 +7166,7 @@ const ACT = {
   'mail-filter'(d) { UI.mailFilter = d.f; MAIL_LIMIT = 25; saveUI(); renderSwarm(); },
   'job-filter'(d) { UI.jobFilter = d.f; JOB_LIMIT = 40; saveUI(); renderHw(); },
   'item-kind'(d) { UI.itemKind = d.kind; saveUI(); renderWork(); },
-  'milestones-closed'(d, el) {
-    const hadFocus = document.activeElement === el;
-    SHOW_CLOSED_MILESTONES = !SHOW_CLOSED_MILESTONES;
-    renderWork();
-    if (hadFocus) $('milestonesBox')?.querySelector('[data-act="milestones-closed"]')?.focus({ preventScroll: true });
-  },
+  'milestones-closed'() { SHOW_CLOSED_MILESTONES = !SHOW_CLOSED_MILESTONES; renderWork(); },
   'ocr-toggle'() { toggleOcr(); },
   'ocr-fallback-toggle'() { toggleOcrFallback(); },
   'item-group'() { UI.itemGroup = UI.itemGroup === 'owner' ? 'status' : 'owner'; saveUI(); ['agy', 'claude', 'codex', 'none', ...(SNAP.peers || []).map(p => p.id)].forEach(k => X.add('grp:owner:' + k)); renderWork(); },
