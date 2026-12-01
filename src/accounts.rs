@@ -171,7 +171,7 @@ pub fn switch_account(
     notify_master: bool,
 ) -> Result<AccountSwitchOutcome> {
     switch_account_impl(ws, conn, peer_id, target_account, reason, probe_after, notify_master, false)?
-        .ok_or_else(|| anyhow::anyhow!(tmux::INPUT_BUSY))
+        .ok_or_else(|| anyhow::anyhow!(tmux::INPUT_REFUSED))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,8 +362,8 @@ pub fn recheck_accounts(
 
     let mut outcomes = Vec::new();
     for peer_id in peer_ids {
-        let input_guard = tmux::try_peer_input_lock(ws, conn, &peer_id)?
-            .ok_or_else(|| anyhow::anyhow!(tmux::INPUT_BUSY))?;
+        let input_guard = tmux::peer_input_lock_or_why(ws, conn, &peer_id)?
+            .map_err(|why| anyhow::anyhow!(why))?;
         let cleared = conn.execute(
             "UPDATE accounts SET exhausted = 0, exhausted_at = NULL, last_switched_at = NULL WHERE peer_id = ?1",
             params![peer_id],
