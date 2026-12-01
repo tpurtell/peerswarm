@@ -269,8 +269,15 @@ fn two_prompts_with_the_same_reason() {
         push::ensure_operator_keys(&l.peer.ws).unwrap();
         same(&mut l, "new operator keys", &a);
         assert_eq!(saved(&l.peer.conn, "claude").unwrap()["macs"], macs);
-        // A real second prompt with the same reason: one new alert, a new ID, and the old Seen doesn't apply.
+        // A real second prompt with the same reason: one new alert, a new ID, and the old Seen doesn't apply. #159's own
+        // row and evidence are the same for both, so only the same-reason rule can send this. Without it, this fails.
+        let by_159 = |l: &Live| {
+            let evidence: String = l.peer.conn.query_row("SELECT status_evidence FROM peers WHERE id='claude'", [], |r| r.get(0)).unwrap();
+            (db::get_meta(&l.peer.conn, "server_prompt.claude").unwrap(), evidence)
+        };
+        let before = by_159(&l);
         assert_eq!(l.see(&b, 4), 1);
+        assert_eq!(by_159(&l), before, "#159's rule can't tell these prompts apart");
         let now = saved(&l.peer.conn, "claude").unwrap();
         assert!(now["id"] != json!(first) && now["seen_at"].is_null() && now["reminder_count"] == 0);
         // KNOWN LIMIT: if text between the edges expands without a mark, it looks like a new prompt. That sends one
@@ -530,11 +537,11 @@ fn made_up_deepseek_rows_start_confirm_and_end_alerts() {
     });
 }
 
-/// Every place in a JSON value that has `word`, such as `peers[].status_evidence`.
+/// Every place in a JSON value that has `word`, such as `peers[claude].status_evidence`. A list entry is named by its ID.
 fn places(v: &Value, path: &str, word: &str, out: &mut std::collections::BTreeSet<String>) {
     match v {
         Value::String(s) if s.contains(word) => { out.insert(path.to_string()); }
-        Value::Array(a) => a.iter().for_each(|x| places(x, &format!("{path}[]"), word, out)),
+        Value::Array(a) => a.iter().for_each(|x| places(x, &format!("{path}[{}]", x["id"].as_str().unwrap_or("")), word, out)),
         Value::Object(o) => o.iter().for_each(|(k, x)| {
             if k.contains(word) { out.insert(format!("{path}.<key>")); }
             places(x, &format!("{path}.{k}"), word, out)
@@ -580,15 +587,18 @@ fn prompt_text_is_only_where_it_already_was() {
                         _ => continue,
                     };
                     for (kind, word) in [("command", COMMAND), ("reason", REASON), ("secret", secret)] {
-                        if value.contains(word) { db_places.insert(format!("{table}.{name} {kind}")); }
+                        // The first column names the row, so a copy in another row isn't allowed either.
+                        let first = match row.get_ref(0).unwrap() { rusqlite::types::ValueRef::Text(b) => String::from_utf8_lossy(b).to_string(), _ => "?".into() };
+                        if value.contains(word) { db_places.insert(format!("{table}[{first}].{name} {kind}")); }
                     }
                 }
             }
         }
         let allowed = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>();
         println!("APPROVAL database places: {db_places:?}");
-        assert_eq!(db_places, allowed(&["pane_snapshots.ansi_content command", "pane_snapshots.ansi_content reason", "pane_snapshots.ansi_content secret",
-            "pane_snapshots.plain_content command", "pane_snapshots.plain_content reason", "pane_snapshots.plain_content secret", "peers.status_evidence command", "peers.status_evidence reason"]));
+        assert_eq!(db_places, allowed(&["pane_snapshots[claude].ansi_content command", "pane_snapshots[claude].ansi_content reason", "pane_snapshots[claude].ansi_content secret",
+            "pane_snapshots[claude].plain_content command", "pane_snapshots[claude].plain_content reason", "pane_snapshots[claude].plain_content secret",
+            "peers[claude].status_evidence command", "peers[claude].status_evidence reason"]));
         // Every file PeerSwarm wrote, except the database itself and the fake CLI's own screen.
         let mut folders = vec![l.peer.ws.work_dir.clone()];
         let mut files = 0;
@@ -621,8 +631,8 @@ fn prompt_text_is_only_where_it_already_was() {
         println!("APPROVAL API places: {api:?}");
         assert_eq!(api, allowed(&["/api/panes .panes.claude.ansi_content command", "/api/panes .panes.claude.ansi_content reason",
             "/api/panes .panes.claude.plain_content command", "/api/panes .panes.claude.plain_content reason",
-            "/api/snapshot .peers[].status_evidence command", "/api/snapshot .peers[].status_evidence reason",
-            "/api/snapshot?slim=1 .peers[].status_evidence command", "/api/snapshot?slim=1 .peers[].status_evidence reason"]));
+            "/api/snapshot .peers[claude].status_evidence command", "/api/snapshot .peers[claude].status_evidence reason",
+            "/api/snapshot?slim=1 .peers[claude].status_evidence command", "/api/snapshot?slim=1 .peers[claude].status_evidence reason"]));
     });
 }
 
