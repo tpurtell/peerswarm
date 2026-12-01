@@ -14717,14 +14717,17 @@ struct FakeUsagePeer {
 
 impl FakeUsagePeer {
     fn start(cli: &'static str, idle: &str, mode: &str, other: &str) -> Self {
+        Self::start_sized(cli, FAKE_USAGE_CLI, (100, 40), &[("idle", idle), ("usage", fake_usage_screen(cli)), ("mode", mode), ("other", other)])
+    }
+    fn start_sized(cli: &'static str, script: &str, (width, height): (u16, u16), files: &[(&str, &str)]) -> Self {
         let (tmp, root) = setup_temp_repo();
         let ws = Workspace::discover(Some(&root)).unwrap();
         state::init_workspace(&ws, true).unwrap();
         let conn = open_workspace_db(&ws).unwrap();
         let dir = root.join("fake-usage");
         std::fs::create_dir(&dir).unwrap();
-        for (name, text) in [("cli.py", FAKE_USAGE_CLI), ("idle", idle), ("usage", fake_usage_screen(cli)), ("mode", mode),
-            ("other", other), ("keys.log", ""), ("first_key_state.log", ""), ("outside.log", ""), ("helper.log", "")] {
+        let logs = [("cli.py", script), ("keys.log", ""), ("first_key_state.log", ""), ("outside.log", ""), ("helper.log", "")];
+        for (name, text) in files.iter().chain(&logs) {
             std::fs::write(dir.join(name), text).unwrap();
         }
         let mut scratch = tmux::ScopedTestTmuxSocket::new().unwrap();
@@ -14732,7 +14735,7 @@ impl FakeUsagePeer {
         let (session, window) = ws.tmux_session_for(cli);
         scratch.track_session(&session);
         let mut launch = Command::new("tmux");
-        launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-x", "100", "-y", "40", "-s", &session]);
+        launch.arg("-S").arg(scratch.socket_path()).args(["new-session", "-d", "-x", &width.to_string(), "-y", &height.to_string(), "-s", &session]);
         if let Some(window) = &window { launch.args(["-n", window]); }
         assert!(launch.arg(format!("exec python3 '{}' '{}'", dir.join("cli.py").display(), dir.display())).status().unwrap().success());
         let target = ws.tmux_target_for(cli);
@@ -15133,6 +15136,210 @@ fn test_usage_check_closes_its_screen_when_a_helper_starts_and_ignores_credit_te
             let active = peerswarm::accounts::list_accounts(&peer.conn, Some(cli)).unwrap().into_iter().find(|a| a.is_active).unwrap();
             assert_eq!(active.credits_balance, None, "{cli}: credit text must not become a balance");
             assert_eq!(peer.log("outside.log"), "");
+        }
+    }
+}
+
+/// A fake codex that draws like codex 0.172.0: on the alternate screen, with no scrollback. It shows as much of the end
+/// of its transcript as fits above its prompt and footer. "before" is its transcript. The Nth "/status" and Enter shows
+/// "press-N" (if there is one), then "press-N-later" (if there is one) after "delay" seconds. It shows what is typed at
+/// its prompt. With "no-enter", Enter does nothing. It writes every byte it receives to keys.log (in hex).
+const FAKE_CODEX_CLI: &str = r#"#!/usr/bin/env python3
+import os, select, sys, time, tty
+d = sys.argv[1]
+def has(name): return os.path.exists(os.path.join(d, name))
+def read(name):
+    with open(os.path.join(d, name)) as f: return f.read().rstrip("\n").split("\n")
+def add(name, text):
+    with open(os.path.join(d, name), "a") as f: f.write(text)
+tty.setraw(0)
+transcript, typed, presses, sent = read("before"), "", 0, None
+def draw():
+    rows, bottom = os.get_terminal_size(1).lines, read("bottom")
+    if typed: bottom = ["› " + typed if line.startswith("›") else line for line in bottom]
+    room = rows - len(bottom)
+    shown = transcript[-room:]
+    screen = shown + [""] * (room - len(shown)) + bottom
+    os.write(1, ("\x1b[2J" + "".join("\x1b[%d;1H%s" % (n + 1, line) for n, line in enumerate(screen))).encode())
+os.write(1, b"\x1b[?1049h")
+draw()
+add("ready.log", "ready\n")
+while True:
+    ready, _, _ = select.select([0], [], [], 0.1)
+    if ready:
+        data = os.read(0, 4096)
+        if not data: break
+        add("keys.log", data.hex())
+        for b in data:
+            if b != 0x0d:
+                typed += chr(b)
+            elif not has("no-enter"):
+                if typed == "/status":
+                    presses, sent = presses + 1, time.time()
+                    if has("press-%d" % presses): transcript = read("press-%d" % presses)
+                typed = ""
+        draw()
+    if sent and time.time() - sent > float(read("delay")[0]):
+        sent = None
+        if has("press-%d-later" % presses):
+            transcript = read("press-%d-later" % presses)
+            draw()
+"#;
+
+/// codex's prompt and its real idle footer, with the blank lines around the prompt.
+const CODEX_BOTTOM: &str = "\n› Ask Codex to do anything\n\n  GPT-6.2-Sol high · ~/example/project ·\n  Context 86% left · weekly 22% left · 1.23M used · 0.45M out · Main [default]\n  ← for agents · ? for shortcuts\n";
+
+/// The `/status` card from the source of codex 0.172.0, with made-up values: 18 rows and `limits`, without a border.
+fn codex_status_card(limits: &str) -> String {
+    format!("/status\n\n  >_ OpenAI Codex (v0.172.0)\n\n  Visit https://chatgpt.com/settings/usage for up-to-date\n  information on rate limits and credits\n\n  Model:           GPT-6.2-Sol (reasoning high, summaries auto)\n  Model provider:  openai\n  Directory:       ~/example/project\n  Permissions:     Full Access\n  Agents.md:       AGENTS.md\n  Account:         person@example.com (Example)\n  Thread name:     example\n  Session:         00000000-0000-0000-0000-000000000000\n  Forked from:     00000000-0000-0000-0000-000000000001\n\n  Context window:  86% left (38K used / 272K)\n{limits}")
+}
+const CODEX_WEEKLY: &str = "  Weekly limit:    [████░░░░░░░░░░░░░░░░] 22% left (resets 3:41 AM on 2 Dec)\n";
+const CODEX_LIMITS: &str = "  Weekly limit:    [████░░░░░░░░░░░░░░░░] 22% left (resets 3:41 AM on 2 Dec)\n  Credits:         56777 credits\n";
+
+fn start_fake_codex(height: u16, before: &str, files: &[(&str, &str)]) -> FakeUsagePeer {
+    let mut all = vec![("bottom", CODEX_BOTTOM), ("before", before)];
+    all.extend(files.iter().copied());
+    if !files.iter().any(|f| f.0 == "delay") { all.push(("delay", "0.8")); } // between the first look and the second
+    let peer = FakeUsagePeer::start_sized("codex", FAKE_CODEX_CLI, (80, height), &all);
+    let size = Command::new("tmux").arg("-S").arg(peer.tmux.socket_path())
+        .args(["display-message", "-p", "-t", &peer.target, "#{pane_width}x#{pane_height}"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), format!("80x{height}"));
+    peer
+}
+
+/// The weekly value and credits that are saved from a typed check. The footer's weekly value may be saved too (by an
+/// automatic check), but never as `usage_cmd`.
+fn saved_usage_cmd(peer: &FakeUsagePeer) -> Option<(f64, Option<f64>)> {
+    let saved = peerswarm::accounts::list_accounts(&peer.conn, Some("codex")).unwrap().into_iter().find(|a| a.is_active).unwrap();
+    (saved.source.as_deref() == Some("usage_cmd")).then_some((saved.weekly_remaining_pct.unwrap_or(-1.0), saved.credits_balance))
+}
+
+/// One check, automatic or Refresh. It must type exactly "/status" and Enter, and save only what it reads.
+fn check_fake_codex(name: &str, height: u16, before: &str, files: &[(&str, &str)], want: Option<(f64, Option<f64>)>) {
+    for refresh in [false, true] {
+        let peer = start_fake_codex(height, before, files);
+        let (read, outcome) = peer.check(refresh);
+        assert_eq!(peer.keys(), peer.one_check(), "{name} refresh={refresh}: {outcome}");
+        assert_eq!((read, saved_usage_cmd(&peer)), (want.is_some(), want), "{name} refresh={refresh}: {outcome}");
+    }
+}
+
+/// The codex cause in #141: on 80x24 the card pushes "/status" off the top, so no check ever found a reading.
+#[test]
+fn test_usage_check_reads_codex_card_on_24_rows() {
+    let before = "• Example message\n".repeat(30);
+    for (limits, credits) in [(CODEX_LIMITS, Some(56777.0)), (CODEX_WEEKLY, None)] {
+        check_fake_codex("24 rows", 24, &before, &[("press-1", &format!("{before}\n{}", codex_status_card(limits)))], Some((22.0, credits)));
+    }
+}
+
+/// Three checks in a row on 80x24, with nothing in between and an old card that fills the screen. First the new card has
+/// the same numbers, then different ones. The third time, the last card is updated where it is, after 2 seconds.
+#[test]
+fn test_usage_check_reads_three_codex_cards_in_a_row_on_24_rows() {
+    let card = codex_status_card(CODEX_LIMITS);
+    let (first, second) = (format!("{card}\n{card}"), format!("{card}\n{card}\n{}", card.replace("22% left", "21% left")));
+    let third = second.replace("21% left", "20% left");
+    check_three_fake_codex_cards("updated", 24, &card, &[("delay", "2"), ("press-1", &first), ("press-2", &second), ("press-3-later", &third)], [22.0, 21.0, 20.0]);
+}
+
+/// The same when codex does not show "/status" and something is visible above the card: the same numbers twice, then
+/// different ones. On 24 rows this needs the shortest likely card (16 rows).
+#[test]
+fn test_usage_check_reads_three_codex_cards_in_a_row_without_a_status_line() {
+    let card = codex_status_card(CODEX_LIMITS).trim_start_matches("/status\n\n").to_string();
+    let short: String = card.lines().filter(|l| !l.starts_with("  Thread name:") && !l.starts_with("  Forked from:")).map(|l| format!("{l}\n")).collect();
+    assert_eq!((card.lines().count(), short.lines().count()), (18, 16));
+    for (height, card) in [(40, card), (24, short)] {
+        let before = format!("• Example message\n\n{card}");
+        let first = format!("{before}\n{card}");
+        let second = format!("{first}\n{card}");
+        let third = format!("{second}\n{}", card.replace("22% left", "21% left"));
+        check_three_fake_codex_cards(&format!("{height} rows"), height, &before, &[("press-1", &first), ("press-2", &second), ("press-3", &third)], [22.0, 22.0, 21.0]);
+    }
+}
+
+/// Three checks of one fake codex with nothing in between. Each must read, and type one "/status" and one Enter.
+fn check_three_fake_codex_cards(name: &str, height: u16, before: &str, files: &[(&str, &str)], want: [f64; 3]) {
+    for refresh in [false, true] {
+        let peer = start_fake_codex(height, before, files);
+        for (n, weekly) in (1..).zip(want) {
+            let _ = peerswarm::db::delete_meta(&peer.conn, "budget.refresh.codex"); // skip Refresh's 30 seconds
+            let (read, outcome) = peer.check(refresh);
+            assert_eq!(peer.keys(), peer.one_check().repeat(n), "{name} check {n} refresh={refresh}: {outcome}");
+            assert_eq!((read, saved_usage_cmd(&peer)), (true, Some((weekly, Some(56777.0)))), "{name} check {n} refresh={refresh}: {outcome}");
+        }
+    }
+}
+
+/// A taller screen, with an old card that stays visible or scrolls off. The new one can have the same numbers.
+#[test]
+fn test_usage_check_reads_new_codex_card_after_an_old_one() {
+    let card = codex_status_card(CODEX_LIMITS);
+    let before = format!("• Example message\n\n{card}");
+    for height in [34, 60] {
+        check_fake_codex(&format!("{height} rows"), height, &before, &[("press-1", &format!("{before}\n{card}"))], Some((22.0, Some(56777.0))));
+    }
+}
+
+/// A card that is still being drawn is not read until it is whole, and then only after two looks that match.
+#[test]
+fn test_usage_check_waits_for_a_whole_codex_card() {
+    let before = "• Example message\n".repeat(30);
+    let after = |limits: &str| format!("{before}\n{}", codex_status_card(limits));
+    let (half, whole) = (after("  Weekly limit:    [████░░░░\n"), after(CODEX_LIMITS));
+    check_fake_codex("half-drawn", 24, &before, &[("press-1", &half), ("press-1-later", &whole)], Some((22.0, Some(56777.0))));
+    check_fake_codex("the credits come later", 24, &before, &[("press-1", &after(CODEX_WEEKLY)), ("press-1-later", &whole)], Some((22.0, Some(56777.0))));
+    check_fake_codex("never whole", 24, &before, &[("press-1", &half)], None);
+}
+
+/// No reading, even after 3 seconds: `/status` still at the prompt, chat after the card, a quoted card, a stale warning,
+/// no answer and no card, a question, a card that is too tall, and a new process that shows an old card.
+#[test]
+fn test_usage_check_saves_no_unsafe_codex_card() {
+    let card = codex_status_card(CODEX_LIMITS);
+    let before = "• Example message\n".repeat(30);
+    let with_old = format!("{before}\n{card}");
+    let stale = format!("{before}\n{}", codex_status_card(&format!("{CODEX_LIMITS}  Warning:         limits may be stale - run /status again\n                   shortly.\n")));
+    check_fake_codex("/status is still at the prompt", 24, &with_old, &[("no-enter", "")], None);
+    check_fake_codex("chat after the card", 24, &with_old, &[("press-1", &format!("{with_old}\n• Three\n"))], None);
+    check_fake_codex("quoted card", 40, "• One\n", &[("press-1", &format!("• One\n\n• Here it is:\n\n{}", card.trim_start_matches("/status\n\n")))], None);
+    for height in [24, 40] { check_fake_codex("stale", height, &before, &[("press-1", &stale)], None); }
+    check_fake_codex("no answer and no card", 24, &before, &[], None);
+    check_fake_codex("question", 24, &before, &[("press-1", &format!("{with_old}\nPermission required: press enter to confirm"))], None);
+    check_fake_codex("too tall", 24, &before, &[("press-1", &format!("{with_old}{}", "  Example limit:   more\n".repeat(20)))], None);
+    for refresh in [false, true] {
+        let peer = start_fake_codex(24, &with_old, &[]);
+        let (log, socket, target) = (peer.dir.join("keys.log"), peer.tmux.socket_path().to_path_buf(), peer.target.clone());
+        let restarter = thread::spawn(move || {
+            let started = Instant::now();
+            while !std::fs::read_to_string(&log).unwrap().ends_with("0d") {
+                assert!(started.elapsed() < Duration::from_secs(10), "the command was never typed");
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(Command::new("tmux").arg("-S").arg(socket).args(["respawn-pane", "-k", "-t", &target]).status().unwrap().success());
+        });
+        let (read, outcome) = peer.check(refresh);
+        restarter.join().unwrap();
+        assert_eq!(peer.log("ready.log"), "ready\nready\n", "the new process did not start");
+        assert_eq!(peer.keys(), peer.one_check(), "new process refresh={refresh}: {outcome}");
+        assert_eq!((read, saved_usage_cmd(&peer)), (false, None), "new process refresh={refresh}: {outcome}");
+    }
+}
+
+/// While codex works, asks a question or holds a draft, nothing is typed, even with a card on the screen.
+#[test]
+fn test_usage_check_types_nothing_on_unsafe_codex_card_screens() {
+    let card = codex_status_card(CODEX_LIMITS);
+    for (name, bottom) in [
+        ("working", format!("• Working (3s • esc to interrupt)\n{CODEX_BOTTOM}")),
+        ("approval", format!("Permission required: press enter to confirm\n{CODEX_BOTTOM}")),
+        ("draft", CODEX_BOTTOM.replace("Ask Codex to do anything", "half a message")),
+    ] {
+        for refresh in [false, true] {
+            let peer = FakeUsagePeer::start_sized("codex", FAKE_CODEX_CLI, (80, 24), &[("bottom", bottom.as_str()), ("before", card.as_str()), ("delay", "0.8")]);
+            let (read, outcome) = peer.check(refresh);
+            assert_eq!((read, peer.keys().as_str()), (false, ""), "{name} refresh={refresh}: {outcome}");
         }
     }
 }
