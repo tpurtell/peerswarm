@@ -14651,7 +14651,7 @@ def add(name, text):
 mode = read("mode").strip()
 tty.setraw(0)
 def draw(text):
-    text = text.replace("{t}", str(int(time.time() * 5) % 60))
+    text = text.replace("{t}", str(int(time.time() * 5) % 60)).replace("{slow}", str(int(time.time() / 2)))
     os.write(1, ("\x1b[2J\x1b[3J\x1b[H" + text.rstrip("\n").replace("\n", "\r\n")).encode())
 state, typed, helper, changed = "idle", "", True, time.time()
 shown = read("idle")
@@ -14664,6 +14664,7 @@ while True:
     if ready:
         data = os.read(0, 4096)
         if not data: break
+        if not read("keys.log"): add("first_key_state.log", state)
         add("keys.log", data.hex())
         for b in data:
             if b == 0x1b:
@@ -14682,8 +14683,12 @@ while True:
             else:
                 typed += chr(b)
         draw(shown)
-    elif "{t}" in shown:
+    elif "{t}" in shown or "{slow}" in shown:
         draw(shown)
+    if mode == "flip" and state == "idle" and os.path.exists(os.path.join(d, "flip")) and not os.path.exists(os.path.join(d, "flipped")):
+        state, shown = "working", read("other")
+        draw(shown)
+        add("flipped", "x")
     if state == "usage" and mode == "closes" and now - changed > 0.2:
         state, shown = "working", read("other")
         draw(shown)
@@ -14719,7 +14724,7 @@ impl FakeUsagePeer {
         let dir = root.join("fake-usage");
         std::fs::create_dir(&dir).unwrap();
         for (name, text) in [("cli.py", FAKE_USAGE_CLI), ("idle", idle), ("usage", fake_usage_screen(cli)), ("mode", mode),
-            ("other", other), ("keys.log", ""), ("outside.log", ""), ("helper.log", "")] {
+            ("other", other), ("keys.log", ""), ("first_key_state.log", ""), ("outside.log", ""), ("helper.log", "")] {
             std::fs::write(dir.join(name), text).unwrap();
         }
         let mut scratch = tmux::ScopedTestTmuxSocket::new().unwrap();
@@ -14772,25 +14777,31 @@ impl FakeUsagePeer {
     }
 }
 
-/// Idle screens with helpers, shells or other background work listed. (name, cli, recorded helper row, screen)
+/// Claude and codex idle screens with helpers, shells or other background work listed. (name, cli, recorded helper row, screen)
 fn helper_screens() -> Vec<(&'static str, &'static str, bool, String)> {
-    let agy = |rows: &str, footer: &str| format!("  Done. Waiting for reviews.\n{RULE}\n>\n{RULE}\n{rows}{footer}\n");
     // The layout of a real idle codex screen: the status wraps to a second line and the last line has a warning.
     let codex = "  Done.\n\n› Ask Codex to do anything\n  GPT-6.2-Sol high · ~/example/project/peers/codex/main ·\n  Context 31% left · weekly 44% left · 1.23M used · 0.45M out · Main [default]\n  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view\n".to_string();
     vec![
         ("codex idle, helper only in the records", "codex", true, codex),
-        ("claude idle, helper only in the records", "claude", true, format!("  Done.\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")),
-        ("claude idle, 1 shell", "claude", false, format!("  Done.\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n")),
-        ("claude idle, 2 local agents", "claude", true, format!("  Done.\n{RULE}\n❯ \n{RULE}\n  ⏵⏵ bypass permissions on · 2 local agents\n")),
+        ("claude idle, helper only in the records", "claude", true, format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")),
+        ("claude idle, 1 shell", "claude", false, format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n")),
+        ("claude idle, 2 local agents", "claude", true, format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 2 local agents\n")),
+    ]
+}
+
+/// agy's idle screens with background work listed. (name, recorded helper, screen)
+fn agy_helper_screens() -> Vec<(&'static str, bool, String)> {
+    let agy = |rows: &str, footer: &str| format!("  Done. Waiting for reviews.\n{RULE}\n>\n{RULE}\n{rows}{footer}\n");
+    vec![
         // The real agy screen from the item, with a made-up helper name.
-        ("agy idle, helper row and 1 subagent(s)", "agy", true, agy(
+        ("agy idle, helper row and 1 subagent(s)", true, agy(
             &format!("  ● Agent(self: Example Schema Helper)  Generating · 4h44m3s\n{RULE}\n"),
             "? for shortcuts                             Gemini 4 Neon · high · 1 subagent(s)")),
         // The helper row of the real agy screen in docs/screenshots/phone-consoles.png.
-        ("agy idle, helper row with its model", "agy", true, agy(
+        ("agy idle, helper row with its model", true, agy(
             &format!("  ● Agent(self: Example Baseline Runner) · Gemini 4 Neon  Generating · 5h32m13s\n{RULE}\n"),
             "? for shortcuts                             Gemini 4 Neon · high · 1 subagent(s)")),
-        ("agy idle, background command row", "agy", false, agy(
+        ("agy idle, background command row", false, agy(
             &format!("● [09:32:53] sleep 30 running\n{RULE}\n"), "? for shortcuts                             Gemini 4 Neon · high")),
     ]
 }
@@ -14817,6 +14828,237 @@ fn test_usage_check_reads_while_helpers_run() {
         }
     }
     assert!(problems.is_empty(), "{} check(s) went wrong:\n{}", problems.len(), problems.join("\n"));
+}
+
+/// Every unsafe screen, for both kinds of check: no reading, and not one byte typed.
+#[test]
+fn test_usage_check_types_nothing_on_unsafe_screens() {
+    let claude = |above: &str, prompt: &str, footer: &str| format!("{above}\n{RULE}\n{prompt}\n{RULE}\n  {footer}\n");
+    let idle = "⏵⏵ bypass permissions on · 1 shell";
+    let agy_footer = "? for shortcuts                             Gemini 4 Neon · high";
+    // The real screen of agy at work: an empty prompt and the same helper row, with "esc to cancel" in its footer.
+    let agy_working = format!("⣯  0/5 steps · Running command... 1s\n\n{RULE}\n>\n{RULE}\n  ● Agent(self: Example Schema Helper)  Generating · 4h45m57s\n{RULE}\nesc to cancel                               Gemini 4 Neon · high · 1 subagent(s)\n");
+    let mut screens: Vec<(String, &'static str, String)> = vec![
+        ("claude working, spinner line".into(), "claude", claude("✻ Churning… (12s · ↓ 3.1k tokens)", "❯\u{a0}", idle)),
+        // The layout of a real Claude screen at work, with made-up text.
+        ("claude working, real layout".into(), "claude", format!("❯\u{a0}\n{RULE}\n  person@host:~/example\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  waiting on 1 shell · Example two (…\n")),
+        ("claude cut-off footer".into(), "claude", claude("  Done.", "❯\u{a0}", "⏵⏵ bypass permissions on · 1 shell · …")),
+        ("claude working, interrupt hint".into(), "claude", claude("  Done.", "❯\u{a0}", "⏵⏵ bypass permissions on · esc to interrupt")),
+        ("claude draft".into(), "claude", claude("  Done.", "❯\u{a0}half a message", idle)),
+        ("claude unknown footer".into(), "claude", claude("  Done.", "❯\u{a0}", "⏵⏵ bypass permissions on · 1 unknown worker")),
+        ("claude approval".into(), "claude", " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n".into()),
+        ("claude login".into(), "claude", "Please sign in to continue\n\n  Press Enter to open the browser\n".into()),
+        ("claude unknown screen".into(), "claude", "Something new\n\n  Pick one\n".into()),
+        ("agy working".into(), "agy", agy_working.clone()),
+        ("agy working, no spinner line".into(), "agy", agy_working.replace("⣯  0/5 steps · Running command... 1s", "  Done.")),
+        ("agy draft".into(), "agy", format!("  Done.\n{RULE}\n> half a message\n{RULE}\n{agy_footer}\n")),
+        ("agy feedback question".into(), "agy", format!("  Done.\n How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n{agy_footer}\n")),
+        ("codex working".into(), "codex", helper_screens()[0].3.replace("  Done.", "• Working (12s • esc to interrupt)")),
+        ("codex draft".into(), "codex", helper_screens()[0].3.replace("Ask Codex to do anything", "half a message")),
+        ("codex subagent view".into(), "codex", "This sub-agent is controlled by its parent. Direct input is disabled.\n".into()),
+    ];
+    for (name, _, screen) in agy_helper_screens() { screens.push((name.to_string(), "agy", screen)); }
+    let mut problems = Vec::new();
+    let mut case = |name: &str, cli: &'static str, screen: &str, setup: &dyn Fn(&FakeUsagePeer) -> Option<std::fs::File>| {
+        for refresh in [false, true] {
+            let peer = FakeUsagePeer::start(cli, screen, "normal", "");
+            let held = setup(&peer);
+            let (read, outcome) = peer.check(refresh);
+            drop(held);
+            let keys = peer.keys();
+            if read || !keys.is_empty() { problems.push(format!("refresh={refresh} / {name}: read={read} keys={keys} outcome={outcome}")); }
+        }
+    };
+    for (name, cli, screen) in &screens { case(name, cli, screen, &|_: &FakeUsagePeer| None); }
+    let good = claude("  Done.", "❯\u{a0}", idle);
+    case("copy mode", "claude", &good, &|peer: &FakeUsagePeer| { peer.tmux(&["copy-mode", "-t", &peer.target]); None });
+    case("another process holds the input lock", "claude", &good, &|peer: &FakeUsagePeer| {
+        use sha2::{Digest, Sha256};
+        let dir = peer.ws.state_dir.join("work/peer-input-locks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(dir.join(format!("{:x}.lock", Sha256::digest(b"claude")))).unwrap();
+        lock.try_lock().unwrap();
+        Some(lock)
+    });
+    // A recorded helper still stops agy, even when agy hides its rows.
+    case("agy, hidden helper", "agy", &format!("  Done.\n{RULE}\n>\n{RULE}\n{agy_footer}\n"), &|peer: &FakeUsagePeer| { peer.record_helper(); None });
+    assert!(problems.is_empty(), "{} check(s) were unsafe:\n{}", problems.len(), problems.join("\n"));
+}
+
+/// Work with no spinner, and with "esc to interrupt" hidden, whose screen changes every 2 seconds. Looks close together
+/// see the same screen, so only the look 3 seconds later can catch it. Once the change is in its output, once only in
+/// a notice just above the prompt.
+#[test]
+fn test_usage_check_types_nothing_when_claudes_screen_changes_slowly() {
+    for above in ["  Example output, part {slow}", "  Example output\n                    Example notice {slow}"] {
+        for refresh in [false, true] {
+            let screen = format!("{above}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n");
+            let peer = FakeUsagePeer::start("claude", &screen, "normal", "");
+            let started = Instant::now();
+            let (read, outcome) = peer.check(refresh);
+            let waited = started.elapsed();
+            assert_eq!(peer.keys(), "", "{above:?} refresh={refresh}: typed into a screen that was changing");
+            assert!(!read, "{above:?} refresh={refresh}: {outcome}");
+            assert!(waited >= Duration::from_secs(3), "it did not wait: {waited:?} {outcome}");
+        }
+    }
+}
+
+/// Runs `script` (sh, in the fake CLI's folder) inside tmux after each screen capture. `captures` counts them.
+fn after_each_capture(peer: &FakeUsagePeer, script: &str) {
+    let hook = peer.dir.join("hook.sh");
+    std::fs::write(&hook, format!("cd '{}' || exit 1\necho x >> captures\nn=$(($(wc -l < captures)))\n{script}", peer.dir.display())).unwrap();
+    peer.tmux(&["set-hook", "-g", "after-capture-pane", &format!("run-shell 'sh {}'", hook.display())]);
+}
+
+/// Nothing that can wait may come between the last look and the first key. Another process takes the database lock
+/// during the last look, and the CLI starts to work 4 seconds later, before that lock is released. A save after the last
+/// look would wait for the lock, and then type into the working screen.
+#[test]
+fn test_usage_check_saves_nothing_between_the_last_look_and_typing() {
+    let idle = format!("  Done.\n{RULE}\n>\n{RULE}\n? for shortcuts                             Gemini 4 Neon · high\n");
+    let working = format!("⣯  Running command... 1s\n{RULE}\n>\n{RULE}\nesc to cancel                               Gemini 4 Neon · high\n");
+    let peer = FakeUsagePeer::start("agy", &idle, "flip", &working);
+    // The captures of one agy check: health (1), the first look (2), the last look (3).
+    after_each_capture(&peer, "if [ $n = 3 ]; then touch want_lock; i=0; while [ ! -e locked ] && [ $i -lt 40 ]; do sleep 0.02; i=$((i+1)); done; fi\n");
+    let (db, dir) = (peer.ws.db_path.clone(), peer.dir.clone());
+    let conn = peerswarm::db::open_db(&db).unwrap(); // opened now, so that only the lock itself is taken during the look
+    let holder = thread::spawn(move || {
+        let started = Instant::now();
+        while !dir.join("want_lock").exists() {
+            if started.elapsed() > Duration::from_secs(10) { return false; }
+            thread::sleep(Duration::from_millis(5));
+        }
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        std::fs::write(dir.join("locked"), "x").unwrap();
+        thread::sleep(Duration::from_secs(4)); // long enough for the whole check, even on a busy host
+        std::fs::write(dir.join("flip"), "x").unwrap();
+        thread::sleep(Duration::from_millis(700));
+        conn.execute_batch("ROLLBACK").unwrap();
+        true
+    });
+    let (read, outcome) = peer.check(true);
+    assert!(holder.join().unwrap(), "there was no third look: {outcome}");
+    assert_eq!(peer.log("first_key_state.log"), "idle", "typed after its last look was out of date: {outcome}");
+    assert!(read, "{outcome}");
+    assert_eq!(peer.keys(), peer.one_check());
+}
+
+/// A last look that took too long is out of date, so nothing is typed. Refresh's saved time is put back.
+#[test]
+fn test_usage_check_types_nothing_after_a_slow_last_look() {
+    let idle = format!("  Done.\n{RULE}\n>\n{RULE}\n? for shortcuts                             Gemini 4 Neon · high\n");
+    let peer = FakeUsagePeer::start("agy", &idle, "normal", "");
+    let earlier = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    peerswarm::db::set_meta(&peer.conn, "budget.refresh.agy", &earlier).unwrap();
+    after_each_capture(&peer, "if [ $n = 3 ]; then sleep 1.5; fi\n");
+    let (read, outcome) = peer.check(true);
+    assert_eq!(peer.log("captures").lines().count(), 3, "there was no third look: {outcome}");
+    assert!(!read, "{outcome}");
+    assert_eq!(peer.keys(), "");
+    assert_eq!(peerswarm::db::get_meta(&peer.conn, "budget.refresh.agy"), Some(earlier));
+}
+
+/// Escape is sent at most once, only to the usage screen this check opened. If the idle prompt does not come back, the
+/// check says so, keeps the old reading and presses nothing more.
+#[test]
+fn test_usage_check_sends_one_escape_and_reports_a_screen_left_open() {
+    let idle = |cli: &str| if cli == "claude" {
+        format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n")
+    } else {
+        format!("  Done.\n{RULE}\n>\n{RULE}\n? for shortcuts                             Gemini 4 Neon · high\n")
+    };
+    let working = |cli: &str| if cli == "claude" {
+        format!("✻ Churning… (2s)\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · esc to interrupt\n")
+    } else {
+        format!("⣯  Running command... 1s\n{RULE}\n>\n{RULE}\nesc to cancel                               Gemini 4 Neon · high\n")
+    };
+    let mut problems = Vec::new();
+    for cli in ["claude", "agy"] {
+        for refresh in [false, true] {
+            let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+            for (mode, other, want_keys) in [
+                ("approval", " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n".to_string(), hex("/usage\r")),
+                ("closes", working(cli), hex("/usage\r")),
+                ("stuck", String::new(), hex("/usage\r\x1b")),
+            ] {
+                let peer = FakeUsagePeer::start(cli, &idle(cli), mode, &other);
+                let (read, outcome) = peer.check(refresh);
+                thread::sleep(Duration::from_millis(1500)); // time for any second Escape to show up
+                let (keys, outside) = (peer.keys(), peer.log("outside.log"));
+                let reports: i64 = peer.conn.query_row("SELECT COUNT(*) FROM events WHERE kind='usage.screen_not_restored' AND actor=?1", [cli], |r| r.get(0)).unwrap();
+                if read || peer.saved_weekly().is_some() || keys != want_keys || !outside.is_empty() || reports != 1 {
+                    problems.push(format!("{cli} refresh={refresh} {mode}: read={read} saved={:?} keys={keys} outside={outside:?} reports={reports} outcome={outcome}", peer.saved_weekly()));
+                }
+                // The next check must not type into a screen that was left open.
+                peerswarm::db::delete_meta(&peer.conn, &format!("budget.refresh.{cli}")).unwrap();
+                let (read_again, _) = peer.check(refresh);
+                if read_again || peer.keys() != want_keys { problems.push(format!("{cli} refresh={refresh} {mode}: the next check typed again: {}", peer.keys())); }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+/// A helper that starts after `/usage` is typed must not leave the usage screen open (Refresh used to stop there).
+/// Text about credits on that screen (made-up wording) is ignored, and the quota is still read.
+#[test]
+fn test_usage_check_closes_its_screen_when_a_helper_starts_and_ignores_credit_text() {
+    for (cli, idle) in [
+        ("claude", format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")),
+        ("agy", format!("  Done.\n{RULE}\n>\n{RULE}\n? for shortcuts                             Gemini 4 Neon · high\n")),
+    ] {
+        for refresh in [false, true] {
+            let peer = FakeUsagePeer::start(cli, &idle, "normal", "");
+            std::fs::write(peer.dir.join("usage"), format!("{}\n  Example credits: 1234 left\n", fake_usage_screen(cli))).unwrap();
+            let (db, log) = (peer.ws.db_path.clone(), peer.dir.join("keys.log"));
+            let starter = thread::spawn(move || {
+                let started = Instant::now();
+                while !std::fs::read_to_string(&log).unwrap().ends_with("0d") {
+                    assert!(started.elapsed() < Duration::from_secs(10), "the command was never typed");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let conn = peerswarm::db::open_db(&db).unwrap();
+                let now = peerswarm::models::now_iso();
+                conn.execute("INSERT INTO subagents(id,peer_id,status,started_at,last_seen_at) VALUES('late-helper',?1,'running',?2,?2)", rusqlite::params![cli, now]).unwrap();
+            });
+            let (read, outcome) = peer.check(refresh);
+            starter.join().unwrap();
+            assert!(read, "{cli} refresh={refresh}: {outcome}");
+            assert_eq!(peer.keys(), peer.one_check(), "{cli} refresh={refresh}");
+            assert_eq!(peer.saved_weekly(), Some(61.5), "{cli} refresh={refresh}");
+            let active = peerswarm::accounts::list_accounts(&peer.conn, Some(cli)).unwrap().into_iter().find(|a| a.is_active).unwrap();
+            assert_eq!(active.credits_balance, None, "{cli}: credit text must not become a balance");
+            assert_eq!(peer.log("outside.log"), "");
+        }
+    }
+}
+
+/// Switching accounts restarts the CLI, so helpers must still stop it, even where a usage check may go ahead.
+#[test]
+fn test_account_switch_still_refuses_while_helpers_run() {
+    use peerswarm::{accounts, usage};
+    for (name, cli, recorded, screen) in helper_screens().into_iter().filter(|s| s.1 == "claude") {
+        let mut peer = FakeUsagePeer::start(cli, &screen, "normal", "");
+        if recorded { peer.record_helper(); }
+        let mut claude = peer.ws.config.peers["claude"].clone();
+        claude.accounts = ["one", "two"].iter().map(|id| toml::from_str::<peerswarm::config::AccountConfig>(&format!("id = \"{id}\"")).unwrap()).collect();
+        peer.ws.config.peers.insert("claude".to_string(), claude);
+        peerswarm::db::sync_configured_peers(&peer.conn, &peer.ws).unwrap();
+        peer.conn.execute("UPDATE accounts SET is_active=(account_id='one') WHERE peer_id='claude'", []).unwrap();
+        let reset = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        usage::set_account_quota(&peer.conn, "claude", "one", Some(0.0), None, Some(reset.clone())).unwrap();
+        usage::set_account_quota(&peer.conn, "claude", "two", Some(80.0), None, Some(reset)).unwrap();
+        assert!(accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().is_empty(), "{name}: switched");
+        assert_eq!(accounts::active_account_id(&peer.conn, "claude").unwrap(), "one", "{name}");
+        let deferred: i64 = peer.conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
+        assert_eq!(deferred, 1, "{name}: the switch was not even tried, so this proves nothing");
+        assert_eq!(peer.keys(), "", "{name}");
+        let before = peer.log("helper.log").len();
+        thread::sleep(Duration::from_millis(400));
+        assert!(peer.log("helper.log").len() > before, "{name}: the helper stopped");
+    }
 }
 
 // Isolated read-only GH intake: no collector, no resource/job/tmux startup, no GH calls.

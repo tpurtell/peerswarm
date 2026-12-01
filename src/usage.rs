@@ -2,7 +2,7 @@ use crate::config::Workspace;
 use crate::db::{append_swarm_log, delete_meta, get_meta, log_event, set_meta};
 use crate::mail::{self, SendMailInput};
 use crate::models::{now_iso, AccountRecord, GpuSnapshotRecord, SubagentRecord};
-use crate::tmux;
+use crate::tmux::{self, PaneProcess};
 use anyhow::{bail, Result};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use regex::Regex;
@@ -773,8 +773,10 @@ fn usage_overlay(cli: &str, screen: &str) -> bool {
         .any(|l| {
             let trimmed = l.trim_start();
             trimmed.starts_with(['❯', '›', '>']) || trimmed.starts_with('✶')
+                || trimmed.starts_with(|c| ('\u{2801}'..='\u{28ff}').contains(&c)) // a spinner: the main task is working
                 || l.to_ascii_lowercase().contains("esc to interrupt")
         })
+        || tmux::feedback_question_shown(screen)
         || tmux::screen_has_approval_modal(screen) {
         return false;
     }
@@ -785,6 +787,54 @@ fn usage_overlay(cli: &str, screen: &str) -> bool {
     }
 }
 
+
+enum UsageCommand {
+    Reading(ParsedUsage),
+    ScreenChanged,
+    NoReading,
+}
+
+/// Types the usage command and reads the result. The caller holds the peer
+/// input lock and has just checked the screen. `must_be_idle` is false only
+/// for a forced check, whose prompt was never proven idle.
+fn run_usage_command(
+    ws: &Workspace, conn: &Connection, peer_id: &str, cli: &str, pane: &PaneProcess, cmd: &str, before: &str, must_be_idle: bool,
+) -> Result<UsageCommand> {
+    tmux::send_tmux_line(&pane.id, cmd)?;
+    let result = read_and_close_usage(cli, pane, before, must_be_idle);
+    let idle_again = || tmux::capture_pane(&pane.id, 0).is_ok_and(|s| tmux::usage_read_screen(cli, &s).is_some());
+    if !matches!(result, Ok(UsageCommand::Reading(_))) && !idle_again() {
+        let message = format!("{peer_id}: after its usage command, its idle prompt did not come back. PeerSwarm pressed nothing more, kept the old reading, and will not check again until the prompt is back. Please look at its terminal. Only if its usage screen is still open, press Escape there once.");
+        append_swarm_log(ws, "WARN", "usage-check", &message);
+        let _ = log_event(conn, "usage.screen_not_restored", peer_id, &message, None);
+    }
+    result
+}
+
+/// Escape is pressed at most once, and only on the usage screen that this
+/// command opened. On any other screen nothing is pressed.
+fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idle: bool) -> Result<UsageCommand> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(7);
+    while std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(600));
+        let current = tmux::capture_pane(&pane.id, 0)?;
+        if tmux::screen_has_approval_modal(&current) { return Ok(UsageCommand::ScreenChanged); }
+        let Some(reading) = new_usage_reading(cli, before, &current, Utc::now()) else { continue; };
+        if !matches!(cli, "agy" | "claude") { return Ok(UsageCommand::Reading(reading)); }
+        let confirm = tmux::capture_pane(&pane.id, 0)?;
+        if !usage_overlay(cli, &confirm) { return Ok(UsageCommand::ScreenChanged); }
+        if confirm != current { continue; } // still drawing: read it again, with no key pressed
+        if !tmux::send_escape_to_usage_screen(cli, pane)? { return Ok(UsageCommand::ScreenChanged); }
+        for _ in 0..10 {
+            thread::sleep(Duration::from_millis(200));
+            if tmux::usage_read_screen(cli, &tmux::capture_pane(&pane.id, 0)?).is_some() {
+                return Ok(UsageCommand::Reading(reading));
+            }
+        }
+        return Ok(if must_be_idle { UsageCommand::ScreenChanged } else { UsageCommand::Reading(reading) });
+    }
+    Ok(UsageCommand::NoReading)
+}
 
 /// Idle-gated tmux `/usage` (or `/status` for codex) probe for a single peer.
 pub fn probe_peer_usage(
@@ -797,6 +847,70 @@ pub fn probe_peer_usage(
         return Ok(None);
     };
     probe_peer_usage_locked(ws, conn, peer_id, force)
+}
+
+/// `tmux::usage_read_screen`, except that agy still refuses with any helper
+/// running. Its documentation does not say what Escape does to helpers.
+fn usage_screen_ready(conn: &Connection, peer_id: &str, cli: &str, screen: &str) -> Result<Option<String>> {
+    if cli == "agy" && tmux::peer_has_background_work(conn, peer_id, screen)? { return Ok(None); }
+    Ok(tmux::usage_read_screen(cli, screen))
+}
+
+/// How long Claude's screen must stay the same before a usage check types.
+const CLAUDE_STILL: Duration = Duration::from_secs(3);
+
+/// Claude's idle screen does not prove that it is idle. So look again at least
+/// CLAUDE_STILL after `main`, the first look that passed. It must pass and match:
+/// everything above the prompt whatever it says, the prompt and the footer. Only
+/// recognized background-work text may change. Work that shows nothing, and
+/// changes nothing in that time, is not seen. The other CLIs do not wait.
+fn still_the_same_later(conn: &Connection, peer_id: &str, cli: &str, pane: &PaneProcess, main: &str) -> Result<bool> {
+    if cli != "claude" { return Ok(true); }
+    thread::sleep(CLAUDE_STILL);
+    Ok(usage_screen_ready(conn, peer_id, cli, &tmux::capture_pane(&pane.id, 0)?)?.as_deref() == Some(main))
+}
+
+/// A last look slower than this is too old to act on.
+const LAST_LOOK_LIMIT: Duration = Duration::from_millis(1000);
+
+/// The very last look before typing: one tmux call reads the screen and checks
+/// the pane and process. Nothing may come between this and the first key: no
+/// database, lock, sleep or other command. Do those before it. Returns the
+/// screen, or None to type nothing. What is left is the time tmux takes to send
+/// the key, the 256 ms between the command and its Enter in `send_tmux_line`,
+/// and the time the CLI takes to read them. This cannot rule out a change then.
+fn last_look(conn: &Connection, peer_id: &str, cli: &str, pane: &PaneProcess, main: &str) -> Result<Option<String>> {
+    // The database comes first. After the look, only its text is checked, and
+    // that alone refuses any helper that agy shows.
+    if usage_screen_ready(conn, peer_id, cli, main)?.is_none() { return Ok(None); }
+    let started = std::time::Instant::now();
+    let Some(last) = tmux::screen_if_ready_for_keys(pane)? else { return Ok(None); };
+    let same = tmux::usage_read_screen(cli, &last).as_deref() == Some(main);
+    Ok((same && started.elapsed() <= LAST_LOOK_LIMIT).then_some(last))
+}
+
+/// Saves an attempt's time, and returns what is needed to undo it.
+fn save_attempt_time(conn: &Connection, key: String) -> Result<(String, String, Option<String>)> {
+    let (previous, mine) = (get_meta(conn, &key), Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true));
+    set_meta(conn, &key, &mine)?;
+    Ok((key, mine, previous))
+}
+
+/// Nothing was typed, so put back the earlier time, but only if the saved time
+/// is still this attempt's. A newer attempt's time always stays. If the process
+/// stops before this, the saved time stays, and Refresh may wait up to 30 s.
+fn undo_attempt_time(conn: &Connection, (key, mine, previous): &(String, String, Option<String>)) -> Result<()> {
+    match previous {
+        Some(previous) => conn.execute("UPDATE schema_meta SET value=?3 WHERE key=?1 AND value=?2", params![key, mine, previous])?,
+        None => conn.execute("DELETE FROM schema_meta WHERE key=?1 AND value=?2", params![key, mine])?,
+    };
+    Ok(())
+}
+
+/// The health states in which a usage check may look at the screen. The screen
+/// itself must still pass `usage_screen_ready`.
+fn usage_read_status_ok(status: &str) -> bool {
+    matches!(status, "idle" | "waiting" | "quota_exhausted")
 }
 
 /// Caller holds the peer input lock (also used by explicit CLI rechecks).
@@ -829,10 +943,8 @@ pub(crate) fn probe_peer_usage_locked(
     if peer_cfg.cli == "codex" && !force && tmux::is_codex_subagent_view(&initial_screen) {
         return Ok(None);
     }
-    let screen_idle = tmux::classify_screen(&peer_cfg.cli, &initial_screen).0 == "idle";
-    let safe_to_probe = matches!(health.status.as_str(), "idle" | "quota_exhausted")
-        || (health.status == "waiting" && screen_idle);
-    if !force && (!safe_to_probe || !tmux::peer_input_idle_proven(conn, peer_id, &peer_cfg.cli, &initial_screen)?) {
+    let main = usage_screen_ready(conn, peer_id, &peer_cfg.cli, &initial_screen)?;
+    if !force && (!usage_read_status_ok(&health.status) || main.is_none()) {
         return Ok(None);
     }
     if peer_cfg.cli == "codex" && force && !tmux::ensure_codex_main_view(&health.tmux_target) {
@@ -845,27 +957,21 @@ pub(crate) fn probe_peer_usage_locked(
         _ => return Ok(None),
     };
 
-    let before = tmux::capture_pane(&health.tmux_target, 0)?;
-    if !force && before != initial_screen { return Ok(None); }
-    tmux::send_tmux_line(&health.tmux_target, cmd)?;
-
-    let mut parsed: Option<ParsedUsage> = None;
-    let deadline = std::time::Instant::now() + Duration::from_secs(7);
-    while std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(600));
-        let cap = tmux::capture_pane(&health.tmux_target, 0)?;
-        if tmux::screen_has_approval_modal(&cap) { return Ok(None); }
-        if let Some(reading) = new_usage_reading(&peer_cfg.cli, &before, &cap, Utc::now()) {
-            // No blind Escape on timeout or unfamiliar/changed screen.
-            if matches!(peer_cfg.cli.as_str(), "agy" | "claude") {
-                let confirm = tmux::capture_pane(&health.tmux_target, 0)?;
-                if confirm != cap || !usage_overlay(&peer_cfg.cli, &confirm) { return Ok(None); }
-                tmux::send_tmux_key(&health.tmux_target, "Escape")?;
-            }
-            parsed = Some(reading);
-            break;
+    // Copy mode, a dead pane or a different process: type nothing (a forced check too).
+    let Some(pane) = tmux::pane_ready_for_keys(&health.tmux_target) else { return Ok(None); };
+    if health.pane_pid != Some(pane.pid) { return Ok(None); }
+    let before = match &main {
+        Some(main) if !force => {
+            if !still_the_same_later(conn, peer_id, &peer_cfg.cli, &pane, main)? { return Ok(None); }
+            let Some(before) = last_look(conn, peer_id, &peer_cfg.cli, &pane, main)? else { return Ok(None); };
+            before
         }
-    }
+        _ => tmux::capture_pane(&pane.id, 0)?, // forced: not proven idle, as before
+    };
+    let parsed = match run_usage_command(ws, conn, peer_id, &peer_cfg.cli, &pane, cmd, &before, !force)? {
+        UsageCommand::Reading(reading) => Some(reading),
+        UsageCommand::ScreenChanged | UsageCommand::NoReading => None,
+    };
     if let Some(ref p) = parsed {
         if crate::accounts::active_account_id(conn, peer_id)? != account_id { return Ok(None); }
         record_usage_snapshot(conn, peer_id, &account_id, p)?;
@@ -923,12 +1029,10 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     let Some(_input_guard) = tmux::try_peer_input_lock(ws, peer_id)? else { return Ok(AlreadyRunning); };
     let health = tmux::probe_peer_health(ws, conn, peer_id)?;
     if !health.pane_alive { return Ok(Unavailable); }
-    if !matches!(health.status.as_str(), "idle" | "waiting" | "quota_exhausted") { return Ok(Busy); }
+    if !usage_read_status_ok(&health.status) { return Ok(Busy); }
     // Visible screen only: never treat old scrollback /usage as a new reading.
     let before = tmux::capture_pane(&health.tmux_target, 0)?;
-    if !tmux::peer_input_idle_proven(conn, peer_id, &peer.cli, &before)? {
-        return Ok(Busy);
-    }
+    let Some(main) = usage_screen_ready(conn, peer_id, &peer.cli, &before)? else { return Ok(Busy); };
     let account_id = crate::accounts::active_account_id(conn, peer_id)?;
     let cooldown_key = format!("budget.refresh.{peer_id}");
     if let Some(last) = get_meta(conn, &cooldown_key).as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()) {
@@ -937,37 +1041,31 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     }
     // Confirm the prompt just before the command; a human can still type
     // directly in tmux, so do not try to cancel/edit unfamiliar screens.
-    if tmux::capture_pane(&health.tmux_target, 0)? != before { return Ok(ScreenChanged); }
-    set_meta(conn, &cooldown_key, &now_iso())?;
-    tmux::send_tmux_line(&health.tmux_target, cmd)?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(7);
-    while std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(600));
-        let current = tmux::capture_pane(&health.tmux_target, 0)?;
-        if tmux::screen_has_approval_modal(&current) { return Ok(ScreenChanged); }
-        let Some(reading) = new_usage_reading(&peer.cli, &before, &current, Utc::now()) else { continue; };
-        // Dismiss only the exact known usage overlay we just read. Never
-        // press Escape on an unknown screen or a timeout/approval prompt.
-        if matches!(peer.cli.as_str(), "agy" | "claude") {
-            let confirm = tmux::capture_pane(&health.tmux_target, 0)?;
-            if confirm != current || !usage_overlay(&peer.cli, &confirm)
-                || tmux::peer_has_background_work(conn, peer_id, &confirm)? {
-                return Ok(ScreenChanged);
-            }
-            tmux::send_tmux_key(&health.tmux_target, "Escape")?;
-        }
-        if crate::accounts::active_account_id(conn, peer_id)? != account_id { return Ok(NoReading); }
-        let tx = conn.unchecked_transaction()?;
-        record_usage_snapshot(&tx, peer_id, &account_id, &reading)?;
-        let (observed_at, exhausted): (String, bool) = tx.query_row(
-            "SELECT last_checked_at, exhausted FROM accounts WHERE peer_id=?1 AND account_id=?2",
-            params![peer_id, account_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
-        )?;
-        log_event(&tx, "usage.refresh", "operator", &format!("Refreshed usage for {peer_id}[{account_id}]"), None)?;
-        tx.commit()?;
-        return Ok(Refreshed { account_id, observed_at, reading, exhausted });
-    }
-    Ok(NoReading)
+    let Some(pane) = tmux::pane_ready_for_keys(&health.tmux_target) else { return Ok(Busy); };
+    if health.pane_pid != Some(pane.pid) { return Ok(ScreenChanged); }
+    if !still_the_same_later(conn, peer_id, &peer.cli, &pane, &main)? { return Ok(ScreenChanged); }
+    let attempt = save_attempt_time(conn, cooldown_key)?;
+    let Some(before) = last_look(conn, peer_id, &peer.cli, &pane, &main)? else {
+        undo_attempt_time(conn, &attempt)?;
+        return Ok(ScreenChanged);
+    };
+    let reading = match run_usage_command(ws, conn, peer_id, &peer.cli, &pane, cmd, &before, true)? {
+        UsageCommand::Reading(reading) => reading,
+        UsageCommand::ScreenChanged => return Ok(ScreenChanged),
+        UsageCommand::NoReading => return Ok(NoReading),
+    };
+    // Take the write lock first. A transaction that reads before it writes does
+    // not wait for another writer: it fails at once, and the reading is lost.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    if crate::accounts::active_account_id(&tx, peer_id)? != account_id { return Ok(NoReading); }
+    record_usage_snapshot(&tx, peer_id, &account_id, &reading)?;
+    let (observed_at, exhausted): (String, bool) = tx.query_row(
+        "SELECT last_checked_at, exhausted FROM accounts WHERE peer_id=?1 AND account_id=?2",
+        params![peer_id, account_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+    )?;
+    log_event(&tx, "usage.refresh", "operator", &format!("Refreshed usage for {peer_id}[{account_id}]"), None)?;
+    tx.commit()?;
+    Ok(Refreshed { account_id, observed_at, reading, exhausted })
 }
 
 /// Incrementally tail local CLI session JSONL files for all configured peers.
@@ -4529,6 +4627,218 @@ mod tests {
         assert!(tmux::screen_has_empty_prompt("claude", "❯ \n"));
     }
 
+    /// #131: the two checks must stay different. Reading usage may go ahead with the listed background work; switching
+    /// and relaunch never may. Anything not listed refuses in both.
+    #[test]
+    fn usage_read_allows_listed_background_work_and_relaunch_never_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let claude = |footer: &str| format!("  Done.\n────────\n❯\u{a0}\n────────\n  {footer}\n"); // the real prompt: e2 9d af c2 a0
+        assert!(claude("").as_bytes().windows(5).any(|w| w == [0xe2, 0x9d, 0xaf, 0xc2, 0xa0]));
+        let strict = |cli: &str, screen: &str| tmux::no_work_to_interrupt_proven(&conn, cli, cli, screen).unwrap();
+        for footer in ["⏵⏵ bypass permissions on · 1 shell", "⏵⏵ bypass permissions on (shift+tab to cycle) · 3 shells",
+            "⏵⏵ bypass permissions on · 1 local agent · 2 shells", "2 local agents · ⏵⏵ bypass permissions on"] {
+            assert!(tmux::usage_read_screen("claude", &claude(footer)).is_some(), "usage should read: {footer}");
+            assert!(!strict("claude", &claude(footer)), "relaunch must refuse: {footer}");
+        }
+        // Only the listed text may change between two looks at the screen.
+        let one = tmux::usage_read_screen("claude", &claude("⏵⏵ bypass permissions on · 1 shell"));
+        assert_eq!(one, tmux::usage_read_screen("claude", &claude("⏵⏵ bypass permissions on · 2 shells")));
+        assert_ne!(one, tmux::usage_read_screen("claude", &claude("⏵⏵ accept edits on")));
+        // No real sample yet, so these keep refusing.
+        for footer in ["⏵⏵ bypass permissions on · 1 monitor", "⏵⏵ bypass permissions on · 1 shell · ↓ to manage",
+            "⏵⏵ bypass permissions on · 2 background tasks", "⏵⏵ bypass permissions on · 1 unknown worker",
+            "⏵⏵ bypass permissions on · 1 shell · esc to interrupt", "⏵⏵ bypass permissions on · 1 shell · …",
+            "⏵⏵ bypass permissions on · 0 shells", "⏵⏵ accept edits on · 1 shell", "1 shell"] {
+            assert!(tmux::usage_read_screen("claude", &claude(footer)).is_none(), "usage must refuse: {footer}");
+            assert!(!strict("claude", &claude(footer)), "relaunch must refuse: {footer}");
+        }
+        let ok = claude("⏵⏵ bypass permissions on · 1 shell");
+        for (why, screen) in [
+            ("working: spinner line", ok.replace("  Done.", "✻ Churning… (12s · ↓ 3.1k tokens)")),
+            ("draft", ok.replace("❯\u{a0}", "❯\u{a0}half a message")),
+            ("draft that quotes a footer", ok.replace("❯\u{a0}", "❯\u{a0}x\n  ⏵⏵ bypass permissions on · 1 shell")),
+            ("approval", ok.replace("  Done.", "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel · Tab to amend")),
+            ("second empty prompt", ok.replace("  Done.", "❯\n  Done.")),
+            ("second empty prompt, exact bytes", ok.replace("  Done.", "❯\u{a0}\n  Done.")),
+            ("helper row with no real idle sample", format!("{ok}  ◯ general-purpose  Example task  4m 12s\n")),
+            ("feedback question", ok.replace("  Done.", " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip")),
+        ] {
+            assert!(tmux::usage_read_screen("claude", &screen).is_none(), "usage must refuse: {why}\n{screen}");
+        }
+        // A real Claude screen at work (made-up text): an empty prompt, a line above the footer, a cut-off footer and helper rows.
+        let working = "❯\u{a0}\n────────\n  person@host:~/example\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  waiting on 3 shells, 1 subagent · Example two …\n  ◯ general-purpose  Running an example ch…    30m 16s · ↓ 762.0k tokens\n";
+        // Without "esc to interrupt" the "…" may still hide it, and no real idle sample shows these rows: both refuse.
+        for screen in [working.to_string(), working.replace(" · esc to interrupt", ""), working.replace(" · esc to interrupt · …", ""),
+            ok.replace("1 shell", "1 shell · …"), ok.replace("1 shell", "1 sh…")] {
+            assert!(tmux::usage_read_screen("claude", &screen).is_none(), "usage must refuse:\n{screen}");
+            assert!(!strict("claude", &screen), "relaunch must refuse:\n{screen}");
+        }
+        assert!(tmux::usage_read_screen("claude", &ok.replace("  Done.", "✻ Cooked for 1m 6s")).is_some(), "a finished turn is idle");
+        // codex: the layout of a real idle screen (made-up path and numbers), where a helper is only in the records.
+        let codex = "› Ask Codex to do anything\n  GPT-6.2-Sol high · ~/example/project/main ·\n  Context 31% left · weekly 44% left · 1.23M used · 0.45M out · Main [default]\n  ← for agents · ? for shortcuts                       ⚠ 1 warning · f2 to view\n";
+        assert!(strict("codex", codex));
+        conn.execute("INSERT INTO peers(id,vendor,role) VALUES('codex','openai','peer')", []).unwrap();
+        conn.execute("INSERT INTO subagents(id,peer_id,status,started_at,last_seen_at) VALUES('h','codex','running','t','t')", []).unwrap();
+        assert!(!strict("codex", codex), "relaunch must refuse with a recorded helper");
+        assert!(tmux::usage_read_screen("codex", codex).is_some());
+        for (why, screen) in [("working", format!("• Working (12s • esc to interrupt)\n{codex}")),
+            ("subagent view", format!("{codex}This sub-agent is controlled by its parent. Direct input is disabled.\n")),
+            ("draft", codex.replace("Ask Codex to do anything", "half a message")),
+            ("cut-off footer", codex.replace("f2 to view", "f2 to v…")), ("unknown text", codex.replace("f2 to view", "2 new things"))] {
+            assert!(tmux::usage_read_screen("codex", &screen).is_none(), "usage must refuse: {why}");
+        }
+    }
+
+    /// #131: Claude's spinner refuses wherever it is above the prompt, even in a screen that never changes. Each screen
+    /// hides "esc to interrupt". Made-up text, with the layout of a real working screen.
+    #[test]
+    fn usage_read_refuses_claudes_spinner_anywhere_above_the_prompt() {
+        let rule = "─────────────────────────────── example-session ─";
+        let screen = |above: &str, rule: &str| format!("{above}\n{rule}\n❯\u{a0}\n────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+        let read = |above: &str| tmux::usage_read_screen("claude", &screen(above, rule)).is_some();
+        let notice = "                         Example notice       ✔ Update installed · restart to apply";
+        let many = (0..25).map(|i| format!("  notice {i}\n")).collect::<String>();
+        for (why, above) in [
+            ("real layout, notice below it", format!("  some output\n✻ Newspapering… (8s · ↓ 592 tokens)\n{notice}")),
+            ("another word and symbol", format!("  some output\n✢ Example working… (1m 2s · ↑ 1.2k tokens)\n{notice}")),
+            ("a symbol not seen before", "  some output\n◐ Pondering… (3s)".to_string()),
+            ("no timer", format!("  some output\n✻ Newspapering…\n{notice}")),
+            ("no …, but a timer and tokens", "  some output\n✻ Newspapering (8s · ↓ 592 tokens)".to_string()),
+            ("wrapped before its …", "  some output\n✻ Newspa\npering… (8s · ↓ 592 tokens)".to_string()),
+            ("far above the prompt", format!("✻ Newspapering… (8s · ↓ 592 tokens)\n{many}")),
+            ("a tool that is still running", "● Example tool\n  ⎿  Running…".to_string()),
+            // Near the two lines shown after a turn. Only their exact forms are accepted.
+            ("waiting, with …", format!("  some output\n✻ Waiting for 3 background agents to finish…\n{notice}")),
+            ("waiting, with a timer", format!("  some output\n✻ Waiting for 3 background agents to finish (8s)\n{notice}")),
+            ("waiting, with … and a timer", format!("  some output\n✻ Waiting for 3 background agents to finish… (8s · ↓ 592 tokens)\n{notice}")),
+            ("waiting, extra words after", format!("  some output\n✻ Waiting for 3 background agents to finish now\n{notice}")),
+            ("waiting, extra words before", format!("  some output\n✻ Still waiting for 3 background agents to finish\n{notice}")),
+            ("another verb", format!("  some output\n✻ Asking 3 background agents to finish\n{notice}")),
+            ("a count of 0", format!("  some output\n✻ Waiting for 0 background agents to finish\n{notice}")),
+            ("not a number", format!("  some output\n✻ Waiting for some background agents to finish\n{notice}")),
+            ("not a whole number", format!("  some output\n✻ Waiting for 3.5 background agents to finish\n{notice}")),
+            ("a number written 03", format!("  some output\n✻ Waiting for 03 background agents to finish\n{notice}")),
+            ("a count that is too large", format!("  some output\n✻ Waiting for 1000 background agents to finish\n{notice}")),
+            ("a count and word that do not agree", format!("  some output\n✻ Waiting for 1 background agents to finish\n{notice}")),
+            ("workflows: documented, but no real screen", format!("  some output\n✻ Waiting for 2 workflows to finish\n{notice}")),
+            ("a spinner above the waiting line", format!("  some output\n✻ Newspapering… (8s · ↓ 592 tokens)\n✻ Waiting for 3 background agents to finish\n{notice}")),
+            ("a spinner below the waiting line", format!("  some output\n✻ Waiting for 3 background agents to finish\n✻ Newspapering… (8s · ↓ 592 tokens)\n{notice}")),
+            ("another line with the symbol", format!("  some output\n✻ Example text\n{notice}")),
+            ("a duration with extra words", format!("  some output\n✻ Cooked for 1m 6s so far\n{notice}")),
+            ("a duration of 0", "  some output\n✻ Cooked for 0s".to_string()),
+            ("no duration", "  some output\n✻ Cooked for".to_string()),
+            ("seconds above 59", "  some output\n✻ Cooked for 60s".to_string()),
+            ("minutes above 59", "  some output\n✻ Cooked for 60m 1s".to_string()),
+            ("0 minutes", "  some output\n✻ Cooked for 0m 5s".to_string()),
+            ("hours: not documented", "  some output\n✻ Cooked for 1h 2m 3s".to_string()),
+            ("an unknown unit", "  some output\n✻ Cooked for 3w".to_string()),
+            ("two words: not documented", "  some output\n✻ Example cooked for 23s".to_string()),
+            ("a duration with …", "  some output\n✻ Cooked for 23s…".to_string()),
+            ("a duration with … before for", "  some output\n✻ Cooking… for 23s".to_string()),
+            ("a duration with brackets", "  some output\n✻ Cooked for 23s (example)".to_string()),
+            ("a duration with a token count", "  some output\n✻ Cooked for 23s · ↓ 592 tokens".to_string()),
+            ("a second separator", "  some output\n✻ Cooked for 23s · done 6:05 PM · example".to_string()),
+            ("an empty separator", "  some output\n✻ Cooked for 23s ·".to_string()),
+            ("text after the time", "  some output\n✻ Cooked for 23s · done 6:05 PM now".to_string()),
+            ("not a time", "  some output\n✻ Cooked for 23s · done 25:99 PM".to_string()),
+            ("a spinner above an end-of-turn line", format!("✻ Newspapering… (8s · ↓ 592 tokens)\n✻ Sautéed for 23s · done 6:05 PM\n{notice}")),
+            ("a spinner below an end-of-turn line", format!("✻ Sautéed for 23s · done 6:05 PM\n✻ Newspapering… (8s · ↓ 592 tokens)\n{notice}")),
+            ("a duration with no seconds", format!("  some output\n✻ Cooked for 23\n{notice}")),
+        ] {
+            assert!(!read(&above), "usage must refuse: {why}\n{above}");
+        }
+        // Forms with a real screen or a documented example. They let the check go on. They are not a sign of idle.
+        for above in ["  some output", "● Bash(cd example && git status…)\n  ⎿  … +12 lines (ctrl+o to expand)\n✻ Cooked for 1m 6s",
+            "✻ Sautéed for 23s · done 6:05 PM", "✻ Worked for 5s", "✻ Exampled for 10m 0s · done 12:00 AM", "✻ Waiting for 1 background agent to finish",
+            &format!("  some output\n✻ Waiting for 3 background agents to finish\n{notice}"), &format!("  some output\n{notice}")] {
+            assert!(read(above), "no sign of work:\n{above}");
+        }
+        for (why, s) in [("no rule above the prompt", screen("  some output", "  plain text")), ("a different rule", screen("  some output", "════════════")),
+            ("nothing visible above the rule", screen("", rule))] {
+            assert!(tmux::usage_read_screen("claude", &s).is_none(), "usage must refuse: {why}\n{s}");
+        }
+        // Whatever changes above the prompt, two looks differ. This is also so for a notice just above it.
+        let look = |above: &str| tmux::usage_read_screen("claude", &screen(above, rule)).unwrap();
+        assert_ne!(look("  output 1"), look("  output 2"));
+        assert_ne!(look(&format!("  output\n{notice}")), look("  output"));
+    }
+
+    #[test]
+    fn undoing_an_attempt_time_never_touches_a_newer_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let time = || get_meta(&conn, "k");
+        let first = save_attempt_time(&conn, "k".into()).unwrap();
+        undo_attempt_time(&conn, &first).unwrap();
+        assert_eq!(time(), None);
+        set_meta(&conn, "k", "earlier").unwrap();
+        let second = save_attempt_time(&conn, "k".into()).unwrap();
+        assert_eq!(time(), Some(second.1.clone()));
+        undo_attempt_time(&conn, &second).unwrap();
+        assert_eq!(time().as_deref(), Some("earlier"), "the earlier time is back");
+        let older = save_attempt_time(&conn, "k".into()).unwrap();
+        let newer = save_attempt_time(&conn, "k".into()).unwrap();
+        undo_attempt_time(&conn, &older).unwrap();
+        assert_eq!(time(), Some(newer.1), "the newer attempt's time stays");
+    }
+
+    /// #131: tmux checks the screen and sends the one Escape together. A usage screen that has closed by then gets none.
+    #[test]
+    fn escape_goes_only_to_an_open_usage_screen() {
+        let mut scratch = tmux::ScopedTestTmuxSocket::new().unwrap();
+        scratch.preflight_start_scratch_server("escape-sentinel").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let claude = "❯ /usage\n   Settings  Status   Config   Usage   Stats\n   38% used\n   Esc to cancel\n";
+        let agy = "> /usage\n└ Models & Quota\n  Weekly Limit Remaining\n    61.50%\n";
+        let cases = [
+            ("agy open, below an old message", "agy", agy.to_string(), false, true),
+            ("claude open, below an old message", "claude", claude.to_string(), false, true),
+            ("agy closed: its empty prompt is back", "agy", format!("{agy}────\n>\n────\nesc to cancel   Gemini 4 Neon\n"), false, false),
+            ("claude closed: its real empty prompt (e2 9d af c2 a0) is back", "claude", format!("{claude}❯\u{a0}\n"), false, false),
+            ("claude closed: its empty prompt with a plain space", "claude", format!("{claude}❯ \n"), false, false),
+            ("claude closed: a suggestion is in its prompt", "claude", format!("{claude}❯\u{a0}Try \"write a test\"\n"), false, false),
+            ("agy, another screen", "agy", "└ Something else\n".to_string(), false, false),
+            ("claude, another screen", "claude", "  Pick a theme\n".to_string(), false, false),
+            ("claude open, in copy mode", "claude", claude.to_string(), true, false),
+        ];
+        for (i, (why, cli, screen, copy_mode, want)) in cases.into_iter().enumerate() {
+            let (screen_file, keys) = (tmp.path().join(format!("screen{i}")), tmp.path().join(format!("keys{i}")));
+            std::fs::write(&screen_file, screen).unwrap();
+            std::fs::write(&keys, "").unwrap();
+            let session = format!("escape-{i}");
+            scratch.track_session(&session);
+            let tmux_run = |args: &[&str]| assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(args).status().unwrap().success(), "{args:?}");
+            let script = format!("stty -icanon -echo; cat '{}'; exec dd of='{}' bs=1 2>/dev/null", screen_file.display(), keys.display());
+            tmux_run(&["new-session", "-d", "-x", "100", "-y", "40", "-s", &session, "-n", "pane", &script]);
+            thread::sleep(Duration::from_millis(500));
+            let target = format!("{session}:pane");
+            let pane = tmux::pane_ready_for_keys(&target).unwrap();
+            if copy_mode { tmux_run(&["copy-mode", "-t", &session]); }
+            assert_eq!(tmux::pane_ready_for_keys(&target).is_none(), copy_mode, "{why}");
+            let other = PaneProcess { pid: pane.pid + 1, ..pane.clone() };
+            assert!(!tmux::send_escape_to_usage_screen(cli, &other).unwrap(), "{why}: the pane's process changed");
+            assert_eq!(tmux::send_escape_to_usage_screen(cli, &pane).unwrap(), want, "{why}");
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(std::fs::read(&keys).unwrap(), if want { vec![0x1b] } else { vec![] }, "{why}");
+        }
+        // A respawned pane keeps its ID, but not its process.
+        let old = tmux::pane_ready_for_keys("escape-0:pane").unwrap();
+        assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path())
+            .args(["respawn-pane", "-k", "-t", "escape-0:pane", &format!("cat '{}'; sleep 30", tmp.path().join("screen0").display())]).status().unwrap().success());
+        thread::sleep(Duration::from_millis(500));
+        let new = tmux::pane_ready_for_keys("escape-0:pane").unwrap();
+        assert_eq!(old.id, new.id);
+        assert_ne!(old.pid, new.pid);
+        assert!(!tmux::send_escape_to_usage_screen("agy", &old).unwrap(), "respawned pane");
+        // A pane that does not exist. tmux gives no error here, so the process ID check is what refuses.
+        assert!(tmux::pane_ready_for_keys("no-such-session:pane").is_none());
+        for pid in [1, new.pid] {
+            let gone = tmux::send_escape_to_usage_screen("agy", &PaneProcess { id: "%999999".into(), pid });
+            assert!(!matches!(gone, Ok(true)), "a pane that is gone, pid {pid}: {gone:?}");
+        }
+    }
+
     #[test]
     fn peer_idle_footer_requires_positive_work_free_evidence() {
         let claude = "❯ \n────────────────\ntj@raptor:/home/tj/Developer/cuteafd\n⏵⏵ bypass permissions on · ⧉ 8";
@@ -4551,13 +4861,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
         let quota = "You have reached your weekly limit.";
-        assert!(tmux::peer_input_idle_proven(&conn, "claude", "claude", &format!("{quota}\n{claude}")).unwrap());
+        assert!(tmux::no_work_to_interrupt_proven(&conn, "claude", "claude", &format!("{quota}\n{claude}")).unwrap());
         for activity in ["✶ Considering… (esc to interrupt)", "⠋ Thinking...", "Permission required: press enter to confirm", "↓ to manage"] {
             let screen = format!("{quota}\n{activity}\n{claude}");
-            assert!(!tmux::peer_input_idle_proven(&conn, "claude", "claude", &screen).unwrap(), "{activity}");
+            assert!(!tmux::no_work_to_interrupt_proven(&conn, "claude", "claude", &screen).unwrap(), "{activity}");
         }
-        assert!(!tmux::peer_input_idle_proven(&conn,"codex","codex",&format!("{quota}\n• Working (esc to interrupt)\n{codex}")).unwrap());
-        assert!(!tmux::peer_input_idle_proven(&conn,"agy","agy",&format!("{quota}\n● [09:32:53] sleep 30 running\n>\n? for shortcuts Gemini 4 Neon · high")).unwrap());
+        assert!(!tmux::no_work_to_interrupt_proven(&conn,"codex","codex",&format!("{quota}\n• Working (esc to interrupt)\n{codex}")).unwrap());
+        assert!(!tmux::no_work_to_interrupt_proven(&conn,"agy","agy",&format!("{quota}\n● [09:32:53] sleep 30 running\n>\n? for shortcuts Gemini 4 Neon · high")).unwrap());
     }
 
     #[test]

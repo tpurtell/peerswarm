@@ -1775,7 +1775,7 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
 
     if let Some(expected) = expected_screen {
         let Ok(current) = capture_pane(&target, 0) else { return Ok(false); };
-        if current != expected || !peer_input_idle_proven(conn, peer_id, &peer.cli, &current).unwrap_or(false) {
+        if current != expected || !no_work_to_interrupt_proven(conn, peer_id, &peer.cli, &current).unwrap_or(false) {
             return Ok(false);
         }
     }
@@ -2086,6 +2086,68 @@ pub fn capture_pane_ansi(target: &str, lines: usize) -> Result<(String, String, 
     let ansi = String::from_utf8_lossy(&out.stdout).to_string();
     let plain = strip_ansi(&ansi);
     Ok((ansi, plain, dims.0, dims.1))
+}
+
+/// One pane and the process in it. tmux keeps a pane's ID when it is respawned,
+/// so the process ID must match too. Neither can hold a name or screen text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PaneProcess {
+    pub id: String,
+    pub pid: i64,
+}
+
+/// None if the pane is missing, dead or in copy mode (where keys go to tmux,
+/// not to the CLI), or if tmux does not give a full answer.
+pub(crate) fn pane_ready_for_keys(target: &str) -> Option<PaneProcess> {
+    let out = tmux_cmd(&["display-message", "-p", "-t", target, "#{pane_in_mode} #{pane_dead} #{pane_pid} #{pane_id}"]).ok()?;
+    if !out.status.success() { return None; }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let [mode, dead, pid, id] = text.split_whitespace().collect::<Vec<_>>()[..] else { return None; };
+    let id_ok = id.strip_prefix('%').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    (mode == "0" && dead == "0" && id_ok).then_some(PaneProcess { id: id.to_string(), pid: pid.parse().ok()? })
+}
+
+/// The pane's state and its visible screen, read by tmux in one call. None if
+/// the pane is missing, dead, in copy mode or has another process.
+pub(crate) fn screen_if_ready_for_keys(pane: &PaneProcess) -> Result<Option<String>> {
+    let out = tmux_cmd(&["display-message", "-p", "-t", &pane.id, "#{pane_in_mode} #{pane_dead} #{pane_pid} #{pane_id}",
+        ";", "capture-pane", "-p", "-J", "-t", &pane.id, "-S", "-0"])?;
+    if !out.status.success() { return Ok(None); }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some((state, screen)) = text.split_once('\n') else { return Ok(None); };
+    Ok((state.trim() == format!("0 0 {} {}", pane.pid, pane.id)).then(|| strip_ansi(screen)))
+}
+
+/// Sends one Escape, and only while `cli`'s usage screen is still open in this
+/// same pane and process: its heading is shown, no empty prompt line is shown
+/// (one is there whenever the screen is closed, even while the CLI works), and
+/// the pane is alive and not in copy mode. tmux checks its copy of the screen
+/// and sends the key in one command, so no other tmux command can come between
+/// them. The CLI can still change state before it reads the key. Returns false
+/// if nothing was sent. On an error it is not known, so never try again. tmux
+/// gives no error for a pane that is gone: then the process ID does not match.
+pub(crate) fn send_escape_to_usage_screen(cli: &str, pane: &PaneProcess) -> Result<bool> {
+    // Fixed text inside a tmux format: no commas, braces or "#". Claude's empty
+    // prompt is "❯" and a non-breaking space, which tmux does not trim.
+    let (heading, prompt) = match cli {
+        "agy" => ("Models & Quota$", "^ *(>|❯)[^[:alnum:]]*$"),
+        "claude" => ("Settings.*Status.*Usage", "^ *❯[^[:alnum:]]*(Try \".*)?$"),
+        _ => bail!("{cli} has no usage screen to close"),
+    };
+    let all = [
+        "#{==:#{pane_in_mode},0}".to_string(),
+        "#{==:#{pane_dead},0}".to_string(),
+        format!("#{{==:#{{pane_pid}},{}}}", pane.pid),
+        format!("#{{C/r:{heading}}}"),
+        format!("#{{==:#{{C/r:{prompt}}},0}}"),
+    ];
+    let open = all.into_iter().reduce(|a, b| format!("#{{&&:{a},{b}}}")).expect("conditions");
+    let out = tmux_cmd(&["if-shell", "-F", "-t", &pane.id, &open,
+        &format!("send-keys -t {} Escape ; display-message -p sent", pane.id), "display-message -p refused"])?;
+    if !out.status.success() {
+        bail!("tmux could not check the usage screen: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim() == "sent")
 }
 
 pub fn send_tmux_key(target: &str, key: &str) -> Result<()> {
@@ -3008,7 +3070,17 @@ pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
     }
 }
 
-pub(crate) fn peer_input_idle_proven(conn: &Connection, peer_id: &str, cli: &str, screen: &str) -> Result<bool> {
+/// For account switching and relaunch ONLY. They restart the CLI, which ends
+/// everything it is running, so any helper, shell, monitor or other background
+/// work refuses, as does anything not recognized. To read usage, use
+/// `usage_read_screen`, which never restarts anything.
+pub(crate) fn no_work_to_interrupt_proven(conn: &Connection, peer_id: &str, cli: &str, screen: &str) -> Result<bool> {
+    Ok(main_task_idle_proven(cli, screen) && !peer_has_background_work(conn, peer_id, screen)?)
+}
+
+/// The screen part shared by both checks: an empty prompt, a fully recognized
+/// idle footer, and no sign of activity, approval or a codex subagent view.
+fn main_task_idle_proven(cli: &str, screen: &str) -> bool {
     // Do not let a quota diagnostic short-circuit independent activity and
     // modal detection. This predicate governs terminal input/relaunch, not
     // the informational health status returned to the dashboard.
@@ -3016,11 +3088,98 @@ pub(crate) fn peer_input_idle_proven(conn: &Connection, peer_id: &str, cli: &str
     let active = ACTIVE.get_or_init(|| Regex::new(r"(?i)esc(?:ape)? to (?:cancel|interrupt)|ctrl\+c to interrupt|\b[1-9]\d* queued\b|edit queued messages|↓ to manage|\b[1-9]\d* commands? still running\b|^\s*[⠁-⣿✶•●◯]+\s*(?:Working|Thinking|Considering|Running|Waiting|Generating|Agent\()|^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\].*\brunning$").unwrap());
     let recent: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
     let recent = &recent[recent.len().saturating_sub(14)..];
-    Ok(classify_screen_inner(cli, screen, false).0 == "idle"
+    classify_screen_inner(cli, screen, false).0 == "idle"
         && !screen_has_approval_modal(screen)
         && !recent.iter().any(|l| active.is_match(l))
         && !(cli == "codex" && is_codex_subagent_view(screen))
-        && idle_footer_proven(cli, screen) && !peer_has_background_work(conn, peer_id, screen)?)
+        && idle_footer_proven(cli, screen)
+}
+
+/// For reading usage ONLY (`/usage` or `/status`), never for switching or
+/// relaunch. Background work may be running: a usage read restarts nothing.
+/// The main task must still be proven idle.
+///
+/// Returns the current screen without the background-work text it recognizes,
+/// or None to refuse. Two results being equal means that nothing except that
+/// text (such as a helper's timer) changed between the two screens.
+pub(crate) fn usage_read_screen(cli: &str, screen: &str) -> Option<String> {
+    let main = without_known_background_text(cli, screen)?;
+    // An old empty prompt line would look to the Escape check like a closed usage screen, and leave it open.
+    // codex shows several, and never gets Escape.
+    let prompts = main.lines().filter(|l| cli_prompt_line(cli, l) && screen_has_empty_prompt(cli, l)).count();
+    ((cli == "codex" || prompts == 1) && main_task_idle_proven(cli, &main) && claude_shows_no_work_above_prompt(cli, &main)
+        && !feedback_question_shown(&main)).then_some(main)
+}
+
+/// agy's feedback question. It takes the place of the prompt, and a digit answers it.
+pub(crate) fn feedback_question_shown(screen: &str) -> bool {
+    screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12)
+        .any(|l| l.contains("How's the CLI experience so far? Help us improve:"))
+}
+
+/// Removes only the background-work text listed here, and only below the
+/// prompt. Everything else is left for the strict idle rules to judge, so a
+/// form that is not listed still refuses. To accept a new form, add its exact
+/// pattern here with a test of a real screen.
+fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let prompt = lines.iter().rposition(|l| cli_prompt_line(cli, l))?;
+    let mut out: Vec<String> = lines[..=prompt].iter().map(|l| l.to_string()).collect();
+    for line in &lines[prompt + 1..] {
+        out.push(if cli == "claude" && line.contains("bypass permissions on") {
+            // Claude's permissions footer also counts its background work.
+            static COUNT: OnceLock<Regex> = OnceLock::new();
+            let count = COUNT.get_or_init(|| Regex::new(r"^[1-9]\d* (?:shells?|local agents?)$").unwrap());
+            line.split('·').map(str::trim).filter(|piece| !count.is_match(piece)).collect::<Vec<_>>().join(" · ")
+        } else {
+            line.to_string()
+        });
+    }
+    Some(out.join("\n"))
+}
+
+/// Claude keeps an empty prompt while it works, and "esc to interrupt" can be
+/// missing or cut off. So look at every visible line above the prompt for its
+/// spinner line. A real one, with a notice between it and the prompt:
+///   ✻ Newspapering… (8s · ↓ 592 tokens)
+///                       ✔ Update installed · restart to apply
+///   ─────────────────────────────────── session-name ─
+///   ❯
+/// The word changes, and other versions may use another symbol or no timer. So
+/// this looks for the layout: a symbol, text, "…", then nothing or a bracket.
+/// A timer after "…" or before a token count is enough by itself, in case the
+/// line wrapped. Refuses if the line above the prompt is not its known rule, or
+/// nothing is visible above that. This cannot see work that shows none of these.
+///
+/// "✻" also starts two lines shown after a turn. Any other "✻" line refuses:
+///   ✻ Waiting for 3 background agents to finish   (a real screen; changelog 2.1.152)
+///   ✻ Sautéed for 23s · done 6:05 PM              (changelog 2.1.246; 2.1.7 has no time)
+/// They only say that an earlier turn ended, so they are never a sign of idle:
+/// an old one can still be visible while a newer turn works. The second is only
+/// from documentation, with one word and no hours, and no real screen was found.
+fn claude_shows_no_work_above_prompt(cli: &str, screen: &str) -> bool {
+    if cli != "claude" { return true; }
+    static WORK: OnceLock<[Regex; 2]> = OnceLock::new();
+    let work = WORK.get_or_init(|| [
+        r"^\s*[^\w\s❯]\s+\S.*…\s*(?:\(.*)?$",
+        r"(?:…\s*\((?:\d+h ?)?(?:\d+m ?)?\d+s\b|\((?:\d+h ?)?(?:\d+m ?)?\d+s · [↑↓])",
+    ].map(|r| Regex::new(r).unwrap()));
+    static AFTER_TURN: OnceLock<[Regex; 2]> = OnceLock::new();
+    let after_turn = AFTER_TURN.get_or_init(|| [
+        r"^✻ Waiting for (?:1 background agent|(?:[2-9]|[1-9]\d{1,2}) background agents) to finish$",
+        r"^✻ \p{Lu}\p{Ll}+ for (?:(?:[1-9]|[1-5]\d)m [1-5]?\ds|(?:[1-9]|[1-5]\d)s)(?: · done (?:[1-9]|1[0-2]):[0-5]\d [AP]M)?$",
+    ].map(|r| Regex::new(r).unwrap()));
+    let shows_work = |line: &str| {
+        let text = line.trim();
+        if text.starts_with('✻') { return !after_turn.iter().any(|a| a.is_match(text)); }
+        work.iter().any(|w| w.is_match(line))
+    };
+    static TOP: OnceLock<Regex> = OnceLock::new();
+    let top = TOP.get_or_init(|| Regex::new(r"^─{8,}(?: [^─]+ ─+)?$").unwrap());
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    let Some(prompt) = lines.iter().rposition(|l| cli_prompt_line(cli, l)) else { return false; };
+    prompt >= 2 && top.is_match(lines[prompt - 1].trim())
+        && !lines[..prompt - 1].iter().any(|l| shows_work(l))
 }
 
 pub(crate) fn screen_has_approval_modal(screen: &str) -> bool {
