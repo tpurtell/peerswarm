@@ -2158,32 +2158,6 @@ fn look_if_ready(pane: &PaneProcess, options: &[&str]) -> Result<Option<String>>
     Ok((state.trim() == format!("0 0 {} {}", pane.pid, pane.id)).then(|| strip_ansi(screen)))
 }
 
-/// One read of a pane for the prompt view. tmux gives the pane's state and its rows in the same call.
-pub(crate) struct ScreenRead {
-    pub pane: String,
-    pub pid: i64,
-    pub width: usize,
-    pub height: usize,
-    /// Up to `history` rows above the visible screen, then every visible row. Exactly as tmux gave it, not cleaned up.
-    pub text: String,
-}
-
-/// Read-only. None if the pane is missing, dead or in copy mode, or if tmux doesn't give a full answer. `joined` puts
-/// rows that tmux itself wrapped back on one line.
-pub(crate) fn read_screen(target: &str, history: usize, joined: bool) -> Result<Option<ScreenRead>> {
-    let start = format!("-{history}");
-    let mut args = vec!["display-message", "-p", "-t", target, "#{pane_in_mode} #{pane_dead} #{pane_pid} #{pane_id} #{pane_width} #{pane_height}",
-        ";", "capture-pane", "-p", "-t", target, "-S", &start];
-    if joined { args.push("-J"); }
-    let out = tmux_cmd(&args)?;
-    if !out.status.success() { return Ok(None); }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let Some((state, rows)) = text.split_once('\n') else { return Ok(None); };
-    let ["0", "0", pid, pane, width, height] = state.split_whitespace().collect::<Vec<_>>()[..] else { return Ok(None); };
-    let (Ok(pid), Ok(width), Ok(height)) = (pid.parse(), width.parse(), height.parse()) else { return Ok(None); };
-    Ok(Some(ScreenRead { pane: pane.to_string(), pid, width, height, text: rows.to_string() }))
-}
-
 /// A pane's visible screen and some history above it. All of it comes from one tmux command with the pane's state.
 pub(crate) struct PaneLook {
     pub screen: crate::situations::Screen,

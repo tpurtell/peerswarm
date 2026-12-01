@@ -469,8 +469,8 @@ fn only_a_signed_in_browser_gets_alerts_or_marks_them_seen() {
     });
 }
 
-/// Made-up `screen_state` rows, read by the real checks. The state table itself is tested in `prompt_alerts.rs`.
-/// BASE: `situations::screen_hash` isn't here yet, so no saved hash matches.
+/// Made-up `screen_state` rows, read by the real checks. Their made-up hash never matches the screen. The state table
+/// itself is tested in `prompt_alerts.rs`, with made-up results and with real rows.
 #[test]
 fn made_up_deepseek_rows_start_confirm_and_end_alerts() {
     in_own_process("reminders::made_up_deepseek_rows_start_confirm_and_end_alerts", || {
@@ -725,6 +725,100 @@ fn the_heartbeat_follows_only_the_collectors_core_steps() {
     for step in ["read the saved prompt", "check a coordinator"] {
         assert_eq!(log.matches(&format!("No heartbeat, because these steps failed: {step}")).count(), 1, "{step}: logged once, not every pass");
     }
+}
+
+/// A fake model server on loopback. It counts calls, and answers each with an error or never answers. No real model.
+fn fake_model(hang: bool) -> (u16, Arc<AtomicU64>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let calls: Arc<AtomicU64> = Arc::default();
+    let count = Arc::clone(&calls);
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            if !matches!(stream.read(&mut buf), Ok(n) if n > 0) { continue }
+            count.fetch_add(1, Ordering::SeqCst);
+            if hang { kept.push(stream); continue }
+            let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    (port, calls)
+}
+
+/// A real server process with its summarizer on, whose only model is the fake one.
+fn server_with_summaries(peer: &FakeUsagePeer, model_port: u16) -> ChildGroupGuard {
+    let (config, key) = (peer.ws.repo_root.join("peerswarm.toml"), peer.ws.repo_root.join("example.key"));
+    std::fs::write(&key, "example-model-key").unwrap();
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}\n[dashboard]\npoll_interval_secs = 1\n\n[summarizer]\nenabled = true\napi_base = \"http://127.0.0.1:{model_port}\"\nmodel = \"example\"\napi_key_env = \"\"\napi_key_file = \"{}\"\n", key.display())).unwrap();
+    let mut cmd = Command::new(bin_path());
+    peer.tmux.configure_child_cmd(&mut cmd);
+    cmd.env("PEERSWARM_TEST_PUSH_PLAIN_LOOPBACK", "1").arg("--root").arg(&peer.ws.repo_root)
+        .args(["serve", "--bind", "127.0.0.1", "--port", "0", "--no-watchdog", "--no-usage-probe", "--no-auto-failover", "--no-gh-watch"])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    ChildGroupGuard::spawn(&mut cmd)
+}
+
+/// The whole path, with no model: the real screen check proves an exact unsent nudge, saves its row, and the collector
+/// sends one alert. After `FRESH` seconds, only the real matching hash can confirm it.
+#[test]
+fn a_real_server_alerts_once_for_an_exact_nudge_and_its_hash_keeps_it_open() {
+    let peer = FakeUsagePeer::start_sized("claude", SCREEN_CLI, (80, 50), &[("screen", "Example no prompt")]);
+    let receiver = Receiver::start();
+    subscribe(&peer.ws, &peer.conn, receiver.port, "ok");
+    let (port, _calls) = fake_model(false);
+    let mut running = server_with_summaries(&peer, port);
+    until("the server never checked", 20, || db::get_meta(&peer.conn, "server_prompt.claude").is_some());
+    // The whole idle screen, with the nudge as its draft, and the cursor just after it.
+    let nudge = "You have 3 unread peerswarm message(s). Run `peerswarm mail inbox --peer claude --unread`.";
+    let (first, second) = nudge.split_at(nudge[..76].rfind(' ').unwrap());
+    let rule = "─".repeat(80);
+    let mut rows: Vec<String> = (0..44).map(|i| format!("  Example output line {i}")).collect();
+    rows.extend(["".into(), rule.clone(), format!("❯\u{a0}{first}"), format!("  {}", second.trim_start()), rule, "  ⏵⏵ bypass permissions on (shift+tab to cycle)".into()]);
+    assert_eq!(rows.len(), 50);
+    let column = rows[47].chars().count() + 1;
+    std::fs::write(peer.dir.join("screen.next"), format!("{}\x1b[48;{column}H", rows.join("\n"))).unwrap();
+    std::fs::rename(peer.dir.join("screen.next"), peer.dir.join("screen")).unwrap();
+    let state = || db::get_meta(&peer.conn, "screen_state.claude").map(|v| serde_json::from_str::<Value>(&v).unwrap());
+    until("the nudge was never proven", 60, || state().is_some_and(|v| v["state"] == "draft"));
+    let row = state().unwrap();
+    assert!(row["result"] == "ok" && row["needs_person"] == true && row["v"] == 1, "{row}");
+    let other = || saved_row(&peer.conn, "claude").map(|v| v["other"].clone()).unwrap_or(Value::Null);
+    until("no alert", 20, || receiver.paths().len() == 1);
+    let alert = other();
+    assert_eq!(alert["ds"]["label"], "draft");
+    // Its row isn't saved again. So after 30 seconds, only its matching hash confirms the alert.
+    let sent = alert["first"]["at"].as_i64().unwrap();
+    until("the hash never confirmed it", 70, || other()["ds"]["confirmed"].as_i64().is_some_and(|at| at > sent + 35));
+    assert_eq!((state().unwrap(), other()["id"].clone(), receiver.paths().len()), (row, alert["id"].clone(), 1), "one alert, and one row");
+    running.terminate_and_wait();
+    let log = std::fs::read_to_string(&peer.ws.swarm_log_path).unwrap();
+    assert!(!log.contains("unread peerswarm message") && !log.contains("draft"), "no screen text or label in the log");
+}
+
+/// The summarizer has its own thread. A model that doesn't answer can't stop the prompt check or the heartbeat.
+#[test]
+fn a_slow_model_call_doesnt_stop_the_prompt_check_or_the_heartbeat() {
+    let peer = FakeUsagePeer::start_sized("claude", SCREEN_CLI, (80, 50), &[("screen", "Example no prompt")]);
+    let receiver = Receiver::start();
+    subscribe(&peer.ws, &peer.conn, receiver.port, "ok");
+    let (port, calls) = fake_model(true);
+    let mut running = server_with_summaries(&peer, port);
+    until("no model call started", 60, || calls.load(Ordering::SeqCst) == 1);
+    let started = Instant::now();
+    let path = peer.ws.work_dir.join("server-heartbeat.json");
+    let beat = || std::fs::read_to_string(&path).ok();
+    for _ in 0..3 { let last = beat(); until("no heartbeat during the call", 10, || beat().is_some() && beat() != last); }
+    show_text(&peer.dir, &peer.target, &ask("example one", "Example reason"));
+    until("no alert during the call", 10, || receiver.paths().len() == 1);
+    let last = beat();
+    until("no heartbeat after the alert", 10, || beat() != last);
+    // Its read limit is 20 seconds. Only one call started, so it was still waiting the whole time.
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(19) && calls.load(Ordering::SeqCst) == 1, "{took:?}, {} calls", calls.load(Ordering::SeqCst));
+    println!("APPROVAL slow model: 4 heartbeats and an alert in {took:?}, during one call that never answered");
+    running.terminate_and_wait();
 }
 
 /// Real watcher processes, all for the same 75 seconds.
