@@ -6,8 +6,8 @@ use crate::tmux::{self, PaneProcess};
 use anyhow::{bail, Result};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use regex::Regex;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
-use serde::Serialize;
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -29,6 +29,40 @@ pub struct ParsedUsage {
     pub exhausted: bool,
     pub source: String,
     pub raw_note: Option<String>,
+    /// When a live screen showed these percentages. `None` means not known. Never the save or import time.
+    #[serde(skip)]
+    pub observed_at: Option<DateTime<Utc>>,
+    /// The same for `credits_balance`. No current source can prove it, so they all leave it `None`.
+    #[serde(skip)]
+    pub credits_observed_at: Option<DateTime<Utc>>,
+    /// agy's or Claude's credits, if its checked usage screen showed them. For display only.
+    #[serde(skip)]
+    pub paid: Option<PaidReading>,
+}
+
+/// agy's or Claude's credits, as a screen showed them. Only for display. It is never `credits_balance`, and quota,
+/// routing, alerts and account choice never use it. Saved as it is, for one account, with its own time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PaidReading {
+    Balance { amount: u64, unit: String, source: String, observed_at: String },
+    /// `limit` may be a spending limit, so it is never saved as a balance.
+    Spending { spent: f64, limit: f64, unit: String, source: String, observed_at: String, reset_at: Option<String> },
+}
+
+impl PaidReading {
+    fn observed_at(&self) -> Option<DateTime<Utc>> {
+        let (Self::Balance { observed_at, .. } | Self::Spending { observed_at, .. }) = self;
+        DateTime::parse_from_rfc3339(observed_at).ok().map(|at| at.with_timezone(&Utc))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PaidUsageView {
+    /// Always "unknown": an amount does not show whether credits are being used.
+    pub state: &'static str,
+    #[serde(flatten)]
+    pub reading: PaidReading,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,11 +79,18 @@ pub struct AccountBudgetView {
     pub pace_delta_pct: Option<f64>,
     pub secondary_pool_remaining_pct: Option<f64>,
     pub credits_balance: Option<f64>,
+    /// The last credits reading, with its own time, however old it is. Missing if there has never been one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paid_usage: Option<PaidUsageView>,
     pub consuming_credits: bool,
     pub budget_state: String,
     pub exhausted: bool,
     pub exhausted_at: Option<String>,
     pub last_checked_at: Option<String>,
+    /// When a screen showed exactly this value. `None` means not known: never use another time instead.
+    pub weekly_observed_at: Option<String>,
+    pub five_hour_observed_at: Option<String>,
+    pub credits_observed_at: Option<String>,
     pub source: Option<String>,
     pub tokens_1h: i64,
     pub tokens_24h: i64,
@@ -119,6 +160,7 @@ pub struct ClusterUtilization {
 #[derive(Debug, Clone, Serialize)]
 pub struct BudgetReport {
     pub generated_at: String,
+    pub usage_probe_interval_secs: u64,
     pub total_monthly_usd: f64,
     pub peers: Vec<PeerBudgetSummary>,
     pub cluster: ClusterUtilization,
@@ -133,6 +175,11 @@ pub struct TokenSyncStats {
     pub codex_rate_limits_updated: usize,
 }
 
+/// The real time between automatic usage checks, for the server's timer and the API.
+pub fn usage_probe_interval_secs(ws: &Workspace) -> u64 {
+    ws.config.dashboard.usage_probe_interval_secs.max(60)
+}
+
 /// Parse Google Antigravity `agy /usage` output.
 /// Reports REMAINING percentages for GEMINI MODELS and CLAUDE AND GPT MODELS.
 pub fn parse_agy_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
@@ -143,6 +190,7 @@ pub fn parse_agy_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
 
     let mut out = ParsedUsage {
         source: "usage_cmd".to_string(),
+        observed_at: Some(now),
         ..Default::default()
     };
 
@@ -152,31 +200,18 @@ pub fn parse_agy_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
         out.account_label = Some(c[1].to_string());
     }
 
-    // Split primary GEMINI MODELS section vs secondary CLAUDE AND GPT MODELS section
-    let (gemini_sec, secondary_sec) = if let Some(idx) = text.find("CLAUDE AND GPT MODELS") {
-        let start = text.find("GEMINI MODELS").unwrap_or(0);
-        if start < idx {
-            (&text[start..idx], Some(&text[idx..]))
-        } else {
-            (text.as_str(), None)
-        }
-    } else {
-        let start = text.find("GEMINI MODELS").unwrap_or(0);
-        (&text[start..], None)
-    };
-
-    if let Some((pct, reset)) = extract_agy_block(gemini_sec, "Weekly Limit Remaining", now) {
+    // Both groups have the same limit names. Without its heading, a limit's group isn't known, so it is never guessed.
+    let gemini = agy_group(&text, "GEMINI MODELS")?;
+    if let Some((pct, reset)) = extract_agy_block(&gemini, "Weekly Limit Remaining", now) {
         out.weekly_remaining_pct = Some(pct);
         out.weekly_resets_at = reset;
     }
-    if let Some((pct, reset)) = extract_agy_block(gemini_sec, "Five Hour Limit Remaining", now) {
+    if let Some((pct, reset)) = extract_agy_block(&gemini, "Five Hour Limit Remaining", now) {
         out.five_hour_remaining_pct = Some(pct);
         out.five_hour_resets_at = reset;
     }
-    if let Some(sec) = secondary_sec {
-        if let Some((pct, _)) = extract_agy_block(sec, "Weekly Limit Remaining", now) {
-            out.secondary_pool_remaining_pct = Some(pct);
-        }
+    if let Some(other) = agy_group(&text, "CLAUDE AND GPT MODELS") {
+        out.secondary_pool_remaining_pct = extract_agy_block(&other, "Weekly Limit Remaining", now).map(|(pct, _)| pct);
     }
 
     if out.weekly_remaining_pct.is_none() && out.five_hour_remaining_pct.is_none() {
@@ -187,31 +222,38 @@ pub fn parse_agy_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
     Some(out)
 }
 
-fn extract_agy_block(
-    section: &str,
-    header: &str,
-    now: DateTime<Utc>,
-) -> Option<(f64, Option<String>)> {
-    let idx = section.find(header)?;
-    let tail = &section[idx + header.len()..];
-    let lines: Vec<&str> = tail.lines().take(5).collect();
-    let window = lines.join("\n");
+/// What comes after a heading: the rest of its line and up to 4 more lines, but never past the next heading. A heading
+/// with no value must not use another section's value.
+fn lines_under(after_heading: &str, is_heading: fn(&str) -> bool) -> String {
+    let mut lines = after_heading.lines();
+    let same_line = lines.next().unwrap_or_default();
+    std::iter::once(same_line).chain(lines.take(4).take_while(|l| !is_heading(l))).collect::<Vec<_>>().join("\n")
+}
 
-    static PCT_RE: OnceLock<Regex> = OnceLock::new();
-    let pct_re = PCT_RE.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)\s*%").unwrap());
-    let pct = pct_re
-        .captures(&window)?
-        .get(1)?
-        .as_str()
-        .parse::<f64>()
-        .ok()?
-        .clamp(0.0, 100.0);
+/// The trimmed rows of one group on agy's usage screen: from its heading, alone on its row, to the next group's heading.
+fn agy_group<'a>(text: &'a str, name: &str) -> Option<Vec<&'a str>> {
+    let rows: Vec<&str> = text.lines().map(str::trim).collect();
+    let heading = rows.iter().position(|row| *row == name)?;
+    let next_group = |row: &&&str| !(**row == "MODEL CREDITS" || row.ends_with(" MODELS") && !row.contains(char::is_lowercase));
+    Some(rows[heading + 1..].iter().take_while(next_group).copied().collect())
+}
+
+/// One limit, up to the next limit's heading. Its first row with text must be its own bar and percentage:
+///   [░░░░░░░░░░] 0.00%
+///   Refreshes in 1d 3h 22m
+/// A limit can have a message there instead, such as "Disabled: ...". A percentage in a message is never a value.
+fn extract_agy_block(group: &[&str], header: &str, now: DateTime<Utc>) -> Option<(f64, Option<String>)> {
+    let heading = group.iter().position(|row| *row == header)?;
+    let mut rows = group[heading + 1..].iter().take(4)
+        .take_while(|row| !row.ends_with("Limit Remaining")).filter(|row| !row.is_empty());
+
+    static VALUE_RE: OnceLock<Regex> = OnceLock::new();
+    let value_re = VALUE_RE.get_or_init(|| Regex::new(r"^\[[^\w\[\]]+\]\s*(\d+(?:\.\d+)?)\s*%$").unwrap());
+    let pct = value_re.captures(rows.next()?)?[1].parse::<f64>().ok()?.clamp(0.0, 100.0);
 
     static REF_RE: OnceLock<Regex> = OnceLock::new();
-    let ref_re = REF_RE.get_or_init(|| Regex::new(r"(?i)Refreshes\s+in\s+([^\n]+)").unwrap());
-    let reset = ref_re
-        .captures(&window)
-        .and_then(|c| parse_relative_duration(c[1].trim(), now));
+    let ref_re = REF_RE.get_or_init(|| Regex::new(r"(?i)^Refreshes\s+in\s+(.+)$").unwrap());
+    let reset = rows.find_map(|row| ref_re.captures(row)).and_then(|c| parse_relative_duration(&c[1], now));
 
     Some((pct, reset))
 }
@@ -226,6 +268,7 @@ pub fn parse_claude_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> 
 
     let mut out = ParsedUsage {
         source: "usage_cmd".to_string(),
+        observed_at: Some(now),
         ..Default::default()
     };
 
@@ -233,9 +276,13 @@ pub fn parse_claude_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> 
         out.five_hour_remaining_pct = Some(rem);
         out.five_hour_resets_at = reset;
     }
-    if let Some((rem, reset)) = extract_claude_section(&text, "Current week (all models)", now)
-        .or_else(|| extract_claude_section(&text, "Current week", now))
-    {
+    // Without "(all models)", only a plain "Current week" is the weekly quota, never one model's.
+    let plain_week = || {
+        let (idx, heading) = text.match_indices("Current week")
+            .find(|(i, h)| !text[i + h.len()..].trim_start_matches([' ', '\t']).starts_with('('))?;
+        claude_section_at(&text[idx + heading.len()..], now)
+    };
+    if let Some((rem, reset)) = extract_claude_section(&text, "Current week (all models)", now).or_else(plain_week) {
         out.weekly_remaining_pct = Some(rem);
         out.weekly_resets_at = reset;
     }
@@ -264,9 +311,13 @@ fn extract_claude_section(
     now: DateTime<Utc>,
 ) -> Option<(f64, Option<String>)> {
     let idx = text.find(header)?;
-    let tail = &text[idx + header.len()..];
-    let lines: Vec<&str> = tail.lines().take(5).collect();
-    let window = lines.join("\n");
+    claude_section_at(&text[idx + header.len()..], now)
+}
+
+fn claude_section_at(after_heading: &str, now: DateTime<Utc>) -> Option<(f64, Option<String>)> {
+    let window = lines_under(after_heading, |l| {
+        ["Current session", "Current week", "Extra usage", "Usage credits"].iter().any(|h| l.trim_start().starts_with(h))
+    });
 
     static PCT_RE: OnceLock<Regex> = OnceLock::new();
     let pct_re = PCT_RE.get_or_init(|| {
@@ -289,8 +340,92 @@ fn extract_claude_section(
     Some((rem, reset))
 }
 
+/// A whole number, with or without commas in the right places. Not above 2^53, so that the page reads it exactly.
+const WHOLE: &str = "([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)";
+fn whole_number(text: &str) -> Option<u64> {
+    text.replace(',', "").parse().ok().filter(|n| *n <= 1 << 53)
+}
+
+fn agy_balance(amount: u64, source: &str, at: DateTime<Utc>) -> PaidReading {
+    PaidReading::Balance { amount, unit: "AI Credits".into(), source: source.into(), observed_at: observed_iso(at) }
+}
+
+/// The balance in the "MODEL CREDITS" part of agy's checked usage screen. If it is there twice, it is not known.
+fn agy_screen_credits(text: &str, at: DateTime<Utc>) -> Option<PaidReading> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(&format!("^Available AI Credits: {WHOLE}$")).unwrap());
+    let rows = agy_group(text, "MODEL CREDITS")?;
+    let mut found = rows.iter().filter_map(|row| re.captures(row));
+    let amount = whole_number(&found.next()?[1])?;
+    found.next().is_none().then(|| agy_balance(amount, "usage_cmd", at))
+}
+
+/// The balance in agy's own footer: the last row, directly below its empty prompt box, or below agy's "●" rows of
+/// background work and their rule. Nothing is typed, and agy can be working. Text in chat or in a draft never counts,
+/// and nor does a footer that is cut off or wrapped.
+fn agy_footer_credits(screen: &str, at: DateTime<Utc>) -> Option<PaidReading> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(&format!(concat!(
+        r"^(?:\? for shortcuts|esc to cancel) +[A-Za-z0-9][A-Za-z0-9.-]*(?: [A-Za-z0-9][A-Za-z0-9.-]*)* · [A-Za-z]+",
+        r"(?: · [0-9]+ (?:task|subagent)\(s\)(?: · /tasks)?)* · AI Credits: {}$"), WHOLE)).unwrap());
+    let text = tmux::strip_ansi(screen);
+    let mut rows = text.lines().rev().map(str::trim).skip_while(|row| row.is_empty());
+    let amount = whole_number(&re.captures(rows.next()?)?[1])?;
+    let rule = |row: &str| row.chars().count() >= 8 && row.chars().all(|c| c == '─');
+    if !rule(rows.next()?) { return None; }
+    let mut row = rows.next()?;
+    if row.starts_with('●') {
+        while row.starts_with('●') { row = rows.next()?; }
+        if !rule(row) { return None; }
+        row = rows.next()?;
+    }
+    (row == ">" && rule(rows.next()?)).then(|| agy_balance(amount, "agy_footer", at))
+}
+
+/// Claude's "Usage credits" section, from a checked usage screen. The real layout, with made-up values:
+///   Usage credits / ███░░░ 12% used / $6 / $50 spent · Resets Jan 1, 2027 (Asia/Taipei)
+/// Only text below the screen's own tabs and its quota sections counts. Any other layout or currency is not known.
+/// The section does not say which account it is for (see `save_paid`).
+fn claude_spending(screen: &str, at: DateTime<Utc>) -> Option<PaidReading> {
+    static RES: OnceLock<[Regex; 2]> = OnceLock::new();
+    let [bar, amounts] = RES.get_or_init(|| {
+        let usd = format!(r"\${WHOLE}(?:\.([0-9]{{1,2}}))?");
+        [Regex::new(r"^[\x{2580}-\x{259F}━─. ]*[0-9]+% used$").unwrap(),
+            Regex::new(&format!(r"^{usd}\s*/\s*{usd}\s+spent(?:\s+·\s+Resets\s+(.+))?$")).unwrap()]
+    });
+    let text = tmux::strip_ansi(screen);
+    let rows: Vec<&str> = text.lines().map(str::trim).collect();
+    let tabs = rows.iter().rposition(|row| claude_usage_tabs(row))?;
+    let quota = tabs + 1 + rows[tabs + 1..].iter().position(|row| row.starts_with("Current week") || row.starts_with("Current session"))?;
+    let heading = quota + rows[quota..].iter().position(|row| *row == "Usage credits")?;
+    let mut section = rows[heading + 1..].iter().filter(|row| !row.is_empty());
+    if !bar.is_match(section.next()?) { return None; }
+    let c = amounts.captures(section.next()?)?;
+    let usd = |whole: usize, cents: usize| {
+        let cents: u64 = format!("{:0<2}", c.get(cents).map_or("", |m| m.as_str())).parse().ok()?;
+        let total = whole_number(&c[whole])?.checked_mul(100)?.checked_add(cents)?;
+        (total <= 1 << 53).then_some(total as f64 / 100.0)
+    };
+    let reset_at = c.get(5).and_then(|m| {
+        let (date, zone) = m.as_str().strip_suffix(')')?.rsplit_once(" (")?;
+        // A zone with summer time needs the offset on that date, so only fixed ones are read. Without one, no reset.
+        if !matches!(zone, "Asia/Taipei" | "Asia/Shanghai" | "Asia/Singapore" | "Asia/Hong_Kong" | "UTC" | "GMT") { return None; }
+        let midnight = NaiveDate::parse_from_str(date, "%b %e, %Y").ok()?.and_hms_opt(0, 0, 0)?;
+        let local = extract_tz_offset(zone)?.from_local_datetime(&midnight).single()?;
+        Some(local.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    });
+    Some(PaidReading::Spending {
+        spent: usd(1, 2)?, limit: usd(3, 4)?, unit: "USD".into(), source: "usage_cmd".into(), observed_at: observed_iso(at), reset_at,
+    })
+}
+
+fn claude_usage_tabs(row: &str) -> bool { row.contains("Settings") && row.contains("Status") && row.contains("Usage") }
+
 /// Parse OpenAI Codex `/status` or status-bar output.
 /// Both report `% left` (remaining).
+///
+/// `/status` gives no reading time. Its "limits may be stale" warning is its last line, and one look at a card that
+/// is still being drawn can miss it. Its credits can be rounded.
 pub fn parse_codex_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
     let text = tmux::strip_ansi(raw);
     let mut out = ParsedUsage {
@@ -304,11 +439,21 @@ pub fn parse_codex_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
         out.account_label = Some(c[1].trim().to_string());
     }
 
+    // The plan's own rows come first. Then one model's limits can follow: a "<model> limit:" heading with the same row
+    // names under it, or one "<model> Weekly limit:" row. So stop at that heading, and match names only at a row's start.
+    static EMPTY_LIMIT_RE: OnceLock<Regex> = OnceLock::new();
+    let empty_limit_re = EMPTY_LIMIT_RE.get_or_init(|| Regex::new(r"(?im)^[^\w\n]*(\w[^:\n]*?)[ \t]+limit:[^\w\n]*$").unwrap());
+    let plan_names = ["5h", "5-hour", "five-hour", "five hour", "session", "daily", "weekly", "monthly", "annual", "usage", "secondary usage", "monthly credit"];
+    let model_heading = empty_limit_re.captures_iter(&text)
+        .find(|c| !plan_names.contains(&c[1].to_ascii_lowercase().as_str()))
+        .and_then(|c| c.get(0)).map_or(text.len(), |m| m.start());
+    let plan = &text[..model_heading];
+
     static WEEKLY_RE: OnceLock<Regex> = OnceLock::new();
     let weekly_re = WEEKLY_RE.get_or_init(|| {
-        Regex::new(r"(?i)Weekly\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
+        Regex::new(r"(?im)^[^\w\n]*Weekly\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
     });
-    if let Some(c) = weekly_re.captures(&text) {
+    if let Some(c) = weekly_re.captures(plan) {
         let v = c[1].parse::<f64>().ok()?;
         let rem = if c[2].eq_ignore_ascii_case("used") {
             (100.0 - v).clamp(0.0, 100.0)
@@ -323,9 +468,9 @@ pub fn parse_codex_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
 
     static FIVEH_RE: OnceLock<Regex> = OnceLock::new();
     let fiveh_re = FIVEH_RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:5h|5-hour|five[- ]hour|session)\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
+        Regex::new(r"(?im)^[^\w\n]*(?:5h|5-hour|five[- ]hour|session)\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
     });
-    if let Some(c) = fiveh_re.captures(&text) {
+    if let Some(c) = fiveh_re.captures(plan) {
         if let Ok(v) = c[1].parse::<f64>() {
             let rem = if c[2].eq_ignore_ascii_case("used") {
                 (100.0 - v).clamp(0.0, 100.0)
@@ -363,7 +508,7 @@ pub fn parse_codex_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
 }
 
 /// Passive zero-keystroke scrape of bottom status lines (works great for Codex `weekly 88% left`).
-pub fn parse_status_bar_usage(cli: &str, raw: &str, _now: DateTime<Utc>) -> Option<ParsedUsage> {
+pub fn parse_status_bar_usage(cli: &str, raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
     if cli != "codex" { return None; }
     let text = tmux::strip_ansi(raw);
     let lines: Vec<&str> = text
@@ -385,6 +530,7 @@ pub fn parse_status_bar_usage(cli: &str, raw: &str, _now: DateTime<Utc>) -> Opti
     }
     let mut out = ParsedUsage {
         source: "status_bar".to_string(),
+        observed_at: Some(now),
         ..Default::default()
     };
 
@@ -617,7 +763,119 @@ fn extract_tz_offset(s: &str) -> Option<FixedOffset> {
     None
 }
 
-/// Persist a parsed quota snapshot to `accounts` and (throttled) `usage_snapshots`.
+/// This reading's own times, after the account and source checks. Never a saved time or the save time.
+struct ReadingTimes {
+    percent: Option<DateTime<Utc>>,
+    credits: Option<DateTime<Utc>>,
+}
+
+fn reading_times(conn: &Connection, peer_id: &str, account_id: &str, parsed: &ParsedUsage) -> Result<ReadingTimes> {
+    let (active, rows): (bool, i64) = conn.query_row(
+        "SELECT COALESCE(MAX(is_active = 1 AND account_id = ?2), 0), COUNT(*) FROM accounts WHERE peer_id = ?1",
+        params![peer_id, account_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    // The status bar doesn't say which account it is for, and it is read without the peer input lock.
+    let proven = active && (parsed.source != "status_bar" || rows == 1);
+    Ok(ReadingTimes {
+        percent: parsed.observed_at.filter(|_| proven),
+        credits: parsed.credits_observed_at.filter(|_| proven && parsed.credits_balance.is_some_and(f64::is_finite)),
+    })
+}
+
+/// One `schema_meta` row for each peer, account and value. A JSON list, so no two sets of names give the same key.
+fn observed_key(peer_id: &str, account_id: &str, value: &str) -> String {
+    format!("usage.observed.v1:{}", serde_json::json!([peer_id, account_id, value]))
+}
+
+/// The saved time for exactly this value. An older program can change the value but not this row, so the row also
+/// holds the value's exact bits. A missing, invalid or different row gives `None`.
+fn observed_time(conn: &Connection, key: &str, value: Option<f64>) -> Option<DateTime<Utc>> {
+    let row = get_meta(conn, key)?;
+    let (bits, at) = row.split_once(' ')?;
+    if bits != format!("{:016x}", value?.to_bits()) { return None; }
+    DateTime::parse_from_rfc3339(at).ok().map(|at| at.with_timezone(&Utc))
+}
+
+fn observed_iso(at: DateTime<Utc>) -> String { at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) }
+
+/// A peer's accounts, each with the times of its [weekly, 5-hour, credits] values, all from one database snapshot.
+/// Otherwise, a save between the two reads could pair a value with another value's row, and lose its time. This only
+/// reads: it takes no write lock, and doesn't make a save wait. A caller's own transaction is used if there is one.
+fn accounts_with_times(conn: &Connection, peer_id: &str) -> Result<Vec<(AccountRecord, [Option<String>; 3])>> {
+    let _snapshot = if conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
+    let accounts = crate::accounts::list_accounts(conn, Some(peer_id))?;
+    Ok(accounts.into_iter().map(|a| {
+        let times = [("weekly", a.weekly_remaining_pct), ("five_hour", a.five_hour_remaining_pct), ("credits", a.credits_balance)]
+            .map(|(name, value)| observed_time(conn, &observed_key(peer_id, &a.account_id, name), value).map(observed_iso));
+        (a, times)
+    }).collect())
+}
+
+/// `before` is the account's value before this reading. The same value keeps the later time. A different value takes
+/// this reading's own time, even if it is older, or none. A value that the reading left out changes nothing.
+fn save_observed_time(
+    conn: &Connection, key: &str, before: Option<f64>, read: Option<f64>, at: Option<DateTime<Utc>>,
+) -> Result<()> {
+    let Some(read) = read.filter(|v| v.is_finite()) else { return Ok(()); };
+    let same = before.is_some_and(|b| b.to_bits() == read.to_bits());
+    let kept = if same { observed_time(conn, key, Some(read)) } else { None };
+    match at.max(kept) {
+        Some(at) => set_meta(conn, key, &format!("{:016x} {}", read.to_bits(), observed_iso(at))),
+        None => delete_meta(conn, key),
+    }
+}
+
+/// One `schema_meta` row for each peer and account: its last credits reading, as JSON (`PaidReading`).
+fn paid_key(peer_id: &str, account_id: &str) -> String {
+    format!("usage.paid.v1:{}", serde_json::json!([peer_id, account_id]))
+}
+
+/// A missing or damaged row is not a reading, and never 0.
+fn saved_paid(conn: &Connection, peer_id: &str, account_id: &str) -> Option<PaidReading> {
+    serde_json::from_str(&get_meta(conn, &paid_key(peer_id, account_id))?).ok()
+}
+
+/// Whether these credits are this account's, checked in the same transaction as the save. It must be the only active
+/// account. A footer never says whose it is, so it counts only for a peer with one account. If the screen names an
+/// account, it must match: this account's ID, or with only one account, the name on its last reading.
+/// Claude's screen names none. As for quota, its process was started on the active account, but `/login` in it could
+/// change that, and nothing here would see it.
+fn paid_is_this_accounts(conn: &Connection, peer_id: &str, account_id: &str, paid: &PaidReading, label: Option<&str>) -> Result<bool> {
+    let (active, rows, last_label): (bool, i64, Option<String>) = conn.query_row(
+        "SELECT COALESCE(SUM(is_active), 0) = 1 AND COALESCE(MAX(is_active = 1 AND account_id = ?2), 0), COUNT(*),
+                MAX(CASE WHEN account_id = ?2 THEN raw_note END)
+         FROM accounts WHERE peer_id = ?1",
+        params![peer_id, account_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let from_footer = matches!(paid, PaidReading::Balance { source, .. } if source == "agy_footer");
+    let named = match label {
+        None => true,
+        Some(label) if rows == 1 => last_label.map_or(true, |last| last.eq_ignore_ascii_case(label)),
+        Some(label) => [label, label.split('@').next().unwrap_or(label)].iter().any(|n| n.eq_ignore_ascii_case(account_id)),
+    };
+    Ok(active && named && (!from_footer || rows == 1))
+}
+
+/// The caller holds the write lock, and has checked the account. An older reading never replaces a newer one.
+fn save_paid(conn: &Connection, peer_id: &str, account_id: &str, paid: &PaidReading) -> Result<()> {
+    let saved_at = saved_paid(conn, peer_id, account_id).and_then(|saved| saved.observed_at());
+    if saved_at > paid.observed_at() { return Ok(()); }
+    set_meta(conn, &paid_key(peer_id, account_id), &serde_json::to_string(paid)?)
+}
+
+/// Saves only the footer's credits: no quota value, no quota time and no `last_checked_at`.
+fn record_footer_credits(conn: &Connection, peer_id: &str, account_id: &str, paid: &PaidReading) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if paid_is_this_accounts(&tx, peer_id, account_id, paid, None)? { save_paid(&tx, peer_id, account_id, paid)?; }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Persist a parsed quota snapshot to `accounts` and (throttled) `usage_snapshots`, with its reading times. All of it
+/// is saved, or none of it. Inside a caller's transaction, the caller still decides whether to commit. That caller must
+/// have taken the write lock before it read anything, as Refresh does: a savepoint does not take it.
 pub fn record_usage_snapshot(
     conn: &Connection,
     peer_id: &str,
@@ -627,24 +885,48 @@ pub fn record_usage_snapshot(
     record_usage_snapshot_at(conn, peer_id, account_id, parsed, now_iso())
 }
 
-/// `now` is when the reading was taken.
+/// `now` is when the last check was made, for `last_checked_at`. Each value's own time is in `parsed`.
 fn record_usage_snapshot_at(conn: &Connection, peer_id: &str, account_id: &str, parsed: &ParsedUsage, now: String) -> Result<()> {
+    if conn.is_autocommit() {
+        // Take the write lock before reading the old values, so that no other process can change them in between.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        save_reading(&tx, peer_id, account_id, parsed, now)?;
+        tx.commit()?;
+        return Ok(());
+    }
+    conn.execute_batch("SAVEPOINT usage_reading")?;
+    let saved = save_reading(conn, peer_id, account_id, parsed, now)
+        .and_then(|()| Ok(conn.execute_batch("RELEASE SAVEPOINT usage_reading")?));
+    if saved.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT usage_reading; RELEASE SAVEPOINT usage_reading");
+    }
+    saved
+}
+
+/// The caller holds the transaction or savepoint. Anything that must be saved with a reading goes last.
+fn save_reading(conn: &Connection, peer_id: &str, account_id: &str, parsed: &ParsedUsage, now: String) -> Result<()> {
+    let times = reading_times(conn, peer_id, account_id, parsed)?;
+    let paid = match &parsed.paid { // checked before the new name is saved below
+        Some(paid) if paid_is_this_accounts(conn, peer_id, account_id, paid, parsed.account_label.as_deref())? => Some(paid),
+        _ => None,
+    };
     // Load previous state to preserve fields not present in a partial status-bar read
-    let prev: Option<(Option<f64>, Option<f64>, bool)> = conn
+    let prev: Option<(Option<f64>, Option<f64>, Option<f64>)> = conn
         .query_row(
-            "SELECT five_hour_remaining_pct, weekly_remaining_pct, exhausted
+            "SELECT five_hour_remaining_pct, weekly_remaining_pct, credits_balance
              FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
             params![peer_id, account_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
+    let (five_hour_before, weekly_before, credits_before) = prev.unwrap_or_default();
 
     let eff_weekly = parsed
         .weekly_remaining_pct
-        .or_else(|| prev.as_ref().and_then(|p| p.1));
+        .or(weekly_before);
     let eff_5h = parsed
         .five_hour_remaining_pct
-        .or_else(|| prev.as_ref().and_then(|p| p.0));
+        .or(five_hour_before);
     let is_exhausted = parsed.exhausted
         || eff_weekly.map(|p| p <= 0.5).unwrap_or(false)
         || eff_5h.map(|p| p <= 0.5).unwrap_or(false);
@@ -730,6 +1012,19 @@ fn record_usage_snapshot_at(conn: &Connection, peer_id: &str, account_id: &str, 
                 now,
             ],
         )?;
+    }
+
+    for (value, before, read, at) in [
+        ("weekly", weekly_before, parsed.weekly_remaining_pct, times.percent),
+        ("five_hour", five_hour_before, parsed.five_hour_remaining_pct, times.percent),
+        ("credits", credits_before, parsed.credits_balance, times.credits),
+    ] {
+        save_observed_time(conn, &observed_key(peer_id, account_id, value), before, read, at)?;
+    }
+
+    // Credits are only for display, so if they can't be saved, the quota reading still is.
+    if let Some(Err(err)) = paid.map(|paid| save_paid(conn, peer_id, account_id, paid)) {
+        let _ = log_event(conn, "usage.credits_not_saved", peer_id, &format!("{peer_id}: its credits reading could not be saved: {err}"), None);
     }
 
     Ok(())
@@ -916,7 +1211,8 @@ fn new_usage_reading(cli: &str, before: &str, current: &str, now: DateTime<Utc>)
         return None;
     }
     match cli {
-        "claude" if usage_overlay("claude", current) && !usage_overlay("claude", before) => parse_claude_usage(current, now),
+        "claude" if usage_overlay("claude", current) && !usage_overlay("claude", before) =>
+            parse_claude_usage(current, now).map(|r| ParsedUsage { paid: claude_spending(current, now), ..r }),
         "codex" => {
             // /status appears as a transcript block. Never reparse an old
             // block still visible while the new command is loading.
@@ -949,7 +1245,7 @@ fn usage_overlay(cli: &str, screen: &str) -> bool {
         return false;
     }
     match cli {
-        "claude" => screen.lines().any(|l| l.contains("Settings") && l.contains("Status") && l.contains("Usage")),
+        "claude" => screen.lines().any(claude_usage_tabs),
         _ => false,
     }
 }
@@ -1019,11 +1315,11 @@ fn agy_usage_screen_closed(screen: &str) -> bool {
 }
 
 /// Never guess the group: without its own heading, no limit is Gemini's.
-fn agy_screen_reading(text: &str) -> Option<ParsedUsage> {
+fn agy_screen_reading(text: &str, captured_at: DateTime<Utc>) -> Option<ParsedUsage> {
     let at = |name: &str| text.lines().position(|l| l == name);
     let gemini = at("GEMINI MODELS")?;
     if at("CLAUDE AND GPT MODELS").is_some_and(|other| other < gemini) { return None; }
-    parse_agy_usage(text, Utc::now())
+    parse_agy_usage(text, captured_at).map(|r| ParsedUsage { paid: agy_screen_credits(text, captured_at), ..r })
 }
 
 enum UsageCommand {
@@ -1084,6 +1380,7 @@ fn read_and_close_agy(pane: &PaneProcess) -> Result<UsageCommand> {
     let (mut last, mut seen, mut worked) = (None, false, false);
     while typed.elapsed() < AGY_READ_LIMIT + Duration::from_secs(1) {
         thread::sleep(Duration::from_millis(150));
+        let captured_at = Utc::now(); // just before the capture, never after it
         // Another process or copy mode: not this check's screen any more.
         let Some(rows) = tmux::screen_rows_if_ready(pane)? else { return Ok(UsageCommand::ScreenChanged); };
         if tmux::screen_has_approval_modal(&rows) || tmux::feedback_question_shown(&rows) { return Ok(done(read, true)); }
@@ -1097,7 +1394,7 @@ fn read_and_close_agy(pane: &PaneProcess) -> Result<UsageCommand> {
         seen = true;
         worked |= open.working;
         if last.as_ref() != Some(&open.text) { last = Some(open.text); continue; }
-        if read.is_none() { read = agy_screen_reading(&open.text).map(|r| (r, now_iso())); }
+        if read.is_none() { read = agy_screen_reading(&open.text, captured_at).map(|r| (r, now_iso())); }
         if read.is_none() && typed.elapsed() < AGY_READ_LIMIT { continue; }
         if worked { return Ok(done(read, true)); } // never press Escape, now or later
         match tmux::close_agy_usage_screen(pane, open.heading, open.keys, open.prompt) {
@@ -1125,15 +1422,22 @@ fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idl
     while std::time::Instant::now() < deadline {
         thread::sleep(step);
         let settled = cli == "codex" && typed.elapsed() >= CODEX_SETTLED;
+        let mut captured_at = Utc::now(); // just before the capture that is used, never after it
         // None if the process changed or the pane is in copy mode.
         let ready = if settled { tmux::screen_if_ready_for_keys(pane)? } else { None };
         let same_process = ready.is_some();
-        let current = match ready { Some(screen) => screen, None => tmux::capture_pane(&pane.id, 0)? };
+        let current = match ready {
+            Some(screen) => screen,
+            None => {
+                captured_at = Utc::now();
+                tmux::capture_pane(&pane.id, 0)?
+            }
+        };
         if tmux::screen_has_approval_modal(&current) { return Ok(UsageCommand::ScreenChanged); }
-        let proven = new_usage_reading(cli, before, &current, Utc::now());
+        let proven = new_usage_reading(cli, before, &current, captured_at);
         if cli == "codex" {
             let look = proven.map(|r| (true, r))
-                .or_else(|| if same_process { settled_codex_reading(before, &current, Utc::now()).map(|r| (false, r)) } else { None });
+                .or_else(|| if same_process { settled_codex_reading(before, &current, captured_at).map(|r| (false, r)) } else { None });
             match look {
                 Some(look) if last.as_ref() == Some(&look) => return Ok(UsageCommand::Reading(look.1)),
                 look => last = look,
@@ -1296,8 +1600,16 @@ pub(crate) fn probe_peer_usage_locked(
     let account_id = crate::accounts::active_account_id(conn, peer_id)?;
 
     // First try passive status-bar scrape (zero keystrokes)
+    let captured_at = Utc::now(); // just before the capture, never after it
     let initial_screen = tmux::capture_pane(&health.tmux_target, 0).unwrap_or_default();
-    if let Some(bar) = parse_status_bar_usage(&peer_cfg.cli, &initial_screen, Utc::now()) {
+    if peer_cfg.cli == "agy" {
+        if let Some(paid) = agy_footer_credits(&initial_screen, captured_at) {
+            if let Err(err) = record_footer_credits(conn, peer_id, &account_id, &paid) { // the quota check still runs
+                append_swarm_log(ws, "WARN", "usage-check", &format!("{peer_id}: its credits reading could not be saved: {err}"));
+            }
+        }
+    }
+    if let Some(bar) = parse_status_bar_usage(&peer_cfg.cli, &initial_screen, captured_at) {
         record_usage_snapshot(conn, peer_id, &account_id, &bar)?;
     }
 
@@ -2627,6 +2939,8 @@ pub fn tail_codex_jsonl(
     Ok((deltas, total_new, rl_updated))
 }
 
+/// A record gives no reading time. Codex writes the limits it has saved, which can be old, with a new event time, and
+/// can copy an earlier credit balance into them.
 pub fn parse_codex_jsonl_rate_limits(rl: &serde_json::Value) -> Option<ParsedUsage> {
     let mut out = ParsedUsage {
         source: "jsonl".to_string(),
@@ -3463,7 +3777,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
     let mut recommendations = Vec::new();
 
     for (peer_id, peer_cfg) in &ws.config.peers {
-        let accounts = crate::accounts::list_accounts(conn, Some(peer_id))?;
+        let (accounts, times): (Vec<_>, Vec<_>) = accounts_with_times(conn, peer_id)?.into_iter().unzip();
         let active_id = accounts
             .iter()
             .find(|a| a.is_active)
@@ -3476,7 +3790,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
         let mut peer_tok_24h = 0i64;
         let mut peer_tok_7d = 0i64;
 
-        for acc in &accounts {
+        for (acc, [weekly_at, five_hour_at, credits_at]) in accounts.iter().zip(times) {
             peer_plan_usd += acc.plan_usd;
             let tok_1h = sum_tokens(conn, peer_id, &acc.account_id, &t_1h, false)?;
             let tok_24h = sum_tokens(conn, peer_id, &acc.account_id, &t_24h, false)?;
@@ -3529,11 +3843,15 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
                 pace_delta_pct: pace_delta,
                 secondary_pool_remaining_pct: acc.secondary_pool_remaining_pct,
                 credits_balance: acc.credits_balance,
+                paid_usage: saved_paid(conn, peer_id, &acc.account_id).map(|reading| PaidUsageView { state: "unknown", reading }),
                 consuming_credits,
                 budget_state: "healthy".to_string(),
                 exhausted: is_exh,
                 exhausted_at: acc.exhausted_at.clone(),
                 last_checked_at: acc.last_checked_at.clone(),
+                weekly_observed_at: weekly_at,
+                five_hour_observed_at: five_hour_at,
+                credits_observed_at: credits_at,
                 source: acc.source.clone(),
                 tokens_1h: tok_1h,
                 tokens_24h: tok_24h,
@@ -3860,6 +4178,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
 
     Ok(BudgetReport {
         generated_at: now_iso(),
+        usage_probe_interval_secs: usage_probe_interval_secs(ws),
         total_monthly_usd,
         peers: peer_summaries,
         cluster: ClusterUtilization {
@@ -5645,9 +5964,9 @@ mod tests {
         assert!(!agy_usage_screen_closed(&format!("{box_}  Weekly Limit Remaining\n")), "old text below the box");
         assert!(!agy_usage_screen_closed("  text\n"), "no box");
         // Without Gemini's own heading, the other group's value is never used.
-        assert_eq!(agy_screen_reading(&panel).unwrap().weekly_remaining_pct, Some(0.0));
-        for cut in ["  Text", "CLAUDE AND GPT MODELS"] { assert!(agy_screen_reading(&panel.replace("GEMINI MODELS", cut)).is_none(), "{cut}"); }
-        assert!(agy_screen_reading(&panel.replace("GEMINI MODELS", "CLAUDE AND GPT MODELS\nGEMINI MODELS")).is_none());
+        assert_eq!(agy_screen_reading(&panel, Utc::now()).unwrap().weekly_remaining_pct, Some(0.0));
+        for cut in ["  Text", "CLAUDE AND GPT MODELS"] { assert!(agy_screen_reading(&panel.replace("GEMINI MODELS", cut), Utc::now()).is_none(), "{cut}"); }
+        assert!(agy_screen_reading(&panel.replace("GEMINI MODELS", "CLAUDE AND GPT MODELS\nGEMINI MODELS"), Utc::now()).is_none());
     }
 
     /// #141: tmux sends agy's Escape only if each of the three rows is where the last look saw it.
@@ -5988,5 +6307,626 @@ mod tests {
         assert_eq!(fallback_disks[0].path, "/adata");
         assert_eq!(fallback_disks[1].path, "/zdata");
         assert_eq!(fallback_disks[2].path, "/");
+    }
+}
+
+/// #128: when each value was read. Every reading, account, balance and time here is made up.
+#[cfg(test)]
+mod reading_time_tests {
+    use super::*;
+
+    fn test_db() -> (tempfile::TempDir, Connection) {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        for (peer, account, active) in [("agy", "default", 1), ("claude", "one", 1), ("claude", "two", 0), ("codex", "default", 1)] {
+            conn.execute("INSERT INTO accounts(peer_id,account_id,is_active) VALUES(?1,?2,?3)", params![peer, account, active]).unwrap();
+        }
+        (tmp, conn)
+    }
+    /// `hours` after a fixed time in the past, far from the time the tests run.
+    fn at(hours: i64) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-01-02T03:04:05.678Z").unwrap().with_timezone(&Utc) + ChronoDuration::hours(hours)
+    }
+    fn iso(hours: i64) -> Option<String> { Some(observed_iso(at(hours))) }
+    fn reading(weekly: Option<f64>, five_hour: Option<f64>, credits: Option<f64>, when: Option<DateTime<Utc>>) -> ParsedUsage {
+        ParsedUsage {
+            weekly_remaining_pct: weekly, five_hour_remaining_pct: five_hour, credits_balance: credits,
+            source: "usage_cmd".to_string(), observed_at: when, credits_observed_at: when, ..Default::default()
+        }
+    }
+    fn weekly(pct: f64, when: Option<DateTime<Utc>>) -> ParsedUsage { reading(Some(pct), None, None, when) }
+    fn account(conn: &Connection, peer: &str, account: &str) -> AccountRecord {
+        crate::accounts::list_accounts(conn, Some(peer)).unwrap().into_iter().find(|a| a.account_id == account).unwrap()
+    }
+    /// [weekly, 5-hour, credits], looked up the way the report does it.
+    fn times(conn: &Connection, peer: &str, id: &str) -> [Option<String>; 3] {
+        let a = account(conn, peer, id);
+        [("weekly", a.weekly_remaining_pct), ("five_hour", a.five_hour_remaining_pct), ("credits", a.credits_balance)]
+            .map(|(name, value)| observed_time(conn, &observed_key(peer, id, name), value).map(observed_iso))
+    }
+    fn count(conn: &Connection, sql: &str) -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() }
+    /// Everything a reading can change.
+    fn everything(conn: &Connection) -> Vec<String> {
+        let mut out: Vec<String> = crate::accounts::list_accounts(conn, None).unwrap().iter().map(|a| format!("{a:?}")).collect();
+        for sql in ["SELECT id || ' ' || peer_id || ' ' || created_at FROM usage_snapshots ORDER BY id",
+            "SELECT key || ' ' || value FROM schema_meta ORDER BY key"] {
+            out.extend(conn.prepare(sql).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()));
+        }
+        out
+    }
+
+    #[test]
+    fn a_five_hour_reading_13_hours_later_leaves_the_weekly_time() {
+        let (_tmp, conn) = test_db();
+        record_usage_snapshot(&conn, "agy", "default", &weekly(84.0, Some(at(0)))).unwrap();
+        conn.execute("UPDATE accounts SET last_checked_at='2026-01-02T03:04:06Z'", []).unwrap();
+        record_usage_snapshot(&conn, "agy", "default", &reading(None, Some(61.0), None, Some(at(13)))).unwrap();
+        assert_eq!(times(&conn, "agy", "default"), [iso(0), iso(13), None], "the weekly value was not read again");
+        let a = account(&conn, "agy", "default");
+        assert_eq!((a.weekly_remaining_pct, a.five_hour_remaining_pct), (Some(84.0), Some(61.0)));
+        assert_ne!(a.last_checked_at.as_deref(), Some("2026-01-02T03:04:06Z"), "last_checked_at still moves, as before");
+    }
+
+    #[test]
+    fn only_the_values_in_a_reading_change_their_times() {
+        let (_tmp, conn) = test_db();
+        let save = |r: &ParsedUsage| record_usage_snapshot(&conn, "agy", "default", r).unwrap();
+        save(&reading(Some(84.0), Some(61.0), Some(1200.0), Some(at(0))));
+        assert_eq!(times(&conn, "agy", "default"), [iso(0), iso(0), iso(0)], "full");
+        save(&weekly(83.0, Some(at(1))));
+        assert_eq!(times(&conn, "agy", "default"), [iso(1), iso(0), iso(0)], "weekly only");
+        save(&reading(None, Some(60.0), None, Some(at(2))));
+        assert_eq!(times(&conn, "agy", "default"), [iso(1), iso(2), iso(0)], "5-hour only");
+        let rows = count(&conn, "SELECT COUNT(*) FROM usage_snapshots");
+        save(&reading(None, None, Some(1100.0), Some(at(3))));
+        assert_eq!(times(&conn, "agy", "default"), [iso(1), iso(2), iso(3)], "credits only");
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM usage_snapshots"), rows, "a credits-only change adds no row here");
+        let resets = ParsedUsage { weekly_resets_at: Some("2026-01-09T00:00:00Z".into()), five_hour_resets_at: Some("2026-01-02T09:00:00Z".into()),
+            ..reading(None, None, None, Some(at(4))) };
+        save(&resets);
+        assert_eq!(account(&conn, "agy", "default").weekly_resets_at, resets.weekly_resets_at);
+        save(&ParsedUsage { secondary_pool_remaining_pct: Some(50.0), ..reading(None, None, None, Some(at(5))) });
+        save(&reading(None, None, None, Some(at(6))));
+        save(&reading(Some(f64::NAN), None, Some(f64::NAN), Some(at(7)))); // SQLite saves this as NULL, so the old value stays
+        assert_eq!(times(&conn, "agy", "default"), [iso(1), iso(2), iso(3)], "resets only, secondary only, nothing, and NaN");
+        assert_eq!(account(&conn, "agy", "default").weekly_remaining_pct, Some(83.0));
+        save(&reading(None, None, Some(f64::INFINITY), Some(at(8))));
+        assert_eq!(times(&conn, "agy", "default"), [iso(1), iso(2), None], "a saved value that is not finite has no time");
+    }
+
+    #[test]
+    fn the_same_number_is_a_new_observation_and_its_time_never_goes_back() {
+        let (_tmp, conn) = test_db();
+        for (hours, expected) in [(Some(0), 0), (Some(1), 1), (None, 1), (Some(0), 1), (Some(2), 2)] {
+            record_usage_snapshot(&conn, "agy", "default", &weekly(84.0, hours.map(at))).unwrap();
+            assert_eq!(times(&conn, "agy", "default")[0], iso(expected), "after {hours:?}");
+        }
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM usage_snapshots"), 1, "the repeats must be the skipped kind");
+    }
+
+    #[test]
+    fn a_late_value_takes_its_own_time_or_none_and_is_saved_as_before() {
+        let (_tmp, conn) = test_db();
+        let save = |r: &ParsedUsage| record_usage_snapshot(&conn, "agy", "default", r).unwrap();
+        save(&weekly(84.0, Some(at(13))));
+        save(&weekly(70.0, Some(at(0))));
+        assert_eq!(times(&conn, "agy", "default")[0], iso(0), "not the newer time, and not the import time");
+        save(&weekly(84.0, Some(at(13))));
+        let late = ParsedUsage { source: "jsonl".into(), exhausted: true, weekly_resets_at: Some("2026-01-09T00:00:00Z".into()),
+            ..reading(Some(0.0), None, Some(5.0), None) };
+        save(&late);
+        assert_eq!(times(&conn, "agy", "default"), [None, None, None], "no time of its own: not known");
+        let a = account(&conn, "agy", "default");
+        assert_eq!((a.weekly_remaining_pct, a.credits_balance, a.exhausted, a.source.as_deref(), a.weekly_resets_at),
+            (Some(0.0), Some(5.0), true, Some("jsonl"), late.weekly_resets_at), "late readings are still saved as before");
+        save(&weekly(0.0, None));
+        assert_eq!(times(&conn, "agy", "default")[0], None, "a repeat with no time proves nothing");
+    }
+
+    #[test]
+    fn each_source_gives_only_the_times_it_can_prove() {
+        let now = at(0);
+        let agy = parse_agy_usage("Models & Quota\nGEMINI MODELS\nWeekly Limit Remaining\n[██░] 61.50%\nRefreshes in 5d\nFive Hour Limit Remaining\n[██░] 72.25%\n", now).unwrap();
+        let claude = parse_claude_usage("Current session\n10% used\nCurrent week (all models)\n38.5% used\n", now).unwrap();
+        let bar = parse_status_bar_usage("codex", "GPT-6.2-Sol high · ~/example · Context 31% left · weekly 88% left · 5h 70% left\n", now).unwrap();
+        for (name, r) in [("agy", agy), ("claude", claude), ("status bar", bar.clone())] {
+            assert!(r.weekly_remaining_pct.is_some() && r.five_hour_remaining_pct.is_some(), "{name}");
+            assert_eq!((r.observed_at, r.credits_observed_at), (Some(now), None), "{name}");
+        }
+        // Codex's two stale warnings, whole, wrapped and missing: /status never gives a time.
+        for warning in ["", "Warning: limits may be stale - start new turn to refresh.", "Warning: limits may be\n  stale - run /status again\n  shortly."] {
+            let r = parse_codex_usage(&format!("5h limit: 70% left\nWeekly limit: 88% left\nCredits: 1,200 credits\n{warning}\n"), now).unwrap();
+            assert_eq!((r.source.as_str(), r.weekly_remaining_pct, r.credits_balance), ("usage_cmd", Some(88.0), Some(1200.0)));
+            assert_eq!((r.observed_at, r.credits_observed_at), (None, None), "{warning:?}");
+        }
+        assert!(serde_json::to_value(&bar).unwrap().get("observed_at").is_none(), "JSON output must not change");
+        // A screen's time is kept while the usage screen is being closed.
+        let pane = "Settings  Status   Config   Usage   Stats\nCurrent week (all models)\n13% used\n";
+        assert_eq!(new_usage_reading("claude", "❯ \n", pane, now).unwrap().observed_at, Some(now));
+
+        // Session records, through the real import: some are old, and their event times are not reading times.
+        let (tmp, conn) = test_db();
+        record_usage_snapshot(&conn, "codex", "default", &bar).unwrap();
+        record_usage_snapshot(&conn, "codex", "default", &reading(None, None, Some(1200.0), Some(at(0)))).unwrap();
+        let path = tmp.path().join("rollout-example.jsonl");
+        let mut lines = String::new();
+        let mut import = |event: i64, limits: &str| {
+            lines.push_str(&format!("{{\"timestamp\":\"{}\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{limits}}}}}\n", observed_iso(at(event))));
+            std::fs::write(&path, &lines).unwrap();
+            assert_eq!(tail_codex_jsonl(&conn, "codex", "default", &path).unwrap().2, 1, "{limits}");
+            times(&conn, "codex", "default")
+        };
+        let week = |used: f64| format!("\"primary\":{{\"used_percent\":{used:?},\"window_minutes\":10080}}");
+        assert_eq!(import(5, &format!("{{{},\"credits\":{{\"balance\":\"1200\"}}}}", week(12.0))), [iso(0), iso(0), iso(0)], "the same values keep their times");
+        assert_eq!(import(6, &format!("{{{},\"secondary\":null,\"credits\":null}}", week(12.0))), [iso(0), iso(0), iso(0)], "null is treated as left out");
+        assert_eq!(import(7, &format!("{{{},\"credits\":{{\"balance\":\"1200\"}}}}", week(13.0))), [None, iso(0), iso(0)], "a different percentage");
+        assert_eq!(import(-9, &format!("{{{},\"credits\":{{\"balance\":\"1150.5\"}}}}", week(13.0))), [None, iso(0), None], "a late record, and a different balance");
+        let a = account(&conn, "codex", "default");
+        assert_eq!((a.weekly_remaining_pct, a.credits_balance), (Some(87.0), Some(1150.5)));
+
+        // A person's value has no reading time either.
+        record_usage_snapshot(&conn, "codex", "default", &weekly(84.0, Some(at(1)))).unwrap();
+        set_account_quota(&conn, "codex", "default", Some(84.0), None, None).unwrap();
+        assert_eq!(times(&conn, "codex", "default")[..2], [iso(1), iso(0)]);
+        set_account_quota(&conn, "codex", "default", Some(83.0), Some(70.0), None).unwrap();
+        assert_eq!(times(&conn, "codex", "default")[..2], [None, iso(0)]);
+    }
+
+    #[test]
+    fn a_heading_with_no_value_never_uses_another_sections_value() {
+        let now = at(5);
+        // (what, reading, weekly, 5-hour)
+        for (name, parsed, weekly, five_hour) in [
+            ("agy: no weekly value", parse_agy_usage("Models & Quota\nGEMINI MODELS\nWeekly Limit Remaining\nFive Hour Limit Remaining\n[██░] 72.25%\n", now), None, Some(72.25)),
+            ("agy: no 5-hour value", parse_agy_usage("Models & Quota\nGEMINI MODELS\nWeekly Limit Remaining\n[██░] 61.5%\nFive Hour Limit Remaining\nCLAUDE AND GPT MODELS\nWeekly Limit Remaining\n[░░░] 9%\n", now), Some(61.5), None),
+            ("agy: the other models first", parse_agy_usage("CLAUDE AND GPT MODELS\nWeekly Limit Remaining\n[░░░] 9%\nGEMINI MODELS\nFive Hour Limit Remaining\n[██░] 72.25%\n", now), None, Some(72.25)),
+            ("claude: no session value", parse_claude_usage("Current session\nCurrent week (all models)\n40% used\n", now), Some(60.0), None),
+            ("claude: no weekly value", parse_claude_usage("Current session\n10% used\nCurrent week (all models)\nCurrent week (Opus)\n95% used\n", now), None, Some(90.0)),
+            ("claude: extra usage", parse_claude_usage("Current session\n10% used\nCurrent week (all models)\nExtra usage\n95% used\n", now), None, Some(90.0)),
+            ("claude: only one model's week", parse_claude_usage("Current session\n10% used\nCurrent week (Opus)\n95% used\n", now), None, Some(90.0)),
+            ("codex: a model's own rows", parse_codex_usage("│ Weekly limit: 61.5% left │\n│ Example-Model limit:     │\n│ 5h limit: 9% left │\n│ Weekly limit: 8% left │\n", now), Some(61.5), None),
+            ("codex: a model's one row", parse_codex_usage("Example-Model Weekly limit: 8% left\n5h limit: 72.25% left\n", now), None, Some(72.25)),
+        ] {
+            let parsed = parsed.unwrap();
+            assert_eq!((parsed.weekly_remaining_pct, parsed.five_hour_remaining_pct), (weekly, five_hour), "{name}");
+            let (_tmp, conn) = test_db();
+            record_usage_snapshot(&conn, "agy", "default", &reading(Some(84.0), Some(83.0), None, Some(at(0)))).unwrap();
+            record_usage_snapshot(&conn, "agy", "default", &parsed).unwrap();
+            let (saved, times) = (account(&conn, "agy", "default"), times(&conn, "agy", "default"));
+            let kept = if weekly.is_none() { (saved.weekly_remaining_pct, &times[0]) } else { (saved.five_hour_remaining_pct, &times[1]) };
+            assert_eq!(kept, (Some(if weekly.is_none() { 84.0 } else { 83.0 }), &iso(0)), "{name}: the value that wasn't shown must keep its time");
+        }
+    }
+
+    /// agy's whole usage screen at 0%, in the layout of a real 80x50 screen. The account, reset time and credits are made up.
+    const AGY_ZERO_SCREEN: &str = r#"└ Models & Quota
+
+  Account: person@example.com
+
+GEMINI MODELS
+  Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, O
+
+  Weekly Limit Remaining
+    [░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 0.00%
+    Refreshes in 1d 3h 22m
+
+  Five Hour Limit Remaining
+    Disabled: You have hit your weekly limit, the 5-hour limit does not currentl
+
+
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5
+
+  Weekly Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+
+  Five Hour Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+
+
+  │Within each group, models share a weekly limit and a 5-hour limit. Quota is
+  │consumed proportionally to the cost of the tokens. Thus, limits will last
+  │longer with shorter tasks or using more cost-effective models. The 5-hour
+  │limit smooths out aggregate demand to fairly distribute global capacity
+  │across all users, while your weekly limit is tied directly to your individual
+  │tier.
+
+MODEL CREDITS
+  Use your AI credits to fulfill model requests once you're out of quota.
+
+  AI Credit Overages: Enabled
+  Available AI Credits: 12345
+
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close
+esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12345
+"#;
+
+    fn agy_values(screen: &str) -> Option<(Option<f64>, Option<f64>)> {
+        parse_agy_usage(screen, at(5)).map(|p| (p.weekly_remaining_pct, p.five_hour_remaining_pct))
+    }
+
+    /// Both groups have the same limit names. Without "GEMINI MODELS" alone on its row, no limit can be Gemini's.
+    #[test]
+    fn agy_limits_without_the_exact_gemini_heading_are_never_geminis() {
+        let from = |row: usize| AGY_ZERO_SCREEN.lines().skip(row - 1).map(|l| format!("{l}\n")).collect::<String>();
+        for (name, screen) in [
+            ("only the bottom of the screen: the other group's 100%", from(19)),
+            ("only the other group's heading, with limits above it", from(8)),
+            ("only the other group's heading, with its limits above it too", format!("{}{}", from(19), from(16))),
+            ("the name only in a sentence", AGY_ZERO_SCREEN.replace("GEMINI MODELS\n", "See GEMINI MODELS below\n")),
+        ] {
+            assert!(screen != AGY_ZERO_SCREEN && screen.contains("Limit Remaining"), "{name}");
+            assert_eq!(agy_values(&screen), None, "{name}");
+        }
+    }
+
+    /// A value comes only from its limit's own bar row, and never from a message, another limit, another group or credits.
+    #[test]
+    fn agy_values_come_only_from_a_limits_own_bar_row() {
+        let zero = parse_agy_usage(AGY_ZERO_SCREEN, at(5)).unwrap();
+        assert_eq!((zero.weekly_remaining_pct, zero.five_hour_remaining_pct, zero.five_hour_resets_at.as_ref()), (Some(0.0), None, None));
+        let reset = (at(5) + ChronoDuration::minutes(27 * 60 + 22)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert_eq!((zero.weekly_resets_at.as_ref(), zero.exhausted, zero.credits_balance), (Some(&reset), true, None));
+        let (top, rest) = AGY_ZERO_SCREEN.split_once("    Disabled: ").unwrap();
+        let after = rest.split_once('\n').unwrap().1;
+        let five_hour = |rows: &str| format!("{top}{rows}\n{after}");
+        for message in ["    Disabled: you have used 100% of your weekly limit", "    100% of your weekly limit is used",
+            "    Disabled: weekly limit reached\n    100%", "    Disabled: [██████████] 100%", "    Disabled\n    [██████████] 100.00%"] {
+            assert_eq!(agy_values(&five_hour(message)), Some((Some(0.0), None)), "{message}");
+        }
+        assert_eq!(agy_values(&five_hour("    [███████░░░] 72.00%\n    Refreshes in 30m")), Some((Some(0.0), Some(72.0))), "a real row");
+        // There is no real sample of a weekly limit with a message.
+        let weekly = "GEMINI MODELS\n  Weekly Limit Remaining\n    Disabled: example\n\n  Five Hour Limit Remaining\n    [███████░░░] 72.00%\n\nCLAUDE AND GPT MODELS\n";
+        assert_eq!(agy_values(weekly), Some((None, Some(72.0))));
+        assert_eq!(parse_agy_usage(&AGY_ZERO_SCREEN.replace("12345", "0"), at(5)), Some(zero.clone()), "credits");
+        assert_eq!(agy_values(&AGY_ZERO_SCREEN.replace("100.00%", "3.00%")), Some((Some(0.0), None)), "the other group");
+
+        // Saving it changes only the weekly value. The older 5-hour value keeps its own time.
+        let (_tmp, conn) = test_db();
+        record_usage_snapshot(&conn, "agy", "default", &reading(Some(84.0), Some(83.0), None, Some(at(0)))).unwrap();
+        record_usage_snapshot(&conn, "agy", "default", &zero).unwrap();
+        let saved = account(&conn, "agy", "default");
+        assert_eq!((saved.weekly_remaining_pct, saved.five_hour_remaining_pct, saved.credits_balance), (Some(0.0), Some(83.0), None));
+        assert_eq!((saved.weekly_resets_at, saved.exhausted), (Some(reset), true));
+        assert_eq!(times(&conn, "agy", "default"), [iso(5), iso(0), None]);
+    }
+
+    #[test]
+    fn accounts_never_share_a_time() {
+        let (_tmp, conn) = test_db();
+        let save = |id: &str, r: &ParsedUsage| record_usage_snapshot(&conn, "claude", id, r).unwrap();
+        save("one", &reading(Some(84.0), Some(61.0), Some(9.0), Some(at(0))));
+        // The same numbers for the second account, after a switch.
+        conn.execute("UPDATE accounts SET is_active=(account_id='two') WHERE peer_id='claude'", []).unwrap();
+        save("two", &reading(Some(84.0), Some(61.0), Some(9.0), None));
+        assert_eq!(times(&conn, "claude", "two"), [None, None, None], "the other account's times are not used");
+        save("two", &reading(Some(84.0), Some(61.0), Some(9.0), Some(at(5))));
+        assert_eq!(times(&conn, "claude", "one"), [iso(0), iso(0), iso(0)]);
+        assert_eq!(times(&conn, "claude", "two"), [iso(5), iso(5), iso(5)]);
+        // And back again, for another provider too.
+        conn.execute("UPDATE accounts SET is_active=(account_id='one') WHERE peer_id='claude'", []).unwrap();
+        record_usage_snapshot(&conn, "agy", "default", &weekly(84.0, Some(at(6)))).unwrap();
+        assert_eq!((times(&conn, "claude", "one")[0].clone(), times(&conn, "claude", "two")[0].clone()), (iso(0), iso(5)));
+        // Names that would be the same key if they were only joined.
+        let mut keys: Vec<String> = [("a", "b:c"), ("a:b", "c"), ("a\",\"b", "c"), ("a", "b\",\"c"), ("a,b", "c"), ("a", "b,c")]
+            .iter().map(|(peer, id)| observed_key(peer, id, "weekly")).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 6);
+        assert_eq!(observed_key("claude", "example-a", "weekly"), r#"usage.observed.v1:["claude","example-a","weekly"]"#);
+    }
+
+    #[test]
+    fn an_account_that_is_not_active_gets_no_time() {
+        let (_tmp, conn) = test_db();
+        record_usage_snapshot(&conn, "claude", "two", &reading(Some(84.0), Some(61.0), Some(9.0), Some(at(0)))).unwrap();
+        assert_eq!(account(&conn, "claude", "two").weekly_remaining_pct, Some(84.0), "the value is still saved as before");
+        assert_eq!(times(&conn, "claude", "two"), [None, None, None]);
+        record_usage_snapshot(&conn, "claude", "unknown", &weekly(84.0, Some(at(0)))).unwrap();
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM schema_meta WHERE key LIKE 'usage.observed.%'"), 0);
+    }
+
+    #[test]
+    fn the_status_bar_sets_a_time_only_for_a_peers_only_account() {
+        let (_tmp, conn) = test_db();
+        let bar = |pct: f64, hours: i64| ParsedUsage { source: "status_bar".into(), ..weekly(pct, Some(at(hours))) };
+        let save = |r: &ParsedUsage| { record_usage_snapshot(&conn, "codex", "default", r).unwrap(); times(&conn, "codex", "default")[0].clone() };
+        assert_eq!(save(&bar(88.0, 0)), iso(0));
+        conn.execute("INSERT INTO accounts(peer_id,account_id,is_active) VALUES('codex','left-over',0)", []).unwrap();
+        assert_eq!(save(&bar(88.0, 1)), iso(0), "the same value keeps its time");
+        assert_eq!(save(&bar(87.0, 2)), None, "it could be the other account's value");
+    }
+
+    #[test]
+    fn a_time_is_used_only_for_the_exact_value_it_was_saved_with() {
+        let (tmp, conn) = test_db();
+        let save = |r: &ParsedUsage| record_usage_snapshot(&conn, "agy", "default", r).unwrap();
+        // An older program writes the value, its snapshot row and last_checked_at, but not the saved time.
+        let older_program = |pct: f64| {
+            conn.execute("UPDATE accounts SET weekly_remaining_pct=?1, last_checked_at=?2 WHERE peer_id='agy'", params![pct, now_iso()]).unwrap();
+            conn.execute("INSERT INTO usage_snapshots(peer_id,account_id,weekly_remaining_pct,source,created_at) VALUES('agy','default',?1,'usage_cmd',?2)",
+                params![pct, now_iso()]).unwrap();
+        };
+        older_program(84.0);
+        assert_eq!(times(&conn, "agy", "default")[0], None, "an old row proves no time");
+        save(&weekly(84.0, Some(at(0))));
+        older_program(84.0);
+        assert_eq!(times(&conn, "agy", "default")[0], iso(0), "the same value again does not look newer");
+        older_program(84.00000000000001);
+        assert_eq!(times(&conn, "agy", "default")[0], None, "even the last bit counts");
+        older_program(60.0);
+        assert_eq!(times(&conn, "agy", "default")[0], None, "a different value");
+        older_program(84.0);
+        assert_eq!(times(&conn, "agy", "default")[0], iso(0), "the known limit: changed and changed back, still the old time");
+        // This program can see that the value had changed, so it doesn't bring the old time back.
+        older_program(60.0);
+        save(&weekly(84.0, None));
+        assert_eq!(times(&conn, "agy", "default")[0], None);
+
+        // Missing, deleted and invalid rows. A restart changes nothing, and the next real reading works again.
+        let key = observed_key("agy", "default", "weekly");
+        let bits = format!("{:016x}", 84.0f64.to_bits());
+        save(&weekly(84.0, Some(at(1))));
+        let reopened = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        assert_eq!(times(&reopened, "agy", "default")[0], iso(1), "after a restart");
+        assert_eq!(get_meta(&reopened, "version").as_deref(), Some("23"));
+        for bad in ["", " ", "x", &bits, &format!("{bits} "), &format!("{bits} yesterday"), &format!("{bits} 2026-01-02"),
+            "0 2026-01-02T03:04:05Z", "2026-01-02T03:04:05Z", "{}"] {
+            set_meta(&conn, &key, bad).unwrap();
+            assert_eq!(times(&conn, "agy", "default")[0], None, "{bad:?}");
+            save(&weekly(84.0, None));
+            assert_eq!(times(&conn, "agy", "default")[0], None, "{bad:?}");
+        }
+        // The bits must match exactly, also in upper or lower case. Those of 61.5 have letters.
+        save(&weekly(61.5, Some(at(1))));
+        let row = get_meta(&conn, &key).unwrap();
+        let upper = row.replace("404ec00000000000", "404EC00000000000");
+        assert_ne!(row, upper, "the changed row must really be different");
+        set_meta(&conn, &key, &upper).unwrap();
+        assert_eq!(times(&conn, "agy", "default")[0], None, "{upper:?}");
+        save(&weekly(84.0, Some(at(2))));
+        assert_eq!(times(&conn, "agy", "default")[0], iso(2));
+        delete_meta(&conn, &key).unwrap();
+        assert_eq!(times(&conn, "agy", "default")[0], None, "deleted");
+    }
+
+    #[test]
+    fn a_failed_save_rolls_back_everything_and_later_saves_work() {
+        for (name, trigger) in [
+            ("snapshot row", "BEFORE INSERT ON usage_snapshots WHEN NEW.peer_id='claude'"),
+            ("last time row", "BEFORE INSERT ON schema_meta WHEN NEW.key='usage.observed.v1:[\"claude\",\"one\",\"credits\"]'"),
+        ] {
+            let (_tmp, conn) = test_db();
+            record_usage_snapshot(&conn, "claude", "one", &reading(Some(84.0), Some(61.0), Some(9.0), Some(at(0)))).unwrap();
+            let before = everything(&conn);
+            conn.execute_batch(&format!("CREATE TRIGGER fixture {trigger} BEGIN SELECT RAISE(ABORT,'fixture rejected save'); END;")).unwrap();
+            let next = reading(Some(0.0), Some(50.0), Some(8.0), Some(at(1)));
+
+            // With no transaction open.
+            assert!(record_usage_snapshot(&conn, "claude", "one", &next).unwrap_err().to_string().contains("fixture rejected save"), "{name}");
+            assert_eq!(everything(&conn), before, "{name}: part of the failed reading was kept");
+            assert!(conn.is_autocommit(), "{name}: the transaction was left open");
+
+            // Inside a caller's transaction: only the reading is undone, and the caller decides about the rest.
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+            set_meta(&tx, "fixture.outer", "kept").unwrap();
+            let in_outer = everything(&tx);
+            assert!(record_usage_snapshot(&tx, "claude", "one", &next).is_err(), "{name}");
+            assert_eq!(everything(&tx), in_outer, "{name}: part of the failed reading was kept in the caller's transaction");
+            tx.commit().unwrap();
+            assert_eq!(get_meta(&conn, "fixture.outer").as_deref(), Some("kept"), "{name}");
+            delete_meta(&conn, "fixture.outer").unwrap();
+            assert_eq!(everything(&conn), before, "{name}");
+
+            // Another coordinator's reading on the same connection still works.
+            record_usage_snapshot(&conn, "agy", "default", &weekly(70.0, Some(at(2)))).unwrap();
+            assert_eq!(times(&conn, "agy", "default")[0], iso(2), "{name}");
+
+            // A caller that rolls back undoes a good reading too.
+            conn.execute_batch("DROP TRIGGER fixture").unwrap();
+            let before = everything(&conn);
+            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate).unwrap();
+            record_usage_snapshot(&tx, "claude", "one", &next).unwrap();
+            assert_ne!(everything(&tx), before, "{name}");
+            drop(tx);
+            assert_eq!(everything(&conn), before, "{name}");
+            record_usage_snapshot(&conn, "claude", "one", &next).unwrap();
+            assert_eq!(times(&conn, "claude", "one"), [iso(1), iso(1), iso(1)], "{name}");
+        }
+    }
+
+    /// Two writers and a reader, each with its own connection. Each value has one possible time, so a mix would show.
+    #[test]
+    fn two_writers_never_mix_values_and_times() {
+        let (tmp, conn) = test_db();
+        let path = tmp.path().join("test.db");
+        // Every value has a time from the start, so a missing one always means that a value and its time were mixed up.
+        record_usage_snapshot(&conn, "agy", "default", &reading(Some(1.0), Some(1.0), Some(1.0), Some(at(0)))).unwrap();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let writers: Vec<_> = (0..2).map(|w| {
+            let (conn, start) = (crate::db::open_db(&path).unwrap(), start.clone());
+            thread::spawn(move || {
+                start.wait();
+                for i in 0..60i64 {
+                    let n = 2 * i + w;
+                    let value = 1.0 + n as f64 / 2.0;
+                    record_usage_snapshot(&conn, "agy", "default", &reading(Some(value), Some(value), Some(value), Some(at(n)))).unwrap();
+                }
+            })
+        }).collect();
+        // The report's own read, as the API uses it.
+        let check = |conn: &Connection| {
+            let (a, times) = accounts_with_times(conn, "agy").unwrap().remove(0);
+            for (value, time) in [a.weekly_remaining_pct, a.five_hour_remaining_pct, a.credits_balance].into_iter().zip(times) {
+                let value = value.unwrap();
+                assert_eq!(time, iso(((value - 1.0) * 2.0) as i64), "{value} must be read with its own time");
+            }
+            assert!(conn.is_autocommit(), "the read must not leave a transaction open");
+        };
+        start.wait();
+        while writers.iter().any(|w| !w.is_finished()) { check(&conn); }
+        for w in writers { w.join().unwrap(); }
+        check(&conn);
+    }
+
+    // ---- agy's and Claude's credits (items #132 and #146). Every amount, account and screen here is made up. ----
+
+    fn balance(screen: &str) -> Option<u64> {
+        match agy_footer_credits(screen, at(5))? { PaidReading::Balance { amount, .. } => Some(amount), other => panic!("{other:?}") }
+    }
+    fn agy_paid(amount: u64, source: &str, hours: i64) -> PaidReading { agy_balance(amount, source, at(hours)) }
+    /// A Claude /usage screen at 80 columns, in the layout of the text TJ sent, with made-up values.
+    fn claude_screen(credits: &str) -> String {
+        format!("  Current week (all models)\n  100% used\n  Usage credits\n  ███ 89% used\n  $88 / $99 spent\n   Settings  Status   Config   Usage   Stats\n
+   Current session\n   ██                         12% used\n   Resets 5pm (Asia/Taipei)\n
+   Current week (all models)\n   ████████                   40% used\n   Resets Dec 5, 10am (Asia/Taipei)\n
+   Current week (Fable)\n   ██████                     30% used\n   Resets Dec 5, 9:59am (Asia/Taipei)\n
+   What's contributing to your usage?\n   Approximate · sessions on this computer only\n\n{credits}\n   Session\n   Estimated cost:         $0.2087\n")
+    }
+    fn spending(credits: &str) -> Option<(f64, f64, Option<String>)> {
+        match claude_spending(&claude_screen(credits), at(5))? {
+            PaidReading::Spending { spent, limit, reset_at, unit, source, observed_at } => {
+                assert_eq!((unit.as_str(), source.as_str(), Some(observed_at)), ("USD", "usage_cmd", iso(5)));
+                Some((spent, limit, reset_at))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn agy_credits_come_only_from_its_credits_section() {
+        let credits = |screen: &str| agy_screen_credits(screen, at(5));
+        let text = AGY_ZERO_SCREEN.split("\nesc to cancel").next().unwrap();
+        let reading = agy_screen_reading(text, at(5)).unwrap();
+        assert_eq!(reading.paid, Some(agy_paid(12345, "usage_cmd", 5)));
+        assert_eq!((reading.weekly_remaining_pct, reading.five_hour_remaining_pct, reading.credits_balance), (Some(0.0), None, None), "0% weekly with credits left");
+        for (shown, amount) in [("17,136", 17136), ("0", 0), ("1,234,567", 1234567)] {
+            assert_eq!(credits(&text.replace("12345", shown)), Some(agy_paid(amount, "usage_cmd", 5)), "{shown}");
+        }
+        for (name, screen) in [
+            ("no amount", text.replace("  Available AI Credits: 12345\n", "")),
+            ("no section", text.replace("MODEL CREDITS\n", "")),
+            ("above the section", text.replace("MODEL CREDITS\n", "").replace("GEMINI MODELS\n", "MODEL CREDITS\n\nGEMINI MODELS\n")),
+            ("two amounts", text.replace("Credits: 12345", "Credits: 12345\n  Available AI Credits: 7")),
+            ("wrong commas", text.replace("12345", "1234,5")),
+            ("cut off", text.replace("12345", "12345…")),
+            ("too large to be exact", text.replace("12345", "9007199254740993")),
+        ] {
+            assert_ne!(screen, text, "{name}");
+            assert_eq!(credits(&screen), None, "{name}");
+            let quota = agy_screen_reading(&screen, at(5)).unwrap();
+            assert_eq!((quota.weekly_remaining_pct, quota.five_hour_remaining_pct), (Some(0.0), None), "{name}: the quota stays the same");
+        }
+    }
+
+    #[test]
+    fn agys_footer_counts_only_below_its_empty_prompt_box() {
+        let rule = "─".repeat(40);
+        let footer = "? for shortcuts    Gemini 4 Neon · high · 1 task(s) · /tasks · AI Credits: 17136";
+        let screen = format!("Working…\n{rule}\n>\n{rule}\n{footer}\n\n");
+        let rows = |r: &str| screen.replace(&format!(">\n{rule}\n"), &format!(">\n{rule}\n{r}{rule}\n"));
+        for (name, valid) in [("as shown", screen.clone()), ("commas", screen.replace("17136", "17,136")),
+            ("another model", screen.replace("Gemini 4 Neon · high", "Gemini 3.5 Flash-Lite · medium")),
+            ("working", screen.replace("? for shortcuts", "esc to cancel       ")),
+            ("no tasks", screen.replace(" · 1 task(s) · /tasks", "")),
+            ("a helper", screen.replace("1 task(s) · /tasks", "1 subagent(s)")),
+            ("a background row", rows("● [10:48:40] 33m timer running\n")),
+            ("two background rows", rows("  ● Agent(self: Example) · Generating\n● [10:48:40] 33m timer running\n"))] {
+            assert_eq!(balance(&valid), Some(17136), "{name}");
+        }
+        assert_eq!(balance(&screen.replace("17136", "0")), Some(0), "a real 0");
+        for (name, unknown) in [("no credits", screen.replace(" · AI Credits: 17136", "")), ("no model", screen.replace("Gemini 4 Neon", "")),
+            ("extra text", screen.replace(" · high", " · high · extra")), ("wrong commas", screen.replace("17136", "17,13")),
+            ("cut off", screen.replace("AI Credits: 17136", "AI Cred…")), ("wrapped", screen.replace(" · AI Credits:", "\nAI Credits:")),
+            ("a draft", screen.replace("\n>\n", "\n> a draft\n")), ("text between", rows("some text\n")),
+            ("above the box", format!("{footer}\n{rule}\n>\n{rule}\n")), ("text below", format!("{screen}new text")),
+            ("alone", footer.to_string()), ("agy's usage screen", AGY_ZERO_SCREEN.to_string())] {
+            assert_eq!(balance(&unknown), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn claude_spending_comes_only_from_its_own_section_and_never_changes_quota() {
+        let section = |bar: &str, amounts: &str| format!("   Usage credits\n   {bar}\n   {amounts}\n");
+        let reset = Some("2026-12-31T16:00:00Z".to_string());
+        for (bar, amounts, want) in [
+            ("░░░░ 0% used", "$0 / $50 spent · Resets Jan 1, 2027 (Asia/Taipei)", (0.0, 50.0, reset.clone())),
+            ("                     12% used", "$6.05 / $1,250.50 spent · Resets Jan 1, 2027 (Asia/Taipei)", (6.05, 1250.5, reset)),
+            ("███ 105% used", "$52.5 / $50 spent", (52.5, 50.0, None)),
+            ("███ 12% used", "$6 / $50 spent · Resets Jan 1, 2027 (America/New_York)", (6.0, 50.0, None)),
+            ("███ 12% used", "$6 / $50 spent · Resets soon", (6.0, 50.0, None)),
+        ] {
+            assert_eq!(spending(&section(bar, amounts)), Some(want), "{amounts}");
+        }
+        for (bar, amounts) in [("███ 12% used", "$6 spent"), ("███ 12% used", "€6 / €50 spent"), ("███ 12% used", "$1,23 / $50 spent"),
+            ("███ 12% used", "$6 / $50.333 spent"), ("███ 12% used", "$6 / $5…"), ("no bar", "$6 / $50 spent"), ("", "")] {
+            assert_eq!(spending(&section(bar, amounts)), None, "{amounts}");
+        }
+        assert_eq!(spending(""), None, "only the text above the usage screen has a credits section");
+        let cut = claude_screen("").lines().take(20).collect::<Vec<_>>().join("\n");
+        assert_eq!(claude_spending(&cut, at(5)), None, "a short screen");
+
+        // The credits percentage is never a quota value, and credits are never the old balance.
+        let quota = |screen: &str| parse_claude_usage(screen, at(5)).map(|p| (p.weekly_remaining_pct, p.five_hour_remaining_pct, p.credits_balance));
+        let tabs = "   Settings  Status   Config   Usage   Stats\n";
+        let own = |screen: &str| format!("{tabs}{}", screen.split_once(tabs).unwrap().1);
+        let with = own(&claude_screen(&section("███ 100% used", "$50 / $50 spent")));
+        assert_eq!(quota(&with), Some((Some(60.0), Some(88.0), None)));
+        assert_eq!(quota(&with), quota(&own(&claude_screen(""))));
+        assert_eq!(quota("Current session\n10% used\nCurrent week (all models)\nUsage credits\n95% used\n"), Some((None, Some(90.0), None)));
+        let read = new_usage_reading("claude", "❯ ", &with, at(5)).unwrap();
+        assert!(matches!(read.paid, Some(PaidReading::Spending { spent, .. }) if spent == 50.0));
+    }
+
+    #[test]
+    fn credits_are_saved_only_for_the_active_account_with_their_own_time() {
+        let (_tmp, conn) = test_db();
+        let save = |peer: &str, id: &str, r: &ParsedUsage| record_usage_snapshot(&conn, peer, id, r).unwrap();
+        let spent = |spent: f64, hours: i64| PaidReading::Spending { spent, limit: 50.0, unit: "USD".into(), source: "usage_cmd".into(),
+            observed_at: iso(hours).unwrap(), reset_at: None };
+        let read = |paid: PaidReading, hours: i64| ParsedUsage { paid: Some(paid), ..weekly(40.0, Some(at(hours))) };
+
+        // Claude: each account keeps its own credits, and the standby account's are never changed.
+        save("claude", "one", &read(spent(6.0, 1), 1));
+        save("claude", "two", &read(spent(9.0, 2), 2));
+        assert_eq!((saved_paid(&conn, "claude", "one"), saved_paid(&conn, "claude", "two")), (Some(spent(6.0, 1)), None), "two is not active");
+        conn.execute("UPDATE accounts SET is_active=(account_id='two') WHERE peer_id='claude'", []).unwrap();
+        save("claude", "one", &read(spent(7.0, 3), 3));
+        save("claude", "two", &read(spent(9.0, 3), 3));
+        assert_eq!((saved_paid(&conn, "claude", "one"), saved_paid(&conn, "claude", "two")), (Some(spent(6.0, 1)), Some(spent(9.0, 3))));
+        conn.execute("UPDATE accounts SET is_active=1 WHERE peer_id='claude'", []).unwrap();
+        save("claude", "two", &read(spent(10.0, 4), 4));
+        assert_eq!(saved_paid(&conn, "claude", "two"), Some(spent(9.0, 3)), "two active accounts: not clear whose it is");
+
+        // A quota reading doesn't move the credits' time, and a credits reading doesn't move quota's.
+        save("agy", "default", &read(agy_paid(500, "usage_cmd", 1), 1));
+        save("agy", "default", &weekly(39.0, Some(at(9))));
+        assert_eq!((saved_paid(&conn, "agy", "default"), times(&conn, "agy", "default")), (Some(agy_paid(500, "usage_cmd", 1)), [iso(9), None, None]));
+        let others = |conn: &Connection| everything(conn).into_iter().filter(|row| !row.starts_with("usage.paid.v1:")).collect::<Vec<_>>();
+        let before = others(&conn);
+        record_footer_credits(&conn, "agy", "default", &agy_paid(0, "agy_footer", 12)).unwrap();
+        assert_eq!((saved_paid(&conn, "agy", "default"), others(&conn)), (Some(agy_paid(0, "agy_footer", 12)), before), "a footer changes only the credits");
+        record_footer_credits(&conn, "agy", "default", &agy_paid(700, "agy_footer", 11)).unwrap();
+        assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(0, "agy_footer", 12)), "an older reading");
+
+        // A damaged row is not a reading, and it doesn't stop the next one.
+        set_meta(&conn, &paid_key("agy", "default"), "{").unwrap();
+        assert_eq!(saved_paid(&conn, "agy", "default"), None);
+
+        // A screen that names another account: its credits aren't saved. The quota is saved as before.
+        let named = |label: &str, amount: u64, hours: i64| ParsedUsage { account_label: Some(label.into()), ..read(agy_paid(amount, "usage_cmd", hours), hours) };
+        save("agy", "default", &named("person@example.com", 600, 13));
+        assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(600, "usage_cmd", 13)));
+        save("agy", "default", &ParsedUsage { weekly_remaining_pct: Some(12.0), ..named("other@example.com", 800, 14) });
+        assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(600, "usage_cmd", 13)), "another name");
+        assert_eq!(account(&conn, "agy", "default").weekly_remaining_pct, Some(12.0), "the quota is saved as before");
+        conn.execute("INSERT INTO accounts(peer_id,account_id,is_active) VALUES('agy','spare',0)", []).unwrap();
+        record_footer_credits(&conn, "agy", "default", &agy_paid(900, "agy_footer", 15)).unwrap();
+        save("agy", "default", &named("spare@example.com", 900, 15));
+        assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(600, "usage_cmd", 13)), "two accounts: no footer, and the name must match");
+        save("agy", "default", &named("Default@example.com", 1000, 16));
+        assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(1000, "usage_cmd", 16)));
     }
 }
