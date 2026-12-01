@@ -651,7 +651,7 @@ pub enum Seen {
 /// Only a signed-in browser can reach this. But anything running as the same Unix user can still change the database.
 pub fn mark_seen(ws: &Workspace, conn: &Connection, peer_id: &str, id: &str, now: i64, signed_in: impl FnOnce(&Connection) -> bool) -> Result<Seen> {
     // Never call tmux while holding the write lock.
-    let live = situations::look_now(ws, conn, peer_id).map(|(pane, _)| (pane.pane_id, Process { pid: pane.pid, ticks: pane.start_ticks }));
+    let live = situations::pane_now(ws, conn, peer_id).map(|pane| (pane.pane_id, Process { pid: pane.pid, ticks: pane.start_ticks }));
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if !signed_in(&tx) {
         return Ok(Seen::SignedOut);

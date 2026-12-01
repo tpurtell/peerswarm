@@ -195,7 +195,10 @@ fn seen_dismissal_and_unreadable_screens() {
         assert_eq!(std::fs::read_to_string(&l.peer.ws.swarm_log_path).unwrap().matches("its reminders are paused").count(), 1);
         // Seen stops reminders, and nothing else. It stays after an unreadable check and a restart.
         let before = status(&l);
+        l.peer.tmux(&["copy-mode", "-t", &l.peer.target]); // It works in copy mode too, and only for this exact alert.
+        assert_eq!(seen(&l, "not-this-id", true), prompt_alerts::Seen::Changed);
         assert_eq!(seen(&l, &first, true), prompt_alerts::Seen::Saved(1_900_000_000));
+        l.peer.tmux(&["send-keys", "-X", "-t", &l.peer.target, "cancel"]);
         assert_eq!(seen(&l, &first, true), prompt_alerts::Seen::Already(1_900_000_000));
         hide(&l);
         l.check();

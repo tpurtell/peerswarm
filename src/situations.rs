@@ -581,6 +581,13 @@ fn look_at(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<Look> {
     })
 }
 
+/// This peer's pane and process now, even in copy mode. It doesn't read the screen.
+pub(crate) fn pane_now(ws: &Workspace, conn: &Connection, peer_id: &str) -> Option<PaneId> {
+    let target = tmux::get_peer_record(conn, peer_id).ok()?.tmux_target.unwrap_or_else(|| ws.tmux_target_for(peer_id));
+    let (pane, _) = tmux::live_pane(&target)?;
+    Some(PaneId { pane_id: pane.id, pid: pane.pid, start_ticks: proc_util::read_proc_stat(pane.pid)?.start_ticks })
+}
+
 /// One verified read of a coordinator's pane, also used by the alerts. None if any part of it isn't certain.
 pub(crate) fn look_now(ws: &Workspace, conn: &Connection, peer_id: &str) -> Option<(PaneId, tmux::PaneLook)> {
     match look_at(ws, conn, peer_id) {

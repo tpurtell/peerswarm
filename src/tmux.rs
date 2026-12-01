@@ -2186,12 +2186,18 @@ pub(crate) struct PaneProcess {
 /// None if the pane is missing, dead or in copy mode (where keys go to tmux,
 /// not to the CLI), or if tmux does not give a full answer.
 pub(crate) fn pane_ready_for_keys(target: &str) -> Option<PaneProcess> {
+    live_pane(target).and_then(|(pane, in_mode)| (!in_mode).then_some(pane))
+}
+
+/// The pane, and whether it's in copy mode. Only for finding its process: before sending keys, use `pane_ready_for_keys`.
+/// None if the pane is missing or dead, or if tmux does not give a full answer.
+pub(crate) fn live_pane(target: &str) -> Option<(PaneProcess, bool)> {
     let out = tmux_cmd(&["display-message", "-p", "-t", target, "#{pane_in_mode} #{pane_dead} #{pane_pid} #{pane_id}"]).ok()?;
     if !out.status.success() { return None; }
     let text = String::from_utf8_lossy(&out.stdout);
     let [mode, dead, pid, id] = text.split_whitespace().collect::<Vec<_>>()[..] else { return None; };
     let id_ok = id.strip_prefix('%').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    (mode == "0" && dead == "0" && id_ok).then_some(PaneProcess { id: id.to_string(), pid: pid.parse().ok()? })
+    (dead == "0" && id_ok).then_some((PaneProcess { id: id.to_string(), pid: pid.parse().ok()? }, mode != "0"))
 }
 
 /// The pane's state and its visible screen, read by tmux in one call. None if
