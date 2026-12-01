@@ -696,6 +696,22 @@ pub fn open_workspace_db(ws: &Workspace) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Open the database without `open_workspace_db`'s setup writes, so an alert never waits for another writer before it's
+/// sent. Fails if the database doesn't exist.
+pub fn open_existing_workspace_db(ws: &Workspace) -> Result<Connection> {
+    crate::config::ensure_test_workspace_paths_isolated(
+        &ws.repo_root,
+        &ws.state_dir,
+        &ws.work_dir,
+        &ws.db_path,
+    )?;
+    ws.ensure_coordinator("open workspace database")?;
+    ensure_not_worker_for_db_path(&ws.db_path)?;
+    let conn = Connection::open_with_flags(&ws.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.busy_timeout(Duration::from_secs(15))?;
+    Ok(conn)
+}
+
 pub fn sync_configured_peers(conn: &Connection, ws: &Workspace) -> Result<()> {
     for (id, peer) in &ws.config.peers {
         let role = if id == &ws.config.project.master {

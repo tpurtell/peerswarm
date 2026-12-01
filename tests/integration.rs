@@ -9,6 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+mod push_alerts;
+
 /// Review #168 (B1): Runs single-threaded BEFORE `main()` and BEFORE `cargo test` spawns any
 /// worker threads. Sets `PEERSWARM_TEST_TMUX_ISOLATION=1` in the test process environment (and
 /// clears inherited `TMUX`/`TMUX_TMPDIR`/socket vars) plus enables the in-process flag so EVERY
