@@ -331,6 +331,8 @@ fn only_our_whole_exact_nudge_can_be_sent() {
         // Working, a prompt, or an unknown or cut-off footer
         let last = height as usize - 1;
         for footer in ["esc to interrupt", "  ⏵⏵ bypass permissions on · esc to interrupt", "esc to cancel             Gemini 4 Neon · high", "  Something new", " Esc to cancel · Tab to amend", "  ⏵⏵ bypass permi…", ""] {
+            // codex's last row is only hints. Without it, the rest of its footer still proves it's idle.
+            if cli == "codex" && footer.is_empty() { continue; }
             no(footer, &change(&|s| s.rows[last] = footer.into()));
         }
         let above = good.cursor_y as usize - parts.len();
