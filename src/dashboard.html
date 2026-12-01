@@ -809,58 +809,60 @@
   <main id="main">
     <!-- NOW -->
     <section class="tab" id="tab-now" role="tabpanel" aria-label="Now">
-      <section class="card map-card" id="mapCard">
-        <div class="map-h">
-          <div class="card-t">Swarm constellation</div>
-          <div class="modeseg" role="group" aria-label="Constellation mode">
-            <button class="active" id="btnLiveMode" data-act="mode" data-mode="live">Live</button>
-            <button id="btnReplayMode" data-act="mode" data-mode="replay">Time-lapse</button>
-          </div>
-        </div>
-        <canvas id="swarmCanvas" role="img" aria-label="Animated map of coordinators, their subagents and jobs. The same information is in the rows below and in the Swarm tab."></canvas>
-        <div class="map-foot">
-          <span class="lg"><i style="border-radius:50%;background:#ddd6fe"></i>subagent</span>
-          <span class="lg"><i style="background:#34d399;transform:rotate(45deg)"></i>local job</span>
-          <span class="lg"><i style="background:#22d3ee;transform:rotate(45deg)"></i>remote job</span>
-          <span class="spacer"></span>
-          <span id="packetCounter" class="num">0 packets</span>
-          <span id="clockBadge" class="num"></span>
-        </div>
-        <div class="peerchips" id="peerChips"></div>
-        <div class="rack" id="rackChips"></div>
-        <button class="ticker" id="liveTicker" data-act="go" data-tab="swarm" data-seg="events">Connecting to the swarm…</button>
-        <div class="replay" id="replayControls">
-          <div class="replay-row">
-            <button class="rbtn" id="btnPlayPause" data-act="replay-toggle">▶ Play</button>
-            <canvas id="replayTimelineCanvas" aria-label="Replay timeline. Drag to scrub"></canvas>
-          </div>
-          <div class="replay-row"><span class="rlabel">Range</span>
-            <div class="rgroup">
-              <button class="rbtn" data-act="replay-range" data-range="0.25">15m</button>
-              <button class="rbtn" data-act="replay-range" data-range="1">1h</button>
-              <button class="rbtn active" data-act="replay-range" data-range="6">6h</button>
-              <button class="rbtn" data-act="replay-range" data-range="24">24h</button>
-              <button class="rbtn" data-act="replay-range" data-range="168">7d</button>
-            </div>
-          </div>
-          <div class="replay-row"><span class="rlabel">Speed</span>
-            <div class="rgroup">
-              <button class="rbtn" data-act="replay-speed" data-speed="1">1×</button>
-              <button class="rbtn" data-act="replay-speed" data-speed="10">10×</button>
-              <button class="rbtn active" data-act="replay-speed" data-speed="60">60×</button>
-              <button class="rbtn" data-act="replay-speed" data-speed="300">300×</button>
-            </div>
-            <span class="spacer"></span><span class="replay-clock" id="replayClock">Live</span>
-          </div>
-        </div>
-      </section>
       <section class="card" id="pulseCard"></section>
     </section>
 
     <!-- SWARM -->
     <section class="tab" id="tab-swarm" role="tabpanel" aria-label="Swarm">
       <div class="segbar" role="tablist" id="segbar-swarm"></div>
-      <div class="seg" data-seg="peers"><div class="card"><div class="list" id="peersList"></div></div></div>
+      <div class="seg" data-seg="peers">
+        <section class="card map-card" id="mapCard">
+          <div class="map-h">
+            <div class="card-t">Swarm constellation</div>
+            <div class="modeseg" role="group" aria-label="Constellation mode">
+              <button class="active" id="btnLiveMode" data-act="mode" data-mode="live">Live</button>
+              <button id="btnReplayMode" data-act="mode" data-mode="replay">Time-lapse</button>
+            </div>
+          </div>
+          <canvas id="swarmCanvas" role="img" aria-label="Animated map of coordinators, their subagents and jobs. The same information is in the rows below and in the Swarm tab."></canvas>
+          <div class="map-foot">
+            <span class="lg"><i style="border-radius:50%;background:#ddd6fe"></i>subagent</span>
+            <span class="lg"><i style="background:#34d399;transform:rotate(45deg)"></i>local job</span>
+            <span class="lg"><i style="background:#22d3ee;transform:rotate(45deg)"></i>remote job</span>
+            <span class="spacer"></span>
+            <span id="packetCounter" class="num">0 packets</span>
+            <span id="clockBadge" class="num"></span>
+          </div>
+          <div class="peerchips" id="peerChips"></div>
+          <div class="rack" id="rackChips"></div>
+          <button class="ticker" id="liveTicker" data-act="go" data-tab="swarm" data-seg="events">Connecting to the swarm…</button>
+          <div class="replay" id="replayControls">
+            <div class="replay-row">
+              <button class="rbtn" id="btnPlayPause" data-act="replay-toggle">▶ Play</button>
+              <canvas id="replayTimelineCanvas" aria-label="Replay timeline. Drag to scrub"></canvas>
+            </div>
+            <div class="replay-row"><span class="rlabel">Range</span>
+              <div class="rgroup">
+                <button class="rbtn" data-act="replay-range" data-range="0.25">15m</button>
+                <button class="rbtn" data-act="replay-range" data-range="1">1h</button>
+                <button class="rbtn active" data-act="replay-range" data-range="6">6h</button>
+                <button class="rbtn" data-act="replay-range" data-range="24">24h</button>
+                <button class="rbtn" data-act="replay-range" data-range="168">7d</button>
+              </div>
+            </div>
+            <div class="replay-row"><span class="rlabel">Speed</span>
+              <div class="rgroup">
+                <button class="rbtn" data-act="replay-speed" data-speed="1">1×</button>
+                <button class="rbtn" data-act="replay-speed" data-speed="10">10×</button>
+                <button class="rbtn active" data-act="replay-speed" data-speed="60">60×</button>
+                <button class="rbtn" data-act="replay-speed" data-speed="300">300×</button>
+              </div>
+              <span class="spacer"></span><span class="replay-clock" id="replayClock">Live</span>
+            </div>
+          </div>
+        </section>
+        <div class="card"><div class="list" id="peersList"></div></div>
+      </div>
       <div class="seg" data-seg="consoles">
         <div id="consoleBar" style="display:flex;flex-direction:column;gap:8px"></div>
         <div class="terms" id="consolesGrid"></div>
@@ -2229,9 +2231,8 @@ function grpInline(key, title, count, inner) {
   return `<div class="grp${open ? ' open' : ''}" data-xk="${esc(key)}"><div class="grp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp">${CHEV}<span>${title}</span><span class="ct">${count}</span></div><div class="list">${inner}</div></div>`;
 }
 
-// ---------- NOW: constellation companions (HTML that keeps the canvas legible) and pulse ----------
-function renderNow() {
-  if (!SNAP) return;
+// ---------- Constellation companions (HTML that keeps the canvas legible), at the top of Swarm > Coordinators ----------
+function renderMapChips() {
   const peers = SNAP.peers || [];
   put('peerChips', peers.map(p => {
     const st = (!p.pane_alive || p.status === 'dead') ? 'down' : p.schedule_state !== 'active' && p.schedule_state ? p.schedule_state : String(p.status).replace(/_/g, ' ');
@@ -2250,7 +2251,11 @@ function renderNow() {
       <b>${esc(r.name)}</b><span><span>${r.held_slots}/${r.capacity}</span>${q ? `<em>+${q}</em>` : ''}</span>${g ? `<u title="GPU ${Math.round(g.util_pct || 0)}%"><i style="width:${Math.max(0, Math.min(100, g.util_pct || 0))}%"></i></u>` : ''}</button>`;
   }).join(''));
   $('clockBadge').textContent = `${SNAP.hostname} ${new Date(SNAP.server_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+}
 
+// ---------- NOW: pulse ----------
+function renderNow() {
+  if (!SNAP) return;
   const pulse = getSummary('pulse', 'live');
   const recs = SNAP.budget?.recommendations || [];
   const act = (SNAP.milestones || []).find(m => m.is_active && !isMilestoneClosed(m));
@@ -2505,6 +2510,7 @@ function renderSwarm() {
   if (!SNAP) return;
   renderSegbar('swarm');
   const seg = UI.seg.swarm;
+  if (seg === 'peers') renderMapChips();
   if (seg === 'peers') put('peersList', (SNAP.peers || []).map(peerRow).join('') || '<div class="empty">No coordinators configured.</div>');
   else if (seg === 'consoles') renderConsoles();
   else if (seg === 'subagents') {
@@ -5822,7 +5828,7 @@ const REPLAY = {
 function setTicker(text) { const el = $('liveTicker'); if (el) el.textContent = text; }
 function countPacket() { TOTAL_PACKETS_SEEN++; $('packetCounter').textContent = `${TOTAL_PACKETS_SEEN} packet${TOTAL_PACKETS_SEEN === 1 ? '' : 's'}`; }
 
-function mapShouldRun() { return UI.tab === 'now' && !document.hidden && MAP.inView; }
+function mapShouldRun() { return UI.tab === 'swarm' && UI.seg.swarm === 'peers' && !document.hidden && MAP.inView; }
 function mapSchedule() { // reduced motion: one still frame a second; otherwise the display's frame rate
   MAP.raf = MAP.calm ? setTimeout(() => animLoop(performance.now()), 1000) : requestAnimationFrame(animLoop);
 }
