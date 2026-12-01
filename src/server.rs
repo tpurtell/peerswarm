@@ -714,7 +714,7 @@ pub(crate) fn handle_connection(
     let renew_cookie = caller.renew_set_cookie.clone();
 
     // DELETE routes (§8.7)
-    if method == "DELETE" {
+    if let ("DELETE", Some(start)) = (method, &write_start) {
         if path == "/api/operator/session" {
             return write_lock_response(&mut stream, &conn, &caller, &origin_ctx, has_session_header, accept_gzip);
         }
@@ -736,6 +736,9 @@ pub(crate) fn handle_connection(
                     origin_ctx.tailscale_login.as_deref(),
                     origin_ctx.tailscale_name.as_deref(),
                 );
+                return write_auth_error(&mut stream, &err);
+            }
+            if let Err(err) = start.check_before_acting(&conn) {
                 return write_auth_error(&mut stream, &err);
             }
             return match auth::remove_passkey(&ws, &conn, &pk_id, Some(&caller), Some(&origin_ctx)) {
