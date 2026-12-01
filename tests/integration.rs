@@ -16459,10 +16459,18 @@ fn test_github_intake_isolated_http_and_cached_cli() {
     assert_eq!(request(addr,"POST",seen,true,Some(json!({"repo":"demo/project","number":999,"through":through}))).0,404);
     assert_eq!(request(addr,"POST",seen,true,Some(json!({"repo":"demo/project","number":12,"through":through+1}))).0,400);
     assert_eq!(request(addr,"POST",clear,true,Some(json!({"through":-1}))).0,400);
-    assert_eq!(request(addr,"POST",clear,true,Some(json!({"through":through+1}))).0,400);
+    let (status,refused)=request(addr,"POST",clear,true,Some(json!({"through":through+1})));
+    assert_eq!((status,refused.get("snapshot_id")),(400,None));
     assert_eq!(request(addr,"POST",clear,false,Some(json!({"through":through}))).0,401);
-    assert_eq!(request(addr,"POST",clear,true,Some(json!({"through":through}))).0,200);
+    // Item #105: a saved Clear has a number between the builds before it and after it.
+    let before=snapshot_order(&snapshot);
+    let (status,cleared)=request(addr,"POST",clear,true,Some(json!({"through":through})));
+    assert_eq!(status,200);
+    assert_eq!(cleared,json!({"ok":true,"snapshot_id":cleared["snapshot_id"]}));
+    let saved=snapshot_order(&cleared);
     let (_,snapshot)=request(addr,"GET","/api/snapshot",true,None);
+    let after=snapshot_order(&snapshot);
+    assert!(before.0==saved.0 && saved.0==after.0 && before.1<saved.1 && saved.1<after.1);
     assert_eq!(snapshot["github_intake"]["unread"],0);
     assert_eq!(request(addr,"GET","/api/github-intake/threads?now=all",true,None).1["total"],0);
     let (_,groups)=request(addr,"GET",threads,true,None);
@@ -24714,6 +24722,34 @@ premium = {{ model = "openai/gpt-6.2-astra", reasoning_effort = "high", ocr_effo
     assert_eq!(off_v["ok"], true);
     assert_eq!(off_v["ocr"]["enabled"], false);
     assert_eq!(off_v["ocr"]["queued_count"], 0);
+    // Item #105: a saved switch has a number between the builds before it and after it. A refused one has none.
+    assert_eq!(off_v.as_object().unwrap().keys().collect::<Vec<_>>(), ["ocr", "ok", "snapshot_id"]);
+    let (_, after_b) = http_bytes(
+        &format!(
+            "GET /api/snapshot?slim=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        &[],
+    );
+    let after: serde_json::Value = serde_json::from_slice(&after_b).unwrap();
+    assert_eq!(after["ocr"]["enabled"], false);
+    let (before, saved, after) = (snapshot_order(&snap), snapshot_order(&off_v), snapshot_order(&after));
+    assert!(before.0 == saved.0 && saved.0 == after.0);
+    assert!(before.1 < saved.1 && saved.1 < after.1);
+    let bad_body = r#"{"enabled":"no"}"#;
+    let (bad_h, bad_b) = http_bytes(
+        &format!(
+            "POST /api/operator/ocr HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            bad_body.len()
+        ),
+        bad_body.as_bytes(),
+    );
+    assert!(bad_h.starts_with("HTTP/1.1 400 "), "{bad_h}");
+    assert!(serde_json::from_slice::<serde_json::Value>(&bad_b).unwrap().get("snapshot_id").is_none());
 
     let drained = review::get_review(&conn, queued_claude_id).unwrap();
     assert_eq!(drained.review_engine, "peer");
@@ -31156,6 +31192,14 @@ fn test_no_enter_if_the_pane_changes_after_the_text() {
     }
 }
 
+/// A snapshot's, tick's or saved edit's ID (item #105): the server run, and its number in that run.
+fn snapshot_order(v: &serde_json::Value) -> (String, u64) {
+    let (run, n) = v["snapshot_id"].as_str().expect("no snapshot_id").split_once(':').unwrap();
+    assert!(run.len() == 12 && run.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{run}");
+    assert!(!n.starts_with('0'), "{n}");
+    (run.to_string(), n.parse().unwrap())
+}
+
 #[test]
 fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     use peerswarm::{artifact, mail, pm, push, server, summarizer};
@@ -31276,6 +31320,11 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     let slim_v: serde_json::Value =
         serde_json::from_str(&server::build_snapshot_json_opts(&ws, true, false).unwrap()).unwrap();
 
+    // Item #105: full and slim builds share one run, and each takes a higher number than builds before it.
+    let (full_id, slim_id) = (snapshot_order(&full_v), snapshot_order(&slim_v));
+    assert_eq!(full_id.0, slim_id.0);
+    assert!(slim_id.1 > full_id.1);
+
     let caps: Vec<&str> = slim_v["capabilities"]
         .as_array()
         .unwrap()
@@ -31389,6 +31438,12 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
         "tick must carry matching snapshot_hash"
     );
     assert!(d_next.len() < 160, "tick frame must stay tiny, got {} bytes", d_next.len());
+    // Item #105: the ID changes with every build, but it isn't part of the hash, or this wouldn't be a tick.
+    let (first, tick) = (snapshot_order(&v1), snapshot_order(&tick_v));
+    assert_eq!(tick.0, first.0);
+    assert!(tick.1 > first.1);
+    let longest = d_next.len() - tick.1.to_string().len() + 15; // the longest number that the page accepts
+    assert!(longest < 160, "the longest tick would be {longest} bytes");
 
     // Wait briefly for the tick iteration's pane check to complete before seeding a new pane row.
     std::thread::sleep(Duration::from_millis(100));
@@ -31459,6 +31514,7 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
         Some(snap_hash_1.as_str()),
         "mutated snapshot must have a new snapshot_hash"
     );
+    assert!(snapshot_order(&v3) > tick, "a build after the signal must have a higher number");
     drop(rdr);
 
     // Verify /api/item includes summaries for older reviews & jobs outside the global slim window!

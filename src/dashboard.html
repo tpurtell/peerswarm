@@ -2108,7 +2108,8 @@ async function toggleOcr() {
   renderWork();
   try {
     const res = await operatorPost('/api/operator/ocr', { enabled: next });
-    if (res && res.ocr) SNAP.ocr = res.ocr;
+    if (!keepEdit(res)) { /* the screen already has it */ }
+    else if (res && res.ocr) SNAP.ocr = res.ocr;
     else SNAP.ocr.enabled = next;
     toast(next ? 'OpenCodeReview is ON for code reviews.' : 'OpenCodeReview is OFF (using peer agents).');
   } catch { /* operatorPost already notified */ }
@@ -2124,7 +2125,8 @@ async function toggleOcrFallback() {
   renderWork();
   try {
     const res = await operatorPost('/api/operator/ocr', { fallback_enabled: next });
-    if (res && res.ocr) SNAP.ocr = res.ocr;
+    if (!keepEdit(res)) { /* the screen already has it */ }
+    else if (res && res.ocr) SNAP.ocr = res.ocr;
     else SNAP.ocr.fallback_enabled = next;
     const mdl = SNAP.ocr.fallback_model || 'fallback model';
     toast(next ? `OCR Fallback is ON (${mdl} when a vendor runs out of credits).` : 'OCR Fallback is OFF (out-of-credit vendors fall back to peer agents).');
@@ -5490,8 +5492,10 @@ function renderGhInbound() { // the entry at the top of Needs you
 async function ghClear() { // Now only: the tile forgets what it has shown so far. No thread's own mark is touched.
   const g = SNAP.github_intake; if (!g || g.through == null) return;
   try {
-    await operatorPost('/api/operator/github-intake/clear', { through: g.through });
-    Object.assign(g, { unread: 0, owner_unread: 0, contributor_unread: 0 }, 'others_unread' in g ? { others_unread: 0, mine_only_unread: 0 } : {}); renderGhInbound();
+    const res = await operatorPost('/api/operator/github-intake/clear', { through: g.through });
+    const t = vsShown(res) === null ? g : SNAP.github_intake;   // a snapshot may have replaced g since the press
+    if (t && t.through === g.through && keepEdit(res)) Object.assign(t, { unread: 0, owner_unread: 0, contributor_unread: 0 }, 'others_unread' in t ? { others_unread: 0, mine_only_unread: 0 } : {});
+    renderGhInbound();
     toast('Cleared from Now. Nothing was marked read: each thread keeps its own mark under Work, Inbound.', { ms: 6000 });
     refreshSnapshot();
   } catch { /* operatorPost has said why */ }
@@ -9327,7 +9331,7 @@ let SSE_SEQ = 0;
 let REFRESH_IN_FLIGHT = null;
 async function refreshSnapshot() {
   if (REFRESH_IN_FLIGHT) return REFRESH_IN_FLIGHT;
-  const startSeq = SSE_SEQ;
+  const startSeq = SSE_SEQ, asked = snapId(SNAP)?.run;
   REFRESH_IN_FLIGHT = (async () => {
     try {
       const r = await api(SNAPSHOT_URL);
@@ -9340,8 +9344,8 @@ async function refreshSnapshot() {
         return;
       }
       const data = await r.json();
-      // Discard delayed HTTP snapshot if a newer live SSE snapshot arrived while fetch was pending.
-      if (SSE_SEQ !== startSeq) return;
+      // Discard an older reply. Without an ID, one is taken as older if a stream snapshot arrived while it was pending.
+      if (snapId(data) ? isOlder(data, asked) : SSE_SEQ !== startSeq) return;
       applySnapshot(data);
     } catch (e) { console.warn('snapshot refresh failed', e); }
     finally { REFRESH_IN_FLIGHT = null; }
@@ -9773,24 +9777,56 @@ function applySnapshot(snap, opts = {}) {
 }
 
 let ES = null, ES_RETRY = 0;
+// Which snapshot is newer (item #105). `snapshot_id` is "<run>:<n>": a new run for each server process, and an `n` taken
+// before the build's first read. In one run, what was saved before the shown build started stays on screen, and a build
+// that started later is never dropped. A change saved while builds overlap can still come late, or come and go.
+const OLD_RUNS = new Set();   // runs known to have ended: at most one more for each restart this page sees
+function snapId(x) {
+  const m = x && typeof x.snapshot_id === 'string' && /^([0-9a-f]{12}):([1-9][0-9]{0,14})$/.exec(x.snapshot_id);
+  return m ? { run: m[1], n: Number(m[2]) } : null;
+}
+function vsShown(x) { // x's n minus the screen's, or null if they can't be compared
+  const a = snapId(x), b = a && !SNAP_FROM_CACHE && snapId(SNAP);
+  return b && a.run === b.run ? a.n - b.n : null;
+}
+// True: drop it, and change nothing. `asked` is the run that was on screen when the request or stream was opened. If
+// another run answered, the asked one has ended. That's only learned from a snapshot that is applied.
+function isOlder(snap, asked) {
+  const id = snapId(snap), by = vsShown(snap);
+  if (!id) return false;
+  if (OLD_RUNS.has(id.run) || (by !== null && by < 0)) return true;
+  if (asked && asked !== id.run) OLD_RUNS.add(asked);
+  return false;
+}
+function keepEdit(res) { // a saved edit: false if the shown build started after the save; otherwise older builds can't undo it
+  const by = vsShown(res);
+  if (by !== null && by < 0) return false;
+  if (by !== null) SNAP.snapshot_id = res.snapshot_id;
+  return true;
+}
 function connectSse() {
   if (ES || document.hidden || AUTH.lockAll) return;
   if (CONN !== 'live') CONN = SNAP ? 'reconnecting' : 'connecting';
+  const asked = snapId(SNAP)?.run;
   const es = ES = new EventSource('/api/stream?slim=1&hb=1', { withCredentials: false });   // same-origin: the session cookie goes with it
   es.addEventListener('snapshot', (e) => {
     CONN = 'live';
     let snap; try { snap = JSON.parse(e.data); } catch { return; }
+    if (isOlder(snap, asked)) return;
     SSE_SEQ++;
     applySnapshot(snap);
   });
   es.addEventListener('tick', (e) => {
     let d; try { d = JSON.parse(e.data); } catch { return; }
+    const by = vsShown(d);
+    if (by !== null && by < 0) return;   // from before the shown build: says nothing about it
     if (!SNAP || (d && d.snapshot_hash && SNAP.snapshot_hash && SNAP.snapshot_hash !== d.snapshot_hash)) {
       refreshSnapshot();
       return;
     }
     CONN = 'live';
     SNAP_AT = Date.now();
+    if (by !== null && d.snapshot_hash && d.snapshot_hash === SNAP.snapshot_hash) SNAP.snapshot_id = d.snapshot_id;   // the same data, seen later
     if (d && d.server_time) {
       SNAP.server_time = d.server_time;
       if (UI.tab === 'swarm' && UI.seg.swarm === 'peers') updateClockBadge();
@@ -9919,7 +9955,7 @@ async function bootstrap() {
     else caches.match('/api/snapshot').then(r => r && r.json()).then(s => { if (s && !live && !SNAP && !AUTH.locked) applySnapshot(s, { cached: true }); }).catch(() => {});
   }
   try {
-    const paneSeqAtStart = SSE_PANE_SEQ;
+    const paneSeqAtStart = SSE_PANE_SEQ, asked = snapId(SNAP)?.run;
     const [sRes, pRes] = await Promise.all([api(SNAPSHOT_URL), api('/api/panes').catch(() => ({ ok: false }))]);
     if (!sRes.ok) throw new Error(`snapshot: HTTP ${sRes.status}`);
     const snap = await sRes.json();
@@ -9928,7 +9964,7 @@ async function bootstrap() {
       if (!SNAP) applySnapshot(snap, { cached: true }); else renderConn();
     } else {
       live = true; CONN = 'live';
-      applySnapshot(snap);
+      if (!isOlder(snap, asked)) applySnapshot(snap);
     }
     if (pRes.ok) { applyPanesPayload(await pRes.json(), { seqAtStart: paneSeqAtStart }); if (UI.tab === 'swarm' && UI.seg.swarm !== 'consoles') renderSwarm(); }
   } catch (e) {

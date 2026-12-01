@@ -36,7 +36,7 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -2333,6 +2333,7 @@ fn handle_sse_stream(
                     let tick_ev = serde_json::json!({
                         "server_time": server_time,
                         "snapshot_hash": snap_hash,
+                        "snapshot_id": payload["snapshot_id"],
                     });
                     let frame = format!("event: tick\ndata: {tick_ev}\n\n");
                     if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
@@ -2710,11 +2711,21 @@ pub fn snapshot_content_hash(payload: &serde_json::Value) -> u64 {
     h.finish()
 }
 
+/// `"<run>:<n>"`, kept only in memory: `run` is random for each process, and `n` counts up. A build takes one before
+/// its first read, and a saved edit takes one after its commit. So in one run, a build with a higher `n` has that edit.
+fn next_snapshot_id() -> String {
+    static RUN: OnceLock<String> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let run = RUN.get_or_init(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
+    format!("{run}:{}", NEXT.fetch_add(1, Ordering::SeqCst))
+}
+
 fn build_snapshot_value_opts(
     ws: &Workspace,
     slim: bool,
     include_series: bool,
 ) -> Result<(serde_json::Value, String, String)> {
+    let snapshot_id = next_snapshot_id(); // before the database is opened
     let mut conn = db::open_workspace_db(ws)?;
     let peers = cached_peer_health(ws, &conn)?;
     let budget = usage::compute_budget_report(ws, &conn)?;
@@ -2938,6 +2949,7 @@ fn build_snapshot_value_opts(
     let snap_hash = format!("{:016x}", snapshot_content_hash(&payload));
     if let Some(root) = payload.as_object_mut() {
         root.insert("snapshot_hash".to_string(), serde_json::Value::String(snap_hash.clone()));
+        root.insert("snapshot_id".to_string(), serde_json::Value::String(snapshot_id)); // never part of the hash
     }
     Ok((payload, server_time, snap_hash))
 }
@@ -3060,8 +3072,9 @@ fn handle_operator_post(
                     Err(e) => return write_json_error(stream, 500, &e.to_string()),
                 },
             };
+            let snapshot_id = next_snapshot_id(); // after the save, before the signal: the build it starts gets a higher number
             version.fetch_add(1, Ordering::Relaxed);
-            let body = serde_json::json!({ "ok": true, "ocr": ov }).to_string();
+            let body = serde_json::json!({ "ok": true, "ocr": ov, "snapshot_id": snapshot_id }).to_string();
             write_response_with_opt_cookie(
                 stream,
                 200,
@@ -3230,7 +3243,7 @@ fn handle_operator_post(
             };
             let result = if path.ends_with("/clear") {
                 crate::github_intake::clear_tile(&mut conn, through)
-                    .map(|()| serde_json::json!({"ok":true}))
+                    .map(|()| serde_json::json!({"ok":true,"snapshot_id":next_snapshot_id()})) // as for OCR above
             } else {
                 let Some(repo) = v.get("repo").and_then(|x| x.as_str()) else {
                     return write_json_error(stream, 400, "missing thread repository");
