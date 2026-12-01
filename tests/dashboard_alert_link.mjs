@@ -1,0 +1,83 @@
+// An alert's link (item #153): the service worker opens or passes on only this page's own links. Until the terminal
+// (item #161) is here, #terminal/<peer> opens that coordinator in Consoles. It never presses or picks anything.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const read = (name) => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8');
+const LINK = '/?inbox=1#terminal/claude';
+
+// ---------- Service worker ----------
+async function click(url, openTabs) {
+  const handlers = {}, opened = [], sent = [];
+  let closed = 0, waiting;
+  const tab = { focus: async () => tab, postMessage: (m) => sent.push(m) };
+  const self = {
+    location: { origin: 'https://example.test' },
+    addEventListener: (type, fn) => { handlers[type] = fn; },
+    clients: { matchAll: async () => Array.from({ length: openTabs }, () => tab), openWindow: async (u) => { opened.push(u); } },
+  };
+  vm.runInNewContext(read('sw.js'), { self, URL, caches: {}, fetch() { throw new Error('no network'); }, setTimeout, Promise, Headers, Response });
+  handlers.notificationclick({ notification: { close() { closed++; }, data: { url, ask_id: null } }, waitUntil: (p) => { waiting = p; } });
+  await waiting;
+  assert.equal(closed, 1);
+  return { opened, sent };
+}
+let r = await click(LINK, 0);
+assert.deepEqual([r.opened, r.sent.length], [[LINK], 0], 'a new window gets the exact link');
+r = await click(LINK, 1);
+assert.deepEqual([r.opened.length, r.sent.length, r.sent[0].type, r.sent[0].url, r.sent[0].ask_id], [0, 1, 'open-inbox', LINK, null], 'an open dashboard gets the exact link');
+for (const bad of ['https://evil.example/#terminal/claude', '//evil.example/', '/\\evil.example/', '/\t/evil.example/', 'javascript:alert(1)', '', null, 5, {}]) {
+  for (const tabs of [0, 1]) {
+    r = await click(bad, tabs);
+    assert.equal(tabs ? r.sent[0].url : r.opened[0], '/?inbox=1', `refused: ${JSON.stringify(bad)}`);
+  }
+}
+
+// ---------- Page ----------
+const page = read('dashboard.html');
+const part = (start, end) => {
+  const a = page.indexOf(start), b = page.indexOf(end, a);
+  assert.ok(a >= 0 && b > a && page.indexOf(start, a + 1) < 0, start);
+  return page.slice(a, b + end.length);
+};
+const route = part('function applyRoute() {', '\n}\n') + part('function openTerminalLink(peer) {', '\n}\n');
+const listener = part("navigator.serviceWorker.addEventListener('message', (ev) => {", '\n    });');
+function pageWith(extra, snap = true) {
+  const calls = [];
+  const log = (name) => (...args) => { calls.push([name, ...args]); };
+  const context = {
+    calls, location: { hash: '' }, TABS: ['now', 'swarm'], UI: { tab: 'now' }, SNAP: snap ? {} : null,
+    peerOf: (id) => (id === 'claude' ? { id } : null),
+    setTab: log('setTab'), toast: log('toast'), closeAllSheets: log('closeAllSheets'), refreshSnapshot: log('refreshSnapshot'),
+    ACT: { 'peer-console': (d) => calls.push(['console', d.id]) },
+    history: { replaceState: (_s, _t, hash) => { context.location.hash = hash; } },
+    navigator: { serviceWorker: { addEventListener: (_type, fn) => { context.message = fn; } } },
+    decodeURIComponent, ...extra,
+  };
+  vm.runInNewContext(`${route}\n${listener}\nthis.route = applyRoute;`, context);
+  return context;
+}
+const did = (c, name) => c.calls.filter((x) => x[0] === name).map((x) => x[1]);
+
+// A new window: the link's hash is in its address. An open dashboard: the service worker sends the link.
+for (const open of [(c) => { c.location.hash = '#terminal/claude'; c.route(); }, (c) => c.message({ data: { type: 'open-inbox', url: LINK, ask_id: null } })]) {
+  const before = pageWith({});
+  open(before);
+  assert.deepEqual(did(before, 'console'), ['claude'], 'Consoles, until the terminal is here');
+  const opened = [];
+  const after = pageWith({ openTerminal: (...args) => opened.push(args) });
+  open(after);
+  assert.deepEqual([opened, did(after, 'console')], [[['claude']], []], 'the terminal, with only the name');
+}
+for (const name of ['nobody', '%3Cimg%20src%3Dx%3E', '%', '__proto__']) {
+  const c = pageWith({ openTerminal: () => assert.fail('opened') });
+  c.location.hash = `#terminal/${name}`;
+  c.route();
+  assert.deepEqual([did(c, 'console').length, did(c, 'toast').length], [0, 1], name);
+}
+// Opened before its data arrives: it waits, and the page routes again when it has the data.
+const early = pageWith({}, false);
+early.message({ data: { type: 'open-inbox', url: LINK } });
+assert.deepEqual([early.location.hash, did(early, 'console')], ['#terminal/claude', []]);
+console.log('Alert link checks passed');
