@@ -30131,7 +30131,7 @@ fn test_refresh_waits_for_another_process_and_saves_its_value_and_time_together(
     assert!((at.timestamp_millis() as f64) / 1000.0 < released - 1.0, "{at} is the save time, not when the screen was captured (lock released at {released})");
     assert!(account["five_hour_observed_at"].is_null(), "the older program's 55 has no time");
     let checked: chrono::DateTime<chrono::Utc> = account["last_checked_at"].as_str().unwrap().parse().unwrap();
-    assert!(checked.timestamp() as f64 >= released.floor(), "the save did not wait for the lock: {checked}, {released}");
+    assert!((checked.timestamp() as f64) < released - 1.0, "last_checked_at must be when the reading was taken, not when the lock was released: {checked}, {released}");
 }
 
 /// When the wait for the lock runs out, Refresh fails, and its values and times stay as they were.
