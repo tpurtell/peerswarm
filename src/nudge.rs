@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 const WAITS_SECS: [i64; 4] = [600, 1200, 2400, 3600];
 /// The wait after the record is found missing or invalid.
 const HOLD_SECS: i64 = 3600;
-/// The longest note_other_nudge waits for the write lock.
-const SAVE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// The longest wait for the write lock. The screen was already checked, so a long wait could type into a changed one.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,6 +108,19 @@ fn step_now(conn: &Connection, peer_id: &str, record: &Record) -> Result<usize> 
     Ok(if acked_through(conn, peer_id, record.through)? > record.acked { 0 } else { record.step })
 }
 
+/// Takes the write lock, or returns None if the database stays busy for
+/// LOCK_WAIT. The connection's usual wait is put back on every exit.
+fn lock_briefly(conn: &Connection) -> Result<Option<Transaction<'_>>> {
+    let usual_ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+    let locked = conn.busy_timeout(LOCK_WAIT).and_then(|()| Transaction::new_unchecked(conn, TransactionBehavior::Immediate));
+    conn.busy_timeout(std::time::Duration::from_millis(usual_ms.max(0) as u64))?;
+    match locked {
+        Ok(tx) => Ok(Some(tx)),
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Claims the one backlog nudge that may be due now. None means it is claimed
 /// and saved, so it counts even if this process stops before it types. Some
 /// is the reason not to nudge. The write lock is taken before anything is
@@ -117,8 +130,10 @@ pub fn claim_backlog_nudge(conn: &Connection, peer_id: &str) -> Result<Option<St
     if !conn.is_autocommit() {
         return Ok(Some("backlog nudge skipped: the caller holds a database transaction".to_string()));
     }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let now = Utc::now(); // after the lock, which can take seconds
+    let Some(tx) = lock_briefly(conn)? else {
+        return Ok(Some("backlog nudge skipped: the database is busy".to_string()));
+    };
+    let now = Utc::now(); // after the lock
     let peer = get_peer_record(&tx, peer_id)?;
     if peer.waiter_pid.is_some_and(|pid| is_process_alive(pid, peer.waiter_start_ticks.unwrap_or(0))) {
         return Ok(Some("peer has an active `peerswarm wait` listener (wakes automatically via SQLite)".to_string()));
@@ -154,19 +169,16 @@ pub fn claim_backlog_nudge(conn: &Connection, peer_id: &str) -> Result<Option<St
 /// database could lose both this and `peers.last_nudge_at`, and then a backlog
 /// nudge could come early. The write lock is taken before the record is read,
 /// so a claim cannot land in between and be replaced by an older step, time or
-/// hold. The lock is released before this returns. It waits only briefly for
-/// the lock, because the screen was already checked. It refuses inside the
+/// hold. The lock is released before this returns. It refuses inside the
 /// caller's transaction: that would hold the lock while typing, and a rollback
 /// after typing would lose the record. No caller nudges inside one.
 pub(crate) fn note_other_nudge(conn: &Connection, peer_id: &str) -> Result<()> {
     if !conn.is_autocommit() {
         bail!("the caller holds a database transaction");
     }
-    let usual_ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
-    conn.busy_timeout(SAVE_LOCK_WAIT)?;
-    let locked = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
-    conn.busy_timeout(std::time::Duration::from_millis(usual_ms.max(0) as u64))?;
-    let tx = locked?;
+    let Some(tx) = lock_briefly(conn)? else {
+        bail!("the database is busy");
+    };
     let now = Utc::now();
     let loaded = load(&tx, &get_peer_record(&tx, peer_id)?, now)?;
     #[cfg(test)]
@@ -235,7 +247,7 @@ mod tests {
             assert!(last.step >= claimed.step && last.at >= claimed.at && due(&last) >= due(&claimed),
                 "wrong nudge: a later save shortened a claimed wait, from {claimed:?} to {last:?}");
         }
-        assert!(outcome.unwrap_err().contains("locked"), "the claim must not get in between");
+        assert!(outcome.unwrap().unwrap().contains("busy"), "the claim must not get in between");
         assert_eq!((last.step, last.hold_until), (1, None));
         assert!(last.at > old.at);
         assert!(claim_backlog_nudge(&conn, "agy").unwrap().is_some(), "wrong nudge: one was just saved");
@@ -257,7 +269,7 @@ mod tests {
         let before = crate::db::get_meta(&conn, &key("agy"));
         let busy = open();
         busy.execute_batch("BEGIN IMMEDIATE").unwrap();
-        assert!(note_other_nudge(&conn, "agy").unwrap_err().to_string().contains("locked"));
+        assert!(note_other_nudge(&conn, "agy").unwrap_err().to_string().contains("busy"));
         busy.execute_batch("ROLLBACK").unwrap();
         conn.execute_batch("BEGIN").unwrap();
         assert!(note_other_nudge(&conn, "agy").is_err());

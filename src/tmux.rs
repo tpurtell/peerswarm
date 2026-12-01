@@ -2744,7 +2744,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds().max(0));
 
-    let mut agy_only_timer = false;
+    let mut screen_idle = false;
     let (pane_alive, pane_pid, child_count, mut status, mut diagnostic, mut status_evidence) =
         if let Some((dead, pid)) = pane_info(&target) {
             if dead {
@@ -2761,7 +2761,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
                 let children = tree.len().saturating_sub(1);
                 let screen = capture_pane(&target, 120).unwrap_or_default();
                 let (cls, diag, ev) = classify_screen_with_evidence(&peer_cfg.cli, &screen);
-                agy_only_timer = cls == "busy" && peer_cfg.cli == "agy" && agy_idle_except_timer(&screen);
+                screen_idle = screen_idle_for_nudge(&peer_cfg.cli, &screen);
                 (true, Some(pid), children, cls.to_string(), diag, ev)
             }
         } else {
@@ -2923,7 +2923,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         )?;
     }
 
-    let idle_for_nudge = status == "idle" || (status == "busy" && agy_only_timer);
+    let idle_for_nudge = matches!(status.as_str(), "idle" | "busy") && screen_idle; // not "waiting"
     // A crash loop's reason text can already be replaced by a backlog, so check
     // the saved state too. Any value not listed here blocks the nudge.
     let only_backlog_opened_breaker = breaker_state == "open"
@@ -3284,6 +3284,16 @@ pub(crate) fn screen_has_approval_modal(screen: &str) -> bool {
     detect_active_approval_modal(tail).is_some() || tail.iter().any(|l| trust.is_match(l))
 }
 
+/// The screen rule for normal nudges ONLY (item #144). The health check and
+/// the last look before typing both use it.
+fn screen_idle_for_nudge(cli: &str, screen: &str) -> bool {
+    match classify_screen(cli, screen).0 {
+        "idle" => true,
+        "busy" => cli == "agy" && agy_idle_except_timer(screen),
+        _ => false,
+    }
+}
+
 /// For normal nudges ONLY (item #144), never for switching, relaunch or
 /// anything else that could stop work: those still count the timer as work.
 /// `classify_screen` calls agy busy while this row shows, even at its prompt:
@@ -3438,6 +3448,18 @@ pub fn maybe_nudge_peer(
                 peer_id: peer_id.to_string(),
                 nudged: false,
                 reason: format!("nothing was typed, because this nudge could not be saved first: {err:#}"),
+            });
+        }
+    }
+    // The last look: the health check's own save can wait 15 seconds after it looked at the screen, so look again
+    // after every save, with the same rule. Nothing may come between this and typing. Forced nudges skip it, as before.
+    if !force {
+        let same_process = matches!(pane_info(&health.tmux_target), Some((false, pid)) if Some(pid) == health.pane_pid);
+        if !same_process || !capture_pane(&health.tmux_target, 120).is_ok_and(|s| screen_idle_for_nudge(&health.cli, &s)) {
+            return Ok(NudgeOutcome {
+                peer_id: peer_id.to_string(),
+                nudged: false,
+                reason: "nothing was typed, because the screen or process changed after the first check".to_string(),
             });
         }
     }

@@ -15817,7 +15817,7 @@ fn test_backlog_nudge_claim_is_atomic() {
     peerswarm::db::set_meta(&peer.conn, "nudge.backlog.agy", &record.to_string()).unwrap();
     peer.conn.execute("UPDATE peers SET last_nudge_at=?1 WHERE id='agy'", [nudge_time(0)]).unwrap();
     let other = thread::spawn(move || claim_backlog_nudge(&second, "agy").unwrap());
-    thread::sleep(Duration::from_secs(1));
+    thread::sleep(Duration::from_millis(500)); // less than the claim's 1-second wait for the lock
     peer.conn.execute_batch("COMMIT").unwrap();
     tmux::send_tmux_line(&peer.target, text).unwrap();
     let claimed = other.join().unwrap().is_none();
@@ -15841,6 +15841,78 @@ fn test_backlog_nudge_claim_is_atomic() {
     assert!(claim_backlog_nudge(&peer.conn, "agy").unwrap().is_some());
     peer.conn.execute_batch("ROLLBACK").unwrap();
     assert_eq!(peer.keys(), hex);
+}
+
+/// The database stays busy for 4 seconds, but the claim waits for only 1. So it types nothing, and changes neither the
+/// record nor the connection's usual wait, and the nudge is still due afterwards.
+#[test]
+fn test_backlog_nudge_claim_gives_up_quickly_on_a_busy_database() {
+    use peerswarm::nudge::claim_backlog_nudge;
+    let peer = nudge_peer("agy", &plain_idle("agy"));
+    add_mail(&peer, 3, 60);
+    backlog_nudge_is_due(&peer);
+    let usual_wait = || peer.conn.query_row("PRAGMA busy_timeout", [], |r| r.get::<_, i64>(0)).unwrap();
+    let saved = || (peerswarm::db::get_meta(&peer.conn, "nudge.backlog.agy"), tmux::get_peer_record(&peer.conn, "agy").unwrap().last_nudge_at);
+    let before = saved();
+    assert_eq!(usual_wait(), 15000);
+    let busy = open_workspace_db(&peer.ws).unwrap();
+    busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(4));
+        busy.execute_batch("ROLLBACK").unwrap();
+    });
+    let outcome = claim_backlog_nudge(&peer.conn, "agy").unwrap();
+    if outcome.is_none() { tmux::send_tmux_line(&peer.target, "Example backlog nudge").unwrap(); }
+    assert_eq!(peer.keys(), "", "wrong nudge: typed after a long wait for the database");
+    assert!(outcome.unwrap().contains("busy"));
+    assert_eq!((saved(), usual_wait()), (before.clone(), 15000), "after a busy database");
+    release.join().unwrap();
+
+    // An error part-way through saves nothing either.
+    peer.conn.execute_batch("CREATE TRIGGER no_save BEFORE INSERT ON schema_meta WHEN NEW.key LIKE 'nudge.backlog.%'
+        BEGIN SELECT RAISE(ABORT, 'fixture rejected save'); END").unwrap();
+    assert!(tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap_err().to_string().contains("fixture rejected save"));
+    assert_eq!((saved(), usual_wait(), peer.keys()), (before, 15000, String::new()), "after an error");
+    peer.conn.execute_batch("DROP TRIGGER no_save").unwrap();
+
+    assert!(tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap().nudged, "missed nudge: it was still due");
+    assert_eq!((usual_wait(), peer.keys()), (15000, nudge_keys("agy", 3)), "after a claim");
+    assert!(!tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap().nudged);
+    assert_eq!((usual_wait(), peer.keys()), (15000, nudge_keys("agy", 3)), "after one that is not due");
+}
+
+/// The health check looks at an idle screen, and then its save waits for a busy database. By the time it can save, the
+/// screen has a draft or an approval, or work has started. Nothing may be typed, with or without a backlog.
+#[test]
+fn test_nudge_looks_again_after_the_health_check_waits_for_the_database() {
+    let idle = plain_idle("agy");
+    for (name, other, backlog) in [
+        ("a draft", idle.replace(">\n", "> half a message\n"), true),
+        ("an approval", idle.replace("  Done.", "Permission required"), false),
+        ("work with a timer row", AGY_TIMER_WORKING.to_string(), false),
+    ] {
+        let peer = FakeUsagePeer::start("agy", &idle, "flip", &other);
+        peer.conn.execute("UPDATE peers SET desired_state='running' WHERE id='agy'", []).unwrap();
+        add_mail(&peer, if backlog { 3 } else { 1 }, 60);
+        backlog_nudge_is_due(&peer);
+        let (busy, dir) = (open_workspace_db(&peer.ws).unwrap(), peer.dir.clone());
+        busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let change = thread::spawn(move || {
+            thread::sleep(Duration::from_secs(2)); // the health check has looked, and is waiting to save
+            std::fs::write(dir.join("flip"), "x").unwrap();
+            let started = Instant::now();
+            while !dir.join("flipped").exists() {
+                assert!(started.elapsed() < Duration::from_secs(8), "the screen did not change");
+                thread::sleep(Duration::from_millis(20));
+            }
+            thread::sleep(Duration::from_millis(300)); // tmux shows it
+            busy.execute_batch("ROLLBACK").unwrap();
+        });
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
+        change.join().unwrap();
+        assert_eq!((out.nudged, peer.keys()), (false, String::new()), "wrong nudge, {name}: {}", out.reason);
+        assert!(out.reason.contains("changed after the first check"), "{name}: something else stopped it, so this proves nothing: {}", out.reason);
+    }
 }
 
 /// A process that stops between its claim and typing still used up that nudge. And when typing starts, the claim is
