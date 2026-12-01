@@ -222,7 +222,7 @@ pub fn rotate_operator_token(ws: &Workspace, conn: &Connection) -> Result<(Opera
     keys.operator_token = tok_bytes.iter().map(|b| format!("{b:02x}")).collect();
     let path = operator_keys_path(ws);
     write_operator_keys(&path, &keys).context(not_changed)?;
-    let locked = crate::auth::lock_after_token_change(conn).context(
+    let locked = crate::auth::lock_all_sessions(conn, "token changed", None).context(
         "The new operator token is saved, but the lock wasn't confirmed: old sessions and phone alerts may still be active. \
          Run `peerswarm auth sessions --revoke-all` to lock. Run `peerswarm ask token` to see the new token",
     )?;
