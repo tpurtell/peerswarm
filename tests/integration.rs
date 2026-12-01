@@ -14812,6 +14812,36 @@ fn agy_helper_screens() -> Vec<(&'static str, bool, String)> {
     ]
 }
 
+/// agy's real footer and timer row from item #141, below its prompt box.
+fn agy_task_screen() -> String {
+    format!("  Done. Waiting for reviews.\n{RULE}\n>\n{RULE}\n● [10:48:40] 33m timer running\n{RULE}\n? for shortcuts    Gemini 4 Neon · high · 1 task(s) · /tasks · AI Credits: 17136\n")
+}
+
+/// The agy cause in #141: this idle screen was refused, so nothing was typed. Both kinds of check must read it.
+#[test]
+fn test_usage_check_reads_agy_with_its_task_footer() {
+    check_reads_while_helpers_run(vec![("agy idle, timer row, task count and credits", "agy", false, agy_task_screen())]);
+}
+
+/// The same footer never makes an unsafe agy screen safe: no reading, and not one byte typed.
+#[test]
+fn test_usage_check_types_nothing_on_unsafe_agy_task_screens() {
+    let idle = agy_task_screen();
+    for (name, screen) in [
+        ("working", idle.replace("? for shortcuts", "esc to cancel  ")),
+        ("draft", idle.replace("\n>\n", "\n> half a message\n")),
+        ("approval", idle.replace("  Done. Waiting for reviews.", "Permission required: press enter to confirm")),
+        ("feedback question", idle.replace("\n>\n", "\n How's the CLI experience so far? Help us improve:\n")),
+    ] {
+        assert_ne!(screen, idle, "{name}");
+        for refresh in [false, true] {
+            let peer = FakeUsagePeer::start("agy", &screen, "normal", "");
+            let (read, outcome) = peer.check(refresh);
+            assert_eq!((read, peer.keys().as_str()), (false, ""), "{name} refresh={refresh}: {outcome}");
+        }
+    }
+}
+
 /// The cause of #131: with helpers running at an idle prompt, both kinds of check must still take a reading, type only
 /// the command and one Escape, and leave the helper running.
 #[test]
