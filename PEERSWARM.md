@@ -273,6 +273,11 @@ peerswarm review reroute 9 --to auto --reason "reviewer paused for CLI upgrade"
   5. **Publish an increment artifact for the operator**: a private, phone-readable page with before/after screenshots and a short "what changed / what's next / questions" summary, linked from a `peerswarm ask`.
   6. For meaningful, visible new capabilities, **add or update the README screenshots** (`docs/screenshots/`) using real project data. Review every image for secrets (tokens, keys, credentials in console text) before committing; the operator's account names and handles are fine to show.
 
+- **Work > Reviews and the two green checks**: Work > Reviews lists pieces of work (an item and its review rounds), not single reviews, under Unfinished, Done and All. Only two things give a green check, and nothing else does (not "done", an approved review, a closed PR or comment text):
+  - **✓ Landed**: a merge linked to the item has the status `merged`. It shows that merge landed on its branch, not that all the work did or that it's running.
+  - **✓ Live**: the item has the exact label `live`. **Only the coordinator who ran an approved live plan, and checked the running program, adds it. They remove it after a rollback.** Don't add it to old items from memory.
+  - `peerswarm item update --labels` replaces every label, so read the current ones first and write them back with `live` added: `peerswarm item show <id> --json` (see `labels`), then `peerswarm item update <id> --labels "<the current labels>,live"`. To remove it, write the labels back without `live`. Two coordinators changing one item's labels at the same moment can lose one change, so check the labels afterwards.
+
 ## 7. Local-First PM vs GitHub Mirroring
 
 - **SQLite is the source of truth** for day-to-day coordination, sub-tasks, perf notes, reviews, and status.

@@ -184,6 +184,13 @@
   .msc-t { flex: 1 1 auto; min-width: 0; overflow: hidden; overflow-wrap: anywhere; line-height: 1.2; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
   .msc .ct { flex: none; color: var(--tx3); font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .msc .tag { flex: none; }
+  .mscs.rv { grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); padding-top: 4px; }
+  .mscs.rv .msc { padding: 6px 10px; }
+  /* Work > Reviews: the green checks, and the rounds inside an open piece of work */
+  .pill.shipped::before { display: none; }
+  .rw-rounds { border: 1px solid var(--line); border-radius: 12px; }
+  .rw-rounds .xp-h { padding: 10px 12px; }
+  .rw-rounds .xp-b { padding: 0 12px 12px; }
 
   /* ---------- Cards, rows, expandables ---------- */
   .card { background: var(--surf); border: 1px solid var(--line); border-radius: 16px; min-width: 0; overflow: hidden; }
@@ -1475,7 +1482,7 @@ function copyText(text) {
   if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, legacy); else legacy();
 }
 // Opening what a chip points at.
-const PIN = { item: null, merge: null };   // a row a chip opened is listed even when its list is cut short
+const PIN = { item: null, merge: null, rw: null };   // a row a chip opened is listed even when its list is cut short
 function withPinned(list, n, id) {
   const out = list.slice(0, n);
   if (id != null && !out.some(x => String(x.id) === String(id))) { const x = list.find(y => String(y.id) === String(id)); if (x) out.push(x); }
@@ -1534,8 +1541,12 @@ function openRef(type, id) {
   if (type === 'mail') { UI.mailFilter = 'all'; MAIL_LIMIT = 200; saveUI(); return showRow('swarm', 'mail', 'mail:' + id); }
   if (type === 'merge') { PIN.merge = id; return showRow('work', 'merges', 'merge:' + id); }
   if (type === 'review') {
-    const rv = openReviewList(), r = rv.all.find(x => String(x.id) === String(id));
-    return showRow('work', 'reviews', 'review:' + id, rv.isOpen(r) ? [] : [rv.cur.has(r.id) ? 'rv-closed' : 'rv-old']);
+    const w = reviewWorks().works.find(x => x.reviews.some(r => String(r.id) === String(id)));
+    if (w) {
+      PIN.rw = w.key;
+      if (RV_VIEW !== 'all' && (RV_VIEW === 'done') !== w.done) { RV_VIEW = w.done ? 'done' : 'unfinished'; toast(`Review #${id} is under ${w.done ? 'Done' : 'Unfinished'}. Reviews now shows ${w.done ? 'Done' : 'Unfinished'}.`, { ms: 6000 }); }   // the list shows one kind at a time: go to the review's, and say so
+    }
+    return showRow('work', 'reviews', 'review:' + id, w && (w.item || w.merge) ? ['rw:' + w.key] : []);
   }
 }
 // ---------- The order of each list ----------
@@ -2521,7 +2532,7 @@ function renderSegbar(tab) {
   } else if (tab === 'work') {
     counts.board = (SNAP.items || []).filter(i => ['in_progress', 'review', 'blocked'].includes(i.status)).length;
     counts.merges = pendingMerges().length;
-    counts.reviews = openReviewList().open.length;
+    counts.reviews = reviewWorks().works.filter(w => !w.done).length;
     counts.inbound = ghBadge();
   } else if (tab === 'hw') {
     counts.leases = SNAP.budget?.cluster?.queued_hw_tickets || 0;
@@ -3030,6 +3041,96 @@ function reviewRow(rv) {
       ${art ? `<button class="btn sm" data-act="artifact" data-path="${esc(art)}">Read the report</button>` : ''}${ctxActions('review', rv.id)}</div>`;
   return xp('review:' + rv.id, head, body);
 }
+// ---------- Work > Reviews: one row per piece of work, not per review (#168) ----------
+// A piece of work is an item, with every review linked to it by the review's own item or by its merge's item. A
+// review whose merge has no item is listed under that merge, and one with neither stands alone. Links are only the
+// saved ids: nothing is matched by title or branch name. Every item in review is listed, also with no review.
+const RV_CAP = 60;            // the snapshot carries only the newest 60 reviews, so older rounds may be missing
+let RV_VIEW = 'unfinished';   // unfinished | done | all, while this page is open. Never saved
+const RV_SHOWN = {};          // rows shown in each view once "Show more" was pressed. Never saved
+function hasLabel(it, name) { return String(it?.labels || '').split(',').some(l => l.trim() === name); }
+function reviewWorks(snap = SNAP) {
+  const items = snap?.items || [], merges = snap?.merges || [], reviews = snap?.reviews || [];
+  const itemById = new Map(items.map(i => [String(i.id), i])), mergeById = new Map(merges.map(m => [String(m.id), m]));
+  const capped = reviews.length >= RV_CAP, works = new Map();
+  const work = (key, o) => { if (!works.has(key)) works.set(key, Object.assign({ key, item: null, merge: null, reviews: [] }, o)); return works.get(key); };
+  for (const it of items) if (it.status === 'review') work('item:' + it.id, { item: it });
+  for (const r of reviews) {
+    const m = r.merge_id != null ? mergeById.get(String(r.merge_id)) : null;
+    const iid = r.item_id != null ? r.item_id : m && m.item_id != null ? m.item_id : null;
+    const it = iid != null ? itemById.get(String(iid)) : null;
+    (it ? work('item:' + it.id, { item: it }) : m ? work('merge:' + m.id, { merge: m }) : work('review:' + r.id, {})).reviews.push(r);
+  }
+  for (const w of works.values()) {
+    w.reviews.sort((a, b) => b.id - a.id);
+    w.merges = w.item ? merges.filter(m => m.item_id != null && String(m.item_id) === String(w.item.id)) : w.merge ? [w.merge] : [];
+    w.landed = w.merges.filter(m => m.status === 'merged');     // proof that a linked merge landed on its branch; nothing more
+    w.openMerges = w.merges.filter(MERGE_OPEN);
+    w.live = !!w.item && hasLabel(w.item, 'live');              // the one agreed label, exactly
+    w.latest = w.reviews.find(r => r.kind !== 'design') || w.reviews[0] || null;   // the newest code review, else the newest design review
+    // Done only when saved data says so. Anything unclear stays unfinished.
+    w.done = w.item ? ['done', 'cancelled'].includes(w.item.status) : w.merge ? !MERGE_OPEN(w.merge) : !!w.latest && w.latest.status === 'cancelled';
+    w.line = reviewWorkLine(w, capped);
+    w.p = w.latest || { id: 0, status: '', updated_at: w.item ? w.item.updated_at : null, blockers_count: 0, important_count: 0, nits_count: 0 };   // what the order of reviews compares
+  }
+  return { works: [...works.values()], capped };
+}
+function reviewWorkLine(w, capped) { // what the saved data shows, and no more
+  const L = w.latest;
+  if (w.done) return w.item ? (w.item.status === 'cancelled' ? 'Item cancelled' : 'Item done') : w.merge ? 'Merge ' + st('merge', w.merge.status)[1] : 'Review cancelled';
+  if (!L) return capped ? `No review in the newest ${RV_CAP}` : 'No review recorded';
+  if (!w.item && !w.merge) return 'Not linked to an item';
+  const d = L.kind === 'design' ? 'Design review: ' : '', low = (t) => (d ? t.charAt(0).toLowerCase() + t.slice(1) : t), when = agoWords(L.updated_at);
+  const om = w.openMerges[0];
+  const merge = om ? `merge #${om.id} ${st('merge', om.status)[1]}` : w.landed.length ? 'a linked merge landed' : 'no landed merge recorded';
+  // The snapshot's reviews are the newest ones, so nothing newer than its latest round exists.
+  const t = L.status === 'pending' ? `Waiting for ${L.reviewer_peer} to review, asked ${agoWords(L.created_at)}`
+    : L.status === 'in_progress' ? `${L.reviewer_peer} is reviewing`
+    : L.status === 'changes_requested' ? `Changes requested ${when} · no newer round${w.landed.length ? ' · a linked merge landed' : ''}`
+    : L.status === 'approved' ? `Approved ${when} · ${merge}`
+    : L.status === 'waived' ? `Review waived ${when} · ${merge}`
+    : L.status === 'commented' ? `Reviewer commented ${when} · no verdict`
+    : L.status === 'cancelled' ? `Not clear · the latest review was cancelled ${when}`
+    : 'Not clear';
+  return d + low(t);
+}
+function reviewChecks(w) { // the only two green checks, each saying what it proves
+  const m = w.landed[0];
+  return (m ? `<span class="pill good shipped" role="img" aria-label="${esc(`Landed: merge #${m.id} is recorded as merged into ${m.base_branch}. This shows that merge landed, not that all of the work did or that it is running.${w.openMerges.length ? ' Another merge for this item is still open.' : ''}`)}">✓ Landed</span>` : '')
+    + (w.live ? `<span class="pill good shipped" role="img" aria-label="Live: a coordinator recorded this as running, with the label live, after an approved live plan.">✓ Live</span>` : '');
+}
+function reviewWorkRow(w, capped) {
+  if (!w.item && !w.merge) return `<div><div class="t3" style="padding:10px 14px 0">Not linked to an item</div>${reviewRow(w.reviews[0])}</div>`;   // the review row itself, as before
+  const key = 'rw:' + w.key, open = X.has(key), it = w.item, n = it ? smNorm(getSummary('item', it.id)) : null;
+  const head = `<div class="xp-main">
+      <div class="meta">${it ? `<span class="tag mono" data-copy="item #${it.id}">#${it.id}</span>${stPill('item', it.status)}` : `<span class="tag mono" data-copy="merge #${w.merge.id}">merge #${w.merge.id}</span>${stPill('merge', w.merge.status)}`}${reviewChecks(w)}
+        <span class="spacer"></span>${w.latest ? `<span style="flex:none">${ago(w.latest.updated_at)}</span>` : ''}</div>
+      <div class="t1 clamp2">${it ? fmtRefs(n?.title || it.title, CI1) : esc(`${String(w.merge.branch).replace(/^work\//, '')} → ${w.merge.base_branch}`)}</div>
+      <div class="t2">${esc(w.line)}</div>
+      ${w.landed.length && w.openMerges.length ? `<div class="t3">One linked merge landed. Merge #${w.openMerges[0].id} is still open.</div>` : ''}
+    </div>`;
+  // The rounds are only built for an open row.
+  const body = !open ? '' : `<div class="meta">${it ? chip('item', it.id) : ''}${chips('merge', w.merges.map(m => m.id))}</div>
+    <div class="t3">${w.reviews.length ? `${w.reviews.length} review${w.reviews.length > 1 ? 's' : ''} here, newest first.` : ''}${capped ? ` This page has only the newest ${RV_CAP} reviews, so older rounds may be missing.` : ''}</div>
+    ${w.reviews.length ? `<div class="list rw-rounds">${w.reviews.map(reviewRow).join('')}</div>` : ''}`;
+  return `<div class="xp${open ? ' open' : ''}" data-xk="${esc(key)}"><div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="rw" data-k="${esc(key)}">${head}${CHEV}</div><div class="xp-b">${body}</div></div>`;
+}
+function reviewWorkListHtml() {
+  const { works, capped } = reviewWorks();
+  const sets = { unfinished: works.filter(w => !w.done), done: works.filter(w => w.done), all: works };
+  if (!sets[RV_VIEW]) RV_VIEW = 'unfinished';
+  const cmp = sortOpt('reviews')[3];
+  const list = sets[RV_VIEW].map((w, i) => [w, i]).sort((a, b) => (cmp ? cmp(a[0].p, b[0].p) : 0) || a[1] - b[1]).map(x => x[0]);
+  const rows = list.slice(0, RV_SHOWN[RV_VIEW] || 40), pin = PIN.rw != null && !rows.some(w => w.key === PIN.rw) ? list.find(w => w.key === PIN.rw) : null;
+  if (pin) rows.push(pin);
+  const left = list.length - rows.length, n = Math.min(40, left);
+  const btn = (v, label) => `<button type="button" class="msc" aria-pressed="${RV_VIEW === v}" data-act="rv-view" data-v="${v}" aria-label="${label}, ${sets[v].length} ${sets[v].length === 1 ? 'piece' : 'pieces'} of work"><span class="msc-t">${label}</span><span class="ct">${sets[v].length}</span></button>`;
+  const none = RV_VIEW === 'unfinished' ? 'No work is unfinished here.' : RV_VIEW === 'done' ? 'No finished work has a review here.' : 'No reviews, and no item in review.';
+  return `<div class="mscs rv" role="group" aria-label="Which work is listed">${btn('unfinished', 'Unfinished')}${btn('done', 'Done')}${btn('all', 'All')}</div>
+      ${capped ? `<div class="card-b t3" style="padding-top:0">This page has only the newest ${RV_CAP} reviews. Older rounds, and work whose reviews are all older, may be missing.</div>` : ''}
+      <div class="chips sortrow">${sortChip('reviews')}</div>
+      <div class="list" style="border-top:1px solid var(--line)">${rows.map(w => reviewWorkRow(w, capped)).join('') || `<div class="empty">${none}</div>`}${left > 0 ? `<button class="btn ghost" data-act="more-reviews">Show ${n} more${left > n ? ` (${left} left)` : ''}</button>` : ''}</div>`;
+}
 function renderWork() {
   if (!SNAP) return;
   if (UI.seg.work === 'inbound' && !cap('github.intake')) UI.seg.work = 'board';
@@ -3081,9 +3182,6 @@ function renderWork() {
       <div class="card-b t2">${pend.length ? `${pend.length} waiting to land on ${esc(SNAP.integration_branch || 'the integration branch')}.` : `Nothing is waiting to land on ${esc(SNAP.integration_branch || 'the integration branch')}.`}</div>
       <div class="list" style="border-top:1px solid var(--line)">${merges.map(mergeRow).join('') || '<div class="empty">The merge queue is empty.</div>'}</div>`);
   } else if (seg === 'reviews') {
-    const rv = openReviewList();
-    const closedCur = rv.all.filter(r => rv.cur.has(r.id) && !rv.isOpen(r));
-    const old = rv.all.filter(r => !rv.cur.has(r.id));
     const ocr = SNAP.ocr;
     const ocrOn = !!(ocr && ocr.enabled);
     const fbConfigured = !!(ocr && ocr.fallback_configured);
@@ -3114,12 +3212,12 @@ function renderWork() {
         ocrNotes.push(tag(`${cd.vendor} cooldown ${fmtSecs(cd.remaining_secs)}`, 'p1'));
       }
     }
-    put('reviewsBox', `<div class="card-h"${fbConfigured ? ' style="align-items:flex-start"' : ''}><div class="card-t">Open reviews <span class="t3" style="font-weight:700">${rv.open.length}</span></div><span class="spacer"></span>${ocrSwitches}</div>
+    // A redraw keeps the keyboard on the view button, "Show more" or the row it was on.
+    const fa = document.activeElement, fk = fa && fa.dataset && ['rv-view', 'more-reviews', 'rw'].includes(fa.dataset.act) ? [fa.dataset.act, fa.dataset.v || fa.dataset.k || ''] : null;
+    const drawn = put('reviewsBox', `<div class="card-h"${fbConfigured ? ' style="align-items:flex-start"' : ''}><div class="card-t">Reviews</div><span class="spacer"></span>${ocrSwitches}</div>
       ${ocrNotes.length ? `<div class="card-b meta" style="padding-bottom:8px">${ocrNotes.join('')}</div>` : ''}
-      <div class="chips sortrow">${sortChip('reviews')}</div>
-      <div class="list" style="border-top:1px solid var(--line)">${sorted('reviews', rv.open).map(reviewRow).join('') || '<div class="empty">No review is waiting.</div>'}</div>
-      ${closedCur.length ? `<div style="border-top:1px solid var(--line)">${grpInline('rv-closed', 'Settled', closedCur.length, sorted('reviews', closedCur).map(reviewRow).join(''))}</div>` : ''}
-      ${old.length ? `<div style="border-top:1px solid var(--line)">${grpInline('rv-old', 'Earlier rounds', old.length, sorted('reviews', old).map(reviewRow).join(''))}</div>` : ''}`);
+      ${reviewWorkListHtml()}`);
+    if (drawn && fk) [...$('reviewsBox').querySelectorAll(`[data-act="${fk[0]}"]`)].find(e => (e.dataset.v || e.dataset.k || '') === fk[1])?.focus({ preventScroll: true });
   } else if (seg === 'artifacts') {
     put('artifactSort', sortChip('artifacts'));
     put('artifactList', sorted('artifacts', SNAP.artifacts || []).map(a => isLinkArtifact(a) ? linkArtifactRow(a) : `<div class="xp-h" role="button" tabindex="0" data-act="artifact" data-path="${esc(a.rel_path)}">
@@ -9202,6 +9300,9 @@ const ACT = {
   'job-filter'(d) { UI.jobFilter = d.f; JOB_LIMIT = 40; saveUI(); renderHw(); },
   'item-kind'(d) { UI.itemKind = d.kind; saveUI(); renderWork(); },
   'ms-view'(d) { MS_VIEW = d.ms; renderWork(); },
+  'rv-view'(d) { RV_VIEW = d.v; renderWork(); },
+  'more-reviews'() { RV_SHOWN[RV_VIEW] = (RV_SHOWN[RV_VIEW] || 40) + 40; renderWork(); },
+  rw(d) { if (X.has(d.k)) X.delete(d.k); else X.add(d.k); renderWork(); },   // an open row's rounds are built when it opens
   'more-board'(d, el) {
     const had = document.activeElement === el;
     BOARD_SHOWN[d.k] = (BOARD_SHOWN[d.k] || 40) + 40; renderWork();
