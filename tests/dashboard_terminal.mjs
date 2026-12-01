@@ -253,6 +253,19 @@ for (const [why, info] of [['view only', { control_on: false }], ['not running',
   p.api.TERM_ACT['term-seen']({ id: 'a1' }); await settle();
   assert.deepEqual(p.to('/seen'), [{ peer: 'claude', id: 'a1' }]);
 }
+{ // Done with text that may not be sent: a message, and nothing to confirm
+  const text = 'You may have unsent text. Reminders wait up to 10 minutes.';
+  const p = await open();
+  const notes = () => p.el('tmNotes').innerHTML;
+  p.api.termPress('a'); await settle();
+  p.s.screen = screen({ unsent_text: true }); p.env.now += 10; p.api.termPoll(); await settle();
+  assert.ok(!notes().includes(text), 'not while they have control');
+  p.api.TERM_ACT['term-done'](); await settle();
+  assert.ok(notes().includes(text) && p.to('/control').at(-1).action === 'end');
+  assert.equal(p.to('/keys').length, 1);
+  p.s.screen = screen({ unsent_text: false }); p.env.now += 10; p.api.termPoll(); await settle();
+  assert.ok(!notes().includes(text));
+}
 { // closing, hiding, signing out and another coordinator
   const p = await open();
   p.api.termPress('a'); await settle();

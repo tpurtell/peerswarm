@@ -7450,6 +7450,7 @@ function termPaintNotes() {
   else if (T.okAt && !termLive()) rows.push('<div class="tm-note"><span>Connection lost. This is the last screen, so it may have changed.</span></div>');
   if (can === 'copy') rows.push('<div class="tm-note"><span>tmux is in copy mode, so keys are off. This shows the live screen, not the part that tmux scrolled to.</span><button class="btn sm" data-act="term-leave">Leave copy mode</button></div>');
   else if (can && T.info) rows.push(`<div class="tm-note info"><span>${esc(can)}</span></div>`);
+  if (T.info && T.info.unsent_text && !T.control) rows.push('<div class="tm-note info"><span>You may have unsent text. Reminders wait up to 10 minutes.</span></div>');
   if (T.note) rows.push(`<div class="tm-note ${T.note.bad ? '' : 'info'}"><span>${esc(T.note.text)}</span><button class="btn sm" data-act="term-note-x" aria-label="Hide this message">OK</button></div>`);
   if (T.alerts && T.alerts.list) T.alerts.list.filter(a => a && !a.seen_at).slice(0, 2).forEach(a => rows.push(
     `<div class="tm-note info"><span>Alert: ${esc(a.label || 'needs you')}${a.first && a.first.at ? ` · ${esc(agoWords(a.first.at))}` : ''}</span><button class="btn sm" data-act="term-seen" data-id="${esc(a.id)}">Mark seen</button></div>`));
