@@ -2895,7 +2895,8 @@ pub fn tail_agy_jsonl(
 /// against SQLite `subagents` so long-running Agy subagents (e.g. waiting on GPU/build jobs
 /// for >10 min between LLM steps) stay `running` and finish cleanly the moment they leave the footer.
 pub fn sync_agy_pane_subagents(conn: &Connection, peer_id: &str, plain_pane: &str) -> Result<()> {
-    let lines: Vec<&str> = plain_pane.lines().collect();
+    // A tall window can end with many blank rows. Only those are ignored.
+    let lines: Vec<&str> = plain_pane.trim_end().lines().collect();
     let tail_start = lines.len().saturating_sub(35);
     let tail = &lines[tail_start..];
     let has_agy_footer = tail
@@ -5583,6 +5584,57 @@ mod tests {
             thread::sleep(Duration::from_millis(300));
             assert_eq!(std::fs::read(&keys).unwrap(), sent, "{draw:?}");
         }
+    }
+
+    /// #142: agy's helpers, read from its screen. Blank rows at the very end must not push helper rows out of the 35
+    /// lines that are read, or helpers that still run are saved as completed. In each case, the same text must give the
+    /// same records at 24 and 50 rows. Every helper was saved an hour ago.
+    #[test]
+    fn agy_helper_records_are_the_same_with_blank_rows_at_the_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        conn.execute("INSERT INTO peers(id,vendor,role) VALUES('agy','google','master')", []).unwrap();
+        let rule = "────────────────";
+        let row = |n: &str| format!("  ● Agent(self: Example Helper {n})  Generating · 4h44m3s\n");
+        let read = |saved: &[(&str, &str)], older: &str, rows: &str, footer: &str| {
+            let text = format!("{older}{rule}\n>\n{rule}\n{rows}{rule}\n? for shortcuts      Gemini 4 Neon · high{footer}\n");
+            let [a, b] = [24, 50].map(|height| {
+                conn.execute("DELETE FROM subagents", []).unwrap();
+                let hour_ago = (Utc::now() - ChronoDuration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                for (n, status) in saved {
+                    conn.execute("INSERT INTO subagents(id,peer_id,name,status,started_at,last_seen_at,ended_at) VALUES(?1,'agy',?2,?3,?4,?4,CASE WHEN ?3='completed' THEN ?4 END)",
+                        params![n, format!("Example Helper {n}"), status, hour_ago]).unwrap();
+                }
+                sync_agy_pane_subagents(&conn, "agy", &format!("{text}{}", "\n".repeat(height - text.lines().count()))).unwrap();
+                let mut stmt = conn.prepare("SELECT id || ' ' || status || CASE WHEN ended_at IS NULL THEN '' ELSE ' ended' END FROM subagents ORDER BY id").unwrap();
+                let records: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+                records.join(", ")
+            });
+            assert_eq!(a, b, "24 and 50 rows differ:\n{text}");
+            b
+        };
+        let older = |lines: usize| "  older output\n".repeat(lines);
+        let (three, shown) = ([("A", "running"), ("B", "running"), ("C", "running")], ["A", "B", "C"].map(row).concat());
+        let running = "A running, B running, C running";
+        for lines in 1..=16 { // 10 and 11 are the two that failed
+            assert_eq!(read(&three, &older(lines), &shown, " · 3 subagent(s)"), running, "{lines} lines");
+        }
+        // Helpers already saved as completed by mistake: the same records go back to running, and none is added.
+        assert_eq!(read(&[("A", "completed"), ("B", "completed"), ("C", "completed")], &older(10), &shown, " · 3 subagent(s)"), running);
+        // A finished helper with no row stays finished, and rows with blank rows between them are all read.
+        let finished = [("A", "running"), ("B", "running"), ("C", "running"), ("D", "completed")];
+        assert_eq!(read(&finished, &older(8), &shown, " · 3 subagent(s)"), format!("{running}, D completed ended"));
+        assert_eq!(read(&three, &older(8), &["A", "B", "C"].map(row).join("\n\n"), " · 3 subagent(s)"), running);
+        // A row that is cut off is not a helper, so nothing is guessed from it. That is as before.
+        let cut = format!("{}  ● Agent(self: Example Hel\n", ["A", "B"].map(row).concat());
+        assert_eq!(read(&three, &older(8), &cut, " · 3 subagent(s)"), "A running, B running, C completed ended");
+        // More in the footer than on the screen: none is added. (A saved helper with no row is marked completed. That is
+        // an existing problem at any height, and not changed here.)
+        assert_eq!(read(&three, &older(8), &shown, " · 5 subagent(s)"), running);
+        let five = [("A", "running"), ("B", "running"), ("C", "running"), ("D", "running"), ("E", "running")];
+        assert_eq!(read(&five, &older(8), &shown, " · 5 subagent(s)"), format!("{running}, D completed ended, E completed ended"));
+        // No rows, only a count: nothing changes.
+        assert_eq!(read(&three, &older(8), "", " · 3 subagent(s)"), running);
     }
 
     #[test]
