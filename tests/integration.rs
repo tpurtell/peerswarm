@@ -29798,6 +29798,9 @@ fn test_item134_landing_record_never_changes_set_status() {
         assert_eq!(details.get("landing_record").is_some(), saved, "{extra:?}");
         if saved {
             assert_eq!(details["landing_record"], serde_json::from_str::<serde_json::Value>(&record).unwrap());
+            assert_eq!(details["row_updated_at"], now.updated_at.as_str());
+        } else {
+            assert!(details.get("row_updated_at").is_none(), "{extra:?}");
         }
     }
 }

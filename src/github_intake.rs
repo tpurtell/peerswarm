@@ -451,8 +451,15 @@ fn poll_feed(
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut own = own_pr::Save::begin(&tx, config);
-        count += ingest(&tx, config, repo, feed, &batch, &observed, &mut own)?;
+        // Each page has its own time, so a PR returned twice in one poll is two observations.
+        let page_observed = timestamp(started + Duration::milliseconds(page as i64 - 1));
+        count += ingest(&tx, config, repo, feed, &batch, &page_observed, &mut own)?;
         warnings.extend(own.finish(&tx));
+        if tx.is_autocommit() {
+            // A serious error (such as a full disk) makes SQLite undo the whole save. The cursor
+            // must not move past rows that were lost.
+            bail!("intake save was rolled back; cursor unchanged");
+        }
         if batch.len() < PAGE_SIZE {
             // Advance only a complete feed, and only to poll start. Overlap handles same-time
             // events and ordinary update propagation delay. Network fetches never hold a txn.
@@ -486,8 +493,11 @@ pub(crate) fn poll_with(
                 Ok(n) => {
                     report.observations += n;
                     if feed == Feed::Issues && own_pr::is_configured_repo(config, repo) {
-                        if let Err(err) = own_pr::settle(conn, config, started) {
-                            report.warnings.push(format!("own PR check failed: {err}"));
+                        match own_pr::settle(conn, config, started) {
+                            Ok(warnings) => report.warnings.extend(warnings),
+                            Err(err) => {
+                                report.warnings.push(format!("own PR check failed: {err}"));
+                            }
                         }
                     }
                 }
