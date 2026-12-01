@@ -1,5 +1,7 @@
 //! Item #159: alerts sent by a CLI command that then exits, and one approval alert for each new prompt.
 //! Every receiver is on this machine's loopback. No real subscription, key or push service is used.
+mod reminders;
+
 use super::*;
 use peerswarm::{auth, push, server};
 use std::io::{Read, Write};
