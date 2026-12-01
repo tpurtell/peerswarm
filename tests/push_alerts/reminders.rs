@@ -632,12 +632,40 @@ fn prompt_text_is_only_where_it_already_was() {
                 api.extend(found.into_iter().map(|f| format!("{path} {f} {kind}")));
             }
         }
+        for (event, body) in read_stream(&web, &cookie) {
+            for (kind, word) in [("command", COMMAND), ("reason", REASON), ("secret", secret)] {
+                let mut found = std::collections::BTreeSet::new();
+                places(&body, "", word, &mut found);
+                api.extend(found.into_iter().map(|f| format!("/api/stream {event} {f} {kind}")));
+            }
+        }
+        let (code, _, body) = web.send("GET", "/api/stream?slim=1&hb=1", &[], "");
+        assert!(code == 401 && ![COMMAND, REASON, secret].iter().any(|w| body.contains(w)), "signed out: {code}");
         println!("APPROVAL API places: {api:?}");
-        assert_eq!(api, allowed(&["/api/panes .panes.claude.ansi_content command", "/api/panes .panes.claude.ansi_content reason",
+        assert_eq!(api, allowed(&["/api/stream panes .panes.claude.ansi_content command", "/api/stream panes .panes.claude.ansi_content reason",
+            "/api/stream panes .panes.claude.plain_content command", "/api/stream panes .panes.claude.plain_content reason",
+            "/api/stream snapshot .peers[claude].status_evidence command", "/api/stream snapshot .peers[claude].status_evidence reason",
+            ""/api/panes .panes.claude.ansi_content command", "/api/panes .panes.claude.ansi_content reason",
             "/api/panes .panes.claude.plain_content command", "/api/panes .panes.claude.plain_content reason",
             "/api/snapshot .peers[claude].status_evidence command", "/api/snapshot .peers[claude].status_evidence reason",
             "/api/snapshot?slim=1 .peers[claude].status_evidence command", "/api/snapshot?slim=1 .peers[claude].status_evidence reason"]));
     });
+}
+
+/// The signed-in stream, until it has sent the snapshot and the panes.
+fn read_stream(web: &Web, cookie: &str) -> Vec<(String, Value)> {
+    use std::io::{BufRead, BufReader};
+    let mut s = TcpStream::connect(web.addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(s, "GET /api/stream?slim=1&hb=1 HTTP/1.1\r\nHost: localhost:{}\r\n{cookie}\r\n\r\n", web.addr.port()).unwrap();
+    let (mut event, mut events) = (String::new(), Vec::new());
+    for line in BufReader::new(s).lines() {
+        let line = line.unwrap();
+        if let Some(name) = line.strip_prefix("event: ") { event = name.to_string(); }
+        if let Some(data) = line.strip_prefix("data: ") { events.push((event.clone(), serde_json::from_str(data).unwrap())); }
+        if ["snapshot", "panes"].iter().all(|want| events.iter().any(|(e, _)| e == want)) { break }
+    }
+    events
 }
 
 /// The same answer without compression.
