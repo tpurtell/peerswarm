@@ -38,7 +38,7 @@ function load() {
     const { $, SHEETS, PANES, AUTH, document, fetch } = env;
     const window = { addEventListener() {} }, performance = { now: () => env.now };
     const setInterval = () => 0, clearInterval = () => {}, setTimeout = () => 0, clearTimeout = () => {}, requestAnimationFrame = () => {};
-    let CONN = 'live', PANES_FROZEN = false, SNAP = {};
+    let CONN = 'live', PANES_FROZEN = false, PANE_REDACTION_REV = null, SNAP = {};
     const peerOf = (id) => ({ id, cli: id, vendor: 'x' }), peerHex = () => '#fff', toast = () => {}, openSettings = () => {}, agoWords = () => 'just now';
     const openSheet = (id) => { SHEETS.push(id); }, closeSheet = (id) => hideSheet(id), closeAllSheets = () => {};
     const hideSheet = (id) => { const i = SHEETS.indexOf(id); if (i >= 0) SHEETS.splice(i, 1); if (id === 'readSheet') readClosed(); if (id === 'termSheet') termClosed(); };
@@ -330,7 +330,7 @@ async function start({ search = '', hash = '', session = true, openSnapshot = fa
     getBoundingClientRect() { return { left: 0, top: 0, right: 400, bottom: 300, width: 400, height: 300 }; }
     getContext() { return new Proxy({}, { get: () => () => ({ addColorStop() {}, width: 0 }), set: () => true }); }
     querySelector() { return null; } querySelectorAll() { return []; } closest() { return null; } contains() { return false; } matches() { return false; }
-    addEventListener() {} removeEventListener() {} setAttribute() {} getAttribute() { return null; } removeAttribute() {} insertAdjacentHTML() {} appendChild() {} remove() {} focus() {} blur() {} scrollIntoView() {} setPointerCapture() {}
+    addEventListener() {} removeEventListener() {} setAttribute() {} getAttribute() { return null; } removeAttribute() {} insertAdjacentHTML() { this.children.push(new El()); } appendChild() {} remove() {} focus() {} blur() {} scrollIntoView() {} setPointerCapture() {}
   }
   const els = new Map(), el = (id) => { if (!els.has(id)) els.set(id, new El(id)); return els.get(id); };
   const location = { pathname: '/', search, hash, origin: 'http://localhost:7788', host: 'localhost:7788', reload() { s.reloaded = true; } };
@@ -345,11 +345,11 @@ async function start({ search = '', hash = '', session = true, openSnapshot = fa
   const peers = ['agy', 'claude', 'codex'].map(id => ({ id, cli: id, vendor: 'x', status: 'idle', schedule_state: 'active', pane_alive: true }));
   const ctx = {
     location, history, console, URL, URLSearchParams, AbortController, TextEncoder, Intl, performance, HTMLElement: El, Element: El,
-    document: { body: el('body'), documentElement: el('html'), activeElement: el('body'), hidden: false, getElementById: el, querySelector: () => null, querySelectorAll: () => [], createElement: () => new El(), contains: () => true, addEventListener() {} },
+    document: { body: el('body'), documentElement: el('html'), activeElement: el('body'), hidden: false, getElementById: el, querySelector: () => null, querySelectorAll: (q) => (q === '.tv.inpage' && els.has('term-agy') ? [el('term-agy')] : []), createElement: () => new El(), contains: () => true, addEventListener() {} },
     navigator: { onLine: true, userAgent: 'test', serviceWorker: { register: async () => ({}), addEventListener: (n, f) => { if (n === 'message') s.sw.push(f); } } },
     isSecureContext: true, innerWidth: 400, innerHeight: 800, devicePixelRatio: 1, CSS: { escape: String }, getComputedStyle: () => ({ getPropertyValue: () => '' }),
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, matchMedia: () => ({ matches: false, addEventListener() {} }),
-    EventSource: class { addEventListener() {} close() {} }, requestAnimationFrame: () => 0, cancelAnimationFrame() {}, scrollTo() {},
+    EventSource: class { constructor() { s.on = {}; } addEventListener(n, f) { s.on[n] = f; } close() {} }, requestAnimationFrame: () => 0, cancelAnimationFrame() {}, scrollTo() {},
     setTimeout: () => 0, clearTimeout() {}, setInterval: (f) => s.every.push(f), clearInterval: (n) => { if (n) s.every[n - 1] = null; },
     addEventListener: (n, f) => (s.win[n] ||= []).push(f), removeEventListener() {},
     fetch: async (url, o = {}) => {
@@ -433,6 +433,33 @@ const links = {
     return s;
   },
 };
+// The stream (#158). A tick updates the Consoles' times without drawing the screens again, and new panes draw them. The
+// closed terminal has no timers and reads nothing.
+{
+  const s = await start();
+  const timers = s.every.length, before = s.calls.length;
+  s.run("go('swarm', 'consoles')");
+  const pane = (text, at) => ({ peer_id: 'agy', ansi_content: text, plain_content: text, width: 80, height: 2, content_hash: text, updated_at: at });
+  const send = (name, data) => s.on[name]({ data: JSON.stringify(data) });
+  const label = () => s.run(`$('termat-agy').textContent`);
+  send('panes', { redaction_rev: 'r1', panes: { agy: pane('one', '2026-12-01T10:00:00Z') } });
+  s.run(`globalThis.drawn = 0; { const v = $('term-agy')._view, draw = v.draw, clear = v.clear; v.draw = (d) => { drawn++; draw(d); }; v.clear = () => { globalThis.cleared = true; clear(); }; }`);
+  s.run(`PANES.agy.updated_at = new Date().toISOString()`);
+  send('tick', { server_time: new Date().toISOString() });
+  assert.ok(label().includes('80') && s.run('drawn') === 0, 'a tick only updates the time');
+  send('panes', { redaction_rev: 'r1', panes: { agy: pane('two', new Date().toISOString()) } });
+  assert.deepEqual([s.run('drawn'), s.run('!!globalThis.cleared')], [1, false], 'new output is drawn');
+  send('panes', { redaction_rev: 'r2', panes: { agy: pane('two', new Date().toISOString()) } });
+  assert.deepEqual([s.run('drawn'), s.run('cleared')], [2, true], 'new redaction clears the screen and draws it again');
+  for (let i = 0; i < 5; i++) send('tick', { server_time: new Date().toISOString() });
+  await s.wait();
+  assert.deepEqual([s.every.length, s.calls.slice(before).filter(c => c.includes('/api/terminal/') || c.includes('/prompt/'))], [timers, []], 'the closed terminal does nothing');
+  s.run("openReading('agy', 'console')");
+  assert.equal(s.every.filter(Boolean).length, timers + 1, 'reading mode has one timer');
+  s.run("hideSheet('readSheet')");
+  assert.equal(s.every.filter(Boolean).length, timers, 'and it stops when reading mode closes');
+}
+
 // Cases that wait for another branch. Each must fail until it's here, and then be taken off this list.
 const WAITING = [];
 for (const [name, run] of Object.entries(links)) {
