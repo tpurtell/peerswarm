@@ -3140,7 +3140,8 @@ pub(crate) fn peer_has_background_work(conn: &Connection, peer_id: &str, screen:
     )?;
     static BACKGROUND_RE: OnceLock<Regex> = OnceLock::new();
     let marker = BACKGROUND_RE.get_or_init(|| Regex::new(r"(?i)\b[1-9]\d*[ \t]+(?:background[ \t]+tasks?|subagents?(?:\(s\))?|(?:local[ \t]+)?agents?|shells?|monitors?)\b").unwrap());
-    Ok(active > 0 || screen.lines().rev().take(12).any(|l| marker.is_match(l)))
+    // Blank rows do not count: a tall window can have many below the footer.
+    Ok(active > 0 || screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12).any(|l| marker.is_match(l)))
 }
 
 pub(crate) fn screen_has_empty_prompt(cli: &str, screen: &str) -> bool {
@@ -3821,5 +3822,32 @@ mod tests {
         );
         drop(guard);
         assert!(!sock.parent().unwrap().exists());
+    }
+
+    /// #142: the same screen must give the same answer in a 24-row and a 50-row window, where most rows below the
+    /// footer are blank, and blank rows must never push a line out of the 12 that are read. Its text is made up.
+    #[test]
+    fn blank_rows_never_hide_background_work() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let found = |screen: &str| peer_has_background_work(&conn, "claude", screen).unwrap();
+        let output: String = (1..=14).map(|n| format!("  output {n}\n")).collect();
+        let rule = "─".repeat(64);
+        let screen = format!("{output}✻ Crunched for 23s · 2 shells still running\n{rule}\n❯\u{a0}\n{rule}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+        for rows in [24, 50] {
+            let padded = format!("{screen}{}", "\n".repeat(rows - screen.lines().count()));
+            assert_eq!(padded.lines().count(), rows);
+            assert!(found(&padded), "{rows} rows: the shells were missed");
+            assert!(!no_work_to_interrupt_proven(&conn, "claude", "claude", &padded).unwrap(), "{rows} rows: a restart was allowed");
+            let idle = padded.replace(" · 2 shells still running", "");
+            assert!(no_work_to_interrupt_proven(&conn, "claude", "claude", &idle).unwrap(), "{rows} rows: only the shells may refuse");
+        }
+        for at in 0..13 {
+            for (blank, count) in [("\n", 0), ("\n", 1), ("  \n", 5), ("\n", 40)] {
+                let gap = blank.repeat(count);
+                let text: String = (0..13).rev().map(|n| format!("{}\n{gap}", if n == at { "2 shells" } else { "text" })).collect();
+                assert_eq!(found(&text), at < 12, "line {at} from the bottom, {count} blank rows after each line");
+            }
+        }
     }
 }

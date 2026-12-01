@@ -16088,6 +16088,61 @@ fn test_startup_messages_and_agys_open_usage_screen() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Item #142: Claude's coordinator window is 80x50
+// ---------------------------------------------------------------------------
+
+/// A fake CLI in a window of this size, started with #141's helper.
+fn sized_peer(cli: &'static str, idle: &str, mode: &str, other: &str, cols: &str, rows: &str) -> FakeUsagePeer {
+    FakeUsagePeer::start_in((cols.parse().unwrap(), rows.parse().unwrap()), cli, idle, mode, other)
+}
+
+/// Gives the fake Claude a used-up account and a full one, and makes every launch run the fake CLI again.
+fn ready_for_failover(peer: &mut FakeUsagePeer) {
+    use std::os::unix::fs::PermissionsExt;
+    let run = peer.dir.join("run.sh");
+    std::fs::write(&run, format!("#!/bin/sh\nexec python3 '{0}/cli.py' '{0}'\n", peer.dir.display())).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut claude = peer.ws.config.peers["claude"].clone();
+    claude.executable = Some(run.display().to_string());
+    claude.accounts = ["one", "two"].iter().map(|id| toml::from_str::<peerswarm::config::AccountConfig>(&format!("id = \"{id}\"")).unwrap()).collect();
+    peer.ws.config.peers.insert("claude".to_string(), claude);
+    peerswarm::db::sync_configured_peers(&peer.conn, &peer.ws).unwrap();
+    peer.conn.execute("UPDATE accounts SET is_active=(account_id='one') WHERE peer_id='claude'", []).unwrap();
+    let reset = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    peerswarm::usage::set_account_quota(&peer.conn, "claude", "one", Some(0.0), None, Some(reset.clone())).unwrap();
+    peerswarm::usage::set_account_quota(&peer.conn, "claude", "two", Some(80.0), None, Some(reset)).unwrap();
+}
+
+/// Automatic failover restarts Claude, so a screen that shows shells must stop it at either height, even with only
+/// blank rows below the footer. Without the shells, the same screen must allow it, so nothing else is what refuses.
+/// The second text has no "✻", so Claude's spinner rule can't refuse it: only the blank-line rule finds it at 50 rows.
+#[test]
+fn test_failover_refuses_claudes_shells_at_24_and_50_rows() {
+    use peerswarm::accounts;
+    let output: String = (1..=14).map(|n| format!("  output {n}\n")).collect();
+    let with_shells = ["✻ Crunched for 23s · 2 shells still running", "  2 shells still running"];
+    for (rows, turn) in ["24", "50"].into_iter().flat_map(|rows| [with_shells[0], with_shells[1], "✻ Crunched for 23s"].map(|turn| (rows, turn))) {
+        let shells = with_shells.contains(&turn);
+        let screen = format!("{output}{turn}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+        let mut peer = sized_peer("claude", &screen, "normal", "", "80", rows);
+        ready_for_failover(&mut peer);
+        let seen = tmux::capture_pane(&peer.target, 0).unwrap();
+        let blank = seen.lines().rev().take_while(|l| l.trim().is_empty()).count();
+        assert_eq!(blank, if rows == "50" { 31 } else { 5 }, "blank rows below the footer at {rows} rows");
+        let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len();
+        let active = accounts::active_account_id(&peer.conn, "claude").unwrap();
+        if shells {
+            assert_eq!((switched, active.as_str()), (0, "one"), "{rows} rows, {turn}: failover was allowed while 2 shells were running");
+            let deferred: i64 = peer.conn.query_row("SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'", [], |r| r.get(0)).unwrap();
+            assert_eq!(deferred, 1, "{rows} rows: failover was not even tried, so this proves nothing");
+            assert_eq!(peer.keys(), "", "{rows} rows");
+        } else {
+            assert_eq!((switched, active.as_str()), (1, "two"), "{rows} rows: the same screen without shells must allow it");
+        }
+    }
+}
+
 // Isolated read-only GH intake: no collector, no resource/job/tmux startup, no GH calls.
 // All writes go to a unique fixture DB and proposal mail is local to that fixture.
 #[test]
