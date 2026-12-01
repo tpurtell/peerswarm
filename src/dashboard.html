@@ -1657,9 +1657,17 @@ function applyRoute() {
   else if (a === 'ask') { setTab('now', null, { keepHash: true }); focusAsk(b); }
   else if (a === 'settings') { setTab(UI.tab, null, { keepHash: true }); openSettingsAt(b); }
   else if (a === 'status' && b) { setTab('now', null, { keepHash: true }); openStatusEvidence(b); }
+  else if (a === 'terminal' && b) openTerminalLink(b);
   else if (a === 'github') { setTab('now', null, { keepHash: true }); if (cap('github.intake')) openGhInbound(); }
   else if (a === 'item' && b) { setTab('work', 'board', { keepHash: true }); openItem(b); }
   else setTab(UI.tab);
+}
+// An alert's link, #terminal/<peer>. It only opens the screen, and never presses or picks anything. Until the terminal
+// (item #161) is here and defines openTerminal, it opens that coordinator in Consoles.
+function openTerminalLink(peer) {
+  if (!peerOf(peer)) { setTab('now'); toast('No coordinator with that name', { error: true }); return; }
+  if (typeof openTerminal === 'function') { setTab(UI.tab, null, { keepHash: true }); openTerminal(peer); return; }
+  ACT['peer-console']({ id: peer });
 }
 function focusAsk(id) {
   setTab('now');
