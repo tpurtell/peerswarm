@@ -27795,7 +27795,7 @@ else
   if [[ "${{OCR_LLM_TOKEN:-}}" != "{ds_secret}" ]]; then echo "WRONG_DS_KEY" >&2; exit 12; fi
   if [[ -n "${{OPENROUTER_API_KEY:-}}" ]]; then echo "LEAKED_OR_KEY_ON_DIRECT" >&2; exit 13; fi
   MODEL="${{OCR_LLM_MODEL:-}}"
-  REASON=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("llm",{{}}).get("extra_body",{{}}).get("reasoning",{{}}).get("effort",""))' "$CFG")
+  REASON=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("llm",{{}}).get("extra_body",{{}}).get("reasoning_effort",""))' "$CFG")
 fi
 
 echo "$ENDPOINT|$MODEL|$EFFORT|$REASON" >> "{calls_log}"

@@ -4110,7 +4110,9 @@ fn write_ocr_config_json(
             }
         })
     } else {
-        // Non-OpenRouter custom endpoint: rely on OCR_LLM_* env vars + optional extra_body in llm section
+        // Non-OpenRouter OpenAI-compatible endpoint (e.g. official api.deepseek.com):
+        // rely on OCR_LLM_* env vars and standard `reasoning_effort` in extra_body
+        // (official DeepSeek ignores OpenRouter's nested `reasoning.effort` object).
         let mut llm_obj = serde_json::Map::new();
         llm_obj.insert("timeout_sec".into(), serde_json::json!(ws.config.ocr.http_timeout_secs));
         if let Some(ref eff) = route.reasoning_effort {
@@ -4118,7 +4120,7 @@ fn write_ocr_config_json(
             if !trimmed.is_empty() {
                 llm_obj.insert(
                     "extra_body".into(),
-                    serde_json::json!({ "reasoning": { "effort": trimmed } }),
+                    serde_json::json!({ "reasoning_effort": trimmed }),
                 );
             }
         }
