@@ -19,8 +19,8 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -482,7 +482,7 @@ pub fn send_push_to_all(
     tag: &str,
     ask_id: Option<i64>,
 ) -> Result<PushDeliverySummary> {
-    let summary = send_to_devices(ws, conn, title, body, url, tag, ask_id, &mut |_| {})?;
+    let summary = send_to_devices(ws, conn, title, body, url, tag, ask_id, Arc::new(|_: &PushDeliverySummary| {}))?;
     log_summary(ws, &log_name(tag, ask_id), &summary, "");
     Ok(summary)
 }
@@ -525,11 +525,13 @@ enum DeviceResult {
     Unclear(String),
 }
 
-fn post_to_device(agent: &ureq::Agent, endpoint: &str, auth_hdr: &str, encrypted: &[u8]) -> DeviceResult {
+fn post_to_device(ws: &Workspace, agent: &ureq::Agent, endpoint: &str, auth_hdr: &str, encrypted: &[u8]) -> DeviceResult {
     #[cfg(debug_assertions)]
-    let test_url = plain_loopback_test_url(endpoint);
+    let test_request = plain_loopback_test_request(ws, endpoint);
     #[cfg(debug_assertions)]
-    let endpoint = test_url.as_deref().unwrap_or(endpoint);
+    let (agent, endpoint) = test_request.as_ref().map_or((agent, endpoint), |(agent, url)| (agent, url.as_str()));
+    #[cfg(not(debug_assertions))]
+    let _ = ws;
     let resp = agent
         .post(endpoint)
         .set("Authorization", auth_hdr)
@@ -553,13 +555,14 @@ fn post_to_device(agent: &ureq::Agent, endpoint: &str, auth_hdr: &str, encrypted
     }
 }
 
-/// Debug builds only, with tmux test isolation on (it refuses any workspace outside a private test folder): tests
-/// that run the real CLI program can use plain HTTP, but only for a device whose address is a loopback IP. Every
-/// other address, and every address in a release build, is checked as usual.
+/// Debug builds only: tests that run the real CLI program can use plain HTTP. This needs test isolation, every path of
+/// the workspace inside one private test folder, and a device whose address is a loopback IP. Redirects aren't
+/// followed, so plain HTTP can't go anywhere else. Every other address, and every address in a release build, is
+/// checked as usual.
 #[cfg(debug_assertions)]
-fn plain_loopback_test_url(endpoint: &str) -> Option<String> {
+fn plain_loopback_test_request(ws: &Workspace, endpoint: &str) -> Option<(ureq::Agent, String)> {
     let on = std::env::var("PEERSWARM_TEST_PUSH_PLAIN_LOOPBACK").is_ok_and(|v| v == "1");
-    if !on || !crate::tmux::is_test_tmux_isolation_active() {
+    if !on || !crate::tmux::is_private_test_workspace(ws) {
         return None;
     }
     let loopback = match url::Url::parse(endpoint).ok()?.host()? {
@@ -568,11 +571,43 @@ fn plain_loopback_test_url(endpoint: &str) -> Option<String> {
         url::Host::Domain(_) => false,
     };
     let rest = endpoint.strip_prefix("https://")?;
-    loopback.then(|| format!("http://{rest}"))
+    loopback.then(|| (device_agent().redirects(0).build(), format!("http://{rest}")))
 }
 
-/// Send to every device at the same time, so one slow device can't hold up another. `progress` gets the counts as
-/// each result arrives, before any database write.
+fn device_agent() -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(10))
+        .timeout_write(Duration::from_secs(10))
+}
+
+/// The most threads that all alerts together use to send to devices.
+const MAX_DEVICE_THREADS: usize = 16;
+static DEVICE_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// One of those threads. Dropping it lets another start.
+struct DeviceThread;
+
+impl DeviceThread {
+    fn reserve() -> Option<Self> {
+        DEVICE_THREADS
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_DEVICE_THREADS).then_some(n + 1))
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for DeviceThread {
+    fn drop(&mut self) {
+        DEVICE_THREADS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+type Progress = Arc<dyn Fn(&PushDeliverySummary) + Send + Sync>;
+
+/// Send to the devices at the same time, so one slow device can't hold up another. If every shared thread is in use,
+/// the alert's own thread sends to the next device itself, one at a time. Each result is counted and given to
+/// `progress` by the thread that sent it, so waiting to save one result can't hold up another.
 #[allow(clippy::too_many_arguments)]
 fn send_to_devices(
     ws: &Workspace,
@@ -582,10 +617,10 @@ fn send_to_devices(
     url: &str,
     tag: &str,
     ask_id: Option<i64>,
-    progress: &mut dyn FnMut(&PushDeliverySummary),
+    progress: Progress,
 ) -> Result<PushDeliverySummary> {
     let subs = list_subscriptions(conn)?;
-    let mut summary = PushDeliverySummary {
+    let summary = PushDeliverySummary {
         attempted: subs.len(),
         delivered: 0,
         expired_removed: 0,
@@ -607,46 +642,56 @@ fn send_to_devices(
     }
     let payload_json = payload_val.to_string();
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(10))
-        .timeout_write(Duration::from_secs(10))
-        .build();
+    let agent = device_agent().build();
 
     progress(&summary);
+    let summary = Arc::new(Mutex::new(summary));
     let (tx, rx) = std::sync::mpsc::channel();
     for sub in subs {
-        let (agent, tx, keys, payload) = (agent.clone(), tx.clone(), keys.clone(), payload_json.clone());
         let id = sub.id;
-        let device_tx = tx.clone();
+        let report = {
+            let (tx, summary, progress) = (tx.clone(), Arc::clone(&summary), Arc::clone(&progress));
+            move |result: DeviceResult| {
+                let mut counts = summary.lock().unwrap_or_else(PoisonError::into_inner);
+                match &result {
+                    DeviceResult::Accepted => counts.delivered += 1,
+                    DeviceResult::Expired => counts.expired_removed += 1,
+                    DeviceResult::Failed(_) => counts.failed += 1,
+                    DeviceResult::Unclear(_) => {
+                        counts.failed += 1;
+                        counts.unclear += 1;
+                    }
+                }
+                progress(&counts);
+                drop(counts);
+                let _ = tx.send((id, result));
+            }
+        };
+        let (ws, agent, keys, payload) = (ws.clone(), agent.clone(), keys.clone(), payload_json.clone());
+        let send = move || match (
+            encrypt_web_push_payload(&sub.p256dh, &sub.auth, payload.as_bytes()),
+            build_vapid_auth_header(&sub.endpoint, &keys),
+        ) {
+            (Err(e), _) => DeviceResult::Failed(format!("encrypt error: {e}")),
+            (_, Err(e)) => DeviceResult::Failed(format!("vapid error: {e}")),
+            (Ok(encrypted), Ok(auth_hdr)) => post_to_device(&ws, &agent, &sub.endpoint, &auth_hdr, &encrypted),
+        };
+        let Some(thread) = DeviceThread::reserve() else {
+            report(send());
+            continue;
+        };
+        let report_error = report.clone();
         let started = std::thread::Builder::new().spawn(move || {
-            let result = match (
-                encrypt_web_push_payload(&sub.p256dh, &sub.auth, payload.as_bytes()),
-                build_vapid_auth_header(&sub.endpoint, &keys),
-            ) {
-                (Err(e), _) => DeviceResult::Failed(format!("encrypt error: {e}")),
-                (_, Err(e)) => DeviceResult::Failed(format!("vapid error: {e}")),
-                (Ok(encrypted), Ok(auth_hdr)) => post_to_device(&agent, &sub.endpoint, &auth_hdr, &encrypted),
-            };
-            let _ = device_tx.send((id, result));
+            let _thread = thread;
+            report(send());
         });
         if let Err(e) = started {
-            let _ = tx.send((id, DeviceResult::Failed(format!("thread error: {e}"))));
+            report_error(DeviceResult::Failed(format!("thread error: {e}")));
         }
     }
     drop(tx);
 
     for (id, result) in rx {
-        match &result {
-            DeviceResult::Accepted => summary.delivered += 1,
-            DeviceResult::Expired => summary.expired_removed += 1,
-            DeviceResult::Failed(_) => summary.failed += 1,
-            DeviceResult::Unclear(_) => {
-                summary.failed += 1;
-                summary.unclear += 1;
-            }
-        }
-        progress(&summary);
         let _ = match result {
             DeviceResult::Accepted => conn.execute(
                 "UPDATE push_subscriptions SET last_sent_at = ?1, last_error = NULL WHERE id = ?2",
@@ -659,7 +704,8 @@ fn send_to_devices(
             ),
         };
     }
-    Ok(summary)
+    let counts = summary.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    Ok(counts)
 }
 
 /// Captured Web Push payload used by test fake push senders (zero live HTTP pushes in tests).
@@ -713,6 +759,8 @@ struct PendingPush {
     name: String,
     /// None until the devices are known.
     sent: Option<PushDeliverySummary>,
+    /// Its thread couldn't start, so nothing was sent. The next alert's thread or the wait before exit logs it.
+    not_started: bool,
     /// Set by whoever logs the result, so it's logged at most once.
     logging: bool,
 }
@@ -730,18 +778,30 @@ fn remove_pending(id: u64) {
     PENDING_DONE.notify_all();
 }
 
-fn finish_pending(id: u64, result: Result<PushDeliverySummary>) {
-    let mine = pending().iter_mut().find(|p| p.id == id && !p.logging).map(|p| {
+/// Take every unlogged alert that `which` picks, so that only this caller logs them.
+fn take_to_log(which: impl Fn(&PendingPush) -> bool) -> Vec<PendingPush> {
+    let mut taken = Vec::new();
+    for p in pending().iter_mut().filter(|p| !p.logging && which(p)) {
         p.logging = true;
-        p.clone()
-    });
-    let Some(p) = mine else { return };
-    match result {
-        Ok(summary) => log_summary(&p.ws, &p.name, &summary, ""),
-        // The error can include a path, so it isn't logged.
-        Err(_) => append_swarm_log(&p.ws, "WARN", "push", &format!("Web Push {}: not sent, because it couldn't be set up", p.name)),
+        taken.push(p.clone());
     }
-    remove_pending(id);
+    taken
+}
+
+/// The error can include a path, so it isn't logged.
+fn log_not_sent(p: &PendingPush) {
+    append_swarm_log(&p.ws, "WARN", "push", &format!("Web Push {}: not sent, because it couldn't be set up", p.name));
+}
+
+/// Never call this on the command's own thread: it writes the log.
+fn finish_pending(id: u64, result: Result<PushDeliverySummary>) {
+    for p in take_to_log(|p| p.id == id || p.not_started) {
+        match &result {
+            Ok(summary) if p.id == id => log_summary(&p.ws, &p.name, summary, ""),
+            _ => log_not_sent(&p),
+        }
+        remove_pending(p.id);
+    }
 }
 
 /// The longest a CLI command waits for its alerts and their log lines, however many there are.
@@ -755,39 +815,35 @@ const EXIT_LOG_TIME: Duration = Duration::from_millis(250);
 /// sent.
 pub fn wait_before_exit(limit: Duration) {
     let start = Instant::now();
-    let wait_until = |end: Duration| {
+    let wait_until = |end: Duration, done: fn(&PendingPush) -> bool| {
         let mut list = pending();
-        while !list.is_empty() {
+        while !list.iter().all(done) {
             let left = end.saturating_sub(start.elapsed());
             if left.is_zero() {
-                return false;
+                break;
             }
             list = PENDING_DONE.wait_timeout(list, left).unwrap_or_else(PoisonError::into_inner).0;
         }
-        true
     };
-    if wait_until(limit.saturating_sub(EXIT_LOG_TIME)) {
-        return;
-    }
-    let unfinished: Vec<PendingPush> = pending()
-        .iter_mut()
-        .filter(|p| !p.logging)
-        .map(|p| {
-            p.logging = true;
-            p.clone()
-        })
-        .collect();
-    let _ = std::thread::Builder::new().spawn(move || {
-        for p in unfinished {
-            let note = "; the command stopped waiting, and unknown results aren't retried";
-            match &p.sent {
-                Some(sent) => log_summary(&p.ws, &p.name, sent, note),
-                None => append_swarm_log(&p.ws, "WARN", "push", &format!("Web Push {}: result unknown{note}", p.name)),
+    wait_until(limit.saturating_sub(EXIT_LOG_TIME), |p| p.not_started && !p.logging);
+    let unfinished = take_to_log(|_| true);
+    if !unfinished.is_empty() {
+        let logger = std::thread::Builder::new().spawn(move || {
+            for p in unfinished {
+                let note = "; the command stopped waiting, and unknown results aren't retried";
+                match &p.sent {
+                    _ if p.not_started => log_not_sent(&p),
+                    Some(sent) => log_summary(&p.ws, &p.name, sent, note),
+                    None => append_swarm_log(&p.ws, "WARN", "push", &format!("Web Push {}: result unknown{note}", p.name)),
+                }
+                remove_pending(p.id);
             }
-            remove_pending(p.id);
+        });
+        if logger.is_err() {
+            return; // Nothing can write the log
         }
-    });
-    wait_until(limit);
+    }
+    wait_until(limit, |_| false);
 }
 
 /// Send a Web Push on its own thread, so the caller never waits for it. A CLI command then gives its alerts a short,
@@ -828,19 +884,49 @@ pub fn notify_async(
     }
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    pending().push(PendingPush { id, ws: ws.clone(), name: log_name(&tag, ask_id), sent: None, logging: false });
+    pending().push(PendingPush { id, ws: ws.clone(), name: log_name(&tag, ask_id), sent: None, not_started: false, logging: false });
     let ws_c = ws.clone();
     let started = std::thread::Builder::new().spawn(move || {
         let result = open_existing_workspace_db(&ws_c).and_then(|conn| {
-            send_to_devices(&ws_c, &conn, &title, &body, &url, &tag, ask_id, &mut |sent| {
+            send_to_devices(&ws_c, &conn, &title, &body, &url, &tag, ask_id, Arc::new(move |sent: &PushDeliverySummary| {
                 if let Some(p) = pending().iter_mut().find(|p| p.id == id) {
                     p.sent = Some(sent.clone());
                 }
-            })
+            }))
         });
         finish_pending(id, result);
     });
-    if let Err(e) = started {
-        finish_pending(id, Err(e.into()));
+    if started.is_err() {
+        // This can be the command's own thread, so don't write the log here.
+        if let Some(p) = pending().iter_mut().find(|p| p.id == id) {
+            p.not_started = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_threads_are_limited_and_always_given_back() {
+        let all = || (0..MAX_DEVICE_THREADS * 2).filter_map(|_| DeviceThread::reserve()).collect::<Vec<_>>();
+        let held = all();
+        assert_eq!(held.len(), MAX_DEVICE_THREADS);
+        assert!(DeviceThread::reserve().is_none());
+        drop(held);
+        for _ in 0..MAX_DEVICE_THREADS * 2 {
+            // A panic
+            let thread = DeviceThread::reserve().expect("a panic must give its thread back");
+            let panicked = std::thread::spawn(move || {
+                let _thread = thread;
+                panic!("example panic")
+            });
+            assert!(panicked.join().is_err());
+            // A thread that can't start (no computer has room for this stack)
+            let thread = DeviceThread::reserve().expect("a failed start must give its thread back");
+            assert!(std::thread::Builder::new().stack_size(1 << 60).spawn(move || drop(thread)).is_err());
+        }
+        assert_eq!(all().len(), MAX_DEVICE_THREADS);
     }
 }

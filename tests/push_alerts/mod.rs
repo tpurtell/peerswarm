@@ -26,17 +26,17 @@ fn subscribe(ws: &Workspace, conn: &rusqlite::Connection, port: u16, path: &str)
 
 /// A plain HTTP receiver. What it answers depends on the path. `hits` has each request's path, headers and body size.
 #[derive(Clone)]
-struct Receiver { port: u16, hits: Arc<Mutex<Vec<(String, String, usize)>>> }
+struct Receiver { port: u16, hits: Arc<Mutex<Vec<(String, String, usize)>>>, at_once: Arc<Mutex<(usize, usize)>> }
 
 impl Receiver {
     fn start() -> Self { Self::start_with(|| {}) }
     /// `on_lock` runs before the answer to /lock.
     fn start_with(on_lock: impl Fn() + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let me = Self { port: listener.local_addr().unwrap().port(), hits: Arc::default() };
-        let (hits, on_lock) = (Arc::clone(&me.hits), Arc::new(on_lock));
+        let me = Self { port: listener.local_addr().unwrap().port(), hits: Arc::default(), at_once: Arc::default() };
+        let (hits, at_once, on_lock) = (Arc::clone(&me.hits), Arc::clone(&me.at_once), Arc::new(on_lock));
         thread::spawn(move || for mut stream in listener.incoming().flatten() {
-            let (hits, on_lock) = (Arc::clone(&hits), Arc::clone(&on_lock));
+            let (hits, at_once, on_lock) = (Arc::clone(&hits), Arc::clone(&at_once), Arc::clone(&on_lock));
             thread::spawn(move || {
                 let (mut data, mut buf) = (Vec::new(), [0u8; 4096]);
                 let (head, size) = loop {
@@ -45,21 +45,29 @@ impl Receiver {
                     data.extend_from_slice(&buf[..n]);
                     let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
                     let head = String::from_utf8_lossy(&data[..end]).to_string();
-                    let Some(size) = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.parse::<usize>().unwrap())) else { return };
+                    let size = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.parse::<usize>().unwrap())).unwrap_or(0);
                     if data.len() >= end + 4 + size { break (head, size) }
                 };
                 let path = head.split(' ').nth(1).unwrap().trim_start_matches('/').to_string();
                 hits.lock().unwrap().push((path.clone(), head, size));
-                let answer = match path.as_str() {
+                if let Some(port) = path.strip_prefix("redirect-") {
+                    let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/followed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return;
+                }
+                { let mut n = at_once.lock().unwrap(); n.0 += 1; n.1 = n.1.max(n.0); }
+                let answer = match path.split('-').next().unwrap() {
                     "gone" => "410 Gone",
                     "missing" => "404 Not Found",
                     "fail" => "500 Internal Server Error",
                     "drop" => return,
                     "hang" => { thread::sleep(Duration::from_secs(30)); return }
+                    // Expired, but only after /lock has the database.
+                    "lategone" => { thread::sleep(Duration::from_secs(1)); "410 Gone" }
                     "slow" => { thread::sleep(Duration::from_secs(1)); "201 Created" }
                     "lock" => { on_lock(); "201 Created" }
                     _ => "201 Created",
                 };
+                at_once.lock().unwrap().0 -= 1;
                 let _ = write!(stream, "HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             });
         });
@@ -188,7 +196,7 @@ fn cli_alerts_are_sent_before_the_command_exits() {
 
 #[test]
 fn cli_never_waits_past_its_limit_and_keeps_its_output() {
-    for case in ["hang", "slow connection", "silent TLS", "stuck log, sent", "stuck log, hang", "locked database", "hang, then an error exit"] {
+    for case in ["hang", "slow connection", "silent TLS", "stuck log, sent", "stuck log, hang", "locked database", "locked database, more devices", "hang, then an error exit"] {
         let (_tmp, ws, conn) = workspace();
         let locker: Arc<Mutex<Option<rusqlite::Connection>>> = Arc::default();
         let (lock, db) = (Arc::clone(&locker), ws.db_path.clone());
@@ -204,10 +212,14 @@ fn cli_never_waits_past_its_limit_and_keeps_its_output() {
             "slow connection" => (full.as_ref().unwrap().0.local_addr().unwrap().port(), "x", false),
             "silent TLS" => (tls_listener(true).0, "x", false),
             "stuck log, sent" => (receiver.port, "ok", true),
-            "locked database" => (receiver.port, "lock", true),
+            "locked database" | "locked database, more devices" => (receiver.port, "lock", true),
             _ => (receiver.port, "hang", true),
         };
         subscribe(&ws, &conn, port, path);
+        // These answer (or don't) after the first device's result is waiting for the database.
+        let more: &[&str] = if case.ends_with("more devices") { &["slow", "lategone", "hang"] } else { &[] };
+        for path in more { subscribe(&ws, &conn, port, path); }
+        let devices = 1 + more.len() as i64;
         let stuck_log = case.starts_with("stuck log");
         if stuck_log {
             // Opening a pipe that nothing reads blocks, like a log on a disk that's stopped responding.
@@ -230,15 +242,15 @@ fn cli_never_waits_past_its_limit_and_keeps_its_output() {
             assert_eq!(serde_json::from_str::<serde_json::Value>(&ran.out).unwrap()["subject"], SECRET_TEXT);
             assert_eq!(count(&conn, "SELECT COUNT(*) FROM operator_asks"), 1);
         }
-        assert!(receiver.paths().len() <= 1, "{case}: never sent twice");
+        assert!(receiver.paths().len() as i64 <= devices, "{case}: never sent twice");
         // Only the device that accepted it, with the database free, is marked as sent. None is marked as failed.
         let sent = (case == "stuck log, sent") as i64;
-        assert_eq!(count(&conn, "SELECT COUNT(*) FROM push_subscriptions WHERE last_error IS NULL AND (last_sent_at IS NOT NULL)=0"), 1 - sent, "{case}: not sent");
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM push_subscriptions WHERE last_error IS NULL AND (last_sent_at IS NOT NULL)=0"), devices - sent, "{case}: not sent");
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM push_subscriptions WHERE last_error IS NULL AND last_sent_at IS NOT NULL"), sent, "{case}: sent");
         if !stuck_log {
             let log = push_log(&ws);
             assert_eq!(log.len(), 1, "{case}: {log:?}");
-            let want = if case == "locked database" { "accepted=1/1 expired=0 failed=0 unknown=0" } else { "accepted=0/1 expired=0 failed=0 unknown=1" };
+            let want = if case.ends_with("more devices") { "accepted=2/4 expired=1 failed=0 unknown=1" } else if case == "locked database" { "accepted=1/1 expired=0 failed=0 unknown=0" } else { "accepted=0/1 expired=0 failed=0 unknown=1" };
             assert!(log[0].contains(want), "{case}: {}", log[0]);
         }
     }
@@ -281,14 +293,16 @@ fn each_device_gets_its_own_result_and_one_request() {
     if std::env::var("PUSH_ALERTS_COMPARE").is_ok() { return } // the rest needs the fix
     assert!(push_log(&ws)[0].contains("Web Push test: accepted=2/7 expired=2 failed=2 unknown=1"), "{:?}", push_log(&ws));
     // A device that never answers doesn't hold up the others, and isn't marked as failed.
+    // An expired one is still removed, because the database can be used.
     subscribe(&ws, &conn, receiver.port, "hang");
+    subscribe(&ws, &conn, receiver.port, "gone");
     receiver.hits.lock().unwrap().clear();
     let ran = cli(&ws, true, ASK);
     assert_eq!(ran.code, Some(0));
-    assert_eq!(receiver.paths(), ["drop", "fail", "hang", "ok", "slow"]);
+    assert_eq!(receiver.paths(), ["drop", "fail", "gone", "hang", "ok", "slow"]);
     let log = push_log(&ws);
-    assert!(log.len() == 2 && log[1].contains("Web Push ask #1: accepted=2/6 expired=0 failed=2 unknown=2"), "{log:?}");
-    assert!(rows().contains(&"hang sent=false error=None".to_string()), "{:?}", rows());
+    assert!(log.len() == 2 && log[1].contains("Web Push ask #1: accepted=2/7 expired=1 failed=2 unknown=2"), "{log:?}");
+    assert!(rows().contains(&"hang sent=false error=None".to_string()) && !rows().iter().any(|r| r.starts_with("gone")), "{:?}", rows());
 }
 
 #[test]
@@ -414,7 +428,10 @@ struct Prompts { peer: FakeUsagePeer, alerts: Arc<Mutex<usize>>, _hook: push::Te
 
 impl Prompts {
     fn start() -> Self {
-        let peer = FakeUsagePeer::start_sized("claude", SCREEN_CLI, (100, 30), &[("screen", &screen('-'))]);
+        let mut peer = FakeUsagePeer::start_sized("claude", SCREEN_CLI, (100, 30), &[("screen", &screen('-'))]);
+        // The server's first tmux command must be claude's. tmux also runs an after-display-message hook for a pane
+        // that doesn't exist, so a check of another peer would use up the one-time hooks below.
+        peer.ws.config.peers.retain(|id, _| id == "claude");
         let alerts: Arc<Mutex<usize>> = Arc::default();
         let (seen, root) = (Arc::clone(&alerts), peer.ws.repo_root.clone());
         let hook = push::install_test_push_hook(move |p| {
@@ -435,6 +452,7 @@ impl Prompts {
     }
     /// Runs steps such as "SA": a check by the server (S) or a real CLI command (C), of a screen with prompt A, prompt
     /// B or none (-). Others: "S!" pane not found, "S?" screen can't be read, "Se" check fails, "Sr" server restarts,
+    /// "PA" the pane's process is replaced during a server check, "KK" and "KG" it ends before one,
     /// "D" dismiss, "U" undo it, and "W" runs `peerswarm wait`, which also clears the dismissal.
     fn run(&mut self, steps: &str) -> usize {
         for step in steps.split(' ') {
@@ -454,6 +472,8 @@ impl Prompts {
                     assert!(health.pane_alive && health.status != "asking", "the pane must be found, but not its screen: {}", health.status);
                     self.peer.tmux(&["rename-session", "-t", "example-hidden", &session]);
                     self.server();
+                    let status = tmux::get_peer_record(&self.peer.conn, "claude").unwrap().status;
+                    assert_eq!(status, "starting", "the server must find the pane, but not its screen");
                     self.peer.tmux(&["set-hook", "-gu", "after-display-message"]);
                     self.peer.tmux(&["rename-session", "-t", "example-hidden", &session]);
                 }
@@ -461,6 +481,58 @@ impl Prompts {
                     self.peer.conn.execute_batch("CREATE TRIGGER example_probe BEFORE UPDATE OF status ON peers BEGIN SELECT RAISE(ABORT,'example'); END").unwrap();
                     self.server();
                     self.peer.conn.execute_batch("DROP TRIGGER example_probe").unwrap();
+                }
+                ('P', Some(what)) => {
+                    // Another process, already showing a prompt, takes the pane's place after the check reads the PID
+                    // and before it reads the screen.
+                    let dir = self.peer.dir.join("other-process");
+                    std::fs::create_dir(&dir).unwrap();
+                    std::fs::write(dir.join("screen"), screen(what)).unwrap();
+                    self.peer.tmux.track_session("example-other");
+                    self.peer.tmux(&["new-session", "-d", "-x", "100", "-y", "30", "-s", "example-other",
+                        &format!("exec python3 {}/cli.py {}", self.peer.dir.display(), dir.display())]);
+                    let start = Instant::now();
+                    while !tmux::capture_pane("example-other", 0).unwrap().contains("Tab to amend") {
+                        assert!(start.elapsed() < Duration::from_secs(10), "the other process never showed its prompt");
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    let before = tmux::pane_info(&self.peer.target).unwrap();
+                    self.peer.tmux(&["set-hook", "-g", "after-display-message", &format!(
+                        "set-hook -gu after-display-message ; swap-pane -s example-other -t '{}'", self.peer.target)]);
+                    self.server();
+                    let after = tmux::pane_info(&self.peer.target).unwrap();
+                    assert!(!before.0 && !after.0 && before.1 != after.1, "the pane's process must change during the check");
+                    assert!(tmux::capture_pane(&self.peer.target, 0).unwrap().contains("Tab to amend"));
+                }
+                ('K', Some(how)) => {
+                    // The prompt's process ends, the server checks, then a new process starts. 'K': the dead pane
+                    // stays. 'G': the whole session is gone.
+                    let cli = format!("exec python3 {0}/cli.py {0}", self.peer.dir.display());
+                    let (session, window) = self.peer.ws.tmux_session_for("claude");
+                    if how == 'K' {
+                        self.peer.tmux(&["set-option", "-g", "remain-on-exit", "on"]);
+                        self.peer.tmux(&["respawn-pane", "-k", "-t", &self.peer.target, "true"]);
+                        let start = Instant::now();
+                        while !tmux::pane_info(&self.peer.target).is_some_and(|(dead, _)| dead) {
+                            assert!(start.elapsed() < Duration::from_secs(10), "the pane never died");
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        self.server();
+                        self.peer.tmux(&["respawn-pane", "-k", "-t", &self.peer.target, &cli]);
+                    } else {
+                        let pid = tmux::pane_info(&self.peer.target).unwrap().1;
+                        self.peer.tmux(&["kill-session", "-t", &session]);
+                        let start = Instant::now();
+                        while peerswarm::proc_util::is_process_alive(pid, 0) {
+                            assert!(start.elapsed() < Duration::from_secs(10), "the process never ended");
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        self.server();
+                        let mut again = vec!["new-session", "-d", "-x", "100", "-y", "30", "-s", &session];
+                        if let Some(window) = &window { again.extend(["-n", window]); }
+                        again.push(&cli);
+                        self.peer.tmux(&again);
+                    }
                 }
                 ('S', Some('r')) => self.peer.conn = open_workspace_db(&self.peer.ws).unwrap(),
                 ('S', Some(what)) => { self.show(what); self.server(); }
@@ -530,6 +602,13 @@ const APPROVALS: &[(&str, usize, usize, &str)] = &[
     ("SA D SA U CA SA", 1, 1, "dismissal undone after its alert"),
     ("CA D SA S- SA", 1, 1, "a new prompt with the dismissed prompt's reason"),
     ("CA D SA S- CA SA", 1, 0, "the same, another check first"),
+    ("CA D S? SA", 0, 1, "a screen that can't be read must not end a dismissal"),
+    ("SA D S? SA", 1, 2, "the same after its alert"),
+    ("CA D S! S! SA", 0, 1, "a pane that can't be found, whose process is still running, must not end one either"),
+    ("CA D S? S- SA", 1, 1, "then the server sees that it's gone, so the next prompt alerts"),
+    ("CA D KK SA", 1, 1, "a dead pane ends a dismissal, as before"),
+    ("CA D KG SA", 1, 1, "so does a missing pane whose process has ended"),
+    ("S- PA SA", 1, 1, "the pane's process is replaced between its PID and its screen"),
     ("SA D SB", 2, 2, "dismissed, then a different reason"),
     ("CA D SA CB SB", 1, 0, "the same, another check first"),
     // A dismissed prompt stays quiet while it's open, even if `peerswarm wait` ends the dismissal. Once the server sees
@@ -676,4 +755,92 @@ fn an_interrupted_usage_check_alerts_from_the_cli_and_the_server() {
             assert!(log.len() == 1 && log[0].ends_with("Web Push chat: accepted=1/1 expired=0 failed=0 unknown=0"), "{log:?}");
         }
     });
+}
+
+#[test]
+fn sends_use_a_limited_number_of_threads() {
+    in_own_process("sends_use_a_limited_number_of_threads", || {
+        let (_tmp, ws, conn) = workspace();
+        let receiver = Receiver::start();
+        std::env::set_var("PEERSWARM_TEST_PUSH_PLAIN_LOOPBACK", "1");
+        // Failed sends must give their threads back, or the sends below would be one at a time.
+        for n in 0..20 { subscribe(&ws, &conn, receiver.port, &format!("{}-{n}", ["fail", "drop", "gone"][n % 3])); }
+        for _ in 0..2 { push::send_push_to_all(&ws, &conn, "t", "b", "/", "peerswarm-test", None).unwrap(); }
+        conn.execute("DELETE FROM push_subscriptions", []).unwrap();
+        receiver.hits.lock().unwrap().clear();
+        *receiver.at_once.lock().unwrap() = (0, 0);
+        let earlier = push_log(&ws).len();
+        for n in 0..20 { subscribe(&ws, &conn, receiver.port, &format!("slow-{n}")); }
+        for _ in 0..2 { push::notify_async(&ws, "t".into(), "b".into(), "/".into(), "peerswarm-test".into(), None); }
+        push::wait_before_exit(Duration::from_secs(30));
+        let most = receiver.at_once.lock().unwrap().1;
+        // 16 shared, plus each alert's own thread, which sends one at a time while they're all in use, as before.
+        assert!((10..=18).contains(&most), "{most} requests at once");
+        assert_eq!(receiver.paths().len(), 40, "each alert to each device, once");
+        let log = push_log(&ws);
+        assert!(log.len() == earlier + 2 && log[earlier..].iter().all(|l| l.ends_with("accepted=20/20 expired=0 failed=0 unknown=0")), "{log:?}");
+    });
+}
+
+#[test]
+fn an_alert_thread_that_cannot_start_never_writes_a_log_on_the_callers_thread() {
+    in_own_process("an_alert_thread_that_cannot_start_never_writes_a_log_on_the_callers_thread", || {
+        let (_tmp, ws, _conn) = workspace();
+        thread::spawn(|| { thread::sleep(Duration::from_secs(10)); eprintln!("stuck on the log"); std::process::exit(3) });
+        let old_log = ws.swarm_log_path.with_extension("before");
+        if ws.swarm_log_path.exists() { std::fs::rename(&ws.swarm_log_path, &old_log).unwrap(); }
+        let fifo = std::ffi::CString::new(ws.swarm_log_path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // A real failure to start a thread: this user may have no more of them.
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut limit) }, 0);
+        let none = libc::rlimit { rlim_cur: 1, rlim_max: limit.rlim_max };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) }, 0);
+        assert!(thread::Builder::new().spawn(|| {}).is_err(), "threads must not be able to start");
+        let start = Instant::now();
+        push::notify_async(&ws, "t".into(), "b".into(), "/".into(), "peerswarm-chat-x".into(), None);
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        // The log works again and threads can start, so the time-limited step logs the saved result, without waiting.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) }, 0);
+        std::fs::rename(&ws.swarm_log_path, ws.swarm_log_path.with_extension("fifo")).unwrap();
+        let start = Instant::now();
+        push::wait_before_exit(push::EXIT_WAIT);
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        let log = push_log(&ws);
+        assert!(log.len() == 1 && log[0].ends_with("Web Push chat: not sent, because it couldn't be set up"), "{log:?}");
+    });
+}
+
+#[test]
+fn plain_http_is_only_for_a_private_test_workspace() {
+    in_own_process("plain_http_is_only_for_a_private_test_workspace", || {
+        let (_tmp, ws, conn) = workspace();
+        std::env::set_var("PEERSWARM_TEST_PUSH_PLAIN_LOOPBACK", "1");
+        let send = |ws: &Workspace| push::send_push_to_all(ws, &conn, "t", "b", "/", "peerswarm-test", None).unwrap();
+        // The public functions don't check the workspace first, so the sender has to.
+        for outside in ["repo_root", "state_dir", "db_path"] {
+            let mut bad = ws.clone();
+            match outside {
+                "repo_root" => bad.repo_root = "/usr/share".into(),
+                "state_dir" => bad.state_dir = "/usr/share".into(),
+                _ => bad.db_path = "/usr/share/example.db".into(),
+            }
+            let (port, first_bytes) = tls_listener(false);
+            subscribe(&ws, &conn, port, "x");
+            send(&bad);
+            assert_eq!(*first_bytes.lock().unwrap(), [0x16], "{outside}: must use TLS, not plain HTTP");
+            conn.execute("DELETE FROM push_subscriptions", []).unwrap();
+        }
+    });
+}
+
+#[test]
+fn plain_http_in_tests_never_follows_a_redirect() {
+    let (_tmp, ws, conn) = workspace();
+    let (receiver, other) = (Receiver::start(), Receiver::start());
+    subscribe(&ws, &conn, receiver.port, &format!("redirect-{}", other.port));
+    let ran = cli(&ws, true, &["--json", "ask", "test-push"]);
+    println!("REDIRECT first={:?} followed={:?}", receiver.paths().len(), other.paths());
+    assert_eq!((receiver.paths().len(), other.paths()), (1, Vec::<String>::new()), "a redirect must not be followed");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&ran.out).unwrap()["failed"], 1);
 }
