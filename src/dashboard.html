@@ -4679,14 +4679,22 @@ async function openItem(id, keep) { // the item page. keep: the page as it was l
   let asked = ''; try { asked = want ? decodeURIComponent(want[1]) : ''; } catch {}
   openDoc(itemDoc(id));
   const doc = DOC;
-  if (keep && String(keep.id) === String(id)) { doc.itemData = keep.data; doc.iv = Object.assign(keep.iv, { busy: false, timer: 0 }); }
+  if (keep && String(keep.id) === String(id)) {
+    // The page that was left may still have a request on its way, and its answer belongs to that page alone. So this
+    // page takes the view (section, rows shown, opened rows, search, scroll places) and what was last loaded and when,
+    // and starts with a request state of its own. If the item changed meanwhile, the signature says so and it is asked
+    // for again, no sooner than the few seconds allow.
+    const v = keep.iv;
+    doc.itemData = keep.data;
+    doc.iv = Object.assign(itemNewView(), { tab: v.tab, shown: Object.assign({}, v.shown), open: new Set(v.open), q: v.q, top: Object.assign({}, v.top), sig: v.sig, at: v.at, loaded: v.loaded });
+  }
   else { doc.iv = itemNewView(); if (asked === String(id)) doc.iv.tab = want[2]; }
   itemHash(doc);
   if (!doc.itemData) itemLoad(doc);                          // first, so that what is drawn says it is loading
   itemPaint(doc);
   if (doc.itemData) { itemScroller().scrollTop = keep.top || 0; const b = $('ittab-' + doc.iv.tab); if (b) b.focus({ preventScroll: true }); itemSync(); }
 }
-function itemKeep(doc) { return { id: doc.itemId, data: doc.itemData, iv: doc.iv, top: itemScroller().scrollTop }; }
+function itemKeep(doc) { clearTimeout(doc.iv.timer); doc.iv.timer = 0; return { id: doc.itemId, data: doc.itemData, iv: doc.iv, top: itemScroller().scrollTop }; }
 document.addEventListener('input', (e) => { // "Find in updates": the list follows what is typed; the box itself is never redrawn
   const t = e.target; if (!t || t.id !== 'itFind' || !docLive(DOC) || !DOC.iv) return;
   const doc = DOC; clearTimeout(doc.iv.findT);
