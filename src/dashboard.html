@@ -2586,6 +2586,7 @@ function invalidatePaneHistories() {
   }
   if (typeof document !== 'undefined' && document.querySelectorAll) {
     document.querySelectorAll('.term-b').forEach(el => { el._sig = null; el._skey = null; el.innerHTML = ''; });
+    document.querySelectorAll('.tv.inpage').forEach(el => { el._sig = null; if (el._view) el._view.clear(); });
   }
   if (typeof HTML_CACHE !== 'undefined') HTML_CACHE.peerOverview = null;
 }
@@ -7083,11 +7084,11 @@ function openReading(peer, from) {
   openSheet('readSheet');
   READ_VIEW.clear(); READ_VIEW.mode = 'width';
   readDraw();
+  if (from === 'console') READ.tick = setInterval(() => { if (!document.hidden) readDraw(); }, 1000);   // the terminal has its own
   // The whole page is already filled, so it makes no difference if the browser refuses or has no full screen.
   const el = $('readSheet'), full = el.requestFullscreen || el.webkitRequestFullscreen;
   if (full) { try { Promise.resolve(full.call(el)).catch(() => {}); } catch {} }
 }
-setInterval(() => { if (READ && READ.from === 'console' && !document.hidden) readDraw(); }, 1000);
 function fullEl() { return document.fullscreenElement || document.webkitFullscreenElement || null; }
 function readDraw() {
   if (!READ) return;
@@ -7098,7 +7099,8 @@ function readDraw() {
     live = termLive(); text = termLiveText();
   } else {
     const s = PANES[READ.peer];
-    if (s) { if (READ.sig !== s.content_hash) { READ.sig = s.content_hash; READ_VIEW.draw(consoleScreen(s)); } }
+    const sig = s ? `${s.content_hash}|${PANE_REDACTION_REV || ''}|${s.width}x${s.height}|${s.ansi_content}` : '';   // as in Consoles
+    if (s && READ.sig !== sig && !(PANES_FROZEN && READ.sig && READ.rev === PANE_REDACTION_REV)) { READ.sig = sig; READ.rev = PANE_REDACTION_REV; READ_VIEW.draw(consoleScreen(s)); }
     live = !!s && CONN === 'live' && !PANES_FROZEN;
     text = live ? 'Live' : !s ? 'No screen' : PANES_FROZEN ? 'Frozen' : `Not live · ${agoWords(s.updated_at)}`;
   }
@@ -7107,7 +7109,7 @@ function readDraw() {
 }
 function readClosed() {
   const was = READ; if (!was) return;
-  READ = null; READ_VIEW.clear();
+  READ = null; READ_VIEW.clear(); clearInterval(was.tick);
   if (fullEl()) { try { Promise.resolve((document.exitFullscreen || document.webkitExitFullscreen).call(document)).catch(() => {}); } catch {} }
   if (was.from === 'terminal' && TERM) {
     if (TERM.control && performance.now() - TERM.renewedAt > 14000) termEnded('Your control ended while you were reading. Your next key takes it again.');

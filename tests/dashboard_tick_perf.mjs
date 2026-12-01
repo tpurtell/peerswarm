@@ -444,7 +444,7 @@ function cut(a, b) {
   const HTML_CACHE = { peerOverview: '<div>cached</div>' };
   const ctx = {
     SNAP: { peers: [{ id: 'agy', vendor: 'google', status: 'busy' }] },
-    UI: { tab: 'swarm', seg: { swarm: 'consoles' }, pane: null, paneMode: 'reader' },
+    UI: { tab: 'swarm', seg: { swarm: 'consoles' }, pane: null, consoleMode: 'reader' },
     PEER_OPEN: null,
     PEER_MODE: 'overview',
     PANES_FROZEN: false,
