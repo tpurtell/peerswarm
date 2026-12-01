@@ -242,6 +242,8 @@
   .grp > .list { display: none; border-top: 1px solid var(--line); }
   .grp.open > .list { display: flex; }
   .grp.open > .grp-h .xp-chev { transform: rotate(90deg); }
+  .grp.none > .grp-h { min-height: 36px; padding: 6px 14px; cursor: default; color: var(--tx2); }   /* a board group with nothing in it: one short line */
+  .grp.none > .grp-h .xp-chev { visibility: hidden; }
 
   .pill, .tag { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex: none; font-variant-numeric: tabular-nums; }
   .pill { height: 24px; padding: 0 9px; border-radius: 999px; font-size: 12.5px; font-weight: 700; background: var(--mute-bg); color: var(--tx2); }
@@ -1790,6 +1792,7 @@ UI.seg = Object.assign({ swarm: 'peers', work: 'board', hw: 'gpus' }, UI.seg || 
 function saveUI() { LS.set('ps_ui', UI); }
 let PANES_FROZEN = false;
 let SHOW_CLOSED_MILESTONES = false;
+const BOARD_SHOWN = {};     // how many rows a board group shows once "Show more" was pressed, by view and group. Never saved
 let MS_VIEW = null;         // the board view chosen while this page is open: a milestone's id as text, or 'none'. Never saved; null follows the current milestone
 let JOB_LIMIT = 40, SUB_LIMIT = 30, MAIL_LIMIT = 25, EVENT_LIMIT = 40;
 let PEER_OPEN = null;       // coordinator shown in the coordinator view
@@ -3057,9 +3060,16 @@ function renderWork() {
         { key: 'open', title: 'Open', items: list.filter(i => i.status === 'open') },
         { key: 'done', title: 'Done', items: list.filter(i => i.status === 'done' || i.status === 'cancelled') }];
     }
-    put('kanbanBoard', groups.map(g => grp(`grp:${UI.itemGroup}:${g.key}`, g.title, g.items.length,
-      ((rows) => (rows.map(i => itemRow(i)).join('') || '<div class="empty">None</div>')
-        + (g.items.length > rows.length ? `<div class="empty">Showing ${rows.length} of ${g.items.length}. Search finds the rest.</div>` : ''))(withPinned(sorted('board', g.items), 40, PIN.item)))).join(''));
+    const fa = document.activeElement, moreK = fa && fa.dataset && fa.dataset.act === 'more-board' ? fa.dataset.k : null;   // a redraw keeps the keyboard on "Show more"
+    const drawn = put('kanbanBoard', groups.map(g => {
+      const title = `grp:${UI.itemGroup}:${g.key}`;
+      if (!g.items.length) return `<section class="card grp none"><div class="grp-h">${CHEV}<span>${g.title}</span><span class="ct">0</span></div></section>`;
+      // Only the rows that are shown are built. "Show more" adds the next 40, so no item is out of reach.
+      const k = `${view}:${UI.itemGroup}:${g.key}`, rows = withPinned(sorted('board', g.items), BOARD_SHOWN[k] || 40, PIN.item), left = g.items.length - rows.length, n = Math.min(40, left);
+      return grp(title, g.title, g.items.length, rows.map(i => itemRow(i)).join('')
+        + (left > 0 ? `<button class="btn ghost" data-act="more-board" data-k="${esc(k)}">Show ${n} more${left > n ? ` (${left} left)` : ''}</button>` : ''));
+    }).join(''));
+    if (drawn && moreK != null) [...$('kanbanBoard').querySelectorAll('[data-act="more-board"]')].find(b => b.dataset.k === moreK)?.focus({ preventScroll: true });
   } else if (seg === 'merges') {
     const cl = SNAP.budget?.cluster || {};
     const nOpen = pendingMerges().length;
@@ -6834,7 +6844,7 @@ function showItem(id) {
   history.replaceState(null, '', '#work/board');
   UI.itemKind = 'all'; UI.itemGroup = 'status';
   const mss = SNAP.milestones || [], view = msView(), key = msKeyOf(it, mss);
-  if (view !== 'all' && view !== key) { MS_VIEW = key; toast(`Item #${it.id} is in ${msName(key, mss)}. The board now shows ${msName(key, mss)}.`, { ms: 6000 }); }   // the board shows one milestone: go to the item's, and say so
+  if (view !== 'all' && view !== key) { MS_VIEW = key; toast(key === 'none' ? `Item #${it.id} has no milestone. The board now shows items with no milestone.` : `Item #${it.id} is in ${msName(key, mss)}. The board now shows ${msName(key, mss)}.`, { ms: 6000 }); }   // the board shows one milestone: go to the item's, and say so
   const g = it.status === 'in_progress' ? 'in_progress' : (it.status === 'review' || it.status === 'blocked') ? 'review' : it.status === 'open' ? 'open' : 'done';
   X.add('grp:status:' + g); X.add('item:' + it.id); persistOpen();
   PIN.item = it.id;
@@ -9188,6 +9198,11 @@ const ACT = {
   'job-filter'(d) { UI.jobFilter = d.f; JOB_LIMIT = 40; saveUI(); renderHw(); },
   'item-kind'(d) { UI.itemKind = d.kind; saveUI(); renderWork(); },
   'ms-view'(d) { MS_VIEW = d.ms; renderWork(); },
+  'more-board'(d, el) {
+    const had = document.activeElement === el;
+    BOARD_SHOWN[d.k] = (BOARD_SHOWN[d.k] || 40) + 40; renderWork();
+    if (had && document.activeElement?.dataset?.act !== 'more-board') document.querySelector(`#kanbanBoard [data-xk="grp:${CSS.escape(d.k.slice(d.k.indexOf(':') + 1))}"] .grp-h`)?.focus({ preventScroll: true });   // every row is shown: the keyboard goes to the group's heading
+  },
   'milestones-closed'() { SHOW_CLOSED_MILESTONES = !SHOW_CLOSED_MILESTONES; renderWork(); },
   'ocr-toggle'() { toggleOcr(); },
   'ocr-fallback-toggle'() { toggleOcrFallback(); },
