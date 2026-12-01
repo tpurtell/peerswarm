@@ -18,6 +18,7 @@ use crate::review;
 use crate::schedule;
 use crate::server_watch;
 use crate::sessions;
+use crate::situations;
 use crate::summarizer;
 use crate::tmux;
 use crate::usage;
@@ -302,17 +303,18 @@ fn collect_pass(
                 NO_PROMPT.to_string()
             };
             let pid = health.pane_pid.unwrap_or(0);
-            let read = (asking || prompt_alerts::needs_read(conn, peer_id))
-                .then(|| tmux::read_screen(&health.tmux_target, 120, true).ok().flatten())
+            // The same verified read as the screen check, for the same process that this check just verified.
+            let look = (asking || prompt_alerts::needs_read(conn, peer_id))
+                .then(|| situations::look_now(ws, conn, peer_id))
                 .flatten()
-                .filter(|r| r.pid == pid);
+                .filter(|(pane, _)| pane.pid == pid);
             let seen = |changed| if asking { prompt_alerts::Check::Prompt { changed } } else { prompt_alerts::Check::NoPrompt { changed } };
             let input = prompt_alerts::Input {
                 check: seen(true),
                 process: Some(prompt_alerts::Process::of(pid)), // Always known here, so a new prompt always alerts
-                macs: if asking { prompt_alerts::Macs::of(ws, &prompt, screen, pid, read.as_ref()) } else { None },
+                macs: if asking { prompt_alerts::Macs::of(ws, &prompt, screen, pid, look.as_ref()) } else { None },
                 dismissed: health.status_dismissed,
-                ds: prompt_alerts::read_ds(ws, conn, peer_id, read.as_ref()),
+                ds: prompt_alerts::read_ds(ws, conn, peer_id, look.as_ref()),
                 reminders_on: ws.config.alerts.reminders,
                 now,
             };

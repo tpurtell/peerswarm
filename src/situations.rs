@@ -581,6 +581,14 @@ fn look_at(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<Look> {
     })
 }
 
+/// One verified read of a coordinator's pane, also used by the alerts. None if any part of it isn't certain.
+pub(crate) fn look_now(ws: &Workspace, conn: &Connection, peer_id: &str) -> Option<(PaneId, tmux::PaneLook)> {
+    match look_at(ws, conn, peer_id) {
+        Ok(Look::Read { pane, look }) => Some((pane, *look)),
+        _ => None,
+    }
+}
+
 /// A settled screen to check with the next summary call.
 pub(crate) struct Check {
     pub peer_id: String,
@@ -614,6 +622,11 @@ impl Watcher {
             return Vec::new(); // the alerts ignore saved rows too
         }
         ws.config.peers.iter().filter_map(|(peer_id, peer)| {
+            // PeerSwarm is using this pane, such as for its own usage check. That isn't a stuck screen, so don't look
+            // now. If the lock is free, this gives it back at once.
+            if matches!(tmux::try_peer_input_lock(ws, peer_id), Ok(None)) {
+                return None;
+            }
             let look = look_at(ws, conn, peer_id).ok()?; // tmux or the DB failed: change nothing
             self.see(ws, conn, peer_id, &peer.cli, look, Instant::now()).ok().flatten()
         }).collect()
