@@ -3307,7 +3307,7 @@ pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
         "agy" => {
             static MODEL: OnceLock<Regex> = OnceLock::new();
             MODEL.get_or_init(|| Regex::new(r"^\? for shortcuts\s+Gemini\s+\d+(?:\.\d+)?\s+(?:Neon|Carbon|Hydrogen)$").unwrap()).is_match(pieces[0])
-                && pieces[1..].iter().all(|piece| matches!(*piece, "low" | "medium" | "high" | "xhigh" | "0 subagent(s)"))
+                && pieces[1..].iter().all(|piece| matches!(*piece, "low" | "medium" | "high" | "xhigh" | "max" | "0 subagent(s)"))
         }
         "codex" => {
             static MODEL: OnceLock<Regex> = OnceLock::new();
@@ -3419,7 +3419,20 @@ pub(crate) fn feedback_question_shown(screen: &str) -> bool {
 fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     let prompt = lines.iter().rposition(|l| cli_prompt_line(cli, l))?;
-    let mut out: Vec<String> = lines[..=prompt].iter().map(|l| l.to_string()).collect();
+    // For agy, a completed turn that launched a background command (e.g. `peerswarm wait`)
+    // leaves a collapsed tool summary row `● Running (<cmd>...)` above the prompt box while
+    // the active command moves below the prompt box as `● [HH:MM:SS] ... running`. Ignore
+    // only that collapsed summary row strictly above the prompt box; active turns still fail
+    // `idle_footer_proven` (`esc to cancel`) and braille-spinner checks.
+    static AGY_TURN_RUNNING: OnceLock<Regex> = OnceLock::new();
+    let agy_turn_running = AGY_TURN_RUNNING.get_or_init(|| Regex::new(r"^\s*● Running \(").unwrap());
+    let prompt_box_top = prompt.checked_sub(1).filter(|&i| is_box_rule_line(lines[i])).unwrap_or(prompt);
+    let mut out: Vec<String> = lines[..=prompt]
+        .iter()
+        .enumerate()
+        .filter(|&(i, l)| !(cli == "agy" && i < prompt_box_top && agy_turn_running.is_match(l)))
+        .map(|(_, l)| l.to_string())
+        .collect();
     if cli == "claude" {
         if let Some(below) = claude_idle_with_helper_rows(&lines[prompt + 1..]) {
             out.extend(below);
@@ -3428,22 +3441,27 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
     }
     static AGY_ROW: OnceLock<Regex> = OnceLock::new();
     let agy_row = AGY_ROW.get_or_init(|| Regex::new(concat!(
-        // Real rows: the item #131 screen, and docs/screenshots/phone-consoles.png.
-        r"^\s*● Agent\([^:()]+: .+\)(?: · Gemini \d+(?:\.\d+)? (?:Neon|Carbon|Hydrogen))?\s{2,}Generating · (?:\d+h)?(?:\d+m)?\d+s$",
+        // Real rows: item #131 screen, docs/screenshots/phone-consoles.png, and 80x50 live agy panes
+        // where the right-hand status column shows "Generating", a truncated status ("Genera...",
+        // "Gener...", "Target ..."), or another non-asking step label followed by " · <duration>".
+        r"^\s*● Agent\([^:()]+: .+\)(?: · Gemini \d+(?:\.\d+)? (?:Neon|Carbon|Hydrogen))?\s{2,}\S[^·\r\n]* · (?:\d+h)?(?:\d+m)?\d+s$",
         // A background command, as in classify_screen.
         r"|^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\] .*\brunning$")).unwrap());
+    static AGY_ASKS: OnceLock<Regex> = OnceLock::new();
+    let agy_asks = AGY_ASKS.get_or_init(|| Regex::new(r"(?i)approv|permission|your input|needs you|waiting for|\[y/n\]|confirm|question").unwrap());
     static AGY_COUNT: OnceLock<Regex> = OnceLock::new();
     let agy_count = AGY_COUNT.get_or_init(|| Regex::new(r"^[1-9]\d* subagent\(s\)$").unwrap());
     // A real idle footer (item #141): "... · high · 1 task(s) · /tasks · AI Credits: 17136"
     static AGY_TASKS: OnceLock<Regex> = OnceLock::new();
     let agy_tasks = AGY_TASKS.get_or_init(|| Regex::new(r"^[1-9]\d* task\(s\)$").unwrap());
     static AGY_CREDITS: OnceLock<Regex> = OnceLock::new();
-    let agy_credits = AGY_CREDITS.get_or_init(|| Regex::new(r"^AI Credits: \d+$").unwrap());
+    let agy_credits = AGY_CREDITS.get_or_init(|| Regex::new(r"^AI Credits: (?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)$").unwrap());
     let mut below_prompt_box = false; // agy's rows come after the line under its prompt, so never inside a draft
     for line in &lines[prompt + 1..] {
         if cli == "agy" {
             below_prompt_box |= is_box_rule_line(line);
-            if below_prompt_box && agy_row.is_match(line.trim_end()) { continue; }
+            let trimmed = line.trim_end();
+            if below_prompt_box && agy_row.is_match(trimmed) && !agy_asks.is_match(trimmed) { continue; }
             if line.starts_with("? for shortcuts") {
                 let mut after_tasks = false; // "/tasks" is accepted only right after the task count
                 out.push(line.split('·').map(str::trim).filter(|piece| {

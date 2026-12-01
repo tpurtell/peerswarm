@@ -328,7 +328,11 @@ pub fn collect_once(
                     }
                 }
                 if peer_cfg.cli == "agy" {
+                    let _ = usage::sync_agy_footer_credits(ws, conn, peer_id, &plain, captured_at);
                     let _ = usage::sync_agy_pane_subagents(conn, peer_id, &plain);
+                }
+                if peer_cfg.cli == "claude" {
+                    let _ = usage::sync_claude_cached_usage(ws, conn, peer_id);
                 }
             }
         }
@@ -442,12 +446,15 @@ fn collector_loop(
 ) {
     let poll_every = Duration::from_secs(ws.config.dashboard.poll_interval_secs.max(1));
     let gpu_every = Duration::from_secs(ws.config.dashboard.gpu_poll_interval_secs.max(5));
-    let usage_every = Duration::from_secs(usage::usage_probe_interval_secs(&ws));
     let gh_watch_every = Duration::from_secs(ws.config.github.watch_interval_secs.max(60));
+    let usage_startup_grace = Duration::from_secs(20);
+    let usage_retry_backoff = Duration::from_secs(90);
 
+    let started_at = Instant::now();
     let mut last_gpu = Instant::now() - gpu_every;
-    let mut last_usage = Instant::now() - usage_every + Duration::from_secs(20);
     let mut last_gh_watch = Instant::now() - gh_watch_every;
+    let mut usage_retry_after: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
+    let mut usage_waiting_idle: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut last_mirrored_event_id: i64 = db::open_workspace_db(&ws)
         .ok()
         .and_then(|c| {
@@ -459,7 +466,6 @@ fn collector_loop(
 
     while !stop.load(Ordering::Relaxed) {
         let do_gpu = first_pass || last_gpu.elapsed() >= gpu_every;
-        let do_usage = opts.enable_usage_probe && last_usage.elapsed() >= usage_every;
         let do_gh_watch = opts.enable_gh_watch
             && !ws.config.github.intake_enabled
             && !ws.config.github.watch_repos.is_empty()
@@ -470,10 +476,82 @@ fn collector_loop(
                 &ws,
                 &mut conn,
                 do_gpu,
-                do_usage,
+                false,
                 opts.enable_auto_failover,
                 opts.enable_watchdog,
             );
+
+            // State-transition / overdue usage watcher: instead of firing once on a dumb 30m
+            // timer and bailing for another 30m when a peer is busy, watch each overdue peer on
+            // every collector tick and probe immediately on the first idle/waiting empty prompt.
+            if opts.enable_usage_probe && started_at.elapsed() >= usage_startup_grace {
+                let now_utc = chrono::Utc::now();
+                let now_inst = Instant::now();
+                for peer_id in ws.config.peers.keys() {
+                    if usage_retry_after
+                        .get(peer_id)
+                        .is_some_and(|until| now_inst < *until)
+                    {
+                        continue;
+                    }
+                    if !usage::peer_usage_probe_due(&ws, &conn, peer_id, now_utc) {
+                        usage_waiting_idle.remove(peer_id);
+                        continue;
+                    }
+                    match usage::peer_ready_for_usage_probe(&ws, &conn, peer_id) {
+                        Ok(true) => {
+                            let waited = usage_waiting_idle.remove(peer_id).unwrap_or(false);
+                            match usage::probe_peer_usage(&ws, &conn, peer_id, false) {
+                                Ok(Some(snap)) => {
+                                    let _ = usage::clear_pending_usage_refresh(&conn, peer_id);
+                                    usage_retry_after.remove(peer_id);
+                                    let note = if waited { " (after idle transition)" } else { "" };
+                                    db::append_swarm_log(
+                                        &ws,
+                                        "INFO",
+                                        "usage-probe",
+                                        &format!(
+                                            "Probed {peer_id}{note}: weekly={} 5h={} source={}",
+                                            usage::fmt_opt_pct(snap.weekly_remaining_pct),
+                                            usage::fmt_opt_pct(snap.five_hour_remaining_pct),
+                                            snap.source
+                                        ),
+                                    );
+                                }
+                                Ok(None) => {
+                                    // Peer transitioned back to busy or reading failed mid-check;
+                                    // short per-peer retry backoff (90s) rather than 30m bail.
+                                    usage_retry_after.insert(peer_id.clone(), Instant::now() + usage_retry_backoff);
+                                }
+                                Err(err) => {
+                                    usage_retry_after.insert(peer_id.clone(), Instant::now() + usage_retry_backoff);
+                                    db::append_swarm_log(
+                                        &ws,
+                                        "WARN",
+                                        "usage-probe",
+                                        &format!("Probe failed for {peer_id}: {err}"),
+                                    );
+                                }
+                            }
+                        }
+                        Ok(false) => {
+                            // Peer is overdue but currently busy/not at an empty prompt.
+                            // Do NOT reset any interval timer: keep watching every tick.
+                            usage_waiting_idle.insert(peer_id.clone(), true);
+                        }
+                        Err(err) => {
+                            usage_retry_after.insert(peer_id.clone(), Instant::now() + usage_retry_backoff);
+                            db::append_swarm_log(
+                                &ws,
+                                "WARN",
+                                "usage-probe",
+                                &format!("Readiness check failed for {peer_id}: {err}"),
+                            );
+                        }
+                    }
+                }
+            }
+
             if do_gh_watch {
                 if let Err(err) = github::poll_watched_repos(&ws, &conn) {
                     db::append_swarm_log(&ws, "WARN", "gh-watch", &format!("poll failed: {err}"));
@@ -500,9 +578,6 @@ fn collector_loop(
             }
             if do_gpu {
                 last_gpu = Instant::now();
-            }
-            if do_usage {
-                last_usage = Instant::now();
             }
             first_pass = false;
             version.fetch_add(1, Ordering::Relaxed);
@@ -2884,7 +2959,10 @@ fn handle_operator_post(
                         Ok(UnknownPeer) => (404, "Not Found", "unknown_peer", "Unknown peer"),
                         Ok(Unsupported) => (422, "Unprocessable Entity", "unsupported_peer", "This peer does not support usage refresh"),
                         Ok(Unavailable) => (409, "Conflict", "peer_unavailable", "Peer is not running; no new reading"),
-                        Ok(Busy) => (409, "Conflict", "peer_busy", "Peer is not at an empty prompt; try again when idle"),
+                        Ok(Busy) => {
+                            let _ = usage::queue_pending_usage_refresh(&conn, peer_id);
+                            (409, "Conflict", "peer_busy", "Peer is not at an empty prompt; queued to refresh automatically when idle")
+                        }
                         Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "A peer input action is already running"),
                         Ok(ScreenChanged) => (409, "Conflict", "screen_changed", "The terminal changed during refresh; no further keys sent, existing reading kept"),
                         Ok(NoReading) => (504, "Gateway Timeout", "no_reading", "No new usage reading received; existing data kept"),

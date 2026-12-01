@@ -368,6 +368,8 @@ fn agy_footer_credits(screen: &str, at: DateTime<Utc>) -> Option<PaidReading> {
 
 /// Claude's "Usage credits" section, from a checked usage screen. The real layout, with made-up values:
 ///   Usage credits / ███░░░ 12% used / $6 / $50 spent · Resets Jan 1, 2027 (Asia/Taipei)
+/// Narrow (<62 col) layout:
+///   Usage credits · $6 / $50 spent · Resets Jan 1, 2027 (Asia/Taipei) / ███░░░ / 12% used
 /// Only text below the screen's own tabs and its quota sections counts. Any other layout or currency is not known.
 /// The section does not say which account it is for (see `save_paid`).
 fn claude_spending(screen: &str, at: DateTime<Utc>) -> Option<PaidReading> {
@@ -381,10 +383,23 @@ fn claude_spending(screen: &str, at: DateTime<Utc>) -> Option<PaidReading> {
     let rows: Vec<&str> = text.lines().map(str::trim).collect();
     let tabs = rows.iter().rposition(|row| claude_usage_tabs(row))?;
     let quota = tabs + 1 + rows[tabs + 1..].iter().position(|row| row.starts_with("Current week") || row.starts_with("Current session"))?;
-    let heading = quota + rows[quota..].iter().position(|row| *row == "Usage credits")?;
-    let mut section = rows[heading + 1..].iter().filter(|row| !row.is_empty());
-    if !bar.is_match(section.next()?) { return None; }
-    let c = amounts.captures(section.next()?)?;
+    let heading = quota + rows[quota..].iter().position(|row| {
+        *row == "Usage credits" || row.starts_with("Usage credits · ")
+    })?;
+    let c = if let Some(inline) = rows[heading].strip_prefix("Usage credits · ") {
+        let mut section = rows[heading + 1..].iter().filter(|row| !row.is_empty());
+        // Narrow layout puts the bar on the next line and `N% used` on the line after (or together).
+        let next1 = section.next()?;
+        if !bar.is_match(next1) {
+            let next2 = section.next()?;
+            if !bar.is_match(next2) { return None; }
+        }
+        amounts.captures(inline)?
+    } else {
+        let mut section = rows[heading + 1..].iter().filter(|row| !row.is_empty());
+        if !bar.is_match(section.next()?) { return None; }
+        amounts.captures(section.next()?)?
+    };
     let usd = |whole: usize, cents: usize| {
         let cents: u64 = format!("{:0<2}", c.get(cents).map_or("", |m| m.as_str())).parse().ok()?;
         let total = whole_number(&c[whole])?.checked_mul(100)?.checked_add(cents)?;
@@ -394,8 +409,22 @@ fn claude_spending(screen: &str, at: DateTime<Utc>) -> Option<PaidReading> {
         let (date, zone) = m.as_str().strip_suffix(')')?.rsplit_once(" (")?;
         // A zone with summer time needs the offset on that date, so only fixed ones are read. Without one, no reset.
         if !matches!(zone, "Asia/Taipei" | "Asia/Shanghai" | "Asia/Singapore" | "Asia/Hong_Kong" | "UTC" | "GMT") { return None; }
-        let midnight = NaiveDate::parse_from_str(date, "%b %e, %Y").ok()?.and_hms_opt(0, 0, 0)?;
-        let local = extract_tz_offset(zone)?.from_local_datetime(&midnight).single()?;
+        let offset = extract_tz_offset(zone)?;
+        let midnight = NaiveDate::parse_from_str(date, "%b %e, %Y")
+            .ok()
+            .or_else(|| {
+                // Claude omits the year when the reset date falls within the current calendar year (e.g. "Dec 1").
+                let local_now = at.with_timezone(&offset);
+                let with_year = format!("{date}, {}", local_now.year());
+                let mut d = NaiveDate::parse_from_str(&with_year, "%b %e, %Y").ok()?;
+                if d < local_now.date_naive() {
+                    let next_year = format!("{date}, {}", local_now.year() + 1);
+                    d = NaiveDate::parse_from_str(&next_year, "%b %e, %Y").ok()?;
+                }
+                Some(d)
+            })?
+            .and_hms_opt(0, 0, 0)?;
+        let local = offset.from_local_datetime(&midnight).single()?;
         Some(local.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
     });
     Some(PaidReading::Spending {
@@ -812,6 +841,24 @@ fn saved_paid(conn: &Connection, peer_id: &str, account_id: &str) -> Option<Paid
     (amounts && saved.observed_at().is_some()).then_some(saved)
 }
 
+fn account_label_matches_account_id(label: &str, account_id: &str) -> bool {
+    let label = label.trim();
+    if label.eq_ignore_ascii_case(account_id) {
+        return true;
+    }
+    if let Some((local, domain)) = label.split_once('@') {
+        if local.eq_ignore_ascii_case(account_id) {
+            return true;
+        }
+        if let Some(stem) = domain.split('.').next() {
+            if stem.eq_ignore_ascii_case(account_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether these credits are this account's, checked in the same transaction as the save. It must be the only active
 /// account. A footer never says whose it is, so it counts only for a peer with one account. If the screen names an
 /// account, it must match: this account's ID, or with only one account, the name on its last reading.
@@ -829,7 +876,7 @@ fn paid_is_this_accounts(conn: &Connection, peer_id: &str, account_id: &str, pai
     let named = match label {
         None => true,
         Some(label) if rows == 1 => last_label.map_or(true, |last| last.eq_ignore_ascii_case(label)),
-        Some(label) => [label, label.split('@').next().unwrap_or(label)].iter().any(|n| n.eq_ignore_ascii_case(account_id)),
+        Some(label) => account_label_matches_account_id(label, account_id),
     };
     Ok(active && named && (!from_footer || rows == 1))
 }
@@ -841,12 +888,48 @@ fn save_paid(conn: &Connection, peer_id: &str, account_id: &str, paid: &PaidRead
     set_meta(conn, &paid_key(peer_id, account_id), &serde_json::to_string(paid)?)
 }
 
+/// Saves only a credits reading (with optional account label verification) without touching quota values or times.
+fn record_paid_reading(conn: &Connection, peer_id: &str, account_id: &str, paid: &PaidReading, label: Option<&str>) -> Result<bool> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let saved = if paid_is_this_accounts(&tx, peer_id, account_id, paid, label)? {
+        save_paid(&tx, peer_id, account_id, paid)?;
+        true
+    } else {
+        false
+    };
+    tx.commit()?;
+    Ok(saved)
+}
+
 /// Saves only the footer's credits: no quota value, no quota time and no `last_checked_at`.
 fn record_footer_credits(conn: &Connection, peer_id: &str, account_id: &str, paid: &PaidReading) -> Result<()> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if paid_is_this_accounts(&tx, peer_id, account_id, paid, None)? { save_paid(&tx, peer_id, account_id, paid)?; }
-    tx.commit()?;
+    let _ = record_paid_reading(conn, peer_id, account_id, paid, None)?;
     Ok(())
+}
+
+/// Passive zero-keystroke scrape of agy's footer AI Credits during collector ticks.
+/// Throttled to avoid redundant SQLite writes when the balance is unchanged within 60s.
+pub fn sync_agy_footer_credits(
+    ws: &Workspace,
+    conn: &Connection,
+    peer_id: &str,
+    screen: &str,
+    captured_at: DateTime<Utc>,
+) -> Result<bool> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else { return Ok(false); };
+    if peer_cfg.cli != "agy" { return Ok(false); }
+    let Some(paid) = agy_footer_credits(screen, captured_at) else { return Ok(false); };
+    let account_id = crate::accounts::active_account_id(conn, peer_id)?;
+    if let Some(prev) = saved_paid(conn, peer_id, &account_id) {
+        let same_amount = matches!(
+            (&prev, &paid),
+            (PaidReading::Balance { amount: a, .. }, PaidReading::Balance { amount: b, .. }) if a == b
+        );
+        if same_amount && prev.observed_at().is_some_and(|t| (captured_at - t).num_seconds() < 60) {
+            return Ok(false);
+        }
+    }
+    record_paid_reading(conn, peer_id, &account_id, &paid, None)
 }
 
 /// Persist a parsed quota snapshot to `accounts` and (throttled) `usage_snapshots`, with its reading times. All of it
@@ -1421,6 +1504,15 @@ fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idl
             continue;
         }
         let Some(reading) = proven else { continue; };
+        // Claude's /usage panel renders stale cached percentages first with "Refreshing usage…"
+        // while its live /api/oauth/usage fetch is in flight. Wait up to 5s for the live fetch
+        // to complete so we capture fresh quota + Usage credits before pressing Escape.
+        if cli == "claude"
+            && typed.elapsed() < Duration::from_secs(5)
+            && (current.contains("Refreshing usage") || current.contains("Loading usage data"))
+        {
+            continue;
+        }
         let confirm = tmux::capture_pane(&pane.id, 0)?;
         if !usage_overlay(cli, &confirm) { return Ok(UsageCommand::ScreenChanged); }
         if confirm != current { continue; } // still drawing: read it again, with no key pressed
@@ -1646,6 +1738,11 @@ pub(crate) fn probe_peer_usage_locked(
     if let Some(ref p) = parsed {
         if crate::accounts::active_account_id(conn, peer_id)? != account_id { return Ok(None); }
         record_usage_snapshot_at(conn, peer_id, &account_id, p, read_at)?;
+        // Claude's /usage modal caps its scrollbox to 27 rows, so "Usage credits" can be clipped
+        // below "What's contributing to your usage?". Backfill credits from ~/.claude.json cache.
+        if peer_cfg.cli == "claude" && p.paid.is_none() {
+            let _ = sync_claude_cached_usage(ws, conn, peer_id);
+        }
         if open { return Ok(None); } // saved, but not a success: usage.screen_not_restored says why
         let _ = log_event(
             conn,
@@ -1745,7 +1842,346 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     }
     log_event(&tx, "usage.refresh", "operator", &format!("Refreshed usage for {peer_id}[{account_id}]"), None)?;
     tx.commit()?;
+    let _ = clear_pending_usage_refresh(conn, peer_id);
+    if peer.cli == "claude" && reading.paid.is_none() {
+        let _ = sync_claude_cached_usage(ws, conn, peer_id);
+    }
     Ok(Refreshed { account_id, observed_at, reading, exhausted })
+}
+
+const PENDING_REFRESH_TTL_SECS: i64 = 10 * 60;
+fn pending_refresh_key(peer_id: &str) -> String { format!("usage.pending_refresh.{peer_id}") }
+
+/// Queue a one-shot usage refresh for a peer that was momentarily busy when requested.
+/// The collector's state-transition watcher will fire on the first idle/waiting tick.
+pub fn queue_pending_usage_refresh(conn: &Connection, peer_id: &str) -> Result<()> {
+    set_meta(conn, &pending_refresh_key(peer_id), &now_iso())
+}
+
+pub fn clear_pending_usage_refresh(conn: &Connection, peer_id: &str) -> Result<()> {
+    delete_meta(conn, &pending_refresh_key(peer_id))
+}
+
+/// Returns true if `peer_id` is due for an automatic usage probe:
+/// - either an operator requested a refresh while the peer was busy (within 10m), or
+/// - its active account has no observed quota timestamp (or the latest observed quota is older
+///   than `usage_probe_interval_secs`).
+/// Respects agy's 15m minimum interval and 24h interruption pause for automatic probes.
+pub fn peer_usage_probe_due(ws: &Workspace, conn: &Connection, peer_id: &str, now: DateTime<Utc>) -> bool {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else { return false; };
+    if !matches!(peer_cfg.cli.as_str(), "agy" | "claude" | "codex") {
+        return false;
+    }
+    if peer_cfg.cli == "agy" && meta_time_within(conn, &agy_sign_key(peer_id), AGY_STOP_AFTER_SIGN_SECS) {
+        return false;
+    }
+    let pending = meta_time_within(conn, &pending_refresh_key(peer_id), PENDING_REFRESH_TTL_SECS);
+    if peer_cfg.cli == "agy" && !pending && meta_time_within(conn, &agy_check_key(peer_id), AGY_CHECK_SECS) {
+        return false;
+    }
+    if pending {
+        return true;
+    }
+    let Ok(account_id) = crate::accounts::active_account_id(conn, peer_id) else {
+        return false;
+    };
+    let acc: Option<(Option<f64>, Option<f64>)> = conn
+        .query_row(
+            "SELECT weekly_remaining_pct, five_hour_remaining_pct FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
+            params![peer_id, account_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((weekly_val, five_hour_val)) = acc else {
+        return true;
+    };
+    let latest_observed = [
+        observed_time(conn, &observed_key(peer_id, &account_id, "weekly"), weekly_val),
+        observed_time(conn, &observed_key(peer_id, &account_id, "five_hour"), five_hour_val),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let Some(observed_at) = latest_observed else {
+        // No dated observation yet (e.g. "age not known"): due immediately on first idle prompt.
+        return true;
+    };
+    let interval = usage_probe_interval_secs(ws) as i64;
+    (now - observed_at).num_seconds() >= interval
+}
+
+/// Fast read-only readiness check (zero keystrokes, zero sleeps) used by the transition-driven
+/// collector watcher to decide whether an overdue peer is currently sitting at a provably idle
+/// empty prompt and can be probed right now.
+pub fn peer_ready_for_usage_probe(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<bool> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else { return Ok(false); };
+    if !matches!(peer_cfg.cli.as_str(), "agy" | "claude" | "codex") {
+        return Ok(false);
+    }
+    if peer_cfg.cli == "agy"
+        && (meta_time_within(conn, &agy_check_key(peer_id), AGY_CHECK_SECS)
+            || meta_time_within(conn, &agy_sign_key(peer_id), AGY_STOP_AFTER_SIGN_SECS))
+    {
+        return Ok(false);
+    }
+    let health = tmux::probe_peer_health(ws, conn, peer_id)?;
+    if !health.pane_alive {
+        return Ok(false);
+    }
+    let screen = tmux::capture_pane(&health.tmux_target, 0).unwrap_or_default();
+    if peer_cfg.cli == "codex" && tmux::is_codex_subagent_view(&screen) {
+        return Ok(false);
+    }
+    Ok(usage_read_status_ok(&peer_cfg.cli, &health.status, &screen)
+        && tmux::usage_read_screen(&peer_cfg.cli, &screen).is_some())
+}
+
+fn expand_tilde_path(raw: &str, home: &Path) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else if raw == "~" {
+        home.to_path_buf()
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+/// Pure parser for Claude Code's `.claude.json` `cachedUsageUtilization` entry.
+/// Requires:
+/// - `projects` contains an entry matching this workspace (prevents leaking host `~/.claude.json`
+///   into isolated temporary test workspaces),
+/// - `cachedUsageUtilization.accountUuid` matches `oauthAccount.accountUuid`,
+/// - `oauthAccount.emailAddress` attributes cleanly to `account_id` (required when multi-account),
+/// - `fetchedAtMs` is valid and within [-5m, +24h] of `now`.
+fn parse_claude_cached_usage_json(
+    raw: &str,
+    account_id: &str,
+    single_account: bool,
+    workspace_roots: &[String],
+    now: DateTime<Utc>,
+) -> Option<ParsedUsage> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let projects = v.get("projects")?.as_object()?;
+    let matches_ws = workspace_roots.iter().any(|root| {
+        !root.is_empty()
+            && projects.keys().any(|k| {
+                k == root
+                    || k.starts_with(&format!("{root}/"))
+                    || root.starts_with(&format!("{k}/"))
+            })
+    });
+    if !matches_ws {
+        return None;
+    }
+
+    let oa = v.get("oauthAccount")?.as_object()?;
+    let oa_uuid = oa.get("accountUuid")?.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    let email = oa.get("emailAddress")?.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    if !single_account && !account_label_matches_account_id(email, account_id) {
+        return None;
+    }
+
+    let cu = v.get("cachedUsageUtilization")?.as_object()?;
+    let cu_uuid = cu.get("accountUuid")?.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+    if cu_uuid != oa_uuid {
+        return None;
+    }
+    let fetched_ms = cu.get("fetchedAtMs")?.as_i64()?;
+    let fetched_at = DateTime::<Utc>::from_timestamp_millis(fetched_ms)?;
+    let age_secs = (now - fetched_at).num_seconds();
+    if age_secs < -300 || age_secs > 24 * 3600 {
+        return None;
+    }
+
+    let util = cu.get("utilization")?.as_object()?;
+    let norm_reset = |s: &str| -> Option<String> {
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    };
+
+    let mut out = ParsedUsage {
+        source: "claude_cache".to_string(),
+        account_label: Some(email.to_string()),
+        observed_at: Some(fetched_at),
+        ..Default::default()
+    };
+
+    if let Some(seven) = util.get("seven_day").and_then(|x| x.as_object()) {
+        if let Some(used) = seven.get("utilization").and_then(|x| x.as_f64()).filter(|u| u.is_finite() && (0.0..=100.0).contains(u)) {
+            out.weekly_remaining_pct = Some((100.0 - used).clamp(0.0, 100.0));
+            out.weekly_resets_at = seven.get("resets_at").and_then(|x| x.as_str()).and_then(norm_reset);
+        }
+    }
+    if let Some(five) = util.get("five_hour").and_then(|x| x.as_object()) {
+        if let Some(used) = five.get("utilization").and_then(|x| x.as_f64()).filter(|u| u.is_finite() && (0.0..=100.0).contains(u)) {
+            out.five_hour_remaining_pct = Some((100.0 - used).clamp(0.0, 100.0));
+            out.five_hour_resets_at = five.get("resets_at").and_then(|x| x.as_str()).and_then(norm_reset);
+        }
+    }
+    if let Some(limits) = util.get("limits").and_then(|x| x.as_array()) {
+        for lim in limits {
+            let kind = lim.get("kind").and_then(|x| x.as_str()).unwrap_or("");
+            let pct = lim.get("percent").and_then(|x| x.as_f64()).filter(|u| u.is_finite() && (0.0..=100.0).contains(u));
+            let Some(pct) = pct else { continue; };
+            if kind == "weekly_all" && out.weekly_remaining_pct.is_none() {
+                out.weekly_remaining_pct = Some((100.0 - pct).clamp(0.0, 100.0));
+                out.weekly_resets_at = lim.get("resets_at").and_then(|x| x.as_str()).and_then(norm_reset);
+            } else if kind == "weekly_scoped" && out.secondary_pool_remaining_pct.is_none() {
+                let model = lim
+                    .get("scope")
+                    .and_then(|s| s.get("model"))
+                    .and_then(|m| m.get("display_name"))
+                    .and_then(|d| d.as_str())
+                    .unwrap_or("");
+                if matches!(model.to_ascii_lowercase().as_str(), "fable" | "opus" | "sonnet") {
+                    out.secondary_pool_remaining_pct = Some((100.0 - pct).clamp(0.0, 100.0));
+                }
+            }
+        }
+    }
+
+    // Extract paid usage credits from `extra_usage` (primary) or `spend` (fallback).
+    let paid_from_extra = util.get("extra_usage").and_then(|x| x.as_object()).and_then(|eu| {
+        if !eu.get("is_enabled").and_then(|b| b.as_bool()).unwrap_or(false) {
+            return None;
+        }
+        let currency = eu.get("currency").and_then(|s| s.as_str()).unwrap_or("USD");
+        if !currency.eq_ignore_ascii_case("USD") {
+            return None;
+        }
+        let used = eu.get("used_credits")?.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
+        let limit = eu.get("monthly_limit")?.as_f64().filter(|v| v.is_finite() && *v > 0.0)?;
+        let exp = eu.get("decimal_places").and_then(|d| d.as_i64()).unwrap_or(2).clamp(0, 6) as i32;
+        let scale = 10f64.powi(exp);
+        Some(PaidReading::Spending {
+            spent: (used / scale * 100.0).round() / 100.0,
+            limit: (limit / scale * 100.0).round() / 100.0,
+            unit: "USD".into(),
+            source: "claude_cache".into(),
+            observed_at: observed_iso(fetched_at),
+            reset_at: None,
+        })
+    });
+    let paid_from_spend = util.get("spend").and_then(|x| x.as_object()).and_then(|sp| {
+        if !sp.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false) {
+            return None;
+        }
+        let u = sp.get("used")?.as_object()?;
+        let l = sp.get("limit")?.as_object()?;
+        if !u.get("currency").and_then(|s| s.as_str()).unwrap_or("").eq_ignore_ascii_case("USD")
+            || !l.get("currency").and_then(|s| s.as_str()).unwrap_or("").eq_ignore_ascii_case("USD")
+        {
+            return None;
+        }
+        let used_minor = u.get("amount_minor")?.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
+        let limit_minor = l.get("amount_minor")?.as_f64().filter(|v| v.is_finite() && *v > 0.0)?;
+        let u_exp = u.get("exponent").and_then(|d| d.as_i64()).unwrap_or(2).clamp(0, 6) as i32;
+        let l_exp = l.get("exponent").and_then(|d| d.as_i64()).unwrap_or(2).clamp(0, 6) as i32;
+        Some(PaidReading::Spending {
+            spent: (used_minor / 10f64.powi(u_exp) * 100.0).round() / 100.0,
+            limit: (limit_minor / 10f64.powi(l_exp) * 100.0).round() / 100.0,
+            unit: "USD".into(),
+            source: "claude_cache".into(),
+            observed_at: observed_iso(fetched_at),
+            reset_at: None,
+        })
+    });
+    out.paid = paid_from_extra.or(paid_from_spend);
+
+    if out.weekly_remaining_pct.is_none() && out.five_hour_remaining_pct.is_none() && out.paid.is_none() {
+        return None;
+    }
+    out.exhausted = out.weekly_remaining_pct.map(|p| p <= 0.5).unwrap_or(false)
+        || out.five_hour_remaining_pct.map(|p| p <= 0.5).unwrap_or(false);
+    Some(out)
+}
+
+/// Passive zero-keystroke sync from Claude Code's local `.claude.json` `cachedUsageUtilization`.
+/// Only persists strictly newer quota and/or credits for the verified active Claude account, so
+/// Claude's 27-row `/usage` scrollbox clipping never loses Usage credits and background Claude
+/// fetches refresh both quota and credits without typing a single keystroke.
+pub fn sync_claude_cached_usage(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<bool> {
+    let Some(peer_cfg) = ws.config.peers.get(peer_id) else { return Ok(false); };
+    if peer_cfg.cli != "claude" {
+        return Ok(false);
+    }
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root"));
+    let account_id = crate::accounts::active_account_id(conn, peer_id)?;
+    let config_path = peer_cfg
+        .accounts
+        .iter()
+        .find(|a| a.id == account_id)
+        .and_then(|a| a.env.get("CLAUDE_CONFIG_DIR"))
+        .map(|dir| expand_tilde_path(dir, &home).join(".claude.json"))
+        .unwrap_or_else(|| home.join(".claude.json"));
+    let Ok(raw) = std::fs::read_to_string(&config_path) else {
+        return Ok(false);
+    };
+    let rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM accounts WHERE peer_id = ?1",
+        params![peer_id],
+        |r| r.get(0),
+    )?;
+    let mut workspace_roots = vec![
+        ws.repo_root.display().to_string(),
+        ws.peers_dir.join(peer_id).display().to_string(),
+    ];
+    if let Ok(canon) = std::fs::canonicalize(&ws.repo_root) {
+        let s = canon.display().to_string();
+        if !workspace_roots.contains(&s) {
+            workspace_roots.push(s);
+        }
+    }
+    let Some(parsed) = parse_claude_cached_usage_json(
+        &raw,
+        &account_id,
+        rows == 1,
+        &workspace_roots,
+        Utc::now(),
+    ) else {
+        return Ok(false);
+    };
+    let Some(fetched_at) = parsed.observed_at else {
+        return Ok(false);
+    };
+
+    let current_vals: Option<(Option<f64>, Option<f64>)> = conn
+        .query_row(
+            "SELECT weekly_remaining_pct, five_hour_remaining_pct FROM accounts WHERE peer_id = ?1 AND account_id = ?2",
+            params![peer_id, account_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (cur_w, cur_5h) = current_vals.unwrap_or_default();
+    let saved_quota_at = [
+        observed_time(conn, &observed_key(peer_id, &account_id, "weekly"), cur_w),
+        observed_time(conn, &observed_key(peer_id, &account_id, "five_hour"), cur_5h),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
+    let saved_paid_at = saved_paid(conn, peer_id, &account_id).and_then(|p| p.observed_at());
+
+    let mut updated = false;
+    let has_quota = parsed.weekly_remaining_pct.is_some() || parsed.five_hour_remaining_pct.is_some();
+    if has_quota && saved_quota_at.is_none_or(|t| fetched_at > t) {
+        if crate::accounts::active_account_id(conn, peer_id)? == account_id {
+            record_usage_snapshot_at(conn, peer_id, &account_id, &parsed, observed_iso(fetched_at))?;
+            updated = true;
+        }
+    } else if let Some(ref paid) = parsed.paid {
+        if saved_paid_at.is_none_or(|t| fetched_at > t) {
+            if record_paid_reading(conn, peer_id, &account_id, paid, parsed.account_label.as_deref())? {
+                updated = true;
+            }
+        }
+    }
+    Ok(updated)
 }
 
 /// Incrementally tail local CLI session JSONL files for all configured peers.
@@ -1791,7 +2227,23 @@ pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncSt
                 }
             }
             "agy" => {
-                let files = discover_agy_jsonl_files(&home, &repo_str, session_id.as_deref());
+                // Keep `peers.session_id` aligned with agy's live `--continue` root conversation
+                // (from `~/.gemini/antigravity-cli/cache/last_conversations.json`) when stale.
+                if let Some(live_sid) = resolve_agy_live_root_session_id(&home, ws, peer_id) {
+                    if session_id.as_deref() != Some(live_sid.as_str()) {
+                        let _ = conn.execute(
+                            "UPDATE peers SET session_id = ?1 WHERE id = ?2",
+                            params![live_sid, peer_id],
+                        );
+                    }
+                }
+                let files = discover_agy_coordinator_jsonl_files(
+                    &home,
+                    ws,
+                    peer_id,
+                    &repo_str,
+                    session_id.as_deref(),
+                );
                 for (path, is_subagent) in files {
                     stats.files_scanned += 1;
                     let (n, toks) =
@@ -2029,10 +2481,163 @@ fn codex_file_matches_repo(path: &Path, repo_str: &str) -> bool {
     false
 }
 
+fn agy_transcript_path(home: &Path, conv_id: &str) -> PathBuf {
+    home.join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl")
+}
+
+/// Look up agy's live `--continue` root conversation ID for `ws.peers_dir/<peer_id>/main`
+/// from `~/.gemini/antigravity-cli/cache/last_conversations.json` (only if its transcript exists).
+fn resolve_agy_live_root_session_id(home: &Path, ws: &Workspace, peer_id: &str) -> Option<String> {
+    let peer_main = ws.peers_dir.join(peer_id).join("main");
+    let mut keys = vec![peer_main.display().to_string()];
+    if let Ok(canon) = std::fs::canonicalize(&peer_main) {
+        let s = canon.display().to_string();
+        if !keys.contains(&s) {
+            keys.push(s);
+        }
+    }
+    let last_conv_path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("cache")
+        .join("last_conversations.json");
+    if let Ok(raw) = std::fs::read_to_string(&last_conv_path) {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&raw) {
+            for k in &keys {
+                if let Some(sid) = map.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    if agy_transcript_path(home, sid).is_file() {
+                        return Some(sid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort read-only lookup of agy conversation parent links and nesting depth from
+/// `~/.gemini/antigravity-cli/conversation_summaries.db`. Returns `None` if the DB is absent.
+fn load_agy_conversation_graph(
+    home: &Path,
+) -> Option<std::collections::HashMap<String, (String, i64, String)>> {
+    let db_path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+    let mut stmt = conn
+        .prepare(
+            "SELECT conversation_id, COALESCE(parent_conversation_id, ''), COALESCE(nesting_depth, 0), COALESCE(workspace_uris, '')
+             FROM conversation_summaries",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .ok()?;
+    let mut map = std::collections::HashMap::new();
+    for row in rows.flatten() {
+        map.insert(row.0, (row.1, row.2, row.3));
+    }
+    Some(map)
+}
+
+fn agy_is_descendant_of(
+    conv_id: &str,
+    root_id: &str,
+    graph: &std::collections::HashMap<String, (String, i64, String)>,
+) -> bool {
+    let mut cur = conv_id;
+    for _ in 0..8 {
+        let Some((parent, _, _)) = graph.get(cur) else {
+            return false;
+        };
+        if parent.is_empty() {
+            return false;
+        }
+        if parent == root_id {
+            return true;
+        }
+        cur = parent.as_str();
+    }
+    false
+}
+
+/// Coordinator-scoped agy JSONL discovery: resolves the live root coordinator session from
+/// `last_conversations.json` (falling back to a valid `session_id` or `conversation_summaries.db`),
+/// marks it `is_subagent = false` (`"main"`), marks its descendants `is_subagent = true`, and
+/// prevents unrelated personal root `agy` sessions from leaking into the coordinator stream.
+pub(crate) fn discover_agy_coordinator_jsonl_files(
+    home: &Path,
+    ws: &Workspace,
+    peer_id: &str,
+    repo_str: &str,
+    session_id: Option<&str>,
+) -> Vec<(PathBuf, bool)> {
+    let graph = load_agy_conversation_graph(home);
+    let live_root = resolve_agy_live_root_session_id(home, ws, peer_id);
+    let pinned_valid = session_id
+        .filter(|s| agy_transcript_path(home, s).is_file())
+        .map(str::to_string);
+    let peer_dir_str = ws.peers_dir.join(peer_id).display().to_string();
+    let graph_root = graph.as_ref().and_then(|g| {
+        g.iter()
+            .filter(|(cid, (parent, depth, uris))| {
+                *depth == 0
+                    && parent.is_empty()
+                    && (uris.contains(&peer_dir_str) || uris.contains(&format!("peers/{peer_id}")))
+                    && agy_transcript_path(home, cid).is_file()
+            })
+            .max_by_key(|(cid, _)| {
+                std::fs::metadata(agy_transcript_path(home, cid))
+                    .and_then(|m| m.modified())
+                    .ok()
+            })
+            .map(|(cid, _)| cid.clone())
+    });
+    let effective_main = live_root
+        .or(pinned_valid)
+        .or(graph_root)
+        .or_else(|| session_id.map(str::to_string));
+
+    discover_agy_jsonl_files_inner(home, repo_str, effective_main.as_deref(), graph.as_ref())
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn discover_agy_jsonl_files(
     home: &Path,
     repo_str: &str,
     session_id: Option<&str>,
+) -> Vec<(PathBuf, bool)> {
+    discover_agy_jsonl_files_inner(home, repo_str, session_id, None)
+}
+
+fn discover_agy_jsonl_files_inner(
+    home: &Path,
+    repo_str: &str,
+    session_id: Option<&str>,
+    graph: Option<&std::collections::HashMap<String, (String, i64, String)>>,
 ) -> Vec<(PathBuf, bool)> {
     let brain_root = home.join(".gemini").join("antigravity-cli").join("brain");
     if !brain_root.is_dir() {
@@ -2066,8 +2671,22 @@ pub(crate) fn discover_agy_jsonl_files(
         if !mtime_ok && !is_pinned {
             continue;
         }
-        if is_pinned || agy_file_matches_repo(&transcript, repo_str) {
-            let is_subagent = !is_pinned && session_id.is_some();
+        if is_pinned {
+            out.push((transcript, false));
+            continue;
+        }
+        if let (Some(root_id), Some(g)) = (session_id, graph) {
+            if let Some((_, depth, _)) = g.get(&conv_name) {
+                if agy_is_descendant_of(&conv_name, root_id, g) {
+                    out.push((transcript, true));
+                } else if *depth == 0 {
+                    // Unrelated top-level personal conversation (not this coordinator): skip.
+                }
+                continue;
+            }
+        }
+        if agy_file_matches_repo(&transcript, repo_str) {
+            let is_subagent = session_id.is_some();
             out.push((transcript, is_subagent));
         }
     }
@@ -6921,5 +7540,190 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(600, "usage_cmd", 13)), "two accounts: no footer, and the name must match");
         save("agy", "default", &named("Default@example.com", 1000, 16));
         assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(1000, "usage_cmd", 16)));
+    }
+
+    #[test]
+    fn usage_read_accepts_live_80x50_agy_truncated_helpers_and_turn_running() {
+        let live = concat!(
+            "  ○ Thought for 46.3s (ctrl+o to expand)\n",
+            "  ● Ran 12 commands (+1 · python3 - <<'PY' imp... ×9 · ls - ... (ctrl+o to expand)\n",
+            "  ● Spawned 1 subagent\n",
+            "  ● Running (cd /home/tj/Developer/cuteafd/peerswarm.sta...\n",
+            "  ▸ Thought for 12s, 290 tokens\n",
+            "\n",
+            "  Re-armed reactive wait task-11212 (peerswarm wait --peer agy --timeout 600 --merges).\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            ">\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  ● [20:59:18] cd /home/tj/Developer/cuteafd/peerswarm.state/peers/ag... running\n",
+            "  ● Agent(research: Review #518 ERNIE #26 Spark FP32 Code Au...)  Tar... · 2m30s\n",
+            "  ● Agent(self: Item #69 Hy4-flash 48-Program Audit & 2x...)  Genera... · 25m17s\n",
+            "  ● Agent(self: Item #69 Kimi 161-Program Coverage & Bat...)  Gene... · 2h19m10s\n",
+            "  ● Agent(self: Item #69 Hy4 Integer MLA KV Phase 2 GPU ...)  Target ... · 2h40m22s\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "? for shortcuts          Gemini 4 Neon · high · 4 subagent(s) · AI Credits: 8,813\n",
+        );
+        assert!(tmux::usage_read_screen("agy", live).is_some(), "live 80x50 agy screen must be readable");
+        assert!(usage_read_status_ok("agy", "waiting", live));
+        assert!(usage_read_status_ok("agy", "busy", live));
+        assert_eq!(
+            agy_footer_credits(live, at(5)),
+            Some(agy_paid(8813, "agy_footer", 5))
+        );
+
+        // Active work, drafts, spinners, and asking helper rows must still fail closed.
+        for (why, refused) in [
+            ("active footer", live.replace("? for shortcuts", "esc to cancel  ")),
+            ("draft", live.replace("\n>\n", "\n> draft text\n")),
+            ("spinner", live.replace("  Re-armed reactive", "  ⣯ Running command... 2s\n  Re-armed reactive")),
+            ("helper asking approval", live.replace("Tar... · 2m30s", "Waiting for approval · 2m30s")),
+            ("helper needs input", live.replace("Genera... · 25m17s", "Needs your input · 25m17s")),
+        ] {
+            assert!(tmux::usage_read_screen("agy", &refused).is_none(), "must refuse: {why}");
+        }
+    }
+
+    #[test]
+    fn claude_spending_handles_narrow_layout_and_same_year_reset() {
+        let narrow = "   Settings  Status   Config   Usage   Stats\n   Current week (all models)\n   ██ 80% used\n   Usage credits · $12.50 / $50 spent · Resets Dec 1 (Asia/Taipei)\n   █████\n   25% used\n";
+        let now = Utc.with_ymd_and_hms(2026, 11, 15, 4, 0, 0).unwrap();
+        let paid = claude_spending(narrow, now).expect("narrow claude spending");
+        assert_eq!(
+            paid,
+            PaidReading::Spending {
+                spent: 12.5,
+                limit: 50.0,
+                unit: "USD".into(),
+                source: "usage_cmd".into(),
+                observed_at: observed_iso(now),
+                reset_at: Some("2026-11-30T16:00:00Z".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn claude_cached_usage_parses_quota_and_credits_with_account_isolation() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 13, 0, 0).unwrap();
+        let fetched_ms = (now - ChronoDuration::seconds(90)).timestamp_millis();
+        let raw = serde_json::json!({
+            "projects": { "/home/tj/Developer/cuteafd": {} },
+            "oauthAccount": {
+                "accountUuid": "acct-uuid-1",
+                "emailAddress": "tj@vimoin.com"
+            },
+            "cachedUsageUtilization": {
+                "fetchedAtMs": fetched_ms,
+                "accountUuid": "acct-uuid-1",
+                "utilization": {
+                    "five_hour": null,
+                    "seven_day": { "utilization": 82, "resets_at": "2026-12-05T15:00:00.876734+00:00" },
+                    "limits": [
+                        { "kind": "weekly_all", "percent": 82, "resets_at": "2026-12-05T15:00:00.876734+00:00" },
+                        { "kind": "weekly_scoped", "percent": 33, "scope": { "model": { "display_name": "Fable" } } }
+                    ],
+                    "extra_usage": {
+                        "is_enabled": true,
+                        "monthly_limit": 5000,
+                        "used_credits": 250,
+                        "currency": "USD",
+                        "decimal_places": 2
+                    }
+                }
+            }
+        })
+        .to_string();
+        let roots = vec!["/home/tj/Developer/cuteafd".to_string()];
+        let parsed = parse_claude_cached_usage_json(&raw, "vimoin", false, &roots, now).expect("vimoin parsed");
+        assert_eq!(parsed.weekly_remaining_pct, Some(18.0));
+        assert_eq!(parsed.secondary_pool_remaining_pct, Some(67.0));
+        assert_eq!(parsed.source, "claude_cache");
+        assert!(matches!(
+            parsed.paid,
+            Some(PaidReading::Spending { spent, limit, ref source, .. })
+                if (spent - 2.5).abs() < 1e-6 && (limit - 50.0).abs() < 1e-6 && source == "claude_cache"
+        ));
+        // Wrong account in multi-account pool, wrong workspace, UUID mismatch, and stale cache all reject.
+        assert!(parse_claude_cached_usage_json(&raw, "tpurtell", false, &roots, now).is_none());
+        assert!(parse_claude_cached_usage_json(&raw, "vimoin", false, &["/tmp/other-ws".into()], now).is_none());
+        assert!(parse_claude_cached_usage_json(&raw.replace("\"acct-uuid-1\"", "\"acct-uuid-2\""), "vimoin", false, &roots, now).is_some()); // both replaced -> ok
+        let mismatch = raw.replacen("acct-uuid-1", "acct-uuid-other", 1);
+        assert!(parse_claude_cached_usage_json(&mismatch, "vimoin", false, &roots, now).is_none());
+        assert!(parse_claude_cached_usage_json(&raw, "vimoin", false, &roots, now + ChronoDuration::hours(25)).is_none());
+    }
+
+    #[test]
+    fn peer_usage_probe_due_tracks_observation_age_and_pending_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini-4-neon-high\"\n\n[peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"opus\"\n";
+        std::fs::write(tmp.path().join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(tmp.path().to_path_buf()).unwrap();
+        std::fs::create_dir_all(&ws.work_dir).unwrap();
+        let conn = crate::db::open_workspace_db(&ws).unwrap();
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap();
+
+        // Undated account ("age not known") is immediately due.
+        assert!(peer_usage_probe_due(&ws, &conn, "claude", t0));
+
+        // After a fresh dated reading, not due until interval elapses.
+        record_usage_snapshot_at(&conn, "claude", "default", &weekly(50.0, Some(t0)), observed_iso(t0)).unwrap();
+        assert!(!peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(60)));
+        assert!(peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(usage_probe_interval_secs(&ws) as i64 + 1)));
+
+        // Queuing a pending refresh makes even a fresh peer immediately due until cleared.
+        queue_pending_usage_refresh(&conn, "claude").unwrap();
+        assert!(peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(60)));
+        clear_pending_usage_refresh(&conn, "claude").unwrap();
+        assert!(!peer_usage_probe_due(&ws, &conn, "claude", t0 + ChronoDuration::seconds(60)));
+    }
+
+    #[test]
+    fn agy_coordinator_discovery_resolves_live_root_and_excludes_personal_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let toml = "[project]\nname = \"test\"\nstate_dir = \"peerswarm.state\"\nmaster = \"agy\"\n\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"gemini-4-neon-high\"\n";
+        std::fs::write(repo.join("peerswarm.toml"), toml).unwrap();
+        let ws = crate::config::Workspace::load_from_root(repo.clone()).unwrap();
+        let peer_main = ws.peers_dir.join("agy").join("main");
+        std::fs::create_dir_all(&peer_main).unwrap();
+
+        let make_tr = |cid: &str, body: &str| {
+            let p = agy_transcript_path(&home, cid);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        let repo_str = ws.repo_root.display().to_string();
+        let root_tr = make_tr("root-live-uuid", &format!("{{\"content\":\"{repo_str}\"}}\n"));
+        let sub_tr = make_tr("sub-child-uuid", &format!("{{\"content\":\"{repo_str}\"}}\n"));
+        let _personal_tr = make_tr("personal-uuid", &format!("{{\"content\":\"{repo_str}\"}}\n"));
+
+        // Write last_conversations.json pointing peers/agy/main -> root-live-uuid.
+        let lc = home.join(".gemini/antigravity-cli/cache/last_conversations.json");
+        std::fs::create_dir_all(lc.parent().unwrap()).unwrap();
+        std::fs::write(&lc, serde_json::json!({ peer_main.display().to_string(): "root-live-uuid" }).to_string()).unwrap();
+
+        // Write conversation_summaries.db with root, child, and unrelated personal session.
+        let cdb_path = home.join(".gemini/antigravity-cli/conversation_summaries.db");
+        let cdb = Connection::open(&cdb_path).unwrap();
+        cdb.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER,
+                workspace_uris TEXT
+            );
+            INSERT INTO conversation_summaries VALUES ('root-live-uuid', '', 0, '[]');
+            INSERT INTO conversation_summaries VALUES ('sub-child-uuid', 'root-live-uuid', 1, '[]');
+            INSERT INTO conversation_summaries VALUES ('personal-uuid', '', 0, '[]');",
+        )
+        .unwrap();
+
+        // Even with a stale DB session_id pointing to a nonexistent folder, live root is main!
+        let found = discover_agy_coordinator_jsonl_files(&home, &ws, "agy", &repo_str, Some("stale-missing-uuid"));
+        assert_eq!(found.len(), 2, "got {found:?}");
+        assert!(found.contains(&(root_tr, false)), "live root must be main (is_sub=false)");
+        assert!(found.contains(&(sub_tr, true)), "descendant must be subagent (is_sub=true)");
     }
 }

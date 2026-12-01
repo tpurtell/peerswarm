@@ -3341,7 +3341,7 @@ function budgetAdvice() {
   }
   return out;
 }
-const READ_FROM = { usage_cmd: 'from /usage', status_bar: 'from the status bar', jsonl: 'from the session log', manual: 'entered by hand' };
+const READ_FROM = { usage_cmd: 'from /usage', claude_cache: 'from Claude cache', status_bar: 'from the status bar', jsonl: 'from the session log', manual: 'entered by hand' };
 function readFrom(a) { return Object.hasOwn(READ_FROM, a.source || '') ? READ_FROM[a.source] : 'from the server'; }
 function wasText(w) { // what a window's last reading said, for a value that is old or from before a reset
   if (w.was == null) return '';
