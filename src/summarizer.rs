@@ -891,20 +891,59 @@ fn redact_then_shorten(text: &str, max_chars: usize, scrub: &dyn Fn(&str) -> Str
 }
 
 /// Redact text that `cleanup` will later remove lines from. A removed line can have the start of a secret, or split
-/// one, so redacting only before or only after the cleanup can miss part of it. Compare both. If they differ, keep only
-/// the lines they agree on, already cleaned up. Otherwise return the redacted text, not cleaned up yet.
+/// one, so redacting only before or only after the cleanup can miss part of it. Do both, and compare the results line
+/// by line, by position. (The same line can be in two secrets, with one found by each pass, so it isn't enough for a
+/// line to be somewhere in both results.) Where they agree, returns the redacted text, not cleaned up yet. Otherwise,
+/// returns only what both passes kept, already cleaned up.
+///
+/// `cleanup` must look at one line at a time, and never add or join lines.
 fn redact_before_cleanup(text: &str, cleanup: &dyn Fn(&str) -> String, scrub: &dyn Fn(&str) -> String) -> String {
+    const HIDDEN: &str = "[REDACTED:secret]";
     let before = scrub(text);
     let removed = cleanup(text);
     if removed.lines().eq(text.lines()) {
         return before; // Nothing to clean up
     }
-    let (before_cleaned, after) = (cleanup(&before), scrub(&removed));
-    if before_cleaned == after {
-        return before;
+    let after = scrub(&removed);
+    if before == text && after == removed {
+        return before; // Nothing to redact
     }
-    let agreed: std::collections::HashSet<&str> = before_cleaned.lines().collect();
-    after.lines().map(|l| if agreed.contains(l) { l } else { "[REDACTED:secret]" }).collect::<Vec<_>>().join("\n")
+    let before_cleaned = cleanup(&before);
+    let (original, first_pass): (Vec<&str>, Vec<&str>) = (text.lines().collect(), before.lines().collect());
+    let (kept, second_pass): (Vec<&str>, Vec<&str>) = (removed.lines().collect(), after.lines().collect());
+    let first_cleaned: Vec<&str> = before_cleaned.lines().collect();
+    // The redactor never adds lines. So if no line count changed, each line is still in its own place.
+    if first_pass.len() == original.len() && second_pass.len() == kept.len() && first_cleaned.len() == kept.len() {
+        if first_cleaned == second_pass {
+            return before;
+        }
+        return first_cleaned.iter().zip(&second_pass).map(|(a, b)| if a == b { *a } else { HIDDEN }).collect::<Vec<_>>().join("\n");
+    }
+    // A redaction joined lines, so the lines after it have moved. Only the lines before the first change and after the
+    // last one are sure to be in the same place. Keep the ones that neither pass changed, and hide everything between.
+    let (start, end) = unchanged_ends(&original, &first_pass);
+    let count = |lines: &[&str]| cleanup(&lines.join("\n")).lines().count();
+    let (first_start, first_end) = (count(&original[..start]), count(&original[original.len() - end..]));
+    let (second_start, second_end) = unchanged_ends(&kept, &second_pass);
+    let start = first_start.min(second_start).min(kept.len());
+    let end = first_end.min(second_end).min(kept.len() - start);
+    let mut out = kept[..start].to_vec();
+    if start + end < kept.len() {
+        out.push(HIDDEN);
+    }
+    out.extend(&kept[kept.len() - end..]);
+    out.join("\n")
+}
+
+/// How many lines at the start and at the end a redaction didn't change. Both are every line if it changed nothing.
+fn unchanged_ends(original: &[&str], redacted: &[&str]) -> (usize, usize) {
+    if original == redacted {
+        return (original.len(), original.len());
+    }
+    let same = |a: &mut dyn Iterator<Item = bool>| a.take_while(|same| *same).count();
+    let start = same(&mut original.iter().zip(redacted).map(|(a, b)| a == b));
+    let end = same(&mut original.iter().rev().zip(redacted.iter().rev()).map(|(a, b)| a == b));
+    (start, end.min(original.len().min(redacted.len()) - start))
 }
 
 /// `strip_attachment_lines_for_summary`, with secrets redacted first.
@@ -1342,10 +1381,12 @@ fn read_bounded_head(
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
     let more = f.metadata().ok()?.len() > n as u64;
-    let mut clean = redact_before_cleanup(&String::from_utf8_lossy(&buf), &sanitize_upload_paths_for_prompt, scrub);
-    // Redaction can make the part we read so short that its end is sent too. If the file goes on, its last line may
-    // have the start of a secret, so leave that line out.
-    if more && clean.chars().count() <= max_chars {
+    let raw = String::from_utf8_lossy(&buf);
+    let mut clean = redact_before_cleanup(&raw, &sanitize_upload_paths_for_prompt, scrub);
+    // If the read ended inside a line, always leave that line out, even if the redactor changed nothing. Some secrets
+    // are only recognised by what comes later (a JWT's second dot, or the @ after a password in a URL), so a long one
+    // can start well before the character limit and not be found.
+    if more && !buf.ends_with(b"\n") {
         clean.truncate(clean.rfind('\n').unwrap_or(0));
     }
     Some(sanitize_upload_paths_for_prompt(&truncate_input(&clean, max_chars)))
@@ -1963,6 +2004,7 @@ pub fn collect_all_pending_jobs(
 
     // --- Priority 1: Peers (pane tail + last 5 mails + active item + running subagents & jobs; >= 120s) ---
     for peer_id in ws.config.peers.keys() {
+        let shown_peer = scrub(peer_id); // Only for the prompt. Lookups and the job use the real ID.
         let pane_plain: String = conn
             .query_row(
                 "SELECT plain_content FROM pane_snapshots WHERE peer_id = ?1",
@@ -2040,7 +2082,7 @@ pub fn collect_all_pending_jobs(
             "pane tail, 60 lines + active work".into(),
             SYS_ENTITY_PROMPT,
             format!(
-                "Summarize what coordinator '{peer_id}' is doing right now:\nActive item: {active_item_title}\nRunning subagents: {}\nRunning jobs: {}\nRecent mail:\n{}\nPane tail:\n{}",
+                "Summarize what coordinator '{shown_peer}' is doing right now:\nActive item: {active_item_title}\nRunning subagents: {}\nRunning jobs: {}\nRecent mail:\n{}\nPane tail:\n{}",
                 running_subs.join(", "),
                 running_jobs.join(", "),
                 recent_mails.join("\n"),
@@ -2346,6 +2388,7 @@ pub fn collect_all_pending_jobs(
 
     // --- Priority 2: Operator Chat Threads (> 8 messages; refresh every >= 4 new messages) ---
     for peer_id in ws.config.peers.keys() {
+        let shown_peer = scrub(peer_id);
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM messages
@@ -2382,7 +2425,7 @@ pub fn collect_all_pending_jobs(
                 } else {
                     shorten(&clean_body, 260)
                 };
-                Ok(format!("{from}: {snippet}"))
+                Ok(format!("{}: {snippet}", scrub(&from)))
             }) {
                 msgs.extend(rows.flatten());
             }
@@ -2398,7 +2441,7 @@ pub fn collect_all_pending_jobs(
             format!("chat thread, {count} messages"),
             SYS_ENTITY_PROMPT,
             format!(
-                "Summarize the operator<->{peer_id} chat thread ({count} messages total, latest shown):\n{}",
+                "Summarize the operator<->{shown_peer} chat thread ({count} messages total, latest shown):\n{}",
                 msgs.join("\n")
             ),
             None,
@@ -4209,6 +4252,15 @@ mod tests {
         db::sync_configured_peers(&conn, &ws).unwrap();
         let now = now_iso();
         let mut f = Fields(Vec::new());
+        // Nothing limits what a configured peer ID can be.
+        let secret_peer = f.add("configured peer ID");
+        let peer = ws.config.peers["claude"].clone();
+        ws.config.peers.insert(secret_peer.clone(), peer);
+        db::sync_configured_peers(&conn, &ws).unwrap();
+        conn.execute("INSERT INTO pane_snapshots(peer_id,ansi_content,plain_content,width,height,content_hash,updated_at) VALUES(?1,'','screen',80,24,'',?2)", params![secret_peer, now]).unwrap();
+        for _ in 0..9 {
+            conn.execute("INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at) VALUES('z',?1,'operator','chat','normal','s','b',?2)", params![secret_peer, now]).unwrap();
+        }
         let (pane_key, pane_body) = fake_private_key(70, 1000);
         let (log_key, log_body) = fake_private_key(70, 2000);
 
@@ -4289,6 +4341,7 @@ mod tests {
 
         let requests = requests.lock().unwrap();
         for start in ["Condense this operator decision", "Summarize this durable job", "Summarize what coordinator 'claude'", "Summarize what coordinator 'agy'",
+            "Summarize what coordinator 'TAG000", "Summarize the operator<->TAG000",
             "Summarize review #", "Summarize merge #", "Condense this work item", "Condense this subagent", "Summarize the operator<->claude chat",
             "Summarize this mail thread", "Condense this peer mail", "Summarize this engineering artifact", "Events since operator last checked", "Active WIP items"] {
             assert!(requests.iter().any(|r| r.contains(start)), "no request: {start}");
@@ -4380,5 +4433,98 @@ mod tests {
         std::fs::write(&path, &log).unwrap();
         let tail = read_tail_lines(&ws, &path, 60, 2000, &scrub).unwrap();
         assert_eq!(tail, "last");
+    }
+
+    /// The same, when the text is only a little longer than the character limit.
+    #[test]
+    fn a_partly_read_file_just_over_the_character_limit_never_shows_part_of_a_secret() {
+        let (_tmp, ws, _conn) = temp_workspace();
+        let scrub = |s: &str| sessions::redact_secrets_with_literals(s, &[]);
+        let (secret, path) = (fake_secret(1), ws.data_dir.join("report.md"));
+        for shown in [9, 12, 15, 19, 23] {
+            // After the payload is removed, `shown` characters of the unfinished token fit inside the limit.
+            let start = "Example report\ndata:image/png;base64,";
+            let omitted = scrub(&format!("{start}{}", "QUJDREVGR0hJ+kxN".repeat(60))).chars().count();
+            let words: String = " word".chars().cycle().take(4_000 - omitted - shown - 2).collect();
+            let end = format!("\n{words} ");
+            let payload = "QUJDREVGR0hJ+kxN".repeat(ARTIFACT_READ_MAX_BYTES / 16);
+            let payload = &payload[..ARTIFACT_READ_MAX_BYTES - start.len() - end.len() - 23];
+            std::fs::write(&path, format!("{start}{payload}{end}{secret}\nmore\n")).unwrap();
+            let head = read_bounded_head(&ws, &path, ARTIFACT_READ_MAX_BYTES, 4_000, &scrub).unwrap();
+            assert!(head.starts_with("Example report") && !leaks(&head, &secret), "{shown} characters fit");
+        }
+        // Text keeps its old result if its unfinished last line starts after what's sent. If not, only that line goes.
+        for (text, whole) in [("Plain words.\n".repeat(5_000), true), (format!("{}{}", "é ✓ 𝒳 words\n".repeat(400), "𝒳".repeat(20_000)), true),
+            (format!("Title\n{}", "word ".repeat(10_000)), false), ("word ".repeat(10_000), false)] {
+            std::fs::write(&path, &text).unwrap();
+            let read = String::from_utf8_lossy(&text.as_bytes()[..ARTIFACT_READ_MAX_BYTES]).to_string();
+            assert_eq!(scrub(&read), read, "this test needs text without secrets");
+            let lines = &read[..read.rfind('\n').unwrap_or(0)];
+            let old = sanitize_upload_paths_for_prompt(&truncate_input(if whole { &read } else { lines }, 4_000));
+            assert_eq!(read_bounded_head(&ws, &path, ARTIFACT_READ_MAX_BYTES, 4_000, &scrub).unwrap(), old);
+        }
+    }
+
+    /// Long secrets that start before the character limit and go past the end of what's read.
+    #[test]
+    fn a_long_secret_cut_by_the_read_limit_is_never_shown() {
+        let (_tmp, ws, _conn) = temp_workspace();
+        let scrub = |s: &str| sessions::redact_secrets_with_literals(s, &[]);
+        let path = ws.data_dir.join("report.md");
+        // Letters only, so that the rule for long base64 text doesn't hide a token that its own rule missed.
+        let parts: Vec<String> = (0..1_200).map(|n| fake_secret(n)[4..].to_string()).collect();
+        let (long, many_lines) = (parts.concat(), parts.join("\n"));
+        for (name, secret) in [
+            ("unfinished key", format!("-----BEGIN {}-----\n{many_lines}", "PRIVATE KEY")),
+            ("unfinished bare key", format!("{}{many_lines}", "b3BlbnNzaC1rZXktdjE")),
+            ("one-line key", format!("-----BEGIN {}-----{long}", "PRIVATE KEY")),
+            ("API token", format!("sk-{long}")),
+            ("JWT cut before its second dot", format!("eyJ{}.{long}.{}", parts[0], parts[1])),
+            ("password cut before the @ in its URL", format!("https://user:{long}@example.invalid/x")),
+            ("data URI", format!("data:image/png;base64,{long}")),
+        ] {
+            assert!(secret.len() > ARTIFACT_READ_MAX_BYTES);
+            for before in ["", "Title\n", "Title\nmore words ", "é ✓ 𝒳\n𝒳𝒳𝒳 "] {
+                std::fs::write(&path, format!("{before}{secret}\nend\n")).unwrap();
+                for limit in [3_000, 4_000] {
+                    let head = read_bounded_head(&ws, &path, ARTIFACT_READ_MAX_BYTES, limit, &scrub).unwrap();
+                    assert!(!parts.iter().take(120).any(|p| leaks(&head, p)), "{name} after {} bytes", before.len());
+                }
+            }
+        }
+    }
+
+    /// One line can be in two secrets, each found only before or only after the cleanup. Seeing it in both results
+    /// doesn't mean either copy is safe.
+    #[test]
+    fn a_line_in_two_secrets_is_never_shown_and_normal_text_is_kept() {
+        let scrub = |s: &str| sessions::redact_secrets_with_literals(s, &[]);
+        let line = fake_secret(1)[4..].to_string();
+        let open = format!("{}{}", "b3BlbnNzaC1rZXktdjE", &fake_secret(2)[4..]);
+        let (begin, end) = ("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+        let bare = format!("{open}\nAttachment: b\n{line}");
+        let headed = format!("Attachment: {begin}\n{line}\n{end}");
+        for text in [
+            format!("a\n{bare}\nmiddle words\n{headed}\nz"), format!("a\n{headed}\nmiddle words\n{bare}\nz"), format!("a\n{bare}\n\n{headed}\nz"),
+            format!("a\n{bare}\nmiddle words\n{headed}\nmore words\n{bare}\nz"), format!("{line}x\n{bare}\nx\n{headed}"),
+        ] {
+            for out in [redact_then_shorten(&text, 4_000, &scrub), redact_then_shorten(&redact_and_strip_attachments(&text, 0, &scrub), 4_000, &scrub), redacted_tail(&text, false, 60, 4_000, &scrub)] {
+                // "{line}x" in the last text isn't part of a secret, so look for the whole line.
+                assert!(!out.lines().any(|l| l == line), "part of a secret was kept");
+                assert!(text.starts_with(&line) || (out.starts_with('a') && out.ends_with('z')), "the text around the secrets is kept");
+            }
+        }
+        // Where the results agree, nothing else is lost.
+        let (token, key) = (fake_secret(3), fake_private_key(4, 30).0);
+        let kept = [
+            (format!("one\nAttachment: a\n{key}\ntwo\nthree"), "one\n[REDACTED:private_key]\ntwo\nthree"),
+            (format!("one\nAttachment: {token}\ntwo\nthree"), "one\ntwo\nthree"),
+            (format!("one {token} two\nAttachment: a\nthree {token} four\nfive"), "one [REDACTED:github_token] two\nthree [REDACTED:github_token] four\nfive"),
+        ];
+        for (text, want) in &kept {
+            let out = redact_then_shorten(text, 4_000, &scrub);
+            assert_eq!(out.replace("[REDACTED:secret]", "[REDACTED:private_key]"), *want);
+            assert_eq!(redact_and_strip_attachments(text, 0, &scrub).replace("[REDACTED:secret]", "[REDACTED:private_key]"), *want);
+        }
     }
 }
