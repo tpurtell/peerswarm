@@ -751,9 +751,10 @@ fn read_record(conn: &Connection, kind: &'static str, id: i64, at: String) -> Re
                 id)?.with_context(gone)?;
             out.label = format!("Ask #{id} from {from}");
             out.open = status == "open";
-            let options = if options == "[]" { "" } else { &options };
+            // They're saved as JSON, which can hide a secret. Make them normal text before secrets are removed.
+            let options = serde_json::from_str::<Vec<String>>(&options).unwrap_or_default().join(" | ");
             out.text = all_fields(&[("Question for the operator, from", &from), ("State", &status), ("Subject", &subject),
-                ("Options", options), ("Recommended", &recommended), ("The operator's answer", &answer)], &[&body]);
+                ("Options", &options), ("Recommended", &recommended), ("The operator's answer", &answer)], &[&body]);
             out.who = from;
         }
         _ => {

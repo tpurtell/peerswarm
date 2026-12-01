@@ -435,6 +435,64 @@ fn no_part_of_a_secret_is_sent_returned_saved_or_logged() {
     }
 }
 
+/// Options are saved as JSON, where a line break or tab ends in a letter that hides the start of a token, and a quote or
+/// backslash changes a known key. No part of either may be sent, and the options keep their order.
+#[test]
+fn secrets_in_an_asks_options_are_removed_from_their_normal_text() {
+    let part = |n: usize| secret(n)[4..16].to_string();
+    let key = format!("{}\"{}\\{}", part(40), part(41), part(42));
+    assert!(sessions::redact_secrets(&key, None) == key, "no pattern may find the key");
+    let tokens = [secret(43), secret(44)];
+    let options = ["First choice".into(), format!("Use\n{}", tokens[0]), format!("Or\t{} now", tokens[1]), format!("With {key} here"), "Last choice".into()];
+    let saved = serde_json::to_string(&options).unwrap(); // as `create_ask` saves them
+    assert!(!saved.contains(&key), "JSON changes the key");
+    let secrets = [("after a line break", tokens[0][4..].to_string()), ("after a tab", tokens[1][4..].to_string()),
+        ("key part 1", part(40)), ("key part 2", part(41)), ("key part 3", part(42))];
+    // Only the secrets' names, never the secrets.
+    let found = |text: &str| -> Vec<&str> {
+        secrets.iter().filter(|(_, s)| (0..=s.len() - 5).any(|i| text.contains(&s[i..i + 5]))).map(|(name, _)| *name).collect()
+    };
+
+    let mut leaked = Vec::new();
+    let mut shown = Vec::new(); // each ask's text, from the first request and from the tool
+    for big in [false, true] {
+        let f = fx();
+        std::fs::write(f.ws.repo_root.join("example.key"), &key).unwrap();
+        assert!(summarizer::question_routes(&f.ws).next().is_some_and(|r| r.api_key == key), "the key is read as it's written");
+        let tags = [&saved, "[]", "[BROKENJSON"].map(|options| format!("ask:{}", f.ask(ITEM, ["Pick one", "", options, "", ""])));
+        if big {
+            f.make_big();
+        }
+        let mut tools = Vec::new();
+        let (result, sent) = f.ask_fn("Which one?", |body, _| {
+            if big && tools.is_empty() {
+                tools.push(Value::Null);
+                return Ok(calls(&[("search_records", json!({ "words": "First choice" })), ("list_records", json!({ "kind": "ask" })),
+                    ("read_records", json!({ "tags": tags }))]));
+            }
+            if big {
+                tools = results(body);
+            }
+            Ok(says(&format!("Result: answered\nThe first [{}]", tags[0])))
+        });
+        assert!(result.is_ok_and(|got| got["result"] == "answered"), "big={big}");
+        assert_eq!((sent.len(), tools.len()), if big { (2, 3) } else { (1, 0) });
+        let places = sent.iter().map(|b| ("request", b)).chain(["search", "list", "read"].into_iter().zip(&tools));
+        leaked.extend(places.map(|(place, sent)| (big, place, found(&sent.to_string()))).filter(|(_, _, names)| !names.is_empty()));
+        for records in [first(&sent[0])].iter().chain(tools.last()) {
+            let text = |tag: &String| records["records"].as_array().unwrap().iter().find(|r| r["tag"] == **tag).unwrap()["text"].as_str().unwrap().to_string();
+            shown.push(tags.each_ref().map(text));
+        }
+    }
+    assert!(leaked.is_empty(), "(big, place, the secrets with a part there): {leaked:?}");
+    assert_eq!(shown.len(), 3);
+    for [options, none, broken] in shown {
+        let want = "\nOptions: First choice | Use\n[REDACTED:github_token] | Or\t[REDACTED:github_token] now | With [REDACTED:secret] here | Last choice";
+        assert!(options.ends_with(want), "{options}");
+        assert!(none.ends_with("\nSubject: Pick one") && none == broken, "{none}\n{broken}");
+    }
+}
+
 // ---------- One item only ----------
 
 #[test]
