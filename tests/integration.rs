@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 mod push_alerts;
+mod redact_cuts;
 
 /// Review #168 (B1): Runs single-threaded BEFORE `main()` and BEFORE `cargo test` spawns any
 /// worker threads. Sets `PEERSWARM_TEST_TMUX_ISOLATION=1` in the test process environment (and
@@ -1809,19 +1810,19 @@ fn test_subagent_brief_extraction_across_three_vendors() {
     let cl_sub = ws.work_dir.join("agent-a123.jsonl");
     let cl_sub_line = r#"{"timestamp":"2026-11-28T02:00:00Z","agentId":"a123","type":"user","querySource":"agent:builtin:Explore","message":{"role":"user","content":"Audit CUDA graph prewarm invariants across all families."}}"#;
     std::fs::write(&cl_sub, format!("{cl_sub_line}\n")).unwrap();
-    usage::tail_claude_jsonl(&conn, "claude", "default", &cl_sub, true).unwrap();
+    usage::tail_claude_jsonl(&conn, "claude", "default", &cl_sub, true, &|s| s.to_string()).unwrap();
 
     // 2. Agy invoke_subagent in transcript.jsonl
     let agy_tr = ws.work_dir.join("agy-sub-tr.jsonl");
     let agy_line = r#"{"step_index":5,"created_at":"2026-11-28T02:01:00Z","model":"gemini-4-neon-xhigh","input_tokens":5000,"output_tokens":300,"tool_calls":[{"name":"invoke_subagent","args":{"Role":"Kernel Auditor","TypeName":"research","Model":"pro","Prompt":"Inspect NVFP4 W4A4 scale layout on SM120."}}]}"#;
     std::fs::write(&agy_tr, format!("{agy_line}\n")).unwrap();
-    usage::tail_agy_jsonl(&conn, "agy", "default", &agy_tr, false).unwrap();
+    usage::tail_agy_jsonl(&conn, "agy", "default", &agy_tr, false, &|s| s.to_string()).unwrap();
 
     // 3. Codex spawn_agent
     let cx_tr = ws.work_dir.join("codex-sub.jsonl");
     let cx_line = r#"{"timestamp":"2026-11-28T02:02:00Z","type":"response_item","payload":{"type":"function_call","name":"spawn_agent","call_id":"call_99","arguments":"{\"role\":\"worker\",\"nickname\":\"rust-gate\",\"message\":\"Fix cpu-gate test regression in rust workspace.\"}"}}"#;
     std::fs::write(&cx_tr, format!("{cx_line}\n")).unwrap();
-    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_tr).unwrap();
+    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_tr, &|s| s.to_string()).unwrap();
 
     let subs = usage::list_subagents(&conn, None, 20).unwrap();
     assert_eq!(subs.len(), 3, "expected 3 tracked subagents, got {:?}", subs);
@@ -1878,7 +1879,7 @@ fn test_subagent_brief_extraction_across_three_vendors() {
         }),
     );
     std::fs::write(&cx_enc_parent, parent_lines).unwrap();
-    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_enc_parent).unwrap();
+    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_enc_parent, &|s| s.to_string()).unwrap();
 
     let cx_enc_child = ws.work_dir.join("rollout-2026-11-29T15-14-32-01a22627-cd5b-7aa1-b2b2-e8c4a7f35d6b.jsonl");
     let child_lines = format!(
@@ -1905,7 +1906,7 @@ fn test_subagent_brief_extraction_across_three_vendors() {
         }),
     );
     std::fs::write(&cx_enc_child, child_lines).unwrap();
-    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_enc_child).unwrap();
+    usage::tail_codex_jsonl(&conn, "codex", "default", &cx_enc_child, &|s| s.to_string()).unwrap();
 
     let subs2 = usage::list_subagents(&conn, Some("codex"), 20).unwrap();
     let f4 = subs2.iter().find(|s| s.id == "codex:01a22627-cd5b-7aa1-b2b2-e8c4a7f35d6b").expect("canonical codex subagent");
@@ -2198,29 +2199,29 @@ fn test_incremental_jsonl_token_tailers() {
     let cl_line1 = r#"{"timestamp":"2026-11-27T11:00:00Z","message":{"id":"msg_1","model":"claude-opus-5-5","stop_reason":null,"usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":50,"output_tokens":5}}}"#;
     let cl_line2 = r#"{"timestamp":"2026-11-27T11:00:01Z","message":{"id":"msg_1","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":50,"output_tokens":200,"output_tokens_details":{"thinking_tokens":80}}}}"#;
     std::fs::write(&cl_path, format!("{cl_line1}\n{cl_line2}\n")).unwrap();
-    let (d1, t1) = usage::tail_claude_jsonl(&conn, "claude", "default", &cl_path, true).unwrap();
+    let (d1, t1) = usage::tail_claude_jsonl(&conn, "claude", "default", &cl_path, true, &|s| s.to_string()).unwrap();
     assert_eq!(d1, 1);
     assert_eq!(t1, 1260);
     // Re-running without new bytes must yield 0
-    let (d2, t2) = usage::tail_claude_jsonl(&conn, "claude", "default", &cl_path, true).unwrap();
+    let (d2, t2) = usage::tail_claude_jsonl(&conn, "claude", "default", &cl_path, true, &|s| s.to_string()).unwrap();
     assert_eq!((d2, t2), (0, 0));
 
     // Codex JSONL with token_count + rate_limits
     let cx_path = ws.work_dir.join("codex-test.jsonl");
     let cx_line = r#"{"timestamp":"2026-11-27T11:05:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":50000},"last_token_usage":{"input_tokens":40000,"cached_input_tokens":38000,"cache_write_input_tokens":0,"output_tokens":500,"reasoning_output_tokens":100}},"rate_limits":{"primary":{"used_percent":12.0,"window_minutes":10080,"resets_at":1796154060},"credits":{"balance":"56777.0"}}}}"#;
     std::fs::write(&cx_path, format!("{cx_line}\n")).unwrap();
-    let (cd, ct, crl) = usage::tail_codex_jsonl(&conn, "codex", "default", &cx_path).unwrap();
+    let (cd, ct, crl) = usage::tail_codex_jsonl(&conn, "codex", "default", &cx_path, &|s| s.to_string()).unwrap();
     assert_eq!((cd, ct, crl), (1, 40500, 1));
 
     // Agy transcript JSONL + incremental append
     let agy_path = ws.work_dir.join("transcript.jsonl");
     let agy_line1 = r#"{"step_index":1,"created_at":"2026-11-27T11:10:00Z","model":"gemini-4-neon-xhigh","input_tokens":10000,"cache_read_tokens":5000,"output_tokens":800}"#;
     std::fs::write(&agy_path, format!("{agy_line1}\n")).unwrap();
-    let (ad1, at1) = usage::tail_agy_jsonl(&conn, "agy", "default", &agy_path, false).unwrap();
+    let (ad1, at1) = usage::tail_agy_jsonl(&conn, "agy", "default", &agy_path, false, &|s| s.to_string()).unwrap();
     assert_eq!((ad1, at1), (1, 15800));
     let mut f = std::fs::OpenOptions::new().append(true).open(&agy_path).unwrap();
     writeln!(f, r#"{{"step_index":2,"created_at":"2026-11-27T11:11:00Z","model":"gemini-4-neon-xhigh","input_tokens":2000,"cache_read_tokens":0,"output_tokens":400}}"#).unwrap();
-    let (ad2, at2) = usage::tail_agy_jsonl(&conn, "agy", "default", &agy_path, false).unwrap();
+    let (ad2, at2) = usage::tail_agy_jsonl(&conn, "agy", "default", &agy_path, false, &|s| s.to_string()).unwrap();
     assert_eq!((ad2, at2), (1, 2400));
 }
 
@@ -9574,6 +9575,7 @@ fn test_link_artifacts_url_validation_snapshot_and_author_summary() {
                 "link",
                 None,
                 Some("claude"),
+                &[],
             )
             .is_err(),
             "URL '{bad}' must be rejected"
@@ -9591,6 +9593,7 @@ fn test_link_artifacts_url_validation_snapshot_and_author_summary() {
         "viz",
         None,
         Some("claude"),
+        &[],
     )
     .unwrap();
     let expected_rel = format!("link:{}", rec.id);
@@ -9736,6 +9739,7 @@ fn test_link_artifacts_url_validation_snapshot_and_author_summary() {
             "link",
             None,
             Some("claude"),
+            &[],
         )
         .unwrap();
         r.rel_path
@@ -14482,6 +14486,7 @@ fn test_contextual_chat_refs_rich_item_detail_and_context_discussion() {
             "ui-increment",
             Some(main_item_id),
             Some("claude"),
+            &[],
         )
         .unwrap();
         la.rel_path
@@ -31135,6 +31140,7 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
         "report",
         None,
         Some("agy"),
+        &[],
     )
     .unwrap();
 

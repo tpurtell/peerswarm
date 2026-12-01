@@ -2482,6 +2482,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                         &kind,
                         item,
                         p.as_deref(),
+                        &crate::sessions::collect_known_secret_literals(&ws),
                     )?;
                     if json_mode {
                         println!("{}", serde_json::json!({"artifact": rec}));

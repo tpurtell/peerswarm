@@ -961,6 +961,7 @@ mod tests {
             "ui-increment",
             Some(it.id),
             Some("claude"),
+            &[],
         )
         .unwrap();
         let link_by_id = resolve_context_ref(Some(&ws), &conn, "artifact", &link_art.id.to_string()).unwrap();

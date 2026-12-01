@@ -5024,6 +5024,7 @@ mod tests {
             "report",
             None,
             Some("agy"),
+            &[],
         )
         .unwrap();
         let now_s = now_iso();

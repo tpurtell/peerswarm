@@ -2916,6 +2916,7 @@ pub fn probe_due_standby_accounts(
 /// Uses byte-offset cursors in `token_cursors` so each poll takes <5ms with zero CLI interruption.
 pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncStats> {
     let mut stats = TokenSyncStats::default();
+    let scrub = |s: &str| crate::sessions::redact_secrets_for_workspace(ws, s);
     let home = std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/root"));
@@ -2938,7 +2939,7 @@ pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncSt
                 for (path, is_subagent) in files {
                     stats.files_scanned += 1;
                     let (n, toks) =
-                        tail_claude_jsonl(conn, peer_id, &account_id, &path, is_subagent)?;
+                        tail_claude_jsonl(conn, peer_id, &account_id, &path, is_subagent, &scrub)?;
                     stats.deltas_recorded += n;
                     stats.total_new_tokens += toks;
                 }
@@ -2948,7 +2949,7 @@ pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncSt
                 for path in files {
                     stats.files_scanned += 1;
                     let (n, toks, rl_updated) =
-                        tail_codex_jsonl(conn, peer_id, &account_id, &path)?;
+                        tail_codex_jsonl(conn, peer_id, &account_id, &path, &scrub)?;
                     stats.deltas_recorded += n;
                     stats.total_new_tokens += toks;
                     stats.codex_rate_limits_updated += rl_updated;
@@ -2975,7 +2976,7 @@ pub fn sync_token_usage(ws: &Workspace, conn: &Connection) -> Result<TokenSyncSt
                 for (path, is_subagent) in files {
                     stats.files_scanned += 1;
                     let (n, toks) =
-                        tail_agy_jsonl(conn, peer_id, &account_id, &path, is_subagent)?;
+                        tail_agy_jsonl(conn, peer_id, &account_id, &path, is_subagent, &scrub)?;
                     stats.deltas_recorded += n;
                     stats.total_new_tokens += toks;
                 }
@@ -3489,6 +3490,7 @@ pub fn tail_claude_jsonl(
     account_id: &str,
     path: &Path,
     is_subagent: bool,
+    scrub: &dyn Fn(&str) -> String,
 ) -> Result<(usize, i64)> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -3567,13 +3569,13 @@ pub fn tail_claude_jsonl(
                 v.get("message")
                     .and_then(|m| m.get("content"))
                     .and_then(|c| c.as_str())
-                    .map(|s| truncate_brief(s, 16384))
+                    .map(|s| truncate_brief(s, 16384, scrub))
             } else {
                 None
             };
             let name_hint = brief_opt
                 .as_deref()
-                .map(|b| first_line_title(b, 64))
+                .map(|b| first_line_title(b, 64, scrub))
                 .unwrap_or_default();
             let stop_reason = v
                 .get("message")
@@ -3625,7 +3627,7 @@ pub fn tail_claude_jsonl(
                     let prompt = inp_obj
                         .and_then(|i| i.get("prompt"))
                         .and_then(|x| x.as_str())
-                        .map(|s| truncate_brief(s, 16384));
+                        .map(|s| truncate_brief(s, 16384, scrub));
                     if !tid.is_empty() {
                         let _ = upsert_subagent(
                             conn,
@@ -3669,7 +3671,7 @@ pub fn tail_claude_jsonl(
                             let prompt = tur
                                 .and_then(|r| r.get("prompt"))
                                 .and_then(|x| x.as_str())
-                                .map(|s| truncate_brief(s, 16384));
+                                .map(|s| truncate_brief(s, 16384, scrub));
                             let st = if tur_status == "async_launched" {
                                 "running"
                             } else {
@@ -3848,6 +3850,7 @@ pub fn tail_codex_jsonl(
     peer_id: &str,
     account_id: &str,
     path: &Path,
+    scrub: &dyn Fn(&str) -> String,
 ) -> Result<(usize, i64, usize)> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -4111,7 +4114,7 @@ pub fn tail_codex_jsonl(
                 .and_then(|x| x.as_str());
             let plain_prompt = raw_prompt
                 .filter(|s| !s.trim().is_empty() && !is_opaque_encrypted_blob(s))
-                .map(|s| truncate_brief(s, 16384));
+                .map(|s| truncate_brief(s, 16384, scrub));
             let name = args_v
                 .get("task_name")
                 .or_else(|| args_v.get("nickname"))
@@ -4119,7 +4122,7 @@ pub fn tail_codex_jsonl(
                 .and_then(|x| x.as_str())
                 .map(|s| s.trim_start_matches("/root/").trim_start_matches('/').to_string())
                 .filter(|s| !s.is_empty() && !is_opaque_encrypted_blob(s))
-                .or_else(|| plain_prompt.as_deref().map(|b| first_line_title(b, 56)))
+                .or_else(|| plain_prompt.as_deref().map(|b| first_line_title(b, 56, scrub)))
                 .unwrap_or_else(|| format!("codex-{role}"));
             let brief = plain_prompt.or_else(|| {
                 raw_prompt
@@ -4164,7 +4167,7 @@ pub fn tail_codex_jsonl(
                             .join("\n");
                         let trimmed = txt.trim();
                         if !trimmed.is_empty() && !is_opaque_encrypted_blob(trimmed) {
-                            let summary = truncate_brief(&format!("[worker] {trimmed}"), 4096);
+                            let summary = truncate_brief(&format!("[worker] {trimmed}"), 4096, scrub);
                             let _ = conn.execute(
                                 "UPDATE subagents
                                  SET brief = CASE
@@ -4313,6 +4316,7 @@ pub fn tail_agy_jsonl(
     account_id: &str,
     path: &Path,
     is_subagent: bool,
+    scrub: &dyn Fn(&str) -> String,
 ) -> Result<(usize, i64)> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -4448,7 +4452,7 @@ pub fn tail_agy_jsonl(
                     let prompt = args
                         .get("Prompt")
                         .and_then(|x| x.as_str())
-                        .map(|s| truncate_brief(s, 16384));
+                        .map(|s| truncate_brief(s, 16384, scrub));
                     let step = v.get("step_index").and_then(|x| x.as_i64()).unwrap_or(0);
                     let sid = format!("agy:{session_id}:s{step}:{idx}");
                     let _ = upsert_subagent(
@@ -6589,9 +6593,15 @@ pub fn list_peer_subagents(
     Ok(out)
 }
 
-fn truncate_brief(s: &str, max_bytes: usize) -> String {
+/// Text that has to be cut has its secrets removed first. Otherwise the cut could split one, and what's left might not
+/// be recognised later (item #160). Shorter text is saved whole, and is redacted when it's used.
+fn truncate_brief(s: &str, max_bytes: usize, scrub: &dyn Fn(&str) -> String) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
+    }
+    let s = scrub(s);
+    if s.len() <= max_bytes {
+        return s;
     }
     let mut end = max_bytes;
     while end > 0 && !s.is_char_boundary(end) {
@@ -6600,8 +6610,10 @@ fn truncate_brief(s: &str, max_bytes: usize) -> String {
     format!("{}...\n[truncated]", &s[..end])
 }
 
-fn first_line_title(s: &str, max_chars: usize) -> String {
-    let line = s
+/// `s` is a whole brief, or one from `truncate_brief`. Secrets are removed before its first line is taken and cut.
+fn first_line_title(s: &str, max_chars: usize, scrub: &dyn Fn(&str) -> String) -> String {
+    let clean = scrub(s);
+    let line = clean
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
@@ -8445,7 +8457,7 @@ mod reading_time_tests {
         let mut import = |event: i64, limits: &str| {
             lines.push_str(&format!("{{\"timestamp\":\"{}\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{limits}}}}}\n", observed_iso(at(event))));
             std::fs::write(&path, &lines).unwrap();
-            assert_eq!(tail_codex_jsonl(&conn, "codex", "default", &path).unwrap().2, 1, "{limits}");
+            assert_eq!(tail_codex_jsonl(&conn, "codex", "default", &path, &|s| s.to_string()).unwrap().2, 1, "{limits}");
             times(&conn, "codex", "default")
         };
         let week = |used: f64| format!("\"primary\":{{\"used_percent\":{used:?},\"window_minutes\":10080}}");

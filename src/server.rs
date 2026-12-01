@@ -3635,7 +3635,9 @@ fn handle_operator_post(
             }
             let effective_subject = if subject.is_empty() {
                 if !body_txt.is_empty() {
-                    let first = body_txt.lines().next().unwrap_or("Operator message").trim();
+                    // Remove secrets from the whole message first, so the cut can't split one (item #160).
+                    let clean = sessions::redact_secrets_for_workspace(ws, body_txt);
+                    let first = clean.lines().next().unwrap_or("Operator message").trim();
                     first.chars().take(80).collect::<String>()
                 } else {
                     artifact::format_attachments_auto_subject(&att_views)
