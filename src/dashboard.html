@@ -4670,11 +4670,12 @@ function itemFacts(id, d) { // from the snapshot and the loaded item: the item r
   const snap = (SNAP.items || []).find(i => String(i.id) === String(id)) || {};
   const it = Object.assign({}, snap, d && d.item ? d.item : d || {});
   const depIds = (k, fallback) => (d && Array.isArray(d[k]) ? d[k] : fallback.map(x => x.id));
-  // The snapshot lists a limited number of asks, the open ones first. So every open ask is in it exactly when the list is
-  // empty or reaches an ask that is no longer open; otherwise an open ask for this item may be past its end.
+  // The snapshot lists a limited number of asks, the open ones first. So every open ask is known to be in it only when
+  // the list reaches an ask that is no longer open. A list of open asks alone may be cut short, and an empty list may be
+  // one the server could not load: neither proves that nothing is waiting.
   const allAsks = Array.isArray(SNAP.operator_asks) ? SNAP.operator_asks : null;
   const asks = (allAsks || []).filter(a => String(a.item_id) === String(id) && (a.status || 'open') === 'open');
-  const asksComplete = !!allAsks && (!allAsks.length || allAsks.some(a => (a.status || 'open') !== 'open'));
+  const asksComplete = !!allAsks && allAsks.some(a => (a.status || 'open') !== 'open');
   const disc = d ? d.discussion || [] : [], latest = disc.reduce((m, r) => (!m || (ms(r.created_at) || 0) >= (ms(m.created_at) || 0) ? r : m), null);
   return { it, asks, asksComplete, latest, waits: depIds('blocked_by', blockersOf(Number(id))), blocks: depIds('blocks', blocksOf(Number(id))),
     running: d ? (d.jobs || []).filter(j => j.status === 'running') : (SNAP.jobs || []).filter(j => String(j.item_id) === String(id) && j.status === 'running'),

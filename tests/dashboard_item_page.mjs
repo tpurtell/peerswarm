@@ -132,6 +132,7 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
 {
   const w = world(), d = detail(3);
   w.DOC = { itemData: d };
+  w.SNAP.operator_asks = [{ id: 1, item_id: 3, status: 'answered' }];
   let html = w.itemHeadHtml('7', d, '');
   assert.match(html, /<pill>in_progress<\/pill>/); assert.match(html, /Example item/);
   assert.match(html, /No open decision is linked to this item/);
@@ -285,6 +286,8 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   w.SNAP.operator_asks = open40.slice(0, 39).concat([{ id: 99, item_id: 7, status: 'open', subject: 'Pick one' }]);
   html = w.itemHeadHtml('7', d, false);
   assert.match(html, /Needs you<\/span>.*Pick one/s); assert.ok(!html.includes('No open decision'));
+  w.SNAP.operator_asks = [];                         // an empty list may be one the server could not load
+  assert.ok(!w.itemHeadHtml('7', d, false).includes('No open decision'), 'an empty list proves nothing either');
   delete w.SNAP.operator_asks;
   assert.ok(!w.itemHeadHtml('7', d, false).includes('No open decision'));
 }
