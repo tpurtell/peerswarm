@@ -1638,7 +1638,7 @@ function hideSheet(id) {
   const el = $(id); if (el) el.classList.remove('open');
   const i = SHEETS.indexOf(id); if (i >= 0) SHEETS.splice(i, 1);
   if (id === 'peerSheet') { PEER_OPEN = null; sessStop(); }
-  if (id === 'chatSheet') CHAT_PEER = null;
+  if (id === 'chatSheet') { CHAT_PEER = null; CHAT_BODY_CACHE = null; }
   if (!SHEETS.length) {
     document.body.classList.remove('locked');
     if (LAST_FOCUS && document.contains(LAST_FOCUS)) { try { LAST_FOCUS.focus({ preventScroll: true }); } catch {} }
@@ -3622,6 +3622,24 @@ function chatRestore(cb, held) { // false when none of them is there any more
   }
   return false;
 }
+// Parsing the same long Markdown messages on every snapshot stalls typing. Cache only the body HTML;
+// the outer rows (read marks, attachments, context chips, decisions and scroll) still update normally.
+// Message text can contain live reference chips, so a changed reference source invalidates the cache.
+let CHAT_BODY_CACHE = null;
+function chatBodyRenderer(peer) {
+  const refs = JSON.stringify([SNAP.github_repo, (SNAP.peers || []).map(p => [p.id, p.vendor]),
+    SNAP.items, SNAP.reviews, SNAP.merges, SNAP.operator_asks, SNAP.jobs, SNAP.mail,
+    SNAP.artifacts, SNAP.summaries, cap('job.retry_chain')]);
+  const prev = CHAT_BODY_CACHE?.peer === peer && CHAT_BODY_CACHE.refs === refs ? CHAT_BODY_CACHE.rows : new Map();
+  const rows = new Map();
+  CHAT_BODY_CACHE = { peer, refs, rows }; // keep only the currently rendered thread, not a history of versions
+  return (body, typed) => {
+    const key = (typed ? 't' : 'm') + body;
+    const html = rows.get(key) ?? prev.get(key) ?? msgBody(body, typed);
+    rows.set(key, html);
+    return html;
+  };
+}
 function renderChat(toEnd) {
   const peer = CHAT_PEER; if (!peer || !SNAP) return;
   const peers = SNAP.peers || [];
@@ -3632,6 +3650,7 @@ function renderChat(toEnd) {
   const th = chatThread(peer);
   const rows = [...th.messages.map(m => ({ t: ms2(m.created_at), m })), ...th.asks.map(a => ({ t: ms2(a.created_at), a }))].sort((x, y) => x.t - y.t);
   let lastDay = '';
+  const renderBody = chatBodyRenderer(peer);
   const html = rows.map(r => {
     const day = new Date(r.t).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
     const sep = day !== lastDay ? `<div class="ev-notice">${esc(lastDay = day)}</div>` : '';
@@ -3647,7 +3666,7 @@ function renderChat(toEnd) {
     const showSubj = m.subject && body && !body.startsWith(m.subject.slice(0, 40)) && !/^re:/i.test(m.subject) && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(m.subject));
     return sep + `<div class="bub ${me ? 'me' : 'them'}" data-mid="${esc(m.id ?? '')}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
       ${!me ? `<div class="bub-w">${esc(m.from)}${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}</div>` : (m.to === 'all' && peer !== 'all' ? '<div class="bub-w">to everyone</div>' : '')}
-      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? msgBody(body, me) : ''}${attStrip(m.attachments)}
+      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? renderBody(body, me) : ''}${attStrip(m.attachments)}
       ${Array.isArray(m.context_refs) && m.context_refs.length ? ctxRow(m.context_refs) : (m.item_id ? `<div class="meta">${chip('item', m.item_id)}</div>` : '')}
       <div class="bub-m">${clock(m.created_at)}${state ? ' · ' + state : ''}</div></div>`;
   }).join('');
