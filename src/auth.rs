@@ -179,6 +179,10 @@ pub struct CallerAuth {
     /// SHA-256 hex digest of the validated session cookie (used to drop open SSE streams on revoke, Review #38 I2).
     pub session_token_hash: Option<String>,
     pub renew_set_cookie: Option<String>,
+    /// The request carried the cookie of a session that was revoked (by a lock, from another device, with its
+    /// passkey, or after a token change), as opposed to no cookie or one the server never issued. The page
+    /// uses it to wait for a press instead of signing in again by itself (#116).
+    pub session_revoked: bool,
 }
 
 impl CallerAuth {
@@ -1282,11 +1286,32 @@ pub fn authenticate_request(
         }
     }
 
+    // A cookie that opens no session: was its session revoked, or is it simply unknown here? The answer is only ever
+    // about the session of the cookie in this request. No cookie and a cookie the server never issued get the same
+    // answer (false), so it says nothing about whether any other session exists or was revoked.
+    let session_revoked = session.is_none()
+        && !test_without("status_reports_revoked")
+        && extract_session_cookie(cookie_hdr, ctx.cookie_mode)
+            .map(|raw| {
+                conn.query_row(
+                    if test_without("revoked_is_about_the_callers_cookie") {
+                        "SELECT EXISTS(SELECT 1 FROM operator_sessions WHERE ?1 != '' AND revoked_at IS NOT NULL)"
+                    } else {
+                        "SELECT EXISTS(SELECT 1 FROM operator_sessions WHERE token_hash = ?1 AND revoked_at IS NOT NULL)"
+                    },
+                    params![sha256_hex(raw.as_bytes())],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            })
+            .unwrap_or(false);
+
     Ok(CallerAuth {
         token_valid,
         session,
         session_token_hash,
         renew_set_cookie,
+        session_revoked,
     })
 }
 
@@ -1312,6 +1337,7 @@ pub fn build_session_status_json(
             "label": s.label,
             "since": s.created_at,
             "last_used_at": s.last_used_at,
+            "revoked": false,
         })
     } else {
         serde_json::json!({
@@ -1321,6 +1347,8 @@ pub fn build_session_status_json(
             "label": null,
             "since": null,
             "last_used_at": null,
+            // true: this browser's cookie is that of a revoked session, so someone signed it out (#116)
+            "revoked": caller.session_revoked,
         })
     };
 
@@ -3748,7 +3776,7 @@ mod lock116_tests {
         }
     }
     fn token_caller() -> CallerAuth {
-        CallerAuth { token_valid: Some(true), session: None, session_token_hash: None, renew_set_cookie: None }
+        CallerAuth { token_valid: Some(true), session: None, session_token_hash: None, renew_set_cookie: None, session_revoked: false }
     }
     fn reg_start(f: &Fx, number: &str) -> std::result::Result<serde_json::Value, AuthError> {
         passkey_register_options(&f.ws, &f.conn, &f.keys, number, &serde_json::json!({}))
@@ -3932,14 +3960,68 @@ mod lock116_tests {
         assert_eq!(saved_number(&f), None, "a missing number after a lock is never written back");
     }
 
+    #[test]
+    fn the_status_tells_a_revoked_session_from_no_session() {
+        // the page waits for a press after a revocation, and still signs in by itself when its cookie is merely gone
+        let play = || {
+            let f = fx();
+            let c = token_sign_in(&f, "0").unwrap();
+            let status = |cookie: &str| {
+                let caller = authenticate_request(&f.conn, &f.keys, &ctx(), "", cookie).unwrap();
+                let v = build_session_status_json(&f.ws, &f.conn, &caller).unwrap();
+                (v["session"]["active"].as_bool().unwrap(), v["session"]["revoked"].as_bool().unwrap_or(false))
+            };
+            assert_eq!(status(&c), (true, false), "signed in");
+            assert_eq!(status(""), (false, false), "no cookie (expired or cleared): not revoked");
+            assert_eq!(status("__Host-peerswarm_session=never-issued-by-this-server"), (false, false), "an unknown cookie: not revoked");
+            let id: String = f.conn.query_row("SELECT id FROM operator_sessions", [], |r| r.get(0)).unwrap();
+            revoke_session_by_id(&f.conn, &id, "test", None).unwrap();
+            let one_device = status(&c);
+            let c2 = token_sign_in(&f, "0").unwrap();
+            assert_eq!(status(&c2), (true, false), "a press signs in again, with a new cookie");
+            lock(&f);
+            (one_device, status(&c2))
+        };
+        assert_eq!(play(), ((false, true), (false, true)), "revoked from another device, and revoked by a lock");
+        assert_eq!(without("status_reports_revoked", play), ((false, false), (false, false)), "without it the page cannot tell");
+    }
+
+    #[test]
+    fn the_revoked_answer_is_only_about_the_callers_own_cookie() {
+        // privacy: with one active and one revoked session in the database, a caller with no cookie and a caller with
+        // a cookie the server never issued get the same status, and neither learns that any session exists
+        let play = || {
+            let f = fx();
+            let active_one = token_sign_in(&f, "0").unwrap();
+            let revoked_one = token_sign_in(&f, "0").unwrap();
+            let id: String = f.conn.query_row("SELECT id FROM operator_sessions ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+            revoke_session_by_id(&f.conn, &id, "test", None).unwrap();
+            let status = |cookie: &str| {
+                let caller = authenticate_request(&f.conn, &f.keys, &ctx(), "", cookie).unwrap();
+                build_session_status_json(&f.ws, &f.conn, &caller).unwrap()
+            };
+            assert_eq!(status(&revoked_one)["session"]["revoked"], true, "its own revoked session: yes");
+            assert_eq!(status(&active_one)["session"]["revoked"], false);
+            let none = status("");
+            assert_eq!(none["session"]["revoked"], false);
+            let mut same = true;
+            for unknown in ["__Host-peerswarm_session=never-issued", "__Host-peerswarm_session=x", "peerswarm_session=never-issued; __Host-peerswarm_session=another-guess"] {
+                same &= status(unknown) == none;
+            }
+            same
+        };
+        assert!(play(), "an unknown cookie is answered exactly like no cookie");
+        assert!(!without("revoked_is_about_the_callers_cookie", play), "an answer about other sessions would differ, and the test sees it");
+    }
+
     // ---- who may lock ----
 
     #[test]
     fn only_a_caller_with_a_session_or_the_token_locks_and_the_answer_says_which_happened() {
         let f = fx();
         let c = token_sign_in(&f, "0").unwrap();
-        let nobody = CallerAuth { token_valid: None, session: None, session_token_hash: None, renew_set_cookie: None };
-        let wrong = CallerAuth { token_valid: Some(false), session: None, session_token_hash: None, renew_set_cookie: None };
+        let nobody = CallerAuth { token_valid: None, session: None, session_token_hash: None, renew_set_cookie: None, session_revoked: false };
+        let wrong = CallerAuth { token_valid: Some(false), session: None, session_token_hash: None, renew_set_cookie: None, session_revoked: false };
         for caller in [&nobody, &wrong] {
             let (v, clear) = logout(&f.conn, caller, &ctx()).unwrap();
             assert_eq!(v["locked"], false);
