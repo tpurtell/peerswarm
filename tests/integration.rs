@@ -14717,7 +14717,10 @@ struct FakeUsagePeer {
 
 impl FakeUsagePeer {
     fn start(cli: &'static str, idle: &str, mode: &str, other: &str) -> Self {
-        Self::start_sized(cli, FAKE_USAGE_CLI, (100, 40), &[("idle", idle), ("usage", fake_usage_screen(cli)), ("mode", mode), ("other", other)])
+        Self::start_in((100, 40), cli, idle, mode, other)
+    }
+    fn start_in(size: (u16, u16), cli: &'static str, idle: &str, mode: &str, other: &str) -> Self {
+        Self::start_sized(cli, FAKE_USAGE_CLI, size, &[("idle", idle), ("usage", fake_usage_screen(cli)), ("mode", mode), ("other", other)])
     }
     fn start_sized(cli: &'static str, script: &str, (width, height): (u16, u16), files: &[(&str, &str)]) -> Self {
         let (tmp, root) = setup_temp_repo();
@@ -14750,6 +14753,11 @@ impl FakeUsagePeer {
     }
     fn tmux(&self, args: &[&str]) {
         assert!(Command::new("tmux").arg("-S").arg(self.tmux.socket_path()).args(args).status().unwrap().success(), "{args:?}");
+    }
+    fn assert_size(&self, width: u16, height: u16) {
+        let size = Command::new("tmux").arg("-S").arg(self.tmux.socket_path())
+            .args(["display-message", "-p", "-t", &self.target, "#{pane_width}x#{pane_height}"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), format!("{width}x{height}"));
     }
     /// A helper the way PeerSwarm records one.
     fn record_helper(&self) {
@@ -14845,6 +14853,52 @@ fn test_usage_check_types_nothing_on_unsafe_agy_task_screens() {
     }
 }
 
+/// A full Claude screen in the layout of the real ones in item #141: five helper rows, then `last` as the final rows.
+fn claude_five_helpers(height: u16, last: &str) -> String {
+    let helpers: String = (1..=5).map(|n| format!("  ◯ general-purpose  Example helper {n} …  4h 38m {{t}}s · ↓ 396.0k tokens\n")).collect();
+    let bottom = format!("✻ Waiting for 11 background agents to finish\n{RULE}\n❯\u{a0}\n{RULE}\n  person@host:/example/project\n  ⏵⏵ bypass permissions on · 14 background tasks · ⧉ 13 · ← 1 agent · ↓ to ma…\n  ● main\n{helpers}{last}");
+    format!("{}{bottom}", "  Example output\n".repeat(height as usize - bottom.lines().count()))
+}
+
+/// The likely Claude cause in #141: the row that counts the helpers it does not show. It may be the very last row.
+#[test]
+fn test_usage_check_reads_claude_with_more_helpers_than_it_shows() {
+    for height in [24, 50] {
+        check_reads_in((80, height), vec![
+            ("claude idle, five helper rows", "claude", true, claude_five_helpers(height, "")),
+            ("claude idle, five helper rows and 9 more", "claude", true, claude_five_helpers(height, "  ↓ 9 more\n")),
+        ]);
+    }
+}
+
+/// That row never makes an unsafe Claude screen safe, and no other form of it is accepted: not one byte is typed.
+#[test]
+fn test_usage_check_types_nothing_on_unsafe_claude_more_rows() {
+    for height in [24, 50] {
+        let good = claude_five_helpers(height, "  ↓ 9 more\n");
+        for (name, screen) in [
+            ("working", good.replace("← 1 agent · ↓ to ma…", "esc to interrupt · …")),
+            ("working, every hint shown", good.replace("← 1 agent", "esc to interrupt")),
+            ("draft", good.replace("❯\u{a0}", "❯\u{a0}half a message")),
+            ("approval above the prompt", good.replace("✻ Waiting for 11 background agents to finish", "Permission required: press enter to confirm")),
+            ("a shown helper asks for approval", good.replace("Example helper 5", "needs approval")),
+            ("up", good.replace("↓ 9 more", "↑ 9 more")),
+            ("zero", good.replace("↓ 9 more", "↓ 0 more")),
+            ("extra text", good.replace("↓ 9 more", "↓ 9 more need approval")),
+            ("no helper rows", good.lines().filter(|l| !l.starts_with("  ◯")).map(|l| format!("{l}\n")).collect()),
+            ("a helper row after it", claude_five_helpers(height, "  ↓ 9 more\n  ◯ general-purpose  Example helper six  4s\n")),
+            ("a second one", claude_five_helpers(height, "  ↓ 9 more\n  ↓ 9 more\n")),
+        ] {
+            assert_ne!(screen, good, "{name}");
+            for refresh in [false, true] {
+                let peer = FakeUsagePeer::start_in((80, height), "claude", &screen, "normal", "");
+                let (read, outcome) = peer.check(refresh);
+                assert_eq!((read, peer.keys().as_str()), (false, ""), "{name} height={height} refresh={refresh}: {outcome}");
+            }
+        }
+    }
+}
+
 /// The cause of #131: with helpers running at an idle prompt, both kinds of check must still take a reading, type only
 /// the command and one Escape, and leave the helper running.
 #[test]
@@ -14898,10 +14952,15 @@ fn test_usage_check_limits_agy_and_reports_an_interruption_once() {
 }
 
 fn check_reads_while_helpers_run(screens: Vec<(&'static str, &'static str, bool, String)>) {
+    check_reads_in((100, 40), screens);
+}
+
+fn check_reads_in(size: (u16, u16), screens: Vec<(&'static str, &'static str, bool, String)>) {
     let mut problems = Vec::new();
     for (name, cli, recorded, screen) in screens {
         for refresh in [false, true] {
-            let peer = FakeUsagePeer::start(cli, &screen, "normal", "");
+            let peer = FakeUsagePeer::start_in(size, cli, &screen, "normal", "");
+            peer.assert_size(size.0, size.1);
             if recorded { peer.record_helper(); }
             let (read, outcome) = peer.check(refresh);
             let kind = if refresh { "Refresh" } else { "automatic" };
@@ -15201,9 +15260,7 @@ fn start_fake_codex(height: u16, before: &str, files: &[(&str, &str)]) -> FakeUs
     all.extend(files.iter().copied());
     if !files.iter().any(|f| f.0 == "delay") { all.push(("delay", "0.8")); } // between the first look and the second
     let peer = FakeUsagePeer::start_sized("codex", FAKE_CODEX_CLI, (80, height), &all);
-    let size = Command::new("tmux").arg("-S").arg(peer.tmux.socket_path())
-        .args(["display-message", "-p", "-t", &peer.target, "#{pane_width}x#{pane_height}"]).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&size.stdout).trim(), format!("80x{height}"));
+    peer.assert_size(80, height);
     peer
 }
 
