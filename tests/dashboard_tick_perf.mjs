@@ -664,7 +664,7 @@ function cut(a, b) {
     CONN: 'connecting',
     SNAP: { server_time: '2026-12-01T10:00:00Z', snapshot_hash: 'aaaa1111bbbb2222', hostname: 'raptor', tag: 'initial' },
     SNAP_AT: 0,
-    UI: { tab: 'now', seg: {} },
+    UI: { tab: 'swarm', seg: { swarm: 'peers' } }, // where the clock is shown (item #143)
     PEER_OPEN: null,
     PEER_MODE: 'overview',
     CHAT: {},
@@ -748,6 +748,15 @@ function cut(a, b) {
   assert.equal(ctx._getState().paneUpd, '2026-12-01T10:00:15Z');
   assert.equal(revCalls[revCalls.length - 1], 'rev99');
   assert.equal(consoleFreshCalls, 2);
+
+  // A matching tick updates the clock only where it's shown. Now and the other Swarm sections do no work for it.
+  for (const [tab, swarm, updates] of [['now', 'peers', 0], ['swarm', 'consoles', 0], ['swarm', 'peers', 1]]) {
+    ctx.UI = { tab, seg: { swarm } };
+    const before = clockBadgeCalls;
+    listeners.tick({ data: JSON.stringify({ server_time: '2026-12-01T10:00:16Z', snapshot_hash: '9999888877776666' }) });
+    assert.equal(clockBadgeCalls - before, updates, `clock updates on ${tab}/${swarm}`);
+  }
+  assert.equal(apiCalls, 2);
 }
 
 // 9. Verify unlocked() HTTP /api/panes ordering against newer SSE panes/panes_meta events

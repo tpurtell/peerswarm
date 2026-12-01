@@ -7977,7 +7977,7 @@ function connectSse() {
     SNAP_AT = Date.now();
     if (d && d.server_time) {
       SNAP.server_time = d.server_time;
-      if (UI.tab === 'now') updateClockBadge();
+      if (UI.tab === 'swarm' && UI.seg.swarm === 'peers') updateClockBadge();
       updateLeaseCountdowns();
       updateConsoleFreshness();
     }
