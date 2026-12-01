@@ -26,7 +26,7 @@ function fn(name) { // one top-level function, to the first line that is just "}
   throw new Error('function not found in the page: ' + name);
 }
 const FUNCS = ['applySessionInfo', 'loadAuthStatus', 'ensureSession', 'pressAgainText', 'signInPress', 'signInPressOnce', 'updateAuthBar', 'tokenRejected', 'authRequired', 'api', 'signedOutWhy',
-  'authCall', 'prefetchLogin', 'prefetchRegister', 'passkeyLogin', 'passkeyRegister', 'operatorPost', 'saveOperatorToken', 'serverLock', 'readStatusFresh', 'lockNotConfirmedText', 'lockAll'];
+  'authCall', 'prefetchLogin', 'prefetchRegister', 'passkeyLogin', 'registerRefused', 'passkeyRegister', 'operatorPost', 'saveOperatorToken', 'serverLock', 'readStatusFresh', 'lockNotConfirmedText', 'lockAll'];
 const STUBS = `
 const $ = (id) => ui.el(id);
 const esc = (s) => String(s);
@@ -39,14 +39,14 @@ const openSettings = (m) => { if (m) ui.said.push(m); };
 const unlocked = async () => { AUTH.locked = false; AUTH.lockAll = false; ui.unlocked++; if (ui.afterUnlock) await ui.afterUnlock(); };
 const purgeLocalData = async () => { ui.purged++; };
 const noteForbidden = async (r) => { let d = {}; try { d = await r.json(); } catch {} ui.forbidden = d.code || true; };
-const sessStop = () => {}; const disconnectSse = () => {};
+const sessStop = () => {}; const disconnectSse = () => { ui.streamStopped = (ui.streamStopped || 0) + 1; };
 const passkeyWhyNot = () => null; const passkeyUsable = () => true; const passkeyVerb = () => 'Sign in with your passkey';
 const requestOptions = (x) => x; const creationOptions = (x) => x; const credentialJSON = (c) => c; const passkeyError = (e) => 'passkey error: ' + (e && e.message);
 const fmtSecs = (s) => s + ' s';
 `;
 const EXPORT = `
 return { AUTH, PK, ensureSession, signInPress, saveOperatorToken, lockAll, loadAuthStatus, api, operatorPost, passkeyLogin, passkeyRegister, prefetchLogin, prefetchRegister,
-  signedOutWhy, tokenForRequests, isUnlocked, updateAuthBar, savedEpoch, tokenState, lockNote: () => LOCK_NOTE, card: () => signedOutWhy() };`;
+  signedOutWhy, tokenForRequests, isUnlocked, updateAuthBar, savedEpoch, tokenState, lockNote: () => LOCK_NOTE, card: () => signedOutWhy(), setSnap: (v) => { SNAP = v; } };`;
 function pageSource() {
   return [STUBS, cut('let SW_REG = null;', 'function applySessionInfo('), "const PK = { login: null, loginAt: 0, reg: null, regAt: 0, list: null, busy: false, armed: null };", ...FUNCS.map(fn), EXPORT].join('\n');
 }
@@ -68,6 +68,9 @@ const WITHOUT = {
   oneSignInPerPress: () => without("  if (AUTH.signingIn) return 'busy';\n", ""),
   readFailureIsNotAServerFault: () => without("(AUTH.epochApi === true && AUTH.epoch == null) ?", "AUTH.epoch == null ?"),
   settingsOffersSignIn: () => without("  $('operatorAuthBar').hidden = open; ", "  $('operatorAuthBar').hidden = !!getOperatorToken() || AUTH.session; $('btnSignInSaved').hidden = true; return; "),
+  onlyTheRefusedTokenIsRemoved: () => without("if (localStorage.getItem('peerswarm_op_token') === sent) localStorage.removeItem('peerswarm_op_token');", "localStorage.removeItem('peerswarm_op_token');"),
+  refusedRegistrationLocksThePage: () => without("  AUTH.gen++; AUTH.needPress = true;\n  authRequired(true);\n  return false;", "  AUTH.gen++; AUTH.needPress = true; AUTH.session = false;\n  return false;"),
+  registrationRefusalChecksTheStatus: () => without("  if (why !== 401) st = await readStatusFresh();", ""),
   refusedWriteLocksThePage: () => without("else { AUTH.gen++; authRequired(false); updateAuthBar();", "else { AUTH.session = false; AUTH.gen++; updateAuthBar();"),
   lockPressForgetsTheSavedNumber: () => without("  try { localStorage.removeItem(EPOCH_KEY); } catch {}   // from this press on", "  // from this press on"),
   oneLockPerPress: () => without("  if (AUTH.locking) return;\n", ""),
@@ -77,7 +80,7 @@ const WITHOUT = {
 
 // ---------- a model of the server ----------
 class Server {
-  constructor() { this.epoch = 0; this.readable = true; this.hasNumber = true; this.legacy = false; this.sessions = new Map(); this.seq = 0; this.challenges = new Map(); this.passkeys = 0; this.sent = 0; this.lockSaveFails = false; this.log = []; }
+  constructor() { this.epoch = 0; this.readable = true; this.hasNumber = true; this.legacy = false; this.sessions = new Map(); this.seq = 0; this.challenges = new Map(); this.passkeys = 0; this.sent = 0; this.lockSaveFails = false; this.log = []; this.token = TOKEN; }
   active(sid) { return !!sid && this.sessions.get(sid) === true; }
   activeCount() { return [...this.sessions.values()].filter(Boolean).length; }
   number(req) { const h = req.headers['X-PeerSwarm-Auth-Epoch']; return h !== undefined && /^[0-9]+$/.test(h) ? Number(h) : null; }
@@ -90,7 +93,7 @@ class Server {
   }
   newSession() { const sid = 's' + (++this.seq); this.sessions.set(sid, true); return sid; }
   handle(req) {
-    const { method, path, headers, cookie } = req; const tokenOk = headers['X-Operator-Token'] === TOKEN, authed = tokenOk || this.active(cookie);
+    const { method, path, headers, cookie } = req; const tokenOk = headers['X-Operator-Token'] === this.token, authed = tokenOk || this.active(cookie);
     this.log.push(`${method} ${path}${this.number(req) !== null ? ' number=' + this.number(req) : ''}${headers['X-Operator-Token'] ? ' +token' : ''}`);
     if (path === '/api/operator/session' && method === 'GET') { const j = { session: { active: this.active(cookie), via: this.active(cookie) ? 'token' : null }, passkeys: { enabled: true, origin: null, rp_id: 'dash.example.test', any_registered: this.passkeys > 0 }, token_valid: null }; if (this.hasNumber) j.auth_epoch = this.readable ? this.epoch : null; return { status: 200, json: j }; }
     if (path === '/api/operator/session' && method === 'POST') {
@@ -124,7 +127,7 @@ class Server {
     if (path === '/api/operator/send') { this.sent++; return { status: 200, json: { messages: [] } }; }
     return { status: 200, json: {} };
   }
-  lockFromElsewhere() { return this.handle({ method: 'POST', path: '/api/operator/logout', headers: { 'X-Operator-Token': TOKEN }, cookie: null }); }
+  lockFromElsewhere() { return this.handle({ method: 'POST', path: '/api/operator/logout', headers: { 'X-Operator-Token': this.token }, cookie: null }); }
 }
 
 // ---------- a model of a browser, and of one tab of it ----------
@@ -402,6 +405,55 @@ await test('a write refused for lack of a session shows the lock card, as a refu
 await test('a signed-out browser is not shown the cached snapshot just because it holds the token', async () => {
   yes(PAGE.includes("const mayShowCache = AUTH.session || (AUTH.legacy === true && !!getOperatorToken()) ||"), 'the cache rule in bootstrap');
   yes(!/mayShowCache = AUTH\.session \|\| !!getOperatorToken\(\)/.test(PAGE), 'the old rule is gone');
+});
+
+// --- review #472 ---
+await test('a refused token removes only that exact token from storage', async () => {
+  for (const [src, removes] of [[SOURCE, false], [WITHOUT.onlyTheRefusedTokenIsRemoved(), true]]) {
+    // a mistyped token: the saved one was never sent, so it stays
+    const r = await otherDevice(src); const b = r.b; b.ui.input.value = 'mistyped-token'; await b.page.saveOperatorToken();
+    eq([b.page.tokenState(), b.signedIn()], [removes ? 'none' : 'saved', false], 'the saved token after a mistyped one was refused');
+    if (!removes) { yes(b.said(/That token was rejected/), 'the page says the typed token was rejected'); eq(b.ui.input.value, '', 'the refused text is cleared from the field'); await b.page.signInPress(); yes(b.signedIn(), 'and the saved token still signs in'); }
+    // an old answer: the refusal of an older saved token arrives after a newer one was saved
+    const s = new Server(), br = new Browser(s); br.store.set('peerswarm_op_token', 'older-token'); br.store.set('peerswarm_auth_epoch', '0'); const t = br.tab(src);
+    const h = t.hold('answer', 'POST', '/api/operator/session'); const p = t.page.ensureSession(); await h.seen; br.store.set('peerswarm_op_token', TOKEN); h.release(); await p;
+    eq(t.page.tokenState(), removes ? 'none' : 'saved', 'the newer saved token after the older one was refused');
+  }
+  // the typed token is the saved one, and the server refuses it: that one goes
+  const s = new Server(); const t = await signedInTab(s); s.lockFromElsewhere(); s.token = 'the-token-was-changed'; await t.page.api('/api/snapshot'); t.ui.input.value = TOKEN; await t.page.saveOperatorToken();
+  eq(t.page.tokenState(), 'none', 'a typed token that matches the saved one and is refused');
+});
+async function registerOvertaken(source, step) { // adding a passkey: the lock is handled before the named step reaches the server
+  const s = new Server(); const t = await signedInTab(s, source); t.page.setSnap({ project: 'example' });
+  const h = t.hold('request', 'POST', '/api/auth/passkey/register/' + step); const p = t.page.passkeyRegister(); await h.seen; s.lockFromElsewhere(); h.release(); await p; await settle();
+  return { passkeys: s.passkeys, signedIn: t.signedIn(), dataDropped: t.ui.purged > 0 && t.reloads > 0, streamStopped: (t.ui.streamStopped || 0) > 0, pageThinksSignedIn: t.page.AUTH.session, signIns: t.count('POST /api/operator/session'), t };
+}
+await test('a passkey registration refused because the browser is signed out locks the page and drops its data (both steps)', async () => {
+  for (const step of ['options', 'verify']) {
+    const r = await registerOvertaken(SOURCE, step);
+    eq([r.passkeys, r.signedIn, r.dataDropped, r.streamStopped, r.pageThinksSignedIn, r.signIns], [0, false, true, true, false, 1], 'after the refused ' + step + ' step');
+    yes(r.t.said(/This device is signed out, so no passkey was added\./), 'the page says so');
+    await r.t.page.api('/api/snapshot'); eq(r.t.count('POST /api/operator/session'), 1, 'and it does not sign in again by itself');
+    const m = await registerOvertaken(WITHOUT.refusedRegistrationLocksThePage(), step); eq([m.signedIn, m.dataDropped], [false, false], 'without it the signed-out page keeps its data (' + step + ')');
+  }
+});
+await test('a registration refused only because the number changed, with the browser still signed in, hides nothing and claims no lock', async () => {
+  for (const [src, wantDropped] of [[SOURCE, false], [WITHOUT.registrationRefusalChecksTheStatus(), true]]) {
+    const s = new Server(); const x = await signedInTab(s, src); x.page.setSnap({ project: 'example' }); x.page.PK.reg = null;
+    s.lockFromElsewhere(); const y = x.b.tab(src); await y.page.loadAuthStatus(); await y.typeTokenAndPress(); yes(x.signedIn(), 'the browser signed in again in another tab; tab X still has the old number');
+    eq(x.page.AUTH.epoch, 0, 'tab X has not read the new number'); await x.page.passkeyRegister(); await settle();
+    eq([x.ui.purged > 0 || x.reloads > 0, s.passkeys], [wantDropped, 0], 'data dropped, passkeys added');
+    if (!wantDropped) { yes(x.said(/No passkey was added\. Press Add a passkey again\./) && !x.said(/locked|signed out/i), 'it asks for another press and says nothing of a lock: ' + x.ui.said.slice(-1)); eq([x.page.AUTH.epoch, x.page.AUTH.session], [1, true], 'it has the new number and is still signed in'); x.page.PK.reg = null; await x.page.passkeyRegister(); eq(s.passkeys, 1, 'the next press adds the passkey'); }
+  }
+});
+await test('a registration refused about the number when the status cannot be read keeps private data hidden', async () => {
+  const s = new Server(); const x = await signedInTab(s); x.page.setSnap({ project: 'example' }); x.page.PK.reg = null; s.lockFromElsewhere();
+  const y = x.b.tab(); await y.page.loadAuthStatus(); await y.typeTokenAndPress(); x.lose('request', 'GET', '/api/operator/session', 3); await x.page.passkeyRegister(); await settle();
+  eq([x.ui.purged > 0, x.reloads, s.passkeys, x.count('POST /api/operator/session')], [true, 1, 0, 1], 'the page cannot tell, so it shows nothing; it signs nothing in');
+});
+await test('a registration on a server that cannot read its number adds nothing, hides nothing while signed in, and says why', async () => {
+  const s = new Server(); const x = await signedInTab(s); x.page.setSnap({ project: 'example' }); x.page.PK.reg = null; s.readable = false; await x.page.passkeyRegister(); await settle();
+  eq([s.passkeys, x.ui.purged, x.reloads, x.signedIn()], [0, 0, 0, true], 'still signed in, nothing dropped'); yes(x.said(/No passkey was added\. The server cannot read its sign-in state/), 'says why: ' + x.ui.said.slice(-1));
 });
 
 // --- the saved token after sign-out ---
