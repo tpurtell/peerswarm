@@ -498,7 +498,10 @@
   .ask .doc.msg { color: var(--tx2); }
   .ask-rec .doc.msg { color: var(--tx); }
   .bub .doc.msg, .ev-t .doc.msg { font-size: inherit; line-height: inherit; color: inherit; }
-  .bub .doc.msg th, .bub .doc.msg td, .ask .doc.msg th, .ask .doc.msg td { max-width: min(300px, 46vw); }   /* a table in a message: two columns show at once on a phone */
+  /* A table in a message: two columns show at once on a phone, and a column is never narrower than its longest word
+     (a narrow message would otherwise break "What" into four lines). A table that does not fit scrolls inside the message. */
+  .bub .doc.msg th, .bub .doc.msg td, .ask .doc.msg th, .ask .doc.msg td { max-width: min(300px, 46vw); overflow-wrap: break-word; }
+  .bub .doc.msg .md-tbl.fit table, .ask .doc.msg .md-tbl.fit table { width: max-content; min-width: 100%; }
   .bub.me .doc.msg code, .bub.me .doc.msg .md-code { background: rgba(255,255,255,0.16); color: inherit; }
   .doc code, .sm-b code, .ai code, .t1 code, .t2 code, .ask-body code, .ask-answer code, .ask-rec code { font-family: var(--mono); font-size: 0.88em; background: var(--mute-bg); padding: 1px 5px; border-radius: 5px; }
   .threadsum { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; background: var(--viol-bg); }
