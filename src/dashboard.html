@@ -5189,8 +5189,9 @@ window.addEventListener('online', itemRecheck);
 //   The question, the typed text and the answers live in page memory only, on the open item page's own object
 //   (doc.qa). They are never put in storage, the address, a draft, a log or a chat, and an earlier answer is never
 //   sent to the model.
-//   Leaving the item (another item, a job log, a file, closing the sheet) stops the wait and forgets them. Changing
-//   section is not leaving: the Overview is drawn again from memory, and a request keeps running.
+//   Leaving the item (another item, a job log, a file, closing the sheet) stops the wait and forgets them, and takes
+//   them off the page. Changing section, or Search over the item, is not leaving: the Overview is drawn again from
+//   memory, and a request keeps running.
 //   Stop, leaving and Lock only stop the page waiting. The server may still finish, so it may still count and be charged.
 //   Lock, a lock in another tab, a sign-out, a 401 and "signin_stale" clear everything at once (qaClearAll), and an
 //   answer that arrives after that is dropped.
@@ -5198,13 +5199,15 @@ window.addEventListener('online', itemRecheck);
 //   Sources are records the model was given. That does not prove they support the answer, and the page never says it
 //   read everything unless the server says so.
 const QA_MAX = 500, QA_WAIT_MS = 60000;   // the server gives up after 45 s; the page waits a little longer, then says no answer arrived
+function qaLen(s) { let n = 0; for (const c of String(s).trim()) n++; return n; }   // a question's length as the server counts it: Unicode characters (code points) after trimming, so an emoji is one. The text box has no limit of its own: it would count differently and cut the text.
 let QA_GEN = 0;                            // goes up when everything is cleared: an answer from before that is dropped
 function qaOn(doc) { return cap('questions.item') && !!doc && !!doc.itemId; }
 function qaState(doc) { return doc.qa || (doc.qa = { open: false, text: '', busy: null, list: [], left: null, seq: 0 }); }
 function qaStopWait(a) { if (a && a.busy) { const b = a.busy; a.busy = null; clearTimeout(b.timer); try { b.stop.abort(); } catch {} } }
-function qaLeave(doc) { // the item page is being left: stop waiting and forget its questions and answers
+function qaLeave(doc) { // the item page is being left: stop waiting and forget its questions and answers, in memory and on the page
   if (!doc || !doc.qa) return;
   qaStopWait(doc.qa); doc.qa = null;
+  const box = $('itQa'); if (box) { box.innerHTML = ''; box._h = null; }   // a closed sheet is only hidden: the typed text and the answers must not stay in it
 }
 function qaClearAll() { // Lock, sign-out, 401: the typed text, every question and answer, and any wait, now. Nothing later brings them back.
   QA_GEN++;
@@ -5217,7 +5220,7 @@ function qaShellHtml() { // drawn once per Overview: the text box is never repla
     <div class="qabody" id="itQaBody" hidden>
       <div class="t3" id="itQaNote">This sends your question and text from this item's records to a DeepSeek AI model. PeerSwarm removes secrets it recognizes first, but it can't catch everything. One press can make more than one model call, and any of them may be charged. Nothing is sent until you press Ask.</div>
       <details class="qawhat"><summary>What's sent?</summary><div class="t3">That can include comments, messages, reviews and linked GitHub text. It doesn't read job commands or logs, files or screens, but a comment or message might quote them. A big item isn't always sent in full. Each answer names the exact model and says what it was given.</div></details>
-      <textarea class="field" id="itQaText" rows="2" maxlength="${QA_MAX}" enterkeyhint="send" autocomplete="off" placeholder="A question about this item" aria-label="Your question about this item. Enter sends it." aria-describedby="itQaNote"></textarea>
+      <textarea class="field" id="itQaText" rows="2" enterkeyhint="send" autocomplete="off" placeholder="A question about this item" aria-label="Your question about this item. Enter sends it." aria-describedby="itQaNote"></textarea>
       <div class="meta"><span class="t3" id="itQaLeft"></span><span class="spacer"></span><span class="t3 num" id="itQaCount"></span><button class="btn sm primary qabtn" id="itQaSend" data-act="qa-send">Ask</button></div>
       <div class="qaout" id="itQaOut" role="status" aria-live="polite"></div>
     </div>`;
@@ -5267,9 +5270,11 @@ function qaAnswerHtml(doc, e, i) {
   const d = e.d, cov = d.coverage && typeof d.coverage === 'object' ? d.coverage : {}, srcs = (Array.isArray(d.sources) ? d.sources : []).filter(s => s && Number.isInteger(s.n));
   const byN = new Map(srcs.map(s => [s.n, s]));
   // The answer's own text goes through the outside-text viewer. Only then are the server's marks (never the model's:
-  // the server strips those) made into buttons, and only where they stand in text, never inside a tag.
-  const body = extHtml(String(d.answer || '')).split(/(<[^>]*>)/).map(part => part.startsWith('<') ? part
-    : part.replace(/⟦(\d{1,3})⟧/g, (m, n) => { const s = byN.get(Number(n)); return !s ? '' : qaSourceTarget(doc, s) && !qaSourceTarget(doc, s).url ? `<button class="qamark" data-act="qa-src" data-e="${i}" data-n="${s.n}" aria-label="Source ${s.n}: ${esc(s.label || s.kind || '')}">${s.n}</button>` : `<span class="qamark plain" aria-label="Source ${s.n}">${s.n}</span>`; })).join('');
+  // the server strips those) made into buttons, and only where they stand in text, never inside a tag. A mark in a
+  // link's own text stays a plain number: a button cannot be inside a link. Its source opens from the Sources list.
+  let inLink = 0;
+  const body = extHtml(String(d.answer || '')).split(/(<[^>]*>)/).map(part => { if (part.startsWith('<')) { if (/^<a[\s>]/i.test(part)) inLink++; else if (/^<\/a>/i.test(part)) inLink = Math.max(0, inLink - 1); return part; }
+    return part.replace(/⟦(\d{1,3})⟧/g, (m, n) => { const s = byN.get(Number(n)); return !s ? '' : !inLink && qaSourceTarget(doc, s) && !qaSourceTarget(doc, s).url ? `<button class="qamark" data-act="qa-src" data-e="${i}" data-n="${s.n}" aria-label="Source ${s.n}: ${esc(s.label || s.kind || '')}">${s.n}</button>` : `<span class="qamark plain" aria-label="Source ${s.n}">${s.n}</span>`; }); }).join('');
   const said = d.result === 'not_found' ? 'Not found in what it read.' : d.result === 'partly' ? 'Partly answered.' : '';
   const src = srcs.map(s => {
     const t = qaSourceTarget(doc, s), label = `${esc(s.label || s.kind || 'source')}${s.at ? ` · ${esc(agoWords(s.at))}` : ''}`;
@@ -5302,20 +5307,24 @@ function qaPaint(doc) { // draw, or bring up to date, the box on the Overview. T
   const a = qaState(doc);
   box.hidden = false;
   if (!$('itQaText')) { box.innerHTML = qaShellHtml(); $('itQaText').value = a.text; }
-  const n = a.list.filter(e => e.d).length, len = a.text.trim().length;
   $('itQaToggle').setAttribute('aria-expanded', String(a.open)); $('itQaBody').hidden = !a.open;
   box.classList.toggle('open', a.open);
-  $('itQaHint').textContent = a.busy ? 'Waiting for an answer…' : n ? `${n} answer${n === 1 ? '' : 's'}` : '';
-  $('itQaCount').textContent = len ? `${len}/${QA_MAX}` : '';
-  $('itQaLeft').textContent = a.left != null ? `${a.left} question${a.left === 1 ? '' : 's'} left this hour` : '';
-  const send = $('itQaSend'); send.disabled = !!a.busy || !len || len > QA_MAX; send.textContent = a.busy ? 'Waiting…' : 'Ask';
+  qaControls(doc);
   itemPut($('itQaOut'), qaOutHtml(doc, a));
+}
+function qaControls(doc) { // the parts that depend on the typed text and the wait: the row's hint, the count and Ask. Typing brings only these up to date; the answers are not built again.
+  const a = doc && doc.qa, send = $('itQaSend'); if (!a || !send) return;
+  const n = a.list.filter(e => e.d).length, len = qaLen(a.text);
+  $('itQaHint').textContent = a.busy ? 'Waiting for an answer…' : n ? `${n} answer${n === 1 ? '' : 's'}` : '';
+  $('itQaCount').textContent = len ? `${len}/${QA_MAX}${len > QA_MAX ? ' · too long' : ''}` : '';
+  $('itQaLeft').textContent = a.left != null ? `${a.left} question${a.left === 1 ? '' : 's'} left this hour` : '';
+  send.disabled = !!a.busy || !len || len > QA_MAX || !!AUTH.locking; send.textContent = a.busy ? 'Waiting…' : 'Ask';
 }
 function qaDone(doc, a, entry) { a.list.unshift(entry); if (docLive(doc) && doc.iv && doc.iv.tab === 'overview') qaPaint(doc); }
 async function qaSend(doc, question) { // one press, one request. Never called by anything but Ask, Enter and Try again.
-  if (!qaOn(doc) || !docLive(doc)) return;
+  if (!qaOn(doc) || !docLive(doc) || AUTH.locking) return;   // nothing is sent while a Lock is waiting for the server
   const a = qaState(doc), q = String(question == null ? a.text : question).trim();
-  if (a.busy || !q || q.length > QA_MAX) return;
+  if (a.busy || !q || qaLen(q) > QA_MAX) return;          // too long: the text stays in the box, and the count says so
   const rid = qaNewId();                                  // new for this press, used for this one send, and kept nowhere
   if (!rid) return qaDone(doc, a, { q, msg: 'This browser can\'t make the random number a question needs, so nothing was sent. It did not count.', retry: false });
   const stop = new AbortController(), mine = { id: ++a.seq, q, stop, timer: 0, stopped: false }, gen = AUTH.gen, clearedAt = QA_GEN;
@@ -5334,13 +5343,13 @@ async function qaSend(doc, question) { // one press, one request. Never called b
   clearTimeout(mine.timer);
   // A reply is used only for the same request, the same sign-in and the same open item page. Anything else is dropped.
   if (clearedAt !== QA_GEN || doc.qa !== a || a.busy !== mine) return;
+  a.busy = null;                                          // this request is no longer waited for, whatever it said
+  if (AUTH.gen !== gen || !docLive(doc)) { if (docLive(doc)) qaPaint(doc); return; }   // from an older sign-in, even "signed out": dropped, and the newer sign-in is left alone
   if (st === 401 || (st === 409 && d && d.code === 'signin_stale')) {                     // signed out or locked: clear first, then let the page find out
     qaClearAll();
     if (st === 401) authRequired(false); else loadAuthStatus().catch(() => {});
     return;
   }
-  a.busy = null;
-  if (AUTH.gen !== gen || !docLive(doc)) { if (docLive(doc)) qaPaint(doc); return; }
   if (st === 200 && d && typeof d.answer === 'string') { if (Number.isFinite(d.questions_left_this_hour)) a.left = d.questions_left_this_hour; return qaDone(doc, a, { q, d }); }
   if (!a.text) { a.text = q; const t = $('itQaText'); if (t && !t.value) t.value = q; }   // no answer: the question is kept in the box
   if (lost || st === 200) return qaDone(doc, a, { q, msg: 'No answer arrived. It may have counted.', retry: true });
@@ -5362,7 +5371,7 @@ function qaOpenSource(doc, i, n) {
 }
 document.addEventListener('input', (e) => { // typing only keeps the text in page memory. It sends nothing.
   const t = e.target; if (!t || t.id !== 'itQaText' || !docLive(DOC) || !DOC.qa) return;
-  DOC.qa.text = t.value; qaPaint(DOC);
+  DOC.qa.text = t.value; qaControls(DOC);
 });
 document.addEventListener('keydown', (e) => { // Enter sends once; Shift+Enter is a new line. A held key or text still being composed sends nothing.
   const t = e.target; if (!t || t.id !== 'itQaText' || e.key !== 'Enter' || e.shiftKey) return;
@@ -9523,7 +9532,7 @@ const ACT = {
   'item-retry'() { if (docLive(DOC) && DOC.iv) { DOC.iv.err = ''; DOC.iv.stale = ''; itemLoad(DOC); itemPaint(DOC); } },
   'qa-toggle'() { const doc = DOC; if (!docLive(doc) || !qaOn(doc)) return; const a = qaState(doc); a.open = !a.open; qaPaint(doc); if (a.open) { const t = $('itQaText'); if (t) t.focus({ preventScroll: true }); } },
   'qa-send'() { if (docLive(DOC)) qaSend(DOC); },
-  'qa-retry'(d) { const a = docLive(DOC) && DOC.qa, e = a && a.list[Number(d.e)]; if (e && e.retry && !a.busy) { a.list.splice(Number(d.e), 1); qaSend(DOC, e.q); } },
+  'qa-retry'(d) { const a = docLive(DOC) && DOC.qa, e = a && a.list[Number(d.e)]; if (e && e.retry && !a.busy && !AUTH.locking) { a.list.splice(Number(d.e), 1); qaSend(DOC, e.q); } },
   'qa-stop'() { if (docLive(DOC)) qaStop(DOC); },
   'qa-src'(d) { qaOpenSource(DOC, Number(d.e), Number(d.n)); },
   'item-return'() { const k = DOC && DOC.fromItem; if (k) openItem(k.id, k); },
