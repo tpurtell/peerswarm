@@ -2280,8 +2280,11 @@ pub fn format_ocr_markdown_report(
 pub fn build_ocr_summary(
     model: &str,
     parsed: &ParsedOcrVerdict,
+    scrub: &dyn Fn(&str) -> String,
 ) -> String {
     let label = short_model_label(model);
+    // Remove secrets from the whole finding before its first line is taken and cut (item #160).
+    let first_line = |c: &OcrJsonComment, max_chars| truncate_line(scrub(&c.content).lines().next().unwrap_or(""), max_chars);
     if parsed.blockers.is_empty() && parsed.important.is_empty() {
         if parsed.nits.is_empty() {
             return format!(
@@ -2293,7 +2296,7 @@ pub fn build_ocr_summary(
             .nits
             .iter()
             .take(2)
-            .map(|c| format!("[NIT] {}:{}: {}", c.path, c.start_line, truncate_line(c.content.lines().next().unwrap_or(""), 90)))
+            .map(|c| format!("[NIT] {}:{}: {}", c.path, c.start_line, first_line(c, 90)))
             .collect::<Vec<_>>()
             .join("; ");
         return format!(
@@ -2310,7 +2313,7 @@ pub fn build_ocr_summary(
             "[BLOCKER] {}:{}: {}",
             c.path,
             c.start_line,
-            truncate_line(c.content.lines().next().unwrap_or(""), 100)
+            first_line(c, 100)
         ));
     }
     let rem = 3usize.saturating_sub(highlights.len());
@@ -2319,7 +2322,7 @@ pub fn build_ocr_summary(
             "[IMPORTANT] {}:{}: {}",
             c.path,
             c.start_line,
-            truncate_line(c.content.lines().next().unwrap_or(""), 100)
+            first_line(c, 100)
         ));
     }
     format!(
@@ -4790,7 +4793,9 @@ pub fn execute_ocr_review_with_wall_timeout(
                         .ok()
                         .map(|(rec, _)| rec.rel_path);
 
-                        let summary_text = build_ocr_summary(&route.model, &validated);
+                        let summary_text = build_ocr_summary(&route.model, &validated, &|s| {
+                            sessions::redact_secrets_for_workspace(ws, s)
+                        });
                         let finished_at = now_iso();
                         conn.execute(
                             "UPDATE reviews SET
@@ -7149,6 +7154,62 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
             "echoed JSON metrics must not trip vendor cooldown"
         );
         assert_eq!(msg6, OcrOutwardCategory::FailedStatus.fixed_message());
+    }
+
+    /// The random part of a made-up secret (item #160).
+    fn made_up(n: usize) -> String {
+        crate::auth::sha256_hex(format!("fake-{n}").as_bytes()).chars().take(36)
+            .map(|c| b"QZXJKVWYqzxjkvwy"[c.to_digit(16).unwrap() as usize] as char).collect()
+    }
+
+    /// A later round's OCR request, if the earlier round's only finding has this text. The request includes the earlier
+    /// saved summary, or `old` if it's given.
+    fn later_request(content: &str, old: Option<&str>) -> String {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("peerswarm.toml"), "[project]\nname=\"demo\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n").unwrap();
+        let mut ws = Workspace::discover(Some(tmp.path())).unwrap();
+        let key_file = tmp.path().join("example.key");
+        fs::write(&key_file, made_up(2)).unwrap();
+        ws.config.summarizer.api_key_file = Some(key_file.display().to_string());
+        fs::create_dir_all(ws.db_path.parent().unwrap()).unwrap();
+        let conn = db::open_db(&ws.db_path).unwrap();
+        let finding = OcrJsonComment { path: "src/a.rs".into(), start_line: 7, content: content.into(), ..Default::default() };
+        let parsed = ParsedOcrVerdict {
+            verdict: "changes_requested".into(), blockers: vec![finding], important: vec![], nits: vec![],
+            summary: OcrJsonSummary::default(), analysis: None, message: String::new(),
+        };
+        let saved = build_ocr_summary("x/m", &parsed, &|s| sessions::redact_secrets_for_workspace(&ws, s));
+        for (round, status, summary) in [(1, "changes_requested", old.unwrap_or(&saved)), (2, "pending", "Fixed")] {
+            conn.execute(
+                "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, round, status, summary, created_at, updated_at)
+                 VALUES ('code', 'agy', 'claude', 'standard', 'b', ?1, ?2, ?3, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                params![round, status, summary],
+            )
+            .unwrap();
+        }
+        let later = review::get_review(&conn, conn.last_insert_rowid()).unwrap();
+        build_background_context(&ws, &conn, &later, None)
+    }
+
+    #[test]
+    fn redact_160_later_ocr_requests_never_have_part_of_a_secret() {
+        let words: String = "plain words ".chars().cycle().take(86).collect();
+        for secret in [format!("ghp_{}", made_up(1)), made_up(2)] {
+            // The highlight's cut is 12 characters into the secret.
+            let sent = later_request(&format!("{words} {secret} end"), None);
+            assert!(sent.contains("src/a.rs:7: plain words"), "the earlier summary is in the request");
+            let body = secret.strip_prefix("ghp_").unwrap_or(&secret).as_bytes();
+            let leaked = body.windows(5).any(|w| sent.as_bytes().windows(5).any(|t| t == w));
+            assert!(!leaked, "part of a secret is in the request");
+        }
+    }
+
+    #[test]
+    fn redact_160_plain_later_ocr_requests_are_the_same_as_before() {
+        let plain = format!("Café ✓ {}\nsecond line", "plain words ".repeat(20));
+        let cut: String = plain.chars().take(99).collect();
+        let old = format!("[OCR m] 1 blocker(s), 0 important, 0 nit(s) across 0 file(s): [BLOCKER] src/a.rs:7: {}…", cut.trim_end());
+        assert_eq!(later_request(&plain, None), later_request(&plain, Some(&old)));
     }
 
     #[test]
