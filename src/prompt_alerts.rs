@@ -444,7 +444,17 @@ fn same_prompt(mut a: Alert, process: Process, input: &Input, out: &mut Vec<Next
     }
     match (old.and_then(|m| m.text.as_ref()), &new.text) {
         (Some(was), Some(is)) if was.place == is.place => {
-            let _ = last_check;
+            if was.mac != is.mac {
+                if last_check.as_ref() == Some(is) {
+                    if input.dismissed {
+                        return None;
+                    }
+                    let fresh = Alert::new(process, None, Some(new.clone()), input.now);
+                    out.push(Next::Alert(fresh.id.clone()));
+                    return Some(fresh);
+                }
+                a.next_text = Some(is.clone());
+            }
         }
         // The same key, but the whole prompt can't be read this time.
         (_, None) if old.is_some() => {}
@@ -910,5 +920,39 @@ mod tests {
         assert_eq!((a.reminder_count, a.reminders.len(), a.reminders[0].at), (40, KEPT, T + 31 * 3600));
         let off = Input { reminders_on: false, ..at(SAME, 99_999) };
         assert_eq!(reminders(&run(&[at(NEW, 0), off]).1), 0);
+    }
+
+    fn macs(key: &str, row: &str, text: Option<(&str, &str)>) -> Option<Macs> {
+        Some(Macs { key_id: key.into(), row: row.into(), text: text.map(|(m, p)| Text { mac: m.into(), place: p.into() }) })
+    }
+
+    #[test]
+    fn the_same_reason_rule_and_key_changes() {
+        let see = |m: Option<Macs>| Input { macs: m, ..at(SAME, 1) };
+        let text = |t| macs("k1", "r", Some((t, "%0 80x50")));
+        let mut seen = run(&[Input { macs: text("A"), ..at(NEW, 0) }]).0;
+        let id = seen.prompt.as_mut().map(|a| { a.seen_at = Some(T); a.id.clone() }).unwrap();
+        let check = |inputs: &[Option<Macs>]| {
+            let inputs: Vec<Input> = inputs.iter().cloned().map(see).collect();
+            let (s, out) = run_from(seen.clone(), &inputs);
+            (alerts(&out), s.prompt.is_some_and(|a| a.id == id && a.seen_at == Some(T)))
+        };
+        let kept = (0, true);
+        assert_eq!(check(&[text("A"), text("A")]), kept);
+        assert_eq!(check(&[text("B"), text("B"), text("B")]), (1, false), "a new prompt, with a new ID");
+        assert_eq!(check(&[text("B"), text("A"), text("B")]), kept, "a flicker");
+        assert_eq!(check(&[text("B"), text("C"), text("D")]), kept, "it keeps changing");
+        assert_eq!(check(&[text("B"), macs("k1", "r", None), text("B")]), kept, "can't be read in between");
+        assert_eq!(check(&[text("B"), None, text("B")]), kept, "no key in between");
+        let wide = |t| macs("k1", "r", Some((t, "%0 100x30")));
+        assert_eq!(check(&[text("B"), wide("B"), wide("B"), wide("B")]), kept, "a new size starts the comparison again");
+        assert_eq!(check(&[macs("k2", "r2", Some(("B", "%0 80x50"))), macs("k2", "r2", Some(("B", "%0 80x50")))]), kept, "a new key");
+        assert_eq!(check(&[macs("k1", "other", Some(("A", "%0 80x50")))]), (0, false), "saved for another reason: ended");
+        let unread = Input { macs: text("B"), ..at(SAME, 1) };
+        let (s, out) = run_from(seen.clone(), &[unread.clone(), at(Check::CannotRead, 2), unread]);
+        assert!(alerts(&out) == 0 && s.prompt.unwrap().id == id, "an unreadable check in between");
+        // Without a key at first, the first HMAC only starts the comparison. Reminders still work.
+        let (s, out) = run(&[at(NEW, 0), see(text("A")), Input { now: T + 130, ..see(text("A")) }]);
+        assert!(alerts(&out) == 1 && reminders(&out) == 1 && s.prompt.unwrap().macs == text("A"));
     }
 }
