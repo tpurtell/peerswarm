@@ -30493,6 +30493,10 @@ fn nudge_screens(cli: &str, height: u16) -> Vec<(&'static str, NudgeScreen, Stri
         ],
         "agy" => vec![
             ("idle", Idle, agy.clone()),
+            ("idle, timer row and its footer", Idle, agy_timer.clone()),
+            ("idle, command row", Unsafe, agy_timer.replace("33m timer running", "sleep 30 running")),
+            ("idle, timer row and command row", Unsafe, agy_timer.replace("33m timer running", "33m timer running\n● [10:49:40] sleep 30 running")),
+            ("idle, changed timer row", Unsafe, agy_timer.replace("33m timer running", "33m timer tests running")),
             ("working", Unsafe, agy.replace("  Done.", "⣯  Generating...").replace("? for shortcuts", "esc to cancel  ")),
             ("working, no spinner", Unsafe, agy.replace("? for shortcuts", "esc to cancel  ")),
             ("working, timer row", Unsafe, agy_timer.replace("? for shortcuts", "esc to cancel  ")),
@@ -30639,4 +30643,45 @@ fn test_normal_nudge_sends_alt_arrows_only_in_codexs_subagent_view() {
     let peer = nudge_peer("codex", 50, "on_text", &view, &idle);
     let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "codex", Some("Example nudge"), false).unwrap();
     assert_eq!((out.nudged, peer.keys()), (true, format!("{}{}", alt("D"), nudge_text_hex("Example nudge\r"))), "{}", out.reason);
+}
+
+/// #144: agy's timer row alone no longer stops its mail, with the same limits as for an idle agy. The first catch-up
+/// nudge is sent once. Then neither the cooldown, old mail nor a backlog lets another one through. Health still says busy.
+#[test]
+fn test_agys_timer_row_alone_allows_nudges_with_todays_limits() {
+    for height in [24, 50] {
+        let start = || {
+            let mut peer = nudge_peer("agy", height, "fixed", &at_bottom(height, &agy_task_screen()), "");
+            peer.ws.config.health.auto_nudge_on_mail = true;
+            waiting_mail(&peer);
+            assert_eq!(tmux::probe_peer_health(&peer.ws, &peer.conn, "agy").unwrap().status, "busy");
+            peer
+        };
+        let collect = |peer: &mut FakeUsagePeer| { peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false); };
+        let cooldown_over = |peer: &FakeUsagePeer| {
+            let old = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+            peer.conn.execute("UPDATE peers SET last_nudge_at=?1 WHERE id='agy'", [old]).unwrap();
+        };
+        let mut peer = start();
+        for _ in 0..3 { collect(&mut peer); }
+        let once = nudge_text_hex("You have 1 unread peerswarm message(s). Run `peerswarm mail inbox --peer agy --unread`.\r");
+        assert_eq!(peer.keys(), once, "{height} rows: the catch-up must type once, then wait");
+
+        let mut peer = start();
+        cooldown_over(&peer);
+        let limit = peer.ws.config.health.max_unacked_age_secs;
+        let old = (chrono::Utc::now() - chrono::Duration::seconds(limit + 5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        peer.conn.execute("UPDATE messages SET created_at=?1 WHERE to_peer='agy'", [old]).unwrap();
+        for _ in 0..3 { collect(&mut peer); }
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some("Example nudge"), false).unwrap();
+        assert_eq!((out.nudged, peer.keys()), (false, String::new()), "{height} rows, old mail: {}", out.reason);
+
+        let mut peer = start();
+        cooldown_over(&peer);
+        for _ in 0..peer.ws.config.health.max_unacked_depth { waiting_mail(&peer); }
+        for _ in 0..3 { collect(&mut peer); }
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some("Example nudge"), false).unwrap();
+        assert_eq!((out.nudged, peer.keys()), (false, String::new()), "{height} rows, backlog");
+        assert!(out.reason.contains("circuit breaker is OPEN"), "{}", out.reason);
+    }
 }

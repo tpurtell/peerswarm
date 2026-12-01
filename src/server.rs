@@ -297,11 +297,11 @@ pub fn collect_once(
         // since returned to idle with unread mail and no active `peerswarm wait`, wake it cleanly.
         if ws.config.health.auto_nudge_on_mail
             && health.pane_alive
-            && health.status == "idle"
             && !health.waiter_alive
             && health.breaker_state != "open"
             && health.unacked_count > 0
             && health.oldest_unacked_age_secs.unwrap_or(0) >= 15
+            && tmux::idle_for_nudge(ws, &health)
         {
             if let Ok(outcome) = tmux::maybe_nudge_peer(ws, conn, peer_id, None, false) {
                 if outcome.nudged {
