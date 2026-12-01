@@ -935,7 +935,7 @@ fn new_usage_reading(cli: &str, before: &str, current: &str, now: DateTime<Utc>)
     }
 }
 
-fn usage_overlay(cli: &str, screen: &str) -> bool {
+pub(crate) fn usage_overlay(cli: &str, screen: &str) -> bool {
     // Refuse stale panel text above a new prompt/draft or an approval modal.
     if screen.lines().rev().filter(|l| !l.trim().is_empty()).take(12)
         .any(|l| {

@@ -16082,7 +16082,8 @@ fn test_text_and_enter_go_to_the_same_agy_pane() {
         assert!(Command::new("tmux").arg("-S").arg(&socket).args(["split-window", "-t", &target, "sleep 30"]).status().unwrap().success());
     });
     // Only "q": tmux would run any later keys as copy-mode commands, and those fail once copy mode ends.
-    tmux::maybe_nudge_peer(&copying.ws, &copying.conn, "agy", Some("q"), false).unwrap();
+    // Forced, because a normal nudge types nothing in copy mode.
+    tmux::maybe_nudge_peer(&copying.ws, &copying.conn, "agy", Some("q"), true).unwrap();
     split.join().unwrap();
     let keys = copying.keys();
     assert_eq!(keys, "0d", "wrong key: in copy mode, Enter went to another pane");
@@ -29728,4 +29729,195 @@ idle_alert_cooldown_mins = 30
         "GPU-locked running job MUST suppress GPU-idle poke and clear gpu_idle_since"
     );
     assert!(db::get_meta(&conn, "gpu_idle_since").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Items #144 and #149: what normal nudges refuse, and what they still type into
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum NudgeScreen {
+    /// Gets the text and one Enter.
+    Idle,
+    /// Also gets them, as before: refusing these could stop a coordinator's mail.
+    StillSent,
+    Unsafe,
+}
+
+/// Screens for every CLI, at the bottom of a window of `height` rows. All their words are made up. Their layouts are the
+/// ones that other tests here already use. "made up" in a name means that its layout is too.
+fn nudge_screens(cli: &str, height: u16) -> Vec<(&'static str, NudgeScreen, String)> {
+    use NudgeScreen::*;
+    let claude = |above: &str, prompt: &str, footer: &str| format!("{above}\n{FULL_RULE}\n{prompt}\n{FULL_RULE}\n  {footer}\n");
+    let (claude_idle, empty) = ("⏵⏵ bypass permissions on · 1 shell", "❯\u{a0}");
+    let claude_helpers = "  person@host:/example/project\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  Example helper two …  4h 36m 16s\n  ◯ general-purpose  Example helper three  4h 36m 16s\n";
+    let agy = agy_idle_screen();
+    let agy_timer = agy_task_screen();
+    let agy_question = "\n How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip\n";
+    let codex = format!("  Done.\n{CODEX_BOTTOM}");
+    let codex_working = format!("  Done.\n\n• Working (12s • esc to interrupt)\n{CODEX_BOTTOM}");
+    let screens = match cli {
+        "claude" => vec![
+            ("idle", Idle, claude("  Done.", empty, claude_idle)),
+            ("idle, real layout with shells", Idle, claude_idle_shells_sample()),
+            ("idle, real layout with helpers", Idle, claude_idle_with_rows().replace("{t}", "4")),
+            ("working, spinner and no interrupt hint", StillSent, claude("✻ Churning… (12s · ↓ 3.1k tokens)", empty, claude_idle)),
+            ("working, interrupt hint above three helpers", StillSent, format!("  Done.\n{FULL_RULE}\n{empty}\n{FULL_RULE}\n{claude_helpers}")),
+            ("working, interrupt hint", Unsafe, claude("  Done.", empty, "⏵⏵ bypass permissions on · esc to interrupt")),
+            ("draft, or a grey suggestion (the same text)", StillSent, claude("  Done.", "❯\u{a0}half a message", claude_idle)),
+            ("unknown footer", StillSent, claude("  Done.", empty, "⏵⏵ bypass permissions on · 1 unknown worker")),
+            ("question", Unsafe, " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n".into()),
+            ("approval above the prompt", Unsafe, claude("Permission required: press enter to confirm", empty, claude_idle)),
+            ("usage", Unsafe, fake_usage_screen("claude").into()),
+            ("cut-off footer", StillSent, claude("  Done.", empty, "⏵⏵ bypass permissions on · 1 shell · …")),
+            ("unclear, made up", Unsafe, "Something new\n\n  Pick one\n".into()),
+        ],
+        "agy" => vec![
+            ("idle", Idle, agy.clone()),
+            ("working", Unsafe, agy.replace("  Done.", "⣯  Generating...").replace("? for shortcuts", "esc to cancel  ")),
+            ("working, no spinner", Unsafe, agy.replace("? for shortcuts", "esc to cancel  ")),
+            ("working, timer row", Unsafe, agy_timer.replace("? for shortcuts", "esc to cancel  ")),
+            ("working, timer row and only a spinner", Unsafe, agy_timer.replace("  Done. Waiting for reviews.", "⣯  Generating...")),
+            ("draft", Unsafe, agy.replace("\n>\n", "\n> half a message\n")),
+            ("draft, timer row", Unsafe, agy_timer.replace("\n>\n", "\n> half a message\n")),
+            ("question", Unsafe, agy.replace("\n>\n", agy_question)),
+            ("question above a timer row", Unsafe, agy_timer.replace("\n>\n", agy_question)),
+            ("approval above the prompt", Unsafe, agy.replace("  Done.", "Permission required: press enter to confirm")),
+            ("approval, timer row", Unsafe, agy_timer.replace("  Done. Waiting for reviews.", "Permission required: press enter to confirm")),
+            ("usage", Unsafe, agy_usage_panel(AGY_IDLE_FOOTER)),
+            ("unknown footer", StillSent, agy.replace("? for shortcuts", "? for something")),
+            ("unclear, made up", Unsafe, "Something new\n\n  Pick one\n".into()),
+        ],
+        _ => vec![
+            ("idle", Idle, codex.clone()),
+            ("idle, below a /status card", Idle, format!("› {}{CODEX_BOTTOM}", codex_status_card(CODEX_LIMITS))),
+            ("idle, a reply with words about work", Idle, codex.replace("  Done.", "• Waiting for review #5. Running tests are done, 2 queued.")),
+            ("working", Unsafe, codex_working.clone()),
+            ("draft", Unsafe, codex.replace("Ask Codex to do anything", "half a message")),
+            ("working with a draft", Unsafe, codex_working.replace("Ask Codex to do anything", "half a message")),
+            ("working, quotes the subagent view", Unsafe, codex_working.replace("  Done.", "  It says: Direct input is disabled.")),
+            ("draft, quotes the subagent view", Unsafe, codex.replace("  Done.", "  It says: Direct input is disabled.").replace("Ask Codex to do anything", "half a message")),
+            ("draft and cut-off footer, quotes the subagent view", Unsafe, "  It says: Direct input is disabled.\n\n› half a message\n\n  GPT-6.2-Sol high · ~/exam…\n".into()),
+            ("approval above the prompt", Unsafe, codex.replace("  Done.", "Permission required: press enter to confirm")),
+            ("question, made up", Unsafe, "\n  Would you like to run the following command?\n\n  $ example\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n".into()),
+            ("cut-off footer", StillSent, codex.replace("? for shortcuts", "? for sho…")),
+            ("unclear, made up", Unsafe, "Something new\n\n  Pick one\n".into()),
+        ],
+    };
+    screens.into_iter().map(|(name, kind, screen)| (name, kind, at_bottom(height, &screen))).collect()
+}
+
+fn nudge_peer(cli: &'static str, height: u16, mode: &str, screen: &str, other: &str) -> FakeUsagePeer {
+    let peer = FakeUsagePeer::start_sized(cli, FAKE_CHANGING_CLI, (80, height), &[("idle", screen), ("mode", mode), ("other", other)]);
+    peer.assert_size(80, height);
+    peer
+}
+
+/// A normal nudge on each screen. An unsafe screen gets no keys at all. Any other one gets the text and one Enter, and
+/// three more nudges straight after it type nothing.
+fn check_normal_nudges(cli: &'static str) {
+    let mut problems = Vec::new();
+    for height in [24, 50] {
+        for (name, kind, screen) in nudge_screens(cli, height) {
+            let peer = nudge_peer(cli, height, "fixed", &screen, "");
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+            let again = (0..3).any(|_| tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap().nudged);
+            let keys = peer.keys();
+            println!("NUDGE normal {cli} {height} rows, {kind:?}, {name}: nudged={} keys={keys:?} reason={:?}", out.nudged, out.reason);
+            let idle = kind != NudgeScreen::Unsafe;
+            let want = if idle { nudge_text_hex("Example nudge\r") } else { String::new() };
+            if out.nudged != idle || again || keys != want {
+                problems.push(format!("{} nudge, {cli} {height} rows, {name}: keys={keys} {}", if idle { "missed or repeated" } else { "wrong" }, out.reason));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+#[test]
+fn test_normal_nudges_on_every_claude_screen() { check_normal_nudges("claude"); }
+
+#[test]
+fn test_normal_nudges_on_every_agy_screen() { check_normal_nudges("agy"); }
+
+#[test]
+fn test_normal_nudges_on_every_codex_screen() { check_normal_nudges("codex"); }
+
+/// What --force does today, and must keep doing: it refuses only agy's usage screen, and types on every other screen.
+#[test]
+fn test_forced_nudges_still_refuse_only_agys_usage_screen() {
+    let mut problems = Vec::new();
+    for cli in ["claude", "agy", "codex"] {
+        for (name, _, screen) in nudge_screens(cli, 50) {
+            let peer = nudge_peer(cli, 50, "fixed", &screen, "");
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), true).unwrap();
+            let keys = peer.keys();
+            println!("NUDGE forced {cli} 50 rows, {name}: nudged={} keys={keys:?} reason={:?}", out.nudged, out.reason);
+            let refuse = cli == "agy" && name == "usage" || name.contains("quotes the subagent view");
+            if out.nudged == refuse || keys.contains(&nudge_text_hex("Example nudge")) == refuse {
+                problems.push(format!("forced nudge changed, {cli}, {name}: keys={keys} {}", out.reason));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+/// The screen changes just after the health check, so only a later look can see it. A tmux hook holds that first capture
+/// until the fake CLI has changed, so this does not depend on timing.
+#[test]
+fn test_nudge_types_nothing_if_the_screen_changes_after_the_health_check() {
+    let mut problems = Vec::new();
+    for (cli, height) in [("claude", 24), ("claude", 50), ("agy", 24), ("agy", 50), ("codex", 24), ("codex", 50)] {
+        let screens = nudge_screens(cli, height);
+        for (name, _, other) in screens.iter().filter(|s| s.1 == NudgeScreen::Unsafe) {
+            let peer = FakeUsagePeer::start_in((80, height), cli, &screens[0].2, "flip", other);
+            after_each_capture(&peer, "if [ $n = 1 ]; then touch flip; i=0; while [ ! -e flipped ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done; sleep 0.2; fi\n");
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+            assert!(peer.dir.join("flipped").exists(), "{cli} {height} rows, {name}: the screen did not change, so this proves nothing: {}", out.reason);
+            let keys = peer.keys();
+            println!("NUDGE changed before typing {cli} {height} rows, {name}: nudged={} keys={keys:?} reason={:?}", out.nudged, out.reason);
+            if out.nudged || !keys.is_empty() { problems.push(format!("wrong nudge, {cli} {height} rows, {name}: keys={keys}")); }
+        }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+/// In copy mode, keys go to tmux, and "q" leaves it, so part of the text could reach the CLI. And if another process took
+/// the pane after the health check, the nudge was not meant for it. A normal nudge types nothing in either case.
+#[test]
+fn test_normal_nudge_types_nothing_in_copy_mode_or_a_new_process() {
+    for cli in ["claude", "agy", "codex"] {
+        let screen = nudge_screens(cli, 50).remove(0).2;
+        let peer = nudge_peer(cli, 50, "fixed", &screen, "");
+        peer.tmux(&["copy-mode", "-t", &peer.target]);
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("q quit q Example nudge"), false).unwrap();
+        let mode = Command::new("tmux").arg("-S").arg(peer.tmux.socket_path())
+            .args(["display-message", "-p", "-t", &peer.target, "#{pane_in_mode}"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&mode.stdout).trim(), "1", "{cli}: a key reached copy mode");
+        peer.tmux(&["send-keys", "-X", "-t", &peer.target, "cancel"]);
+        assert_eq!((out.nudged, peer.keys()), (false, String::new()), "{cli}: {}", out.reason);
+
+        let peer = nudge_peer(cli, 50, "fixed", &screen, "");
+        after_each_capture(&peer, &format!("if [ $n = 1 ]; then : > ready.log; tmux -S '{}' respawn-pane -k -t '{}' \"exec python3 '{}' '{}'\"; i=0; while [ ! -s ready.log ] && [ $i -lt 200 ]; do sleep 0.02; i=$((i+1)); done; sleep 0.2; fi\n",
+            peer.tmux.socket_path().display(), peer.target, peer.dir.join("cli.py").display(), peer.dir.display()));
+        let pid = tmux::pane_info(&peer.target).unwrap().1;
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+        assert_ne!(tmux::pane_info(&peer.target).unwrap().1, pid, "{cli}: the process did not change, so this proves nothing");
+        assert_eq!((out.nudged, peer.keys()), (false, String::new()), "{cli}, new process: {}", out.reason);
+    }
+}
+
+/// A real subagent view, with no prompt, still gets the Alt+arrows that leave it. Nothing else is sent if none works.
+/// If its prompt shows after the first one, no more are sent, and the nudge goes to that prompt.
+#[test]
+fn test_normal_nudge_sends_alt_arrows_only_in_codexs_subagent_view() {
+    let view = at_bottom(50, "  This sub-agent is controlled by its parent. Direct input is disabled.\n");
+    let idle = nudge_screens("codex", 50).remove(0).2;
+    let alt = |arrows: &str| arrows.chars().map(|c| nudge_text_hex(&format!("\x1b[1;3{c}"))).collect::<String>();
+    let peer = nudge_peer("codex", 50, "fixed", &view, "");
+    let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "codex", Some("Example nudge"), false).unwrap();
+    assert_eq!((out.nudged, peer.keys()), (false, alt("DAB")), "{}", out.reason);
+    let peer = nudge_peer("codex", 50, "on_text", &view, &idle);
+    let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "codex", Some("Example nudge"), false).unwrap();
+    assert_eq!((out.nudged, peer.keys()), (true, format!("{}{}", alt("D"), nudge_text_hex("Example nudge\r"))), "{}", out.reason);
 }
