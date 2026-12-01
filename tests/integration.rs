@@ -15414,7 +15414,7 @@ tty.setraw(0)
 RULE = "─" * 80
 def add(name, text):
     with open(os.path.join(d, name), "a") as f: f.write(text)
-opened, pending, closed_at, shown_open, working, typed, n = None, None, None, False, False, "", 0
+opened, pending, closed_at, shown_open, working, partial, typed, n = None, None, None, False, False, False, "", 0
 def screen():
     rows = os.get_terminal_size(1).lines
     work = "⣾⣽⣻⢿⡿⣟⣯⣷"[n % 8] + "  Loading..."
@@ -15427,6 +15427,7 @@ def screen():
     if not shown_open: s = top + box + [status]
     else:
         panel = c["panel"]
+        if partial: panel = panel[:-1] + ["  ● Agent(self: Example Helper)  Generating · 5s"]
         room = rows - len(box) - 1 - (1 if working or c.get("moving") or "quote" in c else 0)
         if len(panel) > room: panel = panel[:room - 1] + panel[-1:]
         s = top + box + panel + [status]
@@ -15461,6 +15462,9 @@ while True:
         if "work" in c:
             now_working = c["work"] <= now - opened < c.get("work_ends", 99)
             if now_working != working: working, dirty = now_working, True
+        if "partial" in c:  # for a while, its row of keys is missing and a helper's row shows
+            now_partial = c["partial"][0] <= now - opened < c["partial"][1]
+            if now_partial != partial: partial, dirty = now_partial, True
         if "question" in c or "draft" in c: dirty = True
         if "closes" in c and now - opened >= c["closes"]: opened, shown_open, dirty = None, False, True
         if "closes_unseen" in c and now - opened >= c["closes_unseen"]: opened = None  # closed, but not drawn yet
@@ -15564,7 +15568,8 @@ fn test_agy_gets_no_escape_once_it_shows_work() {
     let unreadable = agy_panel("└ Models & Quota", "    Example text without a value", "    Example text without a value");
     check_fake_agy(vec![
         ("only its status row shows work", serde_json::json!({"work": 0.02, "spinner": false}), open(AGY_ZERO)),
-        ("no reading, and the work stops again", serde_json::json!({"work": 0.02, "work_ends": 1.0, "panel": unreadable}), open(None)),
+        ("no reading, and the work stops again", serde_json::json!({"work": 0.02, "work_ends": 1.0, "panel": &unreadable}), open(None)),
+        ("no reading, and work shows only while it is incomplete", serde_json::json!({"partial": [1.0, 2.0], "panel": &unreadable}), open(None)),
     ]);
 }
 
@@ -15641,8 +15646,9 @@ fn test_account_switch_still_refuses_while_helpers_run() {
 
 /// A fake agy for screens that change while something types. `mode` says what each input does:
 ///  - "on_text": the first input shows `other`. "on_enter": Enter shows `other`. "fixed": `idle` always stays.
+///  - "flash": each input shows `other` for 0.9 s, then `idle`.
 const FAKE_CHANGING_CLI: &str = r#"#!/usr/bin/env python3
-import os, sys, tty
+import os, sys, time, tty
 d = sys.argv[1]
 def read(name):
     with open(os.path.join(d, name)) as f: return f.read()
@@ -15658,6 +15664,7 @@ while True:
     if not data: break
     add("keys.log", data.hex())
     if mode == "on_text" or mode == "on_enter" and b"\r" in data: draw(read("other"))
+    if mode == "flash": draw(read("other")); time.sleep(0.9); draw(read("idle"))
 "#;
 
 const FULL_RULE: &str = "────────────────────────────────────────────────────────────────────────────────";
@@ -15807,6 +15814,8 @@ fn test_agys_open_usage_screen_gets_no_keys_from_any_nudge() {
         let normal = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
         let forced = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, true).unwrap();
         if forced.reason != "agy's usage screen is open, so nothing was typed. Close it first." { problems.push(format!("{name} {height}: forced said {}", forced.reason)); }
+        // A forced usage check types nothing either, and does not read a screen that was already open.
+        if peerswarm::usage::probe_peer_usage(&peer.ws, &peer.conn, "agy", true).unwrap().is_some() { problems.push(format!("{name} {height}: forced check")); }
         peer.ws.config.health.auto_nudge_on_mail = true;
         let chat = mail::send_mail(&peer.ws, &peer.conn, mail::SendMailInput {
             from_peer: "operator", to_target: "agy", kind: "chat", priority: "high", subject: "s", body: "b",
@@ -15870,7 +15879,8 @@ fn test_agys_normal_screens_still_get_nudges() {
 }
 
 /// The panel opens while a nudge is being typed. If it opens after the text, there is no Enter. If it opens after Enter,
-/// there is no second Enter, even though the text still shows at the prompt. Without the panel, the second Enter is
+/// there is no second Enter, even though the text still shows at the prompt, and the nudge is not reported as sent.
+/// Without the panel, the second Enter is
 /// still sent, as today.
 #[test]
 fn test_agys_usage_screen_stops_enter_and_the_second_enter() {
@@ -15883,7 +15893,7 @@ fn test_agys_usage_screen_stops_enter_and_the_second_enter() {
     assert!(with_text(&short).lines().rev().take(12).any(|l| l == format!("> {text}")));
     for (mode, other, keys, nudged) in [
         ("on_text", panel.clone(), text.to_string(), false),
-        ("on_enter", with_text(&short), format!("{text}\r"), true),
+        ("on_enter", with_text(&short), format!("{text}\r"), false),
         ("on_enter", with_text(&idle), format!("{text}\r\r"), true),
     ] {
         for force in [false, true] {
@@ -16021,8 +16031,9 @@ fn test_startup_messages_and_agys_open_usage_screen() {
     let idle = at_bottom(50, &agy_idle_screen());
     let panel = at_bottom(50, &agy_usage_panel("                        Gemini 4 Neon · high"));
     for (open, screen) in [(false, &idle), (true, &panel)] {
-        for route in ["launch", "restart", "crash"] {
-            let mut peer = changing_agy(50, "fixed", screen, "");
+        for route in ["launch", "restart", "crash", "refused"] {
+            if open && route == "refused" { continue; }
+            let mut peer = changing_agy(50, if route == "refused" { "flash" } else { "fixed" }, screen, &panel);
             let script = peer.dir.join("agy.sh");
             std::fs::write(&script, format!("#!/bin/sh\nexec python3 '{}' '{}'\n", peer.dir.join("cli.py").display(), peer.dir.display())).unwrap();
             {
@@ -16043,7 +16054,7 @@ fn test_startup_messages_and_agys_open_usage_screen() {
                     if let Err(e) = &out { assert!(e.to_string().contains("agy's usage screen is open"), "{e:#}"); }
                     out.is_ok()
                 }
-                "restart" => {
+                "restart" | "refused" => {
                     let out = tmux::restart_peers(&peer.ws, &peer.conn, Some("agy"), true, false, true, "example").unwrap();
                     assert_ne!(tmux::pane_info(&peer.target).unwrap().1, pid);
                     out[0].recovery_prompt_sent
@@ -16065,6 +16076,10 @@ fn test_startup_messages_and_agys_open_usage_screen() {
                 }
             };
             let keys = peer.keys();
+            if route == "refused" { // the panel opens after the first text, then closes: nothing may be added to that text
+                assert_eq!((sent, keys), (false, nudge_text_hex("/example-startup")), "restart, refused before Enter");
+                continue;
+            }
             let refuse = open && route != "crash";
             assert_eq!((sent, keys.is_empty()), (!refuse, refuse), "{route}, panel open={open}: keys={keys}");
             assert!(refuse || keys.ends_with("0d"), "{route}: {keys}");

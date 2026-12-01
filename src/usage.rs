@@ -999,11 +999,12 @@ fn agy_usage_screen(screen: &str) -> Option<AgyUsageScreen> {
     if prompts != above(2).map(|_| top - 2).into_iter().collect::<Vec<_>>() { return None; }
     if lines[top + 1..].iter().any(|l| l.trim_start().starts_with(['>', '❯']))
         || lines[end + 1..].iter().filter(|l| !l.is_empty()).count() > 4 { return None; }
-    let working = lines[..top].iter().chain(&lines[end + 1..])
-        .any(|l| tmux::agy_status_row_shows_work(l) || l.trim_start().starts_with(|c| ('⠁'..='⣿').contains(&c)))
-        || lines[end + 1..].iter().any(|l| tmux::row_shows_work(l));
+    let working = lines[..top].iter().any(|l| tmux::agy_status_row_shows_work(l) || starts_with_spinner(l))
+        || lines[end + 1..].iter().any(|l| tmux::row_shows_work(l) || starts_with_spinner(l));
     Some(AgyUsageScreen { working, text: lines[top..=end].join("\n"), heading: top + 1, keys: end + 1, prompt: prompts.first().map_or(0, |p| p + 1) })
 }
+
+fn starts_with_spinner(row: &str) -> bool { row.trim_start().starts_with(|c| ('⠁'..='⣿').contains(&c)) }
 
 /// agy's prompt box is back, with nothing from its usage screen below it. agy
 /// can be idle, or can have started to work. Right after Escape, old text below
@@ -1086,9 +1087,10 @@ fn read_and_close_agy(pane: &PaneProcess) -> Result<UsageCommand> {
         // Another process or copy mode: not this check's screen any more.
         let Some(rows) = tmux::screen_rows_if_ready(pane)? else { return Ok(UsageCommand::ScreenChanged); };
         if tmux::screen_has_approval_modal(&rows) || tmux::feedback_question_shown(&rows) { return Ok(done(read, true)); }
-        worked |= seen && rows.lines().any(tmux::agy_status_row_shows_work);
         let Some(open) = agy_usage_screen(&rows) else {
             if seen && agy_usage_screen_closed(&rows) { return Ok(done(read, false)); } // someone closed it
+            // Its edges are not clear, so a sign of work on any row counts.
+            worked |= seen && rows.lines().any(|l| tmux::row_shows_work(l) || starts_with_spinner(l));
             last = None;
             continue;
         };
@@ -1339,7 +1341,14 @@ pub(crate) fn probe_peer_usage_locked(
             };
             before
         }
-        _ => tmux::capture_pane(&pane.id, 0)?, // forced: not proven idle, as before
+        _ => { // forced: not proven idle, as before. But never type into agy's usage screen, or read one that was already open.
+            let before = tmux::capture_pane(&pane.id, 0)?;
+            if peer_cfg.cli == "agy" && tmux::agy_usage_screen_may_be_open(&before) {
+                if let Some(attempt) = &agy_attempt { undo_attempt_time(conn, attempt)?; }
+                return Ok(None);
+            }
+            before
+        }
     };
     let (parsed, read_at, open) = match run_usage_command(ws, conn, peer_id, &peer_cfg.cli, &pane, cmd, &before, !force)? {
         UsageCommand::Reading(reading) => (Some(reading), now_iso(), false),
@@ -5524,6 +5533,7 @@ mod tests {
             ("the same, with a quoted box", format!("{box_}{panel}{box_}? for shortcuts\n")),
             ("a draft below it", format!("{panel}{rule}\n> half a message\n{rule}\n")),
             ("a draft above it", format!("{rule}\n> half a message\n{rule}\n{panel}")),
+            ("a draft of only punctuation above it", format!("{rule}\n> ...\n{rule}\n{panel}")),
             ("no box directly above it", format!("{box_}  text\n{panel}")),
             ("only part of a box above it", format!("  text\n>\n{rule}\n{panel}")),
             ("two headings", format!("└ Models & Quota\n{box_}{panel}")),
@@ -5582,7 +5592,9 @@ mod tests {
         let mut tty = std::fs::OpenOptions::new().write(true).open(String::from_utf8_lossy(&tty.stdout).trim()).unwrap();
         for (draw, want, sent) in [
             ("  Esc to cancel", tmux::AgyEscape::Working, Vec::<u8>::new()),
-            ("\x1b[1;1H  Mail: it says \"esc to cancel\"\x1b[8;1H\x1b[2K? for shortcuts    Gemini 4 Neon", tmux::AgyEscape::Sent, vec![0x1b]),
+            ("\x1b[3;1H> ...\x1b[8;1H\x1b[2K? for shortcuts", tmux::AgyEscape::Moved, vec![]), // a draft
+            ("\x1b[3;1H\x1b[2K>\x1b[1;1H  Mail: it says \"esc to cancel\"\x1b[8;1H\x1b[2K? for shortcuts    Gemini 4 Neon", tmux::AgyEscape::Sent, vec![0x1b]),
+            ("\x1b[8;1H\x1b[2K  ● [10:48:40] 33m timer running", tmux::AgyEscape::Working, vec![0x1b]),
             ("\x1b[8;1H\x1b[2Kesc to cancel    Gemini 4 Neon", tmux::AgyEscape::Working, vec![0x1b]),
         ] {
             std::io::Write::write_all(&mut tty, draw.as_bytes()).unwrap();

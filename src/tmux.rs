@@ -1426,8 +1426,13 @@ pub fn restart_peers(
         let mut prompt_sent = false;
         if send_recover_prompt {
             let ready = wait_until_pane_ready(&plan.tmux_target, &plan.cli, ready_timeout);
+            let mut refused = false;
             for cmd in &peer_cfg.post_start_commands {
-                let _ = send_tmux_line_outside_usage_screen(&plan.cli, &plan.tmux_target, cmd);
+                if let Ok(Some(reason)) = send_tmux_line_outside_usage_screen(&plan.cli, &plan.tmux_target, cmd) {
+                    eprintln!("peerswarm: {peer_id}: {reason}");
+                    refused = true; // its text may still be at the prompt, so type nothing after it
+                    break;
+                }
                 thread::sleep(Duration::from_millis(1200));
                 let _ = wait_until_pane_ready(&plan.tmux_target, &plan.cli, 12);
             }
@@ -1436,7 +1441,7 @@ pub fn restart_peers(
                 &peer_id,
                 KickoffKind::ManagedRestart(reason.to_string()),
             );
-            if ready || pane_info(&plan.tmux_target).map(|(d, _)| !d).unwrap_or(false) {
+            if !refused && (ready || pane_info(&plan.tmux_target).map(|(d, _)| !d).unwrap_or(false)) {
                 prompt_sent = match send_tmux_line_outside_usage_screen(&plan.cli, &plan.tmux_target, &prompt) {
                     Ok(Some(reason)) => { eprintln!("peerswarm: {peer_id}: {reason}"); false }
                     sent => sent.is_ok(),
@@ -2144,11 +2149,16 @@ fn look_if_ready(pane: &PaneProcess, options: &[&str]) -> Result<Option<String>>
 /// commas, braces or "#", which mean something else in a tmux format.
 pub(crate) const AGY_USAGE_HEADING: &str = "^[^ ]+ Models & Quota$";
 pub(crate) const AGY_USAGE_KEYS: &str = "^  [^ ]+ Scroll .* esc Close$";
-pub(crate) const AGY_EMPTY_PROMPT: &str = "^ *(>|❯)[^[:alnum:]]*$";
+pub(crate) const AGY_EMPTY_PROMPT: &str = "^ *(>|❯)( |\u{a0})*$"; // anything else there is a draft
 /// Text in agy's status row while it works, in any case. The real row starts
 /// with it. Chat can quote it above the usage screen, but is indented. So it
 /// counts only at the start of a row, or anywhere below the heading.
 const AGY_WORK: &str = "esc(ape)? to (cancel|interrupt)|ctrl.c to interrupt";
+/// The other signs in `row_shows_work`, for tmux. Rows like these, and common
+/// spinners, refuse Escape anywhere, so nothing above can hide one.
+const AGY_WORK_ROW: &str = "^ *(⣾|⣽|⣻|⢿|⡿|⣟|⣯|⣷|● *Agent[(]|● [[][0-9:]+[]].*running$)";
+/// These count only if their first place on the screen is below the heading.
+const AGY_WORK_BELOW: &str = "[1-9][0-9]* queued|edit queued messages|↓ to manage|[1-9][0-9]* commands? still running|^ *(✶|•|●|◯)+ *(Working|Thinking|Considering|Running|Waiting|Generating)";
 
 /// A row that starts with AGY_WORK, the same as tmux checks it.
 pub(crate) fn agy_status_row_shows_work(row: &str) -> bool {
@@ -2166,15 +2176,17 @@ pub(crate) enum AgyEscape { Sent, Moved, Working }
 /// and the empty prompt on exactly the same rows (from 1; 0 is no such row).
 /// tmux finds only the first such row, so each must be the only one. So if the
 /// screen closes or moves, or its prompt gets a draft, nothing is sent. Escape
-/// can cancel agy's work (TJ, item #141), so no row can start with AGY_WORK,
-/// and its first place anywhere must not be at or below the heading. Quoted
-/// chat above can hide a later one from that second check, not the first.
+/// can cancel agy's work (TJ, item #141), so no row can start with AGY_WORK
+/// or match AGY_WORK_ROW, and the first place of AGY_WORK or AGY_WORK_BELOW
+/// must not be at or below the heading. Quoted chat above can hide a later one
+/// from that last check only.
 ///
 /// What is left: the rest of the screen can change after the caller's look,
 /// and agy can start to work or change before it reads the key. `Working` and
 /// `Moved` sent nothing. On an error it is not known, so never send another.
 pub(crate) fn close_agy_usage_screen(pane: &PaneProcess, heading: usize, keys: usize, prompt: usize) -> Result<AgyEscape> {
-    let no_work = format!("#{{&&:#{{==:#{{C/ri:^({AGY_WORK})}},0}},#{{e|<:#{{C/ri:{AGY_WORK}}},{heading}}}}}");
+    let no_work = format!("#{{&&:#{{==:#{{C/ri:^({AGY_WORK})}},0}},#{{e|<:#{{C/ri:{AGY_WORK}|{AGY_WORK_BELOW}}},{heading}}}}}");
+    let no_work = format!("#{{&&:#{{==:#{{C/ri:{AGY_WORK_ROW}}},0}},{no_work}}}");
     let refused = format!("display-message -p -t {} 'idle {no_work}'", pane.id);
     let said = send_escape_if(pane, &[
         no_work,
@@ -2353,7 +2365,10 @@ fn type_line(target: &str, text: &str, avoid_agy_usage: bool) -> Result<Option<&
                 (t.starts_with('›') || t.starts_with('❯') || t.starts_with("> "))
                     && t.contains(&probe)
             });
-            if still_unsubmitted && !usage_open() {
+            if still_unsubmitted {
+                if usage_open() {
+                    return Ok(Some("agy's usage screen opened and the text may not be sent, so Enter was not pressed again. Close the screen and check the text."));
+                }
                 let _ = tmux_cmd(&["send-keys", "-t", target, "Enter"]);
             }
         }
