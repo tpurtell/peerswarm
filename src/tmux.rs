@@ -2157,7 +2157,8 @@ pub(crate) struct PaneLook {
 /// None if the pane is missing, dead, in copy mode or has another process, or if tmux's answer isn't complete.
 pub(crate) fn look_with_history(pane: &PaneProcess, history: usize) -> Result<Option<PaneLook>> {
     let (id, start) = (pane.id.as_str(), format!("-{history}"));
-    let mark = format!("--{}--", uuid::Uuid::new_v4().simple()); // random, so no screen can have it
+    // Random, so no screen can have it. It can't start with "-", or tmux takes it as an option.
+    let mark = format!("ps-{}", uuid::Uuid::new_v4().simple());
     let out = tmux_cmd(&["display-message", "-p", "-t", id,
         "#{pane_in_mode} #{pane_dead} #{pane_pid} #{pane_id} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y}",
         ";", "capture-pane", "-p", "-t", id, "-S", "0",
