@@ -2942,6 +2942,7 @@ function renderHw() {
 // number move; until then (Codex, whose number comes from its status bar) those are null. Then the rate is
 // worked out here from what is known: how much of the week's allowance is gone and how far into the week we are.
 function accountRate(a) {
+  if (a.now && !a.now.weekly.pace) return { hours: null, perPct: a.empirical_tokens_per_pct || null, pctPerHour: null, derived: false, untilReset: null, outlasts: false };   // no current value, or no reset time still ahead: no pace and no time left
   const w = a.weekly_remaining_pct, resets = ms(a.weekly_resets_at);
   const r = { hours: a.est_hours_left != null ? a.est_hours_left : null, perPct: a.empirical_tokens_per_pct || null, pctPerHour: null, derived: false, untilReset: null, outlasts: false };
   if (resets != null) r.untilReset = Math.max(0, (resets - Date.now()) / 3600e3);
@@ -2979,32 +2980,50 @@ function budgetState(p) {
 // An account has two windows (weekly, 5-hour) and a credit balance. Each value is judged by its OWN time, the one the
 // server gives for it (weekly_observed_at, five_hour_observed_at, credits_observed_at). last_checked_at is the time the
 // account was last looked at; the server moves it on every reading, also one that brought only another value, so it
-// says nothing about how old a given value is and is never used for that. A window is one of:
-//   current   a value, read within three of the server's reading intervals, and its reset time has not passed
-//   old       a value, read longer ago than that
-//   undated   a value the server gave no time for: how old it is is not known
-//   reset     a value from before the window's reset time
+// says nothing about how old a given value is and is never used for that. One window's time never counts for the
+// other. A window is one of:
+//   current   a value read within the age limit, and not at or before a reset time that has passed
+//   old       a value read longer ago than the age limit
+//   reset     a value read at or before the window's reset time, and that time has passed: the quota period has
+//             changed, so the value is old however recently it was read
+//   undated   a value the server gave no time for, or a time ahead of this device's clock: how old it is is not known.
+//             That is not the same as old, or as nothing: the value stays visible, marked "age not known"
 //   missing   no value
-// Only a current value is an amount. For the others the amount, the pace and the time left are not known; what the
-// reading said is kept as `was` and shown only as that. A reset time that has passed is said as "reset … ago",
-// whatever the window's value.
-// The interval is the snapshot's budget.usage_probe_interval_secs. When that is missing, zero or not a number the page
-// takes the server's default, 30 minutes: an unknown interval must not make an old reading look current. It is held
-// between 1 minute and READ_EVERY_MAX_S.
-const READ_EVERY_MAX_S = 6 * 3600;
+// Only a current value is an amount: the pace, the time left, the summary tiles and the combined figure use nothing
+// else. An old or reset value is shown only as what it was.
+// The age limit: three of the server's reading intervals, or 6 hours, whichever is less. 90 minutes for the usual
+// 30-minute interval, 6 hours for a 2-hour one, and still 6 hours for an 8-hour one (the value is then "not known" before
+// the next reading, which is the safe side). The interval is the snapshot's budget.usage_probe_interval_secs; the server's
+// smallest is 60 s, so a smaller number counts as 60. Missing, zero, negative or not a number counts as the server's
+// default, 30 minutes: an unknown interval must not make an old reading look current. The 6 hours limit the reading's
+// age, not the interval.
+// A value's time may be up to READ_AHEAD_MS ahead of this device's clock: 60 s, the server's smallest interval, which
+// covers a device clock that runs a little behind the server's (the server uses the same allowance). A time further
+// ahead cannot tell the value's age, so the value is undated. The allowance is not used when a time is compared with a
+// reset time: a value read exactly at the reset time is from before it.
+// The reset time: pace and time left need a current value AND a reset time that is still ahead. A current value read
+// after a reset time that has passed is shown, with "next reset not known"; so is one with no reset time. (Known
+// limit: when a provider resets early, the new value is shown beside the old reset time, which is still ahead. The
+// page cannot tell.)
+const READ_MAX_AGE_MS = 6 * 3600e3, READ_AHEAD_MS = 60e3;
 function readEveryMs() {
   const s = Number(SNAP?.budget?.usage_probe_interval_secs);
-  return Math.min(READ_EVERY_MAX_S, Math.max(60, isFinite(s) && s > 0 ? s : 1800)) * 1000;
+  return (isFinite(s) && s > 0 ? Math.max(60, s) : 1800) * 1000;
 }
+function readLimitMs() { return Math.min(3 * readEveryMs(), READ_MAX_AGE_MS); }
 function winNow(value, observedAt, resetsAt, now, limit) {
   const at = ms(observedAt), reset = ms(resetsAt), passed = reset != null && reset <= now;
-  const state = value == null ? 'missing' : passed ? 'reset' : at == null ? 'undated' : now - at > limit ? 'old' : 'current';
-  // the next moment this changes without a new snapshot: the value turns old, or the reset time passes
-  const next = Math.min(state === 'current' ? at + limit : Infinity, reset != null && !passed ? reset : Infinity);
-  return { state, current: state === 'current', was: value ?? null, at, reset, passed, next };
+  const ahead = at != null && at - now > READ_AHEAD_MS, dated = at != null && !ahead;
+  const beforeReset = passed && at <= reset;
+  const state = value == null ? 'missing' : !dated ? 'undated' : beforeReset ? 'reset' : now - at > limit ? 'old' : 'current';
+  // the next moment this changes without a new snapshot: the value turns old, the reset time passes, or a time ahead of
+  // the clock comes within the allowance
+  const next = Math.min(state === 'current' ? at + limit : Infinity, reset != null && !passed ? reset : Infinity, ahead ? at - READ_AHEAD_MS : Infinity);
+  return { state, current: state === 'current', shown: state === 'current' || state === 'undated', was: value ?? null, at, ahead, reset, passed,
+    pace: state === 'current' && reset != null && !passed, next };
 }
 function acctNow(a, now = Date.now()) {
-  const limit = 3 * readEveryMs();
+  const limit = readLimitMs();
   const weekly = winNow(a.weekly_remaining_pct, a.weekly_observed_at, a.weekly_resets_at, now, limit);
   const five = winNow(a.five_hour_remaining_pct, a.five_hour_observed_at, a.five_hour_resets_at, now, limit);
   const credits = winNow(a.credits_balance, a.credits_observed_at, null, now, limit);
@@ -3013,7 +3032,8 @@ function acctNow(a, now = Date.now()) {
 function acctView(a, now) { // the account as it can be used now: what is not a current value is null
   const n = acctNow(a, now);
   return Object.assign({}, a, { now: n },
-    n.weekly.current ? null : { weekly_remaining_pct: null, pace_delta_pct: null, est_hours_left: null, ideal_weekly_remaining_pct: null },
+    n.weekly.current ? null : { weekly_remaining_pct: null },
+    n.weekly.pace ? null : { pace_delta_pct: null, est_hours_left: null, ideal_weekly_remaining_pct: null },
     n.five.current ? null : { five_hour_remaining_pct: null },
     n.credits.current ? null : { credits_balance: null });
 }
@@ -3021,7 +3041,7 @@ function budgetView(p, now) {
   const accounts = (p.accounts || []).map(a => acctView(a, now));
   // The combined figure is the server's, over all of the coordinator's accounts, standby ones too. The page does not
   // know the server's rule for it, so it does not work out its own: the figure is used only when no account's weekly
-  // value is old, undated or from before a reset.
+  // value is old, undated or from before a reset. The same rules as everywhere, and no window's time stands in for another's.
   const allCurrent = accounts.every(a => a.now.weekly.current || a.now.weekly.state === 'missing');
   return Object.assign({}, p, { accounts, next: Math.min(Infinity, ...accounts.map(a => a.now.next)) }, allCurrent ? null : { aggregate_remaining_pct: null });
 }
@@ -3030,7 +3050,7 @@ function budgetView(p, now) {
 // a second and must not rebuild it each time). At that moment the page is drawn again, snapshot or not.
 let BUDGET_VIEW = { src: null, every: 0, until: 0, peers: [] }, BUDGET_VIEW_T = 0;
 function budgetPeers() {
-  const src = SNAP?.budget?.peers || null, now = Date.now(), every = readEveryMs();
+  const src = SNAP?.budget?.peers || null, now = Date.now(), every = readLimitMs();
   if (BUDGET_VIEW.src === src && BUDGET_VIEW.every === every && now < BUDGET_VIEW.until) return BUDGET_VIEW.peers;
   const peers = (src || []).map(p => budgetView(p, now)), until = Math.min(Infinity, ...peers.map(p => p.next));
   BUDGET_VIEW = { src, every, until, peers };
@@ -3041,20 +3061,19 @@ function budgetPeers() {
 function activeAccount(p) { return (p.accounts || []).find(a => a.is_active) || (p.accounts || [])[0] || {}; }
 // The server's routing reason is its own sentence and can hold a percentage ("default healthy at 25.0% remaining"). The
 // server works that out from the last reading without looking at its age, so the sentence is shown only while the
-// active account's weekly value is current (or there is no reading at all, so no old figure can be in it). Otherwise
+// active account's weekly value is not known to be out of date (not old, and not from before a reset). Otherwise
 // the page says why it is not shown, in its own words, and takes no number out of the sentence. The routing status
 // itself, and the alert it raises, are always shown.
 function routingSaid(p) {
   const w = (activeAccount(p).now || acctNow(activeAccount(p))).weekly, any = (p.accounts || []).some(a => (a.now || acctNow(a)).has);
-  if (w.current || !any) return p.routing_reason || '';
-  return w.state === 'old' ? 'Usage reading is old.' : w.state === 'undated' ? 'The age of the usage reading is not known.' : w.state === 'reset' ? 'The week has reset since the last usage reading.' : 'No weekly usage reading.';
+  return w.state === 'old' ? 'Usage reading is old.' : w.state === 'reset' ? 'The week has reset since the last usage reading.' : (p.routing_reason || '');
 }
 // The Advisor's lines are the server's sentences too. One that names a coordinator (or one of its accounts) whose
-// weekly value is not current is replaced by a line that says so; a line that names nobody is shown only when every
-// active account's weekly value is current.
+// weekly value is old or from before a reset is replaced by a line that says so; a line that names nobody is shown only
+// when no active account's weekly value is.
 function budgetAdvice() {
   const recs = SNAP?.budget?.recommendations || [], peers = budgetPeers();
-  const stale = peers.filter(p => { const w = activeAccount(p).now?.weekly; return w && !w.current && (p.accounts || []).some(a => a.now.has); });
+  const stale = peers.filter(p => { const w = activeAccount(p).now?.weekly; return w && (w.state === 'old' || w.state === 'reset'); });
   if (!stale.length) return recs.map(String);
   const names = (p) => [p.peer_id, ...(p.accounts || []).map(a => a.account_id)].filter(Boolean).map(String);
   const mentions = (r, p) => names(p).some(n => { const i = r.toLowerCase().indexOf(n.toLowerCase()); return i >= 0 && !/\w/.test(r[i - 1] || ' ') && !/\w/.test(r[i + n.length] || ' '); });
@@ -3068,12 +3087,17 @@ function budgetAdvice() {
 }
 const READ_FROM = { usage_cmd: 'from /usage', status_bar: 'from the status bar', jsonl: 'from the session log', manual: 'entered by hand' };
 function readFrom(a) { return Object.hasOwn(READ_FROM, a.source || '') ? READ_FROM[a.source] : 'from the server'; }
-function wasText(w, unit = '%') { // what a window's last reading said, for a window that is not current
+function wasText(w, unit = '%') { // what a window's last reading said, for a value that is old or from before a reset
   if (w.was == null) return '';
   const v = unit === '%' ? pct(w.was, 1) : `${Math.round(w.was).toLocaleString()} ${unit}`;
-  return w.state === 'reset' ? `was ${v} before the reset` : w.state === 'undated' ? `was ${v}; the server did not say when` : `was ${v} ${agoWords(new Date(w.at).toISOString())}`;
+  return w.state === 'reset' ? `was ${v} before the reset` : `was ${v} ${agoWords(new Date(w.at).toISOString())}`;
 }
-function resetText(w, lead = 'resets in ') { return w.reset == null ? '' : w.passed ? `reset ${agoWords(new Date(w.reset).toISOString())}` : `${lead}${fmtUntil(new Date(w.reset).toISOString())}`; }
+function ageText(w) { return w.ahead ? 'its time is ahead of this device’s clock' : 'age not known'; }   // for an undated value
+function resetText(w, lead = 'resets in ') { // when the window resets, as far as that is known
+  if (w.reset != null && !w.passed) return `${lead}${fmtUntil(new Date(w.reset).toISOString())}`;
+  if (w.reset != null && !(w.current)) return `reset ${agoWords(new Date(w.reset).toISOString())}`;   // the value is not from after it
+  return w.was == null ? '' : 'next reset not known';        // a current value from after the reset, or no reset time at all
+}
 function accountDetail(a, col, p) {
   const n = a.now || acctNow(a), mine = !!(p && a.is_active && cap('budget.refresh')), s = (mine && BUDGET_RF[p.peer_id]) || {}, who = p ? esc(p.peer_id) : '';
   if (!n.has && !a.last_checked_at && !mine) {
@@ -3088,21 +3112,21 @@ function accountDetail(a, col, p) {
   const said = s.ok && s.account != null && s.account !== a.account_id ? `Refreshed ${s.account}. New figures appear when the page updates.` : s.note;
   const note = !mine ? '' : s.busy ? '<div class="bnote">Refreshing…</div>'
     : s.note && !seen ? `<div class="bnote${s.bad ? ' bad' : ''}">${esc(said)}${s.signIn ? ` <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings" data-id="${who}" aria-label="Sign in, then refresh ${who} usage">Sign in</button>` : ''}</div>` : '';
-  const mark = n.weekly.state === 'old' || n.five.state === 'old' ? '· old reading' : n.weekly.state === 'undated' || n.five.state === 'undated' ? '· age not known' : '';
+  const oldMark = [n.weekly, n.five].some(w => w.state === 'old' || w.state === 'reset') ? '· old reading' : '';
   const read = n.has || a.last_checked_at
-    ? `<div class="meta" style="font-size:13.5px"><span>Read ${esc(agoWords(a.last_checked_at))}</span>${mark ? `<span class="acct-old">${mark}</span>` : ''}<span class="t3">· ${readFrom(a)}</span></div>`
+    ? `<div class="meta" style="font-size:13.5px"><span>Read ${esc(agoWords(a.last_checked_at))}</span>${oldMark ? `<span class="acct-old">${oldMark}</span>` : ''}<span class="t3">· ${readFrom(a)}</span></div>`
     : '<div class="meta" style="font-size:13.5px"><span>No reading yet.</span></div>';
   // One window of the account: what is left, and when it resets. When the reading no longer says what is left, the row
   // says "not known" and a line under it gives what the reading was. A window with no value but a reset time says that.
-  const line = (label, v, w, m) => w.was == null && w.reset == null ? '' : `<div class="meta nowrap"><span style="flex:none">${label}</span><b class="num" style="color:var(--tx);flex:none">${w.current ? pct(v, 1) + ' left' : w.was == null ? 'no reading' : 'not known'}</b><span class="spacer"></span><span style="flex:none">${esc(resetText(w))}</span></div>${
-      w.current || w.was == null ? '' : `<div class="t3" style="font-size:13px;margin-top:-4px">${esc(wasText(w))}</div>`}${m}`;
-  const credits = n.credits.current ? creditsText(a) : n.credits.was != null ? `credits not known (${wasText(n.credits, 'credits')})` : '';
+  const line = (label, w, m) => w.was == null && w.reset == null ? '' : `<div class="meta nowrap"><span style="flex:none">${label}</span><b class="num" style="color:var(--tx);flex:none">${w.shown ? pct(w.was, 1) + ' left' : w.was == null ? 'no reading' : 'not known'}</b><span class="spacer"></span><span style="flex:none">${esc(resetText(w))}</span></div>${
+      w.current || w.was == null ? '' : `<div class="t3" style="font-size:13px;margin-top:-4px">${esc(w.state === 'undated' ? ageText(w) : wasText(w))}</div>`}${m}`;
+  const cr = n.credits, credits = cr.was == null ? '' : cr.shown ? `${Math.round(cr.was).toLocaleString()} credits${cr.current ? '' : ' · ' + ageText(cr)}` : `credits not known (${wasText(cr, 'credits')})`;
   return `<div style="display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:12px;background:var(--surf2);border:1px solid var(--line)">
     <div class="meta nowrap" style="font-size:14.5px;color:var(--tx)"><span style="color:${a.is_active ? col : 'var(--tx3)'}">${a.is_active ? '●' : '○'}</span><b class="clamp1" style="min-width:0">${esc(a.account_id)}</b>${a.is_active ? tag('active', 'info') : tag('standby')}${a.exhausted ? tag('exhausted', 'blocked') : ''}
       <span class="spacer"></span>${a.plan_usd > 0 ? `<span class="num" style="flex:none">$${a.plan_usd}/mo</span>` : ''}${icon}</div>
     ${note}${read}
-    ${line('Weekly', a.weekly_remaining_pct, n.weekly, meter(a.weekly_remaining_pct, quotaColor(a.weekly_remaining_pct, col), a.ideal_weekly_remaining_pct))}
-    ${line('5-hour', a.five_hour_remaining_pct, n.five, meter(a.five_hour_remaining_pct, 'var(--tx3)', null, true))}
+    ${line('Weekly', n.weekly, meter(n.weekly.shown ? n.weekly.was : null, n.weekly.current ? quotaColor(n.weekly.was, col) : 'var(--tx3)', a.ideal_weekly_remaining_pct))}
+    ${line('5-hour', n.five, meter(n.five.shown ? n.five.was : null, 'var(--tx3)', null, true))}
     <dl class="kvs" style="font-size:13.5px">
       <dt>Burn</dt><dd class="num">${fmtTok(a.tokens_1h)} / 1 h · ${fmtTok(a.tokens_24h)} / 24 h · ${fmtTok(a.tokens_7d)} / 7 d</dd>
       <dt>Rate</dt><dd class="num" style="display:flex;gap:10px;align-items:baseline;flex-wrap:wrap"><span style="flex:1;min-width:0">${n.weekly.was != null && !n.weekly.current ? 'not known' : rateText(a)}</span>${credits ? `<span style="flex:none;color:var(--tx2)">${esc(credits)}</span>` : ''}</dd>
@@ -3140,6 +3164,9 @@ function budgetRefreshSaid(peer, r, d) { // what one answer means, in one short 
   const by = {
     out_of_quota: `${peer} is out of quota, so its usage cannot be read.${typed}`,
     feedback_question: `${peer} is showing a feedback question.${typed}`,
+    draft_present: `${peer} has text in its prompt.${typed}`,
+    main_task_working: `${peer} is working on its main task.${typed}`,
+    unknown_screen: `${peer} is not at an empty prompt.${typed}`,
     helper_running: `${peer} has a helper running, and Refresh would press keys in its terminal.${typed}`,
     screen_changed: `${peer}’s screen changed during the refresh, so no more keys were sent.`,
     peer_busy: `${peer} is working, or not at an empty prompt.${typed}`,
@@ -3173,8 +3200,8 @@ function budgetRow(p, inSheet) {
   const h = peerOf(p.peer_id);
   if (!p.accounts || !(p.accounts[0] || {}).now) p = budgetView(p);   // as the readings can be used now
   const act = activeAccount(p);
-  const n = act.now || acctNow(act), wk = n.weekly, unknown = wk.was != null && !wk.current;   // there is a weekly reading, and it does not say how much is left now
-  const w = act.weekly_remaining_pct ?? p.aggregate_remaining_pct;
+  const n = act.now || acctNow(act), wk = n.weekly, unknown = wk.was != null && !wk.shown;   // there is a weekly reading, and it is old or from before a reset
+  const w = wk.shown ? wk.was : wk.was == null ? p.aggregate_remaining_pct : null;        // a value with no time stays visible, marked below
   const stCls = p.routing_status === 'EXHAUSTED' ? 'crit' : (p.routing_status === 'CONSERVE' || p.routing_status === 'MODERATE') ? 'warn' : p.routing_status === 'FAILOVER_READY' ? 'viol' : 'good';
   const pace = act.pace_delta_pct;
   const state = budgetState(p), routing = String(p.routing_status || '').replace('_', ' ').toLowerCase();
@@ -3182,13 +3209,14 @@ function budgetRow(p, inSheet) {
   if (pace != null) bits.push(`<span style="color:${pace < -5 ? 'var(--warn)' : 'inherit'}">${Math.abs(pace).toFixed(1)} pts ${pace >= 0 ? 'ahead of' : 'behind'} pace</span>`);
   const hl = hoursLeftText(accountRate(act));
   if (hl) bits.push(hl);
-  if (unknown) bits.push(`<span class="acct-old">${wk.state === 'reset' ? 'the week has reset since the last reading' : wk.state === 'undated' ? 'reading age not known' : 'old reading'}</span>`, esc(wasText(wk).replace(/^was /, 'it was ')));
-  if (wk.reset != null && wk.state !== 'reset') bits.push(esc(resetText(wk, 'resets ')));
+  if (unknown) bits.push(`<span class="acct-old">${wk.state === 'reset' ? 'the week has reset since the last reading' : 'old reading'}</span>`, esc(wasText(wk).replace(/^was /, 'it was ')));
+  if (wk.state === 'undated') bits.push(esc(ageText(wk)));
+  if (wk.state !== 'reset') { const rs = resetText(wk, 'resets '); if (rs) bits.push(esc(rs)); }
   if (h && h.restart_count > 0) bits.push(`<span title="Restarts and failovers">↻${h.restart_count}</span>`);
   if (p.standby_accounts_ready > 0) bits.push(`${p.standby_accounts_ready} standby`);
   const head = `<div class="xp-main">
       <div class="meta nowrap"><span class="pn" style="--pc:${col};font-size:16px;letter-spacing:.03em"><i></i>${esc(p.peer_id.toUpperCase())}</span><span class="clamp1" style="min-width:0">${esc(p.model)}</span><span class="spacer"></span>${state ? pill(state[1], state[0]) : `<span class="pill ${stCls === 'good' ? 'rt-ok' : stCls}">Routing: ${esc(routing)}</span>`}</div>
-      <div class="meta nowrap"><span style="flex:1;min-width:0">${meter(w, quotaColor(w, col), act.ideal_weekly_remaining_pct)}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${unknown ? 'not known' : pct(w) + ' left'}</b></div>
+      <div class="meta nowrap"><span style="flex:1;min-width:0">${meter(w, wk.state === 'undated' ? 'var(--tx3)' : quotaColor(w, col), act.ideal_weekly_remaining_pct)}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${unknown ? 'not known' : pct(w) + ' left'}</b></div>
       <div class="meta nowrap" style="align-items:flex-start"><span class="t3 dots" style="flex:1">${bits.join(' · ') || 'awaiting the first usage probe'}</span>${act.credits_balance != null ? `<span class="t3 num" style="flex:none;white-space:nowrap;color:var(--tx2)">${creditsText(act)}</span>` : ''}</div>
     </div>`;
   // The server's routing reason, when it can be shown (routingSaid). Its "awaiting first /usage probe", said while a
