@@ -3408,6 +3408,7 @@ function sessAppend(peer, e) {
   list.insertAdjacentHTML('beforeend', html);
   s.lastModel = st.lastModel;
   if (s.q) markText(list.lastElementChild, s.q);
+  if (html.includes('md-tablebox')) markTableOverflow(list.lastElementChild);   // only the new row: a table wider than it says so
 }
 async function sessFetch(peer, params) {
   const qs = new URLSearchParams(params).toString();
