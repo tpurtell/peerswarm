@@ -994,3 +994,47 @@ pub(crate) fn settled_check(ws: &Workspace, text: &str) -> Check {
     let screen = screen(24, &[text.to_string()]);
     Check { peer_id: "claude".into(), text: screen.text(), pane: pane_id(10), hash: screen_hash(ws, "claude", &screen).unwrap() }
 }
+
+/// For the alert tests: a row of this kind, saved by the real code, and the screen it's for. `kind` is a state (which
+/// the model says), "nudge" (which only code can prove), "failed" or "outdated".
+pub(crate) fn real_row(pane: &PaneId, kind: &str) -> (tempfile::TempDir, Workspace, Connection, tmux::PaneLook) {
+    let mut c = Clock::new();
+    let s = match kind {
+        "nudge" => draft("claude", 24, &wrap(&tmux::default_nudge_text("claude", 3), 76), &[]),
+        _ => screen(24, &menu("claude", &["Yes", "No"], 0)),
+    };
+    assert!(c.see(0, read(pane, &s)).is_none() && c.see(6, read(pane, &s)).is_none());
+    let check = c.see(12, read(pane, &s));
+    match (kind, check) {
+        ("nudge", None) => {}
+        ("failed", Some(check)) => c.save(13, &check, Err("the call failed"), true),
+        ("outdated", Some(check)) => c.save(13, &check, Ok(Some(&reply("idle"))), false),
+        (state, Some(check)) if STATES.contains(&state) => c.save(13, &check, Ok(Some(&reply(state))), true),
+        (other, _) => panic!("{other}"),
+    }
+    let Look::Read { look, .. } = read(pane, &s) else { unreachable!() };
+    (c._tmp, c.ws, c.conn, *look)
+}
+
+/// PeerSwarm's own usage check holds the input lock while its usage screen is open.
+#[test]
+fn a_screen_isnt_looked_at_while_peerswarm_is_using_its_pane() {
+    let pane = Pane::start("busy", 24, "import time\nprint('Example output 1', flush=True)\ntime.sleep(60)\n");
+    pane.wait("busy", |s| s.rows[0] == "Example output 1");
+    let mut c = Clock::new();
+    c.conn.execute("UPDATE peers SET tmux_target='busy:pane' WHERE id='claude'", []).unwrap();
+    let reads = |c: &Clock| c.watcher.seen.get("claude").map_or(0, |s| s.reads);
+    let held = tmux::try_peer_input_lock(&c.ws, "claude").unwrap().unwrap();
+    for _ in 0..3 { assert!(c.watcher.look(&c.ws, &c.conn).is_empty()); }
+    assert_eq!(reads(&c), 0, "skipped while the lock is held");
+    drop(held);
+    for n in 1..=2 {
+        c.watcher.look(&c.ws, &c.conn);
+        assert_eq!(reads(&c), n);
+        assert!(tmux::try_peer_input_lock(&c.ws, "claude").unwrap().is_some(), "the check gave the lock back");
+    }
+    // Held again: what was already counted stays, and nothing is added.
+    let _held = tmux::try_peer_input_lock(&c.ws, "claude").unwrap().unwrap();
+    c.watcher.look(&c.ws, &c.conn);
+    assert_eq!(reads(&c), 2);
+}

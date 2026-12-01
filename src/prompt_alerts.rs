@@ -9,6 +9,7 @@ use crate::config::Workspace;
 use crate::alert_key::alert_hmac;
 use crate::db::{append_swarm_log, open_existing_workspace_db, set_meta};
 use crate::push::{self, PushDeliverySummary};
+use crate::situations::{self, PaneId, ScreenState};
 use crate::{auth, proc_util, tmux};
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -135,12 +136,12 @@ pub(crate) struct Macs {
 
 impl Macs {
     /// None if the key can't be used. Then no HMAC is used to tell prompts apart. `screen` is what CHECK used, and
-    /// `read` is a second read that has the pane, process and size. Both must show the same prompt, in process `pid`.
-    pub(crate) fn of(ws: &Workspace, row: &str, screen: &str, pid: i64, read: Option<&tmux::ScreenRead>) -> Option<Self> {
+    /// `look` is a second read that has the pane, process and size. Both must show the same prompt, in process `pid`.
+    pub(crate) fn of(ws: &Workspace, row: &str, screen: &str, pid: i64, look: Option<&(PaneId, tmux::PaneLook)>) -> Option<Self> {
         let mac = |label: &str, text: &str| alert_hmac(ws, label, text.as_bytes()).map(|m| hex(&m));
-        let text = read.filter(|r| r.pid == pid).and_then(|r| {
-            let text = tmux::whole_prompt(screen).filter(|t| tmux::whole_prompt(&r.text).as_ref() == Some(t))?;
-            Some(Text { mac: mac("prompt alert text", &text)?, place: format!("{} {}x{}", r.pane, r.width, r.height) })
+        let text = look.filter(|(pane, _)| pane.pid == pid).and_then(|(pane, look)| {
+            let text = tmux::whole_prompt(screen).filter(|t| tmux::whole_prompt(&look.joined).as_ref() == Some(t))?;
+            Some(Text { mac: mac("prompt alert text", &text)?, place: format!("{} {}x{}", pane.pane_id, look.screen.cols, look.screen.height) })
         });
         let key_id = mac("prompt alert key id", "")?[..8].to_string();
         Some(Self { key_id, row: mac("prompt alert row", row)?, text })
@@ -481,63 +482,29 @@ pub(crate) fn prompt_row(pid: Option<i64>, reason_hash: Option<&str>) -> String 
     format!("{}:{}", pid.unwrap_or(0), reason_hash.unwrap_or(""))
 }
 
-/// DS's saved row (`screen_state.<peer>`), in the shared format. A missing or extra field, or any other value, isn't
-/// evidence. `failed` and `outdated` rows have no state. They never start, confirm or end anything.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScreenState {
-    v: u32,
-    result: String,
-    #[serde(deserialize_with = "present")]
-    state: Option<String>,
-    #[serde(deserialize_with = "present")]
-    needs_person: Option<bool>,
-    pane_id: String,
-    pid: i64,
-    start_ticks: i64,
-    #[serde(deserialize_with = "present")]
-    screen_hash: Option<String>,
-    checked_at: String,
+/// Anything missing, damaged, failed, outdated, off, or for another pane or process is no evidence at all. `failed` and
+/// `outdated` rows have no state. They never start, confirm or end anything.
+pub(crate) fn read_ds(ws: &Workspace, conn: &Connection, peer_id: &str, look: Option<&(PaneId, tmux::PaneLook)>) -> Option<Ds> {
+    let (pane, look) = look.filter(|_| ws.config.alerts.screen_check)?;
+    let row = situations::load_screen_state(conn, peer_id).ok()??;
+    let hash = situations::screen_hash(ws, &ws.config.peers.get(peer_id)?.cli, &look.screen);
+    evidence(row, pane, hash.as_deref())
 }
 
-/// The field can be null, but it has to be there.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> std::result::Result<Option<T>, D::Error> {
-    Option::deserialize(d)
-}
-
-const LABELS: [&str; 12] =
-    ["working", "idle", "approval", "question", "trust", "login", "quota", "usage", "error", "crash", "draft", "unclear"];
-
-/// Stand-in for `situations::screen_hash`, until the DeepSeek agent's code is here. A missing hash never matches, so
-/// until then a result only counts while it's fresh. Tests can set one for this thread.
-fn current_screen_hash(_ws: &Workspace, _cli: &str, _read: &tmux::ScreenRead) -> Option<String> {
-    #[cfg(test)]
-    return tests::SCREEN_HASH.with(|h| h.borrow().clone());
-    #[cfg(not(test))]
-    None
-}
-
-/// Anything missing, damaged, failed, outdated, off, or for another pane or process is no evidence at all.
-pub(crate) fn read_ds(ws: &Workspace, conn: &Connection, peer_id: &str, read: Option<&tmux::ScreenRead>) -> Option<Ds> {
-    let read = read.filter(|_| ws.config.alerts.screen_check)?;
-    let raw = read_row(conn, &format!("screen_state.{peer_id}")).ok()??;
-    let hash = current_screen_hash(ws, &ws.config.peers.get(peer_id)?.cli, read);
-    evidence(&raw, &read.pane, Process::of(read.pid), hash.as_deref())
-}
-
-fn evidence(raw: &str, pane: &str, live: Process, screen_hash: Option<&str>) -> Option<Ds> {
-    let row: ScreenState = serde_json::from_str(raw).ok()?;
+/// `hash` is the current screen's, from the same function as the saved one. A missing hash never matches.
+fn evidence(row: ScreenState, live: &PaneId, hash: Option<&str>) -> Option<Ds> {
     let (label, needs_person, saved_hash) = (row.state?, row.needs_person?, row.screen_hash?);
     let hash_ok = saved_hash.len() == 64 && saved_hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     let at = chrono::DateTime::parse_from_rfc3339(&row.checked_at).ok()?.timestamp();
-    let process_ok = row.pid > 0 && row.start_ticks > 0 && live == (Process { pid: row.pid, ticks: row.start_ticks });
-    if row.v != 1 || row.result != "ok" || !LABELS.contains(&label.as_str()) || !hash_ok || !process_ok || row.pane_id != pane {
+    let pane = PaneId { pane_id: row.pane_id, pid: row.pid, start_ticks: row.start_ticks };
+    if row.v != 1 || row.result != "ok" || !situations::STATES.contains(&label.as_str()) || !hash_ok
+        || pane.pid <= 0 || pane.start_ticks <= 0 || pane != *live {
         return None;
     }
     // The plan never allows an alert for these, even if the row says so.
     let needs_person = needs_person && !matches!(label.as_str(), "working" | "idle" | "unclear");
-    let matches = screen_hash == Some(saved_hash.as_str());
-    Some(Ds { label, needs_person, pane: row.pane_id, at, matches })
+    let matches = hash == Some(saved_hash.as_str());
+    Some(Ds { label, needs_person, pane: pane.pane_id, at, matches })
 }
 
 /// True if this peer has an open alert or a DS row. Then the collector needs the pane, process and screen together.
@@ -671,9 +638,8 @@ pub enum Seen {
 ///
 /// Only a signed-in browser can reach this. But anything running as the same Unix user can still change the database.
 pub fn mark_seen(ws: &Workspace, conn: &Connection, peer_id: &str, id: &str, now: i64, signed_in: impl FnOnce(&Connection) -> bool) -> Result<Seen> {
-    let target = tmux::get_peer_record(conn, peer_id)?.tmux_target.unwrap_or_else(|| ws.tmux_target_for(peer_id));
     // Never call tmux while holding the write lock.
-    let live = tmux::read_screen(&target, 0, false)?.map(|r| (r.pane, Process::of(r.pid)));
+    let live = situations::look_now(ws, conn, peer_id).map(|(pane, _)| (pane.pane_id, Process { pid: pane.pid, ticks: pane.start_ticks }));
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if !signed_in(&tx) {
         return Ok(Seen::SignedOut);
@@ -724,10 +690,7 @@ pub fn session_is_active(ws: &Workspace, conn: &Connection, token_hash: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    thread_local! {
-        pub(super) static SCREEN_HASH: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    }
+    use crate::db;
 
     const T: i64 = 1_800_000_000;
     const P: Process = Process { pid: 7, ticks: 70 };
@@ -745,6 +708,23 @@ mod tests {
         let label = label.trim_start_matches("ordinary ").to_string();
         Input { ds: Some(Ds { label, needs_person, pane: "%1".into(), at: T + when, matches }), ..i }
     }
+    fn live() -> PaneId { PaneId { pane_id: "%1".into(), pid: P.pid, start_ticks: P.ticks } }
+
+    /// The same checks, with every DS result saved by the real screen check code and read back. Only the saved time is
+    /// set to the one each check needs. Checks with no DS result get a real `absent` row ("failed" or "outdated"), as
+    /// new as it can be, so only its result can make it no evidence.
+    fn with_real_rows(inputs: &[Input], rows: &std::collections::HashMap<&'static str, String>, absent: &str) -> Vec<Input> {
+        inputs.iter().map(|i| {
+            let kind = match &i.ds { None => absent, Some(d) if d.label == "draft" && d.needs_person => "nudge", Some(d) => d.label.as_str() };
+            let mut row: ScreenState = serde_json::from_str(&rows[kind]).unwrap();
+            row.checked_at = iso(i.ds.as_ref().map_or(i.now, |d| d.at)).unwrap();
+            let hash = if i.ds.as_ref().is_some_and(|d| !d.matches) { "0".repeat(64) } else { row.screen_hash.clone().unwrap() };
+            let ds = evidence(serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap(), &live(), Some(&hash));
+            assert_eq!(ds, i.ds, "a real {kind} row must read the same as the made-up one");
+            Input { ds, ..i.clone() }
+        }).collect()
+    }
+
     fn run_from(mut s: Saved, inputs: &[Input]) -> (Saved, Vec<Next>) {
         let mut all = Vec::new();
         for i in inputs {
@@ -764,7 +744,8 @@ mod tests {
     }
 
     /// The approved state table. Each row: its number and why, the checks, all first alerts sent, and what's open
-    /// after ("prompt other": CHECK, a DS label, or - for none).
+    /// after ("prompt other": CHECK, a DS label, or - for none). It runs with made-up results, and again with real
+    /// rows.
     #[test]
     fn check_and_deepseek_make_one_alert_for_each_situation() {
         let q = |i, label, when| says(i, label, when, false);
@@ -826,11 +807,16 @@ mod tests {
             ("23 dismissed: no alert, and DS can't start one", vec![dismissed(at(NEW, 0)), m(dismissed(at(SAME, 12)), "approval", 10), m(at(SAME, 40), "approval", 10)], 0, "- -"),
             ("24 another status is dismissed: DS still alerts", vec![q(dismissed(at(NONE, 1)), "quota", 0)], 1, "- quota"),
         ];
+        let real: std::collections::HashMap<&'static str, String> = situations::STATES.into_iter().chain(["nudge", "failed", "outdated"])
+            .map(|kind| (kind, db::get_meta(&situations::tests::real_row(&live(), kind).2, "screen_state.claude").unwrap())).collect();
         let mut wrong = Vec::new();
         for (why, inputs, sent, left) in &rows {
-            let (s, out) = run(inputs);
-            if (alerts(&out), open(&s).as_str()) != (*sent, *left) {
-                wrong.push(format!("{why}: {} alerts and {:?}, not {sent} and {left:?}", alerts(&out), open(&s)));
+            let saved = ["failed", "outdated"].map(|absent| (absent, with_real_rows(inputs, &real, absent)));
+            for (source, inputs) in std::iter::once(("made up", inputs)).chain(saved.iter().map(|(absent, i)| (*absent, i))) {
+                let (s, out) = run(inputs);
+                if (alerts(&out), open(&s).as_str()) != (*sent, *left) {
+                    wrong.push(format!("{why} ({source}): {} alerts and {:?}, not {sent} and {left:?}", alerts(&out), open(&s)));
+                }
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
@@ -874,7 +860,8 @@ mod tests {
         let hash = "ab".repeat(32);
         let row = serde_json::json!({"v": 1, "result": "ok", "state": "quota", "needs_person": true, "pane_id": "%1", "pid": 7,
             "start_ticks": 70, "screen_hash": hash, "checked_at": "2026-12-01T00:00:00Z"});
-        let read = |v: &serde_json::Value, current: Option<&str>| evidence(&v.to_string(), "%1", P, current);
+        let from = |raw: &str, live: &PaneId, current: Option<&str>| serde_json::from_str(raw).ok().and_then(|row| evidence(row, live, current));
+        let read = |v: &serde_json::Value, current: Option<&str>| from(&v.to_string(), &live(), current);
         let ok = read(&row, Some(&hash)).unwrap();
         assert_eq!((ok.label.as_str(), ok.needs_person, ok.matches, ok.at), ("quota", true, true, 1_796_083_200));
         assert!(!read(&row, None).unwrap().matches, "a missing hash never matches");
@@ -900,8 +887,43 @@ mod tests {
         for label in ["working", "idle", "unclear"] {
             assert!(!read(&changed("state", label.into()), None).unwrap().needs_person, "{label}");
         }
-        for raw in ["", "{", "null", "[]"] { assert!(evidence(raw, "%1", P, Some(&hash)).is_none(), "{raw}"); }
-        assert!(evidence(&row.to_string(), "%1", Process { pid: 7, ticks: 0 }, Some(&hash)).is_none(), "the live start time can't be read");
+        for raw in ["", "{", "null", "[]"] { assert!(from(raw, &live(), Some(&hash)).is_none(), "{raw}"); }
+        assert!(from(&row.to_string(), &PaneId { start_ticks: 0, ..live() }, Some(&hash)).is_none(), "the live start time can't be read");
+    }
+
+    /// Rows saved by the real code, read through the real hash, key and switch.
+    #[test]
+    fn real_rows_match_only_their_own_screen_and_the_switch_ignores_an_old_one() {
+        for kind in ["nudge", "quota", "idle"] {
+            let (_tmp, mut ws, conn, look) = situations::tests::real_row(&live(), kind);
+            let label = if kind == "nudge" { "draft" } else { kind };
+            let mut at = (live(), look);
+            let read = |ws: &Workspace, at: &(PaneId, tmux::PaneLook)| read_ds(ws, &conn, "claude", Some(at));
+            let ok = read(&ws, &at).unwrap();
+            assert!(ok.label == label && ok.matches && ok.needs_person == (kind != "idle"), "{kind}");
+            at.1.screen.cursor_x += 1;
+            assert!(read(&ws, &at).unwrap().matches, "{kind}: the cursor isn't in the hash");
+            at.1.screen.rows[0].push_str(" changed");
+            assert!(!read(&ws, &at).unwrap().matches, "{kind}: another screen");
+            at.1.screen.rows[0] = at.1.screen.rows[0].replace(" changed", "");
+            at.1.screen.cols += 1;
+            assert!(!read(&ws, &at).unwrap().matches, "{kind}: another size");
+            at.1.screen.cols -= 1;
+            assert!(read(&ws, &at).unwrap().matches, "{kind}");
+            assert_eq!(read_ds(&ws, &conn, "claude", None), None, "{kind}: no certain read");
+            for other in [PaneId { pid: 8, ..live() }, PaneId { start_ticks: 71, ..live() }, PaneId { pane_id: "%2".into(), ..live() }] {
+                assert_eq!(read(&ws, &(other, situations::tests::real_row(&live(), kind).3)), None, "{kind}: another pane or process");
+            }
+            // Off: the same good row, still saved and still matching, is ignored.
+            ws.config.alerts.screen_check = false;
+            assert_eq!(read(&ws, &at), None, "{kind}: off");
+            assert!(db::get_meta(&conn, "screen_state.claude").unwrap().contains(r#""result":"ok""#));
+        }
+        for kind in ["failed", "outdated"] {
+            let (_tmp, ws, conn, look) = situations::tests::real_row(&live(), kind);
+            assert!(situations::load_screen_state(&conn, "claude").unwrap().unwrap().result == kind);
+            assert_eq!(read_ds(&ws, &conn, "claude", Some(&(live(), look))), None, "{kind}");
+        }
     }
 
     #[test]
