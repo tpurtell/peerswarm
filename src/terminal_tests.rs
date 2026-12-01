@@ -379,6 +379,7 @@ fn only_a_session_that_is_still_signed_in_can_press_a_key() {
         }),
         session_token_hash: session.then(|| "h".to_string()),
         renew_set_cookie: None,
+        session_revoked: false,
     };
     let from = |token, session, header| Operator::from(&caller(token, session), header).err().map_or("ok", |e| e.code);
     assert_eq!(from(false, false, true), "session_required");

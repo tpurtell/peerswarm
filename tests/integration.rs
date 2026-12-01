@@ -31734,7 +31734,7 @@ fn terminal_requests_need_a_signed_in_session_and_its_header() {
         let (head, body) = text.split_once("\r\n\r\n").unwrap();
         (head.to_string(), body.to_string())
     };
-    let (head, _) = request("POST", "/api/operator/session", &format!("X-Operator-Token: {token}\r\n"), "{}");
+    let (head, _) = request("POST", "/api/operator/session", &format!("X-Operator-Token: {token}\r\nX-PeerSwarm-Auth-Epoch: 0\r\n"), "{}");
     let cookie = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).expect("signed in").split(';').next().unwrap().to_string();
 
     let keys = r#"{"peer":"claude","pane":"x","control":"x","seq":1,"keys":[{"text":"PRIVATE-TEXT"}]}"#;
