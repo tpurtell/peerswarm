@@ -881,6 +881,55 @@ fn truncate_input(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Redact the complete text, then shorten it. Cutting first can split a secret, or remove what shows that it's one, so
+/// the rest of it is sent. Don't redact again after the cut: the result only starts the redacted text, so it has
+/// nothing that was removed, and a second pass could change a marker that was cut short. Upload paths are cleaned
+/// last, as before, so text that the redactor doesn't change keeps its result and hash.
+fn redact_then_shorten(text: &str, max_chars: usize, scrub: &dyn Fn(&str) -> String) -> String {
+    let clean = redact_before_cleanup(text, &sanitize_upload_paths_for_prompt, scrub);
+    sanitize_upload_paths_for_prompt(&truncate_input(&clean, max_chars))
+}
+
+/// Redact text that `cleanup` will later remove lines from. A removed line can have the start of a secret, or split
+/// one, so redacting only before or only after the cleanup can miss part of it. Compare both. If they differ, keep only
+/// the lines they agree on, already cleaned up. Otherwise return the redacted text, not cleaned up yet.
+fn redact_before_cleanup(text: &str, cleanup: &dyn Fn(&str) -> String, scrub: &dyn Fn(&str) -> String) -> String {
+    let before = scrub(text);
+    let removed = cleanup(text);
+    if removed.lines().eq(text.lines()) {
+        return before; // Nothing to clean up
+    }
+    let (before_cleaned, after) = (cleanup(&before), scrub(&removed));
+    if before_cleaned == after {
+        return before;
+    }
+    let agreed: std::collections::HashSet<&str> = before_cleaned.lines().collect();
+    after.lines().map(|l| if agreed.contains(l) { l } else { "[REDACTED:secret]" }).collect::<Vec<_>>().join("\n")
+}
+
+/// `strip_attachment_lines_for_summary`, with secrets redacted first.
+fn redact_and_strip_attachments(text: &str, attachment_count: usize, scrub: &dyn Fn(&str) -> String) -> String {
+    let strip = |s: &str| strip_attachment_lines_for_summary(s, 0);
+    strip_attachment_lines_for_summary(&redact_before_cleanup(text, &strip, scrub), attachment_count)
+}
+
+/// The end of some text, without blank lines. All its lines are redacted together before any are left out, so a secret
+/// that starts above the lines we keep is still found. `skip_first` leaves out a first line that may be cut off.
+fn redacted_tail(
+    text: &str,
+    skip_first: bool,
+    max_lines: usize,
+    max_chars: usize,
+    scrub: &dyn Fn(&str) -> String,
+) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+    let skip = (skip_first && lines.len() > 1) as usize;
+    let clean = redact_before_cleanup(&lines.join("\n"), &sanitize_upload_paths_for_prompt, scrub);
+    let lines: Vec<&str> = clean.lines().skip(skip).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    sanitize_upload_paths_for_prompt(&truncate_input(&lines[start..].join("\n"), max_chars))
+}
+
 fn age_secs(iso_ts: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(iso_ts)
         .ok()
@@ -1241,7 +1290,13 @@ pub fn sanitize_upload_paths_for_prompt(text: &str) -> String {
 
 /// Bounded tail reader using `SeekFrom::End` (`I1`): never reads multi-GB logs into memory
 /// and never reads files inside `operator-uploads/` (§9.7).
-fn read_tail_lines(ws: &Workspace, path: &Path, max_lines: usize, max_chars: usize) -> Option<String> {
+fn read_tail_lines(
+    ws: &Workspace,
+    path: &Path,
+    max_lines: usize,
+    max_chars: usize,
+    scrub: &dyn Fn(&str) -> String,
+) -> Option<String> {
     if is_operator_upload_path(ws, path)
         || is_binary_upload_ext(path)
         || crate::ocr::is_private_ocr_diag_path(ws, path)
@@ -1262,23 +1317,20 @@ fn read_tail_lines(ws: &Workspace, path: &Path, max_lines: usize, max_chars: usi
     let mut buf = Vec::with_capacity((len - start_pos).min(TAIL_READ_MAX_BYTES as u64) as usize);
     f.read_to_end(&mut buf).ok()?;
     let raw = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<&str> = raw
-        .lines()
-        .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty())
-        .collect();
-    if start_pos > 0 && lines.len() > 1 {
-        lines.remove(0); // drop potentially split first line
-    }
-    if lines.is_empty() {
+    if raw.trim().is_empty() {
         return None;
     }
-    let start = lines.len().saturating_sub(max_lines);
-    let joined = lines[start..].join("\n");
-    Some(truncate_input(&joined, max_chars))
+    // Leave out a first line that may be cut off
+    Some(redacted_tail(&raw, start_pos > 0, max_lines, max_chars, scrub))
 }
 
-fn read_bounded_head(ws: &Workspace, path: &Path, max_bytes: usize, max_chars: usize) -> Option<String> {
+fn read_bounded_head(
+    ws: &Workspace,
+    path: &Path,
+    max_bytes: usize,
+    max_chars: usize,
+    scrub: &dyn Fn(&str) -> String,
+) -> Option<String> {
     if is_operator_upload_path(ws, path)
         || is_binary_upload_ext(path)
         || crate::ocr::is_private_ocr_diag_path(ws, path)
@@ -1289,11 +1341,22 @@ fn read_bounded_head(ws: &Workspace, path: &Path, max_bytes: usize, max_chars: u
     let mut buf = vec![0u8; max_bytes];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
-    let raw = String::from_utf8_lossy(&buf);
-    Some(truncate_input(&raw, max_chars))
+    let more = f.metadata().ok()?.len() > n as u64;
+    let mut clean = redact_before_cleanup(&String::from_utf8_lossy(&buf), &sanitize_upload_paths_for_prompt, scrub);
+    // Redaction can make the part we read so short that its end is sent too. If the file goes on, its last line may
+    // have the start of a secret, so leave that line out.
+    if more && clean.chars().count() <= max_chars {
+        clean.truncate(clean.rfind('\n').unwrap_or(0));
+    }
+    Some(sanitize_upload_paths_for_prompt(&truncate_input(&clean, max_chars)))
 }
 
-fn read_report_head(ws: &Workspace, rel_or_abs: &str, max_chars: usize) -> Option<String> {
+fn read_report_head(
+    ws: &Workspace,
+    rel_or_abs: &str,
+    max_chars: usize,
+    scrub: &dyn Fn(&str) -> String,
+) -> Option<String> {
     if crate::ocr::is_private_ocr_diag_rel(rel_or_abs) {
         return None;
     }
@@ -1314,7 +1377,7 @@ fn read_report_head(ws: &Workspace, rel_or_abs: &str, max_chars: usize) -> Optio
     {
         return None;
     }
-    read_bounded_head(ws, &candidate, ARTIFACT_READ_MAX_BYTES, max_chars)
+    read_bounded_head(ws, &candidate, ARTIFACT_READ_MAX_BYTES, max_chars, scrub)
 }
 
 /// Safely resolve an artifact path strictly under `ws.data_dir` (blocks `..`, leading `/`, and symlinks outside `data_dir`).
@@ -1427,8 +1490,9 @@ fn build_artifact_job(ws: &Workspace, rel: &str) -> Option<PendingSummaryJob> {
     {
         return None;
     }
-    let raw = read_bounded_head(ws, &resolved, ARTIFACT_READ_MAX_BYTES, 4_000)?;
-    let redacted = sanitize_upload_paths_for_prompt(&sessions::redact_secrets_for_workspace(ws, &raw));
+    let redacted = read_bounded_head(ws, &resolved, ARTIFACT_READ_MAX_BYTES, 4_000, &|s| {
+        sessions::redact_secrets_for_workspace(ws, s)
+    })?;
     let h = content_hash(&format!("artifact|{rel}|{redacted}"));
     Some(PendingSummaryJob {
         priority: 0,
@@ -1438,7 +1502,8 @@ fn build_artifact_job(ws: &Workspace, rel: &str) -> Option<PendingSummaryJob> {
         source_label: "artifact document".into(),
         system_prompt: SYS_ARTIFACT_PROMPT.into(),
         user_prompt: format!(
-            "Summarize this engineering artifact for a mobile card:\nPath: {rel}\nContent:\n{redacted}"
+            "Summarize this engineering artifact for a mobile card:\nPath: {}\nContent:\n{redacted}",
+            sessions::redact_secrets_for_workspace(ws, rel)
         ),
     })
 }
@@ -1588,6 +1653,7 @@ const ITEM_COMMENT_MAX_PER_ITEM: usize = 3;
 fn fetch_recent_item_comments(
     conn: &Connection,
     item_ids: &[i64],
+    scrub: &dyn Fn(&str) -> String,
     redact: &dyn Fn(&str) -> String,
 ) -> Result<BTreeMap<i64, Vec<String>>> {
     let mut by_item: BTreeMap<i64, Vec<String>> = BTreeMap::new();
@@ -1618,7 +1684,7 @@ fn fetch_recent_item_comments(
         }
         let raw_author: String = row.get(1)?;
         let raw_body: String = row.get(2)?;
-        let clean_body = strip_attachment_lines_for_summary(&raw_body, 0);
+        let clean_body = redact_and_strip_attachments(&raw_body, 0, scrub);
         let red_body = redact(&clean_body);
         let compact_body: String = red_body.split_whitespace().collect::<Vec<_>>().join(" ");
         if compact_body.is_empty() {
@@ -1658,9 +1724,9 @@ pub fn collect_all_pending_jobs(
     include_pulse: bool,
 ) -> Result<Vec<PendingSummaryJob>> {
     let literals = sessions::collect_known_secret_literals(ws);
-    let redact = |s: &str| {
-        sanitize_upload_paths_for_prompt(&sessions::redact_secrets_with_literals(s, &literals))
-    };
+    let scrub = |s: &str| sessions::redact_secrets_with_literals(s, &literals);
+    let redact = |s: &str| sanitize_upload_paths_for_prompt(&scrub(s));
+    let shorten = |s: &str, max_chars: usize| redact_then_shorten(s, max_chars, &scrub);
 
     let mut jobs = Vec::new();
     let get_existing = |et: &str, eid: &str| -> Option<&LlmSummary> {
@@ -1804,8 +1870,9 @@ pub fn collect_all_pending_jobs(
         for r in rows.flatten() {
             let (id, from, prio, subj, body, rec, status) = r;
             let eid = id.to_string();
+            let from = scrub(&from);
             let red_subj = redact(&subj);
-            let red_body = redact(&truncate_input(&body, 700));
+            let red_body = shorten(&body, 700);
             let red_rec = redact(&rec);
             let src = format!("ask|{from}|{status}|{red_subj}|{red_body}|{red_rec}");
             let h = content_hash(&src);
@@ -1860,7 +1927,7 @@ pub fn collect_all_pending_jobs(
                 _ => continue,
             };
             let log_tail = if !log_path.is_empty() {
-                read_tail_lines(ws, Path::new(&log_path), 60, 2000).map(|s| redact(&s))
+                read_tail_lines(ws, Path::new(&log_path), 60, 2000, &scrub)
             } else {
                 None
             };
@@ -1873,7 +1940,8 @@ pub fn collect_all_pending_jobs(
             } else {
                 "job command + status".to_string()
             };
-            let red_cmd = redact(&truncate_input(&cmd, 300));
+            let (name, peer_id) = (scrub(&name), scrub(&peer_id));
+            let red_cmd = shorten(&cmd, 300);
             let tail_str = log_tail.unwrap_or_default();
             let src = format!("job|{name}|{status}|{:?}|{red_cmd}|{tail_str}", exit_code);
             let h = content_hash(&src);
@@ -1902,15 +1970,7 @@ pub fn collect_all_pending_jobs(
                 |r| r.get(0),
             )
             .unwrap_or_default();
-        let pane_tail: String = {
-            let lines: Vec<&str> = pane_plain
-                .lines()
-                .map(str::trim_end)
-                .filter(|l| !l.trim().is_empty())
-                .collect();
-            let start = lines.len().saturating_sub(60);
-            redact(&truncate_input(&lines[start..].join("\n"), 1800))
-        };
+        let pane_tail = redacted_tail(&pane_plain, false, 60, 1800, &scrub);
         let active_item_title: String = conn
             .query_row(
                 "SELECT i.title FROM peers p JOIN items i ON p.active_item_id = i.id WHERE p.id = ?1",
@@ -1918,6 +1978,7 @@ pub fn collect_all_pending_jobs(
                 |r| r.get(0),
             )
             .unwrap_or_default();
+        let active_item_title = scrub(&active_item_title);
         let mut recent_mails = Vec::new();
         if let Ok(mut stmt) = conn.prepare(
             "SELECT from_peer, to_peer, kind, subject FROM messages
@@ -1926,8 +1987,8 @@ pub fn collect_all_pending_jobs(
             if let Ok(rows) = stmt.query_map(params![peer_id], |r| {
                 Ok(format!(
                     "{}->{}: [{}] {}",
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
+                    scrub(&r.get::<_, String>(0)?),
+                    scrub(&r.get::<_, String>(1)?),
                     r.get::<_, String>(2)?,
                     redact(&r.get::<_, String>(3)?)
                 ))
@@ -1940,7 +2001,7 @@ pub fn collect_all_pending_jobs(
             "SELECT name, role FROM subagents WHERE peer_id = ?1 AND status = 'running' LIMIT 8",
         ) {
             if let Ok(rows) = stmt.query_map(params![peer_id], |r| {
-                Ok(format!("{} ({})", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok(format!("{} ({})", scrub(&r.get::<_, String>(0)?), scrub(&r.get::<_, String>(1)?)))
             }) {
                 running_subs.extend(rows.flatten());
             }
@@ -1950,7 +2011,7 @@ pub fn collect_all_pending_jobs(
             "SELECT name, host FROM jobs WHERE peer_id = ?1 AND status = 'running' LIMIT 8",
         ) {
             if let Ok(rows) = stmt.query_map(params![peer_id], |r| {
-                Ok(format!("{}@{}", r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok(format!("{}@{}", scrub(&r.get::<_, String>(0)?), scrub(&r.get::<_, String>(1)?)))
             }) {
                 running_jobs.extend(rows.flatten());
             }
@@ -2016,13 +2077,12 @@ pub fn collect_all_pending_jobs(
         for r in rows.flatten() {
             let (id, kind, status, round, b, i_cnt, n, summary, report_path, author, reviewer) = r;
             let report_head = if !report_path.is_empty() {
-                read_report_head(ws, &report_path, 3000)
-                    .map(|s| redact(&s))
-                    .unwrap_or_default()
+                read_report_head(ws, &report_path, 3000, &scrub).unwrap_or_default()
             } else {
                 String::new()
             };
-            let red_summary = redact(&truncate_input(&summary, 500));
+            let (author, reviewer) = (scrub(&author), scrub(&reviewer));
+            let red_summary = shorten(&summary, 500);
             let src = format!(
                 "review|{id}|{kind}|{status}|r{round}|B{b}I{i_cnt}N{n}|{red_summary}|{report_head}"
             );
@@ -2076,6 +2136,7 @@ pub fn collect_all_pending_jobs(
         })?;
         for r in rows.flatten() {
             let (id, branch, status, submitted_by, claimed_by, summary, note) = r;
+            let (branch, submitted_by, claimed_by) = (scrub(&branch), scrub(&submitted_by), scrub(&claimed_by));
             let mut verdicts = Vec::new();
             if let Ok(mut rv_stmt) = conn.prepare(
                 "SELECT reviewer_peer, status, blockers_count, important_count FROM reviews WHERE merge_id = ?1 ORDER BY id DESC LIMIT 4",
@@ -2083,7 +2144,7 @@ pub fn collect_all_pending_jobs(
                 if let Ok(rv_rows) = rv_stmt.query_map(params![id], |rr| {
                     Ok(format!(
                         "{}:{} (B={} I={})",
-                        rr.get::<_, String>(0)?,
+                        scrub(&rr.get::<_, String>(0)?),
                         rr.get::<_, String>(1)?,
                         rr.get::<_, i64>(2)?,
                         rr.get::<_, i64>(3)?
@@ -2092,8 +2153,8 @@ pub fn collect_all_pending_jobs(
                     verdicts.extend(rv_rows.flatten());
                 }
             }
-            let red_sum = redact(&truncate_input(&summary, 400));
-            let red_note = redact(&truncate_input(&note, 300));
+            let red_sum = shorten(&summary, 400);
+            let red_note = shorten(&note, 300);
             let src = format!(
                 "merge|{id}|{branch}|{status}|{red_sum}|{red_note}|{}",
                 verdicts.join(",")
@@ -2140,7 +2201,7 @@ pub fn collect_all_pending_jobs(
             .collect();
         if !items.is_empty() {
             let item_ids: Vec<i64> = items.iter().map(|r| r.0).collect();
-            match fetch_recent_item_comments(conn, &item_ids, &redact) {
+            match fetch_recent_item_comments(conn, &item_ids, &scrub, &redact) {
                 Err(e) => {
                     append_swarm_log(
                         ws,
@@ -2184,8 +2245,9 @@ pub fn collect_all_pending_jobs(
                                 |rr| rr.get(0),
                             )
                             .ok();
+                        let owner = scrub(&owner);
                         let red_title = redact(&title);
-                        let red_body = redact(&truncate_input(&body, 700));
+                        let red_body = shorten(&body, 700);
                         let mut src = format!(
                             "item|{kind}|{status}|{owner}|{red_title}|{red_body}|m:{:?}|r:{:?}|b:{}",
                             merge_st,
@@ -2263,7 +2325,8 @@ pub fn collect_all_pending_jobs(
         })?;
         for r in rows.flatten() {
             let (id, peer, role, name, brief, status) = r;
-            let red_brief = redact(&truncate_input(&brief, 1100));
+            let (peer, role, name) = (scrub(&peer), scrub(&role), scrub(&name));
+            let red_brief = shorten(&brief, 1100);
             let src = format!("subagent|{peer}|{status}|{name}|{role}|{red_brief}");
             let h = content_hash(&src);
             maybe_enqueue(
@@ -2309,15 +2372,15 @@ pub fn collect_all_pending_jobs(
                 let body: String = r.get(2)?;
                 let att_json: Option<String> = r.get(3)?;
                 let att_cnt = crate::artifact::parse_attachment_ids_json(att_json.as_deref()).len();
-                let clean_body = strip_attachment_lines_for_summary(&body, 0);
+                let clean_body = redact_and_strip_attachments(&body, 0, &scrub);
                 let snippet = if clean_body.trim().is_empty() {
                     if !subj.trim().is_empty() {
-                        redact(&truncate_input(&subj, 200))
+                        shorten(&subj, 200)
                     } else {
                         strip_attachment_lines_for_summary("", att_cnt)
                     }
                 } else {
-                    redact(&truncate_input(&clean_body, 260))
+                    shorten(&clean_body, 260)
                 };
                 Ok(format!("{from}: {snippet}"))
             }) {
@@ -2368,11 +2431,13 @@ pub fn collect_all_pending_jobs(
                     let att_json: Option<String> = mr.get(4)?;
                     let att_cnt =
                         crate::artifact::parse_attachment_ids_json(att_json.as_deref()).len();
-                    let clean_body = strip_attachment_lines_for_summary(&body, att_cnt);
+                    let clean_body = redact_and_strip_attachments(&body, att_cnt, &scrub);
                     Ok(format!(
-                        "{from}->{to} ({}): {}",
+                        "{}->{} ({}): {}",
+                        scrub(&from),
+                        scrub(&to),
                         redact(&subj),
-                        redact(&truncate_input(&clean_body, 400))
+                        shorten(&clean_body, 400)
                     ))
                 }) {
                     parts.extend(m_rows.flatten());
@@ -2418,14 +2483,15 @@ pub fn collect_all_pending_jobs(
         for r in rows.flatten() {
             let (id, from, to, kind, subj, body, att_json) = r;
             let att_ids = crate::artifact::parse_attachment_ids_json(att_json.as_deref());
-            let clean_body = strip_attachment_lines_for_summary(&body, 0);
+            let clean_body = redact_and_strip_attachments(&body, 0, &scrub);
             // §9.7: Attachment-only messages synthesize their label locally without an LLM call!
             if clean_body.trim().is_empty() && !att_ids.is_empty() {
                 continue;
             }
             let eid = id.to_string();
+            let (from, to) = (scrub(&from), scrub(&to));
             let red_subj = redact(&subj);
-            let red_body = redact(&truncate_input(&clean_body, 600));
+            let red_body = shorten(&clean_body, 600);
             let src = format!("mail|{from}|{to}|{kind}|{red_subj}|{red_body}");
             let h = content_hash(&src);
             maybe_enqueue(
@@ -2444,7 +2510,7 @@ pub fn collect_all_pending_jobs(
     }
 
     // --- Priority 2: Digest summary ---
-    if let Ok(Some((digest_hash, digest_prompt))) = build_digest_context(conn, &redact) {
+    if let Ok(Some((digest_hash, digest_prompt))) = build_digest_context(conn, &scrub, &redact) {
         maybe_enqueue(
             2,
             "digest",
@@ -2459,7 +2525,7 @@ pub fn collect_all_pending_jobs(
 
     // --- Priority 2: Executive Live Swarm Pulse ---
     if include_pulse {
-        if let Ok(pulse_prompt) = build_pulse_context(conn, &redact) {
+        if let Ok(pulse_prompt) = build_pulse_context(conn, &scrub, &redact) {
             let h = content_hash(&pulse_prompt);
             maybe_enqueue(
                 2,
@@ -2478,9 +2544,10 @@ pub fn collect_all_pending_jobs(
     Ok(jobs)
 }
 
-fn build_digest_context<F: Fn(&str) -> String>(
+fn build_digest_context(
     conn: &Connection,
-    redact: &F,
+    scrub: &dyn Fn(&str) -> String,
+    redact: &dyn Fn(&str) -> String,
 ) -> Result<Option<(String, String)>> {
     let watermark: Option<(i64, String)> = conn
         .query_row(
@@ -2505,7 +2572,7 @@ fn build_digest_context<F: Fn(&str) -> String>(
         })?;
         for r in rows.flatten() {
             last_ev_id = last_ev_id.max(r.0);
-            events.push(format!("#{} [{}|{}] {}", r.0, r.1, r.2, redact(&r.3)));
+            events.push(format!("#{} [{}|{}] {}", r.0, r.1, scrub(&r.2), redact(&r.3)));
         }
     } else {
         let since = (Utc::now() - ChronoDuration::hours(6))
@@ -2523,7 +2590,7 @@ fn build_digest_context<F: Fn(&str) -> String>(
         })?;
         for r in rows.flatten() {
             last_ev_id = last_ev_id.max(r.0);
-            events.push(format!("#{} [{}|{}] {}", r.0, r.1, r.2, redact(&r.3)));
+            events.push(format!("#{} [{}|{}] {}", r.0, r.1, scrub(&r.2), redact(&r.3)));
         }
     }
     if events.is_empty() {
@@ -2544,7 +2611,11 @@ fn build_digest_context<F: Fn(&str) -> String>(
     Ok(Some((h, prompt)))
 }
 
-fn build_pulse_context<F: Fn(&str) -> String>(conn: &Connection, redact: &F) -> Result<String> {
+fn build_pulse_context(
+    conn: &Connection,
+    scrub: &dyn Fn(&str) -> String,
+    redact: &dyn Fn(&str) -> String,
+) -> Result<String> {
     let mut lines = Vec::new();
     {
         let mut stmt = conn.prepare(
@@ -2557,7 +2628,7 @@ fn build_pulse_context<F: Fn(&str) -> String>(conn: &Connection, redact: &F) -> 
                     "#{} [{}|{}] {}",
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
+                    scrub(&r.get::<_, String>(2)?),
                     redact(&r.get::<_, String>(3)?)
                 ))
             })?
@@ -2573,9 +2644,9 @@ fn build_pulse_context<F: Fn(&str) -> String>(conn: &Connection, redact: &F) -> 
             .query_map([], |r| {
                 Ok(format!(
                     "{} ({}@{})",
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?
+                    scrub(&r.get::<_, String>(0)?),
+                    scrub(&r.get::<_, String>(1)?),
+                    scrub(&r.get::<_, String>(2)?)
                 ))
             })?
             .flatten()
@@ -2587,7 +2658,7 @@ fn build_pulse_context<F: Fn(&str) -> String>(conn: &Connection, redact: &F) -> 
             "SELECT peer_id, name FROM subagents WHERE status = 'running' ORDER BY last_seen_at DESC LIMIT 8",
         )?;
         let subs: Vec<String> = stmt
-            .query_map([], |r| Ok(format!("{}:{}", r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .query_map([], |r| Ok(format!("{}:{}", scrub(&r.get::<_, String>(0)?), scrub(&r.get::<_, String>(1)?))))?
             .flatten()
             .collect();
         lines.push(format!("Running subagents ({}): {}", subs.len(), subs.join(", ")));
@@ -2601,7 +2672,7 @@ fn build_pulse_context<F: Fn(&str) -> String>(conn: &Connection, redact: &F) -> 
                 Ok(format!(
                     "[{}|{}] {}",
                     r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
+                    scrub(&r.get::<_, String>(1)?),
                     redact(&r.get::<_, String>(2)?)
                 ))
             })?
@@ -3599,11 +3670,11 @@ mod tests {
         assert!(is_operator_upload_path(&ws, &link_path));
 
         // Direct report & artifact readers must refuse operator-uploads (direct + symlink)
-        assert!(read_report_head(&ws, "data/2026/11/30/operator-uploads/deadbeef.txt", 1000).is_none());
-        assert!(read_report_head(&ws, secret_upload.to_str().unwrap(), 1000).is_none());
+        assert!(read_report_head(&ws, "data/2026/11/30/operator-uploads/deadbeef.txt", 1000, &|s| s.to_string()).is_none());
+        assert!(read_report_head(&ws, secret_upload.to_str().unwrap(), 1000, &|s| s.to_string()).is_none());
         #[cfg(unix)]
         {
-            assert!(read_report_head(&ws, "data/2026/11/30/sneaky-review-report.md", 1000).is_none());
+            assert!(read_report_head(&ws, "data/2026/11/30/sneaky-review-report.md", 1000, &|s| s.to_string()).is_none());
             assert!(build_artifact_job(&ws, "data/2026/11/30/sneaky-review-report.md").is_none());
         }
 
@@ -3656,8 +3727,8 @@ mod tests {
         std::fs::write(&leg_file, format!("{{\"legacy\":\"{leg_marker}\"}}\n")).unwrap();
 
         // Direct readers must refuse both private and legacy OCR diag files
-        assert!(read_report_head(&ws, "private/ocr-diag/2026/12/01/ocr-diag-review-701-r1-1700000000001.json", 1000).is_none());
-        assert!(read_report_head(&ws, "data/2026/12/01/ocr-diag-review-702-r1-1700000000002.json", 1000).is_none());
+        assert!(read_report_head(&ws, "private/ocr-diag/2026/12/01/ocr-diag-review-701-r1-1700000000001.json", 1000, &|s| s.to_string()).is_none());
+        assert!(read_report_head(&ws, "data/2026/12/01/ocr-diag-review-702-r1-1700000000002.json", 1000, &|s| s.to_string()).is_none());
         assert!(build_artifact_job(&ws, "data/2026/12/01/ocr-diag-review-702-r1-1700000000002.json").is_none());
 
         // Seed historical DB rows (events, reviews, messages) carrying both private & legacy diag paths
@@ -4060,7 +4131,7 @@ mod tests {
             )
             .unwrap();
         }
-        let early = fetch_recent_item_comments(&conn, &[item_a, item_a], &|s| s.to_string())
+        let early = fetch_recent_item_comments(&conn, &[item_a, item_a], &|s| s.to_string(), &|s| s.to_string())
             .expect("early exit must stop after 3 usable comments without stepping older NULL row");
         assert_eq!(
             early.get(&item_a).map(Vec::as_slice),
@@ -4089,5 +4160,225 @@ mod tests {
             log_text.contains("skipping item summary scan: failed to load item comments"),
             "expected warning logged to swarm.log, got: {log_text}"
         );
+    }
+
+    /// A made-up GitHub token. Its letters don't appear together in normal text.
+    fn fake_secret(n: usize) -> String {
+        let hex = crate::auth::sha256_hex(format!("fake-{n}").as_bytes());
+        let body: String = hex.chars().take(36).map(|c| b"QZXJKVWYqzxjkvwy"[c.to_digit(16).unwrap() as usize] as char).collect();
+        format!("ghp_{body}")
+    }
+
+    /// True if `text` has more than 4 characters in a row from a secret's random part. Never prints the secret.
+    fn leaks(text: &str, secret: &str) -> bool {
+        let body = secret.strip_prefix("ghp_").unwrap_or(secret).as_bytes();
+        body.windows(5).any(|w| text.as_bytes().windows(5).any(|t| t == w))
+    }
+
+    /// Each field's tag, then its secret. `at` puts 12 characters of the secret before that limit.
+    struct Fields(Vec<(&'static str, String, String)>);
+    impl Fields {
+        fn add(&mut self, field: &'static str) -> String {
+            let n = self.0.len();
+            self.0.push((field, format!("TAG{n:03}"), fake_secret(n)));
+            format!("{} {}", self.0[n].1, self.0[n].2)
+        }
+        fn at(&mut self, field: &'static str, limit: usize) -> String {
+            let text = self.add(field);
+            let (tag, secret) = text.split_once(' ').unwrap();
+            let start = format!("{tag} {}", "word ".repeat(limit));
+            let start: String = start.chars().take(limit - 13).collect();
+            format!("{start} {secret} end of the text")
+        }
+    }
+
+    fn fake_private_key(lines: usize, n: usize) -> (String, Vec<String>) {
+        let body: Vec<String> = (0..lines).map(|i| fake_secret(n + i)[4..].to_string()).collect();
+        // Split, so that no tool mistakes this source line for a key.
+        (format!("-----BEGIN {0}-----\n{1}\n-----END {0}-----", "PRIVATE KEY", body.join("\n")), body)
+    }
+
+    /// The final HTTP requests for every type of summary, with a different fake secret in every free-text field.
+    #[test]
+    fn no_part_of_a_secret_is_in_any_summary_request() {
+        use std::io::{Read, Write};
+        let (_tmp, mut ws, conn) = fallback_test_workspace(true, 1000);
+        let peers = "[project]\nname = \"test\"\nmaster = \"agy\"\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"m\"\n[peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"m\"\n";
+        ws.config.peers = toml::from_str::<crate::config::Config>(peers).unwrap().peers;
+        ws.config.summarizer.batch_per_tick = 1000;
+        db::sync_configured_peers(&conn, &ws).unwrap();
+        let now = now_iso();
+        let mut f = Fields(Vec::new());
+        let (pane_key, pane_body) = fake_private_key(70, 1000);
+        let (log_key, log_body) = fake_private_key(70, 2000);
+
+        conn.execute("INSERT INTO operator_asks(from_peer,subject,body,recommendation,status,created_at,updated_at) VALUES(?1,?2,?3,?4,'open',?5,?5)",
+            params![f.add("ask from"), f.add("ask subject"), f.at("ask body", 700), f.add("ask recommendation"), now]).unwrap();
+        let log = |name: &str, text: &str| { let p = ws.data_dir.join(name); std::fs::write(&p, text).unwrap(); p.display().to_string() };
+        let log_cut = log("cut.log", &f.at("job log", 2000));
+        let log_lines = log("lines.log", &format!("start\n{log_key}\nLOGEND\n"));
+        for (id, name, peer, cmd, path, status) in [
+            (1, f.add("job name"), f.add("job peer"), f.at("job command", 300), log_cut, "failed"),
+            (2, "key".into(), "agy".into(), "true".into(), log_lines, "failed"),
+            (3, f.add("pulse job name"), f.add("pulse job peer"), "true".into(), String::new(), "running"),
+            (4, f.add("peer job name"), "claude".into(), "true".into(), String::new(), "running"),
+        ] {
+            let host = match id { 3 => f.add("pulse job host"), 4 => f.add("peer job host"), _ => "local".into() };
+            conn.execute("INSERT INTO jobs(id,name,unit_name,host,peer_id,workdir,command,log_path,exit_file,status,started_at) VALUES(?1,?2,?1,?3,?4,'',?5,?6,'',?7,?8)",
+                params![id, name, host, peer, cmd, path, status, now]).unwrap();
+        }
+        conn.execute("INSERT INTO items(id,title,body,owner_peer,kind,priority,status,created_at,updated_at) VALUES(1,?1,?2,?3,'bug','p1','in_progress',?4,?4)",
+            params![f.add("item title"), f.at("item body", 700), f.add("item owner"), now]).unwrap();
+        conn.execute("INSERT INTO items(id,title,kind,priority,status,created_at,updated_at) VALUES(2,?1,'bug','p1','done',?2,?2)", params![f.add("blocker title"), now]).unwrap();
+        conn.execute("INSERT INTO items(id,title,kind,priority,status,created_at,updated_at) VALUES(3,?1,'bug','p1','done',?2,?2)", params![f.add("active item title"), now]).unwrap();
+        conn.execute("INSERT INTO item_deps(blocker_id,blocked_id) VALUES(2,1)", []).unwrap();
+        conn.execute("INSERT INTO item_comments(item_id,author,body,created_at) VALUES(1,?1,?2,?3)", params![f.add("comment author"), f.at("comment", 240), now]).unwrap();
+        conn.execute("UPDATE peers SET active_item_id=3 WHERE id='claude'", []).unwrap();
+        for (peer, screen) in [("claude", f.at("screen", 1800)), ("agy", format!("top\n{pane_key}\nSCREENEND"))] {
+            conn.execute("INSERT INTO pane_snapshots(peer_id,ansi_content,plain_content,width,height,content_hash,updated_at) VALUES(?1,'',?2,80,24,'',?3)", params![peer, screen, now]).unwrap();
+        }
+        conn.execute("INSERT INTO subagents(id,peer_id,name,role,brief,status,started_at,last_seen_at) VALUES('s1','claude',?1,?2,?3,'running',?4,?4)",
+            params![f.add("subagent name"), f.add("subagent role"), f.at("subagent brief", 1100), now]).unwrap();
+        conn.execute("INSERT INTO subagents(id,peer_id,name,role,brief,status,started_at,last_seen_at) VALUES('s2',?1,'n','r','b','running',?2,?2)", params![f.add("subagent peer"), now]).unwrap();
+        conn.execute("INSERT INTO merges(id,branch,status,submitted_by,claimed_by,summary,note,created_at,updated_at) VALUES(1,?1,'pending',?2,?3,?4,?5,?6,?6)",
+            params![f.add("merge branch"), f.add("merge by"), f.add("merge claimed by"), f.at("merge summary", 400), f.at("merge note", 300), now]).unwrap();
+        let report = ws.data_dir.join("report.md");
+        std::fs::write(&report, f.at("review report", 3000)).unwrap();
+        conn.execute("INSERT INTO reviews(merge_id,kind,status,author_peer,reviewer_peer,summary,report_path,created_at,updated_at) VALUES(1,'code','pending',?1,?2,?3,?4,?5,?5)",
+            params![f.add("review author"), f.add("review reviewer"), f.at("review summary", 500), report.display().to_string(), now]).unwrap();
+        let mail = |thread: &str, from: &str, to: &str, subject: &str, body: &str| {
+            conn.execute("INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at) VALUES(?1,?2,?3,'status','normal',?4,?5,?6)",
+                params![thread, from, to, subject, body, now]).unwrap();
+        };
+        mail("a", "operator", "claude", "s", &f.at("thread body", 400));
+        mail("a", "operator", "claude", "s", &f.at("chat body", 260));
+        mail("a", "operator", "claude", "s", &f.at("mail body", 600));
+        mail("a", "operator", "claude", &f.at("chat subject", 200), "");
+        for _ in 0..8 { mail("a", "claude", "operator", "s", "b"); }
+        mail("b", &f.add("mail from"), "claude", &f.add("mail subject"), "b");
+        mail("b", "claude", &f.add("mail to"), "s", "b");
+        mail("b", "claude", "agy", "s", "b");
+        let artifact = format!("{}.md", f.add("artifact path").replace(' ', "-"));
+        std::fs::write(ws.data_dir.join(&artifact), f.at("artifact", 4000)).unwrap();
+        enqueue_summary_request(&conn, "artifact", &format!("data/{artifact}")).unwrap();
+        db::log_event(&conn, "test", &f.add("event actor"), &f.add("event summary"), None).unwrap();
+
+        // A fake provider on this machine, called by the real request code
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen = std::sync::Arc::clone(&requests);
+        std::thread::spawn(move || for mut stream in listener.incoming().flatten() {
+            let (mut data, mut buf) = (Vec::new(), [0u8; 8192]);
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 { break; }
+                data.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&data);
+                let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                let size = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.parse::<usize>().unwrap()));
+                if size.is_some_and(|n| body.len() >= n) { break; }
+            }
+            seen.lock().unwrap().push(String::from_utf8_lossy(&data).to_string());
+            let answer = r#"{"choices":[{"message":{"content":"{\"short_title\":\"T\",\"summary\":\"S\"}"}}]}"#;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+        });
+        run_summarizer_pass_with(&ws, &conn, true, |_, model, _, effort, system, user| {
+            call_fast_llm(&base, model, "example-key", effort, system, user)
+        }).unwrap();
+
+        let requests = requests.lock().unwrap();
+        for start in ["Condense this operator decision", "Summarize this durable job", "Summarize what coordinator 'claude'", "Summarize what coordinator 'agy'",
+            "Summarize review #", "Summarize merge #", "Condense this work item", "Condense this subagent", "Summarize the operator<->claude chat",
+            "Summarize this mail thread", "Condense this peer mail", "Summarize this engineering artifact", "Events since operator last checked", "Active WIP items"] {
+            assert!(requests.iter().any(|r| r.contains(start)), "no request: {start}");
+        }
+        let (mut missing, mut leaked) = (Vec::new(), Vec::new());
+        for (field, tag, secret) in &f.0 {
+            if !requests.iter().any(|r| r.contains(tag.as_str())) { missing.push(*field); }
+            if requests.iter().any(|r| leaks(r, secret)) { leaked.push(*field); }
+        }
+        for (name, end, body) in [("screen key lines", "SCREENEND", &pane_body), ("log key lines", "LOGEND", &log_body)] {
+            if !requests.iter().any(|r| r.contains(end)) { missing.push(name); }
+            if body.iter().any(|line| requests.iter().any(|r| leaks(r, line))) { leaked.push(name); }
+        }
+        assert!(missing.is_empty() && leaked.is_empty(), "fields not in any request: {missing:?}; fields with part of a secret in a request: {leaked:?}");
+    }
+
+    /// Text that the redactor doesn't change must give the same result, and so the same hash, as the old order did.
+    #[test]
+    fn text_without_secrets_keeps_its_summary_text() {
+        let scrub = |s: &str| sessions::redact_secrets_with_literals(s, &[]);
+        let long = "Plain words, café ✓ and numbers 123.\n".repeat(300);
+        let cases = [
+            String::new(), "short".into(), "ends with a newline\n".into(), long.clone(), long.replace('\n', "\r\n"), "x\n\n  \n y  \n".repeat(400),
+            format!("Attachment: /tmp/a.png\n{long}"), format!("see /x/operator-uploads/a.png  now\n{long}"), format!("{long}Attachment: b\n(diag: private/ocr-diag/x.json) end"),
+            "word operator-uploads/a.png ocr-diag-review-1.json\nAttachment: c\n".repeat(120), "é".repeat(5000),
+        ];
+        for text in &cases {
+            assert_eq!(&scrub(text), text, "this test needs text without secrets");
+            for limit in [200, 260, 300, 400, 500, 600, 700, 1100, 1800, 2000, 3000, 4000] {
+                let old = sanitize_upload_paths_for_prompt(&scrub(&truncate_input(text, limit)));
+                assert_eq!(redact_then_shorten(text, limit, &scrub), old);
+                let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).collect();
+                for skip in [false, true] {
+                    let kept = if skip && lines.len() > 1 { &lines[1..] } else { &lines[..] };
+                    let old = truncate_input(&kept[kept.len().saturating_sub(60)..].join("\n"), limit);
+                    assert_eq!(redacted_tail(text, skip, 60, limit, &scrub), sanitize_upload_paths_for_prompt(&scrub(&old)));
+                }
+            }
+            for files in [0, 1, 2] {
+                assert_eq!(redact_and_strip_attachments(text, files, &scrub), strip_attachment_lines_for_summary(text, files));
+            }
+        }
+    }
+
+    /// Every possible cut, with lines and upload paths that the cleanup removes in, around and next to a secret.
+    #[test]
+    fn removed_lines_and_upload_paths_never_show_part_of_a_secret() {
+        let scrub = |s: &str| sessions::redact_secrets_with_literals(s, &[]);
+        let token = fake_secret(1);
+        let (key, key_lines) = fake_private_key(4, 10);
+        let openssh: Vec<String> = (0..4).map(|n| fake_secret(20 + n)[4..].to_string()).collect();
+        let openssh_start = format!("{}{}", "b3BlbnNzaC1rZXktdjE", openssh[0]);
+        let cases = [
+            ("the key starts in a removed line", format!("a\nAttachment: {key}\nz"), key_lines.clone()),
+            ("the key starts beside a path", format!("a\n/operator-uploads/a.png {key}\nz"), key_lines.clone()),
+            ("a removed line is inside a key", format!("a\n{}\nz", key.replacen('\n', "\nAttachment: b\n", 2)), key_lines),
+            ("a removed line splits a bare key", format!("a\n{openssh_start}\n{}\nAttachment: b\n{}\n{}\nz", openssh[1], openssh[2], openssh[3]), openssh),
+            ("a secret in a path", format!("a operator-uploads/{token} and operator-uploads/{token}/b.png z"), vec![token.clone()]),
+            ("a secret beside a path", format!("a {token} operator-uploads/b.png {token} z"), vec![token.clone()]),
+            ("a secret in a diagnostic path", format!("a (diag: private/ocr-diag/{token}.json) private/ocr-diag/{token} {token} z"), vec![token]),
+        ];
+        for (name, text, secrets) in &cases {
+            let strip = redact_and_strip_attachments(text, 0, &scrub);
+            for limit in 0..=text.len() {
+                for out in [redact_then_shorten(text, limit, &scrub), redact_then_shorten(&strip, limit, &scrub), redacted_tail(text, false, 60, limit, &scrub),
+                    redacted_tail(text, false, 3, limit, &scrub)] {
+                    assert!(!secrets.iter().any(|s| leaks(&out, s)), "{name}: part of a secret at limit {limit}");
+                }
+            }
+        }
+    }
+
+    /// A partly read file can end inside a secret, and redaction can make what was read short enough to send its end.
+    #[test]
+    fn a_partly_read_file_never_shows_the_start_of_a_secret() {
+        let (_tmp, ws, _conn) = temp_workspace();
+        let scrub = |s: &str| sessions::redact_secrets_with_literals(s, &[]);
+        let (secret, path) = (fake_secret(1), ws.data_dir.join("report.md"));
+        let start = "Example report\ndata:image/png;base64,";
+        let payload = "QUJDREVGR0hJ+kxN".repeat(ARTIFACT_READ_MAX_BYTES / 16);
+        let end = "\nlast line ";
+        let payload = &payload[..ARTIFACT_READ_MAX_BYTES - start.len() - end.len() - 12];
+        std::fs::write(&path, format!("{start}{payload}{end}{secret}\nmore\n")).unwrap();
+        let head = read_bounded_head(&ws, &path, ARTIFACT_READ_MAX_BYTES, 4_000, &scrub).unwrap();
+        assert!(head.starts_with("Example report") && !head.contains("last line") && !leaks(&head, &secret));
+        // A long log starts inside a line, which is left out.
+        let log = format!("{secret}{}\nlast\n", " word".repeat(TAIL_READ_MAX_BYTES as usize / 5));
+        let log = format!("{}{log}", "x ".repeat(10));
+        std::fs::write(&path, &log).unwrap();
+        let tail = read_tail_lines(&ws, &path, 60, 2000, &scrub).unwrap();
+        assert_eq!(tail, "last");
     }
 }
