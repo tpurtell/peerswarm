@@ -1661,6 +1661,16 @@ pub fn lock_all_sessions(
 // Requests that change something, and a lock or token change while they are under way
 // ---------------------------------------------------------------------------
 
+/// The lock that follows a saved new operator token. A token change signs out every device and turns off all phone
+/// alerts too: otherwise alerts that were turned on with the old token would stay on.
+pub(crate) fn lock_after_token_change(conn: &Connection) -> Result<LockOutcome> {
+    if test_without("token_change_is_a_lock") {
+        let sessions_revoked = conn.execute("UPDATE operator_sessions SET revoked_at = ?1 WHERE revoked_at IS NULL", params![now_iso()])?;
+        return Ok(LockOutcome { auth_epoch: 0, sessions_revoked, push_removed: 0 });
+    }
+    lock_all_sessions(conn, "token changed", None)
+}
+
 /// How one POST or DELETE request was authorized. Only `authenticate_write` makes one. It reads the sign-in number
 /// first, then the keys, then authenticates with exactly those keys. A lock after the number was read changes it.
 /// A token change saves the new token and then locks, so a request that still read the old token also started with
@@ -3147,35 +3157,6 @@ pub fn remove_passkey(
     ))
 }
 
-/// Revoke all active operator sessions after an operator-token rotation. This is not a lock: it does not raise
-/// the sign-in number (the dashboard and the CLI use `lock_all_sessions`).
-pub fn revoke_all_sessions(
-    conn: &Connection,
-    reason: &str,
-    ctx: Option<&RequestOriginContext>,
-) -> Result<usize> {
-    let now = now_iso();
-    let changed = conn.execute(
-        "UPDATE operator_sessions SET revoked_at = ?1 WHERE revoked_at IS NULL",
-        params![now],
-    )?;
-    if changed > 0 {
-        let mut extra = serde_json::Map::new();
-        extra.insert("all".into(), serde_json::Value::Bool(true));
-        extra.insert("reason".into(), serde_json::Value::String(reason.to_string()));
-        extra.insert("sessions_revoked".into(), serde_json::Value::Number(changed.into()));
-        let _ = record_event(
-            conn,
-            "auth.logout",
-            Some("operator"),
-            None,
-            &format!("Revoked all {changed} operator session(s) ({reason})"),
-            Some(&audit_details(ctx, extra)),
-        );
-    }
-    Ok(changed)
-}
-
 /// `POST /api/auth/logout`, `POST /api/operator/logout` and `DELETE /api/operator/session`: "Lock and sign out
 /// all devices" (#116). Safe to repeat. A caller with a valid session or the operator token locks: the number
 /// goes up and every session is revoked, in one transaction. A caller with neither changes nothing, and the answer
@@ -4510,7 +4491,9 @@ mod lock116_tests {
         let client = std::thread::spawn(move || {
             let mut s = std::net::TcpStream::connect(addr).unwrap();
             s.write_all(head.as_bytes()).unwrap();
-            let _ = wait.recv_timeout(Duration::from_secs(5));
+            if !body.is_empty() {
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            }
             for part in body.as_bytes().chunks(body.len().max(2).div_ceil(2)) {
                 let _ = s.write_all(part);
                 let _ = s.flush();
@@ -4740,5 +4723,183 @@ mod lock116_tests {
         assert!(saved(&f).is_empty(), "and the sender adds nothing back");
         add();
         assert_eq!((send(), received()), (1, 2), "turned on again");
+    }
+
+    // ---- changing the operator token ----
+
+    fn change_token(f: &Fx) -> Result<(OperatorKeys, LockOutcome)> {
+        push::rotate_operator_token(&f.ws, &other(f))
+    }
+    fn change_token_now(f: &Fx) -> impl Fn() + 'static {
+        let ws = f.ws.clone();
+        move || {
+            push::rotate_operator_token(&ws, &crate::db::open_db(&ws.db_path).unwrap()).unwrap();
+        }
+    }
+    fn read_with(f: &Fx, headers: &str) -> u16 {
+        request(f, "GET", "/api/snapshot", headers, "", "", || {}).status
+    }
+    fn with_token(token: &str) -> String {
+        format!("X-Operator-Token: {token}\r\n")
+    }
+
+    #[test]
+    fn lock_then_a_token_change_leaves_nothing_from_the_old_token() {
+        let play = || {
+            let f = fx();
+            let old = f.keys.operator_token.clone();
+            lock(&f);
+            // whoever still has the old token can sign in and turn alerts on until the token is changed
+            let cookie = token_sign_in(&f, "1").unwrap();
+            assert_eq!(subscribe(&f, &credentials(&f, "session", &cookie), 1, "", || {}).status, 200);
+            let (new, out) = change_token(&f).unwrap();
+            assert_ne!(new.operator_token, old);
+            assert_eq!((active(&f), out.sessions_revoked), (0, 1));
+            assert_eq!(read_with(&f, &format!("Cookie: {cookie}\r\n")), 401);
+            // the server reads the new token at the next request
+            assert_eq!(subscribe(&f, &with_token(&old), 2, "", || {}).status, 401, "the old token is refused");
+            let (status, number) = (read_with(&f, &with_token(&old)), saved_number(&f));
+            assert_eq!(status, 401, "the old token is refused");
+            assert_eq!(read_with(&f, &with_token(&new.operator_token)), 200, "the new token works");
+            (number, saved(&f).len())
+        };
+        assert_eq!(play(), (Some("2".to_string()), 0));
+        assert_eq!(
+            without("token_change_is_a_lock", play),
+            (Some("1".to_string()), 1),
+            "REMOVED CHECK 3: with sessions only, as before, the alerts turned on with the old token stay on"
+        );
+    }
+
+    #[test]
+    fn a_token_change_then_a_lock_and_signing_in_with_the_new_token() {
+        let f = fx();
+        token_sign_in(&f, "0").unwrap();
+        turn_alerts_on(&f, 2);
+        let (new, out) = change_token(&f).unwrap();
+        assert_eq!(out, LockOutcome { auth_epoch: 1, sessions_revoked: 1, push_removed: 2 });
+        let reason: String = f
+            .conn
+            .query_row("SELECT details_json FROM events WHERE kind = 'auth.lock' ORDER BY id DESC LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert!(reason.contains("token changed"), "{reason}");
+        assert_eq!(lock(&f), LockOutcome { auth_epoch: 2, sessions_revoked: 0, push_removed: 0 });
+        let sign_in = |token: &str| start_token_session(&f.ws, &f.conn, &new, &ctx(), token, "2", &serde_json::json!({}));
+        assert_eq!(sign_in(&f.keys.operator_token).unwrap_err().status, 401, "the old token cannot sign in");
+        let cookie = cookie_pair(&sign_in(&new.operator_token).unwrap().1);
+        assert_eq!(read_with(&f, &format!("Cookie: {cookie}\r\n")), 200);
+        assert!(saved(&f).is_empty(), "alerts stay off after signing in");
+        assert_eq!(subscribe(&f, &credentials(&f, "session", &cookie), 1, "", || {}).status, 200);
+        assert_eq!(saved(&f).len(), 1, "until they are turned on again");
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_saved_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx();
+        let cookie = token_sign_in(&f, "0").unwrap();
+        turn_alerts_on(&f, 1);
+        let c = other(&f);
+        let folder = f.ws.work_dir.clone();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let res = push::rotate_operator_token(&f.ws, &c);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let e = format!("{:#}", res.unwrap_err());
+        assert!(e.starts_with("The operator token was not changed, and nothing was locked"), "{e}");
+        assert_eq!(push::ensure_operator_keys(&f.ws).unwrap().operator_token, f.keys.operator_token);
+        assert_eq!((saved_number(&f).as_deref(), signed_in(&f, &cookie), saved(&f).len()), (Some("0"), true, 1));
+    }
+
+    #[test]
+    fn a_lock_that_fails_after_the_new_token_is_saved_says_exactly_that() {
+        let f = fx();
+        token_sign_in(&f, "0").unwrap();
+        turn_alerts_on(&f, 1);
+        f.conn
+            .execute_batch("CREATE TRIGGER no_delete BEFORE DELETE ON push_subscriptions BEGIN SELECT RAISE(ABORT, 'test'); END;")
+            .unwrap();
+        let e = format!("{:#}", change_token(&f).unwrap_err());
+        let new = push::ensure_operator_keys(&f.ws).unwrap().operator_token;
+        assert_ne!(new, f.keys.operator_token, "the new token is saved, and is not put back");
+        for part in ["The new operator token is saved", "wasn't confirmed", "may still be active", "`peerswarm auth sessions --revoke-all`", "`peerswarm ask token`"] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+        let log = std::fs::read_to_string(&f.ws.swarm_log_path).unwrap_or_default();
+        let events: String = f
+            .conn
+            .query_row("SELECT COALESCE(group_concat(summary || COALESCE(details_json, '')), '') FROM events", [], |r| r.get(0))
+            .unwrap();
+        for text in [&e, &log, &events] {
+            assert!(!text.contains(&new) && !text.contains(&f.keys.operator_token), "a token is in an error, the log or an event");
+        }
+        assert_eq!((saved_number(&f).as_deref(), active(&f), saved(&f).len()), (Some("0"), 1, 1), "nothing was locked");
+        f.conn.execute_batch("DROP TRIGGER no_delete").unwrap();
+        assert_eq!(lock(&f), LockOutcome { auth_epoch: 1, sessions_revoked: 1, push_removed: 1 }, "locking again works");
+    }
+
+    #[test]
+    fn a_subscribe_with_the_old_token_never_outlives_a_token_change() {
+        let play = |which: &str, point: &'static str| {
+            let f = fx();
+            let cookie = token_sign_in(&f, "0").unwrap();
+            let a = subscribe(&f, &credentials(&f, which, &cookie), 1, point, change_token_now(&f));
+            assert_eq!(saved_number(&f).as_deref(), Some("1"), "{which}, {point}: the token change and its lock ran");
+            assert_ne!(a.status, 200, "{which}, {point}: {}", a.json);
+            saved(&f).len()
+        };
+        for which in CREDENTIALS {
+            for point in ["write_before_number", "write_after_early_keys", "write_after_number", "write_after_keys", "write_after_auth", "subscribe_before_txn"] {
+                assert_eq!(play(which, point), 0, "{which}, {point}");
+            }
+        }
+        // the whole change between an early read of the keys and the read of the number
+        let keys_first = || {
+            let f = fx();
+            let status = subscribe(&f, &with_token(&f.keys.operator_token), 1, "write_after_early_keys", change_token_now(&f)).status;
+            (status, saved(&f).len())
+        };
+        assert_eq!(keys_first(), (401, 0));
+        assert_eq!(
+            without("write_number_before_keys", keys_first),
+            (200, 1),
+            "REMOVED CHECK 4: with the keys read first, the old token and the new number are used together"
+        );
+    }
+
+    #[test]
+    fn a_sign_in_under_way_with_the_old_token_and_a_guessed_number_gets_a_session_that_opens_nothing() {
+        let streams = ["/api/stream", "/api/session/agy/stream"];
+        let reads = ["/api/snapshot", "/api/panes", "/api/auth/passkeys"];
+        let json = [
+            ("POST", "/api/operator/chat", r#"{"to":"agy","body":"EXAMPLE"}"#.to_string()),
+            ("POST", "/api/operator/ocr", r#"{"enabled":true}"#.to_string()),
+            ("POST", "/api/push/status", serde_json::json!({ "endpoint": endpoint(1) }).to_string()),
+            ("POST", "/api/push/subscribe", subscription(1)),
+            ("POST", "/api/push/test", "{}".to_string()),
+            ("POST", "/api/operator/attachments", "EXAMPLE".to_string()),
+            ("POST", "/api/auth/passkey/register/options", "{}".to_string()),
+            ("POST", "/api/auth/passkey/register/verify", "{}".to_string()),
+            ("POST", "/api/auth/passkeys/pk_example/remove", "{}".to_string()),
+            ("DELETE", "/api/auth/passkeys/pk_example", String::new()),
+        ];
+        let gets = reads.iter().chain(&streams).map(|p| ("GET", *p, String::new()));
+        for (method, path, body) in gets.chain(json) {
+            let f = fx();
+            change_token(&f).unwrap();
+            // what the server does for a request that read the old token before the change, and guessed the number
+            let cookie = token_sign_in(&f, "1").expect("the guess is accepted");
+            assert_eq!(active(&f), 1, "there is a session");
+            let events = |f: &Fx| -> i64 { f.conn.query_row("SELECT COUNT(*) FROM events WHERE kind NOT LIKE 'auth.%'", [], |r| r.get(0)).unwrap() };
+            let before = events(&f);
+            let headers = format!("Cookie: {cookie}\r\nX-PeerSwarm-Session: 1\r\nX-PeerSwarm-Auth-Epoch: 1\r\n");
+            let a = request(&f, method, path, &headers, &body, "", || {});
+            assert_eq!(a.status, 401, "{method} {path}: {}", a.text);
+            assert_eq!((active(&f), events(&f), saved(&f).len()), (0, before, 0), "{method} {path}: revoked first, and nothing was done");
+            let rows: i64 = f
+                .conn
+                .query_row("SELECT (SELECT COUNT(*) FROM messages) + (SELECT COUNT(*) FROM operator_passkeys)", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(rows, 0, "{method} {path}");
+        }
     }
 }

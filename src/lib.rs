@@ -264,6 +264,14 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
     }
 }
 
+fn token_changed_text(l: &auth::LockOutcome) -> String {
+    format!(
+        "Rotated Operator Token and locked: revoked {} active session(s) and turned off phone alerts on {} device(s). \
+         Passkeys are kept: check the list and remove any you don't recognize.",
+        l.sessions_revoked, l.push_removed
+    )
+}
+
 pub fn run(cli: Cli) -> Result<i32> {
     // Council #36 Pre-B1: `worker-compat` is 100% read-only and must NEVER call Workspace::discover,
     // read config files, run `git`, or open/touch/create `peerswarm.db` (works anywhere!).
@@ -3538,9 +3546,9 @@ pub fn run(cli: Cli) -> Result<i32> {
                     Ok(0)
                 }
                 AskCmd::Token { rotate } => {
-                    let (keys, revoked) = if rotate {
-                        let (k, n) = push::rotate_operator_token(&ws, &conn)?;
-                        (k, Some(n))
+                    let (keys, locked) = if rotate {
+                        let (k, locked) = push::rotate_operator_token(&ws, &conn)?;
+                        (k, Some(locked))
                     } else {
                         (push::ensure_operator_keys(&ws)?, None)
                     };
@@ -3552,12 +3560,13 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 "vapid_public_key": keys.vapid_public_key,
                                 "keys_file": push::operator_keys_path(&ws).display().to_string(),
                                 "rotated": rotate,
-                                "sessions_revoked": revoked.unwrap_or(0),
+                                "sessions_revoked": locked.map_or(0, |l| l.sessions_revoked),
+                                "push_subscriptions_removed": locked.map_or(0, |l| l.push_removed),
                             }))?
                         );
                     } else {
-                        if let Some(n) = revoked {
-                            println!("Rotated Operator Token (revoked {n} active session(s); passkeys kept).");
+                        if let Some(l) = locked {
+                            println!("{}", token_changed_text(&l));
                         }
                         println!("Operator Inbox Token: {}", keys.operator_token);
                         println!("VAPID Public Key:     {}", keys.vapid_public_key);
@@ -3687,18 +3696,19 @@ pub fn run(cli: Cli) -> Result<i32> {
                     }
                 },
                 AuthCmd::RotateToken => {
-                    let (keys, n) = push::rotate_operator_token(&ws, &conn)?;
+                    let (keys, locked) = push::rotate_operator_token(&ws, &conn)?;
                     if json_mode {
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&serde_json::json!({
                                 "ok": true,
                                 "operator_token": keys.operator_token,
-                                "sessions_revoked": n,
+                                "sessions_revoked": locked.sessions_revoked,
+                                "push_subscriptions_removed": locked.push_removed,
                             }))?
                         );
                     } else {
-                        println!("Rotated Operator Token (revoked {n} active session(s); passkeys kept).");
+                        println!("{}", token_changed_text(&locked));
                         println!("New Operator Token: {}", keys.operator_token);
                     }
                     Ok(0)
