@@ -590,7 +590,7 @@ fn collector_loop(
     }
 }
 
-fn handle_connection(
+pub(crate) fn handle_connection(
     mut stream: TcpStream,
     ws: Arc<Workspace>,
     stop: Arc<AtomicBool>,
@@ -770,16 +770,21 @@ fn handle_connection(
     }
 
     // Load operator keys + authenticate caller (session cookie and/or X-Operator-Token)
-    let Ok(keys) = push::ensure_operator_keys(&ws) else {
-        return write_json_error(&mut stream, 500, "failed loading operator keys");
-    };
     let Ok(conn) = db::open_workspace_db(&ws) else {
         return write_json_error(&mut stream, 500, "failed opening workspace database");
     };
-    let Ok(caller) =
-        auth::authenticate_request(&conn, &keys, &origin_ctx, &operator_token_hdr, &cookie_hdr)
-    else {
-        return write_json_error(&mut stream, 500, "failed evaluating operator session");
+    // A request that changes something first reads the sign-in number: no copy of the keys may be older than it.
+    let authenticated = if method == "POST" || method == "DELETE" {
+        auth::authenticate_write(&ws, &conn, &origin_ctx, &operator_token_hdr, &cookie_hdr)
+            .map(|(keys, caller, start)| (keys, caller, Some(start)))
+    } else {
+        push::ensure_operator_keys(&ws).and_then(|keys| {
+            let caller = auth::authenticate_request(&conn, &keys, &origin_ctx, &operator_token_hdr, &cookie_hdr)?;
+            Ok((keys, caller, None))
+        })
+    };
+    let Ok((keys, caller, write_start)) = authenticated else {
+        return write_json_error(&mut stream, 500, "failed loading operator keys or evaluating operator session");
     };
     let renew_cookie = caller.renew_set_cookie.clone();
 
@@ -868,6 +873,7 @@ fn handle_connection(
                     | "/api/operator/github-intake/clear"
                     | "/api/push/subscribe"
                     | "/api/push/unsubscribe"
+                    | "/api/push/status"
                     | "/api/push/test"
             );
         if !is_known_post {
@@ -1200,6 +1206,13 @@ fn handle_connection(
             };
         }
 
+        if path == "/api/push/subscribe" {
+            let Some(start) = &write_start else {
+                return write_json_error(&mut stream, 500, "failed evaluating operator session");
+            };
+            return handle_push_subscribe(&mut stream, &conn, &version, start, &body_buf, &user_agent_hdr);
+        }
+
         drop(conn);
         return handle_operator_post(
             &mut stream,
@@ -1207,7 +1220,6 @@ fn handle_connection(
             &version,
             path,
             &body_buf,
-            &user_agent_hdr,
             accept_gzip,
             renew_cookie.as_deref(),
         );
@@ -2817,13 +2829,48 @@ fn build_operator_asks_json(ws: &Workspace) -> Result<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `POST /api/push/subscribe`, after the request was authorized and its body was read.
+fn handle_push_subscribe(
+    stream: &mut TcpStream,
+    conn: &Connection,
+    version: &Arc<AtomicU64>,
+    start: &auth::WriteStart,
+    body_buf: &[u8],
+    user_agent: &str,
+) -> Result<()> {
+    let v: serde_json::Value = match serde_json::from_slice(body_buf) {
+        Ok(v) => v,
+        Err(e) => return write_json_error(stream, 400, &format!("invalid JSON body: {e}")),
+    };
+    let Some(endpoint) = v.get("endpoint").and_then(|x| x.as_str()) else {
+        return write_json_error(stream, 400, "missing 'endpoint'");
+    };
+    let keys_obj = v.get("keys").unwrap_or(&v);
+    let Some(p256dh) = keys_obj.get("p256dh").and_then(|x| x.as_str()) else {
+        return write_json_error(stream, 400, "missing 'keys.p256dh'");
+    };
+    let Some(auth_secret) = keys_obj.get("auth").and_then(|x| x.as_str()) else {
+        return write_json_error(stream, 400, "missing 'keys.auth'");
+    };
+    let saved = auth::save_subscribe_if_still_signed_in(conn, start, |checked| {
+        push::save_subscription(checked, endpoint, p256dh, auth_secret, user_agent)
+    });
+    match saved {
+        Ok(sub) => {
+            version.fetch_add(1, Ordering::Relaxed);
+            let body = serde_json::to_string(&sub)?;
+            write_response(stream, 200, "OK", "application/json", body.as_bytes())
+        }
+        Err(err) => write_auth_error(stream, &err),
+    }
+}
+
 fn handle_operator_post(
     stream: &mut TcpStream,
     ws: &Workspace,
     version: &Arc<AtomicU64>,
     path: &str,
     body_buf: &[u8],
-    user_agent: &str,
     accept_gzip: bool,
     renew_cookie: Option<&str>,
 ) -> Result<()> {
@@ -3556,24 +3603,16 @@ fn handle_operator_post(
                 }
             }
         }
-        "/api/push/subscribe" => {
+        "/api/push/status" => {
             let Some(endpoint) = v.get("endpoint").and_then(|x| x.as_str()) else {
                 return write_json_error(stream, 400, "missing 'endpoint'");
             };
-            let keys_obj = v.get("keys").unwrap_or(&v);
-            let Some(p256dh) = keys_obj.get("p256dh").and_then(|x| x.as_str()) else {
-                return write_json_error(stream, 400, "missing 'keys.p256dh'");
-            };
-            let Some(auth) = keys_obj.get("auth").and_then(|x| x.as_str()) else {
-                return write_json_error(stream, 400, "missing 'keys.auth'");
-            };
-            match push::save_subscription(&conn, endpoint, p256dh, auth, user_agent) {
-                Ok(sub) => {
-                    version.fetch_add(1, Ordering::Relaxed);
-                    let body = serde_json::to_string(&sub)?;
+            match push::is_subscribed(&conn, endpoint) {
+                Ok(subscribed) => {
+                    let body = serde_json::json!({ "subscribed": subscribed }).to_string();
                     write_response(stream, 200, "OK", "application/json", body.as_bytes())
                 }
-                Err(e) => write_json_error(stream, 400, &e.to_string()),
+                Err(_) => write_json_error(stream, 500, "could not read whether this device is subscribed"),
             }
         }
         "/api/push/unsubscribe" => {

@@ -1574,22 +1574,27 @@ fn save_session_if_current<T>(
     res
 }
 
-/// What a lock did: the new number and how many sessions it ended.
+/// What a lock did: the new number, how many sessions it ended and how many devices' phone alerts it turned off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockOutcome {
     pub auth_epoch: i64,
     pub sessions_revoked: usize,
+    pub push_removed: usize,
 }
 
 /// "Lock and sign out all devices" (the dashboard's logout calls and `peerswarm auth sessions --revoke-all`):
-/// one `BEGIN IMMEDIATE` transaction adds 1 to the number and revokes every session. All or nothing: if the number
-/// cannot be read, or any write fails, nothing changes and the caller must not report a lock.
+/// one `BEGIN IMMEDIATE` transaction adds 1 to the number, revokes every session and deletes every push
+/// subscription. All or nothing: if the number cannot be read, or any write fails, nothing changes and the caller
+/// must not report a lock. (A plain DELETE: subscription ids are never used again, and the sender relies on that.)
 pub fn lock_all_sessions(
     conn: &Connection,
     reason: &str,
     ctx: Option<&RequestOriginContext>,
 ) -> Result<LockOutcome> {
     test_at("lock_before_txn");
+    let delete_subscriptions = || conn.execute("DELETE FROM push_subscriptions", []);
+    // (a test deletes them before the transaction instead, to show what a failed lock would then lose)
+    let deleted_early = if test_without("push_deleted_in_lock_transaction") { Some(delete_subscriptions()?) } else { None };
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let res = (|| -> Result<LockOutcome> {
         let current = read_auth_epoch(conn).map_err(|e| anyhow::anyhow!(e.message))?;
@@ -1615,10 +1620,16 @@ pub fn lock_all_sessions(
                 params![now],
             )?
         };
+        let push_removed = match deleted_early {
+            Some(n) => n,
+            None => delete_subscriptions()?,
+        };
         let mut extra = serde_json::Map::new();
         extra.insert("reason".into(), serde_json::Value::String(reason.to_string()));
         extra.insert("auth_epoch".into(), serde_json::Value::Number(next.into()));
         extra.insert("sessions_revoked".into(), serde_json::Value::Number(sessions_revoked.into()));
+        // only how many: never an endpoint or a key
+        extra.insert("push_subscriptions_removed".into(), serde_json::Value::Number(push_removed.into()));
         record_event(
             conn,
             AUTH_LOCK_EVENT,
@@ -1631,11 +1642,135 @@ pub fn lock_all_sessions(
         Ok(LockOutcome {
             auth_epoch: next,
             sessions_revoked,
+            push_removed,
         })
     })();
     match res {
         Ok(out) => {
             commit_or_roll_back(conn)?;
+            Ok(out)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Requests that change something, and a lock or token change while they are under way
+// ---------------------------------------------------------------------------
+
+/// How one POST or DELETE request was authorized. Only `authenticate_write` makes one. It reads the sign-in number
+/// first, then the keys, then authenticates with exactly those keys. A lock after the number was read changes it.
+/// A token change saves the new token and then locks, so a request that still read the old token also started with
+/// the number from before that lock.
+pub struct WriteStart {
+    number: std::result::Result<i64, AuthError>,
+    /// The request's session cookie, hashed, whether or not it opened a session.
+    cookie_hash: Option<String>,
+    session: bool,
+    token: bool,
+}
+
+/// `authenticate_request` for a POST or DELETE. It takes no keys: an earlier copy of them must not be used.
+pub fn authenticate_write(
+    ws: &Workspace,
+    conn: &Connection,
+    ctx: &RequestOriginContext,
+    operator_token_hdr: &str,
+    cookie_hdr: &str,
+) -> Result<(OperatorKeys, CallerAuth, WriteStart)> {
+    test_at("write_before_number");
+    // (a test reads the keys first, to show what that order would let through)
+    let keys_first = if test_without("write_number_before_keys") { Some(push::ensure_operator_keys(ws)?) } else { None };
+    test_at("write_after_early_keys");
+    let number = read_auth_epoch(conn);
+    test_at("write_after_number");
+    let keys = match keys_first {
+        Some(keys) => keys,
+        None => push::ensure_operator_keys(ws)?,
+    };
+    test_at("write_after_keys");
+    let caller = authenticate_request(conn, &keys, ctx, operator_token_hdr, cookie_hdr)?;
+    let start = WriteStart {
+        number,
+        cookie_hash: extract_session_cookie(cookie_hdr, ctx.cookie_mode).map(|raw| sha256_hex(raw.as_bytes())),
+        session: caller.session.is_some(),
+        token: caller.token_valid == Some(true),
+    };
+    test_at("write_after_auth");
+    Ok((keys, caller, start))
+}
+
+impl WriteStart {
+    /// Is the number still the one this request started with, and its session still active? To decide whether
+    /// something may be saved, ask this inside the transaction that saves it. An error means it cannot be known.
+    fn still_signed_in(&self, conn: &Connection) -> std::result::Result<bool, AuthError> {
+        let Ok(number) = &self.number else {
+            return Err(auth_epoch_unreadable());
+        };
+        Ok(read_auth_epoch(conn)? == *number && self.session_still_active(conn)?)
+    }
+
+    /// A request with a session needs that session, even if it also has a valid token.
+    fn session_still_active(&self, conn: &Connection) -> std::result::Result<bool, AuthError> {
+        let unrevoked: Option<bool> = match &self.cookie_hash {
+            None => None,
+            Some(hash) => conn
+                .query_row(
+                    "SELECT revoked_at IS NULL FROM operator_sessions WHERE token_hash = ?1",
+                    params![hash],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))?,
+        };
+        Ok(match unrevoked {
+            Some(unrevoked) => unrevoked && self.session,
+            None => self.token && !self.session, // no session has this cookie: only the token counts
+        })
+    }
+}
+
+/// Proof that a subscribe passed its checks and that their transaction is still open. `push::save_subscription`
+/// needs one, and only `save_subscribe_if_still_signed_in` can make one.
+pub struct CheckedSubscribe<'a> {
+    conn: &'a Connection,
+}
+
+impl CheckedSubscribe<'_> {
+    pub(crate) fn conn(&self) -> &Connection {
+        self.conn
+    }
+}
+
+/// Every push subscription is saved through here. A lock deletes them all, so a subscribe that was authorized before
+/// it must not be saved after it: one `BEGIN IMMEDIATE` transaction checks that the request is still signed in, then
+/// runs `save`. If the check fails or cannot be made, nothing is saved. (A token request that starts after a lock can
+/// subscribe: a lock does not change the token.)
+pub fn save_subscribe_if_still_signed_in<T>(
+    conn: &Connection,
+    start: &WriteStart,
+    save: impl FnOnce(&CheckedSubscribe<'_>) -> Result<T>,
+) -> std::result::Result<T, AuthError> {
+    let not_on = |e: AuthError| AuthError::new(e.status, e.code, format!("Phone alerts were not turned on. {}", e.message));
+    let db_error = |e: rusqlite::Error| not_on(AuthError::new(500, "internal_error", e.to_string()));
+    test_at("subscribe_before_txn");
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(db_error)?;
+    let res = (|| {
+        if !test_without("subscribe_checked_when_saved") && !start.still_signed_in(conn).map_err(not_on)? {
+            return Err(not_on(AuthError::new(
+                409,
+                "subscribe_refused",
+                "This device was signed out, or all devices were locked. Sign in, then turn them on again.",
+            )));
+        }
+        save(&CheckedSubscribe { conn }).map_err(|e| AuthError::new(400, "bad_request", e.to_string()))
+    })();
+    match res {
+        Ok(out) => {
+            commit_or_roll_back(conn).map_err(db_error)?;
             Ok(out)
         }
         Err(e) => {
@@ -3816,7 +3951,7 @@ mod lock116_tests {
         let b = token_sign_in(&f, "0").unwrap();
         assert!(signed_in(&f, &a) && signed_in(&f, &b));
         let out = lock(&f);
-        assert_eq!(out, LockOutcome { auth_epoch: 1, sessions_revoked: 2 });
+        assert_eq!(out, LockOutcome { auth_epoch: 1, sessions_revoked: 2, push_removed: 0 });
         assert_eq!(saved_number(&f).as_deref(), Some("1"));
         assert!(!signed_in(&f, &a) && !signed_in(&f, &b));
         assert_eq!(lock(&f).auth_epoch, 2, "a second lock goes up again, with nothing left to revoke");
@@ -3935,7 +4070,7 @@ mod lock116_tests {
         assert_eq!(renewed, 0);
         // the same connections go on working: the next sign-in and the next lock succeed
         let b = token_sign_in(&f, "0").unwrap();
-        assert_eq!(lock_all_sessions(&c, "test", None).unwrap(), LockOutcome { auth_epoch: 1, sessions_revoked: 2 });
+        assert_eq!(lock_all_sessions(&c, "test", None).unwrap(), LockOutcome { auth_epoch: 1, sessions_revoked: 2, push_removed: 0 });
         assert!(!signed_in(&f, &a) && !signed_in(&f, &b));
     }
     #[test]
@@ -4148,7 +4283,7 @@ mod lock116_tests {
         let f = fx();
         let c = token_sign_in(&f, "0").unwrap();
         let out = lock_all_sessions(&f.conn, "CLI", None).unwrap();
-        assert_eq!(out, LockOutcome { auth_epoch: 1, sessions_revoked: 1 });
+        assert_eq!(out, LockOutcome { auth_epoch: 1, sessions_revoked: 1, push_removed: 0 });
         assert!(!signed_in(&f, &c));
         assert_eq!(token_sign_in(&f, "0").unwrap_err().code, "signin_stale");
     }
@@ -4361,5 +4496,282 @@ mod lock116_tests {
         at_nothing();
         assert_eq!(e.code, "signin_stale");
         assert_eq!((passkeys(&f), active(&f)), (0, 0));
+    }
+
+    // ---- phone alerts, and requests that a lock overtakes ----
+    // `request` plays one HTTP request through the server's own code on this thread, so the named points are reached
+    // in it. The head is sent first. The body is sent in two parts, and only after the request was authenticated, so
+    // a lock at any point really falls where the test says, and a slow body is always played.
+
+    const CREDENTIALS: [&str; 3] = ["session", "token", "session and token"];
+
+    fn credentials(f: &Fx, which: &str, cookie: &str) -> String {
+        let mut h = String::new();
+        if which.contains("session") {
+            h += &format!("Cookie: {cookie}\r\nX-PeerSwarm-Session: 1\r\n");
+        }
+        if which.contains("token") {
+            h += &format!("X-Operator-Token: {}\r\n", f.keys.operator_token);
+        }
+        h
+    }
+
+    struct Answer {
+        status: u16,
+        json: serde_json::Value,
+        text: String,
+    }
+
+    fn request(
+        f: &Fx,
+        method: &str,
+        path: &str,
+        headers: &str,
+        body: &str,
+        point: &'static str,
+        action: impl Fn() + 'static,
+    ) -> Answer {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: dash.example.test\r\nOrigin: {ORIGIN}\r\nX-Forwarded-Proto: https\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let body = body.to_string();
+        let (send_body, wait) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.write_all(head.as_bytes()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            for part in body.as_bytes().chunks(body.len().max(2).div_ceil(2)) {
+                let _ = s.write_all(part);
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        });
+        let (stream, _) = listener.accept().unwrap();
+        at(move |reached| {
+            if reached == point {
+                action();
+            }
+            if reached == "write_after_auth" {
+                let _ = send_body.send(());
+            }
+        });
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let version = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let _ = crate::server::handle_connection(stream, std::sync::Arc::new(f.ws.clone()), stop, version);
+        at_nothing();
+        let text = client.join().unwrap();
+        let (head, json) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        Answer {
+            status: head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0),
+            json: serde_json::from_str(json).unwrap_or(serde_json::Value::Null),
+            text: text.clone(),
+        }
+    }
+
+    fn endpoint(n: u32) -> String {
+        format!("https://push.example.test/PRIVATE-ENDPOINT-{n}")
+    }
+    fn subscription(n: u32) -> String {
+        serde_json::json!({ "endpoint": endpoint(n), "keys": {
+            "p256dh": URL_SAFE_NO_PAD.encode([4u8; 65]), "auth": URL_SAFE_NO_PAD.encode([7u8; 16]),
+        }})
+        .to_string()
+    }
+    fn subscribe(f: &Fx, headers: &str, n: u32, point: &'static str, action: impl Fn() + 'static) -> Answer {
+        request(f, "POST", "/api/push/subscribe", headers, &subscription(n), point, action)
+    }
+    /// The ids of the saved subscriptions, oldest first.
+    fn saved(f: &Fx) -> Vec<i64> {
+        let mut q = f.conn.prepare("SELECT id FROM push_subscriptions ORDER BY id").unwrap();
+        let ids = q.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        ids
+    }
+    fn turn_alerts_on(f: &Fx, devices: u32) {
+        let token = credentials(f, "token", "");
+        for n in 1..=devices {
+            let a = subscribe(f, &token, n, "", || {});
+            assert_eq!(a.status, 200, "{}", a.text);
+        }
+    }
+    fn lock_now(f: &Fx) -> impl Fn() + 'static {
+        let path = f.ws.db_path.clone();
+        move || {
+            lock_all_sessions(&crate::db::open_db(&path).unwrap(), "test", None).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_lock_deletes_every_push_subscription_and_its_event_has_only_how_many() {
+        for devices in [0, 1, 3] {
+            let f = fx();
+            turn_alerts_on(&f, devices);
+            assert_eq!(lock(&f), LockOutcome { auth_epoch: 1, sessions_revoked: 0, push_removed: devices as usize });
+            assert!(saved(&f).is_empty());
+            let events: String = f
+                .conn
+                .query_row("SELECT group_concat(summary || COALESCE(details_json, '')) FROM events", [], |r| r.get(0))
+                .unwrap();
+            assert!(events.contains(&format!("\"push_subscriptions_removed\":{devices}")), "{events}");
+            for private in ["PRIVATE-ENDPOINT", "push.example.test", &URL_SAFE_NO_PAD.encode([4u8; 65]), &URL_SAFE_NO_PAD.encode([7u8; 16])] {
+                assert!(!events.contains(private), "an event contains {private}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lock_that_fails_changes_no_session_number_or_subscription() {
+        // a delete that fails
+        let f = fx();
+        let a = token_sign_in(&f, "0").unwrap();
+        turn_alerts_on(&f, 2);
+        f.conn
+            .execute_batch("CREATE TRIGGER no_delete BEFORE DELETE ON push_subscriptions BEGIN SELECT RAISE(ABORT, 'test'); END;")
+            .unwrap();
+        let c = other(&f);
+        assert!(lock_all_sessions(&c, "test", None).is_err());
+        assert!(c.is_autocommit());
+        assert_eq!((saved_number(&f).as_deref(), signed_in(&f, &a), saved(&f)), (Some("0"), true, vec![1, 2]));
+        // a commit that fails
+        let play = |names: &'static str| {
+            let f = fx();
+            let a = token_sign_in(&f, "0").unwrap();
+            turn_alerts_on(&f, 2);
+            assert!(without(names, || lock_all_sessions(&other(&f), "test", None)).is_err());
+            assert_eq!((saved_number(&f).as_deref(), signed_in(&f, &a)), (Some("0"), true));
+            saved(&f).len()
+        };
+        assert_eq!(play("commit_succeeds"), 2, "nothing was deleted");
+        assert_eq!(
+            play("commit_succeeds,push_deleted_in_lock_transaction"),
+            0,
+            "REMOVED CHECK 1: deleted outside the transaction, the subscriptions are gone although nothing was locked"
+        );
+    }
+
+    #[test]
+    fn a_subscribe_under_way_is_never_saved_after_a_lock() {
+        let play = |which: &str, point: &'static str| {
+            let f = fx();
+            let cookie = token_sign_in(&f, "0").unwrap();
+            let a = subscribe(&f, &credentials(&f, which, &cookie), 1, point, lock_now(&f));
+            assert_eq!(saved_number(&f).as_deref(), Some("1"), "{which}, {point}: the lock ran");
+            (a.status, a.json["error"].as_str().unwrap_or("").to_string(), saved(&f).len())
+        };
+        for which in CREDENTIALS {
+            for point in ["write_after_number", "write_after_keys", "write_after_auth", "subscribe_before_txn"] {
+                let (status, error, rows) = play(which, point);
+                assert_eq!(rows, 0, "{which}, {point}");
+                // a session revoked before it was read is no session; with any later point the request is refused
+                let no_session = which == "session" && (point == "write_after_number" || point == "write_after_keys");
+                assert_eq!(status, if no_session { 401 } else { 409 }, "{which}, {point}: {error}");
+            }
+            let (_, error, _) = play(which, "subscribe_before_txn");
+            assert!(error.starts_with("Phone alerts were not turned on."), "{error}");
+        }
+        // a request that starts after the lock: the token alone can subscribe, but it cannot make up for a revoked session
+        assert_eq!(play("token", "write_before_number").2, 1);
+        assert_eq!(play("session", "write_before_number").2, 0);
+        assert_eq!(play("session and token", "write_before_number").2, 0);
+        for which in CREDENTIALS {
+            assert_eq!(
+                without("subscribe_checked_when_saved", || play(which, "subscribe_before_txn")).2,
+                1,
+                "REMOVED CHECK 2: without the check when it is saved, a subscribe ({which}) outlives the lock"
+            );
+        }
+    }
+
+    #[test]
+    fn a_subscribe_before_a_lock_works_and_after_it_gets_a_higher_id() {
+        for which in CREDENTIALS {
+            let f = fx();
+            let cookie = token_sign_in(&f, "0").unwrap();
+            assert_eq!(subscribe(&f, &credentials(&f, which, &cookie), 1, "", || {}).status, 200, "{which}");
+            assert_eq!(saved(&f), [1]);
+            lock(&f);
+            assert!(saved(&f).is_empty());
+            // signing in again does not turn alerts on; a new subscribe does, here with the same address
+            let cookie = token_sign_in(&f, "1").unwrap();
+            assert!(saved(&f).is_empty());
+            assert_eq!(subscribe(&f, &credentials(&f, which, &cookie), 1, "", || {}).status, 200, "{which}");
+            assert_eq!(saved(&f), [2], "{which}: an id is never used again, and the sender relies on that");
+        }
+    }
+
+    #[test]
+    fn a_subscribe_is_refused_when_the_number_cannot_be_read_and_never_writes_it() {
+        let f = fx();
+        turn_alerts_on(&f, 1);
+        assert_eq!(saved_number(&f), None, "a subscribe does not write the number");
+        set_number(&f, "abc");
+        let a = subscribe(&f, &credentials(&f, "token", ""), 2, "", || {});
+        assert_eq!((a.status, a.json["code"].as_str(), saved(&f)), (503, Some("signin_unavailable"), vec![1]));
+        assert!(a.json["error"].as_str().unwrap().starts_with("Phone alerts were not turned on."));
+        assert_eq!(saved_number(&f).as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn the_alert_status_is_only_for_signed_in_users_and_only_about_the_endpoint_they_send() {
+        let f = fx();
+        turn_alerts_on(&f, 2);
+        let cookie = token_sign_in(&f, "0").unwrap();
+        let status = |headers: &str, body: &str| request(&f, "POST", "/api/push/status", headers, body, "", || {});
+        let ask = |n: u32| serde_json::json!({ "endpoint": endpoint(n) }).to_string();
+        let mine = credentials(&f, "session", &cookie);
+        assert_eq!(status(&mine, &ask(1)).json, serde_json::json!({ "subscribed": true }), "nothing but the answer");
+        for unknown in [ask(9), serde_json::json!({ "endpoint": "" }).to_string(), serde_json::json!({ "endpoint": "%" }).to_string()] {
+            assert_eq!(status(&mine, &unknown).json, serde_json::json!({ "subscribed": false }));
+        }
+        assert_eq!(status(&mine, "{}").status, 400);
+        assert_eq!(status("", &ask(1)).status, 401);
+        assert_eq!(status(&format!("Cookie: {cookie}\r\n"), &ask(1)).status, 403, "a cookie alone is not enough");
+        lock(&f);
+        assert_eq!(status(&mine, &ask(1)).status, 401);
+        let after = token_sign_in(&f, "1").unwrap();
+        assert_eq!(status(&credentials(&f, "session", &after), &ask(1)).json, serde_json::json!({ "subscribed": false }));
+    }
+
+    #[test]
+    fn nothing_is_sent_after_a_lock_until_alerts_are_turned_on_again() {
+        use std::io::{Read, Write};
+        let f = fx();
+        let receiver = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); // a fake push service
+        let url = format!("http://{}/push", receiver.local_addr().unwrap());
+        let got = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = std::sync::Arc::clone(&got);
+        std::thread::spawn(move || {
+            for s in receiver.incoming() {
+                let mut s = s.unwrap();
+                let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+                let _ = s.read(&mut [0u8; 8192]);
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let key = SigningKey::random(&mut OsRng);
+        let add = || {
+            f.conn
+                .execute(
+                    "INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at) VALUES (?1, ?2, ?3, '2026-12-01T00:00:00Z')",
+                    params![url, URL_SAFE_NO_PAD.encode(key.verifying_key().to_encoded_point(false).as_bytes()), URL_SAFE_NO_PAD.encode([7u8; 16])],
+                )
+                .unwrap();
+        };
+        let send = || push::send_push_to_all(&f.ws, &f.conn, "Example", "Example", "/", "example", None).unwrap().attempted;
+        let received = || got.load(std::sync::atomic::Ordering::SeqCst);
+        add();
+        assert_eq!((send(), received()), (1, 1));
+        lock(&f);
+        assert_eq!((send(), received()), (0, 1), "nothing is sent after the lock");
+        assert!(saved(&f).is_empty(), "and the sender adds nothing back");
+        add();
+        assert_eq!((send(), received()), (1, 2), "turned on again");
     }
 }
