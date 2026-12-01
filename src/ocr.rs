@@ -13,7 +13,10 @@ use crate::models::{now_iso, ReviewRecord};
 use crate::pm;
 use crate::proc_util;
 use crate::review::{self, SubmitReviewInput};
+use crate::schedule;
 use crate::sessions;
+use crate::tmux;
+use crate::usage;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -882,6 +885,176 @@ pub fn evaluate_ocr_routing(
         reasoning_effort: route.reasoning_effort.clone(),
         ocr_effort,
     })
+}
+
+/// Parameters for Tier-1 OCR-aware automatic cross-vendor reviewer selection.
+#[derive(Debug, Clone)]
+pub struct OcrAutoPickInput<'a> {
+    pub author_peer: &'a str,
+    pub extra_excludes: &'a [String],
+    pub kind: &'a str,
+    pub engine_pref: &'a str,
+    pub requested_tier: &'a str,
+    pub branch: Option<&'a str>,
+    pub head_sha: Option<&'a str>,
+    /// Prior completed OCR reviewer for R2+ continuity on the same merge/item.
+    pub preferred_peer: Option<&'a str>,
+}
+
+/// Tier-1 automatic reviewer picker for `--kind code` reviews when OCR is available.
+///
+/// Selects from cross-vendor peers whose OCR route is live and NOT in credit/auth/rate cooldown,
+/// intentionally decoupling OCR allocation from subscription weekly pacing, peer WIP, and CLI
+/// health/drain/exhausted state (since OCR executes out-of-process on OpenRouter/API credits).
+///
+/// Ranking among OCR-ready candidates:
+/// 1. Cross-vendor (`vendor != author.vendor`) before same-vendor.
+/// 2. R2+ continuity (`preferred_peer`) when cross-vendor and still OCR-ready.
+/// 3. Fewest active (`pending`/`in_progress`) OCR reviews.
+/// 4. Fewest recent OCR code reviews in the last 4 hours (balances traffic across vendors).
+/// 5. Oldest last OCR assignment timestamp (LRU tie-breaker), then `peer_id`.
+///
+/// Returns `Ok(None)` when OCR is disabled/unavailable or all cross-vendor OCR vendors are in
+/// cooldown, letting callers fall through to Tier-2 peer scheduling (`schedule::recommend_peer_with_excludes`)
+/// where full subscription pacing, WIP, and CLI health apply.
+pub fn pick_ocr_ready_reviewer(
+    ws: &Workspace,
+    conn: &Connection,
+    input: &OcrAutoPickInput<'_>,
+) -> Result<Option<String>> {
+    if input.kind != "code" || input.engine_pref == "peer" {
+        return Ok(None);
+    }
+
+    let mut excludes = vec![input.author_peer.to_string()];
+    for ex in input.extra_excludes {
+        if !excludes.iter().any(|e| e == ex) {
+            excludes.push(ex.clone());
+        }
+    }
+
+    let author_vendor = ws
+        .config
+        .peers
+        .get(input.author_peer)
+        .map(|p| p.vendor.as_str());
+    let recent_cutoff = (Utc::now() - chrono::Duration::hours(4))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    #[derive(Debug)]
+    struct OcrCandidate {
+        peer_id: String,
+        same_vendor_as_author: bool,
+        is_preferred: bool,
+        active_ocr: i64,
+        recent_ocr_4h: i64,
+        last_ocr_at: String,
+    }
+
+    let mut candidates = Vec::new();
+    for (peer_id, peer_cfg) in &ws.config.peers {
+        if excludes.iter().any(|e| e == peer_id) {
+            continue;
+        }
+        let decision = evaluate_ocr_routing(
+            ws,
+            conn,
+            input.kind,
+            input.engine_pref,
+            peer_id,
+            input.requested_tier,
+            input.branch,
+            input.head_sha,
+        );
+        if !matches!(decision, Ok(OcrRoutingDecision::UseOcr { .. })) {
+            continue;
+        }
+
+        let same_vendor_as_author = author_vendor.is_some_and(|v| v == peer_cfg.vendor);
+        let is_preferred = !same_vendor_as_author
+            && input
+                .preferred_peer
+                .is_some_and(|pref| pref == peer_id.as_str());
+
+        let active_ocr: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reviews
+                 WHERE reviewer_peer = ?1
+                   AND review_engine = 'ocr'
+                   AND status IN ('pending', 'in_progress')",
+                params![peer_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let recent_ocr_4h: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reviews
+                 WHERE reviewer_peer = ?1
+                   AND kind = 'code'
+                   AND (review_engine = 'ocr' OR ocr_status = 'completed')
+                   AND status != 'cancelled'
+                   AND created_at >= ?2",
+                params![peer_id, recent_cutoff],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let last_ocr_at: String = conn
+            .query_row(
+                "SELECT COALESCE(MAX(created_at), '') FROM reviews
+                 WHERE reviewer_peer = ?1
+                   AND kind = 'code'
+                   AND (review_engine = 'ocr' OR ocr_status = 'completed')
+                   AND status != 'cancelled'",
+                params![peer_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+
+        candidates.push(OcrCandidate {
+            peer_id: peer_id.clone(),
+            same_vendor_as_author,
+            is_preferred,
+            active_ocr,
+            recent_ocr_4h,
+            last_ocr_at,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        a.same_vendor_as_author
+            .cmp(&b.same_vendor_as_author)
+            .then_with(|| b.is_preferred.cmp(&a.is_preferred))
+            .then_with(|| a.active_ocr.cmp(&b.active_ocr))
+            .then_with(|| a.recent_ocr_4h.cmp(&b.recent_ocr_4h))
+            .then_with(|| a.last_ocr_at.cmp(&b.last_ocr_at))
+            .then_with(|| a.peer_id.cmp(&b.peer_id))
+    });
+
+    Ok(candidates.first().map(|c| c.peer_id.clone()))
+}
+
+fn peer_cli_ineligible_reason(ws: &Workspace, conn: &Connection, peer_id: &str) -> Option<&'static str> {
+    if let Ok(rec) = tmux::get_peer_record(conn, peer_id) {
+        if rec.schedule_state == "draining" {
+            return Some("draining");
+        }
+        if rec.schedule_state == "paused" {
+            return Some("paused");
+        }
+        if rec.breaker_state == "open" && rec.status == "quota_exhausted" {
+            return Some("quota_exhausted");
+        }
+    }
+    if let Ok(budget) = usage::compute_budget_report(ws, conn) {
+        if let Some(pb) = budget.peers.iter().find(|p| p.peer_id == peer_id) {
+            if pb.routing_status == "EXHAUSTED" {
+                return Some("subscription_exhausted");
+            }
+        }
+    }
+    None
 }
 
 fn is_nonfatal_ocr_stderr_line(trimmed: &str) -> bool {
@@ -4543,17 +4716,73 @@ fn fallback_review_to_peer_with_category(
         params![stored_note, now, review_id],
     )?;
 
-    let rv = review::get_review(conn, review_id)?;
+    let mut rv = review::get_review(conn, review_id)?;
     if changed == 0 {
         return Ok(rv);
     }
+
+    let mut effective_note = stored_note.clone();
+    // Runtime fallback safety: Tier-1 OCR routing intentionally ignores peer CLI drain/pause/
+    // exhaustion state while OCR has credits. If OCR fails mid-run and the assigned peer CLI
+    // cannot accept peer-agent mail, automatically reroute the fallback via Tier-2 pacing
+    // while preserving strictly closed-vocabulary outward error text.
+    if rv.status == "pending" {
+        if let Some(ineligible_why) = peer_cli_ineligible_reason(ws, conn, &rv.reviewer_peer) {
+            let excludes = vec![rv.author_peer.clone(), rv.reviewer_peer.clone()];
+            if let Ok(advice) = schedule::recommend_peer_with_excludes(
+                ws,
+                conn,
+                "review",
+                &rv.requested_tier,
+                None,
+                true,
+                &excludes,
+            ) {
+                if let Some(alt_peer) = advice.recommended_peer {
+                    let orig_peer = rv.reviewer_peer.clone();
+                    effective_note = format!(
+                        "{stored_note} (peer fallback rerouted to healthy cross-vendor reviewer)"
+                    );
+                    let _ = conn.execute(
+                        "UPDATE reviews SET reviewer_peer = ?1, ocr_error = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![alt_peer, effective_note, now, rv.id],
+                    );
+                    if let Some(mid) = rv.merge_id {
+                        let _ = conn.execute(
+                            "UPDATE merges SET reviewer_peer = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![alt_peer, now, mid],
+                        );
+                    }
+                    let _ = log_event(
+                        conn,
+                        "review.ocr_fallback_reroute",
+                        &alt_peer,
+                        &format!(
+                            "Rerouted OCR fallback review #{} from '{}' ({}) to '{}'",
+                            rv.id, orig_peer, ineligible_why, alt_peer
+                        ),
+                        Some(&serde_json::json!({
+                            "review_id": rv.id,
+                            "from_peer": orig_peer,
+                            "to_peer": alt_peer,
+                            "ineligible_reason": ineligible_why,
+                        })),
+                    );
+                    if let Ok(reloaded) = review::get_review(conn, rv.id) {
+                        rv = reloaded;
+                    }
+                }
+            }
+        }
+    }
+
     let _ = log_event(
         conn,
         "review.ocr_fallback",
         &rv.reviewer_peer,
         &format!(
             "OCR review #{} fell back to peer '{}' ({}): {}",
-            rv.id, rv.reviewer_peer, vendor, stored_note
+            rv.id, rv.reviewer_peer, vendor, effective_note
         ),
         Some(&serde_json::json!({
             "review_id": rv.id,
@@ -4571,12 +4800,12 @@ fn fallback_review_to_peer_with_category(
         "ocr",
         &format!(
             "OCR review #{} fell back to peer '{}' (vendor={}): {}",
-            rv.id, rv.reviewer_peer, vendor, stored_note
+            rv.id, rv.reviewer_peer, vendor, effective_note
         ),
     );
 
     if rv.status == "pending" {
-        let _ = review::dispatch_review_mail(ws, conn, &rv, Some(&stored_note));
+        let _ = review::dispatch_review_mail(ws, conn, &rv, Some(&effective_note));
     }
 
     if let Some(v) = version {

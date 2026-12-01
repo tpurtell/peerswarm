@@ -26872,3 +26872,331 @@ model = "anthropic/claude-opus-5.5"
         let _ = handle.join();
     }
 }
+
+#[test]
+fn test_ocr_two_tier_auto_reviewer_decoupled_from_pacing_and_wip() {
+    use peerswarm::{ocr, pm, review, schedule};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+
+    // Minimal executable placeholder for `ocr` binary + fake API key file.
+    let mock_ocr = root.join("mock-ocr");
+    std::fs::write(&mock_ocr, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    std::fs::set_permissions(&mock_ocr, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let key_file = root.join("ocr-test.apikey");
+    std::fs::write(&key_file, "sk-or-v1-test-two-tier-routing\n").unwrap();
+    let _ = std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600));
+
+    let ocr_toml = format!(
+        r#"
+[ocr]
+enabled = true
+binary = "{bin}"
+api_base = "https://openrouter.ai/api/v1"
+api_key_file = "{key}"
+billing_cooldown_secs = 1800
+transient_cooldown_secs = 300
+
+[ocr.vendors.google]
+standard = {{ model = "google/gemini-4-neon", reasoning_effort = "medium", ocr_effort = "low" }}
+
+[ocr.vendors.anthropic]
+standard = {{ model = "anthropic/claude-sonnet-5.5", reasoning_effort = "high", ocr_effort = "low" }}
+
+[ocr.vendors.openai]
+standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_effort = "low" }}
+"#,
+        bin = mock_ocr.display(),
+        key = key_file.display(),
+    );
+    let mut cfg_txt = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg_txt.push_str(&ocr_toml);
+    std::fs::write(root.join("peerswarm.toml"), cfg_txt).unwrap();
+
+    let ws = Workspace::load_from_root(root.clone()).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    ocr::record_worker_heartbeat(&conn);
+
+    // Load codex down with 10 active WIP items AND mark codex draining (which Tier-2 hard-excludes),
+    // reproducing the live starvation scenario where `schedule.rs` scored codex way below claude.
+    for i in 0..10 {
+        let title = format!("Heavy codex task #{i}");
+        let item = pm::create_item(
+            &conn,
+            pm::CreateItemInput {
+                title: &title,
+                body: "",
+                kind: "feature",
+                priority: "p2",
+                tier: "standard",
+                milestone: None,
+                parent_id: None,
+                owner_peer: Some("codex"),
+                created_by: "agy",
+                branch: None,
+                labels: "",
+                gh_issue_number: None,
+                gh_pr_number: None,
+            },
+        )
+        .unwrap();
+        pm::claim_item(&conn, item.id, "codex").unwrap();
+    }
+    schedule::set_schedule_state(&ws, &conn, "codex", "draining", Some("conserving weekly sub")).unwrap();
+
+    // Seed 3 recent OCR reviews on claude so codex has strictly lower recent OCR load.
+    for i in 0..3 {
+        let r = review::request_review(
+            &ws,
+            &conn,
+            review::RequestReviewInput {
+                kind: "code",
+                author_peer: "agy",
+                reviewer_spec: "claude",
+                requested_tier: "standard",
+                merge_id: None,
+                item_id: None,
+                branch: Some(&format!("work/agy/seed-{i}")),
+                head_sha: Some("deadbeef"),
+                artifact_path: None,
+                summary: "Seed claude OCR load",
+                engine: "auto",
+                send_mail: false,
+                no_probe: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.reviews[0].review_engine, "ocr");
+        review::submit_review(
+            &ws,
+            &conn,
+            review::SubmitReviewInput {
+                id: r.reviews[0].id,
+                actor: "claude",
+                verdict: "approved",
+                actual_tier: Some("standard"),
+                blockers_count: 0,
+                important_count: 0,
+                nits_count: 0,
+                summary: "LGTM",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+    }
+
+    // 1. Tier-1 OCR routing: agy authors a code review with `--to auto`.
+    // Even though codex has 10 WIP items AND schedule_state=draining, codex's OpenAI OCR route
+    // has credits and 0 recent OCR reviews vs claude's 3, so Tier-1 MUST pick codex!
+    let item_auto = pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "Auto-routed item",
+            body: "",
+            kind: "feature",
+            priority: "p1",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("agy"),
+            created_by: "agy",
+            branch: None,
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    let auto1 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "auto",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: Some(item_auto.id),
+            branch: Some("work/agy/auto-1"),
+            head_sha: Some("1111111"),
+            artifact_path: None,
+            summary: "R1 auto review",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        auto1.reviews[0].reviewer_peer, "codex",
+        "Tier-1 OCR must bypass peer WIP/draining and balance to codex"
+    );
+    assert_eq!(auto1.reviews[0].review_engine, "ocr");
+    assert_eq!(auto1.reviews[0].ocr_model.as_deref(), Some("openai/gpt-6.2-sol"));
+
+    // Mark R1 as completed OCR with changes_requested, then request R2 on the same item:
+    // R2 must preserve reviewer continuity (codex) while codex is still OCR-ready!
+    conn.execute(
+        "UPDATE reviews SET ocr_status = 'completed' WHERE id = ?1",
+        rusqlite::params![auto1.reviews[0].id],
+    )
+    .unwrap();
+    review::submit_review(
+        &ws,
+        &conn,
+        review::SubmitReviewInput {
+            id: auto1.reviews[0].id,
+            actor: "codex",
+            verdict: "changes_requested",
+            actual_tier: Some("standard"),
+            blockers_count: 1,
+            important_count: 0,
+            nits_count: 0,
+            summary: "Fix edge case",
+            report_path: None,
+            send_mail: false,
+        },
+    )
+    .unwrap();
+    let auto2 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "auto",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: Some(item_auto.id),
+            branch: Some("work/agy/auto-1"),
+            head_sha: Some("2222222"),
+            artifact_path: None,
+            summary: "R2 follow-on",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(auto2.reviews[0].round, 2);
+    assert_eq!(
+        auto2.reviews[0].reviewer_peer, "codex",
+        "R2 follow-on must keep R1 OCR reviewer continuity when still OCR-ready"
+    );
+    assert_eq!(auto2.reviews[0].review_engine, "ocr");
+
+    // 2. Runtime fallback safety: if that codex OCR review fails mid-run while codex CLI is
+    // draining, fallback_review_to_peer must reroute the peer fallback to healthy claude
+    // while keeping closed-vocabulary outward error text!
+    let fb = ocr::fallback_review_to_peer(
+        &ws,
+        &conn,
+        auto2.reviews[0].id,
+        "openai",
+        ocr::OcrFailureKind::BillingOrAuth,
+        ocr::OcrOutwardCategory::BillingOrCredits402,
+        None,
+    )
+    .unwrap();
+    assert_eq!(fb.review_engine, "peer");
+    assert_eq!(fb.ocr_status.as_deref(), Some("fallback"));
+    assert_eq!(
+        fb.reviewer_peer, "claude",
+        "fallback on a draining peer must auto-reroute to a healthy cross-vendor peer"
+    );
+    assert!(
+        fb.ocr_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("peer fallback rerouted to healthy cross-vendor reviewer"),
+        "ocr_error should record closed-vocabulary fallback reroute: {:?}",
+        fb.ocr_error
+    );
+
+    // 3. Cooldown shift: openai is now in billing cooldown, anthropic is still OCR-ready.
+    // Even if codex becomes active with lower recent OCR count, `--to auto` must pick OCR-ready
+    // claude rather than falling back to codex peer CLI!
+    schedule::set_schedule_state(&ws, &conn, "codex", "active", None).unwrap();
+    let auto3 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "auto",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/auto-3"),
+            head_sha: Some("3333333"),
+            artifact_path: None,
+            summary: "During openai cooldown",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(auto3.reviews[0].reviewer_peer, "claude");
+    assert_eq!(auto3.reviews[0].review_engine, "ocr");
+
+    // 4. Tier-2 fallback when ALL cross-vendor OCR vendors are out of credits:
+    // Put anthropic into cooldown too -> now pacing/WIP scheduler governs allocation!
+    // Since codex has 10 WIP items and claude has 0 WIP items, Tier-2 MUST pick claude (peer)!
+    ocr::set_vendor_cooldown(&conn, "anthropic", 1800, "HTTP 402 billing/credits");
+    let auto4 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "auto",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/auto-4"),
+            head_sha: Some("4444444"),
+            artifact_path: None,
+            summary: "Both cross-vendor OCRs in cooldown",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        auto4.reviews[0].reviewer_peer, "claude",
+        "Tier-2 WIP/pacing must apply once all cross-vendor OCR vendors are out of credits"
+    );
+    assert_eq!(auto4.reviews[0].review_engine, "peer");
+    assert_eq!(auto4.reviews[0].ocr_status.as_deref(), Some("fallback"));
+
+    // 5. Design reviews ALWAYS use Tier-2 peer scheduling even when OCR has credits.
+    ocr::clear_all_cooldowns(&conn).unwrap();
+    schedule::set_schedule_state(&ws, &conn, "codex", "draining", Some("no CLI work")).unwrap();
+    let design1 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "design",
+            author_peer: "agy",
+            reviewer_spec: "auto",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: None,
+            head_sha: None,
+            artifact_path: None,
+            summary: "Design RFC",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(design1.reviews[0].reviewer_peer, "claude");
+    assert_eq!(design1.reviews[0].review_engine, "peer");
+    assert_eq!(design1.reviews[0].ocr_status, None);
+}

@@ -2950,6 +2950,10 @@ pub fn run(cli: Cli) -> Result<i32> {
                             "Started durable job #{} '{}' on {} (unit={} log={}{})",
                             rec.id, rec.name, rec.host, rec.unit_name, rec.log_path, compat_tag
                         );
+                        println!(
+                            "Wait reactively (0 tokens, never poll): peerswarm job wait {} --timeout 3600",
+                            rec.id
+                        );
                     }
                     Ok(0)
                 }

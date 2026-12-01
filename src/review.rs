@@ -95,7 +95,8 @@ pub struct ReviewFilter<'a> {
     pub limit: i64,
 }
 
-/// Choose the highest-ranked healthy cross-vendor reviewer for `author_peer`.
+/// Choose the highest-ranked healthy cross-vendor reviewer for `author_peer`
+/// using Tier-2 peer scheduling (subscription pacing, WIP, CLI health).
 pub fn pick_cross_vendor_reviewer(
     ws: &Workspace,
     conn: &Connection,
@@ -116,6 +117,46 @@ pub fn pick_cross_vendor_reviewer(
         ws, conn, sched_kind, tier, None, no_probe, &excludes,
     )?;
     Ok(advice.recommended_peer)
+}
+
+/// Two-tier cross-vendor reviewer picker:
+/// - **Tier 1 (OCR-ready pool)**: For `--kind code` when OCR is enabled/eligible and at least one
+///   cross-vendor peer's OCR vendor has credits (not in cooldown), balance purely across OCR-ready
+///   vendors without applying peer CLI WIP penalties or subscription weekly pacing.
+/// - **Tier 2 (Peer-CLI pool)**: For `--kind design`, `--engine peer`, OCR disabled, or when all
+///   cross-vendor OCR vendors are in cooldown, fall through to `pick_cross_vendor_reviewer` so
+///   subscription pacing, WIP, and live CLI health govern peer allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_cross_vendor_reviewer_with_ocr(
+    ws: &Workspace,
+    conn: &Connection,
+    author_peer: &str,
+    extra_excludes: &[String],
+    kind: &str,
+    engine_pref: &str,
+    tier: &str,
+    branch: Option<&str>,
+    head_sha: Option<&str>,
+    preferred_peer: Option<&str>,
+    no_probe: bool,
+) -> Result<Option<String>> {
+    if let Some(ocr_peer) = crate::ocr::pick_ocr_ready_reviewer(
+        ws,
+        conn,
+        &crate::ocr::OcrAutoPickInput {
+            author_peer,
+            extra_excludes,
+            kind,
+            engine_pref,
+            requested_tier: tier,
+            branch,
+            head_sha,
+            preferred_peer,
+        },
+    )? {
+        return Ok(Some(ocr_peer));
+    }
+    pick_cross_vendor_reviewer(ws, conn, author_peer, extra_excludes, kind, tier, no_probe)
 }
 
 pub fn request_review(
@@ -167,16 +208,71 @@ pub fn request_review(
         .map(str::to_string)
         .or_else(|| linked_merge.as_ref().and_then(|m| m.head_sha.clone()));
 
+    // Determine review round and prior completed OCR reviewer (for R2+ continuity)
+    // before picking `--to auto` reviewers.
+    let prev_rounds: i64 = if let Some(mid) = input.merge_id {
+        conn.query_row(
+            "SELECT COALESCE(MAX(round), 0) FROM reviews WHERE merge_id = ?1 AND status != 'cancelled'",
+            params![mid],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else if let Some(iid) = item_id {
+        conn.query_row(
+            "SELECT COALESCE(MAX(round), 0) FROM reviews WHERE item_id = ?1 AND kind = ?2 AND status != 'cancelled'",
+            params![iid, input.kind],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let round = prev_rounds + 1;
+
+    let prior_ocr_reviewer: Option<String> = if round > 1 && input.kind == "code" {
+        if let Some(mid) = input.merge_id {
+            conn.query_row(
+                "SELECT reviewer_peer FROM reviews
+                 WHERE merge_id = ?1 AND kind = 'code' AND review_engine = 'ocr'
+                   AND ocr_status = 'completed' AND status != 'cancelled'
+                 ORDER BY round DESC, id DESC LIMIT 1",
+                params![mid],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None)
+        } else if let Some(iid) = item_id {
+            conn.query_row(
+                "SELECT reviewer_peer FROM reviews
+                 WHERE item_id = ?1 AND kind = 'code' AND review_engine = 'ocr'
+                   AND ocr_status = 'completed' AND status != 'cancelled'
+                 ORDER BY round DESC, id DESC LIMIT 1",
+                params![iid],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let mut warnings = Vec::new();
     let reviewers: Vec<String> = match input.reviewer_spec {
         "auto" | "" => {
-            let picked = pick_cross_vendor_reviewer(
+            let picked = pick_cross_vendor_reviewer_with_ocr(
                 ws,
                 conn,
                 input.author_peer,
                 &[],
                 input.kind,
+                engine_pref,
                 input.requested_tier,
+                branch.as_deref(),
+                head_sha.as_deref(),
+                prior_ocr_reviewer.as_deref(),
                 input.no_probe,
             )?;
             match picked {
@@ -248,25 +344,6 @@ pub fn request_review(
         }
     };
 
-    // Determine review round for this merge or (item, kind)
-    let prev_rounds: i64 = if let Some(mid) = input.merge_id {
-        conn.query_row(
-            "SELECT COALESCE(MAX(round), 0) FROM reviews WHERE merge_id = ?1 AND status != 'cancelled'",
-            params![mid],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
-    } else if let Some(iid) = item_id {
-        conn.query_row(
-            "SELECT COALESCE(MAX(round), 0) FROM reviews WHERE item_id = ?1 AND kind = ?2 AND status != 'cancelled'",
-            params![iid, input.kind],
-            |r| r.get(0),
-        )
-        .unwrap_or(0)
-    } else {
-        0
-    };
-    let round = prev_rounds + 1;
     if round > 2 {
         warnings.push(format!(
             "Review round R{round} exceeds the 2-round guideline: consider escalating unresolved points to master '{}' for a binding decision.",
@@ -940,13 +1017,17 @@ pub fn reroute_review(
     let target = match new_reviewer_spec {
         "auto" | "" => {
             let excludes = vec![existing.reviewer_peer.clone()];
-            pick_cross_vendor_reviewer(
+            pick_cross_vendor_reviewer_with_ocr(
                 ws,
                 conn,
                 &existing.author_peer,
                 &excludes,
                 &existing.kind,
+                "auto",
                 &existing.requested_tier,
+                existing.branch.as_deref(),
+                existing.head_sha.as_deref(),
+                None,
                 no_probe,
             )?
             .ok_or_else(|| {

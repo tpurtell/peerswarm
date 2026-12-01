@@ -45,15 +45,21 @@ peerswarm merge list
 peerswarm resource status
 ```
 
-When waiting for new assignments, peer replies, or merges, **never busy-poll**. Run one blocking background command so you spend zero tokens while waiting:
+When waiting for new assignments, peer replies, durable jobs, or merges, **NEVER busy-poll** (no `sleep 15..60` loops, no repeated `peerswarm job list`/`job logs`/`ps`/`tail`/`nvidia-smi`/`mail inbox` checks, and no repeated short-timeout `wait`/`wait_agent` polling loops — each wake-up resends the entire session context and burns huge quota for zero progress). Use one zero-token blocking wait instead:
 
 ```bash
-# Peer coordinator:
+# Peer coordinator waiting on mail/reviews:
 peerswarm wait --peer "$PEERSWARM_PEER" --timeout 600
 
 # Master coordinator (also wakes on new pending merge entries):
 peerswarm wait --peer "$PEERSWARM_PEER" --timeout 600 --merges
+
+# Coordinator or subagent waiting on a durable build/gate/benchmark/quant job:
+peerswarm job wait <job-id-or-name> --timeout 3600
 ```
+
+- **Enforce zero-polling in every subagent brief**: explicitly instruct subagents to wait for durable jobs with ONE blocking `peerswarm job wait <id> --timeout 3600` (or finish/report after launching a multi-hour job so the coordinator wakes on completion) — never `sleep` loops, repeated `job logs`/`ps`/`tail` polling, or repeated short `wait_agent` calls.
+- **Native subagent waiting**: rely on your CLI's reactive completion notifications (or a single long-timeout wait) rather than polling child status in a loop.
 
 ## 4. Core Workflows
 
@@ -72,13 +78,15 @@ peerswarm job run --name glm5-gate --peer codex --item 12 --locks build --notify
 peerswarm job run --name maxq-quant --peer agy --host maxq --workdir ~/Developer/cuteafd -- \
   ./quantization/launch.py
 
-# Inspect, view logs, wait reactively (0 tokens), stop gracefully, or prune failed units:
+# Inspect, view logs, wait reactively (0 tokens, NEVER poll in a sleep loop!), stop gracefully, or prune failed units:
 peerswarm job list --all --probe-remotes
 peerswarm job logs glm5-gate --lines 120
 peerswarm job wait glm5-gate --timeout 3600
 peerswarm job stop glm5-gate
 peerswarm job prune --prefix peerswarm-
 ```
+
+- **Zero-polling rule for jobs (coordinators & subagents)**: after `peerswarm job run`, NEVER check progress in a `sleep` / `job list` / `job logs` / `ps` / `tail` loop. Use ONE blocking `peerswarm job wait <id|name> --timeout 3600` (0 LLM tokens while waiting) and only call `peerswarm job logs` after it exits (or once if a job actually times out/stalls). For multi-hour jobs, prefer letting the subagent exit after launching the job and letting the coordinator react when the job completes.
 
 - **Auto-recovery & managed restarts**: `peerswarm launch` starts all peers + the watchdog/dashboard and automatically sends the `"activate peerswarm"` kickoff once each CLI reaches `idle`. If any coordinator exits unexpectedly, the watchdog auto-restarts it with `--resume` and sends a recovery prompt. To upgrade a vendor CLI cleanly, update the binary externally and run `peerswarm restart --peer <id> --reason "CLI upgrade"` (`--kill` uses `SIGKILL`, default for Claude so async subagents aren't marked cancelled). To shut down cleanly without triggering auto-restart, use `peerswarm stop [--peer <id>]`.
 - **On any restart/resume recovery**: immediately run `peerswarm activate --peer "$PEERSWARM_PEER"` and `peerswarm job list --all --peer "$PEERSWARM_PEER"`, reattach to surviving durable jobs, and resume or respawn any interrupted subagents from their task worktrees and briefs.
@@ -191,8 +199,9 @@ Decouple **who reviews** from **who lands**: master serializes `dev`, while revi
 | **Tier 1: Standard Cross-Vendor** | Default for features, > ~150 LOC, multi-file refactors, or **any** size change touching critical paths (kernels, numerics/quantization, memory/KV admission, graphs, locks/RDMA, shared engine) | 1 reviewer from a **different** vendor (`merge enqueue --review-tier standard --reviewer auto`). **Applies symmetrically to master's own branches.** |
 | **Tier 2: Proactive Design RFC** | Optional anytime a coordinator wants a sharper design; recommended before coding new families, shared-engine changes, new quant/kernel designs, or distributed protocols | 1-page RFC (`peerswarm artifact put --kind brief`: Problem, Invariants, Design, Rejected alternatives, Verification/stop-bar) critiqued in a 1-shot pass by 1 peer or `--to all`. Non-blocking when voluntary. |
 
-### Delegation & Coordinator Discretion
+### Delegation, Two-Tier OCR Auto-Routing & Coordinator Discretion
 
+- **Two-tier `--to auto` / `--reviewer auto` allocation**: for `--kind code`, when OpenCodeReview (`ocr`) is enabled and at least one cross-vendor OCR route has credits (not in cooldown), `--to auto` balances directly across OCR-ready cross-vendor models (preserving R1 reviewer continuity on R2+ follow-on reviews) without penalizing peers for CLI WIP, subscription weekly pacing, or CLI drain/exhaustion. Subscription pacing, WIP, and CLI health apply automatically whenever OCR is off, for `--kind design` / `--engine peer`, once all cross-vendor OCR vendors enter credit cooldown, or if an OCR review falls back mid-run on a drained/exhausted peer CLI.
 - **Keep raw diff audits off coordinator context**: the reviewing coordinator normally delegates the core diff/RFC audit to a **fresh read-only subagent**.
 - **Tier discretion**: `standard` is the default, but the reviewing coordinator has full discretion to choose `fast` (mechanical/straightforward diffs), `standard` (typical features/fixes), or `premium` (deep ML/numerics, tricky concurrency, or high-stakes RFCs), recording `--actual-tier`.
 - **Direct inspection encouraged**: when synthesizing review results, weighing an override/waiver, resolving a disagreement, or checking a merge before landing, coordinators are always welcome and encouraged to inspect code directly.
