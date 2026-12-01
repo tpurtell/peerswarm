@@ -971,7 +971,7 @@ fn normal_nudges_wait_for_a_draft_and_then_work_again() {
         assert_eq!(f.nudge(peer, false), (true, "sent tmux idle nudge".to_string()));
         assert_eq!(f.sent(), "half\nexample nudge\n");
 
-        // after 10 minutes a nudge can still send it, as before this change (a known limit)
+        // after 10 minutes, a nudge can still send Claude's draft, as before this change (a known limit)
         f.conn.execute("UPDATE peers SET last_nudge_at = NULL", []).unwrap();
         let control = f.take(&who, peer, false).unwrap();
         keys(&control, 1, json!([{ "text": "old" }]));
@@ -981,8 +981,13 @@ fn normal_nudges_wait_for_a_draft_and_then_work_again() {
         assert!(waits());
         sleep(ms(350));
         assert!(!shown());
-        assert_eq!(f.nudge(peer, false), (true, "sent tmux idle nudge".to_string()));
-        println!("DRAFT LIMIT {peer}: after it expired, this was sent: {:?}", f.sent().lines().last());
+        let (nudged, reason) = f.nudge(peer, false);
+        println!("DRAFT LIMIT {peer}: after it expired: nudged={nudged} reason={reason:?} last sent={:?}", f.sent().lines().last());
+        if peer == "claude" {
+            assert!(nudged && f.sent().ends_with("\noldexample nudge\n"), "{reason}");
+        } else { // item #149's nudge check sees a codex draft, so it's still not sent
+            assert!(!nudged && reason != tmux::UNSENT_TEXT && !f.sent().contains("old"), "{reason}");
+        }
 
         // a new process doesn't have the old draft, even in the same pane
         f.conn.execute("UPDATE peers SET last_nudge_at = NULL", []).unwrap();
