@@ -2475,9 +2475,10 @@ document.addEventListener('scroll', (e) => {
 })();
 
 let PANE_REDACTION_REV = null;
+let SSE_PANE_SEQ = 0;
 function invalidatePaneHistories() {
   for (const k of Object.keys(STREAMS)) {
-    if (/^(term|peek):/.test(k)) delete STREAMS[k];
+    if (/^(term|peek|tail):/.test(k)) delete STREAMS[k];
   }
   if (typeof document !== 'undefined' && document.querySelectorAll) {
     document.querySelectorAll('.term-b').forEach(el => { el._sig = null; el._skey = null; el.innerHTML = ''; });
@@ -2490,6 +2491,23 @@ function applyPaneRedactionRev(rev) {
   PANE_REDACTION_REV = rev;
   if (changed) invalidatePaneHistories();
   return changed;
+}
+function applyPanesPayload(d, opts = {}) {
+  if (!d || typeof d !== 'object') return false;
+  if (opts.seqAtStart != null && SSE_PANE_SEQ !== opts.seqAtStart) return false;
+  applyPaneRedactionRev(d.redaction_rev);
+  PANES = d.panes || {};
+  if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles') renderConsoles();
+  if (PEER_OPEN && PEER_MODE === 'overview') renderPeer();
+  else if (PEER_OPEN && PEER_MODE === 'session' && !cap('session')) renderSession();
+  return true;
+}
+function refreshPanes() {
+  const seqAtStart = SSE_PANE_SEQ;
+  return api('/api/panes')
+    .then(r => (r && r.ok ? r.json() : null))
+    .then(d => (d ? applyPanesPayload(d, { seqAtStart }) : false))
+    .catch(() => false);
 }
 
 function renderConsoles(force) {
@@ -3728,10 +3746,10 @@ function renderSession() {
       box.innerHTML = `<div class="banner" style="border-radius:12px;border:1px solid var(--line)">The full session history arrives with the next server update. Until then this is the live terminal tail.</div>
         <pre class="term-b reader" id="sessTailPre" style="max-height:none;overflow:visible;border-radius:14px;background:#03060d" tabindex="0" aria-label="${esc(id)} terminal tail, read only"></pre>`;
     }
-    const pre = $('sessTailPre'), sig = PANES[id]?.content_hash || '-';
+    const pre = $('sessTailPre'), tail = paneTail(id, 120);
+    const sig = `${PANES[id]?.content_hash || '-'}:${PANE_REDACTION_REV || ''}:${tail ?? ''}`;
     if (pre._sig === sig) return;                              // the terminal has not changed: nothing to do
     pre._sig = sig;
-    const tail = paneTail(id, 120);
     streamRender(key, pre, $('peerBody'), tail == null ? ['(no pane capture yet)'] : tail.split('\n').map(esc));
     return;
   }
@@ -7221,7 +7239,7 @@ async function unlocked() { // called after a token is saved or a passkey login 
   renderLock(); updateAuthBar();
   HTML_CACHE.lockBar = HTML_CACHE.chatBar = null;
   await refreshSnapshot();
-  api('/api/panes').then(r => r.ok ? r.json() : null).then(d => { if (d) PANES = d.panes || {}; }).catch(() => {});
+  refreshPanes();
   connectSse();
   if (SNAP) renderAll();
 }
@@ -7787,14 +7805,12 @@ function connectSse() {
   });
   es.addEventListener('panes', (e) => {
     let d; try { d = JSON.parse(e.data); } catch { return; }
-    applyPaneRedactionRev(d.redaction_rev);
-    PANES = d.panes || {};
-    if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles') renderConsoles();
-    if (PEER_OPEN && PEER_MODE === 'overview') renderPeer();
-    else if (PEER_OPEN && PEER_MODE === 'session' && !cap('session')) renderSession();
+    SSE_PANE_SEQ++;
+    applyPanesPayload(d);
   });
   es.addEventListener('panes_meta', (e) => {
     let d; try { d = JSON.parse(e.data); } catch { return; }
+    SSE_PANE_SEQ++;
     const revChanged = applyPaneRedactionRev(d.redaction_rev);
     const upd = d && d.updated_at && typeof d.updated_at === 'object' ? d.updated_at : null;
     if (upd) {
@@ -7805,6 +7821,7 @@ function connectSse() {
     if (revChanged) {
       if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles') renderConsoles();
       if (PEER_OPEN && PEER_MODE === 'overview') renderPeer();
+      else if (PEER_OPEN && PEER_MODE === 'session' && !cap('session')) renderSession();
     } else {
       updateConsoleFreshness();
     }
@@ -7905,6 +7922,7 @@ async function bootstrap() {
     else caches.match('/api/snapshot').then(r => r && r.json()).then(s => { if (s && !live && !SNAP && !AUTH.locked) applySnapshot(s, { cached: true }); }).catch(() => {});
   }
   try {
+    const paneSeqAtStart = SSE_PANE_SEQ;
     const [sRes, pRes] = await Promise.all([api(SNAPSHOT_URL), api('/api/panes').catch(() => ({ ok: false }))]);
     if (!sRes.ok) throw new Error(`snapshot: HTTP ${sRes.status}`);
     const snap = await sRes.json();
@@ -7915,7 +7933,7 @@ async function bootstrap() {
       live = true; CONN = 'live';
       applySnapshot(snap);
     }
-    if (pRes.ok) { const pd = await pRes.json(); applyPaneRedactionRev(pd.redaction_rev); PANES = pd.panes || {}; if (UI.tab === 'swarm') renderSwarm(); }
+    if (pRes.ok) { applyPanesPayload(await pRes.json(), { seqAtStart: paneSeqAtStart }); if (UI.tab === 'swarm' && UI.seg.swarm !== 'consoles') renderSwarm(); }
   } catch (e) {
     if (!AUTH.locked) console.warn('initial load failed', e);
     CONN = navigator.onLine === false ? 'offline' : 'reconnecting';

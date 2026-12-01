@@ -425,24 +425,28 @@ function cut(a, b) {
   assert.deepEqual(sets, ['auto', '40px']);
 }
 
-// 5. Verify redaction_rev invalidates pane-backed STREAMS histories + DOM + peekTail sig
+// 5. Verify redaction_rev invalidates pane-backed STREAMS histories (term:, peek:, tail:) + DOM
 // while normal same-redaction_rev refreshes preserve scrolled-out history (Review #516 R2 #9).
 {
   const renderedCalls = [];
   const termEl = { _sig: null, _skey: 'term:agy:reader', innerHTML: '<div class="ln">old secret</div>' };
   const peekEl = { _sig: 'agy:same-raw-hash:rev1:old', _skey: 'peek:agy', innerHTML: '<div class="ln">old secret</div>' };
+  const tailEl = { _sig: 'same-raw-hash:rev1:old', _skey: 'tail:agy', innerHTML: '<div class="ln">old secret</div>' };
   const stEl = { textContent: '' };
   const atEl = { textContent: '' };
   const gridEl = { dataset: { shape: 'agy:reader' }, className: 'terms' };
   const STREAMS = {
     'term:agy:reader': { lines: ['scrolled-out-secret', 'line2'], cap: 1, follow: true, unseen: 0, top: 0 },
     'peek:agy': { lines: ['scrolled-out-secret', 'line2'], cap: 1, follow: true, unseen: 0, top: 0 },
+    'tail:agy': { lines: ['scrolled-out-tail-secret', 'line2'], cap: 1, follow: true, unseen: 0, top: 0 },
     'chat:agy': { lines: ['unrelated-chat-state'], cap: 0, follow: true, unseen: 0, top: 0 },
   };
   const HTML_CACHE = { peerOverview: '<div>cached</div>' };
   const ctx = {
     SNAP: { peers: [{ id: 'agy', vendor: 'google', status: 'busy' }] },
     UI: { tab: 'swarm', seg: { swarm: 'consoles' }, pane: null, paneMode: 'reader' },
+    PEER_OPEN: null,
+    PEER_MODE: 'overview',
     PANES_FROZEN: false,
     STREAMS,
     HTML_CACHE,
@@ -456,9 +460,9 @@ function cut(a, b) {
         updated_at: '2026-12-01T10:00:00Z',
       },
     },
-    document: { querySelectorAll: (sel) => (sel === '.term-b' ? [termEl, peekEl] : []) },
+    document: { querySelectorAll: (sel) => (sel === '.term-b' ? [termEl, peekEl, tailEl] : []) },
     window: { matchMedia: () => ({ matches: true }) },
-    $: (id) => ({ consolesGrid: gridEl, 'term-agy': termEl, 'termst-agy': stEl, 'termat-agy': atEl, peekTail: peekEl }[id] || null),
+    $: (id) => ({ consolesGrid: gridEl, 'term-agy': termEl, 'termst-agy': stEl, 'termat-agy': atEl, peekTail: peekEl, sessTailPre: tailEl }[id] || null),
     put: () => false,
     pvar: () => 'var(--p-google)',
     peerHex: () => '#38bdf8',
@@ -467,8 +471,12 @@ function cut(a, b) {
     readerText: (s) => s,
     ansiLines: (s) => [s],
     followBtn: () => '',
+    cap: () => false,
+    renderPeer: () => {},
+    renderSession: () => {},
+    api: () => Promise.resolve({ ok: false }),
     streamRender: (_k, _a, _b, lines) => { renderedCalls.push(Array.from(lines)); },
-    Object, String,
+    Object, String, Promise,
   };
   const code = cut('let PANE_REDACTION_REV = null;', 'function subRow(s)');
   vm.runInNewContext(code + '\nglobalThis._applyRev = applyPaneRedactionRev; globalThis._renderConsoles = renderConsoles; globalThis._updateConsoleFreshness = updateConsoleFreshness;', ctx);
@@ -480,7 +488,7 @@ function cut(a, b) {
   assert.deepEqual(renderedCalls[0], ['token=sk-live-secret']);
   assert.deepEqual(STREAMS['term:agy:reader'].lines, ['scrolled-out-secret', 'line2']);
 
-  // Normal capture refresh with the SAME redaction_rev MUST preserve console & peek histories!
+  // Normal capture refresh with the SAME redaction_rev MUST preserve console, peek, and tail histories!
   assert.equal(ctx._applyRev('rev1'), false);
   ctx.PANES.agy.content_hash = 'next-raw-hash';
   ctx.PANES.agy.plain_content = 'line3';
@@ -488,6 +496,7 @@ function cut(a, b) {
   assert.equal(renderedCalls.length, 2);
   assert.ok(STREAMS['term:agy:reader'], 'same redaction_rev must preserve console history');
   assert.ok(STREAMS['peek:agy'], 'same redaction_rev must preserve peek history');
+  assert.ok(STREAMS['tail:agy'], 'same redaction_rev must preserve legacy tail history');
   assert.equal(HTML_CACHE.peerOverview, '<div>cached</div>');
 
   // Freshness-only update via updateConsoleFreshness updates capture age without re-rendering lines.
@@ -496,11 +505,12 @@ function cut(a, b) {
   assert.equal(renderedCalls.length, 2, 'freshness update must not re-render terminal lines');
   assert.equal(atEl.textContent, '120×40 · at 2026-12-01T10:00:06Z');
 
-  // CHANGED redaction_rev MUST wipe pane-backed STREAMS histories, clear .term-b DOM caches & sigs,
+  // CHANGED redaction_rev MUST wipe pane-backed STREAMS histories (including tail:), clear .term-b DOM caches & sigs,
   // invalidate peerOverview cache, keep chat streams intact, and force re-render of newly redacted text!
   assert.equal(ctx._applyRev('rev2'), true);
   assert.equal(STREAMS['term:agy:reader'], undefined, 'changed redaction_rev must delete console STREAMS history');
   assert.equal(STREAMS['peek:agy'], undefined, 'changed redaction_rev must delete peek STREAMS history');
+  assert.equal(STREAMS['tail:agy'], undefined, 'changed redaction_rev must delete legacy tail STREAMS history');
   assert.ok(STREAMS['chat:agy'], 'changed redaction_rev must preserve non-pane streams');
   assert.equal(termEl._sig, null);
   assert.equal(termEl._skey, null);
@@ -508,6 +518,9 @@ function cut(a, b) {
   assert.equal(peekEl._sig, null);
   assert.equal(peekEl._skey, null);
   assert.equal(peekEl.innerHTML, '');
+  assert.equal(tailEl._sig, null);
+  assert.equal(tailEl._skey, null);
+  assert.equal(tailEl.innerHTML, '');
   assert.equal(HTML_CACHE.peerOverview, null);
 
   ctx.PANES.agy.plain_content = 'token=[REDACTED]';
@@ -657,6 +670,7 @@ function cut(a, b) {
     CHAT: {},
     CHAT_PEER: null,
     PANES: { agy: { updated_at: '2026-12-01T10:00:00Z' } },
+    SSE_PANE_SEQ: 0,
     cap: () => true,
     fromSwCache: () => false,
     api: () => {
@@ -664,6 +678,7 @@ function cut(a, b) {
       return new Promise((resolve) => { pendingFetches.push(resolve); });
     },
     applySnapshot: (snap) => { ctx.SNAP = snap; applied.push(snap); },
+    applyPanesPayload: (d) => { ctx.PANES = d.panes || {}; return true; },
     renderConn: () => { renderConnCalls++; },
     updateClockBadge: () => { clockBadgeCalls++; },
     updateLeaseCountdowns: () => { leaseCalls++; },
@@ -733,6 +748,150 @@ function cut(a, b) {
   assert.equal(ctx._getState().paneUpd, '2026-12-01T10:00:15Z');
   assert.equal(revCalls[revCalls.length - 1], 'rev99');
   assert.equal(consoleFreshCalls, 2);
+}
+
+// 9. Verify unlocked() HTTP /api/panes ordering against newer SSE panes/panes_meta events
+// and non-stale unlocked() redaction_rev application + history invalidation (Review #516 R2 follow-up #9).
+{
+  const listeners = {};
+  const pendingPaneFetches = [];
+  let renderConsolesCalls = 0;
+  let updateConsoleFreshCalls = 0;
+  const STREAMS = {
+    'term:agy:reader': { lines: ['old-term'], cap: 0, follow: true, unseen: 0, top: 0 },
+    'peek:agy': { lines: ['old-peek'], cap: 0, follow: true, unseen: 0, top: 0 },
+    'tail:agy': { lines: ['old-tail'], cap: 0, follow: true, unseen: 0, top: 0 },
+    'chat:agy': { lines: ['keep-chat'], cap: 0, follow: true, unseen: 0, top: 0 },
+  };
+  const HTML_CACHE = { peerOverview: '<div>cached</div>', lockBar: 'x', chatBar: 'y' };
+  const fakeTerm = { _sig: 'sig', _skey: 'tail:agy', innerHTML: '<div>old</div>' };
+
+  class FakeEventSource {
+    constructor() {}
+    addEventListener(ev, fn) { listeners[ev] = fn; }
+    close() {}
+  }
+
+  const ctx = {
+    EventSource: FakeEventSource,
+    document: { hidden: false, querySelectorAll: (sel) => (sel === '.term-b' ? [fakeTerm] : []) },
+    navigator: { onLine: true },
+    AUTH: { locked: true, lockAll: true, legacy: false, forbidden: 'locked', lastMint: 0 },
+    FULL_TRIED: new Set(['item:1']),
+    HTML_CACHE,
+    STREAMS,
+    SNAP: { server_time: '2026-12-01T10:00:00Z', snapshot_hash: 'h1', peers: [{ id: 'agy' }] },
+    SNAP_AT: 0,
+    CONN: 'connecting',
+    UI: { tab: 'swarm', seg: { swarm: 'consoles' } },
+    PEER_OPEN: null,
+    PEER_MODE: 'overview',
+    CHAT: {},
+    CHAT_PEER: null,
+    PANES: {},
+    cap: () => false,
+    renderLock: () => {},
+    updateAuthBar: () => {},
+    renderAll: () => {},
+    renderConn: () => {},
+    renderPeer: () => {},
+    renderSession: () => {},
+    renderConsoles: () => { renderConsolesCalls++; },
+    updateClockBadge: () => {},
+    updateLeaseCountdowns: () => {},
+    updateConsoleFreshness: () => { updateConsoleFreshCalls++; },
+    refreshSnapshot: async () => true,
+    applySnapshot: () => {},
+    api: (url) => {
+      assert.equal(url, '/api/panes', `unexpected fetch url in pane lifecycle test: ${url}`);
+      return new Promise((resolve) => { pendingPaneFetches.push(resolve); });
+    },
+    console, clearTimeout, setTimeout, Date, JSON, Object, Promise, Set,
+  };
+
+  const paneHelpersCode = cut('let PANE_REDACTION_REV = null;', 'function renderConsoles(force)');
+  const unlockedCode = cut('async function unlocked()', 'function updateAuthBar()');
+  const sseCode = cut('let ES = null, ES_RETRY = 0;', 'function disconnectSse()');
+  vm.runInNewContext(
+    paneHelpersCode + '\n' + unlockedCode + '\n' + sseCode
+    + '\nglobalThis._unlocked = unlocked; globalThis._getPaneState = () => ({ PANES, rev: PANE_REDACTION_REV, seq: SSE_PANE_SEQ });',
+    ctx,
+  );
+
+  // 9a. unlocked() starts an async HTTP /api/panes fetch AND opens SSE.
+  // A newer SSE `event: panes` arrives before the HTTP fetch resolves -> stale HTTP MUST be discarded!
+  await ctx._unlocked();
+  assert.equal(pendingPaneFetches.length, 1, 'unlocked() must fetch /api/panes via refreshPanes()');
+
+  listeners.panes({
+    data: JSON.stringify({
+      redaction_rev: 'rev-sse',
+      panes: { agy: { plain_content: 'fresh-sse-text', updated_at: '2026-12-01T10:00:10Z' } },
+    }),
+  });
+  assert.equal(ctx._getPaneState().PANES.agy.plain_content, 'fresh-sse-text');
+  assert.equal(ctx._getPaneState().rev, 'rev-sse');
+  assert.equal(renderConsolesCalls, 1);
+
+  pendingPaneFetches.shift()({
+    ok: true,
+    json: async () => ({
+      redaction_rev: 'rev-old',
+      panes: { agy: { plain_content: 'stale-http-text', updated_at: '2026-12-01T10:00:01Z' } },
+    }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ctx._getPaneState().PANES.agy.plain_content, 'fresh-sse-text', 'stale HTTP /api/panes must not overwrite newer SSE panes');
+  assert.equal(ctx._getPaneState().rev, 'rev-sse', 'stale HTTP /api/panes must not revert PANE_REDACTION_REV');
+  assert.ok(STREAMS['term:agy:reader'], 'discarded stale HTTP /api/panes must not invalidate streams');
+  assert.equal(renderConsolesCalls, 1);
+
+  // 9b. A newer SSE `event: panes_meta` arriving while HTTP /api/panes is in flight ALSO discards stale HTTP!
+  await ctx._unlocked();
+  assert.equal(pendingPaneFetches.length, 1);
+  listeners.panes_meta({
+    data: JSON.stringify({
+      redaction_rev: 'rev-sse',
+      updated_at: { agy: '2026-12-01T10:00:20Z' },
+    }),
+  });
+  assert.equal(ctx._getPaneState().PANES.agy.updated_at, '2026-12-01T10:00:20Z');
+  assert.equal(updateConsoleFreshCalls, 1);
+
+  pendingPaneFetches.shift()({
+    ok: true,
+    json: async () => ({
+      redaction_rev: 'rev-older-than-meta',
+      panes: { agy: { plain_content: 'stale-after-meta', updated_at: '2026-12-01T10:00:05Z' } },
+    }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ctx._getPaneState().PANES.agy.plain_content, 'fresh-sse-text', 'stale HTTP /api/panes after panes_meta must be discarded');
+  assert.equal(ctx._getPaneState().PANES.agy.updated_at, '2026-12-01T10:00:20Z');
+  assert.equal(ctx._getPaneState().rev, 'rev-sse');
+
+  // 9c. Non-stale unlocked() /api/panes with a new redaction_rev applies PANES, updates PANE_REDACTION_REV,
+  // wipes term:/peek:/tail: histories (preserving chat:), and re-renders consoles!
+  await ctx._unlocked();
+  assert.equal(pendingPaneFetches.length, 1);
+  pendingPaneFetches.shift()({
+    ok: true,
+    json: async () => ({
+      redaction_rev: 'rev-new',
+      panes: { agy: { plain_content: 'redacted-from-unlock', updated_at: '2026-12-01T10:00:30Z' } },
+    }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ctx._getPaneState().PANES.agy.plain_content, 'redacted-from-unlock');
+  assert.equal(ctx._getPaneState().rev, 'rev-new');
+  assert.equal(STREAMS['term:agy:reader'], undefined, 'non-stale unlocked /api/panes rev change must wipe term: history');
+  assert.equal(STREAMS['peek:agy'], undefined, 'non-stale unlocked /api/panes rev change must wipe peek: history');
+  assert.equal(STREAMS['tail:agy'], undefined, 'non-stale unlocked /api/panes rev change must wipe tail: history');
+  assert.ok(STREAMS['chat:agy'], 'non-stale unlocked /api/panes rev change must preserve chat: stream');
+  assert.equal(fakeTerm._sig, null);
+  assert.equal(fakeTerm.innerHTML, '');
+  assert.equal(HTML_CACHE.peerOverview, null);
+  assert.equal(renderConsolesCalls, 2, 'non-stale unlocked /api/panes must re-render consoles');
 }
 
 console.log('Dashboard 3s tick perf regression checks passed');
