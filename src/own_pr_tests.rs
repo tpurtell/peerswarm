@@ -786,6 +786,181 @@ fn a_pr_returned_twice_in_one_poll_is_two_saves() {
     assert_new(&c, 101, "the same poll returned it twice");
 }
 
+#[test]
+fn a_rollback_on_the_first_row_saves_nothing_after_it() {
+    let snapshot = |c: &Connection| -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in [
+            "SELECT 'entry '||remote_id||' '||COALESCE(read_revision,'-') FROM gh_intake",
+            "SELECT key||'='||value FROM schema_meta WHERE key GLOB 'gh_own_pr_*' ORDER BY key",
+            "SELECT 'activity '||COUNT(*) FROM gh_intake_activity",
+            "SELECT 'cursor '||cursor FROM gh_intake_poll WHERE repo='demo/project' AND feed='issues'",
+        ] {
+            let mut stmt = c.prepare(sql).unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            out.extend(rows.map(|row| row.unwrap()));
+        }
+        out
+    };
+    // Each made-up failure undoes the whole save. Only the first row can cause the last one.
+    for (case, setup, when) in [
+        ("begin", "DELETE FROM schema_meta WHERE key='gh_own_pr_state';", "NEW.key='gh_own_pr_state'"),
+        ("finish", "", "NEW.key='gh_own_pr_state'"),
+        ("the first row", "", "NEW.key='gh_own_pr_obs:1' AND (SELECT number FROM gh_intake WHERE id=1)=101"),
+    ] {
+        let (_dir, mut c) = db();
+        for number in [102, 103] {
+            land(&c, number); // these would be marked if they were saved
+        }
+        c.execute_batch(&format!(
+            "{setup} CREATE TRIGGER fail BEFORE INSERT ON schema_meta WHEN {when}
+             BEGIN SELECT RAISE(ROLLBACK,'made-up failure'); END;"
+        ))
+        .unwrap();
+        let before = snapshot(&c);
+        let rows = [row(101), row(102), row(103)];
+        let report = poll_with(&mut c, &config(), at(POLL1), |endpoint| {
+            let issues = endpoint.starts_with("repos/demo/project/issues?");
+            // The other feeds would save their own state, so they fail first in this test.
+            if issues { Ok(rows.to_vec()) } else { bail!("not used here") }
+        })
+        .unwrap();
+        assert!(snapshot(&c) == before, "WRONGLY SAVED: something after a rollback in {case}");
+        assert!(report.failures.iter().any(|f| f.contains("rolled back")), "{case}");
+    }
+}
+
+#[test]
+fn a_proven_pr_first_seen_on_page_two_is_marked_in_that_poll() {
+    let (_dir, mut c) = db();
+    land(&c, 101);
+    let report = poll_with(&mut c, &config(), at(POLL1), |endpoint| {
+        Ok(if !endpoint.starts_with("repos/demo/project/issues?") {
+            vec![]
+        } else if endpoint.contains("&page=1&") {
+            (201..=300).map(row).collect()
+        } else {
+            vec![row(101)]
+        })
+    })
+    .unwrap();
+    assert!(report.failures.is_empty() && report.warnings.is_empty());
+    assert_seen(&c, 101, "first seen on page 2, in that poll");
+    assert_new(&c, 201, "page 1, with no landing");
+}
+
+#[test]
+fn the_history_is_read_only_for_pending_prs_with_a_matching_merge() {
+    let (_dir, mut c) = db();
+    poll(&mut c, &config(), POLL1, &[row(101), row(102)]);
+    land(&c, 999); // a merge that matches no pending PR
+    let rows = on_scan_row(0, || {});
+    poll(&mut c, &config(), "2026-12-01T03:20:00Z", &[]);
+    assert_eq!(rows.get(), 0, "THE HISTORY WAS READ WITHOUT A MATCHING MERGE");
+    assert_eq!(observations(&c), 2);
+    let id = land(&c, 101);
+    let history = History::read(&mut c).unwrap().unwrap();
+    assert_eq!(history.by_merge.keys().copied().collect::<Vec<_>>(), [id]);
+    assert_eq!(history.numbers, HashSet::from([101]));
+    poll(&mut c, &config(), POLL2, &[]);
+    stop_scan_hook();
+    assert_seen(&c, 101, "a matching merge");
+    assert_new(&c, 102, "no matching merge");
+}
+
+/// Known limit, the same as for an entry that TJ has read: a change that leaves the revision the
+/// same, such as a label without a new `updated_at`, does not make the entry new again. This can
+/// hide one of TJ's manual changes to one of our landed PRs.
+#[test]
+fn known_limit_marked_entries_become_new_exactly_when_read_entries_do() {
+    const AUTO: i64 = 101;
+    const READ: i64 = 102; // TJ opened the entry
+    const THREAD: i64 = 103; // TJ marked the whole thread as seen
+    const ALL: [i64; 3] = [AUTO, READ, THREAD];
+    let later = "2026-12-01T03:20:00Z";
+    let mut changes: Vec<(String, Vec<(&str, Value)>, bool)> = vec![
+        ("title".into(), vec![("title", json!("Changed"))], true),
+        ("body".into(), vec![("body", json!("Changed"))], true),
+        ("reopened".into(), vec![("state", json!("open"))], true),
+        ("review or any other new update time".into(), vec![("updated_at", json!(later))], true),
+    ];
+    for (key, value) in unset_fields() {
+        changes.push((format!("{key}, same update time"), vec![(key, value.clone())], false));
+        changes.push((
+            format!("{key}, new update time"),
+            vec![(key, value), ("updated_at", json!(later))],
+            true,
+        ));
+    }
+    for (case, change, shown) in changes {
+        let (_dir, mut c) = db();
+        poll(&mut c, &config(), POLL1, &ALL.map(row));
+        land(&c, AUTO);
+        let sql = "SELECT id,revision FROM gh_intake WHERE remote_id=?1";
+        let (id, revision): (i64, String) = c
+            .query_row(sql, [format!("id:{}", READ * 10)], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        intake::mark_read(&mut c, id, &revision).unwrap();
+        let through = intake::tile_counts(&c).unwrap().through;
+        intake::mark_thread_seen(&mut c, "demo/project", THREAD, through).unwrap();
+        poll(&mut c, &config(), POLL2, &[]);
+        // Everything but the identity is the same, however the entry was marked.
+        let saved = |c: &Connection, number: i64| -> (bool, String, String, String, String) {
+            c.query_row(
+                "SELECT read_revision=revision,title,body,state,updated_at FROM gh_intake WHERE number=?1",
+                [number],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap()
+        };
+        for number in ALL {
+            assert_seen(&c, number, &case);
+            assert_eq!(saved(&c, number), saved(&c, AUTO), "{case}");
+        }
+        assert_eq!(observations(&c), 0, "{case}");
+        let changed = ALL.map(|number| {
+            let mut row = row(number);
+            for (key, value) in &change {
+                row[*key] = value.clone();
+            }
+            row
+        });
+        for t in ["2026-12-01T04:10:00Z", "2026-12-01T04:40:00Z"] {
+            poll(&mut c, &config(), t, &changed);
+            for number in ALL {
+                if shown {
+                    assert_new(&c, number, &case);
+                } else {
+                    assert_seen(&c, number, &case);
+                }
+            }
+            let unread = if shown { ALL.len() } else { 0 };
+            assert_eq!(intake::counts(&c).unwrap().unread, unread, "{case}");
+            assert_eq!(intake::tile_counts(&c).unwrap().unread, unread, "{case}");
+        }
+        // A new comment is its own entry, and shows on all three threads.
+        let report = poll_with(&mut c, &config(), at("2026-12-01T05:10:00Z"), |endpoint| {
+            Ok(if endpoint.starts_with("repos/demo/project/issues/comments?") {
+                ALL.map(|number| {
+                    json!({"id": number, "user": {"id": 42, "login": "owner"}, "body": "Made up",
+                        "html_url": format!("https://github.com/demo/project/pull/{number}#issuecomment-{number}"),
+                        "issue_url": format!("https://api.github.com/repos/demo/project/issues/{number}"),
+                        "created_at": later, "updated_at": later})
+                })
+                .to_vec()
+            } else {
+                vec![]
+            })
+        })
+        .unwrap();
+        assert!(report.failures.is_empty() && report.warnings.is_empty());
+        for number in ALL {
+            assert!(is_new(&c, number), "WRONGLY HIDDEN: a comment after {case}");
+        }
+        assert_eq!(intake::tile_counts(&c).unwrap().unread, ALL.len(), "{case}");
+    }
+}
+
 /// Runs `work` once, on the given event row of the next scan.
 fn on_scan_row(row: usize, mut work: impl FnMut() + 'static) -> std::rc::Rc<std::cell::Cell<usize>> {
     let count = std::rc::Rc::new(std::cell::Cell::new(0));
