@@ -15572,6 +15572,342 @@ fn test_agy_timer_row_still_counts_as_work_everywhere_else() {
     assert_eq!(peer.keys(), "");
 }
 
+/// Cause 2: too much unacknowledged mail stops every nudge of an idle coordinator, however long ago the last one was.
+#[test]
+fn test_nudge_still_comes_when_only_a_backlog_opened_the_breaker() {
+    let peer = nudge_peer("agy", &format!("  Done.\n{RULE}\n>\n{RULE}\n? for shortcuts                             Gemini 4 Neon · high\n"));
+    add_mail(&peer, 1, 60);
+    assert!(tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap().nudged, "a first, normal nudge");
+    let one = nudge_keys("agy", 1);
+    assert_eq!(peer.keys(), one);
+    add_mail(&peer, 2, 60);
+    nudge_time_passes(&peer, 599 - 5);
+    let early = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
+    assert_eq!((early.nudged, peer.keys()), (false, one.clone()), "{}", early.reason);
+    nudge_time_passes(&peer, 10);
+    let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
+    assert!(out.nudged, "missed nudge: {}", out.reason);
+    assert_eq!(peer.keys(), one + &nudge_keys("agy", 3));
+    assert_eq!(tmux::get_peer_record(&peer.conn, "agy").unwrap().breaker_state, "open", "the breaker stays open");
+}
+
+/// Makes `secs` pass, by moving the saved times back: the last nudge, and this feature's own record if there is one.
+fn nudge_time_passes(peer: &FakeUsagePeer, secs: i64) {
+    let back = |t: &str| match chrono::DateTime::parse_from_rfc3339(t) {
+        Ok(at) => (at.with_timezone(&chrono::Utc) - chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        Err(_) => t.to_string(), // a damaged time stays damaged
+    };
+    if let Some(at) = tmux::get_peer_record(&peer.conn, peer.cli).unwrap().last_nudge_at {
+        peer.conn.execute("UPDATE peers SET last_nudge_at=?1 WHERE id=?2", [back(&at), peer.cli.to_string()]).unwrap();
+    }
+    let key = format!("nudge.backlog.{}", peer.cli);
+    if let Some(saved) = peerswarm::db::get_meta(&peer.conn, &key) {
+        let mut record: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        for field in ["at", "hold_until"] {
+            if let Some(t) = record[field].as_str().map(back) { record[field] = t.into(); }
+        }
+        peerswarm::db::set_meta(&peer.conn, &key, &record.to_string()).unwrap();
+    }
+}
+
+/// `secs` from now, in the saved format.
+fn nudge_time(secs: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(secs)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// An idle screen of each CLI, with no helpers or timers.
+fn plain_idle(cli: &str) -> String {
+    match cli {
+        "agy" => format!("  Done.\n{RULE}\n>\n{RULE}\n? for shortcuts                             Gemini 4 Neon · high\n"),
+        "claude" => format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on\n"),
+        _ => helper_screens()[0].3.clone(),
+    }
+}
+
+/// Saves a valid record whose last nudge was 2 hours ago, so a backlog nudge is due now.
+fn backlog_nudge_is_due(peer: &FakeUsagePeer) {
+    let record = serde_json::json!({"at": nudge_time(-7200), "step": 3, "through": 0, "acked": 0, "hold_until": null});
+    peerswarm::db::set_meta(&peer.conn, &format!("nudge.backlog.{}", peer.cli), &record.to_string()).unwrap();
+    peer.conn.execute("UPDATE peers SET last_nudge_at=?1, nudge_count=1 WHERE id=?2", [nudge_time(-7200), peer.cli.to_string()]).unwrap();
+}
+
+/// Acknowledges this peer's oldest (or newest) waiting message.
+fn ack_one(peer: &FakeUsagePeer, newest: bool) {
+    let pick = if newest { "MAX(id)" } else { "MIN(id)" };
+    assert_eq!(peer.conn.execute(&format!("UPDATE messages SET acked_at=?1 WHERE id=(SELECT {pick} FROM messages WHERE to_peer=?2 AND acked_at IS NULL)"),
+        [nudge_time(0), peer.cli.to_string()]).unwrap(), 1);
+}
+
+/// No nudge 30 seconds before `wait` has passed since the last one, and one soon after it. `keys` is everything typed so far.
+fn next_nudge_comes_after(peer: &FakeUsagePeer, wait: i64, unacked: i64, keys: &mut String, why: &str) {
+    let nudge = || tmux::maybe_nudge_peer(&peer.ws, &peer.conn, peer.cli, None, false).unwrap();
+    nudge_time_passes(peer, wait - 30);
+    let early = nudge();
+    assert!(!early.nudged, "wrong nudge, before {wait}s: {why}");
+    assert_eq!(peer.keys(), *keys, "wrong nudge, before {wait}s: {why}");
+    nudge_time_passes(peer, 35);
+    let out = nudge();
+    assert!(out.nudged, "missed nudge, after {wait}s: {why}: {}", out.reason);
+    keys.push_str(&nudge_keys(peer.cli, unacked));
+    assert_eq!(peer.keys(), *keys, "{why}");
+}
+
+#[test]
+fn test_backlog_nudges_wait_longer_until_waiting_mail_is_acknowledged() {
+    let peer = nudge_peer("codex", &plain_idle("codex"));
+    add_mail(&peer, 4, 60);
+    let mut keys = String::new();
+    assert!(!tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "codex", None, false).unwrap().nudged, "wrong nudge: straight away");
+    for wait in [600, 1200, 2400, 3600, 3600] {
+        next_nudge_comes_after(&peer, wait, 4, &mut keys, "nothing acknowledged (a new install starts at 10 minutes)");
+    }
+    add_mail(&peer, 1, 0);
+    next_nudge_comes_after(&peer, 3600, 5, &mut keys, "new mail only");
+    add_mail(&peer, 1, 0);
+    ack_one(&peer, true);
+    next_nudge_comes_after(&peer, 3600, 5, &mut keys, "only mail newer than the last nudge was acknowledged");
+    ack_one(&peer, false);
+    next_nudge_comes_after(&peer, 600, 4, &mut keys, "mail that was waiting was acknowledged");
+    next_nudge_comes_after(&peer, 1200, 4, &mut keys, "nothing acknowledged since");
+}
+
+/// Both limits, for all three coordinators. The breaker's state and reason stay as they were.
+#[test]
+fn test_backlog_nudges_cover_both_limits_and_every_coordinator() {
+    for cli in ["agy", "claude", "codex"] {
+        for (count, age, reason) in [(3, 60, "unacked inbox depth"), (1, 700, "oldest unacked message")] {
+            let peer = nudge_peer(cli, &plain_idle(cli));
+            add_mail(&peer, count, age);
+            backlog_nudge_is_due(&peer);
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, None, false).unwrap();
+            assert!(out.nudged, "missed nudge, {cli}, {reason}: {}", out.reason);
+            let keys = nudge_keys(cli, count as i64);
+            assert_eq!(peer.keys(), keys);
+            assert!(!tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, None, false).unwrap().nudged, "wrong nudge, {cli}: a second one");
+            assert_eq!(peer.keys(), keys);
+            let record = tmux::get_peer_record(&peer.conn, cli).unwrap();
+            assert_eq!(record.breaker_state, "open");
+            assert!(record.breaker_reason.unwrap().starts_with(reason));
+            let acked: i64 = peer.conn.query_row("SELECT COUNT(*) FROM messages WHERE acked_at IS NOT NULL", [], |r| r.get(0)).unwrap();
+            assert_eq!(acked, 0);
+        }
+    }
+}
+
+/// A backlog nudge is due in every case, so only the named reason can stop it. Nothing may be typed or claimed.
+#[test]
+fn test_backlog_nudge_is_blocked_by_every_other_reason() {
+    let sql = |text: &'static str| move |peer: &FakeUsagePeer| { assert_eq!(peer.conn.execute(text, []).unwrap(), 1); };
+    let idle = plain_idle("agy");
+    let working = idle.replace("  Done.", "⣟  Generating...").replace("? for shortcuts", "esc to cancel  ");
+    type Setup = Box<dyn Fn(&FakeUsagePeer)>;
+    let cases: Vec<(&str, String, Setup, bool)> = vec![
+        ("nothing else", idle.clone(), Box::new(|_: &FakeUsagePeer| ()), true),
+        ("draining", idle.clone(), Box::new(sql("UPDATE peers SET schedule_state='draining' WHERE id='agy'")), true),
+        ("a crash loop whose reason a later check replaced", idle.clone(), Box::new(|peer: &FakeUsagePeer| {
+            // Exactly what check_and_recover_crashed_peers saves.
+            peer.conn.execute("UPDATE peers SET desired_state='crashed', breaker_state='open', breaker_reason='crash loop detected', breaker_tripped_at=?1 WHERE id='agy'", [nudge_time(-60)]).unwrap();
+            let health = tmux::probe_peer_health(&peer.ws, &peer.conn, "agy").unwrap();
+            assert!(health.breaker_reason.unwrap().starts_with("unacked inbox depth"), "the reason was not replaced, so this proves nothing");
+        }), false),
+        ("stopped", idle.clone(), Box::new(sql("UPDATE peers SET desired_state='stopped' WHERE id='agy'")), false),
+        ("an unknown saved state", idle.clone(), Box::new(sql("UPDATE peers SET desired_state='something' WHERE id='agy'")), false),
+        ("paused", idle.clone(), Box::new(sql("UPDATE peers SET schedule_state='paused' WHERE id='agy'")), false),
+        ("an unknown schedule state", idle.clone(), Box::new(sql("UPDATE peers SET schedule_state='something' WHERE id='agy'")), false),
+        ("a quota stop", idle.replace("  Done.", "You have reached your weekly limit."), Box::new(|_: &FakeUsagePeer| ()), false),
+        ("a rate limit", idle.replace("  Done.", "Error: 429 too many requests"), Box::new(|_: &FakeUsagePeer| ()), false),
+        ("work", working, Box::new(|_: &FakeUsagePeer| ()), false),
+        ("a draft", idle.replace(">\n", "> half a message\n"), Box::new(|_: &FakeUsagePeer| ()), false),
+        ("an approval", idle.replace("  Done.", "Permission required"), Box::new(|_: &FakeUsagePeer| ()), false),
+        ("a running wait", idle.clone(), Box::new(|peer: &FakeUsagePeer| {
+            peer.conn.execute("UPDATE peers SET waiter_pid=?1 WHERE id='agy'", [std::process::id()]).unwrap();
+        }), false),
+        ("a dead pane", idle.clone(), Box::new(|peer: &FakeUsagePeer| peer.tmux(&["kill-pane", "-t", &peer.target])), false),
+    ];
+    let mut problems = Vec::new();
+    for (name, screen, setup, want) in &cases {
+        let peer = nudge_peer("agy", screen);
+        add_mail(&peer, 3, 60);
+        backlog_nudge_is_due(&peer);
+        setup(&peer);
+        let before = peerswarm::db::get_meta(&peer.conn, "nudge.backlog.agy");
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
+        let keys = peer.keys();
+        let claimed = peerswarm::db::get_meta(&peer.conn, "nudge.backlog.agy") != before;
+        let want_keys = if *want { nudge_keys("agy", 3) } else { String::new() };
+        if (out.nudged, claimed) != (*want, *want) || keys != want_keys {
+            problems.push(format!("{} nudge, {name}: claimed={claimed} keys={keys} {}", if *want { "missed" } else { "wrong" }, out.reason));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn test_backlog_waits_continue_after_a_restart_and_reset_breaker() {
+    let mut peer = nudge_peer("agy", &plain_idle("agy"));
+    add_mail(&peer, 3, 60);
+    let mut keys = String::new();
+    assert!(!tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap().nudged);
+    next_nudge_comes_after(&peer, 600, 3, &mut keys, "first");
+    next_nudge_comes_after(&peer, 1200, 3, &mut keys, "second");
+    peer.conn = open_workspace_db(&peer.ws).unwrap();
+    state::init_workspace(&peer.ws, true).unwrap();
+    peer.conn.execute("UPDATE peers SET desired_state='running' WHERE id='agy'", []).unwrap();
+    tmux::reset_breaker(&peer.conn, "agy").unwrap();
+    tmux::record_heartbeat(&peer.conn, "agy", None).unwrap();
+    next_nudge_comes_after(&peer, 2400, 3, &mut keys, "after a restart, reset-breaker and a heartbeat");
+}
+
+/// Missing, damaged or impossible data, including after the clock goes back: no nudge for 60 minutes after it is first
+/// found, whatever is acknowledged, and then one.
+#[test]
+fn test_backlog_nudge_waits_an_hour_after_missing_or_invalid_data() {
+    use serde_json::{json, Value};
+    let peer = nudge_peer("agy", &plain_idle("agy"));
+    add_mail(&peer, 3, 60);
+    let mut keys = String::new();
+    let key = "nudge.backlog.agy";
+    let valid = || json!({"at": nudge_time(-7200), "step": 0, "through": 0, "acked": 0, "hold_until": null});
+    let with = |field: &str, value: Value| { let mut r = valid(); r[field] = value; Some(r.to_string()) };
+    let old = Some(nudge_time(-7200));
+    let cases: Vec<(&str, Option<String>, Option<String>, i64)> = vec![
+        ("no record, but an earlier nudge", None, old.clone(), 1),
+        ("no record, time or count, but an earlier nudge event", None, None, 0),
+        ("not JSON", Some("not json".into()), old.clone(), 1),
+        ("an unknown field", with("extra", json!(1)), old.clone(), 1),
+        ("an impossible step", with("step", json!(9)), old.clone(), 1),
+        ("more acknowledged than sent", with("acked", json!(5)), old.clone(), 1),
+        ("the clock went back, so the record is in the future", with("at", json!(nudge_time(3600))), old.clone(), 1),
+        ("a wait that is too long", with("hold_until", json!(nudge_time(90000))), old.clone(), 1),
+        ("a damaged last nudge time", with("step", json!(0)), Some("yesterday".into()), 1),
+        ("a count with no last nudge time", with("step", json!(0)), None, 3),
+        ("a value that is not text", Some("BLOB".into()), old.clone(), 1),
+    ];
+    for (name, record, last, count) in cases {
+        peerswarm::db::delete_meta(&peer.conn, key).unwrap();
+        if let Some(record) = &record { peerswarm::db::set_meta(&peer.conn, key, record).unwrap(); }
+        if record.as_deref() == Some("BLOB") { peer.conn.execute("UPDATE schema_meta SET value=x'00ff' WHERE key=?1", [key]).unwrap(); }
+        peer.conn.execute("UPDATE peers SET last_nudge_at=?1, nudge_count=?2 WHERE id='agy'", rusqlite::params![last, count]).unwrap();
+        if count == 0 { peerswarm::db::log_event(&peer.conn, "peer.nudge", "agy", "earlier nudge", None).unwrap(); }
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
+        assert!(!out.nudged, "wrong nudge, straight away: {name}");
+        assert_eq!(peer.keys(), keys, "wrong nudge, straight away: {name}");
+        add_mail(&peer, 1, 0);
+        ack_one(&peer, false);
+        next_nudge_comes_after(&peer, 3600, 3, &mut keys, name);
+    }
+    // The clock went back, so the last nudge is in the future. The old cooldown check still blocks until then.
+    peerswarm::db::set_meta(&peer.conn, key, &valid().to_string()).unwrap();
+    peer.conn.execute("UPDATE peers SET last_nudge_at=?1 WHERE id='agy'", [nudge_time(1800)]).unwrap();
+    assert!(!tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap().nudged, "wrong nudge: last nudge in the future");
+    assert_eq!(peer.keys(), keys);
+}
+
+/// Another process is part-way through its claim. This one must wait for it, see it, and not nudge too.
+#[test]
+fn test_backlog_nudge_claim_is_atomic() {
+    use peerswarm::nudge::claim_backlog_nudge;
+    let peer = nudge_peer("agy", &plain_idle("agy"));
+    add_mail(&peer, 3, 60);
+    backlog_nudge_is_due(&peer);
+    let text = "Example backlog nudge";
+    let second = open_workspace_db(&peer.ws).unwrap();
+    peer.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let record = serde_json::json!({"at": nudge_time(0), "step": 3, "through": 3, "acked": 0, "hold_until": null});
+    peerswarm::db::set_meta(&peer.conn, "nudge.backlog.agy", &record.to_string()).unwrap();
+    peer.conn.execute("UPDATE peers SET last_nudge_at=?1 WHERE id='agy'", [nudge_time(0)]).unwrap();
+    let other = thread::spawn(move || claim_backlog_nudge(&second, "agy").unwrap());
+    thread::sleep(Duration::from_secs(1));
+    peer.conn.execute_batch("COMMIT").unwrap();
+    tmux::send_tmux_line(&peer.target, text).unwrap();
+    let claimed = other.join().unwrap().is_none();
+    if claimed { tmux::send_tmux_line(&peer.target, text).unwrap(); }
+    let hex: String = format!("{text}\r").bytes().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(peer.keys(), hex, "wrong nudge: both processes sent one");
+    assert!(!claimed);
+
+    // Two that start together: exactly one is claimed.
+    backlog_nudge_is_due(&peer);
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let both: Vec<_> = (0..2).map(|_| {
+        let (gate, conn) = (gate.clone(), open_workspace_db(&peer.ws).unwrap());
+        thread::spawn(move || { gate.wait(); claim_backlog_nudge(&conn, "agy").unwrap().is_none() })
+    }).collect();
+    assert_eq!(both.into_iter().map(|t| t.join().unwrap()).filter(|c| *c).count(), 1);
+
+    // Inside someone else's transaction, it never claims, because typing would hold the database lock.
+    backlog_nudge_is_due(&peer);
+    peer.conn.execute_batch("BEGIN").unwrap();
+    assert!(claim_backlog_nudge(&peer.conn, "agy").unwrap().is_some());
+    peer.conn.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(peer.keys(), hex);
+}
+
+/// A process that stops between its claim and typing still used up that nudge. And when typing starts, the claim is
+/// already saved and the database lock is free.
+#[test]
+fn test_backlog_nudge_claim_counts_after_a_crash_and_no_lock_is_held_while_typing() {
+    let mut peer = nudge_peer("agy", &plain_idle("agy"));
+    add_mail(&peer, 3, 60);
+    let mut keys = String::new();
+    assert!(!tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap().nudged);
+    nudge_time_passes(&peer, 605);
+    assert!(peerswarm::nudge::claim_backlog_nudge(&peer.conn, "agy").unwrap().is_none());
+    peer.conn = open_workspace_db(&peer.ws).unwrap(); // it stopped here, before typing
+    assert_eq!(peer.keys(), "");
+    next_nudge_comes_after(&peer, 1200, 3, &mut keys, "after a claim that was never typed");
+
+    backlog_nudge_is_due(&peer);
+    let before = peerswarm::db::get_meta(&peer.conn, "nudge.backlog.agy").unwrap();
+    let (log, typed, other) = (peer.dir.join("keys.log"), keys.len(), open_workspace_db(&peer.ws).unwrap());
+    other.busy_timeout(Duration::ZERO).unwrap();
+    let watch = thread::spawn(move || {
+        let started = Instant::now();
+        while std::fs::read_to_string(&log).unwrap().len() <= typed {
+            assert!(started.elapsed() < Duration::from_secs(20), "nothing was typed");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let lock = other.execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+        (lock.is_ok(), peerswarm::db::get_meta(&other, "nudge.backlog.agy").unwrap())
+    });
+    assert!(tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap().nudged, "missed nudge");
+    let (lock_was_free, saved) = watch.join().unwrap();
+    assert!(lock_was_free, "the database lock was held while typing");
+    assert_ne!(saved, before, "the claim was not saved before typing");
+    keys.push_str(&nudge_keys("agy", 3));
+    assert_eq!(peer.keys(), keys);
+}
+
+/// Old mail does not open the breaker while agy's timer row makes its status busy, so agy gets the same waits there,
+/// not a nudge each cooldown. This runs the server's own check.
+#[test]
+fn test_old_mail_behind_agys_timer_row_uses_the_same_waits() {
+    let mut peer = nudge_peer("agy", AGY_TIMER_IDLE);
+    peer.ws.config.health.auto_nudge_on_mail = true;
+    add_mail(&peer, 1, 700);
+    let mut keys = String::new();
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    assert_eq!(peer.keys(), keys, "wrong nudge: straight away");
+    for wait in [600, 1200] {
+        nudge_time_passes(&peer, wait - 30);
+        peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+        assert_eq!(peer.keys(), keys, "wrong nudge, before {wait}s");
+        nudge_time_passes(&peer, 35);
+        peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+        keys.push_str(&nudge_keys("agy", 1));
+        assert_eq!(peer.keys(), keys, "missed nudge, after {wait}s");
+        let record = tmux::get_peer_record(&peer.conn, "agy").unwrap();
+        assert_eq!((record.status.as_str(), record.breaker_state.as_str()), ("busy", "closed"));
+    }
+    // The server's check also lets a backlog nudge through when the breaker is open.
+    add_mail(&peer, 3, 60);
+    backlog_nudge_is_due(&peer);
+    peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+    keys.push_str(&nudge_keys("agy", 4));
+    assert_eq!(peer.keys(), keys, "missed nudge: backlog");
+    assert_eq!(tmux::get_peer_record(&peer.conn, "agy").unwrap().breaker_state, "open");
+}
+
 // Isolated read-only GH intake: no collector, no resource/job/tmux startup, no GH calls.
 // All writes go to a unique fixture DB and proposal mail is local to that fixture.
 #[test]

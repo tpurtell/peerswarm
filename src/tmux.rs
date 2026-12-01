@@ -57,6 +57,9 @@ pub struct PeerHealth {
     /// For normal nudges ONLY (item #144), from the same screen as `status`: idle, or `agy_idle_except_timer`.
     #[serde(skip)]
     pub idle_for_nudge: bool,
+    /// For normal nudges ONLY (item #144): the breaker is open, and unacknowledged mail is the only reason.
+    #[serde(skip)]
+    pub only_backlog_opened_breaker: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2816,17 +2819,20 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
     let mut breaker_reason = rec.breaker_reason.clone();
     let mut breaker_tripped_at = rec.breaker_tripped_at.clone();
 
+    let mut over_backlog_limit = false; // set only if no other reason comes first
     let trip_reason: Option<String> = if status == "quota_exhausted" {
         Some(diagnostic.clone().unwrap_or_else(|| "quota or auth exhausted".to_string()))
     } else if !pane_alive && !waiter_alive {
         Some("peer tmux pane is not running".to_string())
     } else if unacked_count >= ws.config.health.max_unacked_depth {
+        over_backlog_limit = true;
         Some(format!(
             "unacked inbox depth {} >= threshold {}",
             unacked_count, ws.config.health.max_unacked_depth
         ))
     } else if let Some(age) = oldest_unacked_age_secs {
         if age >= ws.config.health.max_unacked_age_secs && status != "busy" {
+            over_backlog_limit = true;
             Some(format!(
                 "oldest unacked message is {}s old (>= {}s) while peer is {}",
                 age, ws.config.health.max_unacked_age_secs, status
@@ -2918,6 +2924,13 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
     }
 
     let idle_for_nudge = status == "idle" || (status == "busy" && agy_only_timer);
+    // A crash loop's reason text can already be replaced by a backlog, so check
+    // the saved state too. Any value not listed here blocks the nudge.
+    let only_backlog_opened_breaker = breaker_state == "open"
+        && over_backlog_limit
+        && pane_alive
+        && rec.desired_state == "running"
+        && matches!(rec.schedule_state.as_str(), "active" | "draining");
     Ok(PeerHealth {
         id: peer_id.to_string(),
         vendor: peer_cfg.vendor.clone(),
@@ -2949,6 +2962,7 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
         status_evidence_hash: evidence_hash,
         status_dismissed,
         idle_for_nudge,
+        only_backlog_opened_breaker,
     })
 }
 
@@ -3336,9 +3350,10 @@ pub fn maybe_nudge_peer(
         });
     };
     let health = probe_peer_health(ws, conn, peer_id)?;
+    let mut claimed = false;
 
     if !force {
-        if health.breaker_state == "open" {
+        if health.breaker_state == "open" && !health.only_backlog_opened_breaker {
             return Ok(NudgeOutcome {
                 peer_id: peer_id.to_string(),
                 nudged: false,
@@ -3384,6 +3399,16 @@ pub fn maybe_nudge_peer(
                 }
             }
         }
+        // The age limit skips a busy peer. An agy that is only busy because of its timer row is idle,
+        // so it gets the same waits, even though the breaker is closed.
+        let old_mail_behind_timer = health.status == "busy"
+            && health.oldest_unacked_age_secs.is_some_and(|age| age >= ws.config.health.max_unacked_age_secs);
+        if health.only_backlog_opened_breaker || old_mail_behind_timer {
+            if let Some(reason) = crate::nudge::claim_backlog_nudge(conn, peer_id)? {
+                return Ok(NudgeOutcome { peer_id: peer_id.to_string(), nudged: false, reason });
+            }
+            claimed = true;
+        }
     }
 
     if !health.pane_alive {
@@ -3408,6 +3433,10 @@ pub fn maybe_nudge_peer(
         });
     send_tmux_line(&health.tmux_target, &text)?;
 
+    if !claimed {
+        // If this fails, the time saved below still counts as the last nudge.
+        let _ = crate::nudge::note_other_nudge(conn, peer_id);
+    }
     conn.execute(
         "UPDATE peers SET last_nudge_at = ?1, nudge_count = nudge_count + 1 WHERE id = ?2",
         params![now_iso(), peer_id],

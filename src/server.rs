@@ -298,7 +298,7 @@ pub fn collect_once(
             && health.pane_alive
             && health.idle_for_nudge
             && !health.waiter_alive
-            && health.breaker_state != "open"
+            && (health.breaker_state != "open" || health.only_backlog_opened_breaker)
             && health.unacked_count > 0
             && health.oldest_unacked_age_secs.unwrap_or(0) >= 15
         {
@@ -3749,6 +3749,7 @@ fn cached_peer_health(ws: &Workspace, conn: &Connection) -> Result<Vec<tmux::Pee
             status_evidence_hash,
             status_dismissed,
             idle_for_nudge: false, // saved state only: never used to nudge
+            only_backlog_opened_breaker: false,
         });
     }
     Ok(out)
