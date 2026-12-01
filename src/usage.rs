@@ -169,25 +169,18 @@ pub fn parse_agy_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
         out.account_label = Some(c[1].to_string());
     }
 
-    // Split primary GEMINI MODELS section vs secondary CLAUDE AND GPT MODELS section
-    // (in either order). Each one ends where the other starts.
-    let (gemini, secondary) = (text.find("GEMINI MODELS"), text.find("CLAUDE AND GPT MODELS"));
-    let start = gemini.unwrap_or(0);
-    let gemini_sec = &text[start..secondary.filter(|&s| s >= start).unwrap_or(text.len())];
-    let secondary_sec = secondary.map(|s| &text[s..gemini.filter(|&g| g > s).unwrap_or(text.len())]);
-
-    if let Some((pct, reset)) = extract_agy_block(gemini_sec, "Weekly Limit Remaining", now) {
+    // Both groups have the same limit names. Without its heading, a limit's group isn't known, so it is never guessed.
+    let gemini = agy_group(&text, "GEMINI MODELS")?;
+    if let Some((pct, reset)) = extract_agy_block(&gemini, "Weekly Limit Remaining", now) {
         out.weekly_remaining_pct = Some(pct);
         out.weekly_resets_at = reset;
     }
-    if let Some((pct, reset)) = extract_agy_block(gemini_sec, "Five Hour Limit Remaining", now) {
+    if let Some((pct, reset)) = extract_agy_block(&gemini, "Five Hour Limit Remaining", now) {
         out.five_hour_remaining_pct = Some(pct);
         out.five_hour_resets_at = reset;
     }
-    if let Some(sec) = secondary_sec {
-        if let Some((pct, _)) = extract_agy_block(sec, "Weekly Limit Remaining", now) {
-            out.secondary_pool_remaining_pct = Some(pct);
-        }
+    if let Some(other) = agy_group(&text, "CLAUDE AND GPT MODELS") {
+        out.secondary_pool_remaining_pct = extract_agy_block(&other, "Weekly Limit Remaining", now).map(|(pct, _)| pct);
     }
 
     if out.weekly_remaining_pct.is_none() && out.five_hour_remaining_pct.is_none() {
@@ -206,29 +199,30 @@ fn lines_under(after_heading: &str, is_heading: fn(&str) -> bool) -> String {
     std::iter::once(same_line).chain(lines.take(4).take_while(|l| !is_heading(l))).collect::<Vec<_>>().join("\n")
 }
 
-fn extract_agy_block(
-    section: &str,
-    header: &str,
-    now: DateTime<Utc>,
-) -> Option<(f64, Option<String>)> {
-    let idx = section.find(header)?;
-    let window = lines_under(&section[idx + header.len()..], |l| l.contains("Limit Remaining") || l.trim_end().ends_with(" MODELS"));
+/// The trimmed rows of one group on agy's usage screen: from its heading, alone on its row, to the next group's heading.
+fn agy_group<'a>(text: &'a str, name: &str) -> Option<Vec<&'a str>> {
+    let rows: Vec<&str> = text.lines().map(str::trim).collect();
+    let heading = rows.iter().position(|row| *row == name)?;
+    let next_group = |row: &&&str| !(**row == "MODEL CREDITS" || row.ends_with(" MODELS") && !row.contains(char::is_lowercase));
+    Some(rows[heading + 1..].iter().take_while(next_group).copied().collect())
+}
 
-    static PCT_RE: OnceLock<Regex> = OnceLock::new();
-    let pct_re = PCT_RE.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)\s*%").unwrap());
-    let pct = pct_re
-        .captures(&window)?
-        .get(1)?
-        .as_str()
-        .parse::<f64>()
-        .ok()?
-        .clamp(0.0, 100.0);
+/// One limit, up to the next limit's heading. Its first row with text must be its own bar and percentage:
+///   [░░░░░░░░░░] 0.00%
+///   Refreshes in 1d 3h 22m
+/// A limit can have a message there instead, such as "Disabled: ...". A percentage in a message is never a value.
+fn extract_agy_block(group: &[&str], header: &str, now: DateTime<Utc>) -> Option<(f64, Option<String>)> {
+    let heading = group.iter().position(|row| *row == header)?;
+    let mut rows = group[heading + 1..].iter().take(4)
+        .take_while(|row| !row.ends_with("Limit Remaining")).filter(|row| !row.is_empty());
+
+    static VALUE_RE: OnceLock<Regex> = OnceLock::new();
+    let value_re = VALUE_RE.get_or_init(|| Regex::new(r"^\[[^\w\[\]]+\]\s*(\d+(?:\.\d+)?)\s*%$").unwrap());
+    let pct = value_re.captures(rows.next()?)?[1].parse::<f64>().ok()?.clamp(0.0, 100.0);
 
     static REF_RE: OnceLock<Regex> = OnceLock::new();
-    let ref_re = REF_RE.get_or_init(|| Regex::new(r"(?i)Refreshes\s+in\s+([^\n]+)").unwrap());
-    let reset = ref_re
-        .captures(&window)
-        .and_then(|c| parse_relative_duration(c[1].trim(), now));
+    let ref_re = REF_RE.get_or_init(|| Regex::new(r"(?i)^Refreshes\s+in\s+(.+)$").unwrap());
+    let reset = rows.find_map(|row| ref_re.captures(row)).and_then(|c| parse_relative_duration(&c[1], now));
 
     Some((pct, reset))
 }
@@ -5871,7 +5865,7 @@ mod reading_time_tests {
     #[test]
     fn each_source_gives_only_the_times_it_can_prove() {
         let now = at(0);
-        let agy = parse_agy_usage("Models & Quota\nGEMINI MODELS\nWeekly Limit Remaining\n61.50%\nRefreshes in 5d\nFive Hour Limit Remaining\n72.25%\n", now).unwrap();
+        let agy = parse_agy_usage("Models & Quota\nGEMINI MODELS\nWeekly Limit Remaining\n[██░] 61.50%\nRefreshes in 5d\nFive Hour Limit Remaining\n[██░] 72.25%\n", now).unwrap();
         let claude = parse_claude_usage("Current session\n10% used\nCurrent week (all models)\n38.5% used\n", now).unwrap();
         let bar = parse_status_bar_usage("codex", "GPT-6.2-Sol high · ~/example · Context 31% left · weekly 88% left · 5h 70% left\n", now).unwrap();
         for (name, r) in [("agy", agy), ("claude", claude), ("status bar", bar.clone())] {
@@ -5922,9 +5916,9 @@ mod reading_time_tests {
         let now = at(5);
         // (what, reading, weekly, 5-hour)
         for (name, parsed, weekly, five_hour) in [
-            ("agy: no weekly value", parse_agy_usage("Models & Quota\nGEMINI MODELS\nWeekly Limit Remaining\nFive Hour Limit Remaining\n72.25%\n", now), None, Some(72.25)),
-            ("agy: no 5-hour value", parse_agy_usage("Models & Quota\nGEMINI MODELS\nWeekly Limit Remaining\n61.5%\nFive Hour Limit Remaining\nCLAUDE AND GPT MODELS\nWeekly Limit Remaining\n9%\n", now), Some(61.5), None),
-            ("agy: the other models first", parse_agy_usage("CLAUDE AND GPT MODELS\nWeekly Limit Remaining\n9%\nGEMINI MODELS\nFive Hour Limit Remaining\n72.25%\n", now), None, Some(72.25)),
+            ("agy: no weekly value", parse_agy_usage("Models & Quota\nGEMINI MODELS\nWeekly Limit Remaining\nFive Hour Limit Remaining\n[██░] 72.25%\n", now), None, Some(72.25)),
+            ("agy: no 5-hour value", parse_agy_usage("Models & Quota\nGEMINI MODELS\nWeekly Limit Remaining\n[██░] 61.5%\nFive Hour Limit Remaining\nCLAUDE AND GPT MODELS\nWeekly Limit Remaining\n[░░░] 9%\n", now), Some(61.5), None),
+            ("agy: the other models first", parse_agy_usage("CLAUDE AND GPT MODELS\nWeekly Limit Remaining\n[░░░] 9%\nGEMINI MODELS\nFive Hour Limit Remaining\n[██░] 72.25%\n", now), None, Some(72.25)),
             ("claude: no session value", parse_claude_usage("Current session\nCurrent week (all models)\n40% used\n", now), Some(60.0), None),
             ("claude: no weekly value", parse_claude_usage("Current session\n10% used\nCurrent week (all models)\nCurrent week (Opus)\n95% used\n", now), None, Some(90.0)),
             ("claude: extra usage", parse_claude_usage("Current session\n10% used\nCurrent week (all models)\nExtra usage\n95% used\n", now), None, Some(90.0)),
@@ -5941,6 +5935,101 @@ mod reading_time_tests {
             let kept = if weekly.is_none() { (saved.weekly_remaining_pct, &times[0]) } else { (saved.five_hour_remaining_pct, &times[1]) };
             assert_eq!(kept, (Some(if weekly.is_none() { 84.0 } else { 83.0 }), &iso(0)), "{name}: the value that wasn't shown must keep its time");
         }
+    }
+
+    /// agy's whole usage screen at 0%, in the layout of a real 80x50 screen. The account, reset time and credits are made up.
+    const AGY_ZERO_SCREEN: &str = r#"└ Models & Quota
+
+  Account: person@example.com
+
+GEMINI MODELS
+  Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, O
+
+  Weekly Limit Remaining
+    [░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 0.00%
+    Refreshes in 1d 3h 22m
+
+  Five Hour Limit Remaining
+    Disabled: You have hit your weekly limit, the 5-hour limit does not currentl
+
+
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5
+
+  Weekly Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+
+  Five Hour Limit Remaining
+    [██████████████████████████████████████████████████] 100.00%
+    Quota available
+
+
+  │Within each group, models share a weekly limit and a 5-hour limit. Quota is
+  │consumed proportionally to the cost of the tokens. Thus, limits will last
+  │longer with shorter tasks or using more cost-effective models. The 5-hour
+  │limit smooths out aggregate demand to fairly distribute global capacity
+  │across all users, while your weekly limit is tied directly to your individual
+  │tier.
+
+MODEL CREDITS
+  Use your AI credits to fulfill model requests once you're out of quota.
+
+  AI Credit Overages: Enabled
+  Available AI Credits: 12345
+
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close
+esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12345
+"#;
+
+    fn agy_values(screen: &str) -> Option<(Option<f64>, Option<f64>)> {
+        parse_agy_usage(screen, at(5)).map(|p| (p.weekly_remaining_pct, p.five_hour_remaining_pct))
+    }
+
+    /// Both groups have the same limit names. Without "GEMINI MODELS" alone on its row, no limit can be Gemini's.
+    #[test]
+    fn agy_limits_without_the_exact_gemini_heading_are_never_geminis() {
+        let from = |row: usize| AGY_ZERO_SCREEN.lines().skip(row - 1).map(|l| format!("{l}\n")).collect::<String>();
+        for (name, screen) in [
+            ("only the bottom of the screen: the other group's 100%", from(19)),
+            ("only the other group's heading, with limits above it", from(8)),
+            ("only the other group's heading, with its limits above it too", format!("{}{}", from(19), from(16))),
+            ("the name only in a sentence", AGY_ZERO_SCREEN.replace("GEMINI MODELS\n", "See GEMINI MODELS below\n")),
+        ] {
+            assert!(screen != AGY_ZERO_SCREEN && screen.contains("Limit Remaining"), "{name}");
+            assert_eq!(agy_values(&screen), None, "{name}");
+        }
+    }
+
+    /// A value comes only from its limit's own bar row, and never from a message, another limit, another group or credits.
+    #[test]
+    fn agy_values_come_only_from_a_limits_own_bar_row() {
+        let zero = parse_agy_usage(AGY_ZERO_SCREEN, at(5)).unwrap();
+        assert_eq!((zero.weekly_remaining_pct, zero.five_hour_remaining_pct, zero.five_hour_resets_at.as_ref()), (Some(0.0), None, None));
+        let reset = (at(5) + ChronoDuration::minutes(27 * 60 + 22)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert_eq!((zero.weekly_resets_at.as_ref(), zero.exhausted, zero.credits_balance), (Some(&reset), true, None));
+        let (top, rest) = AGY_ZERO_SCREEN.split_once("    Disabled: ").unwrap();
+        let after = rest.split_once('\n').unwrap().1;
+        let five_hour = |rows: &str| format!("{top}{rows}\n{after}");
+        for message in ["    Disabled: you have used 100% of your weekly limit", "    100% of your weekly limit is used",
+            "    Disabled: weekly limit reached\n    100%", "    Disabled: [██████████] 100%", "    Disabled\n    [██████████] 100.00%"] {
+            assert_eq!(agy_values(&five_hour(message)), Some((Some(0.0), None)), "{message}");
+        }
+        assert_eq!(agy_values(&five_hour("    [███████░░░] 72.00%\n    Refreshes in 30m")), Some((Some(0.0), Some(72.0))), "a real row");
+        // There is no real sample of a weekly limit with a message.
+        let weekly = "GEMINI MODELS\n  Weekly Limit Remaining\n    Disabled: example\n\n  Five Hour Limit Remaining\n    [███████░░░] 72.00%\n\nCLAUDE AND GPT MODELS\n";
+        assert_eq!(agy_values(weekly), Some((None, Some(72.0))));
+        assert_eq!(parse_agy_usage(&AGY_ZERO_SCREEN.replace("12345", "0"), at(5)), Some(zero.clone()), "credits");
+        assert_eq!(agy_values(&AGY_ZERO_SCREEN.replace("100.00%", "3.00%")), Some((Some(0.0), None)), "the other group");
+
+        // Saving it changes only the weekly value. The older 5-hour value keeps its own time.
+        let (_tmp, conn) = test_db();
+        record_usage_snapshot(&conn, "agy", "default", &reading(Some(84.0), Some(83.0), None, Some(at(0)))).unwrap();
+        record_usage_snapshot(&conn, "agy", "default", &zero).unwrap();
+        let saved = account(&conn, "agy", "default");
+        assert_eq!((saved.weekly_remaining_pct, saved.five_hour_remaining_pct, saved.credits_balance), (Some(0.0), Some(83.0), None));
+        assert_eq!((saved.weekly_resets_at, saved.exhausted), (Some(reset), true));
+        assert_eq!(times(&conn, "agy", "default"), [iso(5), iso(0), None]);
     }
 
     #[test]
