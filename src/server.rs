@@ -1742,6 +1742,7 @@ fn handle_connection(
         "/api/stream" => {
             let slim = parse_bool_param(query, "slim");
             let include_series = !slim || parse_bool_param(query, "series");
+            let tick_mode = parse_bool_param(query, "hb");
             handle_sse_stream(
                 &mut stream,
                 &ws,
@@ -1749,6 +1750,7 @@ fn handle_connection(
                 &version,
                 slim,
                 include_series,
+                tick_mode,
                 renew_cookie.as_deref(),
                 sse_auth.as_ref(),
             )
@@ -2009,6 +2011,7 @@ fn handle_sse_stream(
     version: &Arc<AtomicU64>,
     slim: bool,
     include_series: bool,
+    tick_mode: bool,
     renew_cookie: Option<&str>,
     sse_auth: Option<&SseStreamAuth>,
 ) -> Result<()> {
@@ -2023,7 +2026,8 @@ fn handle_sse_stream(
     stream.flush()?;
 
     let mut last_ver = 0u64;
-    let mut last_pane_hash = String::new();
+    let mut last_snap_hash: Option<u64> = None;
+    let mut last_pane_hash: Option<String> = None;
     let mut last_chat_msg_id: i64 = db::open_workspace_db(ws)
         .ok()
         .and_then(|c| {
@@ -2139,22 +2143,39 @@ fn handle_sse_stream(
                 break;
             }
             last_ver = cur_ver;
-            if let Ok(snap) = build_snapshot_json_opts(ws, slim, include_series) {
-                let frame = format!("event: snapshot\ndata: {snap}\n\n");
-                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                    break;
-                }
-            }
-            if let Ok(panes) = build_panes_json(ws) {
-                let h = hash_str(&panes);
-                if h != last_pane_hash {
-                    if !sse_session_still_active(ws, sse_auth) {
-                        break;
-                    }
-                    last_pane_hash = h;
-                    let frame = format!("event: panes\ndata: {panes}\n\n");
+            if let Ok((payload, server_time)) = build_snapshot_value_opts(ws, slim, include_series) {
+                let h = if tick_mode {
+                    Some(snapshot_content_hash(&payload))
+                } else {
+                    None
+                };
+                if tick_mode && !chat_changed && ticks > 0 && h.is_some() && h == last_snap_hash {
+                    let tick_ev = serde_json::json!({ "server_time": server_time });
+                    let frame = format!("event: tick\ndata: {tick_ev}\n\n");
                     if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                         break;
+                    }
+                } else if let Ok(snap) = serde_json::to_string(&payload) {
+                    if h.is_some() {
+                        last_snap_hash = h;
+                    }
+                    let frame = format!("event: snapshot\ndata: {snap}\n\n");
+                    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+            if let Ok(fp) = panes_fingerprint(ws) {
+                if last_pane_hash.as_deref() != Some(fp.as_str()) {
+                    if let Ok(panes) = build_panes_json(ws) {
+                        if !sse_session_still_active(ws, sse_auth) {
+                            break;
+                        }
+                        last_pane_hash = Some(fp);
+                        let frame = format!("event: panes\ndata: {panes}\n\n");
+                        if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -2403,6 +2424,88 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
 }
 
 pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool) -> Result<String> {
+    let (payload, _) = build_snapshot_value_opts(ws, slim, include_series)?;
+    Ok(serde_json::to_string(&payload)?)
+}
+
+fn hash_snapshot_value<H: Hasher>(v: &serde_json::Value, section: Option<&str>, h: &mut H) {
+    match v {
+        serde_json::Value::Null => 0u8.hash(h),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(h);
+            n.to_string().hash(h);
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(h);
+            s.len().hash(h);
+            s.hash(h);
+        }
+        serde_json::Value::Array(arr) => {
+            4u8.hash(h);
+            arr.len().hash(h);
+            for item in arr {
+                hash_snapshot_value(item, section, h);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(h);
+            map.len().hash(h);
+            for (k, val) in map {
+                // Skip pure wall-clock fields that tick every second without any state change.
+                if section.is_none() && k == "server_time" {
+                    continue;
+                }
+                if section == Some("budget") && k == "generated_at" {
+                    continue;
+                }
+                // `digest.since` falls back to `Utc::now() - 6h` when no read mark exists;
+                // real read-mark updates are already hashed via `operator_read.digest`.
+                if section == Some("digest") && k == "since" {
+                    continue;
+                }
+                k.hash(h);
+                if section == Some("peers") && k == "oldest_unacked_age_secs" {
+                    if let Some(secs) = val.as_i64() {
+                        // Dashboard alerts only when oldest_unacked_age_secs > 900 (displayed in whole minutes).
+                        let bucket = if secs >= 900 { (1u8, secs / 60) } else { (0u8, 0i64) };
+                        bucket.hash(h);
+                        continue;
+                    }
+                }
+                if section == Some("ocr") && k == "remaining_secs" {
+                    if let Some(secs) = val.as_i64() {
+                        (secs / 15).hash(h);
+                        continue;
+                    }
+                }
+                if section == Some("colab") && k == "age_secs" {
+                    if let Some(secs) = val.as_i64() {
+                        (secs / 60).hash(h);
+                        continue;
+                    }
+                }
+                let child_section = if section.is_none() { Some(k.as_str()) } else { section };
+                hash_snapshot_value(val, child_section, h);
+            }
+        }
+    }
+}
+
+pub fn snapshot_content_hash(payload: &serde_json::Value) -> u64 {
+    let mut h = DefaultHasher::new();
+    hash_snapshot_value(payload, None, &mut h);
+    h.finish()
+}
+
+fn build_snapshot_value_opts(
+    ws: &Workspace,
+    slim: bool,
+    include_series: bool,
+) -> Result<(serde_json::Value, String)> {
     let mut conn = db::open_workspace_db(ws)?;
     let peers = cached_peer_health(ws, &conn)?;
     let budget = usage::compute_budget_report(ws, &conn)?;
@@ -2490,7 +2593,27 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         .map(|k| k.vapid_public_key)
         .unwrap_or_default();
     let push_subscription_count = push::list_subscriptions(&conn).map(|v| v.len()).unwrap_or(0);
-    let summaries = summarizer::load_summary_map_for_workspace(ws, &conn).unwrap_or_default();
+    let summaries = if slim {
+        let mut scope = summarizer::SummaryScope::default();
+        scope.items.extend(items.iter().map(|x| x.id.to_string()));
+        scope.merges.extend(merges.iter().map(|x| x.id.to_string()));
+        scope.reviews.extend(reviews.iter().map(|x| x.id.to_string()));
+        scope.jobs.extend(all_jobs.iter().map(|x| x.id.to_string()));
+        scope.subagents.extend(all_subagents.iter().map(|x| x.id.clone()));
+        for m in &recent_mail {
+            scope.mail.insert(m.id.to_string());
+            if !m.thread_id.is_empty() {
+                scope.threads.insert(m.thread_id.clone());
+            }
+        }
+        scope.asks.extend(operator_asks.iter().map(|x| x.id.to_string()));
+        for a in &artifacts {
+            scope.artifacts.insert(a.rel_path.clone());
+        }
+        summarizer::load_summary_map_for_workspace_scoped(ws, &conn, &scope).unwrap_or_default()
+    } else {
+        summarizer::load_summary_map_for_workspace(ws, &conn).unwrap_or_default()
+    };
     let summarizer_health = summarizer::summarizer_health(ws, &conn);
     let last_event_id: i64 = conn
         .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
@@ -2523,6 +2646,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
         "chat.context",
         "item.detail",
         "stream.slim",
+        "stream.tick",
     ];
     if ws.config.dashboard.parsed_public_origin().is_some() {
         capabilities.push("auth.passkey");
@@ -2548,9 +2672,10 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     let colab = crate::colab::build_colab_overview(ws, &conn)?;
     let ocr_overview = crate::ocr::build_ocr_overview(ws, &conn)?;
 
+    let server_time = now_iso();
     let mut payload = serde_json::json!({
         "capabilities": capabilities,
-        "server_time": now_iso(),
+        "server_time": server_time,
         "hostname": hostname_string(),
         "project": ws.config.project.name,
         "master": ws.config.project.master,
@@ -2592,7 +2717,7 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     if slim {
         apply_slim_transform(&mut payload, include_series);
     }
-    Ok(serde_json::to_string(&payload)?)
+    Ok((payload, server_time))
 }
 
 fn build_operator_asks_json(ws: &Workspace) -> Result<String> {
@@ -3399,6 +3524,30 @@ fn handle_operator_post(
         }
         _ => write_json_error(stream, 404, "unknown operator endpoint"),
     }
+}
+
+fn panes_fingerprint(ws: &Workspace) -> Result<String> {
+    let conn = db::open_workspace_db(ws)?;
+    let mut stmt = conn.prepare(
+        "SELECT peer_id, content_hash, width, height FROM pane_snapshots ORDER BY peer_id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut h = DefaultHasher::new();
+    for r in rows {
+        let (peer_id, content_hash, width, height) = r?;
+        peer_id.hash(&mut h);
+        content_hash.hash(&mut h);
+        width.hash(&mut h);
+        height.hash(&mut h);
+    }
+    Ok(format!("{:016x}", h.finish()))
 }
 
 pub fn build_panes_json(ws: &Workspace) -> Result<String> {
@@ -4702,5 +4851,54 @@ mod tests {
                 "boundary shift ({s1:?},{b1:?}) vs ({s2:?},{b2:?}) must not collide"
             );
         }
+    }
+
+    #[test]
+    fn test_snapshot_content_hash_ignores_clock_only_ticks() {
+        let base = serde_json::json!({
+            "server_time": "2026-12-01T10:00:00Z",
+            "budget": { "generated_at": "2026-12-01T10:00:00Z", "cluster": { "active_wip_items": 2 } },
+            "peers": [{ "id": "agy", "status": "busy", "oldest_unacked_age_secs": 120 }],
+            "ocr": { "providers": [{ "cooldown": { "remaining_secs": 44 } }] },
+            "colab": { "orphans": [{ "age_secs": 125 }] },
+            "items": [{ "id": 1, "status": "open" }],
+        });
+        let clock_tick = serde_json::json!({
+            "server_time": "2026-12-01T10:00:03Z",
+            "budget": { "generated_at": "2026-12-01T10:00:03Z", "cluster": { "active_wip_items": 2 } },
+            "peers": [{ "id": "agy", "status": "busy", "oldest_unacked_age_secs": 123 }],
+            "ocr": { "providers": [{ "cooldown": { "remaining_secs": 41 } }] },
+            "colab": { "orphans": [{ "age_secs": 128 }] },
+            "items": [{ "id": 1, "status": "open" }],
+        });
+        assert_eq!(
+            snapshot_content_hash(&base),
+            snapshot_content_hash(&clock_tick),
+            "pure wall-clock progression must not change snapshot content hash"
+        );
+
+        let mut crossed_unacked_alert = base.clone();
+        crossed_unacked_alert["peers"][0]["oldest_unacked_age_secs"] = serde_json::json!(905);
+        assert_ne!(
+            snapshot_content_hash(&base),
+            snapshot_content_hash(&crossed_unacked_alert),
+            "crossing the 900s unread-mail alert threshold must invalidate hash"
+        );
+
+        let mut next_alert_minute = crossed_unacked_alert.clone();
+        next_alert_minute["peers"][0]["oldest_unacked_age_secs"] = serde_json::json!(965);
+        assert_ne!(
+            snapshot_content_hash(&crossed_unacked_alert),
+            snapshot_content_hash(&next_alert_minute),
+            "minute progression above 900s must invalidate hash"
+        );
+
+        let mut status_changed = base.clone();
+        status_changed["items"][0]["status"] = serde_json::json!("done");
+        assert_ne!(
+            snapshot_content_hash(&base),
+            snapshot_content_hash(&status_changed),
+            "real state change must invalidate snapshot content hash"
+        );
     }
 }

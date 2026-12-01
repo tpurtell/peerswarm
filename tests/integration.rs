@@ -31024,3 +31024,290 @@ fn test_no_enter_if_the_pane_changes_after_the_text() {
         }
     }
 }
+
+#[test]
+fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
+    use peerswarm::{artifact, mail, pm, push, server, summarizer};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+
+    // Seed 95 mail rows (>80 snapshot limit) + summaries for every mail, plus singleton pulse/peer
+    // and a link artifact so we verify slim snapshots drop unreferenced historical summaries while
+    // retaining all snapshot-visible and global summaries.
+    let mut first_mail_id = 0i64;
+    let mut last_mail_id = 0i64;
+    for i in 0..95 {
+        let thr = format!("thr-s-{i}");
+        let subj = format!("Mail #{i}");
+        let body = format!("Body for mail #{i}");
+        let sent = mail::send_mail(
+            &ws,
+            &conn,
+            mail::SendMailInput {
+                from_peer: "agy",
+                to_target: "codex",
+                kind: "status",
+                priority: "normal",
+                subject: &subj,
+                body: &body,
+                item_id: None,
+                tier_hint: None,
+                thread_id: Some(&thr),
+                artifact_path: None,
+                allow_nudge: false,
+            },
+        )
+        .unwrap();
+        let mid = sent.messages[0].id;
+        if i == 0 {
+            first_mail_id = mid;
+        }
+        last_mail_id = mid;
+        summarizer::upsert_summary_v2(
+            &conn,
+            "mail",
+            &mid.to_string(),
+            &format!("h-{i}"),
+            &format!("Short {i}"),
+            &format!("Summary for mail {i}"),
+            None,
+            None,
+            false,
+            "test-model",
+        )
+        .unwrap();
+        summarizer::upsert_summary_v2(
+            &conn,
+            "thread",
+            &thr,
+            &format!("th-{i}"),
+            &format!("Thread {i}"),
+            &format!("Thread summary {i}"),
+            None,
+            None,
+            false,
+            "test-model",
+        )
+        .unwrap();
+    }
+    summarizer::upsert_summary_v2(
+        &conn,
+        "pulse",
+        "live",
+        "hp",
+        "Swarm active",
+        "All peers healthy",
+        None,
+        None,
+        false,
+        "test-model",
+    )
+    .unwrap();
+    summarizer::upsert_summary_v2(
+        &conn,
+        "peer",
+        "agy",
+        "ha",
+        "Agy coordinating",
+        "Running checks",
+        None,
+        None,
+        false,
+        "test-model",
+    )
+    .unwrap();
+    let link_art = artifact::link_artifact(
+        &mut conn,
+        "https://claude.ai/artifact/slim158",
+        "Slim Link Artifact",
+        "Author summary stays visible",
+        None,
+        None,
+        "report",
+        None,
+        Some("agy"),
+    )
+    .unwrap();
+
+    // Non-slim snapshot retains full summary table (backwards compat); slim snapshot scopes to visible entities.
+    let full_v: serde_json::Value =
+        serde_json::from_str(&server::build_snapshot_json(&ws).unwrap()).unwrap();
+    let slim_v: serde_json::Value =
+        serde_json::from_str(&server::build_snapshot_json_opts(&ws, true, false).unwrap()).unwrap();
+
+    let caps: Vec<&str> = slim_v["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(caps.contains(&"stream.tick"), "missing stream.tick capability: {caps:?}");
+
+    assert!(full_v["summaries"]["mail"].get(&first_mail_id.to_string()).is_some());
+    assert!(
+        slim_v["summaries"]["mail"].get(&first_mail_id.to_string()).is_none(),
+        "slim snapshot must drop summary for mail outside the 80-message window"
+    );
+    assert!(
+        slim_v["summaries"]["mail"].get(&last_mail_id.to_string()).is_some(),
+        "slim snapshot must retain summary for mail inside the 80-message window"
+    );
+    assert!(slim_v["summaries"]["thread"].get("thr-s-0").is_none());
+    assert!(slim_v["summaries"]["thread"].get("thr-s-94").is_some());
+    assert_eq!(slim_v["summaries"]["pulse"]["live"]["short_title"], "Swarm active");
+    assert_eq!(slim_v["summaries"]["peer"]["agy"]["short_title"], "Agy coordinating");
+    assert_eq!(
+        slim_v["summaries"]["artifact"][&link_art.rel_path]["short_title"],
+        "Slim Link Artifact"
+    );
+
+    // Verify /api/stream?slim=1&hb=1 sends `event: snapshot`, then `event: tick` when unchanged,
+    // then `event: snapshot` again after a real DB change; legacy /api/stream?slim=1 keeps sending snapshot.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let version = Arc::new(AtomicU64::new(1));
+    let srv = {
+        let ws_c = ws.clone();
+        let stop_c = Arc::clone(&stop);
+        let ver_c = Arc::clone(&version);
+        std::thread::spawn(move || {
+            let _ = server::serve_listener(listener, ws_c, stop_c, ver_c);
+        })
+    };
+
+    fn read_sse_event(rdr: &mut BufReader<TcpStream>) -> (String, String) {
+        let mut ev = String::new();
+        let mut data = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = rdr.read_line(&mut line).expect("SSE read failed");
+            assert!(n > 0, "unexpected EOF waiting for SSE event");
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                if !ev.is_empty() || !data.is_empty() {
+                    return (ev, data);
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("event: ") {
+                ev = rest.to_string();
+            } else if let Some(rest) = trimmed.strip_prefix("data: ") {
+                data = rest.to_string();
+            }
+        }
+    }
+
+    // 1. hb=1 stream: initial snapshot -> unchanged bump -> tick -> mutated bump -> snapshot
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    s.write_all(
+        format!(
+            "GET /api/stream?slim=1&hb=1 HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+            keys.operator_token
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut rdr = BufReader::new(s);
+    // Drain HTTP headers
+    let mut hdr = String::new();
+    loop {
+        hdr.clear();
+        rdr.read_line(&mut hdr).unwrap();
+        if hdr.trim().is_empty() {
+            break;
+        }
+    }
+    let (ev1, d1) = read_sse_event(&mut rdr);
+    assert_eq!(ev1, "snapshot");
+    let v1: serde_json::Value = serde_json::from_str(&d1).unwrap();
+    assert_eq!(v1["items"].as_array().unwrap().len(), 0);
+    // Consume initial `panes` event if emitted right after initial snapshot
+    let (ev_next, d_next) = {
+        version.fetch_add(1, Ordering::Relaxed);
+        let first = read_sse_event(&mut rdr);
+        if first.0 == "panes" {
+            read_sse_event(&mut rdr)
+        } else {
+            first
+        }
+    };
+    assert_eq!(ev_next, "tick", "unchanged version bump on hb=1 stream must emit tick, got {ev_next}");
+    let tick_v: serde_json::Value = serde_json::from_str(&d_next).unwrap();
+    assert!(tick_v["server_time"].is_string());
+    assert!(d_next.len() < 128, "tick frame must stay tiny, got {} bytes", d_next.len());
+
+    // Mutate DB (create an item) and bump version -> must push a fresh snapshot!
+    pm::create_item(
+        &conn,
+        pm::CreateItemInput {
+            title: "New item triggers snapshot",
+            body: "body",
+            kind: "bug",
+            priority: "p1",
+            tier: "standard",
+            milestone: None,
+            parent_id: None,
+            owner_peer: Some("agy"),
+            created_by: "agy",
+            branch: None,
+            labels: "",
+            gh_issue_number: None,
+            gh_pr_number: None,
+        },
+    )
+    .unwrap();
+    version.fetch_add(1, Ordering::Relaxed);
+    let (ev3, d3) = read_sse_event(&mut rdr);
+    assert_eq!(ev3, "snapshot", "real DB change must emit full snapshot");
+    let v3: serde_json::Value = serde_json::from_str(&d3).unwrap();
+    assert_eq!(v3["items"].as_array().unwrap().len(), 1);
+    drop(rdr);
+
+    // 2. Legacy stream (without hb=1): unchanged version bump MUST still emit snapshot
+    let mut s2 = TcpStream::connect(addr).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    s2.write_all(
+        format!(
+            "GET /api/stream?slim=1 HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+            keys.operator_token
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut rdr2 = BufReader::new(s2);
+    loop {
+        hdr.clear();
+        rdr2.read_line(&mut hdr).unwrap();
+        if hdr.trim().is_empty() {
+            break;
+        }
+    }
+    let (leg1, _) = read_sse_event(&mut rdr2);
+    assert_eq!(leg1, "snapshot");
+    version.fetch_add(1, Ordering::Relaxed);
+    let (leg2, _) = {
+        let first = read_sse_event(&mut rdr2);
+        if first.0 == "panes" {
+            read_sse_event(&mut rdr2)
+        } else {
+            first
+        }
+    };
+    assert_eq!(leg2, "snapshot", "legacy /api/stream?slim=1 without hb=1 must keep emitting snapshot");
+
+    stop.store(true, Ordering::Relaxed);
+    drop(rdr2);
+    let _ = srv.join();
+}

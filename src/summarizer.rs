@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -676,9 +676,42 @@ pub fn author_summary_from_artifact(a: &crate::models::ArtifactRecord) -> LlmSum
     author_summary_from_artifact_redacted(a, &[])
 }
 
+/// Entity IDs included in a slim dashboard snapshot so `load_summary_map_for_workspace_scoped`
+/// avoids shipping thousands of unreferenced historical summaries on every 3s SSE tick.
+#[derive(Debug, Default)]
+pub struct SummaryScope {
+    pub items: HashSet<String>,
+    pub merges: HashSet<String>,
+    pub reviews: HashSet<String>,
+    pub jobs: HashSet<String>,
+    pub subagents: HashSet<String>,
+    pub mail: HashSet<String>,
+    pub threads: HashSet<String>,
+    pub asks: HashSet<String>,
+    pub artifacts: HashSet<String>,
+}
+
+impl SummaryScope {
+    pub fn includes(&self, entity_type: &str, entity_id: &str) -> bool {
+        match entity_type {
+            "pulse" | "digest" | "peer" | "chat" => true,
+            "item" => self.items.contains(entity_id),
+            "merge" => self.merges.contains(entity_id),
+            "review" => self.reviews.contains(entity_id),
+            "job" => self.jobs.contains(entity_id),
+            "subagent" => self.subagents.contains(entity_id),
+            "mail" => self.mail.contains(entity_id),
+            "thread" => self.threads.contains(entity_id),
+            "ask" => self.asks.contains(entity_id),
+            "artifact" => self.artifacts.contains(entity_id),
+            _ => false,
+        }
+    }
+}
+
 /// Load all cached summaries grouped by `entity_type -> entity_id` for O(1) dashboard & CLI lookup.
 pub fn load_summary_map(conn: &Connection) -> Result<BTreeMap<String, BTreeMap<String, LlmSummary>>> {
-    load_summary_map_with_literals(conn, &[])
+    load_summary_map_with_literals(conn, &[], None)
 }
 
 /// Load all cached summaries, redacting author-provided link artifact fields against known
@@ -688,22 +721,44 @@ pub fn load_summary_map_for_workspace(
     conn: &Connection,
 ) -> Result<BTreeMap<String, BTreeMap<String, LlmSummary>>> {
     let literals = sessions::collect_known_secret_literals(ws);
-    load_summary_map_with_literals(conn, &literals)
+    load_summary_map_with_literals(conn, &literals, None)
+}
+
+/// Load only the summaries referenced by a slim dashboard snapshot (plus singleton/global
+/// summaries and link/author artifact summaries), skipping unreferenced historical rows before
+/// allocating strings or parsing JSON.
+pub fn load_summary_map_for_workspace_scoped(
+    ws: &Workspace,
+    conn: &Connection,
+    scope: &SummaryScope,
+) -> Result<BTreeMap<String, BTreeMap<String, LlmSummary>>> {
+    let literals = sessions::collect_known_secret_literals(ws);
+    load_summary_map_with_literals(conn, &literals, Some(scope))
 }
 
 fn load_summary_map_with_literals(
     conn: &Connection,
     secret_literals: &[String],
+    scope: Option<&SummaryScope>,
 ) -> Result<BTreeMap<String, BTreeMap<String, LlmSummary>>> {
     let mut stmt = conn.prepare(
         "SELECT entity_type, entity_id, source_hash, short_title, summary,
                 verdict, bullets_json, tags_json, next, source, COALESCE(stale, 0), model, updated_at
          FROM llm_summaries",
     )?;
-    let rows = stmt.query_map([], map_summary_row)?;
+    let rows = stmt.query_map([], |r| {
+        if let Some(sc) = scope {
+            let et = r.get_ref(0)?.as_str().unwrap_or_default();
+            let eid = r.get_ref(1)?.as_str().unwrap_or_default();
+            if !sc.includes(et, eid) {
+                return Ok(None);
+            }
+        }
+        map_summary_row(r).map(Some)
+    })?;
     let mut map: BTreeMap<String, BTreeMap<String, LlmSummary>> = BTreeMap::new();
     for r in rows {
-        let s = r?;
+        let Some(s) = r? else { continue };
         map.entry(s.entity_type.clone())
             .or_default()
             .insert(s.entity_id.clone(), s);

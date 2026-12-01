@@ -1134,7 +1134,13 @@ function fmtUntil(iso) {
   const d = (t - Date.now()) / 1000;
   return d <= 0 ? 'now' : fmtSecs(d);
 }
-function clock(iso) { const t = ms(iso); return t == null ? '' : new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
+const FMT_CLOCK = typeof Intl !== 'undefined' ? new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }) : null;
+const FMT_CLOCK_SEC = typeof Intl !== 'undefined' ? new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : null;
+const FMT_CHAT_DAY = typeof Intl !== 'undefined' ? new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) : null;
+const FMT_REPLAY = typeof Intl !== 'undefined' ? new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : null;
+function fmtTime(t, fmt, opts) { return fmt ? fmt.format(t) : new Date(t).toLocaleTimeString([], opts); }
+function fmtDay(t) { return FMT_CHAT_DAY ? FMT_CHAT_DAY.format(t) : new Date(t).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }); }
+function clock(iso) { const t = ms(iso); return t == null ? '' : fmtTime(t, FMT_CLOCK, { hour: 'numeric', minute: '2-digit' }); }
 function pct(v, d = 0) { return v == null ? '–' : `${Number(v).toFixed(d)}%`; }
 function cap(name) { return Array.isArray(SNAP?.capabilities) && SNAP.capabilities.includes(name); }
 function getSummary(type, id) { return SNAP?.summaries?.[type]?.[String(id)] || null; }
@@ -1492,8 +1498,11 @@ function put(id, html) {
   return true;
 }
 function putKeep(id, html) { // put() for a list of messages: a redraw keeps how far each table and code block was scrolled sideways, and a table switched from cards to a table
+  if (HTML_CACHE[id] === html) { delete PENDING_HTML[id]; return false; }
   const el = $(id);
-  const marks = () => { const seen = {}, out = []; if (el) el.querySelectorAll('.md-tbl, .md-tablebox, pre.md-code').forEach(b => { const o = b.closest('[data-mid], [data-key], [id]'), k = (o && o !== el ? o.dataset.mid || o.dataset.key || o.id : '') + ' ' + b.classList[0]; seen[k] = (seen[k] || 0) + 1; out.push([k + ' ' + seen[k], b]); }); return out; };
+  if (!el) return false;
+  if (holdsFocus(el)) { PENDING_HTML[id] = html; return false; }
+  const marks = () => { const seen = {}, out = []; el.querySelectorAll('.md-tbl, .md-tablebox, pre.md-code').forEach(b => { const o = b.closest('[data-mid], [data-key], [id]'), k = (o && o !== el ? o.dataset.mid || o.dataset.key || o.id : '') + ' ' + b.classList[0]; seen[k] = (seen[k] || 0) + 1; out.push([k + ' ' + seen[k], b]); }); return out; };
   const was = new Map();
   for (const [k, b] of marks()) if (b.scrollLeft > 0 || b.classList.contains('as-table')) was.set(k, [b.scrollLeft, b.classList.contains('as-table')]);
   const changed = put(id, html);
@@ -2102,12 +2111,14 @@ function decisionRow(a) {
       <div class="t1 clamp2">${fmtRefs(sm?.short_title || a.subject, C1)}</div>
       ${a.answer ? `<div class="t2 clamp1">→ ${askAnswer(a, C1)}</div>` : ''}
     </div>`;
-  const body = `<div class="t2">${fmtRefs(a.subject)}</div>
+  const key = 'ask:' + a.id;
+  // Defer full Markdown rendering of collapsed historical decision bodies until expanded.
+  const body = X.has(key) ? `<div class="t2">${fmtRefs(a.subject)}</div>
     ${a.body ? mdBody(a.body, null, 'boxed') : ''}
     ${a.recommendation ? `<div class="ask-rec"><b>Recommendation</b>${mdBody(a.recommendation)}</div>` : ''}
     <div class="ask-answer ${a.status === 'dismissed' ? 'dismissed' : ''}"><b>${esc(a.status)}:</b> ${a.answer ? askAnswer(a) : '(no note)'} <span class="t3">· ${esc(a.answered_by || 'operator')} · ${agoWords(a.answered_at)}</span></div>
-    ${a.artifact_path || a.item_id ? `<div class="meta">${a.item_id ? chip('item', a.item_id) : ''}${a.artifact_path ? chip('artifact', a.artifact_path) : ''}</div>` : ''}`;
-  return xp('ask:' + a.id, head, body);
+    ${a.artifact_path || a.item_id ? `<div class="meta">${a.item_id ? chip('item', a.item_id) : ''}${a.artifact_path ? chip('artifact', a.artifact_path) : ''}</div>` : ''}` : '';
+  return xp(key, head, body);
 }
 function clientDigest() {
   // Built in the browser when the server has no digest yet: counts since this device last acknowledged it.
@@ -2238,7 +2249,10 @@ function renderNeeds() {
   put('alertList', (alerts + quiet) || (open.length || notices.length ? '' : `<div class="allclear">Nothing needs you right now.</div>`));
 
   $('decisionsCard').hidden = !closed.length;
-  put('decisionsBox', closed.length ? grpInline('decisions', 'Recent decisions', closed.length, `<div class="chips sortrow" style="padding-top:8px">${sortChip('decisions')}</div>` + closed.map(decisionRow).join('')) : '');
+  put('decisionsBox', closed.length ? grpInline('decisions', 'Recent decisions', closed.length,
+    X.has('decisions')
+      ? `<div class="chips sortrow" style="padding-top:8px">${sortChip('decisions')}</div>` + closed.map(decisionRow).join('')
+      : '') : '');
 }
 function grpInline(key, title, count, inner) {
   const open = X.has(key);
@@ -2246,6 +2260,12 @@ function grpInline(key, title, count, inner) {
 }
 
 // ---------- NOW: constellation companions (HTML that keeps the canvas legible) and pulse ----------
+function updateClockBadge() {
+  if (!SNAP) return;
+  const el = $('clockBadge'); if (!el) return;
+  const t = ms(SNAP.server_time);
+  el.textContent = `${SNAP.hostname} ${t == null ? '' : fmtTime(t, FMT_CLOCK_SEC, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+}
 function renderNow() {
   if (!SNAP) return;
   const peers = SNAP.peers || [];
@@ -2265,7 +2285,7 @@ function renderNow() {
       aria-label="${esc(r.name)}: ${r.held_slots} of ${r.capacity} held${holder ? ' by ' + esc(holder) : ''}${q ? ', ' + q + ' waiting' : ''}${g ? ', GPU ' + Math.round(g.util_pct || 0) + '%' : ''}">
       <b>${esc(r.name)}</b><span><span>${r.held_slots}/${r.capacity}</span>${q ? `<em>+${q}</em>` : ''}</span>${g ? `<u title="GPU ${Math.round(g.util_pct || 0)}%"><i style="width:${Math.max(0, Math.min(100, g.util_pct || 0))}%"></i></u>` : ''}</button>`;
   }).join(''));
-  $('clockBadge').textContent = `${SNAP.hostname} ${new Date(SNAP.server_time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+  updateClockBadge();
 
   const pulse = getSummary('pulse', 'live');
   const recs = budgetAdvice();
@@ -4022,7 +4042,7 @@ function renderChat(toEnd) {
   let lastDay = '';
   const renderBody = chatBodyRenderer(peer);
   const html = rows.map(r => {
-    const day = new Date(r.t).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });
+    const day = fmtDay(r.t);
     const sep = day !== lastDay ? `<div class="ev-notice">${esc(lastDay = day)}</div>` : '';
     if (r.a) {
       const a = r.a;
@@ -4044,16 +4064,23 @@ function renderChat(toEnd) {
   const pe = peerOf(peer);
   const top = (th.summary && th.summary.summary ? `<div class="card" style="padding:10px 12px"><div class="ai">${mdLine(th.summary.summary)} ${aiTag(th.summary)}</div></div>` : '') +
     (th.partial ? `<div class="banner" style="border-radius:12px;border:1px solid var(--line);font-weight:500">Two-way chat arrives with the next server update. This shows the recent messages between you and ${esc(peer === 'all' ? 'everyone' : peer)} that the page has, and your message still goes out now as operator mail with a nudge.</div>` : '');
-  const cb = $('chatBody'), wasTop = cb.scrollTop;
-  const held = streamState(chatKey()).follow ? null : chatHold(cb);
-  const changed = putKeep('chatInner', top + (html || `<div class="empty" style="text-align:center">No messages with ${esc(peer === 'all' ? 'everyone' : peer)} yet.</div>`) +
-    (awaiting && pe ? `<div class="ev-notice">Waiting for ${esc(peer)} · ${esc(String(pe.status).replace(/_/g, ' '))}</div>` : ''));
-  const pin = chatPin(toEnd === 'open' ? true : null);   // opening or sending pins; otherwise the state decides, not where the view happens to be
-  if (!pin.follow && changed && !chatRestore(cb, held)) setScroll(cb, wasTop);   // reading back: an update does not move the view
-  pin.held = pin.follow ? null : chatHold(cb);
+  const cb = $('chatBody');
+  const innerHtml = top + (html || `<div class="empty" style="text-align:center">No messages with ${esc(peer === 'all' ? 'everyone' : peer)} yet.</div>`) +
+    (awaiting && pe ? `<div class="ev-notice">Waiting for ${esc(peer)} · ${esc(String(pe.status).replace(/_/g, ' '))}</div>` : '');
+  let changed = false;
+  if (HTML_CACHE.chatInner !== innerHtml) {
+    const wasTop = cb.scrollTop;
+    const held = streamState(chatKey()).follow ? null : chatHold(cb);
+    changed = putKeep('chatInner', innerHtml);
+    const pin = chatPin(toEnd === 'open' ? true : null);   // opening or sending pins; otherwise the state decides, not where the view happens to be
+    if (!pin.follow && changed && !chatRestore(cb, held)) setScroll(cb, wasTop);   // reading back: an update does not move the view
+    pin.held = pin.follow ? null : chatHold(cb);
+  } else if (toEnd === 'open' || toEnd === true) {
+    chatPin(toEnd === 'open' ? true : null);
+  }
   const bar = $('chatBar');
   const dk = 'chat:' + peer;
-  if (!typingIn(bar)) put('chatBar', `
+  const barChanged = !typingIn(bar) && put('chatBar', `
     <div class="chips" id="quickChips">${['Approved, go ahead.', 'Hold for now.', 'Explain more, please.', 'Status?'].map(t => `<button class="chip" data-act="chat-quick" data-text="${esc(t)}">${esc(t.replace(/[.,?]$/, '').replace(', please', ''))}</button>`).join('')}
       ${cap('chat') ? '' : `<span style="flex:1 0 8px"></span><label class="sr" for="composePriority">Priority</label><select class="chip" id="composePriority" style="appearance:auto"><option value="high">high</option><option value="normal">normal</option><option value="urgent">urgent</option></select>`}</div>
     <div class="ask-reply"><label class="sr" for="composeBody">Message to ${esc(peer)}</label>
@@ -4061,8 +4088,11 @@ function renderChat(toEnd) {
       <textarea class="field" id="composeBody" rows="1" data-draft="${esc(dk)}" placeholder="Message ${esc(peer === 'all' ? 'all coordinators' : peer)}…">${esc(DRAFTS[dk] || '')}</textarea>
       <button class="btn primary" data-act="chat-send" aria-label="Send"><svg class="ic"><use href="#i-send"/></svg></button></div>
     ${isUnlocked() ? '' : `<div class="t3">This device is locked. <button class="btn sm ghost" style="padding:0;min-height:0" data-act="settings">Unlock to send</button></div>`}`);
+  const trayBefore = HTML_CACHE.chatTray;
   renderTray();
-  chatPin(null);   // the composer and the tray above may have changed the space the thread has
+  if (changed || barChanged || HTML_CACHE.chatTray !== trayBefore || toEnd === 'open' || toEnd === true) {
+    chatPin(null);   // the composer and the tray above may have changed the space the thread has
+  }
 }
 // ---------- Context: what a message is about (contract 9.8, "chat.context" and "item.detail") ----------
 // A message can say what it is about: up to four references to an item, a review, a merge, a job, an artifact or an ask.
@@ -6101,8 +6131,13 @@ let SAT_HITS = [], ORB_HITS = [];
 let TOTAL_PACKETS_SEEN = 0;
 let SEEN_MAIL_IDS = new Set(), SEEN_EVENT_IDS = new Set();
 const NODE_POS = {};
-const MAP = { narrow: true, rack: false, px: -1, py: -1, inView: true, raf: 0, last: 0,
+const RACK_MQ = window.matchMedia('(min-width: 1024px)');
+const MAP = { narrow: true, rack: RACK_MQ.matches, px: -1, py: -1, inView: true, raf: 0, last: 0, w: 0, h: 0,
+  snap: null, layoutSnap: null, layoutW: 0, layoutH: 0, layoutRack: RACK_MQ.matches,
+  budgetPeersRef: null, budgetByPeer: {}, subsByPeer: {}, jobsByPeer: {},
   coarse: window.matchMedia('(pointer: coarse)').matches, calm: window.matchMedia('(prefers-reduced-motion: reduce)').matches };
+if (RACK_MQ.addEventListener) RACK_MQ.addEventListener('change', (e) => { MAP.rack = e.matches; });
+else if (RACK_MQ.addListener) RACK_MQ.addListener((e) => { MAP.rack = e.matches; });
 const STARS = Array.from({ length: 60 }, () => ({ x: Math.random(), y: Math.random(), r: 0.6 + Math.random() * 1.2, ph: Math.random() * 6.28 }));
 
 let MODE = 'live'; // 'live' | 'replay'
@@ -6147,6 +6182,12 @@ function mapVisibilityChanged() { if (mapShouldRun() && !MAP.raf) mapSchedule();
   canvas.addEventListener('pointerleave', () => { MAP.px = MAP.py = -1; });
   if ('IntersectionObserver' in window) {
     new IntersectionObserver((es) => { MAP.inView = es[0].isIntersecting; mapVisibilityChanged(); }, { threshold: 0.01 }).observe(canvas);
+  }
+  if ('ResizeObserver' in window) {
+    new ResizeObserver((es) => {
+      const r = es[0]?.contentRect;
+      if (r) { MAP.w = Math.round(r.width); MAP.h = Math.round(r.height); }
+    }).observe(canvas);
   }
 })();
 
@@ -6269,11 +6310,12 @@ function applyReplayFrame(f, animate) {
 
 // ---------- Layout ----------
 function computeLayout(w, h) {
+  if (MAP.layoutSnap === SNAP && MAP.layoutW === w && MAP.layoutH === h && MAP.layoutRack === MAP.rack) return;
+  MAP.layoutSnap = SNAP; MAP.layoutW = w; MAP.layoutH = h; MAP.layoutRack = MAP.rack;
   const peers = SNAP.peers || [];
   const masterId = SNAP.master;
   const ordered = [...peers.filter(p => p.id === masterId), ...peers.filter(p => p.id !== masterId)];
   MAP.narrow = w < 700;
-  MAP.rack = window.matchMedia('(min-width: 1024px)').matches;   // below that the rack is the HTML chip grid under the canvas
   const k = MAP.narrow ? 0.9 : 1;
   MAP.k = k;
   const areaH = MAP.rack ? h - 84 : h;
@@ -6360,7 +6402,7 @@ function animLoop(nowMs) {
   MAP.last = nowMs;
   const canvas = $('swarmCanvas');
   const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const w = MAP.w || canvas.clientWidth, h = MAP.h || canvas.clientHeight;
   if (!w || !h) return;
   if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
   const ctx = canvas.getContext('2d');
@@ -6378,7 +6420,7 @@ function animLoop(nowMs) {
       REPLAY.lastFrameIdx++;
     }
     if (REPLAY.cursorMs >= REPLAY.endMs) { REPLAY.cursorMs = REPLAY.endMs; REPLAY.playing = false; $('btnPlayPause').textContent = '↻ Again'; }
-    $('replayClock').textContent = new Date(REPLAY.cursorMs).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ` · ${REPLAY.speed}×`;
+    $('replayClock').textContent = (FMT_REPLAY ? FMT_REPLAY.format(REPLAY.cursorMs) : new Date(REPLAY.cursorMs).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' })) + ` · ${REPLAY.speed}×`;
     drawReplayTimeline();
   } else {
     REPLAY.lastTickWall = nowMs;
@@ -6394,10 +6436,23 @@ function animLoop(nowMs) {
   }
   if (!SNAP) return;
   computeLayout(w, h);
+  if (MAP.snap !== SNAP) {
+    MAP.snap = SNAP;
+    const sp = {}, jp = {};
+    for (const s of (SNAP.subagents || [])) if (s.status === 'running') (sp[s.peer_id] ||= []).push(s);
+    for (const j of (SNAP.jobs || [])) if (j.status === 'running' && j.peer_id) (jp[j.peer_id] ||= []).push(j);
+    MAP.subsByPeer = sp; MAP.jobsByPeer = jp;
+  }
+  const budgetList = budgetPeers();
+  if (MAP.budgetPeersRef !== budgetList) {
+    const bp = {};
+    for (const b of budgetList) bp[b.peer_id] = b;
+    MAP.budgetPeersRef = budgetList;
+    MAP.budgetByPeer = bp;
+  }
   const k = MAP.k;
   const peers = SNAP.peers || [];
-  const budgetByPeer = {};
-  budgetPeers().forEach(b => budgetByPeer[b.peer_id] = b);
+  const budgetByPeer = MAP.budgetByPeer;
 
   // 1. Links between coordinators
   for (let i = 0; i < peers.length; i++) for (let j = i + 1; j < peers.length; j++) {
@@ -6456,9 +6511,7 @@ function animLoop(nowMs) {
 
   // 4. Coordinators with orbiting subagents (dots) and durable jobs (diamonds)
   SAT_HITS = []; ORB_HITS = [];
-  const subsByPeer = {}, jobsByPeer = {};
-  (SNAP.subagents || []).filter(s => s.status === 'running').forEach(s => { (subsByPeer[s.peer_id] ||= []).push(s); });
-  (SNAP.jobs || []).filter(j => j.status === 'running' && j.peer_id).forEach(j => { (jobsByPeer[j.peer_id] ||= []).push(j); });
+  const subsByPeer = MAP.subsByPeer, jobsByPeer = MAP.jobsByPeer;
   let hover = null;
   const captions = [];
   for (const p of peers) {
@@ -7388,10 +7441,17 @@ const ACT = {
   seg(d) { setTab(d.tab, d.seg); window.scrollTo(0, 0); },
   xp(d, el) {
     const box = el.closest('[data-xk]'); if (!box) return;
+    const key = box.dataset.xk;
     const open = !box.classList.contains('open');
     box.classList.toggle('open', open); el.setAttribute('aria-expanded', String(open));
-    if (open) X.add(box.dataset.xk); else X.delete(box.dataset.xk);
+    if (open) X.add(key); else X.delete(key);
     persistOpen();
+    if (open && (key === 'decisions' || key.startsWith('ask:'))) {
+      renderNeeds();
+      const refreshed = document.querySelector(`[data-xk="${CSS.escape(key)}"]`);
+      if (refreshed) markTableOverflow(refreshed);
+      return;
+    }
     if (open) markTableOverflow(box);          // its tables had no width while it was closed
     if (open && box.dataset.full) loadOpenFull();
   },
@@ -7569,7 +7629,13 @@ document.addEventListener('keydown', (ev) => {
     e.preventDefault(); copyText(el.dataset.copy);
   });
 })();
-function autoGrow(ta) { ta.style.height = 'auto'; ta.style.height = Math.min(180, ta.scrollHeight + 2) + 'px'; }
+function autoGrow(ta) {
+  const len = ta.value.length, prev = ta._agLen || 0;
+  ta._agLen = len;
+  if (len <= prev || !ta.style.height) ta.style.height = 'auto';
+  const next = Math.min(180, ta.scrollHeight + 2) + 'px';
+  if (ta.style.height !== next) ta.style.height = next;
+}
 let SEARCH_T = 0;
 document.addEventListener('input', (ev) => {
   const t = ev.target;
@@ -7618,11 +7684,21 @@ let ES = null, ES_RETRY = 0;
 function connectSse() {
   if (ES || document.hidden || AUTH.lockAll) return;
   if (CONN !== 'live') CONN = SNAP ? 'reconnecting' : 'connecting';
-  const es = ES = new EventSource('/api/stream?slim=1', { withCredentials: false });   // same-origin: the session cookie goes with it
+  const es = ES = new EventSource('/api/stream?slim=1&hb=1', { withCredentials: false });   // same-origin: the session cookie goes with it
   es.addEventListener('snapshot', (e) => {
     CONN = 'live';
     let snap; try { snap = JSON.parse(e.data); } catch { return; }
     applySnapshot(snap);
+  });
+  es.addEventListener('tick', (e) => {
+    CONN = 'live';
+    SNAP_AT = Date.now();
+    let d; try { d = JSON.parse(e.data); } catch { return; }
+    if (SNAP && d && d.server_time) {
+      SNAP.server_time = d.server_time;
+      if (UI.tab === 'now') updateClockBadge();
+    }
+    renderConn();
   });
   es.addEventListener('panes', (e) => {
     let d; try { d = JSON.parse(e.data); } catch { return; }
