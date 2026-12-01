@@ -6508,14 +6508,16 @@ const AUTH = {
 //  1. A press uses the number this page already has, and never a newer one read during that sign-in. No number, or
 //     the server says it is old: read the new one and ask for another press. Nothing is retried by itself.
 //  2. The number is saved only after a pressed sign-in succeeded, and only the number that sign-in used.
-//  3. The page signs in by itself only while its saved number equals the server's.
+//  3. The page signs in by itself only while its saved number equals the server's, and never when the server says
+//     this browser's session was revoked (someone signed it out). A cookie that merely expired still signs in again.
 //  4. "Locked" is said only when the server's own answer says it locked and the status then shows no session.
 const EPOCH_KEY = 'peerswarm_auth_epoch';
 function savedEpoch() { try { const v = localStorage.getItem(EPOCH_KEY); return v != null && /^[0-9]{1,15}$/.test(v) ? Number(v) : null; } catch { return null; } }
 function saveEpoch(n) { try { localStorage.setItem(EPOCH_KEY, String(n)); return true; } catch { return false; } }
 function tokenState() { try { return localStorage.getItem('peerswarm_op_token') ? 'saved' : 'none'; } catch { return 'unknown'; } }   // 'unknown': this browser will not let the page look
-// The saved token goes with a pressed sign-in and with a lock, and with nothing else: once a browser is signed out,
-// it does nothing until someone presses Sign in. Only a server from before sessions still gets it on every request.
+// The saved token is sent with a sign-in (a pressed one, or the one rule 3 lets the page start by itself) and with a
+// lock, and on no other request: a signed-out browser reads and writes nothing with it. Only a server from before
+// sessions still gets it on every request.
 function tokenForRequests() { return AUTH.legacy === true ? getOperatorToken() : ''; }
 function isUnlocked() { return AUTH.legacy === true ? !!getOperatorToken() : AUTH.session; }
 // What the last lock in this tab came to, carried over the reload that follows it. Read once.
@@ -6529,6 +6531,7 @@ function applySessionInfo(d, numberOnly) {
   if (numberOnly) return;
   const se = d.session || {};
   AUTH.session = !!se.active; if (AUTH.session) AUTH.everSession = true;
+  AUTH.revoked = !se.active && se.revoked === true;   // the server knows this browser's session was revoked (not merely expired or cleared)
   AUTH.via = se.active ? (se.via || AUTH.via || 'token') : null;
   AUTH.label = se.label || null; AUTH.passkeyId = se.passkey_id || null;
   if (d.passkeys) AUTH.passkeys = { enabled: !!d.passkeys.enabled, origin: d.passkeys.origin || null, rpId: d.passkeys.rp_id || null, any: !!d.passkeys.any_registered };
@@ -6536,16 +6539,18 @@ function applySessionInfo(d, numberOnly) {
 }
 // Ask the server whether this browser already has a session (the cookie itself is invisible to script).
 async function loadAuthStatus() {
-  const g = AUTH.gen;
+  const g = AUTH.gen; let fresh = false;
   try {
     const r = await fetch('/api/operator/session', { credentials: 'same-origin', cache: 'no-store', headers: tokenForRequests() ? { 'X-Operator-Token': tokenForRequests() } : {} });
-    if (r.status === 404 || r.status === 405) { AUTH.statusApi = false; return; }   // optional endpoint: do not conclude anything about sessions
-    if (!r.ok) return;
+    if (r.status === 404 || r.status === 405) { AUTH.statusApi = false; return false; }   // optional endpoint: do not conclude anything about sessions
+    if (!r.ok) return false;
     AUTH.statusApi = true;
     const d = await r.json();
     applySessionInfo(d, g !== AUTH.gen);   // a sign-in or a lock finished while this read was under way: its session news is old, take only the number
+    fresh = g === AUTH.gen;
   } catch {}
   renderLock();
+  return fresh;                                // true: the server's answer about this browser's session was read just now
 }
 // Turn the token into a session cookie. press = { n, tok, typed }: a sign-in the user pressed, with the number the
 // page had at that moment (rule 1). Without press it is the page acting by itself, which rule 3 limits. Safe to call often.
@@ -6560,10 +6565,12 @@ function ensureSession(force, press) {
       let n;
       if (press) n = press.n;
       else {
-        await loadAuthStatus();
+        const fresh = await loadAuthStatus();
         if (AUTH.session) return true;             // the server says this browser has a session: nothing to sign in
         if (AUTH.statusApi === false) n = 0;       // no status endpoint: the sign-in request itself says whether this is a server from before sessions
         else {
+          if (!fresh) return false;                // the status could not be read just now: nothing is sent on old news
+          if (AUTH.revoked) { AUTH.needPress = true; return false; }   // someone signed this browser out (a lock, or its session revoked): only a press signs it in again
           const s = savedEpoch();
           if (AUTH.epoch == null || s === null || s !== AUTH.epoch) { AUTH.needPress = true; return false; }   // rule 3
           n = AUTH.epoch;
@@ -6906,6 +6913,7 @@ async function passkeyRemove(id) {
   if (r.status === 405) r = await authCall('POST', '/api/auth/passkeys/' + encodeURIComponent(id) + '/remove', {});
   if (r.status !== 200) { setInboxNotice(r.data.error || `Could not remove it (HTTP ${r.status}).`, true); return; }
   setInboxNotice(`Passkey removed${r.data.sessions_revoked ? `; ${r.data.sessions_revoked} session${r.data.sessions_revoked > 1 ? 's' : ''} signed out` : ''}.`, false);
+  if (r.data.logged_out) { try { localStorage.removeItem(EPOCH_KEY); } catch {} AUTH.needPress = true; }   // removing its own passkey signed this browser out: it does not sign in again by itself
   if (r.data.logged_out && !getOperatorToken()) { await purgeLocalData(); location.reload(); return; }
   await loadAuthStatus(); loadPasskeys();
 }
@@ -7315,7 +7323,7 @@ const ACT = {
   'passkey-login'() { passkeyLogin(); },
   'passkey-add'() { passkeyRegister(); },
   'passkey-remove'(d) { passkeyRemove(d.id); },
-  async 'session-revoke'(d) { const r = await authCall('POST', '/api/auth/sessions/' + encodeURIComponent(d.id) + '/revoke', {}); setInboxNotice(r.status === 200 ? 'Only that device is signed out.' : (r.data.error || 'Could not sign it out.'), r.status !== 200); loadPasskeys(); },
+  async 'session-revoke'(d) { const r = await authCall('POST', '/api/auth/sessions/' + encodeURIComponent(d.id) + '/revoke', {}); setInboxNotice(r.status === 200 ? 'Only that device is signed out. It can sign in again with the token or a passkey.' : (r.data.error || 'Could not sign it out.'), r.status !== 200); loadPasskeys(); },
   signin() { signInPress(); },
   'drop-token'() { try { localStorage.removeItem('peerswarm_op_token'); } catch {} updateAuthBar(); setInboxNotice('Token removed. This device now unlocks with its passkey; the token is only needed again if the passkey stops working.', false); },
   lock() { lockAll(); },
