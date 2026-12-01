@@ -17,6 +17,7 @@ const code = [
   cut('function applySnapshot(snap, opts = {}) {', 'function disconnectSse()'),
   cut('async function toggleOcr() {', 'function afterDismissChange('),
   cut('async function ghClear() {', '\n}\n') + '\n}\n',
+  cut("window.addEventListener('online', () => {", '\n'),
   cut('async function bootstrap() {', '\nbootstrap();\n</script>'),
 ].join('\n');
 
@@ -26,11 +27,11 @@ const settle = () => new Promise((r) => setImmediate(() => setImmediate(r)));
 const snap = (tag, at, more = {}) => ({ tag, snapshot_hash: 'h-' + tag, server_time: '2026-12-02T10:00:00Z', mail: [], events: [], milestones: [], ...(at === undefined ? {} : { snapshot_id: at }), ...more });
 
 function app(shown = null, { cached = false } = {}) {
-  const gets = [], posts = [], timers = [], streams = [], count = { draw: 0, conn: 0 }, nop = () => {};
+  const gets = [], posts = [], timers = [], streams = [], heard = {}, count = { draw: 0, conn: 0 }, nop = () => {};
   const ctx = vm.createContext({
     EventSource: class { constructor() { this.on = {}; this.closed = false; streams.push(this); } addEventListener(ev, fn) { this.on[ev] = fn; } close() { this.closed = true; } },
     document: { hidden: false, body: { dataset: {} } }, navigator: { onLine: true },
-    window: { location: { search: '', hash: '', pathname: '/' }, history: { replaceState: nop }, isSecureContext: false },
+    window: { addEventListener: (type, fn) => { heard[type] = fn; }, location: { search: '', hash: '', pathname: '/' }, history: { replaceState: nop }, isSecureContext: false },
     localStorage: { setItem: nop }, URLSearchParams, console: { warn: nop },
     setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, setInterval: () => { throw new Error('a new interval'); }, clearTimeout: nop,
     AUTH: { lockAll: false, locked: false, legacy: true, lastMint: 0, session: false },
@@ -42,13 +43,14 @@ function app(shown = null, { cached = false } = {}) {
     updateLeaseCountdowns: nop, updateConsoleFreshness: nop, applyTheme: nop, renderWork: nop, renderStatus: nop, renderGhInbound: nop,
     toast: nop, applyPanesPayload: nop, getOperatorToken: () => '', isUnlocked: () => true, openSettings: nop, $: () => null,
     fromSwCache: (r) => r.sw === true,
-    api: (url) => (url === '/api/panes' ? Promise.resolve({ ok: false }) : new Promise((r) => gets.push((body, sw) => { r({ ok: true, sw, json: async () => body }); return settle(); }))),
+    api: (url) => (url === '/api/panes' ? Promise.resolve({ ok: false }) : new Promise((r) => gets.push((body, sw) => { r({ ok: body !== null, sw, json: async () => body }); return settle(); }))),
     operatorPost: () => new Promise((ok, no) => posts.push({ ok: (v) => { ok(v); return settle(); }, fail: () => { no(new Error('refused')); return settle(); } })),
   });
   vm.runInContext(code, ctx);
   const run = (s) => vm.runInContext(s, ctx);
   return {
     ctx, gets, posts, timers, streams, count, run,
+    online: () => { heard.online(); return gets[gets.length - 1]; },
     open: () => { run('connectSse()'); return streams[streams.length - 1]; },
     read: () => { run('refreshSnapshot()'); return gets[gets.length - 1]; },
     send: (es, s) => es.on.snapshot({ data: JSON.stringify(s) }),
@@ -231,6 +233,38 @@ test('every order of opens, builds, restarts and arrivals: the run on screen is 
   console.log(`   ${seen} arrivals, ${drops} drops, ${restarts} restarts`);
 });
 
+// ----- waking up with a stream that still looks open but is silent -----
+test('wake: the online event keeps the silent stream, and its read replaces the older data, with any ID', async () => {
+  for (const at of [`${A}:6`, `${A}:10`, `${B}:1`, ...bad]) {
+    const a = app(snap('before sleep', `${A}:5`)); a.open(); const r = a.online();
+    eq(a.streams.length, 1); eq(a.gets.length, 1); await r(snap('current', at));
+    eq(a.tag, 'current', `ID ${JSON.stringify(at)}`); eq(a.timers.length, 0);
+    await a.online()(snap('next', `${B}:2`)); eq(a.tag, 'next', `after ${JSON.stringify(at)}`);
+  }
+});
+test('wake after a restart: the new run wins, whichever of its read and the old stream arrives first', async () => {
+  for (const first of ['stream', 'read']) {
+    const a = app(snap('before sleep', `${A}:5`)), es = a.open(), r = a.online();
+    const steps = [() => a.send(es, snap('buffered', `${A}:900`)), () => r(snap('new', `${B}:1`))];
+    if (first === 'read') steps.reverse();
+    for (const step of steps) await step();
+    eq(a.tag, 'new', `${first} first`); await a.online()(snap('new 2', `${B}:2`)); eq(a.tag, 'new 2'); assert.deepEqual(a.old(), [A]);
+  }
+});
+test('the same data with a different ID: a tick does not redraw, and a read is ordered by its ID', async () => {
+  const a = app(snap('same', `${A}:5`)), es = a.open();
+  a.tick(es, 'h-same', `${A}:6`); eq(a.count.draw, 0); eq(a.gets.length, 0); eq(a.id, `${A}:6`);
+  await a.read()(snap('same', `${A}:5`)); eq(a.count.draw, 0); eq(a.id, `${A}:6`);
+  await a.read()(snap('same', `${A}:7`)); eq(a.count.draw, 1); eq(a.id, `${A}:7`);
+});
+test('an unknown ID uses #158\'s check, which can drop one read but not the next one', async () => {
+  for (const id of bad) {
+    const a = app(snap('shown', `${A}:5`)), es = a.open(), r = a.read();
+    a.send(es, snap('stream', id)); await r(snap('dropped', id)); eq(a.tag, 'stream');
+    await a.online()(snap('current', id)); eq(a.tag, 'current'); await a.online()(snap('valid', `${A}:1`)); eq(a.tag, 'valid');
+  }
+});
+
 // ----- offline copy -----
 test('live data always replaces the offline copy, even with a lower n', async () => {
   const a = app(snap('offline', `${A}:50`), { cached: true }); await a.read()(snap('live', `${A}:10`));
@@ -283,6 +317,24 @@ test('Clear: newer activity or a later build on screen is kept, and a failed sav
   const c = app(snap('s', `${A}:1`, gh(3))); c.run('ghClear()'); await c.posts[0].fail(); eq(c.ctx.SNAP.github_intake.unread, 3); eq(c.id, `${A}:1`);
   const d = app(snap('s', undefined, gh(3))); d.run('ghClear()'); await d.posts[0].ok({ ok: true }); eq(d.ctx.SNAP.github_intake.unread, 0);
 });
+
+for (const [name, press, want] of [['OCR', 'toggleOcr()', (s) => s.ocr.enabled], ['Clear', 'ghClear()', (s) => s.github_intake.unread === 0]]) {
+  test(`${name}: a build between the screen's and the save is dropped; the next tick or snapshot replaces it, even if a read fails`, async () => {
+    const start = () => {
+      const a = app(snap('s', `${A}:1`, { ...ocr(false), ...gh(3) })), es = a.open(); a.run(press);
+      return [a, es, a.posts[0].ok({ ok: true, ...(name === 'OCR' ? ocr(true) : {}), snapshot_id: `${A}:3` })];
+    };
+    const [a, es, saved] = start(); await saved; const n = a.gets.length;
+    if (n) await a.gets[0](null);                                            // Clear's own read fails
+    a.send(es, snap('saved', `${A}:2`, { ...ocr(true), ...gh(0) })); eq(a.tag, 's'); assert.ok(want(a.ctx.SNAP));
+    a.tick(es, 'h-saved', `${A}:4`); eq(a.gets.length, n + 1); await a.gets[n](null); eq(a.tag, 's');
+    a.tick(es, 'h-saved', `${A}:5`); eq(a.gets.length, n + 2); await a.gets[n + 1](snap('saved', `${A}:6`, { ...ocr(true), ...gh(0) }));
+    eq(a.tag, 'saved'); eq(a.timers.length, 0); assert.ok(want(a.ctx.SNAP));
+    const [b, eb, savedB] = start(); await savedB;
+    b.send(eb, snap('between', `${A}:2`, { ...ocr(true), ...gh(0) })); eq(b.tag, 's');
+    b.send(eb, snap('after', `${A}:4`, { ...ocr(true), ...gh(0) })); eq(b.tag, 'after');
+  });
+}
 
 // ----- cost -----
 test('normal use adds no reads, timers or redraws', () => {
