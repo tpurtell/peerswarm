@@ -519,7 +519,14 @@ assert.ok(linkHtml.includes('★ v8'));
   assert.equal(shown(), '2');
   tap('9');
   assert.equal(shown(), '');
-  assert.ok(/aria-pressed="true" data-act="item-kind" data-kind="bug">bug<span class="ct">0</.test(filters.innerHTML));
+  assert.ok(/aria-pressed="true" data-act="item-kind" data-kind="bug">bug<span class="ct">0</.test(filters.innerHTML), 'the chosen kind stays chosen, at 0');
+  assert.equal(JSON.parse(a.context.localStorage.getItem('ps_ui')).itemKind, 'bug');
+  // An empty group is one short line with its name and 0: no "None", nothing to open.
+  assert.ok(board.innerHTML.includes('<section class="card grp none"><div class="grp-h">') && />In progress<\/span><span class="ct">0</.test(board.innerHTML) && !board.innerHTML.includes('None'));
+  assert.equal((board.innerHTML.match(/<section class="card grp /g) || []).length, 4, 'every group is still there, in order');
+  tap('8');
+  assert.equal(shown(), '2', 'and it filters again in a milestone that has that kind');
+  tap('9');
   a.dispatchClick(Object.assign(a.document.createElement('button'), { dataset: { act: 'item-kind', kind: 'all' } }));
 
   // With no choice made, the view follows the current milestone.
@@ -548,7 +555,7 @@ assert.ok(linkHtml.includes('★ v8'));
   a.el('toastText').textContent = '';
   a.context.showItem(10);
   assert.equal(chosen(), 'none');
-  assert.equal(a.el('toastText').textContent, 'Item #10 is in No milestone. The board now shows No milestone.');
+  assert.equal(a.el('toastText').textContent, 'Item #10 has no milestone. The board now shows items with no milestone.');
   a.el('toastText').textContent = '';
   a.context.showItem(10);
   assert.equal(a.el('toastText').textContent, '');
@@ -565,11 +572,25 @@ assert.ok(linkHtml.includes('★ v8'));
   assert.equal(shown(), '5');
   assert.ok(!list.innerHTML.includes('data-ms="7"'), 'other closed milestones stay behind Show closed');
 
-  // An empty milestone says so, and a group longer than 40 says how many it shows.
-  a.applySnapshot(makeSnapshot([V8, BL], Array.from({ length: 45 }, (_, i) => it(100 + i, 8))));
+  // An empty milestone says so. A group longer than 40 has "Show more": the next 40 each time, kept through live
+  // updates, never saved, and only the shown rows are built.
+  const many = Array.from({ length: 95 }, (_, i) => it(100 + i, 8));
+  a.applySnapshot(makeSnapshot([V8, BL], many));
   assert.ok(list.innerHTML.includes('Showing backlog. It has no items.'));
   tap('8');
-  assert.ok(board.innerHTML.includes('Showing 40 of 45. Search finds the rest.'));
+  const rows = () => (board.innerHTML.match(/id="item-\d+"/g) || []).length;
+  const more = () => { const b = a.document.createElement('button'); b.dataset.act = 'more-board'; b.dataset.k = '8:status:open'; a.dispatchClick(b); };
+  assert.equal(rows(), 40);
+  assert.ok(board.innerHTML.includes('data-act="more-board" data-k="8:status:open">Show 40 more (55 left)</button>'));
+  more();
+  assert.equal(rows(), 80);
+  assert.ok(board.innerHTML.includes('>Show 15 more</button>'));
+  a.applySnapshot(makeSnapshot([V8, BL], many.map(i => (i.id === 100 ? { ...i, title: 'Renamed' } : i))));
+  assert.equal(rows(), 80, 'a live update keeps what is shown');
+  more();
+  assert.equal(rows(), 95);
+  assert.ok(!board.innerHTML.includes('more-board'), 'no button once every row is shown');
+  assert.ok(!/BOARD_SHOWN|8:status:open/.test([...Array(a.context.localStorage.length || 0)].join() + String(a.context.localStorage.getItem('ps_ui')) + String(a.context.localStorage.getItem('ps_open'))), 'not saved');
 }
 
 console.log('Dashboard milestones regression checks passed');
