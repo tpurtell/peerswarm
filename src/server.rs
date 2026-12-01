@@ -160,7 +160,6 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
     serve_listener(listener, ws, stop, version)
 }
 
-/// Reusable listener loop (also callable from integration tests on an ephemeral port).
 /// Start the only threads that call a model by themselves. `--no-summarizer` starts neither. Quick questions don't use
 /// them.
 fn spawn_background_models(ws: &Workspace, opts: &ServeOptions, stop: &Arc<AtomicBool>, version: &Arc<AtomicU64>) {
@@ -174,6 +173,7 @@ fn spawn_background_models(ws: &Workspace, opts: &ServeOptions, stop: &Arc<Atomi
     crate::ocr::spawn_ocr_worker_thread(ws.clone(), Arc::clone(stop), Arc::clone(version));
 }
 
+/// Reusable listener loop (also callable from integration tests on an ephemeral port).
 pub fn serve_listener(
     listener: TcpListener,
     ws: Workspace,
