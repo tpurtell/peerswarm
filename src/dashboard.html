@@ -7036,7 +7036,7 @@ function ensureSession(force, press) {
       });
       if (r.status === 404 || r.status === 405) { AUTH.legacy = true; return false; }
       AUTH.legacy = false;                       // the endpoint exists, whatever it answers next
-      if (r.status === 401) { AUTH.tokenRefused = true; tokenRejected(); return false; }
+      if (r.status === 401) { AUTH.tokenRefused = true; tokenRejected(tok); return false; }
       if (r.status === 409 || r.status === 503) {
         const e = await r.clone().json().catch(() => ({}));
         if (e.code === 'signin_stale' || e.code === 'signin_unavailable') { AUTH.stale = e.code; AUTH.needPress = true; return false; }   // never tried again by itself
@@ -7079,8 +7079,8 @@ async function signInPressOnce(p) {
   if (ok) { AUTH.needPress = false; LOCK_NOTE = null; await unlocked(); return 'signed-in'; }
   return 'failed';
 }
-function tokenRejected() {
-  try { localStorage.removeItem('peerswarm_op_token'); } catch {}
+function tokenRejected(sent) { // sent: the exact token the server refused. Only that one is removed: not a different saved token that was never sent, nor a newer one saved since
+  try { if (localStorage.getItem('peerswarm_op_token') === sent) localStorage.removeItem('peerswarm_op_token'); } catch {}
   AUTH.session = false;
   updateAuthBar();
   openSettings('That token was rejected. Paste a fresh one from `peerswarm ask token`.', true);
@@ -7272,6 +7272,20 @@ async function passkeyLogin() {
   } catch (e) { toast(passkeyError(e), { error: true, ms: 7000 }); }
   finally { PK.busy = false; if (!AUTH.session) prefetchLogin(); }
 }
+// Adding a passkey was refused for the session (401) or for the sign-in number (signin_stale, signin_unavailable).
+// A 401 means this browser has no session. A refusal about the number does not say: the number may have changed while
+// this browser signed in again in another tab. So the status is read first. Still signed in: nothing is hidden and no
+// lock is claimed. Signed out, or the status cannot be read: the page locks, drops its private data (the service
+// worker's copy too) and stops its stream, like any other refused request. Nothing here signs in.
+async function registerRefused(why) { // true: this browser is still signed in
+  let st = null;
+  if (why !== 401) st = await readStatusFresh();
+  if (st) { AUTH.gen++; applySessionInfo(st); }
+  if (st && AUTH.session) return true;
+  AUTH.gen++; AUTH.needPress = true;
+  authRequired(true);
+  return false;
+}
 async function passkeyRegister() {
   if (PK.busy) return;
   const why = passkeyWhyNot();
@@ -7280,23 +7294,27 @@ async function passkeyRegister() {
   PK.busy = true;
   const label = ($('passkeyLabel').value || '').trim().slice(0, 40);
   const n = AUTH.epoch;                          // rule 1: adding a passkey starts a session too
-  const notAdded = 'The sign-in state changed since this page last read it. No passkey was added. Sign in again, then add the passkey.';
+  const refused = async (why) => { // every refusal of either step ends here; no passkey was added
+    const still = await registerRefused(why);
+    setInboxNotice(!still ? 'This device is signed out, so no passkey was added. Sign in again, then add the passkey.'
+      : why === 'signin_unavailable' ? 'No passkey was added. ' + pressAgainText('signin_unavailable')
+      : 'The sign-in state changed since this page last read it. No passkey was added. Press Add a passkey again.', true);
+  };
+  const refusal = (r) => r.status === 401 ? 401 : (r.status === 409 && r.data.code === 'signin_stale') ? 'signin_stale' : (r.status === 503 && r.data.code === 'signin_unavailable') ? 'signin_unavailable' : null;
   try {
     if (n == null) { await loadAuthStatus(); setInboxNotice(pressAgainText('read', 'Add a passkey'), true); return; }
     let opts = PK.reg && Date.now() - PK.regAt < 100000 && PK.reg.n === n ? PK.reg : null;
     PK.reg = null; PK.regAt = 0;
     if (!opts) {
       const r = await authCall('POST', '/api/auth/passkey/register/options', { label }, n);
-      if (r.status === 409 && r.data.code === 'signin_stale') { await loadAuthStatus(); setInboxNotice(notAdded, true); return; }
-      if (r.status === 401) { await loadAuthStatus(); setInboxNotice('This device is signed out, so no passkey was added. Sign in again, then add the passkey.', true); return; }
+      if (refusal(r)) { await refused(refusal(r)); return; }
       if (r.status !== 200) { setInboxNotice(r.data.error || `The server refused (HTTP ${r.status}).`, true); return; }
       opts = r.data;
     }
     const cred = await navigator.credentials.create({ publicKey: creationOptions(opts.public_key) });
     if (!cred) { setInboxNotice('No passkey was created. Nothing changed.', true); return; }
     const v = await authCall('POST', '/api/auth/passkey/register/verify', { challenge_id: opts.challenge_id, label, credential: credentialJSON(cred) });
-    if (v.status === 409 && v.data.code === 'signin_stale') { await loadAuthStatus(); setInboxNotice(notAdded, true); return; }
-    if (v.status === 401) { await loadAuthStatus(); setInboxNotice('This device is signed out, so no passkey was added. Sign in again, then add the passkey.', true); return; }
+    if (refusal(v)) { await refused(refusal(v)); return; }
     if (v.status === 201 || v.status === 200) {
       AUTH.gen++; saveEpoch(n);                  // rule 2
       applySessionInfo({ session: Object.assign({ active: true, via: 'passkey' }, v.data.session || {}), passkeys: Object.assign({}, { enabled: true, origin: AUTH.passkeys.origin, rp_id: AUTH.passkeys.rpId }, { any_registered: true }) });
@@ -7470,8 +7488,9 @@ async function operatorPost(path, payload, opts = {}) {
     if (!opts.quiet) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
     throw new Error('missing token');
   }
+  let sentTok = '';
   const send = () => {
-    const tok = tokenForRequests();
+    const tok = sentTok = tokenForRequests();
     const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
     if (tok) headers['X-Operator-Token'] = tok;   // only for a server from before sessions
     return fetch(path, { method: opts.method || 'POST', keepalive: true, credentials: 'same-origin', headers, body: JSON.stringify(payload || {}) });
@@ -7490,7 +7509,7 @@ async function operatorPost(path, payload, opts = {}) {
   try { data = JSON.parse(txt); } catch { data = { error: txt }; }
   if (!res.ok) {
     if (res.status === 401) {
-      if (tokenForRequests()) tokenRejected();
+      if (sentTok) tokenRejected(sentTok);
       else { AUTH.gen++; authRequired(false); updateAuthBar(); if (!opts.quiet) openSettings(signedOutWhy().t, true); }   // the lock card, and no data left on show
     } else if (res.status === 403 && (data.code === 'foreign_origin' || data.code === 'session_header_required')) {
       noteForbidden(new Response(JSON.stringify(data), { status: 403 }));
