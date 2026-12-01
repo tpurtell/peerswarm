@@ -676,10 +676,13 @@ pub fn author_summary_from_artifact(a: &crate::models::ArtifactRecord) -> LlmSum
     author_summary_from_artifact_redacted(a, &[])
 }
 
-/// Entity IDs included in a slim dashboard snapshot so `load_summary_map_for_workspace_scoped`
-/// avoids shipping thousands of unreferenced historical summaries on every 3s SSE tick.
+/// Entity IDs included in a slim dashboard snapshot or item detail payload so
+/// `load_summary_map_for_workspace_scoped` queries only needed rows via SQLite's
+/// `(entity_type, entity_id)` primary key instead of scanning all historical summaries.
 #[derive(Debug, Default)]
 pub struct SummaryScope {
+    pub include_globals: bool,
+    pub include_all_link_artifacts: bool,
     pub items: HashSet<String>,
     pub merges: HashSet<String>,
     pub reviews: HashSet<String>,
@@ -694,7 +697,7 @@ pub struct SummaryScope {
 impl SummaryScope {
     pub fn includes(&self, entity_type: &str, entity_id: &str) -> bool {
         match entity_type {
-            "pulse" | "digest" | "peer" | "chat" => true,
+            "pulse" | "digest" | "peer" | "chat" => self.include_globals,
             "item" => self.items.contains(entity_id),
             "merge" => self.merges.contains(entity_id),
             "review" => self.reviews.contains(entity_id),
@@ -724,9 +727,8 @@ pub fn load_summary_map_for_workspace(
     load_summary_map_with_literals(conn, &literals, None)
 }
 
-/// Load only the summaries referenced by a slim dashboard snapshot (plus singleton/global
-/// summaries and link/author artifact summaries), skipping unreferenced historical rows before
-/// allocating strings or parsing JSON.
+/// Load only the summaries referenced by `scope` using SQLite's `(entity_type, entity_id)`
+/// primary key index (plus global singleton types / link artifacts when requested).
 pub fn load_summary_map_for_workspace_scoped(
     ws: &Workspace,
     conn: &Connection,
@@ -736,37 +738,108 @@ pub fn load_summary_map_for_workspace_scoped(
     load_summary_map_with_literals(conn, &literals, Some(scope))
 }
 
+const SUMMARY_SELECT_COLS: &str =
+    "entity_type, entity_id, source_hash, short_title, summary,
+     verdict, bullets_json, tags_json, next, source, COALESCE(stale, 0), model, updated_at";
+
+fn insert_scoped_summaries(
+    conn: &Connection,
+    entity_type: &str,
+    ids: &HashSet<String>,
+    map: &mut BTreeMap<String, BTreeMap<String, LlmSummary>>,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let id_vec: Vec<&str> = ids.iter().map(String::as_str).collect();
+    // Chunk well below SQLite's historical 999 bind-parameter limit while using
+    // PRIMARY KEY (entity_type, entity_id) index seeks.
+    for chunk in id_vec.chunks(400) {
+        let mut placeholders = String::with_capacity(chunk.len() * 4);
+        for i in 0..chunk.len() {
+            if i > 0 {
+                placeholders.push(',');
+            }
+            placeholders.push('?');
+            placeholders.push_str(&(i + 2).to_string());
+        }
+        let sql = format!(
+            "SELECT {SUMMARY_SELECT_COLS}
+             FROM llm_summaries
+             WHERE entity_type = ?1 AND entity_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+        bind_vals.push(rusqlite::types::Value::Text(entity_type.to_string()));
+        for id in chunk {
+            bind_vals.push(rusqlite::types::Value::Text((*id).to_string()));
+        }
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals), map_summary_row)?;
+        for r in rows {
+            let s = r?;
+            map.entry(s.entity_type.clone())
+                .or_default()
+                .insert(s.entity_id.clone(), s);
+        }
+    }
+    Ok(())
+}
+
 fn load_summary_map_with_literals(
     conn: &Connection,
     secret_literals: &[String],
     scope: Option<&SummaryScope>,
 ) -> Result<BTreeMap<String, BTreeMap<String, LlmSummary>>> {
-    let mut stmt = conn.prepare(
-        "SELECT entity_type, entity_id, source_hash, short_title, summary,
-                verdict, bullets_json, tags_json, next, source, COALESCE(stale, 0), model, updated_at
-         FROM llm_summaries",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        if let Some(sc) = scope {
-            let et = r.get_ref(0)?.as_str().unwrap_or_default();
-            let eid = r.get_ref(1)?.as_str().unwrap_or_default();
-            if !sc.includes(et, eid) {
-                return Ok(None);
+    let mut map: BTreeMap<String, BTreeMap<String, LlmSummary>> = BTreeMap::new();
+    if let Some(sc) = scope {
+        if sc.include_globals {
+            let sql = format!(
+                "SELECT {SUMMARY_SELECT_COLS}
+                 FROM llm_summaries
+                 WHERE entity_type IN ('pulse', 'digest', 'peer', 'chat')"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], map_summary_row)?;
+            for r in rows {
+                let s = r?;
+                map.entry(s.entity_type.clone())
+                    .or_default()
+                    .insert(s.entity_id.clone(), s);
             }
         }
-        map_summary_row(r).map(Some)
-    })?;
-    let mut map: BTreeMap<String, BTreeMap<String, LlmSummary>> = BTreeMap::new();
-    for r in rows {
-        let Some(s) = r? else { continue };
-        map.entry(s.entity_type.clone())
-            .or_default()
-            .insert(s.entity_id.clone(), s);
+        for (entity_type, ids) in [
+            ("item", &sc.items),
+            ("merge", &sc.merges),
+            ("review", &sc.reviews),
+            ("job", &sc.jobs),
+            ("subagent", &sc.subagents),
+            ("mail", &sc.mail),
+            ("thread", &sc.threads),
+            ("ask", &sc.asks),
+            ("artifact", &sc.artifacts),
+        ] {
+            insert_scoped_summaries(conn, entity_type, ids, &mut map)?;
+        }
+    } else {
+        let sql = format!("SELECT {SUMMARY_SELECT_COLS} FROM llm_summaries");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_summary_row)?;
+        for r in rows {
+            let s = r?;
+            map.entry(s.entity_type.clone())
+                .or_default()
+                .insert(s.entity_id.clone(), s);
+        }
     }
     // Also surface redacted author-provided summaries for link artifacts (§9.3) without LLM calls.
     if let Ok(artifacts) = crate::artifact::list_artifacts(conn, None, 200) {
         for a in artifacts {
             if a.url.is_some() || a.author_summary.is_some() {
+                if let Some(sc) = scope {
+                    if !sc.include_all_link_artifacts && !sc.artifacts.contains(&a.rel_path) {
+                        continue;
+                    }
+                }
                 map.entry("artifact".to_string()).or_default().insert(
                     a.rel_path.clone(),
                     author_summary_from_artifact_redacted(&a, secret_literals),
@@ -4581,5 +4654,67 @@ mod tests {
             assert_eq!(out.replace("[REDACTED:secret]", "[REDACTED:private_key]"), *want);
             assert_eq!(redact_and_strip_attachments(text, 0, &scrub).replace("[REDACTED:secret]", "[REDACTED:private_key]"), *want);
         }
+    }
+
+    #[test]
+    fn test_scoped_summary_loader_uses_pk_index_and_chunks_over_400() {
+        let (_tmp, ws, conn) = temp_workspace();
+        for i in 0..450 {
+            upsert_summary_v2(
+                &conn,
+                "mail",
+                &i.to_string(),
+                &format!("h{i}"),
+                &format!("Mail {i}"),
+                &format!("Body {i}"),
+                None,
+                None,
+                false,
+                "m",
+            )
+            .unwrap();
+        }
+        upsert_summary_v2(&conn, "pulse", "live", "hp", "Pulse", "Live", None, None, false, "m")
+            .unwrap();
+
+        // Confirm SQLite uses the (entity_type, entity_id) primary key index rather than a full table scan.
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT entity_type, entity_id FROM llm_summaries
+                 WHERE entity_type = ?1 AND entity_id IN (?2, ?3)",
+            )
+            .unwrap()
+            .query_map(params!["mail", "1", "449"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let plan_joined = plan.join(" | ");
+        assert!(
+            plan_joined.contains("SEARCH llm_summaries USING") && !plan_joined.contains("SCAN llm_summaries"),
+            "expected PK index seek, got query plan: {plan_joined}"
+        );
+
+        // Request 410 IDs (crossing the 400-param chunk boundary) and exclude the remaining 40.
+        let mut scope = SummaryScope {
+            include_globals: true,
+            include_all_link_artifacts: false,
+            ..Default::default()
+        };
+        for i in 40..450 {
+            scope.mail.insert(i.to_string());
+        }
+        let scoped = load_summary_map_for_workspace_scoped(&ws, &conn, &scope).unwrap();
+        assert_eq!(scoped.get("mail").map(|m| m.len()), Some(410));
+        assert!(scoped["mail"].contains_key("40"));
+        assert!(scoped["mail"].contains_key("449"));
+        assert!(!scoped["mail"].contains_key("0"));
+        assert!(!scoped["mail"].contains_key("39"));
+        assert!(scoped.get("pulse").and_then(|m| m.get("live")).is_some());
+
+        // With include_globals = false (used by /api/item), global pulse is omitted.
+        scope.include_globals = false;
+        let scoped_no_glob = load_summary_map_for_workspace_scoped(&ws, &conn, &scope).unwrap();
+        assert!(scoped_no_glob.get("pulse").is_none());
     }
 }

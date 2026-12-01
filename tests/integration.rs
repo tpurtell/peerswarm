@@ -31233,6 +31233,11 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     assert_eq!(ev1, "snapshot");
     let v1: serde_json::Value = serde_json::from_str(&d1).unwrap();
     assert_eq!(v1["items"].as_array().unwrap().len(), 0);
+    let snap_hash_1 = v1["snapshot_hash"]
+        .as_str()
+        .expect("snapshot must include snapshot_hash")
+        .to_string();
+    assert_eq!(snap_hash_1.len(), 16);
     // Consume initial `panes` event if emitted right after initial snapshot
     let (ev_next, d_next) = {
         version.fetch_add(1, Ordering::Relaxed);
@@ -31246,10 +31251,49 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     assert_eq!(ev_next, "tick", "unchanged version bump on hb=1 stream must emit tick, got {ev_next}");
     let tick_v: serde_json::Value = serde_json::from_str(&d_next).unwrap();
     assert!(tick_v["server_time"].is_string());
-    assert!(d_next.len() < 128, "tick frame must stay tiny, got {} bytes", d_next.len());
+    assert_eq!(
+        tick_v["snapshot_hash"].as_str(),
+        Some(snap_hash_1.as_str()),
+        "tick must carry matching snapshot_hash"
+    );
+    assert!(d_next.len() < 160, "tick frame must stay tiny, got {} bytes", d_next.len());
 
-    // Mutate DB (create an item) and bump version -> must push a fresh snapshot!
-    pm::create_item(
+    // Wait briefly for the tick iteration's pane check to complete before seeding a new pane row.
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Seed a pane snapshot, verify `event: panes`, then refresh only `updated_at` and verify
+    // lightweight `event: panes_meta` is emitted WITHOUT re-sending `event: panes`.
+    conn.execute(
+        "INSERT INTO pane_snapshots (peer_id, ansi_content, plain_content, width, height, content_hash, updated_at)
+         VALUES ('agy', 'hello', 'hello', 120, 40, 'phash1', '2026-12-01T10:00:00Z')",
+        [],
+    )
+    .unwrap();
+    version.fetch_add(1, Ordering::Relaxed);
+    let (ev_p1, _) = read_sse_event(&mut rdr);
+    assert_eq!(ev_p1, "tick");
+    let (ev_panes, d_panes) = read_sse_event(&mut rdr);
+    assert_eq!(ev_panes, "panes", "new pane content must emit full panes event");
+    let panes_v: serde_json::Value = serde_json::from_str(&d_panes).unwrap();
+    assert_eq!(panes_v["panes"]["agy"]["updated_at"], "2026-12-01T10:00:00Z");
+
+    // Same content_hash, newer updated_at -> must emit tiny `panes_meta` without resending terminal text!
+    std::thread::sleep(Duration::from_millis(100));
+    conn.execute(
+        "UPDATE pane_snapshots SET updated_at = '2026-12-01T10:00:09Z' WHERE peer_id = 'agy'",
+        [],
+    )
+    .unwrap();
+    version.fetch_add(1, Ordering::Relaxed);
+    let (ev_p2, _) = read_sse_event(&mut rdr);
+    assert_eq!(ev_p2, "tick");
+    let (ev_meta, d_meta) = read_sse_event(&mut rdr);
+    assert_eq!(ev_meta, "panes_meta", "updated_at-only pane refresh must emit panes_meta, got {ev_meta}");
+    let meta_v: serde_json::Value = serde_json::from_str(&d_meta).unwrap();
+    assert_eq!(meta_v["updated_at"]["agy"], "2026-12-01T10:00:09Z");
+
+    // Mutate DB (create an item) and bump version -> must push a fresh snapshot with a new snapshot_hash!
+    let created_item = pm::create_item(
         &conn,
         pm::CreateItemInput {
             title: "New item triggers snapshot",
@@ -31273,7 +31317,70 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     assert_eq!(ev3, "snapshot", "real DB change must emit full snapshot");
     let v3: serde_json::Value = serde_json::from_str(&d3).unwrap();
     assert_eq!(v3["items"].as_array().unwrap().len(), 1);
+    assert_ne!(
+        v3["snapshot_hash"].as_str(),
+        Some(snap_hash_1.as_str()),
+        "mutated snapshot must have a new snapshot_hash"
+    );
     drop(rdr);
+
+    // Verify /api/item includes summaries for older reviews & jobs outside the global slim window!
+    let now_s = peerswarm::models::now_iso();
+    conn.execute(
+        "INSERT INTO reviews (id, kind, item_id, author_peer, reviewer_peer, requested_tier, actual_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+         VALUES (1, 'code', ?1, 'agy', 'codex', 'standard', 'standard', 'work/agy/old', 'abc', 1, 'approved', 'old rev', ?2, ?2)",
+        rusqlite::params![created_item.id, now_s],
+    )
+    .unwrap();
+    // Add 65 newer reviews so review #1 falls outside the global 60-review slim snapshot window.
+    for rid in 2..=66i64 {
+        conn.execute(
+            "INSERT INTO reviews (id, kind, author_peer, reviewer_peer, requested_tier, actual_tier, branch, head_sha, round, status, summary, created_at, updated_at)
+             VALUES (?1, 'code', 'agy', 'codex', 'standard', 'standard', 'work/agy/newer', 'def', 1, 'approved', 'newer rev', ?2, ?2)",
+            rusqlite::params![rid, now_s],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, item_id, started_at, finished_at)
+         VALUES (1, 'old-item-job', 'u-1', 'local', 'agy', '.', '[]', 'echo old', 'data/1.log', 'data/1.exit', 'succeeded', ?1, ?2, ?2)",
+        rusqlite::params![created_item.id, now_s],
+    )
+    .unwrap();
+    // Add 105 newer finished jobs so job #1 falls outside the global 100-job slim snapshot window.
+    for jid in 2..=106i64 {
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, host, peer_id, workdir, locks_json, command, log_path, exit_file, status, started_at, finished_at)
+             VALUES (?1, 'newer-job', ?2, 'local', 'agy', '.', '[]', 'echo hi', 'data/n.log', 'data/n.exit', 'succeeded', ?3, ?3)",
+            rusqlite::params![jid, format!("u-{jid}"), now_s],
+        )
+        .unwrap();
+    }
+    summarizer::upsert_summary_v2(&conn, "review", "1", "hr1", "Old Review Verdict", "Summary of old review #1", None, None, false, "test-model").unwrap();
+    summarizer::upsert_summary_v2(&conn, "job", "1", "hj1", "Old Job Outcome", "Summary of old job #1", None, None, false, "test-model").unwrap();
+    summarizer::upsert_summary_v2(&conn, "item", &created_item.id.to_string(), "hi1", "Item Summary", "Detailed item summary", None, None, false, "test-model").unwrap();
+
+    let slim_after: serde_json::Value =
+        serde_json::from_str(&server::build_snapshot_json_opts(&ws, true, false).unwrap()).unwrap();
+    assert!(slim_after["summaries"]["review"].get("1").is_none(), "old review #1 should be outside global slim snapshot");
+    assert!(slim_after["summaries"]["job"].get("1").is_none(), "old job #1 should be outside global slim snapshot");
+
+    let item_detail = peerswarm::context::build_item_detail(&ws, &conn, created_item.id).unwrap();
+    assert_eq!(
+        item_detail.summaries.get("review").and_then(|m| m.get("1")).map(|s| s.short_title.as_str()),
+        Some("Old Review Verdict"),
+        "/api/item must include summaries for older item reviews"
+    );
+    assert_eq!(
+        item_detail.summaries.get("job").and_then(|m| m.get("1")).map(|s| s.short_title.as_str()),
+        Some("Old Job Outcome"),
+        "/api/item must include summaries for older item jobs"
+    );
+    assert_eq!(
+        item_detail.summaries.get("item").and_then(|m| m.get(&created_item.id.to_string())).map(|s| s.short_title.as_str()),
+        Some("Item Summary"),
+        "/api/item must include the item's own summary"
+    );
 
     // 2. Legacy stream (without hb=1): unchanged version bump MUST still emit snapshot
     let mut s2 = TcpStream::connect(addr).unwrap();

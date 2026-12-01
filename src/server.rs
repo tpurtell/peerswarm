@@ -2026,8 +2026,9 @@ fn handle_sse_stream(
     stream.flush()?;
 
     let mut last_ver = 0u64;
-    let mut last_snap_hash: Option<u64> = None;
+    let mut last_snap_hash: Option<String> = None;
     let mut last_pane_hash: Option<String> = None;
+    let mut last_pane_updated_at: Option<BTreeMap<String, String>> = None;
     let mut last_chat_msg_id: i64 = db::open_workspace_db(ws)
         .ok()
         .and_then(|c| {
@@ -2143,39 +2144,50 @@ fn handle_sse_stream(
                 break;
             }
             last_ver = cur_ver;
-            if let Ok((payload, server_time)) = build_snapshot_value_opts(ws, slim, include_series) {
-                let h = if tick_mode {
-                    Some(snapshot_content_hash(&payload))
-                } else {
-                    None
-                };
-                if tick_mode && !chat_changed && ticks > 0 && h.is_some() && h == last_snap_hash {
-                    let tick_ev = serde_json::json!({ "server_time": server_time });
+            if let Ok((payload, server_time, snap_hash)) = build_snapshot_value_opts(ws, slim, include_series) {
+                if tick_mode
+                    && !chat_changed
+                    && ticks > 0
+                    && last_snap_hash.as_deref() == Some(snap_hash.as_str())
+                {
+                    let tick_ev = serde_json::json!({
+                        "server_time": server_time,
+                        "snapshot_hash": snap_hash,
+                    });
                     let frame = format!("event: tick\ndata: {tick_ev}\n\n");
                     if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                         break;
                     }
                 } else if let Ok(snap) = serde_json::to_string(&payload) {
-                    if h.is_some() {
-                        last_snap_hash = h;
-                    }
+                    last_snap_hash = Some(snap_hash);
                     let frame = format!("event: snapshot\ndata: {snap}\n\n");
                     if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                         break;
                     }
                 }
             }
-            if let Ok(fp) = panes_fingerprint(ws) {
-                if last_pane_hash.as_deref() != Some(fp.as_str()) {
-                    if let Ok(panes) = build_panes_json(ws) {
+            if let Ok(panes_snap) = load_panes_snapshot(ws) {
+                if last_pane_hash.as_deref() != Some(panes_snap.fingerprint.as_str()) {
+                    if let Ok(panes) = serialize_panes_snapshot(&panes_snap) {
                         if !sse_session_still_active(ws, sse_auth) {
                             break;
                         }
-                        last_pane_hash = Some(fp);
+                        last_pane_hash = Some(panes_snap.fingerprint);
+                        last_pane_updated_at = Some(panes_snap.updated_at);
                         let frame = format!("event: panes\ndata: {panes}\n\n");
                         if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                             break;
                         }
+                    }
+                } else if last_pane_updated_at.as_ref() != Some(&panes_snap.updated_at) {
+                    if !sse_session_still_active(ws, sse_auth) {
+                        break;
+                    }
+                    let meta = serde_json::json!({ "updated_at": &panes_snap.updated_at });
+                    last_pane_updated_at = Some(panes_snap.updated_at);
+                    let frame = format!("event: panes_meta\ndata: {meta}\n\n");
+                    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                        break;
                     }
                 }
             }
@@ -2424,7 +2436,7 @@ pub fn build_snapshot_json(ws: &Workspace) -> Result<String> {
 }
 
 pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool) -> Result<String> {
-    let (payload, _) = build_snapshot_value_opts(ws, slim, include_series)?;
+    let (payload, _, _) = build_snapshot_value_opts(ws, slim, include_series)?;
     Ok(serde_json::to_string(&payload)?)
 }
 
@@ -2453,10 +2465,9 @@ fn hash_snapshot_value<H: Hasher>(v: &serde_json::Value, section: Option<&str>, 
         }
         serde_json::Value::Object(map) => {
             5u8.hash(h);
-            map.len().hash(h);
             for (k, val) in map {
-                // Skip pure wall-clock fields that tick every second without any state change.
-                if section.is_none() && k == "server_time" {
+                // Skip pure wall-clock and self-referential hash fields.
+                if section.is_none() && (k == "server_time" || k == "snapshot_hash") {
                     continue;
                 }
                 if section == Some("budget") && k == "generated_at" {
@@ -2467,11 +2478,12 @@ fn hash_snapshot_value<H: Hasher>(v: &serde_json::Value, section: Option<&str>, 
                 if section == Some("digest") && k == "since" {
                     continue;
                 }
+                k.len().hash(h);
                 k.hash(h);
                 if section == Some("peers") && k == "oldest_unacked_age_secs" {
                     if let Some(secs) = val.as_i64() {
-                        // Dashboard alerts only when oldest_unacked_age_secs > 900 (displayed in whole minutes).
-                        let bucket = if secs >= 900 { (1u8, secs / 60) } else { (0u8, 0i64) };
+                        // Dashboard alerts strictly when oldest_unacked_age_secs > 900 (displayed in whole minutes).
+                        let bucket = if secs > 900 { (1u8, secs / 60) } else { (0u8, 0i64) };
                         bucket.hash(h);
                         continue;
                     }
@@ -2491,6 +2503,7 @@ fn hash_snapshot_value<H: Hasher>(v: &serde_json::Value, section: Option<&str>, 
                 let child_section = if section.is_none() { Some(k.as_str()) } else { section };
                 hash_snapshot_value(val, child_section, h);
             }
+            0xffu8.hash(h);
         }
     }
 }
@@ -2505,7 +2518,7 @@ fn build_snapshot_value_opts(
     ws: &Workspace,
     slim: bool,
     include_series: bool,
-) -> Result<(serde_json::Value, String)> {
+) -> Result<(serde_json::Value, String, String)> {
     let mut conn = db::open_workspace_db(ws)?;
     let peers = cached_peer_health(ws, &conn)?;
     let budget = usage::compute_budget_report(ws, &conn)?;
@@ -2594,7 +2607,11 @@ fn build_snapshot_value_opts(
         .unwrap_or_default();
     let push_subscription_count = push::list_subscriptions(&conn).map(|v| v.len()).unwrap_or(0);
     let summaries = if slim {
-        let mut scope = summarizer::SummaryScope::default();
+        let mut scope = summarizer::SummaryScope {
+            include_globals: true,
+            include_all_link_artifacts: true,
+            ..Default::default()
+        };
         scope.items.extend(items.iter().map(|x| x.id.to_string()));
         scope.merges.extend(merges.iter().map(|x| x.id.to_string()));
         scope.reviews.extend(reviews.iter().map(|x| x.id.to_string()));
@@ -2717,7 +2734,11 @@ fn build_snapshot_value_opts(
     if slim {
         apply_slim_transform(&mut payload, include_series);
     }
-    Ok((payload, server_time))
+    let snap_hash = format!("{:016x}", snapshot_content_hash(&payload));
+    if let Some(root) = payload.as_object_mut() {
+        root.insert("snapshot_hash".to_string(), serde_json::Value::String(snap_hash.clone()));
+    }
+    Ok((payload, server_time, snap_hash))
 }
 
 fn build_operator_asks_json(ws: &Workspace) -> Result<String> {
@@ -3526,37 +3547,42 @@ fn handle_operator_post(
     }
 }
 
-fn panes_fingerprint(ws: &Workspace) -> Result<String> {
-    let conn = db::open_workspace_db(ws)?;
-    let mut stmt = conn.prepare(
-        "SELECT peer_id, content_hash, width, height FROM pane_snapshots ORDER BY peer_id",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, i64>(3)?,
-        ))
-    })?;
-    let mut h = DefaultHasher::new();
-    for r in rows {
-        let (peer_id, content_hash, width, height) = r?;
-        peer_id.hash(&mut h);
-        content_hash.hash(&mut h);
-        width.hash(&mut h);
-        height.hash(&mut h);
-    }
-    Ok(format!("{:016x}", h.finish()))
+struct PanesSnapshot {
+    rows: Vec<PaneSnapshotRecord>,
+    literals: Vec<String>,
+    fingerprint: String,
+    updated_at: BTreeMap<String, String>,
 }
 
-pub fn build_panes_json(ws: &Workspace) -> Result<String> {
+fn compute_panes_fingerprint(rows: &[PaneSnapshotRecord], literals: &[String]) -> String {
+    let mut h = DefaultHasher::new();
+    // Include effective redaction secret literals so a reloaded keyfile forces a newly redacted push.
+    literals.len().hash(&mut h);
+    for lit in literals {
+        lit.len().hash(&mut h);
+        lit.hash(&mut h);
+    }
+    rows.len().hash(&mut h);
+    for r in rows {
+        r.peer_id.len().hash(&mut h);
+        r.peer_id.hash(&mut h);
+        r.content_hash.len().hash(&mut h);
+        r.content_hash.hash(&mut h);
+        r.width.hash(&mut h);
+        r.height.hash(&mut h);
+    }
+    format!("{:016x}", h.finish())
+}
+
+/// Read all pane rows once alongside the active redaction literals so fingerprint, freshness
+/// timestamps, and serialized payload always come from the exact same database snapshot.
+fn load_panes_snapshot(ws: &Workspace) -> Result<PanesSnapshot> {
     let conn = db::open_workspace_db(ws)?;
     let mut stmt = conn.prepare(
         "SELECT peer_id, ansi_content, plain_content, width, height, content_hash, updated_at
          FROM pane_snapshots ORDER BY peer_id",
     )?;
-    let rows = stmt.query_map([], |r| {
+    let rows_iter = stmt.query_map([], |r| {
         Ok(PaneSnapshotRecord {
             peer_id: r.get(0)?,
             ansi_content: r.get(1)?,
@@ -3567,18 +3593,40 @@ pub fn build_panes_json(ws: &Workspace) -> Result<String> {
             updated_at: r.get(6)?,
         })
     })?;
+    let mut rows = Vec::new();
+    let mut updated_at = BTreeMap::new();
+    for r in rows_iter {
+        let rec = r?;
+        updated_at.insert(rec.peer_id.clone(), rec.updated_at.clone());
+        rows.push(rec);
+    }
     let literals = sessions::collect_known_secret_literals(ws);
+    let fingerprint = compute_panes_fingerprint(&rows, &literals);
+    Ok(PanesSnapshot {
+        rows,
+        literals,
+        fingerprint,
+        updated_at,
+    })
+}
+
+fn serialize_panes_snapshot(snap: &PanesSnapshot) -> Result<String> {
     let mut panes = BTreeMap::new();
-    for r in rows {
-        let mut p = r?;
-        p.ansi_content = sessions::redact_secrets_with_literals(&p.ansi_content, &literals);
-        p.plain_content = sessions::redact_secrets_with_literals(&p.plain_content, &literals);
+    for rec in &snap.rows {
+        let mut p = rec.clone();
+        p.ansi_content = sessions::redact_secrets_with_literals(&p.ansi_content, &snap.literals);
+        p.plain_content = sessions::redact_secrets_with_literals(&p.plain_content, &snap.literals);
         panes.insert(p.peer_id.clone(), p);
     }
     Ok(serde_json::to_string(&serde_json::json!({
         "server_time": now_iso(),
         "panes": panes,
     }))?)
+}
+
+pub fn build_panes_json(ws: &Workspace) -> Result<String> {
+    let snap = load_panes_snapshot(ws)?;
+    serialize_panes_snapshot(&snap)
 }
 
 pub fn build_budget_json(ws: &Workspace) -> Result<String> {
@@ -4877,18 +4925,36 @@ mod tests {
             "pure wall-clock progression must not change snapshot content hash"
         );
 
-        let mut crossed_unacked_alert = base.clone();
-        crossed_unacked_alert["peers"][0]["oldest_unacked_age_secs"] = serde_json::json!(905);
-        assert_ne!(
+        // Self-referential `snapshot_hash` field must not alter the content hash.
+        let mut with_self_hash = base.clone();
+        with_self_hash["snapshot_hash"] = serde_json::json!("deadbeefcafebabe");
+        assert_eq!(
             snapshot_content_hash(&base),
-            snapshot_content_hash(&crossed_unacked_alert),
-            "crossing the 900s unread-mail alert threshold must invalidate hash"
+            snapshot_content_hash(&with_self_hash),
+            "embedded snapshot_hash must be excluded from content hash"
         );
 
-        let mut next_alert_minute = crossed_unacked_alert.clone();
+        // Strict > 900 boundary: 900 stays in the non-alert bucket, 901 enters the alert bucket.
+        let mut at_900 = base.clone();
+        at_900["peers"][0]["oldest_unacked_age_secs"] = serde_json::json!(900);
+        assert_eq!(
+            snapshot_content_hash(&base),
+            snapshot_content_hash(&at_900),
+            "age == 900 must stay in the non-alert bucket matching UI `> 900` predicate"
+        );
+
+        let mut at_901 = base.clone();
+        at_901["peers"][0]["oldest_unacked_age_secs"] = serde_json::json!(901);
+        assert_ne!(
+            snapshot_content_hash(&at_900),
+            snapshot_content_hash(&at_901),
+            "crossing strict 900 -> 901 unread-mail alert threshold must invalidate hash"
+        );
+
+        let mut next_alert_minute = at_901.clone();
         next_alert_minute["peers"][0]["oldest_unacked_age_secs"] = serde_json::json!(965);
         assert_ne!(
-            snapshot_content_hash(&crossed_unacked_alert),
+            snapshot_content_hash(&at_901),
             snapshot_content_hash(&next_alert_minute),
             "minute progression above 900s must invalidate hash"
         );
@@ -4900,5 +4966,30 @@ mod tests {
             snapshot_content_hash(&status_changed),
             "real state change must invalidate snapshot content hash"
         );
+    }
+
+    #[test]
+    fn test_panes_fingerprint_invalidates_on_redaction_literals() {
+        let rows = vec![PaneSnapshotRecord {
+            peer_id: "agy".to_string(),
+            ansi_content: "secret=sk-test-1234567890".to_string(),
+            plain_content: "secret=sk-test-1234567890".to_string(),
+            width: 120,
+            height: 40,
+            content_hash: "raw-hash-1".to_string(),
+            updated_at: "2026-12-01T10:00:00Z".to_string(),
+        }];
+        let fp_none = compute_panes_fingerprint(&rows, &[]);
+        let fp_one = compute_panes_fingerprint(&rows, &["sk-test-1234567890".to_string()]);
+        let fp_two = compute_panes_fingerprint(
+            &rows,
+            &["sk-test-1234567890".to_string(), "ghp_anothersecret".to_string()],
+        );
+        assert_ne!(fp_none, fp_one, "reloading a secret literal must invalidate pane fingerprint");
+        assert_ne!(fp_one, fp_two, "changing secret literal set must invalidate pane fingerprint");
+        // Pure updated_at refresh with identical raw hash and literals must preserve fingerprint.
+        let mut rows_newer = rows.clone();
+        rows_newer[0].updated_at = "2026-12-01T10:00:03Z".to_string();
+        assert_eq!(fp_one, compute_panes_fingerprint(&rows_newer, &["sk-test-1234567890".to_string()]));
     }
 }

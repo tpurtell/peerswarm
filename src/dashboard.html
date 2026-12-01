@@ -1143,7 +1143,14 @@ function fmtDay(t) { return FMT_CHAT_DAY ? FMT_CHAT_DAY.format(t) : new Date(t).
 function clock(iso) { const t = ms(iso); return t == null ? '' : fmtTime(t, FMT_CLOCK, { hour: 'numeric', minute: '2-digit' }); }
 function pct(v, d = 0) { return v == null ? '–' : `${Number(v).toFixed(d)}%`; }
 function cap(name) { return Array.isArray(SNAP?.capabilities) && SNAP.capabilities.includes(name); }
-function getSummary(type, id) { return SNAP?.summaries?.[type]?.[String(id)] || null; }
+let ITEM_DETAIL_SUMMARIES = null;
+function getSummary(type, id) {
+  const k = String(id);
+  return SNAP?.summaries?.[type]?.[k]
+    || ITEM_DETAIL_SUMMARIES?.[type]?.[k]
+    || (typeof DOC !== 'undefined' && DOC?.itemData?.summaries?.[type]?.[k])
+    || null;
+}
 function aiTag(sm) { return aiMark(smNorm(sm)); }
 function aiSource(sm) {
   const n = smNorm(sm);
@@ -2496,12 +2503,22 @@ function renderConsoles(force) {
     const s = PANES[p.id], el = $('term-' + p.id), key = `term:${p.id}:${mode}`;
     $('termst-' + p.id).textContent = String(p.status).replace(/_/g, ' ');
     $('termat-' + p.id).textContent = s ? `${s.width}×${s.height} · ${agoWords(s.updated_at)}` : 'offline';
-    const sig = s ? s.content_hash : '-';
+    const rendered = !s ? '' : (mode === 'reader' ? String(s.plain_content ?? '') : String(s.ansi_content ?? ''));
+    const sig = s ? `${s.content_hash}|${s.width}x${s.height}|${rendered}` : '-';
     if (el._sig === sig) return;
     el._sig = sig;
     streamRender(key, el, el, !s ? ['<span style="color:#9aa8bc">(pane not running, or waiting for the first capture)</span>']
       : mode === 'reader' ? readerText(s.plain_content).split('\n').map(esc) : ansiLines(s.ansi_content));
   });
+}
+function updateConsoleFreshness() {
+  if (UI.tab !== 'swarm' || UI.seg.swarm !== 'consoles' || PANES_FROZEN || !SNAP) return;
+  for (const p of (SNAP.peers || [])) {
+    const atEl = $('termat-' + p.id);
+    if (!atEl) continue;
+    const s = PANES[p.id];
+    atEl.textContent = s ? `${s.width}×${s.height} · ${agoWords(s.updated_at)}` : 'offline';
+  }
 }
 function subRow(s) {
   const sm = getSummary('subagent', s.id);
@@ -2828,10 +2845,28 @@ function gpuSeriesBy(name = 'gpu_series') {
   return by;
 }
 function shortGpu(name) { return String(name || '').replace(/^NVIDIA\s+/, '').replace(/\s+Workstation Edition/, '').replace('Blackwell ', ''); }
+function formatLeaseTiming(since, untilEpoch, bare) {
+  const dur = fmtDuration(since);
+  const until = untilEpoch ? fmtUntil(new Date(Number(untilEpoch) * 1000).toISOString()) : null;
+  return bare ? `${dur}${until ? ` · ${until} left` : ''}` : `${dur} in${until ? ` · ${until} left` : ''}`;
+}
+function updateLeaseCountdowns() {
+  const roots = [];
+  if (UI.tab === 'hw' && UI.seg.hw === 'leases') { const el = $('hwContent'); if (el) roots.push(el); }
+  if (PEER_OPEN && PEER_MODE === 'overview') { const el = $('peerOverview'); if (el) roots.push(el); }
+  for (const root of roots) {
+    for (const el of root.querySelectorAll('[data-lease-since], [data-lease-since-bare], [data-lease-wait], [data-lease-wait-bare]')) {
+      if (el.dataset.leaseSince != null) el.textContent = formatLeaseTiming(el.dataset.leaseSince, el.dataset.leaseUntil, false);
+      else if (el.dataset.leaseSinceBare != null) el.textContent = formatLeaseTiming(el.dataset.leaseSinceBare, el.dataset.leaseUntil, true);
+      else if (el.dataset.leaseWait != null) el.textContent = `waited ${fmtDuration(el.dataset.leaseWait)}`;
+      else if (el.dataset.leaseWaitBare != null) el.textContent = fmtDuration(el.dataset.leaseWaitBare);
+    }
+  }
+}
 function leaseRow(r) {
   const holders = r.holders || [], queued = r.queued || [];
   const g = gpuForResource(r.name);
-  const hold = (h) => { const id = leasePeer(h); return `${id ? pn(id) : `<b>${esc(h.owner)}</b>`} <span>${fmtDuration(h.granted_at)} in${h.release_by_epoch ? ` · ${fmtUntil(new Date(h.release_by_epoch * 1000).toISOString())} left` : ''}</span>`; };
+  const hold = (h) => { const id = leasePeer(h); return `${id ? pn(id) : `<b>${esc(h.owner)}</b>`} <span data-lease-since="${esc(h.granted_at || '')}" data-lease-until="${h.release_by_epoch ? esc(String(h.release_by_epoch)) : ''}">${formatLeaseTiming(h.granted_at, h.release_by_epoch, false)}</span>`; };
   const head = `<div class="xp-main">
       <div class="meta nowrap"><b class="t1 mono" style="font-size:15.5px">${esc(r.name)}</b>${pill(r.held_slots > 0 ? 'info' : '', r.held_slots > 0 ? `${r.held_slots}/${r.capacity} held` : 'free')}
         ${queued.length ? tag(`${queued.length} waiting`, 'p1') : ''}<span class="spacer"></span>${g ? `<span class="num">${Math.round(g.util_pct || 0)}% GPU</span>` : ''}</div>
@@ -2841,7 +2876,7 @@ function leaseRow(r) {
   const body = `<div class="t2">${esc(r.description || '')}</div>
     ${holders.map(h => `<div style="display:flex;flex-direction:column;gap:6px"><div class="meta" style="font-size:14.5px;color:var(--tx2)">Held by ${hold(h)}${h.exclusive ? tag('exclusive', 'p1') : ''}${h.is_gate ? tag('gate') : ''}</div>${holderHtml(h, [r.name])}${cmd(h)}</div>`).join('')}
     ${queued.length ? `<div class="t3" style="font-weight:700;text-transform:uppercase;letter-spacing:.05em">Waiting</div>` + queued.map((q, i) => { const id = leasePeer(q);
-      return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span class="mono">${i + 1}.</span>${id ? pn(id) : `<b>${esc(q.owner)}</b>`}<span>waited ${fmtDuration(q.created_at)}</span>${q.max_run_secs ? `<span>· runs up to ${fmtSecs(q.max_run_secs)}</span>` : ''}${(q.resources || []).length > 1 ? `<span>· wants ${esc(q.resources.join(' + '))}</span>` : ''}</div>${holderHtml(q, q.resources || [r.name])}`; }).join('') : ''}`;
+      return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span class="mono">${i + 1}.</span>${id ? pn(id) : `<b>${esc(q.owner)}</b>`}<span data-lease-wait="${esc(q.created_at || '')}">waited ${fmtDuration(q.created_at)}</span>${q.max_run_secs ? `<span>· runs up to ${fmtSecs(q.max_run_secs)}</span>` : ''}${(q.resources || []).length > 1 ? `<span>· wants ${esc(q.resources.join(' + '))}</span>` : ''}</div>${holderHtml(q, q.resources || [r.name])}`; }).join('') : ''}`;
   return `<div id="lease-${esc(r.name)}">${xp('lease:' + r.name, head, body)}</div>`;
 }
 function jobRow(j, noPeer) {
@@ -3511,12 +3546,11 @@ function sec(key, title, count, inner) { // collapsible section inside the coord
 }
 function leaseLine(h, waiting) {
   if (waiting) return `<div class="xp-h" role="button" tabindex="0" data-act="lease" data-name="${esc(h.names[0])}"><div class="xp-main">
-      <div class="meta nowrap">${pill('warn', 'waiting')}<b class="mono" style="color:var(--tx)">${esc(h.names.join(' + '))}</b><span class="spacer"></span><span class="num">${fmtDuration(h.created_at)}</span></div>
+      <div class="meta nowrap">${pill('warn', 'waiting')}<b class="mono" style="color:var(--tx)">${esc(h.names.join(' + '))}</b><span class="spacer"></span><span class="num" data-lease-wait-bare="${esc(h.created_at || '')}">${fmtDuration(h.created_at)}</span></div>
       ${holderHtml(h, h.names, true)}
       <div class="t3">Queued ${agoWords(h.created_at)}${h.max_run_secs ? ` · will run up to ${fmtSecs(h.max_run_secs)}` : ''}</div></div>${CHEV}</div>`;
-  const left = h.release_by_epoch ? fmtUntil(new Date(h.release_by_epoch * 1000).toISOString()) : null;
   return `<div class="xp-h" role="button" tabindex="0" data-act="lease" data-name="${esc(h.names[0])}"><div class="xp-main">
-      <div class="meta nowrap">${pill('info', 'holding')}<b class="mono clamp1" style="color:var(--tx);min-width:0">${esc(h.names.join(' + '))}</b><span class="spacer"></span><span class="num">${fmtDuration(h.granted_at)}${left ? ` · ${left} left` : ''}</span></div>
+      <div class="meta nowrap">${pill('info', 'holding')}<b class="mono clamp1" style="color:var(--tx);min-width:0">${esc(h.names.join(' + '))}</b><span class="spacer"></span><span class="num" data-lease-since-bare="${esc(h.granted_at || '')}" data-lease-until="${h.release_by_epoch ? esc(String(h.release_by_epoch)) : ''}">${formatLeaseTiming(h.granted_at, h.release_by_epoch, true)}</span></div>
       ${holderHtml(h, h.names, true)}
       <div class="t3 mono clamp1" style="font-size:12px">${esc(h.command || '')}</div></div>${CHEV}</div>`;
 }
@@ -4225,6 +4259,9 @@ function artifactRowHtml(a) {
     <div class="t1 clamp2" style="font-size:15px">${esc(a.description || String(a.rel_path || '').split('/').pop())}</div><div class="t3 mono clamp1">${esc(a.rel_path)}</div></div>${CHEV}</div>`;
 }
 function itemDoc(id, d, err) { // d: GET /api/item (rich), or null while it loads / when the server has no item.detail. err: why it did not load
+  const prevItemSums = ITEM_DETAIL_SUMMARIES;
+  ITEM_DETAIL_SUMMARIES = d?.summaries || null;
+  try {
   const snap = (SNAP.items || []).find(i => String(i.id) === String(id)) || {};
   const it = Object.assign({}, snap, d && d.item ? d.item : d || {});
   const titleOf = (x) => { const y = (SNAP.items || []).find(i => String(i.id) === String(x)); return y ? (getSummary('item', y.id)?.short_title || y.title) : String(x) === String(it.parent_id) ? (it.parent_title || '') : ''; };
@@ -4257,6 +4294,7 @@ function itemDoc(id, d, err) { // d: GET /api/item (rich), or null while it load
     ${discSection('item', id, d.discussion || [])}
     ${sect('History', hist.length, hist.map(h => h.html).join(''))}`}`;
   return { title: `Item #${id}${it.title ? ' · ' + (sm?.title || it.title) : ''}`, kind: 'log', text: '', meta: '', html, itemId: String(id), ctx: { kind: 'item', id: String(id) } };
+  } finally { ITEM_DETAIL_SUMMARIES = prevItemSums; }
 }
 async function openItem(id) { // the item page
   if (!SNAP) return;
@@ -7443,13 +7481,20 @@ const ACT = {
     const box = el.closest('[data-xk]'); if (!box) return;
     const key = box.dataset.xk;
     const open = !box.classList.contains('open');
+    const hadFocus = document.activeElement === el || (el && typeof el.contains === 'function' && el.contains(document.activeElement));
     box.classList.toggle('open', open); el.setAttribute('aria-expanded', String(open));
     if (open) X.add(key); else X.delete(key);
     persistOpen();
     if (open && (key === 'decisions' || key.startsWith('ask:'))) {
       renderNeeds();
       const refreshed = document.querySelector(`[data-xk="${CSS.escape(key)}"]`);
-      if (refreshed) markTableOverflow(refreshed);
+      if (refreshed) {
+        markTableOverflow(refreshed);
+        if (hadFocus) {
+          const hdr = refreshed.querySelector(':scope > [data-act="xp"]') || refreshed.querySelector('[data-act="xp"]');
+          if (hdr && typeof hdr.focus === 'function') hdr.focus({ preventScroll: true });
+        }
+      }
       return;
     }
     if (open) markTableOverflow(box);          // its tables had no width while it was closed
@@ -7630,9 +7675,13 @@ document.addEventListener('keydown', (ev) => {
   });
 })();
 function autoGrow(ta) {
-  const len = ta.value.length, prev = ta._agLen || 0;
-  ta._agLen = len;
-  if (len <= prev || !ta.style.height) ta.style.height = 'auto';
+  const val = String(ta.value ?? ''), prev = ta._agVal;
+  ta._agVal = val;
+  // Only skip the 'auto' reset on confirmed pure single-line appends; replacements or
+  // deletions can reduce line count even when total character length increases.
+  const pureSingleLineAppend = typeof prev === 'string' && val.length > prev.length
+    && val.startsWith(prev) && !val.slice(prev.length).includes('\n');
+  if (!pureSingleLineAppend || !ta.style.height) ta.style.height = 'auto';
   const next = Math.min(180, ta.scrollHeight + 2) + 'px';
   if (ta.style.height !== next) ta.style.height = next;
 }
@@ -7691,12 +7740,18 @@ function connectSse() {
     applySnapshot(snap);
   });
   es.addEventListener('tick', (e) => {
+    let d; try { d = JSON.parse(e.data); } catch { return; }
+    if (!SNAP || (d && d.snapshot_hash && SNAP.snapshot_hash && SNAP.snapshot_hash !== d.snapshot_hash)) {
+      refreshSnapshot();
+      return;
+    }
     CONN = 'live';
     SNAP_AT = Date.now();
-    let d; try { d = JSON.parse(e.data); } catch { return; }
-    if (SNAP && d && d.server_time) {
+    if (d && d.server_time) {
       SNAP.server_time = d.server_time;
       if (UI.tab === 'now') updateClockBadge();
+      updateLeaseCountdowns();
+      updateConsoleFreshness();
     }
     renderConn();
   });
@@ -7706,6 +7761,15 @@ function connectSse() {
     if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles') renderConsoles();
     if (PEER_OPEN && PEER_MODE === 'overview') renderPeer();
     else if (PEER_OPEN && PEER_MODE === 'session' && !cap('session')) renderSession();
+  });
+  es.addEventListener('panes_meta', (e) => {
+    let d; try { d = JSON.parse(e.data); } catch { return; }
+    const upd = d && d.updated_at && typeof d.updated_at === 'object' ? d.updated_at : null;
+    if (!upd) return;
+    for (const [pid, ts] of Object.entries(upd)) {
+      if (PANES[pid] && typeof ts === 'string') PANES[pid].updated_at = ts;
+    }
+    updateConsoleFreshness();
   });
   es.addEventListener('chat', (e) => { // a coordinator replied (contract §3.4): show it at once in an open thread
     let d; try { d = JSON.parse(e.data); } catch { return; }
