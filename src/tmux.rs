@@ -3117,9 +3117,20 @@ pub fn probe_all_peers(ws: &Workspace, conn: &Connection) -> Result<Vec<PeerHeal
     Ok(out)
 }
 
+/// Holds a peer's input lock. Dropping it unlocks the file, not just closes it.
+/// A child process that another thread is starting has a copy of the file until
+/// it runs its program. Closing alone would keep the lock until then (#148).
+pub(crate) struct PeerInputGuard(std::fs::File);
+
+impl Drop for PeerInputGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Serialize cooperating PeerSwarm input actions across processes. Keep the
-/// file itself (never unlink a live lock); dropping the handle releases it.
-pub(crate) fn try_peer_input_lock(ws: &Workspace, peer_id: &str) -> Result<Option<std::fs::File>> {
+/// file itself (never unlink a live lock); dropping the guard releases it.
+pub(crate) fn try_peer_input_lock(ws: &Workspace, peer_id: &str) -> Result<Option<PeerInputGuard>> {
     use sha2::{Digest, Sha256};
     if !ws.config.peers.contains_key(peer_id) {
         bail!("unknown peer '{peer_id}'");
@@ -3129,7 +3140,7 @@ pub(crate) fn try_peer_input_lock(ws: &Workspace, peer_id: &str) -> Result<Optio
     let path = dir.join(format!("{:x}.lock", Sha256::digest(peer_id.as_bytes())));
     let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(PeerInputGuard(file))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
@@ -4024,5 +4035,53 @@ mod tests {
                 assert_eq!(found(&text), at < 12, "line {at} from the bottom, {count} blank rows after each line");
             }
         }
+    }
+
+    /// #148: a child process that another thread is starting has a copy of the lock's file until it runs its program. That
+    /// must not keep a dropped lock. First with a child that is held there, then with ordinary ones.
+    #[test]
+    fn input_lock_is_free_as_soon_as_its_guard_is_dropped() {
+        use std::os::unix::process::CommandExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("peerswarm.toml"), "[project]\nname = \"lock\"\nintegration_branch = \"dev\"\nstate_dir = \"peerswarm.state\"\nmaster = \"codex\"\n\n[peers.codex]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"example\"\n").unwrap();
+        let ws = Workspace::discover(Some(root)).unwrap();
+        crate::state::init_workspace(&ws, true).unwrap();
+
+        let forked = root.join("forked");
+        let guard = try_peer_input_lock(&ws, "codex").unwrap().expect("nobody has the lock");
+        let child = {
+            let path = std::ffi::CString::new(forked.to_str().unwrap()).unwrap();
+            thread::spawn(move || {
+                let mut cmd = std::process::Command::new("true");
+                // SAFETY: runs in the child between fork and exec. creat, close and usleep are async-signal-safe.
+                unsafe { cmd.pre_exec(move || { libc::close(libc::creat(path.as_ptr(), 0o600)); libc::usleep(900_000); Ok(()) }); }
+                cmd.status().unwrap()
+            })
+        };
+        let started = std::time::Instant::now();
+        while !forked.exists() {
+            assert!(started.elapsed() < Duration::from_secs(10), "no child was started");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(try_peer_input_lock(&ws, "codex").unwrap().is_none(), "the lock must be held until its guard is dropped");
+        drop(guard);
+        let free = try_peer_input_lock(&ws, "codex").unwrap().is_some();
+        let held_child = !child.is_finished();
+        assert!(child.join().unwrap().success());
+
+        let stop = AtomicBool::new(false);
+        let missed = thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| while !stop.load(Ordering::Relaxed) { std::process::Command::new("true").status().unwrap(); });
+            }
+            let missed = (0..20_000).filter(|_| try_peer_input_lock(&ws, "codex").unwrap().is_none()).count();
+            stop.store(true, Ordering::Relaxed);
+            missed
+        });
+        println!("LOCK with a held child: child still there={held_child}, free={free}; with ordinary children: {missed} of 20000 tries found it still locked");
+        assert!(held_child, "the child had already run its program, so this proves nothing");
+        assert!(free && missed == 0, "a dropped lock was still held: free={free}, missed={missed}");
     }
 }
