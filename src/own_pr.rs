@@ -384,19 +384,26 @@ impl<'a> Save<'a> {
 }
 
 /// `merged_at` when GitHub's row is a closed, merged PR from a configured account ID, its full
-/// text fits in Inbound, and its times pass.
+/// text fits in Inbound, its times pass, and the fields that `land-pr` never sets are untouched.
+/// The entry's revision does not cover those fields, so a missing or changed one ends the check.
 fn observable(config: &GithubConfig, row: &Value) -> Option<String> {
     let short = |key: &str, limit: usize| match &row[key] {
         Value::String(text) => text.chars().count() <= limit,
         Value::Null => key == "body",
         _ => false,
     };
+    let none = |key: &str| row[key].as_array().is_some_and(|list| list.is_empty());
     let merged_at = row["pull_request"]["merged_at"].as_str()?;
     let ok = row["state"] == "closed"
         && row["user"]["id"]
             .as_i64()
             .is_some_and(|id| config.intake_owner_ids.contains(&id))
         && row["number"].as_i64().is_some_and(|number| number > 0)
+        && none("labels")
+        && none("assignees")
+        && row.get("milestone") == Some(&Value::Null)
+        && row["locked"] == false
+        && row["draft"] == false
         && short("title", MAX_TITLE_CHARS)
         && short("body", MAX_BODY_CHARS)
         && landing_times(
