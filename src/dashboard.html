@@ -3100,7 +3100,7 @@ function accountDetail(a, col, p) {
     ${line('5-hour', n.five, meter(n.five.shown ? n.five.was : null, 'var(--tx3)', null, true))}
     <dl class="kvs" style="font-size:13.5px">
       <dt>Burn</dt><dd class="num">${fmtTok(a.tokens_1h)} / 1 h · ${fmtTok(a.tokens_24h)} / 24 h · ${fmtTok(a.tokens_7d)} / 7 d</dd>
-      <dt>Rate</dt><dd class="num" style="display:flex;gap:10px;align-items:baseline;flex-wrap:wrap"><span style="flex:1;min-width:0">${n.weekly.was != null && !n.weekly.current ? 'not known' : rateText(a)}</span>${credits ? `<span style="flex:none;color:var(--tx2)">${esc(credits)}</span>` : ''}</dd>
+      <dt>Rate</dt><dd class="num" style="display:flex;gap:10px;align-items:baseline;flex-wrap:wrap"><span style="flex:1 0 auto;max-width:100%">${n.weekly.was != null && !n.weekly.current ? 'not known' : rateText(a)}</span>${credits ? `<span style="flex:0 1 auto;min-width:0;color:var(--tx2)">${esc(credits)}</span>` : ''}</dd>
     </dl></div>`;
 }
 function rateText(a) { // the long form, for the expanded account
