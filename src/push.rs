@@ -63,6 +63,9 @@ pub struct PushDeliverySummary {
     pub delivered: usize,
     pub expired_removed: usize,
     pub failed: usize,
+    /// How many of `failed` broke off after the request may have been sent. Only the log shows them separately.
+    #[serde(skip)]
+    pub unclear: usize,
 }
 
 pub fn operator_keys_path(ws: &Workspace) -> PathBuf {
@@ -501,14 +504,15 @@ fn log_summary(ws: &Workspace, name: &str, s: &PushDeliverySummary, note: &str) 
     if s.attempted == 0 {
         return;
     }
-    let unknown = s.attempted.saturating_sub(s.delivered + s.expired_removed + s.failed);
+    let failed = s.failed - s.unclear;
+    let unknown = s.attempted.saturating_sub(s.delivered + s.expired_removed + failed);
     append_swarm_log(
         ws,
         if unknown > 0 { "WARN" } else { "INFO" },
         "push",
         &format!(
-            "Web Push {name}: accepted={}/{} expired={} failed={} unknown={unknown}{note}",
-            s.delivered, s.attempted, s.expired_removed, s.failed
+            "Web Push {name}: accepted={}/{} expired={} failed={failed} unknown={unknown}{note}",
+            s.delivered, s.attempted, s.expired_removed
         ),
     );
 }
@@ -517,11 +521,13 @@ enum DeviceResult {
     Accepted,
     Expired,
     Failed(String),
+    /// Broke off after the request may have been sent.
+    Unclear(String),
 }
 
 fn post_to_device(agent: &ureq::Agent, endpoint: &str, auth_hdr: &str, encrypted: &[u8]) -> DeviceResult {
     #[cfg(debug_assertions)]
-    let test_url = test_receiver_url(endpoint);
+    let test_url = plain_loopback_test_url(endpoint);
     #[cfg(debug_assertions)]
     let endpoint = test_url.as_deref().unwrap_or(endpoint);
     let resp = agent
@@ -540,21 +546,29 @@ fn post_to_device(agent: &ureq::Agent, endpoint: &str, auth_hdr: &str, encrypted
             let detail = resp.into_string().unwrap_or_default();
             DeviceResult::Failed(format!("HTTP {code}: {}", detail.trim()))
         }
+        Err(e) if matches!(e.kind(), ureq::ErrorKind::Io | ureq::ErrorKind::BadStatus | ureq::ErrorKind::BadHeader) => {
+            DeviceResult::Unclear(format!("{e}"))
+        }
         Err(e) => DeviceResult::Failed(format!("{e}")),
     }
 }
 
-/// Debug builds only, and only with tmux test isolation on (which refuses any workspace outside a private test
-/// folder): a loopback HTTP server that stands in for the push services, so tests can run the real CLI program.
-/// Release builds have none of this. Addresses and TLS are always checked as usual there.
+/// Debug builds only, with tmux test isolation on (it refuses any workspace outside a private test folder): tests
+/// that run the real CLI program can use plain HTTP, but only for a device whose address is a loopback IP. Every
+/// other address, and every address in a release build, is checked as usual.
 #[cfg(debug_assertions)]
-fn test_receiver_url(endpoint: &str) -> Option<String> {
-    if !crate::tmux::is_test_tmux_isolation_active() {
+fn plain_loopback_test_url(endpoint: &str) -> Option<String> {
+    let on = std::env::var("PEERSWARM_TEST_PUSH_PLAIN_LOOPBACK").is_ok_and(|v| v == "1");
+    if !on || !crate::tmux::is_test_tmux_isolation_active() {
         return None;
     }
-    let addr: std::net::SocketAddr = std::env::var("PEERSWARM_TEST_PUSH_RECEIVER").ok()?.parse().ok()?;
-    let path = url::Url::parse(endpoint).ok()?.path().to_string();
-    addr.ip().is_loopback().then(|| format!("http://{addr}{path}"))
+    let loopback = match url::Url::parse(endpoint).ok()?.host()? {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Domain(_) => false,
+    };
+    let rest = endpoint.strip_prefix("https://")?;
+    loopback.then(|| format!("http://{rest}"))
 }
 
 /// Send to every device at the same time, so one slow device can't hold up another. `progress` gets the counts as
@@ -576,6 +590,7 @@ fn send_to_devices(
         delivered: 0,
         expired_removed: 0,
         failed: 0,
+        unclear: 0,
     };
     if subs.is_empty() {
         return Ok(summary);
@@ -626,6 +641,10 @@ fn send_to_devices(
             DeviceResult::Accepted => summary.delivered += 1,
             DeviceResult::Expired => summary.expired_removed += 1,
             DeviceResult::Failed(_) => summary.failed += 1,
+            DeviceResult::Unclear(_) => {
+                summary.failed += 1;
+                summary.unclear += 1;
+            }
         }
         progress(&summary);
         let _ = match result {
@@ -634,7 +653,7 @@ fn send_to_devices(
                 params![now_iso(), id],
             ),
             DeviceResult::Expired => conn.execute("DELETE FROM push_subscriptions WHERE id = ?1", params![id]),
-            DeviceResult::Failed(msg) => conn.execute(
+            DeviceResult::Failed(msg) | DeviceResult::Unclear(msg) => conn.execute(
                 "UPDATE push_subscriptions SET last_error = ?1 WHERE id = ?2",
                 params![msg, id],
             ),
@@ -686,15 +705,19 @@ where
     TestPushHookGuard
 }
 
-/// Alerts this process is still sending. Whoever removes one logs its result, so each is logged once.
+/// Alerts this process is still sending or logging.
+#[derive(Clone)]
 struct PendingPush {
     id: u64,
     ws: Workspace,
     name: String,
     /// None until the devices are known.
     sent: Option<PushDeliverySummary>,
+    /// Set by whoever logs the result, so it's logged at most once.
+    logging: bool,
 }
 
+/// Hold this lock only for quick changes to the list, never while writing a log, a database or a socket.
 static PENDING: Mutex<Vec<PendingPush>> = Mutex::new(Vec::new());
 static PENDING_DONE: Condvar = Condvar::new();
 
@@ -702,42 +725,69 @@ fn pending() -> MutexGuard<'static, Vec<PendingPush>> {
     PENDING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn finish_pending(id: u64, result: Result<PushDeliverySummary>) {
-    let mut list = pending();
-    if let Some(at) = list.iter().position(|p| p.id == id) {
-        let p = list.remove(at);
-        match result {
-            Ok(summary) => log_summary(&p.ws, &p.name, &summary, ""),
-            // The error can include a path, so it isn't logged.
-            Err(_) => append_swarm_log(&p.ws, "WARN", "push", &format!("Web Push {}: not sent, because the devices or push keys couldn't be read", p.name)),
-        }
-    }
+fn remove_pending(id: u64) {
+    pending().retain(|p| p.id != id);
     PENDING_DONE.notify_all();
 }
 
-/// The longest a CLI command can wait for its alerts, however many there are.
+fn finish_pending(id: u64, result: Result<PushDeliverySummary>) {
+    let mine = pending().iter_mut().find(|p| p.id == id && !p.logging).map(|p| {
+        p.logging = true;
+        p.clone()
+    });
+    let Some(p) = mine else { return };
+    match result {
+        Ok(summary) => log_summary(&p.ws, &p.name, &summary, ""),
+        // The error can include a path, so it isn't logged.
+        Err(_) => append_swarm_log(&p.ws, "WARN", "push", &format!("Web Push {}: not sent, because it couldn't be set up", p.name)),
+    }
+    remove_pending(id);
+}
+
+/// The longest a CLI command waits for its alerts and their log lines, however many there are.
 pub const EXIT_WAIT: Duration = Duration::from_secs(3);
+/// The end of that wait, kept for logging results that still aren't known.
+const EXIT_LOG_TIME: Duration = Duration::from_millis(250);
 
 /// Call once, just before a CLI command exits, when its work is saved and its output is printed. Waits only if this
-/// process is still sending alerts, and never longer than `limit`. An alert with no result by then is logged as
-/// unknown. It isn't retried, because it may have been sent.
+/// process is still sending alerts, and never longer than `limit`. This thread only waits: it never writes a log. An
+/// alert with no result near the end is logged as unknown if there's time. It isn't retried, because it may have been
+/// sent.
 pub fn wait_before_exit(limit: Duration) {
     let start = Instant::now();
-    let mut list = pending();
-    while !list.is_empty() {
-        let left = limit.saturating_sub(start.elapsed());
-        if left.is_zero() {
-            break;
+    let wait_until = |end: Duration| {
+        let mut list = pending();
+        while !list.is_empty() {
+            let left = end.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            list = PENDING_DONE.wait_timeout(list, left).unwrap_or_else(PoisonError::into_inner).0;
         }
-        list = PENDING_DONE.wait_timeout(list, left).unwrap_or_else(PoisonError::into_inner).0;
+        true
+    };
+    if wait_until(limit.saturating_sub(EXIT_LOG_TIME)) {
+        return;
     }
-    for p in list.drain(..) {
-        let note = "; the command stopped waiting, and unknown results aren't retried";
-        match &p.sent {
-            Some(sent) => log_summary(&p.ws, &p.name, sent, note),
-            None => append_swarm_log(&p.ws, "WARN", "push", &format!("Web Push {}: result unknown{note}", p.name)),
+    let unfinished: Vec<PendingPush> = pending()
+        .iter_mut()
+        .filter(|p| !p.logging)
+        .map(|p| {
+            p.logging = true;
+            p.clone()
+        })
+        .collect();
+    let _ = std::thread::Builder::new().spawn(move || {
+        for p in unfinished {
+            let note = "; the command stopped waiting, and unknown results aren't retried";
+            match &p.sent {
+                Some(sent) => log_summary(&p.ws, &p.name, sent, note),
+                None => append_swarm_log(&p.ws, "WARN", "push", &format!("Web Push {}: result unknown{note}", p.name)),
+            }
+            remove_pending(p.id);
         }
-    }
+    });
+    wait_until(limit);
 }
 
 /// Send a Web Push on its own thread, so the caller never waits for it. A CLI command then gives its alerts a short,
@@ -752,19 +802,6 @@ pub fn notify_async(
     url: String,
     tag: String,
     ask_id: Option<i64>,
-) {
-    notify_async_then(ws, title, body, url, tag, ask_id, || {});
-}
-
-/// `notify_async`, then run `done` once the attempt is over, whether or not any device accepted it.
-pub fn notify_async_then(
-    ws: &Workspace,
-    title: String,
-    body: String,
-    url: String,
-    tag: String,
-    ask_id: Option<i64>,
-    done: impl FnOnce() + Send + 'static,
 ) {
     let hook = test_push_hook_slot()
         .lock()
@@ -787,12 +824,11 @@ pub fn notify_async_then(
                 &format!("Web Push '{title}' failed (test hook): {err:#}"),
             );
         }
-        done();
         return;
     }
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    pending().push(PendingPush { id, ws: ws.clone(), name: log_name(&tag, ask_id), sent: None });
+    pending().push(PendingPush { id, ws: ws.clone(), name: log_name(&tag, ask_id), sent: None, logging: false });
     let ws_c = ws.clone();
     let started = std::thread::Builder::new().spawn(move || {
         let result = open_existing_workspace_db(&ws_c).and_then(|conn| {
@@ -803,7 +839,6 @@ pub fn notify_async_then(
             })
         });
         finish_pending(id, result);
-        done();
     });
     if let Err(e) = started {
         finish_pending(id, Err(e.into()));

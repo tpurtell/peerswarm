@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
@@ -188,6 +188,35 @@ pub fn serve_listener(
     Ok(())
 }
 
+const NO_PROMPT: &str = "none";
+
+fn server_prompt_key(peer_id: &str) -> String {
+    format!("server_prompt.{peer_id}")
+}
+
+/// What the server's last readable check of this peer saw: `NO_PROMPT`, or the prompt's pane PID and reason hash
+/// (never its text). Only the collector writes it. Unlike `db::get_meta`, a failed read is an error, not "no row".
+fn last_server_prompt(conn: &Connection, peer_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM schema_meta WHERE key = ?1", params![server_prompt_key(peer_id)], |r| r.get(0))
+        .optional()?)
+}
+
+/// Save what this check saw. True if that's a change, and nothing else saved one since `last` was read. So if two
+/// servers run by mistake, only one can alert for the same change.
+fn save_server_prompt(conn: &Connection, peer_id: &str, last: Option<&str>, now: &str) -> Result<bool> {
+    if last == Some(now) {
+        return Ok(false);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if last_server_prompt(&tx, peer_id)?.as_deref() != last {
+        return Ok(false);
+    }
+    db::set_meta(&tx, &server_prompt_key(peer_id), now)?;
+    tx.commit()?;
+    Ok(true)
+}
+
 /// Run one full collector pass (panes, status-bar usage, JSONL tokens/subagents, durable jobs,
 /// optional GPU & `/usage`, auto-failover, and watchdog auto-recovery).
 pub fn collect_once(
@@ -225,22 +254,32 @@ pub fn collect_once(
 
     // 3. Probe peer health + capture live ANSI panes + passive status-bar scrape
     for (peer_id, peer_cfg) in &ws.config.peers {
-        let prev_rec = tmux::get_peer_record(conn, peer_id).ok();
-        let prev_status = prev_rec.as_ref().map(|r| r.status.clone());
-        let prev_ev_hash = prev_rec
-            .as_ref()
-            .and_then(|r| tmux::compute_status_evidence_hash(r.status_evidence.as_deref()));
-
-        let Ok(health) = tmux::probe_peer_health(ws, conn, peer_id) else {
+        let last_prompt = last_server_prompt(conn, peer_id);
+        let Ok((health, screen_read)) = tmux::probe_peer_health_and_screen(ws, conn, peer_id) else {
             continue;
         };
 
-        // Alert operator via Web Push once per distinct interactive CLI approval/trust prompt.
-        if health.status == "asking"
-            && !health.status_dismissed
-            && (prev_status.as_deref() != Some("asking")
-                || health.status_evidence_hash != prev_ev_hash)
-        {
+        // Alert operator via Web Push once per distinct interactive CLI approval/trust prompt. Compare with the
+        // server's own last readable check, because any other check can change the `peers` row first (Item #159).
+        let mut new_prompt = false;
+        if screen_read {
+            let prompt = if health.status == "asking" {
+                let hash = health.status_evidence_hash.as_deref().unwrap_or("");
+                format!("{}:{hash}", health.pane_pid.unwrap_or(0))
+            } else {
+                NO_PROMPT.to_string()
+            };
+            match last_prompt.and_then(|last| save_server_prompt(conn, peer_id, last.as_deref(), &prompt)) {
+                Ok(changed) => new_prompt = changed && prompt != NO_PROMPT,
+                Err(_) => db::append_swarm_log(
+                    ws,
+                    "WARN",
+                    "peer-asking",
+                    &format!("Could not save whether '{peer_id}' shows a prompt, so nothing was sent; the next check tries again"),
+                ),
+            }
+        }
+        if new_prompt && !health.status_dismissed {
             let detail = health
                 .status_evidence
                 .clone()

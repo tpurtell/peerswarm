@@ -1,65 +1,393 @@
-//! Reproduction (base APIs only): phone alerts lost when a CLI command exits, and approval alerts hidden by another check.
+//! Item #159: alerts sent by a CLI command that then exits, and one approval alert for each new prompt.
+//! Every receiver is on this machine's loopback. No real subscription, key or push service is used.
 use super::*;
-use peerswarm::push;
-use std::io::Read;
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use peerswarm::{push, server};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
+use std::sync::{Arc, Barrier, Mutex};
 
-/// Counts TLS connections. It never answers, so the real push code's TLS checks are unchanged.
-fn tls_counter() -> (u16, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&hits);
-    thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let seen = Arc::clone(&seen);
-            thread::spawn(move || {
-                let mut stream = stream;
-                let mut first = [0u8; 1];
-                if stream.read_exact(&mut first).is_ok() && first[0] == 0x16 { seen.fetch_add(1, Ordering::SeqCst); }
-            });
-        }
-    });
-    (port, hits)
-}
+const SECRET_TEXT: &str = "example-private-words";
+/// The 3-second limit, plus time for the command's own work on a busy machine. Less than every timeout it must beat.
+const MOST: Duration = Duration::from_millis(4500);
 
-fn subscribe(ws: &Workspace, conn: &rusqlite::Connection, port: u16) {
-    let keys = push::ensure_operator_keys(ws).unwrap();
-    push::save_subscription(conn, &format!("https://127.0.0.1:{port}/device"), &keys.vapid_public_key, "AAAAAAAAAAAAAAAAAAAAAA", "test").unwrap();
-}
-
-#[test]
-fn repro_cli_exit_loses_alerts() {
-    let (_tmp, root) = setup_temp_repo();
+fn workspace() -> (TempDir, Workspace, rusqlite::Connection) {
+    let (tmp, root) = setup_temp_repo();
     let ws = Workspace::discover(Some(&root)).unwrap();
     state::init_workspace(&ws, true).unwrap();
     let conn = open_workspace_db(&ws).unwrap();
-    let (port, hits) = tls_counter();
-    subscribe(&ws, &conn, port);
-    let run = |args: &[&str]| {
-        let start = Instant::now();
-        let mut cmd = Command::new(bin_path());
-        tmux::ScopedTestTmuxSocket::block_tmux_in_child_cmd(&mut cmd);
-        let out = cmd.arg("--root").arg(&root).args(args).output().unwrap();
-        (out.status.code(), start.elapsed())
-    };
-    let (code, took) = run(&["ask", "test-push"]);
-    println!("CONTROL ask test-push (waits for the send): exit={code:?} took={took:?} connections={}", hits.load(Ordering::SeqCst));
-    assert_eq!(hits.load(Ordering::SeqCst), 1, "control: the receiver works");
-    hits.store(0, Ordering::SeqCst);
-    for n in 0..20 {
-        assert_eq!(run(&["ask", "create", "--from", "claude", "--subject", &format!("q{n}"), "--no-gh"]).0, Some(0));
-        assert_eq!(run(&["mail", "send", "--from", "claude", "--to", "operator", "--kind", "chat", "--subject", &format!("c{n}"), "--body", "b"]).0, Some(0));
-        assert_eq!(run(&["mail", "send", "--from", "claude", "--to", "operator", "--kind", "status", "--subject", &format!("s{n}"), "--body", "b"]).0, Some(0));
+    (tmp, ws, conn)
+}
+
+fn subscribe(ws: &Workspace, conn: &rusqlite::Connection, port: u16, path: &str) {
+    let keys = push::ensure_operator_keys(ws).unwrap();
+    push::save_subscription(conn, &format!("https://127.0.0.1:{port}/{path}"), &keys.vapid_public_key, "AAAAAAAAAAAAAAAAAAAAAA", "test").unwrap();
+}
+
+/// A plain HTTP receiver. What it answers depends on the path. `hits` has each request's path, headers and body size.
+#[derive(Clone)]
+struct Receiver { port: u16, hits: Arc<Mutex<Vec<(String, String, usize)>>> }
+
+impl Receiver {
+    fn start() -> Self { Self::start_with(|| {}) }
+    /// `on_lock` runs before the answer to /lock.
+    fn start_with(on_lock: impl Fn() + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let me = Self { port: listener.local_addr().unwrap().port(), hits: Arc::default() };
+        let (hits, on_lock) = (Arc::clone(&me.hits), Arc::new(on_lock));
+        thread::spawn(move || for mut stream in listener.incoming().flatten() {
+            let (hits, on_lock) = (Arc::clone(&hits), Arc::clone(&on_lock));
+            thread::spawn(move || {
+                let (mut data, mut buf) = (Vec::new(), [0u8; 4096]);
+                let (head, size) = loop {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 { return }
+                    data.extend_from_slice(&buf[..n]);
+                    let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                    let head = String::from_utf8_lossy(&data[..end]).to_string();
+                    let Some(size) = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(|v| v.parse::<usize>().unwrap())) else { return };
+                    if data.len() >= end + 4 + size { break (head, size) }
+                };
+                let path = head.split(' ').nth(1).unwrap().trim_start_matches('/').to_string();
+                hits.lock().unwrap().push((path.clone(), head, size));
+                let answer = match path.as_str() {
+                    "gone" => "410 Gone",
+                    "missing" => "404 Not Found",
+                    "fail" => "500 Internal Server Error",
+                    "drop" => return,
+                    "hang" => { thread::sleep(Duration::from_secs(30)); return }
+                    "slow" => { thread::sleep(Duration::from_secs(1)); "201 Created" }
+                    "lock" => { on_lock(); "201 Created" }
+                    _ => "201 Created",
+                };
+                let _ = write!(stream, "HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            });
+        });
+        me
     }
-    thread::sleep(Duration::from_secs(1));
-    let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-    let (asks, chats) = (count("SELECT COUNT(*) FROM operator_asks"), count("SELECT COUNT(*) FROM messages WHERE kind='chat'"));
-    println!("REPRO 1: saved asks={asks} chats={chats}; alert connections={} of 60", hits.load(Ordering::SeqCst));
-    assert_eq!((asks, chats), (40, 20));
-    assert_eq!(hits.load(Ordering::SeqCst), 60);
+    fn paths(&self) -> Vec<String> {
+        let mut paths: Vec<String> = self.hits.lock().unwrap().iter().map(|h| h.0.clone()).collect();
+        paths.sort();
+        paths
+    }
+}
+
+/// Counts TLS connections, then closes each one, or keeps it open and never answers.
+fn tls_listener(keep_open: bool) -> (u16, Arc<Mutex<Vec<u8>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let first_bytes: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let seen = Arc::clone(&first_bytes);
+    thread::spawn(move || {
+        let mut kept = Vec::new();
+        for mut stream in listener.incoming().flatten() {
+            let mut first = [0u8; 1];
+            if stream.read_exact(&mut first).is_ok() { seen.lock().unwrap().push(first[0]); }
+            if keep_open { kept.push(stream); }
+        }
+    });
+    (port, first_bytes)
+}
+
+/// An address where new connections get no answer: its queue is full and nothing accepts.
+fn full_listener() -> (TcpListener, Vec<TcpStream>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let mut queued = Vec::new();
+    while let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+        queued.push(stream);
+        assert!(queued.len() < 50, "the queue never filled");
+    }
+    (listener, queued)
+}
+
+struct Ran { code: Option<i32>, out: String, err: String, took: Duration }
+
+fn cli_cmd(root: &Path, plain: bool) -> Command {
+    let mut cmd = Command::new(bin_path());
+    tmux::ScopedTestTmuxSocket::block_tmux_in_child_cmd(&mut cmd);
+    if plain { cmd.env("PEERSWARM_TEST_PUSH_PLAIN_LOOPBACK", "1"); }
+    cmd.arg("--root").arg(root);
+    cmd
+}
+
+fn finish(mut cmd: Command) -> Ran {
+    let start = Instant::now();
+    let out = cmd.output().unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).to_string();
+    Ran { code: out.status.code(), out: text(&out.stdout), err: text(&out.stderr), took: start.elapsed() }
+}
+
+fn cli(ws: &Workspace, plain: bool, args: &[&str]) -> Ran {
+    let mut cmd = cli_cmd(&ws.repo_root, plain);
+    cmd.args(args);
+    finish(cmd)
+}
+
+const ASK: &[&str] = &["--json", "ask", "create", "--from", "claude", "--subject", SECRET_TEXT, "--body", SECRET_TEXT, "--no-gh"];
+fn mail_args(kind: &'static str) -> Vec<&'static str> {
+    vec!["--json", "mail", "send", "--from", "claude", "--to", "operator", "--kind", kind, "--subject", SECRET_TEXT, "--body", SECRET_TEXT]
+}
+
+/// The push lines in the log, which must never have private text.
+fn push_log(ws: &Workspace) -> Vec<String> {
+    let log = std::fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+    let lines: Vec<String> = log.lines().filter(|l| l.contains("[push]")).map(str::to_string).collect();
+    let keys = push::ensure_operator_keys(ws).map(|k| k.vapid_public_key).unwrap_or_else(|_| "no keys".into());
+    for line in &lines {
+        for private in [SECRET_TEXT, "127.0.0.1", "https:", "http:", "AAAAAAAA", "example-label", "claude", keys.as_str(), ws.repo_root.to_str().unwrap()] {
+            assert!(!line.contains(private), "private text in the log: {line}");
+        }
+    }
+    lines
+}
+
+fn count(conn: &rusqlite::Connection, sql: &str) -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() }
+
+/// Run a test alone in its own process. The test push hook and environment are shared by the whole process.
+fn in_own_process(name: &str, body: impl FnOnce()) {
+    if std::env::var("PUSH_ALERTS_CHILD").is_ok_and(|v| v == name) {
+        return body();
+    }
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([&format!("push_alerts::{name}"), "--exact", "--nocapture"])
+        .env("PUSH_ALERTS_CHILD", name).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed; 0 failed"), "in its own process:\n{}", text.replace("test result:", "child result:"));
+    for line in text.lines().filter(|l| l.starts_with("APPROVAL ")) { println!("{line}"); }
+}
+
+#[test]
+fn cli_alerts_are_sent_before_the_command_exits() {
+    let (_tmp, ws, conn) = workspace();
+    let receiver = Receiver::start();
+    // No devices: nothing to send or log.
+    let none = cli(&ws, true, ASK);
+    assert_eq!((none.code, receiver.paths().len(), push_log(&ws).len()), (Some(0), 0, 0));
+    assert!(none.took < Duration::from_millis(2500), "no devices, so no long wait: {:?}", none.took);
+    subscribe(&ws, &conn, receiver.port, "slow");
+    conn.execute("INSERT INTO operator_passkeys(id,label,credential_id,public_key_spki,public_key_sec1,created_at) VALUES('pk_example1','example-label','c','s','p','2026-01-01T00:00:00Z')", []).unwrap();
+    let (chat, status) = (mail_args("chat"), mail_args("status"));
+    let passkey: &[&str] = &["--json", "auth", "passkeys", "remove", "pk_example1"];
+    for (n, (args, name)) in [(ASK, "ask #2:"), (&chat[..], "chat:"), (&status[..], "ask #3:"), (passkey, "auth:")].into_iter().enumerate() {
+        let ran = cli(&ws, true, args);
+        assert_eq!(ran.code, Some(0), "{args:?}: {}", ran.err);
+        serde_json::from_str::<serde_json::Value>(&ran.out).expect("the output must still be JSON");
+        assert_eq!(receiver.paths().len(), n + 1, "{args:?}");
+        let log = push_log(&ws);
+        assert_eq!(log.len(), n + 1, "{log:?}");
+        assert!(log[n].contains(&format!("Web Push {name} accepted=1/1 expired=0 failed=0 unknown=0")), "{}", log[n]);
+    }
+    // The existing switches still work, and still save the message.
+    let quiet = |args: &[&str], flag| cli(&ws, true, &[args, &[flag]].concat()).code;
+    assert_eq!((quiet(ASK, "--no-push"), quiet(&chat, "--no-nudge"), quiet(&status, "--no-nudge")), (Some(0), Some(0), Some(0)));
+    assert_eq!((receiver.paths().len(), push_log(&ws).len()), (4, 4));
+    assert_eq!((count(&conn, "SELECT COUNT(*) FROM operator_asks"), count(&conn, "SELECT COUNT(*) FROM messages WHERE to_peer='operator'")), (5, 4));
+}
+
+#[test]
+fn cli_never_waits_past_its_limit_and_keeps_its_output() {
+    for case in ["hang", "slow connection", "silent TLS", "stuck log, sent", "stuck log, hang", "locked database", "hang, then an error exit"] {
+        let (_tmp, ws, conn) = workspace();
+        let locker: Arc<Mutex<Option<rusqlite::Connection>>> = Arc::default();
+        let (lock, db) = (Arc::clone(&locker), ws.db_path.clone());
+        let receiver = Receiver::start_with(move || {
+            // Take the database's write lock after the message is saved, but before the device's result is.
+            let other = rusqlite::Connection::open(&db).unwrap();
+            other.busy_timeout(Duration::from_secs(10)).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            *lock.lock().unwrap() = Some(other);
+        });
+        let full = (case == "slow connection").then(full_listener);
+        let (port, path, plain) = match case {
+            "slow connection" => (full.as_ref().unwrap().0.local_addr().unwrap().port(), "x", false),
+            "silent TLS" => (tls_listener(true).0, "x", false),
+            "stuck log, sent" => (receiver.port, "ok", true),
+            "locked database" => (receiver.port, "lock", true),
+            _ => (receiver.port, "hang", true),
+        };
+        subscribe(&ws, &conn, port, path);
+        let stuck_log = case.starts_with("stuck log");
+        if stuck_log {
+            // Opening a pipe that nothing reads blocks, like a log on a disk that's stopped responding.
+            if ws.swarm_log_path.exists() { std::fs::rename(&ws.swarm_log_path, ws.swarm_log_path.with_extension("before")).unwrap(); }
+            let fifo = std::ffi::CString::new(ws.swarm_log_path.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        }
+        let error = case.ends_with("error exit");
+        if error { conn.execute_batch("CREATE TRIGGER example BEFORE INSERT ON events WHEN NEW.kind='mail.send' BEGIN SELECT RAISE(ABORT,'example database error'); END").unwrap(); }
+        let ran = if error { cli(&ws, plain, &mail_args("chat")) } else { cli(&ws, plain, ASK) };
+        println!("LIMIT {case}: exit={:?} took={:?}", ran.code, ran.took);
+        assert!(ran.took > Duration::from_millis(2500) && ran.took < MOST, "{case}: {:?}", ran.took);
+        drop(locker.lock().unwrap().take());
+        if error {
+            assert_eq!((ran.code, ran.out.as_str()), (Some(1), ""));
+            assert!(ran.err.starts_with("peerswarm: error: ") && ran.err.contains("example database error"), "{}", ran.err);
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM messages WHERE kind='chat'"), 1);
+        } else {
+            assert_eq!(ran.code, Some(0), "{case}: {}", ran.err);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&ran.out).unwrap()["subject"], SECRET_TEXT);
+            assert_eq!(count(&conn, "SELECT COUNT(*) FROM operator_asks"), 1);
+        }
+        assert!(receiver.paths().len() <= 1, "{case}: never sent twice");
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM push_subscriptions WHERE last_error IS NULL AND last_sent_at IS NULL"), 1, "{case}: the device isn't marked");
+        if !stuck_log {
+            let log = push_log(&ws);
+            assert_eq!(log.len(), 1, "{case}: {log:?}");
+            let want = if case == "locked database" { "accepted=1/1 expired=0 failed=0 unknown=0" } else { "accepted=0/1 expired=0 failed=0 unknown=1" };
+            assert!(log[0].contains(want), "{case}: {}", log[0]);
+        }
+    }
+}
+
+#[test]
+fn each_device_gets_its_own_result_and_one_request() {
+    let (_tmp, ws, conn) = workspace();
+    let receiver = Receiver::start();
+    let sent = ["ok", "slow", "gone", "missing", "fail", "drop"];
+    for path in sent { subscribe(&ws, &conn, receiver.port, path); }
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    subscribe(&ws, &conn, closed, "refused");
+    // A removed device is never sent to.
+    subscribe(&ws, &conn, receiver.port, "removed");
+    push::remove_subscription(&conn, &format!("https://127.0.0.1:{}/removed", receiver.port)).unwrap();
+    let test_push = cli(&ws, true, &["--json", "ask", "test-push"]);
+    println!("DEVICES test-push took={:?} json={}", test_push.took, test_push.out.split_whitespace().collect::<String>());
+    let rows = || -> Vec<String> {
+        let mut rows: Vec<String> = push::list_subscriptions(&conn).unwrap().into_iter().map(|s| {
+            let error = s.last_error.map(|e| if e.starts_with("HTTP 500") { "HTTP 500" } else { "network error" });
+            format!("{} sent={} error={error:?}", s.endpoint.rsplit('/').next().unwrap(), s.last_sent_at.is_some())
+        }).collect();
+        rows.sort();
+        rows
+    };
+    let mut requests: Vec<String> = receiver.hits.lock().unwrap().iter().map(|(path, head, size)| {
+        let mut lines: Vec<String> = head.lines().filter(|l| !l.to_ascii_lowercase().starts_with("host:")).map(|l| l.split("vapid t=").next().unwrap().to_string()).collect();
+        lines.sort();
+        format!("{path} {size} {lines:?}")
+    }).collect();
+    requests.sort();
+    for line in requests.iter().chain(&rows()) { println!("DEVICES {line}"); }
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&test_push.out).unwrap(),
+        serde_json::json!({"attempted": 7, "delivered": 2, "expired_removed": 2, "failed": 3}));
+    let want = ["drop sent=false error=Some(\"network error\")", "fail sent=false error=Some(\"HTTP 500\")", "ok sent=true error=None",
+        "refused sent=false error=Some(\"network error\")", "slow sent=true error=None"];
+    assert_eq!(rows(), want);
+    assert_eq!(receiver.paths(), ["drop", "fail", "gone", "missing", "ok", "slow"]);
+    if std::env::var("PUSH_ALERTS_COMPARE").is_ok() { return } // the rest needs the fix
+    assert!(push_log(&ws)[0].contains("Web Push test: accepted=2/7 expired=2 failed=2 unknown=1"), "{:?}", push_log(&ws));
+    // A device that never answers doesn't hold up the others, and isn't marked as failed.
+    subscribe(&ws, &conn, receiver.port, "hang");
+    receiver.hits.lock().unwrap().clear();
+    let ran = cli(&ws, true, ASK);
+    assert_eq!(ran.code, Some(0));
+    assert_eq!(receiver.paths(), ["drop", "fail", "hang", "ok", "slow"]);
+    let log = push_log(&ws);
+    assert!(log.len() == 2 && log[1].contains("Web Push ask #1: accepted=2/6 expired=0 failed=2 unknown=2"), "{log:?}");
+    assert!(rows().contains(&"hang sent=false error=None".to_string()), "{:?}", rows());
+}
+
+#[test]
+fn commands_at_the_same_time_each_send_their_own_alert_once() {
+    let (_tmp, ws, conn) = workspace();
+    let receiver = Receiver::start();
+    subscribe(&ws, &conn, receiver.port, "slow");
+    let start = Arc::new(Barrier::new(2));
+    let running: Vec<_> = (0..2).map(|_| {
+        let (ws, start) = (ws.clone(), Arc::clone(&start));
+        thread::spawn(move || { start.wait(); cli(&ws, true, ASK).code })
+    }).collect();
+    for r in running { assert_eq!(r.join().unwrap(), Some(0)); }
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM operator_asks"), 2);
+    let mut names: Vec<String> = push_log(&ws).iter().map(|l| l.split("Web Push ").nth(1).unwrap().to_string()).collect();
+    names.sort();
+    assert_eq!(names, ["ask #1: accepted=1/1 expired=0 failed=0 unknown=0", "ask #2: accepted=1/1 expired=0 failed=0 unknown=0"]);
+    assert_eq!(receiver.paths(), ["slow", "slow"]);
+}
+
+#[test]
+fn saved_messages_survive_database_and_key_errors() {
+    let (_tmp, ws, conn) = workspace();
+    let receiver = Receiver::start();
+    subscribe(&ws, &conn, receiver.port, "ok");
+    // The message is saved and its alert started, then the command fails. It still sends that alert, once.
+    conn.execute_batch("CREATE TRIGGER example BEFORE INSERT ON events WHEN NEW.kind='mail.send' BEGIN SELECT RAISE(ABORT,'example database error'); END").unwrap();
+    let ran = cli(&ws, true, &mail_args("chat"));
+    assert_eq!((ran.code, ran.out.as_str()), (Some(1), ""));
+    assert!(ran.err.contains("example database error"), "{}", ran.err);
+    assert_eq!((count(&conn, "SELECT COUNT(*) FROM messages WHERE kind='chat'"), receiver.paths().len()), (1, 1));
+    // The device's result can't be saved. It's still logged once, and nothing is sent again.
+    conn.execute_batch("DROP TRIGGER example; UPDATE push_subscriptions SET last_sent_at=NULL;
+        CREATE TRIGGER example BEFORE UPDATE ON push_subscriptions BEGIN SELECT RAISE(ABORT,'example'); END").unwrap();
+    assert_eq!(cli(&ws, true, ASK).code, Some(0));
+    assert_eq!((receiver.paths().len(), push_log(&ws).len()), (2, 2));
+    assert!(push_log(&ws)[1].contains("ask #1: accepted=1/1"), "{:?}", push_log(&ws));
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM push_subscriptions WHERE last_sent_at IS NULL"), 1);
+    // The keys can't be read.
+    std::fs::write(push::operator_keys_path(&ws), "{").unwrap();
+    assert_eq!(cli(&ws, true, ASK).code, Some(0));
+    assert_eq!((count(&conn, "SELECT COUNT(*) FROM operator_asks"), receiver.paths().len()), (2, 2));
+    assert!(push_log(&ws)[2].ends_with("Web Push ask #2: not sent, because it couldn't be set up"), "{:?}", push_log(&ws));
+}
+
+/// PUSH_ALERTS_BIN runs this on another build of the program. The gate runs it on the release build.
+#[test]
+fn real_addresses_and_tls_are_always_checked() {
+    let release = std::env::var_os("PUSH_ALERTS_BIN");
+    let (_tmp, ws, conn) = workspace();
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    for bad in ["http://127.0.0.1:9/x", "http://[::1]:9/x", "http://example.invalid/x", "ftp://127.0.0.1/x", "127.0.0.1:9/x"] {
+        assert!(push::save_subscription(&conn, bad, &keys.vapid_public_key, "AAAAAAAAAAAAAAAAAAAAAA", "test").is_err(), "{bad}");
+        assert!(push::build_vapid_auth_header(bad, &keys).is_err(), "{bad}");
+    }
+    let run = |plain: bool| {
+        let mut cmd = cli_cmd(&ws.repo_root, plain);
+        if let Some(bin) = &release {
+            let mut other = Command::new(bin);
+            for (k, v) in cmd.get_envs() { match v { Some(v) => other.env(k, v), None => other.env_remove(k) }; }
+            other.args(cmd.get_args());
+            cmd = other;
+        }
+        cmd.args(ASK);
+        finish(cmd)
+    };
+    // A plain HTTP row that got into the database anyway is refused, even with the test setting on.
+    let receiver = Receiver::start();
+    subscribe(&ws, &conn, receiver.port, "ok");
+    conn.execute("UPDATE push_subscriptions SET endpoint='http' || substr(endpoint, 6)", []).unwrap();
+    assert_eq!(run(true).code, Some(0));
+    let saved = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, Option<String>>(0)).unwrap().unwrap_or_default();
+    assert!(saved("SELECT last_error FROM push_subscriptions").contains("must start with https://"));
+    assert!(receiver.paths().is_empty());
+    conn.execute("DELETE FROM push_subscriptions", []).unwrap();
+    // Without the test setting, a debug build uses TLS on loopback. A release build does with the setting on too.
+    let (port, first_bytes) = tls_listener(false);
+    subscribe(&ws, &conn, port, "x");
+    assert_eq!(run(release.is_some()).code, Some(0));
+    assert_eq!(*first_bytes.lock().unwrap(), [0x16], "a TLS handshake, not plain HTTP");
+    conn.execute("DELETE FROM push_subscriptions", []).unwrap();
+    // The test setting never applies to a name, even one that means loopback.
+    let (port, first_bytes) = tls_listener(false);
+    push::save_subscription(&conn, &format!("https://localhost:{port}/x"), &keys.vapid_public_key, "AAAAAAAAAAAAAAAAAAAAAA", "test").unwrap();
+    assert_eq!(run(true).code, Some(0));
+    assert!(first_bytes.lock().unwrap().iter().all(|b| *b == 0x16), "{first_bytes:?}");
+    println!("ADDRESSES checked release={}", release.is_some());
+}
+
+#[test]
+fn another_database_writer_does_not_delay_a_send() {
+    in_own_process("another_database_writer_does_not_delay_a_send", || {
+        let (_tmp, ws, conn) = workspace();
+        let (port, first_bytes) = tls_listener(true);
+        subscribe(&ws, &conn, port, "x");
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        push::notify_async(&ws, "t".into(), "b".into(), "/".into(), "peerswarm-test".into(), None);
+        let start = Instant::now();
+        while first_bytes.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(5) { thread::sleep(Duration::from_millis(10)); }
+        assert_eq!(*first_bytes.lock().unwrap(), [0x16], "the send waited for the database lock");
+        conn.execute_batch("ROLLBACK").unwrap();
+    });
 }
 
 const SCREEN_CLI: &str = r#"
@@ -68,32 +396,274 @@ d = pathlib.Path(sys.argv[1]); last = None
 while True:
     now = (d / "screen").read_text()
     if now != last:
-        sys.stdout.write("\x1b[2J\x1b[H" + now.rstrip("\n").replace("\n", "\r\n")); sys.stdout.flush()
+        sys.stdout.write("\x1b[2J\x1b[3J\x1b[H" + now.rstrip("\n").replace("\n", "\r\n")); sys.stdout.flush()
         last = now; (d / "ready.log").write_text("x")
     time.sleep(0.02)
 "#;
 
-fn prompt(reason: &str) -> String {
-    format!("╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n │ {reason}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n")
+fn screen(what: char) -> String {
+    if what == '-' { return format!("  Example no prompt\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"); }
+    format!("╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n │ Example reason {what}\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n")
+}
+
+/// A fake Claude in a private tmux server, the server's checks, and the approval alerts they sent.
+struct Prompts { peer: FakeUsagePeer, alerts: Arc<Mutex<usize>>, _hook: push::TestPushHookGuard }
+
+impl Prompts {
+    fn start() -> Self {
+        let peer = FakeUsagePeer::start_sized("claude", SCREEN_CLI, (100, 30), &[("screen", &screen('-'))]);
+        let alerts: Arc<Mutex<usize>> = Arc::default();
+        let (seen, root) = (Arc::clone(&alerts), peer.ws.repo_root.clone());
+        let hook = push::install_test_push_hook(move |p| {
+            if p.repo_root == root { assert_eq!(p.tag, "peerswarm-asking-claude"); *seen.lock().unwrap() += 1; }
+            Ok(())
+        });
+        Self { peer, alerts, _hook: hook }
+    }
+    fn show(&self, what: char) {
+        show_screen(&self.peer, what);
+    }
+    fn server(&mut self) { server::collect_once(&self.peer.ws, &mut self.peer.conn, false, false, false, false); }
+    fn cli(&self, args: &[&str]) -> Ran {
+        let mut cmd = Command::new(bin_path());
+        self.peer.tmux.configure_child_cmd(&mut cmd);
+        cmd.arg("--root").arg(&self.peer.ws.repo_root).args(args);
+        finish(cmd)
+    }
+    /// Runs steps such as "SA": a check by the server (S) or a real CLI command (C), of a screen with prompt A, prompt
+    /// B or none (-). Others: "S!" pane not found, "S?" screen can't be read, "Se" check fails, "Sr" server restarts,
+    /// "D" dismiss, "U" undo it, and "W" runs `peerswarm wait`, which also clears the dismissal.
+    fn run(&mut self, steps: &str) -> usize {
+        for step in steps.split(' ') {
+            let mut chars = step.chars();
+            match (chars.next().unwrap(), chars.next()) {
+                ('S', Some('!')) => {
+                    let (session, _) = self.peer.ws.tmux_session_for("claude");
+                    self.peer.tmux(&["rename-session", "-t", &session, "example-hidden"]);
+                    self.server();
+                    self.peer.tmux(&["rename-session", "-t", "example-hidden", &session]);
+                }
+                ('S', Some('?')) => {
+                    // The session disappears after the pane is found, so reading its screen fails.
+                    let (session, _) = self.peer.ws.tmux_session_for("claude");
+                    self.peer.tmux(&["set-hook", "-g", "after-display-message", &format!("rename-session -t '{session}' example-hidden")]);
+                    let health = tmux::probe_peer_health(&self.peer.ws, &self.peer.conn, "claude").unwrap();
+                    assert!(health.pane_alive && health.status != "asking", "the pane must be found, but not its screen: {}", health.status);
+                    self.peer.tmux(&["rename-session", "-t", "example-hidden", &session]);
+                    self.server();
+                    self.peer.tmux(&["set-hook", "-gu", "after-display-message"]);
+                    self.peer.tmux(&["rename-session", "-t", "example-hidden", &session]);
+                }
+                ('S', Some('e')) => {
+                    self.peer.conn.execute_batch("CREATE TRIGGER example_probe BEFORE UPDATE OF status ON peers BEGIN SELECT RAISE(ABORT,'example'); END").unwrap();
+                    self.server();
+                    self.peer.conn.execute_batch("DROP TRIGGER example_probe").unwrap();
+                }
+                ('S', Some('r')) => self.peer.conn = open_workspace_db(&self.peer.ws).unwrap(),
+                ('S', Some(what)) => { self.show(what); self.server(); }
+                ('C', Some(what)) => { self.show(what); assert_eq!(self.cli(&["peer", "health", "--peer", "claude"]).code, Some(0)); }
+                ('D', None) => {
+                    let rec = tmux::get_peer_record(&self.peer.conn, "claude").unwrap();
+                    let hash = tmux::compute_status_evidence_hash(rec.status_evidence.as_deref()).unwrap();
+                    tmux::dismiss_peer_health(&self.peer.conn, "claude", "asking", &hash).unwrap();
+                }
+                ('U', None) => { tmux::clear_peer_health_dismissal(&self.peer.conn, "claude").unwrap(); }
+                ('W', None) => {
+                    let ran = self.cli(&["wait", "--peer", "claude", "--timeout", "1"]);
+                    assert_eq!(ran.code, Some(124), "{}", ran.err);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        *self.alerts.lock().unwrap()
+    }
+}
+
+fn show_screen(peer: &FakeUsagePeer, what: char) {
+    let (next, path) = (peer.dir.join("screen.next"), peer.dir.join("screen"));
+    std::fs::write(&next, screen(what)).unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    let (mark, last) = if what == '-' { ("Example no prompt".to_string(), "bypass permissions") } else { (format!("Example reason {what}"), "Tab to amend") };
+    let start = Instant::now();
+    loop {
+        let shown = tmux::capture_pane(&peer.target, 0).unwrap();
+        if shown.contains(&mark) && shown.contains(last) && (what != '-' || !shown.contains("proceed")) {
+            assert_eq!(tmux::classify_screen("claude", &shown).0 == "asking", what != '-');
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "screen {what} was never shown");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// (steps, alerts now, alerts before this fix, why). PUSH_ALERTS_COMPARE runs the old code and checks the second number.
+const APPROVALS: &[(&str, usize, usize, &str)] = &[
+    ("SA", 1, 1, "only the server checks"),
+    ("CA SA", 1, 0, "the bug: another check saw it first"),
+    ("SA CA SA CA CA SA", 1, 1, "many checks, one prompt"),
+    ("CA CA SA SA CA SA", 1, 0, "many checks, another check first"),
+    ("SA S- SA", 2, 2, "a new prompt with the same reason"),
+    ("SA S- CA SA", 2, 1, "the same, but another check saw it first"),
+    ("SA C- SA", 1, 2, "only another check saw no prompt"),
+    ("SA C- CA SA", 1, 1, "limit: a new prompt with the same reason between two server checks"),
+    ("CA SA C- SA", 1, 1, "another check first, then only another check saw no prompt"),
+    ("SA SB", 2, 2, "a different reason"),
+    ("SA CB SB", 2, 1, "a different reason, another check first"),
+    ("CA SA CB SB CA SA", 3, 0, "each prompt seen first by another check"),
+    ("SA CB CA SA", 1, 1, "another check saw a different prompt between two server checks"),
+    ("SA S! SA", 1, 2, "pane not found"),
+    ("SA S? SA", 1, 2, "screen can't be read"),
+    ("SA Se SA", 1, 1, "the check fails"),
+    ("Se SA", 1, 1, "the check fails, then works"),
+    ("CA S! SA", 1, 1, "another check first, then pane not found"),
+    ("SA Sr SA", 1, 1, "restart with the same prompt"),
+    ("SA Sr CA SA Sr SA", 1, 1, "restarts and another check"),
+    ("SA S- Sr CA SA", 2, 1, "a new prompt with the same reason after a restart, another check first"),
+    ("CA D SA SA", 0, 0, "dismissed before the server's check"),
+    ("SA D SA CA SA", 1, 1, "dismissed after its alert"),
+    ("CA D SA U SA", 0, 0, "dismissal undone while the prompt is open"),
+    ("SA D SA U CA SA", 1, 1, "dismissal undone after its alert"),
+    ("CA D SA S- SA", 1, 1, "a new prompt with the dismissed prompt's reason"),
+    ("CA D SA S- CA SA", 1, 0, "the same, another check first"),
+    ("SA D SB", 2, 2, "dismissed, then a different reason"),
+    ("CA D SA CB SB", 1, 0, "the same, another check first"),
+    ("CA D SA W SA", 0, 1, "`peerswarm wait` ends a dismissal while the prompt is open"),
+    ("SA W SA", 1, 2, "`peerswarm wait` changes the status while the prompt is open"),
+];
+
+#[test]
+fn each_new_prompt_gets_one_alert_whoever_checks_first() {
+    in_own_process("each_new_prompt_gets_one_alert_whoever_checks_first", || {
+        let old = std::env::var("PUSH_ALERTS_COMPARE").is_ok();
+        let mut wrong = Vec::new();
+        for (steps, now, before, why) in APPROVALS {
+            let (got, want) = (Prompts::start().run(steps), if old { *before } else { *now });
+            println!("APPROVAL {steps}: alerts={got} expected={want} ({why})");
+            if got != want { wrong.push(format!("{steps}: {got}, not {want} ({why})")); }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
 }
 
 #[test]
-fn repro_other_check_hides_approval_alert() {
-    for other_check_first in [false, true] {
-        let mut peer = FakeUsagePeer::start_sized("claude", SCREEN_CLI, (100, 30), &[("screen", &prompt("Example reason one"))]);
-        let alerts = Arc::new(Mutex::new(Vec::new()));
-        let (seen, root) = (Arc::clone(&alerts), peer.ws.repo_root.clone());
-        let _hook = push::install_test_push_hook(move |p| { if p.repo_root == root { seen.lock().unwrap().push(p.tag); } Ok(()) });
-        if other_check_first {
-            let mut cmd = Command::new(bin_path());
-            peer.tmux.configure_child_cmd(&mut cmd);
-            let out = cmd.arg("--root").arg(&peer.ws.repo_root).args(["peer", "health", "--peer", "claude"]).output().unwrap();
-            assert!(out.status.success());
+fn approval_state_is_saved_before_its_alert_and_by_one_server() {
+    in_own_process("approval_state_is_saved_before_its_alert_and_by_one_server", || {
+        let saved = |p: &Prompts| peerswarm::db::get_meta(&p.peer.conn, "server_prompt.claude");
+        let mut p = Prompts::start();
+        // Other checks never change the server's row.
+        assert_eq!((p.run("CA C- CB"), saved(&p)), (0, None));
+        p.peer.conn.execute_batch("CREATE TRIGGER example BEFORE INSERT ON schema_meta WHEN NEW.key='server_prompt.claude' BEGIN SELECT RAISE(ABORT,'example'); END").unwrap();
+        assert_eq!((p.run("SA SA"), saved(&p)), (0, None), "not saved, so not sent");
+        p.peer.conn.execute_batch("DROP TRIGGER example").unwrap();
+        assert_eq!(p.run("SA SA"), 1, "the next check tries again");
+        let row = saved(&p).unwrap();
+        let (pid, hash) = row.split_once(':').unwrap();
+        assert!(pid.parse::<u32>().is_ok() && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "only a PID and a hash: {row}");
+        p.run("S-");
+        assert_eq!(saved(&p).as_deref(), Some("none"));
+        assert_eq!(peerswarm::db::get_meta(&p.peer.conn, "version").as_deref(), Some("23"));
+        // Two servers check the same new prompt at the same time. Only this thread has its private socket set, so give
+        // the same one to the server threads through the environment. This process runs no other test.
+        std::env::set_var(tmux::ENV_TEST_TMUX_ROOT, p.peer.tmux.root_dir());
+        std::env::set_var(tmux::ENV_TEST_TMUX_SOCKET, p.peer.tmux.socket_path());
+        for round in 1..=5 {
+            p.run("S-");
+            p.show('A');
+            let before = *p.alerts.lock().unwrap();
+            let start = Arc::new(Barrier::new(2));
+            let servers: Vec<_> = (0..2).map(|_| {
+                let (ws, start) = (p.peer.ws.clone(), Arc::clone(&start));
+                thread::spawn(move || {
+                    let mut conn = open_workspace_db(&ws).unwrap();
+                    start.wait();
+                    server::collect_once(&ws, &mut conn, false, false, false, false);
+                })
+            }).collect();
+            for s in servers { s.join().unwrap(); }
+            assert_eq!(*p.alerts.lock().unwrap(), before + 1, "round {round}");
         }
-        for _ in 0..3 { peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false); }
-        let status = tmux::get_peer_record(&peer.conn, "claude").unwrap().status;
-        println!("REPRO 2: other check first={other_check_first} status={status} alerts={:?}", alerts.lock().unwrap());
-        assert_eq!(status, "asking");
-        assert_eq!(alerts.lock().unwrap().len(), 1, "other check first: {other_check_first}");
-    }
+    });
+}
+
+/// Real server processes with a private tmux server, stopped and started again.
+#[test]
+fn a_restarted_server_alerts_only_for_new_prompts() {
+    let peer = FakeUsagePeer::start_sized("claude", SCREEN_CLI, (100, 30), &[("screen", &screen('-'))]);
+    let config = peer.ws.repo_root.join("peerswarm.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, format!("{text}\n[dashboard]\npoll_interval_secs = 1\n")).unwrap();
+    let receiver = Receiver::start();
+    subscribe(&peer.ws, &peer.conn, receiver.port, "ok");
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let checked_at = || peer.conn.query_row("SELECT last_seen_at FROM peers WHERE id='claude'", [], |r| r.get::<_, Option<String>>(0)).unwrap();
+    let checks = |n: usize| for _ in 0..n { let last = checked_at(); wait("the server stopped checking", &|| checked_at() != last); };
+    let serve = || {
+        let mut cmd = Command::new(bin_path());
+        peer.tmux.configure_child_cmd(&mut cmd);
+        cmd.env("PEERSWARM_TEST_PUSH_PLAIN_LOOPBACK", "1").arg("--root").arg(&peer.ws.repo_root)
+            .args(["serve", "--bind", "127.0.0.1", "--port", "0", "--no-watchdog", "--no-usage-probe", "--no-auto-failover", "--no-gh-watch"])
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        ChildGroupGuard::spawn(&mut cmd)
+    };
+    let other_check = || {
+        let mut cmd = Command::new(bin_path());
+        peer.tmux.configure_child_cmd(&mut cmd);
+        assert_eq!(finish({ cmd.arg("--root").arg(&peer.ws.repo_root).args(["peer", "health", "--peer", "claude"]); cmd }).code, Some(0));
+    };
+    let mut running = serve();
+    checks(2);
+    show_screen(&peer, 'A');
+    wait("no first alert", &|| receiver.paths().len() == 1);
+    running.terminate_and_wait();
+    other_check();
+    let mut running = serve();
+    checks(3);
+    assert_eq!(receiver.paths().len(), 1, "the same prompt after a restart");
+    running.terminate_and_wait();
+    show_screen(&peer, 'B');
+    other_check();
+    let mut running = serve();
+    wait("no alert for a prompt another check saw while the server was stopped", &|| receiver.paths().len() == 2);
+    checks(3);
+    running.terminate_and_wait();
+    assert_eq!(receiver.paths().len(), 2);
+    let log = push_log(&peer.ws);
+    assert!(log.len() == 2 && log.iter().all(|l| l.ends_with("Web Push asking: accepted=1/1 expired=0 failed=0 unknown=0")), "{log:?}");
+}
+
+/// A usage check that may have interrupted agy tells the operator by chat. It can run in a CLI command or the server.
+#[test]
+fn an_interrupted_usage_check_alerts_from_the_cli_and_the_server() {
+    in_own_process("an_interrupted_usage_check_alerts_from_the_cli_and_the_server", || {
+        for in_server in [false, true] {
+            let (_, _, idle) = agy_helper_screens().remove(0);
+            let after = idle.replace("  Done. Waiting for reviews.", "  Done. Waiting for reviews.\n  Interrupted (example text)");
+            let mut peer = FakeUsagePeer::start("agy", &idle, "interrupts", &after);
+            let receiver = Receiver::start();
+            subscribe(&peer.ws, &peer.conn, receiver.port, "slow");
+            if in_server {
+                std::env::set_var("PEERSWARM_TEST_PUSH_PLAIN_LOOPBACK", "1");
+                server::collect_once(&peer.ws, &mut peer.conn, false, true, false, false);
+                push::wait_before_exit(Duration::from_secs(10));
+            } else {
+                let mut cmd = Command::new(bin_path());
+                peer.tmux.configure_child_cmd(&mut cmd);
+                cmd.env("PEERSWARM_TEST_PUSH_PLAIN_LOOPBACK", "1").arg("--root").arg(&peer.ws.repo_root).args(["--json", "budget", "--probe"]);
+                let ran = finish(cmd);
+                assert_eq!(ran.code, Some(0), "{}", ran.err);
+                serde_json::from_str::<serde_json::Value>(&ran.out).expect("the output must still be JSON");
+            }
+            assert_eq!(peer.keys(), peer.one_check(), "in_server={in_server}");
+            assert_eq!(count(&peer.conn, "SELECT COUNT(*) FROM messages WHERE to_peer='operator' AND kind='chat'"), 1, "in_server={in_server}");
+            assert_eq!(receiver.paths(), ["slow"], "in_server={in_server}");
+            let log = push_log(&peer.ws);
+            assert!(log.len() == 1 && log[0].ends_with("Web Push chat: accepted=1/1 expired=0 failed=0 unknown=0"), "{log:?}");
+        }
+    });
 }
