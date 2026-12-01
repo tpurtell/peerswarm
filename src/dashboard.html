@@ -5183,6 +5183,9 @@ window.addEventListener('online', itemRecheck);
 // AI model one question about this item, without interrupting a coordinator.
 //   Nothing is sent by opening the box or by typing. One press of Ask, Enter or Try again sends one request. Nothing is
 //   ever sent again by itself: not after an error, not after a 401, not when the page comes back.
+//   Each press has a new request_id (the time, then 32 random hex characters). A browser that sends the same request
+//   again after a dropped connection sends the same ID, so the server asks the model only once. The ID is made for one
+//   send and then forgotten: it is never kept, shown, logged or put in an address, and never used again.
 //   The question, the typed text and the answers live in page memory only, on the open item page's own object
 //   (doc.qa). They are never put in storage, the address, a draft, a log or a chat, and an earlier answer is never
 //   sent to the model.
@@ -5212,15 +5215,22 @@ function qaClearAll() { // Lock, sign-out, 401: the typed text, every question a
 function qaShellHtml() { // drawn once per Overview: the text box is never replaced by an update
   return `<div class="xp-h qahead" id="itQaToggle" role="button" tabindex="0" data-act="qa-toggle" aria-expanded="false" aria-controls="itQaBody"><div class="xp-main"><div class="meta nowrap"><b class="t1" style="font-size:15px">Ask about this item</b><span class="ai-tag">✦ AI</span><span class="spacer"></span><span class="t3 clamp1" id="itQaHint"></span></div></div>${CHEV}</div>
     <div class="qabody" id="itQaBody" hidden>
-      <div class="t3" id="itQaNote">This sends your question and text from this item's records to a DeepSeek AI model. PeerSwarm removes secrets it recognizes first, but it can't catch everything. Nothing is sent until you press Ask.</div>
+      <div class="t3" id="itQaNote">This sends your question and text from this item's records to a DeepSeek AI model. PeerSwarm removes secrets it recognizes first, but it can't catch everything. One press can make more than one model call, and any of them may be charged. Nothing is sent until you press Ask.</div>
       <details class="qawhat"><summary>What's sent?</summary><div class="t3">That can include comments, messages, reviews and linked GitHub text. It doesn't read job commands or logs, files or screens, but a comment or message might quote them. A big item isn't always sent in full. Each answer names the exact model and says what it was given.</div></details>
       <textarea class="field" id="itQaText" rows="2" maxlength="${QA_MAX}" enterkeyhint="send" autocomplete="off" placeholder="A question about this item" aria-label="Your question about this item. Enter sends it." aria-describedby="itQaNote"></textarea>
       <div class="meta"><span class="t3" id="itQaLeft"></span><span class="spacer"></span><span class="t3 num" id="itQaCount"></span><button class="btn sm primary qabtn" id="itQaSend" data-act="qa-send">Ask</button></div>
       <div class="qaout" id="itQaOut" role="status" aria-live="polite"></div>
     </div>`;
 }
-function qaCounted(st, d) { // what an error says about this hour's count. Missing means "no" for a 4xx, and unknown otherwise.
-  const c = d && typeof d.counted === 'boolean' ? d.counted : (st >= 400 && st < 500 ? false : null);
+function qaNewId() { // one press's ID: 13 digits of time, "-", 32 random hex characters. '' when this browser has no real random numbers: then nothing is sent
+  try {
+    const c = typeof crypto !== 'undefined' && crypto && typeof crypto.getRandomValues === 'function' ? crypto : null; if (!c) return '';
+    const id = `${Date.now()}-${[...c.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join('')}`;
+    return /^[0-9]{13}-[0-9a-f]{32}$/.test(id) ? id : '';
+  } catch { return ''; }
+}
+function qaCounted(st, d) { // what an error says about this hour's count. null means unknown. Missing means "no" for a 4xx, and unknown otherwise.
+  const c = d && d.counted === null ? null : d && typeof d.counted === 'boolean' ? d.counted : (st >= 400 && st < 500 ? false : null);
   return c === true ? 'It counted as one of this hour\'s questions, and a call may have been charged.' : c === false ? 'It did not count.' : 'It may have counted.';
 }
 function qaWaitWords(secs) { const s = Math.max(1, Math.round(Number(secs) || 0)); return s < 90 ? `${s} seconds` : `about ${Math.round(s / 60)} minutes`; }
@@ -5236,6 +5246,9 @@ function qaFailure(st, d) { // -> { msg, retry } for a reply that is not an answ
     provider_failed: ['The AI model\'s reply failed or could not be used.', true],
     timed_out: ['No complete answer came within 45 seconds.', true],
   };
+  // The two answers to a copy of a press. Their own words already say what may have counted, so nothing is added.
+  if (code === 'already_received') return { msg: 'The server had already received this question, so it wasn\'t asked again. The answer may have been lost. It may have counted and been charged.', retry: true };
+  if (code === 'request_expired') return { msg: 'This question was sent too long ago, or this device\'s clock is wrong, so it wasn\'t asked. An earlier copy may have counted. If the clock is wrong, asking again won\'t work until it is set right.', retry: true };
   const known = Object.hasOwn(by, code) ? by[code] : st === 413 ? ['The question was too large to send.', false] : [`The question could not be answered (${code || 'HTTP ' + st}).`, st >= 500];
   return { msg: `${known[0]} ${qaCounted(st, d)}`, retry: known[1] };
 }
@@ -5281,7 +5294,7 @@ function qaOutHtml(doc, a) {
   const wait = a.busy ? `<div class="qaentry"><div class="qaq"><span class="itk">You asked</span>${esc(a.busy.q)}</div>
       <div class="meta"><span class="t2">Reading this item… This can take up to 45 seconds.</span><span class="spacer"></span><button class="btn sm qabtn" data-act="qa-stop">Stop</button></div></div>` : '';
   return wait + a.list.map((e, i) => `<div class="qaentry"><div class="qaq"><span class="itk">You asked</span>${esc(e.q)}</div>${e.d ? qaAnswerHtml(doc, e, i)
-    : `<div class="${e.soft ? 'ghnote' : 'banner crit'}" style="border-radius:10px;font-weight:500"><span>${esc(e.msg)}</span></div>${e.retry ? `<button class="btn sm qabtn" data-act="qa-retry" data-e="${i}" style="align-self:flex-start"${a.busy ? ' disabled' : ''}>Try again</button><div class="t3">Try again sends the question as a new one, which may count again.</div>` : ''}`}</div>`).join('');
+    : `<div class="${e.soft ? 'ghnote' : 'banner crit'}" style="border-radius:10px;font-weight:500"><span>${esc(e.msg)}</span></div>${e.retry ? `<button class="btn sm qabtn" data-act="qa-retry" data-e="${i}" style="align-self:flex-start"${a.busy ? ' disabled' : ''}>Try again</button><div class="t3">Try again sends the question as a new one, which may count and be charged again.</div>` : ''}`}</div>`).join('');
 }
 function qaPaint(doc) { // draw, or bring up to date, the box on the Overview. The text box itself is made once and then left alone.
   const box = $('itQa'); if (!box) return;
@@ -5303,6 +5316,8 @@ async function qaSend(doc, question) { // one press, one request. Never called b
   if (!qaOn(doc) || !docLive(doc)) return;
   const a = qaState(doc), q = String(question == null ? a.text : question).trim();
   if (a.busy || !q || q.length > QA_MAX) return;
+  const rid = qaNewId();                                  // new for this press, used for this one send, and kept nowhere
+  if (!rid) return qaDone(doc, a, { q, msg: 'This browser can\'t make the random number a question needs, so nothing was sent. It did not count.', retry: false });
   const stop = new AbortController(), mine = { id: ++a.seq, q, stop, timer: 0, stopped: false }, gen = AUTH.gen, clearedAt = QA_GEN;
   a.busy = mine;                                          // before anything is sent, so one press cannot send twice
   if (question == null) { a.text = ''; const t = $('itQaText'); if (t) t.value = ''; }   // the question now shows above the wait; the box is free
@@ -5313,7 +5328,7 @@ async function qaSend(doc, question) { // one press, one request. Never called b
   let st = 0, d = null, lost = false;
   try {
     const r = await fetch('/api/operator/question', { method: 'POST', credentials: 'same-origin', cache: 'no-store', keepalive: false, signal: stop.signal, headers,
-      body: JSON.stringify({ about: { kind: 'item', id: Number(doc.itemId) }, question: q }) });
+      body: JSON.stringify({ request_id: rid, about: { kind: 'item', id: Number(doc.itemId) }, question: q }) });
     st = r.status; try { d = await r.json(); } catch { d = null; }
   } catch { lost = true; }
   clearTimeout(mine.timer);
