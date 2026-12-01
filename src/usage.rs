@@ -5464,7 +5464,7 @@ mod tests {
             assert!(tmux::usage_read_screen("claude", &screen).is_none(), "usage must refuse: {why}\n{screen}");
         }
         // A real Claude screen at work (made-up text): an empty prompt, a line above the footer, a cut-off footer and helper rows.
-        let working = "❯\u{a0}\n────────\n  person@host:~/example\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  waiting on 3 shells, 1 subagent · Example two …\n  ◯ general-purpose  Running an example ch…    30m 16s · ↓ 762.0k tokens\n";
+        let working = "❯\u{a0}\n────────\n  person@host:/example/project\n  ⏵⏵ bypass permissions on · 10 background tasks · ⧉ 13 · esc to interrupt · …\n  ● main\n  ◯ general-purpose  Example helper one fi… 4h 36m 16s · ↓ 371.9k tokens\n  ◯ general-purpose  waiting on 3 shells, 1 subagent · Example two …\n  ◯ general-purpose  Running an example ch…    30m 16s · ↓ 762.0k tokens\n";
         // Without "esc to interrupt" the "…" may still hide it, so these refuse.
         for screen in [working.to_string(), working.replace(" · esc to interrupt", ""), working.replace(" · esc to interrupt · …", ""),
             ok.replace("1 shell", "1 shell · …"), ok.replace("1 shell", "1 sh…")] {
@@ -5660,7 +5660,7 @@ mod tests {
             "─────────────────────────────────────────────────────────────── example-sessio ─\n",
             "❯\u{a0}\n",
             "────────────────────────────────────────────────────────────────────────────────\n",
-            "  person@host:~/example\n",
+            "  person@host:/example/project\n",
             "  ⏵⏵ bypass permissions on · 3 shells · ⧉ 13 · ← 1 agent · ↓ to manage\n\n",
             "  ● main\n",
             "  ◯ general-purpose  waiting on 3 shells · Example helper …\n",
@@ -5674,7 +5674,6 @@ mod tests {
             .replace("3 shells still running", "1 shell still running")
             .replace("· 3 shells ·", "· 1 shell ·")
             .replace("waiting on 3 shells", "waiting on 1 shell");
-        let abs_cwd = sample.replace("person@host:~/example", "person@host:/example/project");
         let bg_tasks = sample.replace("· 3 shells ·", "· 14 background tasks ·");
         let plain_no_done = concat!(
             "  Example output\n",
@@ -5690,7 +5689,6 @@ mod tests {
         for (name, screen) in [
             ("08:39:50Z sample", sample),
             ("singular form", singular.as_str()),
-            ("absolute cwd", abs_cwd.as_str()),
             ("background tasks footer", bg_tasks.as_str()),
             ("finished line with 2 shells and plain footer", plain_no_done),
             ("finished line with 1 shell and plain footer", plain_singular.as_str()),
@@ -5707,21 +5705,18 @@ mod tests {
         );
         assert_ne!(read(sample), read(&sample.replace("● Example message", "● Newer message")));
 
-        // `:~/` cwd relaxation applies ONLY to usage reads; strict switch/relaunch (`idle_footer_proven` /
-        // `no_work_to_interrupt_proven`) stays unchanged and still requires `:/`.
-        let tilde_idle = concat!(
+        // The real row shows `:/`. No real screen has shown `:~/`, so every check refuses it.
+        let abs_idle = concat!(
             "  Done.\n",
             "────────────────────────────────────────────────────────────────\n",
             "❯\u{a0}\n",
             "────────────────────────────────────────────────────────────────\n",
-            "  person@host:~/example\n",
+            "  person@host:/example/project\n",
             "  ⏵⏵ bypass permissions on · ⧉ 13\n",
         );
-        let abs_idle = tilde_idle.replace("person@host:~/example", "person@host:/example/project");
-        assert!(read(tilde_idle).is_some(), "usage read accepts :~/ cwd");
-        assert!(!tmux::idle_footer_proven("claude", tilde_idle), "strict idle_footer_proven must still refuse :~/");
-        assert!(!switch_ok(tilde_idle), "strict switch check must stay unchanged on :~/");
-        assert!(read(&abs_idle).is_some() && tmux::idle_footer_proven("claude", &abs_idle) && switch_ok(&abs_idle));
+        let tilde_idle = abs_idle.replace(":/example/project", ":~/example");
+        assert!(read(abs_idle).is_some() && tmux::idle_footer_proven("claude", abs_idle) && switch_ok(abs_idle));
+        assert!(read(&tilde_idle).is_none() && !tmux::idle_footer_proven("claude", &tilde_idle) && !switch_ok(&tilde_idle));
 
         for (why, refused) in [
             ("live spinner", sample.replace("✻ Sautéed for 35s · done 4:36 PM · 3 shells still running", "✻ Churning… (12s · ↓ 3.1k tokens)")),

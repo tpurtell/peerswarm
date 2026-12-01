@@ -3177,10 +3177,6 @@ fn cli_prompt_line(cli: &str, line: &str) -> bool {
 /// Accept only recognized complete idle footers; unknown/cut-off UI fails
 /// closed rather than guessing whether an automatic action is safe.
 pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
-    idle_footer_proven_inner(cli, screen, false)
-}
-
-fn idle_footer_proven_inner(cli: &str, screen: &str, allow_claude_tilde_cwd: bool) -> bool {
     if !screen_has_empty_prompt(cli, screen) { return false; }
     let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
     let Some(prompt) = lines.iter().rposition(|l| cli_prompt_line(cli, l)) else { return false; };
@@ -3201,13 +3197,10 @@ fn idle_footer_proven_inner(cli: &str, screen: &str, allow_claude_tilde_cwd: boo
         "claude" => {
             // Optional cwd line precedes the permissions footer. Do not
             // accept arbitrary suffixes/counters, including interrupt cues.
-            // Usage reads also accept `:~/` (seen in the 08:39:50Z sample);
-            // strict switch/relaunch keeps `:/` only.
             let mode = pieces[0].split_whitespace().collect::<Vec<_>>();
             let first = mode.iter().position(|s| s.starts_with('⏵') || *s == "bypass" || *s == "accept" || *s == "plan" || *s == "?");
             let Some(first) = first else { return false; };
-            let cwd_ok = mode[0].contains('@')
-                && (mode[0].contains(":/") || (allow_claude_tilde_cwd && mode[0].contains(":~/")));
+            let cwd_ok = mode[0].contains('@') && mode[0].contains(":/");
             if first > 1 || (first == 1 && !cwd_ok) { return false; }
             let mode = mode[first..].join(" ");
             let mode = mode.trim_start_matches('⏵').trim();
@@ -3284,10 +3277,6 @@ fn claude_may_be_working(cli: &str, screen: &str) -> bool {
 /// The screen part shared by both checks: an empty prompt, a fully recognized
 /// idle footer, and no sign of activity, approval or a codex subagent view.
 fn main_task_idle_proven(cli: &str, screen: &str) -> bool {
-    main_task_idle_proven_inner(cli, screen, false)
-}
-
-fn main_task_idle_proven_inner(cli: &str, screen: &str, allow_claude_tilde_cwd: bool) -> bool {
     // Do not let a quota diagnostic short-circuit independent activity and
     // modal detection. This predicate governs terminal input/relaunch, not
     // the informational health status returned to the dashboard.
@@ -3297,11 +3286,7 @@ fn main_task_idle_proven_inner(cli: &str, screen: &str, allow_claude_tilde_cwd: 
         && !screen_has_approval_modal(screen)
         && !recent.iter().any(|l| row_shows_work(l))
         && !(cli == "codex" && is_codex_subagent_view(screen))
-        && if allow_claude_tilde_cwd {
-            idle_footer_proven_inner(cli, screen, true)
-        } else {
-            idle_footer_proven(cli, screen)
-        }
+        && idle_footer_proven(cli, screen)
 }
 
 /// A row that shows work, for any CLI. It includes visible helpers and
@@ -3324,7 +3309,7 @@ pub(crate) fn usage_read_screen(cli: &str, screen: &str) -> Option<String> {
     // An old empty prompt line would look to the Escape check like a closed usage screen, and leave it open.
     // codex shows several, and never gets Escape.
     let prompts = main.lines().filter(|l| cli_prompt_line(cli, l) && screen_has_empty_prompt(cli, l)).count();
-    ((cli == "codex" || prompts == 1) && main_task_idle_proven_inner(cli, &main, true) && claude_shows_no_work_above_prompt(cli, &main)
+    ((cli == "codex" || prompts == 1) && main_task_idle_proven(cli, &main) && claude_shows_no_work_above_prompt(cli, &main)
         && !feedback_question_shown(&main)).then_some(main)
 }
 
