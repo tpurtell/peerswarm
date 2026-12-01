@@ -769,7 +769,7 @@ fn nothing_typed_or_shown_is_saved_or_logged() {
 const PROMPT_CLI: &str = r#"stty raw -echo; text=
 draw() {
   case "$1" in
-    claude) printf '\033[2J\033[H────────────────────\r\n❯\302\240%s\r\n────────────────────\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)' "$text" ;;
+    claude) printf '\033[2J\033[HExample project\r\n────────────────────\r\n❯\302\240%s\r\n────────────────────\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)' "$text" ;;
     codex) printf '\033[2J\033[H› %s\r\n\r\n  example model · Context 80%% left' "$text" ;;
   esac
 }
