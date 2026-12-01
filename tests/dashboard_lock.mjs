@@ -504,6 +504,17 @@ await test('a device that signs itself out by removing its own passkey does not 
   const m = await ownPasskeyRemoved(WITHOUT.ownSignOutForgetsTheNumber()); eq(m.now || m.afterReload, true, 'without it the device signs itself back in');
 });
 
+await test('a device that removes its own passkey drops its data and reloads, with or without a saved token, and does not sign in by itself', async () => {
+  for (const [saved, older, reloads] of [[true, false, 1], [false, false, 1], [true, true, 0], [false, true, 1]]) { // on an older server the saved token itself is the sign-in
+    const s = new Server(), t = await signedInTab(s); t.page.PK.reg = null; await t.page.passkeyRegister(); t.page.setSnap({});
+    if (saved) t.b.store.set('peerswarm_op_token', TOKEN); else t.b.store.delete('peerswarm_op_token');
+    t.page.AUTH.legacy = older; const before = t.count('POST /api/operator/session');
+    await t.page.passkeyRemove('pk_example'); await t.page.passkeyRemove('pk_example'); await settle();
+    eq([s.passkeys, t.reloads, t.ui.purged], [0, reloads, reloads], `saved token ${saved}, older server ${older}`);
+    eq([t.count('POST /api/operator/session') - before, t.b.store.has('peerswarm_auth_epoch')], [0, false], 'no sign-in by itself');
+  }
+});
+
 // --- the saved token after sign-out ---
 async function sendAfterLock(source) { const s = new Server(); const b = await signedInTab(s, source); s.lockFromElsewhere(); await b.page.api('/api/snapshot'); await settle(); let st = 200; try { await b.page.operatorPost('/api/operator/send', { to: 'agy', body: 'example' }, { quiet: true }); } catch (e) { st = e.message; } return { st, saved: s.sent, signIns: b.count('POST /api/operator/session'), token: b.page.tokenState() }; }
 await test('after the lock a browser that still holds the token sends nothing until Sign in is pressed', async () => { eq(await sendAfterLock(SOURCE), { st: 'missing token', saved: 0, signIns: 1, token: 'saved' }, 'send'); });
