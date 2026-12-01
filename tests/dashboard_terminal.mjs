@@ -1,6 +1,7 @@
 // The terminal (#161): the page's own code with a fake page and fake answers. No browser, server or live data.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
 const page = readFileSync(new URL('../src/dashboard.html', import.meta.url), 'utf8');
 function cut(a, b) {
   const start = page.indexOf(a), end = page.indexOf(b, start);
@@ -168,6 +169,9 @@ for (const [why, answer] of [['lost', 'lost'], ['server error', { status: 500, j
   p.api.TERM_ACT['term-mod']({ mod: 'ctrl' });
   p.s.tag = 'theirs'; p.env.now += 10; p.api.termPoll(); await settle();
   assert.ok(p.api.T().control === null && p.api.T().lost && p.api.T().mods.ctrl === 'off' && p.el('tmNotes').innerHTML.includes('Another device took control'));
+  // once nobody has control, it's only viewing again
+  p.s.tag = null; p.env.now += 10; p.api.termPoll(); await settle();
+  assert.ok(!p.api.T().lost && p.el('tmCtl').innerHTML.includes('Viewing claude'));
 }
 { // modifiers: for one key, or until turned off. A refused key is never sent without them
   const p = await open();
@@ -277,5 +281,134 @@ for (const [why, info] of [['view only', { control_on: false }], ['not running',
   const s = await open({ keys: () => ({ status: 401, json: {} }) });
   s.api.termPress('a'); s.api.termPress('b'); await settle();
   assert.deepEqual([s.env.signedOut, s.to('/keys').length, s.api.T()], [1, 1, null], 'a refused key is never sent again');
+}
+// ---- links, with the page's real startup code: the whole script, as a browser runs it ----
+const script = page.slice(page.indexOf('<script>') + '<script>'.length, page.lastIndexOf('</script>'));
+async function start({ search = '', hash = '', session = true, openSnapshot = false } = {}) {
+  const s = { session, calls: [], toasts: [], sw: [], win: {}, every: [] };
+  class El {
+    constructor(id = '') { Object.assign(this, { id, dataset: {}, style: { setProperty() {} }, children: [], value: '', innerHTML: '', textContent: '', hidden: false, clientWidth: 400, clientHeight: 300 });
+      this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false }; }
+    get firstChild() { return this._f ||= new El(); } get lastChild() { return this._l ||= new El(); } get firstElementChild() { return this.firstChild; } get lastElementChild() { return this.lastChild; }
+    get parentElement() { return this._p ||= new El(); }
+    getBoundingClientRect() { return { left: 0, top: 0, right: 400, bottom: 300, width: 400, height: 300 }; }
+    getContext() { return new Proxy({}, { get: () => () => ({ addColorStop() {}, width: 0 }), set: () => true }); }
+    querySelector() { return null; } querySelectorAll() { return []; } closest() { return null; } contains() { return false; } matches() { return false; }
+    addEventListener() {} removeEventListener() {} setAttribute() {} getAttribute() { return null; } removeAttribute() {} insertAdjacentHTML() {} appendChild() {} remove() {} focus() {} blur() {} scrollIntoView() {} setPointerCapture() {}
+  }
+  const els = new Map(), el = (id) => { if (!els.has(id)) els.set(id, new El(id)); return els.get(id); };
+  const location = { pathname: '/', search, hash, origin: 'http://localhost:7788', host: 'localhost:7788', reload() { s.reloaded = true; } };
+  const at = (url) => { const u = new URL(String(url || '') || location.hash, 'http://localhost:7788/' + location.search + location.hash); location.search = u.search; location.hash = u.hash; };
+  const stack = [{ state: null, url: location.search + hash }]; let i = 0;
+  const history = {
+    get state() { return stack[i].state; },
+    pushState(state, _t, url) { at(url); stack.splice(++i, stack.length, { state, url: location.search + location.hash }); },
+    replaceState(state, _t, url) { at(url); stack[i] = { state, url: location.search + location.hash }; },
+    back() { if (!i) return; i--; at('/' + stack[i].url); (s.win.popstate || []).forEach(f => f({ state: stack[i].state })); },
+  };
+  const peers = ['agy', 'claude', 'codex'].map(id => ({ id, cli: id, vendor: 'x', status: 'idle', schedule_state: 'active', pane_alive: true }));
+  const ctx = {
+    location, history, console, URL, URLSearchParams, AbortController, TextEncoder, Intl, performance, HTMLElement: El, Element: El,
+    document: { body: el('body'), documentElement: el('html'), activeElement: el('body'), hidden: false, getElementById: el, querySelector: () => null, querySelectorAll: () => [], createElement: () => new El(), contains: () => true, addEventListener() {} },
+    navigator: { onLine: true, userAgent: 'test', serviceWorker: { register: async () => ({}), addEventListener: (n, f) => { if (n === 'message') s.sw.push(f); } } },
+    isSecureContext: true, innerWidth: 400, innerHeight: 800, devicePixelRatio: 1, CSS: { escape: String }, getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} }, matchMedia: () => ({ matches: false, addEventListener() {} }),
+    EventSource: class { addEventListener() {} close() {} }, requestAnimationFrame: () => 0, cancelAnimationFrame() {}, scrollTo() {},
+    setTimeout: () => 0, clearTimeout() {}, setInterval: (f) => s.every.push(f), clearInterval: (n) => { if (n) s.every[n - 1] = null; },
+    addEventListener: (n, f) => (s.win[n] ||= []).push(f), removeEventListener() {},
+    fetch: async (url, o = {}) => {
+      const path = String(url).split('?')[0];
+      s.calls.push((o.method || 'GET') + ' ' + path);
+      const reply = (status, json) => ({ ok: status < 400, status, headers: { get: () => null }, json: async () => json, text: async () => '', clone() { return this; } });
+      if (path === '/api/operator/session') return reply(200, { session: { active: s.session, via: s.session ? 'passkey' : null }, passkeys: { enabled: false } });
+      if (path === '/api/snapshot') return s.session || openSnapshot ? reply(200, { server_time: new Date().toISOString(), project: 'test', master: 'agy', capabilities: [], peers }) : reply(401, {});
+      if (path === '/api/terminal/screen') return reply(200, screen({ peer: 'x' }));
+      return reply(404, {});
+    },
+  };
+  ctx.window = ctx.self = ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(script, ctx, { filename: 'src/dashboard.html' });
+  s.run = (code) => vm.runInContext(code, ctx);
+  s.wait = async () => { for (let n = 0; n < 8; n++) { await new Promise(r => setImmediate(r)); } };
+  s.open = () => s.run('TERM && SHEETS.includes("termSheet") ? TERM.peer : null');
+  s.location = location; s.history = history;
+  await s.wait();
+  return s;
+}
+const links = {
+  async 'a new window'() {
+    const s = await start({ hash: '#terminal/claude' });
+    assert.equal(s.open(), 'claude');
+    return s;
+  },
+  async 'a new window with ?inbox=1'() {
+    const s = await start({ search: '?inbox=1', hash: '#terminal/claude' });
+    assert.equal(s.open(), 'claude');
+    return s;
+  },
+  async 'a new window with ?inbox=1 and no terminal link'() {
+    const s = await start({ search: '?inbox=1' });
+    assert.deepEqual([s.open(), s.location.hash, s.run('UI.tab')], [null, '#now', 'now']);
+    return s;
+  },
+  async 'signing in first, when the server shows nothing until then'() {
+    const s = await start({ hash: '#terminal/claude', session: false });
+    assert.deepEqual([s.open(), s.run('SNAP'), s.location.hash], [null, null, '#terminal/claude']);
+    s.session = true;
+    await s.run('loadAuthStatus().then(() => refreshSnapshot())');
+    await s.wait();
+    assert.equal(s.open(), 'claude');
+    return s;
+  },
+  async 'signing in first, when the server shows the dashboard anyway'() {
+    const s = await start({ hash: '#terminal/claude', session: false, openSnapshot: true });
+    assert.deepEqual([s.open(), s.run('TERM_WAITING')], [null, 'claude']);
+    assert.ok(!s.calls.some(c => c.includes('/api/terminal/')), 'nothing is read before signing in');
+    s.session = true;
+    await s.run('loadAuthStatus()');
+    s.every.filter(Boolean).forEach(f => f());
+    await s.wait();
+    assert.deepEqual([s.open(), s.run('TERM_WAITING')], ['claude', null]);
+    return s;
+  },
+  async 'an open dashboard, then another coordinator'() {
+    const s = await start();
+    assert.equal(s.open(), null);
+    const tap = async (peer) => { s.sw.forEach(f => f({ data: { type: 'open-inbox', ask_id: null, url: `/?inbox=1#terminal/${peer}` } })); await s.wait(); };
+    await tap('claude');
+    assert.equal(s.open(), 'claude');
+    await tap('codex');
+    assert.deepEqual([s.open(), s.run('SHEETS.length')], ['codex', 1]);
+    return s;
+  },
+  async 'an unknown coordinator'() {
+    const s = await start({ hash: '#terminal/nobody' });
+    assert.deepEqual([s.open(), s.run('SHEETS.length')], [null, 0]);
+    assert.ok(s.run(`$('toastText').textContent`).includes('nobody') && !s.calls.some(c => c.includes('/api/terminal/')));
+    return s;
+  },
+  async 'Back'() {
+    const s = await start({ hash: '#terminal/claude' });
+    assert.equal(s.open(), 'claude');
+    s.history.back();
+    await s.wait();
+    assert.deepEqual([s.open(), s.run('TERM'), s.run('SHEETS.length'), s.location.hash.startsWith('#terminal')], [null, null, 0, false]);
+    return s;
+  },
+};
+// The startup fix for this case is in the #153 branch (7f2d23767ed5). It must fail until the branches are combined.
+// When it passes, this test fails until it is taken off this list. Then it must always pass.
+const WAITING = ['a new window with ?inbox=1'];
+for (const [name, run] of Object.entries(links)) {
+  let failed = null, s = null;
+  try { s = await run(); } catch (e) { failed = e; }
+  if (WAITING.includes(name)) {
+    assert.ok(failed && failed.code === 'ERR_ASSERTION', `"${name}" works now, so take it off the WAITING list`);
+    console.log(`WAITING for the combined branch: ${name}`);
+    continue;
+  }
+  if (failed) throw new Error(`${name}: ${failed.stack}`);
+  assert.ok(!s.calls.some(c => c.startsWith('POST /api/terminal/') || c.includes('prompt/seen')), `${name}: opening only looks`);
 }
 console.log('dashboard_terminal.mjs: all checks passed');
