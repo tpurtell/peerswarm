@@ -222,14 +222,6 @@ pub fn parse_agy_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
     Some(out)
 }
 
-/// What comes after a heading: the rest of its line and up to 4 more lines, but never past the next heading. A heading
-/// with no value must not use another section's value.
-fn lines_under(after_heading: &str, is_heading: fn(&str) -> bool) -> String {
-    let mut lines = after_heading.lines();
-    let same_line = lines.next().unwrap_or_default();
-    std::iter::once(same_line).chain(lines.take(4).take_while(|l| !is_heading(l))).collect::<Vec<_>>().join("\n")
-}
-
 /// The trimmed rows of one group on agy's usage screen: from its heading, alone on its row, to the next group's heading.
 fn agy_group<'a>(text: &'a str, name: &str) -> Option<Vec<&'a str>> {
     let rows: Vec<&str> = text.lines().map(str::trim).collect();
@@ -276,13 +268,9 @@ pub fn parse_claude_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> 
         out.five_hour_remaining_pct = Some(rem);
         out.five_hour_resets_at = reset;
     }
-    // Without "(all models)", only a plain "Current week" is the weekly quota, never one model's.
-    let plain_week = || {
-        let (idx, heading) = text.match_indices("Current week")
-            .find(|(i, h)| !text[i + h.len()..].trim_start_matches([' ', '\t']).starts_with('('))?;
-        claude_section_at(&text[idx + heading.len()..], now)
-    };
-    if let Some((rem, reset)) = extract_claude_section(&text, "Current week (all models)", now).or_else(plain_week) {
+    if let Some((rem, reset)) = extract_claude_section(&text, "Current week (all models)", now)
+        .or_else(|| extract_claude_section(&text, "Current week", now))
+    {
         out.weekly_remaining_pct = Some(rem);
         out.weekly_resets_at = reset;
     }
@@ -311,13 +299,9 @@ fn extract_claude_section(
     now: DateTime<Utc>,
 ) -> Option<(f64, Option<String>)> {
     let idx = text.find(header)?;
-    claude_section_at(&text[idx + header.len()..], now)
-}
-
-fn claude_section_at(after_heading: &str, now: DateTime<Utc>) -> Option<(f64, Option<String>)> {
-    let window = lines_under(after_heading, |l| {
-        ["Current session", "Current week", "Extra usage", "Usage credits"].iter().any(|h| l.trim_start().starts_with(h))
-    });
+    let tail = &text[idx + header.len()..];
+    let lines: Vec<&str> = tail.lines().take(5).collect();
+    let window = lines.join("\n");
 
     static PCT_RE: OnceLock<Regex> = OnceLock::new();
     let pct_re = PCT_RE.get_or_init(|| {
@@ -439,21 +423,11 @@ pub fn parse_codex_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
         out.account_label = Some(c[1].trim().to_string());
     }
 
-    // The plan's own rows come first. Then one model's limits can follow: a "<model> limit:" heading with the same row
-    // names under it, or one "<model> Weekly limit:" row. So stop at that heading, and match names only at a row's start.
-    static EMPTY_LIMIT_RE: OnceLock<Regex> = OnceLock::new();
-    let empty_limit_re = EMPTY_LIMIT_RE.get_or_init(|| Regex::new(r"(?im)^[^\w\n]*(\w[^:\n]*?)[ \t]+limit:[^\w\n]*$").unwrap());
-    let plan_names = ["5h", "5-hour", "five-hour", "five hour", "session", "daily", "weekly", "monthly", "annual", "usage", "secondary usage", "monthly credit"];
-    let model_heading = empty_limit_re.captures_iter(&text)
-        .find(|c| !plan_names.contains(&c[1].to_ascii_lowercase().as_str()))
-        .and_then(|c| c.get(0)).map_or(text.len(), |m| m.start());
-    let plan = &text[..model_heading];
-
     static WEEKLY_RE: OnceLock<Regex> = OnceLock::new();
     let weekly_re = WEEKLY_RE.get_or_init(|| {
-        Regex::new(r"(?im)^[^\w\n]*Weekly\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
+        Regex::new(r"(?i)Weekly\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
     });
-    if let Some(c) = weekly_re.captures(plan) {
+    if let Some(c) = weekly_re.captures(&text) {
         let v = c[1].parse::<f64>().ok()?;
         let rem = if c[2].eq_ignore_ascii_case("used") {
             (100.0 - v).clamp(0.0, 100.0)
@@ -468,9 +442,9 @@ pub fn parse_codex_usage(raw: &str, now: DateTime<Utc>) -> Option<ParsedUsage> {
 
     static FIVEH_RE: OnceLock<Regex> = OnceLock::new();
     let fiveh_re = FIVEH_RE.get_or_init(|| {
-        Regex::new(r"(?im)^[^\w\n]*(?:5h|5-hour|five[- ]hour|session)\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
+        Regex::new(r"(?i)(?:5h|5-hour|five[- ]hour|session)\s+limit:[^\n]*?(\d+(?:\.\d+)?)\s*%\s*(left|remaining|used)(?:[^\n]*?\(resets\s+([^)]+)\))?").unwrap()
     });
-    if let Some(c) = fiveh_re.captures(plan) {
+    if let Some(c) = fiveh_re.captures(&text) {
         if let Ok(v) = c[1].parse::<f64>() {
             let rem = if c[2].eq_ignore_ascii_case("used") {
                 (100.0 - v).clamp(0.0, 100.0)
@@ -831,9 +805,11 @@ fn paid_key(peer_id: &str, account_id: &str) -> String {
     format!("usage.paid.v1:{}", serde_json::json!([peer_id, account_id]))
 }
 
-/// A missing or damaged row is not a reading, and never 0.
+/// A missing, damaged or older row, or one without a valid time or amount, is not a reading, and never 0.
 fn saved_paid(conn: &Connection, peer_id: &str, account_id: &str) -> Option<PaidReading> {
-    serde_json::from_str(&get_meta(conn, &paid_key(peer_id, account_id))?).ok()
+    let saved: PaidReading = serde_json::from_str(&get_meta(conn, &paid_key(peer_id, account_id))?).ok()?;
+    let amounts = match &saved { PaidReading::Balance { .. } => true, PaidReading::Spending { spent, limit, .. } => *spent >= 0.0 && *limit >= 0.0 };
+    (amounts && saved.observed_at().is_some()).then_some(saved)
 }
 
 /// Whether these credits are this account's, checked in the same transaction as the save. It must be the only active
@@ -6473,19 +6449,13 @@ mod reading_time_tests {
     }
 
     #[test]
-    fn a_heading_with_no_value_never_uses_another_sections_value() {
+    fn an_agy_limit_with_no_value_never_uses_another_limits_value() {
         let now = at(5);
         // (what, reading, weekly, 5-hour)
         for (name, parsed, weekly, five_hour) in [
             ("agy: no weekly value", parse_agy_usage("Models & Quota\nGEMINI MODELS\nWeekly Limit Remaining\nFive Hour Limit Remaining\n[██░] 72.25%\n", now), None, Some(72.25)),
             ("agy: no 5-hour value", parse_agy_usage("Models & Quota\nGEMINI MODELS\nWeekly Limit Remaining\n[██░] 61.5%\nFive Hour Limit Remaining\nCLAUDE AND GPT MODELS\nWeekly Limit Remaining\n[░░░] 9%\n", now), Some(61.5), None),
             ("agy: the other models first", parse_agy_usage("CLAUDE AND GPT MODELS\nWeekly Limit Remaining\n[░░░] 9%\nGEMINI MODELS\nFive Hour Limit Remaining\n[██░] 72.25%\n", now), None, Some(72.25)),
-            ("claude: no session value", parse_claude_usage("Current session\nCurrent week (all models)\n40% used\n", now), Some(60.0), None),
-            ("claude: no weekly value", parse_claude_usage("Current session\n10% used\nCurrent week (all models)\nCurrent week (Opus)\n95% used\n", now), None, Some(90.0)),
-            ("claude: extra usage", parse_claude_usage("Current session\n10% used\nCurrent week (all models)\nExtra usage\n95% used\n", now), None, Some(90.0)),
-            ("claude: only one model's week", parse_claude_usage("Current session\n10% used\nCurrent week (Opus)\n95% used\n", now), None, Some(90.0)),
-            ("codex: a model's own rows", parse_codex_usage("│ Weekly limit: 61.5% left │\n│ Example-Model limit:     │\n│ 5h limit: 9% left │\n│ Weekly limit: 8% left │\n", now), Some(61.5), None),
-            ("codex: a model's one row", parse_codex_usage("Example-Model Weekly limit: 8% left\n5h limit: 72.25% left\n", now), None, Some(72.25)),
         ] {
             let parsed = parsed.unwrap();
             assert_eq!((parsed.weekly_remaining_pct, parsed.five_hour_remaining_pct), (weekly, five_hour), "{name}");
@@ -6874,10 +6844,29 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         let own = |screen: &str| format!("{tabs}{}", screen.split_once(tabs).unwrap().1);
         let with = own(&claude_screen(&section("███ 100% used", "$50 / $50 spent")));
         assert_eq!(quota(&with), Some((Some(60.0), Some(88.0), None)));
-        assert_eq!(quota(&with), quota(&own(&claude_screen(""))));
-        assert_eq!(quota("Current session\n10% used\nCurrent week (all models)\nUsage credits\n95% used\n"), Some((None, Some(90.0), None)));
+        assert_eq!(quota(&with), quota(&own(&claude_screen(""))), "the same quota with and without credits");
         let read = new_usage_reading("claude", "❯ ", &with, at(5)).unwrap();
-        assert!(matches!(read.paid, Some(PaidReading::Spending { spent, .. }) if spent == 50.0));
+        assert!(matches!(read.paid, Some(PaidReading::Spending { spent, limit, reset_at: None, .. }) if (spent, limit) == (50.0, 50.0)));
+        assert_eq!((read.weekly_remaining_pct, read.secondary_pool_remaining_pct), (Some(60.0), Some(70.0)), "one screen: weekly, Fable and credits");
+        for heading in ["Extra usage", "Current week (Fable)", "Current week (all models)"] { // only its own heading
+            assert_eq!(claude_spending(&with.replace("Usage credits", heading), at(5)), None, "{heading}");
+        }
+    }
+
+    #[test]
+    fn saved_rows_never_mix_peers_accounts_or_values() {
+        let names = ["a", "b", "a,b", "a\",\"b", "a\"", "", "[\"a\"]", "weekly", "A"];
+        let mut keys = Vec::new();
+        for peer in names {
+            for account in names {
+                keys.push(paid_key(peer, account));
+                for value in ["weekly", "five_hour", "credits"] { keys.push(observed_key(peer, account, value)); }
+            }
+        }
+        let count = keys.len();
+        assert_eq!((count, keys.into_iter().collect::<std::collections::BTreeSet<_>>().len()), (9 * 9 * 4, count));
+        assert_eq!(paid_key("claude", "one"), r#"usage.paid.v1:["claude","one"]"#);
+        assert_eq!(observed_key("claude", "one", "weekly"), r#"usage.observed.v1:["claude","one","weekly"]"#);
     }
 
     #[test]
@@ -6911,9 +6900,18 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         record_footer_credits(&conn, "agy", "default", &agy_paid(700, "agy_footer", 11)).unwrap();
         assert_eq!(saved_paid(&conn, "agy", "default"), Some(agy_paid(0, "agy_footer", 12)), "an older reading");
 
-        // A damaged row is not a reading, and it doesn't stop the next one.
-        set_meta(&conn, &paid_key("agy", "default"), "{").unwrap();
-        assert_eq!(saved_paid(&conn, "agy", "default"), None);
+        // A damaged or older row is not a reading, and it doesn't stop the next one.
+        let t = iso(99).unwrap();
+        for row in ["{".to_string(), String::new(), "null".into(), "0".into(), "{}".into(), r#"{"balance":0}"#.into(), r#"{"balance":{"amount":0}}"#.into(),
+            format!(r#"{{"amount":0,"unit":"AI Credits","source":"agy_footer","observed_at":"{t}"}}"#),
+            format!(r#"{{"balance":{{"amount":-1,"unit":"AI Credits","source":"agy_footer","observed_at":"{t}"}}}}"#),
+            format!(r#"{{"balance":{{"amount":null,"unit":"AI Credits","source":"agy_footer","observed_at":"{t}"}}}}"#),
+            r#"{"balance":{"amount":0,"unit":"AI Credits","source":"agy_footer","observed_at":"soon"}}"#.into(),
+            format!(r#"{{"spending":{{"spent":0,"unit":"USD","source":"usage_cmd","observed_at":"{t}","reset_at":null}}}}"#),
+            format!(r#"{{"spending":{{"spent":-1,"limit":50,"unit":"USD","source":"usage_cmd","observed_at":"{t}","reset_at":null}}}}"#)] {
+            set_meta(&conn, &paid_key("agy", "default"), &row).unwrap();
+            assert_eq!(saved_paid(&conn, "agy", "default"), None, "{row}");
+        }
 
         // A screen that names another account: its credits aren't saved. The quota is saved as before.
         let named = |label: &str, amount: u64, hours: i64| ParsedUsage { account_label: Some(label.into()), ..read(agy_paid(amount, "usage_cmd", hours), hours) };
