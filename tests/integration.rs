@@ -19693,6 +19693,106 @@ esac
 }
 
 #[test]
+fn test_local_only_pr_create_requires_public_title_and_body_file() {
+    use peerswarm::github_intake::{self, ThreadWorkItemAction, ThreadWorkItemRequest};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = setup_temp_repo();
+    let cfg_path = root.join("peerswarm.toml");
+    let cfg = std::fs::read_to_string(&cfg_path).unwrap().replace(
+        "[github]\nenabled = false",
+        "[github]\nenabled = true",
+    );
+    std::fs::write(&cfg_path, cfg).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    let mut conn = open_workspace_db(&ws).unwrap();
+    // Foreign intake exercises the local-only marker independently of the
+    // configured destination repository.
+    conn.execute(
+        "INSERT INTO gh_intake(repo,feed,remote_id,number,kind,author_role,title,body,url,state,
+         created_at,updated_at,observed_at,revision)
+         VALUES('other/repo','issues','i16',16,'issue','contributor','Remote fixture','Remote body',
+         'https://github.com/other/repo/issues/16','open','2026-11-30T00:00:00Z',
+         '2026-11-30T00:00:00Z','2026-11-30T00:00:00Z','r1')",
+        [],
+    ).unwrap();
+    let through = github_intake::thread_payload(&conn, &ws.config.github, "other/repo", 16, 10, 0)
+        .unwrap()["through"].as_i64().unwrap();
+    let local = github_intake::request_thread_work_item(
+        &mut conn, &ws.config.github, &[], ThreadWorkItemRequest {
+            repo: "other/repo".into(), number: 16, through,
+            action: ThreadWorkItemAction::Create {
+                title: "Private title fixture".into(), body: "Private body fixture".into(),
+                kind: Some("feature".into()), priority: None, owner_peer: None,
+            },
+        },
+    ).unwrap().work_item.id;
+    let control = pm::create_item(&conn, pm::CreateItemInput {
+        title: "Ordinary title", body: "Ordinary body", kind: "feature", priority: "p2",
+        tier: "standard", milestone: None, parent_id: None, owner_peer: None,
+        created_by: "operator", branch: None, labels: "", gh_issue_number: Some(17),
+        gh_pr_number: None,
+    }).unwrap().id;
+
+    let fake_bin = root.join("fake-bin");
+    std::fs::create_dir(&fake_bin).unwrap();
+    let fake_gh = fake_bin.join("gh");
+    let log = root.join("fake-gh.log");
+    // No real gh can be resolved, even during repository discovery.
+    std::fs::write(&fake_gh, r#"#!/bin/sh
+printf '<%s>\n' "$@" >> "$GH_FIXTURE_LOG"
+case "$1 $2" in
+  'repo view') printf 'demo/project\n';;
+  'pr create') printf 'https://github.com/demo/project/pull/900\n';;
+  *) exit 8;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let body_file = root.join("public.md");
+    std::fs::write(&body_file, "Public body\n").unwrap();
+    let body_path = body_file.to_str().unwrap();
+    let cli = |id: i64, args: &[&str]| {
+        Command::new(bin_path()).env_clear().env("HOME", &root)
+            .env(tmux::ENV_TEST_TMUX_ISOLATION, "1")
+            .env("PATH", &fake_bin).env("GH_FIXTURE_LOG", &log)
+            .current_dir(&root).arg("--root").arg(&root)
+            .args(["gh", "pr-create", "--item", &id.to_string(), "--branch", "work/public"])
+            .args(args).output().unwrap()
+    };
+    for args in [
+        &[][..],
+        &["--title", "Public title"],
+        &["--body-file", body_path],
+        &["--title", " ", "--body-file", body_path],
+    ] {
+        let out = cli(local, args);
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("local-only intake item") && err.contains("--title") && err.contains("--body-file"), "{err}");
+        assert!(!err.contains("Private title fixture") && !err.contains("Private body fixture"));
+        assert!(!log.exists(), "refusal must precede even gh repo view");
+        let item = pm::get_item(&conn, local).unwrap();
+        assert_eq!(item.gh_pr_number, None);
+        assert_eq!(item.branch, None);
+    }
+    let out = cli(local, &["--title", "Public title", "--body-file", body_path]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("<--title>\n<Public title>\n<--body>\n<Public body\n>\n"), "{calls}");
+    assert!(!calls.contains("Private title fixture") && !calls.contains("Private body fixture"));
+    assert_eq!(pm::get_item(&conn, local).unwrap().gh_pr_number, Some(900));
+
+    std::fs::remove_file(&log).unwrap();
+    let out = cli(control, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("<--title>\n<Ordinary title>\n<--body>\n"));
+    assert!(calls.contains(&format!("Implements local peerswarm item #{control}.\n")));
+    assert!(calls.contains("Refs #17\n") && calls.contains("Ordinary body"));
+    assert_eq!(pm::get_item(&conn, control).unwrap().gh_pr_number, Some(900));
+}
+
+#[test]
 fn test_item71_worktree_remove_submodule_and_nested_submodule_safety() {
     let tmp = TempDir::new().unwrap();
     let tmp_canon = tmp.path().canonicalize().unwrap();

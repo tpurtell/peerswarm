@@ -421,7 +421,12 @@ pub fn create_pr_for_item(
     draft: bool,
 ) -> Result<(i64, String)> {
     let item = get_item(conn, item_id)?;
-    let repo = gh_repo(ws)?;
+    // Local-only intake content is not implicitly authorized for publication.
+    if crate::github_intake::is_intake_local_item(conn, item.id)?
+        && (title.map_or(true, |text| text.trim().is_empty()) || body_file.is_none())
+    {
+        bail!("local-only intake item: provide an explicit non-empty public --title and --body-file");
+    }
     let pr_title = title.unwrap_or(&item.title);
     let body = if let Some(p) = body_file {
         std::fs::read_to_string(p)?
@@ -437,6 +442,7 @@ pub fn create_pr_for_item(
         text
     };
 
+    let repo = gh_repo(ws)?;
     let mut cmd = Command::new("gh");
     cmd.args([
         "pr", "create", "--repo", &repo, "--head", branch, "--base", base, "--title", pr_title,

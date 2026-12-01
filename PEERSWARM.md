@@ -186,6 +186,8 @@ peerswarm merge claim 4 --peer agy
 # Rebase/verify clean integration gate, merge to integration branch
 # Optionally open/link a GitHub PR for human-browsable history:
 peerswarm gh pr-create --item 12 --branch work/codex/k8-fuse
+# Local-only GitHub intake items require explicit public --title and --body-file;
+# their private item title and body are never used as defaults.
 peerswarm merge set-status 4 --status merged --actor agy --sha "$(git rev-parse HEAD)"
 peerswarm mail send --from agy --to codex --kind status --item 12 \
   --subject "Merged item #12" --body "Landed on dev at <sha>. Please remove your task worktree."

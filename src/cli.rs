@@ -1286,8 +1286,10 @@ pub enum GhCmd {
         branch: String,
         #[arg(long)]
         base: Option<String>,
+        /// Public PR title (required for local-only intake items).
         #[arg(long)]
         title: Option<String>,
+        /// File with public PR body (required for local-only intake items).
         #[arg(long)]
         body_file: Option<PathBuf>,
         #[arg(long)]
