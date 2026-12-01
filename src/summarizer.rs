@@ -4630,6 +4630,89 @@ mod tests {
         assert_eq!((combined["max_tokens"].as_i64(), normal["max_tokens"].as_i64()), (Some(480), Some(360)));
     }
 
+    /// A loopback provider for one request: returns the request's first line, the headers we set, and its exact body.
+    fn one_request(status: &str, reply: String, call: impl FnOnce(&str) -> Result<LlmReply>) -> (Result<LlmReply>, Vec<String>, String) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1/", listener.local_addr().unwrap());
+        let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
+        let provider = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut lines, mut length) = (Vec::new(), 0);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end().to_string();
+                if line.is_empty() {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(n) = lower.strip_prefix("content-length: ") {
+                    length = n.parse().unwrap();
+                } else if lines.is_empty() || lower.starts_with("authorization:") || lower.starts_with("content-type:") {
+                    lines.push(line);
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(reply.as_bytes()));
+            (lines, String::from_utf8(body).unwrap())
+        });
+        let result = call(&base);
+        let (lines, body) = provider.join().unwrap();
+        (result, lines, body)
+    }
+
+    /// Item #165 moved the HTTP part of `call_llm` into a shared function. This test was also run on the code before
+    /// that, so summaries and screen checks still send exactly the same requests and treat every reply the same way.
+    #[test]
+    fn summary_and_screen_check_requests_and_failures_are_exactly_as_before() {
+        let ok = || http_reply(r#"{"short_title":"T","summary":"S","screen":{"state":"idle"}}"#);
+        let body = |max: u32, model: &str, thinking: &str| format!(
+            r#"{{"max_tokens":{max},"messages":[{{"content":"SYS","role":"system"}},{{"content":"USER \"q\"","role":"user"}}],"model":"{model}","response_format":{{"type":"json_object"}},"temperature":0.1{thinking}}}"#);
+        let off = r#","thinking":{"type":"disabled"}"#;
+        for (model, effort, combined, want) in [
+            ("deepseek-test", None, false, body(360, "deepseek-test", off)),
+            ("deepseek-test", None, true, body(480, "deepseek-test", off)),
+            ("other", Some("high"), false, body(360, "other", "")),
+        ] {
+            let (reply, lines, sent) = one_request("200 OK", ok(), |base| call_llm(base, model, "KEY", effort, "SYS", "USER \"q\"", combined));
+            assert_eq!(sent, want);
+            assert_eq!(lines, ["POST /v1/chat/completions HTTP/1.1", "Authorization: Bearer KEY", "Content-Type: application/json"]);
+            let reply = reply.unwrap();
+            assert_eq!((reply.summary.unwrap().short_title, reply.screen.unwrap()["state"].clone()), ("T".into(), "idle".into()));
+        }
+        // OpenRouter's address can't be a loopback one, so compare its bodies.
+        let or = "https://openrouter.ai/api/v1";
+        assert_eq!(summary_payload(or, "m", None, "SYS", "USER \"q\"").to_string(),
+            body(360, "m", "").replace(r#","response_format""#, r#","reasoning":{"enabled":false},"response_format""#));
+        assert_eq!(summary_payload(or, "m", Some("high"), "SYS", "USER \"q\"").to_string(),
+            body(8192, "m", "").replace(r#","response_format""#, r#","reasoning":{"effort":"high","exclude":true},"response_format""#).replace(r#","temperature":0.1"#, ""));
+        // A reply much longer than a question's limit is still read.
+        let long = http_reply(&format!(r#"{{"short_title":"T","summary":"{}"}}"#, "x".repeat(400_000)));
+        let (reply, ..) = one_request("200 OK", long, |base| call_llm(base, "m", "KEY", None, "S", "U", false));
+        assert_eq!(reply.unwrap().summary.unwrap().summary.len(), 400_000);
+        // The same failures can try another route, and no error has the key.
+        for (status, reply, retryable, text) in [
+            ("429 Too Many Requests", "KEY", true, "LLM summarizer request failed (http://127.0.0.1:"),
+            ("503 Service Unavailable", "", true, "LLM summarizer request failed (http://127.0.0.1:"),
+            ("400 Bad Request", "KEY", false, "LLM summarizer request failed (http://127.0.0.1:"),
+            ("401 Unauthorized", "", false, "LLM summarizer request failed (http://127.0.0.1:"),
+            ("302 Found", "moved", false, "invalid LLM HTTP JSON"),
+            ("200 OK", "not JSON", false, "invalid LLM HTTP JSON"),
+            ("200 OK", r#"{"choices":[]}"#, false, "LLM returned empty message content"),
+        ] {
+            let (result, ..) = one_request(status, reply.into(), |base| call_llm(base, "m", "KEY", None, "S", "U", false));
+            let err = result.err().unwrap_or_else(|| panic!("{status}: no error"));
+            assert_eq!(err.downcast_ref::<RetryableLlmError>().is_some(), retryable, "{status}: {err}");
+            assert!(err.to_string().starts_with(text) && !err.to_string().contains("KEY"), "{status}: {err}");
+        }
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let err = call_llm(&format!("http://{gone}"), "m", "KEY", None, "S", "U", false).err().unwrap();
+        assert!(err.downcast_ref::<RetryableLlmError>().is_some(), "a refused connection: {err}");
+    }
+
     /// A made-up GitHub token. Its letters don't appear together in normal text.
     fn fake_secret(n: usize) -> String {
         let hex = crate::auth::sha256_hex(format!("fake-{n}").as_bytes());
