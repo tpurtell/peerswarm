@@ -28,7 +28,7 @@ class El {
 El.writes = 0; El.moves = 0; El.focused = null;
 
 function world(over = {}) {
-  const els = {}, calls = { api: [], md: 0, ls: [], removed: [], timers: [] }, on = {};
+  const els = {}, calls = { api: [], md: 0, ls: [], removed: [], timers: [], term: 0 }, on = {};
   const $ = (id) => els[id] || (els[id] = new El(id));
   $('modalContent').parent = $('scroller'); $('scroller').scrollTop = 0; Object.defineProperty($('modalContent'), 'parentElement', { get() { return $('scroller'); } });
   const ctx = {
@@ -49,6 +49,7 @@ function world(over = {}) {
     discKey: (r) => String(r.origin || 'chat') + ':' + r.id, discPeer: () => '', ctxBody: (r, b) => b, attBody: (r) => r.body, attStrip: () => '',
     blockersOf: () => [], blocksOf: () => [], isLinkArtifact: () => false, linkArtifactRow: () => '', markTableOverflow() {},
     reviewRow: (r) => `<review ${r.id}>`, jobRow: (r) => `<job ${r.id}>`, mergeRow: (r) => `<merge ${r.id}>`,
+    termSignedOut() { calls.term++; },                 // the terminal's own part of locking (#161)
     docLive: (d) => !!d && d === ctx.DOC, renderDoc() {}, openDoc(d) { ctx.DOC = d; }, cap: () => true, showItem() {},
     api: async (u) => { calls.api.push(u); return ctx.respond(u); }, respond: () => ({ ok: true, json: async () => ctx.detail }),
     setTimeout: (fn, n) => { calls.timers.push([fn, n]); return calls.timers.length; }, clearTimeout() {},
@@ -214,6 +215,7 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   vm.runInNewContext(cut('async function purgeLocalData()', '// A read was refused') + '\nglobalThis._p = purgeLocalData();', w);
   await w._p;
   assert.deepEqual(w.calls.removed, ['ps_item_view']);
+  assert.equal(w.calls.term, 1, 'locking still signs the terminal out too');
 }
 
 // 8. A job log or a file opened from the item page offers the way back: the same item, section and place, without
@@ -436,6 +438,7 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   assert.match(w.$('modalTools').innerHTML, /<button class="chip" data-act="item-return" aria-label="Back to item #7">‹ Item #7<\/button>/, 'the job log shows the way back');
   w.$('scroller').scrollTop = 0;
   // The page's own table of actions and its own click listener; the click lands on the button as it was drawn.
+  w.TERM_ACT = {};                                   // the terminal adds its own actions to the table (#161); none is needed here
   vm.runInNewContext(cut('const ACT = {', "document.addEventListener('keydown', (ev) => {\n  if (ev.key === 'Escape'"), w);
   const drawn = /<button class="chip" ([^>]*)>‹ Item #7<\/button>/.exec(w.$('modalTools').innerHTML)[1];
   const button = { dataset: Object.fromEntries([...drawn.matchAll(/data-([a-z-]+)="([^"]*)"/g)].map(m => [m[1], m[2]])) };
