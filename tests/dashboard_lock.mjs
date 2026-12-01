@@ -206,8 +206,7 @@ await test('the exact wording is in the page, and the old button names are gone'
   yes(/<button class="btn danger" id="btnLockAll" data-act="lock" aria-describedby="lockAllWarn lockAllAlways">Lock and sign out all devices<\/button>/.test(PAGE), 'the one button, named and described for a screen reader');
   yes(PAGE.includes(`<div class="t2" id="lockAllWarn">${BEFORE}</div>`) && PAGE.includes(`<div class="t3" id="lockAllAlways">${ALWAYS}</div>`), 'the warning and the always-said line are what the button is described by');
   for (const old of ['Lock this device', 'Sign out everywhere', 'Lock dashboard', 'logout-all', 'Signed out and locked on this device']) yes(!PAGE.includes(old), 'an old name is still in the page: ' + old);
-  yes(PAGE.includes('Sign out only this device'), 'the action that ends one device says so');
-  yes(PAGE.includes("'Only that device is signed out. It can sign in again with the token or a passkey.'") && !PAGE.includes("'Only that device is signed out.'") && !PAGE.includes('That device is signed out.\''), 'after signing one device out the page promises no more than happened: that device can come back');
+  for (const gone of ['only this device', 'Only that device', 'session-revoke', '/api/auth/sessions/']) yes(!PAGE.includes(gone), 'a way to sign out just one device is still in the page: ' + gone);
   yes((PAGE.match(/Lock and sign out all devices/g) || []).length >= 3, 'the name is used for the button, its busy state and the retry');
 });
 
@@ -474,7 +473,7 @@ await test('a registration on a server that cannot read its number adds nothing,
 });
 
 // --- signed out by someone, as against a session that merely ended ---
-async function revokedDevice(source) { // this device's session is revoked from another device ("Sign out only this device"); no lock, so the number is unchanged
+async function revokedDevice(source) { // this device's session is revoked without a lock (as when its passkey is removed on another device), so the number is unchanged
   const s = new Server(); const t = await signedInTab(s, source); s.sessions.set(t.b.cookie, false);
   await t.page.api('/api/snapshot'); await settle(); const now = t.signedIn();
   const other = t.b.tab(source); await other.page.ensureSession(); await other.page.api('/api/snapshot'); await settle(); const otherTab = other.signedIn();
