@@ -288,6 +288,14 @@ pub enum Commands {
         no_gh_watch: bool,
     },
 
+    /// Watch `peerswarm serve` and send an alert if its collector stops. Never restarts, stops or types into anything
+    ServerWatch {
+        /// Run just before a planned restart: no alert for up to 5 minutes, until the new server is healthy. Once per
+        /// server process
+        #[arg(long)]
+        planned_restart: bool,
+    },
+
     /// Unified Operator Inbox: file human decisions (mirrors to ticket/GitHub + iOS Web Push) or reply
     Ask {
         #[command(subcommand)]

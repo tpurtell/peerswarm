@@ -27,6 +27,7 @@ pub mod resource;
 pub mod review;
 pub mod schedule;
 pub mod server;
+pub mod server_watch;
 pub mod sessions;
 pub mod state;
 pub mod summarizer;
@@ -245,6 +246,10 @@ fn run_worker(ws: &Workspace, json_mode: bool, command: Commands) -> Result<i32>
         }
         Commands::Serve { .. } => {
             ws.ensure_coordinator("serve")?;
+            unreachable!()
+        }
+        Commands::ServerWatch { .. } => {
+            ws.ensure_coordinator("server-watch")?;
             unreachable!()
         }
         Commands::Ask { .. } => {
@@ -3707,6 +3712,14 @@ pub fn run(cli: Cli) -> Result<i32> {
             };
             server::run_server(ws, opts)?;
             Ok(0)
+        }
+
+        Commands::ServerWatch { planned_restart } => {
+            if planned_restart {
+                server_watch::plan_restart(&ws)
+            } else {
+                server_watch::run(&ws)
+            }
         }
     }
 }
