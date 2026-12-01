@@ -8,7 +8,7 @@ function cut(a, b) {
   assert.ok(start >= 0 && end > start, a);
   return page.slice(start, end);
 }
-const { render, count, update, cache, fresh } = new Function([
+const { render, count, update, cache, fresh, jobById, retryState } = new Function([
   'let SNAP = {}; let calls = 0;',
   cut('function esc(s)', 'function fmtTok(n)'),
   cut('function cap(name)', 'function aiTag(sm)'),
@@ -21,7 +21,7 @@ const { render, count, update, cache, fresh } = new Function([
   `const original = msgBody;
    msgBody = (...args) => { calls++; return original(...args); };
    return { render: chatBodyRenderer, count: () => calls, update: patch => { SNAP = { ...SNAP, ...patch }; },
-     cache: () => CHAT_BODY_CACHE, fresh: original };`,
+     cache: () => CHAT_BODY_CACHE, fresh: original, jobById, retryState };`,
 ].join('\n'))();
 
 const branch = 'work/codex/result@abcdef0';
@@ -84,4 +84,18 @@ assert.equal(count(), before + 1, 'switching threads does not retain previous pe
 assert.equal(cache().rows.size, 1, 'only bodies in current render are retained');
 render('agy')('different', false);
 assert.equal(cache().rows.size, 1, 'a body no longer shown is not retained');
-console.log('Chat body cache regression checks passed');
+// Job lookups are shared by alerts and references; every replacement snapshot must invalidate the index.
+update({ capabilities: ['job.retry_chain'], jobs: [job, latest] });
+assert.equal(jobById('5'), job);
+assert.equal(jobById(8), latest);
+assert.equal(retryState(job).outcome, 'retrying');
+const passed = { ...latest, status: 'succeeded' };
+update({ jobs: [job, passed] });
+assert.equal(jobById('8'), passed);
+assert.equal(retryState(job).outcome, 'resolved');
+update({ jobs: [job] });
+assert.equal(jobById(8), null);
+assert.equal(retryState(job).latestStatus, null);
+update({ jobs: [] });
+assert.equal(jobById(5), null);
+console.log('Chat body cache and job lookup regression checks passed');

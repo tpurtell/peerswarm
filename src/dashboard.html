@@ -1193,7 +1193,7 @@ function refInfo(type, id) {
     const a = by(SNAP?.operator_asks); if (!a) return out;
     out.found = true; out.peer = a.from_peer || ''; out.title = getSummary('ask', a.id)?.short_title || a.subject; state('ask', a.status);
   } else if (type === 'job') {
-    const j = by(SNAP?.jobs); if (!j) return out;
+    const j = jobById(sid); if (!j) return out;
     out.found = true; out.peer = j.peer_id || ''; out.title = getSummary('job', j.id)?.short_title || j.name; state('job', j.status);
     const rs = retryState(j);
     if (rs && rs.retried) { [out.cls, out.word] = retryWord(rs); if (rs.outcome === 'failing') out.word = (rs.inferred ? 'maybe ' : '') + 'retried, failing'; out.hollow = rs.inferred; }
@@ -2784,7 +2784,21 @@ function jobRow(j, noPeer) {
 // A failed job that was run again is not a failure to act on, so it stops looking like one: it reads "retried" and
 // points at the latest attempt. What stays red is a failure nobody retried and a retry that failed too (the latest
 // attempt is never hidden). A link the server only inferred is drawn hollow and says "maybe".
-function jobById(id) { return (SNAP?.jobs || []).find(x => String(x.id) === String(id)) || null; }
+function jobById(id) {
+  const jobs = SNAP?.jobs;
+  if (!jobs) return null;
+  if (jobs !== JOB_INDEX_SOURCE) {
+    JOB_INDEX = new Map();
+    for (const job of jobs) {
+      const key = String(job.id);
+      if (!JOB_INDEX.has(key)) JOB_INDEX.set(key, job);
+    }
+    JOB_INDEX_SOURCE = jobs;
+  }
+  return JOB_INDEX.get(String(id)) || null;
+}
+// A snapshot replaces the entire jobs array. Reuse its index for alerts, chips and retry chains.
+let JOB_INDEX_SOURCE = null, JOB_INDEX = new Map();
 function retryState(j) {
   if (!j || !cap('job.retry_chain')) return null;
   const next = j.superseded_by_job_id ?? null, down = j.status === 'failed' || j.status === 'stopped';
