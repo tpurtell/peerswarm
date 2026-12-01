@@ -167,16 +167,12 @@ pub fn link_artifact(
     kind: &str,
     item_id: Option<i64>,
     peer_id: Option<&str>,
+    literals: &[String],
 ) -> Result<ArtifactRecord> {
     let valid_url = validate_external_url(url)?;
-    let clean_title: String = title
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(120)
-        .collect();
+    let whole_title: String = title.chars().filter(|c| !c.is_control()).collect();
+    let whole_title = whole_title.trim();
+    let clean_title: String = whole_title.chars().take(120).collect();
     if clean_title.is_empty() {
         bail!("--title cannot be empty");
     }
@@ -277,7 +273,9 @@ pub fn link_artifact(
     )?;
     tx.commit()?;
 
-    let safe_title = crate::sessions::redact_secrets_with_literals(&clean_title, &[]);
+    // The event can be summarized, so remove secrets (`literals` are the known ones) from its copy of the title before
+    // it's cut (item #160). The saved title doesn't change.
+    let safe_title: String = crate::sessions::redact_secrets_with_literals(whole_title, literals).chars().take(120).collect();
     log_event(
         conn,
         "artifact.link",

@@ -473,6 +473,13 @@ pub fn create_pr_for_item(
     Ok((pr_num, url))
 }
 
+/// A comment's line in the mail. Secrets are removed from the whole comment before it's cut (item #160).
+pub fn comment_line(cm: &serde_json::Value, author: &str, scrub: &dyn Fn(&str) -> String) -> String {
+    let url = cm["html_url"].as_str().unwrap_or("");
+    let snippet: String = scrub(cm["body"].as_str().unwrap_or("")).replace('\n', " ").chars().take(140).collect();
+    format!("- [Comment] by @{author}: \"{snippet}\" ({url})")
+}
+
 /// Zero-LLM background GitHub watcher: polls `[github].watch_repos` via `gh api` using a
 /// per-repo cursor in `schema_meta`, ignoring `watch_ignore_authors`. On first run seeds cursor
 /// to `now` (no historical flood); afterwards mails `master` ONLY when new external issues, PRs,
@@ -567,15 +574,7 @@ pub fn poll_watched_repos(ws: &Workspace, conn: &Connection) -> Result<usize> {
                         if ignore.iter().any(|ig| ig == &author.to_ascii_lowercase()) {
                             continue;
                         }
-                        let url = cm["html_url"].as_str().unwrap_or("");
-                        let snippet: String = cm["body"]
-                            .as_str()
-                            .unwrap_or("")
-                            .replace('\n', " ")
-                            .chars()
-                            .take(140)
-                            .collect();
-                        lines.push(format!("- [Comment] by @{author}: \"{snippet}\" ({url})"));
+                        lines.push(comment_line(&cm, author, &|s| crate::sessions::redact_secrets_for_workspace(ws, s)));
                     }
                 }
             }
