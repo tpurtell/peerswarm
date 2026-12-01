@@ -28801,3 +28801,27 @@ fn test_known_limit_138_a_failed_saved_time_write_counts_token_rows_again() {
     assert_eq!(actual, expected, "extra token rows must not change routing, quota readings, pace or advice");
     assert_eq!((once[0], again[0]), (4000, 12000), "token totals are three times too high");
 }
+
+/// Review #469: the time must be from the capture. It can't be from before the slow pane-size query, or after the capture.
+/// The collector saves a status bar reading with exactly this time.
+#[test]
+fn test_screen_time_is_taken_just_before_its_capture() {
+    let (_tmp, root) = setup_temp_repo();
+    let mut scratch = tmux::ScopedTestTmuxSocket::new().unwrap();
+    scratch.preflight_start_scratch_server("screen-time-sentinel").unwrap();
+    scratch.track_session("screen-time");
+    let (slow, log) = (root.join("slow.sh"), root.join("calls.txt"));
+    std::fs::write(&slow, format!("sleep 0.5\necho \"$1 $(date +%s%3N)\" >> '{}'\n", log.display())).unwrap();
+    let run = |args: &[&str]| assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(args).status().unwrap().success());
+    run(&["new-session", "-d", "-s", "screen-time", "sleep 60"]);
+    // tmux finishes each hook before it answers, so each of these calls takes at least 0.5 seconds.
+    for (hook, name) in [("after-display-message", "size"), ("after-capture-pane", "capture")] {
+        run(&["set-hook", "-g", hook, &format!("run-shell 'sh {} {name}'", slow.display())]);
+    }
+    let captured_at = tmux::capture_pane_ansi("screen-time", 140).unwrap().4.timestamp_millis();
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let calls: Vec<(&str, i64)> = calls.lines().map(|l| l.split_once(' ').unwrap()).map(|(n, t)| (n, t.parse().unwrap())).collect();
+    assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), ["size", "capture"], "{calls:?}");
+    assert!(captured_at >= calls[0].1, "the time is from before the size query ended: {captured_at} {calls:?}");
+    assert!(captured_at <= calls[1].1 - 500, "the time is from after the capture: {captured_at} {calls:?}");
+}
