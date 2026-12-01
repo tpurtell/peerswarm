@@ -1396,6 +1396,31 @@ fn tool_message(id: &str, content: &str) -> Value {
     json!({ "role": "tool", "tool_call_id": id, "content": content })
 }
 
+/// A reply's finish reason. These are the only supported ones.
+#[derive(Clone, Copy, PartialEq)]
+enum Finish {
+    /// Missing or null.
+    Missing,
+    Stop,
+    ToolCalls,
+    Length,
+    /// The provider says that the call failed.
+    Failed,
+}
+
+impl Finish {
+    /// None for any other reason that's given, such as `content_filter`, or one that isn't a string.
+    fn read(given: &Value) -> Option<Finish> {
+        match given.as_str() {
+            Some("stop") => Some(Finish::Stop),
+            Some("tool_calls") => Some(Finish::ToolCalls),
+            Some("length") => Some(Finish::Length),
+            Some("error" | "insufficient_system_resource" | "aborted") => Some(Finish::Failed),
+            _ => given.is_null().then_some(Finish::Missing),
+        }
+    }
+}
+
 /// The parts of a reply that are used. Its reasoning is never read.
 struct Reply {
     text: String,
@@ -1405,35 +1430,38 @@ struct Reply {
 
 impl Reply {
     /// A reply is used only if it's complete, or was cut at the length limit. Otherwise, an error has a reason if the
-    /// provider failed. A finish reason that's given but not supported doesn't prove that, and neither does a missing
-    /// one if there's a message. Those errors have no reason.
+    /// provider failed. A finish reason that's given but not supported never proves that, even with an error or no
+    /// message. A missing one doesn't prove it either, if there's a message and no error.
     fn read(reply: Option<&Value>) -> std::result::Result<Reply, Option<String>> {
         let provider_failed = |why: &str| Err(Some(why.to_string()));
         let Some(reply) = reply else { return provider_failed("the reply wasn't JSON") };
         let choice = &reply["choices"][0];
-        let given = &choice["finish_reason"];
-        let finish = given.as_str().unwrap_or_default();
+        let Some(finish) = Finish::read(&choice["finish_reason"]) else { return Err(None) };
         if !reply["error"].is_null() || !choice["error"].is_null() {
             return provider_failed("the reply had an error");
         }
-        if matches!(finish, "error" | "insufficient_system_resource" | "aborted") {
+        if finish == Finish::Failed {
             return provider_failed("the reply was interrupted");
         }
         let message = &choice["message"];
         if !message.is_object() {
-            let allowed = given.is_null() || matches!(finish, "stop" | "tool_calls" | "length");
-            return if allowed { provider_failed("the reply had no message") } else { Err(None) };
+            return provider_failed("the reply had no message");
         }
         // If the reply was cut off, its tool calls are ignored.
-        let calls = message["tool_calls"].as_array().filter(|_| finish != "length").map(Vec::as_slice).unwrap_or_default();
-        if !(matches!(finish, "stop" | "length") || (finish == "tool_calls" && !calls.is_empty())) {
+        let calls = message["tool_calls"].as_array().filter(|_| finish != Finish::Length).map(Vec::as_slice).unwrap_or_default();
+        let usable = match finish {
+            Finish::Stop | Finish::Length => true,
+            Finish::ToolCalls => !calls.is_empty(),
+            Finish::Missing | Finish::Failed => false,
+        };
+        if !usable {
             return Err(None);
         }
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         Ok(Reply {
             text: text(&message["content"]),
             calls: calls.iter().map(|c| (text(&c["function"]["name"]), text(&c["function"]["arguments"]))).collect(),
-            cut: finish == "length",
+            cut: finish == Finish::Length,
         })
     }
 }

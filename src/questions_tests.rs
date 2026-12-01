@@ -1857,6 +1857,8 @@ fn only_a_provider_failure_on_the_first_call_switches_routes_once() {
         ("not text", Box::new(fails(CallFailure::NotText)), Some("the reply wasn't JSON")),
         ("not JSON", Box::new(replies("PROVIDERTEXT".into())), Some("the reply wasn't JSON")),
         ("no choices", Box::new(replies("{}".into())), Some("the reply had no message")),
+        ("empty choices", Box::new(replies(json!({ "choices": [] }).to_string())), Some("the reply had no message")),
+        ("an error and no choices", Box::new(replies(json!({ "error": { "message": "PROVIDERTEXT" } }).to_string())), Some("the reply had an error")),
         ("no message", Box::new(replies(json!({ "choices": [{ "finish_reason": "stop", "message": null }] }).to_string())), Some("the reply had no message")),
         ("a choice's error", Box::new(replies(with_error("choice"))), Some("the reply had an error")),
         ("a top-level error", Box::new(replies(with_error("top"))), Some("the reply had an error")),
@@ -1923,59 +1925,57 @@ fn only_a_provider_failure_on_the_first_call_switches_routes_once() {
     assert!(day.routes.values().all(|r| (r.questions, r.calls, r.failures) == (1, 1, 1)));
 }
 
-/// Section 8's no-message rule doesn't apply if the provider gave another finish reason. This counts the real calls.
+/// Every kind of finish reason, with each kind of error field, and with and without a message. This counts the real
+/// calls. One that's given but not supported never uses the fallback. Any error field does with every other one.
 #[test]
 fn a_finish_reason_that_is_given_but_not_supported_never_switches_routes() {
-    let message = json!({ "content": "Result: answered\nPARTIAL [item:7]" });
-    let missing = || json!("MISSING");
-    let unsupported = || [json!("something_new"), json!("content_filter"), json!(""), json!(5), json!(true), json!(["stop"]), json!({ "a": 1 })];
-    let no_switch = (1, "provider_failed".to_string());
-    let switch = (2, "answered".to_string());
-    let mut cases = Vec::new(); // its name, finish reason, message and error field, and (calls, result)
-    for reason in unsupported() {
-        cases.push(("no message", reason.clone(), None, "", &no_switch));
-        cases.push(("with a message", reason, Some(&message), "", &no_switch));
-    }
-    for reason in [missing(), Value::Null, json!("stop"), json!("tool_calls"), json!("length")] {
-        cases.push(("no message", reason, None, "", &switch));
-    }
-    for reason in ["error", "insufficient_system_resource", "aborted"] {
-        cases.push(("a failed call", json!(reason), None, "", &switch));
-        cases.push(("a failed call with a message", json!(reason), Some(&message), "", &switch));
-    }
-    for reason in [missing(), Value::Null] {
-        cases.push(("with a message", reason, Some(&message), "", &no_switch));
-    }
-    // An error field is a failed call, whatever the finish reason is.
-    for reason in [json!("something_new"), json!(5)] {
-        cases.push(("an error field and an unsupported reason", reason.clone(), None, "choice", &switch));
-        cases.push(("an error field and an unsupported reason", reason, Some(&message), "top", &switch));
-    }
-    let mut wrong = Vec::new();
-    for (name, reason, message, error, want) in cases {
-        let mut choice = json!({});
-        if reason != missing() {
-            choice["finish_reason"] = reason.clone();
-        }
-        if let Some(message) = message {
-            choice["message"] = message.clone();
-        }
-        if error == "choice" {
-            choice["error"] = json!({ "code": 502 });
-        }
-        let mut first = json!({ "choices": [choice] });
-        if error == "top" {
-            first["error"] = json!({ "code": 502 });
-        }
-        let f = with_fallbacks(&[(DIRECT, "deepseek-direct", "example.key")]);
-        let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |n| if n == 1 { Ok(first.to_string()) } else { good() });
-        assert!(!f.logged().contains("PARTIAL") && f.days().calls == sent.len() as i64, "{name}: {reason}");
-        let got = (sent.len(), result.map_or_else(|e| e.code.to_string(), |got| got["result"].as_str().unwrap().to_string()));
-        if got != *want {
-            wrong.push((name, reason, got));
+    let missing = json!("MISSING");
+    let (mut wrong, mut count) = (Vec::new(), 0);
+    for (reasons, kind) in [
+        (vec![json!("content_filter"), json!("something_new"), json!(""), json!(5), json!(true), json!(["stop"]), json!({ "a": 1 })], "unsupported"),
+        (vec![json!("error"), json!("insufficient_system_resource"), json!("aborted")], "failed"),
+        (vec![missing.clone(), Value::Null], "missing"),
+        (vec![json!("stop"), json!("tool_calls"), json!("length")], "supported"),
+    ] {
+        for reason in reasons {
+            for (error, message) in [("", false), ("", true), ("choice", false), ("choice", true), ("top", false), ("top", true)] {
+                let switches = match kind {
+                    "unsupported" => false,
+                    "failed" => true,
+                    _ => !error.is_empty() || !message,
+                };
+                // With a message and no error, `stop` and `length` are answers. The others can't be used.
+                let answers = !switches && (reason == "stop" || reason == "length");
+                let want = if switches { (2, "answered") } else if answers { (1, "partly") } else { (1, "provider_failed") };
+
+                let mut choice = json!({});
+                if reason != missing {
+                    choice["finish_reason"] = reason.clone();
+                }
+                if message {
+                    choice["message"] = json!({ "content": "Result: partly\nPARTIAL [item:7]" });
+                }
+                if error == "choice" {
+                    choice["error"] = json!({ "code": 502 });
+                }
+                let mut first = json!({ "choices": [choice] });
+                if error == "top" {
+                    first["error"] = json!({ "code": 502 });
+                }
+                let f = with_fallbacks(&[(DIRECT, "deepseek-direct", "example.key")]);
+                let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |n| if n == 1 { Ok(first.to_string()) } else { good() });
+                let used_fallback = f.day().routes.contains_key("https://api.deepseek.com deepseek-direct");
+                assert!(used_fallback == (sent.len() == 2) && !f.logged().contains("PARTIAL"), "{reason} {error} {message}");
+                let got = (sent.len(), result.map_or_else(|e| e.code.to_string(), |got| got["result"].as_str().unwrap().to_string()));
+                if (got.0, got.1.as_str()) != want {
+                    wrong.push(format!("{reason}, error={error}, message={message}: {got:?}"));
+                }
+                count += 1;
+            }
         }
     }
-    assert!(wrong.is_empty(), "(case, finish reason, (calls, result)): {wrong:?}");
+    assert_eq!(count, 90);
+    assert!(wrong.is_empty(), "{} wrong (calls, result):\n{}", wrong.len(), wrong.join("\n"));
 }
 
 #[test]
