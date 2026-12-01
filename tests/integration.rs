@@ -27699,3 +27699,592 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_eff
     assert_eq!(design1.reviews[0].review_engine, "peer");
     assert_eq!(design1.reviews[0].ocr_status, None);
 }
+
+// ---------------------------------------------------------------------------
+// Item #128: when each usage value was read. Every reading, account and balance here is made up.
+// ---------------------------------------------------------------------------
+
+/// An older PeerSwarm program in another process. It waits for `begin` (a file that holds `text`), takes the write lock,
+/// changes the account's values but not the saved times, and keeps the lock for `hold` seconds. If `hold` starts with
+/// "waiting+", it first waits for the file that `watch_sql_and_lock_waits` makes, so it can't commit before then. `sql` is one
+/// or more statements with ";;" between them. Each must change one row.
+const OLDER_PROGRAM: &str = r#"
+import os, sqlite3, sys, time
+db, dir, begin, text, hold, sql = sys.argv[1:7]
+c = sqlite3.connect(db, timeout=15, isolation_level=None)
+end = time.time() + 30
+while True:
+    try:
+        with open(os.path.join(dir, begin)) as f:
+            if text in f.read(): break
+    except FileNotFoundError: pass
+    if time.time() > end: sys.exit("never started")
+    time.sleep(0.02)
+c.execute("BEGIN IMMEDIATE")
+for one in sql.split(";;"):
+    if c.execute(one).rowcount != 1: sys.exit("the older program did not change one row")
+with open(os.path.join(dir, "locked"), "w") as f: f.write("x")
+if hold.startswith("waiting+"):
+    end = time.time() + 30
+    while not os.path.exists(os.path.join(dir, "waiting")):
+        if time.time() > end: sys.exit("nothing waited for the lock")
+        time.sleep(0.02)
+    hold = hold[len("waiting+"):]
+time.sleep(float(hold))
+with open(os.path.join(dir, "released"), "w") as f: f.write(str(time.time()))
+c.execute("COMMIT")
+"#;
+
+fn start_older_program(db: &Path, dir: &Path, begin: (&str, &str), hold: &str, sql: &str) -> std::process::Child {
+    std::fs::write(dir.join("older.py"), OLDER_PROGRAM).unwrap();
+    Command::new("python3").arg("-I").arg(dir.join("older.py")).arg(db).arg(dir).args([begin.0, begin.1, hold, sql]).spawn().unwrap()
+}
+
+thread_local! {
+    static LOCK_WAIT_SIGNAL: std::cell::RefCell<PathBuf> = const { std::cell::RefCell::new(PathBuf::new()) };
+    static SQL_EVENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// From here on, notes when each statement on this connection starts and ends, and each time it waits for another
+/// connection's lock. The first wait makes the file "waiting" in `dir`. It keeps trying for about 20 seconds. This uses
+/// SQLite's own trace and busy handler, so the program needs no test hook.
+fn watch_sql_and_lock_waits(conn: &rusqlite::Connection, dir: &Path) {
+    use rusqlite::ffi;
+    use std::ffi::{c_int, c_uint, c_void, CStr};
+    fn busy(tries: i32) -> bool {
+        SQL_EVENTS.with(|e| e.borrow_mut().push("wait".to_string()));
+        LOCK_WAIT_SIGNAL.with(|path| std::fs::write(&*path.borrow(), "x").unwrap());
+        thread::sleep(Duration::from_millis(10));
+        tries < 2000
+    }
+    unsafe extern "C" fn note(kind: c_uint, _: *mut c_void, stmt: *mut c_void, _: *mut c_void) -> c_int {
+        // SAFETY: for both kinds of event, SQLite passes a live statement, and its text lives as long as it does.
+        let sql = unsafe { ffi::sqlite3_sql(stmt.cast()) };
+        if !sql.is_null() {
+            // SAFETY: the text is not null, and SQLite ends it with a zero byte.
+            let words = unsafe { CStr::from_ptr(sql) }.to_string_lossy().split_whitespace().collect::<Vec<_>>().join(" ");
+            let what = if kind == ffi::SQLITE_TRACE_STMT as c_uint { "start" } else { "end" };
+            SQL_EVENTS.with(|e| e.borrow_mut().push(format!("{what} {words}")));
+        }
+        0
+    }
+    SQL_EVENTS.with(|e| e.borrow_mut().clear());
+    LOCK_WAIT_SIGNAL.with(|path| *path.borrow_mut() = dir.join("waiting"));
+    conn.busy_handler(Some(busy)).unwrap();
+    // SAFETY: the connection is open, `note` has the right type and is always there, and it needs no context.
+    let rc = unsafe { ffi::sqlite3_trace_v2(conn.handle(), (ffi::SQLITE_TRACE_STMT | ffi::SQLITE_TRACE_PROFILE) as c_uint, Some(note), std::ptr::null_mut()) };
+    assert_eq!(rc, ffi::SQLITE_OK);
+}
+
+/// Where the save waited (the first words of every statement that did), and whether it had read the account's old
+/// values before its first wait. The other process can't commit before that wait, so "before" means the old values.
+fn where_it_waited() -> (String, bool) {
+    let events = SQL_EVENTS.with(|e| e.borrow().clone());
+    let old_values = |e: &String| e.starts_with("end SELECT five_hour_remaining_pct, weekly_remaining_pct") && e.contains("FROM accounts");
+    let (mut running, mut waited, mut read_first) = (String::new(), Vec::<String>::new(), None);
+    for (i, event) in events.iter().enumerate() {
+        if let Some(sql) = event.strip_prefix("start ") { running = sql.split(' ').take(3).collect::<Vec<_>>().join(" "); }
+        if event.starts_with("end ") { running = "no statement".to_string(); }
+        if event == "wait" {
+            read_first.get_or_insert_with(|| events[..i].iter().any(old_values));
+            if waited.last() != Some(&running) { waited.push(running.clone()); }
+        }
+    }
+    assert!(events.iter().any(old_values), "the read of the old values was not seen, so this proves nothing: {events:?}");
+    (waited.join(", then "), read_first.expect("it never waited"))
+}
+
+fn usage_reading(weekly: Option<f64>, five_hour: Option<f64>, credits: Option<f64>, when: Option<chrono::DateTime<chrono::Utc>>) -> peerswarm::usage::ParsedUsage {
+    peerswarm::usage::ParsedUsage {
+        weekly_remaining_pct: weekly, five_hour_remaining_pct: five_hour, credits_balance: credits,
+        source: "usage_cmd".into(), observed_at: when, credits_observed_at: when, ..Default::default()
+    }
+}
+
+fn millis(t: chrono::DateTime<chrono::Utc>) -> String { t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) }
+
+fn usage_request(ws: &Workspace, addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
+    use std::io::{Read, Write};
+    let token = peerswarm::push::ensure_operator_keys(ws).unwrap().operator_token;
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Operator-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let (head, json) = out.split_once("\r\n\r\n").unwrap();
+    (head.split_whitespace().nth(1).unwrap().parse().unwrap(), serde_json::from_str(json).unwrap())
+}
+
+/// The real /api/overview, from a server that only listens: nothing is collected, checked or sent.
+fn usage_overview(ws: &Workspace) -> serde_json::Value {
+    use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc};
+    peerswarm::push::ensure_operator_keys(ws).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, served) = (Arc::new(AtomicBool::new(false)), ws.clone());
+    let stop_bg = Arc::clone(&stop);
+    let handle = thread::spawn(move || { let _ = peerswarm::server::serve_listener(listener, served, stop_bg, Arc::new(AtomicU64::new(1))); });
+    let (status, overview) = usage_request(ws, addr, "GET", "/api/overview", "");
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+    assert_eq!(status, 200);
+    overview
+}
+
+/// The real program, serving only this test's private folder and private tmux server, on loopback. A server inside the
+/// test can't use that tmux server, because each request has its own thread.
+struct UsageServer { child: std::process::Child, addr: std::net::SocketAddr, _stderr: std::io::BufReader<std::process::ChildStderr> }
+impl UsageServer {
+    fn start(peer: &FakeUsagePeer) -> Self {
+        use std::io::BufRead;
+        let home = peer.dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut child = Command::new(bin_path()).arg("--root").arg(&peer.ws.repo_root)
+            .args(["serve", "--bind", "127.0.0.1", "--port", "0", "--no-watchdog", "--no-usage-probe", "--no-auto-failover", "--no-gh-watch"])
+            .current_dir(&peer.ws.repo_root).env_clear()
+            .env("PATH", std::env::var("PATH").unwrap()).env("HOME", &home).env("TMPDIR", std::env::temp_dir())
+            .envs(tmux::test_tmux_isolation_job_env())
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        let mut stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("listening on http://") {
+            line.clear();
+            assert_ne!(stderr.read_line(&mut line).unwrap(), 0, "the server stopped before it was listening");
+        }
+        let addr = line.split("listening on http://").nth(1).unwrap().split_whitespace().next().unwrap().parse().unwrap();
+        Self { child, addr, _stderr: stderr }
+    }
+}
+impl Drop for UsageServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The account as the real /api/overview sends it.
+fn overview_account(overview: &serde_json::Value, peer: &str) -> serde_json::Value {
+    let peers = overview["budget"]["peers"].as_array().unwrap();
+    peers.iter().find(|p| p["peer_id"] == peer).unwrap()["accounts"][0].clone()
+}
+
+/// The page's age rule, as written in usage-freshness-api.md. The server has no age rule. This only shows that what
+/// the API sends is enough for that rule. The page has its own tests.
+fn page_age(at: &serde_json::Value, interval: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) -> &'static str {
+    let Some(at) = at.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) else { return "unknown" };
+    let every = interval.as_f64().filter(|s| *s > 0.0).unwrap_or(1800.0).max(60.0);
+    let limit_ms = (3.0 * every).min(6.0 * 3600.0) * 1000.0;
+    let age_ms = (now - at.with_timezone(&chrono::Utc)).num_milliseconds();
+    if age_ms < -60_000 { "unknown" } else if age_ms as f64 > limit_ms { "old" } else { "current" }
+}
+
+#[test]
+fn test_reading_times_in_the_real_overview() {
+    use chrono::{Duration as Span, Utc};
+    let (_tmp, root) = setup_temp_repo();
+    let mut ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let now = Utc::now();
+    let (old, new) = (now - Span::hours(13), now - Span::minutes(1));
+    let record = |peer: &str, r: &peerswarm::usage::ParsedUsage| peerswarm::usage::record_usage_snapshot(&conn, peer, "default", r).unwrap();
+    record("agy", &usage_reading(Some(84.0), None, None, Some(old)));
+    record("agy", &usage_reading(None, Some(61.0), None, Some(new)));
+    record("claude", &usage_reading(Some(70.0), Some(50.0), Some(1200.0), None));
+    record("codex", &usage_reading(None, None, Some(5.5), Some(new)));
+    for (configured, sent, limit_secs) in [(1800, 1800, 5400), (7200, 7200, 21600), (28800, 28800, 21600),
+        (10, 60, 180), (0, 60, 180), (59, 60, 180), (60, 60, 180), (61, 61, 183), (i64::MAX as u64, i64::MAX as u64, 21600)] {
+        ws.config.dashboard.usage_probe_interval_secs = configured;
+        let overview = usage_overview(&ws);
+        let interval = &overview["budget"]["usage_probe_interval_secs"];
+        assert_eq!(interval.as_u64(), Some(sent), "configured {configured}");
+        let agy = overview_account(&overview, "agy");
+        assert_eq!((agy["weekly_remaining_pct"].as_f64(), agy["five_hour_remaining_pct"].as_f64()), (Some(84.0), Some(61.0)));
+        assert_eq!((agy["weekly_observed_at"].as_str(), agy["five_hour_observed_at"].as_str()), (Some(millis(old).as_str()), Some(millis(new).as_str())));
+        assert!(agy["last_checked_at"].is_string());
+        // The case from the item: a new 5-hour reading must not make the 13-hour-old weekly value current.
+        assert_eq!(page_age(&agy["weekly_observed_at"], interval, now), "old", "configured {configured}");
+        assert_eq!(page_age(&agy["five_hour_observed_at"], interval, now), "current", "configured {configured}");
+        // Just before, at and after the age limit and the 60 seconds allowed for clock differences.
+        for (age_ms, expected) in [(limit_secs * 1000 - 1, "current"), (limit_secs * 1000, "current"), (limit_secs * 1000 + 1, "old"),
+            (-59_999, "current"), (-60_000, "current"), (-60_001, "unknown")] {
+            let at = serde_json::Value::from(millis(now - Span::milliseconds(age_ms)));
+            // `now` in whole milliseconds, like the times that are sent
+            assert_eq!(page_age(&at, interval, millis(now).parse().unwrap()), expected, "{configured}: {age_ms}");
+        }
+    }
+    let overview = usage_overview(&ws);
+    for (peer, field, value) in [("claude", "weekly", 70.0), ("claude", "five_hour", 50.0)] {
+        let account = overview_account(&overview, peer);
+        assert_eq!(account[format!("{field}_remaining_pct")].as_f64(), Some(value));
+        assert_eq!(account.get(format!("{field}_observed_at")), Some(&serde_json::Value::Null), "{peer} {field}: sent as null");
+    }
+    assert_eq!(overview_account(&overview, "claude").get("credits_observed_at"), Some(&serde_json::Value::Null));
+    assert_eq!(overview_account(&overview, "codex")["credits_observed_at"], serde_json::Value::from(millis(new)));
+    for bad in [serde_json::json!(null), serde_json::json!(0), serde_json::json!(-5), serde_json::json!("x")] {
+        assert_eq!(page_age(&millis(now - Span::minutes(90)).into(), &bad, now), "current");
+        assert_eq!(page_age(&millis(now - Span::minutes(91)).into(), &bad, now), "old");
+    }
+    // A time in the future is sent as it is.
+    let ahead = now + Span::hours(1);
+    record("agy", &usage_reading(Some(84.0), None, None, Some(ahead)));
+    let overview = usage_overview(&ws);
+    assert_eq!(overview_account(&overview, "agy")["weekly_observed_at"], serde_json::Value::from(millis(ahead)));
+}
+
+/// The times are only sent. Routing, pace, warnings, account choice and task advice are the same with any time or none.
+#[test]
+fn test_reading_times_do_not_affect_routing_pace_warnings_or_account_choice() {
+    use chrono::{Duration as Span, Utc};
+    use peerswarm::{accounts, schedule, usage};
+    let mut results = Vec::new();
+    let now = Utc::now();
+    let reset = (now + Span::hours(84)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for when in [Some(now), Some(now - Span::hours(13)), Some(now + Span::hours(5)), None] {
+        let (_tmp, root) = setup_temp_repo();
+        let mut ws = Workspace::discover(Some(&root)).unwrap();
+        state::init_workspace(&ws, true).unwrap();
+        let mut claude = ws.config.peers["claude"].clone();
+        claude.accounts = ["one", "two"].iter().map(|id| toml::from_str::<peerswarm::config::AccountConfig>(&format!("id = \"{id}\"")).unwrap()).collect();
+        ws.config.peers.insert("claude".to_string(), claude);
+        let conn = open_workspace_db(&ws).unwrap();
+        let record = |peer: &str, id: &str, weekly, credits| usage::record_usage_snapshot(&conn, peer, id,
+            &usage::ParsedUsage { weekly_resets_at: Some(reset.clone()), ..usage_reading(Some(weekly), Some(90.0), credits, when) }).unwrap();
+        let mut out = Vec::new();
+        for (agy, one, credits) in [(80.0, 60.0, 500.0), (12.0, 1.0, 490.0), (3.0, 0.0, 490.0)] {
+            record("agy", "default", agy, None);
+            record("claude", "one", one, None);
+            record("claude", "two", 75.0, None);
+            record("codex", "default", agy, Some(credits));
+            let notices: Vec<String> = usage::evaluate_budget_notices(&ws, &conn).unwrap().iter()
+                .map(|n| format!("{} {} {}", n.peer_id, n.transition, n.title)).collect();
+            let mut report = serde_json::to_value(usage::compute_budget_report(&ws, &conn).unwrap()).unwrap();
+            let mut dated = 0;
+            for peer in report["peers"].as_array_mut().unwrap() {
+                for account in peer["accounts"].as_array_mut().unwrap() {
+                    let account = account.as_object_mut().unwrap();
+                    for field in ["weekly_observed_at", "five_hour_observed_at", "credits_observed_at"] {
+                        dated += usize::from(!account.remove(field).unwrap().is_null());
+                    }
+                    for field in ["last_checked_at", "exhausted_at"] { account.remove(field); }
+                }
+            }
+            assert_eq!(dated > 0, when.is_some(), "this must compare readings with and without times");
+            let all = accounts::list_accounts(&conn, Some("claude")).unwrap();
+            let choice = accounts::pick_failover_candidate(&all, 5.0, 0, now).map(|a| a.account_id);
+            let remaining: Vec<_> = all.iter().map(|a| (usage::effective_remaining(a, now), usage::is_standby_available(a, 5.0, now))).collect();
+            let advice = schedule::recommend_peer_with_excludes(&ws, &conn, "feature", "standard", Some("example"), true, &[]).map(|a| serde_json::to_value(a).unwrap());
+            let advice = advice.map(|a| a["recommended_peer"].clone()).unwrap();
+            out.push(serde_json::json!({"peers": report["peers"], "recommendations": report["recommendations"],
+                "notices": notices, "choice": choice, "remaining": remaining, "advice": advice}));
+        }
+        assert!(out.iter().any(|o| !o["notices"].as_array().unwrap().is_empty()), "no warning was sent, so this proves nothing about them");
+        assert!(out.iter().any(|o| o["peers"].to_string().contains("FAILOVER_READY")) && out.iter().any(|o| o["peers"].to_string().contains("\"pace_delta_pct\":30")), "{out:?}");
+        results.push(out);
+    }
+    for other in &results[1..] { assert_eq!(other, &results[0]); }
+}
+
+/// A save with no transaction waits for the other process, then compares with the value that process saved.
+#[test]
+fn test_usage_save_waits_for_another_process_and_compares_with_its_value() {
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let when = chrono::Utc::now() - chrono::Duration::hours(2);
+    let record = |r: &peerswarm::usage::ParsedUsage| peerswarm::usage::record_usage_snapshot(&conn, "agy", "default", r);
+    record(&usage_reading(Some(84.0), Some(61.0), None, Some(when))).unwrap();
+    std::fs::write(root.join("go"), "go").unwrap();
+    let mut other = start_older_program(&ws.db_path, &root, ("go", "go"), "waiting+0",
+        "UPDATE accounts SET weekly_remaining_pct=60.0 WHERE peer_id='agy' AND account_id='default'");
+    let started = Instant::now();
+    while !root.join("locked").exists() {
+        assert!(started.elapsed() < Duration::from_secs(20), "the other process did not take the lock");
+        thread::sleep(Duration::from_millis(5));
+    }
+    watch_sql_and_lock_waits(&conn, &root);
+    record(&usage_reading(Some(84.0), None, None, None)).unwrap();
+    let waited = where_it_waited();
+    assert!(root.join("released").exists(), "it must wait for the other process");
+    assert!(other.wait().unwrap().success());
+    let report = serde_json::to_value(peerswarm::usage::compute_budget_report(&ws, &conn).unwrap()).unwrap();
+    let agy = overview_account(&serde_json::json!({ "budget": report }), "agy");
+    assert_eq!(agy["weekly_remaining_pct"].as_f64(), Some(84.0));
+    assert!(agy["weekly_observed_at"].is_null(), "60 was saved in between, so the old time of 84 must not come back: {agy}");
+    assert_eq!(agy["five_hour_observed_at"], serde_json::Value::from(millis(when)));
+    assert_eq!(waited, ("BEGIN IMMEDIATE".to_string(), false), "where it waited, and whether it had already read the old values");
+}
+
+/// Review #453, finding 3. The collector saves part of a status bar while a Refresh in another process is saving a
+/// used-up quota. Python stands in for that Refresh. It commits only once the collector is waiting for the lock. Code
+/// that reads before it takes the lock has read the old value by then, so it clears `exhausted` and adds a history row
+/// with the old value. The statement that waited is checked too, so a wait for any other reason fails the test. Both
+/// ways round: an old 5-hour value, and an old weekly value.
+#[test]
+fn test_collector_save_uses_the_values_another_process_saved_while_it_waited() {
+    use peerswarm::usage;
+    let mut results = Vec::new();
+    for (name, shown, used_up) in [("weekly only", "weekly 88% left", "five_hour_remaining_pct"), ("5-hour only", "5h 55% left", "weekly_remaining_pct")] {
+        let (_tmp, root) = setup_temp_repo();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        state::init_workspace(&ws, true).unwrap();
+        let conn = open_workspace_db(&ws).unwrap();
+        usage::record_usage_snapshot(&conn, "codex", "default", &usage_reading(Some(90.0), Some(60.0), None, None)).unwrap();
+        let bar = usage::parse_status_bar_usage("codex", &format!("GPT-6.2-Sol high · ~/example · Context 31% left · {shown}\n"), chrono::Utc::now()).unwrap();
+        assert!(bar.weekly_remaining_pct.is_some() != bar.five_hour_remaining_pct.is_some() && !bar.exhausted, "{name}: {bar:?}");
+        let refreshed_at = peerswarm::models::now_iso();
+        let (weekly, five_hour) = if used_up == "weekly_remaining_pct" { (0.0, 60.0) } else { (90.0, 0.0) };
+        std::fs::write(root.join("go"), "go").unwrap();
+        let mut refresh = start_older_program(&ws.db_path, &root, ("go", "go"), "waiting+0", &format!(
+            "UPDATE accounts SET {used_up}=0.0, exhausted=1, exhausted_at='{refreshed_at}', source='usage_cmd' WHERE peer_id='codex' AND account_id='default';;\
+             INSERT INTO usage_snapshots(peer_id,account_id,five_hour_remaining_pct,weekly_remaining_pct,source,created_at) VALUES('codex','default',{five_hour},{weekly},'usage_cmd','{refreshed_at}')"));
+        let started = Instant::now();
+        while !root.join("locked").exists() {
+            assert!(started.elapsed() < Duration::from_secs(20), "{name}: the other process did not take the lock");
+            thread::sleep(Duration::from_millis(5));
+        }
+        watch_sql_and_lock_waits(&conn, &root);
+        usage::record_usage_snapshot(&conn, "codex", "default", &bar).unwrap();
+        let (waited, read_first) = where_it_waited();
+        assert!(refresh.wait().unwrap().success(), "{name}");
+        let account = peerswarm::accounts::list_accounts(&conn, Some("codex")).unwrap().remove(0);
+        assert_eq!((account.weekly_remaining_pct, account.five_hour_remaining_pct),
+            (bar.weekly_remaining_pct.or(Some(0.0)), bar.five_hour_remaining_pct.or(Some(0.0))), "{name}");
+        let (rows, source, old): (i64, String, Option<f64>) = conn.query_row(
+            &format!("SELECT (SELECT COUNT(*) FROM usage_snapshots), source, {used_up} FROM usage_snapshots ORDER BY id DESC LIMIT 1"),
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((rows, source.as_str()), (3, "status_bar"), "{name}: the collector's own history row");
+        results.push((name, account.exhausted, old, account.exhausted_at == Some(refreshed_at), waited, read_first));
+    }
+    let right = |name| (name, true, Some(0.0), true, "BEGIN IMMEDIATE".to_string(), false);
+    assert_eq!(results, [right("weekly only"), right("5-hour only")],
+        "exhausted, the used-up value in the history row, whether exhausted_at was kept, where it waited, and whether it had already read the old values");
+}
+
+fn start_claude_refresh_peer() -> FakeUsagePeer {
+    let idle = format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on · 1 shell\n");
+    let peer = FakeUsagePeer::start("claude", &idle, "normal", "");
+    let before = chrono::Utc::now() - chrono::Duration::hours(13);
+    peerswarm::usage::record_usage_snapshot(&peer.conn, "claude", "default", &usage_reading(Some(84.0), Some(70.0), None, Some(before))).unwrap();
+    peer
+}
+
+/// The account row, the number of snapshot rows, and the saved times.
+fn saved_usage(conn: &rusqlite::Connection) -> String {
+    let rows: i64 = conn.query_row("SELECT COUNT(*) FROM usage_snapshots", [], |r| r.get(0)).unwrap();
+    let mut stmt = conn.prepare("SELECT key || ' ' || value FROM schema_meta WHERE key LIKE 'usage.observed.%' ORDER BY key").unwrap();
+    let times: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    let refreshes: i64 = conn.query_row("SELECT COUNT(*) FROM events WHERE kind='usage.refresh'", [], |r| r.get(0)).unwrap();
+    format!("{:?} {rows} {times:?} {refreshes}", peerswarm::accounts::list_accounts(conn, Some("claude")).unwrap())
+}
+
+/// Refresh waits for another process, then saves its values and times together. Their time is when the screen was
+/// captured, which is before the save. The other process starts once /usage has been typed, after Refresh's own saves.
+#[test]
+fn test_refresh_waits_for_another_process_and_saves_its_value_and_time_together() {
+    let peer = start_claude_refresh_peer();
+    watch_sql_and_lock_waits(&peer.conn, &peer.dir);
+    let mut other = start_older_program(&peer.ws.db_path, &peer.dir, ("keys.log", "0d"), "waiting+1.5",
+        "UPDATE accounts SET weekly_remaining_pct=60.0, five_hour_remaining_pct=55.0 WHERE peer_id='claude' AND account_id='default'");
+    let started = chrono::Utc::now();
+    let (read, outcome) = peer.check(true);
+    assert!(read, "{outcome}");
+    assert_eq!(where_it_waited(), ("BEGIN IMMEDIATE".to_string(), false), "where it waited, and whether it had already read the old values");
+    assert!(other.wait().unwrap().success());
+    let released: f64 = peer.log("released").parse().unwrap();
+    let overview = usage_overview(&peer.ws);
+    let account = overview_account(&overview, "claude");
+    assert_eq!((account["weekly_remaining_pct"].as_f64(), account["five_hour_remaining_pct"].as_f64()), (Some(61.5), Some(55.0)));
+    let at: chrono::DateTime<chrono::Utc> = account["weekly_observed_at"].as_str().unwrap().parse().unwrap();
+    assert!(at >= started - chrono::Duration::milliseconds(1), "{at} is before this Refresh");
+    assert!((at.timestamp_millis() as f64) / 1000.0 < released - 1.0, "{at} is the save time, not when the screen was captured (lock released at {released})");
+    assert!(account["five_hour_observed_at"].is_null(), "the older program's 55 has no time");
+    let checked: chrono::DateTime<chrono::Utc> = account["last_checked_at"].as_str().unwrap().parse().unwrap();
+    assert!(checked.timestamp() as f64 >= released.floor(), "the save did not wait for the lock: {checked}, {released}");
+}
+
+/// When the wait for the lock runs out, Refresh fails, and its values and times stay as they were.
+#[test]
+fn test_refresh_changes_nothing_when_the_lock_wait_runs_out() {
+    let peer = start_claude_refresh_peer();
+    let before = saved_usage(&peer.conn);
+    peer.conn.busy_timeout(Duration::from_millis(300)).unwrap();
+    let mut other = start_older_program(&peer.ws.db_path, &peer.dir, ("keys.log", "0d"), "8",
+        "UPDATE accounts SET plan_usd=plan_usd WHERE peer_id='claude' AND account_id='default'");
+    let err = peerswarm::usage::refresh_peer_budget(&peer.ws, &peer.conn, "claude").unwrap_err().to_string();
+    assert!(err.contains("database is locked"), "{err}");
+    assert!(!peer.dir.join("released").exists(), "the lock was not held when it failed");
+    assert!(peer.conn.is_autocommit());
+    assert_eq!(saved_usage(&peer.conn), before);
+    assert!(other.wait().unwrap().success());
+    assert_eq!(saved_usage(&peer.conn), before);
+}
+
+/// When a later part of the save fails, the real endpoint gives the same result as before, and nothing is changed.
+#[test]
+fn test_refresh_keeps_its_error_code_and_rolls_back_when_a_later_save_fails() {
+    for (name, trigger) in [
+        ("snapshot row", "BEFORE INSERT ON usage_snapshots"),
+        ("time row", "BEFORE INSERT ON schema_meta WHEN NEW.key='usage.observed.v1:[\"claude\",\"default\",\"weekly\"]'"),
+        ("Refresh's own event", "BEFORE INSERT ON events WHEN NEW.kind='usage.refresh'"),
+    ] {
+        let peer = start_claude_refresh_peer();
+        let server = UsageServer::start(&peer);
+        let before = saved_usage(&peer.conn);
+        peer.conn.execute_batch(&format!("CREATE TRIGGER fixture {trigger} BEGIN SELECT RAISE(ABORT,'fixture rejected save'); END;")).unwrap();
+        let (status, body) = usage_request(&peer.ws, server.addr, "POST", "/api/operator/budget-refresh", r#"{"peer_id":"claude"}"#);
+        assert_eq!((status, &body), (500, &serde_json::json!({"ok": false, "code": "refresh_failed", "error": "Usage refresh failed; existing data kept"})), "{name}");
+        assert_eq!(peer.keys(), peer.one_check(), "{name}: it must have got as far as a reading");
+        assert_eq!(saved_usage(&peer.conn), before, "{name}");
+        peer.conn.execute_batch("DROP TRIGGER fixture").unwrap();
+        peerswarm::db::delete_meta(&peer.conn, "budget.refresh.claude").unwrap();
+        let (status, body) = usage_request(&peer.ws, server.addr, "POST", "/api/operator/budget-refresh", r#"{"peer_id":"claude"}"#);
+        assert_eq!((status, body["code"].as_str(), body["weekly_remaining_pct"].as_f64()), (200, Some("refreshed"), Some(61.5)), "{name}");
+        assert_ne!(saved_usage(&peer.conn), before, "{name}");
+    }
+}
+
+/// After a failed save, alerts still see the older values, and other coordinators' readings are still saved.
+#[test]
+fn test_failed_usage_save_keeps_older_values_for_alerts_and_saves_other_coordinators() {
+    use peerswarm::usage;
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let record = |peer: &str, r: &usage::ParsedUsage| usage::record_usage_snapshot(&conn, peer, "default", r);
+    let notices = || usage::evaluate_budget_notices(&ws, &conn).unwrap().iter().map(|n| n.transition.clone()).collect::<Vec<_>>();
+    record("codex", &usage_reading(Some(90.0), None, Some(500.0), None)).unwrap();
+    assert!(notices().is_empty(), "the first look only saves a starting point");
+    conn.execute_batch("CREATE TRIGGER fixture BEFORE INSERT ON usage_snapshots WHEN NEW.peer_id='codex' BEGIN SELECT RAISE(ABORT,'fixture rejected save'); END;").unwrap();
+    let lower = usage_reading(Some(89.0), None, Some(494.0), None);
+    assert!(record("codex", &lower).is_err());
+    assert!(notices().is_empty(), "alerts must see the older balance, not half of a failed save");
+    for peer in ["agy", "claude"] { record(peer, &usage_reading(Some(70.0), None, None, None)).unwrap(); }
+    let saved = |peer: &str| peerswarm::accounts::list_accounts(&conn, Some(peer)).unwrap()[0].clone();
+    assert_eq!((saved("agy").weekly_remaining_pct, saved("claude").weekly_remaining_pct), (Some(70.0), Some(70.0)));
+    assert_eq!((saved("codex").weekly_remaining_pct, saved("codex").credits_balance), (Some(90.0), Some(500.0)));
+    conn.execute_batch("DROP TRIGGER fixture").unwrap();
+    record("codex", &lower).unwrap();
+    assert_eq!(notices(), ["credits_started"], "after a good save, the alert works as before");
+}
+
+/// One coordinator that the import reads first ("aaa", codex) and one that it reads later ("claude"), with made-up
+/// session files in a fake HOME. Each pass is the real import, run by the real program in its own process.
+struct SessionImport { ws: Workspace, conn: rusqlite::Connection, home: PathBuf, _tmp: TempDir }
+impl SessionImport {
+    /// aaa's saved weekly value is 90, with a time. Its two records give 88 and use 1,500 and 2,500 tokens.
+    fn start(now: chrono::DateTime<chrono::Utc>) -> Self {
+        use std::io::Write;
+        let (tmp, root) = setup_temp_repo();
+        write!(std::fs::OpenOptions::new().append(true).open(root.join("peerswarm.toml")).unwrap(),
+            "\n[peers.aaa]\ncli = \"codex\"\nvendor = \"openai\"\nmodel = \"gpt-6.2-sol\"\n").unwrap();
+        let ws = Workspace::discover(Some(&root)).unwrap();
+        state::init_workspace(&ws, true).unwrap();
+        let conn = open_workspace_db(&ws).unwrap();
+        peerswarm::usage::record_usage_snapshot(&conn, "aaa", "default", &usage_reading(Some(90.0), None, None, Some(now))).unwrap();
+        let home = root.join("fake-home");
+        let event = millis(now - chrono::Duration::minutes(10));
+        let codex = home.join(".codex/sessions").join(now.format("%Y/%m/%d").to_string());
+        std::fs::create_dir_all(&codex).unwrap();
+        let mut lines = format!("{}\n", serde_json::json!({"timestamp": event, "type": "session_meta", "payload": {"cwd": ws.repo_root}}));
+        for (total, used) in [(1500, 1500), (4000, 2500)] {
+            lines += &format!("{}\n", serde_json::json!({"timestamp": event, "type": "event_msg", "payload": {"type": "token_count",
+                "info": {"total_token_usage": {"total_tokens": total}, "last_token_usage": {"input_tokens": used - 500, "output_tokens": 500}},
+                "rate_limits": {"primary": {"used_percent": 12.0, "window_minutes": 10080}}}}));
+        }
+        std::fs::write(codex.join("rollout-example.jsonl"), lines).unwrap();
+        let project = ws.repo_root.display().to_string().replace(['/', '.', '_'], "-");
+        let claude = home.join(".claude/projects").join(project);
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("example.jsonl"), format!("{}\n", serde_json::json!({"timestamp": event, "message": {"id": "example",
+            "model": "example", "stop_reason": "end_turn", "usage": {"input_tokens": 600, "output_tokens": 100}}}))).unwrap();
+        Self { ws, conn, home, _tmp: tmp }
+    }
+    /// Test-only: aaa's saved time can't be removed. Everything else can still be saved.
+    fn fail_saved_time(&self) {
+        self.conn.execute_batch("CREATE TRIGGER fixture BEFORE DELETE ON schema_meta WHEN OLD.key='usage.observed.v1:[\"aaa\",\"default\",\"weekly\"]'
+            BEGIN SELECT RAISE(ABORT,'fixture rejected save'); END;").unwrap();
+    }
+    fn allow_saved_time(&self) { self.conn.execute_batch("DROP TRIGGER fixture").unwrap(); }
+    fn pass(&self) {
+        let out = Command::new(bin_path()).arg("--root").arg(&self.ws.repo_root).args(["budget", "--json"])
+            .current_dir(&self.ws.repo_root).env_clear()
+            .env("PATH", std::env::var("PATH").unwrap()).env("HOME", &self.home).env("TMPDIR", std::env::temp_dir())
+            .envs(tmux::test_tmux_isolation_job_env()).output().unwrap();
+        assert!(out.status.success(), "the command ignores the import's error, as before");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(report["peers"].as_array().unwrap().iter().any(|p| p["peer_id"] == "aaa"));
+    }
+    /// (token rows, all their tokens, saved cursors) for one coordinator.
+    fn tokens(&self, peer: &str) -> (i64, i64, i64) {
+        let one = |sql: &str| self.conn.query_row(sql, [peer], |r| r.get::<_, i64>(0)).unwrap();
+        (one("SELECT COUNT(*) FROM token_deltas WHERE peer_id=?1"),
+            one("SELECT COALESCE(SUM(input_tokens+cache_read_tokens+cache_write_tokens+output_tokens),0) FROM token_deltas WHERE peer_id=?1"),
+            one("SELECT COUNT(*) FROM token_cursors WHERE peer_id=?1"))
+    }
+    fn weekly(&self) -> Option<f64> { peerswarm::accounts::list_accounts(&self.conn, Some("aaa")).unwrap()[0].weekly_remaining_pct }
+}
+
+/// KNOWN LIMIT, not the result we want. #138 must change this test on purpose. When a saved-time write fails, the rest
+/// of that pass's import stops. Later coordinators' records are not read for as long as it keeps failing.
+#[test]
+fn test_known_limit_138_a_failed_saved_time_write_stops_later_session_imports() {
+    let import = SessionImport::start(chrono::Utc::now());
+    import.fail_saved_time();
+    for pass in 1..=2 {
+        import.pass();
+        assert_eq!(import.tokens("claude"), (0, 0, 0), "pass {pass}: claude comes after aaa, so its record was not read");
+        assert_eq!(import.weekly(), Some(90.0), "pass {pass}: aaa's reading was rolled back");
+    }
+    import.allow_saved_time();
+    import.pass();
+    assert_eq!(import.tokens("claude"), (1, 700, 1), "it was only late: nothing is lost or counted twice for claude");
+    assert_eq!(import.weekly(), Some(88.0));
+}
+
+/// KNOWN LIMIT, not the result we want. #138 must change this test on purpose. When a saved-time write fails, the
+/// cursor is not saved either, so each failed pass adds aaa's 2 token rows again. Only token totals and the estimates
+/// made from them change. Afterwards, everything else is the same as with no failure.
+#[test]
+fn test_known_limit_138_a_failed_saved_time_write_counts_token_rows_again() {
+    let now = chrono::Utc::now();
+    let normal = SessionImport::start(now);
+    normal.pass();
+    normal.pass();
+    assert_eq!(normal.tokens("aaa"), (2, 4000, 1), "with no failure, each row is counted once");
+    let import = SessionImport::start(now);
+    import.fail_saved_time();
+    import.pass();
+    assert_eq!(import.tokens("aaa"), (2, 4000, 0), "the first failed pass: the rows stay, with no cursor");
+    import.pass();
+    assert_eq!(import.tokens("aaa"), (4, 8000, 0), "the second failed pass adds 2 extra rows");
+    import.allow_saved_time();
+    import.pass();
+    assert_eq!(import.tokens("aaa"), (6, 12000, 1), "4 extra rows in all: 2 for each failed pass, or 8,000 extra tokens");
+    import.pass();
+    assert_eq!(import.tokens("aaa"), (6, 12000, 1), "no more are added once the cursor is saved");
+
+    let result = |import: &SessionImport| {
+        let mut report = serde_json::to_value(peerswarm::usage::compute_budget_report(&import.ws, &import.conn).unwrap()).unwrap();
+        let mut tokens = Vec::new();
+        for peer in report["peers"].as_array_mut().unwrap() {
+            let mut parts = vec![peer.clone()];
+            parts.extend(peer["accounts"].as_array().unwrap().iter().cloned());
+            for part in &mut parts {
+                let part = part.as_object_mut().unwrap();
+                tokens.push(part["tokens_24h"].as_i64().unwrap());
+                for field in ["tokens_1h", "tokens_24h", "tokens_7d", "subagent_tokens_24h", "empirical_tokens_per_pct", "est_hours_left", "last_checked_at", "accounts"] { part.remove(field); }
+            }
+            *peer = parts.into();
+        }
+        let advice = peerswarm::schedule::recommend_peer_with_excludes(&import.ws, &import.conn, "feature", "standard", None, true, &[]).unwrap();
+        let advice = serde_json::to_value(advice).unwrap();
+        (serde_json::json!([report["peers"], report["recommendations"], advice["recommended_peer"]]), tokens)
+    };
+    let ((expected, once), (actual, again)) = (result(&normal), result(&import));
+    assert_eq!(actual, expected, "extra token rows must not change routing, quota readings, pace or advice");
+    assert_eq!((once[0], again[0]), (4000, 12000), "token totals are three times too high");
+}
