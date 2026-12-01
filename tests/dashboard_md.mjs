@@ -32,7 +32,7 @@ function load(file) { // the renderer's functions, cut out of the page and given
     'return { esc, linkify, extHtml, mdDoc, mdInline, mdTint, fmtRefs, setExternal: (v) => { MD_EXTERNAL = v; },',
     '  mdFirst: opt("mdFirst"), mdLine: opt("mdLine"), mdBody: opt("mdBody"), mdPreview: opt("mdPreview"), mdCut: opt("mdCut"), CI: { item: true },',
     '  mdLinks: opt("mdLinks"), mdOneLine: opt("mdOneLine"), mdDropOdd: opt("mdDropOdd"), refAbsArtifact: opt("refAbsArtifact"), refCodeArtifact: opt("refCodeArtifact"),',
-    '  mdLabel: opt("mdLabel"), mdPlain: opt("mdPlain"), msgBody: opt("msgBody"), askAnswer: opt("askAnswer") };',
+    '  mdLabel: opt("mdLabel"), mdPlain: opt("mdPlain"), msgBody: opt("msgBody"), askAnswer: opt("askAnswer"), setRepo: (v) => { SNAP.github_repo = v; } };',
   ].join('\n');
   return new Function(src)();
 }
@@ -149,6 +149,10 @@ const MSG = {
   'item: one GH #1 then spaces':              ['item', (n) => 'GH #1' + rep(' ', n) + 'x'],
   'item: owner/repo lists':                   ['item', (n) => rep('a/b#1/#2, #3 ', n / 13)],
   'item: file paths with a hash':             ['item', (n) => rep('src/a.html#1 docs/b.md#2 ', n / 25)],
+  'item: "PR #1" with a long list':           ['item', (n) => 'PR #1' + rep(', #2', n / 4) + 'x'],
+  'item: "pull request" then spaces':         ['item', (n) => 'pull request' + rep(' ', n) + 'x'],
+  'item: many "PR #1 and "':                  ['item', (n) => rep('PR #1 and ', n / 10)],
+  'item: "PRs #1", spaces, "and", many':      ['item', (n) => rep('PRs #1' + rep(' ', 40) + 'and ', n / 50)],
   'cut: table rows without leading pipes':    ['cut', (n) => 'Intro\n\n' + rep('a | b\n--- | ---\n', n / 16)],
   'cut: lines with pipes, no table':          ['cut', (n) => rep('a | b\n', n / 6)],
   'cut: fences of both kinds':                ['cut', (n) => rep('```\n~~~\n', n / 8)],
@@ -274,6 +278,44 @@ if (md.mdBody) { // ---- messages: what the line, preview and cut forms produce 
   }
   check(`link labels: no link, chip or button inside a link, no placeholder character (${labelRuns} drawings)`, !labelBad, labelBad);
   check('link label: outside text gets no chip anywhere', !/<chip:/.test(md.extHtml('[item #36 `work/claude/x`](https://example.com) item #1')));
+  // I3: a list after a reference is all that kind of reference; in an item's text no number of it becomes an item
+  eq('list: GH #12/#36', refs('GH #12/#36'), ghA('/issues/12', 'GH #12') + '/' + ghA('/issues/36', '#36'));
+  eq('list: GH #12, #36 and #1', refs('GH #12, #36 and #1'), ghA('/issues/12', 'GH #12') + ', ' + ghA('/issues/36', '#36') + ' and ' + ghA('/issues/1', '#1'));
+  eq('list: GitHub PRs #12 + #36', refs('GitHub PRs #12 + #36'), ghA('/pull/12', 'GitHub PRs #12') + ' + ' + ghA('/pull/36', '#36'));
+  eq('list: gh:#12/#36', refs('gh:#12/#36'), ghA('/issues/12', 'gh:#12') + '/' + ghA('/issues/36', '#36'));
+  eq('list: issues #12/#36 is text', refs('issues #12/#36'), 'issues #12/#36');
+  eq('list: PRs #12, #36 are pull requests', refs('PRs #12, #36'), ghA('/pull/12', 'PRs #12') + ', ' + ghA('/pull/36', '#36'));
+  eq('list: pull request #1 and #36 are pull requests', refs('pull request #1 and #36.'), ghA('/pull/1', 'pull request #1') + ' and ' + ghA('/pull/36', '#36') + '.');
+  eq('list: issue #12 & #36 is text', refs('issue #12 & #36'), 'issue #12 &amp; #36');
+  eq('list: another repository', refs('example-org/other#12/#36'), A('https://github.com/example-org/other/issues/12', 'example-org/other#12') + '/' + A('https://github.com/example-org/other/issues/36', '#36'));
+  eq('list: items are still items', refs('item #1/#36'), '<chip:item:1>/<chip:item:36>');
+  eq('list: a bare number in an item text is still that item', refs('see #36, then GH #12'), 'see <chip:item:36>, then ' + ghA('/issues/12', 'GH #12'));
+  eq('list: the list ends where the words change', refs('GH #12 and item #36'), ghA('/issues/12', 'GH #12') + ' and <chip:item:36>');
+  check('list: the same in a message body', md.mdBody('GH #12/#36 and issues #1, #36', CI).includes(ghA('/issues/36', '#36')) && !/<chip:item/.test(md.mdBody('GH #12/#36 and issues #1, #36', CI)));
+  // ---- one number, many things: #36 is an item, a review, a job, a message, a merge and an old GitHub issue at once ----
+  const plain = (t) => md.fmtRefs(t);            // text that does not belong to an item
+  eq('same number: "issue #36" is not linked', plain('see issue #36'), 'see issue #36');
+  eq('same number: "issue #36" in an item\'s text is not taken for the item either', refs('see issue #36'), 'see issue #36');
+  eq('same number: the written kinds go where they say', plain('item #36, review #36, job #36, mail #36, merge #36, ask #36'), '<chip:item:36>, <chip:review:36>, <chip:job:36>, <chip:mail:36>, <chip:merge:36>, <chip:ask:36>');
+  eq('same number: GitHub is GitHub only when named', plain('GitHub issue #36, GH #36, GitHub #36 and example-org/other#36'), ghA('/issues/36', 'GitHub issue #36') + ', ' + ghA('/issues/36', 'GH #36') + ', ' + ghA('/issues/36', 'GitHub #36') + ' and ' + A('https://github.com/example-org/other/issues/36', 'example-org/other#36'));
+  eq('same number: a pull request goes to /pull/', plain('PR #36, pull request #36, GitHub PR #36, Pull Request: #36'), ghA('/pull/36', 'PR #36') + ', ' + ghA('/pull/36', 'pull request #36') + ', ' + ghA('/pull/36', 'GitHub PR #36') + ', ' + ghA('/pull/36', 'Pull Request: #36'));
+  eq('same number: a bare number is never GitHub', plain('#36 #1899 #2942 #123456 (#2970)'), '#36 #1899 #2942 #123456 (#2970)');
+  eq('same number: a bare number in an item\'s text is that item only when there is one', refs('#36 #1899 #2942'), '<chip:item:36> #1899 #2942');
+  eq('real text: a landed pull request', plain('Landed PR #2970 (Merge #70, Item #117)'), 'Landed ' + ghA('/pull/2970', 'PR #2970') + ' (<chip:merge:70>, <chip:item:117>)');
+  eq('real text: a merge is never a pull request', plain('Merge #70 and merges #70/#71'), '<chip:merge:70> and <chip:merge:70>/<chip:merge:71>');
+  eq('real text: a full address keeps its target', plain('https://github.com/example-org/example-engine/pull/2970 and https://github.com/example-org/other/issues/36'), '<a href="https://github.com/example-org/example-engine/pull/2970" target="_blank" rel="noopener">https://github.com/example-org/example-engine/pull/2970</a> and <a href="https://github.com/example-org/other/issues/36" target="_blank" rel="noopener">https://github.com/example-org/other/issues/36</a>');
+  md.setRepo(''); const noRepo = plain('PR #2970, GH #36, item #36 and example-org/other#36'); md.setRepo('example-org/example-engine');
+  eq('no repository known: no link is made up, and the rest still works', noRepo, 'PR #2970, GH #36, <chip:item:36> and ' + A('https://github.com/example-org/other/issues/36', 'example-org/other#36'));
+  // the same in a message: in a list, in a table, and never inside code
+  const inMsg = md.mdBody('Landed PR #2970 (Merge #70, Item #117).\n\n- PR #36 and issue #36\n- item #36, job #36\n  - review #36\n\n| What | Where |\n|---|---|\n| PR #36 | mail #36 |\n| issue #36 | #1899 |\n\n`PR #36` `item #36` `GH #36`\n\n```\nPR #36 item #36 GH #36 https://github.com/example-org/example-engine/pull/36\n```');
+  const count = (re) => (inMsg.match(re) || []).length;
+  check('message: the pull requests are links, in the sentence, the list and the table', count(/<a href="https:\/\/github\.com\/example-org\/example-engine\/pull\/(2970|36)" target="_blank" rel="noopener noreferrer">PR #\d+<\/a>/g) === 3, inMsg);
+  check('message: the item, job, review, mail and merge chips are there, in the list and the table', ['<chip:merge:70>', '<chip:item:117>', '<li><chip:item:36>, <chip:job:36>', '<li><chip:review:36></li>', '<td><chip:mail:36></td>'].every((x) => inMsg.includes(x)), inMsg);
+  check('message: "issue #36" and a bare number are text, in the list and the table', inMsg.includes(' and issue #36<') && inMsg.includes('<td>issue #36</td><td>#1899</td>'), inMsg);
+  check('message: nothing in code is a link or a chip', inMsg.includes('<code>PR #36</code> <code>item #36</code> <code>GH #36</code>') && /<pre class="md-code doc"><code>PR #36 item #36 GH #36 https:\/\/github\.com\/example-org\/example-engine\/pull\/36<\/code><\/pre>/.test(inMsg), inMsg);
+  // smaller points
+  eq('a file and a place in it is not a repository', refs('src/dashboard.html#42 docs/options.md#4 src/main.rs#3 tests/a.py#9'), 'src/dashboard.html#42 docs/options.md#4 src/main.rs#3 tests/a.py#9');
+  eq('a repository whose name ends like a file', refs('vercel/next.js#12 rust-lang/docs.rs#5'), A('https://github.com/vercel/next.js/issues/12', 'vercel/next.js#12') + ' ' + A('https://github.com/rust-lang/docs.rs/issues/5', 'rust-lang/docs.rs#5'));
   eq('preview: a table without leading pipes is skipped whole', md.mdFirst('A | B\n--- | ---\n1 | 2\n\nAfter the table.'), 'After the table.');
   eq('preview: a paragraph before such a table', md.mdFirst('Intro\n\nA | B\n--- | ---\n1 | 2'), 'Intro');
   eq('cut: a table without leading pipes that runs to the cut is dropped', md.mdCut('Text\n\nA | B\n--- | ---\n1 | 2'), 'Text …');

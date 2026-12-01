@@ -4959,6 +4959,11 @@ function smDetail(key, n, rawHtml, rawLabel) { // levels 2 and 3, for the body o
 // A reference becomes a chip only when its type is written: "review #38", "merge #10", "item #33", "ask #15", "job #238",
 // "mail #422", and what follows in a list ("jobs #94/#95"). A bare "#12" is an item only in text that belongs to an
 // item (ctx.item). ctx.compact draws the state as an icon only, for one-line previews.
+// A number is a link to GitHub only when the text says so. "GH #12", "GitHub #12", "gh:#12" and "GitHub issue #12" go to
+// /issues/12, which GitHub also answers for a pull request; "GitHub PR #12" and a plain "PR #12" or "pull request #12" go
+// to /pull/12; "owner/repo#12" goes to that repository, never ours. "issue #12" and a bare "#2942" do not say where they
+// point (the same number is an item, a review, a merge, a job, a message and an old GitHub issue at once), so they stay
+// text: nothing is guessed from the number.
 let MD_EXTERNAL = false;   // while text from outside the swarm is being drawn: nothing in it becomes a chip or a file link
 function fmtDecor(raw, hold, ctx = {}) {
   const held = hold ? null : [];
@@ -4966,7 +4971,8 @@ function fmtDecor(raw, hold, ctx = {}) {
   if (MD_EXTERNAL) { const t = esc(raw).replace(/`([^`\n]+)`/g, (m, c) => h(`<code>${c}</code>`)); return held ? t.replace(/\u0002(\d+)\u0002/g, (m, k) => held[Number(k)] ?? '') : t; }
   const inl = { inline: true, word: !ctx.compact }, inlB = { inline: true, word: false };   // a branch name is long enough: its state is the icon
   const code = (c) => codeRef(c, inl, inlB) || `<code>${c}</code>`;
-  const gh = (n, text) => SNAP?.github_repo ? h(`<a href="https://github.com/${esc(SNAP.github_repo)}/issues/${n}" target="_blank" rel="noopener noreferrer">${text}</a>`) : text;
+  const ghA = (href, text) => h(`<a href="${href}" target="_blank" rel="noopener noreferrer">${text}</a>`);
+  const gh = (n, text, pr) => SNAP?.github_repo ? ghA(`https://github.com/${esc(SNAP.github_repo)}/${pr ? 'pull' : 'issues'}/${n}`, text) : h(text);   // held either way, so no later rule can claim the number
   let t = esc(raw)
     .replace(/`([^`\n]+)`/g, (m, c) => h(code(c)))
     .replace(/\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]/g, (m, k) => h(findingChip(k)));
@@ -4975,15 +4981,33 @@ function fmtDecor(raw, hold, ctx = {}) {
     .replace(/(^|[\s(])(data\/20\d\d\/[\w.@+\/-]+\.[a-z0-9]{1,6})(?![\w\/])/g, (m, pre, rel) => pre + h(chip('artifact', rel, inl)))
     .replace(/(^|[\s(])((?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}:\d+(?:[-,]\d+)*)/g, (m, pre, f) => pre + h(`<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="${f}" title="Copy path">${f}</span>`))
     .replace(/(^|[\s(\[]|&#39;|&quot;)(work\/([a-z0-9_-]+)\/[\w.\/-]*[\w-])(?:@([0-9a-f]{7,40})\b)?/g, (m, pre, br, peer, sha) => peerOf(peer) ? pre + h(chip('branch', br + (sha ? '@' + sha : ''), inlB)) : m)
-    .replace(/\b(?:GH|GitHub|PR|issue|pull request)(?:\s*:\s*|\s+)#(\d{1,6})\b/gi, (m, n) => gh(n, m))
-    .replace(/\bgh:#(\d{1,6})\b/g, (m, n) => gh(n, m))
+    // A reference can be the first of a list ("GH #12/#36", "issues #12, #36 and #40"): every number in the list is that
+    // same kind of reference, so the whole list is taken here and none of it is left for the item rule below.
+    .replace(/(^|[\s(\[])([A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100})#(\d{1,7})\b((?:(?:\s*(?:[\/,+]|&amp;)\s*|\s+and\s+)#\d{1,7}\b)*)/g, (m, pre, repo, n, rest) => refNotRepo(repo) ? m
+      : pre + ghA(`https://github.com/${repo}/issues/${n}`, `${repo}#${n}`) + rest.replace(/#(\d{1,7})/g, (mm, k) => ghA(`https://github.com/${repo}/issues/${k}`, mm)))
+    .replace(/\b(?:GH|GitHub)(?:\s+(issue|PR|pull request|pull)s?)?(?:\s*:\s*|\s+)#(\d{1,7})\b((?:(?:\s*(?:[\/,+]|&amp;)\s*|\s+and\s+)#\d{1,7}\b)*)/gi, (m, kind, n, rest) => {
+      const pr = !!kind && /^p/i.test(kind);              // "gh:#12" is this rule too
+      return gh(n, m.slice(0, m.length - rest.length), pr) + rest.replace(/#(\d{1,7})/g, (mm, k) => gh(k, mm, pr));
+    })
+    // "PR #2970" is a GitHub pull request in this project's repository: PeerSwarm has merges and reviews, and no pull
+    // requests of its own. With no repository known it stays text.
+    .replace(/\b(?:PR|pull request)s?(?:\s*:\s*|\s+)#(\d{1,7})\b((?:(?:\s*(?:[\/,+]|&amp;)\s*|\s+and\s+)#\d{1,7}\b)*)/gi, (m, n, rest) => gh(n, m.slice(0, m.length - rest.length), true) + rest.replace(/#(\d{1,7})/g, (mm, k) => gh(k, mm, true)))
+    .replace(/\bissues?(?:\s*:\s*|\s+)#\d{1,7}\b(?:(?:\s*(?:[\/,+]|&amp;)\s*|\s+and\s+)#\d{1,7}\b)*/gi, (m) => h(m))        // an item here or an issue there: it does not say, so it is text. Held, list and all, so the item rule below cannot claim a number either.
     .replace(/\b(item|review|merge|ask|job|mail)s?\s+#(\d{1,6})((?:(?:\s*(?:[\/,+]|&amp;)\s*|\s+and\s+)#\d{1,6})*)(?![\w-])/gi, (m, ty, n, rest) => {
       ty = ty.toLowerCase();
       return h(chip(ty, n, inl)) + rest.replace(/#(\d{1,6})/g, (mm, k) => h(chip(ty, k, inl)));
-    })
-    .replace(/(^|[\s(])#(\d{4,6})\b/g, (m, pre, n) => pre + gh(n, '#' + n));
+    });
   if (ctx.item) t = t.replace(/(^|[\s(,\/])#(\d{1,3})\b/g, (m, pre, n) => (SNAP?.items || []).some(x => String(x.id) === n) ? pre + h(chip('item', n, inl)) : m);
   return held ? t.replace(/\u0002(\d+)\u0002/g, (m, k) => held[Number(k)] ?? '') : t;
+}
+// "owner/repo#12" names a repository; "docs/options.md#4" and "src/dashboard.html#42" are a file and a place in it.
+// The two look alike, so a name is read as a file when it ends the way documents, data and C-family sources do, or when
+// any file ending follows one of the usual directory names. "vercel/next.js#12" and "rust-lang/docs.rs#5" stay repositories.
+const REF_DIRS = new Set(['src', 'docs', 'doc', 'tests', 'test', 'scripts', 'lib', 'bin', 'benchmarks', 'examples', 'crates', 'tools', 'include', 'assets', 'config', 'configs', 'work', 'data']);
+function refNotRepo(repo) {
+  const k = repo.indexOf('/'), own = repo.slice(0, k).toLowerCase(), name = repo.slice(k + 1);
+  return /^\.+$/.test(name) || /\.(?:md|markdown|html?|toml|json|ya?ml|txt|lock|log|csv|tsv|svg|png|jpe?g|gif|pdf|cu|cuh|h|hpp|cpp|cc|c|mjs|cjs|tsx|jsx|proto|sql|patch|diff)$/i.test(name)
+    || (REF_DIRS.has(own) && /\.[a-z0-9]{1,6}$/i.test(name));
 }
 // An artifact path written out in full, "/some/where/work/data/2026/x.md": the part from "data/" on is the artifact.
 // Found in one pass over the text. It finds what this pattern finds,
