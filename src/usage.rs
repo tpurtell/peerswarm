@@ -96,6 +96,8 @@ pub struct PeerBudgetSummary {
     pub tokens_24h: i64,
     pub tokens_7d: i64,
     pub accounts: Vec<AccountBudgetView>,
+    /// Only for people to read: why these readings may be out of date. Nothing is decided from it.
+    pub reading_note: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3599,6 +3601,7 @@ pub fn compute_budget_report(ws: &Workspace, conn: &Connection) -> Result<Budget
             tokens_24h: peer_tok_24h,
             tokens_7d: peer_tok_7d,
             accounts: acc_views,
+            reading_note: typed_check_off(peer_id, &peer_cfg.cli).then_some(AGY_CHECK_OFF),
         });
     }
 

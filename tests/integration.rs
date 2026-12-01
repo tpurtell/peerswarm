@@ -15427,6 +15427,89 @@ fn test_account_recheck_of_everyone_skips_only_agy() {
     assert_eq!(flags.len(), 1, "only agy's flag stays: {flags:?}");
 }
 
+/// #141: the dashboard's own route. agy gets the exact answer and no keys, and nothing saved changes. Claude and codex
+/// still get a reading through the same route.
+#[test]
+fn test_refresh_route_refuses_agy_and_still_reads_claude_and_codex() {
+    use peerswarm::usage;
+    use std::io::{Read, Write};
+    let claude = format!("  Done.\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+    for (cli, idle) in [("agy", agy_task_screen()), ("claude", claude), ("codex", helper_screens()[0].3.clone())] {
+        let peer = FakeUsagePeer::start(cli, &idle, "normal", "");
+        save_old_agy_reading(&peer.conn);
+        let before = agy_saved(&peer.conn);
+        let token = peerswarm::push::ensure_operator_keys(&peer.ws).unwrap().operator_token;
+        // A real server process: the server's own threads cannot see this test thread's private tmux socket.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let home = peer.dir.join("home");
+        std::fs::create_dir(&home).unwrap();
+        let mut serve = Command::new(bin_path());
+        serve.env_clear().env("PATH", std::env::var_os("PATH").unwrap()).env("HOME", &home).env("LANG", "C.UTF-8")
+            .args(["--root", peer.ws.repo_root.to_str().unwrap(), "serve", "--bind", "127.0.0.1", "--port", &addr.port().to_string(),
+                "--no-watchdog", "--no-usage-probe", "--no-auto-failover", "--no-gh-watch"])
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        peer.tmux.configure_child_cmd(&mut serve);
+        let mut server = ChildGroupGuard::spawn(&mut serve);
+        let started = Instant::now();
+        while std::net::TcpStream::connect(addr).is_err() {
+            assert!(started.elapsed() < Duration::from_secs(10), "{cli}: the server did not start");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let body = serde_json::json!({ "peer_id": cli }).to_string();
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(stream, "POST /api/operator/budget-refresh HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nX-Operator-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        server.terminate_and_wait();
+        let end = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let status = std::str::from_utf8(&answer[..end]).unwrap().split_whitespace().nth(1).unwrap().to_string();
+        let json: serde_json::Value = serde_json::from_slice(&answer[end + 4..]).unwrap();
+        let finished = saved_rows(&peer.conn, "SELECT id FROM events WHERE kind='usage.refresh'").len();
+        if cli == "agy" {
+            assert_eq!(peer.keys(), "", "agy got keys through the route: {json}");
+            assert_eq!(json, serde_json::json!({"ok": false, "code": "typed_check_off", "error": usage::AGY_CHECK_OFF}));
+            assert_eq!((status.as_str(), finished), ("422", 0));
+            assert_eq!(agy_saved(&peer.conn), before);
+        } else {
+            assert_eq!((status.as_str(), &json["code"], finished), ("200", &serde_json::json!("refreshed"), 1), "{cli}: {json}");
+            assert_eq!((peer.keys(), peer.saved_weekly()), (peer.one_check(), Some(61.5)), "{cli}");
+        }
+        for p in usage::compute_budget_report(&peer.ws, &peer.conn).unwrap().peers {
+            assert_eq!(p.reading_note, (p.peer_id == "agy").then_some(usage::AGY_CHECK_OFF), "{}", p.peer_id);
+        }
+    }
+}
+
+/// #141: a manual switch to a second agy account (both made up) restarts agy, as before. The check after it types
+/// nothing, says that it has no reading, and keeps both accounts' old values.
+#[test]
+fn test_switching_agys_account_types_nothing_and_keeps_old_readings() {
+    use std::os::unix::fs::PermissionsExt;
+    let idle = format!("  Done.\n{RULE}\n>\n{RULE}\n? for shortcuts                             Gemini 4 Neon · high\n");
+    let mut peer = FakeUsagePeer::start("agy", &idle, "normal", "");
+    let fake = peer.dir.join("fake-agy.sh"); // starts the same fake CLI again, whatever its arguments are
+    std::fs::write(&fake, format!("#!/bin/bash\nexec python3 '{}' '{}'\n", peer.dir.join("cli.py").display(), peer.dir.display())).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut agy = peer.ws.config.peers["agy"].clone();
+    agy.executable = Some(fake.display().to_string());
+    agy.accounts = ["one", "two"].iter().map(|id| toml::from_str::<peerswarm::config::AccountConfig>(&format!("id = \"{id}\"")).unwrap()).collect();
+    peer.ws.config.peers.insert("agy".to_string(), agy);
+    peerswarm::db::sync_configured_peers(&peer.conn, &peer.ws).unwrap();
+    peer.conn.execute("UPDATE accounts SET is_active=(account_id='one') WHERE peer_id='agy'", []).unwrap();
+    save_old_agy_reading(&peer.conn);
+    let saved = || [saved_rows(&peer.conn, "SELECT account_id, weekly_remaining_pct, five_hour_remaining_pct, credits_balance, exhausted, exhausted_at, last_checked_at, source
+        FROM accounts WHERE peer_id='agy' ORDER BY account_id"), saved_rows(&peer.conn, "SELECT * FROM usage_snapshots"),
+        saved_rows(&peer.conn, "SELECT kind FROM events WHERE kind LIKE 'usage.%'")];
+    let before = saved();
+    assert!(before[0].len() >= 2, "{before:?}");
+    let out = peerswarm::accounts::switch_account(&peer.ws, &peer.conn, "agy", Some("two"), "test", true, false).unwrap();
+    assert_eq!(peer.log("ready.log"), "ready\nready\n", "the fake CLI did not start again");
+    assert_eq!(peer.keys(), "", "agy got keys after the switch");
+    assert_eq!(saved(), before);
+    assert_eq!((out.to_account.as_str(), out.relaunched, out.probed), ("two", true, false));
+}
+
 /// Switching accounts restarts the CLI, so helpers must still stop it, even where a usage check may go ahead.
 #[test]
 fn test_account_switch_still_refuses_while_helpers_run() {

@@ -3042,6 +3042,7 @@ async function budgetRefresh(peer) {
   Object.assign(s, { busy: false }, out || { note: 'No answer came back, so the result is not known. It was not sent again. The tile shows the last available reading.', bad: true });
   budgetDraw(); $('budgetStatus').textContent = `${peer}: ${s.note}`;
 }
+function readingNote(b) { return b && b.reading_note ? `<div class="bnote">${esc(b.reading_note)}</div>` : ''; }
 function budgetRow(p, inSheet) {
   const col = pvar(p.peer_id);
   const h = peerOf(p.peer_id);
@@ -3066,7 +3067,7 @@ function budgetRow(p, inSheet) {
     ${(p.accounts || []).map(a => accountDetail(a, col)).join('')}
     <div class="meta"><span>${esc(p.vendor)}</span>${p.total_plan_usd > 0 ? `<span>· $${p.total_plan_usd}/mo total</span>` : ''}<span>· ${fmtTok(p.tokens_24h)} in 24 h</span>
       ${inSheet ? '' : `<span class="spacer"></span><button class="btn sm ghost" data-act="peer" data-id="${esc(p.peer_id)}">Open ${esc(p.peer_id)}</button>`}</div>`;
-  const beside = budgetToolsHtml(p);   // beside the header, not in it: a button inside the header's button is not a control of its own
+  const beside = readingNote(p) + budgetToolsHtml(p);   // beside the header, not in it: a button inside the header's button is not a control of its own
   return inSheet ? xp('budget:' + p.peer_id, head, body, '', '', beside) : `<div id="budget-${esc(p.peer_id)}">${xp('budget:' + p.peer_id, head, body, '', '', beside)}</div>`;
 }
 function renderBudget() {
@@ -3079,7 +3080,7 @@ function renderBudget() {
   const behind = act.filter(x => x.a.pace_delta_pct != null).sort((x, y) => x.a.pace_delta_pct - y.a.pace_delta_pct)[0];
   const tile = (k, v, s, cls = '') => `<div class="tile ${cls}"><span class="k">${k}</span><span class="v">${v}</span><span class="s">${s}</span></div>`;
   put('budgetTiles',
-    tile('Tightest', tight ? pct(tight.a.weekly_remaining_pct) : '–', tight ? `${esc(tight.p.peer_id)} weekly left` : 'no probe yet', tight && tight.a.weekly_remaining_pct <= 10 ? 'crit' : tight && tight.a.weekly_remaining_pct <= 20 ? 'warn' : '') +
+    tile('Tightest', tight ? pct(tight.a.weekly_remaining_pct) : '–', tight ? `${esc(tight.p.peer_id)} weekly left${tight.p.reading_note ? ', may be out of date' : ''}` : 'no probe yet', tight && tight.a.weekly_remaining_pct <= 10 ? 'crit' : tight && tight.a.weekly_remaining_pct <= 20 ? 'warn' : '') +
     tile('Shortest runway', runway ? `~${Math.round(runway.r.hours)} h` : '–', runway ? `${esc(runway.p.peer_id)} at ${runway.r.derived ? "this week's average" : 'this burn'}${runway.r.outlasts ? ', past its reset' : ''}` : '', runway && !runway.r.outlasts && runway.r.hours < 24 ? 'warn' : '') +
     (behind && behind.a.pace_delta_pct < 0
       ? tile('Furthest behind', `${Math.abs(behind.a.pace_delta_pct).toFixed(1)} pts`, `${esc(behind.p.peer_id)}, burning faster than an even week`, behind.a.pace_delta_pct < -10 ? 'warn' : '')
@@ -3169,6 +3170,7 @@ function renderPeer() {
     <div class="hero-top"><h3><i></i>${esc(id.toUpperCase())}</h3>${statusPill(p)}${p.role === 'master' ? tag('master', 'info') : ''}<span class="spacer"></span><span class="t3">heartbeat ${agoWords(p.last_heartbeat_at)}</span></div>
     <div class="t2" style="font-size:15.5px">${a.title ? `<b style="color:var(--tx)">${esc(a.title)}.</b> ` : ''}${a.html || mdLine(a.text)} ${a.sm ? aiTag(a.sm) : ''}</div>
     <div class="meta nowrap"><span class="clamp1" style="min-width:0">${esc(p.model)}${b && b.accounts && b.accounts.length > 1 ? ' · ' + esc(b.active_account_id) : ''}</span><span style="flex:1;min-width:40px">${meter(rem, quotaColor(rem, col), act.ideal_weekly_remaining_pct, true)}</span><b class="num" style="color:var(--tx);flex:none">${pct(rem)} left</b></div>
+    ${readingNote(b)}
     <div class="acts"><button class="btn primary" data-act="chat" data-id="${esc(id)}"><svg class="ic"><use href="#i-mail"/></svg>Message${unread ? ` (${unread})` : ''}</button>
       <button class="btn" data-act="peer-console" data-id="${esc(id)}">Console</button></div>
   </section>`;
