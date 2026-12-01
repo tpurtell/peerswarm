@@ -347,7 +347,7 @@
   .ask-body { font-size: 15px; color: var(--tx2); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
   .ask-body.clamp { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
   .ask-rec { padding: 10px 12px; border-radius: 12px; background: var(--accent-bg); border: 1px solid var(--accent-line); font-size: 15px; color: var(--tx); overflow-wrap: anywhere; }
-  .ask-rec b { display: block; font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--accent); margin-bottom: 3px; }
+  .ask-rec > b { display: block; font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--accent); margin-bottom: 3px; }
   .ask-opts { display: flex; flex-direction: column; gap: 8px; }
   .optbtn {
     min-height: 48px; padding: 10px 14px; border-radius: 12px; border: 1.5px solid var(--accent-line); background: var(--surf);
@@ -486,8 +486,21 @@
   .rawx { border: 1px solid var(--line); border-radius: 12px; background: var(--surf2); }
   .rawx > .xp-h { padding: 8px 12px; min-height: 44px; align-items: center; border-radius: 12px; }
   .rawx > .xp-b { padding: 0 12px 12px; }
-  .rawtext { font-size: 15px; line-height: 1.5; color: var(--tx); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 60vh; overflow-y: auto; }
-  .rawtext code, .doc code, .sm-b code, .ai code { font-family: var(--mono); font-size: 0.88em; background: var(--mute-bg); padding: 1px 5px; border-radius: 5px; }
+  /* Message text (a mail, an ask, a chat bubble, a comment, a review note): the document renderer, set a little tighter. */
+  .doc.msg { font-size: 15px; line-height: 1.5; }
+  .doc.msg > :first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+  .doc.msg > :last-child { margin-bottom: 0; }
+  .doc.msg .md-h1, .doc.msg .md-h2 { font-size: 16.5px; padding-top: 0; border-top: 0; margin: 14px 0 6px; }
+  .doc.msg .md-h3, .doc.msg .md-h4, .doc.msg .md-h5, .doc.msg .md-h6 { font-size: 15.5px; margin: 12px 0 5px; }
+  .doc.msg.scrolly { max-height: 60vh; overflow-y: auto; }
+  .doc.msg.boxed { font-size: 14.5px; color: var(--tx2); max-height: 46vh; overflow-y: auto; padding: 10px 12px; border-radius: 10px; background: var(--surf2); border: 1px solid var(--line); }
+  .doc.msg.dim { font-size: 14.5px; color: var(--tx2); }
+  .ask .doc.msg { color: var(--tx2); }
+  .ask-rec .doc.msg { color: var(--tx); }
+  .bub .doc.msg, .ev-t .doc.msg { font-size: inherit; line-height: inherit; color: inherit; }
+  .bub .doc.msg th, .bub .doc.msg td, .ask .doc.msg th, .ask .doc.msg td { max-width: min(300px, 46vw); }   /* a table in a message: two columns show at once on a phone */
+  .bub.me .doc.msg code, .bub.me .doc.msg .md-code { background: rgba(255,255,255,0.16); color: inherit; }
+  .doc code, .sm-b code, .ai code, .t1 code, .t2 code, .ask-body code, .ask-answer code, .ask-rec code { font-family: var(--mono); font-size: 0.88em; background: var(--mute-bg); padding: 1px 5px; border-radius: 5px; }
   .threadsum { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; background: var(--viol-bg); }
   .sumcard { border-color: var(--viol); }
   .sumcard > .xp-b { gap: 8px; }
@@ -568,7 +581,7 @@
   .bub.them { align-self: flex-start; background: var(--surf); border: 1px solid var(--line); border-bottom-left-radius: 5px; box-shadow: inset 3px 0 0 var(--pc); }
   .bub.ask-b { align-self: stretch; max-width: 100%; background: var(--surf2); border: 1px dashed var(--line2); cursor: pointer; }
   .bub-w { font-size: 12px; font-weight: 700; color: var(--tx3); margin-bottom: 2px; } .bub.me .bub-w { color: #bae6fd; }
-  .bub-t { white-space: pre-wrap; }
+  .bub-t { white-space: pre-wrap; overflow-wrap: anywhere; } .bub-t.scrolly { max-height: 60vh; overflow-y: auto; }
   .bub-m { font-size: 11.5px; margin-top: 3px; opacity: 0.85; text-align: right; }
   #chatBody { padding-bottom: 12px; overflow-anchor: none; }
   #chatInner { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
@@ -1251,12 +1264,17 @@ function openThread(tid) {
   const ms = (SNAP?.mail || []).filter(m => m.thread_id === tid).sort((a, b) => ms2(a.created_at) - ms2(b.created_at));
   if (!ms.length) { openSearch(tid, 'all'); return; }
   const tn = smNorm(getSummary('thread', tid));
-  openDoc({ title: tn?.title || ms[ms.length - 1].subject || 'Thread', kind: 'log', text: ms.map(m => `${m.from_peer} -> ${m.to_peer}  ${m.created_at}\n${m.subject}\n\n${FULL['mail:' + m.id]?.body ?? m.body ?? ''}`).join('\n\n----\n\n'),
-    meta: `<div class="meta">${tag(ms.length + ' message' + (ms.length === 1 ? '' : 's'))}<span class="mono" data-copy="${esc(tid)}">${esc(tid)}</span></div>${tn && tn.line ? `<div class="ai">${fmtRefs(tn.line)} ${aiMark(tn)}</div>` : ''}`,
+  const full = (m) => FULL['mail:' + m.id]?.body, cut = (m) => !!m.body_truncated && full(m) == null, failed = new Set();
+  const build = () => ({
+    text: ms.map(m => `${m.from_peer} -> ${m.to_peer}  ${m.created_at}\n${m.subject}\n\n${full(m) ?? m.body ?? ''}`).join('\n\n----\n\n'),
     html: ms.map(m => `<div class="card" style="padding:10px 12px;display:flex;flex-direction:column;gap:6px">
       <div class="meta">${pn(m.from_peer)}<span>→</span>${pn(m.to_peer)}${tag(m.kind)}<span class="spacer"></span><span>${clock(m.created_at)} · ${agoWords(m.created_at)}</span></div>
-      <div class="t1" style="font-size:15px">${fmtRefs(m.subject)}</div>${m.body ? fmtRaw(FULL['mail:' + m.id]?.body ?? m.body) : ''}
+      <div class="t1" style="font-size:15px">${fmtRefs(m.subject)}</div>${m.body ? (m.from_peer === 'operator' ? msgBody(full(m) ?? m.body, true) : mdBody(cut(m) ? mdCut(m.body) : (full(m) ?? m.body))) : ''}${cut(m) ? `<div class="t3">${failed.has(m.id) ? 'The rest of this message could not be loaded. Close this and open it again to retry.' : 'Loading the rest…'}</div>` : ''}
       <div class="meta">${chip('mail', m.id)}${m.item_id ? chip('item', m.item_id) : ''}${m.artifact_path ? chip('artifact', m.artifact_path) : ''}</div></div>`).join('') });
+  openDoc(Object.assign({ title: tn?.title || ms[ms.length - 1].subject || 'Thread', kind: 'log',
+    meta: `<div class="meta">${tag(ms.length + ' message' + (ms.length === 1 ? '' : 's'))}<span class="mono" data-copy="${esc(tid)}">${esc(tid)}</span></div>${tn && tn.line ? `<div class="ai">${mdLine(tn.line)} ${aiMark(tn)}</div>` : ''}` }, build()));
+  const doc = DOC, need = ms.filter(cut);
+  if (need.length) Promise.all(need.map(m => loadFull('mail', m.id))).then(() => { need.filter(cut).forEach(m => failed.add(m.id)); if (docLive(doc)) { Object.assign(doc, build()); renderDoc(); } });   // the snapshot held only the start of these
 }
 async function lookupRef(type, id) { // a reference to something the snapshot does not hold
   if ((type === 'item' || type === 'mail') && cap('stream.slim')) {
@@ -1439,6 +1457,20 @@ function put(id, html) {
   if (kept) { const mine = `.bref[data-id="${CSS.escape(kept[1])}"]`, again = el.querySelector(`${mine}[data-act="${CSS.escape(kept[0])}"]`) || el.querySelector(mine); if (again) again.focus({ preventScroll: true }); }
   return true;
 }
+function putKeep(id, html) { // put() for a list of messages: a redraw keeps how far each table and code block was scrolled sideways, and a table switched from cards to a table
+  const el = $(id);
+  const marks = () => { const seen = {}, out = []; if (el) el.querySelectorAll('.md-tbl, .md-tablebox, pre.md-code').forEach(b => { const o = b.closest('[data-mid], [data-key], [id]'), k = (o && o !== el ? o.dataset.mid || o.dataset.key || o.id : '') + ' ' + b.classList[0]; seen[k] = (seen[k] || 0) + 1; out.push([k + ' ' + seen[k], b]); }); return out; };
+  const was = new Map();
+  for (const [k, b] of marks()) if (b.scrollLeft > 0 || b.classList.contains('as-table')) was.set(k, [b.scrollLeft, b.classList.contains('as-table')]);
+  const changed = put(id, html);
+  if (changed) markTableOverflow(id);
+  if (changed && was.size) for (const [k, b] of marks()) {
+    const w = was.get(k); if (!w) continue;
+    if (w[1]) { b.classList.add('as-table'); const sw = b.querySelector('.md-tbl-sw'); if (sw) sw.textContent = 'Show as cards'; }
+    if (w[0]) b.scrollLeft = w[0];
+  }
+  return changed;
+}
 function flushPendingHtml() {
   for (const id of Object.keys(PENDING_HTML)) {
     const el = $(id);
@@ -1472,7 +1504,7 @@ function linkArtifactRow(a) {
   return `<div class="xp-h" role="button" tabindex="0" data-act="artifact" data-path="${esc(path)}">
       <div class="xp-main"><div class="meta nowrap">${tag(a.kind)}${tag('link', 'info')}${a.peer_id ? `<span>by</span>${pn(a.peer_id)}` : ''}<span class="spacer"></span><span class="num">${ago(a.created_at)}</span></div>
       <div class="t1 clamp2">${esc(a.title || sum || path)}</div>
-      ${a.title && sum ? `<div class="t2 clamp2">${fmtRefs(sum, C1)}</div>` : ''}
+      ${a.title && sum ? `<div class="t2 clamp2">${mdLine(sum, C1)}</div>` : ''}
       ${linkTags(a) || a.item_id ? `<div class="meta">${a.item_id ? chip('item', a.item_id, { word: false }) : ''}${linkTags(a)}</div>` : ''}
       <div class="meta">${openLink(a.url, 'Open') || '<span>No address that can be opened.</span>'}</div></div>${CHEV}</div>`;
 }
@@ -1482,8 +1514,8 @@ function linkArtifactDoc(a, path) { // the sheet for a link: what its author say
   const html = !a ? `<div class="card" style="padding:14px"><div class="t2">This link (${esc(path)}) is not in the current snapshot, so its address is not known here.</div></div>` : `
     <div class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
       <div class="meta">${tag(a.kind)}${tag('link', 'info')}${a.peer_id ? `<span>by</span>${pn(a.peer_id)}` : ''}<span>${agoWords(a.created_at)}</span></div>
-      ${sum ? `<div class="t2" style="font-size:15.5px;color:var(--tx)">${fmtRefs(sum)}</div>` : ''}
-      ${bullets.length ? `<ul class="sm-b">${bullets.map(b => `<li>${fmtRefs(b)}</li>`).join('')}</ul>` : ''}
+      ${sum ? `<div class="t2" style="font-size:15.5px;color:var(--tx)">${mdLine(sum)}</div>` : ''}
+      ${bullets.length ? `<ul class="sm-b">${bullets.map(b => `<li>${mdLine(b)}</li>`).join('')}</ul>` : ''}
       ${sum || bullets.length ? `<div class="t3">Written by ${esc(a.peer_id || 'its author')}, not by the summarizer.</div>` : ''}
       ${linkTags(a) || a.item_id ? `<div class="meta">${a.item_id ? chip('item', a.item_id) : ''}${linkTags(a)}</div>` : ''}
     </div>
@@ -1987,14 +2019,14 @@ function askCard(a) {
       ${a.gh_issue_number && ghRepo ? `<a class="tag mono" target="_blank" rel="noopener" href="https://github.com/${esc(ghRepo)}/issues/${a.gh_issue_number}">GH #${a.gh_issue_number}</a>` : ''}
       <span class="spacer"></span><span>${agoWords(a.created_at)}</span></div>
     <div class="ask-subj">${fmtRefs(a.subject, C1)}</div>
-    ${sm && sm.summary ? `<div class="ai">${fmtRefs(sm.summary)} ${aiTag(sm)}</div>` : ''}
-    ${a.body ? `<div class="ask-body ${long && !bodyOpen ? 'clamp' : ''}">${fmtRefs(a.body)}</div>
+    ${sm && sm.summary ? `<div class="ai">${mdLine(sm.summary)} ${aiTag(sm)}</div>` : ''}
+    ${a.body ? `${long && !bodyOpen ? `<div class="ask-body clamp">${mdPreview(a.body)}</div>` : mdBody(a.body)}
       ${long ? `<button class="btn sm ghost" style="align-self:flex-start;padding:0" data-act="toggle-key" data-key="${bodyKey}">${bodyOpen ? 'Show less' : 'Show the full context'}</button>` : ''}` : ''}
-    ${a.recommendation ? `<div class="ask-rec"><b>${esc(a.from_peer)} recommends</b>${fmtRefs(a.recommendation)}</div>` : ''}
-    ${sending ? `<div class="ask-answer">Sending “${esc(sendingText)}”…</div>` : `
+    ${a.recommendation ? `<div class="ask-rec"><b>${esc(a.from_peer)} recommends</b>${mdBody(a.recommendation)}</div>` : ''}
+    ${sending ? `<div class="ask-answer">Sending “${mdLabel(sendingText)}”…</div>` : `
     ${opts.length ? `<div class="ask-opts">${opts.map((o, i) => {
       const isRec = /\(recommended\)/i.test(o) || (rec && rec.includes(o.toLowerCase().replace(/\s*\(recommended\)\s*/i, '')));
-      return `<button class="optbtn ${isRec ? 'rec' : ''}" data-act="ask-opt" data-id="${a.id}" data-i="${i}"><span>${esc(o.replace(/\s*\(recommended\)\s*/i, ''))}</span>${isRec ? '<span class="star">Recommended</span>' : ''}</button>`;
+      return `<button class="optbtn ${isRec ? 'rec' : ''}" data-act="ask-opt" data-id="${a.id}" data-i="${i}"><span>${mdLabel(o.replace(/\s*\(recommended\)\s*/i, ''))}</span>${isRec ? '<span class="star">Recommended</span>' : ''}</button>`;
     }).join('')}</div>` : (a.recommendation ? `<div class="ask-opts"><button class="optbtn rec" data-act="ask-approve" data-id="${a.id}"><span>Go with the recommendation</span></button></div>` : '')}
     <div class="ask-reply">
       <label class="sr" for="askReply_${a.id}">Your decision for ask ${a.id}</label>
@@ -2014,12 +2046,12 @@ function decisionRow(a) {
   const head = `<div class="xp-main">
       <div class="meta nowrap">${stPill('ask', a.status)} ${pn(a.from_peer)} <span class="mono" data-copy="ask #${a.id}">#${a.id}</span><span class="spacer"></span><span>${ago(a.answered_at || a.updated_at)}</span></div>
       <div class="t1 clamp2">${fmtRefs(sm?.short_title || a.subject, C1)}</div>
-      ${a.answer ? `<div class="t2 clamp1">→ ${fmtRefs(a.answer, C1)}</div>` : ''}
+      ${a.answer ? `<div class="t2 clamp1">→ ${askAnswer(a, C1)}</div>` : ''}
     </div>`;
   const body = `<div class="t2">${fmtRefs(a.subject)}</div>
-    ${a.body ? `<div class="raw">${fmtRefs(a.body)}</div>` : ''}
-    ${a.recommendation ? `<div class="ask-rec"><b>Recommendation</b>${fmtRefs(a.recommendation)}</div>` : ''}
-    <div class="ask-answer ${a.status === 'dismissed' ? 'dismissed' : ''}"><b>${esc(a.status)}:</b> ${fmtRefs(a.answer || '(no note)')} <span class="t3">· ${esc(a.answered_by || 'operator')} · ${agoWords(a.answered_at)}</span></div>
+    ${a.body ? mdBody(a.body, null, 'boxed') : ''}
+    ${a.recommendation ? `<div class="ask-rec"><b>Recommendation</b>${mdBody(a.recommendation)}</div>` : ''}
+    <div class="ask-answer ${a.status === 'dismissed' ? 'dismissed' : ''}"><b>${esc(a.status)}:</b> ${a.answer ? askAnswer(a) : '(no note)'} <span class="t3">· ${esc(a.answered_by || 'operator')} · ${agoWords(a.answered_at)}</span></div>
     ${a.artifact_path || a.item_id ? `<div class="meta">${a.item_id ? chip('item', a.item_id) : ''}${a.artifact_path ? chip('artifact', a.artifact_path) : ''}</div>` : ''}`;
   return xp('ask:' + a.id, head, body);
 }
@@ -2118,18 +2150,18 @@ function renderNeeds() {
   digestTick();
   put('digestBox', dg ? `<div class="ask" style="gap:8px">
       <div class="meta"><b style="color:var(--tx)">Since you last looked</b><span>${clock(dg.since)} · ${agoWords(dg.since)}</span><span class="spacer"></span><button class="btn sm ghost" style="padding:0 4px" data-act="digest-seen">Got it</button></div>
-      ${dg.summary && dg.summary.summary ? `<div class="t1">${esc(dg.summary.short_title || '')}</div><div class="ai">${fmtRefs(dg.summary.summary)} ${aiTag(dg.summary)}</div>` : ''}
+      ${dg.summary && dg.summary.summary ? `<div class="t1">${esc(dg.summary.short_title || '')}</div><div class="ai">${mdLine(dg.summary.summary)} ${aiTag(dg.summary)}</div>` : ''}
       <div class="t2">${esc(dg.counts.join(' · '))}</div>
       ${dg.highlights.map(h => h.ref && REF_KIND[h.ref.type] && h.ref.id != null
-        ? (fmtRefs(h.text).includes(`data-type="${h.ref.type}" data-id="${esc(h.ref.id)}"`)   // the text already names it: one chip, in place
-          ? `<div class="t2" style="min-height:32px">${fmtRefs(h.text)}</div>`
-          : `<div class="t2" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:32px"><span style="flex:1 1 170px;min-width:0">${fmtRefs(h.text, C1)}</span>${chip(h.ref.type, h.ref.id)}</div>`)
+        ? (mdLine(h.text).includes(`data-type="${h.ref.type}" data-id="${esc(h.ref.id)}"`)   // the text already names it: one chip, in place
+          ? `<div class="t2" style="min-height:32px">${mdLine(h.text)}</div>`
+          : `<div class="t2" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:32px"><span style="flex:1 1 170px;min-width:0">${mdLine(h.text, C1)}</span>${chip(h.ref.type, h.ref.id)}</div>`)
         : `<button class="t2" style="text-align:left;color:var(--accent);min-height:32px" data-act="go" data-tab="${h.nav.tab || 'now'}" data-seg="${h.nav.seg || ''}" data-filter="${h.nav.filter || ''}">${esc(h.text)} ›</button>`).join('')}
     </div>` : '');
 
   const box = $('operatorInboxList');
   const html = open.map(askCard).join('');
-  if (!typingIn(box)) put('operatorInboxList', html); else box.dataset.dirty = '1';
+  if (!typingIn(box)) putKeep('operatorInboxList', html); else box.dataset.dirty = '1';
 
   const notices = budgetNotices();
   put('noticeList', notices.map(n => `
@@ -2137,14 +2169,14 @@ function renderNeeds() {
       <span class="sev" aria-hidden="true">${n.sev === 'info' ? 'i' : '!'}</span>
       <span class="xp-main" role="button" tabindex="0" data-act="notice-open" data-id="${esc(n.id)}" style="cursor:pointer">
         <span class="t1" style="font-size:15.5px">${esc(n.title)}</span>
-        ${n.body ? `<span class="t2">${fmtRefs(n.body, C1)}</span>` : ''}
+        ${n.body ? `<span class="t2">${mdPreview(n.body, C1)}</span>` : ''}
         <span class="t3">Budget · ${agoWords(n.at)} · tap for the detail</span></span>
       <button class="btn sm ghost" data-act="notice-seen" data-id="${esc(n.id)}" aria-label="Dismiss this notice">Got it</button>
     </div>`).join(''));
   const alerts = ALERTS.map((a, i) => `
     <div class="alert ${a.sev}" role="button" tabindex="0" data-act="alert" data-i="${i}" style="cursor:pointer">
       <span class="sev" aria-hidden="true">${a.sev === 'info' ? 'i' : '!'}</span>
-      <span class="xp-main"><span class="t1" style="font-size:15.5px">${esc(a.text)}</span>${a.sub ? (a.ev ? `<span class="t2 clamp2 mono" style="font-size:13px">${esc(a.sub)}</span><span class="t3">${a.ev.exact ? 'Tap for the line that set it off' : 'Tap for the detail'}</span>` : `<span class="t2 clamp2">${fmtRefs(a.sub, C1)}</span>`) : ''}${a.refs && a.refs.length ? `<span class="meta" style="margin-top:3px">${a.refs.map(([t, id, o]) => chip(t, id, o)).join('')}</span>` : ''}</span>
+      <span class="xp-main"><span class="t1" style="font-size:15.5px">${esc(a.text)}</span>${a.sub ? (a.ev ? `<span class="t2 clamp2 mono" style="font-size:13px">${esc(a.sub)}</span><span class="t3">${a.ev.exact ? 'Tap for the line that set it off' : 'Tap for the detail'}</span>` : `<span class="t2 clamp2">${mdLine(a.sub, C1)}</span>`) : ''}${a.refs && a.refs.length ? `<span class="meta" style="margin-top:3px">${a.refs.map(([t, id, o]) => chip(t, id, o)).join('')}</span>` : ''}</span>
       ${CHEV}
     </div>`).join('');
   const quiet = DISMISSED_ALERTS.map(a => `<div class="xp-h" role="button" tabindex="0" data-act="peer-status" data-id="${esc(a.ev.peer)}" style="min-height:44px;padding:8px 14px">
@@ -2186,8 +2218,8 @@ function renderNow() {
   const act = (SNAP.milestones || []).find(m => m.is_active);
   let h = `<div class="card-h"><div class="card-t">Pulse</div><span class="spacer"></span>${aiTag(pulse)}</div>`;
   h += `<div class="card-b" style="display:flex;flex-direction:column;gap:8px">`;
-  if (pulse && (pulse.short_title || pulse.summary)) h += `<div class="t1">${esc(pulse.short_title)}</div><div class="ai">${fmtRefs(pulse.summary, C1)}</div>`;
-  else h += `<div class="t2">${(SNAP.events || [])[0] ? fmtRefs(SNAP.events[0].summary, C1) : 'Waiting for the first activity.'}</div>`;
+  if (pulse && (pulse.short_title || pulse.summary)) h += `<div class="t1">${esc(pulse.short_title)}</div><div class="ai">${mdLine(pulse.summary, C1)}</div>`;
+  else h += `<div class="t2">${(SNAP.events || [])[0] ? mdLine(SNAP.events[0].summary, C1) : 'Waiting for the first activity.'}</div>`;
   h += `</div>`;
   if (recs.length) h += `<div class="list" style="border-top:1px solid var(--line)">${recs.map(r => `<div class="alert info"><span class="sev" aria-hidden="true">i</span><span class="xp-main"><span class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">Advisor</span><span class="t2">${esc(r)}</span></span></div>`).join('')}</div>`;
   if (act) h += `<div class="list" style="border-top:1px solid var(--line)">${milestoneRow(act, true)}</div>`;
@@ -2236,7 +2268,7 @@ function peerRow(p) {
     <div class="xp-main">
       <div class="meta nowrap"><b class="t1" style="letter-spacing:.03em">${esc(p.id.toUpperCase())}</b>${p.role === 'master' ? tag('master', 'info') : ''}${statusPill(p)}
         <span class="spacer"></span>${rem != null ? `<span class="num" style="color:var(--tx2);font-weight:650">${pct(rem)} left</span>` : ''}</div>
-      <div class="t2 clamp2">${a.html || fmtRefs(a.text, C1)} ${a.sm ? aiTag(a.sm) : ''}</div>
+      <div class="t2 clamp2">${a.html || mdLine(a.text, C1)} ${a.sm ? aiTag(a.sm) : ''}</div>
       <div class="t3 dots">${bits.join(' · ')}</div>
     </div>${CHEV}</div>`;
 }
@@ -2403,7 +2435,7 @@ function subRow(s) {
     <div class="xp-main">
       <div class="meta nowrap">${stPill('sub', s.status)} ${pn(s.peer_id)} ${model && model !== 'inherit' ? tag(model, 'mono') : ''}<span class="spacer"></span><span class="num">${fmtDuration(s.started_at, s.ended_at)}${s.total_tokens ? ' · ' + fmtTok(s.total_tokens) : ''}</span></div>
       <div class="t1 clamp1">${esc(title)}</div>
-      ${preview ? `<div class="t2 clamp2">${esc(preview)} ${sm ? aiTag(sm) : ''}</div>` : ''}
+      ${preview ? `<div class="t2 clamp2">${mdLine(preview, C1)} ${sm ? aiTag(sm) : ''}</div>` : ''}
     </div>${CHEV}</div>`;
 }
 function mailRow(m) {
@@ -2411,16 +2443,16 @@ function mailRow(m) {
   if (full) m = Object.assign({}, m, { body: full.body ?? m.body, body_truncated: false });
   const n = smNorm(getSummary('mail', m.id));
   const tn = m.thread_id ? smNorm(getSummary('thread', m.thread_id)) : null;
-  const unread = !m.acked_at && !m.read_at;
+  const unread = !m.acked_at && !m.read_at, typed = m.from_peer === 'operator';   // the operator's own message: shown as typed
   const head = `<div class="xp-main">
       <div class="meta nowrap">${unread ? '<i title="Unread" style="width:8px;height:8px;border-radius:50%;background:var(--accent);flex:none"></i>' : ''}${pn(m.from_peer)}<span>→</span>${pn(m.to_peer)} ${tag(m.kind, m.kind === 'alert' ? 'blocked' : m.kind === 'decision' ? 'info' : '')}
         <span class="spacer"></span><span>${ago(m.created_at)}</span></div>
       <div class="t1 clamp2">${fmtRefs(n?.title || m.subject, C1)}</div>
-      ${n?.line ? `<div class="t2 clamp2">${fmtRefs(n.line, C1)} ${aiMark(n)}</div>` : (m.body ? `<div class="t2 clamp2">${fmtRefs(m.body.slice(0, 200), C1)}</div>` : '')}
+      ${n?.line ? `<div class="t2 clamp2">${mdLine(n.line, C1)} ${aiMark(n)}</div>` : (m.body ? `<div class="t2 clamp2">${typed ? fmtRefs(m.body.slice(0, 200), C1) : mdPreview(m.body, C1)}</div>` : '')}
     </div>`;
   const inThread = m.thread_id ? (SNAP.mail || []).filter(x => x.thread_id === m.thread_id).length : 0;
-  const raw = `<div class="t1" style="font-size:15px">${fmtRefs(m.subject)}</div>${m.body ? fmtRaw(m.body) : ''}${m.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
-  const body = `${tn && tn.line ? `<div class="threadsum"><div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">The thread so far</div><div class="ai">${fmtRefs(tn.line)} ${aiMark(tn)}</div>${tn.bullets.length ? `<ul class="sm-b">${tn.bullets.map(b => `<li>${fmtRefs(b)}</li>`).join('')}</ul>` : ''}</div>` : ''}
+  const raw = `<div class="t1" style="font-size:15px">${fmtRefs(m.subject)}</div>${m.body ? msgBody(m.body_truncated && !typed ? mdCut(m.body) : m.body, typed, 'scrolly') : ''}${m.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
+  const body = `${tn && tn.line ? `<div class="threadsum"><div class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">The thread so far</div><div class="ai">${mdLine(tn.line)} ${aiMark(tn)}</div>${tn.bullets.length ? `<ul class="sm-b">${tn.bullets.map(b => `<li>${mdLine(b)}</li>`).join('')}</ul>` : ''}</div>` : ''}
     ${smDetail('mail:' + m.id, n, raw, 'Original message')}
     <div class="meta"><span class="tag mono" data-copy="mail #${m.id}">mail #${m.id}</span>${m.priority && m.priority !== 'normal' ? tag(m.priority, m.priority === 'urgent' ? 'blocked' : 'p1') : ''}${m.tier_hint ? tag(m.tier_hint, 'viol') : ''}
       <span>${m.acked_at ? 'acked ' + agoWords(m.acked_at) : m.read_at ? 'read ' + agoWords(m.read_at) : 'unread'}</span></div>
@@ -2454,7 +2486,7 @@ function renderSwarm() {
     const evs = sorted('events', SNAP.events || []);
     put('eventSort', sortChip('events'));
     put('eventFeed', evs.slice(0, EVENT_LIMIT).map(e => xp('ev:' + e.id,
-      `<div class="xp-main"><div class="meta nowrap">${tag(e.kind, 'mono' + (/fail/.test(e.kind) ? ' blocked' : ''))} ${pn(e.actor)}<span class="spacer"></span><span>${ago(e.created_at)}</span></div><div class="t2 clamp2">${fmtRefs(e.summary, C1)}</div></div>`,
+      `<div class="xp-main"><div class="meta nowrap">${tag(e.kind, 'mono' + (/fail/.test(e.kind) ? ' blocked' : ''))} ${pn(e.actor)}<span class="spacer"></span><span>${ago(e.created_at)}</span></div><div class="t2 clamp2">${mdLine(e.summary, C1)}</div></div>`,
       `<div class="t3">${new Date(e.created_at).toLocaleString()}</div>${eventRefs(e)}${e.details_json ? `<div class="raw mono" style="font-size:12.5px">${esc(e.details_json)}</div>` : ''}`)).join('') + (evs.length > EVENT_LIMIT ? `<button class="btn ghost" data-act="more-events">Show ${evs.length - EVENT_LIMIT} more</button>` : '') || '<div class="empty">No events yet.</div>');
   }
 }
@@ -2494,7 +2526,7 @@ function itemRow(it, noOwner) {
         <span class="spacer"></span>${noOwner ? '' : it.owner_peer ? pn(it.owner_peer) : (['done', 'cancelled'].includes(it.status) ? '' : tag('unassigned', 'unassigned'))}</div>
       <div class="t1 clamp2">${fmtRefs(n?.title || it.title, CI1)}</div>
       ${waitOn.length ? `<div class="meta deps"><span class="dl" style="color:var(${it.status === 'blocked' ? '--crit' : '--warn'})">${it.status === 'blocked' ? 'Blocked by' : 'Waits on'}</span>${chips('item', waitOn.map(b => b.id), { kind: false })}</div>` : ''}
-      ${n?.line ? `<div class="t2 clamp2">${fmtRefs(n.line, CI1)}${n.next ? ' <b>Next:</b> ' + fmtRefs(n.next, CI1) : ''} ${aiMark(n)}</div>` : ''}
+      ${n?.line ? `<div class="t2 clamp2">${mdLine(n.line, CI1)}${n.next ? ' <b>Next:</b> ' + mdLine(n.next, CI1) : ''} ${aiMark(n)}</div>` : ''}
     </div>`;
   const blocks = blocksOf(it.id), allBlockers = blockersOf(it.id);
   const ttl = (x) => getSummary('item', x.id)?.short_title || x.title;
@@ -2503,7 +2535,7 @@ function itemRow(it, noOwner) {
   const mine = (list) => (list || []).filter(x => x.item_id === it.id);
   const rvs = mine(SNAP.reviews), mgs = mine(SNAP.merges), aks = mine(SNAP.operator_asks), arts = mine(SNAP.artifacts);
   const jbs = mine(SNAP.jobs).sort((a, b) => b.id - a.id);
-  const raw = `<div class="t1" style="font-size:15px">${fmtRefs(it.title, CI)}</div>${it.body ? fmtRaw(it.body, CI) : ''}${it.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
+  const raw = `<div class="t1" style="font-size:15px">${fmtRefs(it.title, CI)}</div>${it.body ? mdBody(it.body_truncated ? mdCut(it.body) : it.body, CI, 'scrolly') : ''}${it.body_truncated ? '<div class="t3">Loading the rest…</div>' : ''}`;
   const body = `${smDetail('item:' + it.id, n ? Object.assign({}, n, { next: '' }) : null, raw, 'Original description')}
     <dl class="kvs">
       <dt>Status</dt><dd>${esc(it.status.replace('_', ' '))} · updated ${agoWords(it.updated_at)}</dd>
@@ -2536,7 +2568,7 @@ function mergeRow(mg) {
       <div class="t1 clamp2">${fmtRefs(sm?.short_title || mg.summary || mg.branch, C1)}</div>
       <div class="t3 mono clamp1">${esc(String(mg.branch).replace(/^work\//, ''))} → ${esc(mg.base_branch)}</div>
     </div>`;
-  const body = `${sm ? aiSource(sm) : ''}${mg.summary ? `<div class="t2">${fmtRefs(mg.summary)}</div>` : ''}${mg.note ? `<div class="raw">${fmtRefs(mg.note)}</div>` : ''}
+  const body = `${sm ? aiSource(sm) : ''}${mg.summary ? mdBody(mg.summary, null, 'dim') : ''}${mg.note ? mdBody(mg.note, null, 'boxed') : ''}
     <dl class="kvs"><dt>Branch</dt><dd>${chip('branch', mg.branch + (mg.head_sha ? '@' + mg.head_sha : ''), { copy: true })}</dd>
       ${rvs.length ? `<dt>Reviews</dt><dd class="meta">${chips('review', rvs.map(r => r.id), { kind: false })}</dd>` : ''}
       <dt>Review</dt><dd>${mg.review_tier === 'fast' ? 'tier 0, fast' : 'tier 1, standard'}${mg.reviewer_peer ? ' · reviewer ' + pn(mg.reviewer_peer) : ''}</dd>
@@ -2563,9 +2595,9 @@ function reviewRow(rv) {
         <span class="spacer"></span><span style="flex:none">${ago(rv.updated_at)}</span></div>
       <div class="meta nowrap" style="font-size:15px;color:var(--tx)">${pn(rv.author_peer)}<span class="t3" style="white-space:nowrap;flex:none">reviewed by</span>${pn(rv.reviewer_peer)}
         ${rv.blockers_count ? tag(rv.blockers_count + ' blocker' + (rv.blockers_count > 1 ? 's' : ''), 'p0') : ''}${rv.important_count ? tag(rv.important_count + ' important', 'p1') : ''}${rv.nits_count ? tag(rv.nits_count + ' nit' + (rv.nits_count > 1 ? 's' : '')) : ''}</div>
-      ${line ? `<div class="t2 clamp2">${fmtRefs(line, C1)}${n?.next ? ' <b>Next:</b> ' + fmtRefs(n.next, C1) : ''} ${n ? aiMark(n) : ''}</div>` : ''}
+      ${line ? `<div class="t2 clamp2">${mdLine(line, C1)}${n?.next ? ' <b>Next:</b> ' + mdLine(n.next, C1) : ''} ${n ? aiMark(n) : ''}</div>` : ''}
     </div>`;
-  const raw = `${rv.summary ? fmtRaw(rv.summary) : '<div class="t3">No reviewer note.</div>'}`;
+  const raw = `${rv.summary ? mdBody(rv.summary, null, 'scrolly') : '<div class="t3">No reviewer note.</div>'}`;
   const engDd = rv.review_engine === 'ocr'
     ? `OpenCodeReview · <span class="mono">${esc(rv.ocr_model || 'default')}</span>${rv.ocr_effort ? ` · ${esc(rv.ocr_effort)}` : ''}${rv.ocr_tokens ? ` · ${fmtTok(rv.ocr_tokens)} tok` : ''}`
     : (rv.ocr_status === 'fallback'
@@ -2701,7 +2733,7 @@ function jobRow(j, noPeer) {
       <div class="meta nowrap">${jobPill(j)}<span class="tag mono" data-copy="job #${j.id}">#${j.id}</span>${j.host && j.host !== 'local' ? tag('@' + j.host, 'info mono') : ''}${j.peer_id && !noPeer ? pn(j.peer_id) : ''}
         <span class="spacer"></span><span class="num">${fmtDuration(j.started_at, j.finished_at)}</span></div>
       <div class="t1 clamp1" style="font-size:15.5px">${esc(n?.title || j.name)}</div>
-      ${n?.line ? `<div class="t2 clamp2">${esc(n.line)} ${aiMark(n)}</div>` : `<div class="t3 mono clamp1">${esc(n ? j.name : j.command)}</div>`}
+      ${n?.line ? `<div class="t2 clamp2">${mdLine(n.line, C1)} ${aiMark(n)}</div>` : `<div class="t3 mono clamp1">${esc(n ? j.name : j.command)}</div>`}
       ${retryLine(j)}
       ${locks.length || j.item_id ? `<div class="meta">${j.item_id ? chip('item', j.item_id, { word: false }) : ''}${locks.map(leaseTag).join('')}</div>` : ''}
     </div>${CHEV}</div>`;
@@ -3096,7 +3128,7 @@ function renderPeer() {
   const unread = SNAP.operator_chat?.threads?.[id]?.unread || 0;
   let h = `<section class="card hero" style="--pc:${col}">
     <div class="hero-top"><h3><i></i>${esc(id.toUpperCase())}</h3>${statusPill(p)}${p.role === 'master' ? tag('master', 'info') : ''}<span class="spacer"></span><span class="t3">heartbeat ${agoWords(p.last_heartbeat_at)}</span></div>
-    <div class="t2" style="font-size:15.5px">${a.title ? `<b style="color:var(--tx)">${esc(a.title)}.</b> ` : ''}${a.html || fmtRefs(a.text)} ${a.sm ? aiTag(a.sm) : ''}</div>
+    <div class="t2" style="font-size:15.5px">${a.title ? `<b style="color:var(--tx)">${esc(a.title)}.</b> ` : ''}${a.html || mdLine(a.text)} ${a.sm ? aiTag(a.sm) : ''}</div>
     <div class="meta nowrap"><span class="clamp1" style="min-width:0">${esc(p.model)}${b && b.accounts && b.accounts.length > 1 ? ' · ' + esc(b.active_account_id) : ''}</span><span style="flex:1;min-width:40px">${meter(rem, quotaColor(rem, col), act.ideal_weekly_remaining_pct, true)}</span><b class="num" style="color:var(--tx);flex:none">${pct(rem)} left</b></div>
     <div class="acts"><button class="btn primary" data-act="chat" data-id="${esc(id)}"><svg class="ic"><use href="#i-mail"/></svg>Message${unread ? ` (${unread})` : ''}</button>
       <button class="btn" data-act="peer-console" data-id="${esc(id)}">Console</button></div>
@@ -3169,23 +3201,6 @@ function renderPeer() {
 
 // ---------- Session reader (pages of normalized events from the server; falls back to the pane tail) ----------
 const SESS = {};   // peer -> { events (oldest first), nextBefore, nextAfter, hasMore, loading, error, es, q, focusId }
-function mdLite(src) {
-  const decorate = (raw) => { // same references as everywhere else, plus bold
-    const held = [];
-    return fmtDecor(raw, (html) => { held.push(html); return `\u0001${held.length - 1}\u0001`; })
-      .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>').replace(/\u0001(\d+)\u0001/g, (m, k) => held[Number(k)] ?? '');
-  };
-  const inline = (t) => String(t).split(/(`[^`\n]+`)/g).map((part, i) => (i % 2 ? (codeRef(part.slice(1, -1)) || `<code>${esc(part.slice(1, -1))}</code>`) : linkify(part, decorate))).join('');
-  return String(src || '').replace(/\s+$/, '').split(/```/).map((blk, i) => {
-    if (i % 2) return `<pre class="md-code">${esc(blk.replace(/^[a-zA-Z0-9_+-]*\n/, '').replace(/\n$/, ''))}</pre>`;
-    return blk.split('\n').map(l => {
-      if (/^\s*[-*•]\s+/.test(l)) return `<div class="md-li">${inline(l.replace(/^\s*[-*•]\s+/, ''))}</div>`;
-      if (/^\s*\d+[.)]\s+/.test(l)) return `<div class="md-li num">${inline(l.trim())}</div>`;
-      if (/^#{1,4}\s+/.test(l)) return `<div class="md-h">${inline(l.replace(/^#{1,4}\s+/, ''))}</div>`;
-      return l.trim() ? `<div>${inline(l)}</div>` : '<div class="md-gap"></div>';
-    }).join('');
-  }).join('');
-}
 function markText(root, q) { // highlight search hits in text nodes only
   if (!q || !root) return;
   const needle = q.toLowerCase();
@@ -3223,13 +3238,13 @@ function evRow(e, results, st) {
   }
   if (e.kind === 'thinking') {
     const key = 'ev:' + e.id, open = X.has(key);
-    return `<div class="ev ev-think xp${open ? ' open' : ''}${focus}" data-xk="${esc(key)}" data-ev="${esc(e.id)}"><div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp"><div class="xp-main"><span class="t3">Reasoning · ${fmtTok(e.bytes || (e.text || '').length)} chars</span></div>${t}${CHEV}</div><div class="xp-b"><div class="ev-t">${mdLite(e.text)}</div></div></div>`;
+    return `<div class="ev ev-think xp${open ? ' open' : ''}${focus}" data-xk="${esc(key)}" data-ev="${esc(e.id)}"><div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp"><div class="xp-main"><span class="t3">Reasoning · ${fmtTok(e.bytes || (e.text || '').length)} chars</span></div>${t}${CHEV}</div><div class="xp-b"><div class="ev-t">${mdBody(e.text)}</div></div></div>`;
   }
   const long = (e.text || '').length > 900, key = 'evlong:' + e.id, open = X.has(key);
   const who = e.role === 'user' ? 'You / operator' : e.role === 'system' ? 'System' : (e.agent && e.agent !== 'main' ? e.agent : st.peer);
   return `<div class="ev ev-${e.role === 'user' ? 'user' : 'asst'}${focus}" data-ev="${esc(e.id)}">
     <div class="ev-h"><b>${esc(who)}</b>${e.model && e.model !== st.lastModel ? `<span class="t3">${esc(st.lastModel = e.model)}</span>` : ''}<span class="spacer"></span>${t}</div>
-    <div class="ev-t${long && !open ? ' long' : ''}">${mdLite(e.text)}</div>
+    <div class="ev-t${long && !open ? ' long' : ''}">${mdBody(e.text)}</div>
     ${long || e.truncated ? `<div class="meta">${long ? `<button class="btn sm ghost" style="padding:0" data-act="toggle-key" data-key="${esc(key)}" data-sess="1">${open ? 'Show less' : 'Show more'}</button>` : ''}${e.truncated ? `<button class="btn sm ghost" style="padding:0" data-act="ev-full" data-peer="${esc(st.peer)}" data-id="${esc(e.id)}">Load all (${fmtTok(e.bytes)}B)</button>` : ''}</div>` : ''}
   </div>`;
 }
@@ -3553,7 +3568,7 @@ function renderChat(toEnd) {
     if (r.a) {
       const a = r.a;
       return sep + `<div class="bub ask-b" role="button" tabindex="0" data-act="ask" data-id="${a.id}"><div class="meta"><span class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">Decision</span>${chip('ask', a.id)}</div>
-        <div class="t1" style="font-size:15.5px">${fmtRefs(a.subject, C1)}</div>${a.answer ? `<div class="t2">→ ${fmtRefs(a.answer, C1)}</div>` : (a.status === 'open' ? '<div class="t2" style="color:var(--accent)">Tap to answer ›</div>' : '')}<div class="bub-m">${clock(a.created_at)}</div></div>`;
+        <div class="t1" style="font-size:15.5px">${fmtRefs(a.subject, C1)}</div>${a.answer ? `<div class="t2">→ ${askAnswer(a, C1)}</div>` : (a.status === 'open' ? '<div class="t2" style="color:var(--accent)">Tap to answer ›</div>' : '')}<div class="bub-m">${clock(a.created_at)}</div></div>`;
     }
     const m = r.m, me = m.from === 'operator';
     const state = me ? (m.read_at ? 'read' : m.delivered_at ? 'delivered' : 'sent') : '';
@@ -3562,16 +3577,16 @@ function renderChat(toEnd) {
     const showSubj = m.subject && body && !body.startsWith(m.subject.slice(0, 40)) && !/^re:/i.test(m.subject) && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(m.subject));
     return sep + `<div class="bub ${me ? 'me' : 'them'}" data-mid="${esc(m.id ?? '')}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
       ${!me ? `<div class="bub-w">${esc(m.from)}${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}</div>` : (m.to === 'all' && peer !== 'all' ? '<div class="bub-w">to everyone</div>' : '')}
-      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? `<div class="bub-t">${fmtRefs(body)}</div>` : ''}${attStrip(m.attachments)}
+      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? msgBody(body, me) : ''}${attStrip(m.attachments)}
       ${Array.isArray(m.context_refs) && m.context_refs.length ? ctxRow(m.context_refs) : (m.item_id ? `<div class="meta">${chip('item', m.item_id)}</div>` : '')}
       <div class="bub-m">${clock(m.created_at)}${state ? ' · ' + state : ''}</div></div>`;
   }).join('');
   const awaiting = threads[peer]?.awaiting_reply;
   const pe = peerOf(peer);
-  const top = (th.summary && th.summary.summary ? `<div class="card" style="padding:10px 12px"><div class="ai">${fmtRefs(th.summary.summary)} ${aiTag(th.summary)}</div></div>` : '') +
+  const top = (th.summary && th.summary.summary ? `<div class="card" style="padding:10px 12px"><div class="ai">${mdLine(th.summary.summary)} ${aiTag(th.summary)}</div></div>` : '') +
     (th.partial ? `<div class="banner" style="border-radius:12px;border:1px solid var(--line);font-weight:500">Two-way chat arrives with the next server update. This shows the recent messages between you and ${esc(peer === 'all' ? 'everyone' : peer)} that the page has, and your message still goes out now as operator mail with a nudge.</div>` : '');
   const cb = $('chatBody'), wasTop = cb.scrollTop;
-  const changed = put('chatInner', top + (html || `<div class="empty" style="text-align:center">No messages with ${esc(peer === 'all' ? 'everyone' : peer)} yet.</div>`) +
+  const changed = putKeep('chatInner', top + (html || `<div class="empty" style="text-align:center">No messages with ${esc(peer === 'all' ? 'everyone' : peer)} yet.</div>`) +
     (awaiting && pe ? `<div class="ev-notice">Waiting for ${esc(peer)} · ${esc(String(pe.status).replace(/_/g, ' '))}</div>` : ''));
   const pin = chatPin(toEnd === 'open' ? true : null);   // opening or sending pins; otherwise the state decides, not where the view happens to be
   if (!pin.follow && changed) setScroll(cb, wasTop);     // reading back: an update does not move the view
@@ -3685,7 +3700,7 @@ function discHtml(rows, empty) { // a Discussion: the messages (and, for an item
     const mid = r.message_id ?? (comment ? null : r.id), jump = mid != null && discPeer(r) ? ` role="button" tabindex="0" data-act="disc-jump" data-mid="${esc(mid)}" data-peer="${esc(discPeer(r))}" title="Open this message in its thread"` : '';
     return `<div class="bub ${me ? 'me' : 'them'}" data-key="${esc(discKey(r))}"${jump} ${me ? '' : `style="--pc:${pvar(actor)}"`}>
       <div class="bub-w">${esc(me ? 'you' : actor || 'someone')}${r.to && r.to !== 'operator' ? ' → ' + esc(r.to) : ''}${comment ? ' · comment on the item' : r.kind && r.kind !== 'chat' ? ' · ' + esc(r.kind) : ''}</div>
-      ${r.subject && body && !String(body).startsWith(String(r.subject).slice(0, 40)) ? `<div style="font-weight:700">${fmtRefs(r.subject)}</div>` : ''}${body ? `<div class="bub-t">${fmtRefs(body)}</div>` : ''}${attStrip(r.attachments)}
+      ${r.subject && body && !String(body).startsWith(String(r.subject).slice(0, 40)) ? `<div style="font-weight:700">${fmtRefs(r.subject)}</div>` : ''}${body ? msgBody(body, me) : ''}${attStrip(r.attachments)}
       <div class="bub-m">${clock(r.created_at)} · ${agoWords(r.created_at)}</div></div>`;
   }).join('')}</div>`;
 }
@@ -3727,13 +3742,13 @@ function itemDoc(id, d, err) { // d: GET /api/item (rich), or null while it load
   const lines = (ids) => `<div class="reflist">${ids.map(x => `<div>${chip('item', x, { kind: false })}<span class="rt">${esc(titleOf(x))}</span></div>`).join('')}</div>`;
   const sect = (title, n, inner) => n ? `<section class="card"><div class="card-h"><div class="card-t">${esc(title)}</div><span class="spacer"></span><span class="t3">${n}</span></div><div class="list" style="border-top:1px solid var(--line)">${inner}</div></section>` : '';
   const sm = smNorm(getSummary('item', id)), gh = SNAP.github_repo;
-  const rich = !!d, hist = rich ? [...(d.events || []).map(e => ({ t: e.created_at, html: `<div class="xp-h" style="cursor:default"><div class="xp-main"><div class="meta nowrap">${tag(e.kind, 'mono')}${e.actor ? pn(e.actor) : ''}<span class="spacer"></span><span>${agoWords(e.created_at)}</span></div><div class="t2">${fmtRefs(e.summary || '', C1)}</div></div></div>` })),
-      ...(d.comments || []).map(c => ({ t: c.created_at, html: `<div class="xp-h" style="cursor:default"><div class="xp-main"><div class="meta nowrap">${tag('comment')}${c.author_peer || c.author || c.actor ? pn(c.author_peer || c.author || c.actor) : ''}<span class="spacer"></span><span>${agoWords(c.created_at)}</span></div><div class="t2">${fmtRefs(c.body || '', CI)}</div></div></div>` }))]
+  const rich = !!d, hist = rich ? [...(d.events || []).map(e => ({ t: e.created_at, html: `<div class="xp-h" style="cursor:default"><div class="xp-main"><div class="meta nowrap">${tag(e.kind, 'mono')}${e.actor ? pn(e.actor) : ''}<span class="spacer"></span><span>${agoWords(e.created_at)}</span></div><div class="t2">${mdLine(e.summary || '', C1)}</div></div></div>` })),
+      ...(d.comments || []).map(c => ({ t: c.created_at, html: `<div class="xp-h" style="cursor:default"><div class="xp-main"><div class="meta nowrap">${tag('comment')}${c.author_peer || c.author || c.actor ? pn(c.author_peer || c.author || c.actor) : ''}<span class="spacer"></span><span>${agoWords(c.created_at)}</span></div>${mdBody(c.body || '', CI, 'dim')}</div></div>` }))]
       .sort((a, b) => (ms(b.t) || 0) - (ms(a.t) || 0)) : [];
   const html = `<section class="card" style="padding:14px;display:flex;flex-direction:column;gap:10px">
       <div class="meta"><span class="tag mono" data-copy="item #${esc(id)}">#${esc(id)}</span>${it.status ? stPill('item', it.status) : ''}${it.priority ? tag(it.priority, it.priority) : ''}${it.kind ? tag(it.kind) : ''}<span class="spacer"></span>${it.owner_peer ? pn(it.owner_peer) : (it.status && !['done', 'cancelled'].includes(it.status) ? tag('unassigned', 'unassigned') : '')}</div>
-      ${sm && sm.line ? `<div class="ai">${fmtRefs(sm.line, CI)} ${aiMark(sm)}</div>` : ''}
-      ${it.body ? fmtRaw(it.body, CI) : (rich || err ? '' : '<div class="t3">Loading the description…</div>')}
+      ${sm && sm.line ? `<div class="ai">${mdLine(sm.line, CI)} ${aiMark(sm)}</div>` : ''}
+      ${it.body ? mdBody(it.body, CI) : (rich || err ? '' : '<div class="t3">Loading the description…</div>')}
       <dl class="kvs">${it.updated_at ? `<dt>Updated</dt><dd>${agoWords(it.updated_at)}</dd>` : ''}
         ${it.milestone_title ? `<dt>Milestone</dt><dd>${esc(it.milestone_title)}</dd>` : ''}
         ${it.branch ? `<dt>Branch</dt><dd>${chip('branch', it.branch)}</dd>` : ''}
@@ -3821,8 +3836,8 @@ function ghUrl(e) { // only a GitHub address is offered; the URL parser settles 
 }
 function ghProposal(p) { return p ? pill(p.status === 'requested' ? 'info' : 'warn', p.status === 'requested' ? 'Proposal requested' : 'Proposal saved, being sent') : ''; }
 function extHtml(md) { // a comment's body: Markdown, with outside links marked by their host
-  MD_EXTERNAL = true;
-  let html; try { html = mdDoc(String(md || ''), null); } finally { MD_EXTERNAL = false; }
+  const was = MD_EXTERNAL; MD_EXTERNAL = true;
+  let html; try { html = mdDoc(String(md || ''), null); } finally { MD_EXTERNAL = was; }
   return html.replace(/<a href="(https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, (m, href, label) => `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a> <span class="exthost">(${esc(urlHost(href.replace(/&amp;/g, '&')))} ↗)</span>`);
 }
 function renderGhInbound() { // the entry at the top of Needs you
@@ -4897,8 +4912,8 @@ function rawBox(key, label, rawHtml, open) { // level 3
 }
 function smDetail(key, n, rawHtml, rawLabel) { // levels 2 and 3, for the body of an expanded row
   if (!n || (!n.bullets.length && !n.line)) return rawHtml || '';
-  return `${n.bullets.length ? `<ul class="sm-b">${n.bullets.map(b => `<li>${fmtRefs(b)}</li>`).join('')}</ul>` : ''}
-    ${n.next ? `<div class="t2"><b>Next:</b> ${fmtRefs(n.next)}</div>` : ''}
+  return `${n.bullets.length ? `<ul class="sm-b">${n.bullets.map(b => `<li>${mdLine(b)}</li>`).join('')}</ul>` : ''}
+    ${n.next ? `<div class="t2"><b>Next:</b> ${mdLine(n.next)}</div>` : ''}
     ${tagChips(n)}
     <div class="t3">${aiMark(n)} ${esc(n.model)}${n.source ? ' · from ' + esc(n.source) : ''}</div>
     ${rawHtml ? rawBox(key, rawLabel || 'Original text', rawHtml, false) : ''}`;
@@ -4919,8 +4934,9 @@ function fmtDecor(raw, hold, ctx = {}) {
   const gh = (n, text) => SNAP?.github_repo ? h(`<a href="https://github.com/${esc(SNAP.github_repo)}/issues/${n}" target="_blank" rel="noopener noreferrer">${text}</a>`) : text;
   let t = esc(raw)
     .replace(/`([^`\n]+)`/g, (m, c) => h(code(c)))
-    .replace(/\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]/g, (m, k) => h(findingChip(k)))
-    .replace(/(^|[\s(])((?:\/[\w.@+-]+)+\/work\/(data\/[\w.@+\/-]+\.[a-z0-9]{1,6}))(?![\w\/])/g, (m, pre, full, rel) => pre + h(chip('artifact', rel, inl)))
+    .replace(/\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]/g, (m, k) => h(findingChip(k)));
+  t = refAbsArtifact(t, (rel) => h(chip('artifact', rel, inl)));
+  t = t
     .replace(/(^|[\s(])(data\/20\d\d\/[\w.@+\/-]+\.[a-z0-9]{1,6})(?![\w\/])/g, (m, pre, rel) => pre + h(chip('artifact', rel, inl)))
     .replace(/(^|[\s(])((?:[\w.-]+\/)+[\w.-]+\.[a-z]{1,5}:\d+(?:[-,]\d+)*)/g, (m, pre, f) => pre + h(`<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="${f}" title="Copy path">${f}</span>`))
     .replace(/(^|[\s(\[]|&#39;|&quot;)(work\/([a-z0-9_-]+)\/[\w.\/-]*[\w-])(?:@([0-9a-f]{7,40})\b)?/g, (m, pre, br, peer, sha) => peerOf(peer) ? pre + h(chip('branch', br + (sha ? '@' + sha : ''), inlB)) : m)
@@ -4934,10 +4950,54 @@ function fmtDecor(raw, hold, ctx = {}) {
   if (ctx.item) t = t.replace(/(^|[\s(,\/])#(\d{1,3})\b/g, (m, pre, n) => (SNAP?.items || []).some(x => String(x.id) === n) ? pre + h(chip('item', n, inl)) : m);
   return held ? t.replace(/\u0002(\d+)\u0002/g, (m, k) => held[Number(k)] ?? '') : t;
 }
+// An artifact path written out in full, "/some/where/work/data/2026/x.md": the part from "data/" on is the artifact.
+// Found in one pass over the text. It finds what this pattern finds,
+//   (^|[\s(])((?:\/[\w.@+-]+)+\/work\/(data\/[\w.@+\/-]+\.[a-z0-9]{1,6}))(?![\w\/])
+// which itself, on one long path holding "/work/data/" many times and no file ending, read to the end of the path again
+// from each of them. Within a run of path characters the pattern's choice is: the last ".ext" that a letter, digit, "_"
+// or "/" does not follow, and before it the last "/work/data/" that leaves room for a name.
+const REF_PATH = (c) => (c >= 48 && c <= 57) || (c >= 64 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 46 || c === 43 || c === 45 || c === 47;   // letters, digits, _ . @ + - /
+const REF_EXT = (c) => (c >= 48 && c <= 57) || (c >= 97 && c <= 122);
+function refAbsArtifact(t, make) {
+  const n = t.length;
+  let out = '', last = 0, pos = 0;
+  for (;;) {
+    const i = t.indexOf('/', pos);
+    if (i < 0) break;
+    if (i > 0) { const b = t.charCodeAt(i - 1); if (!(b === 40 || b === 32 || (b >= 9 && b <= 13) || (b > 127 && /\s/.test(t[i - 1])))) { pos = i + 1; continue; } }   // only after a space, "(" or the start
+    let r = i; while (r < n && REF_PATH(t.charCodeAt(r))) r++;
+    const R = t.slice(i, r), L = R.length;
+    let E = -1, d = -1;
+    for (let e = L; e >= 3 && E < 0; e--) {
+      if (e < L) { const c = R.charCodeAt(e); if (c !== 46 && c !== 64 && c !== 43 && c !== 45) continue; }
+      let k = 0; while (k < 6 && e - k - 1 >= 0 && REF_EXT(R.charCodeAt(e - k - 1))) k++;
+      if (k >= 1 && e - k - 1 >= 0 && R.charCodeAt(e - k - 1) === 46) { E = e; d = e - k - 1; }
+    }
+    let w = -1;
+    if (E >= 0) {
+      const f = R.indexOf('//');                              // an empty folder name ends what can come before "/work/"
+      const bound = f >= 0 && f - 1 < d - 12 ? f - 1 : d - 12;
+      if (bound >= 2) w = R.lastIndexOf('/work/data/', bound);
+    }
+    if (w >= 2) { out += t.slice(last, i) + make(R.slice(w + 6, E)); last = pos = i + E; }
+    else pos = r;
+  }
+  return out + t.slice(last);
+}
+function refCodeArtifact(c) { // a code span that is exactly an artifact path, with or without what comes before "/work/": its "data/20…" part, or ''
+  if (!/^[\w.@+\/-]+$/.test(c)) return '';
+  const m = /\.[a-z0-9]{1,6}$/.exec(c);
+  if (!m) return '';
+  const d = m.index, at = (s0) => /^data\/20\d\d\/$/.test(c.slice(s0, s0 + 10)) && d >= s0 + 11;
+  if (c.charCodeAt(0) !== 47) return at(0) ? c : '';
+  const f = c.indexOf('//'), bound = f >= 0 && f - 1 < d - 17 ? f - 1 : d - 17;
+  for (let w = bound >= 2 ? c.lastIndexOf('/work/data/20', bound) : -1; w >= 2; w = c.lastIndexOf('/work/data/20', w - 1)) if (at(w + 6)) return c.slice(w + 6);
+  return '';
+}
 function codeRef(c, inl = { inline: true }, inlB = { inline: true, word: false }) { // `code` that is exactly a finding tag, an artifact or a branch is that thing; '' when it is plain code
   if (/^\[(BLOCKER|IMPORTANT|NIT|MINOR|MAJOR)\]$/.test(c)) return findingChip(c.slice(1, -1));
-  const art = /^(?:(?:\/[\w.@+-]+)+\/work\/)?(data\/20\d\d\/[\w.@+\/-]+\.[a-z0-9]{1,6})$/.exec(c);
-  if (art) return chip('artifact', art[1], inl);
+  const art = refCodeArtifact(c);
+  if (art) return chip('artifact', art, inl);
   const known = /^[\w.@+-]+\.[a-z0-9]{1,6}$/.test(c) ? (SNAP?.artifacts || []).find(a => a.rel_path.split('/').pop() === c) : null;
   if (known) return chip('artifact', known.rel_path, inl);
   const br = /^(work\/([a-z0-9_-]+)\/[\w.\/-]*[\w-])(?:@([0-9a-f]{7,40}))?$/.exec(c);
@@ -4950,7 +5010,104 @@ function findingChip(kind) {
 }
 function fmtRefs(text, ctx) { return linkify(text, (t) => fmtDecor(t, null, ctx)); }
 const C1 = { compact: true }, CI = { item: true }, CI1 = { item: true, compact: true };
-function fmtRaw(text, ctx) { return `<div class="rawtext">${fmtRefs(text, ctx)}</div>`; }   // proportional, wraps, keeps line breaks
+// Text that a peer or the operator wrote (a mail, an ask, a chat message, a comment, a review note, a description) is
+// Markdown more often than not, so it goes through the same safe renderer as documents: everything is escaped, nothing
+// is run, references stay live chips. Three forms:
+//   mdBody     the whole text, with its headings, lists, tables (the phone table shapes) and code;
+//   mdPreview  what a closed row shows: the first paragraph, as one line (a heading only when no paragraph follows it);
+//   mdLine     one line of prose inside a row: bold, code, links and chips. No blocks, and no italics, because a line
+//              of engineering text is full of single asterisks and underscores that are not emphasis ("tests/*.py").
+// Titles and subjects are not Markdown and stay as they are (fmtRefs).
+// In a message, emphasis is narrower than in a document. Messages here are engineering text: "compile_{a,b}_aot and
+// muse compile_{c}" and "lambda *args, **kw" are not emphasis. So in messages underscores never mark anything, and a
+// pair of single asterisks is italic only when it wraps whole words (space or "(" before, space or punctuation after).
+let MD_CTX = null, MD_LITE = false, MD_MSG = false;
+function mdBody(text, ctx, cls) {
+  if (text == null || text === '') return '';
+  const prev = [MD_CTX, MD_MSG]; MD_CTX = ctx || null; MD_MSG = true;
+  try { return `<div class="doc msg${cls ? ' ' + cls : ''}">${mdDoc(String(text), null)}</div>`; } finally { MD_CTX = prev[0]; MD_MSG = prev[1]; }
+}
+function mdCut(text) { // a text the server cut short (the slim snapshot keeps 300 characters): drop the stump of a table or an open code block, so no half-drawn block shows while the rest loads
+  let lines = String(text || '').replace(/\r\n?/g, '\n').split('\n'), fence = null, cutAt = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (fence) { if (mdFenceEnds(l, fence)) { fence = null; cutAt = -1; } continue; }
+    if ((fence = mdFence(l))) { cutAt = i; continue; }      // still open at the end: everything from here goes
+    const sep = lines[i + 1], last = i + 1 === lines.length - 1;
+    if (l.includes('|') && sep !== undefined && sep.includes('-') && (mdIsTableSep(sep) || (last && /^[\s|:-]+$/.test(sep)))) {   // a table, as mdDoc reads one; on the last line the row of dashes may itself be cut
+      let j = i + 2; while (j < lines.length && lines[j].trim() && lines[j].includes('|')) j++;
+      if (j >= lines.length) { cutAt = i; break; }        // it runs to the cut: a stump
+      i = j - 1;
+    }
+  }
+  if (cutAt >= 0) lines = lines.slice(0, cutAt);
+  while (lines.length && (!lines[lines.length - 1].trim() || /^\s*\|/.test(lines[lines.length - 1]) || /^\s{0,3}#{1,6}\s*$/.test(lines[lines.length - 1]))) lines.pop();
+  if (!lines.length) return '';
+  const last = lines[lines.length - 1];
+  lines[lines.length - 1] = mdDropOdd(last).trimEnd() + ' …';
+  return lines.join('\n');
+}
+function mdFence(l) { const m = /^\s{0,3}(`{3,}|~{3,})/.exec(l); return m ? [m[1][0], m[1].length] : null; }     // a line that opens a code block: its character and how many
+function mdFenceEnds(l, f) { const m = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(l); return !!m && m[1][0] === f[0] && m[1].length >= f[1]; }   // the same character, at least as many, nothing after: what mdDoc closes on
+function mdDropOdd(t) { // a cut can leave a marker without its pair: when there is an odd number of "**", or of backticks, the last one goes
+  let n = 0;
+  for (let i = t.indexOf('**'); i >= 0; i = t.indexOf('**', i + 2)) n++;
+  if (n % 2) { const q = t.lastIndexOf('**'); t = t.slice(0, q) + t.slice(q + 2); }
+  n = 0;
+  for (let i = t.indexOf('`'); i >= 0; i = t.indexOf('`', i + 1)) n++;
+  if (n % 2) { const q = t.lastIndexOf('`'); t = t.slice(0, q) + t.slice(q + 1); }
+  return t;
+}
+function mdOneLine(text) { // each line break, with the spaces around it, becomes one space
+  const parts = String(text ?? '').split('\n');
+  let out = parts.length > 1 ? parts[0].trimEnd() : parts[0];
+  for (let i = 1; i < parts.length; i++) {
+    const end = i === parts.length - 1, p = end ? parts[i].trimStart() : parts[i].trim();
+    if (p !== '' || end) out += ' ' + p;                    // lines of nothing but spaces belong to the same break
+  }
+  return out;
+}
+function mdLine(text, ctx) {
+  const prev = [MD_CTX, MD_LITE]; MD_CTX = ctx || null; MD_LITE = true;
+  try { return mdInline(mdOneLine(text), null); } finally { MD_CTX = prev[0]; MD_LITE = prev[1]; }
+}
+function mdFirst(text) { // the first paragraph of a text (or its first heading, when it has no paragraph), as one line of source
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n'), buf = [];
+  let fence = null, head = null;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (fence) { if (mdFenceEnds(l, fence)) fence = null; continue; }
+    const f = mdFence(l);
+    if (f) { if (buf.length) break; fence = f; continue; }
+    if (!l.trim() || /^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(l)) { if (buf.length) break; continue; }     // a gap or a rule
+    const h = mdHeading(l);
+    if (h) { if (buf.length) break; if (head === null) head = h[1]; continue; }   // a heading names what follows: the first paragraph under it is the preview, and the heading only when nothing is
+    if (l.includes('|') && lines[i + 1] !== undefined && lines[i + 1].includes('-') && mdIsTableSep(lines[i + 1])) {   // a table says nothing in one line: all of it is passed over, as mdDoc reads it
+      if (buf.length) break;
+      i++; while (i + 1 < lines.length && lines[i + 1].trim() && lines[i + 1].includes('|')) i++;
+      continue;
+    }
+    if (/^\s*\|/.test(l)) { if (buf.length) break; continue; }
+    const item = /^\s*(?:[-*+]|\d+[.)])\s+/.test(l);
+    if (item && buf.length) break;                          // a list after a paragraph, or the second item: the first thing said is enough
+    buf.push(l.replace(/^\s{0,3}>\s?/, '').replace(/^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/, '').trim());
+    if (item || buf.join(' ').length > 300) break;
+  }
+  let t = buf.length ? buf.join(' ') : head ?? '';         // cut and tidied the same way, whichever it is
+  if (t.length > 300) t = t.slice(0, 300).replace(/\s+\S*$/, '') + '…';
+  return mdDropOdd(t);
+}
+function mdPreview(text, ctx) { return mdLine(mdFirst(text), ctx); }
+// What the operator typed is not Markdown. It is shown as typed: every character and line break kept, with the same
+// links and references as before. So a "#", a "*" or a "1." at the start of a line stays what was typed.
+function mdPlain(text) { return String(text ?? '').replace(/\*\*|`/g, ''); }   // for a place that shows only plain text (a toast): the words without the bold and code marks
+function mdLabel(text) { // the words on a button: bold and code are drawn, and nothing in them becomes a link or a chip
+  return esc(text).split(/(`[^`\n]+`)/g).map((p, i) => i % 2 ? `<code>${p.slice(1, -1)}</code>` : p.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')).join('');
+}
+function msgBody(body, typed, cls) { return typed ? `<div class="bub-t${cls ? ' ' + cls : ''}">${fmtRefs(body)}</div>` : mdBody(body, null, cls || 'bub-md'); }
+function askAnswer(a, ctx) { // an answer picked from the coordinator's options is the coordinator's text; any other answer was typed
+  return Array.isArray(a.options) && a.options.includes(a.answer) ? mdLine(a.answer, ctx) : fmtRefs(a.answer, ctx);
+}
 
 // ---------- A small, safe markdown renderer ----------
 // Documents are untrusted text. Everything is escaped; there is no raw HTML passthrough; links are http(s) or
@@ -5009,12 +5166,17 @@ function mdArtifactPath(url, base) { // a relative link to another file in the a
   const p = parts.join('/');
   return p.startsWith('data/') && /\.[a-z0-9]{1,6}$/i.test(p) ? p : null;
 }
-function mdEmph(raw) {
+function mdEmph(raw, bare) {
   // References (file:line, artifact paths, issue links, chips) are held aside first, so "src/__init__.py:42"
-  // keeps its underscores in both the text and the data attribute.
+  // keeps its underscores in both the text and the data attribute. "bare" is for the text of a link: it is escaped and
+  // may be bold or italic, but nothing in it becomes a link or a chip, because it is already inside one.
   const held = [];
-  const t = fmtDecor(raw, (html) => { held.push(html); return `\u0001${held.length - 1}\u0001`; })
-    .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>')
+  let t = (bare ? esc(raw) : fmtDecor(raw, (html) => { held.push(html); return `\u0001${held.length - 1}\u0001`; }, MD_CTX || {}))
+    .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+  if (!MD_LITE && MD_MSG) t = t
+    .replace(/(^|[\s(])\*([^*\s](?:[^*\n]*?[^*\s])?)\*(?=$|[\s.,;:!?)])/g, '$1<i>$2</i>')
+    .replace(/~~([^~\n]+)~~/g, '<s>$1</s>');
+  else if (!MD_LITE) t = t
     .replace(/(^|[^\w_])__([^_\n]+)__(?![\w])/g, '$1<b>$2</b>')
     .replace(/(^|[^\w*\\])\*([^*\s][^*\n]*?)\*(?![\w*])/g, '$1<i>$2</i>')
     .replace(/(^|[^\w_\\])_([^_\s][^_\n]*?)_(?![\w_])/g, '$1<i>$2</i>')
@@ -5070,17 +5232,20 @@ function mdLinks(t, make) {
 function mdInline(raw, base) {
   // Code spans and [links](…) are lifted out first and put back last, so emphasis can span them
   // ("**Leaked `EventSource` on close**") and nothing inside them is re-interpreted.
-  const held = [];
-  const hold = (html) => { held.push(html); return `\u0000${held.length - 1}\u0000`; };
-  let t = String(raw).replace(/`([^`\n]+)`/g, (m, c) => {
-    if (MD_EXTERNAL) return hold(`<code>${esc(c)}</code>`);   // outside text: code is only code
+  // A code span inside a link's text is drawn as plain code there: a link cannot hold another link, a chip or a button.
+  // The three placeholder characters are dropped from the text first, so nothing written in it can stand for a held piece.
+  const held = [], plain = [];
+  const hold = (html, inLabel) => { held.push(html); plain.push(inLabel ?? ''); return `\u0000${held.length - 1}\u0000`; };
+  let t = String(raw).replace(/[\u0000-\u0002]/g, '').replace(/`([^`\n]+)`/g, (m, c) => {
+    const code = `<code>${esc(c)}</code>`;
+    if (MD_EXTERNAL) return hold(code, code);   // outside text: code is only code
     const ref = codeRef(c);
-    if (ref) return hold(ref);
-    if (/^(?:[\w.@-]+\/)+[\w.@-]+\.[a-z]{1,5}(?::\d+(?:[-,]\s?\d+)*)?$/.test(c)) return hold(`<code class="fileref" role="button" tabindex="0" data-act="copy" data-text="${esc(c)}" title="Copy path">${esc(c)}</code>`);
-    return hold(`<code>${esc(c)}</code>`);
+    if (ref) return hold(ref, code);
+    if (/^(?:[\w.@-]+\/)+[\w.@-]+\.[a-z]{1,5}(?::\d+(?:[-,]\s?\d+)*)?$/.test(c)) return hold(`<code class="fileref" role="button" tabindex="0" data-act="copy" data-text="${esc(c)}" title="Copy path">${esc(c)}</code>`, code);
+    return hold(code, code);
   });
   t = mdLinks(t, (bang, text, url) => {
-    const label = text ? mdEmph(text) : esc(url);
+    const label = text ? mdEmph(text, true).replace(/\u0000(\d+)\u0000/g, (m, k) => plain[Number(k)] ?? '') : esc(url);
     const href = mdSafeHref(url), art = href || MD_EXTERNAL ? null : mdArtifactPath(url, base);
     return hold(href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${bang ? 'image: ' : ''}${label}</a>`
       : art ? `<span class="fileref" role="button" tabindex="0" data-act="artifact" data-path="${esc(art)}">${label}</span>`
@@ -5129,13 +5294,20 @@ function mdTint(code, lang) { // light tinting only: comments, strings, numbers,
   }
   return out + esc(code.slice(last));
 }
+function mdSkipBlank(lines, i) { // the first line at or after i that is not blank. The run just walked is remembered on the array: under a deeply nested list every level asks about the same blank lines, and they are walked once.
+  const r = lines.mdBlank;
+  if (r && i >= r[0] && i <= r[1]) return r[1];
+  let j = i; while (j < lines.length && !lines[j].trim()) j++;
+  lines.mdBlank = [i, j];
+  return j;
+}
 function mdList(lines, i, base) {
   const first = mdListMatch(lines[i]);
   const indent = mdIndent(lines[i]), ordered = /\d/.test(first[2]);
   let html = ordered ? `<ol class="md-l" start="${parseInt(first[2], 10) || 1}">` : '<ul class="md-l">';
   while (i < lines.length) {
     if (!lines[i].trim()) { // a blank line between items of the same list does not end it
-      let j = i; while (j < lines.length && !lines[j].trim()) j++;
+      const j = mdSkipBlank(lines, i);
       const nm = j < lines.length ? mdListMatch(lines[j]) : null;
       if (nm && mdIndent(lines[j]) === indent && /\d/.test(nm[2]) === ordered) { i = j; continue; }
       break;
@@ -5262,7 +5434,7 @@ function renderDoc(reset) {
     const open = X.has(sumKey);
     top = `<div class="card xp sumcard${open ? ' open' : ''}" data-xk="${esc(sumKey)}">
       <div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp"><div class="xp-main">
-        ${n.title ? `<div class="t1">${esc(n.title)}</div>` : ''}<div class="ai">${fmtRefs(n.line)} ${aiMark(n)}</div></div>${CHEV}</div>
+        ${n.title ? `<div class="t1">${esc(n.title)}</div>` : ''}<div class="ai">${mdLine(n.line)} ${aiMark(n)}</div></div>${CHEV}</div>
       <div class="xp-b">${smDetail(sumKey, n, '', '')}</div></div>`;
   } else if (d.sumState === 'pending') {
     top = `<div class="t3" style="padding:0 2px"><span class="ai-tag">✦ AI</span> Summary is being written…</div>`;
@@ -5302,7 +5474,7 @@ function renderDoc(reset) {
   markTableOverflow();
   if (reset) { const b = pre.parentElement; b.scrollTop = d.tail ? b.scrollHeight : 0; }
 }
-function markTableOverflow() { document.querySelectorAll('#modalView .md-tablebox').forEach(b => b.classList.toggle('ovf', b.scrollWidth > b.clientWidth + 2)); }
+function markTableOverflow(id) { (id ? $(id) : document).querySelectorAll('.md-tablebox').forEach(b => b.classList.toggle('ovf', b.scrollWidth > b.clientWidth + 2)); }
 async function loadSummary(kind, id) { // GET /api/summary: 200 row, 202 pending (poll once), 404 none
   if (!cap('summaries.artifact') && !cap('summaries.bullets')) return { state: 'none' };
   const url = `/api/summary?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`;
@@ -6609,7 +6781,7 @@ function queueDecision(kind, id, answer) {
   PENDING_SEND = { kind, id, answer: kind === 'dismiss' ? 'Dismissed' : answer };
   PENDING_SEND.timer = setTimeout(flushPending, 4000);
   rerenderAsks();
-  toast(kind === 'dismiss' ? `Dismissing #${id}` : `Sending “${answer}”`, { action: 'Undo', countdown: 4000, onAction: cancelPending });
+  toast(kind === 'dismiss' ? `Dismissing #${id}` : `Sending “${mdPlain(answer)}”`, { action: 'Undo', countdown: 4000, onAction: cancelPending });
 }
 function flushPending() {
   const p = PENDING_SEND; if (!p) return;
@@ -6972,7 +7144,7 @@ function connectSse() {
       c.messages.push(m); c._last = m.id;
       if (CHAT_PEER === peer) { renderChat(true); markChatRead(peer); }
     }
-    if (CHAT_PEER !== peer && m.from !== 'operator') toast(`${m.from}: ${String(m.body || m.subject || '').slice(0, 90)}`, { action: 'Open', ms: 6000, onAction: () => openChat(peer) });
+    if (CHAT_PEER !== peer && m.from !== 'operator') toast(`${m.from}: ${mdPlain(mdFirst(m.body || m.subject || '')).slice(0, 90)}`, { action: 'Open', ms: 6000, onAction: () => openChat(peer) });
   });
   es.onerror = () => {
     es.close(); if (ES === es) ES = null;
