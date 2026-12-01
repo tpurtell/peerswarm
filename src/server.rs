@@ -268,6 +268,7 @@ pub fn collect_once(
             );
         }
         if health.pane_alive {
+            let captured_at = Utc::now(); // before the look, and before the save below, which can wait for a lock
             if let Ok((ansi, plain, w, h)) = tmux::capture_pane_ansi(&health.tmux_target, 140) {
                 let hash = hash_str(&ansi);
                 let _ = conn.execute(
@@ -282,7 +283,7 @@ pub fn collect_once(
                        updated_at = excluded.updated_at",
                     params![peer_id, ansi, plain, w, h, hash, now_iso()],
                 );
-                if let Some(bar) = usage::parse_status_bar_usage(&peer_cfg.cli, &plain, Utc::now()) {
+                if let Some(bar) = usage::parse_status_bar_usage(&peer_cfg.cli, &plain, captured_at) {
                     if let Ok(acc_id) = accounts::active_account_id(conn, peer_id) {
                         let _ = usage::record_usage_snapshot(conn, peer_id, &acc_id, &bar);
                     }
@@ -400,7 +401,7 @@ fn collector_loop(
 ) {
     let poll_every = Duration::from_secs(ws.config.dashboard.poll_interval_secs.max(1));
     let gpu_every = Duration::from_secs(ws.config.dashboard.gpu_poll_interval_secs.max(5));
-    let usage_every = Duration::from_secs(ws.config.dashboard.usage_probe_interval_secs.max(60));
+    let usage_every = Duration::from_secs(usage::usage_probe_interval_secs(&ws));
     let gh_watch_every = Duration::from_secs(ws.config.github.watch_interval_secs.max(60));
 
     let mut last_gpu = Instant::now() - gpu_every;
