@@ -78,6 +78,16 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   assert.match(open, /Show less/); assert.match(open, /needle/);
   assert.equal(w.itemLong('short'), false);
   assert.ok(w.itemPreview('# Title\n\n- **bold** `code`\n```\nhidden\n```', 100).startsWith('Title bold code'));
+  // A 40-character commit id is cut to 12 in a preview only. Ordinary words and numbers are left alone, and so is the full text.
+  const sha = '8d52fe6a3bd9388945e2307390dc583b7704c543', note = `Fixed in ${sha} (run 1234567890123, word deadbeefcafe, id ${sha}x).`;
+  assert.equal(w.itemPreview(note, 300), `Fixed in 8d52fe6a3bd9… (run 1234567890123, word deadbeefcafe, id ${sha}x).`);
+  const d1 = { discussion: [{ origin: 'comment', id: 1, actor: 'claude', body: note + ' ' + 'pad '.repeat(200), created_at: '2026-01-01T00:00:00Z' }] };
+  assert.equal(w.itemFound(d1, sha).length, 1, 'the full id is still what is searched');
+  assert.ok(w.itemSnippet(d1.discussion[0].body, sha).includes(`<mark>${sha}</mark>`), 'and a match on it is shown whole');
+  const shut = w.itemUpdateRow({ key: 'comment:1', t: '', r: d1.discussion[0] }, iv);
+  assert.ok(shut.includes('Fixed in 8d52fe6a3bd9… (') && !shut.includes(`Fixed in ${sha}`));
+  iv.open.add('comment:1');
+  assert.ok(w.itemUpdateRow({ key: 'comment:1', t: '', r: d1.discussion[0] }, iv).includes(sha), 'the opened comment has the whole id');
 }
 
 // 2. Newest first unless the device chose otherwise; finding looks at every update the server sent, not only the rows drawn.
@@ -195,6 +205,39 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   vm.runInNewContext(cut('async function purgeLocalData()', '// A read was refused') + '\nglobalThis._p = purgeLocalData();', w);
   await w._p;
   assert.deepEqual(w.calls.removed, ['ps_item_view']);
+}
+
+// 8. A job log or a file opened from the item page offers the way back: the same item, section and place, without
+// asking the server again. Closing the page, or locking the device, forgets it.
+{
+  const w = world(); w.detail = detail(40);
+  w.SHEETS = ['artifactModal']; w.openSheet = () => {};
+  vm.runInNewContext(cut('function openDoc(d) {', 'function openDetail(') + '\n' + cut('function itemKeep(doc)', "document.addEventListener('input'"), w);
+  const ret = cut("  'item-return'() {", '\n').trim().replace(/,$/, '');
+  const goBack = () => vm.runInNewContext(`({ ${ret} })['item-return']()`, w);
+  w.location.hash = '#item/7/updates';
+  await w.openItem('7'); await new Promise(r => setImmediate(r));
+  const item = w.DOC; item.iv.open.add('comment:4'); w.$('scroller').scrollTop = 420;
+  w.openDoc({ title: 'Job log', loading: true });
+  assert.equal(w.DOC.fromItem.id, '7');
+  w.openDoc({ title: 'Job log', text: 'done' });
+  assert.equal(w.DOC.fromItem.id, '7', 'the sheet that replaces the loading one still knows the way back');
+  w.$('scroller').scrollTop = 0;
+  goBack(); await new Promise(r => setImmediate(r));
+  assert.equal(w.DOC.itemId, '7'); assert.equal(w.DOC.iv.tab, 'updates'); assert.ok(w.DOC.iv.open.has('comment:4'));
+  assert.equal(w.$('scroller').scrollTop, 420, 'back at the place it was left');
+  assert.equal(w.DOC.fromItem, null);
+  assert.equal(w.calls.api.length, 1, 'nothing changed meanwhile: the item is not asked for again');
+  // closing the page: the next sheet has no way back to it
+  w.openDoc({ title: 'Job log' }); assert.ok(w.DOC.fromItem);
+  w.SHEETS.length = 0;
+  w.openDoc({ title: 'Something else' });
+  assert.equal(w.DOC.fromItem, null);
+  // locking: the remembered page is dropped with the rest
+  w.SHEETS.push('artifactModal'); w.DOC = item; w.openDoc({ title: 'Job log' }); assert.ok(w.DOC.fromItem);
+  vm.runInNewContext(cut('async function purgeLocalData()', '// A read was refused') + '\nglobalThis._p = purgeLocalData();', w);
+  await w._p;
+  assert.equal(w.DOC.fromItem, null);
 }
 
 console.log('dashboard item page tests passed');
