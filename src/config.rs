@@ -385,6 +385,8 @@ pub struct Config {
     #[serde(default)]
     pub summarizer: SummarizerConfig,
     #[serde(default)]
+    pub alerts: AlertsConfig,
+    #[serde(default)]
     pub ocr: OcrConfig,
     #[serde(default)]
     pub github: GithubConfig,
@@ -738,6 +740,20 @@ fn default_usage_probe_interval_secs() -> u64 {
 }
 fn default_gpu_poll_interval_secs() -> u64 {
     15
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlertsConfig {
+    /// Send a coordinator's whole visible screen, with secrets removed, with its summary once it stops changing. The
+    /// model says what it shows. It never picks keys. On by default. Needs the summarizer and its tested route.
+    #[serde(default = "default_true")]
+    pub screen_check: bool,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self { screen_check: true }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

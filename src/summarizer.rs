@@ -2,6 +2,7 @@ use crate::config::{expand_env_value, Workspace};
 use crate::db::{self, append_swarm_log};
 use crate::models::now_iso;
 use crate::sessions;
+use crate::situations;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -483,7 +484,7 @@ fn summary_failure_cutoff() -> String {
     cutoff_at(Utc::now(), SUMMARY_FAILURE_MIN_BACKOFF_SECS)
 }
 
-fn retry_delay_secs(failures: u32) -> i64 {
+pub(crate) fn retry_delay_secs(failures: u32) -> i64 {
     (SUMMARY_FAILURE_MIN_BACKOFF_SECS << failures.saturating_sub(1).min(6)).min(SUMMARY_FAILURE_MAX_BACKOFF_SECS)
 }
 
@@ -907,6 +908,11 @@ fn redact_before_cleanup(text: &str, cleanup: &dyn Fn(&str) -> String, scrub: &d
     after.lines().map(|l| if agreed.contains(l) { l } else { "[REDACTED:secret]" }).collect::<Vec<_>>().join("\n")
 }
 
+/// Redact text that won't be shortened by characters (item #153's screen). It uses the same shared redaction.
+pub(crate) fn redact_for_prompt(text: &str, scrub: &dyn Fn(&str) -> String) -> String {
+    sanitize_upload_paths_for_prompt(&redact_before_cleanup(text, &sanitize_upload_paths_for_prompt, scrub))
+}
+
 /// `strip_attachment_lines_for_summary`, with secrets redacted first.
 fn redact_and_strip_attachments(text: &str, attachment_count: usize, scrub: &dyn Fn(&str) -> String) -> String {
     let strip = |s: &str| strip_attachment_lines_for_summary(s, 0);
@@ -1016,14 +1022,52 @@ pub fn call_fast_llm(
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<ParsedLlmSummary> {
+    call_llm(api_base, model, api_key, reasoning_effort, system_prompt, user_prompt, false)?.summary
+}
+
+/// A combined reply's two parts. One can be bad without losing the other, unless the whole reply isn't JSON.
+pub struct LlmReply {
+    pub summary: Result<ParsedLlmSummary>,
+    /// The model's `screen` part, not checked yet.
+    pub screen: Option<serde_json::Value>,
+}
+
+/// Only a combined request gets more tokens, for the screen part.
+const COMBINED_MAX_TOKENS: u32 = 480;
+
+/// The exact request body for a summary and screen check together. The screen goes last.
+pub fn combined_payload(api_base: &str, model: &str, system_prompt: &str, user_prompt: &str, screen: &str) -> serde_json::Value {
+    let (system, user) = combined_prompts(system_prompt, user_prompt, screen);
+    let mut payload = summary_payload(api_base, model, None, &system, &user);
+    payload["max_tokens"] = serde_json::json!(COMBINED_MAX_TOKENS);
+    payload
+}
+
+fn combined_prompts(system_prompt: &str, user_prompt: &str, screen: &str) -> (String, String) {
+    (format!("{system_prompt}\n\n{}", situations::SCREEN_PROMPT),
+        format!("{user_prompt}\n\n{}\n{screen}", situations::SCREEN_HEADING))
+}
+
+fn call_llm(
+    api_base: &str,
+    model: &str,
+    api_key: &str,
+    reasoning_effort: Option<&str>,
+    system_prompt: &str,
+    user_prompt: &str,
+    combined: bool,
+) -> Result<LlmReply> {
     let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
-    let payload = summary_payload(
+    let mut payload = summary_payload(
         api_base,
         model,
         reasoning_effort,
         system_prompt,
         user_prompt,
     );
+    if combined {
+        payload["max_tokens"] = serde_json::json!(COMBINED_MAX_TOKENS);
+    }
     let read_secs = if reasoning_effort.is_some() { SUMMARY_REASONING_READ_TIMEOUT_SECS } else { SUMMARY_FAST_READ_TIMEOUT_SECS };
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
@@ -1064,7 +1108,7 @@ pub fn call_fast_llm(
             anyhow::anyhow!(message)
         }
     })?;
-    parse_llm_json_response_v2(&body)
+    parse_llm_reply(&body)
 }
 
 fn sanitize_err(err: &str, api_key: &str) -> String {
@@ -1081,6 +1125,16 @@ pub fn parse_llm_json_response(raw_http_body: &str) -> Result<(String, String)> 
 }
 
 pub fn parse_llm_json_response_v2(raw_http_body: &str) -> Result<ParsedLlmSummary> {
+    parse_llm_reply(raw_http_body)?.summary
+}
+
+/// Fails only if the reply has no JSON. Otherwise, each part is read on its own.
+pub fn parse_llm_reply(raw_http_body: &str) -> Result<LlmReply> {
+    let parsed = llm_reply_json(raw_http_body)?;
+    Ok(LlmReply { summary: summary_from_json(&parsed), screen: parsed.get("screen").cloned() })
+}
+
+fn llm_reply_json(raw_http_body: &str) -> Result<serde_json::Value> {
     let outer: serde_json::Value =
         serde_json::from_str(raw_http_body).context("invalid LLM HTTP JSON")?;
     let content = outer
@@ -1102,8 +1156,11 @@ pub fn parse_llm_json_response_v2(raw_http_body: &str) -> Result<ParsedLlmSummar
         .strip_suffix("```")
         .unwrap_or(content)
         .trim();
-    let parsed: serde_json::Value = serde_json::from_str(stripped)
-        .with_context(|| format!("LLM content was not valid JSON ({} bytes)", stripped.len()))?;
+    serde_json::from_str(stripped)
+        .with_context(|| format!("LLM content was not valid JSON ({} bytes)", stripped.len()))
+}
+
+fn summary_from_json(parsed: &serde_json::Value) -> Result<ParsedLlmSummary> {
     let short_title = parsed
         .get("short_title")
         .and_then(|x| x.as_str())
@@ -2692,19 +2749,45 @@ pub fn run_summarizer_pass(
     run_summarizer_pass_with(ws, conn, include_pulse, call_fast_llm)
 }
 
+/// The screen check only uses the route it was tested with. Other routes still make the summary, without the screen.
+fn screen_route(route: &SummaryRoute) -> bool {
+    is_openrouter_api(route.api_base) && route.model == situations::TESTED_MODEL && route.reasoning_effort.is_none()
+}
+
 fn run_summarizer_pass_with(
     ws: &Workspace,
     conn: &Connection,
     include_pulse: bool,
     mut call: impl FnMut(&str, &str, &str, Option<&str>, &str, &str) -> Result<ParsedLlmSummary>,
 ) -> Result<usize> {
+    let call = |base: &str, model: &str, key: &str, effort: Option<&str>, system: &str, user: &str, _: bool| {
+        call(base, model, key, effort, system, user).map(|s| LlmReply { summary: Ok(s), screen: None })
+    };
+    run_pass(ws, conn, include_pulse, &mut situations::Watcher::default(), &[], call)
+}
+
+/// One pass. Each settled screen in `checks` goes in the same call as its coordinator's summary.
+fn run_pass(
+    ws: &Workspace,
+    conn: &Connection,
+    include_pulse: bool,
+    watcher: &mut situations::Watcher,
+    checks: &[situations::Check],
+    mut call: impl FnMut(&str, &str, &str, Option<&str>, &str, &str, bool) -> Result<LlmReply>,
+) -> Result<usize> {
     let routes = available_routes(ws);
     if routes.is_empty() {
         return Ok(0);
     }
     let cfg = &ws.config.summarizer;
-    let existing = load_summary_map(conn)?;
-    let all_pending = collect_all_pending_jobs(ws, conn, &existing, include_pulse)?;
+    let mut existing = load_summary_map(conn)?;
+    let check_for = |job: &PendingSummaryJob| checks.iter().find(|c| job.entity_type == "peer" && c.peer_id == job.entity_id);
+    // A settled screen is checked now, even if its summary is recent or hasn't changed. Those checks go first.
+    if let Some(peers) = existing.get_mut("peer") {
+        peers.retain(|peer_id, _| !checks.iter().any(|c| c.peer_id == *peer_id));
+    }
+    let mut all_pending = collect_all_pending_jobs(ws, conn, &existing, include_pulse)?;
+    all_pending.sort_by_key(|job| check_for(job).is_none());
     let total_pending = all_pending.len();
     let _ = db::set_meta(conn, "summarizer_backlog", &total_pending.to_string());
     if all_pending.is_empty() {
@@ -2728,6 +2811,8 @@ fn run_summarizer_pass_with(
         }
         let mut attempted = false;
         let mut completed = false;
+        let check = check_for(&job);
+        let mut check_done = false;
         for route in &routes {
             let retry_at = if has_alternates {
                 db::get_meta(conn, &route.cooldown_key())
@@ -2757,15 +2842,18 @@ fn run_summarizer_pass_with(
                 attempted = true;
                 attempted_jobs += 1;
             }
-            let result = call(
-                route.api_base,
-                route.model,
-                &route.api_key,
-                route.reasoning_effort,
-                &job.system_prompt,
-                &job.user_prompt,
-            );
-            match result {
+            let with_screen = check.filter(|_| screen_route(route));
+            let (system, user) = match with_screen {
+                Some(check) => combined_prompts(&job.system_prompt, &job.user_prompt, &check.text),
+                None => (job.system_prompt.clone(), job.user_prompt.clone()),
+            };
+            let result = call(route.api_base, route.model, &route.api_key, route.reasoning_effort, &system, &user, with_screen.is_some());
+            if let Some(check) = with_screen {
+                check_done = true;
+                let part = result.as_ref().map(|r| r.screen.as_ref()).map_err(|_| "the call failed");
+                save_check(ws, conn, watcher, check, part);
+            }
+            match result.and_then(|reply| reply.summary) {
                 Ok(parsed) => {
                     let persisted = upsert_summary_full_v2(
                         conn,
@@ -2821,6 +2909,9 @@ fn run_summarizer_pass_with(
                 }
             }
         }
+        if let Some(check) = check.filter(|_| attempted && !check_done) {
+            save_check(ws, conn, watcher, check, Err("only an untested route was available"));
+        }
         // All routes are cooling down or outside their budgets: no other
         // entity can proceed on this sweep. Otherwise skip failed entities.
         if !attempted {
@@ -2838,6 +2929,13 @@ fn run_summarizer_pass_with(
     let remaining = total_pending.saturating_sub(saved);
     let _ = db::set_meta(conn, "summarizer_backlog", &remaining.to_string());
     Ok(saved)
+}
+
+fn save_check(ws: &Workspace, conn: &Connection, watcher: &mut situations::Watcher, check: &situations::Check,
+    part: std::result::Result<Option<&serde_json::Value>, &'static str>) {
+    if watcher.finish(ws, conn, check, part).is_err() {
+        append_swarm_log(ws, "WARN", "screen-check", &format!("Could not save the screen check for {}", check.peer_id));
+    }
 }
 
 /// Spawn the detached background summarizer thread alongside `peerswarm serve`.
@@ -2860,10 +2958,12 @@ pub fn spawn_summarizer_thread(ws: Workspace, stop: Arc<AtomicBool>, version: Ar
     );
     thread::spawn(move || {
         let mut last_pulse = Instant::now() - pulse_every;
+        let mut watcher = situations::Watcher::default();
         while !stop.load(Ordering::Relaxed) {
             let do_pulse = last_pulse.elapsed() >= pulse_every;
             if let Ok(conn) = db::open_workspace_db(&ws) {
-                match run_summarizer_pass(&ws, &conn, do_pulse) {
+                let checks = watcher.look(&ws, &conn);
+                match run_pass(&ws, &conn, do_pulse, &mut watcher, &checks, call_llm) {
                     Ok(n) if n > 0 => {
                         if do_pulse {
                             last_pulse = Instant::now();
@@ -4160,6 +4260,80 @@ mod tests {
             log_text.contains("skipping item summary scan: failed to load item comments"),
             "expected warning logged to swarm.log, got: {log_text}"
         );
+    }
+
+    fn http_reply(content: &str) -> String {
+        serde_json::json!({"choices": [{"message": {"content": content}}]}).to_string()
+    }
+
+    /// Item #153: one call for both parts. A bad part never loses the other, unless the whole reply isn't JSON.
+    #[test]
+    fn combined_replies_keep_each_good_part_and_other_routes_get_no_screen() {
+        crate::tmux::enable_process_test_tmux_isolation(); // no live pane, so a good screen part is saved as outdated
+        let summary = r#""short_title":"Title","summary":"Summary","tags":["a"],"next":"Go""#;
+        let screen = r#""screen":{"state":"question","confidence":"high","evidence":["Which one"],"reason":"It asks"}"#;
+        let (both, no_title) = (format!("{{{summary},{screen}}}"), format!("{{{screen}}}"));
+        let bad_screen = format!(r#"{{{summary},"screen":{{"state":"sure","keys":["Enter"]}}}}"#);
+        let (none, cut) = (format!("{{{summary}}}"), both[..both.len() - 9].to_string());
+        // (reply, summary saved, screen result). The first route is always the tested one, unless `base` changes it.
+        for (why, base, content, summary_ok, result) in [
+            ("both good", "https://openrouter.ai/api/v1", &both, true, "outdated"),
+            ("bad screen part", "https://openrouter.ai/api/v1", &bad_screen, true, "failed"),
+            ("no screen part", "https://openrouter.ai/api/v1", &none, true, "failed"),
+            ("bad summary", "https://openrouter.ai/api/v1", &no_title, false, "outdated"),
+            ("cut off, so not JSON", "https://openrouter.ai/api/v1", &cut, false, "failed"),
+            ("DeepSeek's own API", "https://api.deepseek.com", &both, true, "failed"),
+            ("another model", "other-model", &both, true, "failed"),
+        ] {
+            let (_tmp, mut ws, conn) = fallback_test_workspace(true, 1000);
+            let peers = "[project]\nname = \"test\"\nmaster = \"claude\"\n[peers.claude]\ncli = \"claude\"\nvendor = \"anthropic\"\nmodel = \"m\"\n";
+            ws.config.peers = toml::from_str::<crate::config::Config>(peers).unwrap().peers;
+            ws.config.summarizer.fallbacks.clear();
+            let tested = base.starts_with("https://openrouter");
+            ws.config.summarizer.api_base = if base == "other-model" { "https://openrouter.ai/api/v1" } else { base }.into();
+            ws.config.summarizer.model = if base == "other-model" { base } else { situations::TESTED_MODEL }.into();
+            db::sync_configured_peers(&conn, &ws).unwrap();
+            conn.execute("INSERT INTO pane_snapshots(peer_id,plain_content,updated_at) VALUES('claude','pane text',?1)", [now_iso()]).unwrap();
+            // Its summary is new and unchanged, so only the settled screen asks for another call.
+            let job = collect_all_pending_jobs(&ws, &conn, &BTreeMap::new(), false).unwrap().into_iter().find(|j| j.entity_type == "peer").unwrap();
+            upsert_summary(&conn, "peer", "claude", &job.source_hash, "Old title", "Old", "m").unwrap();
+            let check = crate::situations::tests::settled_check(&ws, "SCREENTEXT Which one?");
+            let mut watcher = situations::Watcher::default();
+            let mut calls = 0;
+            let mut pass = |checks: &[situations::Check]| {
+                let mut seen = Vec::new();
+                run_pass(&ws, &conn, false, &mut watcher, checks, |_, _, _, _, system, user, combined| {
+                    calls += 1;
+                    seen.push((system.to_string(), user.to_string(), combined));
+                    parse_llm_reply(&http_reply(content))
+                }).unwrap();
+                (seen, calls)
+            };
+            assert!(pass(&[]).0.is_empty(), "{why}: there's nothing to summarize without a check");
+            let (seen, _) = pass(std::slice::from_ref(&check));
+            let [(system, user, combined)] = &seen[..] else { panic!("{why}: {} calls", seen.len()) };
+            assert_eq!(*combined, tested, "{why}");
+            if tested {
+                assert!(user.starts_with(&job.user_prompt) && user.ends_with(&check.text) && system.starts_with(&job.system_prompt), "{why}");
+                assert!(user.contains(situations::SCREEN_HEADING));
+            } else {
+                assert_eq!((system, user), (&job.system_prompt, &job.user_prompt), "{why}: today's request, and no screen text");
+            }
+            assert_eq!(get_summary(&conn, "peer", "claude").unwrap().unwrap().short_title, if summary_ok { "Title" } else { "Old title" }, "{why}");
+            let row = situations::load_screen_state(&conn, "claude").unwrap().unwrap();
+            assert_eq!((row.result.as_str(), row.state, row.needs_person), (result, None, None), "{why}");
+            assert!(!db::get_meta(&conn, "screen_state.claude").unwrap().contains("SCREENTEXT"));
+            // A lost summary uses the normal retry wait: at least a minute, and no second try before then.
+            let retries: i64 = conn.query_row("SELECT COUNT(*) FROM summarizer_retries WHERE entity_type='peer'", [], |r| r.get(0)).unwrap();
+            assert_eq!(retries, i64::from(!summary_ok), "{why}");
+            if !summary_ok {
+                assert!(pass(std::slice::from_ref(&check)).0.is_empty(), "{why}: it must wait first");
+            }
+        }
+        // Only a combined request has the bigger token limit.
+        let combined = combined_payload("https://openrouter.ai/api/v1", situations::TESTED_MODEL, "s", "u", "screen");
+        let normal = summary_payload("https://openrouter.ai/api/v1", situations::TESTED_MODEL, None, "s", "u");
+        assert_eq!((combined["max_tokens"].as_i64(), normal["max_tokens"].as_i64()), (Some(480), Some(360)));
     }
 
     /// A made-up GitHub token. Its letters don't appear together in normal text.
