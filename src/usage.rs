@@ -5412,6 +5412,22 @@ mod tests {
         );
         assert_ne!(read(sample), read(&sample.replace("● Example message", "● Newer message")));
 
+        // `:~/` cwd relaxation applies ONLY to usage reads; strict switch/relaunch (`idle_footer_proven` /
+        // `no_work_to_interrupt_proven`) stays unchanged and still requires `:/`.
+        let tilde_idle = concat!(
+            "  Done.\n",
+            "────────────────────────────────────────────────────────────────\n",
+            "❯\u{a0}\n",
+            "────────────────────────────────────────────────────────────────\n",
+            "  person@host:~/example\n",
+            "  ⏵⏵ bypass permissions on · ⧉ 13\n",
+        );
+        let abs_idle = tilde_idle.replace("person@host:~/example", "person@host:/example/project");
+        assert!(read(tilde_idle).is_some(), "usage read accepts :~/ cwd");
+        assert!(!tmux::idle_footer_proven("claude", tilde_idle), "strict idle_footer_proven must still refuse :~/");
+        assert!(!switch_ok(tilde_idle), "strict switch check must stay unchanged on :~/");
+        assert!(read(&abs_idle).is_some() && tmux::idle_footer_proven("claude", &abs_idle) && switch_ok(&abs_idle));
+
         for (why, refused) in [
             ("live spinner", sample.replace("✻ Sautéed for 35s · done 4:36 PM · 3 shells still running", "✻ Churning… (12s · ↓ 3.1k tokens)")),
             ("esc to interrupt cut off", sample.replace("← 1 agent · ↓ to manage", "esc to interrupt · …")),

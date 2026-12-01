@@ -16251,16 +16251,21 @@ fn test_failover_still_switches_claude_after_a_quota_or_login_stop() {
     }
 }
 
-/// Made-up screens, because there is no real sample: Claude stops for its quota or login partway through a turn, and its
-/// spinner stays above that text. Whether it stopped is not clear, so automatic failover must refuse. It must not
-/// restart or type anything, or change a reading. It sends one alert, also after a second try. A person can still switch.
+/// Made-up screens, because there is no real sample: Claude stops for its quota or login partway through a turn, and a
+/// spinner or truncated tool line ("● Reading file…") stays above that text with no finished line below it. Whether it
+/// stopped is not clear, so automatic failover must refuse. It must not restart or type anything, or change a reading.
+/// It sends one alert, also after a second try. A person can still switch.
 #[test]
 fn test_failover_waits_for_a_person_when_a_spinner_is_above_a_quota_or_login_stop() {
     use peerswarm::accounts;
-    for (rows, stop) in [("24", "  ⎿  You've hit your weekly limit. Please try again later."), ("50", "  ⎿  You've hit your weekly limit. Please try again later."),
-        ("50", "  ⎿  Please sign in to continue")] {
-        let why = format!("{rows} rows, {stop}");
-        let screen = format!("  Example output\n✻ Churning… (12s · ↓ 3.1k tokens)\n{stop}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
+    for (rows, sign, stop) in [
+        ("24", "✻ Churning… (12s · ↓ 3.1k tokens)", "  ⎿  You've hit your weekly limit. Please try again later."),
+        ("50", "✻ Churning… (12s · ↓ 3.1k tokens)", "  ⎿  You've hit your weekly limit. Please try again later."),
+        ("50", "✻ Churning… (12s · ↓ 3.1k tokens)", "  ⎿  Please sign in to continue"),
+        ("50", "● Reading file…", "  ⎿  You've hit your weekly limit. Please try again later."),
+    ] {
+        let why = format!("{rows} rows, {sign}, {stop}");
+        let screen = format!("  Example output\n{sign}\n{stop}\n{RULE}\n❯\u{a0}\n{RULE}\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
         let mut peer = sized_peer("claude", &screen, "normal", "", "80", rows);
         ready_for_failover(&mut peer);
         let readings = || format!("{:?}", accounts::list_accounts(&peer.conn, Some("claude")).unwrap());
