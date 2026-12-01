@@ -1457,6 +1457,7 @@ function put(id, html) {
   // same button, or to that tile's first one if it is gone. Only when the keyboard was on such a button here.
   const a = document.activeElement, kept = a && el.contains(a) && a.classList.contains('bref') ? [a.dataset.act || '', a.dataset.id || ''] : null;
   HTML_CACHE[id] = html; el.innerHTML = html;
+  if (html.includes('md-tablebox')) markTableOverflow(el);
   if (kept) { const mine = `.bref[data-id="${CSS.escape(kept[1])}"]`, again = el.querySelector(`${mine}[data-act="${CSS.escape(kept[0])}"]`) || el.querySelector(mine); if (again) again.focus({ preventScroll: true }); }
   return true;
 }
@@ -1466,11 +1467,13 @@ function putKeep(id, html) { // put() for a list of messages: a redraw keeps how
   const was = new Map();
   for (const [k, b] of marks()) if (b.scrollLeft > 0 || b.classList.contains('as-table')) was.set(k, [b.scrollLeft, b.classList.contains('as-table')]);
   const changed = put(id, html);
-  if (changed) markTableOverflow(id);
-  if (changed && was.size) for (const [k, b] of marks()) {
-    const w = was.get(k); if (!w) continue;
-    if (w[1]) { b.classList.add('as-table'); const sw = b.querySelector('.md-tbl-sw'); if (sw) sw.textContent = 'Show as cards'; }
-    if (w[0]) b.scrollLeft = w[0];
+  if (changed && was.size) {
+    for (const [k, b] of marks()) {
+      const w = was.get(k); if (!w) continue;
+      if (w[1]) { b.classList.add('as-table'); const sw = b.querySelector('.md-tbl-sw'); if (sw) sw.textContent = 'Show as cards'; }
+      if (w[0]) b.scrollLeft = w[0];
+    }
+    markTableOverflow(el);   // again, after the tables are back in their form: a table still drawn as cards has no width to measure
   }
   return changed;
 }
@@ -3292,6 +3295,7 @@ function renderSession() {
     (s.nextAfter ? `<button class="btn" data-act="sess-latest" data-id="${esc(id)}">Jump to latest</button>` : '');
   s.lastModel = st.lastModel;
   if (s.q) markText($('sessList'), s.q);
+  if (box.querySelector('.md-tablebox')) markTableOverflow(box);
 }
 // One new event from the live stream: add its row (or complete the tool call it answers) without rebuilding the list.
 function sessAppend(peer, e) {
@@ -5533,10 +5537,12 @@ function renderDoc(reset) {
         : `<div class="empty">This is an image. The server does not serve image bytes yet, so it cannot be shown here.</div>`;
     }
   }
-  markTableOverflow();
+  markTableOverflow($('artifactModal'));
   if (reset) { const b = pre.parentElement; b.scrollTop = d.tail ? b.scrollHeight : 0; }
 }
-function markTableOverflow(id) { (id ? $(id) : document).querySelectorAll('.md-tablebox').forEach(b => b.classList.toggle('ovf', b.scrollWidth > b.clientWidth + 2)); }
+// A table wider than its box says so under it. Measured only where tables were just drawn or just came into view
+// (root), never the whole page on a redraw; the whole page only when the window changes size.
+function markTableOverflow(root) { (root || document).querySelectorAll('.md-tablebox').forEach(b => b.classList.toggle('ovf', b.scrollWidth > b.clientWidth + 2)); }
 async function loadSummary(kind, id) { // GET /api/summary: 200 row, 202 pending (poll once), 404 none
   if (!cap('summaries.artifact') && !cap('summaries.bullets')) return { state: 'none' };
   const url = `/api/summary?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`;
@@ -6962,6 +6968,7 @@ const ACT = {
     box.classList.toggle('open', open); el.setAttribute('aria-expanded', String(open));
     if (open) X.add(box.dataset.xk); else X.delete(box.dataset.xk);
     persistOpen();
+    if (open) markTableOverflow(box);          // its tables had no width while it was closed
     if (open && box.dataset.full) loadOpenFull();
   },
   'toggle-key'(d) { if (X.has(d.key)) X.delete(d.key); else X.add(d.key); if (d.sess) { const b = $('peerBody'), t = b.scrollTop; renderSession(); setScroll(b, t); } else rerenderAsks(); },
@@ -7046,7 +7053,7 @@ const ACT = {
   'more-jobs'() { JOB_LIMIT += 40; renderHw(); },
   tag(d) { openSearch(d.q, 'all'); },
   'doc-mode'(d) { if (DOC) { DOC.mode = d.mode; renderDoc(); } },
-  'tbl-mode'(d, el) { const t = el.closest('.md-tbl'); if (!t) return; const on = t.classList.toggle('as-table'); el.textContent = on ? 'Show as cards' : 'Show as a table'; markTableOverflow(); },
+  'tbl-mode'(d, el) { const t = el.closest('.md-tbl'); if (!t) return; const on = t.classList.toggle('as-table'); el.textContent = on ? 'Show as cards' : 'Show as a table'; markTableOverflow(t); },
   'doc-wrap'() { if (DOC) { DOC.wrap = !DOC.wrap; renderDoc(); } },
   'doc-copy'() { if (DOC) (navigator.clipboard ? navigator.clipboard.writeText(DOC.text) : Promise.reject()).then(() => toast('Copied.'), () => toast('Copy is not available here.', { error: true })); },
   'more-subs'() { SUB_LIMIT += 40; renderSwarm(); },
@@ -7246,7 +7253,7 @@ window.addEventListener('resize', () => {
     if (UI.tab === 'hw' && UI.seg.hw === 'gpus') drawGpuChart();
     if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles') renderConsoles(true);
     if (MODE === 'replay') drawReplayTimeline();
-    if (DOC) markTableOverflow();
+    markTableOverflow();
   }, 150);
 });
 setInterval(() => { if (!document.hidden && SNAP) { renderConn(); renderAll(); } }, 30000);

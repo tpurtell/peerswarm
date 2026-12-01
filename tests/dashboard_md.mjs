@@ -34,8 +34,14 @@ function load(file) { // the renderer's functions, cut out of the page and given
     '  mdLinks: opt("mdLinks"), mdOneLine: opt("mdOneLine"), mdDropOdd: opt("mdDropOdd"), refAbsArtifact: opt("refAbsArtifact"), refCodeArtifact: opt("refCodeArtifact"),',
     '  mdLabel: opt("mdLabel"), mdPlain: opt("mdPlain"), msgBody: opt("msgBody"), askAnswer: opt("askAnswer"), setRepo: (v) => { SNAP.github_repo = v; } };',
   ].join('\n');
-  return new Function(src)();
+  const md = new Function(src)();
+  md.missing = NEEDED.filter((n) => md[n] == null);   // looked up by name: a function renamed, or moved out of the parts of the page read above, is not found
+  return md;
 }
+// The functions the message, reference and scanner checks are run through. On the page in this checkout every one of
+// them must be there: a check that cannot find its function fails, it is not skipped. An older page given with --file
+// or --compare may lack some; then the checks that need them do not run, and that is said.
+const NEEDED = ['mdFirst', 'mdLine', 'mdBody', 'mdPreview', 'mdCut', 'mdLinks', 'mdOneLine', 'mdDropOdd', 'refAbsArtifact', 'refCodeArtifact', 'mdLabel', 'mdPlain', 'msgBody', 'askAnswer'];
 
 // ---- texts built to be slow for a renderer that rescans: long runs of spaces, of its own markers, things left open ----
 const rep = (x, n) => x.repeat(Math.max(1, Math.floor(n)));
@@ -175,9 +181,15 @@ if (arg('--case')) { // one case in its own process: print the milliseconds, bes
   process.exit(0);
 }
 
-let failed = 0;
-const check = (name, ok, detail) => { if (!ok) { failed++; console.log('FAIL  ' + name + (detail ? '\n      ' + detail : '')); } };
+let failed = 0, ran = 0;
+const check = (name, ok, detail) => { ran++; if (!ok) { failed++; console.log('FAIL  ' + name + (detail ? '\n      ' + detail : '')); } };
 const md = load(FILE);
+if (md.missing.length && !arg('--file')) {
+  for (const n of md.missing) check(`the page has the function ${n} where the tests read it`, false, `${n} was not found: renamed, or moved out of the part of ${FILE} the tests load. The checks that need it cannot run.`);
+  console.log(`\n${failed} check(s) failed; nothing else was run`);
+  process.exit(1);
+}
+if (md.missing.length) console.log(`NOT RUN on ${FILE}: the checks that need ${md.missing.join(', ')} (this page does not have ${md.missing.length === 1 ? 'it' : 'them'})`);
 const ext = (t) => md.extHtml(t), doc = (t) => md.mdDoc(t, null);
 
 // ---- what it produces ----
@@ -347,11 +359,11 @@ if (md.mdBody) { // ---- messages: what the line, preview and cut forms produce 
   const OWN = new Set(['div', 'p', 'br', 'b', 'i', 's', 'code', 'pre', 'a', 'span', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'ul', 'ol', 'li', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'hr', 'dl', 'dt', 'dd', 'button', 'input']);
   const unsafe = (html) => { // the first thing in the drawn HTML that the renderer itself would never write, or ''
     let bad = '';
-    html.replace(/<\/?([a-zA-Z][\w:-]*)((?:[^>"]|"[^"]*")*)>/g, (tag, name, attrs) => {
+    html.replace(/<\/?([a-zA-Z][\w:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g, (tag, name, attrs) => {
       if (bad || name === 'chip:artifact' || /^chip:/.test(name)) return '';
       if (!OWN.has(name)) bad = 'element ' + tag.slice(0, 60);
-      else if (/\s(on[a-z]+|srcdoc|formaction|src)\s*=/i.test(attrs)) bad = 'attribute in ' + tag.slice(0, 80);
-      else { const h = /\shref="([^"]*)"/.exec(attrs); if (h && !/^https?:\/\/[^\s/]/i.test(h[1])) bad = 'address ' + h[1].slice(0, 60); }
+      else if (/(?:^|[\s/])(on[a-z]+|srcdoc|formaction|src)\s*=/i.test(attrs)) bad = 'attribute in ' + tag.slice(0, 80);
+      else { const h = /(?:^|[\s/])href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs); const u = h && (h[1] ?? h[2] ?? h[3]); if (u != null && !/^https?:\/\/[^\s/]/i.test(u)) bad = 'address ' + u.slice(0, 60); }
       return '';
     });
     return bad;
@@ -360,6 +372,12 @@ if (md.mdBody) { // ---- messages: what the line, preview and cut forms produce 
     'the operator\'s own text': md.msgBody(HOSTILE, true), 'a button': md.mdLabel(HOSTILE), 'an answer': md.askAnswer({ answer: HOSTILE, options: [HOSTILE] }), 'a document': md.mdDoc(HOSTILE, 'data/2026/11/30/x.md') };
   for (const [what, html] of Object.entries(hostileForms)) check('safety: nothing in ' + what + ' becomes an element, an event or an address that runs', !unsafe(html), unsafe(html) + ' in ' + JSON.stringify(html.slice(0, 300)));
   check('safety: the hostile text is still there to read, as text', md.mdBody(HOSTILE).includes('&lt;script&gt;x()&lt;/script&gt;') && md.mdBody(HOSTILE).includes('onerror=&quot;x()&quot;') && md.mdBody(HOSTILE).includes('&lt;/code&gt;&lt;/pre&gt;&lt;script&gt;'));
+  for (const [what, html] of Object.entries({ 'a single-quoted address': "<a href='javascript:x'>t</a>", 'an unquoted address': '<a href=javascript:x>t</a>', 'an address in capitals': '<a HREF="JaVaScRiPt:x">t</a>', 'an address after a slash': '<a/href="data:text/html,x">t</a>',
+    'an event after a slash': '<b/onclick=x>t</b>', 'an event in capitals': '<b ONCLICK="x">t</b>', 'an event in single quotes': "<p onmouseover='x'>t</p>", 'a source after a slash': '<span/src=x>t</span>' }))
+    check('safety: the check itself sees ' + what, unsafe(html) !== '', html);
+  for (const [what, html] of Object.entries({ 'a double-quoted link': '<a href="https://example.com/a?b=1&amp;c=2" target="_blank" rel="noopener">t</a>', 'a single-quoted link': "<a href='http://example.com/'>t</a>", 'an unquoted link': '<a href=https://example.com/a>t</a>',
+    'a link in capitals': '<a HREF="HTTPS://EXAMPLE.COM/">t</a>', 'a copy button': '<span class="fileref" role="button" tabindex="0" data-act="copy" data-text="src/a.rs:10" title="Copy path">src/a.rs:10</span>' }))
+    check('safety: the check lets ' + what + ' pass', unsafe(html) === '', unsafe(html));
   check('safety: the check itself sees an element, an event and a bad address', unsafe('<p><script>x</script></p>') !== '' && unsafe('<p><b onclick="x">t</b></p>') !== '' && unsafe('<a href="javascript:x">t</a>') !== '' && unsafe('<a href="data:text/html,x">t</a>') !== '' && unsafe('<p><img src="x"></p>') !== '' && unsafe('<p><a href="https://example.com/a" target="_blank">t</a></p>') === '');
   check('message: an artifact path in code is a chip', md.mdBody('`/a/b/work/data/2026/x.md` and `data/2026/y.json`').includes('<chip:artifact:data/2026/x.md>') && md.mdBody('`data/2026/y.json`').includes('<chip:artifact:data/2026/y.json>'));
 }
@@ -380,8 +398,10 @@ for (const name of NAMES) {
   const first = ms[0], worst = ms[ms.length - 1];
   check('time: ' + name, ms.every((x) => x != null) && !(worst > SLOW_MS && worst > GROWTH * Math.max(first, 1)), 'ms at ' + SIZES.join('/') + ': ' + ms.map((x) => x == null ? 'over ' + HARD_TIMEOUT_MS : x.toFixed(1)).join(' / '));
 }
-console.log('\nmilliseconds for one text of ' + SIZES.map((n) => n / 1000 + 'k').join(', ') + ' characters (each in its own process; "-" = over ' + HARD_TIMEOUT_MS + ' ms or an error)');
-for (const [name, ms] of rows) console.log('  ' + name.padEnd(38) + ms.map((x) => (x == null ? '-' : x.toFixed(1)).padStart(9)).join(''));
+if (rows.length) {
+  console.log('\nmilliseconds for one text of ' + SIZES.map((n) => n / 1000 + 'k').join(', ') + ' characters (each in its own process; "-" = over ' + HARD_TIMEOUT_MS + ' ms or an error)');
+  for (const [name, ms] of rows) console.log('  ' + name.padEnd(44) + ms.map((x) => (x == null ? '-' : x.toFixed(1)).padStart(9)).join(''));
+}
 
 // ---- optional: the same texts through another copy of the page, every difference listed ----
 if (arg('--compare')) {
@@ -401,5 +421,6 @@ if (arg('--compare')) {
   }
   console.log(`\ncompared ${total} drawings with ${arg('--compare')}: ${diffs} differ`);
 }
-console.log(failed ? `\n${failed} check(s) failed` : '\nall checks passed');
+console.log(`\n${ran} checks ran${rows.length ? `, ${rows.length} of them timing cases` : ' (no timing cases: --no-timing)'}`);
+console.log(failed ? `${failed} check(s) failed` : 'all checks passed');
 process.exit(failed ? 1 : 0);
