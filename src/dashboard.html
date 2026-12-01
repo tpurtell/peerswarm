@@ -7362,8 +7362,7 @@ function renderPasskeys() {
         <button class="btn sm danger" data-act="passkey-remove" data-id="${esc(k.id)}">${PK.armed === k.id ? 'Tap again to remove' : 'Remove'}</button></div>`).join('')}</div>`
       : '<div class="t2">No passkey yet. Add one and this device can unlock with Face ID after its storage is cleared.</div>') +
     (others.length ? `<div class="t3" style="margin-top:4px">Signed in elsewhere</div><div class="list" style="border:1px solid var(--line);border-radius:12px;overflow:hidden">${others.map(x => `
-      <div class="xp-h" style="cursor:default;align-items:center"><div class="xp-main"><div class="t2">${esc(x.user_agent || 'Unknown device')} · ${x.via === 'passkey' ? 'passkey' : 'token'}</div><div class="t3">last active ${agoWords(x.last_used_at)}</div></div>
-        <button class="btn sm" data-act="session-revoke" data-id="${esc(x.id)}">Sign out only this device</button></div>`).join('')}</div>` : ''));
+      <div class="xp-h" style="cursor:default;align-items:center"><div class="xp-main"><div class="t2">${esc(x.user_agent || 'Unknown device')} · ${x.via === 'passkey' ? 'passkey' : 'token'}</div><div class="t3">last active ${agoWords(x.last_used_at)}</div></div></div>`).join('')}</div>` : ''));
   $('btnDropToken').hidden = !(AUTH.session && AUTH.via === 'passkey' && getOperatorToken());
 }
 async function passkeyRemove(id) {
@@ -7827,7 +7826,6 @@ const ACT = {
   'passkey-login'() { passkeyLogin(); },
   'passkey-add'() { passkeyRegister(); },
   'passkey-remove'(d) { passkeyRemove(d.id); },
-  async 'session-revoke'(d) { const r = await authCall('POST', '/api/auth/sessions/' + encodeURIComponent(d.id) + '/revoke', {}); setInboxNotice(r.status === 200 ? 'Only that device is signed out. It can sign in again with the token or a passkey.' : (r.data.error || 'Could not sign it out.'), r.status !== 200); loadPasskeys(); },
   signin() { signInPress(); },
   'drop-token'() { try { localStorage.removeItem('peerswarm_op_token'); } catch {} updateAuthBar(); setInboxNotice('Token removed. This device now unlocks with its passkey; the token is only needed again if the passkey stops working.', false); },
   lock() { lockAll(); },

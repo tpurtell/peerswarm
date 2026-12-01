@@ -771,9 +771,7 @@ pub(crate) fn handle_connection(
     // Scoped POST endpoints (§8.7 + Operator Inbox + Web Push)
     if method == "POST" {
         let is_passkey_remove = path.starts_with("/api/auth/passkeys/") && path.ends_with("/remove");
-        let is_session_revoke = path.starts_with("/api/auth/sessions/") && path.ends_with("/revoke");
         let is_known_post = is_passkey_remove
-            || is_session_revoke
             || matches!(
                 path,
                 "/api/operator/session"
@@ -1102,35 +1100,6 @@ pub(crate) fn handle_connection(
                 Err(err) => write_auth_error(&mut stream, &err),
             };
         }
-        if is_session_revoke {
-            let inner = path
-                .strip_prefix("/api/auth/sessions/")
-                .and_then(|s| s.strip_suffix("/revoke"))
-                .unwrap_or("");
-            let sid = url_decode(inner);
-            if sid.is_empty() || sid.contains('/') {
-                return write_auth_error(
-                    &mut stream,
-                    &auth::AuthError::new(404, "not_found", "unknown session id"),
-                );
-            }
-            return match auth::revoke_session_by_id(&conn, &sid, "logout", Some(&origin_ctx)) {
-                Ok(resp) => {
-                    let body = resp.to_string();
-                    write_response_with_opt_cookie(
-                        &mut stream,
-                        200,
-                        "OK",
-                        "application/json",
-                        body.as_bytes(),
-                        accept_gzip,
-                        renew_cookie.as_deref(),
-                    )
-                }
-                Err(err) => write_auth_error(&mut stream, &err),
-            };
-        }
-
         if path == "/api/push/subscribe" {
             let Some(start) = &write_start else {
                 return write_json_error(&mut stream, 500, "failed evaluating operator session");

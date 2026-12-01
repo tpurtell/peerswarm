@@ -8234,15 +8234,15 @@ fn test_passkey_webauthn_es256_register_login_counter_replay_and_revocation() {
         .unwrap()
         .to_string();
 
-    // Revoke single other session -> 200, old token cookie immediately becomes 401
+    // Nobody can sign out just one device: the old endpoint is gone and changes nothing
     let (rev_h, rev_b) = http_req(&format!(
         "POST /api/auth/sessions/{other_sid}/revoke HTTP/1.1\r\nHost: {pub_host}\r\nOrigin: {pub_origin}\r\nCookie: {pk_cookie}\r\nX-PeerSwarm-Session: 1\r\nContent-Length: 2\r\n\r\n{{}}"
     ));
-    assert!(rev_h.starts_with("HTTP/1.1 200 OK"), "{rev_h} {rev_b}");
-    let (dead_tok_h, _) = http_req(&format!(
+    assert!(rev_h.starts_with("HTTP/1.1 405"), "{rev_h} {rev_b}");
+    let (tok_h, _) = http_req(&format!(
         "GET /api/snapshot HTTP/1.1\r\nHost: {pub_host}\r\nCookie: {tok_cookie}\r\n\r\n"
     ));
-    assert!(dead_tok_h.starts_with("HTTP/1.1 401 Unauthorized"));
+    assert!(tok_h.starts_with("HTTP/1.1 200"), "the other device is still signed in: {tok_h}");
 
     // 12. DELETE /api/auth/passkeys/<id> deletes passkey, revokes its sessions, clears cookie
     let (rm_h, rm_b) = http_req(&format!(
@@ -31618,6 +31618,13 @@ fn test_lock116_routes_number_header_token_header_and_cli_lock() {
         open_workspace_db(&ws).unwrap().query_row("SELECT COUNT(*) FROM push_subscriptions", [], |r| r.get(0)).unwrap()
     };
     add_alerts();
+    // the CLI cannot sign out just one device: the old option is gone, and is not taken for --revoke-all either
+    for args in [&["--revoke", "s_example"][..], &["--revoke=s_example"], &["--revoke"], &["--revoke-a"]] {
+        let gone = Command::new(bin_path()).arg("--root").arg(&root).args(["auth", "sessions"]).args(args).output().expect("spawn peerswarm");
+        assert_eq!(gone.status.code(), Some(2), "{args:?}: {}", String::from_utf8_lossy(&gone.stderr));
+    }
+    assert!(reads(&d).contains("200"), "nothing was signed out");
+    assert_eq!((status_number().as_i64(), alerts()), (Some(3), 2));
     let out = Command::new(bin_path())
         .arg("--root").arg(&root)
         .args(["auth", "sessions", "--revoke-all", "--json"])
