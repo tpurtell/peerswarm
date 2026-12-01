@@ -2374,11 +2374,14 @@ function streamScroller(key) { for (const e of document.querySelectorAll('[data-
 document.addEventListener('scroll', (e) => {
   const sc = e.target, key = sc && sc.dataset ? sc.dataset.stream : '';
   if (!key) return;
-  if (performance.now() - (sc._progAt || 0) < 300 && Math.abs(sc.scrollTop - sc._prog) <= 1) return;
-  const st = streamState(key), gap = endGap(sc);
-  st.top = sc.scrollTop;
-  if (gap <= 2 && !st.follow && !st.past) { st.follow = true; st.unseen = 0; paintFollow(key); }
-  else if (gap > 2 && st.follow) { st.follow = false; paintFollow(key); }
+  const st = streamState(key);
+  if (!(performance.now() - (sc._progAt || 0) < 300 && Math.abs(sc.scrollTop - sc._prog) <= 1)) {
+    const gap = endGap(sc);
+    st.top = sc.scrollTop;
+    if (gap <= 2 && !st.follow && !st.past) { st.follow = true; st.unseen = 0; paintFollow(key); }
+    else if (gap > 2 && st.follow) { st.follow = false; paintFollow(key); }
+  }
+  if (sc.id === 'chatBody') st.held = st.follow ? null : chatHold(sc);   // where the reader is now, by message; after the page's own scrolls too
 }, { capture: true, passive: true });
 // A finger on a stream, or a wheel over it: never pull the view to the end while the reader is moving it.
 (function () {
@@ -3549,8 +3552,38 @@ function chatPin(on) {
   return st;
 }
 if (window.ResizeObserver) { // the thread's own height, and the space it is given
-  const ro = new ResizeObserver(() => { if (CHAT_PEER && SHEETS.includes('chatSheet') && streamState(chatKey()).follow) { const cb = $('chatBody'); if (endGap(cb) > 1) { scrollToEnd(cb); streamState(chatKey()).top = cb.scrollTop; } } });
+  const ro = new ResizeObserver(() => {
+    if (!CHAT_PEER || !SHEETS.includes('chatSheet')) return;
+    const cb = $('chatBody'), st = streamState(chatKey());
+    if (st.follow) { if (endGap(cb) > 1) { scrollToEnd(cb); st.top = cb.scrollTop; } }
+    else if (chatRestore(cb, st.held)) st.top = cb.scrollTop;          // something above the reader changed height (a picture loaded)
+  });
   ro.observe($('chatBody')); ro.observe($('chatInner'));
+}
+// The reader's place in a thread. The thread shows the latest 50 messages, so when one arrives the oldest leaves, and a
+// picture above the reader can load late: either changes the height of what is above, and the same scroll offset would
+// then be another message. So the place is kept as the messages from the top of the view down and where each sits;
+// after a change the first of them that is still there is put back where it was.
+function chatHold(cb) {
+  const top = cb.getBoundingClientRect().top, out = [];
+  for (const b of cb.querySelectorAll('.bub')) {
+    if (out.length >= 6) break;
+    const r = b.getBoundingClientRect();
+    if (r.bottom > top) out.push([b.dataset.mid || 'ask' + (b.dataset.id || ''), r.top - top]);
+  }
+  return out;
+}
+function chatRestore(cb, held) { // false when none of them is there any more
+  if (!held || !held.length) return false;
+  const top = cb.getBoundingClientRect().top, by = new Map();
+  for (const b of cb.querySelectorAll('.bub')) by.set(b.dataset.mid || 'ask' + (b.dataset.id || ''), b);
+  for (const [id, at] of held) {
+    const b = by.get(id); if (!b) continue;
+    const off = b.getBoundingClientRect().top - top - at;
+    if (Math.abs(off) > 0.5) setScroll(cb, cb.scrollTop + off);
+    return true;
+  }
+  return false;
 }
 function renderChat(toEnd) {
   const peer = CHAT_PEER; if (!peer || !SNAP) return;
@@ -3586,10 +3619,12 @@ function renderChat(toEnd) {
   const top = (th.summary && th.summary.summary ? `<div class="card" style="padding:10px 12px"><div class="ai">${mdLine(th.summary.summary)} ${aiTag(th.summary)}</div></div>` : '') +
     (th.partial ? `<div class="banner" style="border-radius:12px;border:1px solid var(--line);font-weight:500">Two-way chat arrives with the next server update. This shows the recent messages between you and ${esc(peer === 'all' ? 'everyone' : peer)} that the page has, and your message still goes out now as operator mail with a nudge.</div>` : '');
   const cb = $('chatBody'), wasTop = cb.scrollTop;
+  const held = streamState(chatKey()).follow ? null : chatHold(cb);
   const changed = putKeep('chatInner', top + (html || `<div class="empty" style="text-align:center">No messages with ${esc(peer === 'all' ? 'everyone' : peer)} yet.</div>`) +
     (awaiting && pe ? `<div class="ev-notice">Waiting for ${esc(peer)} · ${esc(String(pe.status).replace(/_/g, ' '))}</div>` : ''));
   const pin = chatPin(toEnd === 'open' ? true : null);   // opening or sending pins; otherwise the state decides, not where the view happens to be
-  if (!pin.follow && changed) setScroll(cb, wasTop);     // reading back: an update does not move the view
+  if (!pin.follow && changed && !chatRestore(cb, held)) setScroll(cb, wasTop);   // reading back: an update does not move the view
+  pin.held = pin.follow ? null : chatHold(cb);
   const bar = $('chatBar');
   const dk = 'chat:' + peer;
   if (!typingIn(bar)) put('chatBar', `
