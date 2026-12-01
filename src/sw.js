@@ -121,8 +121,9 @@ self.addEventListener('push', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const rawUrl = event.notification.data && event.notification.data.url;
-  // Only a path on this origin is ever opened or handed to the page.
-  const targetUrl = typeof rawUrl === 'string' && rawUrl.startsWith('/') && !rawUrl.startsWith('//') ? rawUrl : '/?inbox=1';
+  // Only a path on this origin is ever opened or handed to the page. Browsers read "/\\" as "//", so check the result too.
+  const ownOrigin = (u) => { try { return new URL(u, self.location.origin).origin === self.location.origin; } catch (_) { return false; } };
+  const targetUrl = typeof rawUrl === 'string' && rawUrl.startsWith('/') && !rawUrl.startsWith('//') && ownOrigin(rawUrl) ? rawUrl : '/?inbox=1';
   const askId = event.notification.data ? event.notification.data.ask_id : null;
   const openFresh = () => (self.clients.openWindow ? self.clients.openWindow(targetUrl) : undefined);
   event.waitUntil(
