@@ -3139,13 +3139,25 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
         r"|^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\] .*\brunning$")).unwrap());
     static AGY_COUNT: OnceLock<Regex> = OnceLock::new();
     let agy_count = AGY_COUNT.get_or_init(|| Regex::new(r"^[1-9]\d* subagent\(s\)$").unwrap());
+    // A real idle footer (item #141): "... · high · 1 task(s) · /tasks · AI Credits: 17136"
+    static AGY_TASKS: OnceLock<Regex> = OnceLock::new();
+    let agy_tasks = AGY_TASKS.get_or_init(|| Regex::new(r"^[1-9]\d* task\(s\)$").unwrap());
+    static AGY_CREDITS: OnceLock<Regex> = OnceLock::new();
+    let agy_credits = AGY_CREDITS.get_or_init(|| Regex::new(r"^AI Credits: \d+$").unwrap());
     let mut below_prompt_box = false; // agy's rows come after the line under its prompt, so never inside a draft
     for line in &lines[prompt + 1..] {
         if cli == "agy" {
             below_prompt_box |= is_box_rule_line(line);
             if below_prompt_box && agy_row.is_match(line.trim_end()) { continue; }
             if line.starts_with("? for shortcuts") {
-                out.push(line.split('·').map(str::trim).filter(|piece| !agy_count.is_match(piece)).collect::<Vec<_>>().join(" · "));
+                let mut after_tasks = false; // "/tasks" is accepted only right after the task count
+                out.push(line.split('·').map(str::trim).filter(|piece| {
+                    let tasks = below_prompt_box && agy_tasks.is_match(piece);
+                    let listed = tasks || agy_count.is_match(piece)
+                        || below_prompt_box && (after_tasks && *piece == "/tasks" || agy_credits.is_match(piece));
+                    after_tasks = tasks;
+                    !listed
+                }).collect::<Vec<_>>().join(" · "));
                 continue;
             }
         }

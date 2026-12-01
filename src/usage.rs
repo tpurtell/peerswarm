@@ -4940,6 +4940,42 @@ mod tests {
         for status in ["asking", "rate_limited", "starting", "dead"] { assert!(!usage_read_status_ok("agy", status, &bg), "{status}"); }
     }
 
+    /// #141: agy's real footer with a task count, "/tasks" and credits. Switching and relaunch still refuse each part.
+    #[test]
+    fn usage_read_accepts_agys_task_footer_only_when_idle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let model = "? for shortcuts    Gemini 4 Neon · high";
+        let real = format!("{model} · 1 task(s) · /tasks · AI Credits: 17136");
+        let timer = "● [10:48:40] 33m timer running\n────────\n";
+        let screen = |prompt: &str, rows: &str, footer: &str| format!("  Done.\n────────\n{prompt}\n────────\n{rows}{footer}\n");
+        let read = |s: &str| tmux::usage_read_screen("agy", s);
+        for (rows, footer) in [(timer, real.clone()), ("", real.clone()), ("", format!("{model} · 12 task(s)")),
+            ("", format!("{model} · AI Credits: 17136")), (timer, format!("{model} · 2 subagent(s) · 1 task(s) · /tasks"))] {
+            let idle = screen(">", rows, &footer);
+            assert!(read(&idle).is_some(), "{idle}");
+            assert!(!tmux::no_work_to_interrupt_proven(&conn, "agy", "agy", &idle).unwrap(), "relaunch must refuse:\n{idle}");
+            let status = tmux::classify_screen("agy", &idle).0;
+            assert!(usage_read_status_ok("agy", status, &idle), "{status}:\n{idle}");
+        }
+        for refused in [
+            screen(">", timer, &real.replace("? for shortcuts", "esc to cancel  ")),
+            screen("> half a message", timer, &real),
+            screen(">", timer, &real).replace("  Done.", "Permission required: press enter to confirm"),
+            screen(">", "", &format!("{model} · /tasks")),
+            screen(">", "", &format!("{model} · /tasks · 1 task(s)")),
+            screen(">", "", &format!("{model} · 1 task(s) · AI Credits: 17136 · /tasks")),
+            screen(">", "", &format!("{model} · 0 task(s)")),
+            screen(">", "", &format!("{model} · 1 task(s) running")),
+            screen(">", "", &format!("{model} · 1 task")),
+            screen(">", "", &format!("{model} · AI Credits: low")),
+            format!("  Done.\n>\n{real}\n"), // not below the prompt box
+            format!("  Done.\n How's the CLI experience so far? Help us improve:\n [1] Good  [0] Skip\n{real}\n"),
+        ] {
+            assert!(read(&refused).is_none(), "usage must refuse:\n{refused}");
+        }
+    }
+
     #[test]
     fn agy_interruption_signs_are_reported_but_old_text_is_not() {
         let idle = |rows: &str, above: &str| format!("{above}\n────────\n>\n────────\n{rows}? for shortcuts   Gemini 4 Neon · high\n");
