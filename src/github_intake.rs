@@ -2,6 +2,7 @@
 //! Polling and reconciliation never create PM items, mail, worktrees or merges.
 //! Only an explicit authenticated operator action may create/link a local work item.
 use crate::config::{GithubConfig, Workspace};
+use crate::own_pr;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -153,7 +154,8 @@ const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 100;
 const OVERLAP_SECS: i64 = 300;
 const INITIAL_DAYS: i64 = 7;
-const MAX_BODY_CHARS: usize = 65_536;
+pub(crate) const MAX_TITLE_CHARS: usize = 1024;
+pub(crate) const MAX_BODY_CHARS: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Feed {
@@ -243,6 +245,8 @@ pub struct Counts {
 pub struct PollReport {
     pub observations: usize,
     pub failures: Vec<String>,
+    /// Problems in the own-PR check (item #134). They never fail a feed.
+    pub warnings: Vec<String>,
 }
 
 fn timestamp(t: DateTime<Utc>) -> String {
@@ -269,7 +273,7 @@ fn text(v: &Value, key: &str, limit: usize) -> String {
         .take(limit)
         .collect()
 }
-fn validate_repo(repo: &str) -> Result<()> {
+pub(crate) fn validate_repo(repo: &str) -> Result<()> {
     let mut parts = repo.split('/');
     let good = |s: &str| {
         !s.is_empty()
@@ -324,6 +328,7 @@ fn ingest(
     feed: Feed,
     rows: &[Value],
     observed: &str,
+    own: &mut own_pr::Save<'_>,
 ) -> Result<usize> {
     let mut observations = 0;
     for row in rows {
@@ -372,7 +377,7 @@ fn ingest(
         } else {
             String::new()
         };
-        let title = text(row, "title", 1024);
+        let title = text(row, "title", MAX_TITLE_CHARS);
         let body = text(row, "body", MAX_BODY_CHARS);
         let state = optional_string(row, "state");
         // GitHub timestamps have coarse resolution. A stable content revision also
@@ -392,6 +397,7 @@ fn ingest(
                 kind
             ))?)
         );
+        let before = own.before(tx, repo, feed.key(), &remote_id);
         observations += tx.execute(
             "INSERT INTO gh_intake(repo,feed,remote_id,number,kind,author_login,author_id,author_role,
                 title,body,url,state,created_at,updated_at,observed_at,revision)
@@ -407,6 +413,7 @@ fn ingest(
             params![repo,feed.key(),remote_id,number,kind,login,author_id,role,title,
                 body,url,state,created_at,updated_at,observed,revision],
         )?;
+        own.after(tx, before, repo, &remote_id, row, &revision, &updated_at, observed);
     }
     Ok(observations)
 }
@@ -430,6 +437,7 @@ fn poll_feed(
     feed: Feed,
     started: DateTime<Utc>,
     fetch: &mut impl FnMut(&str) -> Result<Vec<Value>>,
+    warnings: &mut Vec<String>,
 ) -> Result<usize> {
     let since = read_cursor(conn, repo, feed)?
         .map(|c| c - Duration::seconds(OVERLAP_SECS))
@@ -442,7 +450,9 @@ fn poll_feed(
             bail!("unexpected GitHub page size");
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        count += ingest(&tx, config, repo, feed, &batch, &observed)?;
+        let mut own = own_pr::Save::begin(&tx, config);
+        count += ingest(&tx, config, repo, feed, &batch, &observed, &mut own)?;
+        warnings.extend(own.finish(&tx));
         if batch.len() < PAGE_SIZE {
             // Advance only a complete feed, and only to poll start. Overlap handles same-time
             // events and ordinary update propagation delay. Network fetches never hold a txn.
@@ -462,7 +472,7 @@ fn poll_feed(
     bail!("GitHub intake page limit reached; cursor unchanged")
 }
 
-fn poll_with(
+pub(crate) fn poll_with(
     conn: &mut Connection,
     config: &GithubConfig,
     started: DateTime<Utc>,
@@ -472,8 +482,15 @@ fn poll_with(
     for repo in &config.watch_repos {
         validate_repo(repo)?;
         for feed in Feed::ALL {
-            match poll_feed(conn, config, repo, feed, started, &mut fetch) {
-                Ok(n) => report.observations += n,
+            match poll_feed(conn, config, repo, feed, started, &mut fetch, &mut report.warnings) {
+                Ok(n) => {
+                    report.observations += n;
+                    if feed == Feed::Issues && own_pr::is_configured_repo(config, repo) {
+                        if let Err(err) = own_pr::settle(conn, config, started) {
+                            report.warnings.push(format!("own PR check failed: {err}"));
+                        }
+                    }
+                }
                 Err(err) => {
                     // Do not persist raw remote errors or gh output, which may contain private data.
                     // The error string comes solely from our bounded local fetch/parser.
@@ -548,7 +565,7 @@ pub fn run_loop(ws: &Workspace, stop: &AtomicBool, poll_enabled: bool) {
                     fetch_page(endpoint)
                 }) {
                     Ok(report) => {
-                        for error in report.failures {
+                        for error in report.failures.into_iter().chain(report.warnings) {
                             crate::db::append_swarm_log(ws, "WARN", "gh-intake", &error);
                         }
                     }

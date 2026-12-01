@@ -18,6 +18,7 @@ pub mod merge;
 pub mod models;
 pub mod ocr;
 pub mod operator;
+pub mod own_pr;
 pub mod pm;
 pub mod proc_util;
 pub mod push;
@@ -1713,6 +1714,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                     note,
                     sha,
                     pr,
+                    landing_record,
                 } => {
                     let who = actor
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
@@ -1722,7 +1724,18 @@ pub fn run(cli: Cli) -> Result<i32> {
                         && pre.review_tier == "standard"
                         && pre.status != "approved"
                         && !review::has_approved_or_waived_review(&conn, id)?;
-                    let m = merge::set_merge_status(
+                    // Optional proof that land-pr created this PR. A bad record is never an error.
+                    let (record, record_problem) = match own_pr::load_landing_record(
+                        &landing_record,
+                        &ws.config.github,
+                        &status,
+                        sha.as_deref(),
+                        pr,
+                    ) {
+                        Ok(record) => (record, None),
+                        Err(reason) => (None, Some(reason)),
+                    };
+                    let m = merge::set_merge_status_with_record(
                         &conn,
                         id,
                         &status,
@@ -1730,7 +1743,16 @@ pub fn run(cli: Cli) -> Result<i32> {
                         note.as_deref(),
                         sha.as_deref(),
                         pr,
+                        record.as_ref(),
                     )?;
+                    if let Some(reason) = record_problem {
+                        use std::io::Write;
+                        // Not eprintln!, which panics if stderr is closed.
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "warning: landing record not used ({reason}); the PR stays new in Inbound"
+                        );
+                    }
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&m)?);
                     } else {
