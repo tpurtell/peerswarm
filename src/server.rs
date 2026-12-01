@@ -11,6 +11,7 @@ use crate::merge;
 use crate::models::{now_iso, GpuSnapshotRecord, PaneSnapshotRecord};
 use crate::operator;
 use crate::pm;
+use crate::prompt_alerts;
 use crate::push;
 use crate::resource;
 use crate::review;
@@ -202,19 +203,26 @@ fn last_server_prompt(conn: &Connection, peer_id: &str) -> Result<Option<String>
         .optional()?)
 }
 
-/// Save what this check saw. True if that's a change, and nothing else saved one since `last` was read. So if two
-/// servers run by mistake, only one can alert for the same change.
-fn save_server_prompt(conn: &Connection, peer_id: &str, last: Option<&str>, now: &str) -> Result<bool> {
+/// Save what this check saw, and run `with` in the same transaction. Returns what `with` did if that's a change, and
+/// nothing else saved one since `last` was read. So if two servers run by mistake, only one can alert for the same change.
+fn save_server_prompt<T>(
+    conn: &Connection,
+    peer_id: &str,
+    last: Option<&str>,
+    now: &str,
+    with: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<Option<T>> {
     if last == Some(now) {
-        return Ok(false);
+        return Ok(None);
     }
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if last_server_prompt(&tx, peer_id)?.as_deref() != last {
-        return Ok(false);
+        return Ok(None);
     }
     db::set_meta(&tx, &server_prompt_key(peer_id), now)?;
+    let done = with(&tx)?;
     tx.commit()?;
-    Ok(true)
+    Ok(Some(done))
 }
 
 /// Run one full collector pass (panes, status-bar usage, JSONL tokens/subagents, durable jobs,
@@ -227,6 +235,20 @@ pub fn collect_once(
     run_failover: bool,
     run_watchdog: bool,
 ) {
+    let _ = collect_pass(ws, conn, sample_gpus, probe_usage, run_failover, run_watchdog);
+}
+
+/// `collect_once`. Returns the names of the core steps that failed: the ones that prompt alerts need. Other steps are
+/// optional, so one that fails doesn't count. One that hangs stops the whole pass.
+fn collect_pass(
+    ws: &Workspace,
+    conn: &mut Connection,
+    sample_gpus: bool,
+    probe_usage: bool,
+    run_failover: bool,
+    run_watchdog: bool,
+) -> Vec<&'static str> {
+    let mut failed = Vec::new();
     // 1. Reap dead resource leases, refresh local durable jobs, and automatically reconcile any
     //    orphaned fenced remote jobs within a strict 5s tick budget.
     let _ = resource::reap_dead_tickets(conn);
@@ -255,57 +277,66 @@ pub fn collect_once(
     // 3. Probe peer health + capture live ANSI panes + passive status-bar scrape
     for (peer_id, peer_cfg) in &ws.config.peers {
         let last_prompt = last_server_prompt(conn, peer_id);
-        let Ok((health, screen_read)) = tmux::probe_peer_health_and_screen(ws, conn, peer_id) else {
+        if last_prompt.is_err() {
+            failed.push("read the saved prompt");
+        }
+        let Ok((health, screen)) = tmux::probe_peer_health_and_screen(ws, conn, peer_id) else {
+            failed.push("check a coordinator");
+            let input = prompt_alerts::Input::cannot_read(Utc::now().timestamp());
+            if let Ok(next) = prompt_alerts::save_same(conn, peer_id, None, &input) {
+                prompt_alerts::act(ws, conn, peer_id, next);
+            }
             continue;
         };
 
         // Alert operator via Web Push once per distinct interactive CLI approval/trust prompt. Compare with the
         // server's own last readable check, because any other check can change the `peers` row first (Item #159).
-        let mut new_prompt = false;
-        if screen_read {
-            let prompt = if health.status == "asking" {
-                let hash = health.status_evidence_hash.as_deref().unwrap_or("");
-                format!("{}:{hash}", health.pane_pid.unwrap_or(0))
+        // `prompt_alerts` combines that with DeepSeek's screen state, and adds reminders and Seen (Item #153).
+        let now = Utc::now().timestamp();
+        let saved = if let Some(screen) = &screen {
+            let asking = health.status == "asking";
+            let prompt = if asking {
+                prompt_alerts::prompt_row(health.pane_pid, health.status_evidence_hash.as_deref())
             } else {
                 NO_PROMPT.to_string()
             };
-            match last_prompt.and_then(|last| save_server_prompt(conn, peer_id, last.as_deref(), &prompt)) {
-                Ok(changed) => new_prompt = changed && prompt != NO_PROMPT,
-                Err(_) => db::append_swarm_log(
+            let pid = health.pane_pid.unwrap_or(0);
+            let read = (asking || prompt_alerts::needs_read(conn, peer_id))
+                .then(|| tmux::read_screen(&health.tmux_target, 120, true).ok().flatten())
+                .flatten()
+                .filter(|r| r.pid == pid);
+            let seen = |changed| if asking { prompt_alerts::Check::Prompt { changed } } else { prompt_alerts::Check::NoPrompt { changed } };
+            let input = prompt_alerts::Input {
+                check: seen(true),
+                process: Some(prompt_alerts::Process::of(pid)), // Always known here, so a new prompt always alerts
+                macs: if asking { prompt_alerts::Macs::of(ws, &prompt, screen, pid, read.as_ref()) } else { None },
+                dismissed: health.status_dismissed,
+                ds: prompt_alerts::read_ds(ws, conn, peer_id, read.as_ref()),
+                reminders_on: ws.config.alerts.reminders,
+                now,
+            };
+            let same = prompt_alerts::Input { check: seen(false), ..input.clone() };
+            let save_change = |tx: &Connection| prompt_alerts::save_change(tx, peer_id, &input);
+            last_prompt
+                .and_then(|last| save_server_prompt(conn, peer_id, last.as_deref(), &prompt, save_change))
+                .and_then(|done| match done {
+                    Some(next) => Ok(next),
+                    None => prompt_alerts::save_same(conn, peer_id, Some((&server_prompt_key(peer_id), &prompt)), &same),
+                })
+        } else {
+            prompt_alerts::save_same(conn, peer_id, None, &prompt_alerts::Input::cannot_read(now))
+        };
+        match saved {
+            Ok(next) => prompt_alerts::act(ws, conn, peer_id, next),
+            Err(_) => {
+                failed.push("save the prompt check");
+                db::append_swarm_log(
                     ws,
                     "WARN",
                     "peer-asking",
                     &format!("Could not save whether '{peer_id}' shows a prompt, so nothing was sent; the next check tries again"),
-                ),
+                );
             }
-        }
-        if new_prompt && !health.status_dismissed {
-            let detail = health
-                .status_evidence
-                .clone()
-                .or_else(|| health.diagnostic.clone())
-                .unwrap_or_else(|| "Interactive trust or approval prompt in terminal".to_string());
-            db::append_swarm_log(
-                ws,
-                "WARN",
-                "peer-asking",
-                &format!("Peer '{peer_id}' waiting on interactive prompt: {detail}"),
-            );
-            let _ = db::log_event(
-                conn,
-                "peer.asking",
-                peer_id,
-                &format!("{peer_id} waiting on interactive prompt: {detail}"),
-                None,
-            );
-            crate::push::notify_async(
-                ws,
-                format!("PeerSwarm: {peer_id} needs approval"),
-                detail,
-                format!("/#status/{peer_id}"),
-                format!("peerswarm-asking-{peer_id}"),
-                None,
-            );
         }
         if health.pane_alive {
             if let Ok((ansi, plain, w, h)) = tmux::capture_pane_ansi(&health.tmux_target, 140) {
@@ -432,6 +463,7 @@ pub fn collect_once(
             );
         }
     }
+    failed
 }
 
 fn collector_loop(
@@ -456,6 +488,7 @@ fn collector_loop(
         })
         .unwrap_or(0);
     let mut first_pass = true;
+    let mut last_failed = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
         let do_gpu = first_pass || last_gpu.elapsed() >= gpu_every;
@@ -465,8 +498,9 @@ fn collector_loop(
             && !ws.config.github.watch_repos.is_empty()
             && (first_pass || last_gh_watch.elapsed() >= gh_watch_every);
 
+        let mut failed = vec!["open the database"];
         if let Ok(mut conn) = db::open_workspace_db(&ws) {
-            collect_once(
+            failed = collect_pass(
                 &ws,
                 &mut conn,
                 do_gpu,
@@ -507,6 +541,12 @@ fn collector_loop(
             first_pass = false;
             version.fetch_add(1, Ordering::Relaxed);
         }
+        failed.sort_unstable();
+        failed.dedup();
+        if failed != last_failed && !failed.is_empty() {
+            db::append_swarm_log(&ws, "WARN", "collector", &format!("No heartbeat, because these steps failed: {}", failed.join(", ")));
+        }
+        last_failed = failed;
 
         let sleep_until = Instant::now() + poll_every;
         while Instant::now() < sleep_until && !stop.load(Ordering::Relaxed) {
@@ -792,6 +832,8 @@ fn handle_connection(
                     | "/api/operator/read"
                     | "/api/operator/budget-refresh"
                     | "/api/operator/ocr"
+                    | "/api/operator/prompt/alerts"
+                    | "/api/operator/prompt/seen"
                     | "/api/operator/github-intake/read"
                     | "/api/operator/github-intake/propose"
                     | "/api/operator/github-intake/work-item"
@@ -1154,6 +1196,11 @@ fn handle_connection(
                 }
                 Err(err) => write_auth_error(&mut stream, &err),
             };
+        }
+
+        if matches!(path, "/api/operator/prompt/alerts" | "/api/operator/prompt/seen") {
+            let seen = path.ends_with("/seen");
+            return handle_prompt_post(&mut stream, &ws, &conn, &caller, has_session_header, seen, &body_buf, renew_cookie.as_deref());
         }
 
         drop(conn);
@@ -4406,6 +4453,69 @@ fn handle_get_operator_attachment(
     stream.write_all(&bytes)?;
     stream.flush()?;
     Ok(())
+}
+
+/// `POST /api/operator/prompt/alerts` (a coordinator's open alerts) and `.../seen` (stop one alert's reminders), item
+/// #153. Both need a signed-in browser session and its CSRF header. The operator token isn't enough. Neither has any
+/// screen text, and POST keeps them out of every cache and the read-only proxy.
+#[allow(clippy::too_many_arguments)]
+fn handle_prompt_post(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    conn: &Connection,
+    caller: &auth::CallerAuth,
+    has_session_header: bool,
+    seen: bool,
+    body: &[u8],
+    renew_cookie: Option<&str>,
+) -> Result<()> {
+    let signed_out = || auth::AuthError::new(401, "session_required", "Sign in on this device to see or mark alerts.");
+    let Some(session) = caller.session_token_hash.as_deref().filter(|_| caller.session.is_some()) else {
+        return write_auth_error(stream, &signed_out());
+    };
+    if !has_session_header {
+        return write_auth_error(
+            stream,
+            &auth::AuthError::new(403, "session_header_required", "missing required X-PeerSwarm-Session: 1 header"),
+        );
+    }
+    let body: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let Some(peer) = body["peer"].as_str().filter(|p| ws.config.peers.contains_key(*p)) else {
+        return write_auth_error(stream, &auth::AuthError::new(404, "unknown_peer", "unknown coordinator"));
+    };
+    let active = |c: &Connection| prompt_alerts::session_is_active(ws, c, session);
+    let answer = if seen {
+        let Some(id) = body["id"].as_str().filter(|id| !id.is_empty()) else {
+            return write_auth_error(stream, &auth::AuthError::new(400, "bad_request", "missing alert id"));
+        };
+        let result = prompt_alerts::mark_seen(ws, conn, peer, id, Utc::now().timestamp(), active);
+        let log = match &result {
+            Ok(prompt_alerts::Seen::Saved(_)) => "Seen saved",
+            Ok(prompt_alerts::Seen::Already(_)) => "Seen was already saved",
+            Ok(prompt_alerts::Seen::Changed) => "Seen not saved, because that isn't an open alert for the same process",
+            Ok(prompt_alerts::Seen::SignedOut) => "Seen not saved, because the session ended",
+            Err(_) => "Seen not saved, because of an error",
+        };
+        db::append_swarm_log(ws, "INFO", "prompt-alert", &format!("'{peer}': {log}"));
+        match result {
+            Ok(prompt_alerts::Seen::Saved(at)) => serde_json::json!({ "ok": true, "code": "seen", "seen_at": prompt_alerts::iso(at) }),
+            Ok(prompt_alerts::Seen::Already(at)) => serde_json::json!({ "ok": true, "code": "already_seen", "seen_at": prompt_alerts::iso(at) }),
+            Ok(prompt_alerts::Seen::Changed) => {
+                return write_auth_error(stream, &auth::AuthError::new(409, "prompt_changed", "That alert has changed or ended. Check again."));
+            }
+            Ok(prompt_alerts::Seen::SignedOut) => return write_auth_error(stream, &signed_out()),
+            Err(_) => return write_auth_error(stream, &auth::AuthError::new(500, "seen_failed", "Seen could not be saved. Nothing changed.")),
+        }
+    } else {
+        match prompt_alerts::alerts_json(ws, conn, peer) {
+            Ok(alerts) => alerts,
+            Err(_) => return write_auth_error(stream, &auth::AuthError::new(500, "alerts_failed", "The alerts could not be read.")),
+        }
+    };
+    if !seen && !active(conn) {
+        return write_auth_error(stream, &signed_out());
+    }
+    write_response_with_opt_cookie(stream, 200, "OK", "application/json", answer.to_string().as_bytes(), false, renew_cookie)
 }
 
 fn write_auth_error(stream: &mut TcpStream, err: &auth::AuthError) -> Result<()> {

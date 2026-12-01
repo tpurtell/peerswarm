@@ -2145,6 +2145,32 @@ fn look_if_ready(pane: &PaneProcess, options: &[&str]) -> Result<Option<String>>
     Ok((state.trim() == format!("0 0 {} {}", pane.pid, pane.id)).then(|| strip_ansi(screen)))
 }
 
+/// One read of a pane for the prompt view. tmux gives the pane's state and its rows in the same call.
+pub(crate) struct ScreenRead {
+    pub pane: String,
+    pub pid: i64,
+    pub width: usize,
+    pub height: usize,
+    /// Up to `history` rows above the visible screen, then every visible row. Exactly as tmux gave it, not cleaned up.
+    pub text: String,
+}
+
+/// Read-only. None if the pane is missing, dead or in copy mode, or if tmux doesn't give a full answer. `joined` puts
+/// rows that tmux itself wrapped back on one line.
+pub(crate) fn read_screen(target: &str, history: usize, joined: bool) -> Result<Option<ScreenRead>> {
+    let start = format!("-{history}");
+    let mut args = vec!["display-message", "-p", "-t", target, "#{pane_in_mode} #{pane_dead} #{pane_pid} #{pane_id} #{pane_width} #{pane_height}",
+        ";", "capture-pane", "-p", "-t", target, "-S", &start];
+    if joined { args.push("-J"); }
+    let out = tmux_cmd(&args)?;
+    if !out.status.success() { return Ok(None); }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some((state, rows)) = text.split_once('\n') else { return Ok(None); };
+    let ["0", "0", pid, pane, width, height] = state.split_whitespace().collect::<Vec<_>>()[..] else { return Ok(None); };
+    let (Ok(pid), Ok(width), Ok(height)) = (pid.parse(), width.parse(), height.parse()) else { return Ok(None); };
+    Ok(Some(ScreenRead { pane: pane.to_string(), pid, width, height, text: rows.to_string() }))
+}
+
 /// Rows of agy's usage screen. tmux and Rust use the same text, so it has no
 /// commas, braces or "#", which mean something else in a tmux format.
 pub(crate) const AGY_USAGE_HEADING: &str = "^[^ ]+ Models & Quota$";
@@ -2588,6 +2614,36 @@ fn extract_asking_evidence(bottom_lines: &[&str], fallback: &str) -> String {
     truncate_evidence(&clean_modal_line(fallback))
 }
 
+/// The first and last rows of an approval prompt: the solid line above it, and its question. None if either one isn't
+/// there. This only finds a prompt's edges. It never decides whether there is one (item #153).
+pub(crate) fn prompt_rows(lines: &[&str]) -> Option<(usize, usize)> {
+    let shown: Vec<usize> = (0..lines.len()).filter(|&i| !lines[i].trim().is_empty()).collect();
+    let question = shown.iter().rev().take(14).copied()
+        .find(|&i| clean_modal_line(lines[i]).to_ascii_lowercase().contains("do you want to proceed?"))?;
+    let solid = |l: &str| l.trim().chars().count() >= 20 && l.trim().chars().all(|c| matches!(c, '─' | '━' | '═'));
+    let top = (0..question).rev().find(|&i| solid(lines[i]))?;
+    Some((top, question))
+}
+
+/// Rows can be left out of a prompt, and scrolling or resizing it can change which ones.
+pub(crate) fn prompt_may_be_cut(rows: &[&str]) -> bool {
+    rows.iter().any(|l| l.contains('…') || l.contains("...") || l.to_ascii_lowercase().contains("more line"))
+}
+
+/// All the text between a prompt's edges, so two prompts with the same reason can be told apart. It has no spaces,
+/// frames or lines, so wrapping it differently doesn't change it. The choices and their cursor are below the question,
+/// so they aren't in it. None if an edge isn't visible, or if rows may be left out.
+pub(crate) fn whole_prompt(screen: &str) -> Option<String> {
+    let cleaned = strip_ansi(screen);
+    let lines: Vec<&str> = cleaned.lines().collect();
+    let (top, question) = prompt_rows(&lines)?;
+    if prompt_may_be_cut(&lines[top..]) { return None; }
+    let frame = |c: char| c.is_whitespace() || matches!(c, '│' | '┃' | '|');
+    let text = lines[top + 1..=question].iter().filter(|l| !is_box_rule_line(l))
+        .flat_map(|l| l.trim_matches(frame).chars()).filter(|c| !c.is_whitespace()).collect();
+    Some(text)
+}
+
 /// Detect active interactive trust/approval modals sitting at the bottom of the pane.
 /// Checked before `busy_re` because modal footers like `Enter to confirm · Esc to cancel`
 /// and `Esc to cancel · Tab to amend` contain `Esc to cancel`, which otherwise trips `busy_re`.
@@ -2876,8 +2932,8 @@ pub fn probe_peer_health(ws: &Workspace, conn: &Connection, peer_id: &str) -> Re
     Ok(probe_peer_health_and_screen(ws, conn, peer_id)?.0)
 }
 
-/// `probe_peer_health`, and whether it could read the screen. If it couldn't, its status says nothing about a prompt.
-pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<(PeerHealth, bool)> {
+/// `probe_peer_health`, and the screen it used. None if it couldn't read it. Then its status says nothing about a prompt.
+pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<(PeerHealth, Option<String>)> {
     let peer_cfg = ws
         .config
         .peers
@@ -2905,7 +2961,7 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds().max(0));
 
-    let mut screen_read = false;
+    let mut screen_read = None;
     let (pane_alive, pane_pid, child_count, mut status, mut diagnostic, mut status_evidence) =
         if let Some((dead, pid)) = pane_info(&target) {
             if dead {
@@ -2920,9 +2976,8 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
             } else {
                 let tree = process_tree(pid);
                 let children = tree.len().saturating_sub(1);
-                let screen = capture_pane(&target, 120);
-                screen_read = screen.is_ok();
-                let (cls, diag, ev) = classify_screen_with_evidence(&peer_cfg.cli, &screen.unwrap_or_default());
+                screen_read = capture_pane(&target, 120).ok();
+                let (cls, diag, ev) = classify_screen_with_evidence(&peer_cfg.cli, screen_read.as_deref().unwrap_or_default());
                 (true, Some(pid), children, cls.to_string(), diag, ev)
             }
         } else {
