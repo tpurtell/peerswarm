@@ -5,17 +5,32 @@ use crate::db::open_db;
 use crate::github_intake::{self as intake, poll_with, PollReport};
 use crate::merge;
 use serde_json::json;
+use std::cell::RefCell;
 use tempfile::{tempdir, TempDir};
 
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const OTHER_HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
 const CREATED: &str = "2026-12-01T03:00:00Z";
 const CLOSED: &str = "2026-12-01T03:00:05Z";
+/// The status write saves this time, and its event is saved a second later.
+const SAVED: &str = "2026-12-01T03:00:29Z";
 const LANDED: &str = "2026-12-01T03:00:30Z";
 const POLL1: &str = "2026-12-01T03:10:00Z";
 const POLL2: &str = "2026-12-01T03:40:00Z";
 const TITLE: &str = "Example landing";
 const BODY: &str = "Line one\nLine two\n";
+
+thread_local! {
+    /// Called once for each event row that the history scan reads on this thread.
+    static DURING_SCAN: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+pub(super) fn during_scan() {
+    DURING_SCAN.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
 
 fn at(text: &str) -> DateTime<Utc> {
     instant(text).unwrap()
@@ -71,18 +86,33 @@ fn poll(c: &mut Connection, cfg: &GithubConfig, t: &str, rows: &[Value]) {
     let report = poll_repo(c, cfg, t, "demo/project", rows);
     assert!(report.warnings.is_empty(), "poll warned: {:?}", report.warnings);
 }
-/// Queues and lands one merge. The event time is set, so no test depends on the real clock.
-fn land_as(c: &Connection, number: i64, head: &str, rec: Option<&LandingRecord>, event_at: &str) -> i64 {
+/// Queues and lands one merge. Both times are set, so no test depends on the real clock.
+fn land_as(
+    c: &Connection,
+    number: i64,
+    head: &str,
+    rec: Option<&LandingRecord>,
+    saved_at: &str,
+    event_at: &str,
+) -> i64 {
     let m = merge::enqueue_merge(c, None, "work/x", "dev", Some(head), "claude", "s", None).unwrap();
     merge::set_merge_status_with_record(c, m.id, "merged", "agy", None, Some(head), Some(number), rec)
         .unwrap();
-    c.execute("UPDATE events SET created_at=?1 WHERE id=(SELECT MAX(id) FROM events)", [event_at])
-        .unwrap();
-    c.execute("UPDATE merges SET updated_at=?1 WHERE id=?2", params![CREATED, m.id]).unwrap();
+    set_times(c, m.id, saved_at, event_at);
     m.id
 }
+/// Moves the last status write and its event, as if they had been saved at these times.
+fn set_times(c: &Connection, merge_id: i64, saved_at: &str, event_at: &str) {
+    c.execute("UPDATE merges SET updated_at=?1 WHERE id=?2", params![saved_at, merge_id]).unwrap();
+    c.execute(
+        "UPDATE events SET created_at=?1,details_json=json_set(details_json,'$.row_updated_at',?2)
+         WHERE id=(SELECT MAX(id) FROM events)",
+        params![event_at, saved_at],
+    )
+    .unwrap();
+}
 fn land(c: &Connection, number: i64) -> i64 {
-    land_as(c, number, HEAD, Some(&record(number)), LANDED)
+    land_as(c, number, HEAD, Some(&record(number)), SAVED, LANDED)
 }
 fn is_new(c: &Connection, remote: i64) -> bool {
     c.query_row(
@@ -112,6 +142,7 @@ struct Case {
     row: Value,
     record: Option<LandingRecord>,
     head: &'static str,
+    saved_at: &'static str,
     event_at: &'static str,
     /// Run after the landing: `{m}` is the merge ID.
     sql: &'static str,
@@ -122,6 +153,7 @@ fn run(case: &str, seen: bool, change: impl Fn(&mut Case)) {
             row: row(101),
             record: Some(record(101)),
             head: HEAD,
+            saved_at: SAVED,
             event_at: LANDED,
             sql: "",
         };
@@ -131,7 +163,7 @@ fn run(case: &str, seen: bool, change: impl Fn(&mut Case)) {
             poll(&mut c, &config(), POLL1, &[k.row.clone()]);
             assert_new(&c, 101, &format!("{case}: before the landing was saved"));
         }
-        let merge_id = land_as(&c, 101, k.head, k.record.as_ref(), k.event_at);
+        let merge_id = land_as(&c, 101, k.head, k.record.as_ref(), k.saved_at, k.event_at);
         c.execute_batch(&k.sql.replace("{m}", &merge_id.to_string())).unwrap();
         let rows = if poll_first { vec![] } else { vec![k.row.clone()] };
         poll(&mut c, &config(), POLL2, &rows);
@@ -197,8 +229,10 @@ fn poll_at_every_point_of_the_landing() {
     poll(&mut c, &config(), "2026-12-01T03:00:40Z", &[row(101)]);
     assert_new(&c, 101, "merged, event not saved");
     c.execute_batch(&format!(
-        "UPDATE held SET created_at='{LANDED}'; INSERT INTO events SELECT * FROM held;
-         UPDATE merges SET updated_at='{LANDED}';"
+        "UPDATE held SET created_at='{LANDED}',
+             details_json=json_set(details_json,'$.row_updated_at','{SAVED}');
+         INSERT INTO events SELECT * FROM held;
+         UPDATE merges SET updated_at='{SAVED}';"
     ))
     .unwrap();
     poll(&mut c, &config(), POLL2, &[]);
@@ -250,11 +284,17 @@ fn merge_row_must_be_the_only_match_and_merged() {
             Box::leak(format!("UPDATE merges SET status='{status}' WHERE id={{m}}").into_boxed_str());
         run(&format!("merge status {status}"), false, |k| k.sql = sql);
     }
-    run("changes to other merge fields by the event's time", true, |k| {
+    run("changes to other merge fields at the same time", true, |k| {
         k.sql = "UPDATE merges SET reviewer_peer='codex',note='n' WHERE id={m}"
     });
     run("the merge row changed after the event", false, |k| {
         k.sql = "UPDATE merges SET reviewer_peer='codex',updated_at='2026-12-01T03:00:31Z' WHERE id={m}"
+    });
+    run("the merge row has an earlier time", false, |k| {
+        k.sql = "UPDATE merges SET updated_at='2026-12-01T03:00:28Z' WHERE id={m}"
+    });
+    run("the event has no row time", false, |k| {
+        k.sql = "UPDATE events SET details_json=json_remove(details_json,'$.row_updated_at')"
     });
     run("an invalid time on the merge row", false, |k| {
         k.sql = "UPDATE merges SET updated_at='soon' WHERE id={m}"
@@ -262,7 +302,7 @@ fn merge_row_must_be_the_only_match_and_merged() {
     // The number was moved to a different PR with the same text and times.
     let (_dir, mut c) = db();
     poll(&mut c, &config(), POLL1, &[row(102)]);
-    land_as(&c, 102, HEAD, Some(&record(101)), LANDED);
+    land_as(&c, 102, HEAD, Some(&record(101)), SAVED, LANDED);
     poll(&mut c, &config(), POLL2, &[]);
     assert_new(&c, 102, "a reused PR number");
 }
@@ -354,6 +394,7 @@ fn github_times_must_fit_the_landing() {
             k.row[key] = json!(t);
         }
         k.row["pull_request"]["merged_at"] = json!(t);
+        k.saved_at = "2026-12-01T03:04:59Z";
         k.event_at = "2026-12-01T03:05:00Z";
     };
     run("closed_after_60s_is_seen", true, |k| closed_at(k, "2026-12-01T03:01:00Z"));
@@ -380,14 +421,30 @@ fn github_times_must_fit_the_landing() {
 
 #[test]
 fn local_event_time_is_one_more_check_and_never_the_only_one() {
-    run("event in the same second as closing", true, |k| k.event_at = CLOSED);
-    run("event one second before closing (slow local clock)", false, |k| {
-        k.event_at = "2026-12-01T03:00:04Z"
-    });
-    run("an invalid event time", false, |k| k.event_at = "soon");
-    run("a fast local clock alone", true, |k| k.event_at = "2026-12-01T09:00:00Z");
+    let times = |saved: &'static str, event: &'static str| {
+        move |k: &mut Case| {
+            k.saved_at = saved;
+            k.event_at = event;
+        }
+    };
+    run("saved in the same second as closing", true, times(CLOSED, CLOSED));
+    run(
+        "closed between the row save and its event",
+        false,
+        times("2026-12-01T03:00:04Z", LANDED),
+    );
+    run(
+        "event and row before closing (slow local clock)",
+        false,
+        times("2026-12-01T03:00:04Z", "2026-12-01T03:00:04Z"),
+    );
+    run("event before its own row", false, times(LANDED, SAVED));
+    run("an invalid event time", false, times(SAVED, "soon"));
+    run("an invalid row time in both places", false, times("soon", LANDED));
+    let fast = "2026-12-01T09:00:00Z";
+    run("a fast local clock alone", true, times(fast, fast));
     run("a fast local clock cannot hide an edit", false, |k| {
-        k.event_at = "2026-12-01T09:00:00Z";
+        times(fast, fast)(k);
         k.row["updated_at"] = json!("2026-12-01T03:20:00Z");
     });
 }
@@ -589,22 +646,229 @@ fn a_failed_mark_rolls_back_and_the_next_poll_retries() {
     }
 }
 
+fn entry_key(c: &Connection, number: i64) -> String {
+    let sql = "SELECT id FROM gh_intake WHERE remote_id=?1";
+    let id: i64 = c.query_row(sql, [format!("id:{}", number * 10)], |r| r.get(0)).unwrap();
+    format!("{OBS_PREFIX}{id}")
+}
+fn labelled(number: i64) -> Value {
+    let mut row = row(number);
+    row["labels"] = json!([{"name": "x"}]);
+    row
+}
+
 #[test]
-fn a_failed_observation_keeps_the_intake_save_and_starts_again() {
+fn a_failed_new_observation_affects_only_its_own_pr() {
     let (_dir, mut c) = db();
+    let start = state(&c).start_id;
     c.execute_batch(
-        "CREATE TRIGGER fail BEFORE INSERT ON schema_meta WHEN NEW.key GLOB 'gh_own_pr_obs:*'
+        "CREATE TRIGGER fail BEFORE INSERT ON schema_meta WHEN NEW.key='gh_own_pr_obs:1'
          BEGIN SELECT RAISE(ABORT,'made-up failure'); END;",
     )
     .unwrap();
-    let report = poll_repo(&mut c, &config(), POLL1, "demo/project", &[row(101)]);
-    assert_eq!((report.observations, report.warnings.len()), (1, 1));
+    let report = poll_repo(&mut c, &config(), POLL1, "demo/project", &[row(101), row(102)]);
+    assert_eq!((report.observations, report.warnings.len()), (2, 1));
     c.execute_batch("DROP TRIGGER fail").unwrap();
     land(&c, 101);
-    poll(&mut c, &config(), POLL2, &[row(101)]);
+    land(&c, 102);
+    poll(&mut c, &config(), POLL2, &[row(101), row(102)]);
     assert_new(&c, 101, "its observation was never saved");
-    let id: i64 = c.query_row("SELECT MAX(id) FROM gh_intake", [], |r| r.get(0)).unwrap();
-    assert!(state(&c).start_id >= id, "the starting ID must move past the entry");
+    assert_seen(&c, 102, "another PR in the same save");
+    assert_eq!(state(&c).start_id, start);
+}
+
+#[test]
+fn a_failed_delete_keeps_only_that_pr_new() {
+    for (case, undone) in [
+        ("a failed delete, then a poll without the PR", false),
+        ("a failed delete, then the label was undone", true),
+    ] {
+        let (_dir, mut c) = db();
+        poll(&mut c, &config(), POLL1, &[row(101), row(102)]);
+        let start = state(&c).start_id;
+        let key = entry_key(&c, 101);
+        let revision = |c: &Connection| -> String {
+            c.query_row("SELECT revision FROM gh_intake WHERE remote_id='id:1010'", [], |r| r.get(0)).unwrap()
+        };
+        let before = revision(&c);
+        // Nothing can change this PR's observation: no insert, update or delete.
+        c.execute_batch(&format!(
+            "CREATE TRIGGER f1 BEFORE DELETE ON schema_meta WHEN OLD.key='{key}' BEGIN SELECT RAISE(ABORT,'x'); END;
+             CREATE TRIGGER f2 BEFORE INSERT ON schema_meta WHEN NEW.key='{key}' BEGIN SELECT RAISE(ABORT,'x'); END;
+             CREATE TRIGGER f3 BEFORE UPDATE ON schema_meta WHEN OLD.key='{key}' BEGIN SELECT RAISE(ABORT,'x'); END;"
+        ))
+        .unwrap();
+        let rows = [labelled(101), row(102), row(103)];
+        let report =
+            poll_repo(&mut c, &config(), "2026-12-01T03:12:00Z", "demo/project", &rows);
+        assert_eq!(report.observations, 3, "{case}");
+        assert!(!report.warnings.is_empty(), "{case}");
+        assert_eq!(revision(&c), before, "a label must not change the revision");
+        assert!(meta(&c, &key).unwrap().is_some(), "the old observation is still there");
+        c.execute_batch("DROP TRIGGER f1; DROP TRIGGER f2; DROP TRIGGER f3;").unwrap();
+        for number in [101, 102, 103] {
+            land(&c, number);
+        }
+        let rows = if undone { vec![row(101)] } else { vec![] };
+        poll(&mut c, &config(), POLL2, &rows);
+        assert_new(&c, 101, case);
+        assert_seen(&c, 102, "another PR that was confirmed in the same save");
+        assert_seen(&c, 103, "another PR that was added in the same save");
+        assert_eq!(state(&c).start_id, start);
+    }
+}
+
+#[test]
+fn one_failed_check_does_not_stop_the_others() {
+    let (_dir, mut c) = db();
+    poll(&mut c, &config(), POLL1, &[row(101), row(102)]);
+    land(&c, 101);
+    land(&c, 102);
+    let key = entry_key(&c, 101);
+    c.execute_batch(&format!(
+        "CREATE TRIGGER fail BEFORE DELETE ON schema_meta WHEN OLD.key='{key}'
+         BEGIN SELECT RAISE(ABORT,'made-up failure'); END;"
+    ))
+    .unwrap();
+    let report = poll_repo(&mut c, &config(), POLL2, "demo/project", &[]);
+    assert_eq!(report.warnings.len(), 1);
+    assert_new(&c, 101, "its own check failed");
+    assert_seen(&c, 102, "another PR's check failed");
+}
+
+#[test]
+fn a_save_that_sqlite_rolls_back_never_moves_the_cursor() {
+    let (_dir, mut c) = db();
+    let cursor = |c: &Connection| -> Option<String> {
+        let sql = "SELECT cursor FROM gh_intake_poll WHERE repo='demo/project' AND feed='issues'";
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let before = cursor(&c);
+    c.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON schema_meta WHEN NEW.key GLOB 'gh_own_pr_obs:*'
+         BEGIN SELECT RAISE(ROLLBACK,'made-up failure'); END;",
+    )
+    .unwrap();
+    let report = poll_with(&mut c, &config(), at(POLL1), |endpoint| {
+        Ok(if endpoint.starts_with("repos/demo/project/issues?") { vec![row(101)] } else { vec![] })
+    })
+    .unwrap();
+    assert_eq!(cursor(&c), before, "WRONGLY HIDDEN: the cursor moved past a rolled-back save");
+    assert_eq!(report.failures.len(), 1);
+    c.execute_batch("DROP TRIGGER fail").unwrap();
+    poll(&mut c, &config(), POLL2, &[row(101)]);
+    assert_new(&c, 101, "saved by the next poll");
+}
+
+#[test]
+fn a_pr_returned_twice_in_one_poll_is_two_saves() {
+    let (_dir, mut c) = db();
+    c.execute_batch(
+        "CREATE TRIGGER fail BEFORE DELETE ON schema_meta WHEN OLD.key='gh_own_pr_obs:1'
+         BEGIN SELECT RAISE(ABORT,'made-up failure'); END;
+         CREATE TRIGGER fail2 BEFORE UPDATE ON schema_meta WHEN OLD.key='gh_own_pr_obs:1'
+         BEGIN SELECT RAISE(ABORT,'made-up failure'); END;",
+    )
+    .unwrap();
+    poll_with(&mut c, &config(), at(POLL1), |endpoint| {
+        Ok(if !endpoint.starts_with("repos/demo/project/issues?") {
+            vec![]
+        } else if endpoint.contains("&page=1&") {
+            (101..=200).map(row).collect()
+        } else {
+            vec![labelled(101)]
+        })
+    })
+    .unwrap();
+    c.execute_batch("DROP TRIGGER fail; DROP TRIGGER fail2;").unwrap();
+    land(&c, 101);
+    poll(&mut c, &config(), POLL2, &[]);
+    assert_new(&c, 101, "the same poll returned it twice");
+}
+
+/// Runs `work` once, on the given event row of the next scan.
+fn on_scan_row(row: usize, mut work: impl FnMut() + 'static) -> std::rc::Rc<std::cell::Cell<usize>> {
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = count.clone();
+    DURING_SCAN.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            seen.set(seen.get() + 1);
+            if seen.get() == row {
+                work();
+            }
+        }));
+    });
+    count
+}
+fn stop_scan_hook() {
+    DURING_SCAN.with(|hook| *hook.borrow_mut() = None);
+}
+
+#[test]
+fn the_write_lock_is_not_held_while_the_history_is_read() {
+    let (dir, mut c) = db();
+    poll(&mut c, &config(), POLL1, &[row(101)]);
+    const OTHERS: usize = 5000;
+    let tx = c.transaction().unwrap();
+    for n in 0..OTHERS {
+        tx.execute(
+            "INSERT INTO events(kind,actor,summary,details_json,created_at)
+             VALUES('merge.status','agy','s',?1,'2026-11-01T00:00:00Z')",
+            [json!({"merge_id": 100_000 + n, "status": "merged"}).to_string()],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    land(&c, 101);
+    let other = Connection::open(dir.path().join("test.db")).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap(); // a held lock fails at once
+    let rows = on_scan_row(OTHERS / 2, move || {
+        let wrote = other.execute(
+            "INSERT INTO schema_meta(key,value) VALUES('made-up-heartbeat','1')",
+            [],
+        );
+        assert!(wrote.is_ok(), "THE WRITE LOCK WAS HELD DURING THE SCAN");
+    });
+    poll(&mut c, &config(), POLL2, &[]);
+    stop_scan_hook();
+    assert_eq!(rows.get(), OTHERS + 2, "one scan of every merge event");
+    assert_eq!(meta(&c, "made-up-heartbeat").unwrap().as_deref(), Some("1"));
+    assert_seen(&c, 101, "a write by someone else during the scan");
+}
+
+#[test]
+fn a_merge_event_that_changes_during_the_scan_waits_for_the_next_poll() {
+    let added = "INSERT INTO events(kind,actor,summary,details_json,created_at)
+         VALUES('merge.status','agy','s','{\"merge_id\":{m},\"status\":\"rejected\"}','2026-12-01T03:01:00Z')";
+    let unrelated = added.replace("{m}", "999");
+    for (case, sql, seen_later) in [
+        ("an event was added for this merge", added.to_owned(), false),
+        ("an event was added for another merge", unrelated, true),
+        (
+            "this merge's event changed",
+            "UPDATE events SET details_json=json_set(details_json,'$.head_sha','x') WHERE kind='merge.status'".to_owned(),
+            false,
+        ),
+    ] {
+        let (dir, mut c) = db();
+        poll(&mut c, &config(), POLL1, &[row(101)]);
+        let id = land(&c, 101);
+        let other = Connection::open(dir.path().join("test.db")).unwrap();
+        let sql = sql.replace("{m}", &id.to_string());
+        on_scan_row(1, move || {
+            other.execute(&sql, []).unwrap();
+        });
+        poll(&mut c, &config(), POLL2, &[]);
+        stop_scan_hook();
+        assert_new(&c, 101, case);
+        assert_eq!(observations(&c), 1, "{case}");
+        poll(&mut c, &config(), "2026-12-01T04:10:00Z", &[]);
+        if seen_later {
+            assert_seen(&c, 101, case);
+        } else {
+            assert_new(&c, 101, case);
+        }
+    }
 }
 
 #[test]
@@ -698,30 +962,53 @@ fn a_damaged_value_cannot_turn_the_check_off() {
 }
 
 #[test]
-fn a_second_landing_whose_event_is_missing_stays_new() {
-    for (case, second_at, seen) in [
-        ("saved one second after the first event", "2026-12-01T03:00:31Z", false),
-        // Known limit: both are whole seconds, so this one cannot be told apart.
-        ("limit_same_second_second_landing_without_its_event", LANDED, true),
+fn an_older_landing_event_never_proves_a_newer_status_write() {
+    for (case, first_event_at, second_saved_at, seen) in [
+        ("first event, then the second write", LANDED, "2026-12-01T03:00:31Z", false),
+        ("second write, then the first event", "2026-12-01T03:00:32Z", "2026-12-01T03:00:31Z", false),
+        ("second write and first event in one second", LANDED, LANDED, false),
+        // Known limit: whole seconds, so both writes save exactly the same time.
+        ("limit_same_second_two_status_writes", LANDED, SAVED, true),
     ] {
         let (_dir, mut c) = db();
         poll(&mut c, &config(), POLL1, &[row(101)]);
-        let id = land(&c, 101);
-        let rec = record(101);
+        let id = land_as(&c, 101, HEAD, Some(&record(101)), SAVED, first_event_at);
+        // The second write's own event is still missing (or was lost).
+        let second = record(101);
         merge::set_merge_status_with_record(
-            &c, id, "merged", "agy", None, Some(HEAD), Some(101), Some(&rec),
+            &c, id, "merged", "agy", None, Some(HEAD), Some(101), Some(&second),
         )
         .unwrap();
-        // The second status is saved, but its event is not.
         c.execute("DELETE FROM events WHERE id=(SELECT MAX(id) FROM events)", []).unwrap();
-        c.execute("UPDATE merges SET updated_at=?1 WHERE id=?2", params![second_at, id]).unwrap();
-        poll(&mut c, &config(), POLL2, &[]);
-        if seen {
-            assert_seen(&c, 101, case);
-        } else {
-            assert_new(&c, 101, case);
+        c.execute("UPDATE merges SET updated_at=?1 WHERE id=?2", params![second_saved_at, id]).unwrap();
+        for t in [POLL2, "2026-12-01T04:10:00Z"] {
+            poll(&mut c, &config(), t, &[]);
+            if seen {
+                assert_seen(&c, 101, case);
+            } else {
+                assert_new(&c, 101, case);
+            }
         }
     }
+}
+
+#[test]
+fn the_event_saves_the_exact_time_of_its_own_row_write() {
+    let (_dir, c) = db();
+    let m = merge::enqueue_merge(&c, None, "b", "dev", None, "claude", "s", None).unwrap();
+    let rec = record(101);
+    let saved = merge::set_merge_status_with_record(
+        &c, m.id, "merged", "agy", None, Some(HEAD), Some(101), Some(&rec),
+    )
+    .unwrap();
+    let at: String = c
+        .query_row(
+            "SELECT json_extract(details_json,'$.row_updated_at') FROM events ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(at, saved.updated_at);
 }
 
 #[test]
@@ -753,6 +1040,7 @@ fn observations_are_limited_in_time_and_number() {
                 revision: "x".into(),
                 merged_at: CLOSED.into(),
                 saved_at: saved_at.into(),
+                observed_at: saved_at.into(),
             };
             let text = serde_json::to_string(&saved).unwrap();
             put_meta(&c, &format!("{OBS_PREFIX}{}", 1000 + n), &text).unwrap();
