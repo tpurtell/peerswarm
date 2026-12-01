@@ -53,6 +53,7 @@ function load() {
   return { api, env, calls, listeners, view, el };
 }
 const settle = async () => { for (let i = 0; i < 60; i++) await Promise.resolve(); };
+async function check(name, run) { try { await run(); } catch (e) { e.message = `${name}: ${e.message}`; throw e; } }
 
 // ---- drawing: exact and safe ----
 {
@@ -106,7 +107,7 @@ async function open(state = {}, peer = 'claude') {
   p.env.reply = async ({ url, body }) => {
     if (url.startsWith('/api/terminal/screen')) return { json: Object.assign({}, s.screen, { control: { known: true, tag: s.tag } }) };
     if (url.endsWith('/control')) {
-      if (body.action === 'take') { const r = s.take && s.take(body); if (r) return r; s.tag = 'tag' + ++s.n; return { json: { control: 'id' + s.n, tag: s.tag } }; }
+      if (body.action === 'take') { const r = s.take && await s.take(body); if (r) return r; s.tag = 'tag' + ++s.n; return { json: { control: 'id' + s.n, tag: s.tag } }; }
       if (body.action === 'end') s.tag = null;
       return { json: { ok: true } };
     }
@@ -244,6 +245,56 @@ for (const [why, info] of [['view only', { control_on: false }], ['not running',
   p.s.screen = screen({ hash: 'H2' }); p.api.termPoll(); await settle();
   assert.deepEqual([p.api.T().options, p.api.T().tab, p.api.T().hash], [[], 'options', 'H2']);
 }
+// Keys and text entered while a suggestion runs, or while control is being taken with the button, are never sent,
+// whatever the result. The page says so, next to that result.
+const NOT_SENT = "Your last keys or text weren't sent";
+const no = (code) => ({ status: 409, json: { code, error: `Example ${code}.` } });
+for (const [why, setup, shows] of [
+  ['done', { answer: { json: { result: 'done', sent: ['Down', 'Enter'], steps: 2 } } }, 'Done. Sent Down, then Enter.'],
+  ['stopped', { answer: { json: { result: 'stopped', sent: ['Down'], steps: 2 } } }, 'Stopped. Sent Down.'],
+  ['no answer', { answer: 'lost' }, 'It may have been sent.'],
+  ['unknown', { answer: { json: { result: 'unknown' } } }, 'It may have been sent.'],
+  ['refused', { answer: no('screen_changed') }, 'Example screen_changed.'],
+  ['control ended', { answer: no('control_ended') }, 'Example control_ended.'],
+  ['another device takes control', { answer: { json: { result: 'stopped', sent: [], steps: 2 } }, taken: true }, 'Stopped. Sent'],
+  ['control refused', { take: no('other_device') }, 'Another device has control'],
+  ['PeerSwarm is typing', { take: no('peerswarm_typing') }, 'PeerSwarm is still typing'],
+  ['control has no answer', { take: 'lost' }, 'Control couldn&#39;t be taken'],
+  ['Take control refused', { take: no('peerswarm_typing'), button: true }, 'PeerSwarm is still typing'],
+]) await check(`input while busy: ${why}`, async () => {
+  let free, fails = setup.take === 'lost' ? 1 : 2; const hold = new Promise(r => { free = r; });   // it tries again only if PeerSwarm is typing
+  if (why === 'control refused') fails = 1;
+  const p = await open({ screen: screen({ options: [{ id: 'menu-2', label: 'Two' }] }), option: async () => { await hold; return setup.answer; },
+    take: setup.take ? async () => { await hold; return fails-- > 0 ? setup.take : null; } : null });
+  const notes = () => p.el('tmNotes').innerHTML;
+  p.env.now += 700;
+  if (setup.button) p.api.TERM_ACT['term-take'](); else p.api.termPick('menu-2', 'H1');
+  await settle();
+  p.api.termPress('enter');
+  p.el('tmText').value = 'typed text'; p.api.TERM_ACT['term-type']();
+  if (setup.taken) { p.s.tag = 'theirs'; p.env.now += 10; p.api.termPoll(); }
+  await settle();
+  assert.ok(notes().includes(NOT_SENT), 'it says so at once');
+  free(); await settle();
+  assert.deepEqual([p.to('/keys').length, p.api.T().queue.length, p.el('tmText').value], [0, 0, 'typed text'], 'nothing is sent, and the text stays in its box');
+  assert.ok(notes().includes(shows) && notes().includes(NOT_SENT), 'both messages: ' + notes());
+  // The next key sends only itself.
+  p.s.take = null; p.s.tag = null; p.env.now += 10; p.api.termPoll(); await settle();
+  p.api.termPress('z'); await settle();
+  assert.deepEqual(p.to('/keys').flatMap(b => b.keys), [{ text: 'z' }]);
+  assert.ok(!notes().includes(NOT_SENT));
+});
+await check('reading mode drops what was waiting', async () => {
+  let free; const hold = new Promise(r => { free = r; });
+  const p = await open({ hold });
+  p.api.termPress('a'); await settle(); p.api.termPress('enter'); await settle();
+  p.api.openReading('claude', 'terminal');
+  free(); await settle();
+  p.api.hideSheet('readSheet'); await settle();
+  assert.ok(p.el('tmNotes').innerHTML.includes(NOT_SENT));
+  p.api.termPress('z'); await settle();
+  assert.deepEqual(p.to('/keys').flatMap(b => b.keys), [{ text: 'a' }, { text: 'z' }]);
+});
 { // nothing opens, closes or is marked as seen by itself. Alerts work if they are there
   const alerts = { json: { ok: true, peer: 'claude', devices: 1, alerts: [{ id: 'a1', label: 'approval', first: { at: 'x', result: 'sent' }, seen_at: null }] } };
   const p = await open({ alerts });

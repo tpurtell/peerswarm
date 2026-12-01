@@ -7187,7 +7187,7 @@ function openTerminal(peer) {
   if (TERM) termClosed();
   TERM_VIEW = TERM_VIEW || termView($('tmView'));
   const T = TERM = { peer, cli: peerOf(peer).cli || '', screen: null, info: null, hash: '', pane: '', okAt: 0, polling: false, timer: 0, fastUntil: 0, openedAt: performance.now(),
-    control: null, renewedAt: 0, seq: 0, queue: [], busy: false, lost: false, typing: false, mods: { ctrl: 'off', alt: 'off', shift: 'off' },
+    control: null, renewedAt: 0, seq: 0, queue: [], busy: '', missed: false, lost: false, typing: false, mods: { ctrl: 'off', alt: 'off', shift: 'off' },
     last: '', tab: '', page: 'abc', phone: false, options: [], optionsAt: 0, note: null, problem: '', alerts: null };
   $('tmTitle').textContent = peer;
   $('tmTitle').style.color = peerHex(peer, peerOf(peer).vendor);
@@ -7356,9 +7356,10 @@ async function termSend(what, body, ms) {
 }
 async function termPump() {
   const T = TERM; if (!T || T.busy) return;
-  T.busy = true;
+  T.busy = 'keys';
   try {
-    while (T === TERM && T.queue.length && !READ) {
+    while (T === TERM && T.queue.length) {
+      if (READ) { T.queue = []; T.missed = true; break; }   // they were typed for the screen before reading mode
       if (T.lost) { T.queue = []; T.note = { text: 'Another device has control, so nothing was sent.', bad: true }; break; }
       if (!T.control && !await termTake(T, false)) { T.queue = []; break; }
       T.typing = false;
@@ -7375,16 +7376,22 @@ async function termPump() {
       clearTimeout(T.timer); termPoll();
     }
   } finally {
-    T.busy = false; T.typing = false;
+    T.busy = ''; T.typing = false;
     if (T === TERM) { termPaint(); clearTimeout(T.timer); termPoll(); }
   }
+}
+// While an option runs, or control is being taken with its button, nothing typed is kept, because the screen can change.
+function termBusy() {
+  const T = TERM; if (!T.busy || T.busy === 'keys') { T.missed = false; return false; }
+  T.missed = true; termPaint();
+  return true;
 }
 // Every key, from the page or from a real keyboard. A modifier that is on for one key turns off after it.
 function termPress(key, real) {
   const T = TERM; if (!T || READ) return;
   const on = (m) => T.mods[m] !== 'off' || !!(real && real[m]);
   const k = termKey(key, { ctrl: on('ctrl'), alt: on('alt'), shift: on('shift') });
-  if (termCan() !== '') return;
+  if (termCan() !== '' || termBusy()) return;
   for (const m in T.mods) if (T.mods[m] === 'once') T.mods[m] = 'off';
   if (k.why) { T.note = { text: k.why, bad: true }; T.last = ''; }
   else { T.note = null; T.last = k.label === 'Text' ? '' : `Sending ${k.label}.`; T.queue.push(k.send); termPump(); }
@@ -7400,7 +7407,7 @@ function termText(text) { // literal text: from the box, a paste, or a suggestio
   if (/[\r\n\u2028\u2029]/.test(text)) { T.note = { text: "Paste one line at a time. New lines aren't sent, because they would press Enter.", bad: true }; termPaint(); return false; }
   if (/[\x00-\x1f\x7f-\x9f]/.test(text)) { T.note = { text: "That text has control characters, so nothing was sent.", bad: true }; termPaint(); return false; }
   if (new TextEncoder().encode(text).length > 1800) { T.note = { text: 'That text is too long. Send it in smaller parts.', bad: true }; termPaint(); return false; }
-  if (termCan() !== '') return false;
+  if (termCan() !== '' || termBusy()) return false;
   T.note = null; T.last = 'Sending text, without Enter.';
   T.queue.push({ text }); termPump(); termPaint();
   return true;
@@ -7409,7 +7416,7 @@ async function termPick(id, hash) {
   const T = TERM;
   const option = T && !READ && T.options.find(o => o.id === id && o.hash === hash);
   if (!option || T.busy || termCan() !== '' || performance.now() - T.optionsAt < 600) return;
-  T.busy = true; T.note = { text: `Sending “${option.label}”.` };
+  T.busy = 'option'; T.missed = false; T.note = { text: `Sending “${option.label}”.` };
   termPaint();
   try {
     if (T.lost) { T.note = { text: 'Another device has control, so nothing was sent.', bad: true }; return; }
@@ -7421,8 +7428,8 @@ async function termPick(id, hash) {
       T.note = d.result === 'done' ? { text: `Done. Sent ${sent}.` } : { text: `Stopped. Sent ${sent}. The screen wasn't what was expected, so nothing else was sent. Check it.`, bad: true };
     }
   } finally {
-    T.busy = false; T.typing = false;
-    if (T === TERM) { if (T.queue.length) termPump(); termPaint(); clearTimeout(T.timer); termPoll(); }
+    T.busy = ''; T.typing = false;
+    if (T === TERM) { termPaint(); clearTimeout(T.timer); termPoll(); }
   }
 }
 const TERM_PAUSED = {
@@ -7472,6 +7479,7 @@ function termPaintNotes() {
   else if (can && T.info) rows.push(`<div class="tm-note info"><span>${esc(can)}</span></div>`);
   if (T.info && T.info.unsent_text && !T.control) rows.push('<div class="tm-note info"><span>You may have unsent text. Reminders wait up to 10 minutes.</span></div>');
   if (T.note) rows.push(`<div class="tm-note ${T.note.bad ? '' : 'info'}"><span>${esc(T.note.text)}</span><button class="btn sm" data-act="term-note-x" aria-label="Hide this message">OK</button></div>`);
+  if (T.missed) rows.push('<div class="tm-note"><span>Your last keys or text weren\'t sent. Check the screen, then enter them again.</span><button class="btn sm" data-act="term-missed-x" aria-label="Hide this message">OK</button></div>');
   if (T.alerts && T.alerts.list) T.alerts.list.filter(a => a && !a.seen_at).slice(0, 2).forEach(a => rows.push(
     `<div class="tm-note info"><span>Alert: ${esc(a.label || 'needs you')}${a.first && a.first.at ? ` · ${esc(agoWords(a.first.at))}` : ''}${a.paused != null ? `. ${esc(termPaused(a.paused))}` : ''}</span><button class="btn sm" data-act="term-seen" data-id="${esc(a.id)}">Mark seen</button></div>`));
   put('tmNotes', rows.join(''));
@@ -7537,8 +7545,8 @@ const TERM_ACT = {
   'term-done'() { if (TERM) { termRelease(TERM); termEnded(''); TERM.note = null; termPaint(); termPoll(); } },
   async 'term-take'() {
     const T = TERM; if (!T || T.busy) return;
-    T.busy = true;
-    try { if (await termTake(T, true)) T.note = null; } finally { T.busy = false; T.typing = false; if (T === TERM) { termPaint(); termPoll(); } }
+    T.busy = 'take'; T.missed = false;
+    try { if (await termTake(T, true)) T.note = null; } finally { T.busy = ''; T.typing = false; if (T === TERM) { termPaint(); termPoll(); } }
   },
   'term-tab'(d) { if (TERM) { TERM.tab = d.tab; termPaint(); } },
   'term-page'(d) { if (TERM) { TERM.page = d.page; termPaint(); } },
@@ -7547,13 +7555,14 @@ const TERM_ACT = {
   'term-key'(d) { if (d.key === 'backtab') termPress('tab', { shift: true }); else termPress(d.key); },
   'term-type'() { termSendBox(); },
   'term-pick'(d) { termPick(d.id, d.hash); },
+  'term-missed-x'() { if (TERM) { TERM.missed = false; termPaint(); } },
   'term-note-x'() { if (TERM) { TERM.note = null; termPaint(); } },
   'term-seen'(d) { termSeen(d.id); },
   async 'term-leave'() { // works only in copy mode, and never sends the CLI a key
     const T = TERM; if (!T || T.busy || READ) return;
-    T.busy = true;
+    T.busy = 'copy'; T.missed = false;
     try { if (T.control || await termTake(T, false)) { if (await termSend('keys', { leave_copy_mode: true }, 10000)) T.note = null; } }
-    finally { T.busy = false; T.typing = false; if (T === TERM) { termPaint(); termPoll(); } }
+    finally { T.busy = ''; T.typing = false; if (T === TERM) { termPaint(); termPoll(); } }
   },
 };
 // Capture, before the page's own shortcuts: Escape goes to the terminal and never closes it.
