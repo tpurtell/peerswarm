@@ -217,14 +217,18 @@ fn seen_dismissal_and_unreadable_screens() {
     });
 }
 
-/// The same reason each time. BASE (#159): the captures that count.
+/// Prompts with the same reason. #159's rule compares up to 3 rows above the question, so this reason fills them.
+/// Then only the same-reason rule can tell these prompts apart. BASE (#159): the captures that count.
 #[test]
 fn two_prompts_with_the_same_reason() {
     in_own_process("reminders::two_prompts_with_the_same_reason", || {
         let mut l = Live::start();
         let long = "example word ".repeat(10);
-        let (a, b) = (ask(&long, "Example reason"), ask("example two", "Example reason"));
+        let reason = "Example reason, part one\n part two\n part three";
+        let (a, b) = (ask(&long, reason), ask("example two", reason));
         assert_eq!(l.see(&a, 2), 1);
+        let evidence: String = l.peer.conn.query_row("SELECT status_evidence FROM peers WHERE id='claude'", [], |r| r.get(0)).unwrap();
+        assert_eq!(evidence, "Example reason, part one part two part three", "none of the command");
         let first = id(&l.peer.conn);
         let same = |l: &mut Live, why: &str, text: &str| {
             assert_eq!(l.see(text, 3), 0, "{why}");
@@ -278,6 +282,14 @@ fn two_prompts_with_the_same_reason() {
         let status: String = l.peer.conn.query_row("SELECT status FROM peers WHERE id='claude'", [], |r| r.get(0)).unwrap();
         println!("APPROVAL expanded without a mark: alerts={sent} new_id={} seen_kept={} status={status}", after["id"] != json!(second), !after["seen_at"].is_null());
         assert!(sent == 1 && after["id"] != json!(second) && after["seen_at"].is_null() && status == "asking");
+        // KNOWN LIMIT of #159's own rule: with a short reason, its 3 rows include the command. So scrolling or wrapping
+        // that changes them is a new prompt, even though the same-reason rule wouldn't compare it.
+        let short = ask("example words here", "Example reason");
+        assert_eq!(l.see("Example no prompt", 1) + l.see(&short, 2), 1);
+        let scrolled = short.replace("example words here", "example part of it").replace("\n\n Esc", "\n ↑ 11 more lines\n Esc");
+        let sent = l.see(&scrolled, 3);
+        println!("APPROVAL scrolled, with a short reason (#159's rule): alerts={sent}");
+        assert_eq!(sent, 1);
     });
 }
 
@@ -531,7 +543,8 @@ fn places(v: &Value, path: &str, word: &str, out: &mut std::collections::BTreeSe
     }
 }
 
-/// Prompt text was already kept in a few places, and item #153 leaves them alone. This names each of them exactly, and
+/// Prompt text was already kept in a few places, and item #153 leaves them alone. `peers.status_evidence` has up to 3
+/// rows above the question, so with a short reason it has the command too (with known secrets removed). This names each of them exactly, and
 /// fails if the text is anywhere else. It doesn't show that nothing leaks.
 #[test]
 fn prompt_text_is_only_where_it_already_was() {
@@ -575,7 +588,7 @@ fn prompt_text_is_only_where_it_already_was() {
         let allowed = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>();
         println!("APPROVAL database places: {db_places:?}");
         assert_eq!(db_places, allowed(&["pane_snapshots.ansi_content command", "pane_snapshots.ansi_content reason", "pane_snapshots.ansi_content secret",
-            "pane_snapshots.plain_content command", "pane_snapshots.plain_content reason", "pane_snapshots.plain_content secret", "peers.status_evidence reason"]));
+            "pane_snapshots.plain_content command", "pane_snapshots.plain_content reason", "pane_snapshots.plain_content secret", "peers.status_evidence command", "peers.status_evidence reason"]));
         // Every file PeerSwarm wrote, except the database itself and the fake CLI's own screen.
         let mut folders = vec![l.peer.ws.work_dir.clone()];
         let mut files = 0;
@@ -608,7 +621,8 @@ fn prompt_text_is_only_where_it_already_was() {
         println!("APPROVAL API places: {api:?}");
         assert_eq!(api, allowed(&["/api/panes .panes.claude.ansi_content command", "/api/panes .panes.claude.ansi_content reason",
             "/api/panes .panes.claude.plain_content command", "/api/panes .panes.claude.plain_content reason",
-            "/api/snapshot .peers[].status_evidence reason", "/api/snapshot?slim=1 .peers[].status_evidence reason"]));
+            "/api/snapshot .peers[].status_evidence command", "/api/snapshot .peers[].status_evidence reason",
+            "/api/snapshot?slim=1 .peers[].status_evidence command", "/api/snapshot?slim=1 .peers[].status_evidence reason"]));
     });
 }
 
