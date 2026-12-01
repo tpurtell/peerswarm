@@ -2176,7 +2176,8 @@ pub(crate) fn look_with_history(pane: &PaneProcess, history: usize) -> Result<Op
     let trim = |s: &str| s.lines().map(|l| l.trim_end_matches(' ')).collect::<Vec<_>>().join("\n");
     let (with_history, joined) = (trim(with_history), trim(joined));
     let n = height as usize;
-    let same = screen.rows.len() == n && with_history.lines().rev().take(n).eq(screen.rows.iter().rev().map(String::as_str));
+    // Not `lines()`: that drops a blank last row, and then no screen that ends with one would ever match.
+    let same = screen.rows.len() == n && with_history.split('\n').rev().take(n).eq(screen.rows.iter().rev().map(String::as_str));
     Ok(same.then_some(PaneLook { screen, with_history, joined }))
 }
 
