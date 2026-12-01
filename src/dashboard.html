@@ -3230,12 +3230,17 @@ function routingSaid(p) {
 //   A line that names nobody is about hardware queues, rebase risk or idle GPUs and uses no quota reading: it is always
 //     shown. The one exception is the server's line that all vendors are healthy, which it writes when it has nothing
 //     else to say: that one is replaced while any coordinator has a reading that is not current.
+function namesWord(text, name) { // the name as a whole word anywhere in the text, in any case. It can first be part of another word ("one" in "everyone"), so every place counts
+  const low = text.toLowerCase(), n = name.toLowerCase();
+  for (let i = low.indexOf(n); n && i >= 0; i = low.indexOf(n, i + 1)) if (!/\w/.test(low[i - 1] || ' ') && !/\w/.test(low[i + n.length] || ' ')) return true;
+  return false;
+}
 function budgetAdvice() {
   const recs = (SNAP?.budget?.recommendations || []).map(String), peers = budgetPeers();
   const doubt = peers.filter(p => quotaDoubt(p));
   if (!doubt.length) return recs;
   const names = (p) => [p.peer_id, ...(p.accounts || []).map(a => a.account_id)].filter(Boolean).map(String);
-  const mentions = (r, p) => names(p).some(n => { const i = r.toLowerCase().indexOf(n.toLowerCase()); return i >= 0 && !/\w/.test(r[i - 1] || ' ') && !/\w/.test(r[i + n.length] || ' '); });
+  const mentions = (r, p) => names(p).some(n => namesWord(r, n));
   const out = [], said = new Set();
   for (const r of recs) {
     const hit = doubt.filter(p => mentions(r, p)), anyone = peers.some(p => mentions(r, p));
@@ -3370,14 +3375,19 @@ async function budgetRefresh(peer) {
   Object.assign(s, { busy: false }, out || { note: 'No answer came back, so the result is not known. It was not sent again.', bad: true });
   budgetDraw(); $('budgetStatus').textContent = `${peer}: ${s.note}`;
 }
+// What is left of the week, for the Budget card and for the coordinator's header, so that both always say the same.
+function weeklyLeft(p, act) {
+  const n = act.now || acctNow(act), wk = n.weekly, unknown = wk.was != null && !wk.shown;   // there is a weekly reading, and it is old or from before a reset
+  const w = wk.shown ? wk.was : wk.was == null ? p.aggregate_remaining_pct : null;        // a value with no time stays visible, marked below
+  return { n, wk, w, unknown, said: unknown ? 'not known' : pct(w) + ' left' };
+}
 function budgetRow(p, inSheet) {
   const col = pvar(p.peer_id);
   const h = peerOf(p.peer_id);
   if (!p.accounts || !(p.accounts[0] || {}).now) p = budgetView(p);   // as the readings can be used now
   const act = activeAccount(p);
   const kind = paidKind(p), mine = (p.accounts || []).find(a => a.is_active), paid = kind ? (mine && mine.now && mine.now.paid) || paidNow(kind, mine, Date.now(), readLimitMs()) : null;   // never another account's
-  const n = act.now || acctNow(act), wk = n.weekly, unknown = wk.was != null && !wk.shown;   // there is a weekly reading, and it is old or from before a reset
-  const w = wk.shown ? wk.was : wk.was == null ? p.aggregate_remaining_pct : null;        // a value with no time stays visible, marked below
+  const { n, wk, w, unknown, said: left } = weeklyLeft(p, act);
   const stCls = p.routing_status === 'EXHAUSTED' ? 'crit' : (p.routing_status === 'CONSERVE' || p.routing_status === 'MODERATE') ? 'warn' : p.routing_status === 'FAILOVER_READY' ? 'viol' : 'good';
   const pace = act.pace_delta_pct;
   const state = budgetState(p), routing = String(p.routing_status || '').replace('_', ' ').toLowerCase();
@@ -3392,7 +3402,7 @@ function budgetRow(p, inSheet) {
   if (p.standby_accounts_ready > 0) bits.push(`${p.standby_accounts_ready} standby`);
   const head = `<div class="xp-main">
       <div class="meta nowrap"><span class="pn" style="--pc:${col};font-size:16px;letter-spacing:.03em"><i></i>${esc(p.peer_id.toUpperCase())}</span><span class="clamp1" style="min-width:0">${esc(p.model)}</span><span class="spacer"></span>${state ? pill(state[1], state[0]) : `<span class="pill ${stCls === 'good' ? 'rt-ok' : stCls}">Routing: ${esc(routing)}</span>`}</div>
-      <div class="meta nowrap"><span style="flex:1;min-width:0">${meter(w, wk.state === 'undated' ? 'var(--tx3)' : quotaColor(w, col), act.ideal_weekly_remaining_pct)}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${unknown ? 'not known' : pct(w) + ' left'}</b></div>
+      <div class="meta nowrap"><span style="flex:1;min-width:0">${meter(w, wk.state === 'undated' ? 'var(--tx3)' : quotaColor(w, col), act.ideal_weekly_remaining_pct)}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${left}</b></div>
       <div class="meta nowrap" style="align-items:flex-start${paid ? ';flex-wrap:wrap' : ''}"><span class="t3 dots" style="flex:1${paid ? ' 1 9em' : ''}">${bits.join(' · ') || 'awaiting the first usage probe'}</span>${paid ? `<span class="t3 num" style="flex:0 1 auto;margin-left:auto;text-align:right;color:var(--tx${paid.current && !paid.passed ? '2' : '3'})">${esc(paidTile(paid))}</span>` : act.credits_balance != null ? `<span class="t3 num" style="flex:none;white-space:nowrap;color:var(--tx2)">${creditsText(act)}</span>` : ''}</div>
     </div>`;
   // The server's routing reason, when it can be shown (routingSaid). Its "awaiting first /usage probe", said while a
@@ -3503,14 +3513,13 @@ function renderPeer() {
   $('peerSheetTitle').textContent = 'Coordinator';
   put('peerTabs', peers.map(q => `<button class="peertab" role="tab" aria-selected="${q.id === id}" style="--pc:${pvar(q.id)}" data-act="peer" data-id="${esc(q.id)}"><i></i>${esc(q.id.toUpperCase())}</button>`).join(''));
   const d = peerData(id), a = peerActivity(id), b = d.budget;
-  const act = b ? ((b.accounts || []).find(x => x.is_active) || {}) : {};
-  const rem = act.weekly_remaining_pct ?? b?.aggregate_remaining_pct;
+  const act = b ? activeAccount(b) : {}, wl = weeklyLeft(b || {}, act), rem = wl.w;   // as on the Budget card
   const col = pvar(id);
   const unread = SNAP.operator_chat?.threads?.[id]?.unread || 0;
   let h = `<section class="card hero" style="--pc:${col}">
     <div class="hero-top"><h3><i></i>${esc(id.toUpperCase())}</h3>${statusPill(p)}${p.role === 'master' ? tag('master', 'info') : ''}<span class="spacer"></span><span class="t3">heartbeat ${agoWords(p.last_heartbeat_at)}</span></div>
     <div class="t2" style="font-size:15.5px">${a.title ? `<b style="color:var(--tx)">${esc(a.title)}.</b> ` : ''}${a.html || mdLine(a.text)} ${a.sm ? aiTag(a.sm) : ''}</div>
-    <div class="meta nowrap"><span class="clamp1" style="min-width:0">${esc(p.model)}${b && b.accounts && b.accounts.length > 1 ? ' · ' + esc(b.active_account_id) : ''}</span><span style="flex:1;min-width:40px">${meter(rem, quotaColor(rem, col), act.ideal_weekly_remaining_pct, true)}</span><b class="num" style="color:var(--tx);flex:none">${rem == null && act.now && act.now.has ? 'not known' : pct(rem) + ' left'}</b></div>
+    <div class="meta nowrap"><span class="clamp1" style="min-width:0">${esc(p.model)}${b && b.accounts && b.accounts.length > 1 ? ' · ' + esc(b.active_account_id) : ''}</span><span style="flex:1;min-width:40px">${meter(rem, wl.wk.state === 'undated' ? 'var(--tx3)' : quotaColor(rem, col), act.ideal_weekly_remaining_pct, true)}</span><b class="num" style="color:var(--tx);flex:none">${wl.said}</b></div>
     <div class="acts"><button class="btn primary" data-act="chat" data-id="${esc(id)}"><svg class="ic"><use href="#i-mail"/></svg>Message${unread ? ` (${unread})` : ''}</button>
       <button class="btn" data-act="peer-console" data-id="${esc(id)}">Console</button></div>
   </section>`;
