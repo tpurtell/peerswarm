@@ -3088,8 +3088,7 @@ function acctNow(a, now = Date.now(), kind = null) {
   const limit = readLimitMs(), paid = kind ? paidNow(kind, a, now, limit) : null;
   const weekly = winNow(a.weekly_remaining_pct, a.weekly_observed_at, a.weekly_resets_at, now, limit);
   const five = winNow(a.five_hour_remaining_pct, a.five_hour_observed_at, a.five_hour_resets_at, now, limit);
-  const credits = winNow(a.credits_balance, a.credits_observed_at, null, now, limit);
-  return { weekly, five, credits, paid, has: weekly.was != null || five.was != null, next: Math.min(weekly.next, five.next, credits.next, paid ? paid.next : Infinity) };
+  return { weekly, five, paid, has: weekly.was != null || five.was != null, next: Math.min(weekly.next, five.next, paid ? paid.next : Infinity) };
 }
 // ---------- Budget: the paid credits of agy and Claude (item #146) ----------
 // The server may give an account `paid_usage`: for agy a `balance` (an amount of "AI Credits"), for Claude a `spending`
@@ -3146,8 +3145,7 @@ function acctView(a, now, kind) { // the account as it can be used now: what is 
   return Object.assign({}, a, { now: n },
     n.weekly.current ? null : { weekly_remaining_pct: null },
     n.weekly.pace ? null : { pace_delta_pct: null, est_hours_left: null, ideal_weekly_remaining_pct: null },
-    n.five.current ? null : { five_hour_remaining_pct: null },
-    n.credits.current ? null : { credits_balance: null });
+    n.five.current ? null : { five_hour_remaining_pct: null });   // codex's credits_balance is shown as it is: its source gives it no time
 }
 // A reading that is there but is not current: old, from before a reset, or with no usable time.
 function winDoubt(w) { return w.was != null && !w.current; }
@@ -3249,19 +3247,19 @@ function budgetAdvice() {
 }
 const READ_FROM = { usage_cmd: 'from /usage', status_bar: 'from the status bar', jsonl: 'from the session log', manual: 'entered by hand' };
 function readFrom(a) { return Object.hasOwn(READ_FROM, a.source || '') ? READ_FROM[a.source] : 'from the server'; }
-function wasText(w, unit = '%') { // what a window's last reading said, for a value that is old or from before a reset
+function wasText(w) { // what a window's last reading said, for a value that is old or from before a reset
   if (w.was == null) return '';
-  const v = unit === '%' ? pct(w.was, 1) : `${Math.round(w.was).toLocaleString()} ${unit}`;
+  const v = pct(w.was, 1);
   return w.state === 'reset' ? `was ${v} before the reset` : `was ${v} ${agoWords(new Date(w.at).toISOString())}`;
 }
 // When a value was read, for the open account card: every value there says its own age once, in the small line under
 // it, whatever its state. (The account's "Saved … ago" is when the last check was saved, not when a value was read.)
-function readText(w, unit = '%') {
+function readText(w) {
   if (w.was == null) return '';
   if (w.state === 'undated') return ageText(w);
   const at = agoWords(new Date(Math.min(w.at, Date.now())).toISOString());   // a time within the allowance ahead of the clock is "just now"
   if (w.current) return `read ${at}`;
-  const v = unit === '%' ? pct(w.was, 1) : `${Math.round(w.was).toLocaleString()} ${unit}`;
+  const v = pct(w.was, 1);
   return `was ${v} ${at}${w.state === 'reset' ? ', before the reset' : ''}`;
 }
 function ageText(w) { return w.ahead ? 'its time is ahead of this device’s clock' : 'age not known'; }   // for an undated value
@@ -3293,7 +3291,7 @@ function accountDetail(a, col, p) {
   // value, what the reading was and when for one that is not. A window with no value but a reset time says that.
   const line = (label, w, m) => w.was == null && w.reset == null ? '' : `<div class="meta nowrap"><span style="flex:none">${label}</span><b class="num" style="color:var(--tx);flex:none">${w.shown ? pct(w.was, 1) + ' left' : w.was == null ? 'no reading' : 'not known'}</b><span class="spacer"></span><span style="flex:none">${esc(resetText(w))}</span></div>${
       w.was == null ? '' : `<div class="t3 wage" style="font-size:13px;margin-top:-4px">${esc(readText(w))}</div>`}${m}`;
-  const cr = n.credits, credits = cr.was == null || n.paid ? '' : cr.shown ? `${Math.round(cr.was).toLocaleString()} credits · ${readText(cr, 'credits')}` : `credits not known (${readText(cr, 'credits')})`;
+  const credits = n.paid ? '' : creditsText(a);
   return `<div style="display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:12px;background:var(--surf2);border:1px solid var(--line)">
     <div class="meta nowrap${icon ? ' acct-h' : ''}" style="font-size:14.5px;color:var(--tx)"><span style="color:${a.is_active ? col : 'var(--tx3)'}">${a.is_active ? '●' : '○'}</span><b class="clamp1" style="min-width:0">${esc(a.account_id)}</b>${a.is_active ? tag('active', 'info') : tag('standby')}${a.exhausted ? tag('exhausted', 'blocked') : ''}
       <span class="spacer"></span>${a.plan_usd > 0 ? `<span class="num" style="flex:none">$${a.plan_usd}/mo</span>` : ''}${icon}</div>
