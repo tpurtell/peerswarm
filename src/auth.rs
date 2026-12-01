@@ -1019,7 +1019,6 @@ fn maybe_push_security_alert(ws: &Workspace, conn: &Connection, title: &str, bod
 }
 
 fn mint_session(
-    ws: &Workspace,
     conn: &Connection,
     keys: &OperatorKeys,
     ctx: &RequestOriginContext,
@@ -1055,18 +1054,6 @@ fn mint_session(
             ctx.tailscale_name,
         ],
     )?;
-
-    // Review #38 I4 + Review #43 N5: Push on EVERY token-based session start (regardless of UA/label),
-    // omitting raw spoofable Tailscale-User-Login from push body text (audit details_json retains it).
-    if via == "token" {
-        maybe_push_security_alert(
-            ws,
-            conn,
-            "PeerSwarm: Token sign-in",
-            &format!("{} signed in with operator token.", ctx.device_label),
-            &format!("peerswarm-auth-token-{}", id),
-        );
-    }
 
     let rec = OperatorSessionRecord {
         id,
@@ -1893,9 +1880,19 @@ pub fn start_token_session(
 
     let label = sanitize_label(body.get("label").and_then(|v| v.as_str()), &ctx.user_agent);
     let (rec, raw_cookie) = save_session_if_current(conn, parse_auth_epoch_header(epoch_hdr), || {
-        mint_session(ws, conn, keys, ctx, "token", None, &label)
+        mint_session(conn, keys, ctx, "token", None, &label)
             .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))
     })?;
+    // Review #38 I4 + Review #43 N5: Push on EVERY token-based session start (regardless of UA/label),
+    // omitting raw spoofable Tailscale-User-Login from push body text (audit details_json retains it).
+    // Only once the session is saved: a save that fails must not send an alert.
+    maybe_push_security_alert(
+        ws,
+        conn,
+        "PeerSwarm: Token sign-in",
+        &format!("{} signed in with operator token.", ctx.device_label),
+        &format!("peerswarm-auth-token-{}", rec.id),
+    );
     let set_cookie = format_set_cookie(ctx.cookie_mode, &raw_cookie).ok_or_else(|| {
         AuthError::new(409, "insecure_origin", "cannot set session cookie on this origin")
     })?;
@@ -2524,7 +2521,7 @@ pub fn passkey_register_verify(
     .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))?;
 
     // Registration also starts a fresh session on this device (§8.7)
-        mint_session(ws, conn, keys, ctx, "passkey", Some(&pk_id), &label)
+        mint_session(conn, keys, ctx, "passkey", Some(&pk_id), &label)
             .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))
     })?;
     let set_cookie = format_set_cookie(ctx.cookie_mode, &raw_cookie).unwrap_or_default();
@@ -2928,7 +2925,7 @@ pub fn passkey_login_verify(
         if updated != 1 && !test_without("login_needs_its_passkey") {
             return Err(AuthError::new(401, "verification_failed", "Passkey verification failed."));
         }
-        mint_session(ws, conn, keys, ctx, "passkey", Some(&pk_id), &pk_label)
+        mint_session(conn, keys, ctx, "passkey", Some(&pk_id), &pk_label)
             .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))
     })?;
     let set_cookie = format_set_cookie(ctx.cookie_mode, &raw_cookie).unwrap_or_default();
@@ -4054,6 +4051,16 @@ mod lock116_tests {
         let b = token_sign_in(&f, "0").unwrap();
         assert_eq!(lock_all_sessions(&c, "test", None).unwrap(), LockOutcome { auth_epoch: 1, sessions_revoked: 2, push_removed: 0 });
         assert!(!signed_in(&f, &a) && !signed_in(&f, &b));
+    }
+    #[test]
+    fn a_token_sign_in_alert_starts_only_after_the_sign_in_is_saved() {
+        let f = fx();
+        turn_alerts_on(&f, 1);
+        let alerts = || security_push_queued_count(&f.ws);
+        assert_eq!(without("commit_succeeds", || token_sign_in(&f, "0")).unwrap_err().status, 500);
+        assert_eq!((active(&f), alerts()), (0, 0), "nothing was saved, so there is no alert");
+        token_sign_in(&f, "0").unwrap();
+        assert_eq!((active(&f), alerts()), (1, 1));
     }
     #[test]
     fn without_the_rollback_a_failed_commit_leaves_the_transaction_open() {
