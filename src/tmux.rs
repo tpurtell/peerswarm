@@ -1,7 +1,7 @@
 use crate::config::{expand_env_value, AccountConfig, PeerConfig, Workspace};
 use crate::db::log_event;
 use crate::models::{now_iso, PeerRecord};
-use crate::proc_util::{is_process_alive, process_tree};
+use crate::proc_util::{is_process_alive, process_tree, read_proc_stat};
 use crate::state::SessionsStore;
 use anyhow::{bail, Context, Result};
 use regex::Regex;
@@ -99,7 +99,7 @@ pub fn enable_process_test_tmux_isolation() {
     PROCESS_TEST_TMUX_ISOLATION.store(true, Ordering::SeqCst);
 }
 
-pub(crate) fn is_test_tmux_isolation_active() -> bool {
+fn is_test_tmux_isolation_active() -> bool {
     if PROCESS_TEST_TMUX_ISOLATION.load(Ordering::SeqCst) {
         return true;
     }
@@ -452,6 +452,17 @@ pub fn validate_workspace_for_test_tmux_isolation(ws: &Workspace) -> Result<()> 
         let _ = (repo_priv, state_priv);
     }
     Ok(())
+}
+
+/// True only with test isolation on, and every path of this workspace inside one private test folder.
+#[cfg(debug_assertions)]
+pub(crate) fn is_private_test_workspace(ws: &Workspace) -> bool {
+    is_test_tmux_isolation_active()
+        && enclosing_private_test_temp_dir(&ws.repo_root).is_some_and(|root| {
+            [&ws.state_dir, &ws.work_dir, &ws.db_path]
+                .into_iter()
+                .all(|path| enclosing_private_test_temp_dir(path).as_ref() == Some(&root))
+        })
 }
 
 /// Non-`Send` RAII guard that creates its own private `0700` scratch directory and unique tmux
@@ -2906,9 +2917,11 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
         .map(|dt| (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_seconds().max(0));
 
     let mut screen_read = false;
+    let mut proven_dead = false;
     let (pane_alive, pane_pid, child_count, mut status, mut diagnostic, mut status_evidence) =
         if let Some((dead, pid)) = pane_info(&target) {
             if dead {
+                proven_dead = true;
                 (
                     false,
                     Some(pid),
@@ -2918,14 +2931,22 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
                     None,
                 )
             } else {
+                let started = read_proc_stat(pid).map(|s| s.start_ticks);
                 let tree = process_tree(pid);
                 let children = tree.len().saturating_sub(1);
-                let screen = capture_pane(&target, 120);
+                // The PID and the screen are read separately. If the pane's process changed in between, the screen may
+                // not be this process's, so treat it like a screen that couldn't be read.
+                let screen = capture_pane(&target, 120).and_then(|screen| {
+                    let same = started.is_some_and(|ticks| is_process_alive(pid, ticks)) && pane_info(&target) == Some((false, pid));
+                    if same { Ok(screen) } else { bail!("the pane's process changed while its screen was read") }
+                });
                 screen_read = screen.is_ok();
                 let (cls, diag, ev) = classify_screen_with_evidence(&peer_cfg.cli, &screen.unwrap_or_default());
                 (true, Some(pid), children, cls.to_string(), diag, ev)
             }
         } else {
+            // tmux may only have failed to answer, so this alone doesn't prove that the process ended.
+            proven_dead = rec.pane_pid.is_some_and(|pid| !is_process_alive(pid, 0));
             (
                 false,
                 None,
@@ -2958,12 +2979,15 @@ pub(crate) fn probe_peer_health_and_screen(ws: &Workspace, conn: &Connection, pe
     let evidence_hash = compute_status_evidence_hash(stored_evidence.as_deref());
     // Clear stale health dismissal when the peer recovers or transitions away from the dismissed
     // status so a future recurrence of the same diagnostic surfaces cleanly (Review #56 N3).
-    let clear_dismissal = matches!(status.as_str(), "idle" | "busy" | "waiting")
-        || rec
-            .status_dismissed_status
-            .as_deref()
-            .map(|s| s != status.as_str())
-            .unwrap_or(false);
+    // A check that couldn't read the screen can't tell if a dismissed prompt is gone, unless its process has ended.
+    let prompt_unknown = rec.status_dismissed_status.as_deref() == Some("asking") && !screen_read && !proven_dead;
+    let clear_dismissal = !prompt_unknown
+        && (matches!(status.as_str(), "idle" | "busy" | "waiting")
+            || rec
+                .status_dismissed_status
+                .as_deref()
+                .map(|s| s != status.as_str())
+                .unwrap_or(false));
     let status_dismissed = if clear_dismissal {
         false
     } else {
