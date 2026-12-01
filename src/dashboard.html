@@ -738,7 +738,7 @@
   .itk { display: inline-block; margin-right: 8px; font-size: 11.5px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: var(--tx3); }
   .itchips { display: inline-flex; vertical-align: middle; max-width: 100%; }
   .itlatest { cursor: pointer; padding: 8px 10px; border-radius: 10px; background: var(--surf2); }
-  .itlatest-t { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; color: var(--tx2); margin-top: 2px; }
+  .itlatest-t { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; color: var(--tx2); margin-top: 2px; }
   .itneed { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 10px; border-radius: 10px; background: var(--warn-bg); color: var(--warn); cursor: pointer; font-weight: 650; }
   .itneed .itk { color: inherit; flex: none; margin: 0; }
   .itneed-t { flex: 1; min-width: 0; color: var(--tx); overflow-wrap: anywhere; }
@@ -4477,8 +4477,9 @@ function artifactRowHtml(a) {
 }
 function itemNewView() { return { tab: 'overview', shown: {}, open: new Set(), q: '', top: {}, sig: null, at: 0, painted: 0, busy: false, timer: 0, stale: '', err: '' }; }
 function itemLong(text) { const s = String(text || ''); return s.length > 480 || s.split('\n').length > 9; }
-function itemPreview(text, n) { // plain words for a closed row: no Markdown is built until the row is opened
-  const s = mdPlain(String(text || '').replace(/```[\s\S]*?(```|$)/g, ' ').replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/\|/g, ' ')).replace(/\s+/g, ' ').trim();
+function itemPreview(text, n, fullIds) { // plain words for a closed row: no Markdown is built until the row is opened. A 40-character commit id is cut to 12 here; the full text keeps it whole.
+  let s = mdPlain(String(text || '').replace(/```[\s\S]*?(```|$)/g, ' ').replace(/^\s{0,3}(#{1,6}|>|[-*+]|\d+[.)])\s+/gm, '').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/\|/g, ' ')).replace(/\s+/g, ' ').trim();
+  if (!fullIds) s = s.replace(/(^|[^0-9A-Za-z])([0-9a-f]{12})[0-9a-f]{28}(?![0-9A-Za-z])/g, '$1$2…');
   return s.length > n ? s.slice(0, n).replace(/\s+\S*$/, '') + '…' : s;
 }
 function itemRowsOf(d, tab) { // the rows of one section as the server sent them: [{ key, t, r }]
@@ -4505,7 +4506,7 @@ function itemFound(d, q) { // "Find in updates": every update the server sent wh
   return rows.filter(x => { const hay = (itemUpdActor(x.r) + ' ' + (x.r.to || '') + ' ' + (x.r.subject || '') + ' ' + itemUpdText(x.r)).toLowerCase(); return words.every(w => hay.includes(w)); });
 }
 function itemSnippet(text, q) { // the words around the first match, so a match deep in a long comment is on screen
-  const s = itemPreview(text, 1e9), w = String(q || '').toLowerCase().split(/\s+/).filter(Boolean)[0] || '', at = w ? s.toLowerCase().indexOf(w) : -1;
+  const s = itemPreview(text, 1e9, true), w = String(q || '').toLowerCase().split(/\s+/).filter(Boolean)[0] || '', at = w ? s.toLowerCase().indexOf(w) : -1;
   if (at < 0) return esc(itemPreview(text, 280));
   const a = Math.max(0, at - 90), b = Math.min(s.length, at + w.length + 170);
   return `${a ? '…' : ''}${esc(s.slice(a, at))}<mark>${esc(s.slice(at, at + w.length))}</mark>${esc(s.slice(at + w.length, b))}${b < s.length ? '…' : ''}`;
@@ -4603,7 +4604,7 @@ function itemHeadHtml(id, d, err) {
     ${sm && sm.line ? `<div class="itline"><span class="itk">Summary</span>${mdLine(sm.line, CI)} ${aiMark(sm)}${behind}</div>` : ''}
     ${sm && sm.next ? `<div class="itline"><span class="itk">Next</span>${mdLine(sm.next, CI)} ${aiMark(sm)}${behind}</div>` : ''}
     ${lu ? `<div class="itline itlatest" role="button" tabindex="0" data-act="item-go" data-tab="updates" data-key="${esc(discKey(lu))}" aria-label="Latest update, from ${esc(luActor === 'operator' ? 'you' : luActor || 'someone')}. Open it.">
-        <span class="itk">Latest</span><b>${esc(luActor === 'operator' ? 'you' : luActor || 'someone')}</b> · ${itemWhen(lu.created_at)}<span class="itlatest-t">${esc(itemPreview(itemUpdText(lu) || lu.subject || '', 200))}</span></div>` : ''}
+        <span class="itk">Latest</span><b>${esc(luActor === 'operator' ? 'you' : luActor || 'someone')}</b> · ${itemWhen(lu.created_at)}<span class="itlatest-t">${esc(itemPreview(itemUpdText(lu) || lu.subject || '', 300))}</span></div>` : ''}
     ${f.running.length ? `<div class="itline"><span class="itk">Running</span><span class="meta itchips">${some(f.running, 'job', 'jobs')}</span></div>` : ''}
     ${f.reviewing.length ? `<div class="itline"><span class="itk">In review</span><span class="meta itchips">${some(f.reviewing, 'review', 'reviews')}</span></div>` : ''}
     ${waiting.length ? `<div class="itline"><span class="itk">Waits on</span><span class="meta itchips">${waiting.slice(0, 4).map(x => chip('item', x, { kind: false })).join('')}</span></div>` : ''}
@@ -8234,6 +8235,7 @@ async function purgeLocalData() { // nothing readable may stay on a device that 
   termSignedOut();   // at once, not only after the reload
   if ('caches' in window) { try { await caches.delete('peerswarm-data-v1'); } catch {} }
   try { localStorage.removeItem('ps_item_view'); } catch {}   // the item page's order choice
+  if (DOC) DOC.fromItem = null;                               // and the item page a job log or a file would go back to
 }
 // A read was refused for lack of a credential, and the stored token (if any) could not fix it.
 // `whole` is true when the refused read was the snapshot itself: then nothing may be shown at all.
