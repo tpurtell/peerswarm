@@ -49,6 +49,7 @@ assert.equal(load([item(1, 'review')], [rev(11, { item_id: 1, status: 'pending' 
 assert.equal(load([item(1, 'review')], [rev(11, { item_id: 1, kind: 'design' })]).by['item:1'].line, 'Design review: approved 2h ago · no landed merge recorded');
 assert.equal(load([item(1, 'review')], [rev(11, { item_id: 1, status: 'something_new' })]).by['item:1'].line, 'Not clear');
 
+let h;
 // 3. Links are only the saved ids: a review's item, else its merge's item, else its merge, else nothing.
 s = load([item(1, 'review', { title: 'Same title' }), item(2, 'done', { title: 'Same title' })],
   [rev(21, { merge_id: 5 }), rev(22, { merge_id: 6 }), rev(23, { branch: 'work/example-5' }), rev(24, { status: 'cancelled' })],
@@ -72,9 +73,17 @@ ctx.X.add('rw:item:1');
 assert.ok(/<chip item 1><chip merge 5>[\s\S]*<review 21>/.test(html('all')));
 ctx.X.clear();
 
+// A merge row with no item that landed shows only the check, not "landed" twice. Item rows keep their status and checks.
+load([item(1, 'done')], [rev(25, { merge_id: 6 }), rev(26, { merge_id: 7 }), rev(27, { item_id: 1 })], [merge(6, null, 'merged'), merge(7, null, 'rejected'), merge(8, 1, 'merged')]);
+h = html('done');
+const part = (k) => new RegExp(`data-xk="rw:${k}"[\\s\\S]*?(?=data-xk="rw:|$)`).exec(h)[0];
+assert.ok(part('merge:6').includes('✓ Landed') && !part('merge:6').includes('<pill>') && part('merge:6').includes('Merge landed'));
+assert.ok(part('merge:7').includes('<pill>rejected</pill>') && !part('merge:7').includes('✓'));
+assert.ok(part('item:1').includes('<pill>done</pill>') && part('item:1').includes('✓ Landed'));
+
 // 4. Several merges on one item, one landed: "Landed" says only that, and says another is open.
 s = load([item(1, 'review')], [rev(31, { item_id: 1 })], [merge(7, 1, 'merged'), merge(8, 1, 'testing')]);
-let h = html('unfinished');
+h = html('unfinished');
 assert.ok(h.includes('✓ Landed') && !h.includes('✓ Live'));
 assert.ok(h.includes('aria-label="Landed: merge #7 is recorded as merged into dev. This shows that merge landed, not that all of the work did or that it is running. Another merge for this item is still open."'));
 assert.ok(h.includes('One linked merge landed. Merge #8 is still open.'));

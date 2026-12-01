@@ -3103,7 +3103,7 @@ function reviewWorkRow(w, capped) {
   if (!w.item && !w.merge) return `<div><div class="t3" style="padding:10px 14px 0">Not linked to an item</div>${reviewRow(w.reviews[0])}</div>`;   // the review row itself, as before
   const key = 'rw:' + w.key, open = X.has(key), it = w.item, n = it ? smNorm(getSummary('item', it.id)) : null;
   const head = `<div class="xp-main">
-      <div class="meta">${it ? `<span class="tag mono" data-copy="item #${it.id}">#${it.id}</span>${stPill('item', it.status)}` : `<span class="tag mono" data-copy="merge #${w.merge.id}">merge #${w.merge.id}</span>${stPill('merge', w.merge.status)}`}${reviewChecks(w)}
+      <div class="meta">${it ? `<span class="tag mono" data-copy="item #${it.id}">#${it.id}</span>${stPill('item', it.status)}` : `<span class="tag mono" data-copy="merge #${w.merge.id}">merge #${w.merge.id}</span>${w.landed.length ? '' : stPill('merge', w.merge.status)}`}${reviewChecks(w)}
         <span class="spacer"></span>${w.latest ? `<span style="flex:none">${ago(w.latest.updated_at)}</span>` : ''}</div>
       <div class="t1 clamp2">${it ? fmtRefs(n?.title || it.title, CI1) : esc(`${String(w.merge.branch).replace(/^work\//, '')} → ${w.merge.base_branch}`)}</div>
       <div class="t2">${esc(w.line)}</div>
