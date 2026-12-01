@@ -1312,14 +1312,14 @@ pub(crate) fn usage_overlay(cli: &str, screen: &str) -> bool {
 
 /// agy's open usage screen: its text, and the rows that tmux checks again
 /// (from 1; 0 is no such row).
-struct AgyUsageScreen {
+pub(crate) struct AgyUsageScreen {
     text: String,
-    heading: usize,
-    keys: usize,
-    prompt: usize,
+    pub(crate) heading: usize,
+    pub(crate) keys: usize,
+    pub(crate) prompt: usize,
     /// Its status rows, below its keys, show any sign of work. Or a row above its heading starts with a spinner or agy's
     /// work text. Other text above can be quoted chat. Its own text can show a spinner while it loads.
-    working: bool,
+    pub(crate) working: bool,
 }
 
 /// agy's usage screen, if it is clearly open. The real one, at 80x50:
@@ -1335,7 +1335,7 @@ struct AgyUsageScreen {
 /// The text is from the heading to the row of keys. Rows above it can move, and
 /// the status row can change, without changing the reading. `working` says
 /// whether the rows outside that text show work. Then Escape is never sent.
-fn agy_usage_screen(screen: &str) -> Option<AgyUsageScreen> {
+pub(crate) fn agy_usage_screen(screen: &str) -> Option<AgyUsageScreen> {
     static RES: OnceLock<[Regex; 4]> = OnceLock::new();
     let [heading, keys, empty, rule] = RES.get_or_init(|| [tmux::AGY_USAGE_HEADING, tmux::AGY_USAGE_KEYS, tmux::AGY_EMPTY_PROMPT, "^─{8,}$"]
         .map(|r| Regex::new(r).unwrap()));
@@ -1359,12 +1359,12 @@ fn agy_usage_screen(screen: &str) -> Option<AgyUsageScreen> {
     Some(AgyUsageScreen { working, text: lines[top..=end].join("\n"), heading: top + 1, keys: end + 1, prompt: prompts.first().map_or(0, |p| p + 1) })
 }
 
-fn starts_with_spinner(row: &str) -> bool { row.trim_start().starts_with(|c| ('⠁'..='⣿').contains(&c)) }
+pub(crate) fn starts_with_spinner(row: &str) -> bool { row.trim_start().starts_with(|c| ('⠁'..='⣿').contains(&c)) }
 
 /// agy's prompt box is back, with nothing from its usage screen below it. agy
 /// can be idle, or can have started to work. Right after Escape, old text below
 /// the box looks the same as an open screen, so that is not closed yet.
-fn agy_usage_screen_closed(screen: &str) -> bool {
+pub(crate) fn agy_usage_screen_closed(screen: &str) -> bool {
     let lines: Vec<&str> = screen.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let rule = |i: usize| lines.get(i).is_some_and(|l| l.len() >= 8 * '─'.len_utf8() && l.chars().all(|c| c == '─'));
     let Some(box_at) = (1..lines.len()).rev().find(|&i| lines[i].starts_with(['>', '❯']) && rule(i - 1) && rule(i + 1)) else { return false; };

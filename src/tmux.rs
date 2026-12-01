@@ -2184,6 +2184,40 @@ pub(crate) fn read_screen(target: &str, history: usize, joined: bool) -> Result<
     Ok(Some(ScreenRead { pane: pane.to_string(), pid, width, height, text: rows.to_string() }))
 }
 
+/// A pane's visible screen and some history above it. All of it comes from one tmux command with the pane's state.
+pub(crate) struct PaneLook {
+    pub screen: crate::situations::Screen,
+    /// The history, then the same visible rows.
+    pub with_history: String,
+    /// The same, with rows that tmux itself wrapped joined up again.
+    pub joined: String,
+}
+
+/// None if the pane is missing, dead, in copy mode or has another process, or if tmux's answer isn't complete.
+pub(crate) fn look_with_history(pane: &PaneProcess, history: usize) -> Result<Option<PaneLook>> {
+    let (id, start) = (pane.id.as_str(), format!("-{history}"));
+    let mark = format!("--{}--", uuid::Uuid::new_v4().simple()); // random, so no screen can have it
+    let out = tmux_cmd(&["display-message", "-p", "-t", id,
+        "#{pane_in_mode} #{pane_dead} #{pane_pid} #{pane_id} #{pane_width} #{pane_height} #{cursor_x} #{cursor_y}",
+        ";", "capture-pane", "-p", "-t", id, "-S", "0",
+        ";", "display-message", "-p", "-t", id, &mark, ";", "capture-pane", "-p", "-t", id, "-S", &start,
+        ";", "display-message", "-p", "-t", id, &mark, ";", "capture-pane", "-p", "-J", "-t", id, "-S", &start])?;
+    if !out.status.success() { return Ok(None); }
+    let text = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let Some((state, rest)) = text.split_once('\n') else { return Ok(None); };
+    let Some(size) = state.trim().strip_prefix(&format!("0 0 {} {} ", pane.pid, pane.id)) else { return Ok(None); };
+    let size: Vec<u16> = size.split(' ').filter_map(|n| n.parse().ok()).collect();
+    let parts: Vec<&str> = rest.split(&format!("{mark}\n")).collect();
+    let (&[cols, height, cursor_x, cursor_y], &[visible, with_history, joined]) = (&size[..], &parts[..]) else { return Ok(None); };
+    let rows: Vec<String> = visible.lines().map(|l| l.trim_end_matches(' ').to_string()).collect();
+    let screen = crate::situations::Screen { rows, cols, height, cursor_x, cursor_y, copy_mode: false };
+    let trim = |s: &str| s.lines().map(|l| l.trim_end_matches(' ')).collect::<Vec<_>>().join("\n");
+    let (with_history, joined) = (trim(with_history), trim(joined));
+    let n = height as usize;
+    let same = screen.rows.len() == n && with_history.lines().rev().take(n).eq(screen.rows.iter().rev().map(String::as_str));
+    Ok(same.then_some(PaneLook { screen, with_history, joined }))
+}
+
 /// Rows of agy's usage screen. tmux and Rust use the same text, so it has no
 /// commas, braces or "#", which mean something else in a tmux format.
 pub(crate) const AGY_USAGE_HEADING: &str = "^[^ ]+ Models & Quota$";
@@ -3312,7 +3346,7 @@ pub(crate) fn screen_has_empty_prompt(cli: &str, screen: &str) -> bool {
         })
 }
 
-fn cli_prompt_line(cli: &str, line: &str) -> bool {
+pub(crate) fn cli_prompt_line(cli: &str, line: &str) -> bool {
     let line = line.trim_start();
     match cli {
         "claude" => line.starts_with('❯'),
@@ -3697,6 +3731,11 @@ pub(crate) fn screen_has_approval_modal(screen: &str) -> bool {
     detect_active_approval_modal(tail).is_some() || tail.iter().any(|l| trust.is_match(l))
 }
 
+/// The standard nudge. `situations` matches an unsent one with this, so there is only one copy of its wording.
+pub(crate) fn default_nudge_text(peer_id: &str, unread: i64) -> String {
+    format!("You have {unread} unread peerswarm message(s). Run `peerswarm mail inbox --peer {peer_id} --unread`.")
+}
+
 pub fn maybe_nudge_peer(
     ws: &Workspace,
     conn: &Connection,
@@ -3787,12 +3826,7 @@ pub fn maybe_nudge_peer(
 
     let text = message
         .map(str::to_string)
-        .unwrap_or_else(|| {
-            format!(
-                "You have {} unread peerswarm message(s). Run `peerswarm mail inbox --peer {peer_id} --unread`.",
-                health.unacked_count.max(1)
-            )
-        });
+        .unwrap_or_else(|| default_nudge_text(peer_id, health.unacked_count.max(1)));
     let refused = match nudge {
         Some(pane) => type_line(&pane.id, &text, health.cli == "agy", Some((&health.cli, pane)))?,
         None => send_tmux_line_outside_usage_screen(&health.cli, &health.tmux_target, &text)?,

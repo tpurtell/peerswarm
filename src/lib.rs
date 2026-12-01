@@ -30,6 +30,7 @@ pub mod schedule;
 pub mod server;
 pub mod server_watch;
 pub mod sessions;
+pub mod situations;
 pub mod state;
 pub mod summarizer;
 pub mod tmux;
