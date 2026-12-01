@@ -16,7 +16,7 @@ const CODEX_IDLE: [&str; 3] = ["  GPT-6.2-Sol high · ~/example/project ·", "  
 fn full() -> String { "─".repeat(80) }
 
 /// `end` at the bottom of an 80-column screen, below made-up chat.
-fn screen(height: u16, end: &[String]) -> Screen {
+pub(crate) fn screen(height: u16, end: &[String]) -> Screen {
     let chat = (height as usize).checked_sub(end.len()).expect("too tall");
     let rows = (0..chat).map(|i| if i + 1 == chat { String::new() } else { format!("  Example output line {i}") }).chain(end.iter().cloned()).collect();
     Screen { rows, cols: 80, height, cursor_x: 0, cursor_y: height - 1, copy_mode: false }
@@ -43,7 +43,7 @@ fn codex(command: &str, labels: &[&str], at: usize) -> Vec<String> {
 
 const BASH: [&str; 5] = [" Bash command", "", "   git status --short", "", " Do you want to proceed?"];
 
-fn menu(cli: &str, labels: &[&str], at: usize) -> Vec<String> {
+pub(crate) fn menu(cli: &str, labels: &[&str], at: usize) -> Vec<String> {
     if cli == "claude" { claude(&BASH, labels, at, CLAUDE_FOOTER) } else { codex("  $ git status --short", labels, at) }
 }
 
@@ -250,7 +250,7 @@ fn labels_never_choose_a_key_and_some_choices_are_left_out() {
 
 // ---------- PeerSwarm's unsent nudge ----------
 
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut rows: Vec<String> = vec![];
     for word in text.split(' ') {
         match rows.last_mut() {
@@ -262,7 +262,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 /// An idle screen with a draft, and the cursor just after it.
-fn draft(cli: &str, height: u16, parts: &[String], above: &[&str]) -> Screen {
+pub(crate) fn draft(cli: &str, height: u16, parts: &[String], above: &[&str]) -> Screen {
     let mark = match cli { "claude" => "❯\u{a0}", "codex" => "› ", _ => "> " };
     let mut end: Vec<String> = above.iter().map(|r| r.to_string()).collect();
     end.push(if cli == "codex" { String::new() } else { full() });
@@ -361,7 +361,7 @@ fn only_our_whole_exact_nudge_can_be_sent() {
 
 // ---------- agy's usage screen ----------
 
-fn usage_panel(rows: usize) -> Vec<String> {
+pub(crate) fn usage_panel(rows: usize) -> Vec<String> {
     let mut out = vec![full(), ">".into(), full(), "└ Models & Quota".into(), String::new(), "  Account: person@example.com".into(), "GEMINI MODELS".into()];
     out.extend((0..rows).map(|_| "  Weekly Limit Remaining".to_string()));
     out.extend(["  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close".to_string(), AGY_IDLE.into()]);

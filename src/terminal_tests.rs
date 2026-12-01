@@ -256,6 +256,9 @@ fn the_screen_is_exact_in_one_read() {
         let rows: Vec<&str> = seen.ansi.split('\n').collect();
         assert!(rows[1].contains("\x1b[44mblue   \x1b[49m"), "{:?}", rows[1]);
         assert!(rows[2].starts_with("\x1b[7mpicked\x1b[0m") && rows[2].contains("\x1b[38;2;1;2;3mrgb"), "{:?}", rows[2]);
+        // the same screen that the known options were built for
+        let theirs = crate::situations::look_now(&f.ws, &f.conn, "claude").unwrap().1.screen;
+        assert!(theirs == *s, "situations::look_now reads the same screen");
         // the same rows as tmux's own plain capture
         let plain = f.tmux(&["capture-pane", "-p", "-t", &pane.id]);
         assert_eq!(s.rows.join("\n").trim_end(), plain.trim_end());
@@ -1075,4 +1078,112 @@ fn a_held_lock_control_and_a_failed_read_each_say_so() {
     writer.execute_batch("ROLLBACK").unwrap();
     assert!(f.nudge("claude", false).0);
     assert_eq!(f.sent(), "example nudge\n");
+}
+
+/// A fake CLI that draws whole screens: `s0`, `s1` and so on for its menu, then `after`. It writes down each key.
+/// With a `surprise` file, Down shows that screen instead. With an `escape` file, one Escape byte is a key.
+const DRAWN_CLI: &str = r#"stty raw -echo; at=$1
+byte() { b=$(dd bs=1 count=1 2>/dev/null; printf x); b=${b%x}; printf '%s' "$b" >> keys; }
+show() { printf '\033[2J\033[H'; cat "$1"; }
+show "s$at"
+while byte; do
+  k=$b
+  if [ "$k" = $'\033' ] && [ ! -e escape ]; then byte; k=$k$b; byte; k=$k$b; fi
+  case "$k" in
+    $'\033[B') if [ -e surprise ]; then show surprise; else at=$((at+1)); show "s$at"; fi ;;
+    $'\033[A') at=$((at-1)); show "s$at" ;;
+    $'\r'|$'\033') show after ;;
+    '') exit ;;
+  esac
+done"#;
+
+/// The real `known_options`, picked through the real request, for a fake CLI.
+#[test]
+fn every_real_option_works_through_the_terminal() {
+    use crate::situations::tests as example;
+    let blank = |cli: &str| example::draft(cli, 50, &[String::new()], &[]);
+    let pick = |cli: &str, screens: &[(&str, Screen)], start: usize, flag: &str, id: &str, text_first: bool| {
+        let mut f = fx();
+        for (name, s) in screens {
+            std::fs::write(f.path(name), format!("{}\x1b[{};{}H", s.rows.join("\r\n"), s.cursor_y + 1, s.cursor_x + 1)).unwrap();
+        }
+        if !flag.is_empty() {
+            std::fs::write(f.path(flag), &std::fs::read(f.path("surprise-screen")).unwrap_or_default()).unwrap();
+        }
+        std::fs::write(f.path("drawn.sh"), DRAWN_CLI).unwrap();
+        f.start(cli, &format!("exec bash drawn.sh {start}"));
+        let who = f.sign_in("s1");
+        let control = f.take(&who, cli, false).unwrap();
+        let pane = f.pane(cli);
+        let mut seq = 0;
+        if text_first {
+            seq += 1;
+            f.post(&who, "keys", json!({ "peer": cli, "pane": pane, "control": control, "seq": seq, "keys": [{ "text": "x" }] })).unwrap();
+            assert!(f.draft(cli).is_some());
+            sleep(ms(300));
+        }
+        let v = screen(&f.ws, &f.conn, &who, cli, "").unwrap();
+        let offered: Vec<String> = v["options"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()).collect();
+        assert!(offered.iter().any(|o| o == id), "{cli}: {id} is not one of {offered:?}");
+        let body = json!({ "peer": cli, "pane": pane, "control": control, "seq": seq + 1, "option": id, "hash": v["hash"] });
+        let r = f.post(&who, "option", body).unwrap_or_else(|e| panic!("{cli} {id}: {}", e.message));
+        sleep(ms(200));
+        println!("REAL OPTION {cli} {id} {flag}: {} keys={:02x?}", r, f.got());
+        (r["result"].as_str().unwrap().to_string(), r["sent"].clone(), f.got(), f.draft(cli).is_some())
+    };
+    let labels = ["Keep the first", "Use the second", "Stop here"];
+    for cli in ["claude", "codex"] {
+        let menu = |at| example::screen(50, &example::menu(cli, &labels, at));
+        let menus = || [("s0", menu(0)), ("s1", menu(1)), ("s2", menu(2)), ("after", blank(cli))];
+        assert_eq!(pick(cli, &menus(), 0, "", "menu-2", false), ("done".into(), json!(["Down", "Enter"]), b"\x1b[B\r".to_vec(), false));
+        assert_eq!(pick(cli, &menus(), 2, "", "menu-1", false), ("done".into(), json!(["Up", "Up", "Enter"]), b"\x1b[A\x1b[A\r".to_vec(), false));
+        // Down shows another question: nothing more is sent
+        let mut screens = menus().to_vec();
+        screens.push(("surprise-screen", example::screen(50, &example::menu(cli, &["Yes", "No"], 0))));
+        assert_eq!(pick(cli, &screens, 0, "surprise", "menu-2", false), ("stopped".into(), json!(["Down"]), b"\x1b[B".to_vec(), false));
+    }
+    for cli in ["claude", "codex", "agy"] {
+        let nudge = example::wrap(&tmux::default_nudge_text(cli, 3), 76);
+        let screens = [("s0", example::draft(cli, 50, &nudge, &[])), ("after", blank(cli))];
+        assert_eq!(pick(cli, &screens, 0, "", NUDGE_OPTION, true), ("done".into(), json!(["Enter"]), b"x\r".to_vec(), false), "{cli}");
+    }
+    let screens = [("s0", example::screen(50, &example::usage_panel(30))), ("after", blank("agy"))];
+    assert_eq!(pick("agy", &screens, 0, "escape", "agy-close-usage", false), ("done".into(), json!(["Escape"]), b"\x1b".to_vec(), false));
+}
+
+/// Each summary pass tries the input lock for a moment. This does it over and over, with the real code.
+/// Every key still arrives once, in order.
+#[test]
+fn typing_works_while_screen_checks_try_the_lock() {
+    let mut f = fx();
+    f.start("claude", RECORD);
+    let who = f.sign_in("s1");
+    let control = f.take(&who, "claude", false).unwrap();
+    let pane = f.pane("claude");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (stopped, ws) = (stop.clone(), f.ws.clone());
+    let checks = std::thread::spawn(move || {
+        let (conn, mut watcher, mut n) = (db::open_workspace_db(&ws).unwrap(), crate::situations::Watcher::default(), 0);
+        while !stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            watcher.look(&ws, &conn);
+            n += 1;
+        }
+        n
+    });
+    let text: String = ('a'..='z').chain('0'..='9').collect();
+    for (i, c) in text.chars().enumerate() {
+        let r = f.send(&who, &pane, &control, i as u64 + 1, json!([{ "text": c.to_string() }]));
+        assert_eq!(r.unwrap()["result"], "sent", "{c}");
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    println!("TERMINAL LOCK: {} checks while typing", checks.join().unwrap());
+    assert_eq!(f.got_after(0, text.len()), text.as_bytes());
+
+    // Something else has it too long: nothing is sent, and the next request works
+    let held = tmux::try_raw_peer_input_lock(&f.ws, "claude").unwrap().unwrap();
+    let n = text.len() as u64;
+    assert_eq!(code(f.send(&who, &pane, &control, n + 1, json!([{ "text": "X" }]))), "peerswarm_typing");
+    drop(held);
+    assert_eq!(f.send(&who, &pane, &control, n + 2, json!([{ "text": "Y" }])).unwrap()["result"], "sent");
+    assert_eq!(f.got_after(text.len(), 1), b"Y");
 }
