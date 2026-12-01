@@ -3099,14 +3099,16 @@ function reviewVerdict(r, mergeById, item) {
   const m = r.merge_id != null ? mergeById.get(String(r.merge_id)) : null;
   const elsewhere = m && item && m.item_id != null && String(m.item_id) !== String(item.id) ? `, which belongs to item #${m.item_id},` : '';   // then it is no proof for this item
   const its = r.merge_id == null ? '' : m ? ` · its merge #${m.id}${elsewhere} ${mergeWord(m)}` : ` · its merge #${r.merge_id} isn't on this page`;
-  return r.status === 'pending' ? `${k} waiting for ${r.reviewer_peer}, asked ${agoWords(r.created_at)}${its}`
-    : r.status === 'in_progress' ? `${r.reviewer_peer} is doing the ${kl}${its}`
-    : r.status === 'changes_requested' ? `${k} asked for changes ${when} · no newer ${kl}${its}`
-    : r.status === 'approved' ? `${k} approved ${when}${its}`
-    : r.status === 'waived' ? `${k} waived ${when}${its}`
-    : r.status === 'commented' ? `${k} commented ${when} · no verdict${its}`
+  // Every status ends with its own merge, so no status can leave a linked merge unsaid (reviewMergeNote counts on that).
+  const says = r.status === 'pending' ? `${k} waiting for ${r.reviewer_peer}, asked ${agoWords(r.created_at)}`
+    : r.status === 'in_progress' ? `${r.reviewer_peer} is doing the ${kl}`
+    : r.status === 'changes_requested' ? `${k} asked for changes ${when} · no newer ${kl}`
+    : r.status === 'approved' ? `${k} approved ${when}`
+    : r.status === 'waived' ? `${k} waived ${when}`
+    : r.status === 'commented' ? `${k} commented ${when} · no verdict`
     : r.status === 'cancelled' ? `Not clear · the latest ${kl} was cancelled ${when}`
     : 'Not clear';
+  return says + its;
 }
 function reviewWorkLines(w, capped, mergeById) { // what the saved data shows, and no more
   if (w.done) return [w.item ? (w.item.status === 'cancelled' ? 'Item cancelled' : 'Item done') : w.merge ? 'Merge ' + st('merge', w.merge.status)[1] : 'Review cancelled'];

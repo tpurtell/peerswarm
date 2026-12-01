@@ -162,6 +162,40 @@ assert.ok(h.includes('aria-label="Landed: merge #10 is recorded as merged into d
 s = load([item(1, 'done')], [rev(902, { item_id: 1 }), ...filler(59)], []);
 assert.equal(s.by['item:1'].note, '', 'finished work makes no claim about merges at the limit either');
 
+// Every linked merge of an unfinished row is said exactly once, whatever the review's status (#5761): a cancelled or an
+// unknown review still names its own merge, without sounding like an approval.
+const said = (w, id) => (w.lines.join(' | ') + ' | ' + w.note).split('#' + id + ' ').length - 1 + ((w.lines.join(' | ') + ' | ' + w.note).split('#' + id + ',').length - 1);
+const once = (w, m) => { for (const x of w.merges) assert.equal(said(w, x.id), 1, `${m}: merge #${x.id} is said ${said(w, x.id)} times in ${JSON.stringify([w.lines, w.note])}`); };
+for (const [status, head] of [['cancelled', 'Not clear · the latest code review was cancelled 2h ago'], ['something_new', 'Not clear']]) {
+  for (const [ms, word] of [['pending', 'is pending'], ['rejected', 'was rejected'], ['merged', 'landed']]) {
+    s = load([item(1, 'review')], [rev(70, { item_id: 1, merge_id: 10, status })], [merge(10, 1, ms)]);
+    same([s.by['item:1'].lines, s.by['item:1'].note], [[`${head} · its merge #10 ${word}`], ''], `${status} review, ${ms} merge`);
+    once(s.by['item:1'], `${status}/${ms}`);
+    assert.ok(!/approved/.test(s.by['item:1'].lines[0]), 'and it does not sound approved');
+  }
+  s = load([item(1, 'review')], [rev(71, { item_id: 1, merge_id: 99, status })], []);
+  same([s.by['item:1'].lines, s.by['item:1'].note], [[`${head} · its merge #99 isn't on this page`], 'No merge is linked.'], `${status} review, missing merge`);
+  s = load([item(1, 'review'), item(2, 'done')], [rev(72, { item_id: 1, merge_id: 9, status })], [merge(9, 2, 'pending'), merge(10, 1, 'pending')]);
+  same([s.by['item:1'].lines, s.by['item:1'].note], [[`${head} · its merge #9, which belongs to item #2, is pending`], 'A linked merge, #10, is pending.'], `${status} review, another item's merge`);
+  same(s.by['item:1'].merges.map(m => m.id), [10], 'the other item\'s merge is not this item\'s');
+  once(s.by['item:1'], `${status}/other item`);
+  s = load([item(1, 'review')], [rev(73, { item_id: 1, merge_id: 10, status })], [merge(10, 1, 'pending'), merge(11, 1, 'testing')]);
+  same([s.by['item:1'].lines, s.by['item:1'].note], [[`${head} · its merge #10 is pending`], 'Another linked merge, #11, is testing.'], `${status} review with another linked merge`);
+  once(s.by['item:1'], `${status}/two merges`);
+  s = load([item(1, 'review')], [rev(74, { item_id: 1, merge_id: 10, kind: 'design' }), rev(75, { item_id: 1, merge_id: 11, status })], [merge(10, 1, 'merged'), merge(11, 1, 'pending'), merge(12, 1, 'testing')]);
+  same([s.by['item:1'].lines, s.by['item:1'].note], [[`${head} · its merge #11 is pending`, 'Design review approved 2h ago · its merge #10 landed'], 'Another linked merge, #12, is testing.'], `${status} code review and a design review`);
+  once(s.by['item:1'], `${status}/both kinds`);
+  s = load([item(1, 'done')], [rev(76, { item_id: 1, merge_id: 10, status })], [merge(10, 1, 'merged')]);
+  same([s.by['item:1'].lines, s.by['item:1'].note], [['Item done'], ''], 'a done row does not change');
+  s = load([item(1, 'done')], [rev(77, { item_id: 1, merge_id: 10, status })], [merge(10, 1, 'pending')]);
+  same([s.by['item:1'].lines, s.by['item:1'].note], [['Item done'], 'A linked merge, #10, is pending.'], 'nor one with a merge still open');
+}
+// The same holds for every status the page knows.
+for (const status of ['pending', 'in_progress', 'changes_requested', 'approved', 'waived', 'commented', 'cancelled', 'x']) {
+  s = load([item(1, 'review')], [rev(78, { item_id: 1, merge_id: 10, status })], [merge(10, 1, 'pending'), merge(11, 1, 'merged')]);
+  once(s.by['item:1'], status);
+}
+
 // 5. Waived and cancelled reviews.
 s = load([item(1, 'review'), item(2, 'review')], [rev(41, { item_id: 1, status: 'waived' }), rev(42, { item_id: 2, status: 'cancelled' })]);
 same(s.by['item:1'].lines, ['Code review waived 2h ago']);
