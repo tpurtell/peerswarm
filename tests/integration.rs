@@ -30686,11 +30686,12 @@ fn test_agys_timer_row_alone_allows_nudges_with_todays_limits() {
     }
 }
 
-/// A fake Claude with an input box, all made up. Text stays in the box, wrapped, until Enter submits it. It is kept while a
-/// prompt covers the box. case.json says which prompt opens, and when: "text" is once `length` characters are in the box,
-/// and "enter" is just after the first Enter, below the submitted text. The file "clear" closes it. It writes every byte
-/// to keys.log (in hex), what it submits to submitted.log, and keys that the prompt gets to answers.log (in hex).
-const FAKE_CLAUDE_BOX: &str = r#"#!/usr/bin/env python3
+/// A fake agy, Claude or codex with an input box, all made up. Text stays in the box, wrapped, until Enter submits it. It is
+/// kept while a prompt covers the box. case.json says how the box looks, which prompt opens, and when: "text" is once
+/// `length` characters are in the box, and "enter" is just after the first Enter, below the submitted text. The file
+/// "clear" closes it. It writes every byte to keys.log (in hex), what it submits to submitted.log, and keys that the prompt
+/// gets to answers.log (in hex).
+const FAKE_BOX_CLI: &str = r#"#!/usr/bin/env python3
 import json, os, select, sys, textwrap, tty
 d = sys.argv[1]
 with open(os.path.join(d, "case.json")) as f: case = json.load(f)
@@ -30700,13 +30701,12 @@ tty.setraw(0)
 box, echo, covered, opened = "", "", False, False
 def draw():
     size = os.get_terminal_size(1)
-    rule = "─" * size.columns
+    rule = ["─" * size.columns] if case["ruled"] else [""]
+    def rows(text): return [(case["mark"] if n == 0 else "  ") + row for n, row in enumerate(textwrap.wrap(text, size.columns - 4))]
     if covered:
-        sent = textwrap.wrap(echo, size.columns - 4)
-        end = (["❯ " + sent[0]] + ["  " + row for row in sent[1:]] + [""] if sent else []) + case["prompt"].split("\n")
+        end = (rows(echo) + [""] if echo else []) + case["prompt"].split("\n")
     else:
-        rows = textwrap.wrap(box, size.columns - 4) or [""]
-        end = ["  Done.", rule, "❯ " + rows[0]] + ["  " + row for row in rows[1:]] + [rule] + case["below"].split("\n")
+        end = ["  Done."] + rule + (rows(box) or [case["mark"] + case["placeholder"]]) + rule + case["below"].split("\n")
     end = end[-size.lines:]
     screen = ["  Example output"] * (size.lines - len(end)) + end
     os.write(1, ("\x1b[2J" + "".join("\x1b[%d;1H%s" % (n + 1, row) for n, row in enumerate(screen))).encode())
@@ -30733,73 +30733,111 @@ while True:
     draw()
 "#;
 
-/// Runs the fake Claude with its input box: `below` is what it shows below the box.
-fn claude_box_peer(height: u16, when: &str, length: usize, prompt: &str, below: &str) -> FakeUsagePeer {
-    let case = serde_json::json!({"when": when, "length": length, "prompt": prompt, "below": below}).to_string();
-    let peer = FakeUsagePeer::start_sized("claude", FAKE_CLAUDE_BOX, (80, height), &[("case.json", case.as_str()), ("answers.log", ""), ("submitted.log", "")]);
+/// Runs the fake CLI with its input box: `below` is what it shows below the box.
+fn box_peer(cli: &'static str, height: u16, when: &str, length: usize, prompt: &str, below: &str) -> FakeUsagePeer {
+    let (mark, ruled, placeholder) = match cli {
+        "claude" => ("❯\u{a0}", true, ""),
+        "agy" => ("> ", true, ""),
+        _ => ("› ", false, "Ask Codex to do anything"),
+    };
+    let case = serde_json::json!({"when": when, "length": length, "prompt": prompt, "below": below, "mark": mark, "ruled": ruled, "placeholder": placeholder}).to_string();
+    let peer = FakeUsagePeer::start_sized(cli, FAKE_BOX_CLI, (80, height), &[("case.json", case.as_str()), ("answers.log", ""), ("submitted.log", "")]);
     peer.assert_size(80, height);
     peer
 }
 
-/// (name, what Claude shows below its box, whether the next nudge gets through after a refused Enter). Health's rule for
-/// text at the prompt can't see the footer above five helper rows, so it says "starting": a known limit (#148, #149). If
-/// a change to health fixes that, change these to true. Never change a true one to false.
-fn claude_box_layouts() -> Vec<(&'static str, String, bool)> {
-    let below = |screen: &str| screen[screen.rfind("  person@host").unwrap()..].trim_end().replace("{t}", "4");
-    vec![
-        ("plain footer", "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(), true),
-        ("shells and one helper", below(&claude_idle_shells_sample()), true),
-        ("two helpers", below(&claude_idle_with_rows()), true),
-        ("five helpers", below(&claude_five_helpers(50, "")), false),
-        ("five helpers and 9 more", below(&claude_five_helpers(50, "  ↓ 9 more\n")), false),
-    ]
+/// (name, what the CLI shows below its box, whether the next nudge gets through after a refused Enter). Known limits:
+///  - Claude: health's rule for text at the prompt can't see the footer above five helper rows, so it says "starting";
+///  - agy: health says "starting" whenever there is text at its prompt;
+///  - codex: text at its prompt is a draft, so normal nudges refuse it.
+/// If a later change fixes one of these on purpose, change it to true. Never change a true one to false.
+fn box_layouts(cli: &str) -> Vec<(&'static str, String, bool)> {
+    let claude_below = |screen: &str| screen[screen.rfind("  person@host").unwrap()..].trim_end().replace("{t}", "4");
+    match cli {
+        "claude" => vec![
+            ("plain footer", "  ⏵⏵ bypass permissions on (shift+tab to cycle)".to_string(), true),
+            ("shells and one helper", claude_below(&claude_idle_shells_sample()), true),
+            ("two helpers", claude_below(&claude_idle_with_rows()), true),
+            ("five helpers", claude_below(&claude_five_helpers(50, "")), false),
+            ("five helpers and 9 more", claude_below(&claude_five_helpers(50, "  ↓ 9 more\n")), false),
+        ],
+        "agy" => vec![
+            ("plain footer", AGY_IDLE_FOOTER.to_string(), false),
+            ("timer row", format!("● [10:48:40] 33m timer running\n{FULL_RULE}\n{AGY_IDLE_FOOTER}"), false),
+            ("helper row", format!("  ● Agent(self: Example Helper)  Generating · 4h45m57s\n{FULL_RULE}\n? for shortcuts             Gemini 4 Neon · high · 1 subagent(s)"), false),
+        ],
+        _ => vec![
+            ("three-row footer", CODEX_BOTTOM[CODEX_BOTTOM.find("  GPT").unwrap()..].trim_end().to_string(), false),
+            ("footer with a warning", format!("{}                       ⚠ 1 warning · f2 to view", CODEX_BOTTOM[CODEX_BOTTOM.find("  GPT").unwrap()..].trim_end()), false),
+        ],
+    }
 }
 
-/// One row, two rows and four rows at 80 columns. The last two are the real reminder and a chat nudge.
-const CLAUDE_BOX_TEXTS: [&str; 3] = ["Example nudge",
-    "You have 1 unread peerswarm message(s). Run `peerswarm mail inbox --peer claude --unread`.",
-    "Operator sent a chat message (msg #4967, thread op-claude). Run `peerswarm mail inbox --peer claude --unread` and reply promptly in the same thread via `peerswarm mail send --from claude --to operator --thread op-claude --kind chat`."];
+/// One row, two rows and three or four rows at 80 columns. The last two are the real reminder and a chat nudge.
+fn box_texts(cli: &str) -> [String; 3] {
+    ["Example nudge".to_string(),
+        format!("You have 1 unread peerswarm message(s). Run `peerswarm mail inbox --peer {cli} --unread`."),
+        format!("Operator sent a chat message (msg #4967, thread op-{cli}). Run `peerswarm mail inbox --peer {cli} --unread` and reply promptly in the same thread via `peerswarm mail send --from {cli} --to operator --thread op-{cli} --kind chat`.")]
+}
 
-const CLAUDE_BOX_PROMPTS: [(&str, &str); 3] = [
-    ("approval", " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend"),
-    ("trust", " Quick safety check: is this a folder you trust?\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n Enter to confirm · Esc to cancel"),
-    ("feedback", " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip"),
-];
+/// Prompts that the existing rules recognise. Only agy's feedback question and usage heading are from real screens.
+fn box_prompts(cli: &str) -> Vec<(&'static str, &'static str)> {
+    let feedback = ("feedback", " How's the CLI experience so far? Help us improve:\n [1] Good  [2] Fine  [3] Bad  [0] Skip");
+    let sample = ("approval sample", " Permission required: press enter to confirm");
+    match cli {
+        "claude" => vec![
+            ("approval", " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend"),
+            ("trust", " Quick safety check: is this a folder you trust?\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n Enter to confirm · Esc to cancel"),
+            feedback,
+        ],
+        "agy" => vec![
+            ("approval", " Do you want to proceed?\n > 1. Yes\n   2. No"),
+            sample,
+            ("trust", " Do you trust the contents of this folder?\n > Yes\n   No"),
+            feedback,
+            ("usage", "└ Models & Quota\n  Loading..."),
+        ],
+        _ => vec![
+            ("approval", "  Would you like to run the following command?\n\n  $ example\n\n› 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel"),
+            sample,
+            ("trust", "  Do you trust the contents of this directory?\n\n› 1. Yes, continue\n  2. No, quit"),
+        ],
+    }
+}
 
 /// How many refused Enters were logged, and how many nudges count as sent. The log must never hold the text.
-fn claude_box_records(peer: &FakeUsagePeer) -> (i64, i64) {
+fn box_records(peer: &FakeUsagePeer) -> (i64, i64) {
     let (logged, with_text): (i64, i64) = peer.conn.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(summary LIKE '%unread%' OR summary LIKE '%Example%'), 0) FROM events WHERE kind='peer.nudge_not_sent'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        "SELECT COUNT(*), COALESCE(SUM(summary LIKE '%unread%' OR summary LIKE '%Example%' OR summary LIKE '%Operator%'), 0) FROM events WHERE kind='peer.nudge_not_sent'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     assert_eq!(with_text, 0, "the log holds the text");
-    (logged, peer.conn.query_row("SELECT nudge_count FROM peers WHERE id='claude'", [], |r| r.get(0)).unwrap())
+    (logged, peer.conn.query_row("SELECT nudge_count FROM peers WHERE id=?1", [peer.cli], |r| r.get(0)).unwrap())
 }
 
 /// A prompt opens once the text is in the box. Enter would answer it, so there is none, and the nudge doesn't count as
 /// sent. While the prompt shows, and then during the cooldown, nothing more is typed. What happens next depends on the
-/// layout. Where the next nudge gets through, both texts go as one message, because both are only mail reminders. In the
-/// others, nothing more is typed. The real Claude has not been tested.
-#[test]
-fn test_claude_gets_no_enter_on_a_prompt_that_opens_after_the_text() {
+/// CLI and layout: see `box_layouts`. Where the next nudge gets through, both texts go as one message, because both are
+/// only mail reminders. Otherwise, nothing more is typed. None of the real CLIs has been tested.
+fn check_no_enter_after_the_text(cli: &'static str, want_recovered: usize, want_stuck: usize) {
     let hex = nudge_text_hex;
     let (mut problems, mut recovered, mut stuck) = (Vec::new(), 0, 0);
     for height in [24, 50] {
-        for (layout, below, gets_through) in claude_box_layouts() {
-            for text in CLAUDE_BOX_TEXTS {
-                for (prompt_name, prompt) in CLAUDE_BOX_PROMPTS {
-                    // Every layout with an approval. The other prompts only change what is refused, so one layout is enough.
-                    if prompt_name != "approval" && layout != "plain footer" { continue; }
-                    let name = format!("{height} rows, {layout}, {} characters, {prompt_name}", text.len());
-                    let peer = claude_box_peer(height, "text", text.len(), prompt, &below);
-                    let nudge = || tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", Some(text), false).unwrap();
+        for (at, (layout, below, gets_through)) in box_layouts(cli).into_iter().enumerate() {
+            for text in &box_texts(cli) {
+                for (prompt_at, (prompt_name, prompt)) in box_prompts(cli).into_iter().enumerate() {
+                    // Every layout with the first prompt. The others only change what is refused, so one layout is enough.
+                    if prompt_at > 0 && at > 0 { continue; }
+                    let name = format!("{cli} {height} rows, {layout}, {} characters, {prompt_name}", text.len());
+                    let peer = box_peer(cli, height, "text", text.len(), prompt, &below);
+                    let nudge = || tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some(text), false).unwrap();
                     let last_nudge = |secs: i64| {
                         let at = (chrono::Utc::now() - chrono::Duration::seconds(secs)).to_rfc3339();
-                        peer.conn.execute("UPDATE peers SET last_nudge_at=?1 WHERE id='claude'", [at]).unwrap();
+                        peer.conn.execute("UPDATE peers SET last_nudge_at=?1 WHERE id=?2", [at.as_str(), cli]).unwrap();
                     };
                     let cooldown_over = || last_nudge(peer.ws.config.health.nudge_cooldown_secs as i64 + 1);
                     let first = nudge();
                     let first_keys = peer.keys();
-                    let cooldown: Option<String> = peer.conn.query_row("SELECT last_nudge_at FROM peers WHERE id='claude'", [], |r| r.get(0)).unwrap();
-                    let first_records = claude_box_records(&peer);
+                    let cooldown: Option<String> = peer.conn.query_row("SELECT last_nudge_at FROM peers WHERE id=?1", [cli], |r| r.get(0)).unwrap();
+                    let first_records = box_records(&peer);
                     cooldown_over();
                     let covered = nudge();
                     std::fs::write(peer.dir.join("clear"), "").unwrap();
@@ -30810,21 +30848,21 @@ fn test_claude_gets_no_enter_on_a_prompt_that_opens_after_the_text() {
                     let cooling = nudge();
                     let before_next = peer.keys();
                     cooldown_over();
-                    let health = tmux::probe_peer_health(&peer.ws, &peer.conn, "claude").unwrap().status;
+                    let health = tmux::probe_peer_health(&peer.ws, &peer.conn, cli).unwrap().status;
                     let next = nudge();
                     let after = (0..3).any(|_| nudge().nudged);
                     let (keys, answers, sent) = (peer.keys(), peer.log("answers.log"), peer.log("submitted.log"));
-                    println!("CLAUDE {name}: first keys={first_keys}, {:?}; while open: {:?}; in cooldown: {:?}; next: health={health} {:?} keys={keys} answered={answers:?} submitted={sent:?}",
+                    println!("BOX {name}: first keys={first_keys}, {:?}; while open: {:?}; in cooldown: {:?}; next: health={health} {:?} keys={keys} answered={answers:?} submitted={sent:?}",
                         first.reason, covered.reason, cooling.reason, next.reason);
                     if first.nudged || covered.nudged || cooling.nudged || first_keys != hex(text) || before_next != first_keys || !answers.is_empty() {
                         problems.push(format!("the prompt got a key, or something more was typed, {name}"));
                     }
-                    if !first.reason.contains("the nudge was not sent") || first_records != (1, 0) || cooldown.is_none() {
+                    if !first.reason.contains("Enter was not pressed") || first_records != (1, 0) || cooldown.is_none() {
                         problems.push(format!("not reported as not sent, logged once and given the cooldown, {name}: {} {first_records:?}", first.reason));
                     }
                     let want = if gets_through { (true, false, hex(&format!("{text}{text}\r")), format!("{text}{text}\n"), (1, 1)) }
                         else { (false, false, hex(text), String::new(), (1, 0)) };
-                    if (next.nudged, after, keys, sent, claude_box_records(&peer)) != want {
+                    if (next.nudged, after, keys, sent, box_records(&peer)) != want {
                         problems.push(format!("the next nudge got through={}, {name}: health={health}, {}", next.nudged, next.reason));
                     }
                     if next.nudged { recovered += 1 } else { stuck += 1 }
@@ -30832,83 +30870,109 @@ fn test_claude_gets_no_enter_on_a_prompt_that_opens_after_the_text() {
             }
         }
     }
-    println!("CLAUDE cases: {recovered} recovered, {stuck} stuck");
+    println!("BOX {cli} cases: {recovered} recovered, {stuck} stuck");
     assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
-    assert_eq!((recovered, stuck), (30, 12), "the cases that get stuck");
+    assert_eq!((recovered, stuck), (want_recovered, want_stuck), "{cli}: the cases that get stuck");
 }
+
+#[test]
+fn test_claude_gets_no_enter_on_a_prompt_that_opens_after_the_text() { check_no_enter_after_the_text("claude", 30, 12); }
+
+#[test]
+fn test_agy_gets_no_enter_on_a_prompt_that_opens_after_the_text() { check_no_enter_after_the_text("agy", 0, 42); }
+
+#[test]
+fn test_codex_gets_no_enter_on_a_prompt_that_opens_after_the_text() { check_no_enter_after_the_text("codex", 0, 24); }
 
 /// A prompt opens just after the first Enter, below the sent text, where the code would press Enter again.
 #[test]
-fn test_claude_gets_no_second_enter_on_a_prompt() {
-    for height in [24, 50] {
-        for text in CLAUDE_BOX_TEXTS {
-            for (prompt_name, prompt) in CLAUDE_BOX_PROMPTS {
-                let peer = claude_box_peer(height, "enter", 0, prompt, &claude_box_layouts()[0].1);
-                let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", Some(text), false).unwrap();
-                let (keys, answers, sent) = (peer.keys(), peer.log("answers.log"), peer.log("submitted.log"));
-                let name = format!("{height} rows, {} characters, {prompt_name}", text.len());
-                println!("CLAUDE second Enter, {name}: nudged={} keys={keys} answered={answers:?} submitted={sent:?}", out.nudged);
-                assert_eq!((out.nudged, keys, answers, sent), (false, nudge_text_hex(&format!("{text}\r")), String::new(), format!("{text}\n")), "{name}: {}", out.reason);
-                assert!(out.reason.contains("Enter was not pressed again"), "{name}: {}", out.reason);
-                assert_eq!(claude_box_records(&peer), (1, 0), "{name}");
-                assert!(!tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", Some(text), false).unwrap().nudged, "{name}");
-                assert_eq!(peer.keys(), nudge_text_hex(&format!("{text}\r")), "{name}");
+fn test_no_second_enter_on_a_prompt() {
+    let mut problems = Vec::new();
+    for cli in ["claude", "agy", "codex"] {
+        for height in [24, 50] {
+            for text in &box_texts(cli) {
+                for (prompt_name, prompt) in box_prompts(cli) {
+                    // Without its blank rows, the sent text stays in the last 12 rows, where a second Enter is possible.
+                    let peer = box_peer(cli, height, "enter", 0, &prompt.replace("\n\n", "\n"), &box_layouts(cli)[0].1);
+                    let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some(text), false).unwrap();
+                    let (keys, answers, sent) = (peer.keys(), peer.log("answers.log"), peer.log("submitted.log"));
+                    let name = format!("{cli} {height} rows, {} characters, {prompt_name}", text.len());
+                    println!("BOX second Enter, {name}: nudged={} keys={keys} answered={answers:?} submitted={sent:?} {:?}", out.nudged, out.reason);
+                    let records = box_records(&peer);
+                    let again = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some(text), false).unwrap().nudged;
+                    let one_enter = nudge_text_hex(&format!("{text}\r"));
+                    if keys != one_enter || peer.keys() != one_enter || !answers.is_empty() || sent != format!("{text}\n")
+                        || out.nudged || again || !out.reason.contains("Enter was not pressed again") || records != (1, 0) {
+                        problems.push(format!("{name}: answered={answers:?} {records:?} {}", out.reason));
+                    }
+                }
             }
         }
     }
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
 }
 
-/// With no prompt, exactly one nudge is sent, in every layout and with wrapped text. Grey suggestions, unknown footers and
-/// working screens that show up after the text never stop Enter.
-#[test]
-fn test_claude_gets_enter_when_no_prompt_opens() {
+/// With no prompt, exactly one nudge is sent, in every layout and with wrapped text. Grey suggestions, placeholders,
+/// unknown footers and working screens that show up after the text never stop Enter.
+fn check_enter_when_no_prompt_opens(cli: &'static str) {
     for height in [24, 50] {
-        for (layout, below, _) in claude_box_layouts() {
-            for text in CLAUDE_BOX_TEXTS {
-                let peer = claude_box_peer(height, "never", 0, "", &below);
-                let nudge = || tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", Some(text), false).unwrap();
+        for (layout, below, _) in box_layouts(cli) {
+            for text in &box_texts(cli) {
+                let peer = box_peer(cli, height, "never", 0, "", &below);
+                let nudge = || tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some(text), false).unwrap();
                 let (out, again) = (nudge(), (0..3).any(|_| nudge().nudged));
                 assert_eq!((out.nudged, again, peer.keys(), peer.log("submitted.log")), (true, false, nudge_text_hex(&format!("{text}\r")), format!("{text}\n")),
-                    "{height} rows, {layout}, {} characters: {}", text.len(), out.reason);
-                assert_eq!(claude_box_records(&peer), (0, 1));
+                    "{cli} {height} rows, {layout}, {} characters: {}", text.len(), out.reason);
+                assert_eq!(box_records(&peer), (0, 1));
             }
         }
-        let screens = nudge_screens("claude", height);
-        for (name, _, other) in screens.iter().filter(|s| s.1 != NudgeScreen::Unsafe || s.0.starts_with("working")) {
-            let peer = nudge_peer("claude", height, "on_text", &screens[0].2, other);
-            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", Some("Example nudge"), false).unwrap();
-            assert_eq!((out.nudged, peer.keys()), (true, nudge_text_hex("Example nudge\r")), "{height} rows, {name} after the text: {}", out.reason);
+        let screens = nudge_screens(cli, height);
+        for (name, _, other) in screens.iter().filter(|s| s.1 != NudgeScreen::Unsafe || s.0.starts_with("working") || s.0.starts_with("idle")) {
+            let peer = nudge_peer(cli, height, "on_text", &screens[0].2, other);
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+            assert_eq!((out.nudged, peer.keys()), (true, nudge_text_hex("Example nudge\r")), "{cli} {height} rows, {name} after the text: {}", out.reason);
         }
     }
 }
 
-/// Copy mode, a new process or a missing pane after the text: Claude gets no Enter. A tmux hook makes each change straight
-/// after the text is sent, so this does not depend on timing.
 #[test]
-fn test_claude_gets_no_enter_if_its_pane_changes_after_the_text() {
-    for height in [24, 50] {
-        for change in ["copy mode", "new process", "missing pane"] {
-            let peer = claude_box_peer(height, "never", 0, "", &claude_box_layouts()[0].1);
-            let hook = match change {
-                "copy mode" => format!("copy-mode -t {}", peer.target),
-                "new process" => format!("respawn-pane -k -t {} \"exec python3 '{}' '{}'\"", peer.target, peer.dir.join("cli.py").display(), peer.dir.display()),
-                _ => format!("kill-pane -t {}", peer.target),
-            };
-            let pid = tmux::pane_info(&peer.target).unwrap().1;
-            peer.tmux(&["set-hook", "-g", "after-send-keys", &hook]);
-            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "claude", Some("Example nudge"), false).unwrap();
-            peer.tmux(&["set-hook", "-gu", "after-send-keys"]);
-            let state = Command::new("tmux").arg("-S").arg(peer.tmux.socket_path())
-                .args(["display-message", "-p", "-t", &peer.target, "#{pane_in_mode}"]).output().unwrap();
-            let changed = match change {
-                "copy mode" => String::from_utf8_lossy(&state.stdout).trim() == "1",
-                "new process" => tmux::pane_info(&peer.target).is_some_and(|(_, now)| now != pid),
-                _ => tmux::pane_info(&peer.target).is_none(),
-            };
-            assert!(changed, "{change}: the pane did not change, so this proves nothing: {}", out.reason);
-            let keys = peer.keys();
-            assert!(!out.nudged && !keys.contains("0d") && nudge_text_hex("Example nudge").starts_with(&keys), "{height} rows, {change}: keys={keys} {}", out.reason);
-            assert_eq!((out.reason.contains("the nudge was not sent"), claude_box_records(&peer)), (true, (1, 0)), "{height} rows, {change}: {}", out.reason);
+fn test_claude_gets_enter_when_no_prompt_opens() { check_enter_when_no_prompt_opens("claude"); }
+
+#[test]
+fn test_agy_gets_enter_when_no_prompt_opens() { check_enter_when_no_prompt_opens("agy"); }
+
+#[test]
+fn test_codex_gets_enter_when_no_prompt_opens() { check_enter_when_no_prompt_opens("codex"); }
+
+/// Copy mode, a new process or a missing pane after the text: no Enter. A tmux hook makes each change straight after the
+/// text is sent, so this does not depend on timing.
+#[test]
+fn test_no_enter_if_the_pane_changes_after_the_text() {
+    for cli in ["claude", "agy", "codex"] {
+        for height in [24, 50] {
+            for change in ["copy mode", "new process", "missing pane"] {
+                let peer = box_peer(cli, height, "never", 0, "", &box_layouts(cli)[0].1);
+                let hook = match change {
+                    "copy mode" => format!("copy-mode -t {}", peer.target),
+                    "new process" => format!("respawn-pane -k -t {} \"exec python3 '{}' '{}'\"", peer.target, peer.dir.join("cli.py").display(), peer.dir.display()),
+                    _ => format!("kill-pane -t {}", peer.target),
+                };
+                let pid = tmux::pane_info(&peer.target).unwrap().1;
+                peer.tmux(&["set-hook", "-g", "after-send-keys", &hook]);
+                let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, cli, Some("Example nudge"), false).unwrap();
+                peer.tmux(&["set-hook", "-gu", "after-send-keys"]);
+                let state = Command::new("tmux").arg("-S").arg(peer.tmux.socket_path())
+                    .args(["display-message", "-p", "-t", &peer.target, "#{pane_in_mode}"]).output().unwrap();
+                let changed = match change {
+                    "copy mode" => String::from_utf8_lossy(&state.stdout).trim() == "1",
+                    "new process" => tmux::pane_info(&peer.target).is_some_and(|(_, now)| now != pid),
+                    _ => tmux::pane_info(&peer.target).is_none(),
+                };
+                assert!(changed, "{cli}, {change}: the pane did not change, so this proves nothing: {}", out.reason);
+                let keys = peer.keys();
+                assert!(!out.nudged && !keys.contains("0d") && nudge_text_hex("Example nudge").starts_with(&keys), "{cli} {height} rows, {change}: keys={keys} {}", out.reason);
+                assert_eq!((out.reason.contains("the nudge was not sent"), box_records(&peer)), (true, (1, 0)), "{cli} {height} rows, {change}: {}", out.reason);
+            }
         }
     }
 }

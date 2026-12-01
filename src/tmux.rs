@@ -2330,8 +2330,10 @@ pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
 const NUDGE_REFUSED: &str = "the peer's screen changed or isn't safe to type into, so nothing was typed";
 
 /// Enter wasn't pressed, so these nudges don't count as sent. Nothing is retyped or cleared.
-const CLAUDE_NO_ENTER: &str = "Claude showed an approval or question, or its pane changed, after the text was typed. Enter was not pressed, so the nudge was not sent. Check Claude's screen.";
-const CLAUDE_NO_SECOND_ENTER: &str = "Claude showed an approval or question, or its pane changed, after Enter. The text may not be sent, and Enter was not pressed again. Check Claude's screen.";
+const NO_ENTER: &str = "an approval or question opened, or the pane changed, after the text was typed. Enter was not pressed, so the nudge was not sent. Check the whole screen first.";
+const NO_SECOND_ENTER: &str = "an approval or question opened, or the pane changed, after Enter. The text may not be sent, and Enter was not pressed again. Check the whole screen first.";
+const AGY_USAGE_NO_ENTER: &str = "agy's usage screen opened after the text was typed, so Enter was not pressed. Close the screen and check the text.";
+const AGY_USAGE_NO_SECOND_ENTER: &str = "agy's usage screen opened and the text may not be sent, so Enter was not pressed again. Close the screen and check the text.";
 
 /// `send_tmux_line` for forced nudges, launch and managed restart. A normal
 /// nudge adds its own check just before the text: see `nudge_text_refused`.
@@ -2350,12 +2352,11 @@ pub(crate) fn send_tmux_line_outside_usage_screen(cli: &str, target: &str, text:
 /// `nudge` is for normal nudges only: the CLI, and the pane and process that
 /// the health check saw. One tmux call reads the screen and checks the pane
 /// just before the text, with nothing in between. The text is a separate tmux
-/// command, so a change in the last moment can still be missed. For Claude, the
-/// same kind of look comes just before each Enter, which could approve a prompt
-/// that has just opened. It refuses only for an approval or question, or for
-/// the pane. The text then stays at Claude's prompt. A later nudge can send it
-/// with its own text, but not while health can't see that Claude is idle, such
-/// as with five helper rows (a known limit, #148 and #149).
+/// command, so a change in the last moment can still be missed. For agy, Claude
+/// and codex, the same kind of look comes just before each Enter, which could
+/// approve a prompt that has just opened. It refuses only for an approval or
+/// question, or for the pane. agy's usage screen has its own check. The text
+/// then stays at the prompt, and can block later nudges (a known limit, #149).
 fn type_line(target: &str, text: &str, avoid_agy_usage: bool, nudge: Option<(&str, &PaneProcess)>) -> Result<Option<&'static str>> {
     // A window name could start to mean another pane, so every look and key uses this one pane, in copy mode too.
     let pane = if avoid_agy_usage { tmux_cmd(&["display-message", "-p", "-t", target, "#{pane_id}"]).ok() } else { None }
@@ -2370,7 +2371,7 @@ fn type_line(target: &str, text: &str, avoid_agy_usage: bool, nudge: Option<(&st
     // Scale settle delay with text length so Ratatui/Ink TUIs (especially Codex on long prompts)
     // finish flushing the pasted buffer before Enter arrives instead of swallowing Enter.
     let single_line = text.replace('\r', "").replace('\n', " ");
-    let claude_enter_refused = || matches!(nudge, Some(("claude", pane))
+    let enter_refused = || matches!(nudge, Some(("agy" | "claude" | "codex", pane))
         if !matches!(screen_if_ready_for_keys(pane), Ok(Some(screen)) if !approval_or_question_shown(&screen)));
     if let Some((cli, pane)) = nudge {
         match screen_if_ready_for_keys(pane) {
@@ -2389,10 +2390,10 @@ fn type_line(target: &str, text: &str, avoid_agy_usage: bool, nudge: Option<(&st
     let settle_ms = (250 + single_line.len() as u64).min(900);
     thread::sleep(Duration::from_millis(settle_ms));
     if usage_open() {
-        return Ok(Some("agy's usage screen opened after the text was typed, so Enter was not pressed. Close the screen and check the text."));
+        return Ok(Some(AGY_USAGE_NO_ENTER));
     }
-    if claude_enter_refused() {
-        return Ok(Some(CLAUDE_NO_ENTER));
+    if enter_refused() {
+        return Ok(Some(NO_ENTER));
     }
     let out2 = tmux_cmd(&["send-keys", "-t", target, "Enter"])?;
     if !out2.status.success() {
@@ -2416,10 +2417,10 @@ fn type_line(target: &str, text: &str, avoid_agy_usage: bool, nudge: Option<(&st
             });
             if still_unsubmitted {
                 if usage_open() {
-                    return Ok(Some("agy's usage screen opened and the text may not be sent, so Enter was not pressed again. Close the screen and check the text."));
+                    return Ok(Some(AGY_USAGE_NO_SECOND_ENTER));
                 }
-                if claude_enter_refused() {
-                    return Ok(Some(CLAUDE_NO_SECOND_ENTER));
+                if enter_refused() {
+                    return Ok(Some(NO_SECOND_ENTER));
                 }
                 let _ = tmux_cmd(&["send-keys", "-t", target, "Enter"]);
             }
@@ -3692,7 +3693,7 @@ pub fn maybe_nudge_peer(
         None => send_tmux_line_outside_usage_screen(&health.cli, &health.tmux_target, &text)?,
     };
     if let Some(reason) = refused {
-        if [CLAUDE_NO_ENTER, CLAUDE_NO_SECOND_ENTER].contains(&reason) {
+        if !force && [NO_ENTER, NO_SECOND_ENTER, AGY_USAGE_NO_ENTER, AGY_USAGE_NO_SECOND_ENTER].contains(&reason) {
             // Text was typed, so the usual cooldown applies. nudge_count only counts sent nudges.
             conn.execute("UPDATE peers SET last_nudge_at = ?1 WHERE id = ?2", params![now_iso(), peer_id])?;
             log_event(conn, "peer.nudge_not_sent", peer_id, reason, None)?;
