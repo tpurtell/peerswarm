@@ -2078,12 +2078,36 @@ pub fn collect_all_pending_jobs(
                         "#{} ({}) {}",
                         br.get::<_, i64>(0)?,
                         br.get::<_, String>(1)?,
-                        br.get::<_, String>(2)?
+                        redact(&br.get::<_, String>(2)?)
                     ))
                 }) {
                     blockers.extend(b_rows.flatten());
                 }
             }
+            let mut comments = Vec::new();
+            if let Ok(mut c_stmt) = conn.prepare(
+                "SELECT author, body FROM item_comments WHERE item_id = ?1 ORDER BY id DESC LIMIT 3",
+            ) {
+                if let Ok(c_rows) = c_stmt.query_map(params![id], |cr| {
+                    Ok((cr.get::<_, String>(0)?, cr.get::<_, String>(1)?))
+                }) {
+                    for (c_author, c_body) in c_rows.flatten() {
+                        let clean_body = strip_attachment_lines_for_summary(&c_body, 0);
+                        let red_comment = redact(&clean_body);
+                        let compact_comment: String = red_comment
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if compact_comment.is_empty() {
+                            continue;
+                        }
+                        let snippet = truncate_input(&compact_comment, 240);
+                        let red_author = redact(c_author.trim());
+                        comments.push(format!("{red_author}: {snippet}"));
+                    }
+                }
+            }
+            comments.reverse();
             let merge_st: Option<String> = conn
                 .query_row(
                     "SELECT status FROM merges WHERE item_id = ?1 ORDER BY id DESC LIMIT 1",
@@ -2101,21 +2125,44 @@ pub fn collect_all_pending_jobs(
             let red_title = redact(&title);
             let red_body = redact(&truncate_input(&body, 700));
             let src = format!(
-                "item|{kind}|{status}|{owner}|{red_title}|{red_body}|m:{:?}|r:{:?}|b:{}",
+                "item|{kind}|{status}|{owner}|{red_title}|{red_body}|m:{:?}|r:{:?}|b:{}|c:{}",
                 merge_st,
                 review_st,
-                blockers.join(",")
+                blockers.join(","),
+                comments.join("\n")
             );
             let h = content_hash(&src);
+            let source_label = if comments.is_empty() {
+                "item + status + blockers".to_string()
+            } else {
+                "item + status + blockers + comments".to_string()
+            };
+            let blocked_guidance = if status == "blocked" {
+                "\nIMPORTANT: Status is blocked — lead `summary` with the exact blocker reason from `Blockers` or `Recent comments` (do not omit why it is blocked)."
+            } else {
+                ""
+            };
+            let recent_comments = if comments.is_empty() {
+                "Recent comments: (none)".to_string()
+            } else {
+                format!(
+                    "Recent comments:\n{}",
+                    comments
+                        .iter()
+                        .map(|c| format!("- {c}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
+            };
             maybe_enqueue(
                 2,
                 "item",
                 eid,
                 h,
-                "item + status + blockers".into(),
+                source_label,
                 SYS_ENTITY_PROMPT,
                 format!(
-                    "Condense this work item for a compact mobile card (what it is, where it stands, and next step):\nItem #{id} [{kind}|{prio}|{status}] Owner: {owner}\nMerge: {:?} | Review: {:?}\nBlockers: {}\nTitle: {red_title}\nBody: {red_body}",
+                    "Condense this work item for a compact mobile card (what it is, where it stands, and next step):{blocked_guidance}\nItem #{id} [{kind}|{prio}|{status}] Owner: {owner}\nMerge: {:?} | Review: {:?}\nBlockers: {}\nTitle: {red_title}\nBody: {red_body}\n{recent_comments}",
                     merge_st,
                     review_st,
                     blockers.join("; ")
@@ -3603,5 +3650,196 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn item_comments_invalidate_hash_and_require_blocked_reason_on_blocked_items() {
+        let (_tmp, ws, conn) = temp_workspace();
+        let now = crate::models::now_iso();
+        conn.execute(
+            "INSERT INTO items (kind, priority, status, owner_peer, title, body, created_at, updated_at)
+             VALUES ('task', 'p1', 'blocked', 'agy', 'Ship blocked card summaries', 'Needs blocker surfaced', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let blocked_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO items (kind, priority, status, owner_peer, title, body, created_at, updated_at)
+             VALUES ('task', 'p2', 'in_progress', 'codex', 'Normal active item', 'Steady progress', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let active_id = conn.last_insert_rowid();
+
+        let existing = BTreeMap::new();
+        let jobs_before = collect_all_pending_jobs(&ws, &conn, &existing, false).unwrap();
+        let blocked_before = jobs_before
+            .iter()
+            .find(|j| j.entity_type == "item" && j.entity_id == blocked_id.to_string())
+            .expect("blocked item job expected")
+            .clone();
+        let active_job = jobs_before
+            .iter()
+            .find(|j| j.entity_type == "item" && j.entity_id == active_id.to_string())
+            .expect("active item job expected");
+
+        assert_eq!(blocked_before.source_label, "item + status + blockers");
+        assert!(blocked_before.user_prompt.contains("Recent comments: (none)"));
+        assert!(
+            blocked_before.user_prompt.contains("Status is blocked")
+                && blocked_before.user_prompt.contains("`Blockers` or `Recent comments`"),
+            "blocked item prompt must require leading with blocker reason: {}",
+            blocked_before.user_prompt
+        );
+        assert!(
+            !active_job.user_prompt.contains("Status is blocked"),
+            "non-blocked item should not carry blocked-only instruction: {}",
+            active_job.user_prompt
+        );
+
+        // Cache the pre-comment summary so we can verify comment addition marks it stale and re-enqueues.
+        upsert_summary_full_v2(
+            &conn,
+            "item",
+            &blocked_id.to_string(),
+            &blocked_before.source_hash,
+            "Blocked summary card",
+            "Old summary without comment.",
+            None,
+            &[],
+            &[],
+            None,
+            Some(&blocked_before.source_label),
+            false,
+            "fixture",
+        )
+        .unwrap();
+
+        // Add a "Blocked on: ..." comment and collect again.
+        conn.execute(
+            "INSERT INTO item_comments (item_id, author, body, created_at) VALUES (?1, 'agy', ?2, ?3)",
+            params![blocked_id, "Blocked on: waiting for upstream tokenizer PR #42", now],
+        )
+        .unwrap();
+
+        let existing_after = load_summary_map(&conn).unwrap();
+        let jobs_after = collect_all_pending_jobs(&ws, &conn, &existing_after, false).unwrap();
+        let blocked_after = jobs_after
+            .iter()
+            .find(|j| j.entity_type == "item" && j.entity_id == blocked_id.to_string())
+            .expect("adding comment must re-enqueue item summary job");
+
+        assert_ne!(
+            blocked_after.source_hash, blocked_before.source_hash,
+            "adding a comment must invalidate source_hash"
+        );
+        assert_eq!(
+            blocked_after.source_label,
+            "item + status + blockers + comments"
+        );
+        assert!(
+            blocked_after
+                .user_prompt
+                .contains("Recent comments:\n- agy: Blocked on: waiting for upstream tokenizer PR #42"),
+            "prompt must include latest comment: {}",
+            blocked_after.user_prompt
+        );
+        assert!(
+            blocked_after.user_prompt.contains("Status is blocked")
+                && blocked_after.user_prompt.contains("`Blockers` or `Recent comments`"),
+            "blocked instruction must remain present after comments added"
+        );
+        assert!(
+            get_summary(&conn, "item", &blocked_id.to_string())
+                .unwrap()
+                .expect("cached summary should exist")
+                .stale,
+            "existing summary must be marked stale when a new comment invalidates source_hash"
+        );
+    }
+
+    #[test]
+    fn item_comments_are_redacted_chronological_and_bounded_to_latest_three() {
+        let (_tmp, ws, conn) = fallback_test_workspace(true, 20);
+        let now = crate::models::now_iso();
+        conn.execute(
+            "INSERT INTO items (kind, priority, status, owner_peer, title, body, created_at, updated_at)
+             VALUES ('bug', 'p1', 'blocked', 'claude', 'Redaction and bounds check', 'Body', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        let item_id = conn.last_insert_rowid();
+
+        let secret_token = "sk-or-v1-INVALID_ITEM_COMMENT_SECRET_FIXTURE_99";
+        let long_comment = format!(
+            "comment-5-latest {} TAIL_MUST_BE_TRUNCATED_OUT",
+            "x".repeat(300)
+        );
+        let fixtures = [
+            ("agy", "comment-1-oldest-dropped"),
+            ("codex", "comment-2-also-dropped"),
+            (
+                "claude",
+                &format!("comment-3-kept leaked {secret_token} and test-primary-key"),
+            ),
+            (
+                "operator",
+                "comment-4-kept\n  multiline\nAttachment: /tmp/work/data/2026/12/01/operator-uploads/img.png\nstill visible",
+            ),
+            ("agy", &long_comment),
+        ];
+        for (author, body) in fixtures {
+            conn.execute(
+                "INSERT INTO item_comments (item_id, author, body, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![item_id, author, body, now],
+            )
+            .unwrap();
+        }
+
+        let existing = BTreeMap::new();
+        let jobs = collect_all_pending_jobs(&ws, &conn, &existing, false).unwrap();
+        let job = jobs
+            .iter()
+            .find(|j| j.entity_type == "item" && j.entity_id == item_id.to_string())
+            .expect("item job expected");
+
+        assert!(!job.user_prompt.contains("comment-1-oldest-dropped"));
+        assert!(!job.user_prompt.contains("comment-2-also-dropped"));
+        assert!(!job.user_prompt.contains(secret_token));
+        assert!(!job.user_prompt.contains("test-primary-key"));
+        assert!(!job.user_prompt.contains("operator-uploads/"));
+        assert!(!job.user_prompt.contains("TAIL_MUST_BE_TRUNCATED_OUT"));
+
+        let pos3 = job
+            .user_prompt
+            .find("- claude: comment-3-kept")
+            .expect("comment 3 should be included");
+        let pos4 = job
+            .user_prompt
+            .find("- operator: comment-4-kept multiline still visible")
+            .expect("comment 4 should be included with collapsed whitespace");
+        let pos5 = job
+            .user_prompt
+            .find("- agy: comment-5-latest ")
+            .expect("comment 5 should be included");
+        assert!(
+            pos3 < pos4 && pos4 < pos5,
+            "latest 3 comments must be rendered in chronological order: {}",
+            job.user_prompt
+        );
+
+        let comment5_line = job
+            .user_prompt
+            .lines()
+            .find(|l| l.starts_with("- agy: comment-5-latest "))
+            .expect("comment 5 line expected");
+        let snippet5 = comment5_line
+            .strip_prefix("- agy: ")
+            .expect("author prefix expected");
+        assert_eq!(
+            snippet5.chars().count(),
+            240,
+            "overlong comment body should be truncated cleanly to 240 chars"
+        );
     }
 }
