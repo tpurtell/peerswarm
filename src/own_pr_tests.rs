@@ -1020,6 +1020,13 @@ fn a_merge_event_that_changes_during_the_scan_waits_for_the_next_poll() {
         ("an event was added for this merge", added.to_owned(), false),
         ("an event was added for another merge", unrelated, true),
         (
+            // The first read saw `merged`. The row has no new event or time, so only the status
+            // check under the lock can see this.
+            "this merge's status changed without an event",
+            "UPDATE merges SET status='rejected' WHERE id={m}".to_owned(),
+            false,
+        ),
+        (
             "this merge's event changed",
             "UPDATE events SET details_json=json_set(details_json,'$.head_sha','x') WHERE kind='merge.status'".to_owned(),
             false,
