@@ -1179,6 +1179,7 @@ pub fn launch_peers(
 
     // Smart ready-wait + post-start commands / kickoff activation prompts
     let has_post = plans.iter().any(|p| !p.post_start_commands.is_empty());
+    let mut not_sent = Vec::new();
     if has_post {
         let ready_timeout = ws.config.watchdog.ready_timeout_secs.max(5);
         for plan in &plans {
@@ -1187,7 +1188,11 @@ pub fn launch_peers(
             }
             let _ = wait_until_pane_ready(&plan.tmux_target, &plan.cli, ready_timeout);
             for (idx, cmd) in plan.post_start_commands.iter().enumerate() {
-                let _ = send_tmux_line(&plan.tmux_target, cmd);
+                // A peer that was already running gets this too, in its existing screen.
+                if let Ok(Some(reason)) = send_tmux_line_outside_usage_screen(&plan.cli, &plan.tmux_target, cmd) {
+                    not_sent.push(format!("{}: {reason}", plan.peer_id));
+                    break;
+                }
                 if idx + 1 < plan.post_start_commands.len() {
                     thread::sleep(Duration::from_millis(1200));
                     let _ = wait_until_pane_ready(&plan.tmux_target, &plan.cli, 12);
@@ -1201,6 +1206,9 @@ pub fn launch_peers(
         if let Err(err) = ensure_dashboard_window(ws) {
             eprintln!("peerswarm: warning: failed starting dashboard window: {err:#}");
         }
+    }
+    if !not_sent.is_empty() {
+        bail!("not every startup message was sent. The other launch steps were done. {}", not_sent.join("; "));
     }
 
     Ok(plans)
@@ -1419,7 +1427,7 @@ pub fn restart_peers(
         if send_recover_prompt {
             let ready = wait_until_pane_ready(&plan.tmux_target, &plan.cli, ready_timeout);
             for cmd in &peer_cfg.post_start_commands {
-                let _ = send_tmux_line(&plan.tmux_target, cmd);
+                let _ = send_tmux_line_outside_usage_screen(&plan.cli, &plan.tmux_target, cmd);
                 thread::sleep(Duration::from_millis(1200));
                 let _ = wait_until_pane_ready(&plan.tmux_target, &plan.cli, 12);
             }
@@ -1429,7 +1437,10 @@ pub fn restart_peers(
                 KickoffKind::ManagedRestart(reason.to_string()),
             );
             if ready || pane_info(&plan.tmux_target).map(|(d, _)| !d).unwrap_or(false) {
-                prompt_sent = send_tmux_line(&plan.tmux_target, &prompt).is_ok();
+                prompt_sent = match send_tmux_line_outside_usage_screen(&plan.cli, &plan.tmux_target, &prompt) {
+                    Ok(Some(reason)) => { eprintln!("peerswarm: {peer_id}: {reason}"); false }
+                    sent => sent.is_ok(),
+                };
             }
         }
 
@@ -2216,7 +2227,36 @@ pub fn ensure_codex_main_view(target: &str) -> bool {
     false
 }
 
+/// Types `text` and Enter. The usage check uses this for its own command, so
+/// it never looks for agy's usage screen. Crash recovery uses it too: see
+/// `send_tmux_line_outside_usage_screen`.
 pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
+    type_line(target, text, false).map(|_| ())
+}
+
+/// `send_tmux_line` for nudges (forced ones too), launch and managed restart.
+/// For agy, it looks before the text, before Enter and before the second
+/// Enter. Some is the reason it stopped. It never presses Escape. If the
+/// screen cannot be read, it types as before. Looking and typing are separate
+/// tmux commands, so the screen can still change in between.
+///
+/// Crash recovery does not use it. A resumed agy can show chat that quotes the
+/// usage screen before its prompt box is drawn. Refusing that unclear screen
+/// could stop the recovery prompt. It types only into a new process.
+pub(crate) fn send_tmux_line_outside_usage_screen(cli: &str, target: &str, text: &str) -> Result<Option<&'static str>> {
+    type_line(target, text, cli == "agy")
+}
+
+fn type_line(target: &str, text: &str, avoid_agy_usage: bool) -> Result<Option<&'static str>> {
+    // A window name could start to mean another pane, so every look and key uses this one pane, in copy mode too.
+    let pane = if avoid_agy_usage { tmux_cmd(&["display-message", "-p", "-t", target, "#{pane_id}"]).ok() } else { None }
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|id| id.starts_with('%'));
+    let target = pane.as_deref().unwrap_or(target);
+    let usage_open = || avoid_agy_usage && capture_pane(target, 0).is_ok_and(|s| agy_usage_screen_may_be_open(&s));
+    if usage_open() {
+        return Ok(Some("agy's usage screen is open, so nothing was typed. Close it first."));
+    }
     // Use literal `-l` so special characters aren't interpreted as tmux key names, then Enter.
     // Scale settle delay with text length so Ratatui/Ink TUIs (especially Codex on long prompts)
     // finish flushing the pasted buffer before Enter arrives instead of swallowing Enter.
@@ -2231,6 +2271,9 @@ pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
     }
     let settle_ms = (250 + single_line.len() as u64).min(900);
     thread::sleep(Duration::from_millis(settle_ms));
+    if usage_open() {
+        return Ok(Some("agy's usage screen opened after the text was typed, so Enter was not pressed. Close the screen and check the text."));
+    }
     let out2 = tmux_cmd(&["send-keys", "-t", target, "Enter"])?;
     if !out2.status.success() {
         bail!(
@@ -2251,12 +2294,53 @@ pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
                 (t.starts_with('›') || t.starts_with('❯') || t.starts_with("> "))
                     && t.contains(&probe)
             });
-            if still_unsubmitted {
+            if still_unsubmitted && !usage_open() {
                 let _ = tmux_cmd(&["send-keys", "-t", target, "Enter"]);
             }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// True if agy's usage screen is open, or may be. The real one, at 80x50:
+///   ──────── / > / ──────── / └ Models & Quota / Account, groups, credits /
+///   ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close
+///   then a status row, which sometimes shows neither of agy's footers
+/// No single row is known to always show: it can be scrolled, cut off or
+/// loading. So any one of these counts:
+/// - the heading;
+/// - "esc Close" or two or more of its other keys, as whole parts of a key row;
+/// - a row from its groups or credits, by its whole form, not one word;
+/// - a "Loading..." row.
+/// Position keeps quoted text from counting. agy's prompt box stays above this
+/// screen, but below all of its chat. So only what is below the last box
+/// counts. A box needs a rule on both sides, so a "> quote" is not one, and a
+/// draft is inside it. If no box shows, this cannot tell, so any row counts.
+/// This refuses until the box shows again. It needs no footer, and looks at
+/// every row, not only the last 12. Other screens with "esc Close" also count.
+pub(crate) fn agy_usage_screen_may_be_open(screen: &str) -> bool {
+    static FORMS: OnceLock<[Regex; 4]> = OnceLock::new();
+    let [rule, heading, body, loading] = FORMS.get_or_init(|| [
+        r"^─{8,}$",
+        r"^(?:└ ?)?Models & Quota$",
+        concat!(
+            r"^(?:GEMINI MODELS|CLAUDE AND GPT MODELS|MODEL CREDITS|(?:Weekly|Five Hour) Limit Remaining|Quota available",
+            r"|\[[█░]{10,}\] \d{1,3}(?:\.\d+)?%|Refreshes in \d+[dhm].*|Models within this group: .+",
+            r"|Disabled: You have hit your weekly limit.*|AI Credit Overages: .+|Available AI Credits: .+",
+            r"|│Within each group, models share a weekly limit.*)$"),
+        r"^(?:[⠁-⣿] *)?Loading(?:\.\.\.|…)$",
+    ].map(|r| Regex::new(r).unwrap()));
+    const KEYS: [&str; 4] = ["↑/↓ Scroll", "pgup/pgdown Page", "ctrl+end Bottom", "ctrl+home Top"];
+    let cleaned = strip_ansi(screen);
+    let lines: Vec<&str> = cleaned.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let below_box = (1..lines.len()).rev()
+        .filter(|&i| cli_prompt_line("agy", lines[i]) && rule.is_match(lines[i - 1]))
+        .find_map(|i| lines[i + 1..].iter().position(|l| rule.is_match(l)).map(|n| i + n + 2));
+    lines[below_box.unwrap_or(0)..].iter().any(|line| {
+        let parts: Vec<&str> = line.split('·').map(str::trim).collect();
+        heading.is_match(line) || body.is_match(line) || loading.is_match(line)
+            || parts.contains(&"esc Close") || KEYS.iter().filter(|k| parts.contains(*k)).count() >= 2
+    })
 }
 
 pub fn strip_ansi(input: &str) -> String {
@@ -2646,6 +2730,10 @@ fn classify_screen_inner(cli: &str, raw_screen: &str, detect_limits: bool) -> (&
     }
 
     if prompt_at.is_some() {
+        // Not idle, but not crashed either. Only a screen that would be idle changes, so work still shows as busy.
+        if cli == "agy" && agy_usage_screen_may_be_open(&cleaned) {
+            return ("starting", Some("agy's usage screen is open, or may be".to_string()), None);
+        }
         return ("idle", None, None);
     }
 
@@ -3348,7 +3436,9 @@ pub fn maybe_nudge_peer(
                 health.unacked_count.max(1)
             )
         });
-    send_tmux_line(&health.tmux_target, &text)?;
+    if let Some(reason) = send_tmux_line_outside_usage_screen(&health.cli, &health.tmux_target, &text)? {
+        return Ok(NudgeOutcome { peer_id: peer_id.to_string(), nudged: false, reason: reason.to_string() });
+    }
 
     conn.execute(
         "UPDATE peers SET last_nudge_at = ?1, nudge_count = nudge_count + 1 WHERE id = ?2",
@@ -3519,6 +3609,40 @@ pub fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The usage check, switching and relaunch refuse agy's open usage screen, even when agy looks busy. Once it is
+    /// closed, old panel text above the prompt box does not stop the usage check from seeing an idle screen.
+    #[test]
+    fn agys_open_usage_screen_is_never_idle_and_old_text_is_not_open() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE subagents(peer_id TEXT, status TEXT)").unwrap();
+        let rule = "─".repeat(80);
+        let footer = "? for shortcuts    Gemini 4 Neon · high";
+        let panel = "└ Models & Quota\n\nGEMINI MODELS\n  Weekly Limit Remaining\n  ↑/↓ Scroll · esc Close\n";
+        let boxed = format!("{rule}\n>\n{rule}\n");
+        let timer = format!("● [10:48:40] 33m timer running\n{rule}\n");
+        for status in [footer, "esc to cancel    Gemini 4 Neon · high", "Gemini 4 Neon · high", ""] {
+            for rows in ["", timer.as_str()] {
+                let open = format!("  Done.\n{boxed}{panel}{rows}{status}\n");
+                assert!(agy_usage_screen_may_be_open(&open), "{open}");
+                assert_ne!(classify_screen("agy", &open).0, "idle", "{open}");
+                assert!(usage_read_screen("agy", &open).is_none(), "a usage check that should be refused: {open}");
+                assert!(!no_work_to_interrupt_proven(&conn, "agy", "agy", &open).unwrap(), "a relaunch that should be refused: {open}");
+            }
+        }
+        let closed = format!("  Done.\n{panel}{boxed}{footer}\n");
+        assert!(!agy_usage_screen_may_be_open(&closed));
+        assert_eq!(classify_screen("agy", &closed).0, "idle");
+        assert!(usage_read_screen("agy", &closed).is_some(), "the usage check must see that the screen closed");
+        assert!(agy_usage_screen_may_be_open("  text\n  Weekly Limit Remaining\n"), "no box shows, so it is unclear");
+        assert!(agy_usage_screen_may_be_open(&format!("{boxed}└ Models & Quota\n> a row, not a prompt\n{timer}{footer}\n")),
+            "a row that starts with > is not a prompt box");
+        for words in ["See Models & Quota and press esc Close.", "● [10:48:40] grep 'Models & Quota' running", "Loading... the model"] {
+            assert!(!agy_usage_screen_may_be_open(&format!("{boxed}{words}\n{footer}\n")), "one phrase in a longer row: {words}");
+        }
+        assert!(!agy_usage_screen_may_be_open(""), "nothing to read");
+        assert_eq!(classify_screen("claude", &format!("❯\n{panel}")).0, "idle", "only agy changes");
+    }
 
     #[test]
     fn test_validate_test_tmux_socket_rejects_unsafe_paths_and_accepts_private_scratch() {

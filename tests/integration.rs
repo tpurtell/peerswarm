@@ -15427,6 +15427,444 @@ fn test_account_switch_still_refuses_while_helpers_run() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Nothing types into agy's open usage screen (item #144)
+// ---------------------------------------------------------------------------
+
+/// A fake agy for screens that change while something types. `mode` says what each input does:
+///  - "on_text": the first input shows `other`. "on_enter": Enter shows `other`. "fixed": `idle` always stays.
+const FAKE_CHANGING_CLI: &str = r#"#!/usr/bin/env python3
+import os, sys, tty
+d = sys.argv[1]
+def read(name):
+    with open(os.path.join(d, name)) as f: return f.read()
+def add(name, text):
+    with open(os.path.join(d, name), "a") as f: f.write(text)
+def draw(text): os.write(1, ("\x1b[2J\x1b[3J\x1b[H" + text.rstrip("\n").replace("\n", "\r\n")).encode())
+tty.setraw(0)
+mode = read("mode").strip()
+draw(read("idle"))
+add("ready.log", "ready\n")
+while True:
+    data = os.read(0, 4096)
+    if not data: break
+    add("keys.log", data.hex())
+    if mode == "on_text" or mode == "on_enter" and b"\r" in data: draw(read("other"))
+"#;
+
+const FULL_RULE: &str = "────────────────────────────────────────────────────────────────────────────────";
+const AGY_IDLE_FOOTER: &str = "? for shortcuts             Gemini 4 Neon · high · 1 task(s) · /tasks";
+
+/// agy's real open usage screen from its prompt box down, as #141's agent and the coordinator both described it, with
+/// made-up values. `status` is the row below the keys: the real one did not always show either footer.
+fn agy_usage_panel(status: &str) -> String {
+    let full = "█".repeat(50);
+    let empty = "░".repeat(50);
+    format!("{FULL_RULE}
+>
+{FULL_RULE}
+└ Models & Quota
+
+  Account: person@example.com
+
+GEMINI MODELS
+  Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, O
+
+  Weekly Limit Remaining
+    [{empty}] 0.00%
+    Refreshes in 1d 3h 22m
+
+  Five Hour Limit Remaining
+    Disabled: You have hit your weekly limit, the 5-hour limit does not currentl
+
+
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5
+
+  Weekly Limit Remaining
+    [{full}] 100.00%
+    Quota available
+
+  Five Hour Limit Remaining
+    [{full}] 100.00%
+    Quota available
+
+
+  │Within each group, models share a weekly limit and a 5-hour limit. Quota is
+  │consumed proportionally to the cost of the tokens. Thus, limits will last
+  │longer with shorter tasks or using more cost-effective models. The 5-hour
+  │limit smooths out aggregate demand to fairly distribute global capacity
+  │across all users, while your weekly limit is tied directly to your individual
+  │tier.
+
+MODEL CREDITS
+  Use your AI credits to fulfill model requests once you're out of quota.
+
+  AI Credit Overages: Enabled
+  Available AI Credits: 12345
+
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close
+{status}
+")
+}
+
+fn agy_idle_screen() -> String {
+    format!("  Done.\n{FULL_RULE}\n>\n{FULL_RULE}\n{AGY_IDLE_FOOTER}\n")
+}
+
+/// `end` at the bottom of a screen of `height` rows, under older text, or its last `height` rows.
+fn at_bottom(height: u16, end: &str) -> String {
+    let rows: Vec<&str> = end.lines().collect();
+    let height = height as usize;
+    let older = "  older text\n".repeat(height.saturating_sub(rows.len()));
+    format!("{older}{}\n", rows[rows.len().saturating_sub(height)..].join("\n"))
+}
+
+/// Screens that are, or may be, agy's open usage screen: (name, height, screen). Only the real 80x50 layout is from a
+/// real screen. Everything at 80x24, and every loading, scrolled or cut-off layout, is a guess.
+fn agy_usage_screens() -> Vec<(String, u16, String)> {
+    let working = "esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12345";
+    let no_footer = "                        Gemini 4 Neon · high";
+    let mut screens = Vec::new();
+    for height in [50, 24] {
+        for (name, status) in [("esc to cancel", working), ("idle footer", AGY_IDLE_FOOTER), ("no footer", no_footer)] {
+            let panel = agy_usage_panel(status);
+            screens.push((format!("whole panel, {name}"), height, at_bottom(height, &format!("⣯  Loading...\n{panel}"))));
+            screens.push((format!("whole panel, {name}, no Loading row"), height, at_bottom(height, &panel)));
+        }
+        // The top of the panel under its box, cut off at the bottom. Near the end, the old last-12 rule sees the prompt.
+        let panel = agy_usage_panel(no_footer);
+        let rows: Vec<&str> = panel.lines().collect();
+        for keep in [4, 6, 9, 13] {
+            screens.push((format!("first {keep} rows of the panel"), height, at_bottom(height, &rows[..keep].join("\n"))));
+        }
+        // Scrolled down inside the panel, with its box still showing: each part alone, then the keys.
+        let boxed = |rest: &str| at_bottom(height, &format!("{}\n{rest}\n", rows[..3].join("\n")));
+        for (name, rest) in [
+            ("heading only", "└ Models & Quota"),
+            ("one group row only", "  Weekly Limit Remaining"),
+            ("one bar only", rows[11]),
+            ("one credits row only", "  Available AI Credits: 12345"),
+            ("esc Close only", "  esc Close"),
+            ("keys cut off before esc Close", "  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bott…"),
+            ("Loading only", "  Loading..."),
+            ("Loading with a spinner", "  ⣯ Loading…"),
+        ] {
+            screens.push((name.to_string(), height, boxed(rest)));
+        }
+        screens.push(("heading over 12 rows up, nothing else".to_string(), height, boxed(&format!("└ Models & Quota\n{}", "  something\n".repeat(13)))));
+        // No prompt box shows, so this cannot tell whether the panel is open.
+        screens.push(("no box, panel rows only".to_string(), height, at_bottom(height, &rows[8..20].join("\n"))));
+        // Job #2309's six made-up layouts.
+        let heading = "└ Models & Quota\n\n  Account: person@example.com\n";
+        for open in [heading.to_string(), fake_usage_screen("agy").to_string(), format!("{heading}  Loading...\n"),
+            format!("{heading}  Loading...\n  one\n"), format!("{heading}  Loading...\n  one\n  two\n"),
+            format!("{heading}  Loading...\n  one\n  two\n  three\n")] {
+            screens.push(("a layout from #2309".to_string(), height, at_bottom(height, &format!("{RULE}\n>\n{RULE}\n{open}"))));
+        }
+    }
+    screens
+}
+
+fn nudge_text_hex(text: &str) -> String { text.bytes().map(|b| format!("{b:02x}")).collect() }
+
+fn changing_agy(height: u16, mode: &str, idle: &str, other: &str) -> FakeUsagePeer {
+    let peer = FakeUsagePeer::start_sized("agy", FAKE_CHANGING_CLI, (80, height), &[("idle", idle), ("mode", mode), ("other", other)]);
+    peer.assert_size(80, height);
+    peer.conn.execute("UPDATE peers SET desired_state='running' WHERE id='agy'", []).unwrap();
+    peer
+}
+
+fn waiting_mail(peer: &FakeUsagePeer) {
+    let at = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    peer.conn.execute("INSERT INTO messages(thread_id,from_peer,to_peer,kind,priority,subject,body,created_at) VALUES('t','operator','agy','status','normal','s','b',?1)", [at]).unwrap();
+}
+
+/// Every nudge route on every screen: normal, forced, operator chat and the server's catch-up. Nothing may be typed, and
+/// health must say "not idle" without calling agy dead or restarting it. A working screen stays busy.
+#[test]
+fn test_agys_open_usage_screen_gets_no_keys_from_any_nudge() {
+    let panel = agy_usage_panel("x");
+    let from_prompt = &panel[panel.find('>').unwrap()..];
+    assert_eq!(from_prompt.lines().filter(|l| !l.trim().is_empty()).count(), 31, "the real screen's 31 rows from its prompt");
+    assert_eq!(at_bottom(50, &panel).lines().nth(8), Some("└ Models & Quota"), "its real heading row is 9");
+    let mut problems = Vec::new();
+    for (name, height, screen) in agy_usage_screens() {
+        let mut peer = changing_agy(height, "fixed", &screen, "");
+        waiting_mail(&peer);
+        let before = tmux::pane_info(&peer.target);
+        let health = tmux::probe_peer_health(&peer.ws, &peer.conn, "agy").unwrap();
+        if matches!(health.status.as_str(), "idle" | "dead") || !health.pane_alive { problems.push(format!("{name} {height}: status {}", health.status)); }
+        if screen.contains("esc to cancel") && health.status != "busy" { problems.push(format!("{name} {height}: working, but {}", health.status)); }
+        let normal = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap();
+        let forced = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, true).unwrap();
+        if forced.reason != "agy's usage screen is open, so nothing was typed. Close it first." { problems.push(format!("{name} {height}: forced said {}", forced.reason)); }
+        peer.ws.config.health.auto_nudge_on_mail = true;
+        let chat = mail::send_mail(&peer.ws, &peer.conn, mail::SendMailInput {
+            from_peer: "operator", to_target: "agy", kind: "chat", priority: "high", subject: "s", body: "b",
+            item_id: None, tier_hint: None, thread_id: None, artifact_path: None, allow_nudge: true,
+        }).unwrap();
+        peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, true);
+        let keys = peer.keys();
+        if normal.nudged || forced.nudged || chat.nudges.iter().any(|n| n.nudged) || !keys.is_empty() {
+            problems.push(format!("wrong nudge, {name} {height}: normal={} forced={} chat={} keys={keys}", normal.nudged, forced.nudged,
+                chat.nudges.iter().any(|n| n.nudged)));
+        }
+        let restarts: i64 = peer.conn.query_row("SELECT restart_count FROM peers WHERE id='agy'", [], |r| r.get(0)).unwrap();
+        if restarts != 0 || tmux::pane_info(&peer.target) != before { problems.push(format!("{name} {height}: restarted")); }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+/// Each route still types once on a normal idle screen, even with the whole panel quoted in chat above the prompt box.
+/// --force still types where it does today: on a working screen, and on one with nothing to read.
+#[test]
+fn test_agys_normal_screens_still_get_nudges() {
+    let quoted = format!("  Here is the screen:\n{}  That was the screen.\n", agy_usage_panel(AGY_IDLE_FOOTER));
+    let idle = agy_idle_screen();
+    let quoted_rows = "  > a quote\n  └ Models & Quota\n  Loading...\n  ↑/↓ Scroll · esc Close\n";
+    let text = "Example nudge";
+    let typed = nudge_text_hex(&format!("{text}\r"));
+    for height in [50, 24] {
+        for screen in [idle.clone(), format!("{quoted_rows}{idle}"), format!("{quoted}{idle}")] {
+            for force in [false, true] {
+                let peer = changing_agy(height, "fixed", &at_bottom(height, &screen), "");
+                let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some(text), force).unwrap();
+                assert!(out.nudged, "missed nudge, force={force} {height}: {}\n{screen}", out.reason);
+                assert_eq!(peer.keys(), typed, "force={force} {height}\n{screen}");
+            }
+        }
+        for screen in [idle.replace("? for shortcuts", "esc to cancel  ").replace("  Done.", "⣯  Generating..."), String::new()] {
+            let peer = changing_agy(height, "fixed", &at_bottom(height, &screen).replace("  older text", ""), "");
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some(text), true).unwrap();
+            assert!(out.nudged, "missed nudge: --force must work as before: {}", out.reason);
+            assert_eq!(peer.keys(), typed);
+        }
+    }
+    // Operator chat and the server's catch-up, with the panel quoted in chat.
+    for chat in [true, false] {
+        let mut peer = changing_agy(50, "fixed", &at_bottom(50, &format!("{quoted_rows}{idle}")), "");
+        peer.ws.config.health.auto_nudge_on_mail = true;
+        if chat {
+            let out = mail::send_mail(&peer.ws, &peer.conn, mail::SendMailInput {
+                from_peer: "operator", to_target: "agy", kind: "chat", priority: "high", subject: "s", body: "b",
+                item_id: None, tier_hint: None, thread_id: None, artifact_path: None, allow_nudge: true,
+            }).unwrap();
+            assert!(out.nudges.iter().any(|n| n.nudged), "missed nudge: operator chat");
+        } else {
+            waiting_mail(&peer);
+            peerswarm::server::collect_once(&peer.ws, &mut peer.conn, false, false, false, false);
+        }
+        let keys = peer.keys();
+        assert_eq!(keys.matches("0d").count(), 1, "missed nudge, or more than one: chat={chat} {keys}");
+        assert!(keys.starts_with(&nudge_text_hex(if chat { "Operator sent a chat message" } else { "You have 1 unread" })), "{keys}");
+    }
+}
+
+/// The panel opens while a nudge is being typed. If it opens after the text, there is no Enter. If it opens after Enter,
+/// there is no second Enter, even though the text still shows at the prompt. Without the panel, the second Enter is
+/// still sent, as today.
+#[test]
+fn test_agys_usage_screen_stops_enter_and_the_second_enter() {
+    let text = "Example nudge";
+    let idle = at_bottom(50, &agy_idle_screen());
+    let panel = at_bottom(50, &agy_usage_panel("                        Gemini 4 Neon · high"));
+    // The second Enter only looks for unsent text in the last 12 rows, so this panel must be short, or it proves nothing.
+    let short = at_bottom(50, &format!("{FULL_RULE}\n>\n{FULL_RULE}\n└ Models & Quota\n  Loading...\n"));
+    let with_text = |screen: &str| screen.replace("\n>\n", &format!("\n> {text}\n"));
+    assert!(with_text(&short).lines().rev().take(12).any(|l| l == format!("> {text}")));
+    for (mode, other, keys, nudged) in [
+        ("on_text", panel.clone(), text.to_string(), false),
+        ("on_enter", with_text(&short), format!("{text}\r"), true),
+        ("on_enter", with_text(&idle), format!("{text}\r\r"), true),
+    ] {
+        for force in [false, true] {
+            let peer = changing_agy(50, mode, &idle, &other);
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some(text), force).unwrap();
+            assert_eq!((out.nudged, peer.keys()), (nudged, nudge_text_hex(&keys)), "wrong key, {mode}, force={force}: {}", out.reason);
+            if mode == "on_text" { assert!(out.reason.contains("Enter was not pressed"), "{}", out.reason); }
+        }
+    }
+}
+
+/// The layout of a real 80x50 agy screen after its usage screen closed, with made-up words. Its chat quotes the usage
+/// screen and PeerSwarm's own check for it, above a normal prompt box. `heading_row` also quotes the heading by itself.
+fn agy_chat_quoting_usage_screen(working: bool, heading_row: bool) -> String {
+    let mut rows = vec!["  example chat".to_string(); 50];
+    let mut set = |row: usize, text: &str| rows[row - 1] = text.to_string();
+    set(28, "      └ Models & Quota (line 9) below its > prompt box, as an example");
+    set(29, "      example words about the check:");
+    set(30, "❯)[^[:alnum:]]*$ is how one example row starts");
+    set(31, "      example words after it");
+    if heading_row {
+        set(33, "└ Models & Quota");
+        set(34, "  Weekly Limit Remaining");
+        set(35, "  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close");
+    }
+    set(43, "  example tool output");
+    set(44, if working { "⣯  2/5 steps · Running command... 1s" } else { "  Done." });
+    set(45, FULL_RULE);
+    set(46, ">");
+    set(47, FULL_RULE);
+    set(48, "  ● Agent(self: Example Helper)  Generating · 4h45m57s");
+    set(49, FULL_RULE);
+    set(50, if working { "esc to cancel               Gemini 4 Neon · high · 1 subagent(s)" } else { "? for shortcuts             Gemini 4 Neon · high · 1 subagent(s)" });
+    rows.join("\n") + "\n"
+}
+
+/// Quoted usage text above the last prompt box changes nothing: a working agy stays busy and gets no keys, and an idle
+/// one is idle and gets one normal nudge. The 24-row screens are the last rows of the real layout, so they are a guess.
+#[test]
+fn test_agys_chat_quoting_its_usage_screen_changes_nothing() {
+    for height in [50, 24] {
+        for heading_row in [false, true] {
+            for working in [true, false] {
+                let case = format!("{height} rows, heading_row={heading_row}, working={working}");
+                let screen = at_bottom(height, &agy_chat_quoting_usage_screen(working, heading_row));
+                assert_eq!(screen.lines().count(), height as usize, "{case}");
+                assert!(screen.contains("\n❯)[^[:alnum:]]*$") && screen.contains("└ Models & Quota"), "{case}");
+                let peer = changing_agy(height, "fixed", &screen, "");
+                waiting_mail(&peer);
+                let health = tmux::probe_peer_health(&peer.ws, &peer.conn, "agy").unwrap();
+                assert_eq!(health.status, if working { "busy" } else { "idle" }, "{case}: {:?}", health.diagnostic);
+                let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some("Example nudge"), false).unwrap();
+                let want = if working { String::new() } else { nudge_text_hex("Example nudge\r") };
+                assert_eq!((out.nudged, peer.keys()), (!working, want), "{} nudge, {case}: {}", if working { "wrong" } else { "missed" }, out.reason);
+                if !working { // only one
+                    assert!(!tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some("Example nudge"), false).unwrap().nudged, "{case}");
+                    assert_eq!(peer.keys(), nudge_text_hex("Example nudge\r"), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// In copy mode, keys go to tmux first, and "q" leaves copy mode, so what comes after it can reach agy. With its usage
+/// screen open, nothing is typed. Then the panel stays open far longer than any watchdog limit: the saved times are a
+/// day old, and agy is still not restarted.
+#[test]
+fn test_agys_usage_screen_in_copy_mode_and_left_open_for_a_day() {
+    for screen in agy_usage_screens().into_iter().filter(|s| s.0 == "whole panel, no footer" || s.0 == "heading only") {
+        for force in [false, true] {
+            let peer = changing_agy(screen.1, "fixed", &screen.2, "");
+            peer.tmux(&["copy-mode", "-t", &peer.target]);
+            let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some("q quit q Example nudge"), force).unwrap();
+            peer.tmux(&["send-keys", "-X", "-t", &peer.target, "cancel"]);
+            assert_eq!((out.nudged, peer.keys()), (false, String::new()), "wrong nudge, {} {}, force={force}: {}", screen.0, screen.1, out.reason);
+        }
+        let peer = changing_agy(screen.1, "fixed", &screen.2, "");
+        let pane = tmux::pane_info(&peer.target);
+        let health = tmux::probe_peer_health(&peer.ws, &peer.conn, "agy").unwrap();
+        assert_eq!(health.status, "starting");
+        let day_ago = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        peer.conn.execute("UPDATE peers SET tmux_target=?1, last_restart_at=?2, last_seen_at=?2, last_heartbeat_at=?2 WHERE id='agy'",
+            [peer.target.clone(), day_ago]).unwrap();
+        assert!(tmux::check_and_recover_crashed_peers(&peer.ws, &peer.conn).unwrap().is_empty(), "restarted");
+        assert_eq!(tmux::pane_info(&peer.target), pane, "restarted");
+        assert_eq!(peer.keys(), "");
+    }
+}
+
+/// Text and Enter go to the same pane, even if another pane becomes the active one in between. This also holds in copy
+/// mode, where the "q" in the text leaves copy mode before Enter.
+#[test]
+fn test_text_and_enter_go_to_the_same_agy_pane() {
+    let copying = changing_agy(50, "fixed", &at_bottom(50, &agy_idle_screen()), "");
+    copying.tmux(&["copy-mode", "-t", &copying.target]);
+    let (socket, target) = (copying.tmux.socket_path().to_path_buf(), copying.target.clone());
+    let split = thread::spawn(move || {
+        let started = Instant::now();
+        loop {
+            let mode = Command::new("tmux").arg("-S").arg(&socket).args(["display-message", "-p", "-t", &target, "#{pane_in_mode}"]).output().unwrap();
+            if String::from_utf8_lossy(&mode.stdout).trim() == "0" { break; }
+            assert!(started.elapsed() < Duration::from_secs(20), "copy mode never ended");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(Command::new("tmux").arg("-S").arg(&socket).args(["split-window", "-t", &target, "sleep 30"]).status().unwrap().success());
+    });
+    // Only "q": tmux would run any later keys as copy-mode commands, and those fail once copy mode ends.
+    tmux::maybe_nudge_peer(&copying.ws, &copying.conn, "agy", Some("q"), false).unwrap();
+    split.join().unwrap();
+    let keys = copying.keys();
+    assert_eq!(keys, "0d", "wrong key: in copy mode, Enter went to another pane");
+
+    let peer = changing_agy(50, "fixed", &at_bottom(50, &agy_idle_screen()), "");
+    let (socket, target, log) = (peer.tmux.socket_path().to_path_buf(), peer.target.clone(), peer.dir.join("keys.log"));
+    let split = thread::spawn(move || {
+        let started = Instant::now();
+        while std::fs::read_to_string(&log).unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(20), "nothing was typed");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(Command::new("tmux").arg("-S").arg(socket).args(["split-window", "-t", &target, "sleep 30"]).status().unwrap().success());
+    });
+    let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", Some("Example nudge"), false).unwrap();
+    split.join().unwrap();
+    assert!(out.nudged, "{}", out.reason);
+    assert_eq!(peer.keys(), nudge_text_hex("Example nudge\r"), "wrong key: Enter went to another pane");
+}
+
+/// Launch types its startup message into an agy that is already running, and managed restart and crash recovery type
+/// into a new one. Launch and managed restart refuse an open usage screen, say so, and do not report that it was sent.
+/// All three still type on an idle screen. Crash recovery also still types, once, with the panel open: that is a known
+/// limit, and it must not get stuck or cause another restart.
+#[test]
+fn test_startup_messages_and_agys_open_usage_screen() {
+    let idle = at_bottom(50, &agy_idle_screen());
+    let panel = at_bottom(50, &agy_usage_panel("                        Gemini 4 Neon · high"));
+    for (open, screen) in [(false, &idle), (true, &panel)] {
+        for route in ["launch", "restart", "crash"] {
+            let mut peer = changing_agy(50, "fixed", screen, "");
+            let script = peer.dir.join("agy.sh");
+            std::fs::write(&script, format!("#!/bin/sh\nexec python3 '{}' '{}'\n", peer.dir.join("cli.py").display(), peer.dir.display())).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut agy = peer.ws.config.peers["agy"].clone();
+            agy.executable = Some(script.display().to_string());
+            agy.post_start_commands = vec!["/example-startup".to_string()];
+            peer.ws.config.peers.insert("agy".to_string(), agy);
+            peer.ws.config.watchdog.ready_timeout_secs = 5;
+            peer.conn.execute("UPDATE peers SET tmux_target=?1 WHERE id='agy'", [&peer.target]).unwrap();
+            let pid = tmux::pane_info(&peer.target).unwrap().1;
+            let sent = match route {
+                "launch" => {
+                    let out = tmux::launch_peers(&peer.ws, &peer.conn, Some("agy"), false, false, true, true);
+                    assert_eq!(tmux::pane_info(&peer.target).unwrap().1, pid, "launch must leave a running agy alone");
+                    if let Err(e) = &out { assert!(e.to_string().contains("agy's usage screen is open"), "{e:#}"); }
+                    out.is_ok()
+                }
+                "restart" => {
+                    let out = tmux::restart_peers(&peer.ws, &peer.conn, Some("agy"), true, false, true, "example").unwrap();
+                    assert_ne!(tmux::pane_info(&peer.target).unwrap().1, pid);
+                    out[0].recovery_prompt_sent
+                }
+                _ => {
+                    peer.tmux(&["set-window-option", "-t", &peer.target, "remain-on-exit", "on"]);
+                    assert!(Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap().success());
+                    let started = Instant::now();
+                    while tmux::pane_info(&peer.target).is_some_and(|(dead, _)| !dead) {
+                        assert!(started.elapsed() < Duration::from_secs(5), "the fake agy did not stop");
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    assert_eq!(tmux::check_and_recover_crashed_peers(&peer.ws, &peer.conn).unwrap(), ["agy"]);
+                    let started = Instant::now();
+                    while !peer.log("keys.log").contains("0d") && started.elapsed() < Duration::from_secs(20) { thread::sleep(Duration::from_millis(200)); }
+                    println!("crash recovery, panel open={open}: typed after {:.1}s (limit 5s)", started.elapsed().as_secs_f32());
+                    assert!(tmux::check_and_recover_crashed_peers(&peer.ws, &peer.conn).unwrap().is_empty(), "a second restart");
+                    peer.log("keys.log").contains("0d")
+                }
+            };
+            let keys = peer.keys();
+            let refuse = open && route != "crash";
+            assert_eq!((sent, keys.is_empty()), (!refuse, refuse), "{route}, panel open={open}: keys={keys}");
+            assert!(refuse || keys.ends_with("0d"), "{route}: {keys}");
+            assert!(keys.as_bytes().chunks(2).all(|byte| byte != b"1b"), "{route}: an Escape was sent");
+        }
+    }
+}
+
 // Isolated read-only GH intake: no collector, no resource/job/tmux startup, no GH calls.
 // All writes go to a unique fixture DB and proposal mail is local to that fixture.
 #[test]
