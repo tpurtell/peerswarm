@@ -805,12 +805,18 @@ pub struct OcrModelRoute {
     /// Optional OCR CLI `--effort` preset (`low` | `medium` | `high`) controlling review rounds.
     #[serde(default)]
     pub ocr_effort: Option<String>,
-    /// Optional per-route API base URL override (e.g. `"https://openrouter.ai/api"` for Anthropic protocol).
+    /// Optional per-route API base URL override (e.g. `"https://openrouter.ai/api"` or `"https://api.deepseek.com/v1"`).
     #[serde(default)]
     pub api_base: Option<String>,
     /// Optional per-route protocol override (`"openai"`, `"anthropic"`, `"openai-responses"`).
     #[serde(default)]
     pub protocol: Option<String>,
+    /// Optional per-route explicit env var holding the API key (empty string disables env lookup).
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    /// Optional per-route secret file holding the API key (e.g. `"~/.config/cuteafd/secrets/deepseek.key"`).
+    #[serde(default)]
+    pub api_key_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -898,6 +904,15 @@ pub struct OcrConfig {
     /// Optional per-peer overrides (`agy`, `claude`, `codex`) taking precedence over `vendors[peer.vendor]`.
     #[serde(default)]
     pub peers: BTreeMap<String, OcrVendorTiers>,
+    /// Default state of the runtime OCR credit-fallback switch (default: false = off).
+    /// When enabled, if a designated reviewer vendor is out of OCR credits (billing/auth failure),
+    /// reviews fall back through `[[ocr.fallbacks]]` instead of falling back to peer-agent mail.
+    #[serde(default)]
+    pub fallback_enabled: bool,
+    /// Ordered OCR fallback model chain (e.g. OpenRouter DeepSeek V4 Pro -> direct DeepSeek API)
+    /// used when `fallback_enabled` is ON and the designated vendor is out of OCR credits.
+    #[serde(default)]
+    pub fallbacks: Vec<OcrModelRoute>,
 }
 
 impl Default for OcrConfig {
@@ -923,6 +938,8 @@ impl Default for OcrConfig {
             extra_repos: Vec::new(),
             vendors: BTreeMap::new(),
             peers: BTreeMap::new(),
+            fallback_enabled: false,
+            fallbacks: Vec::new(),
         }
     }
 }
@@ -942,6 +959,10 @@ impl OcrConfig {
 
     pub fn is_configured(&self) -> bool {
         !self.vendors.is_empty() || !self.peers.is_empty()
+    }
+
+    pub fn has_fallback_configured(&self) -> bool {
+        !self.fallbacks.is_empty()
     }
 }
 

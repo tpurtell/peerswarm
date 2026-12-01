@@ -27699,3 +27699,516 @@ standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_eff
     assert_eq!(design1.reviews[0].review_engine, "peer");
     assert_eq!(design1.reviews[0].ocr_status, None);
 }
+
+#[test]
+fn test_ocr_credit_fallback_switch_openrouter_then_official_deepseek() {
+    use peerswarm::{ocr, push, review, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+
+    // Create a real feature branch with a code diff so resolve_git_review_target resolves cleanly.
+    assert!(Command::new("git")
+        .args(["checkout", "-b", "work/agy/fb-demo"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/fb_demo.rs"),
+        "pub fn mul(a: i32, b: i32) -> i32 { a.saturating_mul(b) }\n",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .args(["add", "src/fb_demo.rs"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .env("GIT_AUTHOR_NAME", "PeerSwarm Test")
+        .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
+        .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
+        .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
+        .args(["commit", "-m", "add fb demo"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+    let sha_out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let head_sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_string();
+    assert!(Command::new("git")
+        .args(["checkout", "dev"])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+
+    let or_secret = "sk-or-v1-test-openrouter-secret-11112222";
+    let ds_secret = "sk-ds-test-direct-deepseek-secret-33334444";
+    let or_key_file = root.join("or.apikey");
+    let ds_key_file = root.join("ds.apikey");
+    std::fs::write(&or_key_file, format!("{or_secret}\n")).unwrap();
+    std::fs::write(&ds_key_file, format!("{ds_secret}\n")).unwrap();
+    let _ = std::fs::set_permissions(&or_key_file, std::fs::Permissions::from_mode(0o600));
+    let _ = std::fs::set_permissions(&ds_key_file, std::fs::Permissions::from_mode(0o600));
+
+    let mode_file = root.join("mock-fb-mode.txt");
+    let calls_log = root.join("mock-fb-calls.log");
+    let mock_ocr = root.join("mock-ocr-fb");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+OUT=""
+EFFORT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --output) OUT="$2"; shift 2 ;;
+    --effort) EFFORT="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+CFG="$OCR_HOME/config.json"
+if grep -q "{or_secret}" "$CFG" || grep -q "{ds_secret}" "$CFG"; then
+  echo "LEAKED_KEY_IN_CONFIG_JSON" >&2
+  exit 9
+fi
+
+if [[ -n "${{OPENROUTER_API_KEY:-}}" ]]; then
+  ENDPOINT="openrouter"
+  if [[ "$OPENROUTER_API_KEY" != "{or_secret}" ]]; then echo "WRONG_OR_KEY" >&2; exit 10; fi
+  if [[ -n "${{OCR_LLM_TOKEN:-}}" ]]; then echo "LEAKED_DIRECT_TOKEN_ON_OR" >&2; exit 11; fi
+  MODEL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("model",""))' "$CFG")
+  REASON=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("providers",{{}}).get("openrouter",{{}}).get("extra_body",{{}}).get("reasoning",{{}}).get("effort",""))' "$CFG")
+else
+  ENDPOINT="${{OCR_LLM_URL:-}}"
+  if [[ "${{OCR_LLM_TOKEN:-}}" != "{ds_secret}" ]]; then echo "WRONG_DS_KEY" >&2; exit 12; fi
+  if [[ -n "${{OPENROUTER_API_KEY:-}}" ]]; then echo "LEAKED_OR_KEY_ON_DIRECT" >&2; exit 13; fi
+  MODEL="${{OCR_LLM_MODEL:-}}"
+  REASON=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("llm",{{}}).get("extra_body",{{}}).get("reasoning",{{}}).get("effort",""))' "$CFG")
+fi
+
+echo "$ENDPOINT|$MODEL|$EFFORT|$REASON" >> "{calls_log}"
+MODE=$(cat "{mode_file}" 2>/dev/null || echo "or_fallback_ok")
+
+emit_ok() {{
+  cat > "$OUT" <<'JSON'
+{{
+  "status": "complete",
+  "message": "Clean review",
+  "summary": {{ "files_reviewed": 1, "comments": 0, "total_tokens": 12000, "input_tokens": 10000, "output_tokens": 2000, "cache_read_tokens": 5000, "elapsed": "1.1s" }},
+  "manifest": {{ "terminal_state": "complete", "coverage": {{ "failed": [] }} }},
+  "comments": []
+}}
+JSON
+  exit 0
+}}
+
+case "$MODE" in
+  or_fallback_ok)
+    if [[ "$MODEL" == "openai/gpt-6.2-sol" ]]; then
+      echo "HTTP 402 Payment Required: insufficient credits for openai ({or_secret})" >&2
+      exit 1
+    fi
+    emit_ok
+    ;;
+  direct_deepseek_ok)
+    if [[ "$ENDPOINT" == "openrouter" ]]; then
+      echo "HTTP 402 Payment Required: OpenRouter balance exhausted ({or_secret})" >&2
+      exit 1
+    fi
+    emit_ok
+    ;;
+  all_402)
+    echo "HTTP 402 Payment Required: all providers out of credits" >&2
+    exit 1
+    ;;
+  empty_coverage)
+    cat > "$OUT" <<'JSON'
+{{
+  "status": "skipped",
+  "message": "Review skipped: no items were selected.",
+  "summary": {{ "files_reviewed": 0, "comments": 0, "total_tokens": 0 }},
+  "manifest": {{ "terminal_state": "empty_coverage", "coverage": {{ "failed": [] }} }},
+  "comments": []
+}}
+JSON
+    exit 0
+    ;;
+esac
+"#,
+        or_secret = or_secret,
+        ds_secret = ds_secret,
+        calls_log = calls_log.display(),
+        mode_file = mode_file.display(),
+    );
+    std::fs::write(&mock_ocr, script).unwrap();
+    std::fs::set_permissions(&mock_ocr, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ocr_toml = format!(
+        r#"
+[ocr]
+enabled = true
+fallback_enabled = false
+binary = "{bin}"
+api_base = "https://openrouter.ai/api/v1"
+api_key_env = ""
+api_key_file = "{or_key}"
+billing_cooldown_secs = 1800
+transient_cooldown_secs = 300
+
+[ocr.vendors.google]
+standard = {{ model = "google/gemini-4-neon", reasoning_effort = "medium", ocr_effort = "low" }}
+
+[ocr.vendors.anthropic]
+standard = {{ model = "anthropic/claude-sonnet-5.5", reasoning_effort = "high", ocr_effort = "low" }}
+
+[ocr.vendors.openai]
+standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "medium", ocr_effort = "low" }}
+
+[[ocr.fallbacks]]
+model = "deepseek/deepseek-v4-pro-0813"
+reasoning_effort = "high"
+ocr_effort = "medium"
+api_base = "https://openrouter.ai/api/v1"
+api_key_env = ""
+api_key_file = "{or_key}"
+
+[[ocr.fallbacks]]
+model = "deepseek-v4-pro"
+reasoning_effort = "high"
+ocr_effort = "medium"
+api_base = "https://api.deepseek.com/v1"
+api_key_env = ""
+api_key_file = "{ds_key}"
+"#,
+        bin = mock_ocr.display(),
+        or_key = or_key_file.display(),
+        ds_key = ds_key_file.display(),
+    );
+    let mut cfg_txt = std::fs::read_to_string(root.join("peerswarm.toml")).unwrap();
+    cfg_txt.push_str(&ocr_toml);
+    std::fs::write(root.join("peerswarm.toml"), cfg_txt).unwrap();
+
+    let ws = Workspace::load_from_root(root.clone()).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    ocr::record_worker_heartbeat(&conn);
+
+    // Start dashboard server to test capability + authenticated `/api/operator/ocr` fallback toggle
+    let keys = push::ensure_operator_keys(&ws).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let version = Arc::new(AtomicU64::new(1));
+    let ws_srv = ws.clone();
+    let stop_srv = stop.clone();
+    let ver_srv = version.clone();
+    let handle = std::thread::spawn(move || {
+        let _ = server::serve_listener(listener, ws_srv, stop_srv, ver_srv);
+    });
+
+    let http_json = |req: &str, body: &[u8]| -> (String, serde_json::Value) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let raw = String::from_utf8_lossy(&buf).into_owned();
+        let (head, rest) = raw.split_once("\r\n\r\n").unwrap();
+        let val = serde_json::from_str(rest).unwrap_or(serde_json::Value::Null);
+        (head.to_string(), val)
+    };
+
+    // 1. Default OFF: snapshot advertises capability & fallback_enabled=false
+    let (h, snap) = http_json(
+        &format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Operator-Token: {}\r\n\r\n",
+            addr.port(),
+            keys.operator_token
+        ),
+        b"",
+    );
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    assert!(snap["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c.as_str() == Some("reviews.ocr_fallback")));
+    assert_eq!(snap["ocr"]["fallback_configured"], true);
+    assert_eq!(snap["ocr"]["fallback_enabled"], false);
+    assert_eq!(snap["ocr"]["fallback_model"], "deepseek/deepseek-v4-pro-0813");
+    assert_eq!(snap["ocr"]["fallback_chain_len"], 2);
+
+    // With fallback OFF, openai 402 falls back straight to peer agent (never calls DeepSeek!)
+    std::fs::write(&mode_file, "or_fallback_ok").unwrap();
+    let r_off = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "codex",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/fb-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Test 402 with fallback OFF",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r_off_res = ocr::execute_ocr_review(&ws, r_off.reviews[0].id, None, None).unwrap();
+    assert_eq!(r_off_res.review_engine, "peer");
+    assert_eq!(r_off_res.ocr_status.as_deref(), Some("fallback"));
+    let log_off = std::fs::read_to_string(&calls_log).unwrap();
+    assert_eq!(log_off.lines().count(), 1, "must NOT invoke DeepSeek when fallback switch is OFF: {log_off}");
+
+    // 2. Toggle Fallback ON via POST /api/operator/ocr
+    let fb_on_body = r#"{"fallback_enabled":true}"#;
+    let (fb_h, fb_v) = http_json(
+        &format!(
+            "POST /api/operator/ocr HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            addr.port(),
+            addr.port(),
+            keys.operator_token,
+            fb_on_body.len()
+        ),
+        fb_on_body.as_bytes(),
+    );
+    assert!(fb_h.starts_with("HTTP/1.1 200 OK"), "{fb_h}");
+    assert_eq!(fb_v["ocr"]["enabled"], true);
+    assert_eq!(fb_v["ocr"]["fallback_enabled"], true);
+
+    // 3. Mid-run openai 402 -> immediately retries OpenRouter DeepSeek V4 Pro (medium = 2 rounds, high reasoning)!
+    ocr::clear_all_cooldowns(&conn).unwrap();
+    std::fs::write(&calls_log, "").unwrap();
+    std::fs::write(&mode_file, "or_fallback_ok").unwrap();
+    let r_mid = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "codex",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/fb-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Mid-run 402 -> OpenRouter DeepSeek",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r_mid_done = ocr::execute_ocr_review(&ws, r_mid.reviews[0].id, None, None).unwrap();
+    assert_eq!(r_mid_done.status, "approved");
+    assert_eq!(r_mid_done.review_engine, "ocr");
+    assert_eq!(r_mid_done.ocr_status.as_deref(), Some("completed"));
+    assert_eq!(r_mid_done.ocr_model.as_deref(), Some("deepseek/deepseek-v4-pro-0813"));
+    assert_eq!(r_mid_done.ocr_effort.as_deref(), Some("medium/high"));
+    // Primary openai vendor must remain in billing cooldown!
+    assert!(ocr::is_vendor_in_billing_cooldown(&conn, "openai"));
+    assert!(ocr::vendor_cooldown_remaining(&conn, "fallback:1").is_none());
+    let log_mid: Vec<String> = std::fs::read_to_string(&calls_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        log_mid,
+        vec![
+            "openrouter|openai/gpt-6.2-sol|low|medium".to_string(),
+            "openrouter|deepseek/deepseek-v4-pro-0813|medium|high".to_string(),
+        ]
+    );
+
+    // 4. Already-cooled-down openai + OpenRouter 402 -> falls over to official DeepSeek API (deepseek-v4-pro)!
+    std::fs::write(&calls_log, "").unwrap();
+    std::fs::write(&mode_file, "direct_deepseek_ok").unwrap();
+    let r_dir = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "codex",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/fb-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "OpenRouter 402 -> official DeepSeek API",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    // Request-time routing skips known-cooled openai straight to OpenRouter DeepSeek!
+    assert_eq!(r_dir.reviews[0].review_engine, "ocr");
+    assert_eq!(
+        r_dir.reviews[0].ocr_model.as_deref(),
+        Some("deepseek/deepseek-v4-pro-0813")
+    );
+    let r_dir_done = ocr::execute_ocr_review(&ws, r_dir.reviews[0].id, None, None).unwrap();
+    assert_eq!(r_dir_done.status, "approved");
+    assert_eq!(r_dir_done.review_engine, "ocr");
+    assert_eq!(r_dir_done.ocr_status.as_deref(), Some("completed"));
+    assert_eq!(r_dir_done.ocr_model.as_deref(), Some("deepseek-v4-pro"));
+    assert_eq!(r_dir_done.ocr_effort.as_deref(), Some("medium/high"));
+    assert!(ocr::is_vendor_in_billing_cooldown(&conn, "fallback:1"));
+    assert!(ocr::vendor_cooldown_remaining(&conn, "fallback:2").is_none());
+    let log_dir: Vec<String> = std::fs::read_to_string(&calls_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        log_dir,
+        vec![
+            "openrouter|deepseek/deepseek-v4-pro-0813|medium|high".to_string(),
+            "https://api.deepseek.com/v1|deepseek-v4-pro|medium|high".to_string(),
+        ]
+    );
+
+    // 5. Tier-1 `--to auto`: while anthropic still has primary credits and openai is in billing
+    // cooldown, `--to auto` still picks primary anthropic FIRST; once anthropic ALSO enters billing
+    // cooldown, `--to auto` stays on OCR via direct DeepSeek (fallback:2) instead of peer agent!
+    let r_auto_prim = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "auto",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/fb-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Auto prefers healthy primary anthropic over DeepSeek fallback",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(r_auto_prim.reviews[0].reviewer_peer, "claude");
+    assert_eq!(
+        r_auto_prim.reviews[0].ocr_model.as_deref(),
+        Some("anthropic/claude-sonnet-5.5")
+    );
+
+    ocr::set_vendor_cooldown_with_kind(&conn, "anthropic", 1800, "HTTP 402 out of credits", "billing");
+    let r_auto_fb = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "auto",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/fb-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Both primaries out of credits -> DeepSeek OCR fallback",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(r_auto_fb.reviews[0].review_engine, "ocr");
+    assert_eq!(r_auto_fb.reviews[0].ocr_model.as_deref(), Some("deepseek-v4-pro"));
+
+    // 6. Local/input failure (empty coverage) MUST NOT swap to DeepSeek!
+    ocr::clear_all_cooldowns(&conn).unwrap();
+    std::fs::write(&calls_log, "").unwrap();
+    std::fs::write(&mode_file, "empty_coverage").unwrap();
+    let r_empty = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "codex",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/fb-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "Empty coverage must not invoke DeepSeek",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r_empty_res = ocr::execute_ocr_review(&ws, r_empty.reviews[0].id, None, None).unwrap();
+    assert_eq!(r_empty_res.review_engine, "peer");
+    assert_eq!(r_empty_res.ocr_status.as_deref(), Some("fallback"));
+    assert_eq!(
+        std::fs::read_to_string(&calls_log).unwrap().lines().count(),
+        1,
+        "empty_coverage must NOT retry on DeepSeek"
+    );
+
+    // 7. All providers 402 -> falls back cleanly to peer agent without looping
+    std::fs::write(&calls_log, "").unwrap();
+    std::fs::write(&mode_file, "all_402").unwrap();
+    let r_all402 = review::request_review(
+        &ws,
+        &conn,
+        review::RequestReviewInput {
+            kind: "code",
+            author_peer: "agy",
+            reviewer_spec: "codex",
+            requested_tier: "standard",
+            merge_id: None,
+            item_id: None,
+            branch: Some("work/agy/fb-demo"),
+            head_sha: Some(&head_sha),
+            artifact_path: None,
+            summary: "All providers 402 -> peer fallback",
+            engine: "auto",
+            send_mail: false,
+            no_probe: true,
+        },
+    )
+    .unwrap();
+    let r_all402_res = ocr::execute_ocr_review(&ws, r_all402.reviews[0].id, None, None).unwrap();
+    assert_eq!(r_all402_res.review_engine, "peer");
+    assert_eq!(r_all402_res.ocr_status.as_deref(), Some("fallback"));
+    assert_eq!(
+        std::fs::read_to_string(&calls_log).unwrap().lines().count(),
+        3,
+        "must try primary + fallback:1 + fallback:2 then fall back to peer"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(addr);
+    let _ = handle.join();
+}

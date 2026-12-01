@@ -33,6 +33,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub const META_OCR_ENABLED: &str = "ocr_runtime_enabled";
+pub const META_OCR_FALLBACK_ENABLED: &str = "ocr_fallback_runtime_enabled";
 pub const META_OCR_HEARTBEAT: &str = "ocr_worker_heartbeat_at";
 const WORKER_HEARTBEAT_STALE_SECS: i64 = 35;
 
@@ -250,6 +251,7 @@ pub struct OcrVendorCooldown {
     pub retry_at: i64,
     pub remaining_secs: i64,
     pub reason: String,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -257,6 +259,11 @@ pub struct OcrOverview {
     pub configured: bool,
     pub enabled: bool,
     pub default_enabled: bool,
+    pub fallback_configured: bool,
+    pub fallback_enabled: bool,
+    pub default_fallback_enabled: bool,
+    pub fallback_model: Option<String>,
+    pub fallback_chain_len: usize,
     pub binary: String,
     pub binary_found: bool,
     pub key_configured: bool,
@@ -282,6 +289,7 @@ pub enum OcrRoutingDecision {
         model: String,
         reasoning_effort: Option<String>,
         ocr_effort: String,
+        uses_fallback: bool,
     },
     UsePeer {
         fallback_reason: Option<String>,
@@ -537,6 +545,69 @@ pub fn resolve_api_key(ws: &Workspace) -> Option<String> {
     resolve_api_key_with_env(&ws.config.ocr, |name| std::env::var(name).ok())
 }
 
+/// Resolve the API key for a specific `OcrModelRoute`, honoring per-route `api_key_env` /
+/// `api_key_file` overrides and failing closed if a route targets a different provider host
+/// without its own key configured (so one provider's key is never sent to another provider).
+pub fn resolve_route_api_key(ws: &Workspace, route: &OcrModelRoute) -> Option<String> {
+    resolve_route_api_key_with_env(&ws.config.ocr, route, |name| std::env::var(name).ok())
+}
+
+fn resolve_route_api_key_with_env(
+    cfg: &crate::config::OcrConfig,
+    route: &OcrModelRoute,
+    mut read_env: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
+    let route_base = route
+        .api_base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.api_base);
+
+    let has_route_key_cfg = route.api_key_env.is_some() || route.api_key_file.is_some();
+    if has_route_key_cfg {
+        let env_name = route
+            .api_key_env
+            .as_deref()
+            .or_else(|| {
+                if is_openrouter_api(route_base) {
+                    Some("OPENROUTER_API_KEY")
+                } else if official_api_host(route_base, &["api.deepseek.com"]) {
+                    Some("DEEPSEEK_API_KEY")
+                } else {
+                    None
+                }
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = env_name {
+            let matches_provider = match name {
+                "OPENROUTER_API_KEY" => is_openrouter_api(route_base),
+                "DEEPSEEK_API_KEY" => official_api_host(route_base, &["api.deepseek.com"]),
+                _ => true,
+            };
+            if matches_provider {
+                if let Some(v) = read_env(name) {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        return route.api_key_file.as_deref().and_then(read_api_key_file);
+    }
+
+    // No explicit key config on route: inherit top-level `[ocr]` key ONLY when targeting the same host.
+    let same_host = url::Url::parse(route_base).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        == url::Url::parse(&cfg.api_base).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    if same_host {
+        resolve_api_key_with_env(cfg, read_env)
+    } else {
+        None
+    }
+}
+
 fn resolve_api_key_with_env(
     cfg: &crate::config::OcrConfig,
     mut read_env: impl FnMut(&str) -> Option<String>,
@@ -640,6 +711,46 @@ pub fn set_ocr_enabled(
     build_ocr_overview(ws, conn)
 }
 
+/// Whether OCR credit-fallback (`[[ocr.fallbacks]]`) is currently enabled at runtime
+/// (defaults to `ws.config.ocr.fallback_enabled`, which itself defaults to `false`).
+pub fn is_ocr_fallback_enabled(ws: &Workspace, conn: &Connection) -> bool {
+    if !ws.config.ocr.has_fallback_configured() {
+        return false;
+    }
+    match db::get_meta(conn, META_OCR_FALLBACK_ENABLED).as_deref() {
+        Some("1" | "true" | "on") => true,
+        Some("0" | "false" | "off") => false,
+        _ => ws.config.ocr.fallback_enabled,
+    }
+}
+
+pub fn set_ocr_fallback_enabled(
+    ws: &Workspace,
+    conn: &Connection,
+    enabled: bool,
+    actor: &str,
+) -> Result<OcrOverview> {
+    if enabled && !ws.config.ocr.has_fallback_configured() {
+        bail!("OCR fallback is not configured in peerswarm.toml (add [[ocr.fallbacks]] routes)");
+    }
+    db::set_meta(conn, META_OCR_FALLBACK_ENABLED, if enabled { "1" } else { "0" })?;
+    let state_label = if enabled { "on" } else { "off" };
+    log_event(
+        conn,
+        "ocr.fallback_toggle",
+        actor,
+        &format!("Set OpenCodeReview credit fallback -> {state_label}"),
+        Some(&serde_json::json!({ "fallback_enabled": enabled })),
+    )?;
+    append_swarm_log(
+        ws,
+        "INFO",
+        "ocr",
+        &format!("Operator '{actor}' switched OpenCodeReview credit fallback -> {state_label}"),
+    );
+    build_ocr_overview(ws, conn)
+}
+
 pub fn record_worker_heartbeat(conn: &Connection) {
     let _ = db::set_meta(conn, META_OCR_HEARTBEAT, &now_iso());
 }
@@ -663,6 +774,14 @@ fn cooldown_reason_key(vendor: &str) -> String {
     format!("ocr_cooldown_reason_{}", vendor.trim().to_ascii_lowercase())
 }
 
+fn cooldown_kind_key(vendor: &str) -> String {
+    format!("ocr_cooldown_kind_{}", vendor.trim().to_ascii_lowercase())
+}
+
+pub fn fallback_cooldown_key(idx: usize) -> String {
+    format!("fallback:{}", idx + 1)
+}
+
 pub fn vendor_cooldown_remaining(conn: &Connection, vendor: &str) -> Option<OcrVendorCooldown> {
     let retry_at: i64 = db::get_meta(conn, &cooldown_until_key(vendor))?
         .parse()
@@ -673,44 +792,82 @@ pub fn vendor_cooldown_remaining(conn: &Connection, vendor: &str) -> Option<OcrV
     }
     let reason = db::get_meta(conn, &cooldown_reason_key(vendor))
         .unwrap_or_else(|| "API cooldown".to_string());
+    let kind = db::get_meta(conn, &cooldown_kind_key(vendor))
+        .unwrap_or_else(|| "billing".to_string());
     Some(OcrVendorCooldown {
         vendor: vendor.to_ascii_lowercase(),
         retry_at,
         remaining_secs: retry_at - now,
         reason,
+        kind,
     })
 }
 
+pub fn is_vendor_in_billing_cooldown(conn: &Connection, vendor: &str) -> bool {
+    vendor_cooldown_remaining(conn, vendor).is_some_and(|cd| cd.kind == "billing")
+}
+
 pub fn set_vendor_cooldown(conn: &Connection, vendor: &str, secs: u64, reason: &str) {
+    set_vendor_cooldown_with_kind(conn, vendor, secs, reason, "billing");
+}
+
+pub fn set_vendor_cooldown_with_kind(
+    conn: &Connection,
+    vendor: &str,
+    secs: u64,
+    reason: &str,
+    kind: &str,
+) {
     if secs == 0 {
         return;
     }
     let retry_at = Utc::now().timestamp() + secs as i64;
     let _ = db::set_meta(conn, &cooldown_until_key(vendor), &retry_at.to_string());
     let _ = db::set_meta(conn, &cooldown_reason_key(vendor), reason);
+    let _ = db::set_meta(conn, &cooldown_kind_key(vendor), kind);
 }
 
 pub fn clear_vendor_cooldown(conn: &Connection, vendor: &str) {
     let _ = conn.execute(
-        "DELETE FROM schema_meta WHERE key IN (?1, ?2)",
-        params![cooldown_until_key(vendor), cooldown_reason_key(vendor)],
+        "DELETE FROM schema_meta WHERE key IN (?1, ?2, ?3)",
+        params![
+            cooldown_until_key(vendor),
+            cooldown_reason_key(vendor),
+            cooldown_kind_key(vendor),
+        ],
     );
 }
 
 pub fn clear_all_cooldowns(conn: &Connection) -> Result<usize> {
-    let n = conn.execute(
-        "DELETE FROM schema_meta WHERE key LIKE 'ocr_cooldown_until_%' OR key LIKE 'ocr_cooldown_reason_%'",
+    let until_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM schema_meta WHERE key LIKE 'ocr_cooldown_until_%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let _ = conn.execute(
+        "DELETE FROM schema_meta WHERE key LIKE 'ocr_cooldown_until_%' OR key LIKE 'ocr_cooldown_reason_%' OR key LIKE 'ocr_cooldown_kind_%'",
         [],
     )?;
-    Ok(n / 2)
+    Ok(until_count.max(0) as usize)
 }
 
 pub fn list_active_cooldowns(ws: &Workspace, conn: &Connection) -> Vec<OcrVendorCooldown> {
-    let mut vendors: HashSet<String> = ws.config.ocr.vendors.keys().map(|k| k.to_ascii_lowercase()).collect();
+    let mut keys: HashSet<String> = ws
+        .config
+        .ocr
+        .vendors
+        .keys()
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
     for p in ws.config.peers.values() {
-        vendors.insert(p.vendor.to_ascii_lowercase());
+        keys.insert(p.vendor.to_ascii_lowercase());
     }
-    let mut sorted: Vec<String> = vendors.into_iter().collect();
+    for idx in 0..ws.config.ocr.fallbacks.len() {
+        keys.insert(fallback_cooldown_key(idx));
+    }
+    let mut sorted: Vec<String> = keys.into_iter().collect();
     sorted.sort();
     sorted
         .into_iter()
@@ -718,9 +875,29 @@ pub fn list_active_cooldowns(ws: &Workspace, conn: &Connection) -> Vec<OcrVendor
         .collect()
 }
 
+fn first_available_fallback_route<'a>(
+    ws: &'a Workspace,
+    conn: &Connection,
+) -> Option<(usize, &'a OcrModelRoute, String)> {
+    for (idx, route) in ws.config.ocr.fallbacks.iter().enumerate() {
+        let cd_key = fallback_cooldown_key(idx);
+        if vendor_cooldown_remaining(conn, &cd_key).is_some() {
+            continue;
+        }
+        if let Some(key) = resolve_route_api_key(ws, route) {
+            return Some((idx, route, key));
+        }
+    }
+    None
+}
+
 pub fn build_ocr_overview(ws: &Workspace, conn: &Connection) -> Result<OcrOverview> {
     let configured = ws.config.ocr.is_configured();
     let enabled = is_ocr_enabled(ws, conn);
+    let fallback_configured = ws.config.ocr.has_fallback_configured();
+    let fallback_enabled = is_ocr_fallback_enabled(ws, conn);
+    let fallback_model = ws.config.ocr.fallbacks.first().map(|r| r.model.clone());
+    let fallback_chain_len = ws.config.ocr.fallbacks.len();
     let binary_found = resolve_binary(ws).is_some();
     let key_configured = resolve_api_key(ws).is_some();
     let worker_alive = is_worker_alive(conn);
@@ -759,6 +936,11 @@ pub fn build_ocr_overview(ws: &Workspace, conn: &Connection) -> Result<OcrOvervi
         configured,
         enabled,
         default_enabled: ws.config.ocr.enabled,
+        fallback_configured,
+        fallback_enabled,
+        default_fallback_enabled: ws.config.ocr.fallback_enabled,
+        fallback_model,
+        fallback_chain_len,
         binary: ws.config.ocr.binary.clone(),
         binary_found,
         key_configured,
@@ -842,27 +1024,7 @@ pub fn evaluate_ocr_routing(
         });
     }
 
-    if resolve_api_key(ws).is_none() {
-        let msg = "OCR API key unavailable".to_string();
-        if forced_ocr {
-            bail!("{msg}");
-        }
-        return Ok(OcrRoutingDecision::UsePeer {
-            fallback_reason: Some(msg),
-            mark_fallback: true,
-        });
-    }
-
     if !forced_ocr {
-        if let Some(cd) = vendor_cooldown_remaining(conn, &vendor) {
-            return Ok(OcrRoutingDecision::UsePeer {
-                fallback_reason: Some(format!(
-                    "vendor '{}' OCR in cooldown ({}s remaining: {})",
-                    vendor, cd.remaining_secs, cd.reason
-                )),
-                mark_fallback: true,
-            });
-        }
         if !is_worker_alive(conn) {
             return Ok(OcrRoutingDecision::UsePeer {
                 fallback_reason: Some(
@@ -872,6 +1034,56 @@ pub fn evaluate_ocr_routing(
                 mark_fallback: true,
             });
         }
+        if let Some(cd) = vendor_cooldown_remaining(conn, &vendor) {
+            if cd.kind == "billing" && is_ocr_fallback_enabled(ws, conn) {
+                if let Some((fb_idx, fb_route, _fb_key)) = first_available_fallback_route(ws, conn) {
+                    let fb_effort = fb_route
+                        .ocr_effort
+                        .clone()
+                        .unwrap_or_else(|| ws.config.ocr.default_effort.clone());
+                    return Ok(OcrRoutingDecision::UseOcr {
+                        vendor: fallback_cooldown_key(fb_idx),
+                        model: fb_route.model.clone(),
+                        reasoning_effort: fb_route.reasoning_effort.clone(),
+                        ocr_effort: fb_effort,
+                        uses_fallback: true,
+                    });
+                }
+            }
+            return Ok(OcrRoutingDecision::UsePeer {
+                fallback_reason: Some(format!(
+                    "vendor '{}' OCR in cooldown ({}s remaining: {})",
+                    vendor, cd.remaining_secs, cd.reason
+                )),
+                mark_fallback: true,
+            });
+        }
+    }
+
+    if resolve_route_api_key(ws, route).is_none() {
+        if !forced_ocr && is_ocr_fallback_enabled(ws, conn) {
+            if let Some((fb_idx, fb_route, _fb_key)) = first_available_fallback_route(ws, conn) {
+                let fb_effort = fb_route
+                    .ocr_effort
+                    .clone()
+                    .unwrap_or_else(|| ws.config.ocr.default_effort.clone());
+                return Ok(OcrRoutingDecision::UseOcr {
+                    vendor: fallback_cooldown_key(fb_idx),
+                    model: fb_route.model.clone(),
+                    reasoning_effort: fb_route.reasoning_effort.clone(),
+                    ocr_effort: fb_effort,
+                    uses_fallback: true,
+                });
+            }
+        }
+        let msg = "OCR API key unavailable".to_string();
+        if forced_ocr {
+            bail!("{msg}");
+        }
+        return Ok(OcrRoutingDecision::UsePeer {
+            fallback_reason: Some(msg),
+            mark_fallback: true,
+        });
     }
 
     let ocr_effort = route
@@ -884,6 +1096,7 @@ pub fn evaluate_ocr_routing(
         model: route.model.clone(),
         reasoning_effort: route.reasoning_effort.clone(),
         ocr_effort,
+        uses_fallback: false,
     })
 }
 
@@ -945,6 +1158,7 @@ pub fn pick_ocr_ready_reviewer(
     struct OcrCandidate {
         peer_id: String,
         same_vendor_as_author: bool,
+        uses_fallback: bool,
         is_preferred: bool,
         active_ocr: i64,
         recent_ocr_4h: i64,
@@ -966,9 +1180,10 @@ pub fn pick_ocr_ready_reviewer(
             input.branch,
             input.head_sha,
         );
-        if !matches!(decision, Ok(OcrRoutingDecision::UseOcr { .. })) {
-            continue;
-        }
+        let uses_fallback = match decision {
+            Ok(OcrRoutingDecision::UseOcr { uses_fallback, .. }) => uses_fallback,
+            _ => continue,
+        };
 
         let same_vendor_as_author = author_vendor.is_some_and(|v| v == peer_cfg.vendor);
         let is_preferred = !same_vendor_as_author
@@ -1015,6 +1230,7 @@ pub fn pick_ocr_ready_reviewer(
         candidates.push(OcrCandidate {
             peer_id: peer_id.clone(),
             same_vendor_as_author,
+            uses_fallback,
             is_preferred,
             active_ocr,
             recent_ocr_4h,
@@ -1025,6 +1241,7 @@ pub fn pick_ocr_ready_reviewer(
     candidates.sort_by(|a, b| {
         a.same_vendor_as_author
             .cmp(&b.same_vendor_as_author)
+            .then_with(|| a.uses_fallback.cmp(&b.uses_fallback))
             .then_with(|| b.is_preferred.cmp(&a.is_preferred))
             .then_with(|| a.active_ocr.cmp(&b.active_ocr))
             .then_with(|| a.recent_ocr_4h.cmp(&b.recent_ocr_4h))
@@ -4006,26 +4223,6 @@ pub fn execute_ocr_review_with_wall_timeout(
         .map(|p| p.vendor.clone())
         .unwrap_or_default();
 
-    let route = match ws
-        .config
-        .ocr
-        .route_for_peer(&rv.reviewer_peer, &vendor, &rv.requested_tier)
-    {
-        Some(r) => r.clone(),
-        None => {
-            return fallback_review_to_peer_with_category(
-                ws,
-                &conn,
-                review_id,
-                &vendor,
-                OcrFailureKind::LocalOrInput,
-                OcrOutwardCategory::NotConfigured,
-                OcrDiagSaveState::NotAttempted,
-                version,
-            );
-        }
-    };
-
     let binary = match resolve_binary(ws) {
         Some(b) => b,
         None => {
@@ -4042,21 +4239,79 @@ pub fn execute_ocr_review_with_wall_timeout(
         }
     };
 
-    let api_key = match resolve_api_key(ws) {
-        Some(k) => k,
-        None => {
-            return fallback_review_to_peer_with_category(
-                ws,
-                &conn,
-                review_id,
-                &vendor,
-                OcrFailureKind::BillingOrAuth,
-                OcrOutwardCategory::ApiKeyMissing,
-                OcrDiagSaveState::NotAttempted,
-                version,
-            );
+    #[derive(Clone)]
+    struct OcrExecutionAttempt {
+        cooldown_key: String,
+        route: OcrModelRoute,
+        api_key: String,
+        is_fallback: bool,
+    }
+
+    let fallback_on = is_ocr_fallback_enabled(ws, &conn);
+    let skip_primary_for_billing_cd =
+        fallback_on && is_vendor_in_billing_cooldown(&conn, &vendor);
+
+    let mut attempts: Vec<OcrExecutionAttempt> = Vec::new();
+    let mut primary_missing_route = false;
+    let mut primary_missing_key = false;
+    if !skip_primary_for_billing_cd {
+        match ws
+            .config
+            .ocr
+            .route_for_peer(&rv.reviewer_peer, &vendor, &rv.requested_tier)
+        {
+            Some(r) => match resolve_route_api_key(ws, r) {
+                Some(k) => attempts.push(OcrExecutionAttempt {
+                    cooldown_key: vendor.clone(),
+                    route: r.clone(),
+                    api_key: k,
+                    is_fallback: false,
+                }),
+                None => primary_missing_key = true,
+            },
+            None => primary_missing_route = true,
         }
-    };
+    }
+
+    if fallback_on {
+        for (idx, fb_route) in ws.config.ocr.fallbacks.iter().enumerate() {
+            let cd_key = fallback_cooldown_key(idx);
+            if vendor_cooldown_remaining(&conn, &cd_key).is_some() {
+                continue;
+            }
+            if let Some(fb_key) = resolve_route_api_key(ws, fb_route) {
+                attempts.push(OcrExecutionAttempt {
+                    cooldown_key: cd_key,
+                    route: fb_route.clone(),
+                    api_key: fb_key,
+                    is_fallback: true,
+                });
+            }
+        }
+    }
+
+    if attempts.is_empty() {
+        let (kind, cat) = if primary_missing_route {
+            (OcrFailureKind::LocalOrInput, OcrOutwardCategory::NotConfigured)
+        } else if primary_missing_key {
+            (OcrFailureKind::BillingOrAuth, OcrOutwardCategory::ApiKeyMissing)
+        } else {
+            (
+                OcrFailureKind::BillingOrAuth,
+                OcrOutwardCategory::BillingOrCredits402,
+            )
+        };
+        return fallback_review_to_peer_with_category(
+            ws,
+            &conn,
+            review_id,
+            &vendor,
+            kind,
+            cat,
+            OcrDiagSaveState::NotAttempted,
+            version,
+        );
+    }
 
     let git_target = match resolve_git_review_target_with_conn(ws, &conn, &rv) {
         Ok(t) => t,
@@ -4074,37 +4329,9 @@ pub fn execute_ocr_review_with_wall_timeout(
         }
     };
 
-    let ocr_effort = route
-        .ocr_effort
-        .clone()
-        .unwrap_or_else(|| ws.config.ocr.default_effort.clone());
-
-    let now = now_iso();
-    let pid = std::process::id() as i64;
-    conn.execute(
-        "UPDATE reviews SET
-            status = 'in_progress',
-            review_engine = 'ocr',
-            ocr_status = 'running',
-            ocr_model = ?1,
-            ocr_effort = ?2,
-            ocr_error = NULL,
-            ocr_worker_pid = ?3,
-            ocr_started_at = ?4,
-            updated_at = ?4
-         WHERE id = ?5",
-        params![
-            route.model,
-            route
-                .reasoning_effort
-                .as_deref()
-                .map(|r| format!("{ocr_effort}/{r}"))
-                .unwrap_or_else(|| ocr_effort.clone()),
-            pid,
-            now,
-            review_id
-        ],
-    )?;
+    let bg_text = build_background_context(ws, &conn, &rv, Some(&git_target));
+    let diff_file_count = git_diff_file_count(&git_target);
+    let extra_secrets: Vec<String> = attempts.iter().map(|a| a.api_key.clone()).collect();
     let delta_tag = match (git_target.delta_mode.as_deref(), git_target.delta_from_review_id) {
         (Some("ancestor"), Some(pid)) => format!(
             ", delta=ancestor(#{pid} {}..{})",
@@ -4117,516 +4344,617 @@ pub fn execute_ocr_review_with_wall_timeout(
         ),
         _ => String::new(),
     };
-    let _ = log_event(
-        &conn,
-        "review.ocr_start",
-        &rv.reviewer_peer,
-        &format!(
-            "Started OpenCodeReview for review #{} (R{}, model={}, effort={}{})",
-            rv.id, rv.round, route.model, ocr_effort, delta_tag
-        ),
-        Some(&serde_json::json!({
-            "review_id": rv.id,
-            "model": route.model,
-            "vendor": vendor,
-            "ocr_effort": ocr_effort,
-            "reasoning_effort": route.reasoning_effort,
-            "delta_mode": git_target.delta_mode,
-            "delta_from_review_id": git_target.delta_from_review_id,
-            "delta_skipped_files": git_target.extra_excludes.len(),
-        })),
-    );
-    append_swarm_log(
-        ws,
-        "INFO",
-        "ocr",
-        &format!(
-            "Started OCR review #{} (R{}, {} -> {}, model={}{})",
-            rv.id, rv.round, rv.author_peer, rv.reviewer_peer, route.model, delta_tag
-        ),
-    );
-    if let Some(v) = version {
-        v.fetch_add(1, Ordering::Relaxed);
-    }
+    drop(conn);
 
-    let bg_text = build_background_context(ws, &conn, &rv, Some(&git_target));
-    let diff_file_count = git_diff_file_count(&git_target);
+    for (attempt_idx, attempt) in attempts.iter().enumerate() {
+        let has_next_attempt = attempt_idx + 1 < attempts.len();
+        let route = &attempt.route;
+        let api_key = &attempt.api_key;
+        let ocr_effort = route
+            .ocr_effort
+            .clone()
+            .unwrap_or_else(|| ws.config.ocr.default_effort.clone());
 
-    let route_api_base = route
-        .api_base
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&ws.config.ocr.api_base);
-    let route_protocol = route
-        .protocol
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&ws.config.ocr.protocol);
-    let use_openrouter_preset = is_openrouter_api(route_api_base);
-
-    // Private 0700 per-run scratch directory under state_dir/caches/ocr-runs/.
-    // Wrap all post-`running` setup I/O so any failure cleans up `run_dir` and cleanly falls back
-    // to peer review instead of stranding the row in `running` with a live worker PID.
-    let run_dir = ws
-        .state_dir
-        .join("caches/ocr-runs")
-        .join(format!("review-{}-{}", rv.id, Utc::now().timestamp_millis()));
-    let PreparedOcrRun {
-        ocr_home,
-        bg_path,
-        out_json_path,
-        stderr_path,
-        stderr_file,
-    } = match prepare_ocr_run_dir(ws, &run_dir, &bg_text, &route, use_openrouter_preset) {
-        Ok(prep) => prep,
-        Err(_e) => {
-            return fallback_review_to_peer_with_category(
-                ws,
-                &conn,
-                review_id,
-                &vendor,
-                OcrFailureKind::LocalOrInput,
-                OcrOutwardCategory::LocalOrInputError,
-                OcrDiagSaveState::NotAttempted,
-                version,
-            );
+        let conn = db::open_workspace_db(ws)?;
+        let current_before = review::get_review(&conn, review_id)?;
+        if matches!(
+            current_before.status.as_str(),
+            "approved" | "changes_requested" | "commented" | "waived" | "cancelled"
+        ) || current_before.review_engine != "ocr"
+        {
+            return Ok(current_before);
         }
-    };
-    drop(conn); // Release DB connection before long-running subprocess
 
-    let mut cli_args: Vec<String> = vec![
-        "review".to_string(),
-        "--repo".to_string(),
-        git_target.repo_dir.display().to_string(),
-        "--format".to_string(),
-        "json".to_string(),
-        "--audience".to_string(),
-        "agent".to_string(),
-        "--effort".to_string(),
-        ocr_effort.clone(),
-        "--concurrency".to_string(),
-        ws.config.ocr.subtask_concurrency.max(1).to_string(),
-        "--timeout".to_string(),
-        ws.config.ocr.timeout_mins.max(1).to_string(),
-        "--background-file".to_string(),
-        bg_path.display().to_string(),
-        "--output".to_string(),
-        out_json_path.display().to_string(),
-    ];
+        let now = now_iso();
+        let pid = std::process::id() as i64;
+        conn.execute(
+            "UPDATE reviews SET
+                status = 'in_progress',
+                review_engine = 'ocr',
+                ocr_status = 'running',
+                ocr_model = ?1,
+                ocr_effort = ?2,
+                ocr_error = NULL,
+                ocr_worker_pid = ?3,
+                ocr_started_at = ?4,
+                updated_at = ?4
+             WHERE id = ?5",
+            params![
+                route.model,
+                route
+                    .reasoning_effort
+                    .as_deref()
+                    .map(|r| format!("{ocr_effort}/{r}"))
+                    .unwrap_or_else(|| ocr_effort.clone()),
+                pid,
+                now,
+                review_id
+            ],
+        )?;
+        let fb_tag = if attempt.is_fallback {
+            format!(", fallback={}", attempt.cooldown_key)
+        } else {
+            String::new()
+        };
+        let _ = log_event(
+            &conn,
+            "review.ocr_start",
+            &rv.reviewer_peer,
+            &format!(
+                "Started OpenCodeReview for review #{} (R{}, model={}, effort={}{}{})",
+                rv.id, rv.round, route.model, ocr_effort, fb_tag, delta_tag
+            ),
+            Some(&serde_json::json!({
+                "review_id": rv.id,
+                "model": route.model,
+                "vendor": attempt.cooldown_key,
+                "is_fallback": attempt.is_fallback,
+                "ocr_effort": ocr_effort,
+                "reasoning_effort": route.reasoning_effort,
+                "delta_mode": git_target.delta_mode,
+                "delta_from_review_id": git_target.delta_from_review_id,
+                "delta_skipped_files": git_target.extra_excludes.len(),
+            })),
+        );
+        append_swarm_log(
+            ws,
+            "INFO",
+            "ocr",
+            &format!(
+                "Started OCR review #{} (R{}, {} -> {}, model={}{}{})",
+                rv.id, rv.round, rv.author_peer, rv.reviewer_peer, route.model, fb_tag, delta_tag
+            ),
+        );
+        if let Some(v) = version {
+            v.fetch_add(1, Ordering::Relaxed);
+        }
 
-    if let Some(commit) = &git_target.single_commit {
-        cli_args.push("--commit".to_string());
-        cli_args.push(commit.clone());
-    } else if let Some(base) = &git_target.base_ref {
-        cli_args.push("--from".to_string());
-        cli_args.push(base.clone());
-        cli_args.push("--to".to_string());
-        cli_args.push(git_target.head_ref.clone());
-    }
+        let route_api_base = route
+            .api_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ws.config.ocr.api_base);
+        let route_protocol = route
+            .protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ws.config.ocr.protocol);
+        let use_openrouter_preset = is_openrouter_api(route_api_base);
 
-    if ws.config.ocr.max_tokens_budget > 0 {
-        cli_args.push("--max-tokens-budget".to_string());
-        cli_args.push(ws.config.ocr.max_tokens_budget.to_string());
-    }
-    if ws.config.ocr.include_analysis {
-        cli_args.push("--analysis".to_string());
-    }
-    let mut exclude_parts: Vec<String> = Vec::new();
-    if let Some(excl) = ws
-        .config
-        .ocr
-        .exclude
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        exclude_parts.push(excl.to_string());
-    }
-    for p in &git_target.extra_excludes {
-        exclude_parts.push(p.clone());
-    }
-    if !exclude_parts.is_empty() {
-        cli_args.push("--exclude".to_string());
-        cli_args.push(exclude_parts.join(","));
-    }
+        // Private 0700 per-run scratch directory under state_dir/caches/ocr-runs/.
+        let run_dir = ws
+            .state_dir
+            .join("caches/ocr-runs")
+            .join(format!("review-{}-a{}-{}", rv.id, attempt_idx, Utc::now().timestamp_millis()));
+        let PreparedOcrRun {
+            ocr_home,
+            bg_path,
+            out_json_path,
+            stderr_path,
+            stderr_file,
+        } = match prepare_ocr_run_dir(ws, &run_dir, &bg_text, route, use_openrouter_preset) {
+            Ok(prep) => prep,
+            Err(_e) => {
+                return fallback_review_to_peer_with_category(
+                    ws,
+                    &conn,
+                    review_id,
+                    &attempt.cooldown_key,
+                    OcrFailureKind::LocalOrInput,
+                    OcrOutwardCategory::LocalOrInputError,
+                    OcrDiagSaveState::NotAttempted,
+                    version,
+                );
+            }
+        };
+        drop(conn); // Release DB connection before long-running subprocess
 
-    let mut diag_command_args = Vec::with_capacity(cli_args.len() + 1);
-    diag_command_args.push(binary.display().to_string());
-    diag_command_args.extend(cli_args.iter().cloned());
+        let mut cli_args: Vec<String> = vec![
+            "review".to_string(),
+            "--repo".to_string(),
+            git_target.repo_dir.display().to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+            "--audience".to_string(),
+            "agent".to_string(),
+            "--effort".to_string(),
+            ocr_effort.clone(),
+            "--concurrency".to_string(),
+            ws.config.ocr.subtask_concurrency.max(1).to_string(),
+            "--timeout".to_string(),
+            ws.config.ocr.timeout_mins.max(1).to_string(),
+            "--background-file".to_string(),
+            bg_path.display().to_string(),
+            "--output".to_string(),
+            out_json_path.display().to_string(),
+        ];
 
-    let mut cmd = Command::new(&binary);
-    cmd.args(&cli_args);
+        if let Some(commit) = &git_target.single_commit {
+            cli_args.push("--commit".to_string());
+            cli_args.push(commit.clone());
+        } else if let Some(base) = &git_target.base_ref {
+            cli_args.push("--from".to_string());
+            cli_args.push(base.clone());
+            cli_args.push("--to".to_string());
+            cli_args.push(git_target.head_ref.clone());
+        }
 
-    // Isolate OCR credentials strictly via env vars (never written to disk, never inherited from unrelated providers)
-    cmd.env("OCR_HOME", &ocr_home)
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("ANTHROPIC_AUTH_TOKEN")
-        .env_remove("ANTHROPIC_BASE_URL")
-        .env_remove("OPENAI_API_KEY")
-        .env_remove("DEEPSEEK_API_KEY");
+        if ws.config.ocr.max_tokens_budget > 0 {
+            cli_args.push("--max-tokens-budget".to_string());
+            cli_args.push(ws.config.ocr.max_tokens_budget.to_string());
+        }
+        if ws.config.ocr.include_analysis {
+            cli_args.push("--analysis".to_string());
+        }
+        let mut exclude_parts: Vec<String> = Vec::new();
+        if let Some(excl) = ws
+            .config
+            .ocr
+            .exclude
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            exclude_parts.push(excl.to_string());
+        }
+        for p in &git_target.extra_excludes {
+            exclude_parts.push(p.clone());
+        }
+        if !exclude_parts.is_empty() {
+            cli_args.push("--exclude".to_string());
+            cli_args.push(exclude_parts.join(","));
+        }
 
-    if use_openrouter_preset {
-        cmd.env("OPENROUTER_API_KEY", &api_key)
-            .env_remove("OCR_LLM_URL")
-            .env_remove("OCR_LLM_TOKEN")
-            .env_remove("OCR_LLM_MODEL")
-            .env_remove("OCR_LLM_PROTOCOL");
-    } else {
-        cmd.env("OCR_LLM_URL", route_api_base)
-            .env("OCR_LLM_TOKEN", &api_key)
-            .env("OCR_LLM_MODEL", &route.model)
-            .env("OCR_LLM_PROTOCOL", route_protocol)
-            .env_remove("OPENROUTER_API_KEY");
-    }
+        let mut diag_command_args = Vec::with_capacity(cli_args.len() + 1);
+        diag_command_args.push(binary.display().to_string());
+        diag_command_args.extend(cli_args.iter().cloned());
 
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr_file));
+        let mut cmd = Command::new(&binary);
+        cmd.args(&cli_args);
 
-    // Put OCR in its own process group so timeouts or shutdown cleanly terminate child git/LLM helpers.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setpgid(0, 0);
-            Ok(())
+        // Isolate OCR credentials strictly via env vars (never written to disk, never inherited from unrelated providers)
+        cmd.env("OCR_HOME", &ocr_home)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("ANTHROPIC_BASE_URL")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("DEEPSEEK_API_KEY");
+
+        if use_openrouter_preset {
+            cmd.env("OPENROUTER_API_KEY", api_key)
+                .env_remove("OCR_LLM_URL")
+                .env_remove("OCR_LLM_TOKEN")
+                .env_remove("OCR_LLM_MODEL")
+                .env_remove("OCR_LLM_PROTOCOL");
+        } else {
+            cmd.env("OCR_LLM_URL", route_api_base)
+                .env("OCR_LLM_TOKEN", api_key)
+                .env("OCR_LLM_MODEL", &route.model)
+                .env("OCR_LLM_PROTOCOL", route_protocol)
+                .env_remove("OPENROUTER_API_KEY");
+        }
+
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file));
+
+        // Put OCR in its own process group so timeouts or shutdown cleanly terminate child git/LLM helpers.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+
+        let run_started = Instant::now();
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let private_reason = format!("failed spawning ocr: {e}");
+                let diag_state = if persist_ocr_failure_diagnostic(
+                    ws,
+                    &rv,
+                    &attempt.cooldown_key,
+                    route,
+                    &ocr_effort,
+                    &git_target,
+                    diff_file_count,
+                    &diag_command_args,
+                    None,
+                    false,
+                    false,
+                    run_started.elapsed().as_millis() as u64,
+                    &OcrFailureKind::LocalOrInput,
+                    &private_reason,
+                    "",
+                    None,
+                    None,
+                    &extra_secrets,
+                )
+                .is_some()
+                {
+                    OcrDiagSaveState::SavedLocally
+                } else {
+                    OcrDiagSaveState::SaveFailed
+                };
+                let _ = fs::remove_dir_all(&run_dir);
+                let conn = db::open_workspace_db(ws)?;
+                return fallback_review_to_peer_with_category(
+                    ws,
+                    &conn,
+                    review_id,
+                    &attempt.cooldown_key,
+                    OcrFailureKind::LocalOrInput,
+                    OcrOutwardCategory::SpawnError,
+                    diag_state,
+                    version,
+                );
+            }
+        };
+
+        let child_pid = child.id() as i32;
+        let effort_mult = match ocr_effort.as_str() {
+            "low" => 1u64,
+            "high" => 3u64,
+            _ => 2u64,
+        };
+        let wall_budget = wall_timeout_override.unwrap_or_else(|| {
+            Duration::from_secs(ws.config.ocr.timeout_mins.max(1) * effort_mult * 60 + 120)
         });
-    }
+        let hard_deadline = Instant::now() + wall_budget;
+        let poll_sleep = if wall_timeout_override.is_some() {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(500)
+        };
+        let kill_grace = if wall_timeout_override.is_some() {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(2)
+        };
 
-    let extra_secrets = vec![api_key.clone()];
-    let run_started = Instant::now();
+        let mut timed_out = false;
+        let mut cancelled_by_stop = false;
+        let exit_code: i32 = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code().unwrap_or(1),
+                Ok(None) => {
+                    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                        cancelled_by_stop = true;
+                        proc_util::signal_process_group(child_pid, libc::SIGTERM);
+                        thread::sleep(Duration::from_millis(250));
+                        proc_util::signal_process_group(child_pid, libc::SIGKILL);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break 143;
+                    }
+                    if Instant::now() >= hard_deadline {
+                        timed_out = true;
+                        proc_util::signal_process_group(child_pid, libc::SIGTERM);
+                        thread::sleep(kill_grace);
+                        proc_util::signal_process_group(child_pid, libc::SIGKILL);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break 124;
+                    }
+                    thread::sleep(poll_sleep);
+                }
+                Err(_) => break 1,
+            }
+        };
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let private_reason = format!("failed spawning ocr: {e}");
-            let diag_state = if persist_ocr_failure_diagnostic(
+        let duration_ms = run_started.elapsed().as_millis() as u64;
+        let (raw_stderr, stderr_file_bytes, stderr_read_truncated) =
+            read_bounded_stderr_lossy(&stderr_path, MAX_OCR_STDERR_READ_BYTES);
+        let (parsed_json, result_parse_error): (Option<OcrJsonOutput>, Option<String>) =
+            match fs::read_to_string(&out_json_path) {
+                Ok(s) if !s.trim().is_empty() => match serde_json::from_str::<OcrJsonOutput>(&s) {
+                    Ok(parsed) => (Some(parsed), None),
+                    Err(err) => (None, Some(format!("failed parsing result.json: {err}"))),
+                },
+                Ok(_) => (None, Some("result.json was empty".to_string())),
+                Err(_) => (None, None),
+            };
+
+        // Always clean up temporary OCR_HOME scratch dir (bounded scrubbed diag is persisted separately on failure).
+        let _ = fs::remove_dir_all(&run_dir);
+
+        let conn = db::open_workspace_db(ws)?;
+
+        // Check if review was manually submitted/cancelled/waived/rerouted while OCR was running
+        let current = review::get_review(&conn, review_id)?;
+        if matches!(
+            current.status.as_str(),
+            "approved" | "changes_requested" | "commented" | "waived" | "cancelled"
+        ) || current.review_engine != "ocr"
+        {
+            return Ok(current);
+        }
+
+        let save_diag = |kind: &OcrFailureKind, primary_err: &str| -> Option<String> {
+            persist_ocr_failure_diagnostic_with_total_bytes(
                 ws,
-                &rv,
-                &vendor,
-                &route,
+                &current,
+                &attempt.cooldown_key,
+                route,
                 &ocr_effort,
                 &git_target,
                 diff_file_count,
                 &diag_command_args,
-                None,
-                false,
-                false,
-                run_started.elapsed().as_millis() as u64,
-                &OcrFailureKind::LocalOrInput,
-                &private_reason,
-                "",
-                None,
-                None,
+                Some(exit_code),
+                timed_out,
+                cancelled_by_stop,
+                duration_ms,
+                kind,
+                primary_err,
+                &raw_stderr,
+                stderr_file_bytes,
+                stderr_read_truncated,
+                parsed_json.as_ref(),
+                result_parse_error.as_deref(),
                 &extra_secrets,
             )
-            .is_some()
-            {
+        };
+
+        let save_diag_state = |kind: &OcrFailureKind, private_primary: &str| -> OcrDiagSaveState {
+            if save_diag(kind, private_primary).is_some() {
                 OcrDiagSaveState::SavedLocally
             } else {
                 OcrDiagSaveState::SaveFailed
-            };
-            let _ = fs::remove_dir_all(&run_dir);
-            let conn = db::open_workspace_db(ws)?;
-            return fallback_review_to_peer_with_category(
-                ws,
-                &conn,
-                review_id,
-                &vendor,
-                OcrFailureKind::LocalOrInput,
-                OcrOutwardCategory::SpawnError,
-                diag_state,
-                version,
-            );
-        }
-    };
-
-    let child_pid = child.id() as i32;
-    let effort_mult = match ocr_effort.as_str() {
-        "low" => 1u64,
-        "high" => 3u64,
-        _ => 2u64,
-    };
-    let wall_budget = wall_timeout_override.unwrap_or_else(|| {
-        Duration::from_secs(ws.config.ocr.timeout_mins.max(1) * effort_mult * 60 + 120)
-    });
-    let hard_deadline = Instant::now() + wall_budget;
-    let poll_sleep = if wall_timeout_override.is_some() {
-        Duration::from_millis(50)
-    } else {
-        Duration::from_millis(500)
-    };
-    let kill_grace = if wall_timeout_override.is_some() {
-        Duration::from_millis(200)
-    } else {
-        Duration::from_secs(2)
-    };
-
-    let mut timed_out = false;
-    let mut cancelled_by_stop = false;
-    let exit_code: i32 = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(1),
-            Ok(None) => {
-                if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                    cancelled_by_stop = true;
-                    proc_util::signal_process_group(child_pid, libc::SIGTERM);
-                    thread::sleep(Duration::from_millis(250));
-                    proc_util::signal_process_group(child_pid, libc::SIGKILL);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break 143;
-                }
-                if Instant::now() >= hard_deadline {
-                    timed_out = true;
-                    proc_util::signal_process_group(child_pid, libc::SIGTERM);
-                    thread::sleep(kill_grace);
-                    proc_util::signal_process_group(child_pid, libc::SIGKILL);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break 124;
-                }
-                thread::sleep(poll_sleep);
             }
-            Err(_) => break 1,
-        }
-    };
-
-    let duration_ms = run_started.elapsed().as_millis() as u64;
-    let (raw_stderr, stderr_file_bytes, stderr_read_truncated) =
-        read_bounded_stderr_lossy(&stderr_path, MAX_OCR_STDERR_READ_BYTES);
-    let (parsed_json, result_parse_error): (Option<OcrJsonOutput>, Option<String>) =
-        match fs::read_to_string(&out_json_path) {
-            Ok(s) if !s.trim().is_empty() => match serde_json::from_str::<OcrJsonOutput>(&s) {
-                Ok(parsed) => (Some(parsed), None),
-                Err(err) => (None, Some(format!("failed parsing result.json: {err}"))),
-            },
-            Ok(_) => (None, Some("result.json was empty".to_string())),
-            Err(_) => (None, None),
         };
 
-    // Always clean up temporary OCR_HOME scratch dir (bounded scrubbed diag is persisted separately on failure).
-    let _ = fs::remove_dir_all(&run_dir);
+        let attempt_failure: Option<(OcrFailureKind, OcrOutwardCategory, String)> =
+            if cancelled_by_stop {
+                Some((
+                    OcrFailureKind::LocalOrInput,
+                    OcrOutwardCategory::InterruptedByShutdown,
+                    OcrOutwardCategory::InterruptedByShutdown.fixed_message().to_string(),
+                ))
+            } else if timed_out {
+                Some((
+                    OcrFailureKind::RateLimited,
+                    OcrOutwardCategory::WallClockTimeout,
+                    format!(
+                        "OCR exceeded wall-clock timeout ({}m × {})",
+                        ws.config.ocr.timeout_mins, effort_mult
+                    ),
+                ))
+            } else if exit_code != 0 {
+                let (kind, cat) = classify_ocr_failure_category(&raw_stderr, parsed_json.as_ref());
+                Some((
+                    kind,
+                    cat,
+                    format!("ocr exited {exit_code}: {}", cat.fixed_message()),
+                ))
+            } else if let Some(ref json_out) = parsed_json {
+                match parse_and_validate_ocr_output(json_out) {
+                    Ok(validated) => {
+                        // Success! Clear ONLY this attempt's cooldown (keep primary vendor's billing
+                        // cooldown intact if a fallback route succeeded), persist report & submit.
+                        clear_vendor_cooldown(&conn, &attempt.cooldown_key);
+                        let report_md = format_ocr_markdown_report(
+                            &current,
+                            &route.model,
+                            route.reasoning_effort.as_deref(),
+                            &ocr_effort,
+                            Some(&git_target),
+                            &validated,
+                        );
+                        let art_name = format!("ocr-review-{}-r{}.md", current.id, current.round);
+                        let art_desc = format!(
+                            "OpenCodeReview report for review #{} R{} ({}, B={} I={} N={})",
+                            current.id,
+                            current.round,
+                            short_model_label(&route.model),
+                            validated.blockers.len(),
+                            validated.important.len(),
+                            validated.nits.len()
+                        );
+                        let report_rel = artifact::put_artifact(
+                            ws,
+                            &conn,
+                            &art_name,
+                            None,
+                            Some(&report_md),
+                            "review",
+                            current.item_id,
+                            Some(&current.reviewer_peer),
+                            &art_desc,
+                        )
+                        .ok()
+                        .map(|(rec, _)| rec.rel_path);
 
-    let conn = db::open_workspace_db(ws)?;
+                        let summary_text = build_ocr_summary(&route.model, &validated);
+                        let finished_at = now_iso();
+                        conn.execute(
+                            "UPDATE reviews SET
+                                ocr_status = 'completed',
+                                ocr_error = NULL,
+                                ocr_worker_pid = NULL,
+                                ocr_finished_at = ?1,
+                                ocr_tokens = ?2,
+                                updated_at = ?1
+                             WHERE id = ?3",
+                            params![finished_at, validated.summary.total_tokens, review_id],
+                        )?;
 
-    // Check if review was manually submitted/cancelled/waived/rerouted while OCR was running
-    let current = review::get_review(&conn, review_id)?;
-    if matches!(
-        current.status.as_str(),
-        "approved" | "changes_requested" | "commented" | "waived" | "cancelled"
-    ) || current.review_engine != "ocr"
-    {
-        return Ok(current);
-    }
+                        let submitted = review::submit_review(
+                            ws,
+                            &conn,
+                            SubmitReviewInput {
+                                id: review_id,
+                                actor: &current.reviewer_peer,
+                                verdict: &validated.verdict,
+                                actual_tier: Some(&current.requested_tier),
+                                blockers_count: validated.blockers.len() as i64,
+                                important_count: validated.important.len() as i64,
+                                nits_count: validated.nits.len() as i64,
+                                summary: &summary_text,
+                                report_path: report_rel.as_deref(),
+                                send_mail: true,
+                            },
+                        )?;
 
-    let save_diag = |kind: &OcrFailureKind, primary_err: &str| -> Option<String> {
-        persist_ocr_failure_diagnostic_with_total_bytes(
-            ws,
-            &current,
-            &vendor,
-            &route,
-            &ocr_effort,
-            &git_target,
-            diff_file_count,
-            &diag_command_args,
-            Some(exit_code),
-            timed_out,
-            cancelled_by_stop,
-            duration_ms,
-            kind,
-            primary_err,
-            &raw_stderr,
-            stderr_file_bytes,
-            stderr_read_truncated,
-            parsed_json.as_ref(),
-            result_parse_error.as_deref(),
-            &extra_secrets,
-        )
-    };
+                        append_swarm_log(
+                            ws,
+                            "INFO",
+                            "ocr",
+                            &format!(
+                                "Completed OCR review #{} -> {} (B={} I={} N={}, model={}, tokens={})",
+                                submitted.id,
+                                submitted.status,
+                                submitted.blockers_count,
+                                submitted.important_count,
+                                submitted.nits_count,
+                                route.model,
+                                validated.summary.total_tokens
+                            ),
+                        );
+                        if let Some(v) = version {
+                            v.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Ok(submitted);
+                    }
+                    Err(e) => {
+                        let (kind, cat) =
+                            classify_ocr_failure_category(&raw_stderr, Some(json_out));
+                        Some((kind, cat, e.to_string()))
+                    }
+                }
+            } else {
+                let (kind, cat) = classify_ocr_failure_category(&raw_stderr, None);
+                let out_cat = remap_missing_json_category(cat);
+                let private_reason = match result_parse_error.as_deref() {
+                    Some(pe) => format!(
+                        "ocr produced no valid JSON output ({pe}): {}",
+                        out_cat.fixed_message()
+                    ),
+                    None => format!(
+                        "ocr produced no valid JSON output: {}",
+                        out_cat.fixed_message()
+                    ),
+                };
+                Some((kind, out_cat, private_reason))
+            };
 
-    let save_diag_state = |kind: &OcrFailureKind, private_primary: &str| -> OcrDiagSaveState {
-        if save_diag(kind, private_primary).is_some() {
-            OcrDiagSaveState::SavedLocally
-        } else {
-            OcrDiagSaveState::SaveFailed
-        }
-    };
-
-    if cancelled_by_stop {
-        let diag_state = save_diag_state(
-            &OcrFailureKind::LocalOrInput,
-            OcrOutwardCategory::InterruptedByShutdown.fixed_message(),
-        );
-        return fallback_review_to_peer_with_category(
-            ws,
-            &conn,
-            review_id,
-            &vendor,
-            OcrFailureKind::LocalOrInput,
-            OcrOutwardCategory::InterruptedByShutdown,
-            diag_state,
-            version,
-        );
-    }
-
-    if timed_out {
-        let private_reason = format!(
-            "OCR exceeded wall-clock timeout ({}m × {})",
-            ws.config.ocr.timeout_mins, effort_mult
-        );
-        let diag_state = save_diag_state(&OcrFailureKind::RateLimited, &private_reason);
-        return fallback_review_to_peer_with_category(
-            ws,
-            &conn,
-            review_id,
-            &vendor,
-            OcrFailureKind::RateLimited,
-            OcrOutwardCategory::WallClockTimeout,
-            diag_state,
-            version,
-        );
-    }
-
-    if exit_code != 0 {
-        let (kind, cat) = classify_ocr_failure_category(&raw_stderr, parsed_json.as_ref());
-        let private_reason = format!("ocr exited {exit_code}: {}", cat.fixed_message());
-        let diag_state = save_diag_state(&kind, &private_reason);
-        return fallback_review_to_peer_with_category(
-            ws,
-            &conn,
-            review_id,
-            &vendor,
-            kind,
-            cat,
-            diag_state,
-            version,
-        );
-    }
-
-    let Some(ref json_out) = parsed_json else {
-        let (kind, cat) = classify_ocr_failure_category(&raw_stderr, None);
-        let out_cat = remap_missing_json_category(cat);
-        let private_reason = match result_parse_error.as_deref() {
-            Some(pe) => format!("ocr produced no valid JSON output ({pe}): {}", out_cat.fixed_message()),
-            None => format!("ocr produced no valid JSON output: {}", out_cat.fixed_message()),
-        };
-        let diag_state = save_diag_state(&kind, &private_reason);
-        return fallback_review_to_peer_with_category(
-            ws,
-            &conn,
-            review_id,
-            &vendor,
-            kind,
-            out_cat,
-            diag_state,
-            version,
-        );
-    };
-
-    let validated = match parse_and_validate_ocr_output(json_out) {
-        Ok(v) => v,
-        Err(e) => {
-            let (kind, cat) = classify_ocr_failure_category(&raw_stderr, Some(json_out));
-            let private_reason = e.to_string();
+        if let Some((kind, cat, private_reason)) = attempt_failure {
             let diag_state = save_diag_state(&kind, &private_reason);
+            let should_try_next = if !attempt.is_fallback {
+                !cancelled_by_stop && has_next_attempt && kind == OcrFailureKind::BillingOrAuth
+            } else {
+                !cancelled_by_stop
+                    && has_next_attempt
+                    && matches!(kind, OcrFailureKind::BillingOrAuth | OcrFailureKind::RateLimited)
+            };
+
+            if should_try_next {
+                match kind {
+                    OcrFailureKind::BillingOrAuth => {
+                        if !attempt.cooldown_key.is_empty() {
+                            set_vendor_cooldown_with_kind(
+                                &conn,
+                                &attempt.cooldown_key,
+                                ws.config.ocr.billing_cooldown_secs,
+                                cat.fixed_message(),
+                                "billing",
+                            );
+                        }
+                    }
+                    OcrFailureKind::RateLimited => {
+                        if !attempt.cooldown_key.is_empty() {
+                            set_vendor_cooldown_with_kind(
+                                &conn,
+                                &attempt.cooldown_key,
+                                ws.config.ocr.transient_cooldown_secs,
+                                cat.fixed_message(),
+                                "rate_limit",
+                            );
+                        }
+                    }
+                    OcrFailureKind::LocalOrInput => {}
+                }
+                let next_model = &attempts[attempt_idx + 1].route.model;
+                let _ = log_event(
+                    &conn,
+                    "review.ocr_model_fallback",
+                    &rv.reviewer_peer,
+                    &format!(
+                        "OCR review #{} '{}' failed ({}); retrying with fallback model '{}'",
+                        rv.id,
+                        attempt.cooldown_key,
+                        cat.fixed_message(),
+                        next_model
+                    ),
+                    Some(&serde_json::json!({
+                        "review_id": rv.id,
+                        "failed_vendor": attempt.cooldown_key,
+                        "category": cat.as_code(),
+                        "next_model": next_model,
+                    })),
+                );
+                append_swarm_log(
+                    ws,
+                    "WARN",
+                    "ocr",
+                    &format!(
+                        "OCR review #{} '{}' failed ({}); retrying with configured fallback model '{}'",
+                        rv.id,
+                        attempt.cooldown_key,
+                        cat.fixed_message(),
+                        next_model
+                    ),
+                );
+                continue;
+            }
+
             return fallback_review_to_peer_with_category(
                 ws,
                 &conn,
                 review_id,
-                &vendor,
+                &attempt.cooldown_key,
                 kind,
                 cat,
                 diag_state,
                 version,
             );
         }
-    };
-
-    // Success! Clear vendor cooldown, persist detailed Markdown report artifact, and submit verdict.
-    clear_vendor_cooldown(&conn, &vendor);
-    let report_md = format_ocr_markdown_report(
-        &current,
-        &route.model,
-        route.reasoning_effort.as_deref(),
-        &ocr_effort,
-        Some(&git_target),
-        &validated,
-    );
-    let art_name = format!("ocr-review-{}-r{}.md", current.id, current.round);
-    let art_desc = format!(
-        "OpenCodeReview report for review #{} R{} ({}, B={} I={} N={})",
-        current.id,
-        current.round,
-        short_model_label(&route.model),
-        validated.blockers.len(),
-        validated.important.len(),
-        validated.nits.len()
-    );
-    let report_rel = artifact::put_artifact(
-        ws,
-        &conn,
-        &art_name,
-        None,
-        Some(&report_md),
-        "review",
-        current.item_id,
-        Some(&current.reviewer_peer),
-        &art_desc,
-    )
-    .ok()
-    .map(|(rec, _)| rec.rel_path);
-
-    let summary_text = build_ocr_summary(&route.model, &validated);
-    let finished_at = now_iso();
-    conn.execute(
-        "UPDATE reviews SET
-            ocr_status = 'completed',
-            ocr_error = NULL,
-            ocr_worker_pid = NULL,
-            ocr_finished_at = ?1,
-            ocr_tokens = ?2,
-            updated_at = ?1
-         WHERE id = ?3",
-        params![finished_at, validated.summary.total_tokens, review_id],
-    )?;
-
-    let submitted = review::submit_review(
-        ws,
-        &conn,
-        SubmitReviewInput {
-            id: review_id,
-            actor: &current.reviewer_peer,
-            verdict: &validated.verdict,
-            actual_tier: Some(&current.requested_tier),
-            blockers_count: validated.blockers.len() as i64,
-            important_count: validated.important.len() as i64,
-            nits_count: validated.nits.len() as i64,
-            summary: &summary_text,
-            report_path: report_rel.as_deref(),
-            send_mail: true,
-        },
-    )?;
-
-    append_swarm_log(
-        ws,
-        "INFO",
-        "ocr",
-        &format!(
-            "Completed OCR review #{} -> {} (B={} I={} N={}, model={}, tokens={})",
-            submitted.id,
-            submitted.status,
-            submitted.blockers_count,
-            submitted.important_count,
-            submitted.nits_count,
-            route.model,
-            validated.summary.total_tokens
-        ),
-    );
-    if let Some(v) = version {
-        v.fetch_add(1, Ordering::Relaxed);
     }
-    Ok(submitted)
+
+    let conn = db::open_workspace_db(ws)?;
+    fallback_review_to_peer_with_category(
+        ws,
+        &conn,
+        review_id,
+        &vendor,
+        OcrFailureKind::BillingOrAuth,
+        OcrOutwardCategory::BillingOrCredits402,
+        OcrDiagSaveState::NotAttempted,
+        version,
+    )
 }
 
 /// Fall back an OCR review cleanly to the normal peer coordinator flow (with optional per-vendor cooldown).
@@ -4681,21 +5009,23 @@ fn fallback_review_to_peer_with_category(
     match failure_kind {
         OcrFailureKind::BillingOrAuth => {
             if !vendor.is_empty() {
-                set_vendor_cooldown(
+                set_vendor_cooldown_with_kind(
                     conn,
                     vendor,
                     ws.config.ocr.billing_cooldown_secs,
                     short_primary,
+                    "billing",
                 );
             }
         }
         OcrFailureKind::RateLimited => {
             if !vendor.is_empty() {
-                set_vendor_cooldown(
+                set_vendor_cooldown_with_kind(
                     conn,
                     vendor,
                     ws.config.ocr.transient_cooldown_secs,
                     short_primary,
+                    "rate_limit",
                 );
             }
         }
@@ -5410,6 +5740,8 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             ocr_effort: None,
             api_base: None,
             protocol: None,
+            api_key_env: None,
+            api_key_file: None,
         };
         let gt = GitReviewTarget {
             repo_dir: root.to_path_buf(),
@@ -6255,6 +6587,8 @@ Error: review failed: all 1 file review(s) failed — upstream timeout";
             ocr_effort: None,
             api_base: None,
             protocol: None,
+            api_key_env: None,
+            api_key_file: None,
         };
 
         // Case A: valid 40-hex SHAs in base_ref, head_ref, single_commit stay verbatim in diag JSON.

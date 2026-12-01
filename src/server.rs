@@ -2496,6 +2496,9 @@ pub fn build_snapshot_json_opts(ws: &Workspace, slim: bool, include_series: bool
     }
     if ws.config.ocr.is_configured() {
         capabilities.push("reviews.ocr");
+        if ws.config.ocr.has_fallback_configured() {
+            capabilities.push("reviews.ocr_fallback");
+        }
     }
     let github_intake=if ws.config.github.intake_enabled{
         Some(crate::github_intake::tile_counts(&conn)?)
@@ -2592,25 +2595,58 @@ fn handle_operator_post(
 
     match path {
         "/api/operator/ocr" => {
-            let Some(enabled) = v.get("enabled").and_then(|x| x.as_bool()) else {
-                return write_json_error(stream, 400, "missing or invalid boolean 'enabled'");
+            let enabled_opt = match v.get("enabled") {
+                None => None,
+                Some(x) => match x.as_bool() {
+                    Some(b) => Some(b),
+                    None => return write_json_error(stream, 400, "invalid boolean 'enabled'"),
+                },
             };
-            match crate::ocr::set_ocr_enabled(ws, &conn, enabled, "operator") {
-                Ok(ov) => {
-                    version.fetch_add(1, Ordering::Relaxed);
-                    let body = serde_json::json!({ "ok": true, "ocr": ov }).to_string();
-                    write_response_with_opt_cookie(
-                        stream,
-                        200,
-                        "OK",
-                        "application/json",
-                        body.as_bytes(),
-                        accept_gzip,
-                        renew_cookie,
-                    )
-                }
-                Err(e) => write_json_error(stream, 400, &e.to_string()),
+            let fallback_opt = match v.get("fallback_enabled") {
+                None => None,
+                Some(x) => match x.as_bool() {
+                    Some(b) => Some(b),
+                    None => return write_json_error(stream, 400, "invalid boolean 'fallback_enabled'"),
+                },
+            };
+            if enabled_opt.is_none() && fallback_opt.is_none() {
+                return write_json_error(
+                    stream,
+                    400,
+                    "missing boolean 'enabled' or 'fallback_enabled'",
+                );
             }
+            let mut result_ov = None;
+            if let Some(enabled) = enabled_opt {
+                match crate::ocr::set_ocr_enabled(ws, &conn, enabled, "operator") {
+                    Ok(ov) => result_ov = Some(ov),
+                    Err(e) => return write_json_error(stream, 400, &e.to_string()),
+                }
+            }
+            if let Some(fb_enabled) = fallback_opt {
+                match crate::ocr::set_ocr_fallback_enabled(ws, &conn, fb_enabled, "operator") {
+                    Ok(ov) => result_ov = Some(ov),
+                    Err(e) => return write_json_error(stream, 400, &e.to_string()),
+                }
+            }
+            let ov = match result_ov {
+                Some(ov) => ov,
+                None => match crate::ocr::build_ocr_overview(ws, &conn) {
+                    Ok(ov) => ov,
+                    Err(e) => return write_json_error(stream, 500, &e.to_string()),
+                },
+            };
+            version.fetch_add(1, Ordering::Relaxed);
+            let body = serde_json::json!({ "ok": true, "ocr": ov }).to_string();
+            write_response_with_opt_cookie(
+                stream,
+                200,
+                "OK",
+                "application/json",
+                body.as_bytes(),
+                accept_gzip,
+                renew_cookie,
+            )
         }
         "/api/operator/budget-refresh" => {
             use usage::BudgetRefreshOutcome::*;

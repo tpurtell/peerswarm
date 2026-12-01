@@ -967,6 +967,11 @@ pub enum OcrCmd {
     On,
     /// Disable OpenCodeReview at runtime (drains queued OCR reviews to normal peer-agent mail)
     Off,
+    /// Toggle OCR credit-fallback model chain (e.g. DeepSeek V4 Pro) when a vendor is out of credits
+    Fallback {
+        /// "on" or "off"
+        state: String,
+    },
     /// Execute OpenCodeReview synchronously on a specific review ID
     Run {
         id: i64,

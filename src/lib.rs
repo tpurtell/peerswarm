@@ -2107,6 +2107,15 @@ pub fn run(cli: Cli) -> Result<i32> {
                                 if ov.key_configured { "ok" } else { "MISSING" },
                                 if ov.worker_alive { "alive" } else { "stopped" }
                             );
+                            if ov.fallback_configured {
+                                println!(
+                                    "  credit fallback: enabled={} (default={}) | chain={} route(s), primary={}",
+                                    ov.fallback_enabled,
+                                    ov.default_fallback_enabled,
+                                    ov.fallback_chain_len,
+                                    ov.fallback_model.as_deref().unwrap_or("-")
+                                );
+                            }
                             println!(
                                 "  queue: queued={} running={} | last 24h: completed={} fallback={}",
                                 ov.queued_count, ov.running_count, ov.completed_24h, ov.fallback_24h
@@ -2137,6 +2146,24 @@ pub fn run(cli: Cli) -> Result<i32> {
                             println!("{}", serde_json::to_string_pretty(&ov)?);
                         } else {
                             println!("OpenCodeReview disabled (code reviews route to normal peer agents).");
+                        }
+                    }
+                    OcrCmd::Fallback { state } => {
+                        let enabled = match state.trim().to_ascii_lowercase().as_str() {
+                            "on" | "1" | "true" | "enable" | "enabled" => true,
+                            "off" | "0" | "false" | "disable" | "disabled" => false,
+                            other => bail!("invalid fallback state '{other}' (expected: on or off)"),
+                        };
+                        let ov = ocr::set_ocr_fallback_enabled(&ws, &conn, enabled, "operator")?;
+                        if json_mode {
+                            println!("{}", serde_json::to_string_pretty(&ov)?);
+                        } else if enabled {
+                            println!(
+                                "OpenCodeReview credit fallback enabled (primary: {}).",
+                                ov.fallback_model.as_deref().unwrap_or("configured fallback")
+                            );
+                        } else {
+                            println!("OpenCodeReview credit fallback disabled (out-of-credit vendors fall back to peer agents).");
                         }
                     }
                     OcrCmd::Run { id } => {

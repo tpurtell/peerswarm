@@ -251,6 +251,9 @@
     transition: transform .15s;
   }
   .sw[aria-checked="true"] .sw-tr::after { transform: translateX(14px); }
+  .sw-stack { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex: none; }
+  .sw.sub { min-height: 26px; font-size: 12px; padding: 2px 4px 2px 9px; }
+  .sw.sub.dim { opacity: .55; }
   /* ---------- Chips: every reference to something in the swarm. Colour is the state, the dot is the owner. ---------- */
   .ref { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border-radius: 8px; font-size: 12.5px; font-weight: 600; line-height: 1; white-space: nowrap; flex: none; max-width: 100%; min-width: 0;
     cursor: pointer; position: relative; background: var(--mute-bg); color: var(--tx2); font-variant-numeric: tabular-nums; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
@@ -1836,6 +1839,23 @@ async function toggleOcr() {
   renderWork();
   if ($('statusSheet')?.classList.contains('open')) renderStatus();
 }
+async function toggleOcrFallback() {
+  if (OCR_BUSY || !SNAP?.ocr?.fallback_configured) return;
+  if (!isUnlocked()) { openSettings('Unlock this device to switch OCR Fallback.', true); return; }
+  const next = !SNAP.ocr.fallback_enabled;
+  OCR_BUSY = true;
+  renderWork();
+  try {
+    const res = await operatorPost('/api/operator/ocr', { fallback_enabled: next });
+    if (res && res.ocr) SNAP.ocr = res.ocr;
+    else SNAP.ocr.fallback_enabled = next;
+    const mdl = SNAP.ocr.fallback_model || 'fallback model';
+    toast(next ? `OCR Fallback is ON (${mdl} when a vendor runs out of credits).` : 'OCR Fallback is OFF (out-of-credit vendors fall back to peer agents).');
+  } catch { /* operatorPost already notified */ }
+  OCR_BUSY = false;
+  renderWork();
+  if ($('statusSheet')?.classList.contains('open')) renderStatus();
+}
 function afterDismissChange(peer) {
   HTML_CACHE.alertList = null;
   renderChrome(); renderNeeds();
@@ -2669,14 +2689,22 @@ function renderWork() {
     const old = rv.all.filter(r => !rv.cur.has(r.id));
     const ocr = SNAP.ocr;
     const ocrOn = !!(ocr && ocr.enabled);
+    const fbConfigured = !!(ocr && ocr.fallback_configured);
+    const fbOn = !!(ocr && ocr.fallback_enabled);
+    const fbModel = (ocr && ocr.fallback_model) ? ocr.fallback_model : 'fallback model';
     const cds = (ocr && Array.isArray(ocr.cooldowns)) ? ocr.cooldowns : [];
     const ocrTip = ocr
       ? (ocrOn
         ? `OpenCodeReview is ON (${ocr.running_count || 0} running, ${ocr.queued_count || 0} queued${cds.length ? '; cooldown: ' + cds.map(c => c.vendor).join(', ') : ''}). Tap to switch off and use peer agents.`
         : 'OpenCodeReview is OFF (code reviews use normal peer agents). Tap to switch on.')
       : '';
-    const ocrSwitch = (ocr && ocr.configured)
-      ? `<button class="sw" role="switch" aria-checked="${ocrOn}" data-act="ocr-toggle" ${OCR_BUSY ? 'disabled' : ''} title="${esc(ocrTip)}"><span>OpenReview</span><span class="sw-tr" aria-hidden="true"></span></button>`
+    const fbTip = fbConfigured
+      ? (fbOn
+        ? `OCR Fallback is ON: when a vendor runs out of credits, OCR retries with ${fbModel} instead of falling back to peer agents. Tap to switch off.`
+        : `OCR Fallback is OFF (out-of-credit vendors fall back to peer agents). Tap to use ${fbModel} via OCR instead.`)
+      : '';
+    const ocrSwitches = (ocr && ocr.configured)
+      ? `<div class="sw-stack"><button class="sw" role="switch" aria-checked="${ocrOn}" data-act="ocr-toggle" ${OCR_BUSY ? 'disabled' : ''} title="${esc(ocrTip)}"><span>OpenReview</span><span class="sw-tr" aria-hidden="true"></span></button>${fbConfigured ? `<button class="sw sub${ocrOn ? '' : ' dim'}" role="switch" aria-checked="${fbOn}" data-act="ocr-fallback-toggle" ${OCR_BUSY ? 'disabled' : ''} title="${esc(fbTip)}"><span>Fallback</span><span class="sw-tr" aria-hidden="true"></span></button>` : ''}</div>`
       : '';
     const ocrNotes = [];
     if (ocr && ocr.configured && ocrOn) {
@@ -2684,11 +2712,12 @@ function renderWork() {
       else if (!ocr.key_configured) ocrNotes.push(tag('API key missing', 'p1'));
       if (ocr.running_count) ocrNotes.push(tag(`${ocr.running_count} OCR running`, 'info'));
       if (ocr.queued_count) ocrNotes.push(tag(`${ocr.queued_count} OCR queued`, 'info'));
+      if (fbConfigured && fbOn) ocrNotes.push(tag('fallback: ' + fbModel.split('/').pop(), 'info'));
       for (const cd of cds) {
         ocrNotes.push(tag(`${cd.vendor} cooldown ${fmtSecs(cd.remaining_secs)}`, 'p1'));
       }
     }
-    put('reviewsBox', `<div class="card-h"><div class="card-t">Open reviews <span class="t3" style="font-weight:700">${rv.open.length}</span></div><span class="spacer"></span>${ocrSwitch}</div>
+    put('reviewsBox', `<div class="card-h"${fbConfigured ? ' style="align-items:flex-start"' : ''}><div class="card-t">Open reviews <span class="t3" style="font-weight:700">${rv.open.length}</span></div><span class="spacer"></span>${ocrSwitches}</div>
       ${ocrNotes.length ? `<div class="card-b meta" style="padding-bottom:8px">${ocrNotes.join('')}</div>` : ''}
       <div class="chips sortrow">${sortChip('reviews')}</div>
       <div class="list" style="border-top:1px solid var(--line)">${sorted('reviews', rv.open).map(reviewRow).join('') || '<div class="empty">No review is waiting.</div>'}</div>
@@ -7049,6 +7078,7 @@ const ACT = {
   'job-filter'(d) { UI.jobFilter = d.f; JOB_LIMIT = 40; saveUI(); renderHw(); },
   'item-kind'(d) { UI.itemKind = d.kind; saveUI(); renderWork(); },
   'ocr-toggle'() { toggleOcr(); },
+  'ocr-fallback-toggle'() { toggleOcrFallback(); },
   'item-group'() { UI.itemGroup = UI.itemGroup === 'owner' ? 'status' : 'owner'; saveUI(); ['agy', 'claude', 'codex', 'none', ...(SNAP.peers || []).map(p => p.id)].forEach(k => X.add('grp:owner:' + k)); renderWork(); },
   'more-jobs'() { JOB_LIMIT += 40; renderHw(); },
   tag(d) { openSearch(d.q, 'all'); },
