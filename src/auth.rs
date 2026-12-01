@@ -4740,19 +4740,17 @@ mod lock116_tests {
 
     #[test]
     fn nothing_is_sent_after_a_lock_until_alerts_are_turned_on_again() {
-        use std::io::{Read, Write};
         let f = fx();
-        let receiver = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); // a fake push service
-        let url = format!("http://{}/push", receiver.local_addr().unwrap());
+        // A fake push service. The sender needs an https address, and every send has to connect first, so this counts
+        // connections (it cannot finish the encrypted part, so each send ends as failed).
+        let receiver = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/push", receiver.local_addr().unwrap());
         let got = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let count = std::sync::Arc::clone(&got);
         std::thread::spawn(move || {
             for s in receiver.incoming() {
-                let mut s = s.unwrap();
-                let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
-                let _ = s.read(&mut [0u8; 8192]);
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = s.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                drop(s);
             }
         });
         let key = SigningKey::random(&mut OsRng);
@@ -4767,12 +4765,15 @@ mod lock116_tests {
         let send = || push::send_push_to_all(&f.ws, &f.conn, "Example", "Example", "/", "example", None).unwrap().attempted;
         let received = || got.load(std::sync::atomic::Ordering::SeqCst);
         add();
-        assert_eq!((send(), received()), (1, 1));
+        assert_eq!(send(), 1);
+        let before = received();
+        assert!(before > 0, "the sender reached the push service");
         lock(&f);
-        assert_eq!((send(), received()), (0, 1), "nothing is sent after the lock");
+        assert_eq!((send(), received()), (0, before), "nothing is sent after the lock");
         assert!(saved(&f).is_empty(), "and the sender adds nothing back");
         add();
-        assert_eq!((send(), received()), (1, 2), "turned on again");
+        assert_eq!(send(), 1);
+        assert!(received() > before, "turned on again");
     }
 
     // ---- changing the operator token ----
