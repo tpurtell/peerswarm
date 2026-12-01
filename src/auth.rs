@@ -1707,6 +1707,25 @@ impl WriteStart {
         Ok(read_auth_epoch(conn)? == self.number()? && self.session_still_active(conn)?)
     }
 
+    /// For every write except a lock, after its body has arrived and before anything is done. A body can be sent very
+    /// slowly, so a lock or a token change can come long after the request was authorized. (A lock that comes while
+    /// the request is being carried out does not stop it. What must not outlive a lock checks again when it saves.)
+    pub fn check_before_acting(&self, conn: &Connection) -> std::result::Result<(), AuthError> {
+        let same_number = match (self.number(), read_auth_epoch(conn)) {
+            (Ok(then), Ok(now)) => then == now,
+            (Err(_), Err(_)) => true, // a lock has to read it, so none can have happened
+            _ => false,
+        };
+        if same_number && self.session_still_active(conn)? {
+            return Ok(());
+        }
+        Err(AuthError::new(
+            409,
+            "signin_stale",
+            "Nothing was done: this device was signed out, or all devices were locked, before the whole request arrived. Sign in and try again.",
+        ))
+    }
+
     /// A request with a session needs that session, even if it also has a valid token.
     fn session_still_active(&self, conn: &Connection) -> std::result::Result<bool, AuthError> {
         let unrevoked: Option<bool> = match &self.cookie_hash {
@@ -4929,12 +4948,11 @@ mod lock116_tests {
             self.answer.join().unwrap()
         }
     }
-    fn hold(f: &Fx, names: Option<&'static str>, path: &'static str, headers: &str) -> Held {
+    fn hold(f: &Fx, path: &'static str, headers: &str) -> Held {
         let (tell, authorized) = std::sync::mpsc::channel();
         let (body, wait) = std::sync::mpsc::channel::<String>();
         let (ws, headers) = (f.ws.clone(), headers.to_string());
         let answer = std::thread::spawn(move || {
-            TEST_WITHOUT.with(|w| w.set(names));
             play(&ws, "POST", path, &headers, 4096, move || wait.recv_timeout(Duration::from_secs(10)).unwrap_or_default(), move |p| {
                 if p == "write_after_auth" {
                     let _ = tell.send(());
@@ -4964,21 +4982,21 @@ mod lock116_tests {
     #[test]
     fn a_passkey_cannot_be_added_by_requests_that_were_authorized_before_a_lock() {
         // both requests are authorized before it, and finish after it; the options request guessed the next number
-        let both_held = |names, which: &str, how: &str| {
+        let both_held = |which: &str, how: &str| {
             let f = fx();
             let cookie = token_sign_in(&f, "0").unwrap();
             let headers = format!("{}X-PeerSwarm-Auth-Epoch: 1\r\n", credentials(&f, which, &cookie));
-            let (options, verify) = (hold(&f, names, OPTIONS, &headers), hold(&f, names, VERIFY, &headers));
+            let (options, verify) = (hold(&f, OPTIONS, &headers), hold(&f, VERIFY, &headers));
             locked_by(&f, how);
             let opts = options.finish("{}");
             let verify = verify.finish(&registration(&FakePasskey::new(), &opts.json));
             (opts.status == 200, verify.status == 201, passkeys(&f))
         };
         // only the verify request is old: its challenge is from a new sign-in
-        let verify_held = |names, which: &str, how: &str| {
+        let verify_held = |which: &str, how: &str| {
             let f = fx();
             let cookie = token_sign_in(&f, "0").unwrap();
-            let verify = hold(&f, names, VERIFY, &credentials(&f, which, &cookie));
+            let verify = hold(&f, VERIFY, &credentials(&f, which, &cookie));
             locked_by(&f, how);
             let token = push::ensure_operator_keys(&f.ws).unwrap().operator_token;
             let opts = request(&f, "POST", OPTIONS, &format!("{}X-PeerSwarm-Auth-Epoch: 1\r\n", with_token(&token)), "{}", "", || {});
@@ -4988,15 +5006,34 @@ mod lock116_tests {
         };
         for how in ["lock", "token change"] {
             for which in CREDENTIALS {
-                assert_eq!(both_held(None, which, how), (false, false, 0), "both held, {which}, {how}");
-                let (status, added) = verify_held(None, which, how);
+                assert_eq!(both_held(which, how), (false, false, 0), "both held, {which}, {how}");
+                let (status, added) = verify_held(which, how);
                 assert!(status != 201 && added == 0, "verify held, {which}, {how}: {status}");
             }
         }
+        // an options request that started before the lock and guessed the next number gets no challenge at all
+        let f = fx();
+        let start = token_start(&f);
+        lock(&f);
+        let early = passkey_register_options(&f.ws, &f.conn, &f.keys, &start, "1", &serde_json::json!({}));
+        assert_eq!(early.unwrap_err().code, "signin_stale");
+        // the session ends after everything was checked and before the save, without a new number
+        let ends_before_save = || {
+            let f = fx();
+            let cookie = token_sign_in(&f, "0").unwrap();
+            let mine = format!("{}X-PeerSwarm-Auth-Epoch: 0\r\n", credentials(&f, "session and token", &cookie));
+            let opts = request(&f, "POST", OPTIONS, &mine, "{}", "", || {});
+            let c = other(&f);
+            let a = request(&f, "POST", VERIFY, &mine, &registration(&FakePasskey::new(), &opts.json), "signin_before_txn", move || {
+                c.execute("UPDATE operator_sessions SET revoked_at = ?1", params![now_iso()]).unwrap();
+            });
+            (a.status, passkeys(&f))
+        };
+        assert_eq!(ends_before_save(), (409, 0));
         assert_eq!(
-            both_held(Some("passkey_start_checked"), "session", "lock"),
-            (true, true, 1),
-            "REMOVED CHECK 3: without the checks of how the requests started, a passkey is added after the lock"
+            without("passkey_start_checked", ends_before_save),
+            (201, 1),
+            "REMOVED CHECK 3: without the check when it is saved, a passkey is added by a session that has ended"
         );
         // adding one after a normal new sign-in still works, and its challenge works only once
         let f = fx();
@@ -5107,5 +5144,55 @@ mod lock116_tests {
         assert!(login.is_err());
         let count: i64 = f.conn.query_row("SELECT sign_count FROM operator_passkeys", [], |r| r.get(0)).unwrap();
         assert_eq!((active(&f), count), (0, 0), "the other passkey is not changed, and there is no session");
+    }
+
+    // ---- every other write: its body can arrive long after it was authorized ----
+
+    #[test]
+    fn a_held_write_does_nothing_after_a_lock_or_a_token_change_but_a_held_lock_still_locks() {
+        for (path, body) in [
+            ("/api/operator/chat", r#"{"to":"agy","body":"EXAMPLE"}"#),
+            ("/api/operator/send", r#"{"to":"agy","body":"EXAMPLE"}"#),
+            ("/api/operator/reply", r#"{"id":1,"answer":"EXAMPLE"}"#),
+            ("/api/operator/dismiss", r#"{"id":1}"#),
+            ("/api/operator/read", r#"{"scope":"digest","up_to_event_id":1}"#),
+            ("/api/operator/ocr", r#"{"enabled":true}"#),
+            ("/api/operator/budget-refresh", r#"{"peer_id":"agy"}"#),
+            ("/api/operator/github-intake/clear", r#"{"through":1}"#),
+            ("/api/push/unsubscribe", r#"{"endpoint":"https://push.example.test/PRIVATE-ENDPOINT-1"}"#),
+            ("/api/push/test", "{}"),
+            ("/api/auth/passkeys/pk_example/remove", "{}"),
+            ("/api/operator/attachments", "EXAMPLE"),
+        ] {
+            for (which, how) in [("session", "lock"), ("session", "token change"), ("token", "lock"), ("session and token", "token change")] {
+                let f = fx();
+                let cookie = token_sign_in(&f, "0").unwrap();
+                let held = hold(&f, path, &credentials(&f, which, &cookie));
+                locked_by(&f, how);
+                let done = || -> (i64, i64) {
+                    f.conn
+                        .query_row("SELECT (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM events WHERE kind != 'auth.lock')", [], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .unwrap()
+                };
+                let before = done();
+                let a = held.finish(body);
+                assert_eq!((a.status, a.json["code"].as_str()), (409, Some("signin_stale")), "{path}, {which}, {how}: {}", a.text);
+                assert_eq!(done(), before, "{path}, {which}, {how}: nothing was done");
+            }
+        }
+        // another lock finished first: this one only locks again, and says so
+        let f = fx();
+        let cookie = token_sign_in(&f, "0").unwrap();
+        let held = hold(&f, "/api/operator/logout", &credentials(&f, "token", &cookie));
+        lock(&f);
+        let a = held.finish("{}");
+        assert_eq!((a.status, a.json["locked"].as_bool(), saved_number(&f).as_deref()), (200, Some(true), Some("2")), "{}", a.text);
+        // a normal upload whose body comes later still works
+        let held = hold(&f, "/api/operator/attachments", &format!("{}Content-Type: text/plain\r\nX-Filename: example.txt\r\n", credentials(&f, "token", "")));
+        std::thread::sleep(Duration::from_millis(300));
+        let a = held.finish("Example text.");
+        assert_eq!(a.status, 201, "{}", a.text);
     }
 }
