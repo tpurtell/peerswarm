@@ -1517,8 +1517,7 @@ pub fn parse_auth_epoch_header(h: &str) -> Option<i64> {
 }
 
 /// The number a passkey start request may save with its challenge: the page's own, and only while it is current.
-fn challenge_epoch(conn: &Connection, epoch_hdr: &str) -> std::result::Result<i64, AuthError> {
-    let current = read_auth_epoch(conn)?;
+fn challenge_epoch(current: i64, epoch_hdr: &str) -> std::result::Result<i64, AuthError> {
     if test_without("challenge_keeps_page_number") {
         return Ok(current);
     }
@@ -1661,16 +1660,6 @@ pub fn lock_all_sessions(
 // Requests that change something, and a lock or token change while they are under way
 // ---------------------------------------------------------------------------
 
-/// The lock that follows a saved new operator token. A token change signs out every device and turns off all phone
-/// alerts too: otherwise alerts that were turned on with the old token would stay on.
-pub(crate) fn lock_after_token_change(conn: &Connection) -> Result<LockOutcome> {
-    if test_without("token_change_is_a_lock") {
-        let sessions_revoked = conn.execute("UPDATE operator_sessions SET revoked_at = ?1 WHERE revoked_at IS NULL", params![now_iso()])?;
-        return Ok(LockOutcome { auth_epoch: 0, sessions_revoked, push_removed: 0 });
-    }
-    lock_all_sessions(conn, "token changed", None)
-}
-
 /// How one POST or DELETE request was authorized. Only `authenticate_write` makes one. It reads the sign-in number
 /// first, then the keys, then authenticates with exactly those keys. A lock after the number was read changes it.
 /// A token change saves the new token and then locks, so a request that still read the old token also started with
@@ -1692,15 +1681,9 @@ pub fn authenticate_write(
     cookie_hdr: &str,
 ) -> Result<(OperatorKeys, CallerAuth, WriteStart)> {
     test_at("write_before_number");
-    // (a test reads the keys first, to show what that order would let through)
-    let keys_first = if test_without("write_number_before_keys") { Some(push::ensure_operator_keys(ws)?) } else { None };
-    test_at("write_after_early_keys");
     let number = read_auth_epoch(conn);
     test_at("write_after_number");
-    let keys = match keys_first {
-        Some(keys) => keys,
-        None => push::ensure_operator_keys(ws)?,
-    };
+    let keys = push::ensure_operator_keys(ws)?;
     test_at("write_after_keys");
     let caller = authenticate_request(conn, &keys, ctx, operator_token_hdr, cookie_hdr)?;
     let start = WriteStart {
@@ -1714,13 +1697,14 @@ pub fn authenticate_write(
 }
 
 impl WriteStart {
+    fn number(&self) -> std::result::Result<i64, AuthError> {
+        self.number.as_ref().copied().map_err(|_| auth_epoch_unreadable())
+    }
+
     /// Is the number still the one this request started with, and its session still active? To decide whether
     /// something may be saved, ask this inside the transaction that saves it. An error means it cannot be known.
     fn still_signed_in(&self, conn: &Connection) -> std::result::Result<bool, AuthError> {
-        let Ok(number) = &self.number else {
-            return Err(auth_epoch_unreadable());
-        };
-        Ok(read_auth_epoch(conn)? == *number && self.session_still_active(conn)?)
+        Ok(read_auth_epoch(conn)? == self.number()? && self.session_still_active(conn)?)
     }
 
     /// A request with a session needs that session, even if it also has a valid token.
@@ -2036,11 +2020,14 @@ pub fn passkey_register_options(
     ws: &Workspace,
     conn: &Connection,
     keys: &OperatorKeys,
+    start: &WriteStart,
     epoch_hdr: &str,
     body: &serde_json::Value,
 ) -> std::result::Result<serde_json::Value, AuthError> {
     let po = require_public_origin(ws)?;
-    let auth_epoch = challenge_epoch(conn, epoch_hdr)?;
+    // The challenge gets the number from before this request was authorized, so a lock since then makes it useless.
+    let current = if test_without("passkey_start_checked") { read_auth_epoch(conn)? } else { start.number()? };
+    let auth_epoch = challenge_epoch(current, epoch_hdr)?;
     let label_opt = body
         .get("label")
         .and_then(|v| v.as_str())
@@ -2301,6 +2288,7 @@ pub fn passkey_register_verify(
     keys: &OperatorKeys,
     ctx: &RequestOriginContext,
     caller: &CallerAuth,
+    start: &WriteStart,
     body: &serde_json::Value,
 ) -> std::result::Result<(serde_json::Value, String), AuthError> {
     let po = require_public_origin(ws)?;
@@ -2491,9 +2479,13 @@ pub fn passkey_register_verify(
     let pk_id = format!("pk_{}", random_hex(4));
     let created_at = now_iso();
     // The passkey and its first session are saved together, and only if the number the registration started
-    // with is still current (#116): a registration that a lock overtook adds neither.
+    // with is still current (#116): a registration that a lock overtook adds neither. This request's own number and
+    // session must still be good too: its challenge can be newer than the moment it was authorized.
     let started_with = if test_without("passkey_number_check") { read_auth_epoch(conn).ok() } else { Some(ch.auth_epoch) };
     let (sess_rec, raw_cookie) = save_session_if_current(conn, started_with, || {
+    if !test_without("passkey_start_checked") && !start.still_signed_in(conn)? {
+        return Err(signin_stale());
+    }
     conn.execute(
         "INSERT INTO operator_passkeys (
             id, label, credential_id, public_key_spki, public_key_sec1,
@@ -2602,7 +2594,7 @@ pub fn passkey_login_options(
         ));
     }
 
-    let auth_epoch = challenge_epoch(conn, epoch_hdr)?;
+    let auth_epoch = challenge_epoch(read_auth_epoch(conn)?, epoch_hdr)?;
 
     // Verify server-side HMAC on any client-supplied `login_cid` cookie; forged/unsigned values
     // are rejected (treated as None) so clients can never inject arbitrary map keys (Review #59 I1).
@@ -2908,11 +2900,17 @@ pub fn passkey_login_verify(
     // current (#116). The challenge is used up either way.
     let started_with = if test_without("passkey_number_check") { read_auth_epoch(conn).ok() } else { Some(ch.auth_epoch) };
     let (sess_rec, raw_cookie) = save_session_if_current(conn, started_with, || {
-        conn.execute(
-            "UPDATE operator_passkeys SET sign_count = ?1, last_used_at = ?2, last_used_from = ?3 WHERE id = ?4",
-            params![new_sign_count, now, ctx.device_label, pk_id],
-        )
-        .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))?;
+        // exactly the passkey that was checked above must still be there: it may have been removed since
+        let updated = conn
+            .execute(
+                "UPDATE operator_passkeys SET sign_count = ?1, last_used_at = ?2, last_used_from = ?3
+                 WHERE id = ?4 AND credential_id = ?5",
+                params![new_sign_count, now, ctx.device_label, pk_id, cred_id],
+            )
+            .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))?;
+        if updated != 1 && !test_without("login_needs_its_passkey") {
+            return Err(AuthError::new(401, "verification_failed", "Passkey verification failed."));
+        }
         mint_session(ws, conn, keys, ctx, "passkey", Some(&pk_id), &pk_label)
             .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))
     })?;
@@ -3074,34 +3072,50 @@ pub fn remove_passkey(
     caller: Option<&CallerAuth>,
     ctx: Option<&RequestOriginContext>,
 ) -> std::result::Result<(serde_json::Value, bool), AuthError> {
-    let existing: Option<String> = conn
-        .query_row(
-            "SELECT label FROM operator_passkeys WHERE id = ?1",
+    // Its sessions end and the passkey goes in one transaction, so no login can get in between. If it fails, nothing
+    // changes, and nothing below (the events and the alert) says that it was removed.
+    let db_error = |e: rusqlite::Error| AuthError::new(500, "internal_error", e.to_string());
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(db_error)?;
+    let res = (|| {
+        let label: Option<String> = conn
+            .query_row(
+                "SELECT label FROM operator_passkeys WHERE id = ?1",
+                params![passkey_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)?;
+        let Some(label) = label else {
+            return Err(AuthError::new(
+                404,
+                "not_found",
+                format!("unknown passkey '{passkey_id}'"),
+            ));
+        };
+        let sessions_revoked = conn
+            .execute(
+                "UPDATE operator_sessions SET revoked_at = ?1 WHERE passkey_id = ?2 AND revoked_at IS NULL",
+                params![now_iso(), passkey_id],
+            )
+            .map_err(db_error)?;
+        test_at("passkey_remove_between");
+        conn.execute(
+            "DELETE FROM operator_passkeys WHERE id = ?1",
             params![passkey_id],
-            |r| r.get(0),
         )
-        .optional()
-        .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))?;
-    let Some(label) = existing else {
-        return Err(AuthError::new(
-            404,
-            "not_found",
-            format!("unknown passkey '{passkey_id}'"),
-        ));
+        .map_err(db_error)?;
+        Ok((label, sessions_revoked))
+    })();
+    let (label, sessions_revoked) = match res {
+        Ok(done) => {
+            commit_or_roll_back(conn).map_err(db_error)?;
+            done
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
     };
-
-    let now = now_iso();
-    let sessions_revoked = conn
-        .execute(
-            "UPDATE operator_sessions SET revoked_at = ?1 WHERE passkey_id = ?2 AND revoked_at IS NULL",
-            params![now, passkey_id],
-        )
-        .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))?;
-    conn.execute(
-        "DELETE FROM operator_passkeys WHERE id = ?1",
-        params![passkey_id],
-    )
-    .map_err(|e| AuthError::new(500, "internal_error", e.to_string()))?;
 
     let logged_out = caller
         .and_then(|c| c.session.as_ref())
@@ -3861,12 +3875,15 @@ mod lock116_tests {
     fn token_caller() -> CallerAuth {
         CallerAuth { token_valid: Some(true), session: None, session_token_hash: None, renew_set_cookie: None, session_revoked: false }
     }
+    fn token_start(f: &Fx) -> WriteStart {
+        authenticate_write(&f.ws, &f.conn, &ctx(), &f.keys.operator_token, "").unwrap().2
+    }
     fn reg_start(f: &Fx, number: &str) -> std::result::Result<serde_json::Value, AuthError> {
-        passkey_register_options(&f.ws, &f.conn, &f.keys, number, &serde_json::json!({}))
+        passkey_register_options(&f.ws, &f.conn, &f.keys, &token_start(f), number, &serde_json::json!({}))
     }
     fn reg_finish(f: &Fx, key: &FakePasskey, opts: &serde_json::Value) -> std::result::Result<String, AuthError> {
         let body = serde_json::json!({ "challenge_id": opts["challenge_id"], "credential": key.attestation(opts["public_key"]["challenge"].as_str().unwrap()) });
-        passkey_register_verify(&f.ws, &f.conn, &f.keys, &ctx(), &token_caller(), &body).map(|(_, sc)| cookie_pair(&sc))
+        passkey_register_verify(&f.ws, &f.conn, &f.keys, &ctx(), &token_caller(), &token_start(f), &body).map(|(_, sc)| cookie_pair(&sc))
     }
     fn passkeys(f: &Fx) -> i64 {
         f.conn.query_row("SELECT COUNT(*) FROM operator_passkeys", [], |r| r.get(0)).unwrap()
@@ -4479,25 +4496,41 @@ mod lock116_tests {
         point: &'static str,
         action: impl Fn() + 'static,
     ) -> Answer {
+        let text = body.to_string();
+        play(&f.ws, method, path, headers, body.len(), move || text, move |reached| {
+            if reached == point {
+                action();
+            }
+        })
+    }
+
+    fn play(
+        ws: &Workspace,
+        method: &str,
+        path: &str,
+        headers: &str,
+        length: usize,
+        body: impl FnOnce() -> String + Send + 'static,
+        hook: impl Fn(&str) + 'static,
+    ) -> Answer {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: dash.example.test\r\nOrigin: {ORIGIN}\r\nX-Forwarded-Proto: https\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
+            "{method} {path} HTTP/1.1\r\nHost: dash.example.test\r\nOrigin: {ORIGIN}\r\nX-Forwarded-Proto: https\r\n{headers}Content-Length: {length}\r\nConnection: close\r\n\r\n"
         );
-        let body = body.to_string();
         let (send_body, wait) = std::sync::mpsc::channel::<()>();
         let client = std::thread::spawn(move || {
             let mut s = std::net::TcpStream::connect(addr).unwrap();
             s.write_all(head.as_bytes()).unwrap();
-            if !body.is_empty() {
-                let _ = wait.recv_timeout(Duration::from_secs(5));
-            }
-            for part in body.as_bytes().chunks(body.len().max(2).div_ceil(2)) {
-                let _ = s.write_all(part);
-                let _ = s.flush();
-                std::thread::sleep(Duration::from_millis(5));
+            if length > 0 {
+                let _ = wait.recv_timeout(Duration::from_secs(10));
+                let text = format!("{:<length$}", body());
+                for part in text.as_bytes().chunks(length.max(2).div_ceil(2)) {
+                    let _ = s.write_all(part);
+                    let _ = s.flush();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
             let mut out = String::new();
             let _ = s.read_to_string(&mut out);
@@ -4505,16 +4538,14 @@ mod lock116_tests {
         });
         let (stream, _) = listener.accept().unwrap();
         at(move |reached| {
-            if reached == point {
-                action();
-            }
+            hook(reached);
             if reached == "write_after_auth" {
                 let _ = send_body.send(());
             }
         });
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let version = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
-        let _ = crate::server::handle_connection(stream, std::sync::Arc::new(f.ws.clone()), stop, version);
+        let _ = crate::server::handle_connection(stream, std::sync::Arc::new(ws.clone()), stop, version);
         at_nothing();
         let text = client.join().unwrap();
         let (head, json) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
@@ -4745,30 +4776,23 @@ mod lock116_tests {
 
     #[test]
     fn lock_then_a_token_change_leaves_nothing_from_the_old_token() {
-        let play = || {
-            let f = fx();
-            let old = f.keys.operator_token.clone();
-            lock(&f);
-            // whoever still has the old token can sign in and turn alerts on until the token is changed
-            let cookie = token_sign_in(&f, "1").unwrap();
-            assert_eq!(subscribe(&f, &credentials(&f, "session", &cookie), 1, "", || {}).status, 200);
-            let (new, out) = change_token(&f).unwrap();
-            assert_ne!(new.operator_token, old);
-            assert_eq!((active(&f), out.sessions_revoked), (0, 1));
-            assert_eq!(read_with(&f, &format!("Cookie: {cookie}\r\n")), 401);
-            // the server reads the new token at the next request
-            assert_eq!(subscribe(&f, &with_token(&old), 2, "", || {}).status, 401, "the old token is refused");
-            let (status, number) = (read_with(&f, &with_token(&old)), saved_number(&f));
-            assert_eq!(status, 401, "the old token is refused");
-            assert_eq!(read_with(&f, &with_token(&new.operator_token)), 200, "the new token works");
-            (number, saved(&f).len())
-        };
-        assert_eq!(play(), (Some("2".to_string()), 0));
-        assert_eq!(
-            without("token_change_is_a_lock", play),
-            (Some("1".to_string()), 1),
-            "REMOVED CHECK 3: with sessions only, as before, the alerts turned on with the old token stay on"
-        );
+        let f = fx();
+        let old = f.keys.operator_token.clone();
+        lock(&f);
+        // whoever still has the old token can sign in and turn alerts on until the token is changed
+        let cookie = token_sign_in(&f, "1").unwrap();
+        assert_eq!(subscribe(&f, &credentials(&f, "session", &cookie), 1, "", || {}).status, 200);
+        assert_eq!(saved(&f).len(), 1);
+        let (new, out) = change_token(&f).unwrap();
+        assert_ne!(new.operator_token, old);
+        assert_eq!((active(&f), out.sessions_revoked), (0, 1));
+        assert_eq!((saved_number(&f).as_deref(), saved(&f).len()), (Some("2"), 0), "those alerts are off too");
+        assert_eq!(read_with(&f, &format!("Cookie: {cookie}\r\n")), 401);
+        // the server reads the new token at the next request
+        assert_eq!(subscribe(&f, &with_token(&old), 2, "", || {}).status, 401, "the old token is refused");
+        assert_eq!(read_with(&f, &with_token(&old)), 401, "the old token is refused");
+        assert_eq!(read_with(&f, &with_token(&new.operator_token)), 200, "the new token works");
+        assert!(saved(&f).is_empty());
     }
 
     #[test]
@@ -4848,22 +4872,10 @@ mod lock116_tests {
             saved(&f).len()
         };
         for which in CREDENTIALS {
-            for point in ["write_before_number", "write_after_early_keys", "write_after_number", "write_after_keys", "write_after_auth", "subscribe_before_txn"] {
+            for point in ["write_before_number", "write_after_number", "write_after_keys", "write_after_auth", "subscribe_before_txn"] {
                 assert_eq!(play(which, point), 0, "{which}, {point}");
             }
         }
-        // the whole change between an early read of the keys and the read of the number
-        let keys_first = || {
-            let f = fx();
-            let status = subscribe(&f, &with_token(&f.keys.operator_token), 1, "write_after_early_keys", change_token_now(&f)).status;
-            (status, saved(&f).len())
-        };
-        assert_eq!(keys_first(), (401, 0));
-        assert_eq!(
-            without("write_number_before_keys", keys_first),
-            (200, 1),
-            "REMOVED CHECK 4: with the keys read first, the old token and the new number are used together"
-        );
     }
 
     #[test]
@@ -4901,5 +4913,199 @@ mod lock116_tests {
                 .unwrap();
             assert_eq!(rows, 0, "{method} {path}");
         }
+    }
+
+    // ---- passkeys: requests that a lock, a token change or a removal overtakes ----
+
+    /// A request on its own thread: it is authorized at once, then the server waits for its body, which is decided later.
+    struct Held {
+        authorized: std::sync::mpsc::Receiver<()>,
+        body: std::sync::mpsc::Sender<String>,
+        answer: std::thread::JoinHandle<Answer>,
+    }
+    impl Held {
+        fn finish(self, body: &str) -> Answer {
+            self.body.send(body.to_string()).unwrap();
+            self.answer.join().unwrap()
+        }
+    }
+    fn hold(f: &Fx, names: Option<&'static str>, path: &'static str, headers: &str) -> Held {
+        let (tell, authorized) = std::sync::mpsc::channel();
+        let (body, wait) = std::sync::mpsc::channel::<String>();
+        let (ws, headers) = (f.ws.clone(), headers.to_string());
+        let answer = std::thread::spawn(move || {
+            TEST_WITHOUT.with(|w| w.set(names));
+            play(&ws, "POST", path, &headers, 4096, move || wait.recv_timeout(Duration::from_secs(10)).unwrap_or_default(), move |p| {
+                if p == "write_after_auth" {
+                    let _ = tell.send(());
+                }
+            })
+        });
+        let held = Held { authorized, body, answer };
+        held.authorized.recv_timeout(Duration::from_secs(10)).expect("authorized, and waiting for its body");
+        held
+    }
+
+    const OPTIONS: &str = "/api/auth/passkey/register/options";
+    const VERIFY: &str = "/api/auth/passkey/register/verify";
+
+    fn registration(key: &FakePasskey, opts: &serde_json::Value) -> String {
+        let challenge = opts["public_key"]["challenge"].as_str().unwrap_or("none");
+        serde_json::json!({ "challenge_id": opts["challenge_id"], "credential": key.attestation(challenge) }).to_string()
+    }
+    /// What ends every sign-in: a lock, or either token command (they are one function).
+    fn locked_by(f: &Fx, how: &str) {
+        match how {
+            "lock" => lock_now(f)(),
+            _ => change_token_now(f)(),
+        }
+    }
+
+    #[test]
+    fn a_passkey_cannot_be_added_by_requests_that_were_authorized_before_a_lock() {
+        // both requests are authorized before it, and finish after it; the options request guessed the next number
+        let both_held = |names, which: &str, how: &str| {
+            let f = fx();
+            let cookie = token_sign_in(&f, "0").unwrap();
+            let headers = format!("{}X-PeerSwarm-Auth-Epoch: 1\r\n", credentials(&f, which, &cookie));
+            let (options, verify) = (hold(&f, names, OPTIONS, &headers), hold(&f, names, VERIFY, &headers));
+            locked_by(&f, how);
+            let opts = options.finish("{}");
+            let verify = verify.finish(&registration(&FakePasskey::new(), &opts.json));
+            (opts.status == 200, verify.status == 201, passkeys(&f))
+        };
+        // only the verify request is old: its challenge is from a new sign-in
+        let verify_held = |names, which: &str, how: &str| {
+            let f = fx();
+            let cookie = token_sign_in(&f, "0").unwrap();
+            let verify = hold(&f, names, VERIFY, &credentials(&f, which, &cookie));
+            locked_by(&f, how);
+            let token = push::ensure_operator_keys(&f.ws).unwrap().operator_token;
+            let opts = request(&f, "POST", OPTIONS, &format!("{}X-PeerSwarm-Auth-Epoch: 1\r\n", with_token(&token)), "{}", "", || {});
+            assert_eq!(opts.status, 200, "a new request gets a challenge: {}", opts.text);
+            let status = verify.finish(&registration(&FakePasskey::new(), &opts.json)).status;
+            (status, passkeys(&f))
+        };
+        for how in ["lock", "token change"] {
+            for which in CREDENTIALS {
+                assert_eq!(both_held(None, which, how), (false, false, 0), "both held, {which}, {how}");
+                let (status, added) = verify_held(None, which, how);
+                assert!(status != 201 && added == 0, "verify held, {which}, {how}: {status}");
+            }
+        }
+        assert_eq!(
+            both_held(Some("passkey_start_checked"), "session", "lock"),
+            (true, true, 1),
+            "REMOVED CHECK 3: without the checks of how the requests started, a passkey is added after the lock"
+        );
+        // adding one after a normal new sign-in still works, and its challenge works only once
+        let f = fx();
+        lock(&f);
+        let cookie = token_sign_in(&f, "1").unwrap();
+        let mine = format!("{}X-PeerSwarm-Auth-Epoch: 1\r\n", credentials(&f, "session", &cookie));
+        let opts = request(&f, "POST", OPTIONS, &mine, "{}", "", || {});
+        let body = registration(&FakePasskey::new(), &opts.json);
+        let added = request(&f, "POST", VERIFY, &mine, &body, "", || {});
+        assert_eq!((added.status, passkeys(&f)), (201, 1), "{}", added.text);
+        assert_eq!((request(&f, "POST", VERIFY, &mine, &body, "", || {}).status, passkeys(&f)), (410, 1));
+    }
+
+    fn remove(f: &Fx) -> std::result::Result<(serde_json::Value, bool), AuthError> {
+        let c = other(f);
+        let id: String = c.query_row("SELECT id FROM operator_passkeys", [], |r| r.get(0)).unwrap();
+        remove_passkey(&f.ws, &c, &id, None, None)
+    }
+
+    #[test]
+    fn a_removed_passkey_leaves_no_session_whatever_login_is_under_way() {
+        // removed after the login read the passkey and before it saves
+        let before_save = || {
+            let f = fx();
+            let mut key = registered(&f);
+            let start = login_start(&f, "0").unwrap();
+            let (ws, path) = (f.ws.clone(), f.ws.db_path.clone());
+            at(move |p| {
+                if p == "signin_before_txn" {
+                    let c = crate::db::open_db(&path).unwrap();
+                    let id: String = c.query_row("SELECT id FROM operator_passkeys", [], |r| r.get(0)).unwrap();
+                    remove_passkey(&ws, &c, &id, None, None).unwrap();
+                }
+            });
+            let login = login_finish(&f, &mut key, &start);
+            at_nothing();
+            (login.is_ok(), active(&f), passkeys(&f))
+        };
+        assert_eq!(before_save(), (false, 0, 0));
+        assert_eq!(
+            without("login_needs_its_passkey", before_save),
+            (true, 1, 0),
+            "REMOVED CHECK 4: a login that does not need its passkey's row leaves a session for a removed passkey"
+        );
+        // a login that finishes between the two steps of the removal
+        let f = fx();
+        let mut key = registered(&f);
+        let start = login_start(&f, "0").unwrap();
+        let body = serde_json::json!({ "challenge_id": start.0["challenge_id"], "credential": key.assertion(start.0["public_key"]["challenge"].as_str().unwrap()) });
+        // (opened before the removal: opening a connection writes, and the removal holds the write lock)
+        let (ws, c, keys, cid) = (f.ws.clone(), other(&f), f.keys.clone(), start.1.clone());
+        at(move |p| {
+            if p == "passkey_remove_between" {
+                let _ = passkey_login_verify(&ws, &c, &keys, &ctx(), &cid, &body);
+            }
+        });
+        remove(&f).unwrap();
+        at_nothing();
+        assert_eq!((active(&f), passkeys(&f)), (0, 0), "a login between the steps leaves nothing");
+        // a login before the removal is ended by it, and a retry afterwards is refused
+        let f = fx();
+        let mut key = registered(&f);
+        let start = login_start(&f, "0").unwrap();
+        let cookie = login_finish(&f, &mut key, &start).unwrap();
+        assert!(signed_in(&f, &cookie));
+        let late = login_start(&f, "0").unwrap();
+        assert_eq!(remove(&f).unwrap().0["sessions_revoked"], 2, "the registration's session and the login's");
+        assert!(!signed_in(&f, &cookie));
+        assert_eq!(login_finish(&f, &mut key, &late).unwrap_err().status, 401, "a login started before it");
+        assert_eq!(login_start(&f, "0").unwrap_err().code, "no_passkeys", "a login started after it");
+        assert_eq!(active(&f), 0);
+    }
+
+    #[test]
+    fn a_removal_that_fails_changes_nothing_and_says_nothing() {
+        let f = fx();
+        registered(&f);
+        turn_alerts_on(&f, 1);
+        f.conn
+            .execute_batch("CREATE TRIGGER no_delete BEFORE DELETE ON operator_passkeys BEGIN SELECT RAISE(ABORT, 'test'); END;")
+            .unwrap();
+        let queued = || with_runtime_state(&f.ws, |st| st.security_push_queued);
+        let before = queued();
+        assert!(remove(&f).is_err());
+        let events = || -> i64 {
+            f.conn.query_row("SELECT COUNT(*) FROM events WHERE kind IN ('auth.passkey.remove', 'auth.logout')", [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((active(&f), passkeys(&f), events(), queued()), (1, 1, 0, before));
+        f.conn.execute_batch("DROP TRIGGER no_delete").unwrap();
+        assert_eq!(remove(&f).unwrap().0["sessions_revoked"], 1, "trying again works");
+        assert_eq!((active(&f), passkeys(&f), events()), (0, 0, 2));
+    }
+
+    #[test]
+    fn a_login_never_uses_another_passkey_that_was_given_the_same_id() {
+        let f = fx();
+        let mut key = registered(&f);
+        let start = login_start(&f, "0").unwrap();
+        let path = f.ws.db_path.clone();
+        at(move |p| {
+            if p == "signin_before_txn" {
+                let c = crate::db::open_db(&path).unwrap();
+                c.execute_batch("UPDATE operator_sessions SET revoked_at = 'x'; UPDATE operator_passkeys SET credential_id = 'another-passkey', sign_count = 0;").unwrap();
+            }
+        });
+        let login = login_finish(&f, &mut key, &start);
+        at_nothing();
+        assert!(login.is_err());
+        let count: i64 = f.conn.query_row("SELECT sign_count FROM operator_passkeys", [], |r| r.get(0)).unwrap();
+        assert_eq!((active(&f), count), (0, 0), "the other passkey is not changed, and there is no session");
     }
 }

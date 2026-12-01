@@ -730,7 +730,7 @@ pub(crate) fn handle_connection(
     }
 
     // Scoped POST endpoints (§8.7 + Operator Inbox + Web Push)
-    if method == "POST" {
+    if let ("POST", Some(start)) = (method, &write_start) {
         let is_passkey_remove = path.starts_with("/api/auth/passkeys/") && path.ends_with("/remove");
         let is_known_post = is_passkey_remove
             || matches!(
@@ -974,7 +974,7 @@ pub(crate) fn handle_connection(
                     }
                 }
             };
-            return match auth::passkey_register_options(&ws, &conn, &keys, &auth_epoch_hdr, &body_v) {
+            return match auth::passkey_register_options(&ws, &conn, &keys, start, &auth_epoch_hdr, &body_v) {
                 Ok(resp) => {
                     let body = resp.to_string();
                     write_response_with_opt_cookie(
@@ -1006,6 +1006,7 @@ pub(crate) fn handle_connection(
                 &keys,
                 &origin_ctx,
                 &caller,
+                start,
                 &body_v,
             ) {
                 Ok((resp, set_cookie)) => {
@@ -1062,9 +1063,6 @@ pub(crate) fn handle_connection(
             };
         }
         if path == "/api/push/subscribe" {
-            let Some(start) = &write_start else {
-                return write_json_error(&mut stream, 500, "failed evaluating operator session");
-            };
             return handle_push_subscribe(&mut stream, &conn, &version, start, &body_buf, &user_agent_hdr);
         }
 
