@@ -1038,17 +1038,17 @@ fn a_screen_isnt_looked_at_while_peerswarm_is_using_its_pane() {
     let mut c = Clock::new();
     c.conn.execute("UPDATE peers SET tmux_target='busy:pane' WHERE id='claude'", []).unwrap();
     let reads = |c: &Clock| c.watcher.seen.get("claude").map_or(0, |s| s.reads);
-    let held = tmux::try_peer_input_lock(&c.ws, "claude").unwrap().unwrap();
+    let held = tmux::try_raw_peer_input_lock(&c.ws, "claude").unwrap().unwrap();
     for _ in 0..3 { assert!(c.watcher.look(&c.ws, &c.conn).is_empty()); }
     assert_eq!(reads(&c), 0, "skipped while the lock is held");
     drop(held);
     for n in 1..=2 {
         c.watcher.look(&c.ws, &c.conn);
         assert_eq!(reads(&c), n);
-        assert!(tmux::try_peer_input_lock(&c.ws, "claude").unwrap().is_some(), "the check gave the lock back");
+        assert!(tmux::try_raw_peer_input_lock(&c.ws, "claude").unwrap().is_some(), "the check gave the lock back");
     }
     // Held again: what was already counted stays, and nothing is added.
-    let _held = tmux::try_peer_input_lock(&c.ws, "claude").unwrap().unwrap();
+    let _held = tmux::try_raw_peer_input_lock(&c.ws, "claude").unwrap().unwrap();
     c.watcher.look(&c.ws, &c.conn);
     assert_eq!(reads(&c), 2);
 }

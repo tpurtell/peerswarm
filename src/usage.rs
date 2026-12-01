@@ -1443,7 +1443,7 @@ pub fn probe_peer_usage(
     peer_id: &str,
     force: bool,
 ) -> Result<Option<ParsedUsage>> {
-    let Some(_input_guard) = tmux::try_peer_input_lock(ws, peer_id)? else {
+    let Some(_input_guard) = tmux::try_peer_input_lock(ws, conn, peer_id)? else {
         return Ok(None);
     };
     probe_peer_usage_locked(ws, conn, peer_id, force)
@@ -1700,7 +1700,7 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
         "codex" => "/status",
         _ => return Ok(Unsupported),
     };
-    let Some(_input_guard) = tmux::try_peer_input_lock(ws, peer_id)? else { return Ok(AlreadyRunning); };
+    let Some(_input_guard) = tmux::try_peer_input_lock(ws, conn, peer_id)? else { return Ok(AlreadyRunning); };
     let health = tmux::probe_peer_health(ws, conn, peer_id)?;
     if !health.pane_alive { return Ok(Unavailable); }
     // Visible screen only: never treat old scrollback /usage as a new reading.

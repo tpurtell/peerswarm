@@ -624,7 +624,7 @@ impl Watcher {
         ws.config.peers.iter().filter_map(|(peer_id, peer)| {
             // PeerSwarm is using this pane, such as for its own usage check. That isn't a stuck screen, so don't look
             // now. If the lock is free, this gives it back at once.
-            if matches!(tmux::try_peer_input_lock(ws, peer_id), Ok(None)) {
+            if matches!(tmux::try_raw_peer_input_lock(ws, peer_id), Ok(None)) {
                 return None;
             }
             let look = look_at(ws, conn, peer_id).ok()?; // tmux or the DB failed: change nothing

@@ -383,6 +383,8 @@ pub struct Config {
     #[serde(default)]
     pub dashboard: DashboardConfig,
     #[serde(default)]
+    pub terminal: TerminalConfig,
+    #[serde(default)]
     pub telemetry: TelemetryConfig,
     #[serde(default)]
     pub summarizer: SummarizerConfig,
@@ -687,6 +689,14 @@ pub struct DashboardConfig {
     /// When unset, passkeys are disabled and cookies are only issued on local loopback origins.
     #[serde(default)]
     pub public_origin: Option<String>,
+}
+
+/// `[terminal]`: the dashboard's full-screen terminal.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TerminalConfig {
+    /// Let signed-in operators send keys to the coordinators' terminals (default false: view only).
+    #[serde(default)]
+    pub control: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
