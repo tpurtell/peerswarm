@@ -2121,12 +2121,68 @@ pub(crate) fn pane_ready_for_keys(target: &str) -> Option<PaneProcess> {
 /// The pane's state and its visible screen, read by tmux in one call. None if
 /// the pane is missing, dead, in copy mode or has another process.
 pub(crate) fn screen_if_ready_for_keys(pane: &PaneProcess) -> Result<Option<String>> {
-    let out = tmux_cmd(&["display-message", "-p", "-t", &pane.id, "#{pane_in_mode} #{pane_dead} #{pane_pid} #{pane_id}",
-        ";", "capture-pane", "-p", "-J", "-t", &pane.id, "-S", "-0"])?;
+    look_if_ready(pane, &["-J"])
+}
+
+/// The same, with each screen row on its own line, as tmux counts them.
+pub(crate) fn screen_rows_if_ready(pane: &PaneProcess) -> Result<Option<String>> {
+    look_if_ready(pane, &[])
+}
+
+fn look_if_ready(pane: &PaneProcess, options: &[&str]) -> Result<Option<String>> {
+    let mut args = vec!["display-message", "-p", "-t", pane.id.as_str(), "#{pane_in_mode} #{pane_dead} #{pane_pid} #{pane_id}",
+        ";", "capture-pane", "-p", "-t", pane.id.as_str(), "-S", "-0"];
+    args.extend(options);
+    let out = tmux_cmd(&args)?;
     if !out.status.success() { return Ok(None); }
     let text = String::from_utf8_lossy(&out.stdout);
     let Some((state, screen)) = text.split_once('\n') else { return Ok(None); };
     Ok((state.trim() == format!("0 0 {} {}", pane.pid, pane.id)).then(|| strip_ansi(screen)))
+}
+
+/// Rows of agy's usage screen. tmux and Rust use the same text, so it has no
+/// commas, braces or "#", which mean something else in a tmux format.
+pub(crate) const AGY_USAGE_HEADING: &str = "^[^ ]+ Models & Quota$";
+pub(crate) const AGY_USAGE_KEYS: &str = "^  [^ ]+ Scroll .* esc Close$";
+pub(crate) const AGY_EMPTY_PROMPT: &str = "^ *(>|❯)[^[:alnum:]]*$";
+/// Text in agy's status row while it works, in any case. The real row starts
+/// with it. Chat can quote it above the usage screen, but is indented. So it
+/// counts only at the start of a row, or anywhere below the heading.
+const AGY_WORK: &str = "esc(ape)? to (cancel|interrupt)|ctrl.c to interrupt";
+
+/// A row that starts with AGY_WORK, the same as tmux checks it.
+pub(crate) fn agy_status_row_shows_work(row: &str) -> bool {
+    static WORK: OnceLock<Regex> = OnceLock::new();
+    WORK.get_or_init(|| Regex::new(&format!("(?i)^({AGY_WORK})")).unwrap()).is_match(row)
+}
+
+/// What happened to agy's one Escape. Only `Sent` pressed a key.
+#[derive(Debug, PartialEq)]
+pub(crate) enum AgyEscape { Sent, Moved, Working }
+
+/// Sends one Escape to agy's usage screen. The caller has just checked the
+/// whole screen. tmux checks these again and sends the key in one command: the
+/// same live pane and process, not in copy mode, and the heading, the key row
+/// and the empty prompt on exactly the same rows (from 1; 0 is no such row).
+/// tmux finds only the first such row, so each must be the only one. So if the
+/// screen closes or moves, or its prompt gets a draft, nothing is sent. Escape
+/// can cancel agy's work (TJ, item #141), so no row can start with AGY_WORK,
+/// and its first place anywhere must not be at or below the heading. Quoted
+/// chat above can hide a later one from that second check, not the first.
+///
+/// What is left: the rest of the screen can change after the caller's look,
+/// and agy can start to work or change before it reads the key. `Working` and
+/// `Moved` sent nothing. On an error it is not known, so never send another.
+pub(crate) fn close_agy_usage_screen(pane: &PaneProcess, heading: usize, keys: usize, prompt: usize) -> Result<AgyEscape> {
+    let no_work = format!("#{{&&:#{{==:#{{C/ri:^({AGY_WORK})}},0}},#{{e|<:#{{C/ri:{AGY_WORK}}},{heading}}}}}");
+    let refused = format!("display-message -p -t {} 'idle {no_work}'", pane.id);
+    let said = send_escape_if(pane, &[
+        no_work,
+        format!("#{{==:#{{C/r:{AGY_USAGE_HEADING}}},{heading}}}"),
+        format!("#{{==:#{{C/r:{AGY_USAGE_KEYS}}},{keys}}}"),
+        format!("#{{==:#{{C/r:{AGY_EMPTY_PROMPT}}},{prompt}}}"),
+    ], &refused)?;
+    Ok(match said.as_str() { "sent" => AgyEscape::Sent, "idle 1" => AgyEscape::Moved, _ => AgyEscape::Working })
 }
 
 /// Sends one Escape, and only while `cli`'s usage screen is still open in this
@@ -2141,24 +2197,27 @@ pub(crate) fn send_escape_to_usage_screen(cli: &str, pane: &PaneProcess) -> Resu
     // Fixed text inside a tmux format: no commas, braces or "#". Claude's empty
     // prompt is "❯" and a non-breaking space, which tmux does not trim.
     let (heading, prompt) = match cli {
-        "agy" => ("Models & Quota$", "^ *(>|❯)[^[:alnum:]]*$"),
         "claude" => ("Settings.*Status.*Usage", "^ *❯[^[:alnum:]]*(Try \".*)?$"),
         _ => bail!("{cli} has no usage screen to close"),
     };
+    Ok(send_escape_if(pane, &[format!("#{{C/r:{heading}}}"), format!("#{{==:#{{C/r:{prompt}}},0}}")], "display-message -p refused")? == "sent")
+}
+
+/// One tmux command checks the pane, the process and `screen`, and sends the
+/// key, or runs `refused` instead. Returns "sent" or what `refused` printed.
+fn send_escape_if(pane: &PaneProcess, screen: &[String], refused: &str) -> Result<String> {
     let all = [
         "#{==:#{pane_in_mode},0}".to_string(),
         "#{==:#{pane_dead},0}".to_string(),
         format!("#{{==:#{{pane_pid}},{}}}", pane.pid),
-        format!("#{{C/r:{heading}}}"),
-        format!("#{{==:#{{C/r:{prompt}}},0}}"),
     ];
-    let open = all.into_iter().reduce(|a, b| format!("#{{&&:{a},{b}}}")).expect("conditions");
+    let open = all.into_iter().chain(screen.iter().cloned()).reduce(|a, b| format!("#{{&&:{a},{b}}}")).expect("conditions");
     let out = tmux_cmd(&["if-shell", "-F", "-t", &pane.id, &open,
-        &format!("send-keys -t {} Escape ; display-message -p sent", pane.id), "display-message -p refused"])?;
+        &format!("send-keys -t {} Escape ; display-message -p sent", pane.id), refused])?;
     if !out.status.success() {
         bail!("tmux could not check the usage screen: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim() == "sent")
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 pub fn send_tmux_key(target: &str, key: &str) -> Result<()> {
@@ -3172,15 +3231,21 @@ fn main_task_idle_proven(cli: &str, screen: &str) -> bool {
     // Do not let a quota diagnostic short-circuit independent activity and
     // modal detection. This predicate governs terminal input/relaunch, not
     // the informational health status returned to the dashboard.
-    static ACTIVE: OnceLock<Regex> = OnceLock::new();
-    let active = ACTIVE.get_or_init(|| Regex::new(r"(?i)esc(?:ape)? to (?:cancel|interrupt)|ctrl\+c to interrupt|\b[1-9]\d* queued\b|edit queued messages|↓ to manage|\b[1-9]\d* commands? still running\b|^\s*[⠁-⣿✶•●◯]+\s*(?:Working|Thinking|Considering|Running|Waiting|Generating|Agent\()|^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\].*\brunning$").unwrap());
     let recent: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
     let recent = &recent[recent.len().saturating_sub(14)..];
     classify_screen_inner(cli, screen, false).0 == "idle"
         && !screen_has_approval_modal(screen)
-        && !recent.iter().any(|l| active.is_match(l))
+        && !recent.iter().any(|l| row_shows_work(l))
         && !(cli == "codex" && is_codex_subagent_view(screen))
         && idle_footer_proven(cli, screen)
+}
+
+/// A row that shows work, for any CLI. It includes visible helpers and
+/// background commands. A usage check removes those it allows first.
+pub(crate) fn row_shows_work(row: &str) -> bool {
+    static ACTIVE: OnceLock<Regex> = OnceLock::new();
+    let active = ACTIVE.get_or_init(|| Regex::new(r"(?i)esc(?:ape)? to (?:cancel|interrupt)|ctrl\+c to interrupt|\b[1-9]\d* queued\b|edit queued messages|↓ to manage|\b[1-9]\d* commands? still running\b|^\s*[⠁-⣿✶•●◯]+\s*(?:Working|Thinking|Considering|Running|Waiting|Generating|Agent\()|^\s*● \[[0-9]{1,2}:[0-9]{2}:[0-9]{2}\].*\brunning$").unwrap());
+    active.is_match(row)
 }
 
 /// For reading usage ONLY (`/usage` or `/status`), never for switching or

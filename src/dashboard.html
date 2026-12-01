@@ -3006,6 +3006,7 @@ function budgetToolsHtml(p) {
 function budgetRefreshSaid(peer, r, d) { // what one answer means, in the page's words -> { note, bad, signIn, at }
   const code = (d && d.code) || '', last = ' The tile shows the last available reading.';
   if (r.ok && d && d.ok === true && code === 'refreshed') return { note: 'Refresh finished. New figures will appear when the page updates.', bad: false, at: Date.now() };
+  if (r.ok && d && d.ok === true && code === 'saved_screen_open') return { note: `The new reading was saved, but ${peer}’s usage screen may still be open. Wait until it shows no work. Then, if the usage screen is still open, press Escape there once.`, bad: true };
   if (r.ok) return { note: `The server’s answer could not be read, so the result is not known. It was not sent again.${last}`, bad: true };
   if (r.status === 401) return { note: 'Sign in to refresh.', bad: true, signIn: true };
   const said = d && d.error ? `: ${String(d.error).slice(0, 160)}` : '';

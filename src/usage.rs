@@ -624,7 +624,11 @@ pub fn record_usage_snapshot(
     account_id: &str,
     parsed: &ParsedUsage,
 ) -> Result<()> {
-    let now = now_iso();
+    record_usage_snapshot_at(conn, peer_id, account_id, parsed, now_iso())
+}
+
+/// `now` is when the reading was taken.
+fn record_usage_snapshot_at(conn: &Connection, peer_id: &str, account_id: &str, parsed: &ParsedUsage, now: String) -> Result<()> {
     // Load previous state to preserve fields not present in a partial status-bar read
     let prev: Option<(Option<f64>, Option<f64>, bool)> = conn
         .query_row(
@@ -912,7 +916,6 @@ fn new_usage_reading(cli: &str, before: &str, current: &str, now: DateTime<Utc>)
         return None;
     }
     match cli {
-        "agy" if usage_overlay("agy", current) && !usage_overlay("agy", before) => parse_agy_usage(current, now),
         "claude" if usage_overlay("claude", current) && !usage_overlay("claude", before) => parse_claude_usage(current, now),
         "codex" => {
             // /status appears as a transcript block. Never reparse an old
@@ -946,14 +949,85 @@ fn usage_overlay(cli: &str, screen: &str) -> bool {
         return false;
     }
     match cli {
-        "agy" => screen.lines().any(|l| l.trim().ends_with("Models & Quota")),
         "claude" => screen.lines().any(|l| l.contains("Settings") && l.contains("Status") && l.contains("Usage")),
         _ => false,
     }
 }
 
 
+/// agy's open usage screen: its text, and the rows that tmux checks again
+/// (from 1; 0 is no such row).
+struct AgyUsageScreen {
+    text: String,
+    heading: usize,
+    keys: usize,
+    prompt: usize,
+    /// Its status rows, below its keys, show any sign of work. Or a row above its heading starts with a spinner or agy's
+    /// work text. Other text above can be quoted chat. Its own text can show a spinner while it loads.
+    working: bool,
+}
+
+/// agy's usage screen, if it is clearly open. The real one, at 80x50:
+///   ──────── / > / ──────── / └ Models & Quota / account, groups, credits /
+///   ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close
+///   then a status row, which sometimes shows neither of agy's footers
+/// - The heading is directly below agy's prompt box, or is the top row. The box
+///   must be empty. It can be partly off the top of the screen.
+/// - The row of keys is below the heading. At most four rows follow it.
+/// - There is no prompt below the heading. Below text quoted in chat, there
+///   always is one, so that text never counts. Nor does a question.
+/// - There is only one heading, one row of keys and at most one empty prompt.
+/// The text is from the heading to the row of keys. Rows above it can move, and
+/// the status row can change, without changing the reading. `working` says
+/// whether the rows outside that text show work. Then Escape is never sent.
+fn agy_usage_screen(screen: &str) -> Option<AgyUsageScreen> {
+    static RES: OnceLock<[Regex; 4]> = OnceLock::new();
+    let [heading, keys, empty, rule] = RES.get_or_init(|| [tmux::AGY_USAGE_HEADING, tmux::AGY_USAGE_KEYS, tmux::AGY_EMPTY_PROMPT, "^─{8,}$"]
+        .map(|r| Regex::new(r).unwrap()));
+    if tmux::screen_has_approval_modal(screen) || tmux::feedback_question_shown(screen) { return None; }
+    let lines: Vec<&str> = screen.lines().map(str::trim_end).collect();
+    let only = |r: &Regex| {
+        let mut found = (0..lines.len()).filter(|&i| r.is_match(lines[i]));
+        found.next().filter(|_| found.next().is_none())
+    };
+    let (top, end) = (only(heading)?, only(keys)?);
+    if lines[top] != "└ Models & Quota" || end <= top { return None; }
+    let above = |n: usize| top.checked_sub(n).map(|i| lines[i]);
+    let is = |r: &Regex, line: Option<&str>| line.map_or(true, |l| r.is_match(l)); // a row above the top is not there
+    if !is(rule, above(1)) || !is(empty, above(2)) || !is(rule, above(3)) { return None; }
+    let prompts: Vec<usize> = (0..lines.len()).filter(|&i| empty.is_match(lines[i])).collect();
+    if prompts != above(2).map(|_| top - 2).into_iter().collect::<Vec<_>>() { return None; }
+    if lines[top + 1..].iter().any(|l| l.trim_start().starts_with(['>', '❯']))
+        || lines[end + 1..].iter().filter(|l| !l.is_empty()).count() > 4 { return None; }
+    let working = lines[..top].iter().chain(&lines[end + 1..])
+        .any(|l| tmux::agy_status_row_shows_work(l) || l.trim_start().starts_with(|c| ('⠁'..='⣿').contains(&c)))
+        || lines[end + 1..].iter().any(|l| tmux::row_shows_work(l));
+    Some(AgyUsageScreen { working, text: lines[top..=end].join("\n"), heading: top + 1, keys: end + 1, prompt: prompts.first().map_or(0, |p| p + 1) })
+}
+
+/// agy's prompt box is back, with nothing from its usage screen below it. agy
+/// can be idle, or can have started to work. Right after Escape, old text below
+/// the box looks the same as an open screen, so that is not closed yet.
+fn agy_usage_screen_closed(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let rule = |i: usize| lines.get(i).is_some_and(|l| l.len() >= 8 * '─'.len_utf8() && l.chars().all(|c| c == '─'));
+    let Some(box_at) = (1..lines.len()).rev().find(|&i| lines[i].starts_with(['>', '❯']) && rule(i - 1) && rule(i + 1)) else { return false; };
+    !tmux::screen_has_approval_modal(screen) && !tmux::feedback_question_shown(screen)
+        && !lines[box_at + 1..].iter().any(|l| l.ends_with("Models & Quota") || l.ends_with("esc Close") || l.ends_with("Limit Remaining")
+            || matches!(*l, "GEMINI MODELS" | "CLAUDE AND GPT MODELS" | "MODEL CREDITS"))
+}
+
+/// Never guess the group: without its own heading, no limit is Gemini's.
+fn agy_screen_reading(text: &str) -> Option<ParsedUsage> {
+    let at = |name: &str| text.lines().position(|l| l == name);
+    let gemini = at("GEMINI MODELS")?;
+    if at("CLAUDE AND GPT MODELS").is_some_and(|other| other < gemini) { return None; }
+    parse_agy_usage(text, Utc::now())
+}
+
 enum UsageCommand {
+    /// agy: a confirmed reading, when it was read, and whether its usage screen may still be open.
+    AgyReading { reading: ParsedUsage, read_at: String, open: bool },
     Reading(ParsedUsage),
     ScreenChanged,
     NoReading,
@@ -966,29 +1040,85 @@ fn run_usage_command(
     ws: &Workspace, conn: &Connection, peer_id: &str, cli: &str, pane: &PaneProcess, cmd: &str, before: &str, must_be_idle: bool,
 ) -> Result<UsageCommand> {
     tmux::send_tmux_line(&pane.id, cmd)?;
-    let result = read_and_close_usage(cli, pane, before, must_be_idle);
+    let mut result = if cli == "agy" { read_and_close_agy(pane) } else { read_and_close_usage(cli, pane, before, must_be_idle) };
     if cli == "agy" { // whatever the result: an Escape may have been sent
         let look_again = || { thread::sleep(Duration::from_secs(3)); tmux::capture_pane(&pane.id, 0).ok() };
         if let Some(sign) = tmux::capture_pane(&pane.id, 0).ok().and_then(|after| agy_interruption_sign(before, &after, look_again)) {
             report_agy_interruption(ws, conn, peer_id, sign);
         }
     }
-    let idle_again = || tmux::capture_pane(&pane.id, 0).is_ok_and(|s| tmux::usage_read_screen(cli, &s).is_some());
-    if !matches!(result, Ok(UsageCommand::Reading(_))) && !idle_again() {
-        let message = format!("{peer_id}: after its usage command, its idle prompt did not come back. PeerSwarm pressed nothing more, kept the old reading, and will not check again until the prompt is back. Please look at its terminal. Only if its usage screen is still open, press Escape there once.");
+    // agy may have started to work, so for agy this only asks whether its usage screen closed.
+    let idle_again = || tmux::capture_pane(&pane.id, 0).is_ok_and(|s| if cli == "agy" { agy_usage_screen_closed(&s) } else { tmux::usage_read_screen(cli, &s).is_some() });
+    let closed = matches!(result, Ok(UsageCommand::Reading(_) | UsageCommand::AgyReading { open: false, .. })) || idle_again();
+    let kept = if let Ok(UsageCommand::AgyReading { open, .. }) = &mut result { *open = !closed; "has the new reading" } else { "kept the old reading" };
+    if !closed {
+        let message = format!("{peer_id}: after its usage command, its idle prompt did not come back. PeerSwarm pressed nothing more, {kept}, and will not check again until the prompt is back. Please look at its terminal. Wait until it shows no work. Then, only if its usage screen is still open, press Escape there once.");
         append_swarm_log(ws, "WARN", "usage-check", &message);
         let _ = log_event(conn, "usage.screen_not_restored", peer_id, &message, None);
     }
     result
 }
 
-/// Escape is pressed at most once, and only on the usage screen that this
-/// command opened. On any other screen nothing is pressed.
+/// How long agy gets to show a reading, and to show that its usage screen closed.
+const AGY_READ_LIMIT: Duration = Duration::from_secs(7);
+const AGY_CLOSE_LIMIT: Duration = Duration::from_secs(2);
+
+/// agy: reads its usage screen, then closes it with at most one Escape. Escape
+/// can cancel agy's work (TJ, item #141). So if work shows at any look once the
+/// screen is open, or in tmux's own check, Escape is never sent, even if the
+/// work stops. The screen stays open, and that is reported. Work that does not
+/// show, or starts just before agy reads the key, is not seen.
+/// Two looks at the screen's own text must match. If it clearly shows no
+/// reading, it is still closed, but only after AGY_READ_LIMIT. On any other
+/// screen nothing is pressed. tmux may refuse because the screen moved. Then
+/// nothing was pressed, so look again. Once an Escape is sent, or may have been,
+/// no more are. A confirmed reading is kept even if the screen stays open.
+fn read_and_close_agy(pane: &PaneProcess) -> Result<UsageCommand> {
+    let typed = std::time::Instant::now(); // Enter has been pressed
+    let mut read: Option<(ParsedUsage, String)> = None;
+    let done = |read: Option<(ParsedUsage, String)>, open: bool| match read {
+        Some((reading, read_at)) => UsageCommand::AgyReading { reading, read_at, open },
+        None => UsageCommand::NoReading,
+    };
+    let (mut last, mut seen, mut worked) = (None, false, false);
+    while typed.elapsed() < AGY_READ_LIMIT + Duration::from_secs(1) {
+        thread::sleep(Duration::from_millis(150));
+        // Another process or copy mode: not this check's screen any more.
+        let Some(rows) = tmux::screen_rows_if_ready(pane)? else { return Ok(UsageCommand::ScreenChanged); };
+        if tmux::screen_has_approval_modal(&rows) || tmux::feedback_question_shown(&rows) { return Ok(done(read, true)); }
+        worked |= seen && rows.lines().any(tmux::agy_status_row_shows_work);
+        let Some(open) = agy_usage_screen(&rows) else {
+            if seen && agy_usage_screen_closed(&rows) { return Ok(done(read, false)); } // someone closed it
+            last = None;
+            continue;
+        };
+        seen = true;
+        worked |= open.working;
+        if last.as_ref() != Some(&open.text) { last = Some(open.text); continue; }
+        if read.is_none() { read = agy_screen_reading(&open.text).map(|r| (r, now_iso())); }
+        if read.is_none() && typed.elapsed() < AGY_READ_LIMIT { continue; }
+        if worked { return Ok(done(read, true)); } // never press Escape, now or later
+        match tmux::close_agy_usage_screen(pane, open.heading, open.keys, open.prompt) {
+            Ok(tmux::AgyEscape::Working) => return Ok(done(read, true)),
+            Ok(tmux::AgyEscape::Moved) => { last = None; continue; }
+            Ok(tmux::AgyEscape::Sent) | Err(_) => {}
+        }
+        let sent = std::time::Instant::now(); // or it may have been: never press again
+        while sent.elapsed() < AGY_CLOSE_LIMIT {
+            thread::sleep(Duration::from_millis(100));
+            if matches!(tmux::screen_rows_if_ready(pane), Ok(Some(rows)) if agy_usage_screen_closed(&rows)) { return Ok(done(read, false)); }
+        }
+        return Ok(done(read, true));
+    }
+    Ok(done(read, true))
+}
+
+/// Claude and codex. Escape is pressed at most once, and only on the usage screen that this
+/// command opened. On any other screen nothing is pressed. agy has `read_and_close_agy`.
 fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idle: bool) -> Result<UsageCommand> {
     let typed = std::time::Instant::now(); // Enter has been pressed
     let deadline = typed + Duration::from_secs(7);
-    // agy: look more often, to close its screen sooner. Two looks 150 ms apart must match.
-    let step = Duration::from_millis(if cli == "agy" { 150 } else { 600 });
+    let step = Duration::from_millis(600);
     let mut last = None; // codex: two looks in a row must give the same reading, by the same rule
     while std::time::Instant::now() < deadline {
         thread::sleep(step);
@@ -1009,7 +1139,6 @@ fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idl
             continue;
         }
         let Some(reading) = proven else { continue; };
-        if cli == "agy" { thread::sleep(step); }
         let confirm = tmux::capture_pane(&pane.id, 0)?;
         if !usage_overlay(cli, &confirm) { return Ok(UsageCommand::ScreenChanged); }
         if confirm != current { continue; } // still drawing: read it again, with no key pressed
@@ -1212,13 +1341,15 @@ pub(crate) fn probe_peer_usage_locked(
         }
         _ => tmux::capture_pane(&pane.id, 0)?, // forced: not proven idle, as before
     };
-    let parsed = match run_usage_command(ws, conn, peer_id, &peer_cfg.cli, &pane, cmd, &before, !force)? {
-        UsageCommand::Reading(reading) => Some(reading),
-        UsageCommand::ScreenChanged | UsageCommand::NoReading => None,
+    let (parsed, read_at, open) = match run_usage_command(ws, conn, peer_id, &peer_cfg.cli, &pane, cmd, &before, !force)? {
+        UsageCommand::Reading(reading) => (Some(reading), now_iso(), false),
+        UsageCommand::AgyReading { reading, read_at, open } => (Some(reading), read_at, open),
+        UsageCommand::ScreenChanged | UsageCommand::NoReading => (None, now_iso(), false),
     };
     if let Some(ref p) = parsed {
         if crate::accounts::active_account_id(conn, peer_id)? != account_id { return Ok(None); }
-        record_usage_snapshot(conn, peer_id, &account_id, p)?;
+        record_usage_snapshot_at(conn, peer_id, &account_id, p, read_at)?;
+        if open { return Ok(None); } // saved, but not a success: usage.screen_not_restored says why
         let _ = log_event(
             conn,
             "usage.probe",
@@ -1249,6 +1380,8 @@ pub(crate) fn probe_peer_usage_locked(
 #[derive(Debug)]
 pub enum BudgetRefreshOutcome {
     Refreshed { account_id: String, observed_at: String, reading: ParsedUsage, exhausted: bool },
+    /// The reading was saved, but agy's usage screen may still be open.
+    SavedScreenOpen { account_id: String, observed_at: String },
     UnknownPeer,
     Unsupported,
     Unavailable,
@@ -1294,8 +1427,9 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
         for attempt in &attempts { undo_attempt_time(conn, attempt)?; }
         return Ok(ScreenChanged);
     };
-    let reading = match run_usage_command(ws, conn, peer_id, &peer.cli, &pane, cmd, &before, true)? {
-        UsageCommand::Reading(reading) => reading,
+    let (reading, read_at, open) = match run_usage_command(ws, conn, peer_id, &peer.cli, &pane, cmd, &before, true)? {
+        UsageCommand::Reading(reading) => (reading, now_iso(), false),
+        UsageCommand::AgyReading { reading, read_at, open } => (reading, read_at, open),
         UsageCommand::ScreenChanged => return Ok(ScreenChanged),
         UsageCommand::NoReading => return Ok(NoReading),
     };
@@ -1303,11 +1437,15 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     // not wait for another writer: it fails at once, and the reading is lost.
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     if crate::accounts::active_account_id(&tx, peer_id)? != account_id { return Ok(NoReading); }
-    record_usage_snapshot(&tx, peer_id, &account_id, &reading)?;
+    record_usage_snapshot_at(&tx, peer_id, &account_id, &reading, read_at)?;
     let (observed_at, exhausted): (String, bool) = tx.query_row(
         "SELECT last_checked_at, exhausted FROM accounts WHERE peer_id=?1 AND account_id=?2",
         params![peer_id, account_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
     )?;
+    if open {
+        tx.commit()?;
+        return Ok(SavedScreenOpen { account_id, observed_at });
+    }
     log_event(&tx, "usage.refresh", "operator", &format!("Refreshed usage for {peer_id}[{account_id}]"), None)?;
     tx.commit()?;
     Ok(Refreshed { account_id, observed_at, reading, exhausted })
@@ -5311,15 +5449,11 @@ mod tests {
         scratch.preflight_start_scratch_server("escape-sentinel").unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let claude = "❯ /usage\n   Settings  Status   Config   Usage   Stats\n   38% used\n   Esc to cancel\n";
-        let agy = "> /usage\n└ Models & Quota\n  Weekly Limit Remaining\n    61.50%\n";
         let cases = [
-            ("agy open, below an old message", "agy", agy.to_string(), false, true),
             ("claude open, below an old message", "claude", claude.to_string(), false, true),
-            ("agy closed: its empty prompt is back", "agy", format!("{agy}────\n>\n────\nesc to cancel   Gemini 4 Neon\n"), false, false),
             ("claude closed: its real empty prompt (e2 9d af c2 a0) is back", "claude", format!("{claude}❯\u{a0}\n"), false, false),
             ("claude closed: its empty prompt with a plain space", "claude", format!("{claude}❯ \n"), false, false),
             ("claude closed: a suggestion is in its prompt", "claude", format!("{claude}❯\u{a0}Try \"write a test\"\n"), false, false),
-            ("agy, another screen", "agy", "└ Something else\n".to_string(), false, false),
             ("claude, another screen", "claude", "  Pick a theme\n".to_string(), false, false),
             ("claude open, in copy mode", "claude", claude.to_string(), true, false),
         ];
@@ -5351,12 +5485,111 @@ mod tests {
         let new = tmux::pane_ready_for_keys("escape-0:pane").unwrap();
         assert_eq!(old.id, new.id);
         assert_ne!(old.pid, new.pid);
-        assert!(!tmux::send_escape_to_usage_screen("agy", &old).unwrap(), "respawned pane");
+        assert!(!tmux::send_escape_to_usage_screen("claude", &old).unwrap(), "respawned pane");
         // A pane that does not exist. tmux gives no error here, so the process ID check is what refuses.
         assert!(tmux::pane_ready_for_keys("no-such-session:pane").is_none());
         for pid in [1, new.pid] {
-            let gone = tmux::send_escape_to_usage_screen("agy", &PaneProcess { id: "%999999".into(), pid });
+            let gone = tmux::send_escape_to_usage_screen("claude", &PaneProcess { id: "%999999".into(), pid });
             assert!(!matches!(gone, Ok(true)), "a pane that is gone, pid {pid}: {gone:?}");
+        }
+    }
+
+    /// #141: agy's usage screen is known only by its whole layout, with no prompt below its heading.
+    #[test]
+    fn agys_usage_screen_needs_its_whole_layout() {
+        let rule = "─".repeat(80);
+        let keys = "  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close";
+        let panel = format!("└ Models & Quota\n\nGEMINI MODELS\n  Weekly Limit Remaining\n    [░░░░░░░░░░] 0.00%\n\n{keys}\n");
+        let box_ = format!("{rule}\n>\n{rule}\n");
+        for status in ["? for shortcuts    Gemini 4 Neon · high", "esc to cancel    Gemini 4 Neon · high", "Gemini 4 Neon · high", ""] {
+            let open = agy_usage_screen(&format!("  Text\n{box_}{panel}{status}\n")).unwrap();
+            assert_eq!((open.heading, open.keys, open.prompt, open.text.as_str()), (5, 11, 3, panel.trim_end()), "{status}");
+            assert_eq!(open.working, status.starts_with("esc to cancel"), "{status}");
+            assert!(!agy_usage_screen_closed(&format!("  Text\n{box_}{panel}{status}\n")));
+        }
+        for (working, screen) in [
+            (true, format!("⣯  Example...\n{box_}{panel}Gemini 4 Neon\n")),
+            (false, format!("  Mail: it says \"esc to cancel\" while it works\n{box_}{panel}? for shortcuts    Gemini 4 Neon · high\n")),
+            (true, format!("  Mail: it says \"esc to cancel\" while it works\n{box_}{panel}esc to cancel    Gemini 4 Neon · high\n")),
+            (true, format!("{box_}{panel}  ● Agent(self: Example Helper)  Generating · 5s\n")),
+            (false, format!("{box_}{}", panel.replace("GEMINI MODELS", "⣯ Loading..."))), // its own text
+            (false, format!("{box_}{panel}? for shortcuts    Gemini 4 Neon · high · 1 task(s) · /tasks\n")),
+        ] { assert_eq!(agy_usage_screen(&screen).unwrap().working, working, "{screen}"); }
+        for (above, rows) in [(String::new(), (1, 7, 0)), (format!("{rule}\n"), (2, 8, 0)), (format!(">\n{rule}\n"), (3, 9, 1))] { // the top is cut off
+            let open = agy_usage_screen(&format!("{above}{panel}")).unwrap();
+            assert_eq!((open.heading, open.keys, open.prompt), rows);
+        }
+        for (why, screen) in [
+            ("a prompt below it: quoted in chat", format!("{panel}{box_}? for shortcuts\n")),
+            ("the same, with a quoted box", format!("{box_}{panel}{box_}? for shortcuts\n")),
+            ("a draft below it", format!("{panel}{rule}\n> half a message\n{rule}\n")),
+            ("a draft above it", format!("{rule}\n> half a message\n{rule}\n{panel}")),
+            ("no box directly above it", format!("{box_}  text\n{panel}")),
+            ("only part of a box above it", format!("  text\n>\n{rule}\n{panel}")),
+            ("two headings", format!("└ Models & Quota\n{box_}{panel}")),
+            ("two rows of keys", format!("{keys}\n{box_}{panel}")),
+            ("another empty prompt", format!(">\n{box_}{panel}")),
+            ("no row of keys", format!("{box_}{}", panel.replace(keys, "  text"))),
+            ("another heading", format!("{box_}{}", panel.replace("└ Models", "├ Models"))),
+            ("text after it", format!("{box_}{panel}a\nb\nc\nd\ne\n")),
+            ("question", format!("{box_}{panel}Permission required: press enter to confirm\n")),
+        ] {
+            assert!(agy_usage_screen(&screen).is_none(), "{why}:\n{screen}");
+        }
+        // Closed: idle or working, with old text only above the box.
+        for status in ["? for shortcuts    Gemini 4 Neon · high", "esc to cancel    Gemini 4 Neon · high"] {
+            assert!(agy_usage_screen_closed(&format!("{panel}{box_}{status}\n")), "{status}");
+        }
+        assert!(!agy_usage_screen_closed(&format!("{box_}  Weekly Limit Remaining\n")), "old text below the box");
+        assert!(!agy_usage_screen_closed("  text\n"), "no box");
+        // Without Gemini's own heading, the other group's value is never used.
+        assert_eq!(agy_screen_reading(&panel).unwrap().weekly_remaining_pct, Some(0.0));
+        for cut in ["  Text", "CLAUDE AND GPT MODELS"] { assert!(agy_screen_reading(&panel.replace("GEMINI MODELS", cut)).is_none(), "{cut}"); }
+        assert!(agy_screen_reading(&panel.replace("GEMINI MODELS", "CLAUDE AND GPT MODELS\nGEMINI MODELS")).is_none());
+    }
+
+    /// #141: tmux sends agy's Escape only if each of the three rows is where the last look saw it.
+    #[test]
+    fn agys_escape_needs_the_same_rows_pane_and_process() {
+        let mut scratch = tmux::ScopedTestTmuxSocket::new().unwrap();
+        scratch.preflight_start_scratch_server("agy-rows-sentinel").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let rule = "─".repeat(80);
+        let (screen, keys) = (tmp.path().join("screen"), tmp.path().join("keys"));
+        std::fs::write(&screen, format!("  Text\n{rule}\n>\n{rule}\n└ Models & Quota\n\n  ↑/↓ Scroll · pgup/pgdown Page · esc Close\nGemini 4 Neon")).unwrap();
+        std::fs::write(&keys, "").unwrap();
+        scratch.track_session("agy-rows");
+        let run = |args: &[&str]| assert!(Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(args).status().unwrap().success(), "{args:?}");
+        let script = format!("stty -icanon -echo; cat '{}'; exec dd of='{}' bs=1 2>/dev/null", screen.display(), keys.display());
+        run(&["new-session", "-d", "-x", "80", "-y", "24", "-s", "agy-rows", "-n", "pane", &script]);
+        thread::sleep(Duration::from_millis(500));
+        let pane = tmux::pane_ready_for_keys("agy-rows:pane").unwrap();
+        let open = agy_usage_screen(&tmux::screen_rows_if_ready(&pane).unwrap().unwrap()).unwrap();
+        assert_eq!((open.heading, open.keys, open.prompt), (5, 7, 3));
+        let other = PaneProcess { pid: pane.pid + 1, ..pane.clone() };
+        assert!(tmux::screen_rows_if_ready(&other).unwrap().is_none());
+        for (why, p, heading, keys, prompt) in [("process", &other, 5, 7, 3), ("heading", &pane, 6, 7, 3), ("keys", &pane, 5, 8, 3), ("prompt", &pane, 5, 7, 0)] {
+            assert_eq!(tmux::close_agy_usage_screen(p, heading, keys, prompt).unwrap(), tmux::AgyEscape::Moved, "{why}");
+        }
+        run(&["copy-mode", "-t", "agy-rows"]);
+        assert_eq!(tmux::close_agy_usage_screen(&pane, 5, 7, 3).unwrap(), tmux::AgyEscape::Moved, "copy mode");
+        run(&["send-keys", "-X", "-t", "agy-rows", "cancel"]);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(std::fs::read(&keys).unwrap(), Vec::<u8>::new());
+        // Only tmux's own check is used here. Work in the status row refuses, at its end or its start, even below a
+        // quote. The quote alone, with the real idle status row, does not.
+        let tty = Command::new("tmux").arg("-S").arg(scratch.socket_path()).args(["display-message", "-p", "-t", "agy-rows:pane", "#{pane_tty}"]).output().unwrap();
+        let mut tty = std::fs::OpenOptions::new().write(true).open(String::from_utf8_lossy(&tty.stdout).trim()).unwrap();
+        for (draw, want, sent) in [
+            ("  Esc to cancel", tmux::AgyEscape::Working, Vec::<u8>::new()),
+            ("\x1b[1;1H  Mail: it says \"esc to cancel\"\x1b[8;1H\x1b[2K? for shortcuts    Gemini 4 Neon", tmux::AgyEscape::Sent, vec![0x1b]),
+            ("\x1b[8;1H\x1b[2Kesc to cancel    Gemini 4 Neon", tmux::AgyEscape::Working, vec![0x1b]),
+        ] {
+            std::io::Write::write_all(&mut tty, draw.as_bytes()).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(tmux::close_agy_usage_screen(&pane, 5, 7, 3).unwrap(), want, "{draw:?}");
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(std::fs::read(&keys).unwrap(), sent, "{draw:?}");
         }
     }
 

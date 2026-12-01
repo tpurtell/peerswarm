@@ -14699,7 +14699,7 @@ const RULE: &str = "────────────────────
 /// Text of a made-up usage screen (or, for codex, a /status block) in each CLI's saved layout.
 fn fake_usage_screen(cli: &str) -> &'static str {
     match cli {
-        "agy" => "└ Models & Quota\n\n  Account: person@example.com\n\nGEMINI MODELS\n  Models within this group: Gemini 4 Neon, Gemini 4 Carbon\n\n  Weekly Limit Remaining\n    [█████░░░░░] 61.50%\n    Refreshes in 5d 18h 30m\n\n  Five Hour Limit Remaining\n    [███████░░░] 72.25%\n    Refreshes in 30m\n",
+        "agy" => "────────────────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────────────────\n└ Models & Quota\n\n  Account: person@example.com\n\nGEMINI MODELS\n  Models within this group: Gemini 4 Neon, Gemini 4 Carbon\n\n  Weekly Limit Remaining\n    [█████░░░░░] 61.50%\n    Refreshes in 5d 18h 30m\n\n  Five Hour Limit Remaining\n    [███████░░░] 72.25%\n    Refreshes in 30m\n\n  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close\n",
         "claude" => "   Settings  Status   Config   Usage   Stats\n\n   Current week (all models)\n   ████████      38.5% used\n   Resets Dec 8, 10am (UTC)\n",
         _ => "› /status\n  Account:             person@example.com (Example)\n  Weekly limit:        [████████░░] 61.5% left\n",
     }
@@ -15152,7 +15152,8 @@ fn test_usage_check_sends_one_escape_and_reports_a_screen_left_open() {
                 thread::sleep(Duration::from_millis(1500)); // time for any second Escape to show up
                 let (keys, outside) = (peer.keys(), peer.log("outside.log"));
                 let reports: i64 = peer.conn.query_row("SELECT COUNT(*) FROM events WHERE kind='usage.screen_not_restored' AND actor=?1", [cli], |r| r.get(0)).unwrap();
-                if read || peer.saved_weekly().is_some() || keys != want_keys || !outside.is_empty() || reports != 1 {
+                let (want_saved, want_reports) = match (cli, mode) { ("agy", "stuck") => (Some(61.5), 1), ("agy", "closes") => (None, 0), _ => (None, 1) };
+                if read || peer.saved_weekly() != want_saved || keys != want_keys || !outside.is_empty() || reports != want_reports {
                     problems.push(format!("{cli} refresh={refresh} {mode}: read={read} saved={:?} keys={keys} outside={outside:?} reports={reports} outcome={outcome}", peer.saved_weekly()));
                 }
                 // The next check must not type into a screen that was left open.
@@ -15399,6 +15400,213 @@ fn test_usage_check_types_nothing_on_unsafe_codex_card_screens() {
             assert_eq!((read, peer.keys().as_str()), (false, ""), "{name} refresh={refresh}: {outcome}");
         }
     }
+}
+
+/// A fake agy that draws the real layout of its usage screen, with made-up values: its prompt box, the panel, the row of
+/// keys, then a status row. On fewer rows it cuts off the end of the panel above the row of keys (a guess). "case.json"
+/// says what happens, and times are seconds after the panel opens. It writes every byte to keys.log (in hex), and where
+/// agy really was when each Escape arrived to escapes.log.
+const FAKE_AGY_CLI: &str = r#"#!/usr/bin/env python3
+import json, os, select, sys, time, tty
+d = sys.argv[1]
+c = json.load(open(os.path.join(d, "case.json")))
+tty.setraw(0)
+RULE = "─" * 80
+def add(name, text):
+    with open(os.path.join(d, name), "a") as f: f.write(text)
+opened, pending, closed_at, shown_open, working, typed, n = None, None, None, False, False, "", 0
+def screen():
+    rows = os.get_terminal_size(1).lines
+    work = "⣾⣽⣻⢿⡿⣟⣯⣷"[n % 8] + "  Loading..."
+    top = c["above"] + ([work] if working and c.get("spinner", True) else [c["quote"]] if "quote" in c and shown_open else ["  Example row %d" % (n % 8)] if c.get("moving") and shown_open else [])
+    since = time.time() - opened if opened else 0
+    if shown_open and "question" in c and since >= c["question"]: return ["Do you want to proceed?", "> 1. Yes", "  2. No", "Esc to cancel · Tab to amend"]
+    draft = " half a message" if shown_open and "draft" in c and since >= c["draft"] else ""
+    box = [RULE, ">" + draft + (" " + typed if typed else ""), RULE]
+    status = ("esc to cancel" if working else "? for shortcuts") + "    Gemini 4 Neon · high · AI Credits: 12345"
+    if not shown_open: s = top + box + [status]
+    else:
+        panel = c["panel"]
+        room = rows - len(box) - 1 - (1 if working or c.get("moving") or "quote" in c else 0)
+        if len(panel) > room: panel = panel[:room - 1] + panel[-1:]
+        s = top + box + panel + [status]
+    return s[-rows:]
+def draw():
+    os.write(1, ("\x1b[2J" + "".join("\x1b[%d;1H%s" % (i + 1, l) for i, l in enumerate(screen()))).encode())
+draw()
+add("ready.log", "ready\n")
+while True:
+    ready, _, _ = select.select([0], [], [], 0.03)
+    now = time.time()
+    n += 1
+    dirty = bool(c.get("moving")) and shown_open or working
+    if ready:
+        data = os.read(0, 4096)
+        if not data: break
+        add("keys.log", data.hex())
+        dirty = True
+        for b in data:
+            if b == 0x1b:
+                add("escapes.log", ("panel" if opened else "main") + "\n")
+                if opened and c.get("escape") != "ignored":
+                    opened = None
+                    closed_at = now + c.get("old_text", 0)
+                elif not opened: shown_open = False
+            elif b == 0x0d:
+                if typed == "/usage" and not c.get("never"): pending = now + 0.12
+                typed = ""
+            else: typed += chr(b)
+    if pending and now >= pending: opened, pending, shown_open, dirty = now, None, True, True
+    if opened:
+        if "work" in c:
+            now_working = c["work"] <= now - opened < c.get("work_ends", 99)
+            if now_working != working: working, dirty = now_working, True
+        if "question" in c or "draft" in c: dirty = True
+        if "closes" in c and now - opened >= c["closes"]: opened, shown_open, dirty = None, False, True
+        if "closes_unseen" in c and now - opened >= c["closes_unseen"]: opened = None  # closed, but not drawn yet
+    if closed_at and now >= closed_at: closed_at, shown_open, dirty = None, False, True
+    if dirty: draw()
+"#;
+
+/// The 41 rows of the panel in the real 80x50 screen, with made-up values. `weekly` and `five` are the rows below each
+/// of Gemini's limit headings.
+fn agy_panel(heading: &str, weekly: &str, five: &str) -> Vec<String> {
+    let bar = |pct: &str| format!("    [{}] {pct}%", "█".repeat(50));
+    let full = bar("100.00");
+    let text = format!("{heading}\n\n  Account: person@example.com\n\nGEMINI MODELS\n  Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, O\n
+  Weekly Limit Remaining\n{weekly}\n\n  Five Hour Limit Remaining\n{five}\n\n\nCLAUDE AND GPT MODELS\n  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5\n
+  Weekly Limit Remaining\n{full}\n    Quota available\n\n  Five Hour Limit Remaining\n{full}\n    Quota available\n\n
+  │Within each group, models share a weekly limit and a 5-hour limit. Quota is\n  │consumed proportionally to the cost of the tokens. Thus, limits will last\n  │longer with shorter tasks or using more cost-effective models. The 5-hour\n  │limit smooths out aggregate demand to fairly distribute global capacity\n  │across all users, while your weekly limit is tied directly to your individual\n  │tier.\n
+MODEL CREDITS\n  Use your AI credits to fulfill model requests once you're out of quota.\n\n  AI Credit Overages: Enabled\n  Available AI Credits: 12345\n
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close");
+    text.lines().map(str::to_string).collect()
+}
+
+struct AgyWant { escapes: &'static [&'static str], saved: Option<(f64, Option<f64>)>, ok: bool, reported: bool }  // reported: the usage.screen_not_restored event
+
+/// Each case, as Refresh and as an automatic check, on 50 and 24 rows: the exact keys, where each Escape arrived, the
+/// saved values and their time, the answer and the events.
+fn check_fake_agy(cases: Vec<(&str, serde_json::Value, AgyWant)>) {
+    let zero = format!("    [{}] 0.00%\n    Refreshes in 1d 3h 22m", "░".repeat(50));
+    let panel = agy_panel("└ Models & Quota", &zero, "    Disabled: You have hit your weekly limit, the 5-hour limit does not currentl");
+    assert_eq!((panel.len(), panel.iter().map(|l| l.chars().count()).max()), (41, Some(80)));
+    let mut problems = Vec::new();
+    for (name, mut case, want) in cases {
+        if case.get("panel").is_none() { case["panel"] = serde_json::json!(panel); }
+        if case.get("above").is_none() { case["above"] = serde_json::json!(["  Example text", "", "  Done. Waiting."]); }
+        for height in [50, 24] {
+            for refresh in [true, false] {
+                let text = case.to_string();
+                let peer = FakeUsagePeer::start_sized("agy", FAKE_AGY_CLI, (80, height), &[("case.json", text.as_str()), ("escapes.log", "")]);
+                peer.assert_size(80, height);
+                let restarter = case.get("restart").map(|_| {
+                    let (log, socket, target) = (peer.dir.join("keys.log"), peer.tmux.socket_path().to_path_buf(), peer.target.clone());
+                    thread::spawn(move || {
+                        let started = Instant::now();
+                        while !std::fs::read_to_string(&log).unwrap().ends_with("0d") {
+                            assert!(started.elapsed() < Duration::from_secs(10), "the command was never typed");
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        assert!(Command::new("tmux").arg("-S").arg(socket).args(["respawn-pane", "-k", "-t", &target]).status().unwrap().success());
+                    })
+                });
+                let (ok, outcome) = peer.check(refresh);
+                let ended = chrono::Utc::now();
+                let restarted = restarter.is_some();
+                if let Some(r) = restarter {
+                    r.join().unwrap();
+                    let started = Instant::now();
+                    while peer.log("ready.log") != "ready\nready\n" { assert!(started.elapsed() < Duration::from_secs(10), "no restart"); thread::sleep(Duration::from_millis(20)); }
+                }
+                let acc = peerswarm::accounts::list_accounts(&peer.conn, Some("agy")).unwrap().into_iter().find(|a| a.is_active).unwrap();
+                let saved = acc.weekly_remaining_pct.map(|w| (w, acc.five_hour_remaining_pct));
+                let count = |kind: &str| peer.conn.query_row("SELECT COUNT(*) FROM events WHERE kind=?1", [kind], |r| r.get::<_, i64>(0)).unwrap();
+                let (reported, success) = (count("usage.screen_not_restored"), count("usage.refresh") + count("usage.probe"));
+                let keys = format!("2f75736167650d{}", "1b".repeat(want.escapes.len()));
+                let escapes = peer.log("escapes.log");
+                let mut wrong = ok != want.ok || saved != want.saved || peer.keys() != keys || escapes.lines().collect::<Vec<_>>() != want.escapes
+                    || (!restarted && reported != want.reported as i64) || success != want.ok as i64;
+                if saved.is_some() && !want.ok { // saved with the time it was read, before the wait for the screen to close
+                    let at = chrono::DateTime::parse_from_rfc3339(acc.last_checked_at.as_deref().unwrap()).unwrap();
+                    wrong |= (!want.escapes.is_empty() && (ended - at.with_timezone(&chrono::Utc)).num_milliseconds() < 1900) || (refresh && !outcome.starts_with("SavedScreenOpen"));
+                }
+                if wrong {
+                    problems.push(format!("{name}, {height} rows, refresh={refresh}: ok={ok} saved={saved:?} keys={} escapes={escapes:?} reported={reported} success={success} outcome={outcome}", peer.keys()));
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
+}
+
+const AGY_ZERO: Option<(f64, Option<f64>)> = Some((0.0, None)); // 0% weekly. The disabled 5-hour limit is unknown.
+
+/// The live problem in #141: agy's empty prompt box is above its usage screen, so it was read but never closed. Text
+/// above the usage screen does not stop the reading.
+#[test]
+fn test_agy_usage_screen_is_read_and_closed_below_its_prompt() {
+    let good = || AgyWant { escapes: &["panel"], saved: AGY_ZERO, ok: true, reported: false };
+    let quote = ["  Example text", "      └ Models & Quota", "      GEMINI MODELS", "      ↑/↓ Scroll · esc Close"];
+    check_fake_agy(vec![
+        ("real layout, 0% weekly", serde_json::json!({}), good()),
+        ("a moving row above it", serde_json::json!({"moving": true}), good()),
+        ("quoted text in the chat above it", serde_json::json!({"above": quote}), good()),
+        // Only once it is open: in the last 14 rows of an idle screen, this text stops a check from starting.
+        ("idle, with quoted work text above it", serde_json::json!({"quote": "  Mail: it says \"esc to cancel\" while it works"}), good()),
+    ]);
+}
+
+/// Escape can cancel agy's work. So once work shows on the open screen, it is never sent, even if the work stops. A
+/// confirmed reading is kept, and the open screen is reported.
+#[test]
+fn test_agy_gets_no_escape_once_it_shows_work() {
+    let open = |saved| AgyWant { escapes: &[], saved, ok: false, reported: true };
+    let unreadable = agy_panel("└ Models & Quota", "    Example text without a value", "    Example text without a value");
+    check_fake_agy(vec![
+        ("only its status row shows work", serde_json::json!({"work": 0.02, "spinner": false}), open(AGY_ZERO)),
+        ("no reading, and the work stops again", serde_json::json!({"work": 0.02, "work_ends": 1.0, "panel": unreadable}), open(None)),
+    ]);
+}
+
+/// A clear usage screen without a reading is closed, and nothing is saved. On any other screen nothing is pressed.
+#[test]
+fn test_agy_escape_goes_only_to_its_clear_usage_screen() {
+    let none = |escapes: &'static [&'static str], reported: bool| AgyWant { escapes, saved: None, ok: false, reported };
+    let unreadable = agy_panel("└ Models & Quota", "    Example text without a value", "    Example text without a value");
+    let unknown = agy_panel("└ Something else", "    [██████████] 50.00%", "    [██████████] 50.00%");
+    let no_keys = agy_panel("└ Models & Quota", "    [██████████] 50.00%", "    [██████████] 50.00%").into_iter().map(|l| l.replace("esc Close", "esc")).collect::<Vec<_>>();
+    let quote = agy_panel("└ Models & Quota", "    [██████████] 50.00%", "    [██████████] 50.00%");
+    let quote = [&quote[..12], &quote[quote.len() - 1..]].concat();
+    check_fake_agy(vec![
+        ("no reading", serde_json::json!({"panel": unreadable}), none(&["panel"], false)),
+        ("not recognized", serde_json::json!({"panel": unknown}), none(&[], true)),
+        ("no row of keys", serde_json::json!({"panel": no_keys}), none(&[], true)),
+        ("only quoted in the chat", serde_json::json!({"never": true, "above": quote}), none(&[], false)),
+    ]);
+}
+
+#[test]
+fn test_agy_escape_is_refused_after_a_question_draft_or_restart() {
+    let none = |reported: bool| AgyWant { escapes: &[], saved: None, ok: false, reported };
+    check_fake_agy(vec![
+        ("question", serde_json::json!({"question": 0.0}), none(true)),
+        ("draft", serde_json::json!({"draft": 0.0}), none(true)),
+        ("restart", serde_json::json!({"restart": true}), none(false)), // its event depends on how fast the new fake starts
+    ]);
+}
+
+/// At most one Escape. If the screen closes first, none is sent. If it has closed but is still drawn, the one Escape
+/// reaches the main screen. After it, a confirmed reading is kept with its own time. An open screen is also reported.
+#[test]
+fn test_agy_escape_is_sent_once_and_the_reading_is_kept() {
+    let kept = || AgyWant { escapes: &["panel"], saved: AGY_ZERO, ok: false, reported: true };
+    check_fake_agy(vec![
+        ("closes first", serde_json::json!({"closes": 0.05}), AgyWant { escapes: &[], saved: None, ok: false, reported: false }),
+        ("closed, but still drawn", serde_json::json!({"closes_unseen": 0.0}), AgyWant { escapes: &["main"], saved: AGY_ZERO, ok: true, reported: false }),
+        ("a short redraw", serde_json::json!({"old_text": 0.7}), AgyWant { escapes: &["panel"], saved: AGY_ZERO, ok: true, reported: false }),
+        ("old text for longer than the wait", serde_json::json!({"old_text": 5.0}), kept()),
+        ("stays open", serde_json::json!({"escape": "ignored"}), kept()),
+    ]);
 }
 
 /// Switching accounts restarts the CLI, so helpers must still stop it, even where a usage check may go ahead.

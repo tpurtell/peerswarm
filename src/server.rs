@@ -2664,6 +2664,13 @@ fn handle_operator_post(
                         "exhausted": exhausted,
                     }))
                 }
+                Ok(SavedScreenOpen { account_id, observed_at }) => {
+                    version.fetch_add(1, Ordering::Relaxed);
+                    (200, "OK", serde_json::json!({
+                        "ok": true, "code": "saved_screen_open", "peer_id": peer_id,
+                        "account_id": account_id, "observed_at": observed_at,
+                    }))
+                }
                 Ok(RateLimited { retry_after_secs }) => (429, "Too Many Requests", serde_json::json!({
                     "ok": false, "code": "refresh_rate_limited", "error": "Wait before another refresh attempt",
                     "retry_after_secs": retry_after_secs,
@@ -2681,7 +2688,7 @@ fn handle_operator_post(
                             db::append_swarm_log(ws, "WARN", "budget-refresh", &format!("Refresh failed for {peer_id}: {err}"));
                             (500, "Internal Server Error", "refresh_failed", "Usage refresh failed; existing data kept")
                         }
-                        Ok(Refreshed { .. } | RateLimited { .. }) => unreachable!(),
+                        Ok(Refreshed { .. } | SavedScreenOpen { .. } | RateLimited { .. }) => unreachable!(),
                     };
                     (status, reason, serde_json::json!({"ok": false, "code": code, "error": message}))
                 }
