@@ -7322,6 +7322,7 @@ model = "opus"
 
     #[test]
     fn test_fallback_all_queued_to_peer_uses_closed_category_messages() {
+        crate::tmux::enable_process_test_tmux_isolation();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         fs::write(
@@ -7435,6 +7436,7 @@ model = "opus"
 
     #[test]
     fn test_execute_ocr_review_setup_failure_cleans_run_dir_and_falls_back_to_peer() {
+        crate::tmux::enable_process_test_tmux_isolation();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         let git = |args: &[&str]| -> String {
