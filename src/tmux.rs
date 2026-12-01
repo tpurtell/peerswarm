@@ -1202,7 +1202,7 @@ pub fn launch_peers(
             for (idx, cmd) in plan.post_start_commands.iter().enumerate() {
                 let Some(guard) = wait_to_type_after_start(ws, conn, &plan.peer_id, &plan.cli, &plan.tmux_target, launch_started, started_process(&plan.tmux_target), START_INPUT_WAIT) else {
                     log_prompt_not_sent(ws, conn, &plan.peer_id);
-                    not_sent.push(format!("{}: {INPUT_BUSY}, or its prompt wasn't empty", plan.peer_id));
+                    not_sent.push(format!("{}: {INPUT_REFUSED}, or its prompt wasn't empty", plan.peer_id));
                     break;
                 };
                 // A peer that was already running gets this too, in its existing screen.
@@ -1465,7 +1465,7 @@ pub fn restart_peers(
                 let guard = wait_to_type_after_start(ws, conn, &peer_id, &plan.cli, &plan.tmux_target, restarted_at, started_as, START_INPUT_WAIT);
                 if guard.is_none() {
                     log_prompt_not_sent(ws, conn, &peer_id);
-                    eprintln!("peerswarm: {peer_id}: its startup message was not sent: {INPUT_BUSY}, or its prompt wasn't empty. When its prompt is free, send it with `peerswarm nudge`.");
+                    eprintln!("peerswarm: {peer_id}: its startup message was not sent: {INPUT_REFUSED}, or its prompt wasn't empty. When its prompt is free, send it with `peerswarm nudge`.");
                 }
                 guard
             };
@@ -3334,17 +3334,30 @@ impl Drop for PeerInputGuard {
     }
 }
 
-pub(crate) const INPUT_BUSY: &str = "something else is typing in this terminal, or the operator has control of it";
+pub(crate) const INPUT_BUSY: &str = "something else is typing in this terminal";
+pub(crate) const OPERATOR_IN_CONTROL: &str = "the operator has control of this terminal";
+pub(crate) const CONTROL_UNREADABLE: &str = "PeerSwarm couldn't read whether the operator is using this terminal, so nothing was typed this time";
+/// For callers that can't say which of the three it was.
+pub(crate) const INPUT_REFUSED: &str = "something else is typing in this terminal, or the operator has control of it";
 
 pub(crate) const UNSENT_TEXT: &str = "the operator may have unsent text in this terminal, so this waits, for up to 10 minutes after they last typed";
 
 /// For everything that types by itself: the input lock, but not while the operator has control of
 /// this peer's terminal (item #161). Control can only start under this lock, so none can start until
-/// the guard is dropped, and one check covers every key sent before then. If it can't be checked,
-/// this is the same as busy, and the caller tries again as usual.
+/// the guard is dropped, and one check covers every key sent before then. If it can't be read, only
+/// this attempt is refused, and the caller tries again as usual. The inner error is the reason.
+pub(crate) fn peer_input_lock_or_why(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<std::result::Result<PeerInputGuard, &'static str>> {
+    let Some(guard) = try_raw_peer_input_lock(ws, peer_id)? else { return Ok(Err(INPUT_BUSY)) };
+    Ok(match crate::terminal::operator_has_control(conn, peer_id) {
+        Ok(false) => Ok(guard),
+        Ok(true) => Err(OPERATOR_IN_CONTROL),
+        Err(_) => Err(CONTROL_UNREADABLE),
+    })
+}
+
+/// `peer_input_lock_or_why` without the reason.
 pub(crate) fn try_peer_input_lock(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<Option<PeerInputGuard>> {
-    let guard = try_raw_peer_input_lock(ws, peer_id)?;
-    Ok(guard.filter(|_| !crate::terminal::operator_has_control(conn, peer_id).unwrap_or(true)))
+    Ok(peer_input_lock_or_why(ws, conn, peer_id)?.ok())
 }
 
 /// `try_peer_input_lock`, but waits up to `limit` (item #161). Launch, restart and crash recovery
@@ -3402,7 +3415,7 @@ pub(crate) fn started_process(target: &str) -> Option<(i64, i64)> {
 /// Says outside the command's own output that a startup message wasn't sent. It has no prompt text.
 fn log_prompt_not_sent(ws: &Workspace, conn: &Connection, peer_id: &str) {
     let summary = format!(
-        "{peer_id}'s startup message was not sent, and won't be tried again: {INPUT_BUSY}, or it wasn't at an empty prompt afterwards. When its prompt is free, run `peerswarm nudge --peer {peer_id} --message \"activate peerswarm\"`"
+        "{peer_id}'s startup message was not sent, and won't be tried again: {INPUT_REFUSED}, or it wasn't at an empty prompt afterwards. When its prompt is free, run `peerswarm nudge --peer {peer_id} --message \"activate peerswarm\"`"
     );
     let _ = log_event(conn, "peer.prompt_not_sent", peer_id, &summary, None);
     crate::db::append_swarm_log(ws, "WARN", "startup-message", &summary);
@@ -3834,16 +3847,18 @@ pub fn maybe_nudge_peer(
     message: Option<&str>,
     force: bool,
 ) -> Result<NudgeOutcome> {
-    let Some(_input_guard) = try_peer_input_lock(ws, conn, peer_id)? else {
-        return Ok(NudgeOutcome {
-            peer_id: peer_id.to_string(),
-            nudged: false,
-            reason: INPUT_BUSY.to_string(),
-        });
+    let refused = |reason: &str| Ok(NudgeOutcome { peer_id: peer_id.to_string(), nudged: false, reason: reason.to_string() });
+    let _input_guard = match peer_input_lock_or_why(ws, conn, peer_id)? {
+        Ok(guard) => guard,
+        Err(why) => return refused(why),
     };
     // Before any look at the screen, so nothing comes between a look and its key. If it can't be read, wait this time.
-    if !force && crate::terminal::may_have_unsent_text(ws, conn, peer_id).unwrap_or(true) {
-        return Ok(NudgeOutcome { peer_id: peer_id.to_string(), nudged: false, reason: UNSENT_TEXT.to_string() });
+    if !force {
+        match crate::terminal::may_have_unsent_text(ws, conn, peer_id) {
+            Ok(false) => {}
+            Ok(true) => return refused(UNSENT_TEXT),
+            Err(_) => return refused(CONTROL_UNREADABLE),
+        }
     }
     let health = probe_peer_health(ws, conn, peer_id)?;
 
