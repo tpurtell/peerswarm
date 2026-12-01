@@ -89,7 +89,7 @@ mod tests {
         crate::tmux::enable_process_test_tmux_isolation();
         let config = root.join("peerswarm.toml");
         if !config.exists() {
-            std::fs::write(&config, "[project]\nname = \"test\"\nmaster = \"agy\"\n").unwrap();
+            std::fs::write(&config, "[project]\nname = \"test\"\nmaster = \"agy\"\n[peers.agy]\ncli = \"agy\"\nvendor = \"google\"\nmodel = \"m\"\n").unwrap();
         }
         let ws = Workspace::discover(Some(root)).unwrap();
         std::fs::create_dir_all(&ws.work_dir).unwrap();
