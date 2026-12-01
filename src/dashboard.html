@@ -3022,15 +3022,65 @@ function winNow(value, observedAt, resetsAt, now, limit) {
   return { state, current: state === 'current', shown: state === 'current' || state === 'undated', was: value ?? null, at, ahead, reset, passed,
     pace: state === 'current' && reset != null && !passed, next };
 }
-function acctNow(a, now = Date.now()) {
-  const limit = readLimitMs();
+function acctNow(a, now = Date.now(), kind = null) {
+  const limit = readLimitMs(), paid = kind ? paidNow(kind, a, now, limit) : null;
   const weekly = winNow(a.weekly_remaining_pct, a.weekly_observed_at, a.weekly_resets_at, now, limit);
   const five = winNow(a.five_hour_remaining_pct, a.five_hour_observed_at, a.five_hour_resets_at, now, limit);
   const credits = winNow(a.credits_balance, a.credits_observed_at, null, now, limit);
-  return { weekly, five, credits, has: weekly.was != null || five.was != null, next: Math.min(weekly.next, five.next, credits.next) };
+  return { weekly, five, credits, paid, has: weekly.was != null || five.was != null, next: Math.min(weekly.next, five.next, credits.next, paid ? paid.next : Infinity) };
 }
-function acctView(a, now) { // the account as it can be used now: what is not a current value is null
-  const n = acctNow(a, now);
+// ---------- Budget: the paid credits of agy and Claude (item #146) ----------
+// The server may give an account `paid_usage`: for agy a `balance` (an amount of "AI Credits"), for Claude a `spending`
+// (dollars spent out of a limit, until a reset date; for Claude only, $1 is 1 credit). Codex keeps `credits_balance`
+// as it is, and neither is ever read for the other. A value is judged by its own `observed_at` with the rules above
+// (winNow): no other time stands in for it, and it is read from its own account only. A number that is not a number,
+// is negative or is out of range, or a unit not known here, makes the value "not known", never 0; a real 0 is 0.
+// `paid_usage.state` is not read: the page does not say whether credits are in use or used up, and these values go
+// nowhere else (no bar, pace, total, alert or routing).
+const PAID_KIND = { agy: 'balance', claude: 'spending' }, PAID_UNIT = { balance: 'AI Credits', spending: 'USD' }, PAID_MAX = 1e12;
+function paidKind(p) { const who = p ? String(p.cli || p.peer_id || '') : ''; return Object.hasOwn(PAID_KIND, who) ? PAID_KIND[who] : null; }
+function paidNum(v) { return typeof v === 'number' && isFinite(v) && v >= 0 && v <= PAID_MAX ? v : null; }
+function paidTime(v) { // a full time with its zone -> ms, or null. Digits past the millisecond are cut, as not every browser reads them
+  const m = typeof v === 'string' ? /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$/.exec(v) : null;
+  const t = m ? Date.parse(`${m[1]}.${((m[2] || '') + '000').slice(0, 3)}${m[3]}`) : NaN;
+  return isFinite(t) ? t : null;
+}
+function paidNow(kind, a, now, limit) {
+  const pu = a && a.paid_usage, o = pu && typeof pu === 'object' ? pu[kind] : null, v = o && typeof o === 'object' && !Array.isArray(o) && o.unit === PAID_UNIT[kind] ? o : {};
+  const amount = paidNum(v.amount), spent = paidNum(v.spent), at = paidTime(v.observed_at), reset = kind === 'spending' ? paidTime(v.reset_at) : null;
+  const value = kind === 'balance' ? (amount == null ? null : { amount }) : spent == null ? null : { spent, limit: paidNum(v.limit) };   // without a valid amount used there is nothing to show
+  const w = winNow(value, at == null ? null : new Date(at).toISOString(), null, now, limit), passed = reset != null && reset <= now;
+  return Object.assign(w, { kind, reset, passed, next: Math.min(w.next, reset != null && !passed ? reset : Infinity) });
+}
+function paidUsd(v) { const c = Math.round(v * 100) / 100; return '$' + c.toLocaleString('en-US', Number.isInteger(c) ? {} : { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+// The value in words. Claude's amount left is the limit minus the amount used, both from the same reading, and is said
+// only when neither is in doubt: a limit above 0, not less than what was used, and a reset date that has not passed.
+function paidSaid(w) {
+  const v = w.was;
+  if (!v) return { amount: '', used: '' };
+  if (w.kind === 'balance') return { amount: `${v.amount.toLocaleString('en-US', { maximumFractionDigits: 2 })} AI Credits`, used: '' };
+  const used = `${paidUsd(v.spent)}${v.limit != null ? ' of ' + paidUsd(v.limit) : ''} used`;
+  const cents = v.limit > 0 ? Math.round(v.limit * 100) - Math.round(v.spent * 100) : -1;
+  if (cents < 0 || w.passed) return { amount: used, used: '' };
+  const left = paidUsd(cents / 100);
+  return { amount: `${left.slice(1)} ${cents === 100 ? 'credit' : 'credits'} left (${left})`, used };
+}
+function paidWas(w) { return `was ${paidSaid(w).amount} ${agoWords(new Date(w.at).toISOString())}`; }   // for an old value
+function paidTile(w) { // one short line for the tile
+  const s = paidSaid(w).amount;
+  if (!w.shown) return w.was ? `credits not known (${paidWas(w)})` : 'credits not known';
+  return `${/credit/i.test(s) ? '' : 'credits: '}${s}${w.passed ? ' · may be old' : ''}${w.current ? '' : ' · age not known'}`;
+}
+function paidCard(w) { // the "Credits" row of an account card: the value, then what is known about it and its own age
+  const s = paidSaid(w), more = [];
+  if (w.shown && s.used) more.push(s.used);
+  if (w.shown && w.reset != null && !w.passed) more.push(`resets ${new Date(w.reset).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}`);
+  if (w.was && w.passed) more.push('may be old: its reset date has passed');
+  if (w.was) more.push(w.current ? `read ${agoWords(new Date(w.at).toISOString())}` : w.shown ? 'age not known' : paidWas(w));
+  return `<dt>Credits</dt><dd class="num"><span${w.current && !w.passed ? '' : ' style="color:var(--tx3)"'}>${esc(w.shown ? s.amount : 'not known')}</span>${more.length ? `<div class="t3">${esc(more.join(' · '))}</div>` : ''}</dd>`;
+}
+function acctView(a, now, kind) { // the account as it can be used now: what is not a current value is null
+  const n = acctNow(a, now, kind);
   return Object.assign({}, a, { now: n },
     n.weekly.current ? null : { weekly_remaining_pct: null },
     n.weekly.pace ? null : { pace_delta_pct: null, est_hours_left: null, ideal_weekly_remaining_pct: null },
@@ -3038,7 +3088,7 @@ function acctView(a, now) { // the account as it can be used now: what is not a 
     n.credits.current ? null : { credits_balance: null });
 }
 function budgetView(p, now) {
-  const accounts = (p.accounts || []).map(a => acctView(a, now));
+  const accounts = (p.accounts || []).map(a => acctView(a, now, paidKind(p)));
   // The combined figure is the server's, over all of the coordinator's accounts, standby ones too. The page does not
   // know the server's rule for it, so it does not work out its own: the figure is used only when no account's weekly
   // value is old, undated or from before a reset. The same rules as everywhere, and no window's time stands in for another's.
@@ -3099,8 +3149,8 @@ function resetText(w, lead = 'resets in ') { // when the window resets, as far a
   return w.was == null ? '' : 'next reset not known';        // a current value from after the reset, or no reset time at all
 }
 function accountDetail(a, col, p) {
-  const n = a.now || acctNow(a), mine = !!(p && a.is_active && cap('budget.refresh')), s = (mine && BUDGET_RF[p.peer_id]) || {}, who = p ? esc(p.peer_id) : '';
-  if (!n.has && !a.last_checked_at && !mine) {
+  const n = a.now || acctNow(a, undefined, paidKind(p)), mine = !!(p && a.is_active && cap('budget.refresh')), s = (mine && BUDGET_RF[p.peer_id]) || {}, who = p ? esc(p.peer_id) : '';
+  if (!n.has && !a.last_checked_at && !mine && !(n.paid && n.paid.was)) {
     return `<div class="meta" style="font-size:14.5px;color:var(--tx2)"><span>○</span><b>${esc(a.account_id)}</b>${a.plan_usd > 0 ? `<span>$${a.plan_usd}/mo</span>` : ''}<span>· standby, not probed yet</span></div>`;
   }
   // The refresh control belongs to the active account only: that is the account the server reads. Busy is aria-disabled,
@@ -3120,7 +3170,7 @@ function accountDetail(a, col, p) {
   // says "not known" and a line under it gives what the reading was. A window with no value but a reset time says that.
   const line = (label, w, m) => w.was == null && w.reset == null ? '' : `<div class="meta nowrap"><span style="flex:none">${label}</span><b class="num" style="color:var(--tx);flex:none">${w.shown ? pct(w.was, 1) + ' left' : w.was == null ? 'no reading' : 'not known'}</b><span class="spacer"></span><span style="flex:none">${esc(resetText(w))}</span></div>${
       w.current || w.was == null ? '' : `<div class="t3" style="font-size:13px;margin-top:-4px">${esc(w.state === 'undated' ? ageText(w) : wasText(w))}</div>`}${m}`;
-  const cr = n.credits, credits = cr.was == null ? '' : cr.shown ? `${Math.round(cr.was).toLocaleString()} credits${cr.current ? '' : ' · ' + ageText(cr)}` : `credits not known (${wasText(cr, 'credits')})`;
+  const cr = n.credits, credits = cr.was == null || n.paid ? '' : cr.shown ? `${Math.round(cr.was).toLocaleString()} credits${cr.current ? '' : ' · ' + ageText(cr)}` : `credits not known (${wasText(cr, 'credits')})`;
   return `<div style="display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:12px;background:var(--surf2);border:1px solid var(--line)">
     <div class="meta nowrap" style="font-size:14.5px;color:var(--tx)"><span style="color:${a.is_active ? col : 'var(--tx3)'}">${a.is_active ? '●' : '○'}</span><b class="clamp1" style="min-width:0">${esc(a.account_id)}</b>${a.is_active ? tag('active', 'info') : tag('standby')}${a.exhausted ? tag('exhausted', 'blocked') : ''}
       <span class="spacer"></span>${a.plan_usd > 0 ? `<span class="num" style="flex:none">$${a.plan_usd}/mo</span>` : ''}${icon}</div>
@@ -3130,6 +3180,7 @@ function accountDetail(a, col, p) {
     <dl class="kvs" style="font-size:13.5px">
       <dt>Burn</dt><dd class="num">${fmtTok(a.tokens_1h)} / 1 h · ${fmtTok(a.tokens_24h)} / 24 h · ${fmtTok(a.tokens_7d)} / 7 d</dd>
       <dt>Rate</dt><dd class="num" style="display:flex;gap:10px;align-items:baseline;flex-wrap:wrap"><span style="flex:1 0 auto;max-width:100%">${n.weekly.was != null && !n.weekly.current ? 'not known' : rateText(a)}</span>${credits ? `<span style="flex:0 1 auto;min-width:0;color:var(--tx2)">${esc(credits)}</span>` : ''}</dd>
+      ${n.paid ? paidCard(n.paid) : ''}
     </dl></div>`;
 }
 function rateText(a) { // the long form, for the expanded account
@@ -3202,6 +3253,7 @@ function budgetRow(p, inSheet) {
   const h = peerOf(p.peer_id);
   if (!p.accounts || !(p.accounts[0] || {}).now) p = budgetView(p);   // as the readings can be used now
   const act = activeAccount(p);
+  const kind = paidKind(p), mine = (p.accounts || []).find(a => a.is_active), paid = kind ? (mine && mine.now && mine.now.paid) || paidNow(kind, mine, Date.now(), readLimitMs()) : null;   // never another account's
   const n = act.now || acctNow(act), wk = n.weekly, unknown = wk.was != null && !wk.shown;   // there is a weekly reading, and it is old or from before a reset
   const w = wk.shown ? wk.was : wk.was == null ? p.aggregate_remaining_pct : null;        // a value with no time stays visible, marked below
   const stCls = p.routing_status === 'EXHAUSTED' ? 'crit' : (p.routing_status === 'CONSERVE' || p.routing_status === 'MODERATE') ? 'warn' : p.routing_status === 'FAILOVER_READY' ? 'viol' : 'good';
@@ -3219,7 +3271,7 @@ function budgetRow(p, inSheet) {
   const head = `<div class="xp-main">
       <div class="meta nowrap"><span class="pn" style="--pc:${col};font-size:16px;letter-spacing:.03em"><i></i>${esc(p.peer_id.toUpperCase())}</span><span class="clamp1" style="min-width:0">${esc(p.model)}</span><span class="spacer"></span>${state ? pill(state[1], state[0]) : `<span class="pill ${stCls === 'good' ? 'rt-ok' : stCls}">Routing: ${esc(routing)}</span>`}</div>
       <div class="meta nowrap"><span style="flex:1;min-width:0">${meter(w, wk.state === 'undated' ? 'var(--tx3)' : quotaColor(w, col), act.ideal_weekly_remaining_pct)}</span><b class="num" style="color:var(--tx);font-size:15px;flex:none">${unknown ? 'not known' : pct(w) + ' left'}</b></div>
-      <div class="meta nowrap" style="align-items:flex-start"><span class="t3 dots" style="flex:1">${bits.join(' · ') || 'awaiting the first usage probe'}</span>${act.credits_balance != null ? `<span class="t3 num" style="flex:none;white-space:nowrap;color:var(--tx2)">${creditsText(act)}</span>` : ''}</div>
+      <div class="meta nowrap" style="align-items:flex-start${paid ? ';flex-wrap:wrap' : ''}"><span class="t3 dots" style="flex:1${paid ? ' 1 9em' : ''}">${bits.join(' · ') || 'awaiting the first usage probe'}</span>${paid ? `<span class="t3 num" style="flex:0 1 auto;margin-left:auto;text-align:right;color:var(--tx${paid.current && !paid.passed ? '2' : '3'})">${esc(paidTile(paid))}</span>` : act.credits_balance != null ? `<span class="t3 num" style="flex:none;white-space:nowrap;color:var(--tx2)">${creditsText(act)}</span>` : ''}</div>
     </div>`;
   // The server's routing reason, when it can be shown (routingSaid). Its "awaiting first /usage probe", said while a
   // reading is on the card, becomes when the account was last read.
