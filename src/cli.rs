@@ -406,7 +406,7 @@ pub enum AuthCmd {
         /// List active operator sessions (default when no revoke flag is given)
         #[arg(long)]
         list: bool,
-        /// Revoke all active operator sessions across all devices
+        /// Lock: revoke all active operator sessions across all devices and refuse sign-ins already under way
         #[arg(long)]
         revoke_all: bool,
         /// Revoke a single operator session by its short display ID (e.g. s_77c1)
