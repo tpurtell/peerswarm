@@ -30300,24 +30300,44 @@ fn test_known_limit_138_a_failed_saved_time_write_counts_token_rows_again() {
     import.pass();
     assert_eq!(import.tokens("aaa"), (6, 12000, 1), "no more are added once the cursor is saved");
 
-    let result = |import: &SessionImport| {
+    let result = |import: &SessionImport, copies: f64| {
+        // Both fixture rows are ten minutes old (in every window), with 3,000
+        // uncached input tokens at $2/M and 1,000 output tokens at $10/M.
+        let cost = copies * (3000.0 * 2.0 + 1000.0 * 10.0) / 1_000_000.0;
+        let cents = |usd: f64| (usd * 100.0).round() / 100.0;
+        let blended_hr = 0.45 * (cost * 2.0) + 0.35 * (cost / 3.0) + 0.20 * (cost / 24.0);
+        let mut cost_fields = 0;
         let mut report = serde_json::to_value(peerswarm::usage::compute_budget_report(&import.ws, &import.conn).unwrap()).unwrap();
         let mut tokens = Vec::new();
         for peer in report["peers"].as_array_mut().unwrap() {
             let mut parts = vec![peer.clone()];
             parts.extend(peer["accounts"].as_array().unwrap().iter().cloned());
-            for part in &mut parts {
+            let aaa = peer["peer_id"] == "aaa";
+            for (i, part) in parts.iter_mut().enumerate() {
                 let part = part.as_object_mut().unwrap();
                 tokens.push(part["tokens_24h"].as_i64().unwrap());
+                if aaa && (i == 0 || part["account_id"] == "default") {
+                    for field in ["usd_1h", "usd_24h", "usd_7d"] {
+                        assert_eq!(part.remove(field).unwrap().as_f64(), Some(cents(cost)), "{field}");
+                        cost_fields += 1;
+                    }
+                    if i == 0 {
+                        let rate = part.get_mut("pacing").unwrap().as_object_mut().unwrap()
+                            .remove("actual_usd_per_hr").unwrap().as_f64();
+                        assert_eq!(rate, Some(cents(blended_hr)), "actual_usd_per_hr");
+                        cost_fields += 1;
+                    }
+                }
                 for field in ["tokens_1h", "tokens_24h", "tokens_7d", "subagent_tokens_24h", "empirical_tokens_per_pct", "est_hours_left", "last_checked_at", "accounts"] { part.remove(field); }
             }
             *peer = parts.into();
         }
+        assert_eq!(cost_fields, 7, "only the duplicated peer/account's token-derived USD fields differ");
         let advice = peerswarm::schedule::recommend_peer_with_excludes(&import.ws, &import.conn, "feature", "standard", None, true, &[]).unwrap();
         let advice = serde_json::to_value(advice).unwrap();
         (serde_json::json!([report["peers"], report["recommendations"], advice["recommended_peer"]]), tokens)
     };
-    let ((expected, once), (actual, again)) = (result(&normal), result(&import));
+    let ((expected, once), (actual, again)) = (result(&normal, 1.0), result(&import, 3.0));
     assert_eq!(actual, expected, "extra token rows must not change routing, quota readings, pace or advice");
     assert_eq!((once[0], again[0]), (4000, 12000), "token totals are three times too high");
 }
