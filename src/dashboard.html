@@ -449,6 +449,77 @@
     display: inline-flex; align-items: center; justify-content: center; font-variant-numeric: tabular-nums; box-shadow: 0 0 0 2px var(--bg); }
   .followbtn .fb-n[hidden] { display: none; }
 
+  /* ---------- Terminal (#161): the exact screen, shared by Consoles, the terminal and reading mode ---------- */
+  .tv { position: relative; overflow: hidden; background: #03060d; color: #e2e8f0; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; min-width: 0; min-height: 0; }
+  .tv.inpage:not(.zoomed) { touch-action: pan-y; }
+  .tv:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .tv-c { position: absolute; left: 0; top: 0; transform-origin: 0 0; width: max-content; }
+  .tv-s { margin: 0; font-family: var(--mono); font-size: 16px; line-height: 20px; white-space: pre; font-variant-ligatures: none; }
+  .tv-s .ln { height: 20px; overflow: hidden; }
+  .tv-s i { display: inline-block; width: 1ch; height: 20px; overflow: visible; font-style: inherit; vertical-align: top; }
+  .tv-s i.w2 { width: 2ch; }
+  .tv-cur { position: absolute; left: 0; top: 0; width: 1ch; height: 20px; font-family: var(--mono); font-size: 16px; background: rgba(124,196,255,0.45); box-shadow: inset 0 0 0 1px #7cc4ff; }
+  .term-h .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .term-h .iconbtn { width: 40px; height: 40px; margin: -6px 0; color: #cbd5e1; }
+  .term-h .btn { margin: -6px 0; background: #18233a; color: #f1f5f9; border-color: rgba(148,163,184,0.38); }
+  .term-full { position: fixed; left: 0; right: 0; top: var(--vvt, 0px); height: var(--vvh, 100dvh); background: #03060d; color: #f1f5f9; display: flex; flex-direction: column;
+    padding: var(--sat) var(--sar) var(--sab) var(--sal); overscroll-behavior: none; touch-action: none; }
+  .term-full .iconbtn { color: #f1f5f9; }
+  .term-full .tv { flex: 1; }
+  .tm-h { display: flex; align-items: center; gap: 8px; padding: 0 2px 0 12px; min-height: 46px; flex: none; }
+  .tm-h h2 { margin: 0; font-size: 16px; font-weight: 750; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tm-live { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 650; color: #fda4af; white-space: nowrap; }
+  .tm-live::before { content: ''; width: 9px; height: 9px; border-radius: 50%; background: currentColor; }
+  .tm-live.on { color: #4ade80; }
+  .tv.old .tv-c { opacity: 0.5; }
+  .tm-ctl { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 3px 6px 3px 12px; flex: none; font-size: 14px; font-weight: 650; background: #18233a; color: #cbd5e1; box-shadow: inset 4px 0 0 #64748b; }
+  .tm-ctl.you { background: #0c4a6e; color: #fff; box-shadow: inset 4px 0 0 #7cc4ff; }
+  .tm-ctl.other, .tm-ctl.typing { background: #422006; color: #fde68a; box-shadow: inset 4px 0 0 #fbbf24; }
+  .tm-ctl span { flex: 1; min-width: 0; overflow-wrap: anywhere; line-height: 1.25; }
+  .tm-ctl .btn, .tm-note .btn { flex: none; }
+  .tm-note { display: flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px; flex: none; font-size: 14px; line-height: 1.3; background: #3f0d1a; color: #fecdd3; }
+  .tm-note.info { background: #111a2b; color: #cbd5e1; }
+  .tm-note span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .tm-main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .tm-panel { flex: none; background: var(--surf); color: var(--tx); border-top: 1px solid var(--line2); padding: 6px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .tm-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; }
+  .tm-tabs .btn { min-width: 0; padding: 0 8px; }
+  .tm-opts { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; touch-action: pan-y; max-height: 38dvh; }
+  .tm-opt { min-height: 56px; padding: 8px 14px; border-radius: 14px; border: 2px solid var(--accent-line); background: var(--accent-bg); color: var(--tx); font-size: 16px; font-weight: 650; text-align: left; overflow-wrap: anywhere; white-space: normal; }
+  .tm-opt:disabled, .tk:disabled { opacity: 0.4; }
+  .tm-hint { font-size: 13px; color: var(--tx2); line-height: 1.3; }
+  .tk-row { display: flex; gap: 4px; min-width: 0; }
+  .tk { flex: 1 1 0; min-width: 0; height: 42px; padding: 0 1px; border-radius: 8px; border: 1px solid var(--line2); background: var(--surf3); color: var(--tx); font-size: 16px; font-weight: 600; line-height: 1.05;
+    display: inline-flex; flex-direction: column; align-items: center; justify-content: center; overflow: hidden; touch-action: manipulation; }
+  .tk:active { background: var(--accent-bg); border-color: var(--accent-line); }
+  .tk small { white-space: nowrap; font-size: 10px; font-weight: 650; color: var(--tx2); line-height: 1; }
+  .tk.fn { background: var(--surf2); font-size: 14px; }
+  .tk.w2 { flex-grow: 1.6; } .tk.w5 { flex-grow: 5; }
+  .tk.enter { background: #0369a1; border-color: #0369a1; color: #fff; }
+  .tk.once { border: 2px solid var(--accent); background: var(--accent-bg); }
+  .tk.lock { background: #0369a1; border-color: #0369a1; color: #fff; }
+  .tk.lock small { color: #fff; }
+  .tm-text { display: flex; gap: 6px; }
+  .tm-text input { flex: 1; min-width: 0; font-size: 16px; }
+  @media (max-height: 620px) { .tk { height: 37px; } .tm-h { min-height: 42px; } }
+  @media (max-width: 380px) { .tk.fn { font-size: 12px; letter-spacing: -0.02em; } .tk-row { gap: 3px; } .tm-panel { padding: 5px 4px; } }
+  @media (orientation: landscape) and (max-height: 520px) {
+    .tm-main { flex-direction: row; }
+    .tm-panel { width: max(46%, 320px); border-top: 0; border-left: 1px solid var(--line2); overflow-y: auto; touch-action: pan-y; }
+    .tk { height: 36px; } .tk.fn { font-size: 12px; letter-spacing: -0.02em; } .tk-row { gap: 3px; } .tm-opts { max-height: none; }
+    .tm-ctl { min-height: 38px; } .tm-ctl .btn { min-height: 32px; }
+    #readSheet .term-full { flex-direction: row-reverse; }
+    #readSheet .tm-h { flex-direction: column; width: 56px; padding: 4px 0; min-height: 0; gap: 4px; }
+    #readSheet .tm-h h2 { max-width: 54px; font-size: 11px; order: 3; } #readSheet .tm-live { order: 4; font-size: 10px; white-space: normal; text-align: center; flex-direction: column; gap: 2px; }
+    #readSheet .tm-h .grow { display: none; }
+  }
+  @media (min-width: 1024px) and (min-height: 521px) {
+    .tm-main { flex-direction: row; }
+    .tm-panel { width: 440px; border-top: 0; border-left: 1px solid var(--line2); }
+    .tm-opts { max-height: none; }
+  }
+  .tm-h .grow { flex: 1; }
+
   /* ---------- Sheets ---------- */
   .sheet-bg { position: fixed; inset: 0; z-index: 60; background: rgba(2,6,18,0.62); display: none; align-items: flex-end; justify-content: center; }
   .sheet-bg.open { display: flex; }
@@ -766,6 +837,8 @@
     <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></symbol>
     <symbol id="i-chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></symbol>
+    <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></symbol>
+    <symbol id="i-fit" viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12" rx="2"/><path d="M8 10v4M16 10v4M10.5 12h3"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.5v4.6h-4.6"/></symbol>
@@ -959,6 +1032,28 @@
   <div class="imgview" role="dialog" aria-modal="true" aria-labelledby="imgTitle">
     <div class="sheet-h imgbar"><h2 id="imgTitle">Image</h2><a class="openlink" id="imgOpen" target="_blank" rel="noopener noreferrer">Full size ↗</a><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
     <div class="imgstage" id="imgStage"><img id="imgFull" alt="" draggable="false"></div>
+  </div>
+</div>
+
+<!-- The full-screen terminal, and reading mode (it opens over the terminal or a console) -->
+<div class="sheet-bg" id="termSheet" data-sheet="term" style="z-index:72">
+  <div class="term-full" role="dialog" aria-modal="true" aria-labelledby="tmTitle">
+    <div class="tm-h"><h2 id="tmTitle">Terminal</h2><span class="tm-live" id="tmLive" role="status">Not live</span><span class="grow"></span>
+      <button class="iconbtn" data-act="term-fit" aria-label="Fit the whole screen" title="Fit the whole screen"><svg class="ic"><use href="#i-fit"/></svg></button>
+      <button class="iconbtn" data-act="term-read" aria-label="Reading mode, full screen" title="Reading mode, full screen"><svg class="ic"><use href="#i-full"/></svg></button>
+      <button class="iconbtn" id="tmClose" data-act="term-close" aria-label="Close the terminal" title="Close the terminal"><svg class="ic"><use href="#i-x"/></svg></button></div>
+    <div class="tm-ctl" id="tmCtl" role="status"></div>
+    <div id="tmNotes" aria-live="polite"></div>
+    <div class="tm-main"><div class="tv" id="tmView" tabindex="0" role="application" aria-describedby="tmKeysHelp"></div><div class="tm-panel" id="tmPanel" aria-label="Keys and suggestions"></div></div>
+    <span class="sr" id="tmKeysHelp">Keys you type here go to the terminal, including Escape and Tab. Press F6 to move out of the terminal.</span>
+  </div>
+</div>
+<div class="sheet-bg" id="readSheet" data-sheet="read" style="z-index:80">
+  <div class="term-full" role="dialog" aria-modal="true" aria-labelledby="rdTitle">
+    <div class="tm-h"><h2 id="rdTitle">Terminal</h2><span class="tm-live" id="rdLive" role="status">Not live</span><span class="grow"></span>
+      <button class="iconbtn" id="rdFit" data-act="read-fit" aria-label="Switch between full width and the whole screen" title="Full width or whole screen"><svg class="ic"><use href="#i-fit"/></svg></button>
+      <button class="iconbtn" id="rdExit" data-act="read-exit" aria-label="Leave reading mode" title="Leave reading mode"><svg class="ic"><use href="#i-x"/></svg></button></div>
+    <div class="tv" id="rdView"></div>
   </div>
 </div>
 
@@ -1599,7 +1694,7 @@ const SEGS = {
 const UI = Object.assign({
   tab: 'now', seg: { swarm: 'peers', work: 'board', hw: 'gpus' },
   itemKind: 'all', itemGroup: 'status', jobFilter: 'running', mailFilter: 'all',
-  pane: null, paneMode: 'reader', theme: 'auto', undo: 1,
+  pane: null, consoleMode: 'screen', theme: 'auto', undo: 1,
 }, LS.get('ps_ui', {}));
 UI.seg = Object.assign({ swarm: 'peers', work: 'board', hw: 'gpus' }, UI.seg || {});
 function saveUI() { LS.set('ps_ui', UI); }
@@ -1652,6 +1747,7 @@ function applyRoute() {
   else if (a === 'terminal' && b) openTerminalLink(b);
   else if (a === 'github') { setTab('now', null, { keepHash: true }); if (cap('github.intake')) openGhInbound(); }
   else if (a === 'item' && b) { setTab('work', 'board', { keepHash: true }); openItem(b); }
+  else if (a === 'terminal' && b) { setTab(UI.tab, null, { keepHash: true }); openTerminal(b); }   // only opens it; nothing is ever pressed
   else setTab(UI.tab);
 }
 // An alert's link, #terminal/<peer>. It only opens the screen, and never presses or picks anything. Until the terminal
@@ -1691,6 +1787,8 @@ function hideSheet(id) {
   const i = SHEETS.indexOf(id); if (i >= 0) SHEETS.splice(i, 1);
   if (id === 'peerSheet') { PEER_OPEN = null; sessStop(); }
   if (id === 'chatSheet') { CHAT_PEER = null; CHAT_BODY_CACHE = null; }
+  if (id === 'readSheet') readClosed();
+  if (id === 'termSheet') termClosed();
   if (!SHEETS.length) {
     document.body.classList.remove('locked');
     if (LAST_FOCUS && document.contains(LAST_FOCUS)) { try { LAST_FOCUS.focus({ preventScroll: true }); } catch {} }
@@ -2528,20 +2626,25 @@ function renderConsoles(force) {
     (wide ? `<button class="chip" aria-pressed="${!focus}" data-act="pane" data-id="">All</button>` : '') +
     peers.map(p => `<button class="chip" aria-pressed="${focus === p.id}" data-act="pane" data-id="${esc(p.id)}"><i style="width:9px;height:9px;border-radius:50%;background:${pvar(p.id)}"></i>${esc(p.id)}</button>`).join('') +
     `</div><div class="chips">
-     <button class="chip" aria-pressed="${UI.paneMode === 'reader'}" data-act="pane-mode" data-mode="reader" title="Wrapped text, easier on a phone">Reader</button>
-     <button class="chip" aria-pressed="${UI.paneMode === 'raw'}" data-act="pane-mode" data-mode="raw" title="Exact terminal with colours">Raw</button>
+     <button class="chip" aria-pressed="${UI.consoleMode === 'screen'}" data-act="pane-mode" data-mode="screen" title="The whole screen at its real size, scaled to fit. Pinch to zoom.">Screen</button>
+     <button class="chip" aria-pressed="${UI.consoleMode === 'reader'}" data-act="pane-mode" data-mode="reader" title="Wrapped text, easier on a phone">Reader</button>
+     <button class="chip" aria-pressed="${UI.consoleMode === 'raw'}" data-act="pane-mode" data-mode="raw" title="Exact terminal with colours">Raw</button>
      <button class="chip" aria-pressed="${PANES_FROZEN}" data-act="pane-freeze">${PANES_FROZEN ? 'Resume' : 'Freeze'}</button></div>`);
   if (PANES_FROZEN && !force) return;
   const shown = peers.filter(p => !focus || p.id === focus);
   const grid = $('consolesGrid');
-  const mode = UI.paneMode === 'reader' ? 'reader' : 'raw';
+  const mode = ['reader', 'raw'].includes(UI.consoleMode) ? UI.consoleMode : 'screen';
   const shape = shown.map(p => p.id).join('|') + ':' + mode;
   if (grid.dataset.shape !== shape) { // the frames are built only when the set of consoles or the mode changes; output then streams into them
     grid.dataset.shape = shape;
     grid.className = 'terms' + (shown.length > 1 ? ' multi' : '');
     grid.innerHTML = shown.map(p => `<div class="termwrap" style="margin-bottom:12px"><div class="term">
-      <div class="term-h"><span><b style="color:${peerHex(p.id, p.vendor)}">${esc(p.id.toUpperCase())}</b> · <span id="termst-${esc(p.id)}"></span></span><span id="termat-${esc(p.id)}"></span></div>
-      <pre class="term-b ${mode === 'reader' ? 'reader' : ''}" id="term-${esc(p.id)}" tabindex="0" aria-label="${esc(p.id)} console, read only"></pre></div>${followBtn(`term:${p.id}:${mode}`)}</div>`).join('');
+      <div class="term-h"><span class="grow"><b style="color:${peerHex(p.id, p.vendor)}">${esc(p.id.toUpperCase())}</b> · <span id="termst-${esc(p.id)}"></span> · <span id="termat-${esc(p.id)}"></span></span>
+        <button class="iconbtn" data-act="console-read" data-id="${esc(p.id)}" aria-label="Read ${esc(p.id)}'s console full screen" title="Reading mode, full screen"><svg class="ic"><use href="#i-full"/></svg></button>
+        <button class="btn sm" data-act="term-open" data-id="${esc(p.id)}" aria-label="Open ${esc(p.id)}'s terminal">Open</button></div>
+      ${mode === 'screen' ? `<div class="tv inpage" id="term-${esc(p.id)}" role="img" aria-label="${esc(p.id)}'s screen, view only"></div></div></div>`
+        : `<pre class="term-b ${mode === 'reader' ? 'reader' : ''}" id="term-${esc(p.id)}" tabindex="0" aria-label="${esc(p.id)} console, read only"></pre></div>${followBtn(`term:${p.id}:${mode}`)}</div>`}`).join('');
+    if (mode === 'screen') shown.forEach(p => { const el = $('term-' + p.id); el._view = termView(el, { page: true }); });
   }
   shown.forEach(p => {
     const s = PANES[p.id], el = $('term-' + p.id), key = `term:${p.id}:${mode}`;
@@ -2551,6 +2654,14 @@ function renderConsoles(force) {
     const sig = s ? `${s.content_hash}|${PANE_REDACTION_REV || ''}|${s.width}x${s.height}|${rendered}` : '-';
     if (el._sig === sig) return;
     el._sig = sig;
+    if (mode === 'screen') {
+      if (!s) { el._view.clear(); el.style.height = '96px'; return; }
+      el._view.draw(consoleScreen(s));
+      el.style.height = '';
+      el.style.aspectRatio = String(el._view.w / el._view.h || 0.8);
+      el._view.resized();
+      return;
+    }
     streamRender(key, el, el, !s ? ['<span style="color:#9aa8bc">(pane not running, or waiting for the first capture)</span>']
       : mode === 'reader' ? readerText(s.plain_content).split('\n').map(esc) : ansiLines(s.ansi_content));
   });
@@ -6796,6 +6907,690 @@ function ansiLines(raw) { // one html string per line; colour state carries acro
   return lines;
 }
 
+// ---------- Terminal (#161) ----------
+// Three parts: the exact screen (termView), reading mode, and the terminal that the operator controls. Nothing here
+// keeps screen text or typed text anywhere but in this page, and closing, signing out or changing coordinator clears
+// it. Only the operator's own tap, key or pick sends anything.
+
+// One html string per row. Like ansiLines, but exact: it also draws reverse video, underline and line-drawing
+// characters, and every character that a fallback font could draw at another width gets its own box, so columns line up.
+const TV_WIDE = /\p{Emoji_Presentation}|\uFE0F|[\u1100-\u115F\u2E80-\u303E\u3041-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uA000-\uA4CF\uA960-\uA97F\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]|[\u{20000}-\u{3FFFD}]/u;
+const TV_ACS = { '`': '◆', a: '▒', f: '°', g: '±', j: '┘', k: '┐', l: '┌', m: '└', n: '┼', o: '⎺', p: '⎻', q: '─', r: '⎼', s: '⎽', t: '├', u: '┤', v: '┴', w: '┬', x: '│', y: '≤', z: '≥', '{': 'π', '|': '≠', '}': '£', '~': '·' };
+function tvCells(text) {
+  const parts = typeof Intl !== 'undefined' && Intl.Segmenter ? [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(text)].map(x => x.segment) : Array.from(text);
+  return parts.map(g => /^[\x20-\x7e]$/.test(g) ? esc(g) : `<i${TV_WIDE.test(g) ? ' class="w2"' : ''}>${esc(g)}</i>`).join('');
+}
+function termLines(raw) {
+  const lines = ['']; let a = {}, acs = false, last = 0, m;
+  const add = (txt) => txt.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, '').split('\n').forEach((t, i) => {
+    if (i) lines.push('');
+    if (!t) return;
+    if (acs) t = Array.from(t, c => TV_ACS[c] || c).join('');
+    let fg = a.fg, bg = a.bg; const st = [];
+    if (a.inv) { const f = fg; fg = bg || '#03060d'; bg = f || '#e2e8f0'; }
+    if (fg) st.push('color:' + fg);
+    if (bg) st.push('background:' + bg);
+    if (a.bold) st.push('font-weight:700');
+    if (a.dim) st.push('opacity:0.7');
+    if (a.ital) st.push('font-style:italic');
+    if (a.under || a.strike) st.push(`text-decoration:${a.under ? 'underline' : ''}${a.strike ? ' line-through' : ''}`);
+    const cells = tvCells(t);
+    lines[lines.length - 1] += st.length ? `<span style="${st.join(';')}">${cells}</span>` : cells;
+  });
+  const num = (x) => Math.max(0, Math.min(255, parseInt(x, 10) || 0));
+  const colour = (p) => p[0] === '5' ? ansi256(num(p[1])) : `rgb(${num(p[p.length - 3])},${num(p[p.length - 2])},${num(p[p.length - 1])})`;
+  const re = /\x1b\[([0-9:;]*)m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b[@-_]|\x0e|\x0f/g;
+  while ((m = re.exec(raw || '')) !== null) {
+    add(raw.slice(last, m.index));
+    last = re.lastIndex;
+    if (m[0] === '\x0e' || m[0] === '\x0f') { acs = m[0] === '\x0e'; continue; }
+    if (m[1] === undefined) continue;
+    const codes = (m[1] || '0').split(';');
+    for (let i = 0; i < codes.length; i++) {
+      const sub = codes[i].split(':'), c = parseInt(sub[0] || '0', 10);
+      if (c === 38 || c === 48 || c === 58) { // a colour: the rest of it is in this code (":") or in the next ones (";")
+        let p = sub.slice(1);
+        if (!p.length) { p = codes[i + 1] === '5' ? codes.slice(i + 1, i + 3) : codes.slice(i + 1, i + 5); i += p.length; }
+        if (c === 38) a.fg = colour(p); else if (c === 48) a.bg = colour(p);
+      }
+      else if (c === 0) a = {};
+      else if (c === 1) a.bold = true;
+      else if (c === 2) a.dim = true;
+      else if (c === 3) a.ital = true;
+      else if (c === 4) a.under = sub[1] !== '0';
+      else if (c === 7) a.inv = true;
+      else if (c === 9) a.strike = true;
+      else if (c === 22) a.bold = a.dim = false;
+      else if (c === 23) a.ital = false;
+      else if (c === 24) a.under = false;
+      else if (c === 27) a.inv = false;
+      else if (c === 29) a.strike = false;
+      else if (c >= 30 && c <= 37) a.fg = ANSI_16[c - 30];
+      else if (c === 39) a.fg = null;
+      else if (c >= 40 && c <= 47) a.bg = ANSI_16[c - 40];
+      else if (c === 49) a.bg = null;
+      else if (c >= 90 && c <= 97) a.fg = ANSI_16[c - 82];
+      else if (c >= 100 && c <= 107) a.bg = ANSI_16[c - 92];
+    }
+  }
+  add((raw || '').slice(last));
+  return lines;
+}
+
+// One screen in a box: it fits the box, and pinch, wheel, double tap and drag zoom and move it. Drawing new output never
+// changes the zoom or the place. opts: page (it is inside a page that scrolls), width (start at full width, at the
+// bottom), refit (always fit again when the box changes size)
+function termView(stage, opts = {}) {
+  stage.innerHTML = '<div class="tv-c"><pre class="tv-s"></pre><div class="tv-cur" hidden></div></div>';
+  const box = stage.firstChild, pre = box.firstChild, cur = box.lastChild, pts = new Map();
+  const v = { w: 0, h: 0, used: 0, s: 1, x: 0, y: 0, mode: opts.width ? 'width' : 'all', zoomed: false, rows: [], size: '' };
+  const fitAll = () => Math.min(stage.clientWidth / v.w, stage.clientHeight / v.h) || 1;
+  const clamp = (at, room, size) => size <= room ? (room - size) / 2 : Math.max(room - size, Math.min(0, at));
+  function apply() {
+    v.x = clamp(v.x, stage.clientWidth, v.w * v.s); v.y = clamp(v.y, stage.clientHeight, v.h * v.s);
+    box.style.transform = `translate(${v.x}px, ${v.y}px) scale(${v.s})`;
+    stage.classList.toggle('zoomed', v.zoomed);
+  }
+  function zoomAt(s, px, py) {
+    const min = fitAll(), to = Math.max(min, Math.min(Math.max(min * 8, 3), s));
+    v.x = px - (px - v.x) * to / v.s; v.y = py - (py - v.y) * to / v.s; v.s = to;
+    v.zoomed = to > min * 1.02;
+    apply();
+  }
+  v.fit = (mode) => {
+    if (mode) v.mode = mode;
+    if (!v.w || !stage.clientWidth) return;
+    v.s = v.mode === 'width' ? stage.clientWidth / v.w : fitAll();
+    v.zoomed = v.s > fitAll() * 1.02;
+    v.x = 0; v.y = v.mode === 'width' ? Math.min(0, stage.clientHeight - v.used * 20 * v.s) : 0;   // at the last row with text or the cursor, not at blank rows below it
+    apply();
+  };
+  v.resized = () => { if (opts.refit || !v.zoomed || v.s < fitAll()) v.fit(); else apply(); };
+  v.draw = ({ rows, cols, height, cursor }) => {
+    for (let i = 0; i < rows.length; i++) {
+      if (v.rows[i] === rows[i]) continue;
+      if (!pre.children[i]) pre.insertAdjacentHTML('beforeend', '<div class="ln"></div>');
+      pre.children[i].innerHTML = rows[i];
+    }
+    while (pre.children.length > rows.length) pre.lastElementChild.remove();
+    v.rows = rows.slice();
+    v.used = Math.max(cursor ? cursor.y + 1 : 0, rows.reduce((last, html, i) => html.replace(/<[^>]*>/g, '').trim() ? i + 1 : last, 0));
+    pre.style.width = cols + 'ch';
+    cur.hidden = !cursor;
+    if (cursor) cur.style.transform = `translate(${Math.min(cursor.x, cols - 1)}ch, ${cursor.y * 20}px)`;
+    const size = cols + 'x' + height, rect = pre.getBoundingClientRect();
+    const w = rect.width / (v.s || 1);
+    if (w && (size !== v.size || !v.w)) { v.size = size; v.w = w; v.h = height * 20; v.fit(); }
+  };
+  v.clear = () => { pre.textContent = ''; cur.hidden = true; v.rows = []; v.size = ''; v.w = v.h = 0; v.zoomed = false; };
+  const at = (e) => { const r = stage.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  const pair = () => { const [a, b] = [...pts.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y), x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
+  let tapAt = 0, moved = 0;
+  stage.addEventListener('pointerdown', (e) => {
+    const p = at(e);
+    if (pts.size < 2) pts.set(e.pointerId, p);
+    if (!opts.page || v.zoomed || pts.size === 2) { try { stage.setPointerCapture(e.pointerId); } catch {} }
+    moved = 0;
+    if (pts.size === 1) {
+      if (Date.now() - tapAt < 320) { tapAt = 0; if (v.zoomed) v.fit('all'); else zoomAt(v.s * 2.5, p.x, p.y); }
+      else tapAt = Date.now();
+    } else tapAt = 0;
+  });
+  stage.addEventListener('pointermove', (e) => {
+    const was = pts.get(e.pointerId); if (!was) return;
+    const before = pts.size === 2 ? pair() : null, now = at(e);
+    pts.set(e.pointerId, now);
+    moved += Math.hypot(now.x - was.x, now.y - was.y);
+    if (moved > 6) tapAt = 0;
+    if (before) {
+      const after = pair();
+      if (before.d > 0) { v.x += after.x - before.x; v.y += after.y - before.y; zoomAt(v.s * after.d / before.d, after.x, after.y); }
+    } else if (v.zoomed) { v.x += now.x - was.x; v.y += now.y - was.y; apply(); }
+  });
+  const up = (e) => pts.delete(e.pointerId);
+  ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(n => stage.addEventListener(n, up));
+  stage.addEventListener('wheel', (e) => {
+    if (opts.page && !e.ctrlKey && !v.zoomed) return;   // an ordinary wheel scrolls the page
+    e.preventDefault();
+    if (e.ctrlKey || !v.zoomed) { const p = at(e); zoomAt(v.s * Math.exp(-e.deltaY / 300), p.x, p.y); }
+    else { v.x -= e.deltaX; v.y -= e.deltaY; apply(); }
+  }, { passive: false });
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(() => v.resized()).observe(stage);
+  return v;
+}
+// A saved console capture: its last rows are the visible screen. Scrollback comes first.
+function consoleScreen(s) {
+  const all = termLines(String(s.ansi_content || '').replace(/\n$/, ''));
+  return { rows: all.slice(-s.height), cols: s.width, height: s.height, cursor: null };
+}
+// The phone's own keyboard and the browser's toolbars change the part of the page that can be seen. Follow that part.
+(function () {
+  const vp = window.visualViewport; if (!vp) return;
+  const set = () => {
+    const st = document.documentElement.style;
+    st.setProperty('--vvh', Math.round(vp.height * vp.scale) + 'px');
+    st.setProperty('--vvt', Math.round(vp.offsetTop) + 'px');
+  };
+  vp.addEventListener('resize', set); vp.addEventListener('scroll', set); set();
+  ['gesturestart', 'gesturechange'].forEach(n => document.addEventListener(n, (e) => { if (READ || TERM) e.preventDefault(); }, { passive: false }));   // iOS page zoom
+})();
+
+// ---- Reading mode: only the screen. It can't send keys, and it never starts or renews control. ----
+let READ = null, READ_VIEW = null;   // READ: { peer, from: 'console' | 'terminal', back }
+function openReading(peer, from) {
+  READ_VIEW = READ_VIEW || termView($('rdView'), { width: true, refit: true });
+  READ = { peer, from, back: document.activeElement };
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();   // a phone keyboard closes
+  $('rdTitle').textContent = peer;
+  openSheet('readSheet');
+  READ_VIEW.clear(); READ_VIEW.mode = 'width';
+  readDraw();
+  // The whole page is already filled, so it makes no difference if the browser refuses or has no full screen.
+  const el = $('readSheet'), full = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (full) { try { Promise.resolve(full.call(el)).catch(() => {}); } catch {} }
+}
+setInterval(() => { if (READ && READ.from === 'console' && !document.hidden) readDraw(); }, 1000);
+function fullEl() { return document.fullscreenElement || document.webkitFullscreenElement || null; }
+function readDraw() {
+  if (!READ) return;
+  let live = false, text = '';
+  if (READ.from === 'terminal') {
+    if (!TERM) return;
+    if (TERM.screen) READ_VIEW.draw(TERM.screen);
+    live = termLive(); text = termLiveText();
+  } else {
+    const s = PANES[READ.peer];
+    if (s) { if (READ.sig !== s.content_hash) { READ.sig = s.content_hash; READ_VIEW.draw(consoleScreen(s)); } }
+    live = !!s && CONN === 'live' && !PANES_FROZEN;
+    text = live ? 'Live' : !s ? 'No screen' : PANES_FROZEN ? 'Frozen' : `Not live · ${agoWords(s.updated_at)}`;
+  }
+  $('rdLive').textContent = text; $('rdLive').classList.toggle('on', live);
+  $('rdView').classList.toggle('old', !live);
+}
+function readClosed() {
+  const was = READ; if (!was) return;
+  READ = null; READ_VIEW.clear();
+  if (fullEl()) { try { Promise.resolve((document.exitFullscreen || document.webkitExitFullscreen).call(document)).catch(() => {}); } catch {} }
+  if (was.from === 'terminal' && TERM) {
+    if (TERM.control && performance.now() - TERM.renewedAt > 14000) termEnded('Your control ended while you were reading. Your next key takes it again.');
+    else if (TERM.control) termKeep();   // back in the terminal: check it at once
+    termPaint(); termPoll();
+  }
+  requestAnimationFrame(() => { const el = was.from === 'terminal' ? $('tmView') : was.back; if (el && document.contains(el)) el.focus({ preventScroll: true }); });
+}
+['fullscreenchange', 'webkitfullscreenchange'].forEach(n => document.addEventListener(n, () => {
+  if (READ && READ.full && !fullEl()) closeSheet('readSheet');   // leaving the browser's full screen leaves reading mode
+  else if (READ) READ.full = !!fullEl();
+}));
+
+// ---- The terminal ----
+// TERM is one open terminal. Every answer is checked against it, so a late one never shows on another.
+let TERM = null, TERM_VIEW = null, TERM_WAITING = null;   // TERM_WAITING: the coordinator to open after signing in
+const TERM_LETTERS = ['qwertyuiop', 'asdfghjkl', 'zxcvbnm'];
+const TERM_SYMBOLS = [['1234567890', '-/:;()$&@"', ".,?!'`"], ['[]{}#%^*+=', '_\\|~<>', '']];
+const TERM_PLAIN = { enter: 'Enter', tab: 'Tab', escape: 'Escape', backspace: 'Backspace' };   // tmux changes or garbles these with Ctrl or Shift
+// The same bytes as another key. Shown while Ctrl is on, so none of them is a hidden way to press that key.
+const TERM_SAME = { m: 'Enter', j: 'New line', i: 'Tab', h: 'Bksp', '[': 'Escape' };
+
+// What the server lets through. `why` is why it wouldn't be sent: no other key ever goes in its place.
+function termKey(key, mods) { // key: a name (more than one letter) or one character
+  const ctrl = !!mods.ctrl, alt = !!mods.alt, shift = !!mods.shift;
+  if (key.length > 1 && /^[a-z0-9]+$/.test(key)) {
+    const label = [ctrl && 'Ctrl', alt && 'Alt', shift && 'Shift', TERM_PLAIN[key] || key].filter(Boolean).join('+');
+    if (TERM_PLAIN[key] && (ctrl || (shift && (alt || key !== 'tab')))) return { why: `tmux can't send ${label} correctly, so nothing was sent.` };
+    return { send: { key, ctrl, alt, shift }, label };
+  }
+  if (!ctrl && !alt) return { send: { text: shift && /^[a-z]$/.test(key) ? key.toUpperCase() : key }, label: 'Text' };
+  const ch = shift && !ctrl && /^[a-z]$/.test(key) ? key.toUpperCase() : key;
+  const label = [ctrl && 'Ctrl', alt && 'Alt', ch === ' ' ? 'Space' : ctrl ? ch.toUpperCase() : ch].filter(Boolean).join('+');
+  if (!/^[\x20-\x7e]$/.test(ch) || (ctrl && !/^[a-zA-Z@[\\\]^_ /?]$/.test(ch))) return { why: `tmux can't send ${label} correctly, so nothing was sent.` };
+  const same = ctrl && TERM_SAME[ch.toLowerCase()];
+  return { send: { key: ch, ctrl, alt, shift: false }, label: same ? `${label} (the same as ${alt ? 'Alt+' : ''}${same})` : label };
+}
+// A physical key: null means leave it to the browser. 'wait' means that it is part of something longer.
+const TERM_PHYSICAL = { Enter: 'enter', Tab: 'tab', Escape: 'escape', Backspace: 'backspace', Delete: 'delete', ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right', Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown' };
+function termPhysical(e) {
+  if (e.isComposing || e.keyCode === 229 || ['Dead', 'Process', 'Unidentified'].includes(e.key)) return 'wait';
+  if (e.metaKey || e.key === 'F6') return null;
+  const mods = { ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey };
+  if (TERM_PHYSICAL[e.key]) return { key: TERM_PHYSICAL[e.key], mods };
+  if (/^F([1-9]|1[0-2])$/.test(e.key)) return { key: e.key.toLowerCase(), mods };
+  if (Array.from(e.key).length !== 1) return null;   // Shift, CapsLock and so on
+  if (e.ctrlKey && e.shiftKey && /^v$/i.test(e.key)) return null;   // paste
+  if (e.getModifierState && e.getModifierState('AltGraph')) return { key: e.key, mods: {} };
+  if (e.altKey && !/^[\x20-\x7e]$/.test(e.key)) { // a Mac's Option key gives another character: use the key itself
+    const k = /^Key([A-Z])$/.exec(e.code || ''), d = /^Digit([0-9])$/.exec(e.code || '');
+    if (k) return { key: e.shiftKey ? k[1] : k[1].toLowerCase(), mods: { ctrl: e.ctrlKey, alt: true } };
+    if (d) return { key: d[1], mods: { ctrl: e.ctrlKey, alt: true } };
+  }
+  return { key: e.key, mods: { ctrl: e.ctrlKey, alt: e.altKey } };   // the character already has its Shift
+}
+function termTapMod(state) { return state === 'off' ? 'once' : state === 'once' ? 'lock' : 'off'; }
+
+function openTerminal(peer) {
+  if (!peerOf(peer)) { toast(`There is no coordinator named ${peer}.`, { error: true }); return; }
+  if (!AUTH.session) { termSignIn(peer); return; }
+  TERM_WAITING = null;
+  if (TERM) termClosed();
+  TERM_VIEW = TERM_VIEW || termView($('tmView'));
+  const T = TERM = { peer, cli: peerOf(peer).cli || '', screen: null, info: null, hash: '', pane: '', okAt: 0, polling: false, timer: 0, fastUntil: 0, openedAt: performance.now(),
+    control: null, renewedAt: 0, seq: 0, queue: [], busy: false, lost: false, typing: false, mods: { ctrl: 'off', alt: 'off', shift: 'off' },
+    last: '', tab: '', page: 'abc', phone: false, options: [], optionsAt: 0, note: null, problem: '', alerts: null };
+  $('tmTitle').textContent = peer;
+  $('tmTitle').style.color = peerHex(peer, peerOf(peer).vendor);
+  $('tmView').setAttribute('aria-label', `${peer}'s terminal`);
+  TERM_VIEW.clear();
+  openSheet('termSheet', '#terminal/' + encodeURIComponent(peer));
+  T.tick = setInterval(() => { if (T === TERM) { termLivePaint(); readDraw(); } }, 500);
+  T.keep = setInterval(() => { if (T === TERM) termKeep(); }, 5000);
+  T.alertTick = setInterval(() => { if (T === TERM) termAlerts(); }, 15000);
+  termPaint(); termPoll(); termAlerts();
+  requestAnimationFrame(() => { if (T === TERM) $('tmView').focus({ preventScroll: true }); });
+}
+function termSignIn(peer) { // opens by itself once this device is signed in
+  TERM_WAITING = peer;
+  toast(`Sign in to open ${peer}'s terminal.`, { ms: 8000 });
+  openSettings();
+  clearInterval(termSignIn._t);
+  const until = Date.now() + 10 * 60000;
+  termSignIn._t = setInterval(() => {
+    if (!TERM_WAITING || Date.now() > until) { clearInterval(termSignIn._t); TERM_WAITING = null; }
+    else if (AUTH.session && SNAP) { clearInterval(termSignIn._t); const p = TERM_WAITING; closeAllSheets(); openTerminal(p); }
+  }, 500);
+}
+function termForget(T) { // drops everything that was shown, typed or waiting to be sent
+  clearTimeout(T.timer); clearInterval(T.tick); clearInterval(T.keep); clearInterval(T.alertTick);
+  T.queue = []; T.screen = T.info = null; T.options = []; T.hash = '';
+  if (TERM_VIEW) TERM_VIEW.clear();
+  const input = $('tmText'); if (input) input.value = '';
+  $('tmPanel').innerHTML = ''; $('tmPanel')._html = null; $('tmNotes').innerHTML = ''; $('tmCtl').innerHTML = '';
+}
+function termClosed() {
+  const T = TERM; if (!T) return;
+  TERM = null;
+  if (READ && READ.from === 'terminal') hideSheet('readSheet');
+  termRelease(T);
+  termForget(T);
+}
+function termSignedOut() {
+  TERM_WAITING = null;
+  if (READ) { READ_VIEW.clear(); if (SHEETS.includes('readSheet')) hideSheet('readSheet'); }
+  if (!TERM) return;
+  TERM.control = null;
+  hideSheet('termSheet');
+}
+// Not the page's usual request helper, because it sends a refused request again. These are sent once.
+async function termFetch(url, body, ms, keepalive) {
+  const stop = new AbortController(), t = setTimeout(() => stop.abort(), ms);
+  try {
+    const r = await fetch(url, { method: body ? 'POST' : 'GET', credentials: 'same-origin', cache: 'no-store', signal: stop.signal, keepalive: !!keepalive,
+      headers: Object.assign({ 'X-PeerSwarm-Session': '1' }, body ? { 'Content-Type': 'application/json' } : {}), body: body ? JSON.stringify(body) : undefined });
+    const d = await r.json().catch(() => null);
+    return { status: r.status, d: d || {}, ok: r.ok && !!d };
+  } finally { clearTimeout(t); }
+}
+async function termPoll() {
+  const T = TERM; if (!T || T.polling || document.hidden) return;
+  clearTimeout(T.timer);
+  T.polling = true;
+  const started = performance.now();
+  try {
+    const r = await termFetch(`/api/terminal/screen?peer=${encodeURIComponent(T.peer)}&have=${T.hash}`, null, 5000);
+    if (T !== TERM) return;
+    if (r.status === 401) { authRequired(false); return; }
+    if (!r.ok) T.problem = r.d.error || (r.status === 404 ? 'This server has no terminal yet.' : `The screen can't be read (HTTP ${r.status}).`);
+    else { T.problem = ''; T.okAt = performance.now(); termShow(T, r.d, started); }
+  } catch { if (T === TERM) T.problem = ''; }   // no answer: "Not live" already says so
+  finally {
+    T.polling = false;
+    if (T === TERM) {
+      termPaint(); readDraw();
+      if (!document.hidden) T.timer = setTimeout(termPoll, performance.now() < T.fastUntil ? 120 : 500);
+    }
+  }
+}
+function termShow(T, d, started) {
+  if (T.pane && d.pane !== T.pane) { // another process: control was for the old one
+    if (T.control) termEnded(`${T.peer}'s terminal restarted, so your control ended.`);
+  }
+  T.pane = d.pane; T.info = d; T.cli = d.cli || T.cli;
+  if (d.ansi !== undefined) {
+    T.hash = d.hash;
+    T.screen = { rows: termLines(d.ansi), cols: d.cols, height: d.height, cursor: d.cursor && d.cursor.on && !d.mode ? d.cursor : null };
+    TERM_VIEW.draw(T.screen);
+    const opts = (d.options || []).map(o => ({ id: o.id, label: o.label, hash: d.hash }));
+    const same = JSON.stringify(opts.map(o => [o.id, o.label])) === JSON.stringify(T.options.map(o => [o.id, o.label]));
+    if (!same) T.optionsAt = performance.now();   // a tap meant for the old list must not pick from the new one
+    T.options = opts;
+    if (!T.tab) T.tab = opts.length ? 'options' : 'keys';   // chosen once, so the panel never changes under a thumb
+  }
+  const tag = d.control && d.control.known ? d.control.tag : undefined;
+  if (T.control && tag !== undefined && tag !== T.control.tag && started > T.control.at) {
+    T.lost = !!tag;
+    termEnded(tag ? 'Another device took control.' : 'Your control ended. Your next key takes it again.');
+  }
+}
+function termLive() { return !!TERM && !TERM.problem && !!TERM.okAt && performance.now() - TERM.okAt < 2500; }
+function termLiveText() {
+  if (!TERM || !TERM.okAt) return TERM && performance.now() - TERM.openedAt < 2500 ? 'Connecting…' : 'Not live';
+  return termLive() ? 'Live' : `Not live · ${Math.round((performance.now() - TERM.okAt) / 1000)} s old`;
+}
+function termLivePaint() {
+  const live = termLive();
+  $('tmLive').textContent = termLiveText(); $('tmLive').classList.toggle('on', live);
+  $('tmView').classList.toggle('old', !live);
+  if (TERM._live !== live) { TERM._live = live; termPaintNotes(); }
+}
+function termEnded(why) {
+  const T = TERM; if (!T) return;
+  T.control = null; T.queue = []; T.last = '';
+  T.mods = { ctrl: 'off', alt: 'off', shift: 'off' };
+  T.note = { text: why };
+}
+function termRelease(T) {
+  const c = T.control; if (!c) return;
+  T.control = null;
+  termFetch('/api/terminal/control', { peer: T.peer, action: 'end', control: c.id }, 5000, true).catch(() => {});   // if it's lost, control ends by itself in 15 s
+}
+async function termKeep() {
+  const T = TERM; if (!T || !T.control || READ || document.hidden) return;
+  const c = T.control, at = performance.now();
+  try {
+    const r = await termFetch('/api/terminal/control', { peer: T.peer, action: 'keep', control: c.id }, 4000);
+    if (T !== TERM || T.control !== c) return;
+    if (r.ok) T.renewedAt = at;
+    else if (r.status === 401) authRequired(false);
+    else if (r.status === 409) { termEnded('Your control ended. Your next key takes it again.'); termPaint(); }
+  } catch {}
+}
+async function termTake(T, fromOther) {
+  for (let tries = 0; tries < 2; tries++) {
+    const at = performance.now();
+    let r;
+    try { r = await termFetch('/api/terminal/control', { peer: T.peer, pane: T.pane, action: 'take', from_other: fromOther }, 8000); }
+    catch { if (T === TERM) T.note = { text: "Control couldn't be taken, so nothing was sent.", bad: true }; return false; }
+    if (r.ok && (T !== TERM || document.hidden)) { T.control = { id: r.d.control }; termRelease(T); return false; }   // it was closed or hidden meanwhile
+    if (T !== TERM) return false;
+    if (r.status === 401) { authRequired(false); return false; }
+    if (r.ok) { T.control = { id: r.d.control, tag: r.d.tag, at }; T.renewedAt = at; T.seq = 0; T.lost = false; return true; }
+    if (r.d.code === 'other_device') { T.lost = true; T.note = { text: 'Another device has control, so nothing was sent.', bad: true }; return false; }
+    if (r.d.code !== 'peerswarm_typing') { T.note = { text: r.d.error || "Control couldn't be taken, so nothing was sent.", bad: true }; return false; }
+    T.typing = true; termPaint();   // wait a little longer, once
+  }
+  T.note = { text: 'PeerSwarm is still typing, so nothing was sent. Try again soon.', bad: true };
+  return false;
+}
+// Sends one request at a time, in order. Anything but a clear "sent" stops what is waiting, because it was typed for
+// a screen that may now be different. Nothing is ever sent a second time.
+async function termSend(what, body, ms) {
+  const T = TERM;
+  const r = await termFetch('/api/terminal/' + what, Object.assign({ peer: T.peer, pane: T.pane, control: T.control.id, seq: ++T.seq }, body), ms).catch(() => null);
+  if (T !== TERM) return null;
+  T.fastUntil = performance.now() + 2500;
+  if (r && r.ok && r.d.result && r.d.result !== 'unknown') { T.renewedAt = performance.now(); T.last = T.last.replace(/^Sending/, 'Sent'); return r.d; }
+  T.queue = []; T.last = '';
+  if (r && r.status === 401) { authRequired(false); return null; }
+  if (r && r.status >= 400 && r.status < 500 && r.d.code && r.d.code !== 'repeated') {
+    if (r.d.code === 'control_ended' || r.d.code === 'pane_changed') termEnded(r.d.error);
+    else T.note = { text: r.d.error, bad: true };
+  } else {
+    // This control is never used again. So if the request is only late, the next key's control ends it first.
+    termEnded('It may have been sent. Check the screen before you send anything else.');
+    T.note.bad = true;
+  }
+  return null;
+}
+async function termPump() {
+  const T = TERM; if (!T || T.busy) return;
+  T.busy = true;
+  try {
+    while (T === TERM && T.queue.length && !READ) {
+      if (T.lost) { T.queue = []; T.note = { text: 'Another device has control, so nothing was sent.', bad: true }; break; }
+      if (!T.control && !await termTake(T, false)) { T.queue = []; break; }
+      T.typing = false;
+      const keys = [];
+      for (let bytes = 0; T.queue.length && keys.length < 32;) {
+        const k = T.queue[0], size = k.text ? new TextEncoder().encode(k.text).length : 0, prev = keys[keys.length - 1];
+        if (bytes + size > 1800 && keys.length) break;
+        T.queue.shift(); bytes += size;
+        if (k.text && prev && prev.text) prev.text += k.text; else keys.push(Object.assign({}, k));
+      }
+      if (!keys.length) break;
+      termPaint();
+      if (!await termSend('keys', { keys }, 10000)) break;
+      clearTimeout(T.timer); termPoll();
+    }
+  } finally {
+    T.busy = false; T.typing = false;
+    if (T === TERM) { termPaint(); clearTimeout(T.timer); termPoll(); }
+  }
+}
+// Every key, from the page or from a real keyboard. A modifier that is on for one key turns off after it.
+function termPress(key, real) {
+  const T = TERM; if (!T || READ) return;
+  const on = (m) => T.mods[m] !== 'off' || !!(real && real[m]);
+  const k = termKey(key, { ctrl: on('ctrl'), alt: on('alt'), shift: on('shift') });
+  if (termCan() !== '') return;
+  for (const m in T.mods) if (T.mods[m] === 'once') T.mods[m] = 'off';
+  if (k.why) { T.note = { text: k.why, bad: true }; T.last = ''; }
+  else { T.note = null; T.last = k.label === 'Text' ? '' : `Sending ${k.label}.`; T.queue.push(k.send); termPump(); }
+  termPaint();
+}
+function termCan() { // why keys can't be used, or ''
+  const i = TERM && TERM.info;
+  return !i || !TERM.pane ? 'Waiting for the screen.' : !i.control_on ? 'View only. Terminal control is switched off on the server.' : i.dead ? `${TERM.peer} isn't running, so there's nothing to control.`
+    : i.mode ? 'copy' : i.input_unsafe ? "tmux would send these keys to other panes too, or this pane's input is off, so keys are off." : '';
+}
+function termText(text) { // literal text: from the box, a paste, or a suggestion from the phone's keyboard
+  const T = TERM; if (!T || READ || !text) return false;
+  if (/[\r\n\u2028\u2029]/.test(text)) { T.note = { text: "Paste one line at a time. New lines aren't sent, because they would press Enter.", bad: true }; termPaint(); return false; }
+  if (/[\x00-\x1f\x7f-\x9f]/.test(text)) { T.note = { text: "That text has control characters, so nothing was sent.", bad: true }; termPaint(); return false; }
+  if (new TextEncoder().encode(text).length > 1800) { T.note = { text: 'That text is too long. Send it in smaller parts.', bad: true }; termPaint(); return false; }
+  if (termCan() !== '') return false;
+  T.note = null; T.last = 'Sending text, without Enter.';
+  T.queue.push({ text }); termPump(); termPaint();
+  return true;
+}
+async function termPick(id, hash) {
+  const T = TERM;
+  const option = T && !READ && T.options.find(o => o.id === id && o.hash === hash);
+  if (!option || T.busy || termCan() !== '' || performance.now() - T.optionsAt < 600) return;
+  T.busy = true; T.note = { text: `Sending “${option.label}”.` };
+  termPaint();
+  try {
+    if (T.lost) { T.note = { text: 'Another device has control, so nothing was sent.', bad: true }; return; }
+    if (!T.control && !await termTake(T, false)) return;
+    T.typing = false;
+    const d = await termSend('option', { option: id, hash }, 30000);
+    if (d && T === TERM) {
+      const sent = (d.sent || []).join(', then ');
+      T.note = d.result === 'done' ? { text: `Done. Sent ${sent}.` } : { text: `Stopped. Sent ${sent}. The screen wasn't what was expected, so nothing else was sent. Check it.`, bad: true };
+    }
+  } finally {
+    T.busy = false; T.typing = false;
+    if (T === TERM) { if (T.queue.length) termPump(); termPaint(); clearTimeout(T.timer); termPoll(); }
+  }
+}
+async function termAlerts() { // the alerts part may not be there yet: the terminal works the same without it
+  const T = TERM; if (!T || T.alerts === false || document.hidden) return;
+  try {
+    const r = await termFetch('/api/operator/prompt/alerts', { peer: T.peer }, 5000);
+    if (T !== TERM) return;
+    if ([404, 405].includes(r.status)) T.alerts = false;
+    else if (r.ok && Array.isArray(r.d.alerts)) T.alerts = { list: r.d.alerts, devices: r.d.devices };
+    termPaintNotes();
+  } catch {}
+}
+async function termSeen(id) {
+  const T = TERM; if (!T) return;
+  try {
+    const r = await termFetch('/api/operator/prompt/seen', { peer: T.peer, id }, 5000);
+    if (T !== TERM) return;
+    if (!r.ok) T.note = { text: r.d.error || "Seen couldn't be saved.", bad: true };
+  } catch { if (T === TERM) T.note = { text: "Seen couldn't be saved.", bad: true }; }
+  termAlerts(); termPaint();
+}
+
+function termPaint() {
+  const T = TERM; if (!T) return;
+  const c = $('tmCtl'), i = T.info, tag = i && i.control && i.control.tag;
+  const state = T.typing ? 'typing' : T.control ? 'you' : (tag || T.lost) ? 'other' : 'view';
+  c.className = 'tm-ctl ' + state;
+  put('tmCtl', state === 'typing' ? '<span>PeerSwarm is typing. Waiting a moment.</span>'
+    : state === 'you' ? `<span>You're controlling ${esc(T.peer)}. ${esc(T.last || "PeerSwarm won't type here.")}</span><button class="btn sm" data-act="term-done">Done</button>`
+    : state === 'other' ? `<span>Another device or tab has control of ${esc(T.peer)}.</span><button class="btn sm" data-act="term-take">Take control</button>`
+    : `<span>${!i ? `Opening ${esc(T.peer)}…` : i.control_on ? `Viewing ${esc(T.peer)}. PeerSwarm can type here until your first key takes control.` : `View only: ${esc(T.peer)}`}</span>`);
+  termLivePaint(); termPaintNotes(); termPaintPanel();
+}
+function termPaintNotes() {
+  const T = TERM; if (!T) return;
+  const can = termCan(), rows = [];
+  if (T.problem) rows.push(`<div class="tm-note"><span>${esc(T.problem)}${T.screen ? ' This is the last screen.' : ''}</span></div>`);
+  else if (T.okAt && !termLive()) rows.push('<div class="tm-note"><span>Connection lost. This is the last screen, so it may have changed.</span></div>');
+  if (can === 'copy') rows.push('<div class="tm-note"><span>tmux is in copy mode, so keys are off. This shows the live screen, not the part that tmux scrolled to.</span><button class="btn sm" data-act="term-leave">Leave copy mode</button></div>');
+  else if (can && T.info) rows.push(`<div class="tm-note info"><span>${esc(can)}</span></div>`);
+  if (T.note) rows.push(`<div class="tm-note ${T.note.bad ? '' : 'info'}"><span>${esc(T.note.text)}</span><button class="btn sm" data-act="term-note-x" aria-label="Hide this message">OK</button></div>`);
+  if (T.alerts && T.alerts.list) T.alerts.list.filter(a => a && !a.seen_at).slice(0, 2).forEach(a => rows.push(
+    `<div class="tm-note info"><span>Alert: ${esc(a.label || 'needs you')}${a.first && a.first.at ? ` · ${esc(agoWords(a.first.at))}` : ''}</span><button class="btn sm" data-act="term-seen" data-id="${esc(a.id)}">Mark seen</button></div>`));
+  put('tmNotes', rows.join(''));
+}
+function termPaintPanel() {
+  const T = TERM, can = termCan(), off = can ? 'disabled' : '';
+  if (T.info && !T.info.control_on) { $('tmPanel').hidden = true; return; }
+  $('tmPanel').hidden = false;
+  if (T.phone && T.tab === 'keys' && $('tmText')) { termPaintMods(); return; }   // never redraw a box that is being typed in
+  const key = (k, label, cls = '', aria = '') => `<button class="tk ${cls}" data-act="term-key" data-key="${esc(k)}" ${off} ${aria ? `aria-label="${esc(aria)}"` : ''}>${label}</button>`;
+  const ctrl = T.mods.ctrl !== 'off', shift = T.mods.shift !== 'off';
+  const char = (c) => {
+    const bad = ctrl && termKey(c, { ctrl: true }).why, same = ctrl && TERM_SAME[c];
+    return `<button class="tk" data-act="term-key" data-key="${esc(c)}" ${bad ? 'disabled' : off} ${same ? `aria-label="Ctrl+${esc(c)}, the same as ${same}"` : ''}>${esc(shift && !ctrl ? c.toUpperCase() : c)}${same ? `<small>${same === 'New line' ? 'Line' : same}</small>` : ''}</button>`;
+  };
+  const mod = (m, label) => `<button class="tk fn ${T.mods[m] === 'off' ? '' : T.mods[m]}" data-act="term-mod" data-mod="${m}" aria-pressed="${T.mods[m] !== 'off'}" aria-label="${label}: ${T.mods[m] === 'off' ? 'off' : T.mods[m] === 'once' ? 'on for one key' : 'stays on'}">${label}<small>${T.mods[m] === 'once' ? 'one key' : T.mods[m] === 'lock' ? 'stays on' : '&nbsp;'}</small></button>`;
+  const row = (...k) => `<div class="tk-row">${k.join('')}</div>`;
+  const meta = row(key('escape', T.cli === 'agy' ? 'Esc<small>can stop</small>' : 'Esc', 'fn', T.cli === 'agy' ? "Escape. It may stop agy's current work." : 'Escape'), key('tab', 'Tab', 'fn'), key('backtab', '⇧Tab', 'fn', 'Shift+Tab'), mod('ctrl', 'Ctrl'), mod('alt', 'Alt'), mod('shift', 'Shift'))
+    + row(key('home', 'Home', 'fn'), key('end', 'End', 'fn'), key('pageup', 'PgUp', 'fn', 'Page Up'), key('pagedown', 'PgDn', 'fn', 'Page Down'), key('left', '←', '', 'Left'), key('down', '↓', '', 'Down'), key('up', '↑', '', 'Up'), key('right', '→', '', 'Right'));
+  const agy = T.cli === 'agy' ? `<div class="tm-hint">In agy, Escape${ctrl ? ' (and Ctrl+[)' : ''} may stop its current work.</div>` : '';
+  let body;
+  if (T.tab === 'options') {
+    const soon = performance.now() - T.optionsAt < 600;
+    if (soon) { clearTimeout(T.optT); T.optT = setTimeout(() => { if (T === TERM) termPaintPanel(); }, 650); }
+    body = T.options.length
+      ? `<div class="tm-hint">Nothing is sent until you pick one. Each one works only on this exact screen.</div><div class="tm-opts">${T.options.map(o => `<button class="tm-opt" data-act="term-pick" data-id="${esc(o.id)}" data-hash="${esc(o.hash)}" ${can || T.busy || soon ? 'disabled' : ''}>${esc(o.label)}</button>`).join('')}</div>`
+      : '<div class="tm-hint">There are no suggestions for this screen. Use the keyboard.</div>';
+  } else if (T.phone) {
+    body = `${meta}<div class="tm-text"><input class="field" id="tmText" type="text" ${off} autocomplete="off" enterkeyhint="send" placeholder="Text, without Enter" aria-label="Text to send. Enter is not pressed." /><button class="btn primary" data-act="term-type" ${off}>Send text</button></div>
+      ${row(`<button class="tk fn w2" data-act="term-phone">Keys</button>`, key('backspace', '⌫', 'fn w2', 'Backspace'), key('enter', 'Enter', 'enter w5'))}`;
+  } else {
+    const letters = T.page === 'abc', rows = letters ? TERM_LETTERS : TERM_SYMBOLS[T.page === '123' ? 0 : 1];
+    const next = { abc: ['123', '123'], 123: ['#+=', '#+='], '#+=': ['abc', 'abc'] }[T.page];
+    body = meta + agy + row(...[...rows[0]].map(char)) + row(...[...rows[1]].map(char))
+      + row(`<button class="tk fn w2" data-act="term-page" data-page="${next[0]}">${next[1]}</button>`, ...[...rows[2]].map(char), key('backspace', '⌫', 'fn w2', 'Backspace'))
+      + row(`<button class="tk fn w2" data-act="term-phone" aria-label="Use this device's keyboard">Text…</button>`, key('delete', 'Del', 'fn w2', 'Delete'), key(' ', 'Space', 'w5'), key('enter', 'Enter', 'enter w5'));
+  }
+  put('tmPanel', `<div class="tm-tabs" role="group" aria-label="What to show"><button class="btn sm" data-act="term-tab" data-tab="options" aria-pressed="${T.tab === 'options'}">Suggestions${T.options.length ? ` (${T.options.length})` : ''}</button>
+    <button class="btn sm" data-act="term-tab" data-tab="keys" aria-pressed="${T.tab !== 'options'}">Keyboard</button></div>${body}`);
+}
+function termPaintMods() { // the modifiers only, around a box that is being typed in
+  document.querySelectorAll('#tmPanel [data-act="term-mod"]').forEach(b => {
+    const st = TERM.mods[b.dataset.mod];
+    b.classList.toggle('once', st === 'once'); b.classList.toggle('lock', st === 'lock');
+    b.setAttribute('aria-pressed', String(st !== 'off'));
+    b.setAttribute('aria-label', `${b.dataset.mod}: ${st === 'off' ? 'off' : st === 'once' ? 'on for one key' : 'stays on'}`);
+    b.querySelector('small').textContent = st === 'once' ? 'one key' : st === 'lock' ? 'stays on' : '\u00A0';
+  });
+  document.querySelectorAll('#tmPanel [data-act="term-key"], #tmPanel [data-act="term-type"], #tmText').forEach(b => { b.disabled = !!termCan(); });
+}
+function termSendBox() {
+  const input = $('tmText'); if (!input) return;
+  if (termText(input.value)) input.value = '';
+}
+const TERM_ACT = {
+  'term-open'(d) { openTerminal(d.id); },
+  'term-close'() { closeSheet('termSheet'); },
+  'term-fit'() { TERM_VIEW.fit('all'); },
+  'term-read'() { if (TERM) openReading(TERM.peer, 'terminal'); },
+  'console-read'(d) { openReading(d.id, 'console'); },
+  'read-exit'() { closeSheet('readSheet'); },
+  'read-fit'() { READ_VIEW.fit(READ_VIEW.zoomed && READ_VIEW.mode === 'width' ? 'all' : 'width'); },
+  'term-done'() { if (TERM) { termRelease(TERM); termEnded(''); TERM.note = null; termPaint(); termPoll(); } },
+  async 'term-take'() {
+    const T = TERM; if (!T || T.busy) return;
+    T.busy = true;
+    try { if (await termTake(T, true)) T.note = null; } finally { T.busy = false; T.typing = false; if (T === TERM) { termPaint(); termPoll(); } }
+  },
+  'term-tab'(d) { if (TERM) { TERM.tab = d.tab; termPaint(); } },
+  'term-page'(d) { if (TERM) { TERM.page = d.page; termPaint(); } },
+  'term-phone'() { if (TERM) { TERM.phone = !TERM.phone; $('tmPanel').innerHTML = ''; $('tmPanel')._html = null; termPaint(); if (TERM.phone && $('tmText')) $('tmText').focus(); } },
+  'term-mod'(d) { if (TERM) { TERM.mods[d.mod] = termTapMod(TERM.mods[d.mod]); termPaint(); } },
+  'term-key'(d) { if (d.key === 'backtab') termPress('tab', { shift: true }); else termPress(d.key); },
+  'term-type'() { termSendBox(); },
+  'term-pick'(d) { termPick(d.id, d.hash); },
+  'term-note-x'() { if (TERM) { TERM.note = null; termPaint(); } },
+  'term-seen'(d) { termSeen(d.id); },
+  async 'term-leave'() { // works only in copy mode, and never sends the CLI a key
+    const T = TERM; if (!T || T.busy || READ) return;
+    T.busy = true;
+    try { if (T.control || await termTake(T, false)) { if (await termSend('keys', { leave_copy_mode: true }, 10000)) T.note = null; } }
+    finally { T.busy = false; T.typing = false; if (T === TERM) { termPaint(); termPoll(); } }
+  },
+};
+// Capture, before the page's own shortcuts: Escape goes to the terminal and never closes it.
+document.addEventListener('keydown', (e) => {
+  const top = SHEETS[SHEETS.length - 1];
+  if (top === 'readSheet') { // nothing is ever sent from here
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (!e.repeat) closeSheet('readSheet'); }
+    else if (e.key === 'Tab') { // only its two buttons
+      e.preventDefault(); (document.activeElement === $('rdExit') ? $('rdFit') : $('rdExit')).focus();
+    }
+    return;
+  }
+  if (!TERM || top !== 'termSheet') return;
+  const inBox = e.target && e.target.id === 'tmText', inView = e.target === $('tmView') || e.target === document.body;
+  if (e.key === 'F6') { e.preventDefault(); e.stopPropagation(); (inView ? $('tmClose') : $('tmView')).focus(); return; }
+  if (inBox && e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); e.stopPropagation(); if (!e.repeat) termSendBox(); return; }
+  if (e.key === 'Escape' && (e.isComposing || e.keyCode === 229)) { e.stopPropagation(); return; }   // it ends the composing
+  if (!inView && e.key !== 'Escape') {
+    if (e.key === 'Tab' && !inBox) termTrap(e);
+    return;   // the buttons and the text box work as usual
+  }
+  const k = termPhysical(e);
+  if (!k) return;
+  e.stopPropagation();
+  if (k === 'wait') { if (TERM && !inBox) { TERM.note = { text: 'To type accents or other languages, use Text… on the keyboard.' }; termPaint(); } return; }
+  e.preventDefault();
+  if (e.repeat && (k.key === 'enter' || k.key === 'escape')) return;   // holding one down must not answer the next prompt
+  termPress(k.key, k.mods);
+}, true);
+function termTrap(e) { // Tab moves between the terminal and its buttons, and stays inside
+  const all = [...$('termSheet').querySelectorAll('button:not(:disabled), input:not(:disabled), [tabindex="0"]')].filter(x => x.offsetParent);
+  const i = all.indexOf(document.activeElement), to = all[(i + (e.shiftKey ? all.length - 1 : 1)) % all.length];
+  if (to) { e.preventDefault(); to.focus(); }
+}
+document.addEventListener('paste', (e) => {
+  if (READ || !TERM || SHEETS[SHEETS.length - 1] !== 'termSheet') return;
+  const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+  if (e.target && e.target.id === 'tmText') { if (/[\r\n]/.test(text.trim())) { e.preventDefault(); termText(text); } return; }   // the box would join the lines
+  e.preventDefault(); termText(text);
+});
+// Ctrl and Alt from the page with one letter from a phone's keyboard. If the browser can't stop the letter from going
+// into the box, it only goes there. So it is never sent twice.
+document.addEventListener('beforeinput', (e) => {
+  if (!TERM || READ || !e.target || e.target.id !== 'tmText' || !e.cancelable || e.isComposing) return;
+  if (e.inputType !== 'insertText' || !e.data || Array.from(e.data).length !== 1) return;
+  if (TERM.mods.ctrl === 'off' && TERM.mods.alt === 'off') return;
+  e.preventDefault(); termPress(e.data);
+});
+document.addEventListener('visibilitychange', () => {
+  if (READ && !document.hidden) readDraw();
+  if (!TERM) return;
+  if (!document.hidden) { termPoll(); return; }
+  clearTimeout(TERM.timer);
+  TERM.queue = [];
+  if (TERM.control) { termRelease(TERM); termEnded('Your control ended when you left this page. Your next key takes it again.'); }
+});
+window.addEventListener('pagehide', () => { if (TERM) { TERM.queue = []; termRelease(TERM); } });
+// ---------- End of terminal ----------
+
 // ---------- Charts (theme-aware: inks and grid come from the page tokens) ----------
 function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 function chartSetup(id) {
@@ -7023,6 +7818,7 @@ function authRequired(whole) {
   const hadSession = AUTH.session;
   AUTH.session = false;
   sessStop();
+  termSignedOut();
   if (whole) { AUTH.lockAll = true; disconnectSse(); }
   // Only a device that WAS signed in holds data it may no longer show: wipe it by reloading into the locked state.
   // A device that never had a session (a server that leaves the snapshot open) just gets the lock card: no reload, no loop.
@@ -7627,7 +8423,7 @@ const ACT = {
   sub(d) { openSubagentBrief(d.id); },
   artifact(d) { openArtifact(d.path); },
   pane(d) { UI.pane = d.id || null; saveUI(); renderConsoles(true); },
-  'pane-mode'(d) { UI.paneMode = d.mode; saveUI(); renderConsoles(true); },
+  'pane-mode'(d) { UI.consoleMode = d.mode; saveUI(); renderConsoles(true); },
   'pane-freeze'() { PANES_FROZEN = !PANES_FROZEN; renderConsoles(true); },
   'mail-filter'(d) { UI.mailFilter = d.f; MAIL_LIMIT = 25; saveUI(); renderSwarm(); },
   'job-filter'(d) { UI.jobFilter = d.f; JOB_LIMIT = 40; saveUI(); renderHw(); },
@@ -7685,6 +8481,7 @@ const ACT = {
     else if (ACT[n.act]) ACT[n.act](n);
   },
 };
+Object.assign(ACT, TERM_ACT);
 document.addEventListener('click', (ev) => {
   if (ev.target.closest('a')) return;
   const el = ev.target.closest('[data-act]');
@@ -7900,7 +8697,7 @@ async function bootstrap() {
   if (urlTok || hasInbox) {
     params.delete('token'); params.delete('inbox');
     const clean = params.toString();
-    window.history.replaceState({}, '', window.location.pathname + (clean ? '?' + clean : '') + (wantInbox ? '#now' : window.location.hash));
+    window.history.replaceState({}, '', window.location.pathname + (clean ? '?' + clean : '') + (wantInbox && !window.location.hash.startsWith('#terminal/') ? '#now' : window.location.hash));
   }
   updateAuthBar();
   document.body.dataset.tab = UI.tab;
