@@ -3431,12 +3431,18 @@ pub fn maybe_nudge_peer(
                 health.unacked_count.max(1)
             )
         });
+    // Save it first, so a busy database can never hide this nudge from the backlog waits. A claim is already saved.
+    if !claimed {
+        if let Err(err) = crate::nudge::note_other_nudge(conn, peer_id) {
+            return Ok(NudgeOutcome {
+                peer_id: peer_id.to_string(),
+                nudged: false,
+                reason: format!("nothing was typed, because this nudge could not be saved first: {err:#}"),
+            });
+        }
+    }
     send_tmux_line(&health.tmux_target, &text)?;
 
-    if !claimed {
-        // If this fails, the time saved below still counts as the last nudge.
-        let _ = crate::nudge::note_other_nudge(conn, peer_id);
-    }
     conn.execute(
         "UPDATE peers SET last_nudge_at = ?1, nudge_count = nudge_count + 1 WHERE id = ?2",
         params![now_iso(), peer_id],

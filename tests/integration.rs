@@ -15844,7 +15844,7 @@ fn test_backlog_nudge_claim_is_atomic() {
 }
 
 /// A process that stops between its claim and typing still used up that nudge. And when typing starts, the claim is
-/// already saved and the database lock is free.
+/// already saved and the database lock is free. A normal or forced nudge that cannot be saved first is never typed.
 #[test]
 fn test_backlog_nudge_claim_counts_after_a_crash_and_no_lock_is_held_while_typing() {
     let mut peer = nudge_peer("agy", &plain_idle("agy"));
@@ -15875,6 +15875,23 @@ fn test_backlog_nudge_claim_counts_after_a_crash_and_no_lock_is_held_while_typin
     assert!(lock_was_free, "the database lock was held while typing");
     assert_ne!(saved, before, "the claim was not saved before typing");
     keys.push_str(&nudge_keys("agy", 3));
+    assert_eq!(peer.keys(), keys);
+
+    // No backlog now, so these are not claims. Their save fails, then works.
+    peer.conn.execute("UPDATE messages SET acked_at=?1", [nudge_time(0)]).unwrap();
+    backlog_nudge_is_due(&peer);
+    let before = peerswarm::db::get_meta(&peer.conn, "nudge.backlog.agy");
+    peer.conn.execute_batch("CREATE TRIGGER no_save BEFORE INSERT ON schema_meta WHEN NEW.key LIKE 'nudge.backlog.%'
+        BEGIN SELECT RAISE(ABORT, 'fixture rejected save'); END").unwrap();
+    for force in [false, true] {
+        let out = tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, force).unwrap();
+        assert_eq!((out.nudged, peer.keys()), (false, keys.clone()), "wrong nudge, not saved first (force={force}): {}", out.reason);
+        assert!(out.reason.contains("fixture rejected save"), "something else stopped it, so this proves nothing: {}", out.reason);
+    }
+    assert_eq!(peerswarm::db::get_meta(&peer.conn, "nudge.backlog.agy"), before);
+    peer.conn.execute_batch("DROP TRIGGER no_save").unwrap();
+    assert!(tmux::maybe_nudge_peer(&peer.ws, &peer.conn, "agy", None, false).unwrap().nudged, "missed nudge: normal, after the save works");
+    keys.push_str(&nudge_keys("agy", 1));
     assert_eq!(peer.keys(), keys);
 }
 

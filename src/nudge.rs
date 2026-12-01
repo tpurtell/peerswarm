@@ -13,7 +13,7 @@
 use crate::models::PeerRecord;
 use crate::proc_util::is_process_alive;
 use crate::tmux::get_peer_record;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::types::Value;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 const WAITS_SECS: [i64; 4] = [600, 1200, 2400, 3600];
 /// The wait after the record is found missing or invalid.
 const HOLD_SECS: i64 = 3600;
+/// The longest note_other_nudge waits for the write lock.
+const SAVE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -147,13 +149,121 @@ pub fn claim_backlog_nudge(conn: &Connection, peer_id: &str) -> Result<Option<St
     Ok(None)
 }
 
-/// Records any other nudge, so that the next backlog nudge counts from it. It
-/// never shortens a wait. Call it before `peers.last_nudge_at` is updated.
+/// Saves any other nudge, so that the next backlog nudge counts from it. Call
+/// it just before typing, and type nothing if it fails: after typing, a busy
+/// database could lose both this and `peers.last_nudge_at`, and then a backlog
+/// nudge could come early. The write lock is taken before the record is read,
+/// so a claim cannot land in between and be replaced by an older step, time or
+/// hold. The lock is released before this returns. It waits only briefly for
+/// the lock, because the screen was already checked. It refuses inside the
+/// caller's transaction: that would hold the lock while typing, and a rollback
+/// after typing would lose the record. No caller nudges inside one.
 pub(crate) fn note_other_nudge(conn: &Connection, peer_id: &str) -> Result<()> {
+    if !conn.is_autocommit() {
+        bail!("the caller holds a database transaction");
+    }
+    let usual_ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+    conn.busy_timeout(SAVE_LOCK_WAIT)?;
+    let locked = Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+    conn.busy_timeout(std::time::Duration::from_millis(usual_ms.max(0) as u64))?;
+    let tx = locked?;
     let now = Utc::now();
-    let record = match load(conn, &get_peer_record(conn, peer_id)?, now)? {
-        Ok(record) => new_record(conn, peer_id, now, step_now(conn, peer_id, &record)?, record.hold_until.filter(|t| *t > now))?,
+    let loaded = load(&tx, &get_peer_record(&tx, peer_id)?, now)?;
+    #[cfg(test)]
+    tests::after_read();
+    let record = match loaded {
+        Ok(record) => new_record(&tx, peer_id, now, step_now(&tx, peer_id, &record)?, record.hold_until.filter(|t| *t > now))?,
         Err(new) => new,
     };
-    save(conn, peer_id, &record)
+    save(&tx, peer_id, &record)?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static AFTER_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Runs the test's step, if any, between note_other_nudge's read and its save.
+    pub(super) fn after_read() {
+        if let Some(step) = AFTER_READ.with(|s| s.borrow_mut().take()) {
+            step();
+        }
+    }
+
+    fn saved(conn: &Connection) -> Record {
+        serde_json::from_str(&crate::db::get_meta(conn, &key("agy")).unwrap()).unwrap()
+    }
+
+    /// When the next backlog nudge is due, if nothing is acknowledged.
+    fn due(record: &Record) -> DateTime<Utc> {
+        record.at + Duration::seconds(WAITS_SECS[record.step])
+    }
+
+    /// A claim is due between this save's read and its write. The order is fixed, and no timing is involved.
+    #[test]
+    fn another_nudges_save_never_shortens_a_claimed_wait() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let open = || {
+            let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+            conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+            conn
+        };
+        let (conn, other) = (open(), open());
+        let two_hours_ago = Utc::now() - Duration::hours(2);
+        conn.execute("INSERT OR REPLACE INTO peers(id, vendor, role, last_nudge_at, nudge_count) VALUES('agy', 'google', 'peer', ?1, 1)",
+            params![two_hours_ago.to_rfc3339()]).unwrap();
+        let old = Record { at: two_hours_ago, step: 1, through: 0, acked: 0, hold_until: None };
+        save(&conn, "agy", &old).unwrap();
+
+        let claim = std::rc::Rc::new(RefCell::new(None));
+        let result = claim.clone();
+        AFTER_READ.with(|s| *s.borrow_mut() = Some(Box::new(move || {
+            let outcome = claim_backlog_nudge(&other, "agy");
+            let record = matches!(outcome, Ok(None)).then(|| saved(&other));
+            *result.borrow_mut() = Some((outcome.map_err(|e| e.to_string()), record));
+        })));
+        note_other_nudge(&conn, "agy").unwrap();
+        let (outcome, claimed) = claim.borrow_mut().take().expect("the claim was never tried, so this proves nothing");
+        let last = saved(&conn);
+        if let Some(claimed) = claimed {
+            assert!(last.step >= claimed.step && last.at >= claimed.at && due(&last) >= due(&claimed),
+                "wrong nudge: a later save shortened a claimed wait, from {claimed:?} to {last:?}");
+        }
+        assert!(outcome.unwrap_err().contains("locked"), "the claim must not get in between");
+        assert_eq!((last.step, last.hold_until), (1, None));
+        assert!(last.at > old.at);
+        assert!(claim_backlog_nudge(&conn, "agy").unwrap().is_some(), "wrong nudge: one was just saved");
+
+        // The other order: the claim first. This save keeps its longer wait, and a hold.
+        save(&conn, "agy", &old).unwrap();
+        assert!(claim_backlog_nudge(&conn, "agy").unwrap().is_none());
+        let claimed = saved(&conn);
+        note_other_nudge(&conn, "agy").unwrap();
+        let last = saved(&conn);
+        assert_eq!((claimed.step, last.step), (2, 2));
+        assert!(last.at >= claimed.at && due(&last) >= due(&claimed));
+        let hold = Utc::now() + Duration::seconds(3000);
+        save(&conn, "agy", &Record { hold_until: Some(hold), ..last }).unwrap();
+        note_other_nudge(&conn, "agy").unwrap();
+        assert_eq!(saved(&conn).hold_until, Some(hold));
+
+        // A busy database, or a caller's transaction that does not hold the write lock: it fails and changes nothing.
+        let before = crate::db::get_meta(&conn, &key("agy"));
+        let busy = open();
+        busy.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(note_other_nudge(&conn, "agy").unwrap_err().to_string().contains("locked"));
+        busy.execute_batch("ROLLBACK").unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        assert!(note_other_nudge(&conn, "agy").is_err());
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(crate::db::get_meta(&conn, &key("agy")), before);
+        let timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(timeout, 0, "the usual wait is put back");
+    }
 }
