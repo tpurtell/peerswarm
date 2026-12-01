@@ -714,7 +714,7 @@ fn build_tmux_command() -> Result<Command> {
     Ok(cmd)
 }
 
-fn tmux_cmd(args: &[&str]) -> Result<std::process::Output> {
+pub(crate) fn tmux_cmd(args: &[&str]) -> Result<std::process::Output> {
     build_tmux_command()?
         .args(args)
         .output()
@@ -1178,6 +1178,7 @@ pub fn launch_peers(
     sessions.save(&ws.sessions_path)?;
 
     // Smart ready-wait + post-start commands / kickoff activation prompts
+    let launch_started = crate::terminal::boot_ms();
     let has_post = plans.iter().any(|p| !p.post_start_commands.is_empty());
     let mut not_sent = Vec::new();
     if has_post {
@@ -1188,11 +1189,17 @@ pub fn launch_peers(
             }
             let _ = wait_until_pane_ready(&plan.tmux_target, &plan.cli, ready_timeout);
             for (idx, cmd) in plan.post_start_commands.iter().enumerate() {
+                let Some(guard) = wait_to_type_after_start(ws, conn, &plan.peer_id, &plan.cli, &plan.tmux_target, launch_started, started_process(&plan.tmux_target), START_INPUT_WAIT) else {
+                    log_prompt_not_sent(ws, conn, &plan.peer_id);
+                    not_sent.push(format!("{}: {INPUT_BUSY}, or its prompt wasn't empty", plan.peer_id));
+                    break;
+                };
                 // A peer that was already running gets this too, in its existing screen.
                 if let Ok(Some(reason)) = send_tmux_line_outside_usage_screen(&plan.cli, &plan.tmux_target, cmd) {
                     not_sent.push(format!("{}: {reason}", plan.peer_id));
                     break;
                 }
+                drop(guard);
                 if idx + 1 < plan.post_start_commands.len() {
                     thread::sleep(Duration::from_millis(1200));
                     let _ = wait_until_pane_ready(&plan.tmux_target, &plan.cli, 12);
@@ -1371,11 +1378,24 @@ pub fn restart_peers(
         }
     };
 
+    // Before anything is stopped. Each one is checked again just before it is stopped.
+    for peer_id in &ids {
+        crate::terminal::refuse_if_controlled(conn, peer_id)?;
+    }
+    let mut not_restarted = Vec::new();
+
     let mut sessions = SessionsStore::load(&ws.sessions_path);
     let mut outcomes = Vec::new();
     let ready_timeout = ws.config.watchdog.ready_timeout_secs.max(5);
 
     for peer_id in ids {
+        // If something else holds the lock too long, a restart still goes ahead, as it always has. Only
+        // the operator's control stops it.
+        let stop_guard = wait_for_peer_input(ws, conn, &peer_id, Duration::from_secs(30));
+        if stop_guard.is_none() && crate::terminal::refuse_if_controlled(conn, &peer_id).is_err() {
+            not_restarted.push(peer_id);
+            continue;
+        }
         let peer_cfg = &ws.config.peers[&peer_id];
         let target = ws.tmux_target_for(&peer_id);
         let used_sigkill = force_kill
@@ -1399,7 +1419,10 @@ pub fn restart_peers(
             &plan.argv,
         );
 
+        let restarted_at = crate::terminal::boot_ms();
         spawn_or_respawn_peer(ws, &plan, &shell_cmd)?;
+        let started_as = started_process(&plan.tmux_target);
+        drop(stop_guard); // not held while the CLI starts
 
         sessions
             .peers
@@ -1427,12 +1450,22 @@ pub fn restart_peers(
         if send_recover_prompt {
             let ready = wait_until_pane_ready(&plan.tmux_target, &plan.cli, ready_timeout);
             let mut refused = false;
+            let wait_to_type = || {
+                let guard = wait_to_type_after_start(ws, conn, &peer_id, &plan.cli, &plan.tmux_target, restarted_at, started_as, START_INPUT_WAIT);
+                if guard.is_none() {
+                    log_prompt_not_sent(ws, conn, &peer_id);
+                    eprintln!("peerswarm: {peer_id}: its startup message was not sent: {INPUT_BUSY}, or its prompt wasn't empty. When its prompt is free, send it with `peerswarm nudge`.");
+                }
+                guard
+            };
             for cmd in &peer_cfg.post_start_commands {
+                let Some(guard) = wait_to_type() else { refused = true; break };
                 if let Ok(Some(reason)) = send_tmux_line_outside_usage_screen(&plan.cli, &plan.tmux_target, cmd) {
                     eprintln!("peerswarm: {peer_id}: {reason}");
                     refused = true; // its text may still be at the prompt, so type nothing after it
                     break;
                 }
+                drop(guard);
                 thread::sleep(Duration::from_millis(1200));
                 let _ = wait_until_pane_ready(&plan.tmux_target, &plan.cli, 12);
             }
@@ -1441,7 +1474,8 @@ pub fn restart_peers(
                 &peer_id,
                 KickoffKind::ManagedRestart(reason.to_string()),
             );
-            if !refused && (ready || pane_info(&plan.tmux_target).map(|(d, _)| !d).unwrap_or(false)) {
+            let alive = ready || pane_info(&plan.tmux_target).map(|(d, _)| !d).unwrap_or(false);
+            if let Some(_guard) = (!refused && alive).then(wait_to_type).flatten() {
                 prompt_sent = match send_tmux_line_outside_usage_screen(&plan.cli, &plan.tmux_target, &prompt) {
                     Ok(Some(reason)) => { eprintln!("peerswarm: {peer_id}: {reason}"); false }
                     sent => sent.is_ok(),
@@ -1478,6 +1512,9 @@ pub fn restart_peers(
     }
 
     sessions.save(&ws.sessions_path)?;
+    if !not_restarted.is_empty() {
+        bail!("the operator took control, so these were not stopped or restarted: {}. Any other peers were restarted. Try again when they're done", not_restarted.join(", "));
+    }
     Ok(outcomes)
 }
 
@@ -1658,9 +1695,11 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
             &plan.argv,
         );
 
+        let respawned_at = crate::terminal::boot_ms();
         if spawn_or_respawn_peer(ws, &plan, &shell_cmd).is_err() {
             continue;
         }
+        let started_as = started_process(&plan.tmux_target);
         sessions.peers.insert(peer_id.clone(), plan.session_id.clone());
         let _ = sessions.save(&ws.sessions_path);
 
@@ -1706,15 +1745,34 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
         let bg_post = peer_cfg.post_start_commands.clone();
         let bg_timeout = ws.config.watchdog.ready_timeout_secs.max(5);
         let bg_test_socket = current_thread_test_tmux_socket();
+        let (bg_ws, bg_peer) = (ws.clone(), peer_id.clone());
         thread::spawn(move || {
             let prev = THREAD_TEST_TMUX_SOCKET
                 .with(|cell| std::mem::replace(&mut *cell.borrow_mut(), bg_test_socket));
             let _ = wait_until_pane_ready(&bg_target, &bg_cli, bg_timeout);
-            for cmd in &bg_post {
-                let _ = send_tmux_line(&bg_target, cmd);
-                thread::sleep(Duration::from_millis(800));
+            let lines = bg_post.iter().chain(std::iter::once(&prompt));
+            let began = std::time::Instant::now();
+            let mut conn = crate::db::open_workspace_db(&bg_ws);
+            while conn.is_err() && began.elapsed() < RECOVERY_INPUT_WAIT {
+                thread::sleep(Duration::from_secs(1));
+                conn = crate::db::open_workspace_db(&bg_ws);
             }
-            let _ = send_tmux_line(&bg_target, &prompt);
+            match conn {
+                Ok(conn) => {
+                    for (i, line) in lines.enumerate() {
+                        if i > 0 {
+                            thread::sleep(Duration::from_millis(800));
+                        }
+                        // Each line is tried once. This thread stops if the process changes: a new one has its own.
+                        let Some(_guard) = wait_to_type_after_start(&bg_ws, &conn, &bg_peer, &bg_cli, &bg_target, respawned_at, started_as, RECOVERY_INPUT_WAIT) else {
+                            log_prompt_not_sent(&bg_ws, &conn, &bg_peer);
+                            break;
+                        };
+                        let _ = send_tmux_line(&bg_target, line);
+                    }
+                }
+                Err(_) => crate::db::append_swarm_log(&bg_ws, "WARN", "startup-message", &format!("{bg_peer}'s startup message was not sent: its database could not be opened")),
+            }
             THREAD_TEST_TMUX_SOCKET.with(|cell| *cell.borrow_mut() = prev);
         });
 
@@ -3115,9 +3173,82 @@ pub fn probe_all_peers(ws: &Workspace, conn: &Connection) -> Result<Vec<PeerHeal
     Ok(out)
 }
 
+pub(crate) const INPUT_BUSY: &str = "something else is typing in this terminal, or the operator has control of it";
+
+/// For everything that types by itself: the input lock, but not while the operator has control of
+/// this peer's terminal (item #161). Control can only start under this lock, so none can start until
+/// the guard is dropped, and one check covers every key sent before then. If it can't be checked,
+/// this is the same as busy, and the caller tries again as usual.
+pub(crate) fn try_peer_input_lock(ws: &Workspace, conn: &Connection, peer_id: &str) -> Result<Option<std::fs::File>> {
+    let guard = try_raw_peer_input_lock(ws, peer_id)?;
+    Ok(guard.filter(|_| !crate::terminal::operator_has_control(conn, peer_id).unwrap_or(true)))
+}
+
+/// `try_peer_input_lock`, but waits up to `limit` (item #161). Launch, restart and crash recovery
+/// hold it for each text and its Enters, never while a CLI starts.
+fn wait_for_peer_input(ws: &Workspace, conn: &Connection, peer_id: &str, limit: Duration) -> Option<std::fs::File> {
+    let started = std::time::Instant::now();
+    loop {
+        if let Ok(Some(guard)) = try_peer_input_lock(ws, conn, peer_id) {
+            return Some(guard);
+        }
+        if started.elapsed() >= limit {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// How long a person's launch or restart waits to type.
+const START_INPUT_WAIT: Duration = Duration::from_secs(120);
+/// How long crash recovery waits for the operator to finish and the prompt to be idle.
+const RECOVERY_INPUT_WAIT: Duration = Duration::from_secs(30 * 60);
+
+/// Waits to type a line into a CLI that was started at `started` (from `terminal::boot_ms`). If the
+/// operator has had control since then, they may have left a draft or an approval, and Enter could
+/// send it. Then this also needs the same process `started_as` and an idle, empty prompt, checked
+/// under the lock. If they haven't, it only takes the lock, so nothing else changes. None means it
+/// gave up: type nothing, and never try that line again.
+pub(crate) fn wait_to_type_after_start(
+    ws: &Workspace, conn: &Connection, peer_id: &str, cli: &str, target: &str,
+    started: i64, started_as: Option<(i64, i64)>, limit: Duration,
+) -> Option<std::fs::File> {
+    let began = std::time::Instant::now();
+    let same_process = || started_as.is_some_and(|(pid, ticks)| pane_info(target) == Some((false, pid)) && is_process_alive(pid, ticks));
+    while let Some(guard) = wait_for_peer_input(ws, conn, peer_id, limit.saturating_sub(began.elapsed())) {
+        match crate::terminal::operator_had_control_since(conn, peer_id, started) {
+            Ok(false) => return Some(guard),
+            Ok(true) if !same_process() => return None,
+            Ok(true) if capture_pane(target, 0).is_ok_and(|s| classify_screen(cli, &s).0 == "idle" && screen_has_empty_prompt(cli, &s)) => return Some(guard),
+            _ => drop(guard), // not idle, or it can't be known: look again
+        }
+        if began.elapsed() >= limit {
+            return None;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    None
+}
+
+/// The pane's process and its start time, for `wait_to_type_after_start`.
+pub(crate) fn started_process(target: &str) -> Option<(i64, i64)> {
+    let (_, pid) = pane_info(target).filter(|(dead, _)| !dead)?;
+    crate::proc_util::read_proc_stat(pid).map(|s| (pid, s.start_ticks))
+}
+
+/// Says outside the command's own output that a startup message wasn't sent. It has no prompt text.
+fn log_prompt_not_sent(ws: &Workspace, conn: &Connection, peer_id: &str) {
+    let summary = format!(
+        "{peer_id}'s startup message was not sent, and won't be tried again: {INPUT_BUSY}, or it wasn't at an empty prompt afterwards. When its prompt is free, run `peerswarm nudge --peer {peer_id} --message \"activate peerswarm\"`"
+    );
+    let _ = log_event(conn, "peer.prompt_not_sent", peer_id, &summary, None);
+    crate::db::append_swarm_log(ws, "WARN", "startup-message", &summary);
+}
+
 /// Serialize cooperating PeerSwarm input actions across processes. Keep the
 /// file itself (never unlink a live lock); dropping the handle releases it.
-pub(crate) fn try_peer_input_lock(ws: &Workspace, peer_id: &str) -> Result<Option<std::fs::File>> {
+/// Only the operator's own keys use this directly. Everything else uses `try_peer_input_lock`.
+pub(crate) fn try_raw_peer_input_lock(ws: &Workspace, peer_id: &str) -> Result<Option<std::fs::File>> {
     use sha2::{Digest, Sha256};
     if !ws.config.peers.contains_key(peer_id) {
         bail!("unknown peer '{peer_id}'");
@@ -3492,11 +3623,11 @@ pub fn maybe_nudge_peer(
     message: Option<&str>,
     force: bool,
 ) -> Result<NudgeOutcome> {
-    let Some(_input_guard) = try_peer_input_lock(ws, peer_id)? else {
+    let Some(_input_guard) = try_peer_input_lock(ws, conn, peer_id)? else {
         return Ok(NudgeOutcome {
             peer_id: peer_id.to_string(),
             nudged: false,
-            reason: "peer input action already in progress".to_string(),
+            reason: INPUT_BUSY.to_string(),
         });
     };
     let health = probe_peer_health(ws, conn, peer_id)?;

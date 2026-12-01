@@ -29728,3 +29728,78 @@ idle_alert_cooldown_mins = 30
     );
     assert!(db::get_meta(&conn, "gpu_idle_since").is_none());
 }
+
+/// The terminal (#161) over HTTP. Its own tests are in `src/terminal_tests.rs`.
+#[test]
+fn terminal_requests_need_a_signed_in_session_and_its_header() {
+    use peerswarm::{push, server};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    tmux::enable_process_test_tmux_isolation();
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let token = push::ensure_operator_keys(&ws).unwrap().operator_token;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let handle = {
+        let (ws, stop) = (ws.clone(), Arc::clone(&stop));
+        thread::spawn(move || server::serve_listener(listener, ws, stop, Arc::new(AtomicU64::new(1))))
+    };
+    let request = |method: &str, path: &str, headers: &str, body: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        (head.to_string(), body.to_string())
+    };
+    let (head, _) = request("POST", "/api/operator/session", &format!("X-Operator-Token: {token}\r\n"), "{}");
+    let cookie = head.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).expect("signed in").split(';').next().unwrap().to_string();
+
+    let keys = r#"{"peer":"claude","pane":"x","control":"x","seq":1,"keys":[{"text":"PRIVATE-TEXT"}]}"#;
+    let take = r#"{"peer":"claude","pane":"x","action":"take"}"#;
+    let option = r#"{"peer":"claude","pane":"x","control":"x","seq":1,"option":"x","hash":"x"}"#;
+    let requests = [
+        ("GET", "/api/terminal/screen?peer=claude", ""), ("POST", "/api/terminal/control", take),
+        ("POST", "/api/terminal/keys", keys), ("POST", "/api/terminal/option", option),
+    ];
+    let code = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["code"].as_str().unwrap_or("").to_string();
+    let csrf = "X-PeerSwarm-Session: 1\r\n";
+    let check = |headers: &str, status: &str, want: &[&str]| {
+        for (method, path, body) in requests {
+            let (head, answer) = request(method, path, headers, body);
+            assert!(head.starts_with(&format!("HTTP/1.1 {status}")) && head.contains("Cache-Control: no-store"), "{headers} {path}: {head} {answer}");
+            assert!(want.contains(&code(&answer).as_str()) && !answer.contains("PRIVATE-TEXT"), "{headers} {path}: {answer}");
+        }
+    };
+    check(csrf, "401", &["auth_required"]);
+    check(&format!("{csrf}X-Operator-Token: wrong\r\n"), "401", &["auth_required"]);
+    check(&format!("{csrf}Cookie: peerswarm_session=wrong\r\n"), "401", &["auth_required"]);
+    check(&format!("{csrf}X-Operator-Token: {token}\r\n"), "401", &["session_required"]);
+    check(&format!("Cookie: {cookie}\r\n"), "403", &["session_header_required"]);
+    check(&format!("Cookie: {cookie}\r\nX-Operator-Token: {token}\r\n"), "403", &["session_header_required"]);
+
+    // signed in, with the header: control is off unless the config turns it on
+    let signed_in = format!("{csrf}Cookie: {cookie}\r\n");
+    for (method, path, body) in &requests[1..] {
+        let (head, answer) = request(method, path, &signed_in, body);
+        assert!(head.starts_with("HTTP/1.1 403") && code(&answer) == "control_off", "{path}: {head} {answer}");
+    }
+    let big = format!("{{\"peer\":\"{}\"}}", "x".repeat(17 * 1024));
+    assert!(request("POST", "/api/terminal/keys", &signed_in, &big).0.starts_with("HTTP/1.1 413"));
+    assert!(request("POST", "/api/terminal/other", &signed_in, "{}").0.starts_with("HTTP/1.1 405"));
+
+    conn.execute("UPDATE operator_sessions SET revoked_at = 'now'", []).unwrap();
+    check(&signed_in, "401", &["auth_required"]);
+    let saved: i64 = conn.query_row("SELECT COUNT(*) FROM schema_meta WHERE key LIKE 'terminal_control.%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(saved, 0);
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

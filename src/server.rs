@@ -17,6 +17,7 @@ use crate::review;
 use crate::schedule;
 use crate::sessions;
 use crate::summarizer;
+use crate::terminal;
 use crate::tmux;
 use crate::usage;
 use anyhow::{Context, Result};
@@ -318,6 +319,8 @@ pub fn collect_once(
             }
         }
     }
+
+    terminal::log_expired_controls(ws, conn);
 
     // 4. Incremental JSONL token + subagent tailing (<5ms) + Codex JSONL rate limits
     let _ = usage::sync_token_usage(ws, conn);
@@ -761,6 +764,9 @@ fn handle_connection(
                     | "/api/push/subscribe"
                     | "/api/push/unsubscribe"
                     | "/api/push/test"
+                    | "/api/terminal/control"
+                    | "/api/terminal/keys"
+                    | "/api/terminal/option"
             );
         if !is_known_post {
             return write_response(
@@ -1117,6 +1123,12 @@ fn handle_connection(
             };
         }
 
+        if path.starts_with("/api/terminal/") {
+            let reply = terminal::Operator::from(&caller, has_session_header)
+                .and_then(|who| terminal::post(&ws, &conn, &who, path, &body_buf));
+            return write_terminal_reply(&mut stream, reply, accept_gzip, renew_cookie.as_deref());
+        }
+
         drop(conn);
         return handle_operator_post(
             &mut stream,
@@ -1176,6 +1188,14 @@ fn handle_connection(
                 ),
             );
         }
+    }
+
+    if path == "/api/terminal/screen" {
+        let peer = parse_query_param(query, "peer").unwrap_or_default();
+        let have = parse_query_param(query, "have").unwrap_or_default();
+        let reply = terminal::Operator::from(&caller, has_session_header)
+            .and_then(|who| terminal::screen(&ws, &conn, &who, &peer, &have));
+        return write_terminal_reply(&mut stream, reply, accept_gzip, renew_cookie.as_deref());
     }
 
     if path == "/api/auth/passkeys" {
@@ -2684,7 +2704,7 @@ fn handle_operator_post(
                         Ok(Unsupported) => (422, "Unprocessable Entity", "unsupported_peer", "This peer does not support usage refresh"),
                         Ok(Unavailable) => (409, "Conflict", "peer_unavailable", "Peer is not running; no new reading"),
                         Ok(Busy) => (409, "Conflict", "peer_busy", "Peer is not at an empty prompt; try again when idle"),
-                        Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "A peer input action is already running"),
+                        Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "Something else is typing in this terminal, or you have control of it"),
                         Ok(ScreenChanged) => (409, "Conflict", "screen_changed", "The terminal changed during refresh; no further keys sent, existing reading kept"),
                         Ok(NoReading) => (504, "Gateway Timeout", "no_reading", "No new usage reading received; existing data kept"),
                         Err(err) => {
@@ -4385,6 +4405,18 @@ fn write_auth_error(stream: &mut TcpStream, err: &auth::AuthError) -> Result<()>
     stream.write_all(body.as_bytes())?;
     stream.flush()?;
     Ok(())
+}
+
+fn write_terminal_reply(
+    stream: &mut TcpStream,
+    reply: std::result::Result<serde_json::Value, auth::AuthError>,
+    accept_gzip: bool,
+    renew_cookie: Option<&str>,
+) -> Result<()> {
+    match reply {
+        Ok(v) => write_response_with_opt_cookie(stream, 200, "OK", "application/json", v.to_string().as_bytes(), accept_gzip, renew_cookie),
+        Err(err) => write_auth_error(stream, &err),
+    }
 }
 
 fn parse_bool_param(query: Option<&str>, key: &str) -> bool {

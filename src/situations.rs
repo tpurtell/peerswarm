@@ -23,7 +23,7 @@ pub enum StepKey {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StepAction {
     Key(StepKey),
-    /// Only through `tmux::close_agy_usage_screen`, with these row numbers.
+    /// Only through `tmux::close_agy_usage_screen`. Rows count from 0, like `Screen::rows`.
     CloseAgyUsage { heading: usize, keys: usize, prompt: usize },
 }
 
