@@ -14627,7 +14627,8 @@ done
     };
     assert!(matches!(usage::refresh_peer_budget(&ws, &conn, "codex").unwrap(), RateLimited { retry_after_secs: 1..=30 }));
     peerswarm::db::delete_meta(&conn, "budget.refresh.codex").unwrap();
-    assert!(matches!(usage::refresh_peer_budget(&ws, &conn, "codex").unwrap(), NoReading));
+    let outcome = usage::refresh_peer_budget(&ws, &conn, "codex").unwrap();
+    assert!(matches!(outcome, NoReading), "expected NoReading, got {outcome:?}");
     let current = accounts::list_accounts(&conn, Some("codex")).unwrap().into_iter().find(|a| a.is_active).unwrap();
     assert_eq!(current.last_checked_at.as_deref(), Some(observed.as_str()));
     assert_eq!(current.weekly_remaining_pct, Some(79.0));
