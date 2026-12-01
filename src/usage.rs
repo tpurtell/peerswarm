@@ -5344,6 +5344,101 @@ mod tests {
         assert!(read(&screen("  Output of a frozen tool", empty, footer, rows)).is_some());
     }
 
+    /// #131: real 50-row idle Claude screen with shells still running (08:39:50Z sample).
+    /// Usage checks must read it (and its singular form), while account switching must still refuse it.
+    #[test]
+    fn usage_read_accepts_claude_idle_shells_sample_while_switch_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
+        let sample = concat!(
+            "  Example text\n  Example text\n  Example text\n  Example text\n\n",
+            "  Example text\n  Example text\n  Example text\n  Example text\n\n",
+            "  Example text\n  Example text\n  Example text\n\n  Example text\n\n",
+            "  Example text\n  Example text\n\n  Example text\n\n",
+            "● Example message\n  Example text\n  Example text\n\n",
+            "  Example text\n  Example text\n  Example text\n  Example text\n\n",
+            "✻ Waiting for 1 background agent to finish\n\n",
+            "● Example message\n  Example text\n\n",
+            "● Example message\n  Example text\n  Example text\n  Example text\n\n",
+            "✻ Sautéed for 35s · done 4:36 PM · 3 shells still running\n",
+            "                                         ✔ Update installed · restart to apply\n",
+            "─────────────────────────────────────────────────────────────── example-sessio ─\n",
+            "❯\u{a0}\n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            "  person@host:~/example\n",
+            "  ⏵⏵ bypass permissions on · 3 shells · ⧉ 13 · ← 1 agent · ↓ to manage\n\n",
+            "  ● main\n",
+            "  ◯ general-purpose  waiting on 3 shells · Example helper …\n",
+        );
+        assert_eq!(sample.lines().count(), 50);
+        let read = |s: &str| tmux::usage_read_screen("claude", s);
+        let switch_ok = |s: &str| tmux::no_work_to_interrupt_proven(&conn, "claude", "claude", s).unwrap();
+        let bg_work = |s: &str| tmux::peer_has_background_work(&conn, "claude", s).unwrap();
+
+        let singular = sample
+            .replace("3 shells still running", "1 shell still running")
+            .replace("· 3 shells ·", "· 1 shell ·")
+            .replace("waiting on 3 shells", "waiting on 1 shell");
+        let abs_cwd = sample.replace("person@host:~/example", "person@host:/example/project");
+        let bg_tasks = sample.replace("· 3 shells ·", "· 14 background tasks ·");
+        let plain_no_done = concat!(
+            "  Example output\n",
+            "✻ Crunched for 23s · 2 shells still running\n",
+            "────────────────────────────────────────────────────────────────\n",
+            "❯\u{a0}\n",
+            "────────────────────────────────────────────────────────────────\n",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)\n",
+        );
+        let plain_singular = plain_no_done.replace("2 shells still running", "1 shell still running");
+
+        // Same screen: usage read is allowed, while switching and background-work detection strictly refuse.
+        for (name, screen) in [
+            ("08:39:50Z sample", sample),
+            ("singular form", singular.as_str()),
+            ("absolute cwd", abs_cwd.as_str()),
+            ("background tasks footer", bg_tasks.as_str()),
+            ("finished line with 2 shells and plain footer", plain_no_done),
+            ("finished line with 1 shell and plain footer", plain_singular.as_str()),
+        ] {
+            assert!(read(screen).is_some(), "{name}: usage read must accept\n{screen}");
+            assert!(!switch_ok(screen), "{name}: account switch must refuse\n{screen}");
+            assert!(bg_work(screen), "{name}: background_work_detected must stay true\n{screen}");
+        }
+
+        // Changing shell count in the footer or helper row keeps the stripped screen identical; text above the prompt differs.
+        assert_eq!(
+            read(sample),
+            read(&sample.replace("· 3 shells ·", "· 1 shell ·").replace("waiting on 3 shells", "waiting on 1 shell")),
+        );
+        assert_ne!(read(sample), read(&sample.replace("● Example message", "● Newer message")));
+
+        for (why, refused) in [
+            ("live spinner", sample.replace("✻ Sautéed for 35s · done 4:36 PM · 3 shells still running", "✻ Churning… (12s · ↓ 3.1k tokens)")),
+            ("esc to interrupt cut off", sample.replace("← 1 agent · ↓ to manage", "esc to interrupt · …")),
+            ("esc to interrupt full", sample.replace("← 1 agent", "esc to interrupt")),
+            ("approval prompt above", sample.replace("✻ Sautéed for 35s · done 4:36 PM · 3 shells still running", "Permission required: press enter to confirm")),
+            ("helper asks approval", sample.replace("waiting on 3 shells", "needs approval")),
+            ("draft", sample.replace("❯\u{a0}", "❯\u{a0}half a message")),
+            ("wrong footer order", sample.replace("3 shells · ⧉ 13 · ← 1 agent", "← 1 agent · 3 shells · ⧉ 13")),
+            ("unknown text after still running", sample.replace("3 shells still running", "3 shells still running now")),
+            ("extra separator after still running", sample.replace("3 shells still running", "3 shells still running · extra")),
+            ("ellipsis after still running", sample.replace("3 shells still running", "3 shells still running…")),
+            ("zero shells on finished line", sample.replace("3 shells still running", "0 shells still running")),
+            ("leading zero on finished line", sample.replace("3 shells still running", "03 shells still running")),
+            ("singular count with plural on finished line", sample.replace("3 shells still running", "1 shells still running")),
+            ("plural count with singular on finished line", sample.replace("3 shells still running", "2 shell still running")),
+            ("non-shell still running", sample.replace("3 shells still running", "3 background tasks still running")),
+            ("missing still running", sample.replace("3 shells still running", "3 shells")),
+            ("zero shells in footer", sample.replace("· 3 shells ·", "· 0 shells ·")),
+            ("leading zero in footer", sample.replace("· 3 shells ·", "· 03 shells ·")),
+            ("singular count with plural in footer", sample.replace("· 3 shells ·", "· 1 shells ·")),
+            ("plural count with singular in footer", sample.replace("· 3 shells ·", "· 2 shell ·")),
+        ] {
+            assert!(read(&refused).is_none(), "usage must refuse: {why}\n{refused}");
+            assert!(!switch_ok(&refused), "switch must refuse: {why}\n{refused}");
+        }
+    }
+
     /// #131: agy's rows are read only where real ones appear, and only while its footer says it is idle.
     #[test]
     fn usage_read_accepts_agys_exact_helper_rows_only_when_idle() {

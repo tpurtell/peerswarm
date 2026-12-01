@@ -14899,6 +14899,86 @@ fn test_usage_check_types_nothing_on_unsafe_claude_more_rows() {
     }
 }
 
+/// Exact 50-row layout from the 08:39:50Z Claude idle-with-shells sample (item #131).
+fn claude_idle_shells_sample() -> String {
+    concat!(
+        "  Example text\n  Example text\n  Example text\n  Example text\n\n",
+        "  Example text\n  Example text\n  Example text\n  Example text\n\n",
+        "  Example text\n  Example text\n  Example text\n\n  Example text\n\n",
+        "  Example text\n  Example text\n\n  Example text\n\n",
+        "● Example message\n  Example text\n  Example text\n\n",
+        "  Example text\n  Example text\n  Example text\n  Example text\n\n",
+        "✻ Waiting for 1 background agent to finish\n\n",
+        "● Example message\n  Example text\n\n",
+        "● Example message\n  Example text\n  Example text\n  Example text\n\n",
+        "✻ Sautéed for 35s · done 4:36 PM · 3 shells still running\n",
+        "                                         ✔ Update installed · restart to apply\n",
+        "─────────────────────────────────────────────────────────────── example-sessio ─\n",
+        "❯\u{a0}\n",
+        "────────────────────────────────────────────────────────────────────────────────\n",
+        "  person@host:~/example\n",
+        "  ⏵⏵ bypass permissions on · 3 shells · ⧉ 13 · ← 1 agent · ↓ to manage\n\n",
+        "  ● main\n",
+        "  ◯ general-purpose  waiting on 3 shells · Example helper …\n",
+    )
+    .to_string()
+}
+
+/// #131: on the exact 08:39:50Z Claude sample (and singular form), both Refresh and automatic usage checks
+/// complete the full `/usage` cycle with the exact same keys as today, while automatic failover still refuses.
+#[test]
+fn test_usage_check_reads_claude_idle_shells_sample_while_failover_refuses() {
+    use peerswarm::accounts;
+    let sample = claude_idle_shells_sample();
+    assert_eq!(sample.lines().count(), 50);
+    let singular = sample
+        .replace("3 shells still running", "1 shell still running")
+        .replace("· 3 shells ·", "· 1 shell ·")
+        .replace("waiting on 3 shells", "waiting on 1 shell");
+
+    check_reads_in((80, 50), vec![
+        ("claude idle, 08:39:50Z 3-shells sample", "claude", true, sample.clone()),
+        ("claude idle, 1-shell singular sample", "claude", true, singular.clone()),
+    ]);
+
+    for (name, screen) in [("3-shells sample", &sample), ("1-shell singular", &singular)] {
+        let mut peer = sized_peer("claude", screen, "normal", "", "80", "50");
+        ready_for_failover(&mut peer);
+        let before = tmux::pane_info(&peer.target).unwrap();
+        let switched = accounts::evaluate_auto_failover(&peer.ws, &peer.conn).unwrap().len();
+        let active = accounts::active_account_id(&peer.conn, "claude").unwrap();
+        let deferred: i64 = peer.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind='account.failover_deferred'",
+            [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!((switched, active.as_str(), deferred), (0, "one", 1), "{name}: failover must refuse while shells run");
+        assert_eq!(tmux::pane_info(&peer.target).unwrap(), before, "{name}: Claude must not be restarted");
+        assert_eq!(peer.keys(), "", "{name}: failover must type nothing");
+    }
+}
+
+/// #131: unsafe variants of the shells sample still refuse both Refresh and automatic checks, typing zero bytes.
+#[test]
+fn test_usage_check_types_nothing_on_unsafe_claude_shells_screens() {
+    let good = claude_idle_shells_sample();
+    for (name, screen) in [
+        ("live spinner", good.replace("✻ Sautéed for 35s · done 4:36 PM · 3 shells still running", "✻ Churning… (12s · ↓ 3.1k tokens)")),
+        ("esc to interrupt", good.replace("← 1 agent · ↓ to manage", "esc to interrupt · …")),
+        ("approval prompt", good.replace("✻ Sautéed for 35s · done 4:36 PM · 3 shells still running", "Permission required: press enter to confirm")),
+        ("draft", good.replace("❯\u{a0}", "❯\u{a0}half a message")),
+        ("wrong footer order", good.replace("3 shells · ⧉ 13 · ← 1 agent", "← 1 agent · 3 shells · ⧉ 13")),
+        ("unknown text after still running", good.replace("3 shells still running", "3 shells still running now")),
+    ] {
+        assert_ne!(screen, good, "{name}");
+        for refresh in [false, true] {
+            let peer = FakeUsagePeer::start_in((80, 50), "claude", &screen, "normal", "");
+            let (read, outcome) = peer.check(refresh);
+            assert_eq!((read, peer.keys().as_str()), (false, ""), "{name} refresh={refresh}: {outcome}");
+        }
+    }
+}
+
 /// The cause of #131: with helpers running at an idle prompt, both kinds of check must still take a reading, type only
 /// the command and one Escape, and leave the helper running.
 #[test]

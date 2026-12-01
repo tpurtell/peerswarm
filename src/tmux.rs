@@ -3198,7 +3198,7 @@ pub(crate) fn idle_footer_proven(cli: &str, screen: &str) -> bool {
             let mode = pieces[0].split_whitespace().collect::<Vec<_>>();
             let first = mode.iter().position(|s| s.starts_with('⏵') || *s == "bypass" || *s == "accept" || *s == "plan" || *s == "?");
             let Some(first) = first else { return false; };
-            if first > 1 || (first == 1 && !(mode[0].contains("@") && mode[0].contains(":/"))) { return false; }
+            if first > 1 || (first == 1 && !(mode[0].contains('@') && (mode[0].contains(":/") || mode[0].contains(":~/")))) { return false; }
             let mode = mode[first..].join(" ");
             let mode = mode.trim_start_matches('⏵').trim();
             let known = ["bypass permissions on", "accept edits on", "plan mode on", "? for shortcuts"]
@@ -3368,8 +3368,9 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
     Some(out.join("\n"))
 }
 
-/// Claude's idle footer with its list of helpers, from a real idle screen:
+/// Claude's idle footer with its list of helpers, from real idle screens:
 ///   ⏵⏵ bypass permissions on · 14 background tasks · ⧉ 13 · ← 1 agent · ↓ to ma…
+///   ⏵⏵ bypass permissions on · 3 shells · ⧉ 13 · ← 1 agent · ↓ to manage
 ///   ● main
 ///   ◯ general-purpose  Example helper …  4h 38m 4s · ↓ 396.0k tokens
 /// On a real working screen, "esc to interrupt" comes where "← 1 agent" is.
@@ -3383,7 +3384,7 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
 fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
     static PARTS: OnceLock<[Regex; 5]> = OnceLock::new();
     let expected = PARTS.get_or_init(|| [
-        r"^⏵⏵ bypass permissions on$", r"^[1-9]\d* background tasks?$", r"^⧉ [1-9]\d*$", r"^← 1 agent$",
+        r"^⏵⏵ bypass permissions on$", r"^(?:[1-9]\d* background tasks?|1 shell|(?:[2-9]|[1-9]\d+) shells)$", r"^⧉ [1-9]\d*$", r"^← 1 agent$",
         r"^↓ to (?:manage|m…|ma…|man…|mana…|manag…)$",
     ].map(|r| Regex::new(r).unwrap()));
     static ROW: OnceLock<Regex> = OnceLock::new();
@@ -3420,17 +3421,18 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
 ///
 /// "✻" also starts two lines shown after a turn. Any other "✻" line refuses:
 ///   ✻ Waiting for 3 background agents to finish   (a real screen; changelog 2.1.152)
-///   ✻ Sautéed for 23s · done 6:05 PM              (changelog 2.1.246; 2.1.7 has no time)
+///   ✻ Sautéed for 35s · done 4:36 PM · 3 shells still running  (a real screen, item #131;
+///                                                 done time and shells suffix are optional)
 /// They only say that an earlier turn ended, so they are never a sign of idle:
-/// an old one can still be visible while a newer turn works. The second is only
-/// from documentation, with one word and no hours, and no real screen was found.
+/// an old one can still be visible while a newer turn works. Switching/relaunch
+/// (`claude_may_be_working` and `peer_has_background_work`) still refuses shells.
 fn claude_shows_no_work_above_prompt(cli: &str, screen: &str) -> bool {
     if cli != "claude" { return true; }
     let work = claude_work_signs();
     static AFTER_TURN: OnceLock<[Regex; 2]> = OnceLock::new();
     let after_turn = AFTER_TURN.get_or_init(|| [
         r"^✻ Waiting for (?:1 background agent|(?:[2-9]|[1-9]\d{1,2}) background agents) to finish$",
-        r"^✻ \p{Lu}\p{Ll}+ for (?:(?:[1-9]|[1-5]\d)m [1-5]?\ds|(?:[1-9]|[1-5]\d)s)(?: · done (?:[1-9]|1[0-2]):[0-5]\d [AP]M)?$",
+        r"^✻ \p{Lu}\p{Ll}+ for (?:(?:[1-9]|[1-5]\d)m [1-5]?\ds|(?:[1-9]|[1-5]\d)s)(?: · done (?:[1-9]|1[0-2]):[0-5]\d [AP]M)?(?: · (?:1 shell|(?:[2-9]|[1-9]\d+) shells) still running)?$",
     ].map(|r| Regex::new(r).unwrap()));
     let shows_work = |line: &str| {
         let text = line.trim();
