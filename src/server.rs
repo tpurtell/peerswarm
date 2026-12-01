@@ -3028,7 +3028,8 @@ fn handle_operator_post(
                             let _ = usage::queue_pending_usage_refresh(&conn, peer_id);
                             (409, "Conflict", "peer_busy", "Peer is not at an empty prompt; queued to refresh automatically when idle")
                         }
-                        Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "Something else is typing in this terminal, or you have control of it"),
+                        Ok(AlreadyRunning) => (409, "Conflict", "refresh_in_progress", "Something else is typing in this terminal"),
+                        Ok(OperatorInControl) => (409, "Conflict", "operator_in_control", "You have control of this terminal"),
                         Ok(ScreenChanged) => (409, "Conflict", "screen_changed", "The terminal changed during refresh; no further keys sent, existing reading kept"),
                         Ok(NoReading) => (504, "Gateway Timeout", "no_reading", "No new usage reading received; existing data kept"),
                         Err(err) => {

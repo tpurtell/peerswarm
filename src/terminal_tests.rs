@@ -553,7 +553,7 @@ fn nothing_automatic_types_while_someone_has_control() {
         assert_eq!((out.nudged, out.reason.as_str()), (false, tmux::OPERATOR_IN_CONTROL));
         assert!(crate::usage::probe_peer_usage(&f.ws, &f.conn, "claude", force).unwrap().is_none());
     }
-    assert!(matches!(crate::usage::refresh_peer_budget(&f.ws, &f.conn, "claude").unwrap(), crate::usage::BudgetRefreshOutcome::AlreadyRunning));
+    assert!(matches!(crate::usage::refresh_peer_budget(&f.ws, &f.conn, "claude").unwrap(), crate::usage::BudgetRefreshOutcome::OperatorInControl));
     let says = |e: anyhow::Error, why: &str| assert_eq!(e.to_string(), why);
     says(crate::accounts::recheck_accounts(&f.ws, &f.conn, Some("claude"), true).err().unwrap(), tmux::OPERATOR_IN_CONTROL);
     says(crate::accounts::switch_account(&f.ws, &f.conn, "claude", Some("x"), "test", false, false).err().unwrap(), tmux::INPUT_REFUSED);
@@ -1192,4 +1192,24 @@ fn typing_works_while_screen_checks_try_the_lock() {
     drop(held);
     assert_eq!(f.send(&who, &pane, &control, n + 2, json!([{ "text": "Y" }])).unwrap()["result"], "sent");
     assert_eq!(f.got_after(text.len(), 1), b"Y");
+}
+
+/// The same three steps as the collector's automatic usage checks: due, ready, then check.
+#[test]
+fn automatic_usage_checks_wait_for_control_to_end() {
+    let mut f = fx();
+    f.start_prompt("claude");
+    let who = f.sign_in("s1");
+    let check = || {
+        assert!(crate::usage::peer_usage_probe_due(&f.ws, &f.conn, "claude", chrono::Utc::now()));
+        assert!(crate::usage::peer_ready_for_usage_probe(&f.ws, &f.conn, "claude").unwrap());
+        crate::usage::probe_peer_usage(&f.ws, &f.conn, "claude", false).unwrap()
+    };
+    let control = f.take(&who, "claude", false).unwrap();
+    assert!(check().is_none());
+    assert!(matches!(crate::usage::refresh_peer_budget(&f.ws, &f.conn, "claude").unwrap(), crate::usage::BudgetRefreshOutcome::OperatorInControl));
+    assert_eq!(f.got(), b"", "nothing is typed while they have control");
+    f.post(&who, "control", json!({ "peer": "claude", "action": "end", "control": control })).unwrap();
+    check();
+    assert_eq!(f.sent(), "/usage\n", "it runs again afterwards");
 }

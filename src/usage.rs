@@ -1781,6 +1781,8 @@ pub enum BudgetRefreshOutcome {
     Unavailable,
     Busy,
     AlreadyRunning,
+    /// The operator has control of this terminal (item #161). It isn't queued.
+    OperatorInControl,
     ScreenChanged,
     RateLimited { retry_after_secs: i64 },
     NoReading,
@@ -1797,7 +1799,11 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
         "codex" => "/status",
         _ => return Ok(Unsupported),
     };
-    let Some(_input_guard) = tmux::try_peer_input_lock(ws, conn, peer_id)? else { return Ok(AlreadyRunning); };
+    let _input_guard = match tmux::peer_input_lock_or_why(ws, conn, peer_id)? {
+        Ok(guard) => guard,
+        Err(tmux::OPERATOR_IN_CONTROL) => return Ok(OperatorInControl),
+        Err(_) => return Ok(AlreadyRunning),
+    };
     let health = tmux::probe_peer_health(ws, conn, peer_id)?;
     if !health.pane_alive { return Ok(Unavailable); }
     // Visible screen only: never treat old scrollback /usage as a new reading.
