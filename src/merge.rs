@@ -1,5 +1,6 @@
 use crate::db::log_event;
 use crate::models::{now_iso, MergeEntry};
+use crate::own_pr::LandingRecord;
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -266,6 +267,21 @@ pub fn set_merge_status(
     head_sha: Option<&str>,
     gh_pr_number: Option<i64>,
 ) -> Result<MergeEntry> {
+    set_merge_status_with_record(conn, id, status, actor, note, head_sha, gh_pr_number, None)
+}
+
+/// Same as `set_merge_status`. A landing record is only added to the event saved after the update.
+#[allow(clippy::too_many_arguments)]
+pub fn set_merge_status_with_record(
+    conn: &Connection,
+    id: i64,
+    status: &str,
+    actor: &str,
+    note: Option<&str>,
+    head_sha: Option<&str>,
+    gh_pr_number: Option<i64>,
+    landing_record: Option<&LandingRecord>,
+) -> Result<MergeEntry> {
     if !VALID_MERGE_STATUSES.contains(&status) {
         bail!(
             "invalid merge status '{}' (expected one of: {})",
@@ -337,6 +353,17 @@ pub fn set_merge_status(
         tx.commit()?;
         existing
     };
+    let mut details = serde_json::json!({
+        "merge_id": id,
+        "item_id": existing.item_id,
+        "branch": existing.branch,
+        "status": status,
+        "head_sha": head_sha,
+        "closes_item": existing.closes_item,
+    });
+    if let Some(record) = landing_record.and_then(|r| serde_json::to_value(r).ok()) {
+        details["landing_record"] = record;
+    }
     log_event(
         conn,
         "merge.status",
@@ -350,14 +377,7 @@ pub fn set_merge_status(
                 .unwrap_or_default(),
             existing.closes_item
         ),
-        Some(&serde_json::json!({
-            "merge_id": id,
-            "item_id": existing.item_id,
-            "branch": existing.branch,
-            "status": status,
-            "head_sha": head_sha,
-            "closes_item": existing.closes_item,
-        })),
+        Some(&details),
     )?;
     get_merge(conn, id)
 }
