@@ -393,6 +393,15 @@ pub fn collect_known_secret_literals(ws: &Workspace) -> Vec<String> {
         harvest_secrets_from_file(&mut set, Path::new(&expanded));
     }
 
+    // 2c. Every key OCR can use, including each route's own (item #160)
+    for key in crate::ocr::configured_api_keys(ws) {
+        push_secret_literal(&mut set, &key);
+    }
+    for raw_path in ws.config.ocr.routes().filter_map(|r| r.api_key_file.as_deref()) {
+        let expanded = crate::config::expand_env_value(raw_path);
+        harvest_secrets_from_file(&mut set, Path::new(&expanded));
+    }
+
     // 3. Common secret env vars
     for var in [
         "DEEPSEEK_API_KEY",

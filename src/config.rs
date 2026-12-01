@@ -1042,6 +1042,12 @@ impl OcrConfig {
             .and_then(|v_tiers| v_tiers.route_for_tier(tier))
     }
 
+    /// Every configured route: each vendor's and peer's tiers, and the fallbacks.
+    pub fn routes(&self) -> impl Iterator<Item = &OcrModelRoute> {
+        let tiers = self.vendors.values().chain(self.peers.values());
+        tiers.flat_map(|t| [&t.fast, &t.standard, &t.premium]).flatten().chain(&self.fallbacks)
+    }
+
     pub fn is_configured(&self) -> bool {
         !self.vendors.is_empty() || !self.peers.is_empty()
     }
