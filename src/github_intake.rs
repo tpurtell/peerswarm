@@ -321,6 +321,16 @@ fn comment_number(v: &Value, repo: &str, path: &str) -> Option<i64> {
         .filter(|n| *n > 0)
 }
 
+/// A serious error (such as a full disk) makes SQLite undo the whole transaction, even inside an
+/// own-PR helper that only warns. Anything saved after that would be saved on its own, and the
+/// cursor could move past rows that were lost. Called after every own-PR helper.
+fn still_in_transaction(tx: &Transaction<'_>) -> Result<()> {
+    if tx.is_autocommit() {
+        bail!("intake save was rolled back; cursor unchanged");
+    }
+    Ok(())
+}
+
 fn ingest(
     tx: &Transaction<'_>,
     config: &GithubConfig,
@@ -398,6 +408,7 @@ fn ingest(
             ))?)
         );
         let before = own.before(tx, repo, feed.key(), &remote_id);
+        still_in_transaction(tx)?;
         observations += tx.execute(
             "INSERT INTO gh_intake(repo,feed,remote_id,number,kind,author_login,author_id,author_role,
                 title,body,url,state,created_at,updated_at,observed_at,revision)
@@ -413,7 +424,8 @@ fn ingest(
             params![repo,feed.key(),remote_id,number,kind,login,author_id,role,title,
                 body,url,state,created_at,updated_at,observed,revision],
         )?;
-        own.after(tx, before, repo, &remote_id, row, &revision, &updated_at, observed);
+        own.after(tx, before, repo, &remote_id, row, &revision, &updated_at);
+        still_in_transaction(tx)?;
     }
     Ok(observations)
 }
@@ -450,16 +462,14 @@ fn poll_feed(
             bail!("unexpected GitHub page size");
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut own = own_pr::Save::begin(&tx, config);
-        // Each page has its own time, so a PR returned twice in one poll is two observations.
+        let mut own = own_pr::Save::begin(&tx, config, &observed);
+        still_in_transaction(&tx)?;
+        // Each page has its own save ID, so a PR returned twice in one poll is two saves. The
+        // own-PR check uses it only to match saves, and the poll's real time for everything else.
         let page_observed = timestamp(started + Duration::milliseconds(page as i64 - 1));
         count += ingest(&tx, config, repo, feed, &batch, &page_observed, &mut own)?;
         warnings.extend(own.finish(&tx));
-        if tx.is_autocommit() {
-            // A serious error (such as a full disk) makes SQLite undo the whole save. The cursor
-            // must not move past rows that were lost.
-            bail!("intake save was rolled back; cursor unchanged");
-        }
+        still_in_transaction(&tx)?;
         if batch.len() < PAGE_SIZE {
             // Advance only a complete feed, and only to poll start. Overlap handles same-time
             // events and ordinary update propagation delay. Network fetches never hold a txn.

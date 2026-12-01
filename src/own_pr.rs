@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -287,12 +287,12 @@ impl Observation {
 }
 
 /// Whether one more observation fits. At the limit, expired ones are removed first.
-fn has_room(tx: &Transaction<'_>, observed: &str) -> Result<bool> {
+fn has_room(tx: &Transaction<'_>, poll_time: &str) -> Result<bool> {
     let keys = observation_keys(tx)?;
     if (keys.len() as i64) < MAX_OBSERVATIONS {
         return Ok(true);
     }
-    let now = instant(observed).context("invalid poll time")?;
+    let now = instant(poll_time).context("invalid poll time")?;
     let mut left = keys.len() as i64;
     for key in keys {
         let saved = meta(tx, &key)?.and_then(|text| serde_json::from_str::<Observation>(&text).ok());
@@ -309,13 +309,19 @@ fn has_room(tx: &Transaction<'_>, observed: &str) -> Result<bool> {
 /// read or saved, the sequence is left behind, so the next save starts again from the highest ID.
 pub(crate) struct Save<'a> {
     config: &'a GithubConfig,
+    /// When the poll started: the time that `settle` in the same poll uses.
+    poll_time: &'a str,
     start: Option<i64>,
     warnings: Vec<String>,
 }
 
 impl<'a> Save<'a> {
-    pub(crate) fn begin(tx: &Transaction<'_>, config: &'a GithubConfig) -> Self {
-        let mut save = Self { config, start: None, warnings: Vec::new() };
+    pub(crate) fn begin(
+        tx: &Transaction<'_>,
+        config: &'a GithubConfig,
+        poll_time: &'a str,
+    ) -> Self {
+        let mut save = Self { config, poll_time, start: None, warnings: Vec::new() };
         if configured_repo(config).is_some() {
             match guarded(tx, || starting_id(tx)) {
                 Ok(start) => save.start = Some(start),
@@ -360,12 +366,11 @@ impl<'a> Save<'a> {
         row: &Value,
         revision: &str,
         updated_at: &str,
-        observed: &str,
     ) {
         let (Some(before), Some(start)) = (before, self.start) else {
             return;
         };
-        let config = self.config;
+        let (config, poll_time) = (self.config, self.poll_time);
         let result = guarded(tx, || {
             let Some(entry) = cached(tx, repo, remote_id)? else {
                 return Ok(());
@@ -401,14 +406,14 @@ impl<'a> Save<'a> {
             let Some(merged_at) = merged_at else {
                 return Ok(());
             };
-            if same_second || id <= start || !has_room(tx, observed)? {
+            if same_second || id <= start || !has_room(tx, poll_time)? {
                 return Ok(());
             }
             let saved = Observation {
                 v: 1,
                 revision: revision.to_owned(),
                 merged_at,
-                saved_at: observed.to_owned(),
+                saved_at: poll_time.to_owned(),
                 observed_at: entry.observed_at,
             };
             put_meta(tx, &key, &serde_json::to_string(&saved)?)
@@ -518,10 +523,12 @@ struct MergeEvent {
 
 const MERGE_KINDS: &str = "kind IN ('merge.enqueue','merge.status')";
 
-/// The merge events, grouped by merge ID in one pass. `settle` reads this without the write lock,
-/// then checks under the lock that no merge event is newer and that the exact rows it used are the
-/// same. If not, the PR waits for the next poll.
+/// The events of the merges that match a pending PR, grouped by merge ID. `settle` reads this
+/// without the write lock, then checks under the lock that no merge event is newer and that the
+/// exact rows it used are the same. If not, the PR waits for the next poll.
 struct History {
+    /// The pending PR numbers that a merged row matched. Any other PR waits.
+    numbers: HashSet<i64>,
     last_id: i64,
     /// The last `merge.status` event that cannot be tied to a merge and a status.
     last_unreadable: i64,
@@ -529,10 +536,30 @@ struct History {
 }
 
 impl History {
-    /// One read snapshot. In WAL mode this does not block writers.
-    fn read(conn: &mut Connection) -> Result<Self> {
+    /// One read snapshot. In WAL mode this does not block writers. Returns `None`, without reading
+    /// any events, if no pending PR has a merged row. `proven` still checks every row for its
+    /// number under the lock, so this only skips work.
+    fn read(conn: &mut Connection) -> Result<Option<Self>> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let matches: Vec<(i64, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT e.number,m.id FROM schema_meta s
+                 JOIN gh_intake e ON e.id=CAST(substr(s.key,?2) AS INTEGER)
+                 JOIN merges m ON m.gh_pr_number=e.number AND m.status='merged'
+                 WHERE s.key GLOB ?1",
+            )?;
+            let rows = stmt.query_map(
+                params![format!("{OBS_PREFIX}*"), OBS_PREFIX.len() as i64 + 1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if matches.is_empty() {
+            return Ok(None);
+        }
+        let merges: HashSet<i64> = matches.iter().map(|(_, merge_id)| *merge_id).collect();
         let mut history = Self {
+            numbers: matches.iter().map(|(number, _)| *number).collect(),
             last_id: tx.query_row("SELECT COALESCE(MAX(id),0) FROM events", [], |r| r.get(0))?,
             last_unreadable: i64::MIN,
             by_merge: HashMap::new(),
@@ -558,13 +585,13 @@ impl History {
                 {
                     history.last_unreadable = event.id;
                 }
-                if let Some(merge_id) = merge_id {
+                if let Some(merge_id) = merge_id.filter(|id| merges.contains(id)) {
                     history.by_merge.entry(merge_id).or_default().push(event);
                 }
             }
         }
         tx.commit()?;
-        Ok(history)
+        Ok(Some(history))
     }
 
     /// Under the write lock: no merge event was added after the read. This only looks at newer IDs.
@@ -622,11 +649,14 @@ fn proven(
     conn: &Connection,
     config: &GithubConfig,
     entry: &PrEntry,
-    history: &History,
+    history: Option<&History>,
 ) -> Result<bool> {
-    let Some(number) = entry.number else {
+    let (Some(number), Some(history)) = (entry.number, history) else {
         return Ok(false);
     };
+    if !history.numbers.contains(&number) {
+        return Ok(false);
+    }
     let mut stmt =
         conn.prepare("SELECT id,status,head_sha,updated_at FROM merges WHERE gh_pr_number=?1 LIMIT 2")?;
     let rows = stmt
@@ -688,7 +718,7 @@ fn judge(
     id: i64,
     observation: &Observation,
     now: DateTime<Utc>,
-    history: &History,
+    history: Option<&History>,
 ) -> Result<Verdict> {
     if observation.v != 1 || observation.expired(now) {
         return Ok(Verdict::Drop);
@@ -745,9 +775,12 @@ pub(crate) fn settle(
     let history = History::read(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let start = starting_id(&tx)?;
-    let latest = history.is_latest(&tx)?;
+    let latest = match &history {
+        Some(history) => history.is_latest(&tx)?,
+        None => false,
+    };
     for key in observation_keys(&tx)? {
-        let one = || settle_one(&tx, config, start, &key, now, &history, latest);
+        let one = || settle_one(&tx, config, start, &key, now, history.as_ref(), latest);
         if let Err(error) = guarded(&tx, one) {
             warnings.push(format!("own PR check failed for one entry: {error}"));
             if tx.is_autocommit() {
@@ -766,7 +799,7 @@ fn settle_one(
     start: i64,
     key: &str,
     now: DateTime<Utc>,
-    history: &History,
+    history: Option<&History>,
     latest: bool,
 ) -> Result<()> {
     let text = meta(tx, key)?.context("observation disappeared")?;
