@@ -738,9 +738,37 @@ pub fn load_summary_map_for_workspace_scoped(
     load_summary_map_with_literals(conn, &literals, Some(scope))
 }
 
+/// Best-effort variant of `load_summary_map_for_workspace_scoped` for on-demand detail endpoints
+/// (e.g. `/api/item`): preserves all successfully loaded summaries while returning any SQL/decode
+/// errors so callers can log diagnostics instead of silently collapsing the entire map to `{}`.
+pub fn load_summary_map_for_workspace_scoped_best_effort(
+    ws: &Workspace,
+    conn: &Connection,
+    scope: &SummaryScope,
+) -> (BTreeMap<String, BTreeMap<String, LlmSummary>>, Vec<String>) {
+    let literals = sessions::collect_known_secret_literals(ws);
+    load_summary_map_scoped_best_effort_with_literals(conn, &literals, scope)
+}
+
 const SUMMARY_SELECT_COLS: &str =
     "entity_type, entity_id, source_hash, short_title, summary,
      verdict, bullets_json, tags_json, next, source, COALESCE(stale, 0), model, updated_at";
+
+fn scoped_summary_select_sql(id_count: usize) -> String {
+    let mut placeholders = String::with_capacity(id_count * 4);
+    for i in 0..id_count {
+        if i > 0 {
+            placeholders.push(',');
+        }
+        placeholders.push('?');
+        placeholders.push_str(&(i + 2).to_string());
+    }
+    format!(
+        "SELECT {SUMMARY_SELECT_COLS}
+         FROM llm_summaries
+         WHERE entity_type = ?1 AND entity_id IN ({placeholders})"
+    )
+}
 
 fn insert_scoped_summaries(
     conn: &Connection,
@@ -755,19 +783,7 @@ fn insert_scoped_summaries(
     // Chunk well below SQLite's historical 999 bind-parameter limit while using
     // PRIMARY KEY (entity_type, entity_id) index seeks.
     for chunk in id_vec.chunks(400) {
-        let mut placeholders = String::with_capacity(chunk.len() * 4);
-        for i in 0..chunk.len() {
-            if i > 0 {
-                placeholders.push(',');
-            }
-            placeholders.push('?');
-            placeholders.push_str(&(i + 2).to_string());
-        }
-        let sql = format!(
-            "SELECT {SUMMARY_SELECT_COLS}
-             FROM llm_summaries
-             WHERE entity_type = ?1 AND entity_id IN ({placeholders})"
-        );
+        let sql = scoped_summary_select_sql(chunk.len());
         let mut stmt = conn.prepare(&sql)?;
         let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
         bind_vals.push(rusqlite::types::Value::Text(entity_type.to_string()));
@@ -783,6 +799,127 @@ fn insert_scoped_summaries(
         }
     }
     Ok(())
+}
+
+fn insert_scoped_summaries_best_effort(
+    conn: &Connection,
+    entity_type: &str,
+    ids: &HashSet<String>,
+    map: &mut BTreeMap<String, BTreeMap<String, LlmSummary>>,
+    errors: &mut Vec<String>,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    let id_vec: Vec<&str> = ids.iter().map(String::as_str).collect();
+    for chunk in id_vec.chunks(400) {
+        let sql = scoped_summary_select_sql(chunk.len());
+        let mut stmt = match conn.prepare(&sql) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(format!("{entity_type} prepare failed: {e}"));
+                continue;
+            }
+        };
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+        bind_vals.push(rusqlite::types::Value::Text(entity_type.to_string()));
+        for id in chunk {
+            bind_vals.push(rusqlite::types::Value::Text((*id).to_string()));
+        }
+        let rows = match stmt.query_map(rusqlite::params_from_iter(bind_vals), map_summary_row) {
+            Ok(r) => r,
+            Err(e) => {
+                errors.push(format!("{entity_type} query failed: {e}"));
+                continue;
+            }
+        };
+        for r in rows {
+            match r {
+                Ok(s) => {
+                    map.entry(s.entity_type.clone())
+                        .or_default()
+                        .insert(s.entity_id.clone(), s);
+                }
+                Err(e) => errors.push(format!("{entity_type} row decode failed: {e}")),
+            }
+        }
+    }
+}
+
+fn append_author_artifact_summaries(
+    conn: &Connection,
+    secret_literals: &[String],
+    scope: Option<&SummaryScope>,
+    map: &mut BTreeMap<String, BTreeMap<String, LlmSummary>>,
+) -> Result<()> {
+    let artifacts = match scope {
+        Some(sc) if !sc.include_all_link_artifacts => {
+            // Path-scoped callers (e.g. /api/item) fetch their exact artifact paths directly
+            // without being truncated behind a workspace-wide LIMIT 200.
+            crate::artifact::list_artifacts_by_rel_paths(conn, &sc.artifacts)?
+        }
+        _ => crate::artifact::list_artifacts(conn, None, 200)?,
+    };
+    for a in artifacts {
+        if a.url.is_some() || a.author_summary.is_some() {
+            map.entry("artifact".to_string()).or_default().insert(
+                a.rel_path.clone(),
+                author_summary_from_artifact_redacted(&a, secret_literals),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn load_summary_map_scoped_best_effort_with_literals(
+    conn: &Connection,
+    secret_literals: &[String],
+    sc: &SummaryScope,
+) -> (BTreeMap<String, BTreeMap<String, LlmSummary>>, Vec<String>) {
+    let mut map: BTreeMap<String, BTreeMap<String, LlmSummary>> = BTreeMap::new();
+    let mut errors: Vec<String> = Vec::new();
+    if sc.include_globals {
+        let sql = format!(
+            "SELECT {SUMMARY_SELECT_COLS}
+             FROM llm_summaries
+             WHERE entity_type IN ('pulse', 'digest', 'peer', 'chat')"
+        );
+        match conn.prepare(&sql) {
+            Ok(mut stmt) => match stmt.query_map([], map_summary_row) {
+                Ok(rows) => {
+                    for r in rows {
+                        match r {
+                            Ok(s) => {
+                                map.entry(s.entity_type.clone())
+                                    .or_default()
+                                    .insert(s.entity_id.clone(), s);
+                            }
+                            Err(e) => errors.push(format!("globals row decode failed: {e}")),
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("globals query failed: {e}")),
+            },
+            Err(e) => errors.push(format!("globals prepare failed: {e}")),
+        }
+    }
+    for (entity_type, ids) in [
+        ("item", &sc.items),
+        ("merge", &sc.merges),
+        ("review", &sc.reviews),
+        ("job", &sc.jobs),
+        ("subagent", &sc.subagents),
+        ("mail", &sc.mail),
+        ("thread", &sc.threads),
+        ("ask", &sc.asks),
+        ("artifact", &sc.artifacts),
+    ] {
+        insert_scoped_summaries_best_effort(conn, entity_type, ids, &mut map, &mut errors);
+    }
+    if let Err(e) = append_author_artifact_summaries(conn, secret_literals, Some(sc), &mut map) {
+        errors.push(format!("artifact author summaries failed: {e}"));
+    }
+    (map, errors)
 }
 
 fn load_summary_map_with_literals(
@@ -832,21 +969,7 @@ fn load_summary_map_with_literals(
         }
     }
     // Also surface redacted author-provided summaries for link artifacts (§9.3) without LLM calls.
-    if let Ok(artifacts) = crate::artifact::list_artifacts(conn, None, 200) {
-        for a in artifacts {
-            if a.url.is_some() || a.author_summary.is_some() {
-                if let Some(sc) = scope {
-                    if !sc.include_all_link_artifacts && !sc.artifacts.contains(&a.rel_path) {
-                        continue;
-                    }
-                }
-                map.entry("artifact".to_string()).or_default().insert(
-                    a.rel_path.clone(),
-                    author_summary_from_artifact_redacted(&a, secret_literals),
-                );
-            }
-        }
-    }
+    let _ = append_author_artifact_summaries(conn, secret_literals, scope, &mut map);
     Ok(map)
 }
 
@@ -4677,13 +4800,11 @@ mod tests {
         upsert_summary_v2(&conn, "pulse", "live", "hp", "Pulse", "Live", None, None, false, "m")
             .unwrap();
 
-        // Confirm SQLite uses the (entity_type, entity_id) primary key index rather than a full table scan.
+        // Confirm SQLite uses the (entity_type, entity_id) primary key index on the EXACT production
+        // SQL built by `scoped_summary_select_sql`, not a separate covering query.
+        let prod_sql = format!("EXPLAIN QUERY PLAN {}", scoped_summary_select_sql(2));
         let plan: Vec<String> = conn
-            .prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT entity_type, entity_id FROM llm_summaries
-                 WHERE entity_type = ?1 AND entity_id IN (?2, ?3)",
-            )
+            .prepare(&prod_sql)
             .unwrap()
             .query_map(params!["mail", "1", "449"], |r| r.get::<_, String>(3))
             .unwrap()
@@ -4692,7 +4813,7 @@ mod tests {
         let plan_joined = plan.join(" | ");
         assert!(
             plan_joined.contains("SEARCH llm_summaries USING") && !plan_joined.contains("SCAN llm_summaries"),
-            "expected PK index seek, got query plan: {plan_joined}"
+            "expected PK index seek on production scoped_summary_select_sql, got query plan: {plan_joined}"
         );
 
         // Request 410 IDs (crossing the 400-param chunk boundary) and exclude the remaining 40.
@@ -4716,5 +4837,59 @@ mod tests {
         scope.include_globals = false;
         let scoped_no_glob = load_summary_map_for_workspace_scoped(&ws, &conn, &scope).unwrap();
         assert!(scoped_no_glob.get("pulse").is_none());
+
+        // Path-scoped link artifact older than 200 unrelated artifacts MUST NOT be dropped behind LIMIT 200!
+        let mut conn_mut = conn;
+        let old_link = crate::artifact::link_artifact(
+            &mut conn_mut,
+            "https://claude.ai/artifact/older-than-200",
+            "Old In-Scope Link",
+            "Author summary older than 205 newer artifacts",
+            None,
+            None,
+            "report",
+            None,
+            Some("agy"),
+        )
+        .unwrap();
+        let now_s = now_iso();
+        for n in 0..205 {
+            conn_mut
+                .execute(
+                    "INSERT INTO artifacts (rel_path, kind, description, size_bytes, created_at)
+                     VALUES (?1, 'report', 'newer unrelated artifact', 10, ?2)",
+                    params![format!("2026/12/01/unrelated-{n}.md"), now_s],
+                )
+                .unwrap();
+        }
+        let mut art_scope = SummaryScope::default();
+        art_scope.artifacts.insert(old_link.rel_path.clone());
+        let (art_map, art_errs) =
+            load_summary_map_for_workspace_scoped_best_effort(&ws, &conn_mut, &art_scope);
+        assert!(art_errs.is_empty(), "unexpected errors: {art_errs:?}");
+        assert_eq!(
+            art_map
+                .get("artifact")
+                .and_then(|m| m.get(&old_link.rel_path))
+                .map(|s| s.short_title.as_str()),
+            Some("Old In-Scope Link"),
+            "path-scoped artifact author summary older than 200 unrelated rows must be returned"
+        );
+
+        // Best-effort loader preserves already-loaded llm_summaries even if artifacts query fails.
+        let mut partial_scope = SummaryScope::default();
+        partial_scope.mail.insert("40".to_string());
+        partial_scope.artifacts.insert(old_link.rel_path.clone());
+        conn_mut.execute_batch("DROP TABLE artifacts;").unwrap();
+        let (partial_map, partial_errs) =
+            load_summary_map_for_workspace_scoped_best_effort(&ws, &conn_mut, &partial_scope);
+        assert!(
+            partial_map.get("mail").and_then(|m| m.get("40")).is_some(),
+            "best-effort loader must preserve successfully loaded summaries when another query fails"
+        );
+        assert!(
+            !partial_errs.is_empty(),
+            "best-effort loader must report query errors for diagnostic logging"
+        );
     }
 }

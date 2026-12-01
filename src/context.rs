@@ -820,9 +820,16 @@ pub fn build_item_detail(
     sum_scope.merges.extend(merges.iter().map(|m| m.id.to_string()));
     sum_scope.jobs.extend(item_jobs.iter().map(|j| j.id.to_string()));
     sum_scope.artifacts.extend(artifacts.iter().map(|a| a.rel_path.clone()));
-    let summaries =
-        crate::summarizer::load_summary_map_for_workspace_scoped(ws, conn, &sum_scope)
-            .unwrap_or_default();
+    let (summaries, summary_errs) =
+        crate::summarizer::load_summary_map_for_workspace_scoped_best_effort(ws, conn, &sum_scope);
+    for err in summary_errs {
+        crate::db::append_swarm_log(
+            ws,
+            "WARN",
+            "item-detail",
+            &format!("item #{item_id} summary lookup warning: {err}"),
+        );
+    }
 
     let item = ItemDetailMeta {
         work_item: work_item.clone(),

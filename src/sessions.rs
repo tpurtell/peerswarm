@@ -425,9 +425,10 @@ pub fn collect_known_secret_literals(ws: &Workspace) -> Vec<String> {
         }
     }
 
-    // Sort longest first so substring collisions redact cleanly
+    // Sort longest first so substring collisions redact cleanly, with lexicographic tie-breaker
+    // so equal-length literals stay in deterministic order across 60s cache reloads.
     let mut literals: Vec<String> = set.into_iter().collect();
-    literals.sort_by(|a, b| b.len().cmp(&a.len()));
+    literals.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
     if let Ok(mut guard) = secret_cache().lock() {
         guard.insert(

@@ -2474,6 +2474,24 @@ document.addEventListener('scroll', (e) => {
   document.addEventListener('wheel', (e) => { const st = stOf(e); if (st) st.userAt = performance.now(); }, { passive: true });
 })();
 
+let PANE_REDACTION_REV = null;
+function invalidatePaneHistories() {
+  for (const k of Object.keys(STREAMS)) {
+    if (/^(term|peek):/.test(k)) delete STREAMS[k];
+  }
+  if (typeof document !== 'undefined' && document.querySelectorAll) {
+    document.querySelectorAll('.term-b').forEach(el => { el._sig = null; el._skey = null; el.innerHTML = ''; });
+  }
+  if (typeof HTML_CACHE !== 'undefined') HTML_CACHE.peerOverview = null;
+}
+function applyPaneRedactionRev(rev) {
+  if (!rev) return false;
+  const changed = PANE_REDACTION_REV !== null && PANE_REDACTION_REV !== rev;
+  PANE_REDACTION_REV = rev;
+  if (changed) invalidatePaneHistories();
+  return changed;
+}
+
 function renderConsoles(force) {
   if (!SNAP) return;
   const peers = SNAP.peers || [];
@@ -2504,7 +2522,7 @@ function renderConsoles(force) {
     $('termst-' + p.id).textContent = String(p.status).replace(/_/g, ' ');
     $('termat-' + p.id).textContent = s ? `${s.width}×${s.height} · ${agoWords(s.updated_at)}` : 'offline';
     const rendered = !s ? '' : (mode === 'reader' ? String(s.plain_content ?? '') : String(s.ansi_content ?? ''));
-    const sig = s ? `${s.content_hash}|${s.width}x${s.height}|${rendered}` : '-';
+    const sig = s ? `${s.content_hash}|${PANE_REDACTION_REV || ''}|${s.width}x${s.height}|${rendered}` : '-';
     if (el._sig === sig) return;
     el._sig = sig;
     streamRender(key, el, el, !s ? ['<span style="color:#9aa8bc">(pane not running, or waiting for the first capture)</span>']
@@ -2852,7 +2870,7 @@ function formatLeaseTiming(since, untilEpoch, bare) {
 }
 function updateLeaseCountdowns() {
   const roots = [];
-  if (UI.tab === 'hw' && UI.seg.hw === 'leases') { const el = $('hwContent'); if (el) roots.push(el); }
+  if (UI.tab === 'hw' && UI.seg.hw === 'leases') { const el = $('leasesList'); if (el) roots.push(el); }
   if (PEER_OPEN && PEER_MODE === 'overview') { const el = $('peerOverview'); if (el) roots.push(el); }
   for (const root of roots) {
     for (const el of root.querySelectorAll('[data-lease-since], [data-lease-since-bare], [data-lease-wait], [data-lease-wait-bare]')) {
@@ -3621,7 +3639,7 @@ function renderPeer() {
   if (!typingIn(body)) put('peerOverview', o);
   const peek = $('peekTail');
   if (peek && tail != null) {
-    const sig = id + ':' + (PANES[id]?.content_hash || '-');
+    const sig = `${id}:${PANES[id]?.content_hash || '-'}:${PANE_REDACTION_REV || ''}:${tail}`;
     if (peek._sig !== sig) { peek._sig = sig; streamRender('peek:' + id, peek, peek, tail.split('\n').map(esc)); }
   }
 }
@@ -7338,19 +7356,30 @@ async function loadSeries() { // charts need the series the slim stream leaves o
   } catch {}
   SERIES.busy = false;
 }
+let SSE_SEQ = 0;
+let REFRESH_IN_FLIGHT = null;
 async function refreshSnapshot() {
-  try {
-    const r = await api(SNAPSHOT_URL);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    if (fromSwCache(r)) {
-      // The network failed and the service worker answered from its cache. What is in memory is at least
-      // as new, so keep it and let the stale banner speak; only use the cached copy when there is nothing.
-      CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
-      if (!SNAP) applySnapshot(await r.json(), { cached: true }); else renderConn();
-      return;
-    }
-    applySnapshot(await r.json());
-  } catch (e) { console.warn('snapshot refresh failed', e); }
+  if (REFRESH_IN_FLIGHT) return REFRESH_IN_FLIGHT;
+  const startSeq = SSE_SEQ;
+  REFRESH_IN_FLIGHT = (async () => {
+    try {
+      const r = await api(SNAPSHOT_URL);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      if (fromSwCache(r)) {
+        // The network failed and the service worker answered from its cache. What is in memory is at least
+        // as new, so keep it and let the stale banner speak; only use the cached copy when there is nothing.
+        CONN = navigator.onLine === false ? 'offline' : 'reconnecting';
+        if (!SNAP) applySnapshot(await r.json(), { cached: true }); else renderConn();
+        return;
+      }
+      const data = await r.json();
+      // Discard delayed HTTP snapshot if a newer live SSE snapshot arrived while fetch was pending.
+      if (SSE_SEQ !== startSeq) return;
+      applySnapshot(data);
+    } catch (e) { console.warn('snapshot refresh failed', e); }
+    finally { REFRESH_IN_FLIGHT = null; }
+  })();
+  return REFRESH_IN_FLIGHT;
 }
 
 // ---------- Answering asks: one tap, with a short undo window so a thumb slip is not a decision ----------
@@ -7737,6 +7766,7 @@ function connectSse() {
   es.addEventListener('snapshot', (e) => {
     CONN = 'live';
     let snap; try { snap = JSON.parse(e.data); } catch { return; }
+    SSE_SEQ++;
     applySnapshot(snap);
   });
   es.addEventListener('tick', (e) => {
@@ -7757,6 +7787,7 @@ function connectSse() {
   });
   es.addEventListener('panes', (e) => {
     let d; try { d = JSON.parse(e.data); } catch { return; }
+    applyPaneRedactionRev(d.redaction_rev);
     PANES = d.panes || {};
     if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles') renderConsoles();
     if (PEER_OPEN && PEER_MODE === 'overview') renderPeer();
@@ -7764,12 +7795,19 @@ function connectSse() {
   });
   es.addEventListener('panes_meta', (e) => {
     let d; try { d = JSON.parse(e.data); } catch { return; }
+    const revChanged = applyPaneRedactionRev(d.redaction_rev);
     const upd = d && d.updated_at && typeof d.updated_at === 'object' ? d.updated_at : null;
-    if (!upd) return;
-    for (const [pid, ts] of Object.entries(upd)) {
-      if (PANES[pid] && typeof ts === 'string') PANES[pid].updated_at = ts;
+    if (upd) {
+      for (const [pid, ts] of Object.entries(upd)) {
+        if (PANES[pid] && typeof ts === 'string') PANES[pid].updated_at = ts;
+      }
     }
-    updateConsoleFreshness();
+    if (revChanged) {
+      if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles') renderConsoles();
+      if (PEER_OPEN && PEER_MODE === 'overview') renderPeer();
+    } else {
+      updateConsoleFreshness();
+    }
   });
   es.addEventListener('chat', (e) => { // a coordinator replied (contract §3.4): show it at once in an open thread
     let d; try { d = JSON.parse(e.data); } catch { return; }
@@ -7877,7 +7915,7 @@ async function bootstrap() {
       live = true; CONN = 'live';
       applySnapshot(snap);
     }
-    if (pRes.ok) { PANES = (await pRes.json()).panes || {}; if (UI.tab === 'swarm') renderSwarm(); }
+    if (pRes.ok) { const pd = await pRes.json(); applyPaneRedactionRev(pd.redaction_rev); PANES = pd.panes || {}; if (UI.tab === 'swarm') renderSwarm(); }
   } catch (e) {
     if (!AUTH.locked) console.warn('initial load failed', e);
     CONN = navigator.onLine === false ? 'offline' : 'reconnecting';

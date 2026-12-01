@@ -1,4 +1,4 @@
-// Regression tests for Item #158 (including all Review #514 R1 findings).
+// Regression tests for Item #158 (including Review #514 R1 & Review #516 R2 findings).
 // Uses node:vm (zero `new Function`) to execute the real functions from src/dashboard.html.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -53,13 +53,14 @@ function cut(a, b) {
   assert.equal(innerWrites, 1, 'putKeep must not rewrite innerHTML on HTML_CACHE hit');
 }
 
-// 2. Verify lazy Recent decisions & historical decisionRow expansion via real keyboard handler
-// preserves keyboard focus on the replacement header (Review #514 R1 #5 & #7).
+// 2. Verify lazy Recent decisions & historical decisionRow expansion through the PRODUCTION
+// keydown listener (Enter + Space) preserves keyboard focus on replacement headers
+// (Review #514 R1 #5/#7 + Review #516 R2 Nit #1).
 {
   let mdBodyCalls = 0;
   const X = new Set();
+  const docListeners = {};
 
-  // Minimal live DOM tree for decisionsBox supporting data-xk, data-act="xp", focus, and keydown.
   class MiniEl {
     constructor(attrs = {}, parent = null) {
       this.dataset = {};
@@ -68,6 +69,7 @@ function cut(a, b) {
       this.children = [];
       this.parent = parent;
       this.rawHtml = '';
+      this.tagName = 'DIV';
       for (const [k, v] of Object.entries(attrs)) {
         this.attrs[k] = v;
         if (k.startsWith('data-')) {
@@ -96,6 +98,7 @@ function cut(a, b) {
       let cur = this;
       while (cur) {
         if (sel === '[data-xk]' && cur.dataset.xk != null) return cur;
+        if (sel === '[data-act]' && cur.dataset.act != null) return cur;
         cur = cur.parent;
       }
       return null;
@@ -105,7 +108,8 @@ function cut(a, b) {
     }
     focus() { fakeDoc.activeElement = this; }
     click() {
-      if (this.dataset.act === 'xp') ctx._xp(this.dataset, this);
+      const clickEv = { target: this, preventDefault() {} };
+      for (const fn of (docListeners.click || [])) fn(clickEv);
     }
     querySelector(sel) {
       if (sel === ':scope > [data-act="xp"]') {
@@ -134,7 +138,6 @@ function cut(a, b) {
   function parseExpanders(html, root) {
     root.children = [];
     root.rawHtml = html;
-    // Parse outer decisions grp and nested ask:<id> xp boxes with their headers and bodies.
     const grpM = /<div class="([^"]*grp[^"]*)" data-xk="([^"]+)">\s*<div class="grp-h" role="button" tabindex="0" aria-expanded="([^"]+)" data-act="xp">/.exec(html);
     if (!grpM) return;
     const grpEl = new MiniEl({ class: grpM[1], 'data-xk': grpM[2] }, root);
@@ -157,6 +160,7 @@ function cut(a, b) {
   const fakeDoc = {
     activeElement: null,
     querySelector: (sel) => decisionsBox.querySelector(sel),
+    addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
   };
   const HTML_CACHE = {};
   const ask = {
@@ -174,6 +178,9 @@ function cut(a, b) {
 
   const ctx = {
     X,
+    SHEETS: [],
+    DOC: null,
+    SEARCH: { q: '' },
     SNAP: { operator_asks: [ask] },
     ALERTS: [],
     DISMISSED_ALERTS: [],
@@ -218,6 +225,13 @@ function cut(a, b) {
     persistOpen: () => {},
     markTableOverflow: () => {},
     loadOpenFull: () => {},
+    closeSheet: () => {},
+    runSearch: () => {},
+    openSearch: () => {},
+    saveOperatorToken: () => {},
+    sendChat: () => {},
+    ghStep: () => {},
+    PEER_OPEN: null,
     Set, Object, Array, String,
   };
 
@@ -226,8 +240,19 @@ function cut(a, b) {
     cut('function decisionRow(a)', 'function clientDigest()'),
     cut('function renderNeeds()', '// ---------- NOW: constellation'),
     'const ACT = { ' + cut('xp(d, el) {', "'toggle-key'(d)") + ' };',
+    cut("document.addEventListener('click', (ev) => {", '// Anything that carries data-copy'),
   ].join('\n');
-  vm.runInNewContext(code + '\nglobalThis._renderNeeds = renderNeeds; globalThis._xp = ACT.xp;', ctx);
+  vm.runInNewContext(code + '\nglobalThis._renderNeeds = renderNeeds;', ctx);
+
+  assert.equal((docListeners.keydown || []).length, 1, 'production keydown listener must be registered');
+  assert.equal((docListeners.click || []).length, 1, 'production click listener must be registered');
+
+  const pressKey = (key, target) => {
+    let prevented = false;
+    const ev = { key, target, preventDefault() { prevented = true; } };
+    for (const fn of docListeners.keydown) fn(ev);
+    return prevented;
+  };
 
   // Initial render: decisions collapsed -> no closed rows parsed, 0 mdBody calls.
   ctx._renderNeeds();
@@ -236,32 +261,28 @@ function cut(a, b) {
   const decHdrBefore = decBoxBefore.querySelector(':scope > [data-act="xp"]');
   assert.equal(fakeDoc.querySelector('[data-xk="ask:42"]'), null, 'closed rows absent while collapsed');
 
-  // Focus decisions header and activate via keyboard (Enter triggers click -> ACT.xp).
+  // Focus decisions header and press Enter through the real keydown listener!
   decHdrBefore.focus();
-  assert.equal(fakeDoc.activeElement, decHdrBefore);
-  assert.equal(decHdrBefore.matches('[role="button"][data-act]'), true);
-  decHdrBefore.click();
+  assert.equal(pressKey('Enter', decHdrBefore), true, 'Enter on expander header must preventDefault and activate');
 
-  // After expanding decisions: ask:42 row appears (still collapsed -> 0 mdBody calls),
-  // AND focus moved cleanly to the replacement decisions header!
   const decBoxAfter = fakeDoc.querySelector('[data-xk="decisions"]');
   const decHdrAfter = decBoxAfter.querySelector(':scope > [data-act="xp"]');
   assert.notEqual(decHdrAfter, decHdrBefore, 'renderNeeds replaced header node');
   assert.equal(fakeDoc.activeElement, decHdrAfter, 'keyboard focus must remain on replacement decisions header');
   assert.equal(decHdrAfter.getAttribute('aria-expanded'), 'true');
   const askBoxBefore = fakeDoc.querySelector('[data-xk="ask:42"]');
-  assert.ok(askBoxBefore, 'expanding decisions must render closed ask rows');
+  assert.ok(askBoxBefore, 'expanding decisions via Enter must render closed ask rows');
   assert.equal(askBoxBefore.bodyHtml, '', 'collapsed decision row body must stay empty');
   assert.equal(mdBodyCalls, 0, 'collapsed decision row must still defer mdBody');
 
-  // Focus ask:42 header and activate via keyboard (Space/Enter -> click -> ACT.xp).
+  // Focus ask:42 header and press Space (' ') through the real keydown listener!
   const askHdrBefore = askBoxBefore.querySelector(':scope > [data-act="xp"]');
   askHdrBefore.focus();
-  askHdrBefore.click();
+  assert.equal(pressKey(' ', askHdrBefore), true, 'Space on expander header must preventDefault and activate');
 
   const askBoxAfter = fakeDoc.querySelector('[data-xk="ask:42"]');
   const askHdrAfter = askBoxAfter.querySelector(':scope > [data-act="xp"]');
-  assert.equal(mdBodyCalls, 2, 'expanding ask:42 must render body + recommendation via mdBody');
+  assert.equal(mdBodyCalls, 2, 'expanding ask:42 via Space must render body + recommendation via mdBody');
   assert.ok(askBoxAfter.bodyHtml.includes('<md>## Big markdown'), 'decision body HTML must appear');
   assert.ok(askBoxAfter.bodyHtml.includes('<md>**Option A**</md>'), 'decision recommendation HTML must appear');
   assert.equal(fakeDoc.activeElement, askHdrAfter, 'keyboard focus must remain on replacement ask header');
@@ -383,43 +404,48 @@ function cut(a, b) {
   assert.deepEqual(sets, ['auto', '92px']);
   sets.length = 0;
 
-  // Confirmed pure single-line append skips height='auto'.
   ta.value = 'a\nb\ncd';
   ctx._autoGrow(ta);
   assert.deepEqual(sets, [], 'pure single-line append must not reset height to auto');
 
-  // Appending a newline must remeasure from auto.
   ta.value = 'a\nb\ncd\n';
   ta.scrollHeight = 110;
   ctx._autoGrow(ta);
   assert.deepEqual(sets, ['auto', '112px'], 'newline append must remeasure from auto');
   sets.length = 0;
 
-  // Replacing multi-line text with a LONGER single-line phrase must remeasure from auto so it shrinks!
   ta.value = 'one single longer line replacing newlines';
   ta.scrollHeight = 38;
   ctx._autoGrow(ta);
   assert.deepEqual(sets, ['auto', '40px'], 'replacement that grows char length but reduces line count must reset to auto');
   sets.length = 0;
 
-  // Deleting text must reset to auto.
   ta.value = 'one';
   ctx._autoGrow(ta);
   assert.deepEqual(sets, ['auto', '40px']);
 }
 
-// 5. Verify renderConsoles replaces displayed text on redaction update with identical content_hash,
-// and panes_meta updates capture age without re-rendering terminal text (Review #514 R1 #2 & #3).
+// 5. Verify redaction_rev invalidates pane-backed STREAMS histories + DOM + peekTail sig
+// while normal same-redaction_rev refreshes preserve scrolled-out history (Review #516 R2 #9).
 {
   const renderedCalls = [];
-  const termEl = { _sig: null };
+  const termEl = { _sig: null, _skey: 'term:agy:reader', innerHTML: '<div class="ln">old secret</div>' };
+  const peekEl = { _sig: 'agy:same-raw-hash:rev1:old', _skey: 'peek:agy', innerHTML: '<div class="ln">old secret</div>' };
   const stEl = { textContent: '' };
   const atEl = { textContent: '' };
   const gridEl = { dataset: { shape: 'agy:reader' }, className: 'terms' };
+  const STREAMS = {
+    'term:agy:reader': { lines: ['scrolled-out-secret', 'line2'], cap: 1, follow: true, unseen: 0, top: 0 },
+    'peek:agy': { lines: ['scrolled-out-secret', 'line2'], cap: 1, follow: true, unseen: 0, top: 0 },
+    'chat:agy': { lines: ['unrelated-chat-state'], cap: 0, follow: true, unseen: 0, top: 0 },
+  };
+  const HTML_CACHE = { peerOverview: '<div>cached</div>' };
   const ctx = {
     SNAP: { peers: [{ id: 'agy', vendor: 'google', status: 'busy' }] },
     UI: { tab: 'swarm', seg: { swarm: 'consoles' }, pane: null, paneMode: 'reader' },
     PANES_FROZEN: false,
+    STREAMS,
+    HTML_CACHE,
     PANES: {
       agy: {
         width: 120,
@@ -430,8 +456,9 @@ function cut(a, b) {
         updated_at: '2026-12-01T10:00:00Z',
       },
     },
+    document: { querySelectorAll: (sel) => (sel === '.term-b' ? [termEl, peekEl] : []) },
     window: { matchMedia: () => ({ matches: true }) },
-    $: (id) => ({ consolesGrid: gridEl, 'term-agy': termEl, 'termst-agy': stEl, 'termat-agy': atEl }[id] || null),
+    $: (id) => ({ consolesGrid: gridEl, 'term-agy': termEl, 'termst-agy': stEl, 'termat-agy': atEl, peekTail: peekEl }[id] || null),
     put: () => false,
     pvar: () => 'var(--p-google)',
     peerHex: () => '#38bdf8',
@@ -441,27 +468,52 @@ function cut(a, b) {
     ansiLines: (s) => [s],
     followBtn: () => '',
     streamRender: (_k, _a, _b, lines) => { renderedCalls.push(Array.from(lines)); },
-    String,
+    Object, String,
   };
-  const code = cut('function renderConsoles(force)', 'function subRow(s)');
-  vm.runInNewContext(code + '\nglobalThis._renderConsoles = renderConsoles; globalThis._updateConsoleFreshness = updateConsoleFreshness;', ctx);
+  const code = cut('let PANE_REDACTION_REV = null;', 'function subRow(s)');
+  vm.runInNewContext(code + '\nglobalThis._applyRev = applyPaneRedactionRev; globalThis._renderConsoles = renderConsoles; globalThis._updateConsoleFreshness = updateConsoleFreshness;', ctx);
 
+  // Initial redaction_rev sets baseline without clearing history.
+  assert.equal(ctx._applyRev('rev1'), false);
   ctx._renderConsoles();
   assert.equal(renderedCalls.length, 1);
   assert.deepEqual(renderedCalls[0], ['token=sk-live-secret']);
-  assert.equal(atEl.textContent, '120×40 · at 2026-12-01T10:00:00Z');
+  assert.deepEqual(STREAMS['term:agy:reader'].lines, ['scrolled-out-secret', 'line2']);
 
-  // Same content_hash, newly redacted text -> renderConsoles MUST replace displayed lines!
-  ctx.PANES.agy.plain_content = 'token=[REDACTED]';
+  // Normal capture refresh with the SAME redaction_rev MUST preserve console & peek histories!
+  assert.equal(ctx._applyRev('rev1'), false);
+  ctx.PANES.agy.content_hash = 'next-raw-hash';
+  ctx.PANES.agy.plain_content = 'line3';
   ctx._renderConsoles();
-  assert.equal(renderedCalls.length, 2, 'redacted text change with same raw content_hash must re-render terminal');
-  assert.deepEqual(renderedCalls[1], ['token=[REDACTED]']);
+  assert.equal(renderedCalls.length, 2);
+  assert.ok(STREAMS['term:agy:reader'], 'same redaction_rev must preserve console history');
+  assert.ok(STREAMS['peek:agy'], 'same redaction_rev must preserve peek history');
+  assert.equal(HTML_CACHE.peerOverview, '<div>cached</div>');
 
   // Freshness-only update via updateConsoleFreshness updates capture age without re-rendering lines.
   ctx.PANES.agy.updated_at = '2026-12-01T10:00:06Z';
   ctx._updateConsoleFreshness();
   assert.equal(renderedCalls.length, 2, 'freshness update must not re-render terminal lines');
   assert.equal(atEl.textContent, '120×40 · at 2026-12-01T10:00:06Z');
+
+  // CHANGED redaction_rev MUST wipe pane-backed STREAMS histories, clear .term-b DOM caches & sigs,
+  // invalidate peerOverview cache, keep chat streams intact, and force re-render of newly redacted text!
+  assert.equal(ctx._applyRev('rev2'), true);
+  assert.equal(STREAMS['term:agy:reader'], undefined, 'changed redaction_rev must delete console STREAMS history');
+  assert.equal(STREAMS['peek:agy'], undefined, 'changed redaction_rev must delete peek STREAMS history');
+  assert.ok(STREAMS['chat:agy'], 'changed redaction_rev must preserve non-pane streams');
+  assert.equal(termEl._sig, null);
+  assert.equal(termEl._skey, null);
+  assert.equal(termEl.innerHTML, '');
+  assert.equal(peekEl._sig, null);
+  assert.equal(peekEl._skey, null);
+  assert.equal(peekEl.innerHTML, '');
+  assert.equal(HTML_CACHE.peerOverview, null);
+
+  ctx.PANES.agy.plain_content = 'token=[REDACTED]';
+  ctx._renderConsoles();
+  assert.equal(renderedCalls.length, 3, 'newly redacted capture must re-render console');
+  assert.deepEqual(renderedCalls[2], ['token=[REDACTED]']);
 }
 
 // 6. Verify /api/item summaries fallback in getSummary + itemDoc (Review #514 R1 #4).
@@ -524,22 +576,35 @@ function cut(a, b) {
   assert.ok(doc.title.includes('Item Summary Title'));
   assert.deepEqual(seenReviewSummaries, ['Old Review Verdict']);
   assert.deepEqual(seenJobSummaries, ['Old Job Outcome']);
-  // Scoped ITEM_DETAIL_SUMMARIES must not leak after itemDoc returns.
   assert.equal(ctx._getSummary('review', 1), null);
 }
 
-// 7. Verify lease countdowns update in place on heartbeat ticks without rebuilding tabs (Review #514 R1 #8).
+// 7. Verify lease countdowns update in place using the REAL DOM IDs derived directly from
+// src/dashboard.html markup (Review #516 R2 #4 & #8).
 {
+  const leasesSegMatch = /<div class="seg" data-seg="leases">[\s\S]*?<div class="list" id="([^"]+)">/.exec(page);
+  assert.ok(leasesSegMatch, 'could not derive leases container id from dashboard.html markup');
+  const leasesContainerId = leasesSegMatch[1];
+
+  const peerSheetMatch = /<div class="sheet-b" id="peerBody">[\s\S]*?<div class="cols" id="([^"]+)"/.exec(page);
+  assert.ok(peerSheetMatch, 'could not derive peer overview container id from dashboard.html markup');
+  // Second cols div inside peerBody is peerOverview (first is peerHead).
+  const peerOverviewMatch = /id="peerBody">[\s\S]*?id="peerHead"><\/div><div class="cols" id="([^"]+)"/.exec(page);
+  assert.ok(peerOverviewMatch, 'could not derive peerOverview id from dashboard.html markup');
+  const peerOverviewId = peerOverviewMatch[1];
+
   let nowMs = Date.parse('2026-12-01T10:00:30Z');
   const leaseHoldSpan = { dataset: { leaseSince: '2026-12-01T10:00:00Z', leaseUntil: String(Date.parse('2026-12-01T10:01:00Z') / 1000) }, textContent: '' };
   const peerHoldSpan = { dataset: { leaseSinceBare: '2026-12-01T10:00:00Z', leaseUntil: String(Date.parse('2026-12-01T10:01:00Z') / 1000) }, textContent: '' };
-  const hwRoot = { querySelectorAll: () => [leaseHoldSpan] };
-  const peerRoot = { querySelectorAll: () => [peerHoldSpan] };
+  const domById = {
+    [leasesContainerId]: { querySelectorAll: () => [leaseHoldSpan] },
+    [peerOverviewId]: { querySelectorAll: () => [peerHoldSpan] },
+  };
   const ctx = {
     UI: { tab: 'hw', seg: { hw: 'leases' } },
     PEER_OPEN: 'agy',
     PEER_MODE: 'overview',
-    $: (id) => ({ hwContent: hwRoot, peerOverview: peerRoot }[id] || null),
+    $: (id) => domById[id] || null,
     fmtDuration: (iso) => `${Math.round((nowMs - Date.parse(iso)) / 1000)}s`,
     fmtUntil: (iso) => `${Math.round((Date.parse(iso) - nowMs) / 1000)}s`,
     Date, Number,
@@ -548,8 +613,8 @@ function cut(a, b) {
   vm.runInNewContext(code + '\nglobalThis._updateLeaseCountdowns = updateLeaseCountdowns;', ctx);
 
   ctx._updateLeaseCountdowns();
-  assert.equal(leaseHoldSpan.textContent, '30s in · 30s left');
-  assert.equal(peerHoldSpan.textContent, '30s · 30s left');
+  assert.equal(leaseHoldSpan.textContent, '30s in · 30s left', `updateLeaseCountdowns must target real markup #${leasesContainerId}`);
+  assert.equal(peerHoldSpan.textContent, '30s · 30s left', `updateLeaseCountdowns must target real markup #${peerOverviewId}`);
 
   nowMs += 3000;
   ctx._updateLeaseCountdowns();
@@ -557,29 +622,34 @@ function cut(a, b) {
   assert.equal(peerHoldSpan.textContent, '33s · 27s left');
 }
 
-// 8. Verify connectSse requests hb=1, checks snapshot_hash on tick (reconciling on mismatch),
-// updates lease/console freshness on matching tick, and handles panes_meta (Review #514 R1 #2, #8, #10).
+// 8. Verify single-flight heartbeat reconciliation + SSE_SEQ stale-HTTP discard guard
+// with deferred HTTP responses (Review #516 R2 #7) + tick/panes_meta handling.
 {
   const listeners = {};
   let openedUrl = '';
-  let applyCalls = 0;
-  let refreshCalls = 0;
+  const applied = [];
+  let apiCalls = 0;
+  const pendingFetches = [];
   let renderConnCalls = 0;
   let clockBadgeCalls = 0;
   let leaseCalls = 0;
   let consoleFreshCalls = 0;
+  const revCalls = [];
+
   class FakeEventSource {
     constructor(url) { openedUrl = url; }
     addEventListener(ev, fn) { listeners[ev] = fn; }
     close() {}
   }
+
   const ctx = {
     EventSource: FakeEventSource,
     document: { hidden: false },
     navigator: { onLine: true },
     AUTH: { lockAll: false, legacy: false, lastMint: 0 },
+    SNAPSHOT_URL: '/api/snapshot?slim=1',
     CONN: 'connecting',
-    SNAP: { server_time: '2026-12-01T10:00:00Z', snapshot_hash: 'aaaa1111bbbb2222', hostname: 'raptor' },
+    SNAP: { server_time: '2026-12-01T10:00:00Z', snapshot_hash: 'aaaa1111bbbb2222', hostname: 'raptor', tag: 'initial' },
     SNAP_AT: 0,
     UI: { tab: 'now', seg: {} },
     PEER_OPEN: null,
@@ -588,45 +658,80 @@ function cut(a, b) {
     CHAT_PEER: null,
     PANES: { agy: { updated_at: '2026-12-01T10:00:00Z' } },
     cap: () => true,
-    applySnapshot: () => { applyCalls++; },
-    refreshSnapshot: () => { refreshCalls++; },
+    fromSwCache: () => false,
+    api: () => {
+      apiCalls++;
+      return new Promise((resolve) => { pendingFetches.push(resolve); });
+    },
+    applySnapshot: (snap) => { ctx.SNAP = snap; applied.push(snap); },
     renderConn: () => { renderConnCalls++; },
     updateClockBadge: () => { clockBadgeCalls++; },
     updateLeaseCountdowns: () => { leaseCalls++; },
     updateConsoleFreshness: () => { consoleFreshCalls++; },
-    clearTimeout, setTimeout, Date, JSON, Object,
+    applyPaneRedactionRev: (rev) => { revCalls.push(rev); return false; },
+    console, clearTimeout, setTimeout, Date, JSON, Object, Promise, Error,
   };
+
+  const refreshCode = cut('let SSE_SEQ = 0;', '// ---------- Answering asks:');
   const sseCode = cut('let ES = null, ES_RETRY = 0;', 'function disconnectSse()');
-  vm.runInNewContext(sseCode + '\nglobalThis._connectSse = connectSse; globalThis._getState = () => ({ CONN, SNAP_AT, server_time: SNAP.server_time, paneUpd: PANES.agy.updated_at });', ctx);
+  vm.runInNewContext(
+    refreshCode + '\n' + sseCode + '\nglobalThis._connectSse = connectSse; globalThis._getState = () => ({ CONN, SNAP_AT, snap: SNAP, paneUpd: PANES.agy.updated_at });',
+    ctx,
+  );
 
   ctx._connectSse();
   assert.equal(openedUrl, '/api/stream?slim=1&hb=1');
-  assert.equal(typeof listeners.tick, 'function', 'connectSse must attach tick listener');
-  assert.equal(typeof listeners.panes_meta, 'function', 'connectSse must attach panes_meta listener');
+  assert.equal(typeof listeners.tick, 'function');
+  assert.equal(typeof listeners.panes_meta, 'function');
 
-  // Matching snapshot_hash tick updates clock, leases, console freshness, and SNAP_AT without applySnapshot.
+  // Matching snapshot_hash tick updates clock, leases, console freshness, and SNAP_AT without HTTP fetch.
   listeners.tick({ data: JSON.stringify({ server_time: '2026-12-01T10:00:03Z', snapshot_hash: 'aaaa1111bbbb2222' }) });
   const st1 = ctx._getState();
   assert.equal(st1.CONN, 'live');
   assert.ok(st1.SNAP_AT > 0);
-  assert.equal(st1.server_time, '2026-12-01T10:00:03Z');
-  assert.equal(applyCalls, 0);
-  assert.equal(refreshCalls, 0);
+  assert.equal(st1.snap.server_time, '2026-12-01T10:00:03Z');
+  assert.equal(apiCalls, 0);
   assert.equal(clockBadgeCalls, 1);
   assert.equal(leaseCalls, 1);
   assert.equal(consoleFreshCalls, 1);
   assert.equal(renderConnCalls, 1);
 
-  // Mismatched snapshot_hash tick MUST trigger refreshSnapshot() instead of marking stale SNAP fresh!
+  // Two consecutive mismatched ticks MUST coalesce into a single in-flight HTTP fetch (single-flight)!
   const prevSnapAt = st1.SNAP_AT;
   listeners.tick({ data: JSON.stringify({ server_time: '2026-12-01T10:00:06Z', snapshot_hash: 'cccc3333dddd4444' }) });
-  assert.equal(refreshCalls, 1, 'mismatched snapshot_hash on tick must trigger refreshSnapshot()');
+  listeners.tick({ data: JSON.stringify({ server_time: '2026-12-01T10:00:09Z', snapshot_hash: 'cccc3333dddd4444' }) });
+  assert.equal(apiCalls, 1, 'concurrent mismatched heartbeats must share one single-flight refreshSnapshot()');
   assert.equal(ctx._getState().SNAP_AT, prevSnapAt, 'mismatched tick must not mark stale SNAP fresh');
-  assert.equal(ctx._getState().server_time, '2026-12-01T10:00:03Z');
 
-  // panes_meta updates PANES[pid].updated_at and refreshes console freshness in place.
-  listeners.panes_meta({ data: JSON.stringify({ updated_at: { agy: '2026-12-01T10:00:09Z' } }) });
-  assert.equal(ctx._getState().paneUpd, '2026-12-01T10:00:09Z');
+  // While that HTTP fetch is STILL pending, a newer live SSE snapshot arrives!
+  listeners.snapshot({
+    data: JSON.stringify({ server_time: '2026-12-01T10:00:10Z', snapshot_hash: 'eeee5555ffff6666', tag: 'newer-sse' }),
+  });
+  assert.equal(ctx._getState().snap.tag, 'newer-sse');
+
+  // Now the delayed HTTP recovery response resolves with stale state -> MUST be discarded!
+  pendingFetches.shift()({
+    ok: true,
+    json: async () => ({ server_time: '2026-12-01T10:00:06Z', snapshot_hash: 'cccc3333dddd4444', tag: 'stale-http' }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ctx._getState().snap.tag, 'newer-sse', 'delayed HTTP refreshSnapshot must not overwrite newer SSE snapshot');
+  assert.equal(applied.length, 1);
+
+  // After single-flight clears, a subsequent mismatched tick with NO intervening SSE applies cleanly!
+  listeners.tick({ data: JSON.stringify({ server_time: '2026-12-01T10:00:13Z', snapshot_hash: '9999888877776666' }) });
+  assert.equal(apiCalls, 2);
+  pendingFetches.shift()({
+    ok: true,
+    json: async () => ({ server_time: '2026-12-01T10:00:13Z', snapshot_hash: '9999888877776666', tag: 'fresh-http' }),
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ctx._getState().snap.tag, 'fresh-http', 'uninterrupted recovery fetch must apply');
+
+  // panes_meta updates PANES[pid].updated_at, propagates redaction_rev, and refreshes console freshness.
+  listeners.panes_meta({ data: JSON.stringify({ updated_at: { agy: '2026-12-01T10:00:15Z' }, redaction_rev: 'rev99' }) });
+  assert.equal(ctx._getState().paneUpd, '2026-12-01T10:00:15Z');
+  assert.equal(revCalls[revCalls.length - 1], 'rev99');
   assert.equal(consoleFreshCalls, 2);
 }
 

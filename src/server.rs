@@ -2166,28 +2166,44 @@ fn handle_sse_stream(
                     }
                 }
             }
-            if let Ok(panes_snap) = load_panes_snapshot(ws) {
-                if last_pane_hash.as_deref() != Some(panes_snap.fingerprint.as_str()) {
-                    if let Ok(panes) = serialize_panes_snapshot(&panes_snap) {
+            if let Ok(delta) = poll_panes_delta(
+                ws,
+                last_pane_hash.as_deref(),
+                last_pane_updated_at.as_ref(),
+            ) {
+                match delta {
+                    PanesDelta::Unchanged => {}
+                    PanesDelta::MetaOnly {
+                        updated_at,
+                        redaction_rev,
+                    } => {
                         if !sse_session_still_active(ws, sse_auth) {
                             break;
                         }
-                        last_pane_hash = Some(panes_snap.fingerprint);
-                        last_pane_updated_at = Some(panes_snap.updated_at);
-                        let frame = format!("event: panes\ndata: {panes}\n\n");
+                        let meta = serde_json::json!({
+                            "updated_at": &updated_at,
+                            "redaction_rev": redaction_rev,
+                        });
+                        last_pane_updated_at = Some(updated_at);
+                        let frame = format!("event: panes_meta\ndata: {meta}\n\n");
                         if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                             break;
                         }
                     }
-                } else if last_pane_updated_at.as_ref() != Some(&panes_snap.updated_at) {
-                    if !sse_session_still_active(ws, sse_auth) {
-                        break;
-                    }
-                    let meta = serde_json::json!({ "updated_at": &panes_snap.updated_at });
-                    last_pane_updated_at = Some(panes_snap.updated_at);
-                    let frame = format!("event: panes_meta\ndata: {meta}\n\n");
-                    if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
-                        break;
+                    PanesDelta::Full {
+                        fingerprint,
+                        updated_at,
+                        json,
+                    } => {
+                        if !sse_session_still_active(ws, sse_auth) {
+                            break;
+                        }
+                        last_pane_hash = Some(fingerprint);
+                        last_pane_updated_at = Some(updated_at);
+                        let frame = format!("event: panes\ndata: {json}\n\n");
+                        if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -3547,21 +3563,45 @@ fn handle_operator_post(
     }
 }
 
-struct PanesSnapshot {
-    rows: Vec<PaneSnapshotRecord>,
-    literals: Vec<String>,
-    fingerprint: String,
-    updated_at: BTreeMap<String, String>,
+#[derive(Debug, Clone)]
+struct PaneMetaRow {
+    peer_id: String,
+    content_hash: String,
+    width: i64,
+    height: i64,
+    updated_at: String,
 }
 
-fn compute_panes_fingerprint(rows: &[PaneSnapshotRecord], literals: &[String]) -> String {
+enum PanesDelta {
+    Unchanged,
+    MetaOnly {
+        updated_at: BTreeMap<String, String>,
+        redaction_rev: String,
+    },
+    Full {
+        fingerprint: String,
+        updated_at: BTreeMap<String, String>,
+        json: String,
+    },
+}
+
+/// Opaque deterministic revision of the active secret-literal redaction set (never exposes secrets).
+fn compute_redaction_rev(literals: &[String]) -> String {
+    let mut sorted: Vec<&str> = literals.iter().map(String::as_str).collect();
+    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     let mut h = DefaultHasher::new();
-    // Include effective redaction secret literals so a reloaded keyfile forces a newly redacted push.
-    literals.len().hash(&mut h);
-    for lit in literals {
+    sorted.len().hash(&mut h);
+    for lit in sorted {
         lit.len().hash(&mut h);
         lit.hash(&mut h);
     }
+    format!("{:016x}", h.finish())
+}
+
+fn compute_panes_meta_fingerprint(rows: &[PaneMetaRow], redaction_rev: &str) -> String {
+    let mut h = DefaultHasher::new();
+    redaction_rev.len().hash(&mut h);
+    redaction_rev.hash(&mut h);
     rows.len().hash(&mut h);
     for r in rows {
         r.peer_id.len().hash(&mut h);
@@ -3574,59 +3614,112 @@ fn compute_panes_fingerprint(rows: &[PaneSnapshotRecord], literals: &[String]) -
     format!("{:016x}", h.finish())
 }
 
-/// Read all pane rows once alongside the active redaction literals so fingerprint, freshness
-/// timestamps, and serialized payload always come from the exact same database snapshot.
-fn load_panes_snapshot(ws: &Workspace) -> Result<PanesSnapshot> {
-    let conn = db::open_workspace_db(ws)?;
-    let mut stmt = conn.prepare(
-        "SELECT peer_id, ansi_content, plain_content, width, height, content_hash, updated_at
-         FROM pane_snapshots ORDER BY peer_id",
-    )?;
-    let rows_iter = stmt.query_map([], |r| {
-        Ok(PaneSnapshotRecord {
-            peer_id: r.get(0)?,
-            ansi_content: r.get(1)?,
-            plain_content: r.get(2)?,
-            width: r.get(3)?,
-            height: r.get(4)?,
-            content_hash: r.get(5)?,
-            updated_at: r.get(6)?,
-        })
-    })?;
-    let mut rows = Vec::new();
-    let mut updated_at = BTreeMap::new();
-    for r in rows_iter {
-        let rec = r?;
-        updated_at.insert(rec.peer_id.clone(), rec.updated_at.clone());
-        rows.push(rec);
-    }
-    let literals = sessions::collect_known_secret_literals(ws);
-    let fingerprint = compute_panes_fingerprint(&rows, &literals);
-    Ok(PanesSnapshot {
-        rows,
-        literals,
-        fingerprint,
-        updated_at,
-    })
-}
-
-fn serialize_panes_snapshot(snap: &PanesSnapshot) -> Result<String> {
+fn serialize_pane_rows(
+    rows: &[PaneSnapshotRecord],
+    literals: &[String],
+    redaction_rev: &str,
+) -> Result<String> {
     let mut panes = BTreeMap::new();
-    for rec in &snap.rows {
+    for rec in rows {
         let mut p = rec.clone();
-        p.ansi_content = sessions::redact_secrets_with_literals(&p.ansi_content, &snap.literals);
-        p.plain_content = sessions::redact_secrets_with_literals(&p.plain_content, &snap.literals);
+        p.ansi_content = sessions::redact_secrets_with_literals(&p.ansi_content, literals);
+        p.plain_content = sessions::redact_secrets_with_literals(&p.plain_content, literals);
         panes.insert(p.peer_id.clone(), p);
     }
     Ok(serde_json::to_string(&serde_json::json!({
         "server_time": now_iso(),
+        "redaction_rev": redaction_rev,
         "panes": panes,
     }))?)
 }
 
+/// Two-phase pane check inside ONE SQLite `BEGIN DEFERRED` read transaction:
+/// 1. Read lightweight metadata (`peer_id, content_hash, width, height, updated_at`) and hash
+///    with the deterministic `redaction_rev` of active secret literals.
+/// 2. Only read & redact terminal bodies (`ansi_content, plain_content`) inside that SAME read
+///    transaction when a full `event: panes` push is actually required.
+fn poll_panes_delta(
+    ws: &Workspace,
+    last_fp: Option<&str>,
+    last_updated_at: Option<&BTreeMap<String, String>>,
+) -> Result<PanesDelta> {
+    let mut conn = db::open_workspace_db(ws)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let meta_rows: Vec<PaneMetaRow> = {
+        let mut stmt = tx.prepare(
+            "SELECT peer_id, content_hash, width, height, updated_at
+             FROM pane_snapshots ORDER BY peer_id",
+        )?;
+        let iter = stmt.query_map([], |r| {
+            Ok(PaneMetaRow {
+                peer_id: r.get(0)?,
+                content_hash: r.get(1)?,
+                width: r.get(2)?,
+                height: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in iter {
+            out.push(r?);
+        }
+        out
+    };
+    let mut updated_at = BTreeMap::new();
+    for m in &meta_rows {
+        updated_at.insert(m.peer_id.clone(), m.updated_at.clone());
+    }
+    let literals = sessions::collect_known_secret_literals(ws);
+    let redaction_rev = compute_redaction_rev(&literals);
+    let fingerprint = compute_panes_meta_fingerprint(&meta_rows, &redaction_rev);
+
+    if last_fp == Some(fingerprint.as_str()) {
+        if last_updated_at == Some(&updated_at) {
+            return Ok(PanesDelta::Unchanged);
+        }
+        return Ok(PanesDelta::MetaOnly {
+            updated_at,
+            redaction_rev,
+        });
+    }
+
+    // Full push required: read bodies inside the exact same read transaction so fingerprint and
+    // serialized payload can never diverge across concurrent collector writes.
+    let body_rows: Vec<PaneSnapshotRecord> = {
+        let mut stmt = tx.prepare(
+            "SELECT peer_id, ansi_content, plain_content, width, height, content_hash, updated_at
+             FROM pane_snapshots ORDER BY peer_id",
+        )?;
+        let iter = stmt.query_map([], |r| {
+            Ok(PaneSnapshotRecord {
+                peer_id: r.get(0)?,
+                ansi_content: r.get(1)?,
+                plain_content: r.get(2)?,
+                width: r.get(3)?,
+                height: r.get(4)?,
+                content_hash: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in iter {
+            out.push(r?);
+        }
+        out
+    };
+    let json = serialize_pane_rows(&body_rows, &literals, &redaction_rev)?;
+    Ok(PanesDelta::Full {
+        fingerprint,
+        updated_at,
+        json,
+    })
+}
+
 pub fn build_panes_json(ws: &Workspace) -> Result<String> {
-    let snap = load_panes_snapshot(ws)?;
-    serialize_panes_snapshot(&snap)
+    match poll_panes_delta(ws, None, None)? {
+        PanesDelta::Full { json, .. } => Ok(json),
+        _ => unreachable!("poll_panes_delta(None, None) always returns Full"),
+    }
 }
 
 pub fn build_budget_json(ws: &Workspace) -> Result<String> {
@@ -4970,26 +5063,34 @@ mod tests {
 
     #[test]
     fn test_panes_fingerprint_invalidates_on_redaction_literals() {
-        let rows = vec![PaneSnapshotRecord {
+        let rows = vec![PaneMetaRow {
             peer_id: "agy".to_string(),
-            ansi_content: "secret=sk-test-1234567890".to_string(),
-            plain_content: "secret=sk-test-1234567890".to_string(),
+            content_hash: "raw-hash-1".to_string(),
             width: 120,
             height: 40,
-            content_hash: "raw-hash-1".to_string(),
             updated_at: "2026-12-01T10:00:00Z".to_string(),
         }];
-        let fp_none = compute_panes_fingerprint(&rows, &[]);
-        let fp_one = compute_panes_fingerprint(&rows, &["sk-test-1234567890".to_string()]);
-        let fp_two = compute_panes_fingerprint(
-            &rows,
-            &["sk-test-1234567890".to_string(), "ghp_anothersecret".to_string()],
-        );
+        let rev_none = compute_redaction_rev(&[]);
+        let rev_one = compute_redaction_rev(&["sk-test-1234567890".to_string()]);
+        let rev_two_a = compute_redaction_rev(&[
+            "sk-test-1234567890".to_string(),
+            "ghp_anothersecret1".to_string(),
+        ]);
+        // Equal-length literals supplied in reverse order must hash identically (deterministic tie-breaker).
+        let rev_two_b = compute_redaction_rev(&[
+            "ghp_anothersecret1".to_string(),
+            "sk-test-1234567890".to_string(),
+        ]);
+        assert_eq!(rev_two_a, rev_two_b, "equal-length literals in different input order must yield identical redaction_rev");
+
+        let fp_none = compute_panes_meta_fingerprint(&rows, &rev_none);
+        let fp_one = compute_panes_meta_fingerprint(&rows, &rev_one);
+        let fp_two = compute_panes_meta_fingerprint(&rows, &rev_two_a);
         assert_ne!(fp_none, fp_one, "reloading a secret literal must invalidate pane fingerprint");
         assert_ne!(fp_one, fp_two, "changing secret literal set must invalidate pane fingerprint");
         // Pure updated_at refresh with identical raw hash and literals must preserve fingerprint.
         let mut rows_newer = rows.clone();
         rows_newer[0].updated_at = "2026-12-01T10:00:03Z".to_string();
-        assert_eq!(fp_one, compute_panes_fingerprint(&rows_newer, &["sk-test-1234567890".to_string()]));
+        assert_eq!(fp_one, compute_panes_meta_fingerprint(&rows_newer, &rev_one));
     }
 }

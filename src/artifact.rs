@@ -357,6 +357,41 @@ pub fn list_artifacts(
     Ok(out)
 }
 
+/// Fetch artifacts matching an explicit set of `rel_path`s (chunked below SQLite's bind-parameter
+/// limit), avoiding truncation behind a workspace-wide `LIMIT`.
+pub fn list_artifacts_by_rel_paths(
+    conn: &Connection,
+    rel_paths: &HashSet<String>,
+) -> Result<Vec<ArtifactRecord>> {
+    if rel_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths: Vec<&str> = rel_paths.iter().map(String::as_str).collect();
+    let mut out = Vec::new();
+    for chunk in paths.chunks(400) {
+        let mut placeholders = String::with_capacity(chunk.len() * 4);
+        for i in 0..chunk.len() {
+            if i > 0 {
+                placeholders.push(',');
+            }
+            placeholders.push('?');
+            placeholders.push_str(&(i + 1).to_string());
+        }
+        let sql = format!(
+            "SELECT {ARTIFACT_SELECT_COLS} FROM artifacts WHERE rel_path IN ({placeholders}) ORDER BY id DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let vals: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .map(|p| rusqlite::types::Value::Text((*p).to_string()))
+            .collect();
+        for row in stmt.query_map(rusqlite::params_from_iter(vals), map_artifact)? {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
 fn map_artifact(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactRecord> {
     let rel_path: String = r.get(1)?;
     let url: Option<String> = r.get(8)?;

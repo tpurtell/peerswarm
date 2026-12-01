@@ -31276,6 +31276,10 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     assert_eq!(ev_panes, "panes", "new pane content must emit full panes event");
     let panes_v: serde_json::Value = serde_json::from_str(&d_panes).unwrap();
     assert_eq!(panes_v["panes"]["agy"]["updated_at"], "2026-12-01T10:00:00Z");
+    let rev1 = panes_v["redaction_rev"]
+        .as_str()
+        .expect("panes event must carry opaque redaction_rev");
+    assert_eq!(rev1.len(), 16);
 
     // Same content_hash, newer updated_at -> must emit tiny `panes_meta` without resending terminal text!
     std::thread::sleep(Duration::from_millis(100));
@@ -31291,6 +31295,7 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     assert_eq!(ev_meta, "panes_meta", "updated_at-only pane refresh must emit panes_meta, got {ev_meta}");
     let meta_v: serde_json::Value = serde_json::from_str(&d_meta).unwrap();
     assert_eq!(meta_v["updated_at"]["agy"], "2026-12-01T10:00:09Z");
+    assert_eq!(meta_v["redaction_rev"].as_str(), Some(rev1));
 
     // Mutate DB (create an item) and bump version -> must push a fresh snapshot with a new snapshot_hash!
     let created_item = pm::create_item(
