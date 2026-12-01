@@ -2663,8 +2663,8 @@ fn hash_snapshot_value<H: Hasher>(v: &serde_json::Value, section: Option<&str>, 
         serde_json::Value::Object(map) => {
             5u8.hash(h);
             for (k, val) in map {
-                // Skip pure wall-clock and self-referential hash fields.
-                if section.is_none() && (k == "server_time" || k == "snapshot_hash") {
+                // Skip pure wall-clock and self-referential hash fields, and the build's ID.
+                if section.is_none() && (k == "server_time" || k == "snapshot_hash" || k == "snapshot_id") {
                     continue;
                 }
                 if section == Some("budget") && k == "generated_at" {
@@ -5518,6 +5518,22 @@ mod tests {
                 "boundary shift ({s1:?},{b1:?}) vs ({s2:?},{b2:?}) must not collide"
             );
         }
+    }
+
+    #[test]
+    fn test_snapshot_content_hash_ignores_only_the_root_snapshot_id() {
+        let hash = |id: Option<&str>, nested: &str, status: &str| {
+            let mut v = serde_json::json!({ "items": [{ "id": 1, "status": status, "snapshot_id": nested }], "ocr": { "snapshot_id": nested } });
+            if let Some(id) = id {
+                v["snapshot_id"] = serde_json::json!(id);
+            }
+            snapshot_content_hash(&v)
+        };
+        let base = hash(None, "x", "open");
+        assert_eq!(base, hash(Some("aaaaaaaaaaaa:1"), "x", "open"));
+        assert_eq!(base, hash(Some("bbbbbbbbbbbb:2"), "x", "open"));
+        assert_ne!(base, hash(None, "y", "open"), "a nested field with the same name is data");
+        assert_ne!(hash(Some("aaaaaaaaaaaa:1"), "x", "open"), hash(Some("aaaaaaaaaaaa:1"), "x", "done"));
     }
 
     #[test]

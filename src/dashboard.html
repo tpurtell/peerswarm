@@ -5493,7 +5493,7 @@ async function ghClear() { // Now only: the tile forgets what it has shown so fa
   const g = SNAP.github_intake; if (!g || g.through == null) return;
   try {
     const res = await operatorPost('/api/operator/github-intake/clear', { through: g.through });
-    const t = vsShown(res) === null ? g : SNAP.github_intake;   // a snapshot may have replaced g since the press
+    const t = SNAP?.github_intake;   // the tile on screen: a snapshot may have replaced g. The same `through` means no newer activity
     if (t && t.through === g.through && keepEdit(res)) Object.assign(t, { unread: 0, owner_unread: 0, contributor_unread: 0 }, 'others_unread' in t ? { others_unread: 0, mine_only_unread: 0 } : {});
     renderGhInbound();
     toast('Cleared from Now. Nothing was marked read: each thread keeps its own mark under Work, Inbound.', { ms: 6000 });
@@ -9344,7 +9344,8 @@ async function refreshSnapshot() {
         return;
       }
       const data = await r.json();
-      // Discard an older reply. Without an ID, one is taken as older if a stream snapshot arrived while it was pending.
+      // Discard an older reply. Here, one without an ID counts as older if a stream snapshot arrived while it was pending.
+      // The first read at startup doesn't have that check.
       if (snapId(data) ? isOlder(data, asked) : SSE_SEQ !== startSeq) return;
       applySnapshot(data);
     } catch (e) { console.warn('snapshot refresh failed', e); }
@@ -9818,8 +9819,8 @@ function connectSse() {
   });
   es.addEventListener('tick', (e) => {
     let d; try { d = JSON.parse(e.data); } catch { return; }
-    const by = vsShown(d);
-    if (by !== null && by < 0) return;   // from before the shown build: says nothing about it
+    const id = snapId(d), by = vsShown(d);
+    if ((id && OLD_RUNS.has(id.run)) || (by !== null && by < 0)) return;   // from a run that has ended, or before the shown build
     if (!SNAP || (d && d.snapshot_hash && SNAP.snapshot_hash && SNAP.snapshot_hash !== d.snapshot_hash)) {
       refreshSnapshot();
       return;
