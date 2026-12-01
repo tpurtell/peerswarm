@@ -147,9 +147,33 @@ test('a tick without an ID works as before', () => {
   a.tick(es, 'h-s'); eq(a.id, `${A}:5`); ok(a.ctx.SNAP_AT > 1); eq(a.gets.length, 0); a.tick(es, 'other'); eq(a.gets.length, 1);
 });
 
+for (const [what, hash] of [['matching', 'h-new'], ['mismatched', 'other']]) {
+  test(`a late ${what} tick from a run that has ended changes nothing, and the new run still updates the page`, async () => {
+    const a = app(snap('old', `${A}:900`)), es = a.open(); await a.read()(snap('new', `${B}:1`)); assert.deepEqual(a.old(), [A]);
+    a.ctx.CONN = 'reconnecting'; a.ctx.SNAP_AT = 5; const was = a.state();
+    for (const n of [1, 900, 901]) a.tick(es, hash, `${A}:${n}`);
+    eq(a.state(), was);                                                      // no read, and the same time, connection, ID and old runs
+    // The new stream is late. An online event reads at once, and the old stream's error opens the new one after 3 s.
+    await a.online()(snap('by read', `${B}:2`)); eq(a.tag, 'by read'); eq(a.gets.length, 2);
+    es.onerror(); eq(es.closed, true); eq(a.timers.length, 1); eq(a.timers[0].ms, 3000);
+    a.ctx.AUTH.lastMint = Date.now(); await a.timers[0].fn(); eq(a.streams.length, 2);
+    const next = a.streams[1]; a.send(next, snap('by stream', `${B}:3`)); eq(a.tag, 'by stream');
+    a.ctx.SNAP_AT = 5; a.tick(next, 'h-by stream', `${B}:4`); eq(a.id, `${B}:4`); ok(a.ctx.SNAP_AT > 5); eq(a.gets.length, 2);
+    a.tick(next, 'changed', `${B}:5`); eq(a.gets.length, 3); await a.gets[2](snap('refreshed', `${B}:6`)); eq(a.tag, 'refreshed');
+    assert.deepEqual(a.old(), [A]);
+  });
+}
+test('only a run known to have ended is ignored: ticks with an unknown run, or no valid ID, work as before', async () => {
+  for (const at of [`${C}:1`, ...bad]) {
+    const a = app(snap('old', `${A}:9`)), es = a.open(); await a.read()(snap('new', `${B}:1`)); a.ctx.SNAP_AT = 5;
+    a.tick(es, 'h-new', at); ok(a.ctx.SNAP_AT > 5); eq(a.ctx.SNAP.server_time, '2026-12-02T10:00:09Z'); eq(a.id, `${B}:1`); eq(a.gets.length, 1);
+    a.tick(es, 'other', at); eq(a.gets.length, 2); assert.deepEqual(a.old(), [A]);
+  }
+});
+
 // ----- IDs missing or wrong -----
 const bad = [undefined, null, 5, {}, [`${A}:1`], '', A, `${A}:`, `${A}:0`, `${A}:01`, `${A}:-1`, `${A}:1.5`, `${A}:1e3`, ` ${A}:1`, `${A}:1 `, `${A}:1\n`, `${A.toUpperCase()}:1`, `aaa:1`, `${A}:1:2`, `${A}:1234567890123456`];
-test('a missing or invalid ID means no ID: #158\'s check, and nothing else', async () => {
+test('a missing or invalid ID means no ID: a refresh read gets #158\'s check, and nothing else', async () => {
   for (const id of bad) {
     const a = app(snap('shown', `${A}:5`)), es = a.open(), r = a.read();
     a.send(es, snap('stream', id)); eq(a.tag, 'stream', `stream ${JSON.stringify(id)}`);
@@ -257,7 +281,7 @@ test('the same data with a different ID: a tick does not redraw, and a read is o
   await a.read()(snap('same', `${A}:5`)); eq(a.count.draw, 0); eq(a.id, `${A}:6`);
   await a.read()(snap('same', `${A}:7`)); eq(a.count.draw, 1); eq(a.id, `${A}:7`);
 });
-test('an unknown ID uses #158\'s check, which can drop one read but not the next one', async () => {
+test('a refresh read with an unknown ID gets #158\'s check, which can drop one but not the next one', async () => {
   for (const id of bad) {
     const a = app(snap('shown', `${A}:5`)), es = a.open(), r = a.read();
     a.send(es, snap('stream', id)); await r(snap('dropped', id)); eq(a.tag, 'stream');
@@ -318,6 +342,26 @@ test('Clear: newer activity or a later build on screen is kept, and a failed sav
   const d = app(snap('s', undefined, gh(3))); d.run('ghClear()'); await d.posts[0].ok({ ok: true }); eq(d.ctx.SNAP.github_intake.unread, 0);
 });
 
+test('Clear updates the tile on screen, even if a snapshot replaced it and the IDs can\'t be compared', async () => {
+  for (const [screen, next, saved] of [[`${A}:1`, `${A}:2`, undefined], [`${A}:1`, `${A}:2`, 'x'], [`${A}:1`, `${A}:2`, `${B}:9`], [`${A}:1`, `${B}:1`, `${A}:9`], [undefined, undefined, undefined], [undefined, undefined, `${A}:3`]]) {
+    for (const through of [9, 10]) {                                         // 10: there is newer activity
+      const a = app(snap('s', screen, gh(3))), es = a.open(); a.run('ghClear()');
+      a.send(es, snap('replaced', next, gh(4, through))); eq(a.tag, 'replaced'); const id = a.id;
+      await a.posts[0].ok({ ok: true, ...(saved === undefined ? {} : { snapshot_id: saved }) });
+      const g = a.ctx.SNAP.github_intake, name = JSON.stringify([screen, next, saved, through]);
+      assert.deepEqual([g.unread, g.owner_unread, g.contributor_unread], through === 9 ? [0, 0, 0] : [4, 4, 0], name);
+      eq(a.id, id, name); eq(a.gets.length, 1, name);
+    }
+  }
+});
+test('Clear: a tile that has gone, an offline copy that was replaced, or a failed save', async () => {
+  const a = app(snap('s', `${A}:1`, gh(3))), es = a.open(); a.run('ghClear()');
+  a.send(es, snap('off', `${A}:2`, { github_intake: null })); await a.posts[0].ok({ ok: true }); eq(a.ctx.SNAP.github_intake, null); eq(a.gets.length, 1);
+  const b = app(snap('offline', `${A}:5`, gh(3)), { cached: true }), eb = b.open(); b.run('ghClear()');
+  b.send(eb, snap('live', `${A}:6`, gh(3))); await b.posts[0].ok({ ok: true }); eq(b.ctx.SNAP.github_intake.unread, 0); eq(b.id, `${A}:6`);
+  const c = app(snap('s', `${A}:1`, gh(3))), ec = c.open(); c.run('ghClear()');
+  c.send(ec, snap('replaced', `${A}:2`, gh(3))); const was = c.state(); await c.posts[0].fail(); eq(c.state(), was); eq(c.gets.length, 0);
+});
 for (const [name, press, want] of [['OCR', 'toggleOcr()', (s) => s.ocr.enabled], ['Clear', 'ghClear()', (s) => s.github_intake.unread === 0]]) {
   test(`${name}: a build between the screen's and the save is dropped; the next tick or snapshot replaces it, even if a read fails`, async () => {
     const start = () => {
