@@ -806,6 +806,10 @@ pub enum MergeCmd {
         sha: Option<String>,
         #[arg(long)]
         pr: Option<i64>,
+        /// Record file that land-pr wrote when it created the PR (with --status merged, --sha and
+        /// --pr). A missing or invalid file only prints a warning. Put this option last.
+        #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "")]
+        landing_record: Vec<std::ffi::OsString>,
     },
 }
 

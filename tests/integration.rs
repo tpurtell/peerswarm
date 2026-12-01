@@ -31423,3 +31423,76 @@ fn test_slim_snapshot_scopes_summaries_and_sse_hb_emits_tick() {
     drop(rdr2);
     let _ = srv.join();
 }
+
+/// Item #134: the CLI side of `merge set-status --landing-record`. Whatever happens to the record,
+/// the update, stdout and exit code are the same as without one.
+#[test]
+fn test_item134_landing_record_never_changes_set_status() {
+    let (_tmp, root) = setup_temp_repo();
+    let cfg = root.join("peerswarm.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let changed = text.replace("[github]\nenabled = false\n", "[github]\nenabled = false\nrepo = \"demo/project\"\n");
+    assert_ne!(text, changed);
+    std::fs::write(&cfg, changed).unwrap();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let conn = open_workspace_db(&ws).unwrap();
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let hash = "a".repeat(64);
+    let record = format!(
+        "{{\"v\":1,\"repo\":\"demo/project\",\"pr\":101,\"head_sha\":\"{head}\",\"created_at\":\"2026-12-01T03:00:00Z\",\"title_sha256\":\"{hash}\",\"body_sha256\":\"{hash}\"}}"
+    );
+    let good = root.join("good.json");
+    std::fs::write(&good, &record).unwrap();
+    let bad = root.join("bad.json");
+    std::fs::write(&bad, format!("{record}PRIVATE-FILE-TEXT")).unwrap();
+    let large = root.join("large.json");
+    std::fs::write(&large, " ".repeat(5000)).unwrap();
+    let missing = root.join("missing.json");
+    let path = |p: &Path| p.to_str().unwrap().to_owned();
+    let flag = || "--landing-record".to_owned();
+
+    // (extra arguments, saved, warned)
+    let cases: Vec<(Vec<String>, bool, bool)> = vec![
+        (vec![], false, false),
+        (vec![flag(), path(&good)], true, false),
+        (vec![flag(), path(&bad)], false, true),
+        (vec![flag(), path(&large)], false, true),
+        (vec![flag(), path(&missing)], false, true),
+        (vec![flag(), path(&root)], false, true),
+        (vec![flag(), String::new()], false, true),
+        (vec![flag()], false, true),
+        (vec![flag(), path(&good), flag(), path(&good)], false, true),
+    ];
+    for (extra, saved, warned) in cases {
+        let m = merge::enqueue_merge(&conn, None, "b", "dev", None, "claude", "s", None).unwrap();
+        let out = Command::new(bin_path())
+            .arg("--root")
+            .arg(&root)
+            .args(["merge", "set-status", &m.id.to_string(), "--status", "merged", "--actor", "agy"])
+            .args(["--sha", head, "--pr", "101"])
+            .args(&extra)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{extra:?}: {err}");
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with(&format!("Merge #{} (b) -> merged", m.id)));
+        assert_eq!(err.contains("landing record not used"), warned, "{extra:?}: {err}");
+        assert!(!err.contains("PRIVATE-FILE-TEXT") && !err.contains(".json"), "{err}");
+        let now = merge::get_merge(&conn, m.id).unwrap();
+        assert_eq!((now.status.as_str(), now.gh_pr_number), ("merged", Some(101)));
+        let details: String = conn
+            .query_row(
+                "SELECT details_json FROM events WHERE kind='merge.status' ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let details: serde_json::Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(details["merge_id"], m.id);
+        assert_eq!(details.get("landing_record").is_some(), saved, "{extra:?}");
+        if saved {
+            assert_eq!(details["landing_record"], serde_json::from_str::<serde_json::Value>(&record).unwrap());
+        }
+    }
+}
