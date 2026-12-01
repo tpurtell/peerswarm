@@ -4,15 +4,18 @@
 //!   until the question ends. Searches and cuts only use that copy, and so do the model's three read-only tools.
 //! - Small items are sent whole, in one call without tools. Bigger ones start with an overview, then use the tools.
 //! - A source is listed only if its text was sent to the model for this question.
-//! - Questions and answers are never saved or logged. Only two small counts are, in `schema_meta`. They're separate
-//!   from the summaries' and screen checks' limits, retries and errors.
+//! - Each press has its own request ID. A browser can send one press's request several times, but it's asked only once,
+//!   even after a restart.
+//! - If the first call fails because of its provider, one other DeepSeek route is asked instead, once.
+//! - Questions and answers are never saved or logged. Only counts, question times and ID hashes are, in `schema_meta`.
+//!   They're separate from the summaries' and screen checks' limits, retries and errors.
 //!
 //! Only `load_item` knows about items. Another page needs its own loader, reading rules and capability.
 
-use crate::auth::WriteStart;
+use crate::auth::{self, WriteStart};
 use crate::config::Workspace;
 use crate::models::now_iso;
-use crate::summarizer::{self, SummaryRoute};
+use crate::summarizer::{self, CallFailure, SummaryRoute};
 use crate::{db, sessions};
 use anyhow::{Context, Result};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -67,12 +70,20 @@ const MAX_REPLY_BYTES: u64 = 256 * 1024;
 const TOTAL_TIME: Duration = Duration::from_secs(45);
 const CALL_TIME: Duration = Duration::from_secs(25);
 const MIN_CALL_TIME: Duration = Duration::from_secs(8);
+/// Asking the other route isn't useful with less time than this.
+const FALLBACK_TIME: Duration = Duration::from_secs(15);
 
 const LIST_MAX: usize = 40;
 const LIST_TEXT: usize = 160;
 const SEARCH_MAX: usize = 15;
 const SEARCH_TEXT: usize = 300;
 const READ_MAX: usize = 6;
+
+/// A request ID's time must be this close to the server's. So if an ID is accepted twice, that's within 2 hours, and
+/// keeping its hash for 3 hours covers it. Any later copy is too old. At most 60 an hour makes at most 180.
+const ID_WINDOW_MS: i64 = 60 * 60 * 1000;
+const KEEP_ASKED_SECS: i64 = 3 * 60 * 60;
+const MAX_ASKED: usize = 180;
 
 const HOUR_KEY: &str = "questions_asked";
 const USAGE_KEY: &str = "questions_usage";
@@ -97,7 +108,7 @@ You start with only an overview. Use the tools to find and read more, such as by
 
 /// Questions are turned on, and a suitable DeepSeek route has a key.
 pub fn available(ws: &Workspace) -> bool {
-    ws.config.questions.enabled && summarizer::question_route(ws).is_some()
+    ws.config.questions.enabled && summarizer::question_routes(ws).next().is_some()
 }
 
 /// A reply that isn't an answer. Its text is always fixed, so it never has anything from a record or provider.
@@ -106,14 +117,24 @@ pub(crate) struct Failure {
     pub status: u16,
     pub code: &'static str,
     message: &'static str,
-    /// None only for errors that every request can get.
+    /// None for errors that every request can get, and for a copy of an earlier request.
     counted: Option<bool>,
+    /// An earlier copy may have counted, so `counted` is null.
+    copy: bool,
     retry_after_secs: Option<u64>,
 }
 
 impl Failure {
     fn new(status: u16, code: &'static str, message: &'static str) -> Self {
-        Failure { status, code, message, counted: Some(false), retry_after_secs: None }
+        Failure { status, code, message, counted: Some(false), copy: false, retry_after_secs: None }
+    }
+    fn already_received() -> Self {
+        let message = "This question was already received, so it wasn't asked again. It may have counted and been charged.";
+        Failure { counted: None, copy: true, ..Self::new(409, "already_received", message) }
+    }
+    fn expired() -> Self {
+        let message = "This question was sent too long ago, or this device's clock is wrong, so it wasn't asked. An earlier copy may have counted.";
+        Failure { counted: None, copy: true, ..Self::new(409, "request_expired", message) }
     }
     fn failed() -> Self {
         Self::new(500, "question_failed", "The question could not be finished.")
@@ -126,8 +147,8 @@ impl Failure {
     }
     pub(crate) fn json(&self) -> Value {
         let mut out = json!({ "error": self.message, "code": self.code });
-        if let Some(counted) = self.counted {
-            out["counted"] = json!(counted);
+        if self.counted.is_some() || self.copy {
+            out["counted"] = json!(self.counted);
         }
         if let Some(secs) = self.retry_after_secs {
             out["retry_after_secs"] = json!(secs);
@@ -136,30 +157,53 @@ impl Failure {
     }
 }
 
-/// One of the questions running now, across all devices. It's always given back when the question ends.
-struct Slot(PathBuf);
+/// The hash of a request's ID. The ID itself is never saved or logged.
+fn id_hash(request: &Value, now_ms: i64) -> Result<String, Failure> {
+    static ID: OnceLock<Regex> = OnceLock::new();
+    let id = request["request_id"].as_str().unwrap_or_default();
+    if !ID.get_or_init(|| Regex::new(r"\A[0-9]{13}-[0-9a-f]{32}\z").unwrap()).is_match(id) {
+        return Err(Failure::new(400, "bad_request", "invalid or missing 'request_id'"));
+    }
+    let sent_ms: i64 = id[..13].parse().map_err(|_| Failure::failed())?;
+    if (now_ms - sent_ms).abs() > ID_WINDOW_MS {
+        return Err(Failure::expired());
+    }
+    Ok(auth::sha256_hex(id.as_bytes())[..32].to_string())
+}
 
-fn running() -> &'static Mutex<HashMap<PathBuf, usize>> {
-    static RUNNING: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+/// One of the questions running now, across all devices, with its ID's hash. It's always given back when the question
+/// ends.
+struct Slot(PathBuf, String);
+
+fn running() -> &'static Mutex<HashMap<PathBuf, Vec<String>>> {
+    static RUNNING: OnceLock<Mutex<HashMap<PathBuf, Vec<String>>>> = OnceLock::new();
     RUNNING.get_or_init(Default::default)
 }
 
 impl Slot {
-    fn take(ws: &Workspace) -> Option<Slot> {
+    /// Refuse a copy that's running or was counted, before any limit. `reserve_question` checks the saved ones again.
+    fn take(ws: &Workspace, conn: &Connection, hash: &str) -> Result<Slot, Failure> {
         let mut all = running().lock().unwrap_or_else(|e| e.into_inner());
-        let n = all.entry(ws.db_path.clone()).or_default();
-        if *n >= MAX_RUNNING {
-            return None;
+        let ids = all.entry(ws.db_path.clone()).or_default();
+        let is_saved = || Ok::<_, anyhow::Error>(asked(conn)?.iter().any(|(_, saved)| saved == hash));
+        if ids.iter().any(|id| id == hash) || is_saved().map_err(|_| Failure::failed())? {
+            return Err(Failure::already_received());
         }
-        *n += 1;
-        Some(Slot(ws.db_path.clone()))
+        if ids.len() >= MAX_RUNNING {
+            return Err(Failure {
+                retry_after_secs: Some(BUSY_RETRY_SECS),
+                ..Failure::new(429, "question_busy", "Two questions are already running. Wait for one to finish.")
+            });
+        }
+        ids.push(hash.to_string());
+        Ok(Slot(ws.db_path.clone(), hash.to_string()))
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let Some(n) = running().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.0) {
-            *n = n.saturating_sub(1);
+        if let Some(ids) = running().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.0) {
+            ids.retain(|id| *id != self.1);
         }
     }
 }
@@ -169,10 +213,11 @@ impl Drop for Slot {
 /// Send one request to the model, and return its raw reply. Tests pass in a fake one.
 pub(crate) type Model<'a> = &'a mut dyn FnMut(&SummaryRoute<'_>, &Value, Duration) -> Result<String>;
 
-/// The real model. It sends one request, with no retry and no other route.
+/// The real model. It sends one request, with no retry. An error only says why, with none of the provider's text.
 #[cfg(not(test))]
 pub(crate) fn ask_model(route: &SummaryRoute<'_>, body: &Value, time: Duration) -> Result<String> {
-    summarizer::post_chat(route.api_base, &route.api_key, body, &summarizer::HttpLimits::for_question(time, MAX_REPLY_BYTES))
+    let limits = summarizer::HttpLimits::for_question(time, MAX_REPLY_BYTES);
+    Ok(summarizer::post_chat(route.api_base, &route.api_key, body, &limits).map_err(|(why, _)| why)?)
 }
 
 #[cfg(test)]
@@ -188,13 +233,21 @@ struct Spent {
     /// None once any call's usage is missing.
     tokens: Option<(i64, i64)>,
     day: String,
+    /// The route of the latest call, for its own totals.
+    route: String,
+}
+
+/// When the request arrived, and how long it has taken.
+struct Clock<'a> {
+    now_ms: i64,
+    elapsed: &'a dyn Fn() -> Duration,
 }
 
 /// `POST /api/operator/question`. The caller has already signed in, and that was checked again after the body arrived.
 /// It's checked once more here, just before the answer is sent.
 pub(crate) fn post(ws: &Workspace, conn: &Connection, start: &WriteStart, body: &[u8], model: Model<'_>) -> Result<Value, Failure> {
     let began = Instant::now();
-    post_at(ws, conn, start, body, model, &|| began.elapsed())
+    post_at(ws, conn, start, body, model, &Clock { now_ms: Utc::now().timestamp_millis(), elapsed: &|| began.elapsed() })
 }
 
 fn post_at(
@@ -203,10 +256,10 @@ fn post_at(
     start: &WriteStart,
     body: &[u8],
     model: Model<'_>,
-    elapsed: &dyn Fn() -> Duration,
+    clock: &Clock<'_>,
 ) -> Result<Value, Failure> {
     let mut spent = Spent { tokens: Some((0, 0)), ..Default::default() };
-    let mut result = answer(ws, conn, body, model, elapsed, &mut spent);
+    let mut result = answer(ws, conn, body, model, clock, &mut spent);
     if result.is_ok() {
         if let Err(e) = start.check_before_acting(conn) {
             result = Err(if e.code == "signin_stale" {
@@ -219,9 +272,7 @@ fn post_at(
     if let Err(failure) = &mut result {
         if spent.counted {
             failure.counted = Some(true);
-            if update_usage(conn, &spent.day, |d| d.failures += 1).is_err() {
-                log(ws, "WARN", "Could not save that a question failed");
-            }
+            save_failure(ws, conn, &spent, true);
         }
     }
     if let Some(item) = spent.item {
@@ -230,7 +281,7 @@ fn post_at(
             Err(f) => f.code,
         };
         let tokens = spent.tokens.map_or("unknown tokens".to_string(), |(i, o)| format!("{i} input and {o} output tokens"));
-        log(ws, "INFO", &format!("item #{item}: {code}, {} call(s), {tokens}, {} ms", spent.calls, elapsed().as_millis()));
+        log(ws, "INFO", &format!("item #{item}: {code}, {} call(s), {tokens}, {} ms", spent.calls, (clock.elapsed)().as_millis()));
     }
     result
 }
@@ -244,9 +295,10 @@ fn answer(
     conn: &Connection,
     body: &[u8],
     model: Model<'_>,
-    elapsed: &dyn Fn() -> Duration,
+    clock: &Clock<'_>,
     spent: &mut Spent,
 ) -> Result<Value, Failure> {
+    let left = || TOTAL_TIME.saturating_sub((clock.elapsed)());
     let bad = |message| Failure::new(400, "bad_request", message);
     let request: Value =
         serde_json::from_slice(body).map_err(|_| Failure { counted: None, ..bad("invalid JSON") })?;
@@ -254,17 +306,16 @@ fn answer(
     if !ws.config.questions.enabled {
         return Err(off());
     }
-    let route = summarizer::question_route(ws).ok_or_else(off)?;
+    let mut routes = summarizer::question_routes(ws);
+    let mut route = routes.next().ok_or_else(off)?;
     let about = &request["about"];
     let id = about["id"].as_i64().filter(|id| *id > 0 && about["kind"] == "item").ok_or_else(|| bad("invalid 'about'"))?;
     let question = request["question"].as_str().map(str::trim).unwrap_or_default();
     if question.is_empty() || question.chars().count() > MAX_QUESTION {
         return Err(bad("the question must be 1 to 500 characters"));
     }
-    let _slot = Slot::take(ws).ok_or(Failure {
-        retry_after_secs: Some(BUSY_RETRY_SECS),
-        ..Failure::new(429, "question_busy", "Two questions are already running. Wait for one to finish.")
-    })?;
+    let hash = id_hash(&request, clock.now_ms)?;
+    let _slot = Slot::take(ws, conn, &hash)?;
     spent.item = Some(id);
 
     let clean = cleaner(ws);
@@ -278,22 +329,37 @@ fn answer(
         if json_chars(&body) > MAX_BODY {
             return Err(Failure::failed());
         }
-        let left = TOTAL_TIME.saturating_sub(elapsed());
-        if left < MIN_CALL_TIME {
+        if left() < MIN_CALL_TIME {
             return Err(Failure::timed_out());
         }
-        save_before_call(ws, conn, spent)?;
+        save_before_call(ws, conn, spent, &route, &hash, clock.now_ms / 1000)?;
         chat.calls_left -= 1;
-        // A raw error can have the provider's text, so it isn't kept.
-        let raw = model(&route, &body, left.min(CALL_TIME)).ok();
-        let reply: Option<Value> = raw.as_deref().and_then(|r| serde_json::from_str(r).ok());
+        let raw = model(&route, &body, left().min(CALL_TIME));
+        let reply: Option<Value> = raw.as_ref().ok().and_then(|r| serde_json::from_str(r).ok());
         save_usage(ws, conn, spent, reply.as_ref());
         // A call that failed this close to the end ran out of time.
-        let end = if raw.is_some() { TOTAL_TIME } else { TOTAL_TIME - Duration::from_millis(250) };
-        if elapsed() > end {
+        let end = if raw.is_ok() { TOTAL_TIME } else { TOTAL_TIME - Duration::from_millis(250) };
+        if (clock.elapsed)() > end {
             return Err(Failure::timed_out());
         }
-        let reply = reply.as_ref().and_then(Reply::read).ok_or_else(Failure::provider)?;
+        // A raw error can have the provider's text, so only its reason is used.
+        let reply = match &raw {
+            Ok(_) => Reply::read(reply.as_ref()),
+            Err(e) => Err(e.downcast_ref::<CallFailure>().filter(|why| why.can_switch(route.api_base)).map(|why| why.to_string())),
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            // Only the first call can switch, once. Its reply wasn't used, so no tool has run.
+            Err(Some(why)) if spent.calls == 1 && left() >= FALLBACK_TIME => {
+                let same = |r: &SummaryRoute<'_>| r.model == route.model && r.api_base.trim_end_matches('/') == route.api_base.trim_end_matches('/');
+                let next = routes.find(|r| !same(r)).filter(|next| chat.use_route(next)).ok_or_else(Failure::provider)?;
+                save_failure(ws, conn, spent, false);
+                log(ws, "WARN", &format!("item #{id}: the first route failed ({why}), so the next one is asked once"));
+                route = next;
+                continue;
+            }
+            Err(_) => return Err(Failure::provider()),
+        };
         if reply.calls.is_empty() {
             break reply;
         }
@@ -338,12 +404,20 @@ fn cleaner(ws: &Workspace) -> impl Fn(&str) -> String {
 // ---------- The counts: the only things that are saved ----------
 
 /// Count the question once, then each call, before sending it. If that can't be saved, nothing is sent.
-fn save_before_call(ws: &Workspace, conn: &Connection, spent: &mut Spent) -> Result<(), Failure> {
+fn save_before_call(
+    ws: &Workspace,
+    conn: &Connection,
+    spent: &mut Spent,
+    route: &SummaryRoute<'_>,
+    hash: &str,
+    now: i64,
+) -> Result<(), Failure> {
     let first = !spent.counted;
     if first {
-        match reserve_question(conn, ws.config.questions.hourly_limit(), Utc::now().timestamp()) {
-            Ok(Ok(left)) => spent.left_this_hour = left,
-            Ok(Err(wait)) => {
+        match reserve_question(conn, hash, ws.config.questions.hourly_limit(), now) {
+            Ok(Reserved::Left(left)) => spent.left_this_hour = left,
+            Ok(Reserved::Copy) => return Err(Failure::already_received()),
+            Ok(Reserved::Wait(wait)) => {
                 return Err(Failure {
                     retry_after_secs: Some(wait),
                     ..Failure::new(429, "question_limit", "This hour's questions are used up.")
@@ -354,30 +428,82 @@ fn save_before_call(ws: &Workspace, conn: &Connection, spent: &mut Spent) -> Res
         spent.counted = true;
         spent.day = today();
     }
-    // Until its reply says otherwise, a call's usage is unknown.
+    // Until its reply says otherwise, a call's usage is unknown. The address and model name a route, never its key.
+    let route = format!("{} {}", route.api_base.trim_end_matches('/'), route.model);
+    let new_route = spent.route != route;
     update_usage(conn, &spent.day, |d| {
-        d.questions += i64::from(first);
-        d.calls += 1;
-        d.calls_without_usage += 1;
+        d.all.questions += i64::from(first);
+        d.route(&route).questions += i64::from(new_route);
+        d.both(&route, |t| {
+            t.calls += 1;
+            t.calls_without_usage += 1;
+        });
     })
     .map_err(|_| Failure::failed())?;
+    spent.route = route;
     spent.calls += 1;
     Ok(())
 }
 
-/// Save one question's time, unless this hour is full. Returns how many are left, or how many seconds to wait.
-fn reserve_question(conn: &Connection, limit: usize, now: i64) -> Result<std::result::Result<usize, u64>> {
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let mut asked: Vec<i64> = saved(&tx, HOUR_KEY)?;
-    asked.retain(|at| *at > now.saturating_sub(3600));
-    if asked.len() >= limit {
-        let oldest = asked.iter().min().copied().unwrap_or(now);
-        return Ok(Err((oldest + 3600 - now).max(1) as u64));
+/// Add a failure to its route's totals, and to the question totals if the question failed too.
+fn save_failure(ws: &Workspace, conn: &Connection, spent: &Spent, question: bool) {
+    let saved = update_usage(conn, &spent.day, |d| {
+        d.all.failures += i64::from(question);
+        if !spent.route.is_empty() {
+            d.route(&spent.route).failures += 1;
+        }
+    });
+    if saved.is_err() {
+        log(ws, "WARN", "Could not save that a question or route failed");
     }
-    asked.push(now);
-    db::set_meta(&tx, HOUR_KEY, &serde_json::to_string(&asked)?)?;
+}
+
+enum Reserved {
+    /// Saved, with this many questions left this hour.
+    Left(usize),
+    /// This hour is full, for this many seconds.
+    Wait(u64),
+    /// This ID was already saved.
+    Copy,
+}
+
+/// Each saved question's time, and its ID's hash. Counts saved before there were IDs have only a time.
+fn asked(conn: &Connection) -> Result<Vec<(i64, String)>> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Asked {
+        WithId(i64, String),
+        TimeOnly(i64),
+    }
+    Ok(saved::<Vec<Asked>>(conn, HOUR_KEY)?
+        .into_iter()
+        .map(|asked| match asked {
+            Asked::WithId(at, hash) => (at, hash),
+            Asked::TimeOnly(at) => (at, String::new()),
+        })
+        .collect())
+}
+
+/// Save one question's time and ID hash together, unless the ID was already saved or this hour is full. Only one of
+/// several copies can do this, even with several servers, or after a restart.
+fn reserve_question(conn: &Connection, hash: &str, limit: usize, now: i64) -> Result<Reserved> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let mut all = asked(&tx)?;
+    if all.iter().any(|(_, saved)| saved == hash) {
+        return Ok(Reserved::Copy);
+    }
+    all.retain(|(at, _)| *at > now.saturating_sub(KEEP_ASKED_SECS));
+    let hour: Vec<i64> = all.iter().map(|(at, _)| *at).filter(|at| *at > now.saturating_sub(3600)).collect();
+    if hour.len() >= limit {
+        let oldest = hour.iter().min().copied().unwrap_or(now);
+        return Ok(Reserved::Wait((oldest + 3600 - now).max(1) as u64));
+    }
+    // Only a clock that went back could get this far. Removing a hash early could let its question be asked twice.
+    anyhow::ensure!(all.len() < MAX_ASKED, "too many saved questions");
+    all.push((now, hash.to_string()));
+    db::set_meta(&tx, HOUR_KEY, &serde_json::to_string(&all)?)?;
     tx.commit()?;
-    Ok(Ok(limit - asked.len()))
+    Ok(Reserved::Left(limit - hour.len() - 1))
 }
 
 fn saved<T: DeserializeOwned + Default>(conn: &Connection, key: &str) -> Result<T> {
@@ -386,10 +512,31 @@ fn saved<T: DeserializeOwned + Default>(conn: &Connection, key: &str) -> Result<
     Ok(raw.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default())
 }
 
-/// One UTC day's totals. They aren't a bill: a crash can lose a call's usage.
+/// One UTC day's totals, for all routes together and for each one. They aren't a bill: a crash can lose a call's usage.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Day {
+    /// Saved beside `routes`, as it was before there were routes.
+    #[serde(flatten)]
+    all: Totals,
+    routes: BTreeMap<String, Totals>,
+}
+
+impl Day {
+    fn route(&mut self, route: &str) -> &mut Totals {
+        self.routes.entry(route.to_string()).or_default()
+    }
+    fn both(&mut self, route: &str, change: impl Fn(&mut Totals)) {
+        change(&mut self.all);
+        change(self.route(route));
+    }
+}
+
+/// For one route, `questions` and `failures` are the questions that used it, and those where it failed, even if the
+/// other route then answered.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Totals {
     questions: i64,
     calls: i64,
     failures: i64,
@@ -431,13 +578,15 @@ fn save_usage(ws: &Workspace, conn: &Connection, spent: &mut Spent, reply: Optio
     let cached = count(&usage["prompt_cache_hit_tokens"]).or_else(|| count(&usage["prompt_tokens_details"]["cached_tokens"]));
     let cost = usage["cost"].as_f64().filter(|c| *c >= 0.0);
     let done = update_usage(conn, &spent.day, |d| {
-        d.calls_without_usage -= 1;
-        d.input_tokens += input;
-        d.output_tokens += output;
-        d.cached_tokens += cached.unwrap_or(0);
-        d.calls_with_cached += i64::from(cached.is_some());
-        d.cost += cost.unwrap_or(0.0);
-        d.calls_with_cost += i64::from(cost.is_some());
+        d.both(&spent.route, |t| {
+            t.calls_without_usage -= 1;
+            t.input_tokens += input;
+            t.output_tokens += output;
+            t.cached_tokens += cached.unwrap_or(0);
+            t.calls_with_cached += i64::from(cached.is_some());
+            t.cost += cost.unwrap_or(0.0);
+            t.calls_with_cost += i64::from(cost.is_some());
+        })
     });
     if done.is_err() {
         log(ws, "WARN", "Could not save a question's token use");
@@ -1030,7 +1179,8 @@ fn tool_list() -> Value {
 
 struct Chat<'a> {
     subject: &'a Subject,
-    route: &'a SummaryRoute<'a>,
+    api_base: &'a str,
+    model: &'a str,
     /// False when every record was sent in full.
     tools: bool,
     messages: Vec<Value>,
@@ -1043,10 +1193,10 @@ struct Chat<'a> {
 
 impl<'a> Chat<'a> {
     /// `question` has no secrets left in it. None if even the shortest overview doesn't fit, which shouldn't happen.
-    fn start(subject: &'a Subject, route: &'a SummaryRoute<'a>, question: &str) -> Option<Self> {
+    fn start(subject: &'a Subject, route: &SummaryRoute<'a>, question: &str) -> Option<Self> {
         let question = json!(question).to_string();
         let mut chat = Chat {
-            subject, route, tools: false, messages: Vec::new(), calls_left: 1, tools_used: 0, results: 0, next_call_id: 1,
+            subject, api_base: route.api_base, model: route.model, tools: false, messages: Vec::new(), calls_left: 1, tools_used: 0, results: 0, next_call_id: 1,
             seen: Seen::default(),
         };
         if subject.records.iter().map(|r| r.chars).sum::<usize>() <= ALL_TEXT {
@@ -1070,6 +1220,13 @@ impl<'a> Chat<'a> {
         None
     }
 
+    /// Use another route for the same messages after the first call failed. False if its request wouldn't fit.
+    fn use_route(&mut self, route: &SummaryRoute<'a>) -> bool {
+        (self.api_base, self.model) = (route.api_base, route.model);
+        self.calls_left = self.calls_left.max(1); // without tools, the first call was the only one
+        json_chars(&self.body(self.calls_left == 1)) <= MAX_BODY
+    }
+
     fn set_start(&mut self, records: &str, question: &str, seen: Seen) {
         let system = if self.tools { format!("{SYSTEM}{SYSTEM_TOOLS}") } else { SYSTEM.to_string() };
         let user = format!(
@@ -1082,12 +1239,12 @@ impl<'a> Chat<'a> {
 
     fn body(&self, last: bool) -> Value {
         let mut body = json!({
-            "model": self.route.model,
+            "model": self.model,
             "messages": self.messages,
             "max_tokens": MAX_TOKENS,
             "temperature": 0.1,
         });
-        summarizer::turn_off_reasoning(self.route.api_base, &mut body);
+        summarizer::turn_off_reasoning(self.api_base, &mut body);
         if self.tools {
             // The last call keeps the tools, because the earlier messages use them.
             body["tools"] = tool_list();
@@ -1160,15 +1317,32 @@ struct Reply {
 }
 
 impl Reply {
-    fn read(reply: &Value) -> Option<Reply> {
-        let choice = reply.get("choices")?.get(0)?;
-        let message = choice.get("message")?;
-        let calls = message.get("tool_calls").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    /// A reply is used only if it's complete, or was cut at the length limit. Otherwise, an error has a reason if the
+    /// provider failed. A reason that's missing, unknown or `content_filter` doesn't prove that, so it has none.
+    fn read(reply: Option<&Value>) -> std::result::Result<Reply, Option<String>> {
+        let provider_failed = |why: &str| Err(Some(why.to_string()));
+        let Some(reply) = reply else { return provider_failed("the reply wasn't JSON") };
+        let choice = &reply["choices"][0];
+        let finish = choice["finish_reason"].as_str().unwrap_or_default();
+        if !reply["error"].is_null() || !choice["error"].is_null() {
+            return provider_failed("the reply had an error");
+        }
+        if matches!(finish, "error" | "insufficient_system_resource" | "aborted") {
+            return provider_failed("the reply was interrupted");
+        }
+        let message = &choice["message"];
+        if !message.is_object() {
+            return if finish == "content_filter" { Err(None) } else { provider_failed("the reply had no message") };
+        }
+        let calls = message["tool_calls"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if !(matches!(finish, "stop" | "length") || (finish == "tool_calls" && !calls.is_empty())) {
+            return Err(None);
+        }
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        Some(Reply {
+        Ok(Reply {
             text: text(&message["content"]),
             calls: calls.iter().map(|c| (text(&c["function"]["name"]), text(&c["function"]["arguments"]))).collect(),
-            cut: choice["finish_reason"] == "length",
+            cut: finish == "length",
         })
     }
 }

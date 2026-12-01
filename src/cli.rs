@@ -301,6 +301,10 @@ pub enum Commands {
         /// Disable periodic zero-LLM external GitHub repo watching (`[github].watch_repos`)
         #[arg(long)]
         no_gh_watch: bool,
+        /// Don't start this server's own background model work: summaries, screen checks and the code review worker.
+        /// Quick questions still work. For scratch servers only: live reviews need that worker
+        #[arg(long)]
+        no_summarizer: bool,
     },
 
     /// Watch `peerswarm serve` and send an alert if its collector stops. Never restarts, stops or types into anything

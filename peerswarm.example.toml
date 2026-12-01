@@ -70,6 +70,7 @@ control = true
 
 [questions]
 # Let DeepSeek answer quick questions about an item. It needs [summarizer] on, with a fast DeepSeek route there.
+# If that route's first call fails, the next DeepSeek route there is asked once. Both calls may be charged.
 # Nothing is sent until you ask. Each question makes at most 4 calls, and questions and answers aren't saved.
 enabled = false
 # Most questions in any hour, including ones that fail (1 to 60). Summaries have their own limits.

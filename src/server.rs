@@ -54,6 +54,8 @@ pub struct ServeOptions {
     pub enable_auto_failover: bool,
     pub enable_watchdog: bool,
     pub enable_gh_watch: bool,
+    /// False with `--no-summarizer`.
+    pub enable_background_models: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,11 +140,7 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
         thread::spawn(move || crate::colab::run_poller_loop(&colab_ws, &colab_stop, &colab_ver));
     }
 
-    // Spawn non-blocking fast-LLM summarizer thread (DeepSeek / OpenAI-compatible) if configured
-    summarizer::spawn_summarizer_thread(ws.clone(), Arc::clone(&stop), Arc::clone(&version));
-
-    // Spawn background OpenCodeReview worker thread if [ocr] has configured vendor/peer models
-    crate::ocr::spawn_ocr_worker_thread(ws.clone(), Arc::clone(&stop), Arc::clone(&version));
+    spawn_background_models(&ws, &opts, &stop, &version);
 
     let host = hostname_string();
     let start_msg = format!(
@@ -163,6 +161,19 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
 }
 
 /// Reusable listener loop (also callable from integration tests on an ephemeral port).
+/// Start the only threads that call a model by themselves. `--no-summarizer` starts neither. Quick questions don't use
+/// them.
+fn spawn_background_models(ws: &Workspace, opts: &ServeOptions, stop: &Arc<AtomicBool>, version: &Arc<AtomicU64>) {
+    if !opts.enable_background_models {
+        return;
+    }
+    // Spawn non-blocking fast-LLM summarizer thread (DeepSeek / OpenAI-compatible) if configured
+    summarizer::spawn_summarizer_thread(ws.clone(), Arc::clone(stop), Arc::clone(version));
+
+    // Spawn background OpenCodeReview worker thread if [ocr] has configured vendor/peer models
+    crate::ocr::spawn_ocr_worker_thread(ws.clone(), Arc::clone(stop), Arc::clone(version));
+}
+
 pub fn serve_listener(
     listener: TcpListener,
     ws: Workspace,
@@ -5284,6 +5295,59 @@ fn hostname_string() -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// Summaries use a loopback provider here. With `--no-summarizer`, neither background thread starts.
+    #[test]
+    fn no_summarizer_starts_no_background_model_work() {
+        use clap::Parser;
+        let serve = |args: &[&str]| match crate::cli::Cli::try_parse_from([&["peerswarm", "serve"], args].concat()).unwrap().command {
+            crate::cli::Commands::Serve { no_summarizer, .. } => no_summarizer,
+            _ => unreachable!(),
+        };
+        assert_eq!((serve(&[]), serve(&["--no-summarizer"])), (false, true), "off unless it's asked for");
+
+        let start = |enable_background_models: bool| {
+            let tmp = tempfile::tempdir().unwrap();
+            let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+            provider.set_nonblocking(true).unwrap();
+            std::fs::write(tmp.path().join("example.key"), "example").unwrap();
+            std::fs::write(
+                tmp.path().join("peerswarm.toml"),
+                format!(
+                    "[project]\nname = \"t\"\nmaster = \"agy\"\nstate_dir = \"peerswarm.state\"\n[summarizer]\nenabled = true\napi_base = \"http://{}\"\nmodel = \"m\"\n\
+                     api_key_env = \"\"\napi_key_file = \"{}\"\n[ocr]\nenabled = false\n[ocr.vendors.example]\n[peers.agy]\ncli = \"agy\"\nvendor = \"example\"\nmodel = \"m\"\n",
+                    provider.local_addr().unwrap(),
+                    tmp.path().join("example.key").display()
+                ),
+            )
+            .unwrap();
+            crate::tmux::enable_process_test_tmux_isolation(); // no live pane, so there's no screen to check
+            let ws = Workspace::discover(Some(tmp.path())).unwrap();
+            crate::state::init_workspace(&ws, true).unwrap();
+            let conn = db::open_workspace_db(&ws).unwrap();
+            conn.execute("INSERT INTO items(title, body, status, created_at, updated_at) VALUES('Example', 'An example.', 'in_progress', ?1, ?1)", [now_iso()]).unwrap();
+            let (stop, version) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(1)));
+            let opts = ServeOptions {
+                bind: String::new(), port: 0, enable_usage_probe: false, enable_auto_failover: false, enable_watchdog: false,
+                enable_gh_watch: false, enable_background_models,
+            };
+            spawn_background_models(&ws, &opts, &stop, &version);
+            (tmp, conn, provider, stop)
+        };
+        let (_off_dir, off_conn, off_provider, off_stop) = start(false);
+        let (_on_dir, on_conn, on_provider, on_stop) = start(true);
+        // Wait until both of the normal server's threads have shown that they run.
+        let (mut called, deadline) = (false, Instant::now() + Duration::from_secs(20));
+        while !(called && crate::ocr::is_worker_alive(&on_conn)) {
+            assert!(Instant::now() < deadline, "without the option, both threads start: called={called}");
+            called |= on_provider.accept().is_ok();
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(off_provider.accept().is_err() && !crate::ocr::is_worker_alive(&off_conn));
+        for stop in [on_stop, off_stop] {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
 
     #[test]
     fn gpu_series_covers_four_hours_per_device_without_filling_gaps() {

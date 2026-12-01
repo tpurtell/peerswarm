@@ -208,12 +208,21 @@ fn available_routes(ws: &Workspace) -> Vec<SummaryRoute<'_>> {
     routes
 }
 
-/// The one route a quick question uses (item #165): the first fast one with a key that's DeepSeek's own API, or a
-/// DeepSeek model on OpenRouter.
-pub(crate) fn question_route(ws: &Workspace) -> Option<SummaryRoute<'_>> {
-    available_routes(ws).into_iter().find(|r| {
-        r.reasoning_effort.is_none() && (is_deepseek_api(r.api_base) || (is_openrouter_api(r.api_base) && r.model.starts_with("deepseek/")))
-    })
+/// The routes a quick question can use (item #165), in the settings' order: fast ones with a key that are DeepSeek's
+/// own API, or a DeepSeek model on OpenRouter. A route's key is read only when the iterator gets to it.
+pub(crate) fn question_routes(ws: &Workspace) -> impl Iterator<Item = SummaryRoute<'_>> {
+    let cfg = &ws.config.summarizer;
+    let main = (cfg.api_base.as_str(), cfg.model.as_str(), &cfg.reasoning_effort, None);
+    let fallbacks = cfg.fallbacks.iter().map(|f| (f.api_base.as_str(), f.model.as_str(), &f.reasoning_effort, Some(&f.api_key_file)));
+    std::iter::once(main)
+        .chain(fallbacks)
+        .filter(|(api_base, model, effort, _)| {
+            cfg.enabled && effort.is_none() && (is_deepseek_api(api_base) || (is_openrouter_api(api_base) && model.starts_with("deepseek/")))
+        })
+        .filter_map(|(api_base, model, _, key_file)| {
+            let api_key = key_file.map_or_else(|| resolve_api_key(ws), |file| read_api_key_file(file))?;
+            Some(SummaryRoute { api_base, model, api_key, reasoning_effort: None })
+        })
 }
 
 pub fn upsert_summary(
@@ -1373,8 +1382,44 @@ fn call_llm(
         total: Duration::from_secs((SUMMARY_CONNECT_TIMEOUT_SECS + SUMMARY_WRITE_TIMEOUT_SECS + read_secs) as u64),
         max_reply_bytes: None,
     };
-    parse_llm_reply(&post_chat(api_base, api_key, &payload, &limits)?)
+    parse_llm_reply(&post_chat(api_base, api_key, &payload, &limits).map_err(|(_, e)| e)?)
 }
+
+/// Why a request failed. It never has any of the provider's text, so a quick question can use and log it (item #165).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallFailure {
+    /// A DNS or connection failure, or a timeout.
+    NoReply,
+    CutOff,
+    /// Any status that isn't 200.
+    Status(u16),
+    NotText,
+    Other,
+}
+
+impl CallFailure {
+    /// The provider failed, rather than refusing this request, so a quick question's fallback may work.
+    pub(crate) fn can_switch(self, api_base: &str) -> bool {
+        match self {
+            Self::NoReply | Self::CutOff | Self::NotText => true,
+            Self::Status(status) => matches!(status, 401 | 402 | 408) || retryable_http_status_for_api(api_base, status),
+            Self::Other => false,
+        }
+    }
+}
+
+impl std::fmt::Display for CallFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoReply => f.write_str("no reply"),
+            Self::CutOff => f.write_str("the reply was cut off"),
+            Self::Status(status) => write!(f, "HTTP {status}"),
+            Self::NotText => f.write_str("the reply wasn't JSON"),
+            Self::Other => f.write_str("the request failed"),
+        }
+    }
+}
+impl std::error::Error for CallFailure {}
 
 /// The limits for one chat-completions request.
 pub(crate) struct HttpLimits {
@@ -1395,8 +1440,13 @@ impl HttpLimits {
 }
 
 /// Send one chat-completions request, with no retry, and return its raw reply. Summaries, screen checks and quick
-/// questions share only this.
-pub(crate) fn post_chat(api_base: &str, api_key: &str, payload: &serde_json::Value, limits: &HttpLimits) -> Result<String> {
+/// questions share only this. Summaries and screen checks only use the second part of an error.
+pub(crate) fn post_chat(
+    api_base: &str,
+    api_key: &str,
+    payload: &serde_json::Value,
+    limits: &HttpLimits,
+) -> std::result::Result<String, (CallFailure, anyhow::Error)> {
     let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
@@ -1416,23 +1466,22 @@ pub(crate) fn post_chat(api_base: &str, api_key: &str, payload: &serde_json::Val
                 "LLM summarizer request failed ({url}): {}",
                 sanitize_err(&e.to_string(), api_key)
             );
-            if retryable_request_failure(api_base, &e) {
-                anyhow::Error::new(RetryableLlmError(message))
+            let retryable = retryable_request_failure(api_base, &e);
+            let why = match e {
+                ureq::Error::Status(status, _) => CallFailure::Status(status),
+                _ if retryable => CallFailure::NoReply,
+                _ => CallFailure::Other,
+            };
+            if retryable {
+                (why, anyhow::Error::new(RetryableLlmError(message)))
             } else {
-                anyhow::anyhow!(message)
+                (why, anyhow::anyhow!(message))
             }
         })?;
 
-    let body = match limits.max_reply_bytes {
-        None => resp.into_string(),
-        Some(max) => {
-            let mut body = String::new();
-            resp.into_reader().take(max + 1).read_to_string(&mut body).map(|_| body)
-        }
-    };
-    let body = body.map_err(|e| {
+    let cut_off = |e: std::io::Error| {
         let message = sanitize_err(&e.to_string(), api_key);
-        if matches!(
+        let error = if matches!(
             e.kind(),
             std::io::ErrorKind::TimedOut
                 | std::io::ErrorKind::WouldBlock
@@ -1442,12 +1491,21 @@ pub(crate) fn post_chat(api_base: &str, api_key: &str, payload: &serde_json::Val
             anyhow::Error::new(RetryableLlmError(message))
         } else {
             anyhow::anyhow!(message)
-        }
-    })?;
-    if limits.max_reply_bytes.is_some_and(|max| body.len() as u64 > max) {
-        bail!("the reply is too long");
+        };
+        (CallFailure::CutOff, error)
+    };
+    let Some(max) = limits.max_reply_bytes else {
+        return resp.into_string().map_err(cut_off);
+    };
+    if resp.status() != 200 {
+        return Err((CallFailure::Status(resp.status()), anyhow::anyhow!("the status isn't 200")));
     }
-    Ok(body)
+    let mut body = Vec::new();
+    resp.into_reader().take(max + 1).read_to_end(&mut body).map_err(cut_off)?;
+    if body.len() as u64 > max {
+        return Err((CallFailure::Other, anyhow::anyhow!("the reply is too long")));
+    }
+    String::from_utf8(body).map_err(|_| (CallFailure::NotText, anyhow::anyhow!("the reply isn't text")))
 }
 
 /// Turn off reasoning for a quick question's route (item #165), the same way as for fast summaries.

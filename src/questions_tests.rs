@@ -152,10 +152,13 @@ impl Fx {
     fn meta(&self, key: &str) -> String {
         db::get_meta(&self.conn, key).unwrap_or_default()
     }
-    fn days(&self) -> Day {
+    fn day(&self) -> Day {
         let mut days: BTreeMap<String, Day> = saved(&self.conn, USAGE_KEY).unwrap();
         assert!(days.len() <= 1);
         days.pop_first().map(|(_, d)| d).unwrap_or_default()
+    }
+    fn days(&self) -> Totals {
+        self.day().all
     }
     fn logged(&self) -> String {
         std::fs::read_to_string(&self.ws.swarm_log_path).unwrap_or_default()
@@ -185,12 +188,13 @@ impl Fx {
         elapsed: &dyn Fn() -> Duration,
     ) -> (Result<Value, Failure>, Vec<Value>) {
         let mut sent = Vec::new();
-        let body = json!({ "about": { "kind": "item", "id": ITEM }, "question": question }).to_string();
+        let body = press(&new_id(), question);
         let mut model = |_: &SummaryRoute<'_>, body: &Value, time: Duration| {
             sent.push(body.clone());
             reply(body, time)
         };
-        let result = post_at(&self.ws, &self.conn, &self.start(), body.as_bytes(), &mut model, elapsed);
+        let clock = Clock { now_ms: now_ms(), elapsed };
+        let result = post_at(&self.ws, &self.conn, &self.start(), body.as_bytes(), &mut model, &clock);
         (result, sent)
     }
 }
@@ -264,11 +268,12 @@ fn a_small_item_is_sent_whole_in_one_call_and_only_counts_are_saved() {
         "usage": { "calls": 1, "input_tokens": 1000, "output_tokens": 50 },
         "questions_left_this_hour": 19,
     }));
-    assert_eq!(f.days(), Day {
+    let totals = || Totals {
         questions: 1, calls: 1, input_tokens: 1000, output_tokens: 50, cached_tokens: 100, calls_with_cached: 1, cost: 0.5, calls_with_cost: 1,
-        ..Day::default()
-    });
-    assert_eq!(saved::<Vec<i64>>(&f.conn, HOUR_KEY).unwrap().len(), 1);
+        ..Totals::default()
+    };
+    assert_eq!(f.day(), Day { all: totals(), routes: [("https://openrouter.ai/api/v1 deepseek/example".into(), totals())].into() });
+    assert_eq!(asked(&f.conn).unwrap().len(), 1);
     assert_eq!(f.everything_else(), before, "nothing else is saved, and the summaries' counts don't change");
     let log = f.logged();
     assert!(log.contains("item #7: answered, 1 call(s), 1000 input and 50 output tokens"), "{log}");
@@ -588,11 +593,11 @@ fn requests_and_tool_arguments_have_fixed_limits() {
     let f = fx();
     for (body, code) in [
         ("not json", "bad_request"),
-        (r#"{"about":{"kind":"review","id":7},"question":"Why?"}"#, "bad_request"),
+        (r#"{"about":{"kind":"review","id":7},"question":"Why?"}"#, "bad_request"), // checked before its missing ID
         (r#"{"about":{"kind":"item","id":"7"},"question":"Why?"}"#, "bad_request"),
         (r#"{"about":{"kind":"item","id":0},"question":"Why?"}"#, "bad_request"),
         (r#"{"about":{"kind":"item","id":7},"question":"  "}"#, "bad_request"),
-        (r#"{"about":{"kind":"item","id":999},"question":"Why?"}"#, "not_found"),
+        (&press(&new_id(), "Why?").replace("\"id\":7", "\"id\":999"), "not_found"),
     ] {
         let failure = post(&f.ws, &f.conn, &f.start(), body.as_bytes(), &mut ask_model).unwrap_err();
         assert_eq!(failure.code, code, "{body}");
@@ -622,7 +627,7 @@ fn an_item_is_sent_whole_only_up_to_its_limits() {
         f.sql("UPDATE item_comments SET body = ?1 WHERE id = ?2", &[&text.repeat((ALL_TEXT + extra - chars - 2) / text.chars().count()), &id]);
         let subject = load_item(&f.ws, &f.conn, ITEM, &clean).unwrap().unwrap();
         let total: usize = subject.records.iter().map(|r| r.chars).sum();
-        let route = summarizer::question_route(&f.ws).unwrap();
+        let route = summarizer::question_routes(&f.ws).next().unwrap();
         let chat = Chat::start(&subject, &route, "Why?").unwrap();
         assert!(json_chars(&chat.body(false)) <= MAX_BODY);
         (total, chat.tools)
@@ -696,9 +701,9 @@ fn tool_results_calls_and_bodies_stay_within_their_limits() {
 fn two_questions_run_at_once_and_the_hourly_limit_survives_a_restart() {
     let mut f = fx();
     f.ws.config.questions.max_per_hour = 2;
-    let one = Slot::take(&f.ws).unwrap();
+    let one = Slot::take(&f.ws, &f.conn, "a").ok().unwrap();
     {
-        let _two = Slot::take(&f.ws).unwrap();
+        let _two = Slot::take(&f.ws, &f.conn, "b").ok().unwrap();
         let failure = f.ask_all("Why?", vec![]).0.unwrap_err();
         assert_eq!((failure.status, failure.json()["code"].clone(), failure.json()["counted"].clone()), (429, json!("question_busy"), json!(false)));
         assert!(failure.json()["retry_after_secs"].is_number());
@@ -708,22 +713,31 @@ fn two_questions_run_at_once_and_the_hourly_limit_survives_a_restart() {
     let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.ask_fn("Why?", |_, _| std::panic::resume_unwind(Box::new("test")))));
     assert!(crash.is_err());
     drop(one);
-    assert!(Slot::take(&f.ws).is_some_and(|_one| Slot::take(&f.ws).is_some()));
+    assert!(Slot::take(&f.ws, &f.conn, "a").is_ok_and(|_one| Slot::take(&f.ws, &f.conn, "b").is_ok()));
     // Both of those counted. A new connection, as after a restart, still sees them.
     f.conn = db::open_db(&f.ws.db_path).unwrap();
     let (result, sent) = f.ask_all("Why?", vec![]);
     let failure = result.unwrap_err();
     assert_eq!((failure.status, failure.code, failure.counted, sent.len()), (429, "question_limit", Some(false), 0));
     assert!((1..=3600).contains(&failure.retry_after_secs.unwrap()));
+    // Counts saved before there were IDs still count, and stay readable beside new ones.
     let now = 1_000_000;
-    db::set_meta(&f.conn, HOUR_KEY, &json!([now - 3600, now - 10]).to_string()).unwrap();
-    assert_eq!(reserve_question(&f.conn, 2, now).unwrap(), Ok(0), "one that's an hour old no longer counts");
-    assert_eq!(reserve_question(&f.conn, 2, now).unwrap(), Err(3590));
+    db::set_meta(&f.conn, HOUR_KEY, &json!([now - KEEP_ASKED_SECS, now - 3600, now - 10]).to_string()).unwrap();
+    assert!(matches!(reserve_question(&f.conn, "a", 2, now), Ok(Reserved::Left(0))), "one that's an hour old no longer counts");
+    assert!(matches!(reserve_question(&f.conn, "b", 2, now), Ok(Reserved::Wait(3590))));
+    assert!(matches!(reserve_question(&f.conn, "a", 2, now), Ok(Reserved::Copy)), "a copy isn't told that the hour is full");
+    assert_eq!(asked(&f.conn).unwrap(), [(now - 3600, "".into()), (now - 10, "".into()), (now, "a".into())]);
     assert_eq!([0, 20, 99].map(|n| crate::config::QuestionsConfig { enabled: true, max_per_hour: n }.hourly_limit()), [1, 20, 60]);
     // Old days are removed.
     db::set_meta(&f.conn, USAGE_KEY, r#"{"2020-01-01":{"calls":5}}"#).unwrap();
-    update_usage(&f.conn, &today(), |d| d.calls += 1).unwrap();
+    update_usage(&f.conn, &today(), |d| d.all.calls += 1).unwrap();
     assert_eq!(f.days().calls, 1);
+    // So are totals saved before there were routes.
+    db::set_meta(&f.conn, USAGE_KEY, &json!({ today(): { "questions": 3, "calls": 5, "cost": 0.5, "calls_with_cost": 2 } }).to_string()).unwrap();
+    update_usage(&f.conn, &today(), |d| d.both("r", |t| t.calls += 1)).unwrap();
+    let day = f.day();
+    assert_eq!((day.all.questions, day.all.calls, day.all.cost, day.routes["r"].calls), (3, 6, 0.5, 1));
+    assert!(f.meta(USAGE_KEY).contains(r#""calls":6"#), "the totals are saved in the same place as before");
 }
 
 // ---------- Failures ----------
@@ -751,10 +765,10 @@ fn failures_are_fixed_errors_with_no_retry_and_leave_the_summaries_alone() {
 
     // Without usage, tokens and cost are unknown, never 0.
     let f = fx();
-    let without = json!({ "choices": [{ "message": { "content": "Result: answered\nYes [item:7]" } }] }).to_string();
+    let without = json!({ "choices": [{ "message": { "content": "Result: answered\nYes [item:7]" }, "finish_reason": "stop" }] }).to_string();
     let got = f.ask_all("Why?", vec![without]).0.unwrap();
     assert_eq!(got["usage"], json!({ "calls": 1, "input_tokens": null, "output_tokens": null }));
-    assert_eq!(f.days(), Day { questions: 1, calls: 1, calls_without_usage: 1, ..Day::default() });
+    assert_eq!(f.days(), Totals { questions: 1, calls: 1, calls_without_usage: 1, ..Totals::default() });
 
     // If a count can't be saved, nothing is sent.
     for (key, counted) in [(HOUR_KEY, false), (USAGE_KEY, true)] {
@@ -839,7 +853,7 @@ fn questions_are_off_by_default_and_need_a_fast_deepseek_route() {
     assert_eq!(f.ask_all("Why?", vec![]).0.unwrap_err().code, "questions_off");
     f.ws.config.questions.enabled = true;
 
-    let model = |f: &Fx| summarizer::question_route(&f.ws).map(|r| r.model.to_string());
+    let model = |f: &Fx| summarizer::question_routes(&f.ws).next().map(|r| r.model.to_string());
     let fallback = |base: &str, model: &str, effort: Option<&str>| crate::config::SummarizerFallbackConfig {
         api_base: base.into(), model: model.into(), api_key_file: f.ws.repo_root.join("example.key").display().to_string(),
         reasoning_effort: effort.map(String::from),
@@ -875,7 +889,7 @@ fn a_lock_or_sign_out_during_an_answer_drops_it() {
         let cookie = if session { f.cookie() } else { String::new() };
         let token = if session { "" } else { f.token.as_str() };
         let start = auth::authenticate_write(&f.ws, &f.conn, &ctx(), token, &cookie).unwrap().2;
-        let body = json!({ "about": { "kind": "item", "id": ITEM }, "question": "Why?" }).to_string();
+        let body = press(&new_id(), "Why?");
         let mut sent = 0;
         let result = post(&f.ws, &f.conn, &start, body.as_bytes(), &mut |_, _, _| {
             sent += 1;
@@ -899,7 +913,7 @@ fn a_lock_or_sign_out_during_an_answer_drops_it() {
     let f = fx();
     let cookie = f.cookie();
     let start = auth::authenticate_write(&f.ws, &f.conn, &ctx(), "", &cookie).unwrap().2;
-    let body = json!({ "about": { "kind": "item", "id": ITEM }, "question": "Why?" }).to_string();
+    let body = press(&new_id(), "Why?");
     let result = post(&f.ws, &f.conn, &start, body.as_bytes(), &mut |_, _, _| {
         f.conn.execute_batch("ALTER TABLE operator_sessions RENAME TO moved")?;
         Ok(says("Result: answered\nANSWERTEXT [item:7]"))
@@ -930,7 +944,6 @@ fn the_route_has_the_usual_sign_in_checks_and_is_never_cached() {
         let _ = crate::server::handle_connection(stream, Arc::new(f.ws.clone()), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(1)));
         client.join().unwrap()
     };
-    let body = json!({ "about": { "kind": "item", "id": ITEM }, "question": "Why?" }).to_string();
     let signed_in = format!("Cookie: {cookie}\r\nX-PeerSwarm-Session: 1\r\n");
     FAKE.with(|fake| *fake.borrow_mut() = Some(Box::new(|_| Ok(says("Result: answered\nYes [item:7]")))));
     for (headers, status, text) in [
@@ -939,13 +952,19 @@ fn the_route_has_the_usual_sign_in_checks_and_is_never_cached() {
         (signed_in.clone(), "HTTP/1.1 200 OK", "\"result\":\"answered\""),
         (format!("X-Operator-Token: {}\r\n", f.token), "HTTP/1.1 200 OK", "\"result\":\"answered\""),
     ] {
-        let got = send("POST", headers, &body);
+        let got = send("POST", headers, &press(&new_id(), "Why?"));
         assert!(got.starts_with(status) && got.contains(text) && got.contains("Cache-Control: no-store\r\n"), "{got}");
     }
     assert_eq!(f.days().questions, 2);
     FAKE.with(|fake| *fake.borrow_mut() = None);
-    let got = send("POST", signed_in.clone(), &body);
+    let got = send("POST", signed_in.clone(), &press(&new_id(), "Why?"));
     assert!(got.starts_with("HTTP/1.1 502 Bad Gateway\r\n") && got.contains(r#""counted":true"#), "{got}");
+    // A copy gets its own error over HTTP, with a null count.
+    let body = press(&new_id(), "Why?");
+    for (status, text) in [("HTTP/1.1 502 ", r#""counted":true"#), ("HTTP/1.1 409 Conflict", r#""code":"already_received","counted":null"#)] {
+        let got = send("POST", signed_in.clone(), &body);
+        assert!(got.starts_with(status) && got.contains(text), "{got}");
+    }
     let got = send("POST", signed_in.clone(), "not json");
     assert!(got.starts_with("HTTP/1.1 400 ") && !got.contains("counted"), "{got}");
     let got = send("GET", signed_in, "");
@@ -984,7 +1003,7 @@ fn an_item_as_big_as_the_biggest_one_loads_and_is_redacted() {
     let began = Instant::now();
     let subject = load_item(&f.ws, &f.conn, ITEM, &cleaner(&f.ws)).unwrap().unwrap();
     let loaded = began.elapsed();
-    let route = summarizer::question_route(&f.ws).unwrap();
+    let route = summarizer::question_routes(&f.ws).next().unwrap();
     let mut chat = Chat::start(&subject, &route, "Why?").unwrap();
     let started = began.elapsed();
     chat.calls_left -= 1;
@@ -993,4 +1012,639 @@ fn an_item_as_big_as_the_biggest_one_loads_and_is_redacted() {
     println!("QUESTION_SPEED records={} chars={chars} load_and_redact_ms={} with_overview_ms={} with_search_ms={}",
         subject.records.len(), loaded.as_millis(), started.as_millis(), began.elapsed().as_millis());
     assert!(chat.tools && subject.records.len() == 605 && subject.total == 605 && chars > 560_000, "{chars}");
+}
+
+// ---------- One press is one question, and only complete replies are used ----------
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+/// A new request ID, as the page makes for each press.
+fn new_id() -> String {
+    id_at(now_ms())
+}
+fn id_at(ms: i64) -> String {
+    format!("{ms:013}-{:032x}", uuid::Uuid::new_v4().as_u128())
+}
+fn press(id: &str, question: &str) -> String {
+    json!({ "request_id": id, "about": { "kind": "item", "id": ITEM }, "question": question }).to_string()
+}
+
+/// A browser can send one `fetch` several times. This failed before request IDs: 2 calls, and 2 questions counted.
+#[test]
+fn the_same_press_sent_twice_makes_one_call() {
+    let f = fx();
+    let body = press(&new_id(), "Why?");
+    let mut calls = 0;
+    let mut send = || {
+        post(&f.ws, &f.conn, &f.start(), body.as_bytes(), &mut |_, _, _| {
+            calls += 1;
+            Ok(says("Result: answered\nYes [item:7]"))
+        })
+    };
+    let first = send();
+    let again = send();
+    assert_eq!((calls, f.days().questions), (1, 1));
+    assert_eq!(first.unwrap()["result"], "answered");
+    let again = again.unwrap_err();
+    assert_eq!((again.status, again.code), (409, "already_received"));
+    assert_eq!(again.json().get("counted"), Some(&Value::Null), "it may have counted");
+}
+
+/// This also failed before request IDs: the same request twice made 2 calls.
+#[test]
+fn a_request_without_an_id_never_calls_the_model() {
+    let f = fx();
+    let body = json!({ "about": { "kind": "item", "id": ITEM }, "question": "Why?" }).to_string();
+    let mut calls = 0;
+    for _ in 0..2 {
+        let result = post(&f.ws, &f.conn, &f.start(), body.as_bytes(), &mut |_, _, _| {
+            calls += 1;
+            Ok(says("Result: answered\nYes [item:7]"))
+        });
+        assert_eq!((result.map_err(|e| (e.status, e.code)).err(), calls), (Some((400, "bad_request")), 0));
+    }
+    assert_eq!(f.days().questions, 0);
+}
+
+/// Before this check, every one of these except `length` showed its partial text as a full answer.
+#[test]
+fn partial_text_from_a_bad_reply_is_never_shown() {
+    let failed = json!({ "code": 502, "message": "PROVIDERTEXT" });
+    let reply = |finish: Option<Value>, error: Option<&Value>, top: Option<&Value>| {
+        let mut choice = json!({ "message": { "content": "Result: answered\nPARTIAL [item:7]" } });
+        if let Some(finish) = finish { choice["finish_reason"] = finish; }
+        if let Some(error) = error { choice["error"] = error.clone(); }
+        let mut all = json!({ "choices": [choice], "usage": { "prompt_tokens": 10, "completion_tokens": 5 } });
+        if let Some(top) = top { all["error"] = top.clone(); }
+        all.to_string()
+    };
+    let null = Value::Null;
+    let mut bad = vec![
+        ("null", reply(Some(Value::Null), None, None)),
+        ("missing", reply(None, None, None)),
+        ("a choice's error", reply(Some(json!("error")), Some(&failed), None)),
+        ("a choice's error, with stop", reply(Some(json!("stop")), Some(&failed), None)),
+        ("a top-level error, with stop", reply(Some(json!("stop")), None, Some(&failed))),
+    ];
+    for finish in ["tool_calls", "content_filter", "error", "insufficient_system_resource", "aborted", "something_new", "STOP"] {
+        bad.push((finish, reply(Some(json!(finish)), None, None)));
+    }
+    for (why, text) in bad {
+        let f = fx();
+        let body = press(&new_id(), "Why?");
+        let mut calls = 0;
+        let result = post(&f.ws, &f.conn, &f.start(), body.as_bytes(), &mut |_, _, _| {
+            calls += 1;
+            Ok(text.clone())
+        });
+        let failure = result.map(|v| v.to_string()).expect_err(why);
+        assert_eq!((failure.status, failure.code, calls), (502, "provider_failed", 1), "{why}");
+        let everything = failure.json().to_string() + &f.logged() + &f.meta(USAGE_KEY) + &f.meta(HOUR_KEY);
+        assert!(!everything.contains("PARTIAL") && !everything.contains("PROVIDERTEXT"), "{why}");
+        assert_eq!((f.days().calls, f.days().input_tokens), (1, 10), "{why}: its usage is still saved");
+    }
+    for (finish, error, result, cut) in [("stop", None, "answered", false), ("stop", Some(&null), "answered", false), ("length", None, "partly", true)] {
+        let f = fx();
+        let body = press(&new_id(), "Why?");
+        let got = post(&f.ws, &f.conn, &f.start(), body.as_bytes(), &mut |_, _, _| Ok(reply(Some(json!(finish)), error, error))).unwrap();
+        assert_eq!((&got["result"], &got["cut_short"]), (&json!(result), &json!(cut)), "{finish}");
+    }
+}
+
+/// Ask with this exact request, at this time. Returns the result and how many calls it made.
+fn send_at(f: &Fx, conn: &Connection, ws: &Workspace, body: &str, now_ms: i64) -> (Result<Value, Failure>, usize) {
+    let mut calls = 0;
+    let mut model = |_: &SummaryRoute<'_>, _: &Value, _: Duration| {
+        calls += 1;
+        Ok(says("Result: answered\nYes [item:7]"))
+    };
+    let result = post_at(ws, conn, &f.start(), body.as_bytes(), &mut model, &Clock { now_ms, elapsed: &|| Duration::ZERO });
+    (result, calls)
+}
+/// The same database as another server process would see it, with nothing in memory.
+fn another_server(f: &Fx) -> (Workspace, Connection) {
+    let mut ws = f.ws.clone();
+    ws.db_path = ws.db_path.with_file_name("another-server"); // only names its in-memory list
+    (ws, db::open_db(&f.ws.db_path).unwrap())
+}
+fn refused(result: Result<Value, Failure>, why: &str) -> &'static str {
+    result.map(|v| v.to_string()).expect_err(why).code
+}
+
+#[test]
+fn ids_have_one_exact_form_and_a_time_window() {
+    let f = fx();
+    let now = now_ms();
+    let hex = "0123456789abcdef0123456789abcdef";
+    let good = format!("{now}-{hex}");
+    for bad in [
+        json!(null), json!(12), json!(""), json!(hex), json!(format!("{now}{hex}")), json!(format!("{good}0")), json!(good[..45]),
+        json!(format!("{good}\n")), json!(format!(" {good}")), json!(good.to_uppercase()), json!(format!("{}-{hex}", now / 10)),
+        json!(format!("-{}-{hex}", now / 10)), json!(format!("{now}-{}g", &hex[1..])), json!(format!("{}-{hex}", "１".repeat(13))), json!([good]),
+    ] {
+        let body = json!({ "request_id": bad, "about": { "kind": "item", "id": ITEM }, "question": "Why?" }).to_string();
+        let (result, calls) = send_at(&f, &f.conn, &f.ws, &body, now);
+        let failure = result.unwrap_err();
+        assert_eq!((failure.status, failure.code, failure.counted, calls), (400, "bad_request", Some(false), 0), "{bad}");
+    }
+    for (offset, ok) in [(-ID_WINDOW_MS - 1, false), (-ID_WINDOW_MS, true), (0, true), (ID_WINDOW_MS, true), (ID_WINDOW_MS + 1, false)] {
+        let (result, calls) = send_at(&f, &f.conn, &f.ws, &press(&id_at(now + offset), "Why?"), now);
+        assert_eq!(calls, usize::from(ok), "{offset}");
+        if !ok {
+            let failure = result.unwrap_err();
+            assert_eq!((failure.status, failure.code, failure.json().get("counted")), (409, "request_expired", Some(&Value::Null)), "{offset}");
+        }
+    }
+    assert_eq!(f.days().questions, 3);
+    // Only the time and the start of the hash are saved, and nothing is logged.
+    let id = new_id();
+    send_at(&f, &f.conn, &f.ws, &press(&id, "Why?"), now_ms());
+    let hash = &auth::sha256_hex(id.as_bytes())[..32];
+    assert!(asked(&f.conn).unwrap().iter().any(|(_, saved)| saved == hash));
+    let everything: String = f.conn.query_row("SELECT group_concat(key || value) FROM schema_meta", [], |r| r.get(0)).unwrap();
+    assert!(!everything.contains(&id) && !everything.contains(&id[14..]) && !f.logged().contains(&id[14..]) && !f.logged().contains(hash));
+}
+
+/// However late a copy arrives, it never makes a call: its hash is still saved, or its time is too old.
+#[test]
+fn a_late_copy_never_makes_a_call() {
+    let hour = ID_WINDOW_MS;
+    for sent in [-hour, 0, hour] { // the page's clock, compared with the server's
+        let f = fx();
+        let now = now_ms();
+        let body = press(&id_at(now + sent), "Why?");
+        assert_eq!(send_at(&f, &f.conn, &f.ws, &body, now).1, 1);
+        for late in [1, hour - 1, hour, hour + 1, 2 * hour - 1, 2 * hour, 2 * hour + 1, 3 * hour, 24 * hour, 240 * hour] {
+            let at = now + late;
+            // Another question may remove old hashes first.
+            let (other, _) = send_at(&f, &f.conn, &f.ws, &press(&id_at(at), "Other?"), at);
+            assert!(other.is_ok());
+            let (ws, conn) = another_server(&f);
+            for (ws, conn) in [(&f.ws, &f.conn), (&ws, &conn)] {
+                let (result, calls) = send_at(&f, conn, ws, &body, at);
+                let want = if (at - now - sent).abs() > hour { "request_expired" } else { "already_received" };
+                assert_eq!((refused(result, "a copy"), calls), (want, 0), "sent {sent}, late {late}");
+            }
+        }
+        let oldest = asked(&f.conn).unwrap().iter().map(|(at, _)| *at).min().unwrap();
+        assert!(oldest > (now + 240 * hour) / 1000 - KEEP_ASKED_SECS, "old hashes are removed");
+    }
+    // Full hours can't go over the limit. If a clock problem does, nothing is asked, and no hash is removed early.
+    let f = fx();
+    let now = 10_000_000;
+    let full: Vec<(i64, String)> = (0..MAX_ASKED as i64).map(|n| (now - 3600 - n, format!("h{n}"))).collect();
+    db::set_meta(&f.conn, HOUR_KEY, &serde_json::to_string(&full).unwrap()).unwrap();
+    assert!(reserve_question(&f.conn, "new", 60, now).is_err());
+    assert_eq!(asked(&f.conn).unwrap(), full);
+    db::set_meta(&f.conn, HOUR_KEY, "[]").unwrap();
+    for n in 0..500 {
+        let _ = reserve_question(&f.conn, &format!("n{n}"), 60, now + n * 30).unwrap();
+        assert!(asked(&f.conn).unwrap().len() <= MAX_ASKED);
+    }
+}
+
+/// Copies that arrive together. Every thread is waiting at the same barrier, so none can finish before the others start.
+#[test]
+fn copies_that_arrive_together_make_one_call() {
+    for round in 0..25 {
+        for servers in [1, 2] {
+            let f = fx();
+            let body = press(&new_id(), "Why?");
+            let (other_ws, _conn) = another_server(&f);
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let start = std::sync::Barrier::new(8);
+            let codes: Vec<String> = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8)
+                    .map(|n| {
+                        let (f, ws, body, calls, start) = (&f.ws, if n % servers == 0 { &f.ws } else { &other_ws }, &body, &calls, &start);
+                        let token = &push::ensure_operator_keys(f).unwrap().operator_token;
+                        let (token, path) = (token.clone(), f.db_path.clone());
+                        let keys_ws = f.clone();
+                        scope.spawn(move || {
+                            let conn = db::open_db(&path).unwrap();
+                            let signed_in = auth::authenticate_write(&keys_ws, &conn, &ctx(), &token, "").unwrap().2;
+                            start.wait();
+                            let result = post(ws, &conn, &signed_in, body.as_bytes(), &mut |_, _, _| {
+                                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                Ok(says("Result: answered\nYes [item:7]"))
+                            });
+                            result.map_or_else(|e| e.code.to_string(), |v| v["result"].as_str().unwrap().to_string())
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let count = |code: &str| codes.iter().filter(|c| *c == code).count();
+            assert_eq!((calls.into_inner(), count("answered"), count("already_received")), (1, 1, 7), "round {round}, {servers} server(s): {codes:?}");
+            assert_eq!((f.days().questions, f.days().calls, asked(&f.conn).unwrap().len()), (1, 1, 1));
+        }
+    }
+}
+
+/// The final check alone: nothing in memory, and all the connections reserve at once.
+#[test]
+fn only_one_connection_can_reserve_an_id() {
+    for round in 0..25 {
+        let f = fx();
+        let start = std::sync::Barrier::new(8);
+        let reserved: usize = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let (path, start) = (f.ws.db_path.clone(), &start);
+                    scope.spawn(move || {
+                        let conn = db::open_db(&path).unwrap();
+                        start.wait();
+                        usize::from(matches!(reserve_question(&conn, "same", 20, 1_000_000).unwrap(), Reserved::Left(_)))
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum()
+        });
+        assert_eq!((reserved, asked(&f.conn).unwrap().len()), (1, 1), "round {round}");
+    }
+}
+
+#[test]
+fn a_copy_at_every_stage_makes_no_call_unless_the_first_never_counted() {
+    let never = |f: &Fx, ws: &Workspace, conn: &Connection, body: &str, stage: &str| {
+        let before = (f.meta(HOUR_KEY), f.meta(USAGE_KEY));
+        let (result, calls) = send_at(f, conn, ws, body, now_ms());
+        assert_eq!((refused(result, stage), calls), ("already_received", 0), "{stage}");
+        assert_eq!((f.meta(HOUR_KEY), f.meta(USAGE_KEY)), before, "{stage}: nothing more is counted");
+    };
+    // Before counting: the first copy is loading. That's checked before the running and hourly limits.
+    let mut f = fx();
+    f.ws.config.questions.max_per_hour = 1;
+    let id = new_id();
+    let body = press(&id, "Why?");
+    let hash = auth::sha256_hex(id.as_bytes())[..32].to_string();
+    {
+        let _loading = Slot::take(&f.ws, &f.conn, &hash).ok().unwrap();
+        let _other = Slot::take(&f.ws, &f.conn, "other").ok().unwrap();
+        never(&f, &f.ws, &f.conn, &body, "loading, with both places used");
+    }
+    // It ended, or its server stopped, before it was counted. It made no call, so a copy can run, once.
+    assert_eq!(send_at(&f, &f.conn, &f.ws, &body, now_ms()).1, 1);
+    never(&f, &f.ws, &f.conn, &body, "after the answer, with the hour full");
+    never(&f, &f.ws, &f.conn, &body.replace("Why?", "A different question?"), "the same ID with another question");
+    let (ws, conn) = another_server(&f);
+    never(&f, &ws, &conn, &body, "after the answer and a restart");
+
+    // Counted, but its server stopped before the call was saved or sent.
+    let f = fx();
+    let body = press(&id, "Why?");
+    reserve_question(&f.conn, &hash, 20, now_ms() / 1000).unwrap();
+    let (ws, conn) = another_server(&f);
+    never(&f, &ws, &conn, &body, "counted, then a restart");
+
+    // During a call: a copy doesn't wait, on this server or another. Then this server stops during that call.
+    let f = fx();
+    let (ws, conn) = another_server(&f);
+    let body = press(&new_id(), "Why?");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        post(&f.ws, &f.conn, &f.start(), body.as_bytes(), &mut |_, _, _| {
+            never(&f, &f.ws, &f.conn, &body, "during the call");
+            never(&f, &ws, &conn, &body, "during the call, on another server");
+            std::panic::resume_unwind(Box::new("the server stops"))
+        })
+    }));
+    assert!(crashed.is_err());
+    never(&f, &ws, &conn, &body, "stopped during the call, then a restart");
+    assert_eq!((f.days().questions, f.days().calls, f.days().calls_without_usage), (1, 1, 1), "counted, with unknown usage");
+}
+
+#[test]
+fn a_copy_after_a_failed_save_lock_or_sign_out_makes_no_second_call() {
+    // The ID couldn't be saved, so there was no call. Once it can be, a copy asks once.
+    let f = fx();
+    let body = press(&new_id(), "Why?");
+    f.conn.execute_batch("CREATE TRIGGER no_save BEFORE INSERT ON schema_meta WHEN NEW.key = 'questions_asked' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+    let (result, calls) = send_at(&f, &f.conn, &f.ws, &body, now_ms());
+    assert_eq!((refused(result, "not saved"), calls, asked(&f.conn).unwrap().len()), ("question_failed", 0, 0));
+    f.conn.execute_batch("DROP TRIGGER no_save").unwrap();
+    assert_eq!([0, 1].map(|_| send_at(&f, &f.conn, &f.ws, &body, now_ms()).1), [1, 0]);
+    // The saved IDs can't be read, so nothing is asked.
+    db::set_meta(&f.conn, HOUR_KEY, "{}").unwrap();
+    let (result, calls) = send_at(&f, &f.conn, &f.ws, &press(&new_id(), "Why?"), now_ms());
+    assert_eq!((refused(result, "not read"), calls), ("question_failed", 0));
+    // The ID was saved, but the call wasn't. It wasn't sent, and a copy isn't asked.
+    let f = fx();
+    f.conn.execute_batch("CREATE TRIGGER no_call BEFORE INSERT ON schema_meta WHEN NEW.key = 'questions_usage' BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+    for code in ["question_failed", "already_received"] {
+        let (result, calls) = send_at(&f, &f.conn, &f.ws, &body, now_ms());
+        assert_eq!((refused(result, code), calls), (code, 0));
+    }
+    // The first answer is dropped by Lock. A copy from that session, or from the token, still makes no call.
+    let f = fx();
+    let cookie = f.cookie();
+    let body = press(&new_id(), "Why?");
+    let start = || auth::authenticate_write(&f.ws, &f.conn, &ctx(), "", &cookie).unwrap().2;
+    let (first, held) = (start(), start());
+    let mut calls = 0;
+    let result = post(&f.ws, &f.conn, &first, body.as_bytes(), &mut |_, _, _| {
+        calls += 1;
+        f.lock();
+        Ok(says("Result: answered\nANSWERTEXT [item:7]"))
+    });
+    assert_eq!((refused(result, "locked"), calls), ("signin_stale", 1));
+    assert_eq!(held.check_before_acting(&f.conn).unwrap_err().code, "signin_stale", "the route checks this before the ID");
+    let (result, calls) = send_at(&f, &f.conn, &f.ws, &body, now_ms()); // the token
+    let failure = result.unwrap_err();
+    assert_eq!((failure.code, calls), ("already_received", 0));
+    assert!(!failure.json().to_string().contains("ANSWERTEXT"));
+}
+
+// ---------- The fallback ----------
+
+const DIRECT: &str = "https://api.deepseek.com";
+
+/// The main route is OpenRouter. These are its fallbacks: address, model, and the name of the key's file.
+fn with_fallbacks(fallbacks: &[(&str, &str, &str)]) -> Fx {
+    let mut f = fx();
+    let root = f.ws.repo_root.clone();
+    f.ws.config.summarizer.fallbacks = fallbacks
+        .iter()
+        .map(|(base, model, key)| crate::config::SummarizerFallbackConfig {
+            api_base: base.to_string(), model: model.to_string(), api_key_file: root.join(key).display().to_string(), reasoning_effort: None,
+        })
+        .collect();
+    f
+}
+
+/// Ask once. `reply` gets the number of each call, from 1. Returns the result, and each call's route and request.
+fn ask_routes(
+    f: &Fx,
+    clock: &dyn Fn() -> Duration,
+    mut reply: impl FnMut(usize) -> Result<String>,
+) -> (Result<Value, Failure>, Vec<(String, Value, Duration)>) {
+    let mut sent = Vec::new();
+    let body = press(&new_id(), "Why?");
+    let mut model = |route: &SummaryRoute<'_>, body: &Value, time: Duration| {
+        sent.push((format!("{} {} {}", route.api_base, route.model, route.api_key), body.clone(), time));
+        reply(sent.len())
+    };
+    let result = post_at(&f.ws, &f.conn, &f.start(), body.as_bytes(), &mut model, &Clock { now_ms: now_ms(), elapsed: clock });
+    (result, sent)
+}
+fn good() -> Result<String> {
+    Ok(says("Result: answered\nYes [item:7]"))
+}
+
+#[test]
+fn only_a_provider_failure_on_the_first_call_switches_routes_once() {
+    let finish = |finish: &str| reply(json!({ "content": "Result: answered\nPARTIAL [item:7]" }), finish);
+    let with_error = |key: &str| {
+        let mut v: Value = serde_json::from_str(&finish("stop")).unwrap();
+        let error = json!({ "code": 502, "message": "PROVIDERTEXT" });
+        if key == "choice" { v["choices"][0]["error"] = error } else { v["error"] = error }
+        v.to_string()
+    };
+    let fails = |why: CallFailure| move || -> Result<String> { Err(why.into()) };
+    let replies = |text: String| move || -> Result<String> { Ok(text.clone()) };
+    type Case = (&'static str, Box<dyn Fn() -> Result<String>>, Option<&'static str>);
+    let mut cases: Vec<Case> = vec![
+        ("no reply", Box::new(fails(CallFailure::NoReply)), Some("no reply")),
+        ("cut off", Box::new(fails(CallFailure::CutOff)), Some("the reply was cut off")),
+        ("not text", Box::new(fails(CallFailure::NotText)), Some("the reply wasn't JSON")),
+        ("not JSON", Box::new(replies("PROVIDERTEXT".into())), Some("the reply wasn't JSON")),
+        ("no choices", Box::new(replies("{}".into())), Some("the reply had no message")),
+        ("no message", Box::new(replies(json!({ "choices": [{ "finish_reason": "stop", "message": null }] }).to_string())), Some("the reply had no message")),
+        ("a choice's error", Box::new(replies(with_error("choice"))), Some("the reply had an error")),
+        ("a top-level error", Box::new(replies(with_error("top"))), Some("the reply had an error")),
+        ("too long", Box::new(fails(CallFailure::Other)), None),
+        ("an unknown error", Box::new(|| anyhow::bail!("PROVIDERTEXT")), None),
+        ("an empty answer", Box::new(replies(reply(json!({ "content": "" }), "stop"))), None),
+        ("a tool call that isn't allowed", Box::new(replies(calls(&[("list_records", json!({}))]))), None),
+        ("filtered, with no message", Box::new(replies(json!({ "choices": [{ "finish_reason": "content_filter" }] }).to_string())), None),
+    ];
+    for status in [401, 402, 404, 408, 429, 500, 502, 503, 504, 529] {
+        cases.push(("a status", Box::new(fails(CallFailure::Status(status))), Some("HTTP ")));
+    }
+    for status in [204, 301, 302, 400, 403, 409, 413, 422, 451] {
+        cases.push(("a status", Box::new(fails(CallFailure::Status(status))), None));
+    }
+    for name in ["error", "insufficient_system_resource", "aborted"] {
+        cases.push((name, Box::new(replies(finish(name))), Some("the reply was interrupted")));
+    }
+    for name in ["content_filter", "tool_calls", "something_new", ""] {
+        cases.push((name, Box::new(replies(finish(name))), None));
+    }
+    for (name, first, why) in &cases {
+        let f = with_fallbacks(&[(DIRECT, "deepseek-direct", "example.key")]);
+        let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |n| if n == 1 { first() } else { good() });
+        let logged = f.logged();
+        assert!(!logged.contains("PROVIDERTEXT") && !logged.contains("PARTIAL"), "{name}");
+        let day = f.day();
+        let (main, direct) = (&day.routes["https://openrouter.ai/api/v1 deepseek/example"], day.routes.get("https://api.deepseek.com deepseek-direct"));
+        assert_eq!((day.all.questions, day.all.calls, main.questions, main.calls, main.failures), (1, sent.len() as i64, 1, 1, 1), "{name}");
+        if let Some(why) = why {
+            let got = result.unwrap();
+            assert_eq!((&got["result"], &got["model"], &got["usage"]["calls"], sent.len()), (&json!("answered"), &json!("deepseek-direct"), &json!(2), 2), "{name}");
+            assert!(logged.contains(&format!("item #7: the first route failed ({why}")), "{name}: {logged}");
+            let direct = direct.unwrap();
+            assert_eq!((day.all.failures, direct.questions, direct.calls, direct.failures, direct.calls_without_usage), (0, 1, 1, 0, 0), "{name}");
+            assert_eq!(day.all.calls_without_usage, main.calls_without_usage, "{name}: each route's unknown usage is its own");
+            assert_eq!(got["usage"]["input_tokens"].is_null(), main.calls_without_usage == 1, "{name}: unknown is never zero");
+            // Both routes get the same messages. Only the model and the way to turn off reasoning differ.
+            let (mut a, mut b) = (sent[0].1.clone(), sent[1].1.clone());
+            assert_eq!((a["reasoning"].take(), b["thinking"].take()), (json!({ "enabled": false }), json!({ "type": "disabled" })));
+            for body in [&mut a, &mut b] {
+                for key in ["model", "reasoning", "thinking"] { body.as_object_mut().unwrap().remove(key); }
+            }
+            assert_eq!(a, b, "{name}");
+            assert_eq!(asked(&f.conn).unwrap().len(), 1, "{name}: it counts once");
+        } else {
+            let failure = result.map(|v| v.to_string()).expect_err(name);
+            assert_eq!((failure.code, sent.len(), day.all.failures, direct.is_none()), ("provider_failed", 1, 1, true), "{name}");
+            assert!(!logged.contains("the first route failed"), "{name}");
+        }
+        // With one route, every one of these is the same single failed call.
+        let f = fx();
+        let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |_| first());
+        assert_eq!((refused(result, name), sent.len()), ("provider_failed", 1), "{name}: one route");
+    }
+    // Only OpenRouter's 404 means that no provider is available.
+    assert!(CallFailure::Status(404).can_switch("https://openrouter.ai/api/v1") && !CallFailure::Status(404).can_switch(DIRECT));
+    // A fallback that also fails isn't followed by a third route.
+    let f = with_fallbacks(&[(DIRECT, "deepseek-direct", "example.key"), (DIRECT, "deepseek-third", "example.key")]);
+    let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |_| Err(CallFailure::NoReply.into()));
+    assert_eq!((refused(result, "both fail"), sent.len()), ("provider_failed", 2));
+    let day = f.day();
+    assert_eq!((day.all.failures, day.all.calls_without_usage, day.routes.len()), (1, 2, 2));
+    assert!(day.routes.values().all(|r| (r.questions, r.calls, r.failures) == (1, 1, 1)));
+}
+
+#[test]
+fn the_fallback_is_the_next_different_route_and_its_key_is_read_only_then() {
+    let openrouter = "https://openrouter.ai/api/v1";
+    // It skips the same route (with a slash added), an unsuitable one, and one with no key.
+    let f = with_fallbacks(&[
+        ("https://openrouter.ai/api/v1/", "deepseek/example", "example.key"),
+        (openrouter, "other/model", "example.key"),
+        (openrouter, "deepseek/no-key", "missing.key"),
+        (DIRECT, "deepseek-direct", "late.key"),
+        (DIRECT, "deepseek-later", "example.key"),
+    ]);
+    let key = f.ws.repo_root.join("late.key");
+    let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |n| {
+        if n == 1 {
+            std::fs::write(&key, "late-example-key").unwrap(); // it doesn't exist until the first call has been sent
+            return Err(CallFailure::Status(402).into());
+        }
+        good()
+    });
+    assert_eq!(result.unwrap()["model"], "deepseek-direct");
+    assert_eq!([&sent[0].0, &sent[1].0], ["https://openrouter.ai/api/v1 deepseek/example example-provider-key", "https://api.deepseek.com deepseek-direct late-example-key"]);
+    // The same route, or no key, means there's no fallback.
+    for fallback in [(openrouter, "deepseek/example", "example.key"), (DIRECT, "deepseek-direct", "missing.key"), (openrouter, "other/model", "example.key")] {
+        let f = with_fallbacks(&[fallback]);
+        let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |_| Err(CallFailure::NoReply.into()));
+        assert_eq!((refused(result, fallback.1), sent.len()), ("provider_failed", 1));
+        assert_eq!(f.days().failures, 1);
+    }
+    // If the main route has no key, the first fallback is the first route, and the next one is its fallback.
+    let mut f = with_fallbacks(&[(DIRECT, "deepseek-one", "example.key"), (DIRECT, "deepseek-two", "example.key")]);
+    f.ws.config.summarizer.api_key_file = None;
+    let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |n| if n == 1 { Err(CallFailure::CutOff.into()) } else { good() });
+    assert_eq!((&result.unwrap()["model"], sent[0].1["model"].as_str()), (&json!("deepseek-two"), Some("deepseek-one")));
+    // If the fallback's longer request wouldn't fit, it isn't sent.
+    let long = format!("deepseek/{}", "x".repeat(MAX_BODY));
+    let f = with_fallbacks(&[(openrouter, &long, "example.key")]);
+    let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |_| Err(CallFailure::NoReply.into()));
+    assert_eq!((refused(result, "too long"), sent.len()), ("provider_failed", 1));
+}
+
+#[test]
+fn both_routes_share_the_time_and_call_limits() {
+    let direct = || with_fallbacks(&[(DIRECT, "deepseek-direct", "example.key")]);
+    let seconds = |sent: &[(String, Value, Duration)]| sent.iter().map(|s| s.2.as_millis()).collect::<Vec<_>>();
+    for (loaded, failed_at, calls, times) in [
+        (0, 25_000, 2, vec![25_000, 20_000]),
+        (5_000, 30_000, 2, vec![25_000, 15_000]),
+        (5_001, 30_001, 1, vec![25_000]),
+        (0, 1_000, 2, vec![25_000, 25_000]),
+    ] {
+        let f = direct();
+        let now = Cell::new(Duration::from_millis(loaded));
+        let (result, sent) = ask_routes(&f, &|| now.get(), |n| {
+            now.set(Duration::from_millis(failed_at));
+            if n == 1 { Err(CallFailure::NoReply.into()) } else { good() }
+        });
+        assert_eq!((sent.len(), seconds(&sent)), (calls, times), "{loaded} {failed_at}");
+        assert_eq!(result.map_or_else(|e| e.code, |_| "answered"), if calls == 2 { "answered" } else { "provider_failed" });
+    }
+    // A big item has 4 calls in total. After a failed first call, the fallback has 3, and its last one must answer.
+    let f = direct();
+    f.make_big();
+    let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |n| match n {
+        1 => Err(CallFailure::Status(503).into()),
+        4 => good(),
+        _ => Ok(calls(&[("list_records", json!({}))])),
+    });
+    assert_eq!((result.unwrap()["usage"]["calls"].as_i64(), sent.len()), (Some(4), MAX_CALLS));
+    let choices: Vec<&Value> = sent.iter().map(|s| &s.1["tool_choice"]).collect();
+    assert_eq!(choices, ["auto", "auto", "auto", "none"]);
+    assert_eq!(sent[0].1["messages"], sent[1].1["messages"], "the fallback starts again with the same messages");
+    assert_eq!((f.day().routes["https://openrouter.ai/api/v1 deepseek/example"].calls, f.day().routes["https://api.deepseek.com deepseek-direct"].calls), (1, 3));
+    // After a reply was used, a failed call never switches. A bad reply's tools are never run, on any call or route.
+    let bad = |finish: Value| {
+        let mut v: Value = serde_json::from_str(&calls(&[("list_records", json!({}))])).unwrap();
+        v["choices"][0]["finish_reason"] = finish;
+        v.to_string()
+    };
+    for (at, failure, want) in [
+        (2, None, 2),
+        (2, Some(bad(json!("aborted"))), 2),
+        (3, Some(bad(json!("error"))), 3),
+        (2, Some(bad(json!("content_filter"))), 2),
+        (1, Some(bad(Value::Null)), 1),
+        (1, Some(bad(json!("something_new"))), 1),
+    ] {
+        let f = direct();
+        f.make_big();
+        let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |n| match (&failure, n == at) {
+            (_, false) => Ok(calls(&[("list_records", json!({}))])),
+            (None, true) => Err(CallFailure::NoReply.into()),
+            (Some(reply), true) => Ok(reply.clone()),
+        });
+        assert_eq!((refused(result, "a later failure"), sent.len()), ("provider_failed", want), "{at} {failure:?}");
+        assert!(sent.iter().all(|s| s.1["model"] == "deepseek/example") && f.day().routes.len() == 1);
+    }
+    // On the fallback too, a bad reply is refused. `length` still follows the cut-off rule there.
+    for (finish, want) in [("aborted", "provider_failed"), ("something_new", "provider_failed"), ("length", "partly")] {
+        let f = direct();
+        let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |n| if n == 1 { Err(CallFailure::NoReply.into()) } else { Ok(reply(json!({ "content": "Result: answered\nYes [item:7]" }), finish)) });
+        assert_eq!((result.map_or_else(|e| e.code.to_string(), |v| v["result"].as_str().unwrap().to_string()).as_str(), sent.len()), (want, 2), "{finish}");
+    }
+}
+
+#[test]
+fn a_copy_during_either_routes_call_makes_no_call_and_a_failed_save_stops_the_switch() {
+    let f = with_fallbacks(&[(DIRECT, "deepseek-direct", "example.key")]);
+    let (ws, conn) = another_server(&f);
+    let body = press(&new_id(), "Why?");
+    let mut sent = 0;
+    let result = post(&f.ws, &f.conn, &f.start(), body.as_bytes(), &mut |_, _, _| {
+        sent += 1;
+        for (ws, conn) in [(&f.ws, &f.conn), (&ws, &conn)] {
+            let (copy, calls) = send_at(&f, conn, ws, &body, now_ms());
+            assert_eq!((refused(copy, "a copy"), calls), ("already_received", 0), "call {sent}");
+        }
+        if sent == 1 { Err(CallFailure::NoReply.into()) } else { good() }
+    });
+    assert_eq!((&result.unwrap()["model"], sent, f.days().questions, f.days().calls), (&json!("deepseek-direct"), 2, 1, 2));
+    // The fallback's call can't be saved, so it isn't sent.
+    let f = with_fallbacks(&[(DIRECT, "deepseek-direct", "example.key")]);
+    let (result, sent) = ask_routes(&f, &|| Duration::ZERO, |_| {
+        f.conn.execute_batch("CREATE TRIGGER no_usage BEFORE INSERT ON schema_meta WHEN NEW.key = 'questions_usage' BEGIN SELECT RAISE(ABORT, 'test'); END;")?;
+        Err(CallFailure::NoReply.into())
+    });
+    let failure = result.unwrap_err();
+    assert_eq!((failure.code, failure.counted, sent.len(), f.days().calls), ("question_failed", Some(true), 1, 1));
+}
+
+/// The real HTTP code's reasons, over loopback. `None` drops the connection without a reply.
+#[test]
+fn the_http_code_gives_each_failure_its_own_reason() {
+    let max = 1000;
+    let try_one = |reply: Option<Vec<u8>>, time: Duration| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let provider = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            while !got.ends_with(b"{}") {
+                let mut part = [0; 1024];
+                let n = stream.read(&mut part).unwrap();
+                got.extend_from_slice(&part[..n]);
+            }
+            match reply {
+                Some(reply) if reply.is_empty() => drop(wait.recv_timeout(Duration::from_secs(20))), // never replies
+                Some(reply) => drop(stream.write_all(&reply)),
+                None => {}
+            }
+        });
+        let result = summarizer::post_chat(&base, "KEY", &json!({}), &summarizer::HttpLimits::for_question(time, max)).map_err(|(why, _)| why);
+        drop(done);
+        provider.join().unwrap();
+        result
+    };
+    let http = |status: &str, length: usize, body: &[u8]| {
+        Some([format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n").as_bytes(), body].concat())
+    };
+    let long = Duration::from_secs(10);
+    assert_eq!(try_one(http("200 OK", 2, b"{}"), long), Ok("{}".into()));
+    assert_eq!(try_one(None, long), Err(CallFailure::NoReply));
+    assert_eq!(try_one(Some(Vec::new()), Duration::from_millis(500)), Err(CallFailure::NoReply), "a timeout");
+    assert_eq!(try_one(http("200 OK", 100, b"{\"a"), long), Err(CallFailure::CutOff));
+    assert_eq!(try_one(http("200 OK", 2, &[0xff, 0xfe]), long), Err(CallFailure::NotText));
+    assert_eq!(try_one(http("200 OK", 1002, "é".repeat(501).as_bytes()), long), Err(CallFailure::Other), "too long, and cut inside a character");
+    for (line, status) in [("302 Found", 302), ("201 Created", 201), ("401 Unauthorized", 401), ("429 Too Many Requests", 429), ("503 Service Unavailable", 503)] {
+        assert_eq!(try_one(http(line, 2, b"{}"), long), Err(CallFailure::Status(status)));
+    }
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let result = summarizer::post_chat(&format!("http://{gone}"), "KEY", &json!({}), &summarizer::HttpLimits::for_question(long, max));
+    assert_eq!(result.unwrap_err().0, CallFailure::NoReply, "a refused connection");
 }

@@ -3824,6 +3824,7 @@ pub fn run(cli: Cli) -> Result<i32> {
             no_auto_failover,
             no_watchdog,
             no_gh_watch,
+            no_summarizer,
         } => {
             let opts = server::ServeOptions {
                 bind: bind.unwrap_or_else(|| ws.config.dashboard.bind.clone()),
@@ -3832,6 +3833,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 enable_auto_failover: !no_auto_failover && ws.config.budget.auto_failover,
                 enable_watchdog: !no_watchdog && ws.config.watchdog.auto_restart,
                 enable_gh_watch: !no_gh_watch,
+                enable_background_models: !no_summarizer,
             };
             server::run_server(ws, opts)?;
             Ok(0)
