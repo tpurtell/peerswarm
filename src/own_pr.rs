@@ -12,6 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -208,8 +209,9 @@ fn entry_id(key: &str) -> Option<i64> {
     key.strip_prefix(OBS_PREFIX)?.parse().ok()
 }
 
-/// Runs `work` in a savepoint, so a failure here can never lose the normal intake save.
-fn guarded<T>(tx: &Transaction<'_>, work: impl FnOnce() -> Result<T>) -> Result<T> {
+/// Runs `work` in a savepoint, so a failure in it undoes only its own writes. If SQLite undoes the
+/// whole transaction instead, the callers check for that and stop.
+fn guarded<T>(tx: &Connection, work: impl FnOnce() -> Result<T>) -> Result<T> {
     tx.execute_batch("SAVEPOINT own_pr")?;
     match work() {
         Ok(value) => {
@@ -236,19 +238,36 @@ fn landing_times(created: &str, merged: &str, closed: &str, updated: &str) -> bo
         && closed - created <= Duration::seconds(MAX_OPEN_SECS)
 }
 
-/// The cached identity of one entry: (id, revision, updated_at).
-type Cached = Option<(i64, String, String)>;
+/// The cached identity of one entry.
+pub(crate) struct CachedEntry {
+    id: i64,
+    revision: String,
+    updated_at: String,
+    observed_at: String,
+}
+type Cached = Option<CachedEntry>;
 
 fn cached(conn: &Connection, repo: &str, remote_id: &str) -> Result<Cached> {
     Ok(conn
         .query_row(
-            "SELECT id,revision,updated_at FROM gh_intake WHERE repo=?1 AND feed='issues' AND remote_id=?2",
+            "SELECT id,revision,updated_at,observed_at FROM gh_intake
+             WHERE repo=?1 AND feed='issues' AND remote_id=?2",
             params![repo, remote_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok(CachedEntry {
+                    id: r.get(0)?,
+                    revision: r.get(1)?,
+                    updated_at: r.get(2)?,
+                    observed_at: r.get(3)?,
+                })
+            },
         )
         .optional()?)
 }
 
+/// `observed_at` is the entry's own `observed_at` from the save that last confirmed this. Every
+/// later save of the entry changes that value, even if its revision stays the same. So if this row
+/// cannot be updated or deleted, it no longer matches and can never be used.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Observation {
@@ -256,6 +275,7 @@ struct Observation {
     revision: String,
     merged_at: String,
     saved_at: String,
+    observed_at: String,
 }
 
 impl Observation {
@@ -285,8 +305,8 @@ fn has_room(tx: &Transaction<'_>, observed: &str) -> Result<bool> {
 }
 
 /// One intake save. `begin` runs before its rows and `finish` after them, in the same transaction.
-/// If any step fails, `finish` leaves the sequence behind, so the next save starts again from the
-/// highest ID.
+/// A failure for one entry affects only that entry: see `Observation`. If the starting ID cannot be
+/// read or saved, the sequence is left behind, so the next save starts again from the highest ID.
 pub(crate) struct Save<'a> {
     config: &'a GithubConfig,
     start: Option<i64>,
@@ -305,8 +325,7 @@ impl<'a> Save<'a> {
         save
     }
 
-    fn failed(&mut self, error: anyhow::Error) {
-        self.start = None;
+    fn skipped(&mut self, error: anyhow::Error) {
         self.warnings.push(format!("own PR observation skipped: {error}"));
     }
 
@@ -324,7 +343,7 @@ impl<'a> Save<'a> {
         match guarded(tx, || cached(tx, repo, remote_id)) {
             Ok(before) => Some(before),
             Err(error) => {
-                self.failed(error);
+                self.skipped(error);
                 None
             }
         }
@@ -348,29 +367,37 @@ impl<'a> Save<'a> {
         };
         let config = self.config;
         let result = guarded(tx, || {
-            let Some((id, now_revision, now_updated)) = cached(tx, repo, remote_id)? else {
+            let Some(entry) = cached(tx, repo, remote_id)? else {
                 return Ok(());
             };
-            if now_revision != revision || now_updated != updated_at {
+            if entry.revision != revision || entry.updated_at != updated_at {
                 return Ok(()); // a stale response; the newer entry was kept
             }
+            let id = entry.id;
             let key = format!("{OBS_PREFIX}{id}");
             let merged_at = observable(config, row);
             match &before {
-                Some((_, old_revision, _)) if old_revision == revision => {
-                    // Unchanged: never creates an observation, but can end one.
-                    if let Some(text) = meta(tx, &key)? {
-                        let saved = serde_json::from_str::<Observation>(&text).ok();
-                        if merged_at.is_none() || saved.map(|o| o.merged_at) != merged_at {
-                            drop_meta(tx, &key)?;
+                Some(old) if old.revision == revision => {
+                    // Unchanged: never creates an observation. It confirms one only if nothing was
+                    // missed since it was last confirmed, and ends it otherwise.
+                    let Some(text) = meta(tx, &key)? else {
+                        return Ok(());
+                    };
+                    return match serde_json::from_str::<Observation>(&text) {
+                        Ok(mut saved)
+                            if saved.observed_at == old.observed_at
+                                && merged_at.as_ref() == Some(&saved.merged_at) =>
+                        {
+                            saved.observed_at = entry.observed_at;
+                            put_meta(tx, &key, &serde_json::to_string(&saved)?)
                         }
-                    }
-                    return Ok(());
+                        _ => drop_meta(tx, &key),
+                    };
                 }
                 _ => {}
             }
             drop_meta(tx, &key)?;
-            let same_second = before.as_ref().is_some_and(|(_, _, old)| old == updated_at);
+            let same_second = before.as_ref().is_some_and(|old| old.updated_at == updated_at);
             let Some(merged_at) = merged_at else {
                 return Ok(());
             };
@@ -382,11 +409,12 @@ impl<'a> Save<'a> {
                 revision: revision.to_owned(),
                 merged_at,
                 saved_at: observed.to_owned(),
+                observed_at: entry.observed_at,
             };
             put_meta(tx, &key, &serde_json::to_string(&saved)?)
         });
         if let Err(error) = result {
-            self.failed(error);
+            self.skipped(error);
         }
     }
 
@@ -396,7 +424,7 @@ impl<'a> Save<'a> {
                 State::new(start, sequence(tx, "gh_intake_activity")?).save(tx)
             });
             if let Err(error) = result {
-                self.failed(error);
+                self.skipped(error);
             }
         }
         self.warnings
@@ -449,12 +477,14 @@ struct PrEntry {
     updated_at: String,
     revision: String,
     read_revision: Option<String>,
+    observed_at: String,
 }
 
 fn pr_entry(conn: &Connection, id: i64) -> Result<Option<PrEntry>> {
     Ok(conn
         .query_row(
-            "SELECT repo,number,feed,kind,author_id,title,body,state,created_at,updated_at,revision,read_revision
+            "SELECT repo,number,feed,kind,author_id,title,body,state,created_at,updated_at,revision,read_revision,
+                    observed_at
              FROM gh_intake WHERE id=?1",
             [id],
             |r| {
@@ -471,83 +501,128 @@ fn pr_entry(conn: &Connection, id: i64) -> Result<Option<PrEntry>> {
                     updated_at: r.get(9)?,
                     revision: r.get(10)?,
                     read_revision: r.get(11)?,
+                    observed_at: r.get(12)?,
                 })
             },
         )
         .optional()?)
 }
 
-/// One merge event: its ID, kind, details, merge ID and time.
-type MergeEvent = (i64, String, Value, Option<i64>, String);
-
-fn merge_history(conn: &Connection) -> Result<Vec<MergeEvent>> {
-    let mut stmt = conn.prepare(
-        "SELECT id,kind,details_json,created_at FROM events
-         WHERE kind IN ('merge.enqueue','merge.status') ORDER BY id",
-    )?;
-    let events = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(events
-        .into_iter()
-        .map(|(id, kind, details, at)| {
-            let details = details.and_then(|text| serde_json::from_str::<Value>(&text).ok());
-            let merge = details.as_ref().and_then(|d| d["merge_id"].as_i64());
-            (id, kind, details.unwrap_or(Value::Null), merge, at)
-        })
-        .collect())
+struct MergeEvent {
+    id: i64,
+    kind: String,
+    raw: Option<String>,
+    details: Value,
+    at: String,
 }
 
-/// The record and time of this merge's only `merged` event, when the event history is clear.
-fn merged_event(
-    parsed: &[MergeEvent],
-    merge_id: i64,
-    head_sha: &str,
-) -> Option<(LandingRecord, DateTime<Utc>)> {
-    let queued: Vec<i64> = parsed
-        .iter()
-        .filter(|(_, kind, _, merge, _)| kind == "merge.enqueue" && *merge == Some(merge_id))
-        .map(|(id, ..)| *id)
-        .collect();
-    let [queued] = queued[..] else {
-        return None;
-    };
-    let unreadable = parsed.iter().any(|(id, kind, details, merge, _)| {
-        kind == "merge.status" && *id > queued && (merge.is_none() || !details["status"].is_string())
-    });
-    if unreadable {
-        return None;
-    }
-    let ours: Vec<_> = parsed
-        .iter()
-        .filter(|(_, kind, _, merge, _)| kind == "merge.status" && *merge == Some(merge_id))
-        .collect();
-    let merged = ours.iter().filter(|(_, _, details, ..)| details["status"] == "merged").count();
-    let Some((id, _, details, _, at)) = ours.last() else {
-        return None;
-    };
-    if merged != 1 || details["status"] != "merged" || *id < queued {
-        return None;
-    }
-    if details["head_sha"].as_str() != Some(head_sha) {
-        return None;
-    }
-    LandingRecord::from_event(details).zip(instant(at))
+const MERGE_KINDS: &str = "kind IN ('merge.enqueue','merge.status')";
+
+/// The merge events, grouped by merge ID in one pass. `settle` reads this without the write lock,
+/// then checks under the lock that no merge event is newer and that the exact rows it used are the
+/// same. If not, the PR waits for the next poll.
+struct History {
+    last_id: i64,
+    /// The last `merge.status` event that cannot be tied to a merge and a status.
+    last_unreadable: i64,
+    by_merge: HashMap<i64, Vec<MergeEvent>>,
 }
 
-/// `history` is read at most once for each `settle`, inside its transaction.
+impl History {
+    /// One read snapshot. In WAL mode this does not block writers.
+    fn read(conn: &mut Connection) -> Result<Self> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let mut history = Self {
+            last_id: tx.query_row("SELECT COALESCE(MAX(id),0) FROM events", [], |r| r.get(0))?,
+            last_unreadable: i64::MIN,
+            by_merge: HashMap::new(),
+        };
+        {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT id,kind,details_json,created_at FROM events WHERE {MERGE_KINDS} ORDER BY id"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                #[cfg(test)]
+                tests::during_scan();
+                let raw: Option<String> = row.get(2)?;
+                let details = raw
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    .unwrap_or(Value::Null);
+                let event =
+                    MergeEvent { id: row.get(0)?, kind: row.get(1)?, raw, details, at: row.get(3)? };
+                let merge_id = event.details["merge_id"].as_i64();
+                if event.kind == "merge.status"
+                    && (merge_id.is_none() || !event.details["status"].is_string())
+                {
+                    history.last_unreadable = event.id;
+                }
+                if let Some(merge_id) = merge_id {
+                    history.by_merge.entry(merge_id).or_default().push(event);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(history)
+    }
+
+    /// Under the write lock: no merge event was added after the read. This only looks at newer IDs.
+    fn is_latest(&self, conn: &Connection) -> Result<bool> {
+        Ok(!conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM events WHERE id>?1 AND {MERGE_KINDS})"),
+            [self.last_id],
+            |r| r.get::<_, bool>(0),
+        )?)
+    }
+
+    /// Under the write lock: this merge's event rows still have exactly the values that were read.
+    fn same_rows(&self, conn: &Connection, merge_id: i64) -> Result<bool> {
+        let mut stmt =
+            conn.prepare("SELECT kind,details_json,created_at FROM events WHERE id=?1")?;
+        for event in self.by_merge.get(&merge_id).into_iter().flatten() {
+            let now: Option<(String, Option<String>, String)> = stmt
+                .query_row([event.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
+            if !now.is_some_and(|(kind, raw, at)| {
+                kind == event.kind && raw == event.raw && at == event.at
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// This merge's only `merged` event, when its history is clear.
+    fn merged_event(&self, merge_id: i64, head_sha: &str) -> Option<&MergeEvent> {
+        let events = self.by_merge.get(&merge_id)?;
+        let queued: Vec<i64> =
+            events.iter().filter(|e| e.kind == "merge.enqueue").map(|e| e.id).collect();
+        let [queued] = queued[..] else {
+            return None;
+        };
+        if self.last_unreadable > queued {
+            return None;
+        }
+        let ours: Vec<_> = events.iter().filter(|e| e.kind == "merge.status").collect();
+        let merged = ours.iter().filter(|e| e.details["status"] == "merged").count();
+        let latest = *ours.last()?;
+        if merged != 1 || latest.details["status"] != "merged" || latest.id < queued {
+            return None;
+        }
+        if latest.details["head_sha"].as_str() != Some(head_sha) {
+            return None;
+        }
+        Some(latest)
+    }
+}
+
+/// Runs under the write lock. Only `history` was read before it, and it is checked again here.
 fn proven(
     conn: &Connection,
     config: &GithubConfig,
     entry: &PrEntry,
-    history: &mut Option<Vec<MergeEvent>>,
+    history: &History,
 ) -> Result<bool> {
     let Some(number) = entry.number else {
         return Ok(false);
@@ -570,28 +645,36 @@ fn proven(
     if status != "merged" {
         return Ok(false);
     }
-    if history.is_none() {
-        *history = Some(merge_history(conn)?);
-    }
-    let events = history.as_deref().unwrap_or_default();
-    let Some((record, event_at)) = merged_event(events, *merge_id, head_sha) else {
+    let Some(event) = history.merged_event(*merge_id, head_sha) else {
         return Ok(false);
     };
-    // The event is saved after the row. A row saved later than the event can be a new landing
-    // whose own event is still missing, so the older event proves nothing.
-    if !instant(row_saved_at).is_some_and(|saved| saved <= event_at) {
+    if !history.same_rows(conn, *merge_id)? {
         return Ok(false);
     }
-    Ok(record.pr == number
+    // The event is saved after the row, so a newer write to the row can already be there. This
+    // event proves only its own write, and the row must still have that exact time.
+    if event.details["row_updated_at"].as_str() != Some(row_saved_at.as_str()) {
+        return Ok(false);
+    }
+    let (Some(record), Some(saved_at), Some(event_at), Some(closed_at)) = (
+        LandingRecord::from_event(&event.details),
+        instant(row_saved_at),
+        instant(&event.at),
+        instant(&entry.updated_at),
+    ) else {
+        return Ok(false);
+    };
+    // GitHub's last change must not be later than the saved merge itself, not just its event.
+    Ok(closed_at <= saved_at
+        && saved_at <= event_at
+        && record.pr == number
         && is_configured_repo(config, &record.repo)
         && record.head_sha == *head_sha
         && instant(&record.created_at) == instant(&entry.created_at)
         && record.title_sha256 == sha256_hex(&entry.title)
-        && record.body_sha256 == sha256_hex(&entry.body)
-        && instant(&entry.updated_at).is_some_and(|closed| closed <= event_at))
+        && record.body_sha256 == sha256_hex(&entry.body))
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Mark,
     Wait,
@@ -605,7 +688,7 @@ fn judge(
     id: i64,
     observation: &Observation,
     now: DateTime<Utc>,
-    history: &mut Option<Vec<MergeEvent>>,
+    history: &History,
 ) -> Result<Verdict> {
     if observation.v != 1 || observation.expired(now) {
         return Ok(Verdict::Drop);
@@ -618,6 +701,9 @@ fn judge(
     };
     if entry.revision != observation.revision {
         return Ok(Verdict::Drop);
+    }
+    if entry.observed_at != observation.observed_at {
+        return Ok(Verdict::Drop); // a later save of this entry could not update the observation
     }
     if entry.read_revision.as_deref() == Some(entry.revision.as_str()) {
         return Ok(Verdict::Drop); // already read; nothing to mark
@@ -643,48 +729,66 @@ fn judge(
     Ok(Verdict::Mark)
 }
 
-/// Rechecks every saved observation, whether or not GitHub returned its PR again. The proof, the
-/// exact revision and the read mark are handled in one transaction. Returns how many were marked.
+/// Rechecks every saved observation, whether or not GitHub returned its PR again. The event history
+/// is read before the write lock and checked again under it. Everything else is read under the
+/// lock. Each PR has its own savepoint, so a failure for one cannot stop the others. Returns a
+/// warning for each failure.
 pub(crate) fn settle(
     conn: &mut Connection,
     config: &GithubConfig,
     now: DateTime<Utc>,
-) -> Result<usize> {
-    if configured_repo(config).is_none() {
-        return Ok(0);
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    if configured_repo(config).is_none() || observation_keys(conn)?.is_empty() {
+        return Ok(warnings);
     }
+    let history = History::read(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let start = starting_id(&tx)?;
-    let mut marked = 0;
-    let mut history = None;
+    let latest = history.is_latest(&tx)?;
     for key in observation_keys(&tx)? {
-        let text = meta(&tx, &key)?.context("observation disappeared")?;
-        let observation = serde_json::from_str::<Observation>(&text).ok();
-        let verdict = match (entry_id(&key), &observation) {
-            (Some(id), Some(observation)) => {
-                judge(&tx, config, start, id, observation, now, &mut history)?
+        let one = || settle_one(&tx, config, start, &key, now, &history, latest);
+        if let Err(error) = guarded(&tx, one) {
+            warnings.push(format!("own PR check failed for one entry: {error}"));
+            if tx.is_autocommit() {
+                bail!("own PR check was rolled back: {error}");
             }
-            _ => Verdict::Drop,
-        };
-        if verdict == Verdict::Wait {
-            continue;
         }
-        if let (Verdict::Mark, Some(id), Some(observation)) = (verdict, entry_id(&key), &observation)
-        {
-            let changed = tx.execute(
-                "UPDATE gh_intake SET read_revision=revision WHERE id=?1 AND revision=?2
-                 AND (read_revision IS NULL OR read_revision<>revision)",
-                params![id, observation.revision],
-            )?;
-            if changed != 1 {
-                bail!("own PR entry changed during its check");
-            }
-            marked += 1;
-        }
-        drop_meta(&tx, &key)?;
     }
     tx.commit()?;
-    Ok(marked)
+    Ok(warnings)
+}
+
+/// The proof, the read mark and the end of the observation, all or nothing.
+fn settle_one(
+    tx: &Connection,
+    config: &GithubConfig,
+    start: i64,
+    key: &str,
+    now: DateTime<Utc>,
+    history: &History,
+    latest: bool,
+) -> Result<()> {
+    let text = meta(tx, key)?.context("observation disappeared")?;
+    let observation = serde_json::from_str::<Observation>(&text).ok();
+    if let (Some(id), Some(observation)) = (entry_id(key), &observation) {
+        match judge(tx, config, start, id, observation, now, history)? {
+            Verdict::Wait => return Ok(()),
+            Verdict::Mark if !latest => return Ok(()),
+            Verdict::Mark => {
+                let changed = tx.execute(
+                    "UPDATE gh_intake SET read_revision=revision WHERE id=?1 AND revision=?2
+                     AND (read_revision IS NULL OR read_revision<>revision)",
+                    params![id, observation.revision],
+                )?;
+                if changed != 1 {
+                    bail!("own PR entry changed during its check");
+                }
+            }
+            Verdict::Drop => {}
+        }
+    }
+    drop_meta(tx, key)
 }
 
 #[cfg(test)]

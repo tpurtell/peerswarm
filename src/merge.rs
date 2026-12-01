@@ -363,6 +363,8 @@ pub fn set_merge_status_with_record(
     });
     if let Some(record) = landing_record.and_then(|r| serde_json::to_value(r).ok()) {
         details["landing_record"] = record;
+        // Ties this event to its own status write: the row must still have exactly this time.
+        details["row_updated_at"] = serde_json::json!(now);
     }
     log_event(
         conn,
