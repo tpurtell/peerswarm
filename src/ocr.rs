@@ -3083,7 +3083,8 @@ fn build_background_context(
                         p.blockers_count,
                         p.important_count,
                         p.nits_count,
-                        truncate_line(&p.summary, 320)
+                        // Remove secrets from the whole text before each cut (item #160). The later passes are still needed.
+                        truncate_line(&sessions::redact_secrets_for_workspace(ws, &p.summary), 320)
                     ));
                 }
                 prior_rounds = Some(sessions::redact_secrets_for_workspace(ws, &pr));
@@ -3099,7 +3100,7 @@ fn build_background_context(
                 item.id, item.title, item.kind, item.priority
             );
             if !item.body.trim().is_empty() {
-                wi.push_str(&truncate_line(item.body.trim(), 2500));
+                wi.push_str(&truncate_line(&sessions::redact_secrets_for_workspace(ws, item.body.trim()), 2500));
             }
             work_item = Some(sessions::redact_secrets_for_workspace(ws, &wi));
         }
@@ -7162,9 +7163,8 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
             .map(|c| b"QZXJKVWYqzxjkvwy"[c.to_digit(16).unwrap() as usize] as char).collect()
     }
 
-    /// A later round's OCR request, if the earlier round's only finding has this text. The request includes the earlier
-    /// saved summary, or `old` if it's given.
-    fn later_request(content: &str, old: Option<&str>) -> String {
+    /// Its known secret is `made_up(2)`.
+    fn made_up_workspace() -> (tempfile::TempDir, Workspace, Connection) {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join("peerswarm.toml"), "[project]\nname=\"demo\"\nmaster=\"agy\"\n[peers.agy]\ncli=\"agy\"\nvendor=\"google\"\nmodel=\"m\"\n").unwrap();
         let mut ws = Workspace::discover(Some(tmp.path())).unwrap();
@@ -7173,6 +7173,13 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
         ws.config.summarizer.api_key_file = Some(key_file.display().to_string());
         fs::create_dir_all(ws.db_path.parent().unwrap()).unwrap();
         let conn = db::open_db(&ws.db_path).unwrap();
+        (tmp, ws, conn)
+    }
+
+    /// A later round's OCR request, if the earlier round's only finding has this text. The request includes the earlier
+    /// saved summary, or `old` if it's given.
+    fn later_request(content: &str, old: Option<&str>) -> String {
+        let (_tmp, ws, conn) = made_up_workspace();
         let finding = OcrJsonComment { path: "src/a.rs".into(), start_line: 7, content: content.into(), ..Default::default() };
         let parsed = ParsedOcrVerdict {
             verdict: "changes_requested".into(), blockers: vec![finding], important: vec![], nits: vec![],
@@ -7201,6 +7208,56 @@ Error: review failed: all 1 file review(s) failed — check your LLM configurati
             let body = secret.strip_prefix("ghp_").unwrap_or(&secret).as_bytes();
             let leaked = body.windows(5).any(|w| sent.as_bytes().windows(5).any(|t| t == w));
             assert!(!leaked, "part of a secret is in the request");
+        }
+    }
+
+    /// A later round's OCR request, with this saved summary from the earlier round and this text in the linked item.
+    fn request_with(summary: &str, body: &str) -> String {
+        let (_tmp, ws, conn) = made_up_workspace();
+        conn.execute("INSERT INTO items(id,title,body,kind,priority,status,created_at,updated_at) VALUES(1,'Example',?1,'bug','p1','open','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')", params![body]).unwrap();
+        for (round, status, summary) in [(1, "changes_requested", summary), (2, "pending", "Fixed")] {
+            conn.execute(
+                "INSERT INTO reviews (kind, item_id, author_peer, reviewer_peer, requested_tier, branch, round, status, summary, created_at, updated_at)
+                 VALUES ('code', 1, 'agy', 'claude', 'standard', 'b', ?1, ?2, ?3, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                params![round, status, summary],
+            )
+            .unwrap();
+        }
+        let later = review::get_review(&conn, conn.last_insert_rowid()).unwrap();
+        build_background_context(&ws, &conn, &later, None)
+    }
+
+    #[test]
+    fn redact_160_ocr_request_cuts_never_have_part_of_a_secret() {
+        for secret in [format!("ghp_{}", made_up(1)), made_up(2)] {
+            // Each cut also adds "…", and is 12 characters into the secret.
+            let across = |limit: usize| {
+                let words: String = "plain words ".chars().cycle().take(limit - 14).collect();
+                format!("{words} {secret} end\nsecond line")
+            };
+            for (name, sent) in [("earlier summary", request_with(&across(320), "Example")), ("linked item", request_with("Example", &across(2_500)))] {
+                assert!(sent.contains("plain words plain words"), "{name}: not in the request");
+                let body = secret.strip_prefix("ghp_").unwrap_or(&secret).as_bytes();
+                let leaked = body.windows(5).any(|w| sent.as_bytes().windows(5).any(|t| t == w));
+                assert!(!leaked, "{name}: part of a secret is in the request");
+            }
+        }
+    }
+
+    /// The whole request has to be the same as it was when both texts were cut first.
+    #[test]
+    fn redact_160_plain_ocr_request_cuts_are_the_same_as_before() {
+        for text in ["Café ✓ plain words\n".repeat(300), "  Short text  ".to_string()] {
+            let cut = |s: &str, limit: usize| match s.chars().count() > limit {
+                true => format!("{}…", s.chars().take(limit - 1).collect::<String>().trim_end()),
+                false => s.to_string(),
+            };
+            let header = "# PeerSwarm Code Review Context (Review #2 R2)\n\n- Author: `agy`\n- Target Reviewer: `claude` (tier: `standard`)\n- Branch: `b`\n";
+            let earlier = format!("- R1 (review #1 by `claude` -> `changes_requested`, B=0 I=0 N=0): {}\n", cut(&text, 320));
+            let item = format!("## Linked Work Item #1: Example (bug | p1)\n\n{}", cut(text.trim(), 2_500));
+            let old = assemble_background_context_bounded(header, Some("Fixed"), Some(&earlier), Some(&item), None, None,
+                SEVERITY_CALIBRATION_INSTRUCTIONS, MAX_OCR_BACKGROUND_CHARS);
+            assert_eq!(request_with(&text, &text), old);
         }
     }
 
