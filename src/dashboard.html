@@ -4890,12 +4890,13 @@ async function openItem(id, keep) { // the item page. keep: the page as it was l
   const doc = DOC;
   if (keep && String(keep.id) === String(id)) {
     // The page that was left may still have a request on its way, and its answer belongs to that page alone. So this
-    // page takes the view (section, rows shown, opened rows, search, scroll places) and what was last loaded and when,
-    // and starts with a request state of its own. If the item changed meanwhile, the signature says so and it is asked
-    // for again, no sooner than the few seconds allow.
+    // page takes the view (section, rows shown, opened rows, search, scroll places), what was last loaded and when, and
+    // the warning that a refresh failed, and starts with a request state of its own. Coming back is one of the moments
+    // the item is always asked for again (a check the left page had not finished would otherwise be lost), no sooner
+    // than the few seconds allow. A load that succeeds takes the warning away.
     const v = keep.iv;
     doc.itemData = keep.data;
-    doc.iv = Object.assign(itemNewView(), { tab: v.tab, shown: Object.assign({}, v.shown), open: new Set(v.open), q: v.q, top: Object.assign({}, v.top), sig: v.sig, at: v.at, loaded: v.loaded });
+    doc.iv = Object.assign(itemNewView(), { tab: v.tab, shown: Object.assign({}, v.shown), open: new Set(v.open), q: v.q, top: Object.assign({}, v.top), sig: v.sig, at: v.at, loaded: v.loaded, stale: v.stale, check: true });
   }
   else { doc.iv = itemNewView(); if (asked === String(id)) doc.iv.tab = want[2]; }
   itemHash(doc);
