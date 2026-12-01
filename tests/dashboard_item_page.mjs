@@ -384,20 +384,24 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
 }
 
 // 15. Review #524 (1): summaries that only GET /api/item returns reach the title and the rows of Reviews and Jobs,
-// through the page's own load, paint and getSummary.
+// through the page's own load, paint, getSummary, smNorm, reviewRow and jobRow.
 {
-  const seen = [];
-  const w = world({ smNorm: (s) => (s ? { title: s.short_title || '', line: s.summary || '', next: '', at: null } : null) });
-  vm.runInNewContext(cut('function getSummary(type, id) {', 'function aiTag(sm)'), w);
-  w.reviewRow = (r) => { const t = w.getSummary('review', r.id)?.short_title || 'none'; seen.push(t); return `<review ${t}>`; };
-  w.jobRow = (j) => { const t = w.getSummary('job', j.id)?.short_title || 'none'; seen.push(t); return `<job ${t}>`; };
-  w.detail = detail(2); w.detail.jobs = [{ id: 1, name: 'old-job', status: 'succeeded', started_at: '2026-01-01T00:00:00Z' }];
-  w.detail.summaries = { item: { 7: { short_title: 'Item Summary Title', summary: 'Body' } }, review: { 3: { short_title: 'Old Review Verdict' } }, job: { 1: { short_title: 'Old Job Outcome' } } };
+  const w = world({ relArtifact: () => '', branchTarget: () => null, smDetail: () => '', chips: () => '', ctxActions: () => '', xp: (k, head, body) => `<xp ${k}>${head}${body}</xp>`,
+    jobLocks: () => [], jobPill: () => '', fmtDuration: () => '', retryLine: () => '', leaseTag: () => '' });
+  delete w.smNorm; delete w.getSummary; delete w.reviewRow; delete w.jobRow;
+  vm.runInNewContext([cut('function getSummary(type, id) {', 'function aiTag(sm)'), cut('function smNorm(sm) {', 'function aiMark(n)'),
+    cut('function reviewRow(rv) {', 'function renderWork()'), cut('function jobRow(j, noPeer) {', '// ---------- Retries')].join('\n'), w);
+  w.detail = detail(2); w.detail.jobs = [{ id: 1, name: 'old-job', command: 'run it', status: 'succeeded', started_at: '2026-01-01T00:00:00Z' }];
+  w.detail.reviews = [{ id: 3, status: 'approved', round: 1, kind: 'code', author_peer: 'claude', reviewer_peer: 'agy', summary: 'The reviewer wrote this.', blockers_count: 0, important_count: 0, nits_count: 0, created_at: '2026-01-01T00:00:00Z' }];
+  w.detail.summaries = { item: { 7: { short_title: 'Item Summary Title', summary: 'Body' } }, review: { 3: { short_title: 'Old Review Verdict', summary: 'Passed cleanly, from the item only.' } }, job: { 1: { short_title: 'Old Job Outcome', summary: 'Succeeded, from the item only.' } } };
   await w.openItem('7'); await tick();
   assert.equal(w.$('modalTitle').textContent, 'Item #7 · Item Summary Title');
-  w.itemSetTab('reviews'); assert.equal(w.$('itList').children[0].innerHTML, '<review Old Review Verdict>');
-  w.itemSetTab('jobs'); assert.equal(w.$('itList').children[0].innerHTML, '<job Old Job Outcome>');
-  assert.deepEqual(seen, ['Old Review Verdict', 'Old Job Outcome']);
+  w.itemSetTab('reviews');
+  assert.match(w.$('itList').children[0].innerHTML, /^<xp review:3>[\s\S]*Passed cleanly, from the item only\./, 'the real review row shows the summary the item brought');
+  w.itemSetTab('jobs');
+  assert.match(w.$('itList').children[0].innerHTML, /data-act="job" data-id="1"[\s\S]*Old Job Outcome[\s\S]*Succeeded, from the item only\./, 'and so does the real job row');
+  w.DOC = null;
+  assert.equal(w.getSummary('review', 3), null, 'nothing is left over once the item page is gone');
 }
 
 // 16. Review #524 (4): Updates mounts the newest 30 of 75; the page's own Show more and Find reach the older ones.
@@ -430,7 +434,14 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   w.openDoc({ title: 'Job log', text: 'line 1' });
   assert.match(w.$('modalTools').innerHTML, /<button class="chip" data-act="item-return" aria-label="Back to item #7">‹ Item #7<\/button>/, 'the job log shows the way back');
   w.$('scroller').scrollTop = 0;
-  act(w, 'item-return'); await tick();
+  // The page's own table of actions and its own click listener; the click lands on the button as it was drawn.
+  vm.runInNewContext(cut('const ACT = {', "document.addEventListener('keydown', (ev) => {\n  if (ev.key === 'Escape'"), w);
+  const drawn = /<button class="chip" ([^>]*)>‹ Item #7<\/button>/.exec(w.$('modalTools').innerHTML)[1];
+  const button = { dataset: Object.fromEntries([...drawn.matchAll(/data-([a-z-]+)="([^"]*)"/g)].map(m => [m[1], m[2]])) };
+  let prevented = 0;
+  w.on.click({ target: { closest: (sel) => (sel === '[data-act]' ? button : null) }, preventDefault() { prevented++; } });
+  await tick();
+  assert.equal(prevented, 1, 'the click was taken by the page');
   assert.equal(w.DOC.itemId, '7'); assert.equal(w.DOC.iv.tab, 'jobs'); assert.equal(w.$('scroller').scrollTop, 300);
   w.openDoc({ title: 'Job log', text: 'line 1' }); assert.ok(w.DOC.fromItem);
   w.hideSheet('artifactModal');
@@ -438,6 +449,43 @@ function detail(n = 75) { // an example item with n comments, the newest last (t
   w.SHEETS.push('artifactModal'); w.openDoc({ title: 'Another log', text: 'x' });
   assert.equal(w.DOC.fromItem, null);
   assert.ok(!w.$('modalTools').innerHTML.includes('item-return'), 'a sheet opened later has no button back');
+}
+
+// 18. Going back to the item while its refresh is still on its way. The page that comes back has a request state of
+// its own: the old answer changes nothing on it, it never has two requests of its own at once, and it still asks for
+// what the old answer would have brought.
+{
+  const w = world(); w.detail = detail(3);
+  w.SHEETS = ['artifactModal']; w.openSheet = () => {};
+  vm.runInNewContext(cut('function openDoc(d) {', 'function openDetail(') + '\n' + cut('function itemKeep(doc)', "document.addEventListener('input'"), w);
+  w.location.hash = '#item/7/updates';
+  await w.openItem('7'); await tick();
+  const held = [];
+  w.respond = () => new Promise(r => held.push((n) => r({ ok: true, json: async () => detail(n) })));
+  w.SNAP.items[0].updated_at = 'changed'; w.DOC.iv.at = 0;
+  w.itemSync();
+  assert.equal(w.calls.api.length, 2); assert.equal(held.length, 1, 'the refresh is on its way');
+  const old = w.DOC;
+  w.openDoc({ title: 'Job log', text: 'x' });
+  act(w, 'item-return');
+  const back = w.DOC;
+  assert.notEqual(back, old); assert.notEqual(back.iv, old.iv, 'the page that comes back has its own state');
+  assert.equal(back.iv.tab, 'updates'); assert.equal(back.iv.busy, false);
+  assert.equal(w.calls.api.length, 2, 'going back does not ask sooner than the few seconds allow');
+  back.iv.at -= 4001; runTimers(w); w.itemSync();
+  assert.equal(w.calls.api.length, 3, 'the page that came back asks for the change itself'); assert.equal(held.length, 2);
+  assert.equal(back.iv.busy, true);
+  held[0](4); await tick();                          // the old page's answer arrives while the new request is pending
+  assert.equal(back.iv.busy, true, 'the old answer does not end the new page\'s request');
+  assert.equal(w.$('itCount').textContent, '3 updates', 'and draws nothing');
+  assert.equal(back.iv.err, ''); assert.equal(back.iv.stale, '');
+  back.iv.at -= 4001; runTimers(w); w.itemSync(); w.itemSync();
+  assert.equal(w.calls.api.length, 3, 'no third request starts while one is pending');
+  held[1](6); await tick();
+  assert.equal(w.$('itCount').textContent, '6 updates', 'only the new answer changes the page');
+  assert.equal(back.itemData.discussion.length, 6);
+  runTimers(w); w.itemSync(); await tick();
+  assert.equal(w.calls.api.length, 3);
 }
 
 console.log('dashboard item page tests passed');
