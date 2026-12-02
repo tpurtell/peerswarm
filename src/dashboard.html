@@ -567,6 +567,29 @@
   .hero-top h3 { margin: 0; font-size: 22px; font-weight: 800; letter-spacing: 0.02em; display: flex; align-items: center; gap: 9px; }
   .hero-top h3 i { width: 14px; height: 14px; border-radius: 50%; background: var(--pc); box-shadow: 0 0 12px var(--pc); }
   .acts { display: flex; gap: 8px; flex-wrap: wrap; }
+  .subh { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 8px 14px; font-size: 12.5px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--tx3); }
+  .subh .ct { font-variant-numeric: tabular-nums; }
+  .list > .subh:not(:first-child) { border-top: 1px solid var(--line); }
+  /* Now > Just finished: one fixed line per finished job, merge or item. The chip and the age stay put; only the sentence moves. */
+  .tk-row { display: flex; align-items: center; gap: 8px; min-height: 46px; padding: 0 12px 0 14px; border-top: 1px solid var(--line); }
+  .tc-hit { flex: none; display: flex; align-items: center; min-height: 46px; cursor: pointer; border-radius: 8px; }
+  .tc { min-width: 92px; min-height: 28px; display: inline-flex; align-items: center; gap: 5px; padding: 0 8px; border-radius: 8px; font-size: 12.5px; font-weight: 700; white-space: nowrap; background: var(--mute-bg); color: var(--tx2); font-variant-numeric: tabular-nums; }
+  .tc u { text-decoration: none; width: 11px; text-align: center; font-weight: 800; }
+  .tc.good { background: var(--good-bg); color: var(--good); } .tc.warn { background: var(--warn-bg); color: var(--warn); } .tc.crit { background: var(--crit-bg); color: var(--crit); }
+  .tk-main { flex: 1; min-width: 0; min-height: 46px; display: flex; align-items: center; gap: 8px; text-align: left; color: var(--tx); border-radius: 8px; }
+  .tk-text { flex: 1; min-width: 0; white-space: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; font-size: 14.5px; line-height: 1.4;
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
+  .tk-text::-webkit-scrollbar { display: none; }
+  .tk-in { display: inline-block; padding-right: 24px; }
+  .tk-text.wait { color: var(--tx3); }
+  .tk-text.wait .tk-in::after { content: " ···"; color: var(--viol); font-weight: 700; }
+  .tk-more { display: none; color: var(--tx3); font-size: 12.5px; margin-top: 3px; overflow-wrap: anywhere; }
+  .tk-age { flex: none; min-width: 28px; text-align: right; font-size: 12px; color: var(--tx3); font-variant-numeric: tabular-nums; }
+  .tk-row.open { align-items: flex-start; }
+  .tk-row.open .tk-main { align-items: flex-start; padding: 12px 0; }
+  .tk-row.open .tk-text { white-space: normal; overflow: visible; overflow-wrap: anywhere; -webkit-mask-image: none; mask-image: none; }
+  .tk-row.open .tk-in { display: inline; padding-right: 0; }
+  .tk-row.open .tk-more { display: block; }
   .lockall { display: flex; flex-direction: column; gap: 8px; } .lockall[hidden] { display: none; }
   .acts .btn { flex: 1 1 0; }
   .toast {
@@ -987,19 +1010,19 @@
       <div class="needs-h"><h2>Needs you</h2><span class="pill" id="inboxCountPill">–</span></div>
       <div id="lockBar"></div>
       <div id="ghInboundBox"></div>
-      <div id="digestBox"></div>
       <div class="chips sortrow" id="askSort" hidden></div>
       <div id="operatorInboxList"></div>
       <div class="list" id="noticeList"></div>
       <div class="list" id="alertList"></div>
     </section>
-    <section class="card" id="decisionsCard" hidden><div id="decisionsBox"></div></section>
   </aside>
 
   <main id="main">
     <!-- NOW -->
     <section class="tab" id="tab-now" role="tabpanel" aria-label="Now">
       <section class="card" id="pulseCard"></section>
+      <section class="card" id="doneCard" aria-labelledby="doneTitle" hidden></section>
+      <section class="card" id="decisionsCard" hidden><div id="decisionsBox"></div></section>
     </section>
 
     <!-- SWARM -->
@@ -1719,7 +1742,7 @@ function tag(text, cls = '') { return `<span class="tag ${esc(cls)}">${esc(text)
 const CHEV = '<span class="xp-chev"><svg class="ic"><use href="#i-chev"/></svg></span>';
 
 // Expandable row. Open state lives in X so a live re-render keeps what you opened.
-const X = new Set(LS.get('ps_open', ['grp:status:in_progress', 'grp:status:review', 'sec:items', 'sec:lanes', 'sec:jobs', 'sec:pane']));
+const X = new Set(LS.get('ps_open', ['grp:status:in_progress', 'grp:status:review']));
 function xp(key, head, body, cls = '', needFull = '') { // needFull: "kind:id" of a row whose text the slim stream cut
   const open = X.has(key);
   return `<div class="xp ${cls}${open ? ' open' : ''}" data-xk="${esc(key)}"${needFull ? ` data-full="${esc(needFull)}"` : ''}><div class="xp-h" role="button" tabindex="0" aria-expanded="${open}" data-act="xp">${head}${CHEV}</div><div class="xp-b">${body}</div></div>`;
@@ -1858,12 +1881,15 @@ const SEGS = {
   work: [['board', 'Board'], ['merges', 'Merges'], ['reviews', 'Reviews'], ['artifacts', 'Artifacts'], ['inbound', 'Inbound']],   // Inbound only when the server has github.intake
   hw: [['gpus', 'GPUs'], ['leases', 'Leases'], ['jobs', 'Jobs'], ['hosts', 'Hosts']],
 };
+// The coordinator page's own tabs. The one chosen is kept on this device and across coordinators.
+const PEER_SEGS = [['work', 'Work'], ['jobs', 'Jobs'], ['reviews', 'Reviews'], ['mail', 'Mail'], ['session', 'Session'], ['account', 'Account']];
 const UI = Object.assign({
-  tab: 'now', seg: { swarm: 'peers', work: 'board', hw: 'gpus' },
+  tab: 'now', seg: { swarm: 'peers', work: 'board', hw: 'gpus' }, peerSeg: 'work',
   itemKind: 'all', itemGroup: 'status', jobFilter: 'running', mailFilter: 'all',
   pane: null, consoleMode: 'screen', theme: 'auto', undo: 1, burnUnit: 'usd',
 }, LS.get('ps_ui', {}));
 UI.seg = Object.assign({ swarm: 'peers', work: 'board', hw: 'gpus' }, UI.seg || {});
+if (!PEER_SEGS.some(([k]) => k === UI.peerSeg)) UI.peerSeg = 'work';
 function saveUI() { LS.set('ps_ui', UI); }
 let PANES_FROZEN = false;
 let SHOW_CLOSED_MILESTONES = false;
@@ -1897,18 +1923,18 @@ function setTab(tab, seg, opts = {}) {
   if (!opts.keepHash && location.hash !== hash) history.replaceState(SHEETS.length ? history.state : null, '', hash);
   renderTab();
   restoreStreams();
-  digestTick();
+  TICKER.sync();
   if (changed) window.scrollTo(0, opts.top ? 0 : (SCROLL[tab] || 0));
   mapVisibilityChanged();
 }
 function applyRoute() {
   const h = location.hash.replace(/^#/, '');
-  const [a, rawB] = h.split('/');
+  const [a, rawB, c] = h.split('/');
   let b = '';
   try { b = rawB ? decodeURIComponent(rawB) : ''; } catch { b = rawB || ''; }
   if (a === 'budget' && b) focusBudget(b);
   else if (TABS.includes(a)) setTab(a, b, { keepHash: true });
-  else if (a === 'peer' && b) { setTab(UI.tab, null, { keepHash: true }); openPeer(b); }
+  else if (a === 'peer' && b) { setTab(UI.tab, null, { keepHash: true }); openPeer(b, c); }
   else if (a === 'chat') { setTab(UI.tab, null, { keepHash: true }); openChat(b || null); }
   else if (a === 'ask') { setTab('now', null, { keepHash: true }); focusAsk(b); }
   else if (a === 'settings') { setTab(UI.tab, null, { keepHash: true }); openSettingsAt(b); }
@@ -2239,6 +2265,8 @@ function openStatusEvidence(peer) { // #status/<peer>
   history.replaceState(history.state, '', '#status/' + encodeURIComponent(peer));
 }
 let DISMISSED_ALERTS = [];
+// Only things the operator can act on. Blocked items, failed jobs and reviews with blockers are not here: they
+// are waiting on something, retried, or resolve themselves, and each has its own list under Work and Hardware.
 function computeAlerts() {
   const out = [];
   const add = (sev, text, sub, nav, refs, ev) => out.push({ sev, text, sub, nav, refs, ev });
@@ -2261,26 +2289,9 @@ function computeAlerts() {
     add(cl.hw_queue_pressure === 'high' ? 'warn' : 'info', `Hardware queue: ${cl.queued_hw_tickets} waiting`,
       cl.oldest_queued_hw_mins != null ? `Oldest has waited ${fmtSecs(cl.oldest_queued_hw_mins * 60)}.` : '', { act: 'go', tab: 'hw', seg: 'leases' });
   }
-  if (cl.gpu_feed_status === 'underutilized' && !(cl.queued_hw_tickets > 0)) {
-    add('info', `GPUs are underused (${pct(cl.gpu_avg_util_pct)} now)`, 'Nothing is queued for them.', { act: 'go', tab: 'hw', seg: 'gpus' });
-  }
-  if (cap('job.retry_chain')) { // a failure that was retried is not counted; one that was not stays for a day, not two hours
-    const c = retryCounts(SNAP.jobs || [], Date.now() - 24 * 3600e3), u = c.unresolved;
-    if (u.length) add('warn', `${u.length} failed job${u.length > 1 ? 's' : ''} not resolved`, [u.length > 4 ? `The latest four of ${u.length}.` : '', retriedText(c)].filter(Boolean).join(' '),
-      { act: 'go', tab: 'hw', seg: 'jobs', filter: 'failed' }, u.slice(0, 4).map(j => ['job', j.id, { name: j.name }]));
-  }
-  const failed = cap('job.retry_chain') ? [] : (SNAP.jobs || []).filter(j => j.status === 'failed' && (Date.now() - (ms(j.finished_at) || 0)) < 2 * 3600e3);
-  if (failed.length) {
-    add('warn', `${failed.length} job${failed.length > 1 ? 's' : ''} failed in the last 2 h`, failed.length > 4 ? `The latest four of ${failed.length}.` : '', { act: 'go', tab: 'hw', seg: 'jobs', filter: 'failed' }, failed.slice(0, 4).map(j => ['job', j.id, { name: j.name }]));
-  }
-  const rv = openReviewList();
-  const blockers = rv.open.filter(r => r.status === 'changes_requested' && r.blockers_count > 0);
-  if (blockers.length) add('warn', `${blockers.length} review${blockers.length > 1 ? 's' : ''} with blockers`, '', { act: 'go', tab: 'work', seg: 'reviews' }, blockers.slice(0, 4).map(r => ['review', r.id]));
   const pend = pendingMerges();
   if (cl.rebase_risk === 'high') add('warn', 'Rebase risk is high', `${pend.length} merge${pend.length === 1 ? '' : 's'} pending.`, { act: 'go', tab: 'work', seg: 'merges' });
   else if (pend.length && (cl.oldest_pending_merge_mins || 0) > 60) add('info', `${pend.length} merge${pend.length > 1 ? 's' : ''} waiting`, `Oldest for ${fmtSecs(cl.oldest_pending_merge_mins * 60)}.`, { act: 'go', tab: 'work', seg: 'merges' }, pend.slice(0, 4).map(m => ['merge', m.id]));
-  const blocked = (SNAP.items || []).filter(i => i.status === 'blocked');
-  if (blocked.length) add('warn', `${blocked.length} item${blocked.length > 1 ? 's' : ''} blocked`, '', { act: 'go', tab: 'work', seg: 'board' }, blocked.slice(0, 4).map(i => ['item', i.id]));
   const p0free = (SNAP.items || []).filter(i => i.priority === 'p0' && !i.owner_peer && ['open', 'in_progress'].includes(i.status));
   if (p0free.length) add('warn', `${p0free.length} p0 item${p0free.length > 1 ? 's' : ''} unassigned`, p0free.length === 1 ? p0free[0].title : '', { act: 'go', tab: 'work', seg: 'board' }, p0free.slice(0, 4).map(i => ['item', i.id]));
   const order = { crit: 0, warn: 1, info: 2 };
@@ -2407,37 +2418,6 @@ function decisionRow(a) {
     ${a.artifact_path || a.item_id ? `<div class="meta">${a.item_id ? chip('item', a.item_id) : ''}${a.artifact_path ? chip('artifact', a.artifact_path) : ''}</div>` : ''}` : '';
   return xp(key, head, body);
 }
-function clientDigest() {
-  // Built in the browser when the server has no digest yet: counts since this device last acknowledged it.
-  let seen = LS.get('ps_seen', 0);
-  if (!seen) { LS.set('ps_seen', Date.now()); return null; }
-  if (Date.now() - seen < 10 * 60e3) return null;
-  const after = (iso) => (ms(iso) || 0) > seen;
-  const merged = (SNAP.merges || []).filter(m => m.status === 'merged' && after(m.updated_at));
-  const failed = (SNAP.jobs || []).filter(j => j.status === 'failed' && after(j.finished_at));
-  const passed = (SNAP.jobs || []).filter(j => j.status === 'succeeded' && after(j.finished_at));
-  const asked = (SNAP.operator_asks || []).filter(a => after(a.created_at));
-  const done = (SNAP.items || []).filter(i => i.status === 'done' && after(i.updated_at));
-  const changes = (SNAP.reviews || []).filter(r => r.status === 'changes_requested' && after(r.updated_at));
-  const counts = [[merged.length, 'merge landed', 'merges landed'], [failed.length, 'job failed', 'jobs failed'], [passed.length, 'job passed', 'jobs passed'],
-    [done.length, 'item done', 'items done'], [changes.length, 'review asked for changes', 'reviews asked for changes'], [asked.length, 'new ask', 'new asks']]
-    .filter(c => c[0] > 0).map(c => `${c[0]} ${c[0] === 1 ? c[1] : c[2]}`);
-  if (!counts.length) return null;
-  const hi = [];
-  merged.slice(0, 2).forEach(m => hi.push({ text: `Landed: ${m.summary || m.branch}`, nav: { tab: 'work', seg: 'merges' }, ref: { type: 'merge', id: m.id } }));
-  failed.slice(0, 2).forEach(j => hi.push({ text: `Failed: ${getSummary('job', j.id)?.short_title || j.name}`, nav: { tab: 'hw', seg: 'jobs', filter: 'failed' }, ref: { type: 'job', id: j.id } }));
-  return { since: new Date(seen).toISOString(), counts, highlights: hi, summary: null, local: true };
-}
-function serverDigest() {
-  const d = SNAP.digest; if (!cap('digest') || !d) return null;
-  const labels = { asks_opened: ['new ask', 'new asks'], asks_answered: ['ask answered', 'asks answered'], merges_landed: ['merge landed', 'merges landed'], merges_rejected: ['merge rejected', 'merges rejected'],
-    reviews_changes_requested: ['review asked for changes', 'reviews asked for changes'], reviews_approved: ['review approved', 'reviews approved'], jobs_failed: ['job failed', 'jobs failed'],
-    jobs_succeeded: ['job passed', 'jobs passed'], items_done: ['item done', 'items done'], peer_restarts: ['restart', 'restarts'], account_switches: ['account switch', 'account switches'] };
-  const counts = Object.keys(labels).filter(k => (d.counts || {})[k] > 0).map(k => `${d.counts[k]} ${d.counts[k] === 1 ? labels[k][0] : labels[k][1]}`);
-  if (!counts.length && !d.summary) return null;
-  const navOf = (r) => !r ? {} : r.type === 'job' ? { tab: 'hw', seg: 'jobs' } : r.type === 'merge' ? { tab: 'work', seg: 'merges' } : r.type === 'review' ? { tab: 'work', seg: 'reviews' } : r.type === 'item' ? { tab: 'work', seg: 'board' } : {};
-  return { since: d.since, counts, highlights: (d.highlights || []).map(h => ({ text: h.text, nav: navOf(h.ref), ref: h.ref })), summary: d.summary, local: false };
-}
 // Operator notices (contract §9.2): informational entries, never decision asks. Today they are budget transitions:
 // credits starting, throttling, exhaustion, failover to a backup account and back. The server sends them as
 // `operator_notices` once it has them; until then there are none and nothing is drawn.
@@ -2486,12 +2466,6 @@ function focusBudget(peer) { // #budget/<peer>: the Budget tab with that vendor'
   setTab('budget', null, { top: true });
   if (peer) requestAnimationFrame(() => { const el = $('budget-' + peer); if (el) el.scrollIntoView({ block: 'start', behavior: 'smooth' }); });
 }
-let DIGEST_SHOWN_AT = 0, HAS_DIGEST = false;
-function needsVisible() { return UI.tab === 'now' || window.matchMedia('(min-width: 1280px)').matches; }
-function digestTick() { // counts time only while the digest is actually on screen
-  if (HAS_DIGEST && needsVisible() && !document.hidden) { if (!DIGEST_SHOWN_AT) DIGEST_SHOWN_AT = Date.now(); }
-  else if (!document.hidden) DIGEST_SHOWN_AT = 0;
-}
 function renderNeeds() {
   if (!SNAP) return;
   const asks = SNAP.operator_asks || [];
@@ -2507,20 +2481,6 @@ function renderNeeds() {
     ? `<div class="lockbar"><svg class="ic"><use href="#i-lock"/></svg><span style="flex:1">This device is locked. Unlock it to answer.</span><button class="btn sm primary" data-act="settings">Unlock</button></div>` : '');
 
   renderGhInbound();
-  const dg = cap('digest') ? serverDigest() : clientDigest();
-  HAS_DIGEST = !!dg;
-  digestTick();
-  put('digestBox', dg ? `<div class="ask" style="gap:8px">
-      <div class="meta"><b style="color:var(--tx)">Since you last looked</b><span>${clock(dg.since)} · ${agoWords(dg.since)}</span><span class="spacer"></span><button class="btn sm ghost" style="padding:0 4px" data-act="digest-seen">Got it</button></div>
-      ${dg.summary && dg.summary.summary ? `<div class="t1">${esc(dg.summary.short_title || '')}</div><div class="ai">${mdLine(dg.summary.summary)} ${aiTag(dg.summary)}</div>` : ''}
-      <div class="t2">${esc(dg.counts.join(' · '))}</div>
-      ${dg.highlights.map(h => h.ref && REF_KIND[h.ref.type] && h.ref.id != null
-        ? (mdLine(h.text).includes(`data-type="${h.ref.type}" data-id="${esc(h.ref.id)}"`)   // the text already names it: one chip, in place
-          ? `<div class="t2" style="min-height:32px">${mdLine(h.text)}</div>`
-          : `<div class="t2" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:32px"><span style="flex:1 1 170px;min-width:0">${mdLine(h.text, C1)}</span>${chip(h.ref.type, h.ref.id)}</div>`)
-        : `<button class="t2" style="text-align:left;color:var(--accent);min-height:32px" data-act="go" data-tab="${h.nav.tab || 'now'}" data-seg="${h.nav.seg || ''}" data-filter="${h.nav.filter || ''}">${esc(h.text)} ›</button>`).join('')}
-    </div>` : '');
-
   const box = $('operatorInboxList');
   const html = open.map(askCard).join('');
   if (!typingIn(box)) putKeep('operatorInboxList', html); else box.dataset.dirty = '1';
@@ -2598,7 +2558,158 @@ function renderNow() {
   if (recs.length) h += `<div class="list" style="border-top:1px solid var(--line)">${recs.map(r => `<div class="alert info"><span class="sev" aria-hidden="true">i</span><span class="xp-main"><span class="t3" style="font-weight:700;letter-spacing:.05em;text-transform:uppercase">Advisor</span><span class="t2">${esc(r)}</span></span></div>`).join('')}</div>`;
   if (act) h += `<div class="list" style="border-top:1px solid var(--line)">${milestoneRow(act, true)}</div>`;
   put('pulseCard', h);
+  renderDone();
 }
+
+// ---------- NOW: just finished ----------
+// The last eight jobs, merges and items that ended, one fixed line each: a chip for what it is and how it ended, then
+// one sentence. The sentence is asked for only for a row that is on screen and has none, and shown as soon as it comes.
+const DONE_MARK = { good: '✓', warn: '✓', crit: '!', neutral: '–' };
+const DONE_SAID = { succeeded: 'passed', failed: 'failed', stopped: 'stopped', merged: 'landed', rejected: 'rejected', done: 'done', cancelled: 'cancelled' };
+const DONE = { sig: '', open: new Set(), asked: new Map(), off: new Set(), lines: new Map() };   // asked: key -> times asked; off: keys the server will not write; lines: sentences this page was handed directly
+function doneRows() { return cap('completions') && Array.isArray(SNAP?.completions) ? SNAP.completions.slice(0, 8) : []; }
+function doneView(c) {
+  const tone = DONE_MARK[c.tone] ? c.tone : 'neutral', said = tone === 'warn' ? 'passed on retry' : (DONE_SAID[c.status] || String(c.status || ''));
+  const line = typeof c.line === 'string' && c.line.trim() ? c.line.trim() : (DONE.lines.get(String(c.key)) || '');
+  return { key: String(c.key), type: String(c.type), id: c.id, tone, mark: DONE_MARK[tone], said, line, text: line || String(c.title || ''), title: String(c.title || ''),
+    wait: !line && !DONE.off.has(String(c.key)), at: c.at, peer: c.peer || '' };
+}
+function doneRowHtml(v) {
+  const open = DONE.open.has(v.key), what = `${v.type} #${v.id}`;
+  const more = [v.line ? v.title : '', v.said, v.peer].filter(Boolean).join(' · ');
+  return `<div class="tk-row${open ? ' open' : ''}" role="listitem" data-key="${esc(v.key)}">
+    <span class="tc-hit" role="button" tabindex="0" data-act="ref" data-type="${esc(v.type)}" data-id="${esc(v.id)}" aria-label="Open ${esc(what)}, ${esc(v.said)}"><span class="tc ${v.tone === 'neutral' ? '' : v.tone}"><u aria-hidden="true">${v.mark}</u>${esc(what)}</span></span>
+    <button class="tk-main" data-act="tk-open" data-key="${esc(v.key)}" aria-expanded="${open}">
+      <span class="sr">${esc(what)}, ${esc(v.said)}, ${agoWords(v.at)}: </span><span class="tk-text${v.wait ? ' wait' : ''}"><span class="tk-in">${esc(v.text)}</span><span class="tk-more">${esc(more)}</span></span>
+      <span class="tk-age" aria-hidden="true">${ago(v.at)}</span></button>
+  </div>`;
+}
+function renderDone() {
+  const card = $('doneCard'); if (!card) return;
+  const rows = doneRows().map(doneView);
+  card.hidden = !rows.length;
+  if (!rows.length) { DONE.sig = ''; TICKER.set([]); return; }
+  for (const k of [...DONE.open]) if (!rows.some(v => v.key === k)) DONE.open.delete(k);
+  for (const k of [...DONE.asked.keys()]) if (!rows.some(v => v.key === k)) { DONE.asked.delete(k); DONE.off.delete(k); DONE.lines.delete(k); }
+  const sig = rows.map(v => `${v.key}|${v.tone}|${v.said}|${DONE.open.has(v.key) ? 1 : 0}`).join(',');
+  if (sig !== DONE.sig || !card.querySelector('.tk-row')) {        // a row came, went or was unfolded: draw the list, and the tickers start over
+    DONE.sig = sig;
+    card.innerHTML = `<div class="card-h"><div class="card-t" id="doneTitle">Just finished</div></div><div class="list" role="list" id="doneList" style="margin-top:10px">${rows.map(doneRowHtml).join('')}</div>`;
+    TICKER.set([...card.querySelectorAll('.tk-row')].map(r => DONE.open.has(r.dataset.key) ? null : r.querySelector('.tk-text')));
+  } else {                                                           // the same rows: only a sentence or an age changed, so nothing is rebuilt and nothing jumps
+    card.querySelectorAll('.tk-row').forEach((r, i) => {
+      const v = rows[i], t = r.querySelector('.tk-text'), inn = r.querySelector('.tk-in'), age = r.querySelector('.tk-age'), more = r.querySelector('.tk-more');
+      const m = [v.line ? v.title : '', v.said, v.peer].filter(Boolean).join(' · ');
+      if (more.textContent !== m) more.textContent = m;
+      if (age.textContent !== ago(v.at)) age.textContent = ago(v.at);
+      t.classList.toggle('wait', v.wait);
+      if (inn.textContent !== v.text) { inn.textContent = v.text; TICKER.changed(i); }
+    });
+  }
+  TICKER.sync();
+  doneAskLines(rows);
+}
+function doneActive() { return UI.tab === 'now' && !document.hidden; }
+// Ask for the sentences that are missing, all at once, the moment their rows show. The server writes each one once
+// and sends it with the next snapshot; an answer that already has it is shown straight away.
+function doneAskLines(rows) {
+  if (!doneActive() || AUTH.locked || MODE === 'replay') return;
+  for (const v of rows) if (!v.line && !DONE.asked.has(v.key)) doneAskLine(v.key);
+}
+const DONE_RETRY_MS = [6000, 15000];   // if the stream did not bring it: ask again, twice at most
+async function doneAskLine(key) {
+  const n = (DONE.asked.get(key) || 0) + 1;
+  DONE.asked.set(key, n);
+  let state = 'pending';
+  try {
+    const r = await api('/api/summary?kind=completion&id=' + encodeURIComponent(key));
+    if (r.status === 200) {
+      const d = await r.json();
+      if (d && typeof d.summary === 'string' && d.summary.trim()) { state = 'ready'; DONE.lines.set(key, d.summary.trim()); if (UI.tab === 'now') renderDone(); }
+      else if (d && d.pending === false) state = 'off';
+    } else if (r.status !== 202) state = 'off';
+  } catch { state = 'pending'; }
+  if (state === 'off') { DONE.off.add(key); if (UI.tab === 'now') renderDone(); return; }
+  if (state === 'pending' && n <= DONE_RETRY_MS.length) setTimeout(() => {
+    const v = doneRows().map(doneView).find(x => x.key === key);
+    if (!v || v.line || DONE.asked.get(key) !== n) return;
+    if (doneActive()) doneAskLine(key); else DONE.asked.delete(key);   // not looking: ask afresh when the page is back
+  }, DONE_RETRY_MS[n - 1]);
+}
+// The tickers. Rows roll in turn: a row moves to its end, and at that moment the next row starts. The row that
+// reached its end waits a second and scrolls back. It goes round and round. A sentence that fits takes its turn
+// without moving. With reduced motion nothing moves; a line can still be dragged sideways or unfolded.
+function makeTicker(env) {
+  const SPEED = 70, BACK = 420, HOLD = 1000, TURN = 1000, MIN = 6;   // px a second out and back; ms at the end, and for a turn with nothing to roll
+  let rows = [], running = false, raf = 0, waiting = -1, heldUntil = 0, armed = false;
+  const timers = new Set();
+  const later = (fn, ms) => { const t = env.setTimeout(() => { timers.delete(t); fn(); }, ms); timers.add(t); return t; };
+  const dist = (r) => r.el ? Math.max(0, r.el.scrollWidth - r.el.clientWidth) : 0;
+  const moving = (r) => r.state === 'roll' || r.state === 'back';
+  const kick = () => { if (!raf && rows.some(moving)) raf = env.raf(frame); };
+  function halt() {
+    running = false; waiting = -1; armed = false;
+    for (const t of timers) env.clearTimeout(t);
+    timers.clear();
+    if (raf) { env.caf(raf); raf = 0; }
+    for (const r of rows) r.state = 'idle';
+  }
+  function home() { for (const r of rows) if (r.el) r.el.scrollLeft = 0; }
+  function take(i) {                                   // row i's turn
+    if (!running) return;
+    const r = rows[i];
+    if (r.state !== 'idle') { waiting = i; return; }   // still on its way back from its last turn: it starts when it is home
+    const d = dist(r);
+    if (d < MIN) {
+      if (!rows.some(x => dist(x) >= MIN)) { running = false; return; }   // nothing left to roll
+      later(() => take((i + 1) % rows.length), TURN); return;
+    }
+    Object.assign(r, { state: 'roll', t0: null, from: 0, to: d, dur: d / SPEED * 1000 });
+    kick();
+  }
+  function frame(now) {
+    raf = 0;
+    rows.forEach((r, i) => {
+      if (!moving(r)) return;
+      if (r.t0 == null) r.t0 = now;
+      const k = Math.min(1, (now - r.t0) / r.dur);
+      r.el.scrollLeft = r.from + (r.to - r.from) * k;
+      if (k < 1) return;
+      if (r.state === 'roll') {                        // at its end: the next row starts now; this one waits, then goes back
+        r.state = 'hold';
+        later(() => { Object.assign(r, { state: 'back', t0: null, from: r.el.scrollLeft, to: 0, dur: Math.max(300, r.el.scrollLeft / BACK * 1000) }); kick(); }, HOLD);
+        take((i + 1) % rows.length);
+      } else {
+        r.state = 'idle';
+        if (waiting === i) { waiting = -1; take(i); }
+      }
+    });
+    kick();
+  }
+  function begin() {
+    if (running || !rows.length || env.calm() || !env.active()) return;
+    const wait = heldUntil - env.now();
+    if (wait > 0) { if (!armed) { armed = true; later(() => { armed = false; home(); begin(); }, wait); } return; }   // a finger was just on the list
+    if (!rows.some(r => dist(r) >= MIN)) return;
+    running = true;
+    later(() => take(0), TURN);
+  }
+  return {
+    set(els) { halt(); rows = els.map(el => ({ el, state: 'idle' })); },                      // null: a row that is unfolded and never rolls
+    changed(i) { const r = rows[i]; if (!r || !r.el) return; const was = r.state; r.state = 'idle'; r.el.scrollLeft = 0; if (running && was === 'roll') take((i + 1) % rows.length); },
+    sync() { if (running && (env.calm() || !env.active())) { halt(); home(); } else begin(); },
+    hold(ms) { halt(); heldUntil = env.now() + ms; begin(); },                               // a finger is on the list: stop where it is, and start over a little later
+    restart() { halt(); home(); begin(); },
+    state() { return { running, rows: rows.map(r => r.state), waiting }; },
+  };
+}
+const TICKER = makeTicker({
+  raf: (f) => requestAnimationFrame(f), caf: (id) => cancelAnimationFrame(id), setTimeout: (f, ms) => setTimeout(f, ms), clearTimeout: (t) => clearTimeout(t),
+  now: () => Date.now(), calm: () => window.matchMedia('(prefers-reduced-motion: reduce)').matches, active: () => doneActive(),
+});
+
+document.addEventListener('pointerdown', (e) => { if (e.target.closest && e.target.closest('#doneCard .tk-row')) TICKER.hold(4000); }, { passive: true });
+document.addEventListener('visibilitychange', () => TICKER.sync());
 
 // ---------- SWARM ----------
 function renderSegbar(tab) {
@@ -2618,17 +2729,20 @@ function renderSegbar(tab) {
   put('segbar-' + tab, SEGS[tab].filter(([k]) => k !== 'inbound' || cap('github.intake')).map(([k, label]) =>
     `<button class="segbtn" role="tab" aria-selected="${UI.seg[tab] === k}" data-act="seg" data-tab="${tab}" data-seg="${k}">${label}${counts[k] ? `<span class="ct">${counts[k]}</span>` : ''}</button>`).join(''));
   document.querySelectorAll(`#tab-${tab} .seg`).forEach(s => s.classList.toggle('on', s.dataset.seg === UI.seg[tab]));
-  const bar = $('segbar-' + tab), sel = bar.querySelector('[aria-selected="true"]');
+  segbarFit($('segbar-' + tab), tab, UI.seg[tab]);
+}
+const SEG_SHOWN = {};
+function segbarFit(bar, name, chosen) { // bring the chosen segment into view once per choice, and fade the right edge while more is past it
+  const sel = bar.querySelector('[aria-selected="true"]');
   const more = () => bar.classList.toggle('more-r', bar.scrollWidth - bar.clientWidth - bar.scrollLeft > 6);   // a fifth segment does not fit a phone: fade the edge it is past
-  if (sel && SEG_SHOWN[tab] !== UI.seg[tab] && bar.clientWidth) {
-    SEG_SHOWN[tab] = UI.seg[tab];
+  if (sel && SEG_SHOWN[name] !== chosen && bar.clientWidth) {
+    SEG_SHOWN[name] = chosen;
     const l = sel.offsetLeft, r = l + sel.offsetWidth;
     if (l < bar.scrollLeft) bar.scrollLeft = Math.max(0, l - 8); else if (r > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = r - bar.clientWidth + 8;
   }
   if (!bar._more) { bar._more = true; bar.addEventListener('scroll', more, { passive: true }); }
   more();
 }
-const SEG_SHOWN = {};
 function peerRow(p) {
   const d = peerData(p.id), a = peerActivity(p.id), b = d.budget;
   const rem = b?.aggregate_remaining_pct;
@@ -2771,7 +2885,7 @@ let PANE_REDACTION_REV = null;
 let SSE_PANE_SEQ = 0;
 function invalidatePaneHistories() {
   for (const k of Object.keys(STREAMS)) {
-    if (/^(term|peek|tail):/.test(k)) delete STREAMS[k];
+    if (/^(term|tail):/.test(k)) delete STREAMS[k];
   }
   if (typeof document !== 'undefined' && document.querySelectorAll) {
     document.querySelectorAll('.term-b').forEach(el => { el._sig = null; el._skey = null; el.innerHTML = ''; });
@@ -4311,20 +4425,19 @@ function renderAll() {
 }
 
 // ---------- Coordinator view ----------
-let PEER_MODE = 'overview';     // overview | session
-function openPeer(id, mode, opts = {}) {
+let PEER_MODE = UI.peerSeg === 'session' ? 'session' : 'overview';     // what the sheet's body is: the lists of a tab (overview) or the session reader
+function setPeerSeg(seg) { UI.peerSeg = seg; PEER_MODE = seg === 'session' ? 'session' : 'overview'; saveUI(); }
+function peerHash(id) { return '#peer/' + encodeURIComponent(id) + (UI.peerSeg === 'work' ? '' : '/' + UI.peerSeg); }
+function openPeer(id, seg, opts = {}) {   // seg: one of PEER_SEGS, or nothing to keep the tab this device last used
   if (!SNAP || !peerOf(id)) { toast(`No coordinator named ${id}`, { error: true }); return; }
   sessStop();   // switching coordinator or reopening: never leave the previous session stream open
   PEER_OPEN = id;
-  if (mode) PEER_MODE = mode;
-  openSheet('peerSheet', '#peer/' + encodeURIComponent(id));
+  if (seg && PEER_SEGS.some(([k]) => k === seg)) setPeerSeg(seg);
+  openSheet('peerSheet', peerHash(id));
   HTML_CACHE.peerBody = null;
   renderPeer();
   if (PEER_MODE === 'session') sessOpen(id, opts);
   else $('peerBody').scrollTop = 0;
-}
-function sec(key, title, count, inner) { // collapsible section inside the coordinator view
-  return grp('sec:' + key, title, count, inner);
 }
 function leaseLine(h, waiting) {
   if (waiting) return `<div class="xp-h" role="button" tabindex="0" data-act="lease" data-name="${esc(h.names[0])}"><div class="xp-main">
@@ -4352,60 +4465,60 @@ function renderPeer() {
   const act = b ? activeAccount(b) : {}, wl = weeklyLeft(b || {}, act), rem = wl.w;   // as on the Budget card
   const col = pvar(id);
   const unread = SNAP.operator_chat?.threads?.[id]?.unread || 0;
-  let h = `<section class="card hero" style="--pc:${col}">
+  const seg = UI.peerSeg, sess = seg === 'session';
+  const counts = { work: d.items.length, jobs: d.jobsRunning.length + d.held.length + d.waiting.length,
+    reviews: d.reviewsToDo.length + d.reviewsAuthored.length + d.merges.length, mail: p.unacked_count || 0 };
+  put('peerModeBar', `<div class="segbar" role="tablist" aria-label="Sections for ${esc(id)}" style="position:static;margin:0">${PEER_SEGS.map(([k, label]) =>
+    `<button class="segbtn" role="tab" aria-selected="${seg === k}" data-act="peer-seg" data-seg="${k}">${label}${counts[k] ? `<span class="ct">${counts[k]}</span>` : ''}</button>`).join('')}</div>`);
+  segbarFit($('peerModeBar').firstElementChild, 'peer', seg);
+  put('peerHead', `<section class="card hero" style="--pc:${col}">
     <div class="hero-top"><h3><i></i>${esc(id.toUpperCase())}</h3>${statusPill(p)}${p.role === 'master' ? tag('master', 'info') : ''}<span class="spacer"></span><span class="t3">heartbeat ${agoWords(p.last_heartbeat_at)}</span></div>
-    <div class="t2" style="font-size:15.5px">${a.title ? `<b style="color:var(--tx)">${esc(a.title)}.</b> ` : ''}${a.html || mdLine(a.text)} ${a.sm ? aiTag(a.sm) : ''}</div>
     <div class="meta nowrap"><span class="clamp1" style="min-width:0">${esc(p.model)}${b && b.accounts && b.accounts.length > 1 ? ' · ' + esc(b.active_account_id) : ''}</span><span style="flex:1;min-width:40px">${meter(rem, wl.wk.state === 'undated' ? 'var(--tx3)' : quotaColor(rem, col), act.ideal_weekly_remaining_pct, true)}</span><b class="num" style="color:var(--tx);flex:none">${wl.said}</b></div>
     <div class="acts"><button class="btn primary" data-act="chat" data-id="${esc(id)}"><svg class="ic"><use href="#i-mail"/></svg>Message${unread ? ` (${unread})` : ''}</button>
       <button class="btn" data-act="peer-console" data-id="${esc(id)}">Console</button></div>
-  </section>`;
-  put('peerModeBar', `<div class="segbar" role="tablist" style="position:static;margin:0">
-    <button class="segbtn" role="tab" aria-selected="${PEER_MODE === 'overview'}" data-act="peer-mode" data-mode="overview">Current work</button>
-    <button class="segbtn" role="tab" aria-selected="${PEER_MODE === 'session'}" data-act="peer-mode" data-mode="session">Session</button>
-  </div>`);
-  put('peerHead', h);
-  const sess = PEER_MODE === 'session';
+  </section>`);
   $('peerHead').hidden = sess; $('peerOverview').hidden = sess; $('peerSession').hidden = !sess;
   const sk = sess ? sessKey(id) : '';
   if (sk) $('peerBody').dataset.stream = sk; else delete $('peerBody').dataset.stream;   // in the session reader the sheet itself is the stream
   $('sessFollow').dataset.key = sk;
   if (sess) { paintFollow(sk); return; }
-
-  let o = '';
-  o += sec('items', 'Working on', d.items.length, d.items.map(i => itemRow(i, true)).join('') || '<div class="empty">No item in progress.</div>');
-  o += sec('lanes', 'Subagents', d.subsRunning.length, (d.subsRunning.map(subRow).join('') || '<div class="empty">No subagent running.</div>')
-    + (d.subsDone.length ? `<div class="xp-h" role="button" tabindex="0" data-act="go" data-tab="swarm" data-seg="subagents"><div class="xp-main"><span class="t3">${d.subsDone.length} finished recently</span></div>${CHEV}</div>` : ''));
-  const jl = d.jobsRunning.map(j => jobRow(j, true)).join('') + d.held.map(x => leaseLine(x, false)).join('') + d.waiting.map(x => leaseLine(x, true)).join('');
-  const recentJobs = d.jobsDone.slice(0, 4);
-  o += sec('jobs', 'Jobs and leases', d.jobsRunning.length + d.held.length + d.waiting.length,
-    (jl || '<div class="empty">No running job, no lease held or queued.</div>') +
-    (recentJobs.length ? `<div class="grp-h" style="cursor:default;min-height:36px;padding:8px 14px;font-size:12.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--tx3)">Recently finished</div>` + recentJobs.map(j => jobRow(j, true)).join('') : ''));
-  const rm = d.reviewsToDo.length + d.reviewsAuthored.length + d.merges.length;
-  o += sec('reviews', 'Reviews and merges', rm,
-    (d.reviewsToDo.length ? `<div class="grp-h" style="cursor:default;min-height:36px;padding:8px 14px;font-size:12.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--tx3)">To review</div>` + d.reviewsToDo.map(reviewRow).join('') : '') +
-    (d.reviewsAuthored.length ? `<div class="grp-h" style="cursor:default;min-height:36px;padding:8px 14px;font-size:12.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--tx3)">Its work under review</div>` + d.reviewsAuthored.map(reviewRow).join('') : '') +
-    (d.merges.length ? `<div class="grp-h" style="cursor:default;min-height:36px;padding:8px 14px;font-size:12.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--tx3)">In the merge queue</div>` + d.merges.map(mergeRow).join('') : '') +
-    (rm ? '' : '<div class="empty">Nothing open.</div>'));
-  const mails = [...d.mailIn, ...d.mailOut].sort((x, y) => ms2(y.created_at) - ms2(x.created_at)).slice(0, 10);
-  o += sec('mail', 'Mail, in and out', (p.unacked_count ? p.unacked_count + ' unread · ' : '') + (d.mailIn.length + d.mailOut.length), mails.map(mailRow).join('') || '<div class="empty">No recent mail.</div>');
-  o += sec('budget', 'Account and budget', b && rem != null ? pct(rem) + ' left' : '', b ? budgetRow(b, true).replace('class="xp ', 'class="xp open ') : '<div class="empty">No budget data.</div>');
-  const tail = paneTail(id, 40);   // the text itself is streamed into the box below, so new output never rebuilds this view
-  o += sec('pane', 'Latest output', '', tail != null
-    ? `<div class="termwrap"><pre class="term-b reader" id="peekTail" style="max-height:44vh;background:#03060d;border-radius:0" tabindex="0" aria-label="${esc(id)} latest output, read only"></pre>${followBtn('peek:' + id, 'insheet')}</div><div style="padding:8px 14px"><button class="btn sm" data-act="peer-mode" data-mode="session">Open the session</button></div>`
-    : '<div class="empty">No pane capture yet.</div>');
-  o += `<section class="card"><div class="card-b" style="padding-top:12px"><dl class="kvs">
+  if (!typingIn($('peerOverview'))) put('peerOverview', peerPane(seg, id, p, d, a, b, rem));
+}
+// One tab of the coordinator page. Every list starts at the top of the sheet, so nothing is folded away.
+function peerPane(seg, id, p, d, a, b, rem) {
+  const card = (inner) => `<section class="card"><div class="list">${inner}</div></section>`;
+  const subh = (title, n) => `<div class="subh"><span>${title}</span>${n ? `<span class="ct">${n}</span>` : ''}</div>`;
+  if (seg === 'work') {
+    const doing = a.title || a.html || a.text
+      ? `<section class="card"><div class="card-b" style="padding-top:12px"><div class="t2" style="font-size:15.5px">${a.title ? `<b style="color:var(--tx)">${esc(a.title)}.</b> ` : ''}${a.html || mdLine(a.text)} ${a.sm ? aiTag(a.sm) : ''}</div></div></section>` : '';
+    return doing
+      + card(subh('Working on', d.items.length) + (d.items.map(i => itemRow(i, true)).join('') || '<div class="empty">No item in progress.</div>'))
+      + card(subh('Subagents', d.subsRunning.length) + (d.subsRunning.map(subRow).join('') || '<div class="empty">No subagent running.</div>')
+        + (d.subsDone.length ? `<div class="xp-h" role="button" tabindex="0" data-act="go" data-tab="swarm" data-seg="subagents"><div class="xp-main"><span class="t3">${d.subsDone.length} finished recently</span></div>${CHEV}</div>` : ''));
+  }
+  if (seg === 'jobs') {
+    const live = d.jobsRunning.map(j => jobRow(j, true)).join('') + d.held.map(x => leaseLine(x, false)).join('') + d.waiting.map(x => leaseLine(x, true)).join('');
+    const recent = d.jobsDone.slice(0, 8);
+    return card(subh('Running, and leases', d.jobsRunning.length + d.held.length + d.waiting.length) + (live || '<div class="empty">No running job, no lease held or queued.</div>'))
+      + (recent.length ? card(subh('Recently finished') + recent.map(j => jobRow(j, true)).join('')) : '');
+  }
+  if (seg === 'reviews') {
+    return card((d.reviewsToDo.length ? subh('To review', d.reviewsToDo.length) + d.reviewsToDo.map(reviewRow).join('') : '')
+      + (d.reviewsAuthored.length ? subh('Its work under review', d.reviewsAuthored.length) + d.reviewsAuthored.map(reviewRow).join('') : '')
+      + (d.merges.length ? subh('In the merge queue', d.merges.length) + d.merges.map(mergeRow).join('') : '')
+      + (d.reviewsToDo.length + d.reviewsAuthored.length + d.merges.length ? '' : '<div class="empty">Nothing open.</div>'));
+  }
+  if (seg === 'mail') {
+    const mails = [...d.mailIn, ...d.mailOut].sort((x, y) => ms2(y.created_at) - ms2(x.created_at)).slice(0, 20);
+    return card(subh('In and out', p.unacked_count ? `${p.unacked_count} unread` : '') + (mails.map(mailRow).join('') || '<div class="empty">No recent mail.</div>'));
+  }
+  return card(subh('Account and budget', b && rem != null ? pct(rem) + ' left' : '') + (b ? budgetRow(b, true).replace('class="xp ', 'class="xp open ') : '<div class="empty">No budget data.</div>'))
+    + `<section class="card"><div class="card-b" style="padding-top:12px"><dl class="kvs">
       <dt>CLI</dt><dd>${esc(p.cli)} · ${esc(p.vendor)}</dd><dt>tmux</dt><dd class="mono" style="font-size:13px">${esc(p.tmux_target)}</dd>
       <dt>Restarts</dt><dd>${p.restart_count}${p.last_restart_at ? ' · last ' + agoWords(p.last_restart_at) : ''}</dd>
       <dt>Nudges</dt><dd>${p.nudge_count}${p.last_nudge_at ? ' · last ' + agoWords(p.last_nudge_at) : ''}</dd>
       <dt>Schedule</dt><dd>${esc(p.schedule_state || 'active')}${p.schedule_note ? ' · ' + esc(p.schedule_note) : ''}</dd>
       <dt>Breaker</dt><dd>${esc(p.breaker_state || 'closed')}${p.breaker_reason ? ' · ' + esc(p.breaker_reason) : ''}</dd></dl></div></section>`;
-  const body = $('peerOverview');
-  if (!typingIn(body)) put('peerOverview', o);
-  const peek = $('peekTail');
-  if (peek && tail != null) {
-    const sig = `${id}:${PANES[id]?.content_hash || '-'}:${PANE_REDACTION_REV || ''}:${tail}`;
-    if (peek._sig !== sig) { peek._sig = sig; streamRender('peek:' + id, peek, peek, tail.split('\n').map(esc)); }
-  }
 }
 // Swipe left or right in the coordinator view to move between coordinators.
 (function () {
@@ -9699,16 +9812,6 @@ async function doDecision(kind, id, answer) {
   DECIDING.delete(id);
   rerenderAsks();
 }
-function markDigestSeen() {
-  DIGEST_SHOWN_AT = 0; HAS_DIGEST = false;
-  if (cap('digest') && cap('read_marks') && SNAP.last_event_id != null && isUnlocked()) {
-    operatorPost('/api/operator/read', { scope: 'digest', up_to_event_id: SNAP.last_event_id }, { quiet: true }).then(refreshSnapshot).catch(() => {});
-    if (SNAP.digest) { SNAP.digest.counts = {}; SNAP.digest.summary = null; SNAP.digest.highlights = []; }
-  }
-  LS.set('ps_seen', Date.now());
-  renderNeeds();
-}
-
 // ---------- Web Push ----------
 function urlBase64ToUint8Array(base64String) {
   const padding = '='.repeat((4 - base64String.length % 4) % 4);
@@ -9832,7 +9935,14 @@ const ACT = {
     paintFollow(key);
   },
   peer(d) { if ($('chatSheet').classList.contains('open') && SHEETS[SHEETS.length - 1] === 'chatSheet') hideSheet('chatSheet'); openPeer(d.id); },
-  'peer-mode'(d) { PEER_MODE = d.mode; renderPeer(); if (d.mode === 'session') sessOpen(PEER_OPEN); else { sessStop(); $('peerBody').scrollTop = 0; restoreStreams(); } },
+  'peer-seg'(d) {
+    if (!PEER_OPEN || !PEER_SEGS.some(([k]) => k === d.seg)) return;
+    setPeerSeg(d.seg);
+    history.replaceState(history.state, '', peerHash(PEER_OPEN));
+    renderPeer();
+    if (d.seg === 'session') sessOpen(PEER_OPEN); else { sessStop(); $('peerBody').scrollTop = 0; restoreStreams(); }
+  },
+  'tk-open'(d) { if (DONE.open.has(d.key)) DONE.open.delete(d.key); else DONE.open.add(d.key); renderDone(); const b = document.querySelector(`#doneCard .tk-main[data-key="${CSS.escape(d.key)}"]`); if (b) b.focus({ preventScroll: true }); },
   'peer-console'(d) { UI.pane = d.id; saveUI(); go('swarm', 'consoles'); },
   chat(d) { openChat(d.id || null); },
   'chat-quick'(d) { const ta = $('composeBody'); if (!ta) return; ta.value = (ta.value ? ta.value.replace(/\s*$/, ' ') : '') + d.text; saveDraft(ta.dataset.draft, ta.value); ta.focus(); },
@@ -9895,7 +10005,6 @@ const ACT = {
   alert(d) { const a = ALERTS[Number(d.i)]; if (!a) return; if (a.nav.act === 'peer-status') openStatusEvidence(a.nav.id); else if (a.nav.act === 'peer') openPeer(a.nav.id); else ACT.go(a.nav); },
   'peer-status'(d) { openStatusEvidence(d.id); },
   'status-dismiss'(d) { dismissStatus(d.peer, !!d.undo); },
-  'digest-seen'() { markDigestSeen(); },
   'notice-seen'(d) { dismissBudgetNotice(d.id); },
   'notice-open'(d) { openNotice(d.id); },
   sort(d, el) { // two orders: the chip switches between them. More: it opens the menu.
@@ -10188,7 +10297,6 @@ function disconnectSse() { if (ES) { ES.close(); ES = null; } clearTimeout(ES_RE
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     flushPending();
-    if (HAS_DIGEST && DIGEST_SHOWN_AT && Date.now() - DIGEST_SHOWN_AT > 10000 && needsVisible()) markDigestSeen();
     disconnectSse(); sessStop();
   } else {
     connectSse(); refreshSnapshot(); mapVisibilityChanged();
@@ -10205,6 +10313,7 @@ window.addEventListener('resize', () => {
   RESIZE_T = setTimeout(() => {
     if (!SNAP) return;
     if (UI.tab === 'budget') drawTokenChart();
+    if (UI.tab === 'now') TICKER.restart();
     if (UI.tab === 'hw' && UI.seg.hw === 'gpus') drawGpuChart();
     if (UI.tab === 'swarm' && UI.seg.swarm === 'consoles') renderConsoles(true);
     if (MODE === 'replay') drawReplayTimeline();

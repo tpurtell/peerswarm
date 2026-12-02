@@ -353,7 +353,7 @@ fn test_explicit_root_and_env_override_enclosing_peerswarm_state_and_idempotent_
         nested_conn
             .execute(
                 "INSERT INTO operator_read_marks (scope, peer, watermark, updated_at)
-                 VALUES ('digest', '', 42, '2026-11-29T12:00:00Z')",
+                 VALUES ('chat', 'agy', 42, '2026-11-29T12:00:00Z')",
                 [],
             )
             .unwrap();
@@ -387,7 +387,7 @@ fn test_explicit_root_and_env_override_enclosing_peerswarm_state_and_idempotent_
     assert_eq!(kept_title, "Keep me");
     let kept_wm: i64 = reopened
         .query_row(
-            "SELECT watermark FROM operator_read_marks WHERE scope = 'digest'",
+            "SELECT watermark FROM operator_read_marks WHERE scope = 'chat' AND peer = 'agy'",
             [],
             |r| r.get(0),
         )
@@ -5919,7 +5919,7 @@ fn test_dashboard_v2_summaries_health_and_priority_queue() {
     for expected in [
         "summaries.v2",
         "summaries.queue_idempotent",
-        "digest",
+        "completions",
         "read_marks",
         "chat",
         "push.deeplink",
@@ -5938,8 +5938,8 @@ fn test_dashboard_v2_summaries_health_and_priority_queue() {
 }
 
 #[test]
-fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks() {
-    use peerswarm::{db, merge, operator, pm, push, review, server, summarizer};
+fn test_dashboard_v2_completions_read_marks_chat_idempotency_wait_and_push_deeplinks() {
+    use peerswarm::{db, merge, operator, pm, push, review, server};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -5950,7 +5950,7 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
     state::init_workspace(&ws, true).unwrap();
     let conn = open_workspace_db(&ws).unwrap();
 
-    // Seed events for digest counts & highlights
+    // Seed a landed merge that closes its item, a failed-job event and an open ask
     let it = pm::create_item(
         &conn,
         pm::CreateItemInput {
@@ -6058,19 +6058,6 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
         Some(&serde_json::json!({"job_id": 99, "exit_code": 1})),
     )
     .unwrap();
-    summarizer::upsert_summary_v2(
-        &conn,
-        "digest",
-        "current",
-        "dhash",
-        "F1 landed; 1 ask waiting",
-        "F1 merged cleanly; cut v8.1 ask awaits operator.",
-        None,
-        Some("events since last read"),
-        false,
-        "deepseek-v4-flash",
-    )
-    .unwrap();
 
     // Verify push.deeplink payloads (§4)
     let ask_push = push::build_ask_push_payload("claude", "Cut v8.1 release?", Some("Cut v8.1"), ask.id);
@@ -6110,69 +6097,64 @@ fn test_dashboard_v2_digest_read_marks_chat_idempotency_wait_and_push_deeplinks(
     };
     let keys = push::ensure_operator_keys(&ws).unwrap();
 
-    // 1. Check initial digest (6h default window)
+    // 1. The snapshot lists what finished. The merge and the item it closed are one row, and the old
+    //    "since you last looked" digest is gone from the payload.
     let (hdr, body) = http_req(&format!(
         "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
         keys.operator_token
     ));
     assert!(hdr.starts_with("HTTP/1.1 200 OK"));
     let snap: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let last_ev = snap["last_event_id"].as_i64().unwrap();
-    assert!(last_ev > 0);
-    assert_eq!(snap["digest"]["counts"]["asks_opened"], 1);
-    assert_eq!(snap["digest"]["counts"]["merges_landed"], 1);
-    assert_eq!(snap["digest"]["counts"]["reviews_approved"], 1);
-    assert_eq!(snap["digest"]["counts"]["jobs_failed"], 1);
-    assert_eq!(snap["digest"]["counts"]["items_done"], 1);
-    assert_eq!(snap["digest"]["summary"]["short_title"], "F1 landed; 1 ask waiting");
-    let highlights = snap["digest"]["highlights"].as_array().unwrap();
-    assert!(!highlights.is_empty() && highlights.len() <= 6);
-    assert_eq!(highlights[0]["kind"], "ask", "asks must rank highest in digest highlights");
+    assert!(snap["last_event_id"].as_i64().unwrap() > 0);
+    assert!(snap.get("digest").is_none(), "the digest is deleted, not hidden");
+    assert!(snap["operator_read"].get("digest").is_none());
+    assert!(!snap["capabilities"].as_array().unwrap().iter().any(|c| c == "digest"));
+    let done = snap["completions"].as_array().unwrap();
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0]["key"], format!("merge:{}", m.id));
+    assert_eq!(done[0]["type"], "merge");
+    assert_eq!(done[0]["status"], "merged");
+    assert_eq!(done[0]["tone"], "good");
+    assert_eq!(done[0]["title"], "F1 KV foundation");
+    assert_eq!(done[0]["item_id"], it.id);
+    assert!(done[0]["line"].is_null(), "no sentence until the page asks for one");
 
-    // 2. Unauthenticated POST /api/operator/read must fail with 401
-    let read_body = format!(r#"{{"scope":"digest","up_to_event_id":{last_ev}}}"#);
+    // 2. A ticker line is asked for by key. With no summarizer route it is off, and unknown keys are 404.
+    let (line_h, line_b) = http_req(&format!(
+        "GET /api/summary?kind=completion&id=merge:{} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        m.id, keys.operator_token
+    ));
+    assert!(line_h.starts_with("HTTP/1.1 200 OK"), "{line_h} {line_b}");
+    let line_v: serde_json::Value = serde_json::from_str(&line_b).unwrap();
+    assert_eq!(line_v["pending"], false);
+    assert!(line_v["summary"].is_null());
+    let (gone_h, _) = http_req(&format!(
+        "GET /api/summary?kind=completion&id=item:{} HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
+        it.id, keys.operator_token
+    ));
+    assert!(gone_h.starts_with("HTTP/1.1 404"), "the item is shown as its merge: {gone_h}");
+
+    // 3. /api/operator/read: unauthenticated is 401, and the removed digest scope is refused and writes nothing
+    let read_body = r#"{"scope":"digest","up_to_event_id":1}"#;
     let (unauth_h, _) = http_req(&format!(
         "POST /api/operator/read HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
         read_body.len(),
         read_body
     ));
     assert!(unauth_h.starts_with("HTTP/1.1 401 Unauthorized"));
-
-    // 3. Authenticated POST /api/operator/read advances watermark & bumps version
     let ver_before = ver.load(Ordering::Relaxed);
-    let (ok_h, ok_b) = http_req(&format!(
+    let (bad_h, _) = http_req(&format!(
         "POST /api/operator/read HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
         keys.operator_token,
         read_body.len(),
         read_body
     ));
-    assert!(ok_h.starts_with("HTTP/1.1 200 OK"));
-    let read_v: serde_json::Value = serde_json::from_str(&ok_b).unwrap();
-    assert_eq!(read_v["ok"], true);
-    assert_eq!(read_v["watermark"], last_ev);
-    assert!(ver.load(Ordering::Relaxed) > ver_before);
-
-    // Lower value must be ignored monotonically (ok: true, returns higher watermark)
-    let lower_body = r#"{"scope":"digest","up_to_event_id":1}"#;
-    let (low_h, low_b) = http_req(&format!(
-        "POST /api/operator/read HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
-        keys.operator_token,
-        lower_body.len(),
-        lower_body
-    ));
-    assert!(low_h.starts_with("HTTP/1.1 200 OK"));
-    let low_v: serde_json::Value = serde_json::from_str(&low_b).unwrap();
-    assert_eq!(low_v["watermark"], last_ev);
-
-    // Digest after reading up to last_ev has zero counts
-    let (_, snap_after_read) = http_req(&format!(
-        "GET /api/snapshot HTTP/1.1\r\nHost: localhost\r\nX-Operator-Token: {}\r\n\r\n",
-        keys.operator_token
-    ));
-    let snap2: serde_json::Value = serde_json::from_str(&snap_after_read).unwrap();
-    assert_eq!(snap2["operator_read"]["digest"]["event_id"], last_ev);
-    assert_eq!(snap2["digest"]["counts"]["asks_opened"], 0);
-    assert_eq!(snap2["digest"]["counts"]["jobs_failed"], 0);
+    assert!(bad_h.starts_with("HTTP/1.1 400 Bad Request"), "{bad_h}");
+    assert_eq!(ver.load(Ordering::Relaxed), ver_before);
+    let marks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM operator_read_marks WHERE scope = 'digest'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(marks, 0);
 
     // 4. Operator Chat send + client_id idempotency + default thread `op-claude` + reply_to
     let chat_send_body = r#"{"to":"claude","kind":"chat","priority":"high","subject":"","body":"Is the full panel split across maxq and kakapo?","client_id":"c-idemp-1"}"#;
@@ -7386,17 +7368,6 @@ fn test_r2_concurrent_send_dedupe_conflict_and_watermark_bounds() {
     );
 
     // 3. Watermark bounds (`N1`)
-    let max_ev_id: i64 = conn
-        .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
-        .unwrap();
-    let (wm_h, wm_b) = http_post(
-        "/api/operator/read",
-        r#"{"scope":"digest","up_to_event_id":999999999}"#,
-    );
-    assert!(wm_h.starts_with("HTTP/1.1 200 OK"));
-    let wm_v: serde_json::Value = serde_json::from_str(&wm_b).unwrap();
-    assert_eq!(wm_v["watermark"].as_i64().unwrap(), max_ev_id);
-
     let (bad_peer_h, _) = http_post(
         "/api/operator/read",
         r#"{"scope":"chat","peer":"ghost-peer","up_to_message_id":10}"#,
