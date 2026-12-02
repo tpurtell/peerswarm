@@ -283,10 +283,10 @@ same(ctx.reviewFocusAfterMore([], [], false), ['view', ''], 'nothing listed: the
   assert.equal(ctx.sortOpt('reviews')[0], 'pending', 'unknown saved option falls back to Pending first');
   same(rowKeys(html('unfinished')), ['item:1', 'item:2', 'item:3', 'item:5'], 'default order unchanged');
   // Ties for no-review rows have a unique deterministic work key, even if snapshots arrive in a different order.
-  const tied = [item(12, 'review'), item(10, 'review'), item(11, 'review')];
+  const tied = [item(12, 'review'), item(2, 'review'), item(10, 'review')];
   for (const snapshotRows of [tied, tied.slice().reverse()]) {
     load(snapshotRows, []);
-    same(rowKeys(html('unfinished')), ['item:10', 'item:11', 'item:12'], 'equal sort values use numeric work keys');
+    same(rowKeys(html('unfinished')), ['item:2', 'item:10', 'item:12'], 'equal sort values use numeric work keys');
   }
   ctx.setOrder('pending');
 }
