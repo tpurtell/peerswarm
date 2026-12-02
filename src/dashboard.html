@@ -8939,6 +8939,7 @@ const AUTH = {
   epoch: null,         // the sign-in number the server said last (null: not read yet, or the server cannot read it)
   epochApi: null,      // false: the status has no number at all (a server from before #116)
   gen: 0,              // goes up whenever a sign-in or a lock finishes in this page
+  statusRead: 0,       // a later auth-status request supersedes an earlier one
   everSession: false,  // this page had a session at some point, so it may hold data
   needPress: false,    // no sign-in by itself any more: the user must press Sign in
   stale: null,         // why the last sign-in was refused (signin_stale, signin_unavailable)
@@ -8965,7 +8966,13 @@ function isUnlocked() { return AUTH.legacy === true ? !!getOperatorToken() : AUT
 // What the last lock in this tab came to, carried over the reload that follows it. Read once.
 let LOCK_NOTE = null; try { LOCK_NOTE = sessionStorage.getItem('peerswarm_lock_note'); sessionStorage.removeItem('peerswarm_lock_note'); } catch {}
 // Other tabs of this browser hear about a confirmed lock and drop what they show. (A tab that misses this is still safe: rule 3.)
-let AUTH_BC = null; try { AUTH_BC = new BroadcastChannel('peerswarm-auth'); AUTH_BC.onmessage = (ev) => { if (ev.data && ev.data.type === 'locked' && !AUTH.locking) { AUTH.session = false; AUTH.gen++; purgeLocalData().then(() => location.reload()); } }; } catch {}
+function authResultCurrent(g) { return g === AUTH.gen && !AUTH.locking; }
+function clearDrafts() {
+  for (const key of Object.keys(DRAFTS)) delete DRAFTS[key];
+  try { localStorage.removeItem('ps_drafts'); } catch {}
+  for (const field of window.document?.querySelectorAll('[data-draft]') || []) field.value = '';
+}
+let AUTH_BC = null; try { AUTH_BC = new BroadcastChannel('peerswarm-auth'); AUTH_BC.onmessage = (ev) => { if (ev.data && ev.data.type === 'locked') { clearDrafts(); if (!AUTH.locking) { AUTH.session = false; AUTH.gen++; purgeLocalData().then(() => location.reload()); } } }; } catch {}
 function applySessionInfo(d, numberOnly) {
   if (!d) return;
   if ('auth_epoch' in d) { AUTH.epochApi = true; AUTH.epoch = typeof d.auth_epoch !== 'number' ? null : (AUTH.epoch == null ? d.auth_epoch : Math.max(AUTH.epoch, d.auth_epoch)); }   // the number never goes down here
@@ -8974,6 +8981,7 @@ function applySessionInfo(d, numberOnly) {
   const se = d.session || {};
   AUTH.session = !!se.active; if (AUTH.session) AUTH.everSession = true;
   AUTH.revoked = !se.active && se.revoked === true;   // the server knows this browser's session was revoked (not merely expired or cleared)
+  if (AUTH.revoked) clearDrafts();
   AUTH.via = se.active ? (se.via || AUTH.via || 'token') : null;
   AUTH.label = se.label || null; AUTH.passkeyId = se.passkey_id || null;
   if (d.passkeys) AUTH.passkeys = { enabled: !!d.passkeys.enabled, origin: d.passkeys.origin || null, rpId: d.passkeys.rp_id || null, any: !!d.passkeys.any_registered };
@@ -8981,15 +8989,19 @@ function applySessionInfo(d, numberOnly) {
 }
 // Ask the server whether this browser already has a session (the cookie itself is invisible to script).
 async function loadAuthStatus() {
-  const g = AUTH.gen; let fresh = false;
+  const g = AUTH.gen, read = ++AUTH.statusRead; let fresh = false;
   try {
     const r = await fetch('/api/operator/session', { credentials: 'same-origin', cache: 'no-store', headers: tokenForRequests() ? { 'X-Operator-Token': tokenForRequests() } : {} });
-    if (r.status === 404 || r.status === 405) { AUTH.statusApi = false; return false; }   // optional endpoint: do not conclude anything about sessions
+    if (read !== AUTH.statusRead || AUTH.locking) return false;
+    if (r.status === 404 || r.status === 405) { if (authResultCurrent(g)) AUTH.statusApi = false; return false; }   // optional endpoint: do not conclude anything about sessions
     if (!r.ok) return false;
-    AUTH.statusApi = true;
     const d = await r.json();
+    if (read !== AUTH.statusRead || AUTH.locking) return false;
+    const wasSession = AUTH.session;
+    if (authResultCurrent(g)) AUTH.statusApi = true;
     applySessionInfo(d, g !== AUTH.gen);   // a sign-in or a lock finished while this read was under way: its session news is old, take only the number
-    fresh = g === AUTH.gen;
+    fresh = authResultCurrent(g);
+    if (fresh && AUTH.session && !wasSession) AUTH.gen++;   // discovered a newer active session
   } catch {}
   renderLock();
   return fresh;                                // true: the server's answer about this browser's session was read just now
@@ -9019,20 +9031,24 @@ function ensureSession(force, press) {
         }
       }
       if (n == null) { AUTH.needPress = true; return false; }
+      const g = AUTH.gen;
       const r = await fetch('/api/operator/session', {
         method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', 'X-Operator-Token': tok, 'X-PeerSwarm-Session': '1', 'X-PeerSwarm-Auth-Epoch': String(n) }, body: '{}',
       });
+      if (!authResultCurrent(g)) return false;
       if (r.status === 404 || r.status === 405) { AUTH.legacy = true; return false; }
       AUTH.legacy = false;                       // the endpoint exists, whatever it answers next
       if (r.status === 401) { AUTH.tokenRefused = true; tokenRejected(tok); return false; }
       if (r.status === 409 || r.status === 503) {
         const e = await r.clone().json().catch(() => ({}));
+        if (!authResultCurrent(g)) return false;
         if (e.code === 'signin_stale' || e.code === 'signin_unavailable') { AUTH.stale = e.code; AUTH.needPress = true; return false; }   // never tried again by itself
       }
       if (r.status === 403 || r.status === 409) { await noteForbidden(r); return false; }
       if (!r.ok) return false;
       const d = await r.json().catch(() => ({}));
+      if (!authResultCurrent(g)) return false;
       AUTH.gen++;
       applySessionInfo({ session: Object.assign({ active: true, via: 'token' }, d.session || {}) });
       if (press && press.typed) { try { localStorage.setItem('peerswarm_op_token', tok); AUTH.tokenNotStored = false; } catch { AUTH.tokenNotStored = true; } }   // a typed token is stored only once its sign-in has succeeded
@@ -9075,7 +9091,9 @@ function tokenRejected(sent) { // sent: the exact token the server refused. Only
   openSettings('That token was rejected. Paste a fresh one from `peerswarm ask token`.', true);
 }
 async function noteForbidden(res) {
+  const g = AUTH.gen;
   let d = {}; try { d = await res.json(); } catch {}
+  if (!authResultCurrent(g)) return;
   const aboutOrigin = ['foreign_origin', 'session_header_required', 'insecure_origin'].includes(d.code) || (!d.code && /\b(host|origin)\b/i.test(String(d.error || '')));
   if (!aboutOrigin) return;   // e.g. an artifact path outside the store: not an address problem
   const where = AUTH.passkeys.origin || 'its HTTPS tailnet address';
@@ -9116,8 +9134,12 @@ function authRequired(whole) {
 // Every read goes through here: cookies are sent explicitly, a 401 mints a session from the token and retries once.
 async function api(url, opts) {
   const o = Object.assign({ credentials: 'same-origin' }, opts || {});
+  let g = AUTH.gen;
   let r = await fetch(url, o);
-  if (r.status === 401 && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) r = await fetch(url, o);
+  if (authResultCurrent(g) && r.status === 401 && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) {
+    g = AUTH.gen; r = await fetch(url, o);
+  }
+  if (!authResultCurrent(g)) return r;
   if (r.status === 401) authRequired(String(url).startsWith('/api/snapshot'));
   else if (r.status === 403) noteForbidden(r.clone());   // decides for itself whether this 403 is about the origin
   return r;
@@ -9360,7 +9382,7 @@ async function passkeyRemove(id) {
   if (r.status !== 200) { setInboxNotice(r.data.error || `Could not remove it (HTTP ${r.status}).`, true); return; }
   setInboxNotice(`Passkey removed${r.data.sessions_revoked ? `; ${r.data.sessions_revoked} session${r.data.sessions_revoked > 1 ? 's' : ''} signed out` : ''}.`, false);
   if (r.data.logged_out) { try { localStorage.removeItem(EPOCH_KEY); } catch {} AUTH.needPress = true; }   // removing its own passkey signed this browser out: it does not sign in again by itself
-  if (r.data.logged_out && !(AUTH.legacy === true && getOperatorToken())) { await purgeLocalData(); location.reload(); return; }   // signed out, whatever token is saved: only on an older server is the token itself the sign-in
+  if (r.data.logged_out && !(AUTH.legacy === true && getOperatorToken())) { clearDrafts(); await purgeLocalData(); location.reload(); return; }   // signed out, whatever token is saved: only on an older server is the token itself the sign-in
   await loadAuthStatus(); loadPasskeys();
 }
 async function unlocked() { // called after a token is saved or a passkey login succeeds
@@ -9458,6 +9480,7 @@ async function lockAll() {
   }
   try { localStorage.removeItem('peerswarm_op_token'); } catch {}
   AUTH.via = null;
+  clearDrafts();
   try { sessionStorage.setItem('peerswarm_lock_note', 'locked'); } catch {}
   try { if (AUTH_BC) AUTH_BC.postMessage({ type: 'locked' }); } catch {}
   await purgeLocalData();
@@ -9483,8 +9506,9 @@ async function operatorPost(path, payload, opts = {}) {
     if (!opts.quiet) openSettings('Unlock first: use your passkey, or the operator token (run `peerswarm ask token` on the host).', true);
     throw new Error('missing token');
   }
-  let sentTok = '';
+  let sentTok = '', g = AUTH.gen;
   const send = () => {
+    g = AUTH.gen;
     const tok = sentTok = tokenForRequests();
     const headers = { 'Content-Type': 'application/json', 'X-PeerSwarm-Session': '1' };
     if (tok) headers['X-Operator-Token'] = tok;   // only for a server from before sessions
@@ -9495,7 +9519,7 @@ async function operatorPost(path, payload, opts = {}) {
     res = await send();
     // The session may have been revoked or never minted: make one from the token and try once more.
     // (once: what the press asked for is sent one time only, whatever the answer.)
-    if (res.status === 401 && !opts.once && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) res = await send();
+    if (authResultCurrent(g) && res.status === 401 && !opts.once && getOperatorToken() && AUTH.legacy !== true && await ensureSession(true)) res = await send();
   } catch (e) {
     if (!opts.quiet) toast('Not sent: no connection. Your text is kept.', { error: true, ms: 6000 });
     throw e;
@@ -9504,7 +9528,10 @@ async function operatorPost(path, payload, opts = {}) {
   let data = {};
   try { data = JSON.parse(txt); } catch { data = { error: txt }; }
   if (!res.ok) {
-    if (res.status === 401) {
+    if (!authResultCurrent(g)) {
+      // The result belongs to an older session; report the request failure
+      // below without altering the newer session's auth state.
+    } else if (res.status === 401) {
       if (sentTok) tokenRejected(sentTok);
       else { AUTH.gen++; authRequired(false); updateAuthBar(); if (!opts.quiet) openSettings(signedOutWhy().t, true); }   // the lock card, and no data left on show
     } else if (res.status === 403 && (data.code === 'foreign_origin' || data.code === 'session_header_required')) {

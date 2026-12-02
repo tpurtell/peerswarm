@@ -30,6 +30,7 @@ const FUNCS = ['applySessionInfo', 'loadAuthStatus', 'ensureSession', 'pressAgai
   'urlBase64ToUint8Array', 'pushRegistered', 'refreshPushButton', 'togglePushNotifications'];
 const STUBS = `
 const $ = (id) => ui.el(id);
+const DRAFTS = JSON.parse(localStorage.getItem('ps_drafts') || '{}');
 const esc = (s) => String(s);
 let SNAP = ui.snap, PANES = {}; const HTML_CACHE = {}; const FULL_TRIED = new Set();
 const toast = (m) => { ui.said.push(m); }; const hideToast = () => {};
@@ -47,7 +48,7 @@ const requestOptions = (x) => x; const creationOptions = (x) => x; const credent
 const fmtSecs = (s) => s + ' s';
 `;
 const EXPORT = `
-return { AUTH, PK, passkeyRemove, ensureSession, signInPress, saveOperatorToken, lockAll, loadAuthStatus, api, operatorPost, passkeyLogin, passkeyRegister, prefetchLogin, prefetchRegister,
+return { AUTH, PK, DRAFTS, applySessionInfo, passkeyRemove, ensureSession, signInPress, saveOperatorToken, lockAll, loadAuthStatus, api, operatorPost, passkeyLogin, passkeyRegister, prefetchLogin, prefetchRegister,
   signedOutWhy, tokenForRequests, isUnlocked, updateAuthBar, savedEpoch, tokenState, PUSH, refreshPushButton, togglePushNotifications, lockNote: () => LOCK_NOTE, card: () => signedOutWhy(), setSnap: (v) => { SNAP = v; } };`;
 function pageSource() {
   return [STUBS, cut('let SW_REG = null;', 'function applySessionInfo('), "const PK = { login: null, loginAt: 0, reg: null, regAt: 0, list: null, busy: false, armed: null };", cut('const PUSH = {', 'async function pushRegistered('), ...FUNCS.map(fn), EXPORT].join('\n');
@@ -614,6 +615,27 @@ await test('a denied permission or a signed-out page turns nothing on', async ()
   await t.page.togglePushNotifications(); eq([t.count(SUBSCRIBES), t.b.sub, shown(t)], [0, null, OFF], 'denied');
   const b = new Browser(s).tab(); await b.page.loadAuthStatus(); await b.page.refreshPushButton(); eq(shown(b), OFF, 'no subscription in this browser: off without asking');
   await b.page.togglePushNotifications(); eq([b.requests.filter((r) => r.includes('/api/push/')).length, b.asked || 0], [0, 0], 'signed out: nothing sent, no permission asked'); yes(b.said(/^Unlock this device first/), 'says so');
+});
+
+await test('confirmed Lock clears unsent drafts; ordinary expiry keeps them', async () => {
+  const s = new Server(), t = await signedInTab(s);
+  const seed = (tab) => {
+    tab.page.DRAFTS['chat:all'] = 'unsent draft';
+    tab.b.store.set('ps_drafts', JSON.stringify(tab.page.DRAFTS));
+  };
+  const drafts = (tab) => [tab.page.DRAFTS['chat:all'] || null, tab.b.store.get('ps_drafts') || null];
+  seed(t);
+  t.page.applySessionInfo({ session: { active: false, revoked: false } });
+  eq(drafts(t), ['unsent draft', '{"chat:all":"unsent draft"}'], 'ordinary expiry retains its draft');
+  t.page.applySessionInfo({ session: { active: false, revoked: true } });
+  eq(drafts(t), [null, null], 'confirmed remote sign-out clears its draft');
+  const u = await signedInTab(new Server());
+  seed(u);
+  const other = u.b.tab();
+  eq(drafts(other), ['unsent draft', '{"chat:all":"unsent draft"}'], 'another tab has the draft');
+  await u.page.lockAll();
+  eq(drafts(u), [null, null], 'confirmed explicit Lock clears its draft');
+  eq(drafts(other), [null, null], 'confirmed cross-tab Lock clears its in-memory draft');
 });
 
 console.log(results.join('\n'));
