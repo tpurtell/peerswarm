@@ -4390,9 +4390,39 @@ impl ManagedOcrChild {
         let child = cmd.spawn()?;
         let child_pid = child.id() as i32;
         let child_pgid = child_pid;
-        let child_start_ticks = proc_util::read_proc_stat(child_pid as i64)
-            .map(|s| s.start_ticks)
-            .unwrap_or(0);
+        let mut managed = Self {
+            child,
+            child_pid,
+            child_pgid,
+            lease_path: None,
+            reaped: false,
+            _not_send: std::marker::PhantomData,
+        };
+
+        // Require a verified positive `start_ticks` from `/proc/<pid>/stat` so persisted leases
+        // never record `child_start_ticks == 0` (which external reclaim refuses to signal).
+        // Because `child` is not reaped yet, `/proc/<pid>/stat` remains readable even on immediate
+        // exit; brief bounded retries absorb transient `/proc` read races.
+        let mut child_start_ticks = 0i64;
+        for attempt in 0..5 {
+            if let Some(ticks) = proc_util::read_proc_stat(child_pid as i64)
+                .map(|s| s.start_ticks)
+                .filter(|&t| t > 0)
+            {
+                child_start_ticks = ticks;
+                break;
+            }
+            if attempt < 4 {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if child_start_ticks <= 0 {
+            managed.terminate_and_reap(Duration::from_millis(250));
+            return Err(std::io::Error::other(format!(
+                "failed verifying start_ticks for spawned OCR child pid={child_pid}; terminated child to prevent untracked orphan"
+            )));
+        }
+
         let (worker_pid, worker_start_ticks) = proc_util::current_pid_and_ticks();
         let lease = OcrChildLease {
             review_id,
@@ -4406,16 +4436,9 @@ impl ManagedOcrChild {
             run_dir: run_dir.map(|p| p.display().to_string()),
             started_at: now_iso(),
         };
-        let lease_path = write_ocr_child_lease(ws, &lease);
+        managed.lease_path = write_ocr_child_lease(ws, &lease);
 
-        Ok(Self {
-            child,
-            child_pid,
-            child_pgid,
-            lease_path,
-            reaped: false,
-            _not_send: std::marker::PhantomData,
-        })
+        Ok(managed)
     }
 
     #[cfg(test)]
@@ -4730,10 +4753,22 @@ fn reap_matching_ocr_leases(
                 let _ = fs::remove_file(&path);
             }
             LeaseTeardownOutcome::SkippedInvalidIdentity => {
-                // Only remove invalid lease if it cannot belong to the current live worker.
-                if lease.child_pid != std::process::id() as i64 {
-                    let _ = fs::remove_file(&path);
-                }
+                // Retain the lease file for diagnostics instead of silently deleting the only
+                // record of a potentially live child whose identity could not be safely verified.
+                append_swarm_log(
+                    ws,
+                    "WARN",
+                    "ocr",
+                    &format!(
+                        "Retaining OCR child lease '{}' for review #{} attempt a{}: refused teardown due to invalid/unverifiable child identity (pid={}, pgid={}, start_ticks={})",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("<lease>"),
+                        lease.review_id,
+                        lease.attempt_idx,
+                        lease.child_pid,
+                        lease.child_pgid,
+                        lease.child_start_ticks,
+                    ),
+                );
             }
         }
     }
@@ -4765,10 +4800,31 @@ fn reap_leases_owned_by_current_process(ws: &Workspace, grace: Duration) -> usiz
         if my_ticks > 0 && lease.worker_start_ticks > 0 && lease.worker_start_ticks != my_ticks {
             continue;
         }
-        if terminate_verified_ocr_lease(&lease, grace) == LeaseTeardownOutcome::Terminated {
-            terminated += 1;
+        match terminate_verified_ocr_lease(&lease, grace) {
+            LeaseTeardownOutcome::Terminated => {
+                terminated += 1;
+                let _ = fs::remove_file(&path);
+            }
+            LeaseTeardownOutcome::AlreadyGone | LeaseTeardownOutcome::PidReused => {
+                let _ = fs::remove_file(&path);
+            }
+            LeaseTeardownOutcome::SkippedInvalidIdentity => {
+                append_swarm_log(
+                    ws,
+                    "WARN",
+                    "ocr",
+                    &format!(
+                        "Retaining OCR child lease '{}' during shutdown for review #{} attempt a{}: refused teardown due to invalid/unverifiable child identity (pid={}, pgid={}, start_ticks={})",
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("<lease>"),
+                        lease.review_id,
+                        lease.attempt_idx,
+                        lease.child_pid,
+                        lease.child_pgid,
+                        lease.child_start_ticks,
+                    ),
+                );
+            }
         }
-        let _ = fs::remove_file(&path);
     }
     terminated
 }
@@ -4790,8 +4846,10 @@ impl OcrWorkerHandle {
             thread::sleep(Duration::from_millis(25));
         }
         if let Some(handle) = self.loop_handle.take() {
-            // The worker loop checks `stop` every <=100ms, so once `stop` is true it exits promptly.
-            if self.in_flight.load(Ordering::Acquire) == 0 || Instant::now() < deadline {
+            // Only join the worker loop once all in-flight reviews have drained; if the drain
+            // timeout expired with work still stuck, proceed directly to the shutdown lease
+            // backstop instead of blocking indefinitely on `join()`.
+            if self.in_flight.load(Ordering::Acquire) == 0 {
                 let _ = handle.join();
             }
         }
@@ -8657,6 +8715,13 @@ model = "sol"
             let (gpid, gticks) = wait_for_pid_file(&gc_file, "drop grandchild");
             let lp = managed.lease_path().expect("lease file must be persisted").to_path_buf();
             assert!(lp.is_file(), "lease file should exist while child is live");
+            let saved_lease = read_ocr_child_lease(&lp).expect("lease must be readable JSON");
+            assert!(
+                saved_lease.child_start_ticks > 0 && saved_lease.child_start_ticks == cticks,
+                "ManagedOcrChild::spawn must persist verified positive start_ticks (got {}, expected {})",
+                saved_lease.child_start_ticks,
+                cticks
+            );
             (cpid, cticks, gpid, gticks, lp)
             // `managed` drops here without explicit `terminate_and_reap`
         };
@@ -9012,6 +9077,50 @@ exit 1
             terminate_verified_ocr_lease(&zero_ticks, Duration::from_millis(50)),
             LeaseTeardownOutcome::SkippedInvalidIdentity
         );
+        // Review #571 [IMPORTANT]: when reclaim encounters a persisted lease with invalid identity
+        // (e.g., `child_start_ticks == 0`), it MUST retain the lease file for diagnostics and log a
+        // WARN rather than silently deleting the only record without teardown.
+        let zero_ticks_path = write_ocr_child_lease(&ws, &zero_ticks).expect("write zero-ticks lease");
+        assert!(zero_ticks_path.is_file());
+        assert_eq!(
+            reclaim_orphaned_ocr_leases(&ws, &conn),
+            0,
+            "invalid-identity lease must not be counted as terminated"
+        );
+        assert!(
+            zero_ticks_path.is_file(),
+            "SkippedInvalidIdentity must retain lease file for diagnostics instead of deleting it"
+        );
+        assert!(
+            proc_util::is_process_alive(innocent_pid, innocent_ticks),
+            "fake process referenced by invalid-identity lease must not be signaled"
+        );
+        let swarm_log = fs::read_to_string(&ws.swarm_log_path).unwrap_or_default();
+        assert!(
+            swarm_log.contains("WARN") && swarm_log.contains("Retaining OCR child lease"),
+            "SkippedInvalidIdentity must log a WARN retaining the lease, got log: {swarm_log}"
+        );
+        let _ = fs::remove_file(&zero_ticks_path);
+
+        // Same retention guarantee during current-process shutdown backstop.
+        let (cur_pid, cur_ticks) = proc_util::current_pid_and_ticks();
+        let zero_ticks_cur = OcrChildLease {
+            worker_pid: cur_pid,
+            worker_start_ticks: cur_ticks,
+            ..zero_ticks
+        };
+        let zero_ticks_cur_path =
+            write_ocr_child_lease(&ws, &zero_ticks_cur).expect("write cur zero-ticks lease");
+        assert_eq!(
+            reap_leases_owned_by_current_process(&ws, Duration::from_millis(50)),
+            0
+        );
+        assert!(
+            zero_ticks_cur_path.is_file(),
+            "shutdown backstop must also retain invalid-identity lease file for diagnostics"
+        );
+        let _ = fs::remove_file(&zero_ticks_cur_path);
+
         let pid_one = OcrChildLease { child_pid: 1, child_pgid: 1, ..mismatched_lease.clone() };
         assert_eq!(
             terminate_verified_ocr_lease(&pid_one, Duration::from_millis(50)),
