@@ -2927,6 +2927,7 @@ fn build_snapshot_value_opts(
         .unwrap_or(0);
     let operator_read = operator::load_operator_read_state(&conn)?;
     let completions = crate::completions::recent(&conn, crate::completions::LIMIT)?;
+    let job_events = crate::completions::job_events(&conn, crate::completions::JOB_EVENTS)?;
     let operator_chat = operator::load_operator_chat_overview(ws, &conn)?;
 
     let mut capabilities = vec![
@@ -2937,6 +2938,7 @@ fn build_snapshot_value_opts(
         "artifact.raw",
         "artifact.link",
         "completions",
+        "job_events",
         "read_marks",
         "chat",
         "push.deeplink",
@@ -3011,6 +3013,7 @@ fn build_snapshot_value_opts(
         "last_event_id": last_event_id,
         "operator_read": operator_read,
         "completions": completions,
+        "job_events": job_events,
         "operator_chat": operator_chat,
         "github_intake": github_intake,
         "token_series": token_series,
