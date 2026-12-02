@@ -3938,12 +3938,13 @@ pub(crate) fn relaunch_peer_with_active_account_guarded(
             pane
         }
         ExactPaneLookup::NotFound => {
-            // Absent only if nothing unverified holds the target. As for an unverified pane
-            // above, the automatic (evidence) path declines and an explicit relaunch refuses.
-            let Some(pane_id) = unverified_target_occupant(ws, &target)? else { return Ok(false) };
+            // The automatic (evidence) path declines whoever holds the target, with no further
+            // tmux call that could turn the decline into an error. An explicit relaunch reports
+            // absent only if nothing unverified holds the target, and refuses otherwise.
             if evidence.is_some() {
                 return Ok(false);
             }
+            let Some(pane_id) = unverified_target_occupant(ws, &target)? else { return Ok(false) };
             bail!("refusing to relaunch {peer_id}: pane {pane_id} in tmux target '{target}' has no verified PeerSwarm ownership");
         }
         ExactPaneLookup::Ambiguous(msg) => {
