@@ -1217,19 +1217,15 @@ pub(crate) fn resolve_exact_pane_for_workspace(ws: &Workspace, target: &str) -> 
     if !pane.managed_tag.is_empty() && pane.managed_tag != scoped && pane.managed_tag != target {
         return Ok(ExactPaneLookup::NotFound);
     }
-    let expected_roots = workspace_root_variants(ws);
-    let declared_roots = pane_declared_workspace_roots(&pane);
-    let root_matches = declared_roots
-        .iter()
-        .any(|r| expected_roots.iter().any(|exp| exp == r));
-    if pane.owner_tag == target {
-        // Legacy pre-workspace tag: require matching PEERSWARM_ROOT proof so another workspace
-        // cannot read, nudge, or send terminal input to it.
-        if !root_matches {
-            return Ok(ExactPaneLookup::NotFound);
-        }
-    } else if !declared_roots.is_empty() && !root_matches {
-        // Sole untagged pane explicitly launched for a different workspace.
+    // An unscoped or legacy name is not positive workspace ownership.
+    // Reuse the same launch/process proof as lifecycle operations.
+    let owned = if target == ws.dashboard_tmux_target() {
+        dashboard_pane_has_ownership_proof(ws, &pane)
+    } else {
+        ws.config.peers.keys().find(|id| ws.tmux_target_for(id) == target)
+            .is_some_and(|id| peer_pane_has_ownership_proof(ws, id, &pane))
+    };
+    if !owned {
         return Ok(ExactPaneLookup::NotFound);
     }
     Ok(ExactPaneLookup::Found(pane))
@@ -1994,10 +1990,12 @@ fn session_has_ownership_proof(
         return Ok(false);
     }
     let ws_id = workspace_tag_id(ws);
-    // Never kill a session that carries any pane or container tag belonging to a DIFFERENT workspace.
+    let expected_roots = workspace_root_variants(ws);
+    // Scoped tags and legacy launch roots both contribute negative ownership evidence.
     if panes.iter().any(|p| {
         tag_belongs_to_other_workspace(&p.owner_tag, &ws_id)
             || tag_belongs_to_other_workspace(&p.managed_tag, &ws_id)
+            || pane_declared_workspace_roots(p).iter().any(|root| !expected_roots.contains(root))
     }) {
         return Ok(false);
     }
@@ -2180,44 +2178,48 @@ fn tag_managed_pane(
     is_sessions_layout: bool,
     prior_pane_tag: Option<&str>,
 ) -> Result<()> {
-    let wrote_pane_tag = if prior_pane_tag == Some(target_tag) {
-        false
+    let ExactPaneLookup::Found(pane) = query_exact_pane_by_id(pane_id)? else {
+        bail!("refusing to tag a missing pane");
+    };
+    if pane.session_id != session_id || pane.window_id != window_id
+        || pane.owner_tag != prior_pane_tag.unwrap_or("")
+    {
+        bail!("refusing to tag pane {pane_id}: prior ownership or container changed");
+    }
+    let identity = PaneIdentity::from_resolved(&pane, &format!("{}:{}", pane.session_name, pane.window_name));
+    let mut conds = identity.format_conditions().context("could not verify ownership tag target")?;
+    conds.push(format!("#{{==:#{{session_id}},{session_id}}}"));
+    conds.push(format!("#{{==:#{{window_id}},{window_id}}}"));
+    let container = if is_sessions_layout {
+        format!("set-option -t {session_id} {PEERSWARM_MANAGED_OPT} {}", tmux_cmd_quote(target_tag))
     } else {
-        let pane_out = tmux_cmd(&["set-option", "-p", "-t", pane_id, PEERSWARM_TARGET_OPT, target_tag])?;
-        if !pane_out.status.success() {
-            bail!(
-                "tmux failed setting {PEERSWARM_TARGET_OPT} on pane {pane_id} for '{target_tag}': {}",
-                String::from_utf8_lossy(&pane_out.stderr).trim()
-            );
-        }
-        true
+        format!("set-option -w -t {window_id} {PEERSWARM_MANAGED_OPT} {}", tmux_cmd_quote(target_tag))
     };
-    let container_res = if is_sessions_layout {
-        tmux_cmd(&["set-option", "-t", session_id, PEERSWARM_MANAGED_OPT, target_tag])
+    let wrote_pane_tag = pane.owner_tag != target_tag;
+    let cmd = if wrote_pane_tag {
+        format!("set-option -p -t {pane_id} {PEERSWARM_TARGET_OPT} {} ; {container}", tmux_cmd_quote(target_tag))
     } else {
-        tmux_cmd(&["set-option", "-w", "-t", window_id, PEERSWARM_MANAGED_OPT, target_tag])
+        container
     };
-    let container_err = match &container_res {
-        Ok(out) if out.status.success() => None,
-        Ok(out) => Some(String::from_utf8_lossy(&out.stderr).trim().to_string()),
-        Err(err) => Some(err.to_string()),
-    };
-    if let Some(reason) = container_err {
-        // Restore or undo ONLY a pane tag that THIS call changed (never clobber a pre-existing tag).
+    let result = tmux_if_guarded(pane_id, conds, &cmd, false, "workspace ownership tagging");
+    if !matches!(&result, Ok(true)) {
+        // Roll back only a partial write of our tag on the original container.
+        // A changed owner/container or a completed container write is left intact.
         if wrote_pane_tag {
-            match prior_pane_tag {
-                Some(prev) => {
-                    let _ = tmux_cmd(&["set-option", "-p", "-t", pane_id, PEERSWARM_TARGET_OPT, prev]);
-                }
-                None => {
-                    let _ = tmux_cmd(&["set-option", "-p", "-u", "-t", pane_id, PEERSWARM_TARGET_OPT]);
-                }
+            let mut after = pane.clone();
+            after.owner_tag = target_tag.to_owned();
+            let rollback_identity = PaneIdentity::from_resolved(&after, &format!("{}:{}", after.session_name, after.window_name));
+            if let Some(mut rollback_conds) = rollback_identity.format_conditions() {
+                rollback_conds.push(format!("#{{==:#{{session_id}},{session_id}}}"));
+                rollback_conds.push(format!("#{{==:#{{window_id}},{window_id}}}"));
+                let rollback = match prior_pane_tag {
+                    Some(prev) => format!("set-option -p -t {pane_id} {PEERSWARM_TARGET_OPT} {}", tmux_cmd_quote(prev)),
+                    None => format!("set-option -p -u -t {pane_id} {PEERSWARM_TARGET_OPT}"),
+                };
+                let _ = tmux_if_guarded(pane_id, rollback_conds, &rollback, false, "ownership tag rollback");
             }
         }
-        bail!(
-            "tmux failed setting {PEERSWARM_MANAGED_OPT} on {} for '{target_tag}': {reason}",
-            if is_sessions_layout { session_id } else { window_id }
-        );
+        return result.and_then(|_| anyhow::bail!("refusing to tag pane {pane_id}: identity changed"));
     }
     Ok(())
 }
@@ -2408,6 +2410,14 @@ fn respawn_exact_pane_guarded(
     remain_on_exit: bool,
     label: &str,
 ) -> Result<bool> {
+    let mut tagged = pane.clone();
+    if pane.owner_tag != target_tag || pane.managed_tag != target_tag {
+        let prior = (!pane.owner_tag.is_empty()).then_some(pane.owner_tag.as_str());
+        tag_managed_pane(&pane.pane_id, &pane.session_id, &pane.window_id, target_tag, is_sessions_layout, prior)?;
+        tagged.owner_tag = target_tag.to_owned();
+        tagged.managed_tag = target_tag.to_owned();
+    }
+    let pane = &tagged;
     let identity = PaneIdentity::from_resolved(pane, target);
     let Some(mut conds) = identity.format_conditions() else {
         return Ok(false);
@@ -2440,21 +2450,6 @@ fn respawn_exact_pane_guarded(
     if remain_on_exit {
         let _ = tmux_cmd(&["set-window-option", "-t", &pane.window_id, "remain-on-exit", "on"]);
     }
-    let prior_pane_tag = (!pane.owner_tag.is_empty()).then_some(pane.owner_tag.as_str());
-    tag_managed_pane(
-        &pane.pane_id,
-        &pane.session_id,
-        &pane.window_id,
-        target_tag,
-        is_sessions_layout,
-        prior_pane_tag,
-    )
-    .with_context(|| {
-        format!(
-            "pane {} for {label} was respawned (prior process replaced), but ownership tagging failed",
-            pane.pane_id
-        )
-    })?;
     Ok(true)
 }
 
@@ -2462,27 +2457,16 @@ fn respawn_exact_pane_guarded(
 /// that exact `@window_id` only). Fails closed if `target` is missing or ambiguous.
 pub fn resize_exact_window(target: &str, width: u16, height: u16) -> Result<()> {
     let pane = require_exact_pane(target)?;
-    let set_opt = tmux_cmd(&["set-window-option", "-t", &pane.window_id, "window-size", "manual"])?;
-    if !set_opt.status.success() {
-        bail!(
-            "tmux set-window-option window-size manual failed for {} ({}): {}",
-            target,
-            pane.window_id,
-            String::from_utf8_lossy(&set_opt.stderr).trim()
-        );
-    }
-    let w = width.to_string();
-    let h = height.to_string();
-    let out = tmux_cmd(&["resize-window", "-t", &pane.window_id, "-x", &w, "-y", &h])?;
-    if !out.status.success() {
-        bail!(
-            "tmux resize-window {}x{} failed for {} ({}): {}",
-            width,
-            height,
-            target,
-            pane.window_id,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let identity = PaneIdentity::from_resolved(&pane, &format!("{}:{}", pane.session_name, pane.window_name));
+    let mut conds = identity.format_conditions().context("could not verify resize identity")?;
+    conds.push(format!("#{{==:#{{session_id}},{}}}", pane.session_id));
+    conds.push(format!("#{{==:#{{window_id}},{}}}", pane.window_id));
+    let commands = format!(
+        "set-window-option -t {} window-size manual ; resize-window -t {} -x {} -y {}",
+        pane.window_id, pane.window_id, width, height
+    );
+    if !tmux_if_guarded(&pane.pane_id, conds, &commands, false, target)? {
+        bail!("refusing resize: pane identity changed for {target}");
     }
     Ok(())
 }
@@ -2939,15 +2923,22 @@ pub fn launch_peers(
                 };
                 // A peer that was already running gets this too, in its existing screen —
                 // strictly pinned to the exact pane, PID, and target identity (#145 R4 I14).
-                if let Ok(Some(reason)) = send_tmux_line_outside_usage_screen_guarded(
+                match send_tmux_line_outside_usage_screen_guarded(
                     &plan.cli,
                     &started_pane,
                     started_ticks,
                     &plan.tmux_target,
                     cmd,
                 ) {
-                    not_sent.push(format!("{}: {reason}", plan.peer_id));
-                    break;
+                    Ok(None) => {}
+                    Ok(Some(reason)) => {
+                        not_sent.push(format!("{}: {reason}", plan.peer_id));
+                        break;
+                    }
+                    Err(error) => {
+                        not_sent.push(format!("{}: startup input not confirmed: {error}", plan.peer_id));
+                        break;
+                    }
                 }
                 drop(guard);
                 if idx + 1 < plan.post_start_commands.len() {
@@ -3062,6 +3053,23 @@ struct VerifiedPaneProcess {
     pane_id: String,
     pid: i64,
     start_ticks: i64,
+    identity: PaneIdentity,
+    session_id: String,
+    window_id: String,
+}
+
+impl VerifiedPaneProcess {
+    fn still_owned(&self) -> bool {
+        let Ok(ExactPaneLookup::Found(pane)) = query_exact_pane_by_id(&self.pane_id) else {
+            return false;
+        };
+        !pane.dead && pane.pid == self.pid
+            && pane.session_id == self.session_id && pane.window_id == self.window_id
+            && self.identity.matches_observed(
+                &pane.pane_id, &pane.session_name, &pane.window_name,
+                &pane.owner_tag, &pane.managed_tag,
+            )
+    }
 }
 
 fn capture_verified_pane_process(pane: &TmuxPane) -> Option<VerifiedPaneProcess> {
@@ -3069,15 +3077,16 @@ fn capture_verified_pane_process(pane: &TmuxPane) -> Option<VerifiedPaneProcess>
         return None;
     }
     let start_ticks = read_proc_stat(pane.pid)?.start_ticks;
-    // Confirm the pane still holds this exact PID after reading `/proc` so start_ticks matches the pane's process.
-    if pane_info(&pane.pane_id) != Some((false, pane.pid)) {
-        return None;
-    }
-    Some(VerifiedPaneProcess {
+    let verified = VerifiedPaneProcess {
         pane_id: pane.pane_id.clone(),
         pid: pane.pid,
         start_ticks,
-    })
+        identity: PaneIdentity::from_resolved(pane, &format!("{}:{}", pane.session_name, pane.window_name)),
+        session_id: pane.session_id.clone(),
+        window_id: pane.window_id.clone(),
+    };
+    // Recheck the original container, owner and process after reading start ticks.
+    verified.still_owned().then_some(verified)
 }
 
 /// Signal a single process pinned by `(pid, start_ticks)`. On Linux, opens a kernel `pidfd`,
@@ -3136,7 +3145,7 @@ fn terminate_verified_pane_process(
     if proc_ref.pid <= 0 || proc_ref.start_ticks <= 0 {
         return false;
     }
-    if pane_info(&proc_ref.pane_id) != Some((false, proc_ref.pid)) {
+    if !proc_ref.still_owned() {
         return false;
     }
     if read_proc_stat(proc_ref.pid).is_none_or(|s| s.start_ticks != proc_ref.start_ticks) {
@@ -3156,7 +3165,7 @@ fn terminate_verified_pane_process(
     };
     let tree = process_tree(proc_ref.pid);
     // Re-confirm root identity after walking /proc before delivering any signal.
-    if pane_info(&proc_ref.pane_id) != Some((false, proc_ref.pid))
+    if !proc_ref.still_owned()
         || read_proc_stat(proc_ref.pid).is_none_or(|s| s.start_ticks != proc_ref.start_ticks)
     {
         return false;
@@ -3289,10 +3298,9 @@ pub fn restart_peers(
 
         let (_sess, win_name) = ws.tmux_session_for(&peer_id);
         let scoped_tag = scoped_target_tag(ws, &target);
-        match resolve_exact_pane_for_workspace(ws, &target)? {
-            ExactPaneLookup::Found(pane) => {
+        let expected_pane = match resolve_exact_pane_for_workspace(ws, &target)? {
+            ExactPaneLookup::Found(mut pane) => {
                 verify_peer_pane_ownership(ws, &peer_id, &pane, "restart")?;
-                let verified_proc = capture_verified_pane_process(&pane);
                 // Adopt/persist workspace-scoped ownership tags BEFORE terminating the live process
                 // so a legacy pane verified via its live process tree remains recognized after death.
                 if pane.owner_tag != scoped_tag || pane.managed_tag != scoped_tag {
@@ -3305,16 +3313,23 @@ pub fn restart_peers(
                         win_name.is_none(),
                         prior,
                     )?;
+                    pane.owner_tag = scoped_tag.clone();
+                    pane.managed_tag = scoped_tag.clone();
                 }
-                if let Some(proc_ref) = verified_proc.as_ref() {
-                    terminate_verified_pane_process(peer_cfg, proc_ref, force_kill, true);
+                if !pane.dead {
+                    let verified = capture_verified_pane_process(&pane)
+                        .with_context(|| format!("refusing to restart {peer_id}: live pane could not be revalidated"))?;
+                    if !terminate_verified_pane_process(peer_cfg, &verified, force_kill, true) {
+                        bail!("refusing to restart {peer_id}: original process/ownership changed");
+                    }
                 }
+                Some(pane)
             }
-            ExactPaneLookup::NotFound => {}
+            ExactPaneLookup::NotFound => None,
             ExactPaneLookup::Ambiguous(msg) => {
                 bail!("refusing to restart {peer_id}: {msg}");
             }
-        }
+        };
 
         let active_acc_id = crate::accounts::active_account_id(conn, &peer_id)?;
         let active_acc = peer_cfg.find_account(&active_acc_id);
@@ -3329,7 +3344,7 @@ pub fn restart_peers(
         );
 
         let restarted_at = crate::terminal::boot_ms();
-        let pane_id = spawn_or_respawn_peer(ws, &plan, &shell_cmd, false)?;
+        let pane_id = spawn_or_respawn_peer(ws, &plan, &shell_cmd, true, expected_pane.as_ref())?;
         let started_pinned = started_pane_for_workspace(ws, &plan.tmux_target);
         drop(stop_guard); // not held while the CLI starts
 
@@ -3382,16 +3397,24 @@ pub fn restart_peers(
                 };
                 for cmd in &peer_cfg.post_start_commands {
                     let Some(guard) = wait_to_type() else { refused = true; break };
-                    if let Ok(Some(reason)) = send_tmux_line_outside_usage_screen_guarded(
+                    match send_tmux_line_outside_usage_screen_guarded(
                         &plan.cli,
                         &started_pane,
                         started_ticks,
                         &plan.tmux_target,
                         cmd,
                     ) {
-                        eprintln!("peerswarm: {peer_id}: {reason}");
-                        refused = true; // its text may still be at the prompt, so type nothing after it
-                        break;
+                        Ok(None) => {}
+                        Ok(Some(reason)) => {
+                            eprintln!("peerswarm: {peer_id}: {reason}");
+                            refused = true;
+                            break;
+                        }
+                        Err(error) => {
+                            eprintln!("peerswarm: {peer_id}: startup input not confirmed: {error}");
+                            refused = true;
+                            break;
+                        }
                     }
                     drop(guard);
                     thread::sleep(Duration::from_millis(1200));
@@ -3460,6 +3483,7 @@ fn spawn_or_respawn_peer(
     plan: &LaunchPlan,
     shell_cmd: &str,
     require_dead: bool,
+    expected_pane: Option<&TmuxPane>,
 ) -> Result<String> {
     let (sess_name, win_name) = ws.tmux_session_for(&plan.peer_id);
     let scoped_tag = scoped_target_tag(ws, &plan.tmux_target);
@@ -3482,6 +3506,15 @@ fn spawn_or_respawn_peer(
     match resolve_exact_pane_for_workspace(ws, &plan.tmux_target)? {
         ExactPaneLookup::Found(pane) => {
             verify_peer_pane_ownership(ws, &plan.peer_id, &pane, "respawn")?;
+            if let Some(original) = expected_pane {
+                if pane.pane_id != original.pane_id || pane.session_id != original.session_id
+                    || pane.window_id != original.window_id || pane.session_name != original.session_name
+                    || pane.window_name != original.window_name || pane.owner_tag != original.owner_tag
+                    || pane.managed_tag != original.managed_tag
+                {
+                    bail!("refusing to respawn {}: original pane ownership changed", plan.peer_id);
+                }
+            }
             if require_dead && !pane.dead {
                 bail!(
                     "refusing dead-pane recovery for {}: pane {} is already live",
@@ -3677,7 +3710,7 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
         let respawned_at = crate::terminal::boot_ms();
         // Watchdog crash recovery MUST only respawn dead panes (never force-kill a pane that
         // another restart just brought up alive, #145 R4 I11).
-        let Ok(pane_id) = spawn_or_respawn_peer(ws, &plan, &shell_cmd, true) else {
+        let Ok(pane_id) = spawn_or_respawn_peer(ws, &plan, &shell_cmd, true, None) else {
             continue;
         };
         let started_pinned = started_pane_for_workspace(ws, &plan.tmux_target);
@@ -4104,6 +4137,9 @@ pub fn stop_peers(
             }
         };
         let verified_proc = exact_pane.as_ref().and_then(capture_verified_pane_process);
+        if exact_pane.as_ref().is_some_and(|pane| !pane.dead) && verified_proc.is_none() {
+            bail!("refusing to stop {id}: live pane process could not be revalidated");
+        }
         let exact_session = if kill_session {
             match find_exact_session(&sess)? {
                 Some(s) => {
@@ -6944,6 +6980,24 @@ pub fn shell_quote(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ordinary_owned_pane_resolution_fixture() {
+        // Pure parsed metadata, no tmux command or process interaction.
+        let row = ["%17", "$3", "ps-demo", "@9", "0", "demo", "0",
+            "0", "1234", "0", "80", "24", "workspace|ps-demo",
+            "workspace|ps-demo", "coordinator"].join(TMUX_FIELD_SEP);
+        let pane = parse_tmux_pane_line(&row).expect("valid pane metadata");
+        assert_eq!(
+            select_exact_pane_from_candidates("ps-demo", Some("workspace|ps-demo"), &[&pane]),
+            ExactPaneLookup::Found(pane.clone())
+        );
+        let identity = PaneIdentity::from_resolved(&pane, "ps-demo:demo");
+        assert!(identity.matches_observed("%17", "ps-demo", "demo",
+            "workspace|ps-demo", "workspace|ps-demo"));
+        assert!(identity.format_conditions().is_some());
+        assert_eq!(PaneProcess::from_resolved(&pane, "ps-demo:demo").pid, 1234);
+    }
+
     /// The usage check, switching and relaunch refuse agy's open usage screen, even when agy looks busy. Once it is
     /// closed, old panel text above the prompt box does not stop the usage check from seeing an idle screen.
     #[test]
@@ -7800,6 +7854,7 @@ mod tests {
             pane_id: verified.pane_id.clone(),
             pid: verified.pid,
             start_ticks: verified.start_ticks + 1,
+            ..verified.clone()
         };
         assert!(
             !terminate_verified_pane_process(&dummy_cfg, &reused_ref, true, true),

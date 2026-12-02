@@ -1748,10 +1748,12 @@ fn read_and_close_usage(cli: &str, pane: &PaneProcess, before: &str, must_be_idl
         if !tmux::send_escape_to_usage_screen(cli, pane)? { return Ok(UsageCommand::ScreenChanged); }
         for _ in 0..10 {
             thread::sleep(Duration::from_millis(200));
-            if tmux::capture_pane_for_pane(pane, 0)
-                .is_ok_and(|s| tmux::usage_read_screen(cli, &s).is_some())
-            {
-                return Ok(UsageCommand::Reading(reading));
+            match tmux::capture_pane_for_pane(pane, 0) {
+                Ok(screen) if tmux::usage_read_screen(cli, &screen).is_some() => {
+                    return Ok(UsageCommand::Reading(reading));
+                }
+                Ok(_) => {}
+                Err(_) => return Ok(UsageCommand::ScreenChanged),
             }
         }
         return Ok(if must_be_idle { UsageCommand::ScreenChanged } else { UsageCommand::Reading(reading) });
@@ -1906,8 +1908,16 @@ pub(crate) fn probe_peer_usage_locked(
     let account_id = crate::accounts::active_account_id(conn, peer_id)?;
 
     // First try passive status-bar scrape (zero keystrokes)
+    let Some((passive_pane, _)) = tmux::live_pane_for_workspace(ws, &health.tmux_target) else {
+        return Ok(None);
+    };
+    if health.pane_pid != Some(passive_pane.pid) {
+        return Ok(None);
+    }
     let captured_at = Utc::now(); // just before the capture, never after it
-    let initial_screen = tmux::capture_pane_for_workspace(ws, &health.tmux_target, 0).unwrap_or_default();
+    let Ok(initial_screen) = tmux::capture_pane_for_pane(&passive_pane, 0) else {
+        return Ok(None);
+    };
     if peer_cfg.cli == "agy" {
         if let Some(paid) = agy_footer_credits(&initial_screen, captured_at) {
             if let Err(err) = record_footer_credits(conn, peer_id, &account_id, &paid) { // the quota check still runs
