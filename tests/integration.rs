@@ -162,7 +162,7 @@ fn setup_temp_repo() -> (TempDir, PathBuf) {
     let root = tmp.path().to_path_buf();
 
     assert!(Command::new("git")
-        .args(["init", "-b", "dev"])
+        .args(["init", "-q", "-b", "dev"])
         .current_dir(&root)
         .status()
         .unwrap()
@@ -278,7 +278,7 @@ fallback = ["gpu1"]
         .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
         .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
         .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
-        .args(["commit", "-m", "initial"])
+        .args(["commit", "-q", "-m", "initial"])
         .current_dir(&root)
         .status()
         .unwrap()
@@ -9944,7 +9944,7 @@ fn setup_worker_capable_repo_with_host(
     let root = tmp.path().to_path_buf();
 
     assert!(Command::new("git")
-        .args(["init", "-b", "dev"])
+        .args(["init", "-q", "-b", "dev"])
         .current_dir(&root)
         .status()
         .unwrap()
@@ -10059,7 +10059,7 @@ watch_paths = ["~/Developer/demo/peerswarm.state"]
         .env("GIT_AUTHOR_EMAIL", "test@peerswarm.local")
         .env("GIT_COMMITTER_NAME", "PeerSwarm Test")
         .env("GIT_COMMITTER_EMAIL", "test@peerswarm.local")
-        .args(["commit", "-m", "initial"])
+        .args(["commit", "-q", "-m", "initial"])
         .current_dir(&root)
         .status()
         .unwrap()

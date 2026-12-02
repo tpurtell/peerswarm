@@ -7679,6 +7679,11 @@ mod tests {
                 .output()
                 .unwrap()
         };
+        // tmux renames an unnamed window after its running command (`tmux` -> `sleep` about 0.6 s in), which races the
+        // window name the guarded commands compare (#209). Windows on this scratch server keep the name they start with.
+        for opt in ["automatic-rename", "allow-rename"] {
+            assert!(run_raw(&["set-option", "-g", "-w", opt, "off"]).status.success(), "{opt}");
+        }
 
         // --- 1. Windows layout: missing window + prefix-similar window ---
         guard.track_session("ps");
