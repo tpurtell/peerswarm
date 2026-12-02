@@ -2524,8 +2524,8 @@ pub fn exec_with_locks(ws: &Workspace, conn: &mut Connection, opts: ExecOptions<
         bail!("no command specified after `--`");
     }
     // Item #111 per-lock enforcement hook (DEFAULT OFF for all locks):
-    // Refuse unregistered `exec` on enforced server-capable locks BEFORE preflight, enqueueing,
-    // or arming so unsupported jobs can never strand the FIFO queue.
+    // Refuse `exec` on enforced server-capable locks until their runner lifecycle is wired,
+    // BEFORE preflight or enqueueing. Ordinary legacy and CPU locks are unchanged.
     let canonical_locks = ws.canonicalize_resources(&opts.locks)?;
     validate_server_lock_enforcement(
         ws,

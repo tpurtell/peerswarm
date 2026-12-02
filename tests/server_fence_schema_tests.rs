@@ -1207,8 +1207,8 @@ fn test_per_lock_enforcement_default_off_and_refusal_before_arming() {
         assert_eq!(table_count(&conn_off, "resource_tickets"), base_tickets);
     }
 
-    // 2c. Registered runner `exec` (`golden-run`) succeeds immediately!
-    let ok_rc = exec_with_locks(
+    // 2c. Even a registered runner is refused until the lifecycle is wired.
+    let err = exec_with_locks(
         &ws_off,
         &mut conn_off,
         ExecOptions {
@@ -1231,8 +1231,9 @@ fn test_per_lock_enforcement_default_off_and_refusal_before_arming() {
             command: vec!["true".to_string()],
         },
     )
-    .unwrap();
-    assert_eq!(ok_rc, 0);
+    .expect_err("unwired registered runner must be refused before enqueueing");
+    assert!(format!("{err:#}").contains("does not yet wire runner arming"));
+    assert_eq!(table_count(&conn_off, "resource_tickets"), base_tickets);
 
     // 2d. Unenforced `gpu1`, `kakapo`, and `build` continue working normally without runner!
     for lock in ["gpu1", "kakapo", "build"] {
@@ -2031,9 +2032,9 @@ fn test_review370_i2_config_db_enforcement_mismatch_fails_closed() {
     );
     assert_eq!(table_count(&conn, "resource_tickets"), 0);
 
-    // Once DB catalog is properly migrated to `enforced_server`, registered runner succeeds AND is fenced!
+    // Matching config/DB is not sufficient: this staged release has no wired runner lifecycle.
     migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
-    let rc = exec_with_locks(
+    let err = exec_with_locks(
         &ws,
         &mut conn,
         ExecOptions {
@@ -2056,13 +2057,9 @@ fn test_review370_i2_config_db_enforcement_mismatch_fails_closed() {
             command: vec!["true".to_string()],
         },
     )
-    .unwrap();
-    assert_eq!(rc, 0);
-    let seq: i64 = conn
-        .query_row("SELECT MAX(seq) FROM resource_tickets", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(ticket_row_info(&conn, seq).5, "enforced_server");
-    assert!(get_server_fence(&conn, seq).unwrap().is_some());
+    .expect_err("registered runner must still refuse until its lifecycle is wired");
+    assert!(format!("{err:#}").contains("does not yet wire runner arming"));
+    assert_eq!(table_count(&conn, "resource_tickets"), 0);
 }
 
 /// Review #370 `[IMPORTANT 3]`: `migrate_lock_enforcement_mode` MUST refuse downgrading a member
@@ -2240,10 +2237,10 @@ fn test_review370_i6_adding_enforced_member_to_existing_pool_upgrades_pool_atomi
 /// Review #375 `[IMPORTANT 1]` + `[NIT 1]`:
 /// - `reap_dead_in_tx` emits a deduplicated `resource.fence_held` alert ONCE per dead-owner armed
 ///   server ticket (even when `release_by_epoch` was already `NULL`).
-/// - `exec_with_locks` passes specific reasons (`exit`, `preflight_failed`, `spawn_failed`) instead
-///   of hardcoding `pre_arm_cancel`, and logs `resource.fence_held` if post-exit release is refused.
+/// - Ordinary CPU execution keeps specific release reasons, and the staged server catalog
+///   refuses enforced execution before creating a ticket until the runner lifecycle is wired.
 #[test]
-fn test_review375_i1_dead_owner_armed_ticket_logs_once_and_exec_reasons_and_refusal_logged() {
+fn test_review375_i1_dead_owner_armed_ticket_logs_once_and_unwired_exec_refused() {
     let (_tmp, ws) = make_workspace("");
     let mut conn = open_workspace_db(&ws).unwrap();
     migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
@@ -2282,12 +2279,12 @@ fn test_review375_i1_dead_owner_armed_ticket_logs_once_and_exec_reasons_and_refu
     begin_cleanup_server_ticket(&mut conn, seq_armed).unwrap();
     confirm_clean_and_release_server_ticket(&mut conn, seq_armed).unwrap();
 
-    // 2. Specific release reasons in `exec_with_locks`: `exit`, `preflight_failed`, `spawn_failed`.
+    // 2. Existing ordinary CPU execution retains its release reasons: `exit`, `preflight_failed`, `spawn_failed`.
     let rc_ok = exec_with_locks(
         &ws,
         &mut conn,
         ExecOptions {
-            locks: vec!["gpu0".to_string()],
+            locks: vec!["build".to_string()],
             exclusive: false,
             wait_secs: 2,
             max_run_secs: Some(30),
@@ -2301,7 +2298,7 @@ fn test_review375_i1_dead_owner_armed_ticket_logs_once_and_exec_reasons_and_refu
             task: None,
             branch: None,
             sha: None,
-            runner_id: Some("golden-run"),
+            runner_id: None,
             nice: None,
             command: vec!["true".to_string()],
         },
@@ -2317,7 +2314,7 @@ fn test_review375_i1_dead_owner_armed_ticket_logs_once_and_exec_reasons_and_refu
         &ws,
         &mut conn,
         ExecOptions {
-            locks: vec!["gpu0".to_string()],
+            locks: vec!["build".to_string()],
             exclusive: false,
             wait_secs: 2,
             max_run_secs: Some(30),
@@ -2331,7 +2328,7 @@ fn test_review375_i1_dead_owner_armed_ticket_logs_once_and_exec_reasons_and_refu
             task: None,
             branch: None,
             sha: None,
-            runner_id: Some("golden-run"),
+            runner_id: None,
             nice: None,
             command: vec!["true".to_string()],
         },
@@ -2350,7 +2347,7 @@ fn test_review375_i1_dead_owner_armed_ticket_logs_once_and_exec_reasons_and_refu
         &ws,
         &mut conn,
         ExecOptions {
-            locks: vec!["gpu0".to_string()],
+            locks: vec!["build".to_string()],
             exclusive: false,
             wait_secs: 2,
             max_run_secs: Some(30),
@@ -2364,7 +2361,7 @@ fn test_review375_i1_dead_owner_armed_ticket_logs_once_and_exec_reasons_and_refu
             task: None,
             branch: None,
             sha: None,
-            runner_id: Some("golden-run"),
+            runner_id: None,
             nice: None,
             command: vec!["/nonexistent/peerswarm-spawn-test-bin".to_string()],
         },
@@ -2378,62 +2375,19 @@ fn test_review375_i1_dead_owner_armed_ticket_logs_once_and_exec_reasons_and_refu
         Some("spawn_failed")
     );
 
-    // 3. When a ticket is armed while the child is running and exits without confirming cleanup,
-    //    `exec_with_locks` logs `resource.fence_held` instead of silently swallowing the refusal!
-    let db_path_str = ws.db_path.to_str().unwrap().to_string();
-    let arm_py = "import sqlite3, sys, os; c=sqlite3.connect(sys.argv[1]); \
-                  seq=int(os.environ['PEERSWARM_RESOURCE_TICKET']); \
-                  c.execute(\"UPDATE server_fences SET fence_state='arming', updated_at='2026-12-01T00:00:00Z' WHERE ticket_seq=?\", (seq,)); \
-                  c.commit()";
-    let rc_armed_exit = exec_with_locks(
+    // 3. The staged catalog must not execute an enforced runner at all.
+    let before_tickets = table_count(&conn, "resource_tickets");
+    let err = peerswarm::server_fence_schema::validate_server_lock_enforcement(
         &ws,
-        &mut conn,
-        ExecOptions {
-            locks: vec!["gpu0".to_string()],
-            exclusive: false,
-            wait_secs: 2,
-            max_run_secs: Some(30),
-            no_backfill: false,
-            stop_grace_secs: 5,
-            is_gate: false,
-            preflight: None,
-            preflight_at_grant: false,
-            preflight_timeout_secs: 10,
-            owner: "agy",
-            task: None,
-            branch: None,
-            sha: None,
-            runner_id: Some("golden-run"),
-            nice: None,
-            command: vec![
-                "python3".to_string(),
-                "-c".to_string(),
-                arm_py.to_string(),
-                db_path_str,
-            ],
-        },
+        &conn,
+        &["gpu0".to_string()],
+        peerswarm::server_fence_schema::ResourceInvocationMode::Exec,
+        Some("golden-run"),
     )
-    .unwrap();
-    assert_eq!(rc_armed_exit, 0);
-    let seq_armed_exit: i64 = conn
-        .query_row("SELECT MAX(seq) FROM resource_tickets", [], |r| r.get(0))
-        .unwrap();
-    // Ticket stayed HELD and refusal event was recorded!
-    assert_eq!(ticket_row_info(&conn, seq_armed_exit).0, "held");
-    assert_eq!(table_count(&conn, "resource_allocations"), 1);
-    let refused_events: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM events
-              WHERE kind = 'resource.fence_held'
-                AND summary LIKE '%Refused releasing ticket%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(refused_events, 1);
-
-    begin_cleanup_server_ticket(&mut conn, seq_armed_exit).unwrap();
-    confirm_clean_and_release_server_ticket(&mut conn, seq_armed_exit).unwrap();
+    .expect_err("unwired runner must be refused");
+    assert!(format!("{err:#}").contains("does not yet wire runner arming"));
+    assert_eq!(table_count(&conn, "resource_tickets"), before_tickets);
+    assert_eq!(table_count(&conn, "resource_allocations"), 0);
 }
 
 /// Review #375 `[IMPORTANT 2]`: Enclosing-gate nested acquisitions of `'enforced_server'` locks
@@ -2894,4 +2848,22 @@ fn test_review378_nit2_unfence_never_armed_pending_check_sets_cancel_reason() {
         "pre_arm_cancelled"
     );
     assert_eq!(table_count(&conn, "resource_allocations"), 0);
+}
+
+#[test]
+fn test_v26_foundation_registered_runner_refusal_is_read_only() {
+    use peerswarm::server_fence_schema::{validate_server_lock_enforcement, ResourceInvocationMode};
+    let (_tmp, ws) = make_workspace("");
+    let mut conn = open_workspace_db(&ws).unwrap();
+    let mode = ResourceInvocationMode::Exec;
+    let lock = ["gpu0".to_string()];
+    validate_server_lock_enforcement(&ws, &conn, &lock, mode, Some("golden-run")).unwrap();
+    migrate_lock_enforcement_mode(&mut conn, "gpu0", LockEnforcementMode::EnforcedServer).unwrap();
+    let before = table_count(&conn, "resource_tickets");
+    let err = validate_server_lock_enforcement(&ws, &conn, &lock, ResourceInvocationMode::Exec, Some("golden-run"))
+        .expect_err("catalog foundation cannot execute enforced runners");
+    assert!(format!("{err:#}").contains("does not yet wire runner arming"));
+    assert_eq!(table_count(&conn, "resource_tickets"), before);
+    assert_eq!(table_count(&conn, "resource_allocations"), 0);
+    validate_server_lock_enforcement(&ws, &conn, &["build".to_string()], ResourceInvocationMode::Exec, None).unwrap();
 }

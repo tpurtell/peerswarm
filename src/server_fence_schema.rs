@@ -281,6 +281,7 @@ pub fn effective_registered_runners(ws: &Workspace) -> Vec<String> {
 /// Must run BEFORE enqueueing and BEFORE `arming` so unsupported jobs never enter the FIFO queue.
 /// Checks BOTH DB `resource_lock_catalog.enforcement_mode = 'enforced_server'` AND workspace
 /// config `server_fence_enforced = true`. When neither is enabled (default at v26), this is a no-op.
+/// v26 ships the catalog and lifecycle state machine only; no registered runner is yet wired to it.
 pub fn validate_server_lock_enforcement(
     ws: &Workspace,
     conn: &Connection,
@@ -311,7 +312,7 @@ pub fn validate_server_lock_enforcement(
             bail!(
                 "refused `peerswarm resource hold` on enforced server-capable lock(s) [{}]: \
                  `hold` is forbidden on enforced server locks in v1 because PeerSwarm must own \
-                 launch, test, and confirmed cleanup. Use a registered runner via \
+                 launch, test, and confirmed cleanup. Once the runner lifecycle is implemented, use \
                  `peerswarm resource exec --runner {} --locks {} -- <args>` \
                  (registered runners: {}).",
                 enforced_locks.join(", "),
@@ -323,11 +324,16 @@ pub fn validate_server_lock_enforcement(
         ResourceInvocationMode::Exec => {
             let trimmed = runner_id.map(str::trim).filter(|s| !s.is_empty());
             match trimmed {
-                Some(id) if runners.iter().any(|r| r == id) => Ok(()),
+                Some(id) if runners.iter().any(|r| r == id) => bail!(
+                    "refused registered runner '{}' on enforced server-capable lock(s) [{}]: \
+                     the v26 catalog foundation does not yet wire runner arming and confirmed cleanup",
+                    id,
+                    enforced_locks.join(", ")
+                ),
                 Some(id) => {
                     bail!(
                         "refused unregistered runner '{}' for `peerswarm resource exec` on enforced \
-                         server-capable lock(s) [{}]: use a registered runner via \
+                         server-capable lock(s) [{}]: runner lifecycle is not enabled in v26. Future registered form: \
                          `peerswarm resource exec --runner {} --locks {} -- <args>` \
                          (registered runners: {}).",
                         id,
@@ -341,7 +347,7 @@ pub fn validate_server_lock_enforcement(
                     bail!(
                         "refused unregistered `peerswarm resource exec` on enforced server-capable \
                          lock(s) [{}]: arbitrary commands are forbidden on enforced server locks in v1. \
-                         Use a registered runner via \
+                         Runner lifecycle is not enabled in v26. Future registered form: \
                          `peerswarm resource exec --runner {} --locks {} -- <args>` \
                          (registered runners: {}).",
                         enforced_locks.join(", "),
@@ -359,8 +365,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let existing: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(|r| r.ok())
-        .collect();
+        .collect::<rusqlite::Result<_>>()?;
     if !existing.iter().any(|c| c.eq_ignore_ascii_case(column)) {
         conn.execute(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"),
@@ -1090,8 +1095,7 @@ fn seed_default_lock_catalog_if_missing(conn: &Transaction<'_>) -> Result<()> {
         let mut stmt = conn.prepare("SELECT resource FROM resource_lock_catalog")?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         rows
     };
     let missing: Vec<(String, String, LockEnforcementMode)> = defaults
@@ -1265,8 +1269,7 @@ fn compute_catalog_sync_plan(conn: &Connection, ws: &Workspace) -> Result<Catalo
             conn.prepare("SELECT pool_name, member_canonical FROM resource_lock_catalog_pools")?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         rows
     };
     let missing_edges: Vec<(String, String)> = pool_edges
@@ -1449,8 +1452,7 @@ pub fn migrate_lock_enforcement_mode(
         )?;
         let rows = stmt
             .query_map(params![clean], |r| r.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         rows
     };
     for pool in affected_pools {
@@ -1460,8 +1462,7 @@ pub fn migrate_lock_enforcement_mode(
             )?;
             let rows = stmt
                 .query_map(params![pool], |r| r.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .collect();
+                .collect::<rusqlite::Result<_>>()?;
             rows
         };
         let mut strictest = LockEnforcementMode::CpuOnly;
