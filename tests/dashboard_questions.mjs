@@ -81,7 +81,7 @@ function detail() {
     jobs: [{ id: 111, name: 'example', status: 'running', started_at: '2026-01-01T00:00:00Z' }], artifacts: [], events: [], summaries: {} };
 }
 const answer = (o = {}) => Object.assign({ result: 'answered', answer: 'It passed. ⟦1⟧', model: 'deepseek/example-model', data_at: '2026-01-02T10:00:00Z', sources: [{ n: 1, kind: 'comment', id: 2, label: 'Comment by claude', at: '2026-01-01T00:02:00Z', url: null }], sources_removed: 0,
-  coverage: { mode: 'all', complete: true, records_total: 9, read_in_full: 9, shown_in_part: 0, not_included: NOT }, cut_short: false, usage: { calls: 1, input_tokens: 10, output_tokens: 5 }, questions_left_this_hour: 17 }, o);
+  coverage: { mode: 'all', complete: true, records_total: 9, read_in_full: 9, shown_in_part: 0, not_included: NOT }, cut_short: false, usage: { calls: 1, input_tokens: 10, output_tokens: 5 } }, o);
 async function opened(o) { const w = world(o); w.detail = detail(); await w.openItem('7'); await tick(); return w; }
 async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle'); w.type(text); w.act('qa-send'); return w.calls.fetch[w.calls.fetch.length - 1]; }
 
@@ -106,7 +106,7 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   assert.match(shell, /<details class="qawhat"><summary>What's sent\?<\/summary>.*comments, messages, reviews and linked GitHub text\. It doesn't read job commands or logs, files or screens, but a comment or message might quote them\./s);
   assert.ok(!/deepseek\/|v4/.test(shell), 'no exact model is named before an answer says it');
   assert.equal(w.$('itQaBody').hidden, false); assert.equal(w.$('itQaSend').disabled, true, 'Ask is off while the question is empty');
-  assert.equal(w.$('itQaLeft').textContent, '', 'no number of questions left before the server has said one');
+  assert.equal(w.$('itQaLeft'), null, 'there is no hourly limit, so no number of questions left (#177)');
   w.type('   '); assert.equal(w.$('itQaSend').disabled, true);
   w.type('Why?'); assert.equal(w.$('itQaSend').disabled, false);
   w.DOC.qa.text = 'x'.repeat(501); w.qaPaint(w.DOC); assert.equal(w.$('itQaSend').disabled, true, 'and for one that is too long');
@@ -130,7 +130,7 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   w.act('qa-send'); w.type('Another?'); w.act('qa-send'); assert.equal(w.key(), 1); w.qaSend(w.DOC, 'forced');
   assert.equal(w.calls.fetch.length, 1, 'nothing more is sent while one is waiting');
   c.answer(200, answer()); await tick();
-  assert.equal(w.$('itQaLeft').textContent, '17 questions left this hour');
+  assert.ok(!/left this hour|questions left/.test(w.out()), 'nothing says how many questions are left');
   // Enter sends once; Shift+Enter, a held key and composing do not
   w.type('Second question');
   w.key({ shiftKey: true }); w.key({ repeat: true }); w.key({ isComposing: true }); w.key({ keyCode: 229 });
@@ -140,7 +140,7 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
   assert.equal(sent(second), '{"about":{"kind":"item","id":7},"question":"Second question"}', 'an earlier question or answer is never sent again');
   assert.notEqual(second.body.request_id, c.body.request_id, 'each press has its own ID');
   assert.ok(!JSON.stringify(second.body).includes('It passed'));
-  second.answer(200, answer({ answer: 'Second answer.', sources: [], questions_left_this_hour: 16 })); await tick();
+  second.answer(200, answer({ answer: 'Second answer.', sources: [] })); await tick();
   assert.match(w.out(), /Second question.*Second answer\..*Why is this in progress\?.*It passed\./s, 'the newest answer is first, and older ones stay on this page');
   assert.equal(w.calls.fetch.length, 2, 'and nothing was sent by itself');
 }
@@ -172,9 +172,8 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
 // 5. Errors: what happened, whether it counted, and Try again as one new press. Nothing is sent again by itself.
 {
   const cases = [
-    [429, { code: 'question_limit', counted: false, retry_after_secs: 1260 }, /This hour's questions are used up\. The next one can be asked in about 21 minutes\. It did not count\./, false],
     [429, { code: 'question_busy', counted: false, retry_after_secs: 10 }, /Two questions are already being answered\. Try again in 10 seconds\. It did not count\./, true],
-    [504, { code: 'timed_out', counted: true }, /No complete answer came within 45 seconds\. It counted as one of this hour's questions, and a call may have been charged\./, true],
+    [504, { code: 'timed_out', counted: true }, /No complete answer came within 45 seconds\. It counted as a question, and a call may have been charged\./, true],
     [504, { code: 'timed_out', counted: false }, /No complete answer came within 45 seconds\. It did not count\./, true],
     [500, { code: 'question_failed' }, /The server could not finish this question\. It may have counted\./, true],
     [502, { code: 'provider_failed', counted: true }, /The AI model's reply failed or could not be used\. It counted/, true],
@@ -196,7 +195,6 @@ async function asked(w, text = 'Why is this in progress?') { w.act('qa-toggle');
     assert.equal(w.out().includes('data-act="qa-retry"'), retry, `Try again for ${st} ${d && d.code}`);
     assert.equal(w.$('itQaText').value, 'A question', 'the question is kept');
     assert.equal(w.calls.fetch.length, 1, 'no second request by itself');
-    if (d && d.code === 'question_limit') assert.equal(w.$('itQaLeft').textContent, '0 questions left this hour');
     if (d && d.counted === null) assert.ok(!w.out().includes('did not count') && !/twice|again and again|asked two/.test(w.out().replace(/Try again[^<]*/g, '')), 'unknown is never said as "did not count", and nothing says it was asked twice');
   }
   // every press has a correct ID of its own; none is used twice

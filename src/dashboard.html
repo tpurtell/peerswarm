@@ -5344,7 +5344,7 @@ const QA_MAX = 500, QA_WAIT_MS = 60000;   // the server gives up after 45 s; the
 function qaLen(s) { let n = 0; for (const c of String(s).trim()) n++; return n; }   // a question's length as the server counts it: Unicode characters (code points) after trimming, so an emoji is one. The text box has no limit of its own: it would count differently and cut the text.
 let QA_GEN = 0;                            // goes up when everything is cleared: an answer from before that is dropped
 function qaOn(doc) { return cap('questions.item') && !!doc && !!doc.itemId; }
-function qaState(doc) { return doc.qa || (doc.qa = { open: false, text: '', busy: null, list: [], left: null, seq: 0 }); }
+function qaState(doc) { return doc.qa || (doc.qa = { open: false, text: '', busy: null, list: [], seq: 0 }); }
 function qaStopWait(a) { if (a && a.busy) { const b = a.busy; a.busy = null; clearTimeout(b.timer); try { b.stop.abort(); } catch {} } }
 function qaLeave(doc) { // the item page is being left: stop waiting and forget its questions and answers, in memory and on the page
   if (!doc || !doc.qa) return;
@@ -5363,7 +5363,7 @@ function qaShellHtml() { // drawn once per Overview: the text box is never repla
       <div class="t3" id="itQaNote">This sends your question and text from this item's records to a DeepSeek AI model. PeerSwarm removes secrets it recognizes first, but it can't catch everything. One press can make more than one model call, and any of them may be charged. Nothing is sent until you press Ask.</div>
       <details class="qawhat"><summary>What's sent?</summary><div class="t3">That can include comments, messages, reviews and linked GitHub text. It doesn't read job commands or logs, files or screens, but a comment or message might quote them. A big item isn't always sent in full. Each answer names the exact model and says what it was given.</div></details>
       <textarea class="field" id="itQaText" rows="2" enterkeyhint="send" autocomplete="off" placeholder="A question about this item" aria-label="Your question about this item. Enter sends it." aria-describedby="itQaNote"></textarea>
-      <div class="meta"><span class="t3" id="itQaLeft"></span><span class="spacer"></span><span class="t3 num" id="itQaCount"></span><button class="btn sm primary qabtn" id="itQaSend" data-act="qa-send">Ask</button></div>
+      <div class="meta"><span class="spacer"></span><span class="t3 num" id="itQaCount"></span><button class="btn sm primary qabtn" id="itQaSend" data-act="qa-send">Ask</button></div>
       <div class="qaout" id="itQaOut" role="status" aria-live="polite"></div>
     </div>`;
 }
@@ -5374,9 +5374,9 @@ function qaNewId() { // one press's ID: 13 digits of time, "-", 32 random hex ch
     return /^[0-9]{13}-[0-9a-f]{32}$/.test(id) ? id : '';
   } catch { return ''; }
 }
-function qaCounted(st, d) { // what an error says about this hour's count. null means unknown. Missing means "no" for a 4xx, and unknown otherwise.
+function qaCounted(st, d) { // what an error says about whether the question counted. null means unknown. Missing means "no" for a 4xx, and unknown otherwise.
   const c = d && d.counted === null ? null : d && typeof d.counted === 'boolean' ? d.counted : (st >= 400 && st < 500 ? false : null);
-  return c === true ? 'It counted as one of this hour\'s questions, and a call may have been charged.' : c === false ? 'It did not count.' : 'It may have counted.';
+  return c === true ? 'It counted as a question, and a call may have been charged.' : c === false ? 'It did not count.' : 'It may have counted.';
 }
 function qaWaitWords(secs) { const s = Math.max(1, Math.round(Number(secs) || 0)); return s < 90 ? `${s} seconds` : `about ${Math.round(s / 60)} minutes`; }
 function qaFailure(st, d) { // -> { msg, retry } for a reply that is not an answer
@@ -5386,7 +5386,6 @@ function qaFailure(st, d) { // -> { msg, retry } for a reply that is not an answ
     not_found: ['There is no item with this number.', false],
     questions_off: ['Questions are turned off.', false],
     question_busy: [`Two questions are already being answered.${wait ? ` Try again in ${wait}.` : ' Try again in a moment.'}`, true],
-    question_limit: [`This hour's questions are used up.${wait ? ` The next one can be asked in ${wait}.` : ''}`, false],
     question_failed: ['The server could not finish this question.', true],
     provider_failed: ['The AI model\'s reply failed or could not be used.', true],
     timed_out: ['No complete answer came within 45 seconds.', true],
@@ -5479,7 +5478,6 @@ function qaControls(doc) { // the parts that depend on the typed text and the wa
   const n = a.list.filter(e => e.d).length, len = qaLen(a.text);
   $('itQaHint').textContent = a.busy ? 'Waiting for an answer…' : n ? `${n} answer${n === 1 ? '' : 's'}` : '';
   $('itQaCount').textContent = len ? `${len}/${QA_MAX}${len > QA_MAX ? ' · too long' : ''}` : '';
-  $('itQaLeft').textContent = a.left != null ? `${a.left} question${a.left === 1 ? '' : 's'} left this hour` : '';
   send.disabled = !!a.busy || !len || len > QA_MAX || !!AUTH.locking; send.textContent = a.busy ? 'Waiting…' : 'Ask';
 }
 function qaDone(doc, a, entry) { a.list.unshift(entry); if (docLive(doc) && doc.iv && doc.iv.tab === 'overview') qaPaint(doc); }
@@ -5512,10 +5510,9 @@ async function qaSend(doc, question) { // one press, one request. Never called b
     if (st === 401) authRequired(false); else loadAuthStatus().catch(() => {});
     return;
   }
-  if (st === 200 && d && typeof d.answer === 'string') { if (Number.isFinite(d.questions_left_this_hour)) a.left = d.questions_left_this_hour; return qaDone(doc, a, { q, d }); }
+  if (st === 200 && d && typeof d.answer === 'string') return qaDone(doc, a, { q, d });
   if (!a.text) { a.text = q; const t = $('itQaText'); if (t && !t.value) t.value = q; }   // no answer: the question is kept in the box
   if (lost || st === 200) return qaDone(doc, a, { q, msg: 'No answer arrived. It may have counted.', retry: true });
-  if (d && d.code === 'question_limit') a.left = 0;
   const f = qaFailure(st, d);
   qaDone(doc, a, { q, msg: f.msg, retry: f.retry });
 }

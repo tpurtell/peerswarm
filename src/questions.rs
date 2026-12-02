@@ -80,16 +80,15 @@ const SEARCH_TEXT: usize = 300;
 const READ_MAX: usize = 6;
 
 /// A request ID's time must be this close to the server's. So if an ID is accepted twice, that's within 2 hours, and
-/// keeping its hash for 3 hours covers it. Any later copy is too old. At most 60 an hour makes at most 180.
+/// keeping its hash for 3 hours covers it. Any later copy is too old.
 const ID_WINDOW_MS: i64 = 60 * 60 * 1000;
 const KEEP_ASKED_SECS: i64 = 3 * 60 * 60;
-const MAX_ASKED: usize = 180;
 
 /// A call that says it used more than this is wrong, so that part of its usage is unknown. A call is at most 110,000
 /// characters and 900 output tokens, and the highest estimate for a whole question was $0.088.
 const MAX_CALL_TOKENS: i64 = 10_000_000;
 const MAX_CALL_COST: f64 = 1_000.0;
-/// A saved total can't pass this: 60 questions an hour, with 4 calls each at `MAX_CALL_COST`, is under 6 million a day.
+/// A day's saved total can only pass this after 250,000 questions that day, each with 4 calls at `MAX_CALL_COST`.
 /// It's also small enough that adding a call's normal cost still changes it.
 const MAX_SAVED_COST: f64 = 1e9;
 
@@ -236,7 +235,6 @@ pub(crate) use tests::ask_model;
 struct Spent {
     item: Option<i64>,
     counted: bool,
-    left_this_hour: usize,
     /// The saved calls. The last one may not have been sent.
     calls: usize,
     /// None once any call's usage is missing.
@@ -406,7 +404,6 @@ fn answer(
             "input_tokens": spent.tokens.map(|t| t.0),
             "output_tokens": spent.tokens.map(|t| t.1),
         },
-        "questions_left_this_hour": spent.left_this_hour,
     }))
 }
 
@@ -429,15 +426,9 @@ fn save_before_call(
 ) -> Result<(), Failure> {
     let first = !spent.counted;
     if first {
-        match reserve_question(conn, hash, ws.config.questions.hourly_limit(), now) {
-            Ok(Reserved::Left(left)) => spent.left_this_hour = left,
+        match reserve_question(conn, hash, now) {
+            Ok(Reserved::Saved) => {}
             Ok(Reserved::Copy) => return Err(Failure::already_received()),
-            Ok(Reserved::Wait(wait)) => {
-                return Err(Failure {
-                    retry_after_secs: Some(wait),
-                    ..Failure::new(429, "question_limit", "This hour's questions are used up.")
-                })
-            }
             Err(_) => return Err(Failure::failed()),
         }
         spent.counted = true;
@@ -474,10 +465,8 @@ fn save_failure(ws: &Workspace, conn: &Connection, spent: &Spent, question: bool
 }
 
 enum Reserved {
-    /// Saved, with this many questions left this hour.
-    Left(usize),
-    /// This hour is full, for this many seconds.
-    Wait(u64),
+    /// Saved.
+    Saved,
     /// This ID was already saved.
     Copy,
 }
@@ -499,26 +488,20 @@ fn asked(conn: &Connection) -> Result<Vec<(i64, String)>> {
         .collect())
 }
 
-/// Save one question's time and ID hash together, unless the ID was already saved or this hour is full. Only one of
+/// Save one question's time and ID hash together, unless the ID was already saved. Only one of
 /// several copies can do this, even with several servers, or after a restart.
-fn reserve_question(conn: &Connection, hash: &str, limit: usize, now: i64) -> Result<Reserved> {
+fn reserve_question(conn: &Connection, hash: &str, now: i64) -> Result<Reserved> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut all = asked(&tx)?;
     if all.iter().any(|(_, saved)| saved == hash) {
         return Ok(Reserved::Copy);
     }
+    // Hashes are kept for 3 hours, however many there are. Removing one early could let its question be asked twice.
     all.retain(|(at, _)| *at > now.saturating_sub(KEEP_ASKED_SECS));
-    let hour: Vec<i64> = all.iter().map(|(at, _)| *at).filter(|at| *at > now.saturating_sub(3600)).collect();
-    if hour.len() >= limit {
-        let oldest = hour.iter().min().copied().unwrap_or(now);
-        return Ok(Reserved::Wait((oldest + 3600 - now).max(1) as u64));
-    }
-    // Only a clock that went back could get this far. Removing a hash early could let its question be asked twice.
-    anyhow::ensure!(all.len() < MAX_ASKED, "too many saved questions");
     all.push((now, hash.to_string()));
     db::set_meta(&tx, HOUR_KEY, &serde_json::to_string(&all)?)?;
     tx.commit()?;
-    Ok(Reserved::Left(limit - hour.len() - 1))
+    Ok(Reserved::Saved)
 }
 
 fn saved<T: DeserializeOwned + Default>(conn: &Connection, key: &str) -> Result<T> {
