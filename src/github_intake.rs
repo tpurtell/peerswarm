@@ -2581,6 +2581,8 @@ mod tests {
                   (2,1,'work/partial','codex','claimed',0,'now','now');
             INSERT INTO reviews(id,author_peer,reviewer_peer,status,ocr_status,ocr_tokens,created_at,updated_at)
             VALUES(1,'codex','claude','approved','done',123,'now','now');
+            DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+            DROP TRIGGER trg_schema_meta_no_downgrade_update;
             DROP TRIGGER gh_pr_predecessor_update;
             DROP TABLE gh_pr_predecessors; DROP TABLE gh_pr_receipts; DROP TABLE gh_native_pr_links; DROP TABLE gh_pr_observations;
             UPDATE schema_meta SET value='23' WHERE key='version';").unwrap();

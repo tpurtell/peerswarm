@@ -703,7 +703,7 @@ fn a_failed_delete_keeps_only_that_pr_new() {
             poll_repo(&mut c, &config(), "2026-12-01T03:12:00Z", "demo/project", &rows);
         assert_eq!(report.observations, 3, "{case}");
         assert!(!report.warnings.is_empty(), "{case}");
-        assert_eq!(revision(&c), before, "a label must not change the revision");
+        assert_ne!(revision(&c), before, "a label changes the expanded fingerprint");
         assert!(meta(&c, &key).unwrap().is_some(), "the old observation is still there");
         c.execute_batch("DROP TRIGGER f1; DROP TRIGGER f2; DROP TRIGGER f3;").unwrap();
         for number in [101, 102, 103] {
@@ -885,7 +885,7 @@ fn known_limit_marked_entries_become_new_exactly_when_read_entries_do() {
         ("review or any other new update time".into(), vec![("updated_at", json!(later))], true),
     ];
     for (key, value) in unset_fields() {
-        changes.push((format!("{key}, same update time"), vec![(key, value.clone())], false));
+        changes.push((format!("{key}, same update time"), vec![(key, value.clone())], true));
         changes.push((
             format!("{key}, new update time"),
             vec![(key, value), ("updated_at", json!(later))],
@@ -1238,12 +1238,12 @@ fn observations_are_limited_in_time_and_number() {
     }
 }
 
-/// Fields the feed shows but the revision does not cover.
+/// Visible metadata now covered by the exact receipt fingerprint.
 fn unset_fields() -> Vec<(&'static str, Value)> {
     vec![
         ("labels", json!([{"name": "x"}])),
         ("assignees", json!([{"id": 42}])),
-        ("milestone", json!({"number": 1})),
+        ("milestone", json!({"id": 1, "number": 1})),
         ("locked", json!(true)),
         ("draft", json!(true)),
     ]
@@ -1256,7 +1256,7 @@ fn a_shown_label_assignee_milestone_lock_or_draft_change_stays_new() {
         run(&format!("{key} missing"), false, |k| {
             k.row.as_object_mut().unwrap().remove(key);
         });
-        // Same second and same revision, but GitHub returns the PR again before the mark.
+        // Same-second changes are visible before the mark, even if undone later.
         let (_dir, mut c) = db();
         poll(&mut c, &config(), POLL1, &[row(101)]);
         let mut changed = row(101);
@@ -1317,13 +1317,23 @@ limit_tests! {
         limit_same_second_reviewer_request: |_: &mut Value| {},
         limit_same_second_edit_then_undo: |_: &mut Value| {},
         limit_same_second_reopen_and_reclose: |_: &mut Value| {},
-        limit_same_second_label_after_the_mark: |r: &mut Value| r["labels"] = json!([{"name": "x"}]),
-        limit_same_second_assignee_after_the_mark: |r: &mut Value| r["assignees"] = json!([{"id": 42}]),
-        limit_same_second_milestone_after_the_mark: |r: &mut Value| r["milestone"] = json!({"number": 1}),
-        limit_same_second_lock_after_the_mark: |r: &mut Value| r["locked"] = json!(true),
-        // Not limited to 60 seconds: nothing in the feed changes, so no poll can see it.
-        limit_any_time_branch_push_after_closing: |_: &mut Value| {},
-        limit_any_time_change_that_does_not_move_updated_at: |r: &mut Value| r["locked"] = json!(true);
+        // No feed change: branches moved after closing.
+        limit_any_time_branch_push_after_closing: |_: &mut Value| {};
+
+}
+
+#[test]
+fn same_second_visible_metadata_after_legacy_mark_becomes_new() {
+    for (key, value) in unset_fields() {
+        let (_dir, mut c) = db();
+        land(&c, 101);
+        poll(&mut c, &config(), POLL1, &[row(101)]);
+        assert_seen(&c, 101, key);
+        let mut changed = row(101);
+        changed[key] = value;
+        poll(&mut c, &config(), POLL2, &[changed]);
+        assert_new(&c, 101, key);
+    }
 }
 
 #[test]
