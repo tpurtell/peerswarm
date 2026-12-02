@@ -1549,7 +1549,7 @@ function showRow(tab, seg, key, groups = []) { // go to a row, open it, and show
 }
 function openThread(tid) {
   const ms = (SNAP?.mail || []).filter(m => m.thread_id === tid).sort((a, b) => ms2(a.created_at) - ms2(b.created_at));
-  if (!ms.length) { openSearch(tid, 'all'); return; }
+  if (!ms.length) { openSessionSearch(tid, 'all'); return; } // find historical mentions outside the current snapshot
   const tn = smNorm(getSummary('thread', tid));
   const full = (m) => FULL['mail:' + m.id]?.body, cut = (m) => !!m.body_truncated && full(m) == null, failed = new Set();
   const build = () => ({
@@ -1572,8 +1572,8 @@ async function lookupRef(type, id) { // a reference to something the snapshot do
       return;
     }
   }
-  openSearch(`${type} #${id}`, 'all');
-  toast(`${type} #${id} is not in the current snapshot. Searching for it.`);
+  openSessionSearch(`${type} #${id}`, 'all');
+  toast(`${type} #${id} is not in the current snapshot. Searching session history for references.`);
 }
 function openRef(type, id) {
   if (type === 'peer') return ACT.peer({ id });
@@ -4649,10 +4649,12 @@ function openSearch(q, peer) { openSearchMode('work', q, peer); }
 function openSessionSearch(q, peer) { openSearchMode('session', q, peer); }
 function openSearchMode(mode, q, peer) {
   clearTimeout(SEARCH_T);
-  if (SEARCH.mode !== mode) {
-    // Do not carry session results, cursors or filters into a global project search.
+  const changedMode = SEARCH.mode !== mode;
+  if (changedMode || (q != null && !String(q).trim())) {
+    // Mode changes and explicit empty queries discard old results and pending requests.
     SEARCH.seq++;
-    Object.assign(SEARCH, { mode, q: '', peer: 'all', hits: [], next: null, more: false, busy: false, note: '' });
+    Object.assign(SEARCH, { mode, q: '', hits: [], next: null, more: false, busy: false, note: '' });
+    if (changedMode) SEARCH.peer = 'all';
   }
   if (q != null) SEARCH.q = q;
   if (peer) SEARCH.peer = peer;
@@ -4663,7 +4665,7 @@ function openSearchMode(mode, q, peer) {
   const inp = $('searchInput');
   inp.placeholder = mode === 'session' ? 'Search sessions…' : 'Search items, mail, jobs…';
   inp.value = SEARCH.q; inp.focus();
-  if (SEARCH.q) runSearch(false);
+  if (SEARCH.q.trim()) runSearch(false);
 }
 function localSearch(q, peer, includeTerminal = false) {
   const n = q.toLowerCase(), out = [], snap = SNAP || {};
@@ -4709,7 +4711,10 @@ async function runSearch(more) {
     SEARCH.next = d.next_before; SEARCH.more = !!d.has_more;
     SEARCH.note = `${d.total_estimate != null ? d.total_estimate + ' matches' : hits.length + ' shown'}${d.indexed_through ? ' · indexed to ' + clock(d.indexed_through) : ''}`;
   } catch (e) {
-    if (current()) { SEARCH.note = String(e.message || e); SEARCH.hits = more ? SEARCH.hits : []; }
+    if (current()) {
+      SEARCH.note = String(e.message || e);
+      if (!more) Object.assign(SEARCH, { hits: [], next: null, more: false });
+    }
   } finally {
     if (current()) { SEARCH.busy = false; renderSearch(); }
   }

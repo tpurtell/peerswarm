@@ -5,7 +5,7 @@ import vm from 'node:vm';
 const page = readFileSync(new URL('../src/dashboard.html', import.meta.url), 'utf8');
 const a = page.indexOf('// ---------- Search: project records'), b = page.indexOf('// ---------- Messages:', a);
 assert.ok(a >= 0 && b > a);
-const elements = new Map(), rendered = new Map(), calls = [], deferred = [];
+const elements = new Map(), rendered = new Map(), calls = [], deferred = [], toasts = [];
 const el = (id) => {
   if (!elements.has(id)) elements.set(id, { textContent: '', value: '', placeholder: '', focus() {} });
   return elements.get(id);
@@ -28,23 +28,35 @@ const ctx = {
   ms2: Date.parse, clock: (s) => s, ago: (s) => s,
   esc: (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])),
   sorted: (_list, rows) => rows.slice(), sortChip: () => '', pvar: () => '#fff', tag: (s) => s, pn: (s) => s, CHEV: '',
-  api: (url) => { calls.push(url); return new Promise(resolve => deferred.push(resolve)); },
+  api: (url) => { calls.push(url); return new Promise((resolve, reject) => { resolve.reject = reject; deferred.push(resolve); }); },
+  toast: (message) => toasts.push(message),
   URLSearchParams, clearTimeout() {}, window: {},
 };
 vm.createContext(ctx);
 vm.runInContext('let SEARCH_T = 0;\n' + page.slice(a, b) + '\nObject.assign(globalThis, { SEARCH, openSearch, openSessionSearch, runSearch });', ctx);
-const ids = () => [...ctx.SEARCH.hits].map(h => h.nav.id).sort((a, b) => a - b);
+// Execute the real scope/button actions and contextual fallback entry points.
+const action = (key) => {
+  const match = page.match(new RegExp('^\\s*' + key + '\\(([^)]*)\\)\\s*\\{([^}]+)\\}', 'm'));
+  assert.ok(match, key);
+  return vm.runInContext('(function(' + match[1] + ') {' + match[2] + '})', ctx);
+};
+const scope = action("'search-scope'"), sessionButton = action("'sess-search'");
+const generalButton = action('search');
+vm.runInContext(page.slice(page.indexOf('function openThread(tid)'), page.indexOf('function openRef(type, id)')), ctx);
+const ids = () => [...ctx.SEARCH.hits].map(h => h.nav.id).sort((a, b) => String(a).localeCompare(String(b)));
 const types = () => [...ctx.SEARCH.hits].map(h => h.type);
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
-const reply = (id, more = false) => ({
+const reply = (id, more = false, peer = 'codex') => ({
   ok: true, status: 200,
-  json: async () => ({ hits: [{ event: { kind: 'message', peer: 'codex', ts: t, role: 'assistant', id, text: 'Example session entry' } }],
+  json: async () => ({ hits: [{ event: { kind: 'message', peer, ts: t, role: 'assistant', id, text: 'Example session entry' } }],
     next_before: more ? 'page-2' : null, has_more: more, total_estimate: more ? 2 : 1 }),
 });
 
 // The session capability no longer makes global search enumerate the server index or terminal tails.
 ctx.openSearch('Example');
-assert.deepEqual(ids().filter(x => x != null), [12, 14, 16, 18, 20]);
+assert.deepEqual(ids(), [12, 14, 16, 18, 20, undefined]);
+const eventNav = ctx.SEARCH.hits.find(h => h.type === 'event').nav;
+assert.deepEqual({ ...eventNav }, { act: 'go', tab: 'swarm', seg: 'events' });
 assert.deepEqual(types().sort(), ['ask', 'event', 'item', 'job', 'mail', 'subagent']);
 assert.equal(calls.length, 0);
 assert.equal(paneEnumerations, 0);
@@ -68,17 +80,20 @@ assert.equal(paneEnumerations, 0);
 ctx.openSearch('Example');
 
 // Existing coordinator scope, matching, and no-session fallback are preserved.
-ctx.SEARCH.peer = 'codex'; await ctx.runSearch(false);
+scope({ peer: 'codex' });
+assert.equal(ctx.SEARCH.mode, 'work');
 assert.deepEqual(types().sort(), ['item', 'job', 'mail']);
 ctx.SNAP.capabilities = [];
-ctx.SEARCH.peer = 'all'; await ctx.runSearch(false);
+scope({ peer: 'all' });
+assert.equal(ctx.SEARCH.mode, 'work');
 assert.equal(types().length, 6);
 assert.equal(calls.length, 0);
 assert.equal(paneEnumerations, 0);
 ctx.SNAP.capabilities = ['search', 'session'];
 
 // Swarm's session search still uses the same indexed endpoint, coordinator scope, hit navigation and paging.
-ctx.openSessionSearch('Example', 'codex');
+ctx.PEER_OPEN = 'codex'; el('sessSearch').value = 'Example';
+sessionButton();
 assert.equal(el('searchTitle').textContent, 'Search sessions');
 assert.equal(el('searchInput').placeholder, 'Search sessions…');
 assert.equal(calls.pop(), '/api/search?q=Example&peer=codex&limit=30');
@@ -92,19 +107,98 @@ assert.equal(calls.pop(), '/api/search?q=Example&peer=codex&limit=30&before=page
 deferred.shift()(reply('event-2')); await more;
 assert.deepEqual(ids(), ['event-1', 'event-2']);
 
+// A scope action keeps the mode and issues the corresponding fresh indexed request.
+scope({ peer: 'agy' });
+assert.equal(ctx.SEARCH.mode, 'session');
+assert.equal(calls.pop(), '/api/search?q=Example&peer=agy&limit=30');
+deferred.shift()(reply('event-4', true, 'agy')); await flush();
+assert.deepEqual(ids(), ['event-4']);
+assert.equal(ctx.SEARCH.hits[0].nav.peer, 'agy');
+
+// Ordinary failed pagination keeps the loaded page; a failed fresh query reports the error.
+const rejectedMore = ctx.runSearch(true);
+assert.equal(calls.pop(), '/api/search?q=Example&peer=agy&limit=30&before=page-2');
+deferred.shift().reject(new Error('Example network failure')); await rejectedMore;
+assert.deepEqual(ids(), ['event-4']);
+assert.equal(ctx.SEARCH.note, 'Example network failure');
+assert.equal(ctx.SEARCH.busy, false);
+assert.equal(ctx.SEARCH.more, true);
+assert.equal(ctx.SEARCH.next, 'page-2');
+ctx.openSessionSearch('Different example', 'agy');
+assert.equal(calls.pop(), '/api/search?q=Different+example&peer=agy&limit=30');
+deferred.shift()({ ok: false, status: 500 }); await flush();
+assert.deepEqual(ids(), []);
+assert.equal(ctx.SEARCH.note, 'search: HTTP 500');
+assert.equal(ctx.SEARCH.busy, false);
+assert.equal(ctx.SEARCH.more, false);
+assert.equal(ctx.SEARCH.next, null);
+
+// A blank same-mode query clears the prior results and pending request presentation.
+ctx.openSessionSearch('Example', 'codex');
+calls.pop(); deferred.shift()(reply('event-5', true)); await flush();
+assert.deepEqual(ids(), ['event-5']);
+el('sessSearch').value = '  '; sessionButton();
+assert.deepEqual(ids(), []);
+assert.equal(ctx.SEARCH.note, '');
+assert.equal(ctx.SEARCH.busy, false);
+assert.equal(ctx.SEARCH.more, false);
+assert.equal(ctx.SEARCH.next, null);
+assert.equal(calls.length, 0);
+assert.ok(rendered.get('searchResults').includes('Type to search sessions'));
+ctx.openSessionSearch('Another example', 'codex');
+calls.pop();
+el('sessSearch').value = ''; sessionButton();
+const emptyResults = rendered.get('searchResults');
+deferred.shift()(reply('event-8', true)); await flush();
+assert.deepEqual(ids(), []);
+assert.equal(ctx.SEARCH.note, '');
+assert.equal(ctx.SEARCH.busy, false);
+assert.equal(ctx.SEARCH.more, false);
+assert.equal(rendered.get('searchResults'), emptyResults);
+
+
 // Global and session search are independent: switching discards older session result presentation.
 ctx.openSessionSearch('Example', 'codex');
 assert.equal(calls.pop(), '/api/search?q=Example&peer=codex&limit=30');
+generalButton();
+assert.equal(ctx.SEARCH.mode, 'work');
+assert.equal(ctx.SEARCH.q, '');
 ctx.openSearch('Example');
 assert.equal(ctx.SEARCH.peer, 'all');
 assert.deepEqual(types().sort(), ['ask', 'event', 'item', 'job', 'mail', 'subagent']);
+const workNote = ctx.SEARCH.note, workResults = rendered.get('searchResults');
 deferred.shift()(reply('event-3')); await flush();
+assert.equal(ctx.SEARCH.note, workNote);
+assert.equal(rendered.get('searchResults'), workResults);
 assert.deepEqual(types().sort(), ['ask', 'event', 'item', 'job', 'mail', 'subagent']);
 assert.equal(ctx.SEARCH.busy, false);
 assert.equal(ctx.SEARCH.more, false);
 assert.equal(ctx.SEARCH.next, null);
 assert.equal(calls.length, 0);
 assert.equal(paneEnumerations, 0);
+
+// A failed old search must not change the now-current work presentation.
+ctx.openSessionSearch('Example', 'codex'); calls.pop();
+ctx.openSearch('Example');
+deferred.shift().reject(new Error('Example network failure')); await flush();
+assert.equal(ctx.SEARCH.note, workNote);
+assert.equal(rendered.get('searchResults'), workResults);
+assert.equal(ctx.SEARCH.busy, false);
+
+// Contextual missing records search historical mentions rather than the snapshot just checked.
+ctx.openThread('example-thread');
+assert.equal(ctx.SEARCH.mode, 'session');
+assert.equal(calls.pop(), '/api/search?q=example-thread&peer=all&limit=30');
+deferred.shift()(reply('event-6')); await flush();
+await ctx.lookupRef('review', 35);
+assert.equal(calls.pop(), '/api/search?q=review+%2335&peer=all&limit=30');
+assert.ok(toasts.at(-1).includes('Searching session history for references.'));
+deferred.shift()(reply('event-7')); await flush();
+ctx.openSearch('Example');
+ctx.openSearch('');
+assert.deepEqual(ids(), []);
+assert.equal(ctx.SEARCH.note, '');
+assert.equal(ctx.SEARCH.busy, false);
 
 // On an older server, the explicit Swarm session entry keeps its previous local terminal-tail fallback.
 ctx.SNAP.capabilities = [];
@@ -119,7 +213,5 @@ assert.equal(ctx.SEARCH.peer, 'all');
 assert.equal(calls.length, 0);
 
 // Both Swarm entry points opt into session mode; general search always chooses work mode.
-assert.match(page, /'sess-search'\(\) \{ openSessionSearch\(/);
-assert.match(page, /t\.id === 'sessSearch'\) \{ openSessionSearch\(/);
-assert.match(page, /search\(\) \{ openSearch\(\); \}/);
+assert.match(page, /else\s+if\s*\(ev\.key\s*===\s*'Enter'\s*&&\s*t\.id\s*===\s*'sessSearch'\)\s*\{\s*openSessionSearch\(/);
 console.log('Dashboard global work and Swarm session search checks passed');
