@@ -2748,7 +2748,8 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
             "ticket_seq": seq,
             "forced": force,
             "fenced_job_id": fenced_job_id,
-            "resources": serde_json::from_str::<serde_json::Value>(&resources_json)?,
+            "resources": serde_json::from_str::<serde_json::Value>(&resources_json)
+                .unwrap_or(serde_json::Value::String(resources_json)),
             "cleanup_verified_by_peerswarm": false,
         })),
     )?;
