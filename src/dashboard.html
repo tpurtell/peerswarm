@@ -8981,6 +8981,7 @@ const AUTH = {
   epochApi: null,      // false: the status has no number at all (a server from before #116)
   gen: 0,              // goes up at auth lifecycle boundaries in this page
   statusRead: 0,       // a later auth-status request supersedes an earlier one
+  pendingSignIn: null, // the explicit completion request owns its positive session transition
   everSession: false,  // this page had a session at some point, so it may hold data
   needPress: false,    // no sign-in by itself any more: the user must press Sign in
   stale: null,         // why the last sign-in was refused (signin_stale, signin_unavailable)
@@ -9041,8 +9042,12 @@ async function loadAuthStatus() {
     if (read !== AUTH.statusRead || AUTH.locking) return false;
     const wasSession = AUTH.session;
     if (authResultCurrent(g)) AUTH.statusApi = true;
-    applySessionInfo(d, g !== AUTH.gen);   // a sign-in or a lock finished while this read was under way: its session news is old, take only the number
-    fresh = authResultCurrent(g);
+    // A positive discovery during an owned explicit completion is settled by that response,
+    // including its normal token/epoch storage and UI refresh. Keep only the newer number here.
+    const completing = authResultCurrent(g) && !wasSession && d.session?.active && AUTH.pendingSignIn?.gen === g;
+    if (completing) applySessionInfo(d, true);
+    else applySessionInfo(d, g !== AUTH.gen);   // a sign-in or a lock finished while this read was under way: its session news is old, take only the number
+    fresh = authResultCurrent(g) && !completing;
     if (fresh && AUTH.session && !wasSession) AUTH.gen++;   // discovered a newer active session
   } catch {}
   renderLock();
@@ -9058,6 +9063,7 @@ function ensureSession(force, press) {
   if (!press && AUTH.needPress) return Promise.resolve(false);   // nothing is sent by itself until the user presses
   if (AUTH.minting && !press) return AUTH.minting;
   const run = (async () => {
+    let owner = null;
     try {
       let n;
       if (press) n = press.n;
@@ -9079,6 +9085,7 @@ function ensureSession(force, press) {
       }
       if (n == null) { AUTH.needPress = true; return false; }
       const g = AUTH.gen;
+      if (press) AUTH.pendingSignIn = owner = { gen: g };
       const r = await fetch('/api/operator/session', {
         method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', 'X-Operator-Token': tok, 'X-PeerSwarm-Session': '1', 'X-PeerSwarm-Auth-Epoch': String(n) }, body: '{}',
@@ -9101,7 +9108,10 @@ function ensureSession(force, press) {
       if (press && press.typed) { try { localStorage.setItem('peerswarm_op_token', tok); AUTH.tokenNotStored = false; } catch { AUTH.tokenNotStored = true; } }   // a typed token is stored only once its sign-in has succeeded
       if (press) saveEpoch(n);                   // rule 2
       return true;
-    } catch { return false; } finally { if (AUTH.minting === run) AUTH.minting = null; AUTH.lastMint = Date.now(); renderLock(); }
+    } catch { return false; } finally {
+      if (owner && AUTH.pendingSignIn === owner) AUTH.pendingSignIn = null;
+      if (AUTH.minting === run) AUTH.minting = null; AUTH.lastMint = Date.now(); renderLock();
+    }
   })();
   if (!press) AUTH.minting = run;
   return run;
@@ -9311,6 +9321,7 @@ async function passkeyLogin() {
   const why = passkeyWhyNot();
   if (why) { toast(why, { error: true, ms: 7000 }); return; }
   PK.busy = true;
+  let owner = null;
   const n = AUTH.epoch;                          // rule 1: the number the page has at the press
   const again = (why) => toast(pressAgainText(why, 'the passkey button'), { error: true, ms: 8000 });
   try {
@@ -9329,7 +9340,9 @@ async function passkeyLogin() {
     const cred = await navigator.credentials.get({ publicKey: requestOptions(opts.public_key) });
     if (!authResultCurrent(g)) return;
     if (!cred) { toast('No passkey was chosen. Nothing changed.', { error: true }); return; }
+    AUTH.pendingSignIn = owner = { gen: g };
     const v = await authCall('POST', '/api/auth/passkey/login/verify', { challenge_id: opts.challenge_id, credential: credentialJSON(cred) });
+    if (AUTH.pendingSignIn === owner) AUTH.pendingSignIn = null;
     if (!authResultCurrent(g)) return;
     if ((v.status === 409 && v.data.code === 'signin_stale') || (v.status === 503 && v.data.code === 'signin_unavailable')) { await loadAuthStatus(); if (authResultCurrent(g)) again(v.data.code); return; }   // never tried again by itself
     if (v.status === 200) {
@@ -9344,7 +9357,10 @@ async function passkeyLogin() {
     else if (v.status === 410) toast('That took too long. Try again.', { error: true });
     else toast('That passkey was not accepted. Try again, or use the token.', { error: true, ms: 7000 });
   } catch (e) { if (authResultCurrent(g)) toast(passkeyError(e), { error: true, ms: 7000 }); }
-  finally { PK.busy = false; if (authResultCurrent(g) && !AUTH.session) prefetchLogin(); }
+  finally {
+    if (owner && AUTH.pendingSignIn === owner) AUTH.pendingSignIn = null;
+    PK.busy = false; if (authResultCurrent(g) && !AUTH.session) prefetchLogin();
+  }
 }
 // Adding a passkey was refused for the session (401) or for the sign-in number (signin_stale, signin_unavailable).
 // A 401 means this browser has no session. A refusal about the number does not say: the number may have changed while
