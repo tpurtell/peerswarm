@@ -2036,6 +2036,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                         .or_else(|| std::env::var("PEERSWARM_PEER").ok().filter(|s| !s.is_empty()))
                         .unwrap_or_else(|| "operator".to_string());
                     let rv = review::cancel_review(&conn, id, &who, reason.as_deref())?;
+                    let _ = ocr::reap_orphaned_leases_for_review(&ws, &conn, id);
                     if json_mode {
                         println!("{}", serde_json::to_string_pretty(&rv)?);
                     } else {

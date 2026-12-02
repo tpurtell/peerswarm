@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -100,6 +100,61 @@ struct ReplayEvent {
     meta: Option<serde_json::Value>,
 }
 
+static SERVER_STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn handle_server_stop_signal(sig: libc::c_int) {
+    SERVER_STOP_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+struct ServerStopSignalGuard {
+    old_term: Option<libc::sigaction>,
+    old_int: Option<libc::sigaction>,
+}
+
+impl ServerStopSignalGuard {
+    fn install() -> Self {
+        SERVER_STOP_SIGNAL.store(0, Ordering::SeqCst);
+        let install_one = |sig: libc::c_int| -> Option<libc::sigaction> {
+            unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, std::ptr::null(), &mut cur) != 0 {
+                    return None;
+                }
+                if cur.sa_sigaction == libc::SIG_IGN {
+                    return None;
+                }
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = handle_server_stop_signal as *const () as usize;
+                libc::sigemptyset(&mut sa.sa_mask);
+                sa.sa_flags = 0;
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, &sa, &mut old) == 0 {
+                    Some(old)
+                } else {
+                    None
+                }
+            }
+        };
+        Self {
+            old_term: install_one(libc::SIGTERM),
+            old_int: install_one(libc::SIGINT),
+        }
+    }
+}
+
+impl Drop for ServerStopSignalGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(old) = self.old_term.take() {
+                libc::sigaction(libc::SIGTERM, &old, std::ptr::null_mut());
+            }
+            if let Some(old) = self.old_int.take() {
+                libc::sigaction(libc::SIGINT, &old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 /// Start the persistent background collector + read-only LAN HTTP/SSE dashboard server.
 pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
     // Ensure DB & tables exist up front
@@ -112,8 +167,20 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
         .with_context(|| format!("failed binding peerswarm dashboard on http://{addr}"))?;
     let local_addr = listener.local_addr()?;
 
+    let _sig_guard = ServerStopSignalGuard::install();
     let stop = Arc::new(AtomicBool::new(false));
     let version = Arc::new(AtomicU64::new(1));
+
+    let sig_stop = Arc::clone(&stop);
+    let sig_bridge = thread::spawn(move || {
+        while !sig_stop.load(Ordering::Relaxed) {
+            if SERVER_STOP_SIGNAL.load(Ordering::Relaxed) != 0 {
+                sig_stop.store(true, Ordering::SeqCst);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
 
     // Spawn background collector thread
     let collector_ws = ws.clone();
@@ -140,7 +207,7 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
         thread::spawn(move || crate::colab::run_poller_loop(&colab_ws, &colab_stop, &colab_ver));
     }
 
-    spawn_background_models(&ws, &opts, &stop, &version);
+    let ocr_worker = spawn_background_models(&ws, &opts, &stop, &version);
 
     let host = hostname_string();
     let start_msg = format!(
@@ -157,20 +224,31 @@ pub fn run_server(ws: Workspace, opts: ServeOptions) -> Result<()> {
     eprintln!("{start_msg}");
     db::append_swarm_log(&ws, "INFO", "serve", &start_msg);
 
-    serve_listener(listener, ws, stop, version)
+    let res = serve_listener(listener, ws, Arc::clone(&stop), version);
+    stop.store(true, Ordering::SeqCst);
+    if let Some(worker) = ocr_worker {
+        worker.wait_for_shutdown(Duration::from_secs(5));
+    }
+    let _ = sig_bridge.join();
+    res
 }
 
 /// Start the only threads that call a model by themselves. `--no-summarizer` starts neither. Quick questions don't use
 /// them.
-fn spawn_background_models(ws: &Workspace, opts: &ServeOptions, stop: &Arc<AtomicBool>, version: &Arc<AtomicU64>) {
+fn spawn_background_models(
+    ws: &Workspace,
+    opts: &ServeOptions,
+    stop: &Arc<AtomicBool>,
+    version: &Arc<AtomicU64>,
+) -> Option<crate::ocr::OcrWorkerHandle> {
     if !opts.enable_background_models {
-        return;
+        return None;
     }
     // Spawn non-blocking fast-LLM summarizer thread (DeepSeek / OpenAI-compatible) if configured
     summarizer::spawn_summarizer_thread(ws.clone(), Arc::clone(stop), Arc::clone(version));
 
     // Spawn background OpenCodeReview worker thread if [ocr] has configured vendor/peer models
-    crate::ocr::spawn_ocr_worker_thread(ws.clone(), Arc::clone(stop), Arc::clone(version));
+    crate::ocr::spawn_ocr_worker_thread(ws.clone(), Arc::clone(stop), Arc::clone(version))
 }
 
 /// Reusable listener loop (also callable from integration tests on an ephemeral port).

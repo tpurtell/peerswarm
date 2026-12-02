@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 pub struct ProcStat {
     pub pid: i64,
     pub ppid: i64,
+    pub pgid: i64,
     pub state: char,
     pub start_ticks: i64,
     pub comm: String,
@@ -24,17 +25,54 @@ pub fn read_proc_stat(pid: i64) -> Option<ProcStat> {
     let comm = text[open + 1..close].to_string();
     let rest = text.get(close + 2..)?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
-    // After `)`: field 0 = state, 1 = ppid, ..., 19 = starttime (22nd overall field)
+    // After `)`: field 0 = state, 1 = ppid, 2 = pgrp (pgid), ..., 19 = starttime (22nd overall field)
     let state = fields.first()?.chars().next()?;
     let ppid = fields.get(1)?.parse::<i64>().ok()?;
+    let pgid = fields.get(2)?.parse::<i64>().ok()?;
     let start_ticks = fields.get(19)?.parse::<i64>().ok()?;
     Some(ProcStat {
         pid,
         ppid,
+        pgid,
         state,
         start_ticks,
         comm,
     })
+}
+
+/// True iff `/proc/<pid>/environ` contains an exact `KEY=VALUE` NUL-delimited entry.
+pub fn proc_has_env_entry(pid: i64, key: &str, value: &str) -> bool {
+    if pid <= 0 || key.is_empty() {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    let needle = format!("{key}={value}");
+    let needle_bytes = needle.as_bytes();
+    bytes.split(|&b| b == 0).any(|entry| entry == needle_bytes)
+}
+
+/// Return all live (non-zombie) processes whose process group ID equals `pgid`.
+/// Callers should check `kill(-pgid, 0) == 0` first to avoid unnecessary `/proc` scans.
+pub fn live_procs_in_pgid(pgid: i64) -> Vec<ProcStat> {
+    if pgid <= 1 {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i64>() else {
+                continue;
+            };
+            if let Some(stat) = read_proc_stat(pid) {
+                if stat.pgid == pgid && stat.state != 'Z' && stat.state != 'X' {
+                    result.push(stat);
+                }
+            }
+        }
+    }
+    result
 }
 
 pub fn current_pid_and_ticks() -> (i64, i64) {
@@ -658,11 +696,31 @@ mod tests {
 }
 
 pub fn signal_process_group(pgid: i32, sig: i32) {
-    if pgid > 0 {
+    if pgid > 1 {
         unsafe {
             libc::killpg(pgid, sig);
         }
     }
+}
+
+pub fn signal_pid(pid: i32, sig: i32) {
+    if pid > 1 {
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+/// True iff at least one process currently belongs to process group `pgid` (returns false on `ESRCH`).
+pub fn process_group_exists(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 pub fn set_nice(increment: i32) {
