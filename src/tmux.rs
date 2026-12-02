@@ -4210,7 +4210,8 @@ mod tests {
 
     #[test]
     fn test_validate_test_tmux_socket_rejects_unsafe_paths_and_accepts_private_scratch() {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let short_base = pick_short_scratch_base(&std::env::temp_dir());
+        let tmp = tempfile::TempDir::new_in(short_base).unwrap();
         let root = tmp.path().canonicalize().unwrap();
 
         #[cfg(unix)]
@@ -4220,7 +4221,7 @@ mod tests {
         }
 
         // Valid private scratch socket inside temp dir
-        let valid_sock = root.join("ps-scratch.sock");
+        let valid_sock = root.join("s.sock");
         assert_eq!(
             validate_test_tmux_socket(&valid_sock, &root).unwrap(),
             valid_sock
