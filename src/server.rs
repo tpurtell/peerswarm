@@ -2758,11 +2758,6 @@ fn hash_snapshot_value<H: Hasher>(v: &serde_json::Value, section: Option<&str>, 
                 if section == Some("budget") && k == "generated_at" {
                     continue;
                 }
-                // `digest.since` falls back to `Utc::now() - 6h` when no read mark exists;
-                // real read-mark updates are already hashed via `operator_read.digest`.
-                if section == Some("digest") && k == "since" {
-                    continue;
-                }
                 k.len().hash(h);
                 k.hash(h);
                 if section == Some("peers") && k == "oldest_unacked_age_secs" {
@@ -2931,7 +2926,7 @@ fn build_snapshot_value_opts(
         .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
         .unwrap_or(0);
     let operator_read = operator::load_operator_read_state(&conn)?;
-    let digest = operator::compute_digest(&conn)?;
+    let completions = crate::completions::recent_from(&conn, crate::completions::LIMIT, &all_jobs)?;
     let operator_chat = operator::load_operator_chat_overview(ws, &conn)?;
 
     let mut capabilities = vec![
@@ -2941,7 +2936,7 @@ fn build_snapshot_value_opts(
         "summaries.queue_idempotent",
         "artifact.raw",
         "artifact.link",
-        "digest",
+        "completions",
         "read_marks",
         "chat",
         "push.deeplink",
@@ -3015,7 +3010,7 @@ fn build_snapshot_value_opts(
         "events": events,
         "last_event_id": last_event_id,
         "operator_read": operator_read,
-        "digest": digest,
+        "completions": completions,
         "operator_chat": operator_chat,
         "github_intake": github_intake,
         "token_series": token_series,
@@ -3394,38 +3389,10 @@ fn handle_operator_post(
                 return write_json_error(
                     stream,
                     400,
-                    "missing string field 'scope' ('digest', 'chat', 'notices', or 'notice')",
+                    "missing string field 'scope' ('chat', 'notices', or 'notice')",
                 );
             };
             match scope {
-                "digest" => {
-                    let Some(up_to) = v.get("up_to_event_id").and_then(|x| x.as_i64()) else {
-                        return write_json_error(stream, 400, "missing integer field 'up_to_event_id'");
-                    };
-                    match operator::advance_read_mark(ws, &conn, "digest", "", up_to) {
-                        Ok((watermark, at, moved)) => {
-                            if moved {
-                                version.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let body = serde_json::json!({
-                                "ok": true,
-                                "scope": "digest",
-                                "watermark": watermark,
-                                "at": at,
-                            })
-                            .to_string();
-                            write_response_maybe_gzip(
-                                stream,
-                                200,
-                                "OK",
-                                "application/json",
-                                body.as_bytes(),
-                                accept_gzip,
-                            )
-                        }
-                        Err(e) => write_json_error(stream, 400, &e.to_string()),
-                    }
-                }
                 "chat" => {
                     let Some(peer) = v
                         .get("peer")
@@ -3613,7 +3580,7 @@ fn handle_operator_post(
                 _ => write_json_error(
                     stream,
                     400,
-                    "invalid 'scope' (expected 'digest', 'chat', 'notices', 'notice', or 'peer_health')",
+                    "invalid 'scope' (expected 'chat', 'notices', 'notice', or 'peer_health')",
                 ),
             }
         }

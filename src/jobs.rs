@@ -4768,6 +4768,23 @@ pub fn list_jobs_raw(
     Ok(out)
 }
 
+/// The most recently finished jobs, newest first (for the home "Just finished" list).
+pub fn list_recent_finished_jobs(conn: &Connection, limit: i64) -> Result<Vec<JobRecord>> {
+    let sql = format!(
+        "SELECT {JOB_SELECT_COLS}
+         FROM jobs WHERE status IN ('succeeded', 'failed', 'stopped') AND finished_at IS NOT NULL
+         ORDER BY finished_at DESC, id DESC
+         LIMIT ?1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![limit], map_job)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
 pub fn list_jobs_for_item(conn: &Connection, item_id: i64, limit: i64) -> Result<Vec<JobRecord>> {
     let sql = format!(
         "SELECT {JOB_SELECT_COLS}

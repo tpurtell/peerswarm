@@ -5161,7 +5161,7 @@ mod lock116_tests {
             ("/api/operator/send", r#"{"to":"agy","body":"EXAMPLE"}"#),
             ("/api/operator/reply", r#"{"id":1,"answer":"EXAMPLE"}"#),
             ("/api/operator/dismiss", r#"{"id":1}"#),
-            ("/api/operator/read", r#"{"scope":"digest","up_to_event_id":1}"#),
+            ("/api/operator/read", r#"{"scope":"chat","peer":"agy","up_to_message_id":1}"#),
             ("/api/operator/ocr", r#"{"enabled":true}"#),
             ("/api/operator/question", r#"{"about":{"kind":"item","id":1},"question":"EXAMPLE"}"#),
             ("/api/operator/budget-refresh", r#"{"peer_id":"agy"}"#),
