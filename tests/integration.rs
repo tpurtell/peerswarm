@@ -33305,11 +33305,13 @@ yolo = true
     assert!(run_raw(&["kill-window", "-t", &leg_win_id]).status.success());
     assert!(tmux::pane_info(&codex_sess).is_none(), "remaining operator shell must NOT be matched after adopted coordinator exits");
 
-    // Restart recreates a fresh coordinator window without touching the operator shell!
-    tmux::restart_peers(&ws, &conn, Some("codex"), true, false, false, "recover after adopted close").unwrap();
+    // Restart refuses to create a coordinator window next to the untagged operator shell, and leaves the shell
+    // untouched. Since #145 (0e224a7, "Require positive session ownership") a new coordinator pane goes into an
+    // existing session only when every pane there carries this target's exact tag.
+    let refused = tmux::restart_peers(&ws, &conn, Some("codex"), true, false, false, "recover after adopted close").unwrap_err();
+    assert!(format!("{refused:#}").contains("does not have positive ownership proof"), "{refused:#}");
     thread::sleep(Duration::from_millis(300));
-    let (_, new_codex_pid) = tmux::pane_info(&codex_sess).expect("fresh codex coordinator must exist");
-    assert_ne!(new_codex_pid, op_pid);
+    assert!(tmux::pane_info(&codex_sess).is_none(), "no coordinator window may be created next to the operator shell");
     assert_eq!(tmux::pane_info(&op_id), Some((false, op_pid)), "operator shell must remain untouched");
     let _ = run_raw(&["kill-session", "-t", &format!("={codex_sess}")]);
 
