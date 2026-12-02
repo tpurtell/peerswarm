@@ -542,7 +542,10 @@ pub fn evaluate_auto_failover(ws: &Workspace, conn: &Connection) -> Result<Vec<A
                 continue;
             };
             crate::db::delete_meta(conn, &deferred_key)?;
-            let _ = crate::usage::emit_failover_notice(ws, conn, &sw);
+            if crate::usage::emit_failover_notice(ws, conn, &sw).is_err() {
+                crate::db::append_swarm_log(ws, "WARN", "failover",
+                    "Account switch succeeded, but its operator notice could not be saved");
+            }
             switches.push(sw);
         }
     }
