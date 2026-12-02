@@ -165,7 +165,7 @@ class Tab {
     class BroadcastChannel { constructor() { tab.bc = this; } postMessage(d) { for (const t of tab.b.tabs) if (t !== tab && t.bc && t.bc.onmessage) t.bc.onmessage({ data: d }); } }
     this.page = new Function('fetch', 'localStorage', 'sessionStorage', 'location', 'navigator', 'BroadcastChannel', 'ui', 'window', 'Notification', source)(fetch, browser.storage(), sessionStorage, location, navigator, BroadcastChannel, this.ui, window, Notification);
   }
-  // hold(stage, method, path): the next matching request (or its answer) waits until release(). lose(...): it is lost.
+  // hold(stage, method, path): a matching request, answer or response-body read waits until release(). lose(...): it is lost.
   rule(stage, method, path, what, times = 1) { const r = { stage, method, path, what, times }; r.seen = new Promise((res) => { r._seen = res; }); r.gate = new Promise((res) => { r.release = res; }); this.rules.push(r); return r; }
   hold(stage, method, path) { return this.rule(stage, method, path, 'hold'); }
   lose(stage, method, path, times = 1) { return this.rule(stage, method, path, 'lose', times); }
@@ -179,7 +179,7 @@ class Tab {
     const ans = this.b.server.handle({ method, path, headers, cookie: this.b.cookie, body });
     await this.at('answer', method, path);
     if ('setCookie' in ans) this.b.cookie = ans.setCookie;      // the cookie arrives with the answer
-    const res = { status: ans.status, ok: ans.status >= 200 && ans.status < 300, json: async () => ans.json, text: async () => JSON.stringify(ans.json), clone: () => res };
+    const res = { status: ans.status, ok: ans.status >= 200 && ans.status < 300, json: async () => { await this.at('body', method, path); return ans.json; }, text: async () => JSON.stringify(ans.json), clone: () => res };
     return res;
   }
   count(prefix) { return this.requests.filter((r) => r.startsWith(prefix)).length; }
@@ -707,6 +707,41 @@ await test('the ordinary passkey sign-in completes when a background read is ref
   } finally { h.release(); }
   await signIn;
   eq([t.signedIn(), t.page.isUnlocked(), t.page.savedEpoch(), t.ui.unlocked], [true, true, 0, 1], 'ordinary passkey sign-in completes');
+});
+
+// Ordinary successful completion: the cookie is delivered with response headers while
+// the response body is still being read, and a background status read observes it.
+await test('a successful token sign-in completes when a background status sees its active session', async () => {
+  const t = new Browser(new Server()).tab(); await t.page.loadAuthStatus();
+  const g = t.page.AUTH.gen;
+  const h = t.hold('body', 'POST', '/api/operator/session');
+  const signIn = t.typeTokenAndPress(); await h.seen;
+  try {
+    yes(t.signedIn(), 'normal response delivered the cookie');
+    await t.page.loadAuthStatus();
+    yes(t.page.authResultCurrent(g), 'the explicit completion still owns its transition');
+  } finally { h.release(); }
+  await signIn;
+  eq([t.page.isUnlocked(), t.page.savedEpoch(), t.page.AUTH.gen, t.ui.unlocked, t.page.AUTH.needPress],
+    [true, 0, g + 1, 1, false], 'one completed transition and UI refresh');
+  eq(t.page.tokenState(), 'saved', 'typed token recorded on successful completion');
+  eq(t.page.AUTH.pendingSignIn, null, 'completion owner cleared');
+});
+
+await test('a successful passkey sign-in completes when a background status sees its active session', async () => {
+  const t = await passkeyDevice(new Server(), SOURCE);
+  const g = t.page.AUTH.gen;
+  const h = t.hold('body', 'POST', '/api/auth/passkey/login/verify');
+  const signIn = t.page.passkeyLogin(); await h.seen;
+  try {
+    yes(t.signedIn(), 'normal response delivered the cookie');
+    await t.page.loadAuthStatus();
+    yes(t.page.authResultCurrent(g), 'the explicit completion still owns its transition');
+  } finally { h.release(); }
+  await signIn;
+  eq([t.page.isUnlocked(), t.page.savedEpoch(), t.page.AUTH.gen, t.ui.unlocked, t.page.AUTH.needPress],
+    [true, 0, g + 1, 1, false], 'one completed transition and UI refresh');
+  eq(t.page.AUTH.pendingSignIn, null, 'completion owner cleared');
 });
 
 await test('only an actual client session invalidation ends its current auth generation', async () => {
