@@ -2152,10 +2152,14 @@ fn kill_exact_pane_guarded(
     let Some(mut conds) = identity.format_conditions() else {
         return Ok(false);
     };
+    conds.push(format!("#{{==:#{{session_id}},{}}}", pane.session_id));
+    conds.push(format!("#{{==:#{{window_id}},{}}}", pane.window_id));
     if let Some(pid) = expected_pid {
         conds.push(format!("#{{||:#{{==:#{{pane_dead}},1}},#{{==:#{{pane_pid}},{pid}}}}}"));
     } else if pane.dead {
         conds.push("#{==:#{pane_dead},1}".to_string());
+    } else {
+        return Ok(false);
     }
     let killed = tmux_if_guarded(
         &pane.pane_id,
@@ -2167,8 +2171,8 @@ fn kill_exact_pane_guarded(
     if killed {
         return Ok(true);
     }
-    // If the pane already exited/closed cleanly after signaling, treat as stopped.
-    Ok(pane_info(&pane.pane_id).is_none())
+    // Only verified absence means already stopped; lookup failure is not absence.
+    Ok(matches!(query_exact_pane_by_id(&pane.pane_id)?, ExactPaneLookup::NotFound))
 }
 
 
@@ -2307,6 +2311,8 @@ fn respawn_exact_pane_guarded(
     let Some(mut conds) = identity.format_conditions() else {
         return Ok(false);
     };
+    conds.push(format!("#{{==:#{{session_id}},{}}}", pane.session_id));
+    conds.push(format!("#{{==:#{{window_id}},{}}}", pane.window_id));
     let k_flag = match expectation {
         RespawnExpectation::MustBeDead => {
             conds.push("#{==:#{pane_dead},1}".to_string());
