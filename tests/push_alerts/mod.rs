@@ -677,7 +677,7 @@ fn approval_state_is_saved_before_its_alert_and_by_one_server() {
         assert!(pid.parse::<u32>().is_ok() && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "only a PID and a hash: {row}");
         p.run("S-");
         assert_eq!(saved(&p).as_deref(), Some("none"));
-        assert_eq!(peerswarm::db::get_meta(&p.peer.conn, "version").as_deref(), Some("23"));
+        assert_eq!(peerswarm::db::get_meta(&p.peer.conn, "version").as_deref(), Some(peerswarm::db::SCHEMA_VERSION));
         // Two servers check the same new prompt at the same time. Only this thread has its private socket set, so give
         // the same one to the server threads through the environment. This process runs no other test.
         std::env::set_var(tmux::ENV_TEST_TMUX_ROOT, p.peer.tmux.root_dir());

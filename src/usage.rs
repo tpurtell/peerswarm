@@ -10050,7 +10050,7 @@ esc to cancel           Gemini 4 Neon · high · 1 subagent(s) · AI Credits: 12
         save(&weekly(84.0, Some(at(1))));
         let reopened = crate::db::open_db(&tmp.path().join("test.db")).unwrap();
         assert_eq!(times(&reopened, "agy", "default")[0], iso(1), "after a restart");
-        assert_eq!(get_meta(&reopened, "version").as_deref(), Some("23"));
+        assert_eq!(get_meta(&reopened, "version").as_deref(), Some(crate::db::SCHEMA_VERSION));
         for bad in ["", " ", "x", &bits, &format!("{bits} "), &format!("{bits} yesterday"), &format!("{bits} 2026-01-02"),
             "0 2026-01-02T03:04:05Z", "2026-01-02T03:04:05Z", "{}"] {
             set_meta(&conn, &key, bad).unwrap();
