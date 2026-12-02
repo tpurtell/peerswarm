@@ -1609,6 +1609,7 @@ enum UsageCommand {
     /// agy: a confirmed reading, when it was read, and whether its usage screen may still be open.
     AgyReading { reading: ParsedUsage, read_at: String, open: bool },
     Reading(ParsedUsage),
+    NoTextSent,
     ScreenChanged,
     NoReading,
 }
@@ -1619,8 +1620,10 @@ enum UsageCommand {
 fn run_usage_command(
     ws: &Workspace, conn: &Connection, peer_id: &str, cli: &str, pane: &PaneProcess, cmd: &str, before: &str, must_be_idle: bool,
 ) -> Result<UsageCommand> {
-    if !tmux::send_tmux_line_guarded(pane, peer_id, cmd, true)? {
-        return Ok(UsageCommand::ScreenChanged);
+    match tmux::send_usage_line_guarded(pane, peer_id, cmd)? {
+        tmux::UsageLineOutcome::Sent => {}
+        tmux::UsageLineOutcome::NoText => return Ok(UsageCommand::NoTextSent),
+        tmux::UsageLineOutcome::Incomplete => return Ok(UsageCommand::ScreenChanged),
     }
     let mut result = if cli == "agy" { read_and_close_agy(pane) } else { read_and_close_usage(cli, pane, before, must_be_idle) };
     if cli == "agy" { // whatever the result: an Escape may have been sent
@@ -1985,6 +1988,10 @@ pub(crate) fn probe_peer_usage_locked(
     let (parsed, read_at, open) = match run_usage_command(ws, conn, peer_id, &peer_cfg.cli, &pane, cmd, &before, !force)? {
         UsageCommand::Reading(reading) => (Some(reading), now_iso(), false),
         UsageCommand::AgyReading { reading, read_at, open } => (Some(reading), read_at, open),
+        UsageCommand::NoTextSent => {
+            if let Some(attempt) = &agy_attempt { undo_attempt_time(conn, attempt)?; }
+            (None, now_iso(), false)
+        }
         UsageCommand::ScreenChanged | UsageCommand::NoReading => (None, now_iso(), false),
     };
     if let Some(ref p) = parsed {
@@ -2082,6 +2089,10 @@ pub fn refresh_peer_budget(ws: &Workspace, conn: &Connection, peer_id: &str) -> 
     let (reading, read_at, open) = match run_usage_command(ws, conn, peer_id, &peer.cli, &pane, cmd, &before, true)? {
         UsageCommand::Reading(reading) => (reading, now_iso(), false),
         UsageCommand::AgyReading { reading, read_at, open } => (reading, read_at, open),
+        UsageCommand::NoTextSent => {
+            for attempt in &attempts { undo_attempt_time(conn, attempt)?; }
+            return Ok(ScreenChanged);
+        }
         UsageCommand::ScreenChanged => return Ok(ScreenChanged),
         UsageCommand::NoReading => return Ok(NoReading),
     };

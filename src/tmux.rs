@@ -2746,6 +2746,7 @@ pub fn launch_peers(
     // If any Codex peer requests remote_control, start Codex's managed remote-control daemon
     // FIRST so the TUI attaches to the remote-control-enabled app-server instead of spawning
     // an unmanaged local-only app-server.
+    let mut started_panes = std::collections::HashMap::new();
     for plan in &plans {
         let peer = &ws.config.peers[&plan.peer_id];
         if peer.cli == "codex" && peer.remote_control {
@@ -2819,6 +2820,9 @@ pub fn launch_peers(
                                 prior,
                             )?;
                         }
+                        if let Some(pinned) = started_pane_for_workspace_with_id(ws, &plan.tmux_target, &pane.pane_id) {
+                            started_panes.insert(plan.peer_id.clone(), pinned);
+                        }
                         eprintln!(
                             "peerswarm: {} is already alive in tmux target {}; skipping launch (use `peerswarm restart --peer {}` to relaunch)",
                             plan.peer_id, plan.tmux_target, plan.peer_id
@@ -2854,7 +2858,11 @@ pub fn launch_peers(
         sessions
             .peers
             .insert(plan.peer_id.clone(), plan.session_id.clone());
-        let pane_pid = pane_info(&launched_pane_id).and_then(|(dead, pid)| (!dead).then_some(pid));
+        let started = started_pane_for_workspace_with_id(ws, &plan.tmux_target, &launched_pane_id);
+        let pane_pid = started.as_ref().map(|(pane, _)| pane.pid);
+        if let Some(pinned) = started {
+            started_panes.insert(plan.peer_id.clone(), pinned);
+        }
         conn.execute(
             "UPDATE peers SET
                 session_id = ?1,
@@ -2900,7 +2908,7 @@ pub fn launch_peers(
             if plan.post_start_commands.is_empty() {
                 continue;
             }
-            let Some((started_pane, started_ticks)) = started_pane_for_workspace(ws, &plan.tmux_target) else {
+            let Some((started_pane, started_ticks)) = started_panes.remove(&plan.peer_id) else {
                 log_prompt_not_sent(ws, conn, &plan.peer_id);
                 not_sent.push(format!("{}: {INPUT_REFUSED}, or its process exited", plan.peer_id));
                 continue;
@@ -3345,7 +3353,7 @@ pub fn restart_peers(
 
         let restarted_at = crate::terminal::boot_ms();
         let pane_id = spawn_or_respawn_peer(ws, &plan, &shell_cmd, true, expected_pane.as_ref())?;
-        let started_pinned = started_pane_for_workspace(ws, &plan.tmux_target);
+        let started_pinned = started_pane_for_workspace_with_id(ws, &plan.tmux_target, &pane_id);
         drop(stop_guard); // not held while the CLI starts
 
         sessions
@@ -3353,8 +3361,7 @@ pub fn restart_peers(
             .insert(plan.peer_id.clone(), plan.session_id.clone());
         let pane_pid = started_pinned
             .as_ref()
-            .map(|(p, _)| p.pid)
-            .or_else(|| pane_info(&pane_id).and_then(|(dead, pid)| (!dead).then_some(pid)));
+            .map(|(p, _)| p.pid);
         let now = now_iso();
         conn.execute(
             "UPDATE peers SET
@@ -3713,14 +3720,13 @@ pub fn check_and_recover_crashed_peers(ws: &Workspace, conn: &Connection) -> Res
         let Ok(pane_id) = spawn_or_respawn_peer(ws, &plan, &shell_cmd, true, None) else {
             continue;
         };
-        let started_pinned = started_pane_for_workspace(ws, &plan.tmux_target);
+        let started_pinned = started_pane_for_workspace_with_id(ws, &plan.tmux_target, &pane_id);
         sessions.peers.insert(peer_id.clone(), plan.session_id.clone());
         let _ = sessions.save(&ws.sessions_path);
 
         let pane_pid = started_pinned
             .as_ref()
-            .map(|(p, _)| p.pid)
-            .or_else(|| pane_info(&pane_id).and_then(|(dead, pid)| (!dead).then_some(pid)));
+            .map(|(p, _)| p.pid);
         let now_s = now_iso();
         let _ = conn.execute(
             "UPDATE peers SET
@@ -5075,6 +5081,7 @@ pub fn send_tmux_line(target: &str, text: &str) -> Result<()> {
 /// Types `text` and Enter into a caller-pinned `PaneProcess` with atomic tmux-side guard on every
 /// keystroke (used by usage probes and budget refreshes, #145 R4 I7). Returns `Ok(true)` if both
 /// text and Enter were delivered to the pinned pane/process, `Ok(false)` if refused due to pane/process change.
+#[cfg(test)]
 pub(crate) fn send_tmux_line_guarded(
     pane: &PaneProcess,
     target_label: &str,
@@ -5091,6 +5098,32 @@ pub(crate) fn send_tmux_line_guarded(
         },
     )?;
     Ok(refused.is_none())
+}
+
+/// Distinguishes an explicit refusal before text from a partially sent line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UsageLineOutcome {
+    Sent,
+    NoText,
+    Incomplete,
+}
+
+pub(crate) fn send_usage_line_guarded(
+    pane: &PaneProcess,
+    target_label: &str,
+    text: &str,
+) -> Result<UsageLineOutcome> {
+    let refused = type_line_in_pane(
+        target_label,
+        text,
+        false,
+        TypeGuard::PaneIdentityOnly { pane, require_not_in_mode: true },
+    )?;
+    Ok(match refused {
+        None => UsageLineOutcome::Sent,
+        Some(PANE_CHANGED_BEFORE_TEXT) => UsageLineOutcome::NoText,
+        Some(_) => UsageLineOutcome::Incomplete,
+    })
 }
 
 const NUDGE_REFUSED: &str = "the peer's screen changed or isn't safe to type into, so nothing was typed";
@@ -6199,7 +6232,18 @@ pub(crate) fn wait_to_type_after_start_for_pane(
 pub(crate) fn started_pane_for_workspace(ws: &Workspace, target: &str) -> Option<(PaneProcess, i64)> {
     let (pane, _) = live_pane_for_workspace(ws, target)?;
     let ticks = crate::proc_util::read_proc_stat(pane.pid)?.start_ticks;
-    Some((pane, ticks))
+    (pane_matches_live_pid(&pane) && is_process_alive(pane.pid, ticks)).then_some((pane, ticks))
+}
+
+/// Bind the immediate post-spawn observation to the pane ID returned by launch,
+/// and require that the workspace still resolves that exact pane.
+fn started_pane_for_workspace_with_id(
+    ws: &Workspace,
+    target: &str,
+    launched_id: &str,
+) -> Option<(PaneProcess, i64)> {
+    let (pane, ticks) = started_pane_for_workspace(ws, target)?;
+    (pane.id == launched_id).then_some((pane, ticks))
 }
 
 /// The pane's process and its start time, for `wait_to_type_after_start` tests.
