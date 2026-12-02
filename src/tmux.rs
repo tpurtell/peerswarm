@@ -2008,11 +2008,13 @@ fn verify_session_available_for_workspace(
                     "refusing to launch {label}: tmux session {session_id} already has an occupied ineligible window named '{expected_win}'"
                 );
             }
-        } else if (!p.owner_tag.is_empty() && p.owner_tag != expected_scoped_tag)
+        } else if p.owner_tag != expected_scoped_tag
             || (!p.managed_tag.is_empty() && p.managed_tag != expected_scoped_tag)
         {
+            // Existing legacy-owned panes are resolved/adopted above, not
+            // treated as vacant sessions. Creation needs positive scope here.
             bail!(
-                "refusing to launch {label}: tmux session {session_id} is owned/managed by another target"
+                "refusing to launch {label}: tmux session {session_id} does not have positive ownership proof for this target"
             );
         }
     }
@@ -2962,17 +2964,65 @@ struct VerifiedPaneProcess {
     window_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartExitState {
+    Exited,
+    Waiting,
+    Changed,
+}
+
 impl VerifiedPaneProcess {
-    fn still_owned(&self) -> bool {
-        let Ok(ExactPaneLookup::Found(pane)) = query_exact_pane_by_id(&self.pane_id) else {
-            return false;
-        };
-        !pane.dead && pane.pid == self.pid
-            && pane.session_id == self.session_id && pane.window_id == self.window_id
+    fn same_container(&self, pane: &TmuxPane) -> bool {
+        pane.session_id == self.session_id && pane.window_id == self.window_id
             && self.identity.matches_observed(
                 &pane.pane_id, &pane.session_name, &pane.window_name,
                 &pane.owner_tag, &pane.managed_tag,
             )
+    }
+
+    fn still_owned(&self) -> bool {
+        let Ok(ExactPaneLookup::Found(pane)) = query_exact_pane_by_id(&self.pane_id) else {
+            return false;
+        };
+        !pane.dead && pane.pid == self.pid && self.same_container(&pane)
+    }
+
+    // Pure classification of a successfully observed pane during graceful exit.
+    fn exit_state(&self, pane: &TmuxPane, start_ticks: Option<i64>) -> RestartExitState {
+        if !self.same_container(pane) {
+            return RestartExitState::Changed;
+        }
+        if pane.dead {
+            return RestartExitState::Exited;
+        }
+        if pane.pid != self.pid || start_ticks.is_some_and(|ticks| ticks != self.start_ticks) {
+            return RestartExitState::Changed;
+        }
+        // /proc can disappear just before tmux observes process exit; wait
+        // for actual confirmed dead/absent state, not merely missing /proc.
+        RestartExitState::Waiting
+    }
+}
+
+/// Give the original process a bounded chance to finish after a managed
+/// restart signal. Never force-respawn a newly observed live process.
+fn wait_for_verified_pane_exit(verified: &VerifiedPaneProcess, limit: Duration) -> Result<bool> {
+    let began = std::time::Instant::now();
+    loop {
+        let state = match query_exact_pane_by_id(&verified.pane_id)? {
+            ExactPaneLookup::NotFound => RestartExitState::Exited,
+            ExactPaneLookup::Ambiguous(_) => RestartExitState::Changed,
+            ExactPaneLookup::Found(pane) => {
+                let ticks = (!pane.dead).then(|| read_proc_stat(pane.pid).map(|stat| stat.start_ticks)).flatten();
+                verified.exit_state(&pane, ticks)
+            }
+        };
+        match state {
+            RestartExitState::Exited => return Ok(true),
+            RestartExitState::Changed => return Ok(false),
+            RestartExitState::Waiting if began.elapsed() >= limit => return Ok(false),
+            RestartExitState::Waiting => thread::sleep(Duration::from_millis(100)),
+        }
     }
 }
 
@@ -3226,6 +3276,9 @@ pub fn restart_peers(
                         .with_context(|| format!("refusing to restart {peer_id}: live pane could not be revalidated"))?;
                     if !terminate_verified_pane_process(peer_cfg, &verified, force_kill, true) {
                         bail!("refusing to restart {peer_id}: original process/ownership changed");
+                    }
+                    if !wait_for_verified_pane_exit(&verified, Duration::from_secs(15))? {
+                        bail!("restart not completed for {peer_id}: original pane did not confirm exit within 15 seconds or its ownership changed; no new process was launched");
                     }
                 }
                 Some(pane)
@@ -4746,7 +4799,11 @@ fn send_escape_if(pane: &PaneProcess, screen: &[String], refused: &str) -> Resul
         refused,
     ])?;
     if !out.status.success() {
-        bail!("tmux could not check the usage screen: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if tmux_target_gone_stderr(&stderr) {
+            return Ok("refused".into());
+        }
+        bail!("tmux could not check the usage screen: {}", stderr.trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
@@ -6944,6 +7001,15 @@ mod tests {
             "workspace|ps-demo", "workspace|ps-demo"));
         assert!(identity.format_conditions().is_some());
         assert_eq!(PaneProcess::from_resolved(&pane, "ps-demo:demo").pid, 1234);
+        // Normal graceful restart classification; no process reads or sends.
+        let verified = VerifiedPaneProcess {
+            pane_id: pane.pane_id.clone(), pid: pane.pid, start_ticks: 123,
+            identity, session_id: pane.session_id.clone(), window_id: pane.window_id.clone(),
+        };
+        assert_eq!(verified.exit_state(&pane, Some(123)), RestartExitState::Waiting);
+        let mut exited = pane;
+        exited.dead = true;
+        assert_eq!(verified.exit_state(&exited, None), RestartExitState::Exited);
     }
 
     #[test]
