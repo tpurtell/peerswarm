@@ -34568,3 +34568,162 @@ fn test_duty_steward_routing_mail_and_merge_landing_offload() {
         "when all peers are donors and master is active, --to master must stay on official master"
     );
 }
+
+/// `GET /api/artifact-thumb` (item #213): small previews of image artifacts for the chat.
+/// The images are made here with the `image` crate; nothing is a canned fixture.
+#[test]
+fn test_artifact_thumb_endpoint_auth_paths_sizes_caching_and_refusals() {
+    use peerswarm::server;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    let (_tmp, root) = setup_temp_repo();
+    let ws = Workspace::discover(Some(&root)).unwrap();
+    state::init_workspace(&ws, true).unwrap();
+    let keys = peerswarm::push::ensure_operator_keys(&ws).unwrap();
+
+    let day = ws.data_dir.join("2026/12/03");
+    std::fs::create_dir_all(&day).unwrap();
+    let picture = |w: u32, h: u32| image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 120])));
+    picture(640, 400).save_with_format(day.join("card.png"), image::ImageFormat::Png).unwrap();
+    picture(500, 250).save_with_format(day.join("photo.jpg"), image::ImageFormat::Jpeg).unwrap();
+    picture(400, 200).save_with_format(day.join("anim.gif"), image::ImageFormat::Gif).unwrap();
+    picture(400, 200).save_with_format(day.join("shot.webp"), image::ImageFormat::WebP).unwrap();
+    picture(8193, 4).save_with_format(day.join("huge.png"), image::ImageFormat::Png).unwrap();
+    std::fs::write(day.join("report.md"), "# A report\n").unwrap();
+    std::fs::write(day.join("diagram.svg"), "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>").unwrap();
+    std::fs::write(day.join("fake.png"), "<svg><script>alert(1)</script></svg>").unwrap();
+    // a raw job file, whatever it holds, and a link to one under an image's name
+    picture(64, 64).save_with_format(day.join("job-gate-20261203-000000.log"), image::ImageFormat::Png).unwrap();
+    std::os::unix::fs::symlink(day.join("job-gate-20261203-000000.log"), day.join("looks-fine.png")).unwrap();
+    // a link that leaves the artifact store
+    let outside = root.join("outside.png");
+    picture(64, 64).save_with_format(&outside, image::ImageFormat::Png).unwrap();
+    std::os::unix::fs::symlink(&outside, day.join("escape.png")).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let ver = Arc::new(AtomicU64::new(1));
+    let (stop_bg, ver_bg, ws_bg) = (Arc::clone(&stop), Arc::clone(&ver), ws.clone());
+    let handle = thread::spawn(move || {
+        let _ = server::serve_listener(listener, ws_bg, stop_bg, ver_bg);
+    });
+    let get = |target: &str, extra: &str, auth: bool| -> (String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let token = if auth { format!("X-Operator-Token: {}\r\n", keys.operator_token) } else { String::new() };
+        s.write_all(format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n{token}{extra}\r\n").as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(buf.len());
+        (String::from_utf8_lossy(&buf[..split]).to_string(), buf.get(split + 4..).unwrap_or_default().to_vec())
+    };
+    let thumb = |path: &str, w: &str| get(&format!("/api/artifact-thumb?path={path}&w={w}"), "", true);
+    let header = |head: &str, name: &str| -> String {
+        head.lines().find_map(|l| l.strip_prefix(&format!("{name}: ")).map(str::to_string)).unwrap_or_default()
+    };
+    let dims = |body: &[u8]| {
+        assert_eq!(image::guess_format(body).unwrap(), image::ImageFormat::Png);
+        let img = image::load_from_memory(body).unwrap();
+        (img.width(), img.height())
+    };
+
+    // 1. The same sign-in as every other read
+    let (h, b) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", "", false);
+    assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "{h}");
+    assert!(image::guess_format(&b).is_err(), "nothing of the image is sent without a sign-in");
+
+    // 2. A small PNG at each fixed width, from each raster format, with the headers a browser needs
+    let (h, b) = thumb("data/2026/12/03/card.png", "160");
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    assert_eq!(dims(&b), (160, 100));
+    assert_eq!(header(&h, "Content-Type"), "image/png");
+    assert_eq!(header(&h, "X-Content-Type-Options"), "nosniff");
+    assert_eq!(header(&h, "Content-Disposition"), "inline");
+    assert_eq!(header(&h, "Cache-Control"), "private, max-age=300");
+    assert_eq!(header(&h, "Content-Length"), b.len().to_string());
+    let etag = header(&h, "ETag");
+    assert!(etag.starts_with("\"160-") && etag.ends_with('"') && etag.len() > 12, "{etag}");
+    assert!(b.len() < std::fs::metadata(day.join("card.png")).unwrap().len() as usize, "smaller than the image itself");
+    let (h320, b320) = thumb("2026/12/03/card.png", "320");            // the path may leave out data/, as for /api/artifact
+    assert!(h320.starts_with("HTTP/1.1 200 OK"), "{h320}");
+    assert_eq!(dims(&b320), (320, 200));
+    assert_ne!(header(&h320, "ETag"), etag, "each width is its own preview");
+    for (name, want) in [("photo.jpg", (160, 80)), ("anim.gif", (160, 80)), ("shot.webp", (160, 80))] {
+        let (h, b) = thumb(&format!("data/2026/12/03/{name}"), "160");
+        assert!(h.starts_with("HTTP/1.1 200 OK"), "{name}: {h}");
+        assert_eq!(dims(&b), want, "{name}");
+        assert_eq!(header(&h, "Content-Type"), "image/png", "{name} comes back as a PNG");
+    }
+
+    // 3. Only the fixed widths
+    for w in ["", "0", "100", "161", "640", "4096", "160px", "-1"] {
+        let (h, _) = thumb("data/2026/12/03/card.png", w);
+        assert!(h.starts_with("HTTP/1.1 400 Bad Request"), "w={w}: {h}");
+    }
+    let (h, _) = get("/api/artifact-thumb?path=data/2026/12/03/card.png", "", true);
+    assert!(h.starts_with("HTTP/1.1 400 Bad Request"), "no w: {h}");
+    let (h, _) = get("/api/artifact-thumb?w=160", "", true);
+    assert!(h.starts_with("HTTP/1.1 400 Bad Request"), "no path: {h}");
+
+    // 4. Caching: If-None-Match gets a 304 with no body; a versioned address may be kept for good
+    let (h, b) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", &format!("If-None-Match: {etag}\r\n"), true);
+    assert!(h.starts_with("HTTP/1.1 304 Not Modified"), "{h}");
+    assert!(b.is_empty());
+    assert_eq!(header(&h, "ETag"), etag);
+    let (h, _) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", &format!("If-None-Match: \"other\", W/{etag}\r\n"), true);
+    assert!(h.starts_with("HTTP/1.1 304 Not Modified"), "one of several, and a weak one: {h}");
+    let (h, b) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", "If-None-Match: \"160-0-0-00000000\"\r\n", true);
+    assert!(h.starts_with("HTTP/1.1 200 OK") && !b.is_empty(), "another version's tag: {h}");
+    let (h, _) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", &format!("If-None-Match: {etag}\r\n"), false);
+    assert!(h.starts_with("HTTP/1.1 401 Unauthorized"), "a tag is no sign-in: {h}");
+    let version = etag.trim_matches('"').to_string();
+    let (h, b) = get(&format!("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160&v={version}"), "", true);
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    assert_eq!(header(&h, "Cache-Control"), "private, max-age=31536000, immutable");
+    assert_eq!(dims(&b), (160, 100));
+    let (h, _) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160&v=160-1-1-deadbeef", "", true);
+    assert_eq!(header(&h, "Cache-Control"), "private, max-age=300", "a version that is not the current one is not kept for good");
+    // the file changes: the old tag no longer matches
+    picture(320, 320).save_with_format(day.join("card.png"), image::ImageFormat::Png).unwrap();
+    let (h, b) = get("/api/artifact-thumb?path=data/2026/12/03/card.png&w=160", &format!("If-None-Match: {etag}\r\n"), true);
+    assert!(h.starts_with("HTTP/1.1 200 OK"), "{h}");
+    assert_eq!(dims(&b), (160, 160));
+    assert_ne!(header(&h, "ETag"), etag);
+
+    // 5. The same path checks as /api/artifact
+    for (path, why) in [
+        ("../../etc/passwd", "leaves the store"),
+        ("data/../../outside.png", "leaves the store"),
+        ("/etc/passwd", "an absolute path"),
+        ("data/2026/12/03/escape.png", "a link that leaves the store"),
+        ("data/2026/12/03/job-gate-20261203-000000.log", "a raw job file"),
+        ("data/2026/12/03/looks-fine.png", "a link to a raw job file"),
+    ] {
+        let (h, b) = thumb(path, "160");
+        assert!(h.starts_with("HTTP/1.1 403 Forbidden"), "{why} ({path}): {h}");
+        assert!(image::guess_format(&b).is_err(), "{why}: no image is sent");
+        let (ha, _) = get(&format!("/api/artifact?path={path}&raw=1"), "", true);
+        assert_eq!(h.lines().next(), ha.lines().next(), "{why}: the same answer as /api/artifact");
+    }
+    let (h, _) = thumb("data/2026/12/03/missing.png", "160");
+    assert!(h.starts_with("HTTP/1.1 404 Not Found"), "{h}");
+
+    // 6. Not an image, or too big: refused with a 4xx and no image
+    for (name, status) in [("report.md", "415"), ("diagram.svg", "415"), ("fake.png", "415"), ("huge.png", "413")] {
+        let (h, b) = thumb(&format!("data/2026/12/03/{name}"), "160");
+        assert!(h.starts_with(&format!("HTTP/1.1 {status} ")), "{name}: {h}");
+        assert_eq!(header(&h, "Content-Type"), "application/json", "{name}");
+        assert!(serde_json::from_slice::<serde_json::Value>(&b).unwrap()["error"].is_string(), "{name}");
+    }
+    let big = day.join("big.png");
+    std::fs::File::create(&big).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+    let (h, _) = thumb("data/2026/12/03/big.png", "160");
+    assert!(h.starts_with("HTTP/1.1 413 "), "a file over 16 MiB: {h}");
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

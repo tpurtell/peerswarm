@@ -774,6 +774,16 @@
   .atts { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; min-width: 0; }
   /* A bubble shrinks to fit its contents and an image has no size until it loads, so the grid is given its width outright
      and each cell its aspect ratio: the bubble is its final height from the first paint. */
+  /* Artifacts linked in a message (item #213): images as small previews that sit side by side, other files as a chip. */
+  .arts { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0; }
+  .artimg { display: inline-block; width: 88px; height: 88px; padding: 0; margin: 2px 6px 2px 0; border-radius: 10px; overflow: hidden; background: var(--mute-bg); vertical-align: top; cursor: zoom-in; }
+  .arts .artimg { margin: 0; }
+  .artimg img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .artfile { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; min-height: 40px; padding: 4px 10px 4px 6px; margin: 2px 0; border: 1px solid var(--line); border-radius: 10px; background: var(--surf2); color: var(--tx); cursor: pointer; vertical-align: middle; }
+  .artfile .atti { width: 30px; height: 30px; border-radius: 7px; flex: none; }
+  .artfile .attn { min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+  .artfile .attn b { font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .artfile .attn small { font-size: 12px; color: var(--tx3); }
   .attimgs { display: grid; gap: 4px; grid-template-columns: 1fr; width: min(280px, 72vw); max-width: 100%; }
   .attimgs.many { grid-template-columns: 1fr 1fr; width: min(320px, 76vw); }
   .attimg { display: block; padding: 0; border-radius: 10px; overflow: hidden; background: var(--mute-bg); min-width: 0; width: 100%; }
@@ -3159,7 +3169,7 @@ function mailRow(m) {
     <div class="meta"><span class="tag mono" data-copy="mail #${m.id}">mail #${m.id}</span>${m.priority && m.priority !== 'normal' ? tag(m.priority, m.priority === 'urgent' ? 'blocked' : 'p1') : ''}${m.tier_hint ? tag(m.tier_hint, 'viol') : ''}
       <span>${m.acked_at ? 'acked ' + agoWords(m.acked_at) : m.read_at ? 'read ' + agoWords(m.read_at) : unread ? 'unread' : 'read in the chat'}</span></div>
     ${attStrip(m.attachments)}
-    ${m.item_id || inThread > 1 || m.artifact_path ? `<div class="meta">${m.item_id ? chip('item', m.item_id) : ''}${inThread > 1 ? chip('thread', m.thread_id) : ''}${m.artifact_path ? chip('artifact', m.artifact_path) : ''}</div>` : ''}`;
+    ${m.item_id || inThread > 1 || m.artifact_path ? `<div class="meta">${m.item_id ? chip('item', m.item_id) : ''}${inThread > 1 ? chip('thread', m.thread_id) : ''}${m.artifact_path ? artAttached(m.artifact_path) : ''}</div>` : ''}`;
   return xp('mail:' + m.id, head, body, '', m.body_truncated ? `mail:${m.id}` : '');
 }
 function renderSwarm() {
@@ -5215,7 +5225,7 @@ function renderChat(toEnd) {
     const showSubj = m.subject && body && !body.startsWith(m.subject.slice(0, 40)) && !/^re:/i.test(m.subject) && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(m.subject));
     return sep + `<div class="bub ${me ? 'me' : 'them'}" data-mid="${esc(m.id ?? '')}" ${me ? '' : `style="--pc:${pvar(m.from)}"`}>
       ${!me ? `<div class="bub-w">${esc(m.from)}${m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : ''}</div>` : (m.to === 'all' && peer !== 'all' ? '<div class="bub-w">to everyone</div>' : '')}
-      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? renderBody(body, me) : ''}${attStrip(m.attachments)}
+      ${showSubj ? `<div style="font-weight:700">${fmtRefs(m.subject)}</div>` : ''}${body && !(hasAtt && /^\[\d+ (screenshots?|files?|attachments?)/.test(body)) ? renderBody(body, me) : ''}${attStrip(m.attachments)}${m.artifact_path ? `<div class="arts">${artAttached(m.artifact_path)}</div>` : ''}
       ${Array.isArray(m.context_refs) && m.context_refs.length ? ctxRow(m.context_refs) : (m.item_id ? `<div class="meta">${chip('item', m.item_id)}</div>` : '')}
       <div class="bub-m">${clock(m.created_at)}${state ? ' · ' + state : ''}</div></div>`;
   }).join('');
@@ -6972,10 +6982,13 @@ function zoomApply() {
 function zoomSet(s) { ZOOM.s = Math.max(1, Math.min(6, s)); if (ZOOM.s === 1) { ZOOM.x = 0; ZOOM.y = 0; } zoomApply(); }
 function openImage(id) {
   const a = ATT_SEEN[id]; if (!a) return;
+  openImageUrl(a.name, attUrl(a, attThumbW()), attUrl(a));
+}
+function openImageUrl(name, thumbUrl, fullUrl) { // the viewer for any image the dashboard serves: an upload, or an artifact
   const img = $('imgFull');
-  $('imgTitle').textContent = a.name || 'Image'; $('imgOpen').href = attUrl(a);
-  img.alt = a.name || 'image'; img.src = attUrl(a, attThumbW());   // the thumbnail is already here; the full image replaces it when it has loaded
-  const full = new Image(); full.onload = () => { if ($('imgOpen').getAttribute('href') === attUrl(a)) img.src = full.src; }; full.src = attUrl(a);
+  $('imgTitle').textContent = name || 'Image'; $('imgOpen').href = fullUrl;
+  img.alt = name || 'image'; img.src = thumbUrl;   // the thumbnail is already here; the full image replaces it when it has loaded
+  const full = new Image(); full.onload = () => { if ($('imgOpen').getAttribute('href') === fullUrl) img.src = full.src; }; full.src = fullUrl;
   ZOOM.pts.clear(); zoomSet(1);
   openSheet('imgSheet');
 }
@@ -7247,8 +7260,47 @@ let MD_CTX = null, MD_LITE = false, MD_MSG = false;
 function mdBody(text, ctx, cls) {
   if (text == null || text === '') return '';
   const prev = [MD_CTX, MD_MSG]; MD_CTX = ctx || null; MD_MSG = true;
-  try { return `<div class="doc msg${cls ? ' ' + cls : ''}">${mdDoc(String(text), null)}</div>`; } finally { MD_CTX = prev[0]; MD_MSG = prev[1]; }
+  try { return `<div class="doc msg${cls ? ' ' + cls : ''}">${artGrid(mdDoc(String(text), null))}</div>`; } finally { MD_CTX = prev[0]; MD_MSG = prev[1]; }
 }
+// ---------- Artifacts linked in a message (item #213) ----------
+// A Markdown link or image whose address is a file in the artifact store is shown by what the file is:
+//   png, jpg, webp, gif   a small preview from /api/artifact-thumb; a tap opens the image viewer with the full image
+//   md                    a link that opens the document viewer, drawn as Markdown (as before)
+//   anything else         a chip with the file's name, and its size when the snapshot lists it; a tap opens the viewer
+// An SVG is "anything else": it is never drawn from its own markup, here or in the viewer.
+const ART_IMAGE = /\.(png|jpe?g|webp|gif)$/i;
+function artKind(path) { return ART_IMAGE.test(path) ? 'image' : /\.(md|markdown|mdx)$/i.test(path) ? 'md' : 'file'; }
+function artName(path) { return String(path).split('/').pop() || 'file'; }
+function artThumbUrl(path, w) { return `/api/artifact-thumb?path=${encodeURIComponent(path)}&w=${w}`; }   // the server has two widths: 160 and 320
+function artFullUrl(path) { return `/api/artifact?path=${encodeURIComponent(path)}&raw=1`; }
+function artImage(path, alt) { // 88 px square on the page: the 160 preview, or the 320 one on a dense screen
+  const name = alt || artName(path);
+  return `<button class="artimg" data-act="art-view" data-path="${esc(path)}" aria-label="Open the image ${esc(name)}"><img loading="lazy" decoding="async" width="88" height="88" alt="${esc(name)}" src="${esc(artThumbUrl(path, 160))}" srcset="${esc(artThumbUrl(path, 160))} 1x, ${esc(artThumbUrl(path, 320))} 2x"></button>`;
+}
+function artFile(path, label) {
+  const a = artifactByPath(path), size = a && a.size_bytes != null ? fmtBytes(a.size_bytes) + ' · ' : '';
+  return `<span class="artfile" role="button" tabindex="0" data-act="artifact" data-path="${esc(path)}"><span class="atti" aria-hidden="true">${esc(attExt(path) || 'file').slice(0, 4)}</span><span class="attn"><b>${label || esc(artName(path))}</b><small>${size}opens here</small></span></span>`;
+}
+// text: what was written between the brackets (raw); label: the same, already drawn and escaped.
+function artLink(path, text, label) {
+  const kind = MD_LITE ? 'md' : artKind(path);                 // a one-line preview keeps the plain link
+  if (kind === 'image') return artImage(path, text);
+  if (kind === 'file') return artFile(path, text ? label : '');
+  return `<span class="fileref" role="button" tabindex="0" data-act="artifact" data-path="${esc(path)}">${label}</span>`;
+}
+// Previews that follow one another, with only spaces or line breaks between, become one grid.
+function artGrid(html) {
+  return html.replace(/<button class="artimg"[^>]*><img [^>]*><\/button>(?:(?:\s|<br>)*<button class="artimg"[^>]*><img [^>]*><\/button>)+/g,
+    (run) => `<span class="arts">${run.replace(/(<\/button>)(?:\s|<br>)+/g, '$1')}</span>`);
+}
+// A message's own attached artifact (mail --artifact): the same preview or chip, under the message.
+function artAttached(path) {
+  const rel = relArtifact(path);
+  if (!rel || isLinkPath(path) || isRawJobFilePath(rel)) return chip('artifact', path);
+  const kind = artKind(rel);
+  return kind === 'image' ? artImage(rel, '') : kind === 'file' ? artFile(rel, '') : chip('artifact', path);
+}
+function openArtImage(path) { openImageUrl(artName(path), artThumbUrl(path, 320), artFullUrl(path)); }
 function mdCut(text) { // a text the server cut short (the slim snapshot keeps 300 characters): drop the stump of a table or an open code block, so no half-drawn block shows while the rest loads
   let lines = String(text || '').replace(/\r\n?/g, '\n').split('\n'), fence = null, cutAt = -1;
   for (let i = 0; i < lines.length; i++) {
@@ -7382,7 +7434,10 @@ function mdArtifactPath(url, base) { // a relative link to another file in the a
   if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith('//') || url.startsWith('#')) return null;
   const abs = relArtifact(url);
   if (url.startsWith('/')) return abs && abs.startsWith('data/') ? abs : null;
-  if (!base) return null;
+  if (!base) { // a message has no folder of its own: only a path written from the artifact store's root, data/…, is one
+    const p = url.split(/[?#]/)[0];
+    return /^data\/[\w.@+-]+(?:\/[\w.@+-]+)*\.[a-z0-9]{1,6}$/i.test(p) && !/(^|\/)\.\.?(\/|$)/.test(p) ? p : null;
+  }
   const parts = base.split('/').slice(0, -1);
   for (const seg of url.split(/[?#]/)[0].split('/')) { if (seg === '..') parts.pop(); else if (seg && seg !== '.') parts.push(seg); }
   const p = parts.join('/');
@@ -7470,7 +7525,7 @@ function mdInline(raw, base) {
     const label = text ? mdEmph(text, true).replace(/\u0000(\d+)\u0000/g, (m, k) => plain[Number(k)] ?? '') : esc(url);
     const href = mdSafeHref(url), art = href || MD_EXTERNAL ? null : mdArtifactPath(url, base);
     return hold(href ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${bang ? 'image: ' : ''}${label}</a>`
-      : art ? `<span class="fileref" role="button" tabindex="0" data-act="artifact" data-path="${esc(art)}">${label}</span>`
+      : art ? artLink(art, text, label)
       : label);                                    // any other scheme (javascript:, data:, …) is shown as plain text
   });
   return linkify(t, mdEmph).replace(/\u0000(\d+)\u0000/g, (m, k) => held[Number(k)] ?? '');
@@ -10216,6 +10271,7 @@ const ACT = {
   'chat-attach'() { if (!isUnlocked()) { openSettings('Unlock this device to attach.', true); return; } $('chatFile').click(); },
   'att-remove'(d) { removeAttachment(d.key); },
   'att-view'(d) { openImage(d.id); },
+  'art-view'(d) { openArtImage(d.path); },
   'att-open'(d) { openAttText(d.id); },
   settings() { openSettings(); },
   'budget-refresh'(d) { budgetRefresh(d.id, d.acct || ''); },

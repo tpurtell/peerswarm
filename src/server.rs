@@ -815,6 +815,7 @@ pub(crate) fn handle_connection(
     let mut tailscale_login_hdr = String::new();
     let mut tailscale_name_hdr = String::new();
     let mut accept_gzip = false;
+    let mut if_none_match_hdr = String::new();
     let mut hdr = String::new();
     loop {
         hdr.clear();
@@ -873,6 +874,9 @@ pub(crate) fn handle_connection(
                 }
                 "user-agent" => {
                     user_agent_hdr = vt.to_string();
+                }
+                "if-none-match" => {
+                    if_none_match_hdr = vt.to_string();
                 }
                 "tailscale-user-login" => {
                     tailscale_login_hdr = vt.to_string();
@@ -1997,6 +2001,16 @@ pub(crate) fn handle_connection(
             let raw = parse_bool_param(query, "raw");
             serve_artifact(&mut stream, &ws, &rel, raw, accept_gzip, renew_cookie.as_deref())
         }
+        "/api/artifact-thumb" => {
+            let Some(rel) = parse_query_param(query, "path") else {
+                return write_json_error(&mut stream, 400, "missing ?path= parameter");
+            };
+            let Some(w) = artifact::artifact_thumb_width(parse_query_param(query, "w").as_deref()) else {
+                return write_json_error(&mut stream, 400, "w must be 160 or 320");
+            };
+            let v = parse_query_param(query, "v");
+            serve_artifact_thumb(&mut stream, &ws, &rel, w, v.as_deref(), &if_none_match_hdr, renew_cookie.as_deref())
+        }
         "/api/job-log" => {
             let Some(id_s) = parse_query_param(query, "id") else {
                 return write_json_error(&mut stream, 400, "missing ?id= parameter");
@@ -2494,6 +2508,107 @@ fn handle_sse_stream(
 const RAW_JOB_FILE_REFUSAL: &str =
     "raw job logs, scripts, and unit files are not served via /api/artifact; open the job page instead";
 
+/// The file a `?path=` under work/data names, after every check `/api/artifact` makes: no private OCR diagnostics and
+/// no raw job files (by name, and again by where the path leads once links are followed), nothing outside the
+/// artifact store, and only a real file. `/api/artifact-thumb` uses the same checks.
+fn resolve_served_artifact(ws: &Workspace, rel_raw: &str) -> std::result::Result<(String, std::path::PathBuf), (u16, &'static str)> {
+    const PRIVATE_OCR: &str = "private OCR diagnostic files are never served via /api/artifact";
+    const OUTSIDE: &str = "path outside artifacts directory forbidden";
+    let rel = url_decode(rel_raw);
+    if crate::ocr::is_private_ocr_diag_rel(&rel) {
+        return Err((403, PRIVATE_OCR));
+    }
+    if jobs::is_raw_job_file_rel(&rel) {
+        return Err((403, RAW_JOB_FILE_REFUSAL));
+    }
+    if rel.contains("..") || rel.starts_with('/') {
+        return Err((403, OUTSIDE));
+    }
+    let candidate = if rel.starts_with("data/") {
+        ws.work_dir.join(&rel)
+    } else {
+        ws.data_dir.join(&rel)
+    };
+    let Ok(base) = ws.data_dir.canonicalize() else {
+        return Err((404, "artifacts directory not initialized"));
+    };
+    let Ok(resolved) = candidate.canonicalize() else {
+        return Err((404, "artifact not found"));
+    };
+    if crate::ocr::is_private_ocr_diag_path(ws, &resolved) {
+        return Err((403, PRIVATE_OCR));
+    }
+    if jobs::is_raw_job_file_path(ws, &resolved) {
+        return Err((403, RAW_JOB_FILE_REFUSAL));
+    }
+    if !resolved.starts_with(&base) || !resolved.is_file() {
+        return Err((403, OUTSIDE));
+    }
+    Ok((rel, resolved))
+}
+
+/// `GET /api/artifact-thumb?path=<under work/data>&w=160|320[&v=<version>]`: a small PNG of an image artifact.
+/// The answer carries an ETag (the preview's version) and `If-None-Match` gets a 304. An address whose `v` is the
+/// current version may be kept for good; any other is kept for five minutes and then checked again.
+fn serve_artifact_thumb(
+    stream: &mut TcpStream,
+    ws: &Workspace,
+    rel_raw: &str,
+    w: u32,
+    v: Option<&str>,
+    if_none_match: &str,
+    renew_cookie: Option<&str>,
+) -> Result<()> {
+    let resolved = match resolve_served_artifact(ws, rel_raw) {
+        Ok((_, path)) => path,
+        Err((status, msg)) => return write_json_error(stream, status, msg),
+    };
+    if !artifact::is_thumbable_artifact(&resolved) {
+        return write_json_error(stream, 415, "only png, jpg, gif and webp images have previews");
+    }
+    let meta = std::fs::metadata(&resolved)?;
+    let version = artifact::artifact_thumb_version(&resolved, &meta, w);
+    let etag = format!("\"{version}\"");
+    let cache = if v == Some(version.as_str()) {
+        "private, max-age=31536000, immutable"
+    } else {
+        "private, max-age=300"
+    };
+    let cookie_line = renew_cookie.map(|c| format!("Set-Cookie: {c}\r\n")).unwrap_or_default();
+    let known = if_none_match.split(',').map(|t| t.trim().trim_start_matches("W/")).any(|t| t == etag || t == "*");
+    if known {
+        let header = format!(
+            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nCache-Control: {cache}\r\n{cookie_line}Connection: close\r\n\r\n"
+        );
+        stream.write_all(header.as_bytes())?;
+        stream.flush()?;
+        return Ok(());
+    }
+    let bytes = match artifact::build_artifact_thumb(&resolved, w) {
+        Ok(b) => b,
+        Err(e) if e.status == 503 => {
+            let body = serde_json::json!({ "error": e.message }).to_string();
+            let header = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nRetry-After: 1\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes())?;
+            stream.write_all(body.as_bytes())?;
+            stream.flush()?;
+            return Ok(());
+        }
+        Err(e) => return write_json_error(stream, e.status, e.message),
+    };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nContent-Disposition: inline\r\nX-Content-Type-Options: nosniff\r\nETag: {etag}\r\nCache-Control: {cache}\r\n{cookie_line}Connection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&bytes)?;
+    stream.flush()?;
+    Ok(())
+}
+
 fn serve_artifact(
     stream: &mut TcpStream,
     ws: &Workspace,
@@ -2502,44 +2617,10 @@ fn serve_artifact(
     accept_gzip: bool,
     renew_cookie: Option<&str>,
 ) -> Result<()> {
-    let rel = url_decode(rel_raw);
-    if crate::ocr::is_private_ocr_diag_rel(&rel) {
-        return write_json_error(
-            stream,
-            403,
-            "private OCR diagnostic files are never served via /api/artifact",
-        );
-    }
-    if jobs::is_raw_job_file_rel(&rel) {
-        return write_json_error(stream, 403, RAW_JOB_FILE_REFUSAL);
-    }
-    if rel.contains("..") || rel.starts_with('/') {
-        return write_json_error(stream, 403, "path outside artifacts directory forbidden");
-    }
-    let candidate = if rel.starts_with("data/") {
-        ws.work_dir.join(&rel)
-    } else {
-        ws.data_dir.join(&rel)
+    let (rel, resolved) = match resolve_served_artifact(ws, rel_raw) {
+        Ok(found) => found,
+        Err((status, msg)) => return write_json_error(stream, status, msg),
     };
-    let Ok(base) = ws.data_dir.canonicalize() else {
-        return write_json_error(stream, 404, "artifacts directory not initialized");
-    };
-    let Ok(resolved) = candidate.canonicalize() else {
-        return write_json_error(stream, 404, "artifact not found");
-    };
-    if crate::ocr::is_private_ocr_diag_path(ws, &resolved) {
-        return write_json_error(
-            stream,
-            403,
-            "private OCR diagnostic files are never served via /api/artifact",
-        );
-    }
-    if jobs::is_raw_job_file_path(ws, &resolved) {
-        return write_json_error(stream, 403, RAW_JOB_FILE_REFUSAL);
-    }
-    if !resolved.starts_with(&base) || !resolved.is_file() {
-        return write_json_error(stream, 403, "path outside artifacts directory forbidden");
-    }
     if raw_mode {
         // §1.2 (`artifact.raw`): ONLY safe raster images may be served raw; NEVER svg/html/scripts!
         let ext = resolved
@@ -4784,6 +4865,7 @@ fn status_reason(status: u16) -> &'static str {
         410 => "Gone",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
         429 => "Too Many Requests",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
