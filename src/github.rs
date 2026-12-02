@@ -564,14 +564,22 @@ pub fn create_pr_for_item(
     // POST returns causal mutation evidence. An ambiguous/failed call is never
     // retried as a new create; callers can inspect GitHub manually.
     let response=gh_json(&["api","--method","POST",&endpoint,"-f",&title_arg,"-f",&body_arg,"-f",&head_arg,"-f",&base_arg,"-F",&draft_arg],
-        std::time::Instant::now()+std::time::Duration::from_secs(120))?;
+        std::time::Instant::now()+std::time::Duration::from_secs(120))
+        .context("PR create request did not return confirmed success; inspect GitHub before retrying")?;
     let finished_at = chrono::Utc::now().to_rfc3339();
-    let pr_num=response["number"].as_i64().filter(|n|*n>0).context("created PR response missing number")?;
-    let url=response["html_url"].as_str().filter(|s|s.eq_ignore_ascii_case(&format!("https://github.com/{repo}/pull/{pr_num}")))
-        .context("created PR response missing expected URL")?.to_owned();
+    let pr_num = response["number"].as_i64().filter(|n| *n > 0)
+        .context("GitHub create returned success but no usable PR number; inspect GitHub before retrying")?;
+    let url = format!("https://github.com/{repo}/pull/{pr_num}");
+    if !response["html_url"].as_str().is_some_and(|returned| returned.eq_ignore_ascii_case(&url)) {
+        // The mutation already returned success. Do not claim a trusted local
+        // link/receipt from an inconsistent identity or print an arbitrary URL.
+        eprintln!("warning: PR #{pr_num} creation succeeded but response URL did not match {repo}; no local link or receipt saved; inspect GitHub before retrying");
+        return Ok((pr_num, url));
+    }
     let mut config=ws.config.github.clone();
     // gh_repo may resolve a repository when github.repo is unset. Keep the
-    // explicit repo-scoped link but do not reinterpret old convenience fields.
+    // explicit repo-scoped link, but do not persist or reinterpret an unscoped
+    // item PR number that could later be attributed to a different primary repo.
     if !config.watch_repos.iter().any(|r|r.eq_ignore_ascii_case(&repo)) {config.watch_repos.push(repo.clone());}
     let primary=config.repo.as_deref().is_some_and(|r|r.eq_ignore_ascii_case(&repo));
     if primary {
@@ -582,8 +590,20 @@ pub fn create_pr_for_item(
         }
     }
     match crate::github_intake::record_pr_link(conn,&config,&repo,pr_num,Some(item.id),None) {
-        Ok(()) if primary=>{conn.execute("UPDATE items SET gh_pr_number=?1,branch=?2,updated_at=?3 WHERE id=?4",params![pr_num,branch,now_iso(),item.id])?;},
-        Ok(())=>{},
+        Ok(()) => {
+            // Branch is local metadata; the PR convenience number is scoped
+            // implicitly by the explicitly configured primary repo.
+            let updated = if primary {
+                conn.execute("UPDATE items SET gh_pr_number=?1,branch=?2,updated_at=?3 WHERE id=?4",
+                    params![pr_num,branch,now_iso(),item.id])
+            } else {
+                conn.execute("UPDATE items SET branch=?1,updated_at=?2 WHERE id=?3",
+                    params![branch,now_iso(),item.id])
+            };
+            if let Err(error) = updated {
+                eprintln!("warning: PR #{pr_num} created and linked, but item metadata update failed: {error}; do not retry creation");
+            }
+        },
         Err(e)=>eprintln!("warning: PR association not persisted: {e}"),
     }
     // Even a link conflict must not prevent independent receipt validation.

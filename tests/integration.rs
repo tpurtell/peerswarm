@@ -19964,6 +19964,9 @@ fn test_native_pr_operation_cli_mocked_receipt_and_merge_link() {
     std::fs::write(&fake_gh,r#"#!/usr/bin/python3
 import datetime,email.utils,json,os,pathlib,sys
 root=pathlib.Path(os.environ['GH_FIXTURE']);args=sys.argv[1:]
+mode=(root/'mode').read_text() if (root/'mode').exists() else ''
+if args==['repo','view','--json','nameWithOwner','--jq','.nameWithOwner']:
+ print('demo/project');sys.exit(0)
 if args==['api','repos/demo/project/git/ref/heads/dev']:
  print(json.dumps({'ref':'refs/heads/dev','object':{'type':'commit','sha':(root/'base-sha').read_text()}}))
  sys.exit(0)
@@ -19975,7 +19978,14 @@ if args[:3]==['api','--method','POST']:
 else: now=(root/'time').read_text()
 r=json.loads((root/'create.json').read_text().replace('__TIME__',now))
 if args[:3]==['api','--method','POST']:
- print(json.dumps(r['proof']['operation']['response']))
+ response=r['proof']['operation']['response']
+ if mode=='mismatched-url':
+  response['number']=22;response['html_url']='https://github.com/demo/other/pull/22'
+ elif mode=='missing-number':
+  response.pop('number',None)
+ elif mode=='unconfigured':
+  response['number']=23;response['html_url']='https://github.com/demo/project/pull/23'
+ print(json.dumps(response))
 elif args==['api','repos/demo/project/pulls/19']:
  print(json.dumps(r['pull']))
 elif args==['api','repos/demo/project/issues/19']:
@@ -20022,6 +20032,31 @@ else: sys.exit(8)
     assert!(!diagnostic.contains('\u{202e}'));
     assert!(!diagnostic.contains('\u{2028}'));
     assert!(diagnostic.len()<1200);
+    // One confirmed POST with inconsistent URL is returned non-fatally, but
+    // never attributed as trusted evidence. A missing number advises against retry.
+    std::fs::write(root.join("mode"),"mismatched-url").unwrap();
+    let out = run(&["gh","pr-create","--item","1","--branch","work/codex/fixture"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("inspect GitHub before retrying"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("demo/other"));
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_native_pr_links WHERE number=22",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(conn.query_row("SELECT COUNT(*) FROM gh_pr_receipts WHERE number=22",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    std::fs::write(root.join("mode"),"missing-number").unwrap();
+    let out = run(&["gh","pr-create","--item","1","--branch","work/codex/fixture"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("inspect GitHub before retrying"));
+
+    // Without a configured primary, keep the repository-scoped native link
+    // and local branch but do not misattribute a legacy unscoped PR number.
+    let cfg = std::fs::read_to_string(&cfg_path).unwrap().replace("repo = \"demo/project\"\n", "");
+    std::fs::write(&cfg_path,cfg).unwrap();
+    conn.execute("INSERT INTO items(id,title,gh_pr_number,created_at,updated_at) VALUES(2,'Unconfigured fixture',77,'now','now')",[]).unwrap();
+    std::fs::write(root.join("mode"),"unconfigured").unwrap();
+    let out = run(&["gh","pr-create","--item","2","--branch","work/codex/fixture"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let fields:(i64,String)=conn.query_row("SELECT gh_pr_number,branch FROM items WHERE id=2",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(fields,(77,"work/codex/fixture".into()));
+    assert_eq!(conn.query_row("SELECT item_id FROM gh_native_pr_links WHERE repo='demo/project' AND number=23",[],|r|r.get::<_,i64>(0)).unwrap(),2);
 }
 
 #[test]

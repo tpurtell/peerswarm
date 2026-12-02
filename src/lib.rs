@@ -2650,23 +2650,54 @@ pub fn run(cli: Cli) -> Result<i32> {
                     // An explicit local association and causal operation proof
                     // are independent. A link conflict cannot suppress a valid
                     // receipt, and an invalid receipt cannot undo a saved link.
-                    let parsed=receipt_file.map(|path|github_intake::read_receipt_file(&path));
-                    let link_result=(item.is_some()||merge.is_some()).then(|| {
-                        let expected=parsed.as_ref().and_then(|r|r.as_ref().ok()).map(|r|&r.expected);
-                        github_intake::record_pr_link_parts(&conn,&ws.config.github,&repo,number,item,merge,expected)
+                    let parsed = receipt_file.map(|path| github_intake::read_receipt_file(&path));
+                    let link_result = (item.is_some() || merge.is_some()).then(|| {
+                        let expected = parsed.as_ref().and_then(|r| r.as_ref().ok()).map(|r| &r.expected);
+                        github_intake::record_pr_link_parts(&conn, &ws.config.github, &repo, number, item, merge, expected)
                     });
-                    let receipt_result=parsed.map(|r|r.and_then(|receipt|github_intake::record_pr_receipt(&conn,&ws.config.github,&repo,number,&receipt)));
-                    let part_status=|part:&Option<Result<()>>| match part {None=>"not_requested",Some(Ok(()))=>"saved",Some(Err(_))=>"failed"};
-                    let part_error=|part:&Option<Result<()>>|part.as_ref().and_then(|r|r.as_ref().err()).map(ToString::to_string);
-                    let (merge_link_status,item_link_status,merge_link_error,item_link_error,link_error)=match &link_result {
-                        None=>("not_requested","not_requested",None,None,None),
-                        Some(Ok(parts))=>(part_status(&parts.merge),if parts.item_skipped.is_some(){"skipped"}else{part_status(&parts.item)},
-                            part_error(&parts.merge),parts.item_skipped.map(str::to_owned).or_else(||part_error(&parts.item)),
-                            part_error(&parts.merge).or_else(||part_error(&parts.item))),
-                        Some(Err(e))=>(if merge.is_some(){"failed"}else{"not_requested"},if item.is_some(){"failed"}else{"not_requested"},
-                            merge.map(|_|e.to_string()),item.map(|_|e.to_string()),Some(e.to_string())),
+                    let receipt_result = parsed.map(|r| {
+                        r.and_then(|receipt| github_intake::record_pr_receipt(&conn, &ws.config.github, &repo, number, &receipt))
+                    });
+                    let part_status = |part: &Option<Result<()>>| match part {
+                        None => "not_requested",
+                        Some(Ok(())) => "saved",
+                        Some(Err(_)) => "failed",
                     };
-                    let link_status=if link_error.is_some(){"failed"}else if merge_link_status=="saved"||item_link_status=="saved"{"saved"}else{"not_requested"};
+                    let part_error = |part: &Option<Result<()>>| {
+                        part.as_ref().and_then(|r| r.as_ref().err()).map(ToString::to_string)
+                    };
+                    let (merge_link_status, item_link_status, merge_link_error, item_link_error, link_error) =
+                        match &link_result {
+                            None => ("not_requested", "not_requested", None, None, None),
+                            Some(Ok(parts)) => {
+                                let merge_error = part_error(&parts.merge);
+                                let item_error = parts.item_skipped.map(str::to_owned)
+                                    .or_else(|| part_error(&parts.item));
+                                (
+                                    part_status(&parts.merge),
+                                    if parts.item_skipped.is_some() { "skipped" } else { part_status(&parts.item) },
+                                    merge_error.clone(),
+                                    item_error.clone(),
+                                    merge_error.or(item_error),
+                                )
+                            }
+                            Some(Err(e)) => (
+                                if merge.is_some() { "failed" } else { "not_requested" },
+                                if item.is_some() { "failed" } else { "not_requested" },
+                                merge.map(|_| e.to_string()),
+                                item.map(|_| e.to_string()),
+                                Some(e.to_string()),
+                            ),
+                        };
+                    // Aggregate success never hides a failed/skipped requested part;
+                    // the separate statuses retain partial-save evidence.
+                    let link_status = if merge_link_status == "failed" || matches!(item_link_status, "failed" | "skipped") {
+                        "failed"
+                    } else if merge_link_status == "saved" || item_link_status == "saved" {
+                        "saved"
+                    } else {
+                        "not_requested"
+                    };
                     let receipt_status=match &receipt_result {
                         None=>"not_requested",Some(Ok(github_intake::ReceiptStatus::Pending))=>"pending",
                         Some(Ok(github_intake::ReceiptStatus::Applied))=>"applied",
