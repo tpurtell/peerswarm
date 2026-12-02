@@ -4290,7 +4290,9 @@ mod tests {
         let path = tmp.path().join("old.db");
         {
             let c = db::open_db(&path).unwrap();
-            c.execute_batch("ALTER TABLE summarizer_calls DROP COLUMN finished_at;
+            c.execute_batch("DROP TRIGGER IF EXISTS trg_schema_meta_no_downgrade_insert;
+                DROP TRIGGER IF EXISTS trg_schema_meta_no_downgrade_update;
+                ALTER TABLE summarizer_calls DROP COLUMN finished_at;
                 ALTER TABLE summarizer_calls DROP COLUMN source_hash;
                 UPDATE schema_meta SET value='20' WHERE key='version';
                 INSERT INTO summarizer_calls(entity_type,entity_id,ok,created_at)
