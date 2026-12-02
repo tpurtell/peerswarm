@@ -1,10 +1,12 @@
 use crate::config::{ensure_not_worker_for_db_path, Workspace};
 use crate::models::{now_iso, EventRecord};
-use anyhow::{Context, Result};
-use rusqlite::{params, Connection};
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
+// Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
 pub const SCHEMA_VERSION: &str = "23";
 
 const SCHEMA_SQL: &str = r#"
@@ -481,6 +483,346 @@ CREATE TABLE IF NOT EXISTS operator_send_dedupe (
 );
 "#;
 
+const ENSURED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("peers", "active_account_id", "TEXT"),
+    ("peers", "desired_state", "TEXT NOT NULL DEFAULT 'stopped'"),
+    ("peers", "schedule_state", "TEXT NOT NULL DEFAULT 'active'"),
+    ("peers", "schedule_note", "TEXT"),
+    ("peers", "restart_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("peers", "last_restart_at", "TEXT"),
+    ("peers", "status_evidence", "TEXT"),
+    ("peers", "status_dismissed_status", "TEXT"),
+    ("peers", "status_dismissed_hash", "TEXT"),
+    ("peers", "status_dismissed_at", "TEXT"),
+    ("merges", "review_tier", "TEXT NOT NULL DEFAULT 'standard'"),
+    ("merges", "reviewer_peer", "TEXT"),
+    ("merges", "closes_item", "INTEGER NOT NULL DEFAULT 0"),
+    ("resource_tickets", "fenced_job_id", "INTEGER"),
+    ("resource_tickets", "job_id", "INTEGER"),
+    ("resource_tickets", "task", "TEXT"),
+    ("resource_tickets", "branch", "TEXT"),
+    ("resource_tickets", "sha", "TEXT"),
+    ("jobs", "exec_mode", "TEXT NOT NULL DEFAULT ''"),
+    ("jobs", "ticket_seq", "INTEGER"),
+    ("jobs", "remote_phase", "TEXT"),
+    ("jobs", "cancel_requested", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "terminate_requested", "INTEGER NOT NULL DEFAULT 0"),
+    ("jobs", "launcher_pid", "INTEGER"),
+    ("jobs", "launcher_pid_start_ticks", "INTEGER"),
+    ("jobs", "pid_start_ticks", "INTEGER"),
+    ("jobs", "remote_units_dir", "TEXT"),
+    ("jobs", "retried_from_job_id", "INTEGER"),
+    ("summary_requests", "source_hash", "TEXT"),
+    ("summarizer_calls", "finished_at", "TEXT DEFAULT ''"),
+    ("summarizer_calls", "source_hash", "TEXT"),
+    ("llm_summaries", "bullets_json", "TEXT"),
+    ("llm_summaries", "tags_json", "TEXT"),
+    ("llm_summaries", "verdict", "TEXT"),
+    ("llm_summaries", "next", "TEXT"),
+    ("llm_summaries", "source", "TEXT"),
+    ("llm_summaries", "stale", "INTEGER NOT NULL DEFAULT 0"),
+    ("operator_send_dedupe", "request_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("operator_send_dedupe", "status", "TEXT NOT NULL DEFAULT 'done'"),
+    ("messages", "delivered_at", "TEXT"),
+    ("messages", "reply_to", "INTEGER"),
+    ("messages", "client_id", "TEXT"),
+    ("messages", "attachments_json", "TEXT"),
+    ("messages", "context_refs_json", "TEXT"),
+    ("messages", "send_group_id", "TEXT"),
+    ("artifacts", "external_url", "TEXT"),
+    ("artifacts", "title", "TEXT"),
+    ("artifacts", "author_summary", "TEXT"),
+    ("artifacts", "author_bullets_json", "TEXT"),
+    ("artifacts", "author_tags_json", "TEXT"),
+    ("artifacts", "category", "TEXT"),
+    ("artifacts", "original_name", "TEXT"),
+    ("artifacts", "mime", "TEXT"),
+    ("artifacts", "width", "INTEGER"),
+    ("artifacts", "height", "INTEGER"),
+    ("artifacts", "bytes", "INTEGER"),
+    ("artifacts", "sha256", "TEXT"),
+    ("reviews", "review_engine", "TEXT NOT NULL DEFAULT 'peer'"),
+    ("reviews", "ocr_status", "TEXT"),
+    ("reviews", "ocr_model", "TEXT"),
+    ("reviews", "ocr_effort", "TEXT"),
+    ("reviews", "ocr_error", "TEXT"),
+    ("reviews", "ocr_worker_pid", "INTEGER"),
+    ("reviews", "ocr_started_at", "TEXT"),
+    ("reviews", "ocr_finished_at", "TEXT"),
+    ("reviews", "ocr_tokens", "INTEGER"),
+];
+
+const TRAILING_SCHEMA_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_jobs_retried_from ON jobs(retried_from_job_id) WHERE retried_from_job_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_artifacts_sha256 ON artifacts(sha256) WHERE sha256 IS NOT NULL;
+CREATE TABLE IF NOT EXISTS chat_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    rel_path TEXT NOT NULL,
+    category TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_attachments_sha256 ON chat_attachments(sha256);
+CREATE TABLE IF NOT EXISTS message_context_refs (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    ref_kind TEXT NOT NULL,
+    ref_id TEXT NOT NULL,
+    PRIMARY KEY (message_id, ref_kind, ref_id)
+);
+CREATE INDEX IF NOT EXISTS idx_mcr_ref ON message_context_refs(ref_kind, ref_id, message_id DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_send_group ON messages(send_group_id) WHERE send_group_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS operator_sessions (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    op_token_hash TEXT NOT NULL DEFAULT '',
+    via TEXT NOT NULL,
+    passkey_id TEXT,
+    label TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    last_used_at TEXT NOT NULL,
+    renewed_at TEXT NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT '',
+    device_label TEXT NOT NULL DEFAULT '',
+    tailscale_login TEXT,
+    tailscale_name TEXT,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_operator_sessions_active
+    ON operator_sessions(revoked_at, last_used_at DESC);
+CREATE INDEX IF NOT EXISTS idx_operator_sessions_passkey
+    ON operator_sessions(passkey_id);
+CREATE TABLE IF NOT EXISTS operator_passkeys (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    credential_id TEXT NOT NULL UNIQUE,
+    public_key_spki TEXT NOT NULL,
+    public_key_sec1 TEXT NOT NULL,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    transports_json TEXT NOT NULL DEFAULT '[]',
+    backup_eligible INTEGER NOT NULL DEFAULT 0,
+    backed_up INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    last_used_at TEXT,
+    last_used_from TEXT
+);
+CREATE TABLE IF NOT EXISTS operator_notices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    peer_id TEXT NOT NULL,
+    vendor TEXT NOT NULL DEFAULT '',
+    account TEXT NOT NULL DEFAULT 'default',
+    transition TEXT NOT NULL,
+    old_state TEXT NOT NULL DEFAULT '',
+    new_state TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    details_json TEXT,
+    created_at TEXT NOT NULL,
+    read_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_operator_notices_created
+    ON operator_notices(id DESC);
+CREATE TABLE IF NOT EXISTS budget_notice_state (
+    peer_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    initialized INTEGER NOT NULL DEFAULT 0,
+    credits_active INTEGER NOT NULL DEFAULT 0,
+    credits_last_drop_at TEXT,
+    credits_last_seen_balance REAL,
+    throttled_active INTEGER NOT NULL DEFAULT 0,
+    exhausted_active INTEGER NOT NULL DEFAULT 0,
+    last_active_account TEXT,
+    primary_account TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (peer_id, account_id)
+);
+CREATE TABLE IF NOT EXISTS llm_utility_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    area TEXT NOT NULL,
+    sub_kind TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    via_openrouter INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    ok INTEGER NOT NULL DEFAULT 1,
+    ref_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_llm_utility_usage_time
+    ON llm_utility_usage(created_at);
+CREATE INDEX IF NOT EXISTS idx_llm_utility_usage_source_time
+    ON llm_utility_usage(source, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_llm_utility_usage_ref
+    ON llm_utility_usage(ref_id) WHERE ref_id != '';
+CREATE TABLE IF NOT EXISTS openrouter_hourly_snapshots (
+    hour_bucket TEXT PRIMARY KEY,
+    usage_total_usd REAL,
+    usage_daily_usd REAL,
+    byok_total_usd REAL,
+    byok_daily_usd REAL,
+    byok_weekly_usd REAL,
+    byok_monthly_usd REAL,
+    credits_total_usd REAL,
+    credits_used_usd REAL,
+    raw_json TEXT,
+    fetched_at TEXT NOT NULL
+);
+"#;
+
+const VERSION_GUARD_TRIGGERS_SQL: &str = r#"
+CREATE TRIGGER IF NOT EXISTS trg_schema_meta_no_downgrade_insert
+BEFORE INSERT ON schema_meta
+WHEN NEW.key = 'version'
+  AND EXISTS (
+      SELECT 1 FROM schema_meta
+      WHERE key = 'version'
+        AND CAST(value AS INTEGER) > CAST(NEW.value AS INTEGER)
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'peerswarm schema downgrade refused (forward-only DB)');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_schema_meta_no_downgrade_update
+BEFORE UPDATE ON schema_meta
+WHEN NEW.key = 'version'
+  AND EXISTS (
+      SELECT 1 FROM schema_meta
+      WHERE key = 'version'
+        AND CAST(value AS INTEGER) > CAST(NEW.value AS INTEGER)
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'peerswarm schema downgrade refused (forward-only DB)');
+END;
+"#;
+
+fn expected_schema_version() -> u64 {
+    SCHEMA_VERSION
+        .parse::<u64>()
+        .expect("SCHEMA_VERSION must be a valid unsigned integer")
+}
+
+fn read_schema_version(conn: &Connection) -> Result<Option<u64>> {
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .context("failed checking schema_meta table existence")?;
+    if !has_meta {
+        return Ok(None);
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .context("corrupt database schema version in schema_meta (non-text value); refusing to open (forward-only DB)")?;
+    match raw {
+        None => Ok(None),
+        Some(v) => {
+            let parsed = v.parse::<u64>().map_err(|_| {
+                anyhow::anyhow!(
+                    "corrupt database schema version {v:?} in schema_meta; expected unsigned integer (forward-only DB)"
+                )
+            })?;
+            Ok(Some(parsed))
+        }
+    }
+}
+
+fn declared_table_names() -> Vec<&'static str> {
+    let mut tables = Vec::new();
+    for sql in [
+        SCHEMA_SQL,
+        crate::github_intake::SCHEMA,
+        crate::colab::SCHEMA,
+        TRAILING_SCHEMA_SQL,
+    ] {
+        for line in sql.lines() {
+            if let Some(rest) = line.trim().strip_prefix("CREATE TABLE IF NOT EXISTS ") {
+                if let Some(name) = rest
+                    .split(|c: char| c.is_whitespace() || c == '(')
+                    .find(|s| !s.is_empty())
+                {
+                    if !tables.contains(&name) {
+                        tables.push(name);
+                    }
+                }
+            }
+        }
+    }
+    tables
+}
+
+fn verify_same_version_schema(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+    let existing_tables: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    for table in declared_table_names() {
+        if !existing_tables.contains(&table.to_ascii_lowercase()) {
+            bail!(
+                "database schema v{SCHEMA_VERSION} is missing expected table '{table}'; refusing to skip migration (bump SCHEMA_VERSION for schema changes)"
+            );
+        }
+    }
+    let mut table_cols: HashMap<&str, HashSet<String>> = HashMap::new();
+    for &(table, column, _) in ENSURED_COLUMNS {
+        let cols = match table_cols.get(table) {
+            Some(c) => c,
+            None => {
+                let mut col_stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                let names: HashSet<String> = col_stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                table_cols.insert(table, names);
+                table_cols.get(table).expect("just inserted")
+            }
+        };
+        if !cols.contains(&column.to_ascii_lowercase()) {
+            bail!(
+                "database schema v{SCHEMA_VERSION} is missing expected column '{table}.{column}'; refusing to skip migration (bump SCHEMA_VERSION for schema changes)"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn apply_connection_pragmas(conn: &Connection) -> Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    }
+    conn.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    Ok(())
+}
+
 fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> Result<()> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let existing: Vec<String> = stmt
@@ -496,6 +838,18 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) ->
     Ok(())
 }
 
+fn run_schema_migrations(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA_SQL)?;
+    conn.execute_batch(crate::github_intake::SCHEMA)?;
+    conn.execute_batch(crate::colab::SCHEMA)?;
+    for &(table, column, col_def) in ENSURED_COLUMNS {
+        ensure_column(conn, table, column, col_def)?;
+    }
+    conn.execute_batch(TRAILING_SCHEMA_SQL)?;
+    conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL)?;
+    Ok(())
+}
+
 pub fn open_db(path: &Path) -> Result<Connection> {
     // Review #178 `[I2]`: enforce test-only DB path confinement BEFORE creating any parent
     // directory or opening SQLite so low-level `open_db` callers cannot bypass isolation.
@@ -505,217 +859,45 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed creating DB directory {}", parent.display()))?;
     }
-    let conn = Connection::open(path)
+    let mut conn = Connection::open(path)
         .with_context(|| format!("failed opening sqlite DB {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(15))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA temp_store = MEMORY;",
-    )?;
-    conn.execute_batch(SCHEMA_SQL)?;
-    conn.execute_batch(crate::github_intake::SCHEMA)?;
-    conn.execute_batch(crate::colab::SCHEMA)?;
-    ensure_column(&conn, "peers", "active_account_id", "TEXT")?;
-    ensure_column(&conn, "peers", "desired_state", "TEXT NOT NULL DEFAULT 'stopped'")?;
-    ensure_column(&conn, "peers", "schedule_state", "TEXT NOT NULL DEFAULT 'active'")?;
-    ensure_column(&conn, "peers", "schedule_note", "TEXT")?;
-    ensure_column(&conn, "peers", "restart_count", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(&conn, "peers", "last_restart_at", "TEXT")?;
-    ensure_column(&conn, "peers", "status_evidence", "TEXT")?;
-    ensure_column(&conn, "peers", "status_dismissed_status", "TEXT")?;
-    ensure_column(&conn, "peers", "status_dismissed_hash", "TEXT")?;
-    ensure_column(&conn, "peers", "status_dismissed_at", "TEXT")?;
-    ensure_column(&conn, "merges", "review_tier", "TEXT NOT NULL DEFAULT 'standard'")?;
-    ensure_column(&conn, "merges", "reviewer_peer", "TEXT")?;
-    ensure_column(&conn, "merges", "closes_item", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(&conn, "resource_tickets", "fenced_job_id", "INTEGER")?;
-    ensure_column(&conn, "resource_tickets", "job_id", "INTEGER")?;
-    ensure_column(&conn, "resource_tickets", "task", "TEXT")?;
-    ensure_column(&conn, "resource_tickets", "branch", "TEXT")?;
-    ensure_column(&conn, "resource_tickets", "sha", "TEXT")?;
-    ensure_column(&conn, "jobs", "exec_mode", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&conn, "jobs", "ticket_seq", "INTEGER")?;
-    ensure_column(&conn, "jobs", "remote_phase", "TEXT")?;
-    ensure_column(&conn, "jobs", "cancel_requested", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(&conn, "jobs", "terminate_requested", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(&conn, "jobs", "launcher_pid", "INTEGER")?;
-    ensure_column(&conn, "jobs", "launcher_pid_start_ticks", "INTEGER")?;
-    ensure_column(&conn, "jobs", "pid_start_ticks", "INTEGER")?;
-    ensure_column(&conn, "jobs", "remote_units_dir", "TEXT")?;
-    ensure_column(&conn, "jobs", "retried_from_job_id", "INTEGER")?;
-    ensure_column(&conn, "summary_requests", "source_hash", "TEXT")?;
-    ensure_column(&conn, "summarizer_calls", "finished_at", "TEXT DEFAULT ''")?;
-    ensure_column(&conn, "summarizer_calls", "source_hash", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "bullets_json", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "tags_json", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "verdict", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "next", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "source", "TEXT")?;
-    ensure_column(&conn, "llm_summaries", "stale", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(&conn, "operator_send_dedupe", "request_hash", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&conn, "operator_send_dedupe", "status", "TEXT NOT NULL DEFAULT 'done'")?;
-    ensure_column(&conn, "messages", "delivered_at", "TEXT")?;
-    ensure_column(&conn, "messages", "reply_to", "INTEGER")?;
-    ensure_column(&conn, "messages", "client_id", "TEXT")?;
-    ensure_column(&conn, "messages", "attachments_json", "TEXT")?;
-    ensure_column(&conn, "messages", "context_refs_json", "TEXT")?;
-    ensure_column(&conn, "messages", "send_group_id", "TEXT")?;
-    ensure_column(&conn, "artifacts", "external_url", "TEXT")?;
-    ensure_column(&conn, "artifacts", "title", "TEXT")?;
-    ensure_column(&conn, "artifacts", "author_summary", "TEXT")?;
-    ensure_column(&conn, "artifacts", "author_bullets_json", "TEXT")?;
-    ensure_column(&conn, "artifacts", "author_tags_json", "TEXT")?;
-    ensure_column(&conn, "artifacts", "category", "TEXT")?;
-    ensure_column(&conn, "artifacts", "original_name", "TEXT")?;
-    ensure_column(&conn, "artifacts", "mime", "TEXT")?;
-    ensure_column(&conn, "artifacts", "width", "INTEGER")?;
-    ensure_column(&conn, "artifacts", "height", "INTEGER")?;
-    ensure_column(&conn, "artifacts", "bytes", "INTEGER")?;
-    ensure_column(&conn, "artifacts", "sha256", "TEXT")?;
-    ensure_column(&conn, "reviews", "review_engine", "TEXT NOT NULL DEFAULT 'peer'")?;
-    ensure_column(&conn, "reviews", "ocr_status", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_model", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_effort", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_error", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_worker_pid", "INTEGER")?;
-    ensure_column(&conn, "reviews", "ocr_started_at", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_finished_at", "TEXT")?;
-    ensure_column(&conn, "reviews", "ocr_tokens", "INTEGER")?;
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_messages_client_id ON messages(client_id) WHERE client_id IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS idx_jobs_retried_from ON jobs(retried_from_job_id) WHERE retried_from_job_id IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS idx_artifacts_sha256 ON artifacts(sha256) WHERE sha256 IS NOT NULL;
-         CREATE TABLE IF NOT EXISTS chat_attachments (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             rel_path TEXT NOT NULL,
-             category TEXT NOT NULL,
-             original_name TEXT NOT NULL,
-             mime TEXT NOT NULL,
-             width INTEGER,
-             height INTEGER,
-             bytes INTEGER NOT NULL,
-             sha256 TEXT NOT NULL,
-             created_at TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_chat_attachments_sha256 ON chat_attachments(sha256);
-         CREATE TABLE IF NOT EXISTS message_context_refs (
-             message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
-             ref_kind TEXT NOT NULL,
-             ref_id TEXT NOT NULL,
-             PRIMARY KEY (message_id, ref_kind, ref_id)
-         );
-         CREATE INDEX IF NOT EXISTS idx_mcr_ref ON message_context_refs(ref_kind, ref_id, message_id DESC);
-         CREATE INDEX IF NOT EXISTS idx_messages_send_group ON messages(send_group_id) WHERE send_group_id IS NOT NULL;
-         CREATE TABLE IF NOT EXISTS operator_sessions (
-             id TEXT PRIMARY KEY,
-             token_hash TEXT NOT NULL UNIQUE,
-             op_token_hash TEXT NOT NULL DEFAULT '',
-             via TEXT NOT NULL,
-             passkey_id TEXT,
-             label TEXT NOT NULL DEFAULT '',
-             created_at TEXT NOT NULL,
-             last_used_at TEXT NOT NULL,
-             renewed_at TEXT NOT NULL,
-             user_agent TEXT NOT NULL DEFAULT '',
-             device_label TEXT NOT NULL DEFAULT '',
-             tailscale_login TEXT,
-             tailscale_name TEXT,
-             revoked_at TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_operator_sessions_active
-             ON operator_sessions(revoked_at, last_used_at DESC);
-         CREATE INDEX IF NOT EXISTS idx_operator_sessions_passkey
-             ON operator_sessions(passkey_id);
-         CREATE TABLE IF NOT EXISTS operator_passkeys (
-             id TEXT PRIMARY KEY,
-             label TEXT NOT NULL,
-             credential_id TEXT NOT NULL UNIQUE,
-             public_key_spki TEXT NOT NULL,
-             public_key_sec1 TEXT NOT NULL,
-             sign_count INTEGER NOT NULL DEFAULT 0,
-             transports_json TEXT NOT NULL DEFAULT '[]',
-             backup_eligible INTEGER NOT NULL DEFAULT 0,
-             backed_up INTEGER NOT NULL DEFAULT 0,
-             created_at TEXT NOT NULL,
-             last_used_at TEXT,
-             last_used_from TEXT
-         );
-         CREATE TABLE IF NOT EXISTS operator_notices (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             kind TEXT NOT NULL,
-             severity TEXT NOT NULL,
-             peer_id TEXT NOT NULL,
-             vendor TEXT NOT NULL DEFAULT '',
-             account TEXT NOT NULL DEFAULT 'default',
-             transition TEXT NOT NULL,
-             old_state TEXT NOT NULL DEFAULT '',
-             new_state TEXT NOT NULL DEFAULT '',
-             title TEXT NOT NULL,
-             body TEXT NOT NULL,
-             url TEXT NOT NULL DEFAULT '',
-             details_json TEXT,
-             created_at TEXT NOT NULL,
-             read_at TEXT
-         );
-         CREATE INDEX IF NOT EXISTS idx_operator_notices_created
-             ON operator_notices(id DESC);
-         CREATE TABLE IF NOT EXISTS budget_notice_state (
-             peer_id TEXT NOT NULL,
-             account_id TEXT NOT NULL,
-             initialized INTEGER NOT NULL DEFAULT 0,
-             credits_active INTEGER NOT NULL DEFAULT 0,
-             credits_last_drop_at TEXT,
-             credits_last_seen_balance REAL,
-             throttled_active INTEGER NOT NULL DEFAULT 0,
-             exhausted_active INTEGER NOT NULL DEFAULT 0,
-             last_active_account TEXT,
-             primary_account TEXT,
-             updated_at TEXT NOT NULL,
-             PRIMARY KEY (peer_id, account_id)
-         );
-         CREATE TABLE IF NOT EXISTS llm_utility_usage (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             source TEXT NOT NULL,
-             area TEXT NOT NULL,
-             sub_kind TEXT NOT NULL DEFAULT '',
-             provider TEXT NOT NULL,
-             model TEXT NOT NULL,
-             via_openrouter INTEGER NOT NULL DEFAULT 0,
-             input_tokens INTEGER NOT NULL DEFAULT 0,
-             cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-             cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-             output_tokens INTEGER NOT NULL DEFAULT 0,
-             cost_usd REAL,
-             ok INTEGER NOT NULL DEFAULT 1,
-             ref_id TEXT NOT NULL DEFAULT '',
-             created_at TEXT NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_llm_utility_usage_time
-             ON llm_utility_usage(created_at);
-         CREATE INDEX IF NOT EXISTS idx_llm_utility_usage_source_time
-             ON llm_utility_usage(source, created_at);
-         CREATE UNIQUE INDEX IF NOT EXISTS idx_llm_utility_usage_ref
-             ON llm_utility_usage(ref_id) WHERE ref_id != '';
-         CREATE TABLE IF NOT EXISTS openrouter_hourly_snapshots (
-             hour_bucket TEXT PRIMARY KEY,
-             usage_total_usd REAL,
-             usage_daily_usd REAL,
-             byok_total_usd REAL,
-             byok_daily_usd REAL,
-             byok_weekly_usd REAL,
-             byok_monthly_usd REAL,
-             credits_total_usd REAL,
-             credits_used_usd REAL,
-             raw_json TEXT,
-             fetched_at TEXT NOT NULL
-         );",
-    )?;
-    conn.execute(
+
+    let expected_ver = expected_schema_version();
+    if let Some(db_ver) = read_schema_version(&conn)? {
+        if db_ver > expected_ver {
+            bail!(
+                "database schema v{db_ver} is newer than this peerswarm binary (v{expected_ver}); upgrade peerswarm (forward-only DB)"
+            );
+        }
+        if db_ver == expected_ver {
+            verify_same_version_schema(&conn)?;
+            apply_connection_pragmas(&conn)?;
+            return Ok(conn);
+        }
+    }
+
+    apply_connection_pragmas(&conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    match read_schema_version(&tx)? {
+        Some(db_ver) if db_ver > expected_ver => {
+            bail!(
+                "database schema v{db_ver} is newer than this peerswarm binary (v{expected_ver}); upgrade peerswarm (forward-only DB)"
+            );
+        }
+        Some(db_ver) if db_ver == expected_ver => {
+            verify_same_version_schema(&tx)?;
+            drop(tx);
+            return Ok(conn);
+        }
+        _ => {}
+    }
+    run_schema_migrations(&tx)?;
+    tx.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
         params![SCHEMA_VERSION],
     )?;
+    tx.commit()?;
     Ok(conn)
 }
 
@@ -745,6 +927,14 @@ pub fn open_existing_workspace_db(ws: &Workspace) -> Result<Connection> {
     ensure_not_worker_for_db_path(&ws.db_path)?;
     let conn = Connection::open_with_flags(&ws.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(Duration::from_secs(15))?;
+    let expected_ver = expected_schema_version();
+    if let Some(db_ver) = read_schema_version(&conn)? {
+        if db_ver > expected_ver {
+            bail!(
+                "database schema v{db_ver} is newer than this peerswarm binary (v{expected_ver}); upgrade peerswarm (forward-only DB)"
+            );
+        }
+    }
     Ok(conn)
 }
 
@@ -908,4 +1098,316 @@ pub fn recent_events(conn: &Connection, limit: i64) -> Result<Vec<EventRecord>> 
         out.push(r?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod forward_only_guard_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn schema_cookie(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA schema_version", [], |r| r.get(0)).unwrap()
+    }
+
+    fn data_version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap()
+    }
+
+    fn object_exists(conn: &Connection, kind: &str, name: &str) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2)",
+            params![kind, name],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn column_exists(conn: &Connection, table: &str, col: &str) -> bool {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})")).unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        cols.iter().any(|c| c.eq_ignore_ascii_case(col))
+    }
+
+    #[test]
+    fn same_version_open_runs_zero_ddl_and_zero_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("same_ver.db");
+        {
+            let conn = open_db(&path).unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+            // Drop an index created by run_schema_migrations and attach sentinel triggers
+            // that abort ANY insert/update on schema_meta.
+            conn.execute_batch(
+                "DROP INDEX idx_messages_send_group;
+                 CREATE TRIGGER fail_meta_insert BEFORE INSERT ON schema_meta
+                 BEGIN SELECT RAISE(ABORT, 'unexpected schema_meta insert on same-version open'); END;
+                 CREATE TRIGGER fail_meta_update BEFORE UPDATE ON schema_meta
+                 BEGIN SELECT RAISE(ABORT, 'unexpected schema_meta update on same-version open'); END;",
+            )
+            .unwrap();
+        }
+
+        let observer = Connection::open(&path).unwrap();
+        let schema_before = schema_cookie(&observer);
+        let data_before = data_version(&observer);
+
+        // Hold an active BEGIN IMMEDIATE write lock on another connection to prove
+        // same-version open_db never even attempts a write lock or DDL.
+        let mut lock_holder = Connection::open(&path).unwrap();
+        let tx = lock_holder
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+
+        let reopened = open_db(&path).unwrap();
+        assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
+        drop(reopened);
+        drop(tx);
+        drop(lock_holder);
+
+        assert_eq!(
+            schema_cookie(&observer),
+            schema_before,
+            "same-version open_db must not bump PRAGMA schema_version"
+        );
+        assert_eq!(
+            data_version(&observer),
+            data_before,
+            "same-version open_db must not commit any write transaction"
+        );
+        assert!(
+            !object_exists(&observer, "index", "idx_messages_send_group"),
+            "same-version open_db must not execute DDL"
+        );
+    }
+
+    #[test]
+    fn same_version_partial_db_missing_column_or_table_refuses_to_skip() {
+        // Subcase A: v23 DB missing an expected ensured column -> refused, never silently skipped.
+        let tmp = tempfile::tempdir().unwrap();
+        let col_db = tmp.path().join("partial_col.db");
+        {
+            let conn = open_db(&col_db).unwrap();
+            conn.execute(
+                "INSERT INTO items (title, created_at, updated_at) VALUES ('made-up-item', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("ALTER TABLE reviews DROP COLUMN ocr_tokens;").unwrap();
+        }
+        let err = open_db(&col_db).unwrap_err().to_string();
+        assert!(
+            err.contains("missing expected column 'reviews.ocr_tokens'"),
+            "unexpected error for partial v23 missing column: {err}"
+        );
+
+        // Subcase B: v23 DB missing an expected table -> refused, never silently skipped.
+        let tbl_db = tmp.path().join("partial_tbl.db");
+        {
+            let conn = open_db(&tbl_db).unwrap();
+            conn.execute_batch("DROP TABLE budget_notice_state;").unwrap();
+        }
+        let err = open_db(&tbl_db).unwrap_err().to_string();
+        assert!(
+            err.contains("missing expected table 'budget_notice_state'"),
+            "unexpected error for partial v23 missing table: {err}"
+        );
+    }
+
+    #[test]
+    fn lower_version_open_runs_migration_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("v22.db");
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute(
+                "INSERT INTO items (title, created_at, updated_at) VALUES ('preserve-me', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            // Simulate a pre-guard v22 DB missing a table, a column, and the guard triggers.
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;
+                 DROP TABLE budget_notice_state;
+                 ALTER TABLE reviews DROP COLUMN ocr_tokens;
+                 UPDATE schema_meta SET value = '22' WHERE key = 'version';",
+            )
+            .unwrap();
+            // Inject a failure on the version bump to verify rollback atomicity.
+            conn.execute_batch(
+                "CREATE TRIGGER fail_version_bump BEFORE INSERT ON schema_meta
+                 WHEN NEW.key = 'version' AND NEW.value = '23'
+                 BEGIN SELECT RAISE(ABORT, 'injected migration failure'); END;",
+            )
+            .unwrap();
+        }
+
+        // Injected failure must roll back the entire migration atomically.
+        assert!(open_db(&path).is_err());
+        {
+            let raw = Connection::open(&path).unwrap();
+            assert_eq!(get_meta(&raw, "version").as_deref(), Some("22"));
+            assert!(!object_exists(&raw, "table", "budget_notice_state"));
+            assert!(!column_exists(&raw, "reviews", "ocr_tokens"));
+            assert!(!object_exists(&raw, "trigger", "trg_schema_meta_no_downgrade_insert"));
+            raw.execute_batch("DROP TRIGGER fail_version_bump;").unwrap();
+        }
+
+        // Now open_db migrates cleanly v22 -> v23.
+        let conn = open_db(&path).unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some(SCHEMA_VERSION));
+        assert!(object_exists(&conn, "table", "budget_notice_state"));
+        assert!(column_exists(&conn, "reviews", "ocr_tokens"));
+        assert!(object_exists(&conn, "trigger", "trg_schema_meta_no_downgrade_insert"));
+        assert!(object_exists(&conn, "trigger", "trg_schema_meta_no_downgrade_update"));
+        let title: String = conn
+            .query_row("SELECT title FROM items LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "preserve-me");
+    }
+
+    #[test]
+    fn higher_version_open_fails_closed_without_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("future_v99.db");
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE future_sentinel (val TEXT NOT NULL);
+                 INSERT INTO future_sentinel(val) VALUES ('keep-future-row');
+                 UPDATE schema_meta SET value = '99' WHERE key = 'version';",
+            )
+            .unwrap();
+        }
+
+        let observer = Connection::open(&path).unwrap();
+        let schema_before = schema_cookie(&observer);
+        let data_before = data_version(&observer);
+
+        let err = open_db(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("database schema v99 is newer than this peerswarm binary (v23)")
+                && err.contains("forward-only DB"),
+            "unexpected higher-version error: {err}"
+        );
+
+        assert_eq!(get_meta(&observer, "version").as_deref(), Some("99"));
+        let val: String = observer
+            .query_row("SELECT val FROM future_sentinel LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "keep-future-row");
+        assert_eq!(schema_cookie(&observer), schema_before);
+        assert_eq!(data_version(&observer), data_before);
+    }
+
+    #[test]
+    fn non_downgrade_triggers_block_old_binary_writes_and_allow_sqlite3_readonly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trigger_guard.db");
+        let conn = open_db(&path).unwrap();
+
+        // Forward upgrade to v24 succeeds.
+        conn.execute(
+            "UPDATE schema_meta SET value = '24' WHERE key = 'version'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some("24"));
+
+        // Exact legacy v23 statement (INSERT OR REPLACE) must fail with SQLITE_ABORT.
+        let err_insert = conn
+            .execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '23')",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_insert.contains("schema downgrade refused"),
+            "expected downgrade refusal on INSERT OR REPLACE, got: {err_insert}"
+        );
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some("24"));
+
+        // Direct UPDATE downgrade must also fail with SQLITE_ABORT.
+        let err_update = conn
+            .execute(
+                "UPDATE schema_meta SET value = '23' WHERE key = 'version'",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_update.contains("schema downgrade refused"),
+            "expected downgrade refusal on UPDATE, got: {err_update}"
+        );
+        assert_eq!(get_meta(&conn, "version").as_deref(), Some("24"));
+
+        // Non-version keys in schema_meta remain freely writable.
+        set_meta(&conn, "other_counter", "10").unwrap();
+        set_meta(&conn, "other_counter", "2").unwrap();
+        assert_eq!(get_meta(&conn, "other_counter").as_deref(), Some("2"));
+        drop(conn);
+
+        // External read-only sqlite3 CLI inspection must continue to work cleanly.
+        let out = Command::new("sqlite3")
+            .arg("-readonly")
+            .arg(&path)
+            .arg("PRAGMA quick_check; SELECT value FROM schema_meta WHERE key='version';")
+            .output()
+            .expect("sqlite3 CLI must be available");
+        assert!(
+            out.status.success(),
+            "sqlite3 -readonly failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines, vec!["ok", "24"]);
+    }
+
+    #[test]
+    fn corrupt_schema_version_fails_closed() {
+        for bad in ["abc", "", "-1", "23.5", "23 "] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("corrupt.db");
+            {
+                let raw = Connection::open(&path).unwrap();
+                raw.execute_batch(
+                    "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+                )
+                .unwrap();
+                raw.execute(
+                    "INSERT INTO schema_meta(key, value) VALUES ('version', ?1)",
+                    params![bad],
+                )
+                .unwrap();
+            }
+            let err = open_db(&path).unwrap_err().to_string();
+            assert!(
+                err.contains("corrupt database schema version"),
+                "expected corrupt version error for {bad:?}, got: {err}"
+            );
+        }
+
+        // BLOB value in schema_meta.version must also fail closed.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("corrupt_blob.db");
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO schema_meta(key, value) VALUES ('version', X'deadbeef');",
+            )
+            .unwrap();
+        }
+        let err = open_db(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("corrupt database schema version"),
+            "expected corrupt version error for BLOB, got: {err}"
+        );
+    }
 }
