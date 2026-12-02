@@ -139,7 +139,7 @@ members = ["kakapo", "cassowary"]
     (tmp, ws)
 }
 
-/// Seed a pre-v26 SQLite DB at schema version `legacy_ver` (22, 23, or 24) without v26 columns
+/// Seed a pre-v26 SQLite DB at schema version `legacy_ver` (22, 23, 24, or 25) without v26 columns
 /// or triggers, and return an already-open legacy `Connection`.
 fn create_legacy_db_and_open_conn(ws: &Workspace, legacy_ver: i64) -> Connection {
     std::fs::create_dir_all(ws.db_path.parent().unwrap()).unwrap();
@@ -356,9 +356,9 @@ fn test_v26_schema_version_guards_and_default_3state_lock_catalog() {
         .is_err());
     assert_eq!(get_meta(&conn, "version").as_deref(), Some("26"));
 
-    // open_db check-before-write guard: newer v26 DB and malformed schema_meta DB refused BEFORE write.
+    // open_db check-before-write guard: newer v27 DB and malformed schema_meta DB refused BEFORE write.
     let future_tmp = TempDir::new().unwrap();
-    let future_db: PathBuf = future_tmp.path().join("future_v26.db");
+    let future_db: PathBuf = future_tmp.path().join("future_v27.db");
     {
         let raw = Connection::open(&future_db).unwrap();
         raw.execute_batch(
@@ -367,10 +367,10 @@ fn test_v26_schema_version_guards_and_default_3state_lock_catalog() {
         )
         .unwrap();
     }
-    let err_v26 = open_db(&future_db).expect_err("open_db must refuse future v26 DB");
+    let err_v27 = open_db(&future_db).expect_err("open_db must refuse future v27 DB");
     assert!(
-        format!("{err_v26:#}").contains("database schema v26 is newer"),
-        "unexpected error: {err_v26:#}"
+        format!("{err_v27:#}").contains("database schema v27 is newer"),
+        "unexpected error: {err_v27:#}"
     );
     {
         let raw = Connection::open(&future_db).unwrap();
@@ -620,10 +620,10 @@ fn test_resource_lock_catalog_immutability_and_inflight_mode_promotion_safety() 
 }
 
 #[test]
-fn test_pure_cpu_and_unenforced_legacy_work_continues_unblocked_across_v22_v23_v24_v26() {
+fn test_pure_cpu_and_unenforced_legacy_work_continues_unblocked_across_v22_v23_v24_v25_v26() {
     let (my_pid, my_ticks) = current_pid_and_ticks();
 
-    for legacy_ver in [22i64, 23i64, 24i64] {
+    for legacy_ver in [22i64, 23i64, 24i64, 25i64] {
         let (_tmp, ws) = make_workspace("");
         let open_legacy = create_legacy_db_and_open_conn(&ws, legacy_ver);
         let mut v26_conn = open_workspace_db(&ws).unwrap();
@@ -731,7 +731,7 @@ fn test_pure_cpu_and_unenforced_legacy_work_continues_unblocked_across_v22_v23_v
 fn test_strictest_mode_mixed_tickets_and_legacy_fifo_head_protection() {
     let (my_pid, my_ticks) = current_pid_and_ticks();
 
-    for legacy_ver in [22i64, 23i64, 24i64] {
+    for legacy_ver in [22i64, 23i64, 24i64, 25i64] {
         let (_tmp, ws) = make_workspace("");
         let open_legacy = create_legacy_db_and_open_conn(&ws, legacy_ver);
         let mut v26_conn = open_workspace_db(&ws).unwrap();
