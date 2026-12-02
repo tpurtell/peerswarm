@@ -2590,7 +2590,7 @@ mod tests {
             UPDATE schema_meta SET value='23' WHERE key='version';").unwrap();
         drop(conn);
         let conn=crate::db::open_db(&path).unwrap();
-        assert_eq!(crate::db::get_meta(&conn,"version").as_deref(),Some("24"));
+        assert_eq!(crate::db::get_meta(&conn,"version").as_deref(),Some(crate::db::SCHEMA_VERSION));
         assert_eq!(counts(&conn).unwrap().unread,1);
         let final_merge=crate::merge::get_merge(&conn,1).unwrap();
         let partial=crate::merge::get_merge(&conn,2).unwrap();
