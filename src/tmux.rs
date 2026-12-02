@@ -5149,19 +5149,48 @@ pub(crate) enum UsageLineOutcome {
     Incomplete,
 }
 
+fn prompt_line_matches_usage_command(cli: &str, line: &str, text: &str) -> bool {
+    if !cli_prompt_line(cli, line) {
+        return false;
+    }
+    let mut chars = line.trim_start().chars();
+    chars.next();
+    chars.as_str().trim() == text
+}
+
 /// Confirm the exact usage command is still at the recognized prompt, not
 /// an approval/question or unrelated UI content. Pure screen predicate.
 fn usage_command_at_prompt(cli: &str, screen: &str, text: &str) -> bool {
     if approval_or_question_shown(screen) {
         return false;
     }
-    screen.lines().rev().filter(|line| !line.trim().is_empty()).take(12)
+    let tail: Vec<&str> = screen
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if cli == "agy" {
+        // agy renders its slash-command autocomplete dropdown BELOW the prompt box, and the
+        // highlighted menu row also starts with `>` (e.g. `> /usage  View model quota usage`).
+        // Match the boxed prompt line framed immediately between horizontal rules so the dropdown
+        // never masks `> /usage`, falling back to the last prompt line only when no boxed prompt
+        // is drawn (e.g. minimal fake CLIs in tests).
+        if let Some(boxed_prompt) = (1..tail.len().saturating_sub(1)).rev().find(|&i| {
+            cli_prompt_line("agy", tail[i])
+                && is_box_rule_line(tail[i - 1])
+                && is_box_rule_line(tail[i + 1])
+        }) {
+            return prompt_line_matches_usage_command(cli, tail[boxed_prompt], text);
+        }
+    }
+    tail.iter()
+        .rev()
         .find(|line| cli_prompt_line(cli, line))
-        .is_some_and(|line| {
-            let mut chars = line.trim_start().chars();
-            chars.next();
-            chars.as_str().trim() == text
-        })
+        .is_some_and(|line| prompt_line_matches_usage_command(cli, line, text))
 }
 
 pub(crate) fn send_usage_line_guarded(
@@ -5188,10 +5217,23 @@ pub(crate) fn send_usage_line_guarded(
         return Ok(UsageLineOutcome::NoText);
     }
     thread::sleep(Duration::from_millis((250 + text.len() as u64).min(900)));
-    let Some(screen) = screen_if_ready_for_keys(pane)? else {
-        return Ok(UsageLineOutcome::Incomplete);
-    };
-    if !usage_command_at_prompt(cli, &screen, text) {
+    let mut ready = false;
+    for attempt in 0..5 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(200));
+        }
+        let Some(screen) = screen_if_ready_for_keys(pane)? else {
+            return Ok(UsageLineOutcome::Incomplete);
+        };
+        if approval_or_question_shown(&screen) {
+            return Ok(UsageLineOutcome::Incomplete);
+        }
+        if usage_command_at_prompt(cli, &screen, text) {
+            ready = true;
+            break;
+        }
+    }
+    if !ready {
         return Ok(UsageLineOutcome::Incomplete);
     }
     // Identity is atomically guarded by tmux; screen readiness is a separate
@@ -6587,21 +6629,42 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
     let agy_tasks = AGY_TASKS.get_or_init(|| Regex::new(r"^[1-9]\d* task\(s\)$").unwrap());
     static AGY_CREDITS: OnceLock<Regex> = OnceLock::new();
     let agy_credits = AGY_CREDITS.get_or_init(|| Regex::new(r"^AI Credits: (?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)$").unwrap());
+    // On 80-col panes when `1 task(s) · /tasks · AI Credits: N` fills the right side, agy 1.5.x
+    // drops `? for shortcuts` from the left (leaving only leading spaces before `Gemini ...`).
+    // Active turns still show `esc to cancel` on the left, so `^\s+Gemini` never matches working.
+    static AGY_NARROW_FOOTER: OnceLock<Regex> = OnceLock::new();
+    let agy_narrow_footer = AGY_NARROW_FOOTER.get_or_init(|| {
+        Regex::new(r"^\s+Gemini\s+\d+(?:\.\d+)?\s+(?:Neon|Carbon|Hydrogen)\s*·").unwrap()
+    });
     let mut below_prompt_box = false; // agy's rows come after the line under its prompt, so never inside a draft
     for line in &lines[prompt + 1..] {
         if cli == "agy" {
             below_prompt_box |= is_box_rule_line(line);
             let trimmed = line.trim_end();
             if below_prompt_box && agy_row.is_match(trimmed) && !agy_asks.is_match(trimmed) { continue; }
-            if line.starts_with("? for shortcuts") {
+            let is_narrow = below_prompt_box && !line.starts_with("? for shortcuts") && agy_narrow_footer.is_match(line);
+            if line.starts_with("? for shortcuts") || is_narrow {
                 let mut after_tasks = false; // "/tasks" is accepted only right after the task count
-                out.push(line.split('·').map(str::trim).filter(|piece| {
+                let mut stripped_any = false;
+                let kept_pieces: Vec<&str> = line.split('·').map(str::trim).filter(|piece| {
                     let tasks = below_prompt_box && agy_tasks.is_match(piece);
                     let listed = tasks || agy_count.is_match(piece)
                         || below_prompt_box && (after_tasks && *piece == "/tasks" || agy_credits.is_match(piece));
                     after_tasks = tasks;
+                    if listed {
+                        stripped_any = true;
+                    }
                     !listed
-                }).collect::<Vec<_>>().join(" · "));
+                }).collect();
+                if is_narrow {
+                    if stripped_any {
+                        out.push(format!("? for shortcuts  {}", kept_pieces.join(" · ")));
+                    } else {
+                        out.push(line.to_string());
+                    }
+                } else {
+                    out.push(kept_pieces.join(" · "));
+                }
                 continue;
             }
         }
@@ -6631,18 +6694,34 @@ fn without_known_background_text(cli: &str, screen: &str) -> Option<String> {
 /// "● main" also shows while Claude works. It only means that the main view is
 /// open, so this alone never proves that Claude is idle.
 fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
-    static PARTS: OnceLock<[Regex; 5]> = OnceLock::new();
-    let expected = PARTS.get_or_init(|| [
-        r"^⏵⏵ bypass permissions on$", r"^(?:[1-9]\d* background tasks?|1 shell|(?:[2-9]|[1-9]\d+) shells)$", r"^⧉ [1-9]\d*$", r"^← 1 agent$",
-        r"^↓ to (?:manage|m…|ma…|man…|mana…|manag…)$",
-    ].map(|r| Regex::new(r).unwrap()));
+    static MODE: OnceLock<Regex> = OnceLock::new();
+    static COUNTS: OnceLock<Regex> = OnceLock::new();
+    static PANES: OnceLock<Regex> = OnceLock::new();
+    static AGENT: OnceLock<Regex> = OnceLock::new();
+    static MANAGE: OnceLock<Regex> = OnceLock::new();
+    let mode_re = MODE.get_or_init(|| Regex::new(r"^⏵⏵ bypass permissions on(?: \(shift\+tab to cycle\))?$").unwrap());
+    let counts_re = COUNTS.get_or_init(|| Regex::new(r"^(?:[1-9]\d* background tasks?|1 shell|(?:[2-9]|[1-9]\d+) shells)$").unwrap());
+    let panes_re = PANES.get_or_init(|| Regex::new(r"^⧉ [1-9]\d*$").unwrap());
+    let agent_re = AGENT.get_or_init(|| Regex::new(r"^← 1 agent$").unwrap());
+    let manage_re = MANAGE.get_or_init(|| Regex::new(r"^↓ to (?:manage|m…|ma…|man…|mana…|manag…)$").unwrap());
     static ROW: OnceLock<Regex> = OnceLock::new();
     let row = ROW.get_or_init(|| Regex::new(r"^\s*◯ [a-z][a-z0-9:_-]*\s{2,}\S").unwrap());
     static ASKS: OnceLock<Regex> = OnceLock::new();
     let asks = ASKS.get_or_init(|| Regex::new(r"(?i)approv|permission|your input|needs you|\[y/n\]").unwrap());
     let at = below.iter().position(|l| l.contains("bypass permissions on"))?;
     let parts: Vec<&str> = below[at].split('·').map(str::trim).collect();
-    if parts.len() != expected.len() || !parts.iter().zip(expected).all(|(part, form)| form.is_match(part)) { return None; }
+    let panes_idx = match parts.len() {
+        5 if mode_re.is_match(parts[0])
+            && counts_re.is_match(parts[1])
+            && panes_re.is_match(parts[2])
+            && agent_re.is_match(parts[3])
+            && manage_re.is_match(parts[4]) => 2,
+        4 if mode_re.is_match(parts[0])
+            && panes_re.is_match(parts[1])
+            && agent_re.is_match(parts[2])
+            && manage_re.is_match(parts[3]) => 1,
+        _ => return None,
+    };
     let mut rows = below[at + 1..].iter().filter(|l| !l.trim().is_empty());
     if rows.next()?.trim() != "● main" { return None; }
     let mut rows: Vec<_> = rows.collect();
@@ -6651,7 +6730,7 @@ fn claude_idle_with_helper_rows(below: &[&str]) -> Option<Vec<String>> {
     if rows.last().is_some_and(|l| more.is_match(l.trim_end())) { rows.pop(); }
     if rows.is_empty() || !rows.iter().all(|l| row.is_match(l) && !asks.is_match(l)) { return None; }
     let mut kept: Vec<String> = below[..at].iter().map(|l| l.to_string()).collect();
-    kept.push(format!("  {} · {}", parts[0], parts[2]));
+    kept.push(format!("  {} · {}", parts[0], parts[panes_idx]));
     Some(kept)
 }
 
@@ -8286,5 +8365,101 @@ mod tests {
             "[I14] send_tmux_line_recovery_guarded must refuse respawned pane"
         );
         let _ = run_raw(&["kill-session", "-t", &format!("={win_sess}")]);
+    }
+
+    #[test]
+    fn usage_command_at_prompt_handles_real_agy_slash_dropdown_and_narrow_footers() {
+        // Real agy 1.5.22 screen right after `/usage` is typed (before Enter):
+        // the autocomplete dropdown below the prompt box also starts with `>`.
+        let agy_after_typing = "\
+────────────────────────────────────────────────────────────────────────────────
+> /usage
+────────────────────────────────────────────────────────────────────────────────
+> /usage  View model quota usage
+  ↑/↓ Navigate · enter Select · tab Complete
+esc to cancel                      Gemini 4 Hydrogen · medium · AI Credits: 8813
+";
+        assert!(
+            usage_command_at_prompt("agy", agy_after_typing, "/usage"),
+            "agy boxed `> /usage` must match even with `> /usage  View model quota usage` dropdown below"
+        );
+
+        // Same with a background command panel and extra box rules below the dropdown:
+        let agy_with_bg_and_dropdown = "\
+────────────────────────────────────────────────────────────────────────────────
+> /usage
+────────────────────────────────────────────────────────────────────────────────
+> /usage  View model quota usage
+  ↑/↓ Navigate · enter Select · tab Complete
+────────────────────────────────────────────────────────────────────────────────
+  ● [17:38:01] set -euo pipefail W=/home/tj/Developer/cuteafd/peerswa... running
+────────────────────────────────────────────────────────────────────────────────
+                    Gemini 4 Neon · high · 1 task(s) · /tasks · AI Credits: 8813
+";
+        assert!(usage_command_at_prompt("agy", agy_with_bg_and_dropdown, "/usage"));
+
+        // Different text in the agy prompt box must still be rejected even if dropdown has `/usage`.
+        let agy_wrong_draft = "\
+────────────────────────────────────────────────────────────────────────────────
+> /usage extra
+────────────────────────────────────────────────────────────────────────────────
+> /usage  View model quota usage
+  ↑/↓ Navigate · enter Select · tab Complete
+";
+        assert!(!usage_command_at_prompt("agy", agy_wrong_draft, "/usage"));
+
+        // Real live 80-col agy idle screen with background `peerswarm wait` (no `? for shortcuts`):
+        let agy_narrow_idle = "\
+  • Re-armed peerswarm wait --merges and standing by reactively.
+
+────────────────────────────────────────────────────────────────────────────────
+>
+
+────────────────────────────────────────────────────────────────────────────────
+  ● [17:38:01] set -euo pipefail W=/home/tj/Developer/cuteafd/peerswa... running
+────────────────────────────────────────────────────────────────────────────────
+                    Gemini 4 Neon · high · 1 task(s) · /tasks · AI Credits: 8813
+";
+        assert!(
+            usage_read_screen("agy", agy_narrow_idle).is_some(),
+            "80-col agy idle footer with `1 task(s) · /tasks · AI Credits:` must be accepted"
+        );
+
+        // Active working agy screen (`esc to cancel`) MUST still be rejected:
+        let agy_working = "\
+⣷  Running command... 1s
+────────────────────────────────────────────────────────────────────────────────
+>
+
+────────────────────────────────────────────────────────────────────────────────
+esc to cancel                            Gemini 4 Neon · high · AI Credits: 8813
+";
+        assert!(
+            usage_read_screen("agy", agy_working).is_none(),
+            "active working agy screen with `esc to cancel` must still be rejected"
+        );
+
+        // Real live Claude screen with 4-part agent-only footer (`(shift+tab to cycle)` and no shells piece):
+        let claude_4part_idle = "\
+● The fix agent is still running.
+
+✻ Waiting for 1 background agent to finish
+─────────────────────────────────────────────────────────────── cuteafd-claude ─
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────────────
+  tj@raptor:/home/tj/Developer/cuteafd/peerswarm
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ⧉ 15 · ← 1 agent · ↓ to man…
+
+  ● main
+  ◯ general-purpose  Running gate-batch.sh full v… 1h 3m 12s · ↓ 477.9k tokens
+";
+        assert!(
+            usage_read_screen("claude", claude_4part_idle).is_some(),
+            "Claude 4-part agent-only idle footer must be accepted"
+        );
+
+        // Claude with `esc to interrupt` in place of `← 1 agent` MUST still be rejected:
+        let claude_working = claude_4part_idle.replace("← 1 agent", "esc to interrupt");
+        assert!(usage_read_screen("claude", &claude_working).is_none());
     }
 }
