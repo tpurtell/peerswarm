@@ -7,6 +7,7 @@ pub mod auth;
 pub(crate) mod build_git_hints;
 pub mod cli;
 pub mod colab;
+pub mod completions;
 pub mod config;
 pub mod context;
 pub mod db;
