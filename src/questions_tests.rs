@@ -266,7 +266,6 @@ fn a_small_item_is_sent_whole_in_one_call_and_only_counts_are_saved() {
         "coverage": { "mode": "all", "complete": true, "records_total": 8, "read_in_full": 8, "shown_in_part": 0, "not_included": NOT_INCLUDED },
         "cut_short": false,
         "usage": { "calls": 1, "input_tokens": 1000, "output_tokens": 50 },
-        "questions_left_this_hour": 19,
     }));
     let totals = || Totals {
         questions: 1, calls: 1, input_tokens: 1000, output_tokens: 50, cached_tokens: 100, calls_with_cached: 1, cost: 0.5, calls_with_cost: 1,
@@ -999,9 +998,8 @@ fn records_never_go_over_the_size_limit_and_the_item_always_loads() {
 }
 
 #[test]
-fn two_questions_run_at_once_and_the_hourly_limit_survives_a_restart() {
+fn two_questions_run_at_once_and_their_counts_survive_a_restart() {
     let mut f = fx();
-    f.ws.config.questions.max_per_hour = 2;
     let one = Slot::take(&f.ws, &f.conn, "a").ok().unwrap();
     {
         let _two = Slot::take(&f.ws, &f.conn, "b").ok().unwrap();
@@ -1017,18 +1015,14 @@ fn two_questions_run_at_once_and_the_hourly_limit_survives_a_restart() {
     assert!(Slot::take(&f.ws, &f.conn, "a").is_ok_and(|_one| Slot::take(&f.ws, &f.conn, "b").is_ok()));
     // Both of those counted. A new connection, as after a restart, still sees them.
     f.conn = db::open_db(&f.ws.db_path).unwrap();
-    let (result, sent) = f.ask_all("Why?", vec![]);
-    let failure = result.unwrap_err();
-    assert_eq!((failure.status, failure.code, failure.counted, sent.len()), (429, "question_limit", Some(false), 0));
-    assert!((1..=3600).contains(&failure.retry_after_secs.unwrap()));
-    // Counts saved before there were IDs still count, and stay readable beside new ones.
+    assert_eq!(asked(&f.conn).unwrap().len(), 2);
+    // Counts saved before there were IDs stay readable beside new ones, until they're 3 hours old.
     let now = 1_000_000;
     db::set_meta(&f.conn, HOUR_KEY, &json!([now - KEEP_ASKED_SECS, now - 3600, now - 10]).to_string()).unwrap();
-    assert!(matches!(reserve_question(&f.conn, "a", 2, now), Ok(Reserved::Left(0))), "one that's an hour old no longer counts");
-    assert!(matches!(reserve_question(&f.conn, "b", 2, now), Ok(Reserved::Wait(3590))));
-    assert!(matches!(reserve_question(&f.conn, "a", 2, now), Ok(Reserved::Copy)), "a copy isn't told that the hour is full");
-    assert_eq!(asked(&f.conn).unwrap(), [(now - 3600, "".into()), (now - 10, "".into()), (now, "a".into())]);
-    assert_eq!([0, 20, 99].map(|n| crate::config::QuestionsConfig { enabled: true, max_per_hour: n }.hourly_limit()), [1, 20, 60]);
+    assert!(matches!(reserve_question(&f.conn, "a", now), Ok(Reserved::Saved)));
+    assert!(matches!(reserve_question(&f.conn, "b", now), Ok(Reserved::Saved)));
+    assert!(matches!(reserve_question(&f.conn, "a", now), Ok(Reserved::Copy)));
+    assert_eq!(asked(&f.conn).unwrap(), [(now - 3600, "".into()), (now - 10, "".into()), (now, "a".into()), (now, "b".into())]);
     // Old days are removed.
     db::set_meta(&f.conn, USAGE_KEY, r#"{"2020-01-01":{"calls":5}}"#).unwrap();
     update_usage(&f.conn, &today(), |d| d.all.calls += 1).unwrap();
@@ -1291,8 +1285,11 @@ fn questions_are_off_by_default_and_need_a_fast_deepseek_route() {
     let example: crate::config::Config = toml::from_str(include_str!("../peerswarm.example.toml")).unwrap();
     let default: crate::config::Config = toml::from_str("[project]\nname = \"t\"\nmaster = \"agy\"\n").unwrap();
     for config in [&example, &default] {
-        assert_eq!((config.questions.enabled, config.questions.max_per_hour), (false, 20));
+        assert!(!config.questions.enabled);
     }
+    // There's no hourly limit (#177). A settings file that still has the removed setting loads, and it does nothing.
+    let old: crate::config::Config = toml::from_str("[project]\nname = \"t\"\nmaster = \"agy\"\n[questions]\nenabled = true\nmax_per_hour = 5\n").unwrap();
+    assert!(old.questions.enabled);
     let mut f = fx();
     let listed = |f: &Fx| crate::server::build_snapshot_json(&f.ws).unwrap().contains("\"questions.item\"");
     assert!(listed(&f));
@@ -1638,18 +1635,31 @@ fn a_late_copy_never_makes_a_call() {
         let oldest = asked(&f.conn).unwrap().iter().map(|(at, _)| *at).min().unwrap();
         assert!(oldest > (now + 240 * hour) / 1000 - KEEP_ASKED_SECS, "old hashes are removed");
     }
-    // Full hours can't go over the limit. If a clock problem does, nothing is asked, and no hash is removed early.
+    // Every hash is kept for 3 hours, however many there are, so none is removed early. Then it's removed.
     let f = fx();
     let now = 10_000_000;
-    let full: Vec<(i64, String)> = (0..MAX_ASKED as i64).map(|n| (now - 3600 - n, format!("h{n}"))).collect();
-    db::set_meta(&f.conn, HOUR_KEY, &serde_json::to_string(&full).unwrap()).unwrap();
-    assert!(reserve_question(&f.conn, "new", 60, now).is_err());
-    assert_eq!(asked(&f.conn).unwrap(), full);
-    db::set_meta(&f.conn, HOUR_KEY, "[]").unwrap();
     for n in 0..500 {
-        let _ = reserve_question(&f.conn, &format!("n{n}"), 60, now + n * 30).unwrap();
-        assert!(asked(&f.conn).unwrap().len() <= MAX_ASKED);
+        assert!(matches!(reserve_question(&f.conn, &format!("n{n}"), now + n), Ok(Reserved::Saved)), "{n}");
     }
+    assert!(matches!(reserve_question(&f.conn, "n0", now + 500), Ok(Reserved::Copy)));
+    assert_eq!(asked(&f.conn).unwrap().len(), 500);
+    assert!(matches!(reserve_question(&f.conn, "later", now + KEEP_ASKED_SECS + 1), Ok(Reserved::Saved)));
+    let left = asked(&f.conn).unwrap();
+    assert_eq!((left.len(), left.iter().any(|(_, h)| h == "n0" || h == "n1")), (499, false), "only the two over 3 hours old are removed");
+}
+
+/// #177: there's no hourly limit. More than 20 questions in an hour are answered, and so are more than 180 in 3 hours.
+/// This uses only what the code had before #177 too, so it shows that the old limits refused them.
+#[test]
+fn more_than_20_questions_in_an_hour_are_all_answered() {
+    let f = fx();
+    for n in 1..=200 {
+        let (result, sent) = f.ask_all("Why?", vec![says("Result: answered\nYes [item:7]")]);
+        let code = result.as_ref().err().map(|failure| failure.code);
+        assert_eq!((result.map(|v| v["result"].clone()).ok(), code, sent.len()), (Some(json!("answered")), None, 1), "question {n}");
+    }
+    assert_eq!(asked(&f.conn).unwrap().len(), 200);
+    assert_eq!(f.days().questions, 200);
 }
 
 /// Copies that arrive together. Every thread is waiting at the same barrier, so none can finish before the others start.
@@ -1703,7 +1713,7 @@ fn only_one_connection_can_reserve_an_id() {
                     scope.spawn(move || {
                         let conn = db::open_db(&path).unwrap();
                         start.wait();
-                        usize::from(matches!(reserve_question(&conn, "same", 20, 1_000_000).unwrap(), Reserved::Left(_)))
+                        usize::from(matches!(reserve_question(&conn, "same", 1_000_000).unwrap(), Reserved::Saved))
                     })
                 })
                 .collect();
@@ -1721,9 +1731,8 @@ fn a_copy_at_every_stage_makes_no_call_unless_the_first_never_counted() {
         assert_eq!((refused(result, stage), calls), ("already_received", 0), "{stage}");
         assert_eq!((f.meta(HOUR_KEY), f.meta(USAGE_KEY)), before, "{stage}: nothing more is counted");
     };
-    // Before counting: the first copy is loading. That's checked before the running and hourly limits.
-    let mut f = fx();
-    f.ws.config.questions.max_per_hour = 1;
+    // Before counting: the first copy is loading. That's checked before the limit on running questions.
+    let f = fx();
     let id = new_id();
     let body = press(&id, "Why?");
     let hash = auth::sha256_hex(id.as_bytes())[..32].to_string();
@@ -1734,7 +1743,7 @@ fn a_copy_at_every_stage_makes_no_call_unless_the_first_never_counted() {
     }
     // It ended, or its server stopped, before it was counted. It made no call, so a copy can run, once.
     assert_eq!(send_at(&f, &f.conn, &f.ws, &body, now_ms()).1, 1);
-    never(&f, &f.ws, &f.conn, &body, "after the answer, with the hour full");
+    never(&f, &f.ws, &f.conn, &body, "after the answer");
     never(&f, &f.ws, &f.conn, &body.replace("Why?", "A different question?"), "the same ID with another question");
     let (ws, conn) = another_server(&f);
     never(&f, &ws, &conn, &body, "after the answer and a restart");
@@ -1742,7 +1751,7 @@ fn a_copy_at_every_stage_makes_no_call_unless_the_first_never_counted() {
     // Counted, but its server stopped before the call was saved or sent.
     let f = fx();
     let body = press(&id, "Why?");
-    reserve_question(&f.conn, &hash, 20, now_ms() / 1000).unwrap();
+    reserve_question(&f.conn, &hash, now_ms() / 1000).unwrap();
     let (ws, conn) = another_server(&f);
     never(&f, &ws, &conn, &body, "counted, then a restart");
 
