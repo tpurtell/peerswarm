@@ -4684,10 +4684,44 @@ function localSearch(q, peer, includeTerminal = false) {
   }
   return out.sort((a, b) => ms2(b.ts) - ms2(a.ts)).slice(0, 120);
 }
+function exactSearchItemId(q) {
+  const m = /^(?:item\s+)?#?([0-9]+)$/i.exec(q);
+  if (!m) return null;
+  const id = Number(m[1]);
+  return Number.isSafeInteger(id) && id > 0 ? String(id) : null;
+}
+function searchItemHit(i) {
+  return { type: 'item', peer: i.owner_peer, ts: i.updated_at, title: `#${i.id} ${i.title}`,
+    snippet: String(i.body || i.title || '').slice(0, 150), nav: { act: 'item', id: i.id } };
+}
 async function runSearch(more) {
   const q = SEARCH.q.trim(), mode = SEARCH.mode, peer = SEARCH.peer, seq = ++SEARCH.seq;
   const current = () => seq === SEARCH.seq && mode === SEARCH.mode && q === SEARCH.q.trim() && peer === SEARCH.peer;
   if (!q) { Object.assign(SEARCH, { hits: [], next: null, more: false, busy: false, note: '' }); renderSearch(); return; }
+  // An exact item number is a PM lookup, not a text or session-index search.
+  const itemId = mode === 'work' ? exactSearchItemId(q) : null;
+  if (itemId !== null) {
+    const inScope = (i) => peer === 'all' || i.owner_peer === peer;
+    const item = (SNAP?.items || []).find(i => String(i.id) === itemId);
+    Object.assign(SEARCH, { local: true, hits: item && inScope(item) ? [searchItemHit(item)] : [],
+      next: null, more: false, busy: false, note: `Item number #${itemId}` });
+    if (item || !cap('item.detail')) { renderSearch(); return; }
+    // The existing PM item endpoint also knows older records outside SNAP.
+    SEARCH.busy = true; renderSearch();
+    try {
+      const r = await api('/api/item?id=' + encodeURIComponent(itemId));
+      if (r.status === 404) return;
+      if (!r.ok) throw new Error(`Item lookup: HTTP ${r.status}`);
+      const d = await r.json();
+      if (!current()) return;
+      if (d && String(d.id) === itemId && inScope(d)) SEARCH.hits = [searchItemHit(d)];
+    } catch (e) {
+      if (current()) SEARCH.note = String(e.message || e);
+    } finally {
+      if (current()) { SEARCH.busy = false; renderSearch(); }
+    }
+    return;
+  }
   // The existing /api/search endpoint is the session index, not a project-record search.
   // Global search must never enumerate the session index or terminal tails.
   if (mode === 'work' || !cap('search')) {
