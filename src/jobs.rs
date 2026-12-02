@@ -4949,8 +4949,57 @@ enum StopPlan {
     StopDispatchingDirect { job: JobRecord },
     StopQueuedRemote { job: JobRecord },
     StopDispatchedRemote { job: JobRecord },
-    StopLocal { job: JobRecord },
+    StopLocal { job: JobRecord, newly_held: usize },
     StopDirectRemote { job: JobRecord },
+}
+
+/// Called in the same immediate transaction that records cancel_requested.
+/// Docker servers may outlive the local unit, including on Spark hosts. Preserve
+/// only this job's already allocated hardware leases; do not infer cleanup from
+/// a systemd exit or a container name. CPU-only tickets keep their normal path.
+fn retain_local_hardware_on_stop(conn: &Connection, job_id: i64) -> Result<usize> {
+    let held = conn.execute(
+        "UPDATE resource_tickets
+         SET fenced_job_id = ?1, release_by_epoch = NULL
+         WHERE job_id = ?1 AND state = 'held' AND fenced_job_id IS NULL
+           AND EXISTS (SELECT 1 FROM resource_allocations a
+                       WHERE a.ticket_seq = resource_tickets.seq
+                         AND a.resource IN ('gpu0', 'gpu1', 'sparks'))",
+        [job_id],
+    )?;
+    conn.execute(
+        "UPDATE resource_tickets
+         SET state = 'released', released_at = ?2, release_by_epoch = NULL
+         WHERE job_id = ?1 AND state = 'queued'
+           AND EXISTS (SELECT 1 FROM json_each(resources_json)
+                       WHERE value IN ('gpu0', 'gpu1', 'sparks'))",
+        params![job_id, now_iso()],
+    )?;
+    if held > 0 {
+        log_event(
+            conn, "resource.cleanup_pending", "system",
+            &format!("Job #{job_id}: retained {held} hardware ticket(s) until job-owned server cleanup is verified"),
+            None,
+        )?;
+    }
+    Ok(held)
+}
+
+fn require_local_hardware_cleanup(conn: &Connection, job: &JobRecord) -> Result<()> {
+    if effective_exec_mode(job) == "local" {
+        let held: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM resource_tickets WHERE fenced_job_id = ?1 AND state = 'held'",
+            [job.id],
+            |r| r.get(0),
+        )?;
+        if held > 0 {
+            bail!(
+                "Job #{} stopped, but {held} hardware ticket(s) remain held: verify job-owned server cleanup on every host before authorizing release",
+                job.id,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Gracefully stop a durable job via `systemctl --user stop` (honoring 90s teardown grace; never `kill -9`).
@@ -4975,6 +5024,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                     );
                 }
             }
+            require_local_hardware_cleanup(conn, &job)?;
             return Ok(job);
         }
         let now = now_iso();
@@ -5044,7 +5094,12 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                         "UPDATE jobs SET cancel_requested = 1, terminate_requested = 1, last_checked_at = ?1 WHERE id = ?2",
                         params![now, job.id],
                     )?;
-                    StopPlan::StopLocal { job }
+                    let newly_held = if effective_exec_mode(&job) == "local" {
+                        retain_local_hardware_on_stop(conn, job.id)?
+                    } else {
+                        0
+                    };
+                    StopPlan::StopLocal { job, newly_held }
                 }
                 _ => {
                     conn.execute(
@@ -5207,7 +5262,20 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
             )?;
             Ok(after)
         }
-        StopPlan::StopLocal { job } => {
+        StopPlan::StopLocal { job, newly_held } => {
+            if newly_held > 0 {
+                let subject = format!("Job #{}: hardware lease retained pending cleanup", job.id);
+                let body = format!(
+                    "{newly_held} hardware ticket(s) remain held pending verification that this job's servers are gone on every host."
+                );
+                let _ = mail::send_mail(ws, conn, mail::SendMailInput {
+                    from_peer: "operator",
+                    to_target: job.peer_id.as_deref().unwrap_or(&ws.config.project.master),
+                    kind: "alert", priority: "high", subject: &subject, body: &body,
+                    item_id: job.item_id, tier_hint: None, thread_id: None,
+                    artifact_path: None, allow_nudge: true,
+                });
+            }
             stop_local_supervisor_unit(&job, local_stop_deadline)?;
             let now = now_iso();
             conn.execute(
@@ -5246,6 +5314,7 @@ pub fn stop_job(ws: &Workspace, conn: &Connection, target: &str) -> Result<JobRe
                 &format!("Stopped durable job #{} '{}' ({})", job.id, job.name, job.unit_name),
                 None,
             )?;
+            require_local_hardware_cleanup(conn, &job)?;
             get_job(conn, job.id)
         }
         StopPlan::StopDirectRemote { job } => {
@@ -6994,6 +7063,66 @@ pub fn enrich_single_job(conn: &Connection, job: &mut JobRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_stop_retains_only_own_hardware_allocations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut conn = crate::db::open_db(&tmp.path().join("stop.db")).unwrap();
+        for id in [1, 2] {
+            conn.execute(
+                "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path,
+                    exit_file, started_at, exec_mode)
+                 VALUES (?1, 'fixture', 'unit-' || ?1, '.', 'true', 'log', 'exit',
+                         CURRENT_TIMESTAMP, 'local')",
+                [id],
+            ).unwrap();
+        }
+        for (seq, job, lock, state) in [
+            (1, 1, "gpu0", "held"), (2, 1, "build", "held"),
+            (3, 1, "sparks", "queued"), (4, 2, "gpu1", "held"),
+        ] {
+            conn.execute(
+                "INSERT INTO resource_tickets (seq, job_id, resources_json, state,
+                    pid, pid_start_ticks, release_by_epoch, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 1, 1, 100.0, CURRENT_TIMESTAMP)",
+                params![seq, job, serde_json::json!([lock]).to_string(), state],
+            ).unwrap();
+            if state == "held" {
+                conn.execute(
+                    "INSERT INTO resource_allocations (ticket_seq, resource, slot_index)
+                     VALUES (?1, ?2, 0)", params![seq, lock],
+                ).unwrap();
+            }
+        }
+        {
+            let tx = ImmediateTx::begin(&conn).unwrap();
+            conn.execute("UPDATE jobs SET cancel_requested = 1 WHERE id = 1", []).unwrap();
+            assert_eq!(retain_local_hardware_on_stop(&conn, 1).unwrap(), 1);
+            tx.commit().unwrap();
+        }
+        let ticket = |seq| conn.query_row(
+            "SELECT state, fenced_job_id, release_by_epoch FROM resource_tickets WHERE seq = ?1",
+            [seq],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<f64>>(2)?)),
+        ).unwrap();
+        assert_eq!(ticket(1), ("held".into(), Some(1), None));
+        assert_eq!(ticket(2), ("held".into(), None, Some(100.0)));
+        assert_eq!(ticket(3), ("released".into(), None, None));
+        assert_eq!(ticket(4), ("held".into(), None, Some(100.0)));
+        assert!(require_local_hardware_cleanup(&conn, &get_job(&conn, 1).unwrap()).is_err());
+        let alerts: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'resource.cleanup_pending'", [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(alerts, 1);
+        resource::release_ticket(&mut conn, 1).unwrap();
+        let allocated: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM resource_allocations WHERE ticket_seq = 1", [],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(allocated, 1);
+    }
 
     fn mk_job(
         id: i64,

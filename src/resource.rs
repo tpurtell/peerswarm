@@ -661,8 +661,8 @@ fn reap_dead_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
     for (seq, pid, ticks, state, fenced_job_id) in live_rows {
         if !is_process_alive(pid, ticks) {
             if state == "held" && fenced_job_id.is_some() {
-                // Durably fenced remote ticket: NEVER reap allocations solely because the local
-                // supervisor PID died. Clear `release_by_epoch` so bounded backfill never assumes
+                // Durably fenced ticket: NEVER reap allocations solely because the local
+                // owner PID died. Clear `release_by_epoch` so bounded backfill never assumes
                 // a release deadline while remote termination is unconfirmed.
                 tx.execute(
                     "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1 AND release_by_epoch IS NOT NULL",
@@ -1578,6 +1578,24 @@ fn try_grant_ticket(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     reap_dead_in_tx(&tx)?;
 
+    // Serialize a local durable hardware grant with job stop. A canceled job must
+    // not acquire a fresh hardware allocation after the stop transaction.
+    if canonical.iter().any(|r| matches!(r.as_str(), "gpu0" | "gpu1" | "sparks")) {
+        let canceled = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM resource_tickets t JOIN jobs j ON j.id = t.job_id
+                WHERE t.seq = ?1 AND j.cancel_requested = 1
+                  AND (j.exec_mode = 'local' OR (j.exec_mode = '' AND j.host = 'local'))
+            )",
+            [seq],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if canceled {
+            tx.commit()?;
+            return Ok(None);
+        }
+    }
+
     // Inside an enclosing gate, the gate already holds our turn on the declared resources!
     if enclosing_gate_seq.is_some() {
         let granted_at = now_iso();
@@ -1817,7 +1835,7 @@ pub fn release_ticket(conn: &mut Connection, seq: i64) -> Result<()> {
         .optional()?
         .flatten();
     if fenced.is_some() {
-        // Durably fenced remote ticket: local process exit MUST NOT release the allocation.
+        // Durably fenced ticket: local process exit MUST NOT release the allocation.
         // Clear any bounded release deadline so backfill cannot assume a bogus completion time.
         tx.execute(
             "UPDATE resource_tickets SET release_by_epoch = NULL WHERE seq = ?1",
@@ -2707,7 +2725,7 @@ pub fn manual_release(conn: &mut Connection, seq: i64, force: bool) -> Result<()
     if let Some(job_id) = fenced_job_id {
         if !force {
             bail!(
-                "ticket #{seq} is durably fenced to remote job #{job_id}; stop/reconcile the job or pass --force"
+                "ticket #{seq} is durably fenced to job #{job_id}; verify cleanup before authorizing a forced release"
             );
         }
     }

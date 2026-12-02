@@ -1460,7 +1460,7 @@ pub enum JobCmd {
         #[arg(long, default_value_t = 120)]
         lines: usize,
     },
-    /// Gracefully stop a durable job (`systemctl --user stop`, respecting 90s teardown grace)
+    /// Gracefully stop a durable job; local GPU/Spark leases remain held pending verified server cleanup
     Stop {
         target: String,
     },
