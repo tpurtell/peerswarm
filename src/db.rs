@@ -7,6 +7,8 @@ use std::path::Path;
 use std::time::Duration;
 
 // Forward-only schema rule: every schema or column change (including any ensure_column) MUST bump SCHEMA_VERSION.
+// Keep migrations strictly additive while pre-guard v23 binaries may still open the DB: pre-guard v23 runs
+// CREATE/ALTER in autocommit before writing schema_meta.version, so destructive drops require retiring pre-guard binaries first.
 pub const SCHEMA_VERSION: &str = "23";
 
 const SCHEMA_SQL: &str = r#"
@@ -682,6 +684,10 @@ CREATE TABLE IF NOT EXISTS openrouter_hourly_snapshots (
 );
 "#;
 
+// Version-marker protection under the forward-only additive rule: blocks older binaries from
+// downgrading schema_meta('version') via INSERT OR REPLACE or UPDATE. Because pre-guard v23
+// binaries execute CREATE/ALTER in autocommit before writing schema_meta.version, these triggers
+// protect the version marker only; retire pre-guard binaries before any destructive drop.
 const VERSION_GUARD_TRIGGERS_SQL: &str = r#"
 CREATE TRIGGER IF NOT EXISTS trg_schema_meta_no_downgrade_insert
 BEFORE INSERT ON schema_meta
@@ -708,8 +714,8 @@ BEGIN
 END;
 "#;
 
-fn expected_schema_version() -> u64 {
-    SCHEMA_VERSION
+fn parse_target_schema_version(version: &str) -> u64 {
+    version
         .parse::<u64>()
         .expect("SCHEMA_VERSION must be a valid unsigned integer")
 }
@@ -770,7 +776,7 @@ fn declared_table_names() -> Vec<&'static str> {
     tables
 }
 
-fn verify_same_version_schema(conn: &Connection) -> Result<()> {
+fn verify_same_version_schema(conn: &Connection, target_version: &str) -> Result<()> {
     let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
     let existing_tables: HashSet<String> = stmt
         .query_map([], |r| r.get::<_, String>(0))?
@@ -781,7 +787,7 @@ fn verify_same_version_schema(conn: &Connection) -> Result<()> {
     for table in declared_table_names() {
         if !existing_tables.contains(&table.to_ascii_lowercase()) {
             bail!(
-                "database schema v{SCHEMA_VERSION} is missing expected table '{table}'; refusing to skip migration (bump SCHEMA_VERSION for schema changes)"
+                "database schema v{target_version} is missing expected table '{table}'; refusing to skip migration (bump SCHEMA_VERSION for schema changes)"
             );
         }
     }
@@ -803,23 +809,29 @@ fn verify_same_version_schema(conn: &Connection) -> Result<()> {
         };
         if !cols.contains(&column.to_ascii_lowercase()) {
             bail!(
-                "database schema v{SCHEMA_VERSION} is missing expected column '{table}.{column}'; refusing to skip migration (bump SCHEMA_VERSION for schema changes)"
+                "database schema v{target_version} is missing expected column '{table}.{column}'; refusing to skip migration (bump SCHEMA_VERSION for schema changes)"
             );
         }
     }
     Ok(())
 }
 
+/// Apply connection-local pragmas only (zero DB header writes or exclusive locks).
 fn apply_connection_pragmas(conn: &Connection) -> Result<()> {
-    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-    }
     conn.execute_batch(
         "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;",
     )?;
+    Ok(())
+}
+
+/// Enable persistent WAL mode on fresh or migrating databases only (never on the same-version fast path).
+fn ensure_wal_journal_mode(conn: &Connection) -> Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    }
     Ok(())
 }
 
@@ -851,6 +863,10 @@ fn run_schema_migrations(conn: &Connection) -> Result<()> {
 }
 
 pub fn open_db(path: &Path) -> Result<Connection> {
+    open_db_for_version(path, SCHEMA_VERSION)
+}
+
+fn open_db_for_version(path: &Path, target_version: &str) -> Result<Connection> {
     // Review #178 `[I2]`: enforce test-only DB path confinement BEFORE creating any parent
     // directory or opening SQLite so low-level `open_db` callers cannot bypass isolation.
     crate::config::ensure_test_db_path_is_isolated(path)?;
@@ -863,20 +879,25 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         .with_context(|| format!("failed opening sqlite DB {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(15))?;
 
-    let expected_ver = expected_schema_version();
+    let expected_ver = parse_target_schema_version(target_version);
     if let Some(db_ver) = read_schema_version(&conn)? {
         if db_ver > expected_ver {
             bail!(
                 "database schema v{db_ver} is newer than this peerswarm binary (v{expected_ver}); upgrade peerswarm (forward-only DB)"
             );
         }
+        // Intentional: this guard stays at SCHEMA_VERSION = "23" so existing complete v23
+        // workspaces open with zero DDL/writes (including keeping any existing journal mode).
+        // The first version bump (e.g. v23 -> v24) takes the migration path below and
+        // atomically installs both non-downgrade triggers.
         if db_ver == expected_ver {
-            verify_same_version_schema(&conn)?;
+            verify_same_version_schema(&conn, target_version)?;
             apply_connection_pragmas(&conn)?;
             return Ok(conn);
         }
     }
 
+    ensure_wal_journal_mode(&conn)?;
     apply_connection_pragmas(&conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     match read_schema_version(&tx)? {
@@ -886,7 +907,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
             );
         }
         Some(db_ver) if db_ver == expected_ver => {
-            verify_same_version_schema(&tx)?;
+            verify_same_version_schema(&tx, target_version)?;
             drop(tx);
             return Ok(conn);
         }
@@ -895,7 +916,7 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     run_schema_migrations(&tx)?;
     tx.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?1)",
-        params![SCHEMA_VERSION],
+        params![target_version],
     )?;
     tx.commit()?;
     Ok(conn)
@@ -927,7 +948,7 @@ pub fn open_existing_workspace_db(ws: &Workspace) -> Result<Connection> {
     ensure_not_worker_for_db_path(&ws.db_path)?;
     let conn = Connection::open_with_flags(&ws.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     conn.busy_timeout(Duration::from_secs(15))?;
-    let expected_ver = expected_schema_version();
+    let expected_ver = parse_target_schema_version(SCHEMA_VERSION);
     if let Some(db_ver) = read_schema_version(&conn)? {
         if db_ver > expected_ver {
             bail!(
@@ -1185,6 +1206,132 @@ mod forward_only_guard_tests {
     }
 
     #[test]
+    fn same_version_delete_mode_open_stays_write_free_and_keeps_delete_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("same_ver_delete.db");
+        {
+            let conn = open_db(&path).unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = DELETE;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "delete");
+            conn.execute_batch(
+                "DROP INDEX idx_messages_send_group;
+                 CREATE TRIGGER fail_meta_insert BEFORE INSERT ON schema_meta
+                 BEGIN SELECT RAISE(ABORT, 'unexpected schema_meta insert on DELETE-mode open'); END;
+                 CREATE TRIGGER fail_meta_update BEFORE UPDATE ON schema_meta
+                 BEGIN SELECT RAISE(ABORT, 'unexpected schema_meta update on DELETE-mode open'); END;",
+            )
+            .unwrap();
+        }
+
+        let observer = Connection::open(&path).unwrap();
+        let schema_before = schema_cookie(&observer);
+        let data_before = data_version(&observer);
+
+        // Hold an active BEGIN IMMEDIATE (RESERVED) lock in DELETE journal mode.
+        // Converting DELETE -> WAL or writing would require an EXCLUSIVE lock and fail.
+        let mut lock_holder = Connection::open(&path).unwrap();
+        let tx = lock_holder
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+
+        let reopened = open_db(&path).unwrap();
+        assert_eq!(get_meta(&reopened, "version").as_deref(), Some(SCHEMA_VERSION));
+        let reopened_mode: String = reopened
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            reopened_mode.to_ascii_lowercase(),
+            "delete",
+            "same-version open_db must not convert DELETE journal mode to WAL"
+        );
+        let fk_on: i64 = reopened
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_on, 1, "connection-local pragmas must still be applied");
+        drop(reopened);
+        drop(tx);
+        drop(lock_holder);
+
+        let mode_after: String = observer
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode_after.to_ascii_lowercase(), "delete");
+        assert_eq!(schema_cookie(&observer), schema_before);
+        assert_eq!(data_version(&observer), data_before);
+        assert!(!object_exists(&observer, "index", "idx_messages_send_group"));
+    }
+
+    #[test]
+    fn upgrading_triggerless_v23_fixture_to_v24_installs_triggers_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("triggerless_v23.db");
+        {
+            let conn = open_db(&path).unwrap();
+            conn.execute(
+                "INSERT INTO items (title, created_at, updated_at) VALUES ('live-v23-row', '2026-12-02T00:00:00Z', '2026-12-02T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            // Reproduce a pre-guard complete v23 DB without either downgrade trigger.
+            conn.execute_batch(
+                "DROP TRIGGER trg_schema_meta_no_downgrade_insert;
+                 DROP TRIGGER trg_schema_meta_no_downgrade_update;",
+            )
+            .unwrap();
+        }
+
+        // Staying on v23 runs zero DDL/writes (triggers stay absent until the first version bump).
+        {
+            let conn = open_db_for_version(&path, "23").unwrap();
+            assert_eq!(get_meta(&conn, "version").as_deref(), Some("23"));
+            assert!(!object_exists(&conn, "trigger", "trg_schema_meta_no_downgrade_insert"));
+            assert!(!object_exists(&conn, "trigger", "trg_schema_meta_no_downgrade_update"));
+            // Inject a failure on the v24 version write to prove upgrade atomicity.
+            conn.execute_batch(
+                "CREATE TRIGGER fail_v24_bump BEFORE INSERT ON schema_meta
+                 WHEN NEW.key = 'version' AND NEW.value = '24'
+                 BEGIN SELECT RAISE(ABORT, 'injected v24 failure'); END;",
+            )
+            .unwrap();
+        }
+
+        assert!(open_db_for_version(&path, "24").is_err());
+        {
+            let raw = Connection::open(&path).unwrap();
+            assert_eq!(get_meta(&raw, "version").as_deref(), Some("23"));
+            assert!(!object_exists(&raw, "trigger", "trg_schema_meta_no_downgrade_insert"));
+            assert!(!object_exists(&raw, "trigger", "trg_schema_meta_no_downgrade_update"));
+            raw.execute_batch("DROP TRIGGER fail_v24_bump;").unwrap();
+        }
+
+        // First version bump (v23 -> v24) installs both triggers atomically and preserves data.
+        let upgraded = open_db_for_version(&path, "24").unwrap();
+        assert_eq!(get_meta(&upgraded, "version").as_deref(), Some("24"));
+        assert!(object_exists(&upgraded, "trigger", "trg_schema_meta_no_downgrade_insert"));
+        assert!(object_exists(&upgraded, "trigger", "trg_schema_meta_no_downgrade_update"));
+        let title: String = upgraded
+            .query_row("SELECT title FROM items LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "live-v23-row");
+
+        // Simulated pre-guard v23 version write is now refused by the installed trigger.
+        let err = upgraded
+            .execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '23')",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("schema downgrade refused"),
+            "expected downgrade refusal after v23->v24 trigger install, got: {err}"
+        );
+        assert_eq!(get_meta(&upgraded, "version").as_deref(), Some("24"));
+    }
+
+    #[test]
     fn same_version_partial_db_missing_column_or_table_refuses_to_skip() {
         // Subcase A: v23 DB missing an expected ensured column -> refused, never silently skipped.
         let tmp = tempfile::tempdir().unwrap();
@@ -1205,16 +1352,22 @@ mod forward_only_guard_tests {
         );
 
         // Subcase B: v23 DB missing an expected table -> refused, never silently skipped.
-        let tbl_db = tmp.path().join("partial_tbl.db");
-        {
-            let conn = open_db(&tbl_db).unwrap();
-            conn.execute_batch("DROP TABLE budget_notice_state;").unwrap();
+        for tbl in [
+            "budget_notice_state",
+            "llm_utility_usage",
+            "openrouter_hourly_snapshots",
+        ] {
+            let tbl_db = tmp.path().join(format!("partial_tbl_{tbl}.db"));
+            {
+                let conn = open_db(&tbl_db).unwrap();
+                conn.execute_batch(&format!("DROP TABLE {tbl};")).unwrap();
+            }
+            let err = open_db(&tbl_db).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("missing expected table '{tbl}'")),
+                "unexpected error for partial v23 missing table {tbl}: {err}"
+            );
         }
-        let err = open_db(&tbl_db).unwrap_err().to_string();
-        assert!(
-            err.contains("missing expected table 'budget_notice_state'"),
-            "unexpected error for partial v23 missing table: {err}"
-        );
     }
 
     #[test]
@@ -1352,21 +1505,38 @@ mod forward_only_guard_tests {
         assert_eq!(get_meta(&conn, "other_counter").as_deref(), Some("2"));
         drop(conn);
 
-        // External read-only sqlite3 CLI inspection must continue to work cleanly.
-        let out = Command::new("sqlite3")
-            .arg("-readonly")
-            .arg(&path)
-            .arg("PRAGMA quick_check; SELECT value FROM schema_meta WHERE key='version';")
+        // Bundled SQLite read-only inspection must always work (no external sqlite3 CLI dependency).
+        let ro = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("SQLITE_OPEN_READ_ONLY connection must succeed");
+        let check: String = ro
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .expect("PRAGMA quick_check on read-only connection");
+        assert_eq!(check, "ok");
+        assert_eq!(get_meta(&ro, "version").as_deref(), Some("24"));
+        drop(ro);
+
+        // Opportunistic external CLI smoke check when `sqlite3` happens to be installed.
+        if Command::new("sqlite3")
+            .arg("--version")
             .output()
-            .expect("sqlite3 CLI must be available");
-        assert!(
-            out.status.success(),
-            "sqlite3 -readonly failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(lines, vec!["ok", "24"]);
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            let out = Command::new("sqlite3")
+                .arg("-readonly")
+                .arg(&path)
+                .arg("PRAGMA quick_check; SELECT value FROM schema_meta WHERE key='version';")
+                .output()
+                .expect("sqlite3 CLI invocation");
+            assert!(
+                out.status.success(),
+                "sqlite3 -readonly failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = stdout.lines().collect();
+            assert_eq!(lines, vec!["ok", "24"]);
+        }
     }
 
     #[test]
