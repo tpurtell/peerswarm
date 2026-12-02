@@ -1183,10 +1183,10 @@
 <!-- Search -->
 <div class="sheet-bg" id="searchSheet" data-sheet="search">
   <div class="sheet full" role="dialog" aria-modal="true" aria-labelledby="searchTitle">
-    <div class="sheet-h"><h2 id="searchTitle">Search</h2><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
+    <div class="sheet-h"><h2 id="searchTitle">Search work</h2><button class="iconbtn" data-act="close-sheet" aria-label="Close"><svg class="ic"><use href="#i-x"/></svg></button></div>
     <div class="sheet-b">
-      <label class="sr" for="searchInput">Search the swarm</label>
-      <input class="field" id="searchInput" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Search sessions, mail, items, jobs…" />
+      <label class="sr" id="searchLabel" for="searchInput">Search project records</label>
+      <input class="field" id="searchInput" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Search items, mail, jobs…" />
       <div class="chips" id="searchScope"></div>
       <div class="cols" id="searchResults"></div>
     </div>
@@ -4643,56 +4643,77 @@ function onPeerScroll() {
   if (b.scrollTop < 240) sessOlder(PEER_OPEN);
 }
 
-// ---------- Search (server index when available; otherwise a filter over what the page already holds) ----------
-const SEARCH = { q: '', peer: 'all', hits: [], next: null, more: false, busy: false, local: false, note: '' };
-function openSearch(q, peer) {
+// ---------- Search: project records held by the page, or the session index from Swarm ----------
+const SEARCH = { mode: 'work', q: '', peer: 'all', hits: [], next: null, more: false, busy: false, local: false, note: '', seq: 0 };
+let SEARCH_T = 0;
+function openSearch(q, peer) { openSearchMode('work', q, peer); }
+function openSessionSearch(q, peer) { openSearchMode('session', q, peer); }
+function openSearchMode(mode, q, peer) {
+  clearTimeout(SEARCH_T);
+  if (SEARCH.mode !== mode) {
+    // Do not carry session results, cursors or filters into a global project search.
+    SEARCH.seq++;
+    Object.assign(SEARCH, { mode, q: '', peer: 'all', hits: [], next: null, more: false, busy: false, note: '' });
+  }
   if (q != null) SEARCH.q = q;
   if (peer) SEARCH.peer = peer;
+  $('searchTitle').textContent = mode === 'session' ? 'Search sessions' : 'Search work';
+  $('searchLabel').textContent = mode === 'session' ? 'Search session content' : 'Search project records';
   openSheet('searchSheet', '#search');
   renderSearch();
-  const inp = $('searchInput'); inp.value = SEARCH.q; inp.focus();
+  const inp = $('searchInput');
+  inp.placeholder = mode === 'session' ? 'Search sessions…' : 'Search items, mail, jobs…';
+  inp.value = SEARCH.q; inp.focus();
   if (SEARCH.q) runSearch(false);
 }
-function localSearch(q, peer) {
-  const n = q.toLowerCase(), out = [];
+function localSearch(q, peer, includeTerminal = false) {
+  const n = q.toLowerCase(), out = [], snap = SNAP || {};
   const hit = (text) => text && String(text).toLowerCase().includes(n);
   const snip = (text) => { const t = String(text || ''), i = t.toLowerCase().indexOf(n); const a = Math.max(0, i - 60); return (a ? '…' : '') + t.slice(a, i) + '<<' + t.slice(i, i + q.length) + '>>' + t.slice(i + q.length, i + q.length + 90).replace(/\s+/g, ' ') + '…'; };
   const want = (p) => peer === 'all' || p === peer;
-  for (const a of (SNAP.operator_asks || [])) if (want(a.from_peer) && (hit(a.subject) || hit(a.body))) out.push({ type: 'ask', peer: a.from_peer, ts: a.created_at, title: a.subject, snippet: snip(hit(a.subject) ? a.subject : a.body), nav: { act: 'ask', id: a.id } });
-  for (const i of (SNAP.items || [])) if (want(i.owner_peer) && (hit(i.title) || hit(i.body))) out.push({ type: 'item', peer: i.owner_peer, ts: i.updated_at, title: `#${i.id} ${i.title}`, snippet: snip(hit(i.title) ? i.title : i.body), nav: { act: 'item', id: i.id } });
-  for (const m of (SNAP.mail || [])) if ((want(m.from_peer) || want(m.to_peer)) && (hit(m.subject) || hit(m.body))) out.push({ type: 'mail', peer: m.from_peer, ts: m.created_at, title: m.subject, snippet: snip(hit(m.subject) ? m.subject : m.body), nav: { act: 'mail', id: m.id } });
-  for (const j of (SNAP.jobs || [])) if (want(j.peer_id) && (hit(j.name) || hit(j.command))) out.push({ type: 'job', peer: j.peer_id, ts: j.started_at, title: `#${j.id} ${j.name}`, snippet: snip(hit(j.name) ? j.name : j.command), nav: { act: 'job', id: j.id } });
-  for (const s of (SNAP.subagents || [])) if (want(s.peer_id) && (hit(s.name) || hit(s.brief))) out.push({ type: 'subagent', peer: s.peer_id, ts: s.started_at, title: s.name || s.role, snippet: snip(hit(s.name) ? s.name : s.brief), nav: { act: 'sub', id: s.id } });
-  for (const e of (SNAP.events || [])) if (want(e.actor) && hit(e.summary)) out.push({ type: 'event', peer: e.actor, ts: e.created_at, title: e.kind, snippet: snip(e.summary), nav: { act: 'go', tab: 'swarm', seg: 'events' } });
-  for (const pid in PANES) if (want(pid)) {
+  for (const a of (snap.operator_asks || [])) if (want(a.from_peer) && (hit(a.subject) || hit(a.body))) out.push({ type: 'ask', peer: a.from_peer, ts: a.created_at, title: a.subject, snippet: snip(hit(a.subject) ? a.subject : a.body), nav: { act: 'ask', id: a.id } });
+  for (const i of (snap.items || [])) if (want(i.owner_peer) && (hit(i.title) || hit(i.body))) out.push({ type: 'item', peer: i.owner_peer, ts: i.updated_at, title: `#${i.id} ${i.title}`, snippet: snip(hit(i.title) ? i.title : i.body), nav: { act: 'item', id: i.id } });
+  for (const m of (snap.mail || [])) if ((want(m.from_peer) || want(m.to_peer)) && (hit(m.subject) || hit(m.body))) out.push({ type: 'mail', peer: m.from_peer, ts: m.created_at, title: m.subject, snippet: snip(hit(m.subject) ? m.subject : m.body), nav: { act: 'mail', id: m.id } });
+  for (const j of (snap.jobs || [])) if (want(j.peer_id) && (hit(j.name) || hit(j.command))) out.push({ type: 'job', peer: j.peer_id, ts: j.started_at, title: `#${j.id} ${j.name}`, snippet: snip(hit(j.name) ? j.name : j.command), nav: { act: 'job', id: j.id } });
+  for (const s of (snap.subagents || [])) if (want(s.peer_id) && (hit(s.name) || hit(s.brief))) out.push({ type: 'subagent', peer: s.peer_id, ts: s.started_at, title: s.name || s.role, snippet: snip(hit(s.name) ? s.name : s.brief), nav: { act: 'sub', id: s.id } });
+  for (const e of (snap.events || [])) if (want(e.actor) && hit(e.summary)) out.push({ type: 'event', peer: e.actor, ts: e.created_at, title: e.kind, snippet: snip(e.summary), nav: { act: 'go', tab: 'swarm', seg: 'events' } });
+  if (includeTerminal) for (const pid in PANES) if (want(pid)) {
     const lines = String(PANES[pid].plain_content || '').split('\n');
     lines.forEach((l) => { if (hit(l) && out.length < 400) out.push({ type: 'console', peer: pid, ts: PANES[pid].updated_at, title: 'terminal', snippet: snip(l.trim()), nav: { act: 'peer-console', id: pid } }); });
   }
   return out.sort((a, b) => ms2(b.ts) - ms2(a.ts)).slice(0, 120);
 }
 async function runSearch(more) {
-  const q = SEARCH.q.trim();
-  if (!q) { SEARCH.hits = []; SEARCH.note = ''; renderSearch(); return; }
-  if (!cap('search')) {
-    SEARCH.local = true; SEARCH.hits = q.length < 2 ? [] : localSearch(q, SEARCH.peer); SEARCH.more = false;
-    SEARCH.note = 'Searching what this page holds: recent mail, items, jobs, subagent briefs, events and the terminal tails. Full session search arrives with the next server update.';
+  const q = SEARCH.q.trim(), mode = SEARCH.mode, peer = SEARCH.peer, seq = ++SEARCH.seq;
+  const current = () => seq === SEARCH.seq && mode === SEARCH.mode && q === SEARCH.q.trim() && peer === SEARCH.peer;
+  if (!q) { Object.assign(SEARCH, { hits: [], next: null, more: false, busy: false, note: '' }); renderSearch(); return; }
+  // The existing /api/search endpoint is the session index, not a project-record search.
+  // Global search must never enumerate the session index or terminal tails.
+  if (mode === 'work' || !cap('search')) {
+    SEARCH.local = true; SEARCH.hits = q.length < 2 ? [] : localSearch(q, peer, mode === 'session');
+    SEARCH.next = null; SEARCH.more = false; SEARCH.busy = false;
+    SEARCH.note = mode === 'work' ? 'Searching recent items, mail, asks, jobs, subagent briefs and events held on this page. Search sessions from Swarm.'
+      : 'Searching what this page holds: recent mail, items, jobs, subagent briefs, events and the terminal tails. Full session search arrives with the next server update.';
     renderSearch(); return;
   }
   SEARCH.local = false; SEARCH.busy = true; renderSearch();
   try {
-    const p = new URLSearchParams({ q, peer: SEARCH.peer, limit: '30' });
+    const p = new URLSearchParams({ q, peer, limit: '30' });
     if (more && SEARCH.next) p.set('before', SEARCH.next);
     const r = await api('/api/search?' + p.toString());
     if (r.status === 401) throw new Error('This device is locked. Unlock to search the sessions.');
     if (!r.ok) throw new Error(`search: HTTP ${r.status}`);
     const d = await r.json();
-    if (q !== SEARCH.q.trim()) return;
+    if (!current()) return;
     const hits = (d.hits || []).map(h => ({ type: h.event.kind, peer: h.event.peer, ts: h.event.ts, title: h.event.kind === 'tool_call' ? (h.event.tool?.name || 'tool') : h.event.role, snippet: h.snippet || h.event.text, nav: { act: 'sess-hit', id: h.event.id, peer: h.event.peer } }));
     SEARCH.hits = more ? SEARCH.hits.concat(hits) : hits;
     SEARCH.next = d.next_before; SEARCH.more = !!d.has_more;
     SEARCH.note = `${d.total_estimate != null ? d.total_estimate + ' matches' : hits.length + ' shown'}${d.indexed_through ? ' · indexed to ' + clock(d.indexed_through) : ''}`;
-  } catch (e) { SEARCH.note = String(e.message || e); SEARCH.hits = more ? SEARCH.hits : []; }
-  SEARCH.busy = false; renderSearch();
+  } catch (e) {
+    if (current()) { SEARCH.note = String(e.message || e); SEARCH.hits = more ? SEARCH.hits : []; }
+  } finally {
+    if (current()) { SEARCH.busy = false; renderSearch(); }
+  }
 }
 function renderSearch() {
   const hits = sorted('search', SEARCH.hits);   // of the results loaded so far
@@ -4704,7 +4725,7 @@ function renderSearch() {
     (SEARCH.note ? `<div class="t3" style="padding:0 2px">${esc(SEARCH.note)}</div>` : '') +
     (hits.length ? `<div class="card"><div class="list">${hits.map((h, i) => `<div class="xp-h" role="button" tabindex="0" data-act="hit" data-i="${i}"><div class="xp-main">
         <div class="meta nowrap">${tag(String(h.type).replace('_', ' '))}${h.peer ? pn(h.peer) : ''}<span class="clamp1" style="min-width:0;color:var(--tx2)">${esc(h.title || '')}</span><span class="spacer"></span><span>${ago(h.ts)}</span></div>
-        <div class="t2 clamp2 snip">${hl(h.snippet)}</div></div>${CHEV}</div>`).join('')}</div></div>` : (SEARCH.q.trim() && !SEARCH.busy ? '<div class="empty">No match.</div>' : (SEARCH.q.trim() ? '' : '<div class="empty">Type to search across the coordinators.</div>'))) +
+        <div class="t2 clamp2 snip">${hl(h.snippet)}</div></div>${CHEV}</div>`).join('')}</div></div>` : (SEARCH.q.trim() && !SEARCH.busy ? '<div class="empty">No match.</div>' : (SEARCH.q.trim() ? '' : `<div class="empty">Type to search ${SEARCH.mode === 'session' ? 'sessions' : 'project records'} across the coordinators.</div>`))) +
     (SEARCH.busy ? '<div class="empty">Searching…</div>' : '') +
     (SEARCH.more ? '<button class="btn" data-act="search-more">More results</button>' : ''));
 }
@@ -9926,7 +9947,7 @@ const ACT = {
   search() { openSearch(); },
   'search-scope'(d) { SEARCH.peer = d.peer; runSearch(false); },
   'search-more'() { runSearch(true); },
-  'sess-search'() { openSearch($('sessSearch')?.value || '', PEER_OPEN); },
+  'sess-search'() { openSessionSearch($('sessSearch')?.value || '', PEER_OPEN); },
   'sess-latest'(d) { const s = SESS[d.id]; if (s && s.nextAfter) { s.events = []; s.nextAfter = null; s.focusId = null; s.q = ''; sessOpen(d.id); } else { const st = streamState(sessKey(d.id)); st.follow = true; st.unseen = 0; scrollToEnd($('peerBody')); paintFollow(sessKey(d.id)); } },
   async 'ev-full'(d) {
     try {
@@ -9960,7 +9981,7 @@ document.addEventListener('keydown', (ev) => {
   const t = ev.target;
   if ((ev.key === 'Enter' || ev.key === ' ') && t.matches && t.matches('[role="button"][data-act]')) { ev.preventDefault(); t.click(); return; }
   if (ev.key === 'Enter' && t.id === 'searchInput') { SEARCH.q = t.value; runSearch(false); t.blur(); }
-  else if (ev.key === 'Enter' && t.id === 'sessSearch') { openSearch(t.value, PEER_OPEN); }
+  else if (ev.key === 'Enter' && t.id === 'sessSearch') { openSessionSearch(t.value, PEER_OPEN); }
   else if (ev.key === 'Enter' && t.id === 'operatorTokenInput') saveOperatorToken();
   else if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey) && t.id === 'composeBody') sendChat();
   else if (ev.key === '/' && !SHEETS.length && !/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) { ev.preventDefault(); openSearch(); }
@@ -10002,11 +10023,10 @@ function autoGrow(ta) {
   const next = Math.min(180, ta.scrollHeight + 2) + 'px';
   if (ta.style.height !== next) ta.style.height = next;
 }
-let SEARCH_T = 0;
 document.addEventListener('input', (ev) => {
   const t = ev.target;
   if (t.dataset && t.dataset.draft) { saveDraft(t.dataset.draft, t.value); autoGrow(t); }
-  if (t.id === 'searchInput') { SEARCH.q = t.value; clearTimeout(SEARCH_T); SEARCH_T = setTimeout(() => runSearch(false), cap('search') ? 350 : 120); }
+  if (t.id === 'searchInput') { SEARCH.q = t.value; clearTimeout(SEARCH_T); SEARCH_T = setTimeout(() => runSearch(false), SEARCH.mode === 'session' && cap('search') ? 350 : 120); }
 });
 document.addEventListener('focusout', () => {
   setTimeout(() => {
