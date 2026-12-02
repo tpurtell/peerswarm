@@ -337,23 +337,46 @@ pub enum Commands {
         verify_line: bool,
     },
 
-    /// Read-only list-only preview of Rust target dirs, merged worktrees, and stale builds (`--apply` disabled pending tracked-GC redesign)
+    /// Working-set GC (#73): `--plan` lists candidates with liveness reasons; `--apply` removes only non-live ones, writing an audit row for each
+    #[command(args_conflicts_with_subcommands = true)]
     Gc {
-        /// Currently disabled (refuses before opening DB, Docker, or SSH pending Item #57 tracked-GC redesign)
+        #[command(subcommand)]
+        cmd: Option<GcCmd>,
+        /// Read-only candidate list per kind (the default without --apply)
+        #[arg(long, conflicts_with = "apply")]
+        plan: bool,
+        /// Remove non-live candidates of --kinds (needs --actor); unpushed worktree work is archived first
         #[arg(long)]
         apply: bool,
-        /// List candidate Rust target* directories (preview only)
+        /// Comma-separated kinds: worktrees, task-caches, builds, tmp, kache (plan default: all)
+        #[arg(long, value_delimiter = ',')]
+        kinds: Vec<String>,
+        /// Only paths untouched for at least N days (minimum 1)
+        #[arg(long, default_value_t = 7)]
+        older_than_days: u64,
+        /// Who is removing: a configured peer, operator, or operator-ui
         #[arg(long)]
-        targets: bool,
-        /// List clean, merged task worktree candidates (preview only)
+        actor: Option<String>,
+        /// Opaque session/device id (a hash, never a token) recorded with --actor
         #[arg(long)]
-        merged_worktrees: bool,
-        /// List stale build dirs under caches/builds older than N days (preview only)
+        session: Option<String>,
+        /// Host to act on (only this host in this release)
         #[arg(long)]
-        stale_builds_days: Option<u64>,
-        /// List configured remote watch paths as safe-stop notices (no SSH executed)
+        host: Option<String>,
+        /// Also write the JSON result to this file (atomically), e.g. work/data/host-gc/<host>-plan.json
         #[arg(long)]
-        remotes: bool,
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GcCmd {
+    /// Removal audit rows (newest first)
+    Audit {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i64,
     },
 }
 
@@ -1185,12 +1208,18 @@ pub enum WorktreeCmd {
         #[arg(long)]
         peer: Option<String>,
     },
-    /// Safely remove a managed task worktree by slug or path (recursively checks uncommitted/staged/untracked/ignored files, stashes — main worktree checks shared superproject `refs/stash`, while each submodule checks its own worktree-private `refs/stash` — externally-unretained local branches/tags/HEAD commits, `/proc/self/mountinfo` mount overlaps, active SQLite jobs/resource tickets, and same-UID `/proc` active PIDs across the worktree and all submodules; note non-root `/proc` cannot inspect open FDs of other-UID or non-dumpable privileged processes)
+    /// Remove a managed task worktree by slug or path. Refuses a live worktree (DB references, active user units, processes, mounts, containers, open-PR head, changes in the last 24 h, unpushed submodule work) and names the reasons. Unpushed work is archived (bundle + patch) first; every removal writes an audit row.
     Remove {
         target: String,
-        /// Permanently delete the worktree (passing `--force --force` to git, overriding locked worktrees too) even if active or dirty, discarding ALL uncommitted edits, untracked/ignored files, worktree-private submodule stashes, and local-only branches/tags/commits across the worktree and every submodule/nested submodule
+        /// Remove even when live; the overridden reasons go into the audit row (hard-protected paths are still refused)
         #[arg(long)]
         force: bool,
+        /// Who is removing (defaults to $PEERSWARM_PEER): a configured peer, operator, or operator-ui
+        #[arg(long)]
+        actor: Option<String>,
+        /// Opaque session/device id (a hash, never a token) recorded with --actor
+        #[arg(long)]
+        session: Option<String>,
     },
 }
 
