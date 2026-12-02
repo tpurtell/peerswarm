@@ -7261,11 +7261,12 @@ pub fn emit_failover_notice(
         "reason": sw.reason,
     });
 
-    // Review #43 N2: Commit peer state + notice row atomically inside one SQLite savepoint,
-    // and dispatch Web Push only after commit.
-    conn.execute_batch("SAVEPOINT failover_notice")?;
-    let tx_res = (|| -> Result<OperatorNoticeRecord> {
-        let mut peer_st = load_budget_notice_state(conn, &sw.peer_id, "__peer__")?.unwrap_or(
+    // Acquire the write lock before reading the state: upgrading a deferred
+    // read transaction can fail immediately with SQLITE_BUSY_SNAPSHOT.
+    // Commit state and notice together, then dispatch Web Push (Review #43 N2).
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let rec = {
+        let mut peer_st = load_budget_notice_state(&tx, &sw.peer_id, "__peer__")?.unwrap_or(
             BudgetNoticeStateRow {
                 initialized: true,
                 credits_active: false,
@@ -7280,10 +7281,10 @@ pub fn emit_failover_notice(
         peer_st.initialized = true;
         peer_st.last_active_account = Some(sw.to_account.clone());
         peer_st.primary_account = Some(primary_acc);
-        save_budget_notice_state(conn, &sw.peer_id, "__peer__", &peer_st)?;
+        save_budget_notice_state(&tx, &sw.peer_id, "__peer__", &peer_st)?;
 
         insert_budget_notice_tx(
-            conn,
+            &tx,
             "info",
             &sw.peer_id,
             vendor,
@@ -7294,20 +7295,9 @@ pub fn emit_failover_notice(
             &title,
             &body,
             details,
-        )
-    })();
-    let rec = match tx_res {
-        Ok(r) => {
-            conn.execute_batch("RELEASE SAVEPOINT failover_notice")?;
-            r
-        }
-        Err(e) => {
-            let _ = conn.execute_batch(
-                "ROLLBACK TO SAVEPOINT failover_notice; RELEASE SAVEPOINT failover_notice;",
-            );
-            return Err(e);
-        }
+        )?
     };
+    tx.commit()?;
     notify_budget_notice_async(ws, conn, &rec);
     Ok(Some(rec))
 }
