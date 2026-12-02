@@ -46,7 +46,8 @@ function fakeCard() {
         const parts = { '.tk-text': text,
           '.tk-in': { textContent: /<span class="tk-in">([\s\S]*?)<\/span>/.exec(m[3])[1] },
           '.tk-more': { textContent: /<span class="tk-more">([\s\S]*?)<\/span>/.exec(m[3])[1] },
-          '.tk-age': { textContent: /<span class="tk-age"[^>]*>([\s\S]*?)<\/span>/.exec(m[3])[1] } };
+          '.tk-age': { textContent: /<span class="tk-age"[^>]*>([\s\S]*?)<\/span>/.exec(m[3])[1] },
+          '.tk-sr': { textContent: /<span class="sr tk-sr">([\s\S]*?)<\/span>/.exec(m[3])[1] } };
         return { html: m[0], open: !!m[1], dataset: { key: m[2] }, querySelector: (sel) => parts[sel] || null, parts };
       });
     },
@@ -66,7 +67,7 @@ function makeApp(over = {}) {
     esc, card, cardEl, jl, calls, timers, calm: false,
     window: { matchMedia: () => ({ matches: ctx.calm }) },
     ms: (iso) => { const t = Date.parse(iso); return Number.isNaN(t) ? null : t; }, clock: (iso) => `at ${iso}`, clearTimeout: () => {},
-    SNAP: { capabilities: ['completions'], completions: [] },
+    SNAP: { capabilities: ['completions', 'job_events'], completions: [], job_events: [] },
     UI: { tab: 'now' }, AUTH: { locked: false }, MODE: 'live',
     document: { hidden: false, addEventListener() {} },
     cap: (n) => ctx.SNAP.capabilities.includes(n),
@@ -101,7 +102,7 @@ const settle = () => new Promise((r) => setImmediate(r));
   assert.equal(c.app.doneRows().length, 0, 'an older server without the list');
   c.app.renderDone();
   assert.equal(c.cardEl.hidden, true, 'no list: the card is not shown');
-  c.SNAP.capabilities = ['completions']; c.SNAP.completions = [];
+  c.SNAP.capabilities = ['completions', 'job_events']; c.SNAP.completions = [];
   c.app.renderDone();
   assert.equal(c.cardEl.hidden, true, 'nothing finished yet: the card is not shown');
 }
@@ -126,7 +127,7 @@ const settle = () => new Promise((r) => setImmediate(r));
     assert.ok(html.includes(`aria-label="Open ${what}, ${said}"`), 'the chip says what happened without colour');
     assert.ok(html.includes(r.type === 'milestone' ? 'data-act="go" data-tab="work" data-seg="board"' : `data-act="ref" data-type="${r.type}" data-id="${r.id}"`), 'the chip opens the thing');
     assert.ok(html.indexOf('class="tc-hit"') < html.indexOf('class="tk-main"') && html.indexOf('class="tk-text') < html.indexOf('class="tk-age"'), 'chip pinned left, then the sentence, then the age');
-    assert.ok(html.includes(`<span class="sr">${what}, ${said}, <t${r.id}> ago: </span>`), 'read aloud with its status');
+    assert.ok(html.includes(`<span class="sr tk-sr">${what}, ${said}, <t${r.id}> ago: </span>`), 'read aloud with its status');
   }
   const bad = c.app.doneRowHtml(c.app.doneView(row('item', 1, 'done', 'good', { title: '<img src=x onerror=1>', line: '"><script>x</script>', key: 'item:1"><b>' })));
   assert.ok(!bad.includes('<img') && !bad.includes('<script>') && !bad.includes('"><b>'), 'titles, sentences and keys are escaped');
@@ -142,7 +143,7 @@ const settle = () => new Promise((r) => setImmediate(r));
   c.SNAP.completions = [row('item', 7, 'created', 'info', { line: 'What it is for.' }), row('merge', 5, 'merged', 'good', { line: 'x' })];
   c.app.renderDone();
   assert.equal(c.calls.api.length, 0);
-  c.SNAP = { capabilities: ['completions'], completions: [row('item', 7, 'blocked', 'hold'), row('merge', 5, 'merged', 'good', { line: 'x' })] };
+  c.SNAP = { capabilities: ['completions', 'job_events'], job_events: [], completions: [row('item', 7, 'blocked', 'hold'), row('merge', 5, 'merged', 'good', { line: 'x' })] };
   c.app.renderDone();
   assert.deepEqual(c.card.rows.map(r => r.dataset.key), ['item:7', 'merge:5']);
   assert.ok(c.card.rows[0].html.includes('class="tc hold"'), 'the chip follows the change');
@@ -165,7 +166,7 @@ const settle = () => new Promise((r) => setImmediate(r));
 
   // the next snapshot brings one sentence: it goes into its row in place
   await settle();
-  c.SNAP = { capabilities: ['completions'], completions: [row('item', 3, 'failed', 'crit', { line: 'Colab refused the G4 hold again.' }), row('merge', 2, 'merged', 'good', { line: 'Search landed.' }), row('item', 1, 'done', 'good')] };
+  c.SNAP = { capabilities: ['completions', 'job_events'], job_events: [], completions: [row('item', 3, 'failed', 'crit', { line: 'Colab refused the G4 hold again.' }), row('merge', 2, 'merged', 'good', { line: 'Search landed.' }), row('item', 1, 'done', 'good')] };
   c.app.renderDone();
   assert.equal(c.card.builds, 1, 'a sentence arriving does not rebuild the list');
   assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'Colab refused the G4 hold again.');
@@ -182,7 +183,7 @@ const settle = () => new Promise((r) => setImmediate(r));
   await settle();
   assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'Gate passed on maxq.');
   assert.equal(c.timers.length, 0, 'no retry is planned once it is here');
-  c.SNAP = { capabilities: ['completions'], completions: [row('item', 3, 'succeeded', 'good')] };   // an older snapshot, built before the save
+  c.SNAP = { capabilities: ['completions', 'job_events'], job_events: [], completions: [row('item', 3, 'succeeded', 'good')] };   // an older snapshot, built before the save
   c.app.renderDone();
   assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'Gate passed on maxq.', 'a late snapshot does not take it away');
   assert.equal(c.calls.api.length, 1);
@@ -213,6 +214,64 @@ const settle = () => new Promise((r) => setImmediate(r));
     assert.equal(c.calls.api.length, 1); assert.equal(c.timers.length, 0);
   }
 }
+{ // locked, or a server error, says nothing about the sentence: the row keeps waiting and is asked for again
+  for (const status of [401, 500, 503]) {
+    const c = makeApp();
+    c.answers['item:1'] = () => ({ status, json: async () => ({ error: 'x' }) });
+    c.SNAP.completions = [row('item', 1, 'done', 'good')];
+    c.app.renderDone();
+    await settle();
+    assert.ok(c.card.rows[0].parts['.tk-text'].cls.has('wait'), `${status}: not given up on`);
+    assert.equal(c.app.DONE.off.size, 0);
+    assert.deepEqual(c.timers.map(t => t.ms), [6000], `${status}: one more try is planned`);
+    c.answers['item:1'] = () => ({ status: 200, json: async () => ({ summary: 'Here now.' }) });
+    c.timers[0].fn(); await settle();
+    assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'Here now.');
+  }
+  const unlock = cut('async function unlocked() {', '\n}\n');
+  assert.ok(unlock.includes('DONE.asked.clear(); DONE.off.clear();'), 'unlocking asks again for whatever was refused while locked');
+}
+{ // what the page remembers is per change, as the server's hash is: a thing that changes again starts clean
+  const c = makeApp();
+  c.answers['item:7'] = () => ({ status: 200, json: async () => ({ summary: 'Done: the kernel port landed.' }) });
+  c.SNAP.completions = [row('item', 7, 'done', 'good', { at: 't-first' })];
+  c.app.renderDone(); await settle();
+  assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'Done: the kernel port landed.');
+  assert.equal(c.card.rows[0].parts['.tk-sr'].textContent, 'item #7, done, <t-first> ago: ');
+
+  // reopened and closed again: same key and status, a later time, and the server has no sentence for it yet
+  c.answers['item:7'] = () => ({ status: 202, json: async () => ({ pending: true }) });
+  c.SNAP = { capabilities: ['completions', 'job_events'], job_events: [], completions: [row('item', 7, 'done', 'good', { at: 't-second' })] };
+  c.app.renderDone(); await settle();
+  assert.equal(c.card.builds, 2, 'a change redraws the row');
+  assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'item 7 title', 'the sentence for the earlier close is not shown for this one');
+  assert.ok(c.card.rows[0].parts['.tk-text'].cls.has('wait'));
+  assert.equal(c.calls.api.length, 2, 'and the new one is asked for');
+  assert.deepEqual([...c.app.DONE.lines.keys()], [], 'nothing is kept for a change that is no longer shown');
+
+  // an "off" answer for one change does not silence the next change of the same thing
+  const d = makeApp();
+  d.answers['item:9'] = () => ({ status: 404, json: async () => ({}) });
+  d.SNAP.completions = [row('item', 9, 'created', 'info')];
+  d.app.renderDone(); await settle();
+  assert.ok(!d.card.rows[0].parts['.tk-text'].cls.has('wait'));
+  d.SNAP = { capabilities: ['completions', 'job_events'], job_events: [], completions: [row('item', 9, 'blocked', 'hold', { at: 't-later' })] };
+  d.app.renderDone();
+  assert.ok(d.card.rows[0].parts['.tk-text'].cls.has('wait'));
+  assert.equal(d.calls.api.length, 2);
+}
+{ // the age that is read aloud moves with the age that is shown
+  const c = makeApp();
+  let n = 1;
+  c.agoWords = (iso) => `${n}m ago`; c.ago = (iso) => `${n}m`;
+  c.SNAP.completions = [row('item', 1, 'done', 'good', { line: 'x' })];
+  c.app.renderDone();
+  assert.equal(c.card.rows[0].parts['.tk-sr'].textContent, 'item #1, done, 1m ago: ');
+  n = 5; c.app.renderDone();
+  assert.equal(c.card.builds, 1);
+  assert.equal(c.card.rows[0].parts['.tk-age'].textContent, '5m');
+  assert.equal(c.card.rows[0].parts['.tk-sr'].textContent, 'item #1, done, 5m ago: ');
+}
 { // nothing is asked for while the list is not being looked at
   for (const over of [{ UI: { tab: 'work' } }, { document: { hidden: true, addEventListener() {} } }, { AUTH: { locked: true } }, { MODE: 'replay' }]) {
     const c = makeApp(over);
@@ -223,11 +282,11 @@ const settle = () => new Promise((r) => setImmediate(r));
   const c = makeApp();
   c.SNAP.completions = [row('item', 3, 'failed', 'crit'), row('item', 2, 'failed', 'crit')];
   c.app.renderDone();
-  c.SNAP = { capabilities: ['completions'], completions: [row('item', 4, 'failed', 'crit'), row('item', 3, 'failed', 'crit')] };
+  c.SNAP = { capabilities: ['completions', 'job_events'], job_events: [], completions: [row('item', 4, 'failed', 'crit'), row('item', 3, 'failed', 'crit')] };
   c.app.renderDone();
   assert.equal(c.card.builds, 2, 'a new completion redraws the list');
   assert.deepEqual(c.calls.api.map(u => u.split('id=')[1]), ['item%3A3', 'item%3A2', 'item%3A4'], 'only the new row is asked for');
-  assert.ok(!c.app.DONE.asked.has('item:2'), 'rows that left the list are forgotten');
+  assert.deepEqual([...c.app.DONE.asked.keys()].sort(), ['item:3|failed|t3', 'item:4|failed|t4'], 'rows that left the list are forgotten');
 }
 { // unfolding a row redraws it open, and an open row has no ticker
   const c = makeApp();
@@ -370,6 +429,58 @@ const line = (overflow) => ({ scrollLeft: 0, scrollWidth: 200 + overflow, client
   run(1500); assert.ok(A.scrollLeft > 0);
 }
 
+{ // review #595: a sentence changing while its row waits at its end, or is on its way back, must not stop the tickers
+  // (a) one row, waiting for itself to get home, changes while going back: its turn starts at once
+  let { st, tk, run } = rig();
+  let A = line(70);
+  tk.set([A]); tk.sync();
+  run(3100);                                              // rolled (to 2000), held (to 3000), now going back with its next turn waiting
+  assert.deepEqual([tk.state().rows[0], tk.state().waiting], ['back', 0]);
+  tk.changed(0);
+  assert.equal(A.scrollLeft, 0);
+  assert.deepEqual([tk.state().rows[0], tk.state().waiting, tk.state().running], ['roll', -1, true], 'not left idle with nothing scheduled');
+  run(1100); assert.equal(A.scrollLeft, 70, 'and it rolls on');
+  let turns = 0, was = 0;
+  run(20000, () => { if (A.scrollLeft === 70 && was !== 70) turns++; was = A.scrollLeft; });
+  assert.ok(turns >= 4, `still going round: ${turns}`);
+
+  // (b) the same, changed while it waits at its end
+  ({ st, tk, run } = rig());
+  A = line(70);
+  tk.set([A]); tk.sync();
+  run(2500);
+  assert.deepEqual([tk.state().rows[0], tk.state().waiting], ['hold', 0]);
+  tk.changed(0);
+  assert.equal(tk.state().rows[0], 'roll');
+  run(700);                                               // past the moment the old one-second wait would have ended
+  assert.equal(tk.state().rows[0], 'roll', 'the old wait does not turn it round mid-roll');
+  assert.ok(A.scrollLeft > 30, `${A.scrollLeft}`);
+  run(400); assert.equal(A.scrollLeft, 70);
+  assert.equal(tk.state().rows[0], 'hold');
+  run(1500); assert.equal(tk.state().rows[0], 'roll', 'its own wait and return still work');
+
+  // (c) two rows: the first changes while holding, and is rolling again before its old wait would have ended
+  ({ st, tk, run } = rig());
+  A = line(70); const B = line(14);
+  tk.set([A, B]); tk.sync();
+  run(2010);                                              // A at its end and holding; B started
+  tk.changed(0);                                          // A's new sentence
+  run(210);                                               // B (14 px) reached its end: A's turn again, 800 ms before A's old wait is due
+  assert.deepEqual([...tk.state().rows], ['roll', 'hold']);
+  run(900);
+  assert.equal(tk.state().rows[0], 'roll', 'the cancelled wait never fires');
+  let seenB = 0, wasB = 0;
+  run(15000, () => { if (B.scrollLeft === 14 && wasB !== 14) seenB++; wasB = B.scrollLeft; });
+  assert.ok(seenB >= 3, `the turn still passes from row to row: ${seenB}`);
+
+  // (d) stopping clears every wait
+  ({ st, tk, run } = rig());
+  A = line(70);
+  tk.set([A]); tk.sync(); run(2500);
+  st.active = false; tk.sync();
+  assert.deepEqual([tk.state().timers, tk.state().frame, st.timers.length], [0, false, 0]);
+}
+
 // ---- 6. Reduced motion: nothing ever moves ----
 {
   const { st, tk, run } = rig({ calm: true });
@@ -391,25 +502,22 @@ const line = (overflow) => ({ scrollLeft: 0, scrollWidth: 200 + overflow, client
 // ---- 7. The jobs line: the last 30 job events as item tag, job tag pairs, with no AI ----
 {
   const c = makeApp();
-  const job = (id, status, started, finished, item = 190, name = `gate-${id}`) => ({ id, name, item_id: item, status, started_at: started, finished_at: finished });
-  const jobs = [
-    job(1, 'succeeded', '2026-12-02T01:00:00Z', '2026-12-02T01:30:00Z'),
-    job(2, 'failed', '2026-12-02T01:10:00Z', '2026-12-02T01:20:00Z', 191),
-    job(3, 'stopped', '2026-12-02T01:40:00Z', '2026-12-02T01:50:00Z', null, 'a-very-long-job-name-that-does-not-fit-the-tag-at-all'),
-    job(4, 'running', '2026-12-02T01:45:00Z', null),
-    job(5, 'staging', null, null),
-    job(6, 'failed', '2026-12-02T02:00:00Z', '2026-12-02T02:00:00Z'),
-  ];
-  const ev = c.app.jobEvents(jobs);
-  assert.deepEqual([...ev].map(e => `${e.job}:${e.kind}`), ['6:failed', '6:launched', '3:cancelled', '4:launched', '3:launched', '1:passed', '2:failed', '2:launched', '1:launched'],
-    'launches and endings in one order, newest first; an end beats its own launch in the same second');
-  assert.equal(ev.find(e => e.job === 3).item, null);
-
-  const many = Array.from({ length: 40 }, (_, i) => job(100 + i, 'succeeded', `2026-12-02T03:${String(i).padStart(2, '0')}:00Z`, `2026-12-02T03:${String(i).padStart(2, '0')}:30Z`));
-  const capped = c.app.jobEvents(many);
-  assert.equal(capped.length, 30, 'the last 30 events');
-  assert.equal(`${capped[0].job}:${capped[0].kind}`, '139:passed'); assert.equal(`${capped[29].job}:${capped[29].kind}`, '125:launched');
-  assert.equal(c.app.jobEvents(null).length, 0); assert.equal(c.app.jobEvents([]).length, 0);
+  const e = (job, kind, at, item = 190, name = `gate-${job}`) => ({ job, name, item, kind, at });
+  const sent = [e(6, 'failed', '02:00'), e(6, 'launched', '02:00'), e(3, 'cancelled', '01:50', null, 'a-very-long-job-name-that-does-not-fit-the-tag-at-all'), e(4, 'launched', '01:45'),
+    e(3, 'launched', '01:40', null), e(1, 'passed', '01:30'), e(2, 'failed', '01:20', 191), e(2, 'launched', '01:10', 191), e(1, 'launched', '01:00')];
+  c.SNAP.job_events = sent;
+  const ev = c.app.jobEvents();
+  assert.deepEqual([...ev].map(x => `${x.job}:${x.kind}`), ['6:failed', '6:launched', '3:cancelled', '4:launched', '3:launched', '1:passed', '2:failed', '2:launched', '1:launched'],
+    'the order the server sends: newest first');
+  assert.equal(ev[2].item, null);
+  c.SNAP.job_events = [...Array.from({ length: 40 }, (_, i) => e(100 + i, 'passed', `t${i}`)), null, e(1, 'exploded', 'x')];
+  assert.equal(c.app.jobEvents().length, 30, 'never more than 30');
+  c.SNAP.job_events = [e(1, 'exploded', 'x'), null, e(2, 'passed', 'y')];
+  assert.deepEqual([...c.app.jobEvents()].map(x => x.job), [2], 'an event with no chip here is left out');
+  c.SNAP.capabilities = ['completions'];
+  assert.equal(c.app.jobEvents().length, 0, 'a server without the list: no line');
+  c.SNAP.capabilities = ['completions', 'job_events']; c.SNAP.job_events = undefined;
+  assert.equal(c.app.jobEvents().length, 0);
 
   const html = c.app.jobLineHtml(ev, false);
   const tags = [...html.split('aria-hidden="true" inert')[0].matchAll(/class="(jl-item|tc jl-job [a-z]*)"/g)].map(m => m[1].trim());
@@ -417,9 +525,10 @@ const line = (overflow) => ({ scrollLeft: 0, scrollWidth: 200 + overflow, client
   for (const [kind, cls, mark] of [['launched', 'info', '▸'], ['passed', 'good', '✓'], ['failed', 'crit', '!'], ['cancelled', '', '–']]) {
     const one = c.app.jobLineHtml([{ job: 9, name: 'n', item: 1, kind, at: '2026-12-02T01:00:00Z' }], true);
     assert.ok(one.includes(`class="tc jl-job ${cls}"`) && one.includes(`<u aria-hidden="true">${mark}</u>`) && one.includes(`aria-label="Job n, ${kind}, at 2026-12-02T01:00:00Z"`), kind);
+    assert.equal(c.app.jobLineHtml([{ job: 9, name: 'n', item: null, kind, at: 'x' }], true).includes('jl-item'), false, 'no item, no item tag');
   }
   assert.ok(html.includes('data-act="ref" data-type="item" data-id="191"') && html.includes('data-act="ref" data-type="job" data-id="2"'), 'each tag opens its item or its job');
-  assert.ok(html.includes('title="a-very-long-job-name-that-does-not-fit-the-tag-at-all · cancelled · at 2026-12-02T01:50:00Z"'), 'the full name is in the tooltip');
+  assert.ok(html.includes('title="a-very-long-job-name-that-does-not-fit-the-tag-at-all · cancelled · at 01:50"'), 'the full name is in the tooltip');
   assert.match(page, /\.jl-name \{[^}]*max-width: 150px[^}]*text-overflow: ellipsis/, 'a long name is cut with an ellipsis');
   assert.ok(!c.app.jobLineHtml([{ job: 1, name: '<img onerror=1>', item: '"><b>', kind: 'failed', at: 'x' }], true).match(/<img|"><b>/), 'names and ids are escaped');
   assert.equal(html.split('class="jl-copy"').length - 1, 2, 'two copies, so the loop has no seam');
@@ -428,7 +537,7 @@ const line = (overflow) => ({ scrollLeft: 0, scrollWidth: 200 + overflow, client
   assert.match(page, /@keyframes jl-roll \{ to \{ transform: translateX\(-50%\); \} \}/);
 
   // drawn with the page: it makes no summary request, with or without the eight rows above it
-  c.SNAP.jobs = jobs; c.SNAP.completions = [];
+  c.SNAP.job_events = sent; c.SNAP.completions = [];
   c.app.renderDone();
   assert.equal(c.cardEl.hidden, false, 'job events alone are enough to show the card');
   assert.equal(c.jl.hidden, false);
@@ -439,16 +548,16 @@ const line = (overflow) => ({ scrollLeft: 0, scrollWidth: 200 + overflow, client
   assert.equal(c.calls.api.length, 0, 'the jobs line never asks for a sentence');
   assert.equal(c.timers.length, 0);
   assert.ok(!cut('// The jobs line, under the eight rows', '// The tickers. Rows roll in turn').includes('api('), 'its code has no request in it at all');
-  c.SNAP.jobs = [...jobs, job(7, 'running', '2026-12-02T02:30:00Z', null)];
+  c.SNAP.job_events = [e(7, 'launched', '02:30'), ...sent];
   c.app.renderDone();
   assert.equal(c.jl.builds, 2); assert.ok(c.jl.html.indexOf('gate-7') < c.jl.html.indexOf('gate-6'), 'a new event comes in at the front');
-  c.SNAP.jobs = [];
+  c.SNAP.job_events = [];
   c.app.renderDone();
   assert.equal(c.jl.hidden, true); assert.equal(c.cardEl.hidden, true, 'nothing finished and no job events: no card');
 
   // reduced motion: one copy, no roll, and the row scrolls sideways by hand
   const calm = makeApp({ calm: true });
-  calm.SNAP.jobs = jobs;
+  calm.SNAP.job_events = sent;
   calm.app.renderDone();
   assert.equal(calm.jl.html.split('class="jl-copy"').length - 1, 1, 'no second copy');
   assert.ok(calm.jl.cls.has('calm'));

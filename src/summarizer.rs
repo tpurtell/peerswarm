@@ -976,7 +976,8 @@ fn load_summary_map_with_literals(
             insert_scoped_summaries(conn, entity_type, ids, &mut map)?;
         }
     } else {
-        let sql = format!("SELECT {SUMMARY_SELECT_COLS} FROM llm_summaries");
+        // A database from before the digest was removed may still hold its row until it is deleted by hand.
+        let sql = format!("SELECT {SUMMARY_SELECT_COLS} FROM llm_summaries WHERE entity_type != 'digest'");
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_summary_row)?;
         for r in rows {
