@@ -6985,7 +6985,7 @@ mod tests {
         // Pure parsed metadata, no tmux command or process interaction.
         let row = ["%17", "$3", "ps-demo", "@9", "0", "demo", "0",
             "0", "1234", "0", "80", "24", "workspace|ps-demo",
-            "workspace|ps-demo", "coordinator"].join(TMUX_FIELD_SEP);
+            "workspace|ps-demo", "coordinator"].join(&TMUX_FIELD_SEP.to_string());
         let pane = parse_tmux_pane_line(&row).expect("valid pane metadata");
         assert_eq!(
             select_exact_pane_from_candidates("ps-demo", Some("workspace|ps-demo"), &[&pane]),
