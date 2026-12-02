@@ -2516,12 +2516,14 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_old_receipt_trigger_refuses_open_and_partial_schema_repairs() {
+    fn incompatible_old_receipt_trigger_and_same_version_partial_schema_refuse_open() {
         let tmp=tempfile::tempdir().unwrap();let path=tmp.path().join("db");
         let c=crate::db::open_db(&path).unwrap();
         c.execute_batch("DROP TABLE gh_pr_observations;").unwrap();drop(c);
+        assert!(crate::db::open_db(&path).unwrap_err().to_string().contains("missing expected table 'gh_pr_observations'"));
+        // Separate fixture: a complete v24 DB with an incompatible trigger.
+        let path=tmp.path().join("trigger.db");
         let c=crate::db::open_db(&path).unwrap();
-        assert_eq!(c.query_row("SELECT COUNT(*) FROM gh_pr_observations",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         let trigger:String=c.query_row("SELECT sql FROM sqlite_master WHERE name='gh_pr_predecessor_update'",[],|r|r.get(0)).unwrap();
         c.execute_batch("DROP TRIGGER gh_pr_predecessor_update;").unwrap();
         c.execute_batch(&trigger.replace("BEGIN","BEGIN /* benign documentation comment */")).unwrap();
