@@ -4325,9 +4325,23 @@ fn replay_dispatch_after_supervisor_exit(
         }
     }
     let tx = conn.transaction().unwrap();
+    // This snapshot belongs to an ordinary mock remote job in the temporary test DB.
+    // v26 tracks allocation history monotonically; preserve the original ticket row
+    // and its immutable stamps rather than reinserting a previously allocated ticket.
+    let updated = tx.execute(
+        "UPDATE resource_tickets
+         SET (state, fenced_job_id, release_by_epoch, released_at) =
+             (SELECT state, fenced_job_id, release_by_epoch, released_at FROM dispatch_ticket)
+         WHERE seq = (SELECT seq FROM dispatch_ticket)
+           AND enforcement_mode IN ('cpu_only', 'unenforced_legacy')
+           AND enforcement_mode = (SELECT enforcement_mode FROM dispatch_ticket)
+           AND ever_allocated = (SELECT ever_allocated FROM dispatch_ticket)
+           AND ever_armed = (SELECT ever_armed FROM dispatch_ticket)",
+        [],
+    ).unwrap();
+    assert_eq!(updated, 1, "restore exactly one ordinary mock ticket");
     tx.execute_batch(
         "INSERT OR REPLACE INTO jobs SELECT * FROM dispatch_job;
-         INSERT OR REPLACE INTO resource_tickets SELECT * FROM dispatch_ticket;
          INSERT INTO resource_allocations SELECT * FROM dispatch_slots;
          DROP TABLE dispatch_job;
          DROP TABLE dispatch_ticket;
