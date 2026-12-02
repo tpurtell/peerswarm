@@ -855,13 +855,13 @@ fn run_schema_migrations(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)?;
     conn.execute_batch(crate::github_intake::SCHEMA)?;
     crate::github_intake::verify_receipt_schema(conn)?;
-    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_items_gh_issue ON items(gh_issue_number);
-        CREATE INDEX IF NOT EXISTS idx_items_gh_pr ON items(gh_pr_number);
-        CREATE INDEX IF NOT EXISTS idx_merges_gh_pr ON merges(gh_pr_number);")?;
     conn.execute_batch(crate::colab::SCHEMA)?;
     for &(table, column, col_def) in ENSURED_COLUMNS {
         ensure_column(conn, table, column, col_def)?;
     }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_items_gh_issue ON items(gh_issue_number);
+        CREATE INDEX IF NOT EXISTS idx_items_gh_pr ON items(gh_pr_number);
+        CREATE INDEX IF NOT EXISTS idx_merges_gh_pr ON merges(gh_pr_number);")?;
     conn.execute_batch(TRAILING_SCHEMA_SQL)?;
     conn.execute_batch(VERSION_GUARD_TRIGGERS_SQL)?;
     Ok(())
