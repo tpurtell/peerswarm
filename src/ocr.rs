@@ -55,6 +55,17 @@ const MAX_OCR_DIAG_STDERR_RAW_MARGIN_CHARS: usize = 1_024;
 /// served/indexed `ws.data_dir` (`work/data/`).
 pub const OCR_DIAG_PRIVATE_REL_DIR: &str = "private/ocr-diag";
 
+/// Relative subdirectory under `ws.work_dir` for active OCR child-process lease files (0700 dir /
+/// 0600 files). Used to tear down verified orphan `ocr` children/PGIDs across crashes, restarts,
+/// fallbacks, and terminal review transitions without altering the DB schema (`v23`).
+pub const OCR_LEASE_PRIVATE_REL_DIR: &str = "private/ocr-leases";
+
+/// Unique per-attempt environment marker inherited by `ocr` and its grandchildren for strict
+/// identity verification if a child exits while leaving a grandchild in its process group.
+pub const OCR_CHILD_LEASE_ENV: &str = "PEERSWARM_OCR_LEASE";
+
+static OCR_LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Documented retention note embedded in persisted OCR failure diagnostics under private `work/private/ocr-diag/YYYY/MM/DD/`.
 pub const OCR_DIAG_RETENTION_NOTE: &str = "Bounded secret-scrubbed OCR failure diagnostic stored under private work/private/ocr-diag/YYYY/MM/DD/ (0700 dir / 0600 file, strictly outside work/data/); never served via /api/artifact and safe to prune after 14 days.";
 
@@ -4196,6 +4207,600 @@ fn prepare_ocr_run_dir(
     }
 }
 
+/// Persisted per-attempt metadata for a spawned `ocr` child process (stored under
+/// `ws.work_dir/private/ocr-leases/`, mode `0600` in a `0700` dir; zero DB schema changes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrChildLease {
+    pub review_id: i64,
+    pub attempt_idx: usize,
+    pub worker_pid: i64,
+    pub worker_start_ticks: i64,
+    pub child_pid: i64,
+    pub child_pgid: i64,
+    pub child_start_ticks: i64,
+    #[serde(default)]
+    pub lease_token: String,
+    #[serde(default)]
+    pub run_dir: Option<String>,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseTeardownOutcome {
+    /// Target child (and/or verified PGID members) matched identity and were terminated.
+    Terminated,
+    /// Target child and any verified PGID members were already dead/gone.
+    AlreadyGone,
+    /// `/proc/<child_pid>/stat` showed a different `start_ticks` (PID reused by unrelated process).
+    PidReused,
+    /// Lease lacked valid identity (`child_pid <= 1`, `child_start_ticks <= 0`, or self-PID/PGID).
+    SkippedInvalidIdentity,
+}
+
+fn ocr_lease_dir(ws: &Workspace) -> PathBuf {
+    ws.work_dir.join(OCR_LEASE_PRIVATE_REL_DIR)
+}
+
+fn write_ocr_child_lease(ws: &Workspace, lease: &OcrChildLease) -> Option<PathBuf> {
+    let dir = ensure_private_diag_dir(&ws.work_dir, OCR_LEASE_PRIVATE_REL_DIR)?;
+    let seq = OCR_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let final_name = format!(
+        "review-{}-a{}-pid{}-{}.json",
+        lease.review_id, lease.attempt_idx, lease.child_pid, seq
+    );
+    let tmp_name = format!(".{final_name}.tmp");
+    let final_path = dir.join(final_name);
+    let tmp_path = dir.join(tmp_name);
+    let bytes = serde_json::to_vec(lease).ok()?;
+    write_private_diag_file(&tmp_path, &bytes).ok()?;
+    if fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
+    Some(final_path)
+}
+
+fn read_ocr_child_lease(path: &Path) -> Option<OcrChildLease> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = fs::read(path).ok()?;
+    serde_json::from_slice::<OcrChildLease>(&raw).ok()
+}
+
+fn list_ocr_child_leases(ws: &Workspace, review_id_filter: Option<i64>) -> Vec<(PathBuf, OcrChildLease)> {
+    let dir = ocr_lease_dir(ws);
+    let Ok(meta) = fs::symlink_metadata(&dir) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_dir() {
+        return Vec::new();
+    }
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let prefix = review_id_filter.map(|id| format!("review-{id}-"));
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        if let Some(ref pfx) = prefix {
+            if !name.starts_with(pfx) {
+                continue;
+            }
+        }
+        if let Some(lease) = read_ocr_child_lease(&path) {
+            if review_id_filter.is_none_or(|id| lease.review_id == id) {
+                out.push((path, lease));
+            }
+        }
+    }
+    out
+}
+
+/// Non-reaping check for whether a direct child process has exited (`waitid(..., WNOHANG | WNOWAIT)`).
+/// Leaving the exited child briefly un-reaped keeps its PID/PGID pinned by the kernel so we can
+/// terminate any lingering grandchildren in its process group with zero PID-reuse race before
+/// reaping the child with `Child::wait()`.
+#[cfg(target_os = "linux")]
+fn child_has_exited_nowait(pid: u32) -> std::io::Result<bool> {
+    let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut siginfo,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == 0 {
+        // POSIX/Linux: zeroed `siginfo` has `si_signo == 0` when WNOHANG finds no waitable child,
+        // and `si_signo == SIGCHLD` (and `si_pid == pid`) when the child has exited.
+        Ok(siginfo.si_signo != 0)
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+/// RAII wrapper around a spawned `ocr` child process that:
+/// - Places the child in its own process group (`setpgid(0, 0)` checked) and configures Linux
+///   `PR_SET_PDEATHSIG(SIGTERM)` (with parent-already-dead guard) + unique `PEERSWARM_OCR_LEASE`.
+/// - Persists an `OcrChildLease` file for post-crash / external terminal-state orphan recovery.
+/// - Reaps lingering PGID grandchildren BEFORE calling `Child::wait()` (zero PID-reuse window).
+/// - Guarantees `SIGTERM` -> bounded poll -> `SIGKILL` -> `wait()` + lease removal on `Drop`.
+struct ManagedOcrChild {
+    child: std::process::Child,
+    child_pid: i32,
+    child_pgid: i32,
+    lease_path: Option<PathBuf>,
+    reaped: bool,
+    // Keep on the spawning thread so Linux `PR_SET_PDEATHSIG` never fires early on thread exit.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl ManagedOcrChild {
+    fn spawn(
+        ws: &Workspace,
+        review_id: i64,
+        attempt_idx: usize,
+        run_dir: Option<&Path>,
+        mut cmd: Command,
+    ) -> std::io::Result<Self> {
+        let seq = OCR_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let lease_token = format!(
+            "r{review_id}-a{attempt_idx}-{}-{seq}",
+            Utc::now().timestamp_millis()
+        );
+        cmd.env(OCR_CHILD_LEASE_ENV, &lease_token);
+
+        let parent_pid = unsafe { libc::getpid() };
+        // SAFETY: `setpgid`, `prctl`, `getppid`, and `_exit` are async-signal-safe and run in the
+        // child between `fork` and `exec`.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(143);
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = parent_pid;
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn()?;
+        let child_pid = child.id() as i32;
+        let child_pgid = child_pid;
+        let child_start_ticks = proc_util::read_proc_stat(child_pid as i64)
+            .map(|s| s.start_ticks)
+            .unwrap_or(0);
+        let (worker_pid, worker_start_ticks) = proc_util::current_pid_and_ticks();
+        let lease = OcrChildLease {
+            review_id,
+            attempt_idx,
+            worker_pid,
+            worker_start_ticks,
+            child_pid: child_pid as i64,
+            child_pgid: child_pgid as i64,
+            child_start_ticks,
+            lease_token,
+            run_dir: run_dir.map(|p| p.display().to_string()),
+            started_at: now_iso(),
+        };
+        let lease_path = write_ocr_child_lease(ws, &lease);
+
+        Ok(Self {
+            child,
+            child_pid,
+            child_pgid,
+            lease_path,
+            reaped: false,
+            _not_send: std::marker::PhantomData,
+        })
+    }
+
+    #[cfg(test)]
+    fn child_pid(&self) -> i32 {
+        self.child_pid
+    }
+
+    #[cfg(test)]
+    fn lease_path(&self) -> Option<&Path> {
+        self.lease_path.as_deref()
+    }
+
+    fn remove_lease_file(&mut self) {
+        if let Some(path) = self.lease_path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Poll for natural child exit. When exited, kills any lingering grandchildren in `child_pgid`
+    /// while `child` is still un-reaped (pinned by the kernel) before reaping `child` via `wait()`.
+    fn poll_exited(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if self.reaped {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if !child_has_exited_nowait(self.child_pid as u32)? {
+                return Ok(None);
+            }
+            // `child` is already a zombie (its exit status is immutable and its PID/PGID cannot be
+            // recycled until `wait()` below). Reap any lingering grandchildren in its private PGID.
+            proc_util::signal_process_group(self.child_pgid, libc::SIGKILL);
+            let status = self.child.wait()?;
+            self.reaped = true;
+            self.remove_lease_file();
+            Ok(Some(status))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            match self.child.try_wait()? {
+                Some(status) => {
+                    self.reaped = true;
+                    self.remove_lease_file();
+                    Ok(Some(status))
+                }
+                None => Ok(None),
+            }
+        }
+    }
+
+    /// Terminate the tracked child and its entire process group (`SIGTERM` -> bounded poll up to
+    /// `grace` -> `SIGKILL` while child PID/PGID is still pinned -> `wait()`), then delete lease.
+    fn terminate_and_reap(&mut self, grace: Duration) -> Option<std::process::ExitStatus> {
+        if self.reaped {
+            self.remove_lease_file();
+            return None;
+        }
+        // Step 1: graceful SIGTERM to process group + direct child PID.
+        proc_util::signal_process_group(self.child_pgid, libc::SIGTERM);
+        proc_util::signal_pid(self.child_pid, libc::SIGTERM);
+
+        // Step 2: poll for early exit without reaping yet so `child_pgid` remains pinned.
+        let deadline = Instant::now() + grace;
+        loop {
+            #[cfg(target_os = "linux")]
+            let exited = child_has_exited_nowait(self.child_pid as u32).unwrap_or(true);
+            #[cfg(not(target_os = "linux"))]
+            let exited = false;
+            if exited || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
+        }
+
+        // Step 3: escalate to SIGKILL for both the PGID (stubborn child or lingering grandchildren)
+        // and the direct child handle while `child` is still un-reaped (zero PID-reuse race).
+        proc_util::signal_process_group(self.child_pgid, libc::SIGKILL);
+        let _ = self.child.kill();
+
+        // Step 4: reap child to avoid zombies, then remove lease file.
+        let status = self.child.wait().ok();
+        self.reaped = true;
+        self.remove_lease_file();
+        status
+    }
+}
+
+impl Drop for ManagedOcrChild {
+    fn drop(&mut self) {
+        if !self.reaped {
+            self.terminate_and_reap(Duration::from_millis(250));
+        } else {
+            self.remove_lease_file();
+        }
+    }
+}
+
+/// Terminate any surviving verified grandchildren in `lease.child_pgid` that carry the exact
+/// `PEERSWARM_OCR_LEASE=<lease_token>` environment marker and `start_ticks >= lease.child_start_ticks`.
+fn terminate_verified_pgid_descendants(lease: &OcrChildLease, grace: Duration) -> bool {
+    if lease.child_pgid <= 1 || lease.lease_token.is_empty() {
+        return false;
+    }
+    let my_pid = std::process::id() as i64;
+    let my_pgid = unsafe { libc::getpgrp() } as i64;
+    if lease.child_pgid == my_pgid {
+        return false;
+    }
+    if !proc_util::process_group_exists(lease.child_pgid as i32) {
+        return false;
+    }
+    let targets: Vec<(i64, i64)> = proc_util::live_procs_in_pgid(lease.child_pgid)
+        .into_iter()
+        .filter(|s| {
+            s.pid > 1
+                && s.pid != my_pid
+                && s.start_ticks >= lease.child_start_ticks
+                && proc_util::proc_has_env_entry(s.pid, OCR_CHILD_LEASE_ENV, &lease.lease_token)
+        })
+        .map(|s| (s.pid, s.start_ticks))
+        .collect();
+    if targets.is_empty() {
+        return false;
+    }
+    for &(pid, _) in &targets {
+        proc_util::signal_pid(pid as i32, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + grace;
+    loop {
+        let any_alive = targets
+            .iter()
+            .any(|&(pid, ticks)| proc_util::is_process_alive(pid, ticks));
+        if !any_alive || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())));
+    }
+    for &(pid, ticks) in &targets {
+        // Re-verify exact `(pid, start_ticks)` immediately before SIGKILL.
+        if proc_util::is_process_alive(pid, ticks) {
+            proc_util::signal_pid(pid as i32, libc::SIGKILL);
+        }
+    }
+    let kill_dl = Instant::now() + Duration::from_millis(300);
+    while targets
+        .iter()
+        .any(|&(pid, ticks)| proc_util::is_process_alive(pid, ticks))
+        && Instant::now() < kill_dl
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Tear down an externally-tracked `OcrChildLease` with strict `(pid, start_ticks, pgid)` identity
+/// verification (`SIGTERM` -> bounded poll -> re-verify -> `SIGKILL`). Never signals a reused PID,
+/// PID `<= 1`, or the caller's own PID/PGID.
+pub fn terminate_verified_ocr_lease(lease: &OcrChildLease, grace: Duration) -> LeaseTeardownOutcome {
+    if lease.child_pid <= 1 || lease.child_start_ticks <= 0 {
+        return LeaseTeardownOutcome::SkippedInvalidIdentity;
+    }
+    let my_pid = std::process::id() as i64;
+    let my_pgid = unsafe { libc::getpgrp() } as i64;
+    if lease.child_pid == my_pid || (lease.child_pgid > 1 && lease.child_pgid == my_pgid) {
+        return LeaseTeardownOutcome::SkippedInvalidIdentity;
+    }
+
+    match proc_util::read_proc_stat(lease.child_pid) {
+        Some(stat) if stat.start_ticks != lease.child_start_ticks => {
+            // PID has been recycled by an unrelated process — NEVER signal it or its PGID.
+            LeaseTeardownOutcome::PidReused
+        }
+        Some(stat) => {
+            let mut terminated = false;
+            if stat.state != 'Z' && stat.state != 'X' {
+                terminated = true;
+                let use_pgid = lease.child_pgid == lease.child_pid && stat.pgid == lease.child_pgid;
+                if use_pgid {
+                    proc_util::signal_process_group(lease.child_pgid as i32, libc::SIGTERM);
+                }
+                proc_util::signal_pid(lease.child_pid as i32, libc::SIGTERM);
+
+                let deadline = Instant::now() + grace;
+                loop {
+                    match proc_util::read_proc_stat(lease.child_pid) {
+                        Some(cur)
+                            if cur.start_ticks == lease.child_start_ticks
+                                && cur.state != 'Z'
+                                && cur.state != 'X' =>
+                        {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            thread::sleep(
+                                Duration::from_millis(20)
+                                    .min(deadline.saturating_duration_since(Instant::now())),
+                            );
+                        }
+                        _ => break,
+                    }
+                }
+
+                // Re-verify exact identity immediately before escalating to SIGKILL.
+                if let Some(cur) = proc_util::read_proc_stat(lease.child_pid) {
+                    if cur.start_ticks == lease.child_start_ticks
+                        && cur.state != 'Z'
+                        && cur.state != 'X'
+                    {
+                        if lease.child_pgid == lease.child_pid && cur.pgid == lease.child_pgid {
+                            proc_util::signal_process_group(lease.child_pgid as i32, libc::SIGKILL);
+                        }
+                        proc_util::signal_pid(lease.child_pid as i32, libc::SIGKILL);
+
+                        let kill_dl = Instant::now() + Duration::from_millis(500);
+                        while proc_util::is_process_alive(lease.child_pid, lease.child_start_ticks)
+                            && Instant::now() < kill_dl
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                }
+            }
+
+            if terminate_verified_pgid_descendants(lease, Duration::from_millis(150)) {
+                terminated = true;
+            }
+            if terminated {
+                LeaseTeardownOutcome::Terminated
+            } else {
+                LeaseTeardownOutcome::AlreadyGone
+            }
+        }
+        None => {
+            // Leader already exited/reaped; only clean surviving PGID descendants verified by the
+            // unique per-attempt env token (never blindly `killpg` a potentially recycled PGID).
+            if terminate_verified_pgid_descendants(lease, grace) {
+                LeaseTeardownOutcome::Terminated
+            } else {
+                LeaseTeardownOutcome::AlreadyGone
+            }
+        }
+    }
+}
+
+/// True iff the DB review is still actively owned by `worker_pid` under `review_engine = 'ocr'`
+/// and `ocr_status = 'running'`. Returns `Err` on transient SQLite failures so callers fail safe.
+fn is_review_still_owned_by_ocr_worker(
+    conn: &Connection,
+    review_id: i64,
+    worker_pid: i64,
+) -> Result<bool> {
+    let row: Option<(String, String, Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT status, COALESCE(review_engine, 'peer'), ocr_status, ocr_worker_pid
+             FROM reviews WHERE id = ?1",
+            params![review_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((status, engine, ocr_status, ocr_pid)) => {
+            matches!(status.as_str(), "pending" | "in_progress")
+                && engine == "ocr"
+                && ocr_status.as_deref() == Some("running")
+                && ocr_pid == Some(worker_pid)
+        }
+        None => false,
+    })
+}
+
+fn should_reap_ocr_lease(conn: &Connection, lease: &OcrChildLease) -> bool {
+    let worker_alive = lease.worker_pid > 0
+        && lease.worker_start_ticks > 0
+        && proc_util::is_process_alive(lease.worker_pid, lease.worker_start_ticks);
+    if !worker_alive {
+        return true;
+    }
+    matches!(
+        is_review_still_owned_by_ocr_worker(conn, lease.review_id, lease.worker_pid),
+        Ok(false)
+    )
+}
+
+fn reap_matching_ocr_leases(
+    ws: &Workspace,
+    conn: &Connection,
+    review_id_filter: Option<i64>,
+    grace: Duration,
+) -> usize {
+    let leases = list_ocr_child_leases(ws, review_id_filter);
+    let mut terminated = 0usize;
+    for (path, lease) in leases {
+        if !should_reap_ocr_lease(conn, &lease) {
+            continue;
+        }
+        let outcome = terminate_verified_ocr_lease(&lease, grace);
+        match outcome {
+            LeaseTeardownOutcome::Terminated => {
+                terminated += 1;
+                append_swarm_log(
+                    ws,
+                    "WARN",
+                    "ocr",
+                    &format!(
+                        "Terminated orphaned OCR child pid={} (pgid={}) for review #{} attempt a{}",
+                        lease.child_pid, lease.child_pgid, lease.review_id, lease.attempt_idx
+                    ),
+                );
+                let _ = fs::remove_file(&path);
+            }
+            LeaseTeardownOutcome::AlreadyGone | LeaseTeardownOutcome::PidReused => {
+                let _ = fs::remove_file(&path);
+            }
+            LeaseTeardownOutcome::SkippedInvalidIdentity => {
+                // Only remove invalid lease if it cannot belong to the current live worker.
+                if lease.child_pid != std::process::id() as i64 {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    terminated
+}
+
+/// Tear down any orphaned or superseded OCR child leases belonging strictly to `review_id`
+/// (e.g. after cancel, waive, manual submit, reroute, or fallback to peer). Never touches
+/// unrelated reviews.
+pub fn reap_orphaned_leases_for_review(ws: &Workspace, conn: &Connection, review_id: i64) -> usize {
+    reap_matching_ocr_leases(ws, conn, Some(review_id), Duration::from_millis(500))
+}
+
+/// Sweep all persisted OCR child leases and terminate any whose owning worker is dead OR whose
+/// DB review has already transitioned out of active OCR ownership (terminal/fallback/peer/rerouted).
+pub fn reclaim_orphaned_ocr_leases(ws: &Workspace, conn: &Connection) -> usize {
+    reap_matching_ocr_leases(ws, conn, None, Duration::from_millis(500))
+}
+
+/// Shutdown safety net: terminate any remaining OCR child leases owned by the current process
+/// before `peerswarm serve` exits if worker threads did not drain within the shutdown budget.
+fn reap_leases_owned_by_current_process(ws: &Workspace, grace: Duration) -> usize {
+    let (my_pid, my_ticks) = proc_util::current_pid_and_ticks();
+    let mut terminated = 0usize;
+    for (path, lease) in list_ocr_child_leases(ws, None) {
+        if lease.worker_pid != my_pid {
+            continue;
+        }
+        if my_ticks > 0 && lease.worker_start_ticks > 0 && lease.worker_start_ticks != my_ticks {
+            continue;
+        }
+        if terminate_verified_ocr_lease(&lease, grace) == LeaseTeardownOutcome::Terminated {
+            terminated += 1;
+        }
+        let _ = fs::remove_file(&path);
+    }
+    terminated
+}
+
+/// Handle returned by `spawn_ocr_worker_thread` so `peerswarm serve` can drain in-flight OCR
+/// children cleanly on shutdown instead of exiting and orphaning them to PID 1.
+pub struct OcrWorkerHandle {
+    ws: Workspace,
+    stop: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
+    loop_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl OcrWorkerHandle {
+    pub fn wait_for_shutdown(mut self, timeout: Duration) {
+        self.stop.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + timeout;
+        while self.in_flight.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        if let Some(handle) = self.loop_handle.take() {
+            // The worker loop checks `stop` every <=100ms, so once `stop` is true it exits promptly.
+            if self.in_flight.load(Ordering::Acquire) == 0 || Instant::now() < deadline {
+                let _ = handle.join();
+            }
+        }
+        // Final backstop: if any child owned by this process somehow outlived the drain timeout,
+        // terminate it with verified identity before the server process exits.
+        let _ = reap_leases_owned_by_current_process(&self.ws, Duration::from_millis(250));
+    }
+}
+
 /// Run an OCR review synchronously for a review ID (used by both the background worker and `review ocr run`).
 pub fn execute_ocr_review(
     ws: &Workspace,
@@ -4581,17 +5186,15 @@ pub fn execute_ocr_review_with_wall_timeout(
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file));
 
-        // Put OCR in its own process group so timeouts or shutdown cleanly terminate child git/LLM helpers.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-
         let run_started = Instant::now();
 
-        let mut child = match cmd.spawn() {
+        let mut managed_child = match ManagedOcrChild::spawn(
+            ws,
+            review_id,
+            attempt_idx,
+            Some(&run_dir),
+            cmd,
+        ) {
             Ok(c) => c,
             Err(e) => {
                 let private_reason = format!("failed spawning ocr: {e}");
@@ -4636,7 +5239,6 @@ pub fn execute_ocr_review_with_wall_timeout(
             }
         };
 
-        let child_pid = child.id() as i32;
         let effort_mult = match ocr_effort.as_str() {
             "low" => 1u64,
             "high" => 3u64,
@@ -4649,43 +5251,64 @@ pub fn execute_ocr_review_with_wall_timeout(
         let poll_sleep = if wall_timeout_override.is_some() {
             Duration::from_millis(50)
         } else {
-            Duration::from_millis(500)
+            Duration::from_millis(200)
         };
         let kill_grace = if wall_timeout_override.is_some() {
             Duration::from_millis(200)
         } else {
             Duration::from_secs(2)
         };
+        let stop_kill_grace = if wall_timeout_override.is_some() {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(500)
+        };
+        let db_check_interval = if wall_timeout_override.is_some() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(1)
+        };
 
         let mut timed_out = false;
         let mut cancelled_by_stop = false;
+        let mut aborted_by_review_state = false;
+        let mut next_db_check = Instant::now() + db_check_interval;
         let exit_code: i32 = loop {
-            match child.try_wait() {
+            match managed_child.poll_exited() {
                 Ok(Some(status)) => break status.code().unwrap_or(1),
                 Ok(None) => {
                     if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                         cancelled_by_stop = true;
-                        proc_util::signal_process_group(child_pid, libc::SIGTERM);
-                        thread::sleep(Duration::from_millis(250));
-                        proc_util::signal_process_group(child_pid, libc::SIGKILL);
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        managed_child.terminate_and_reap(stop_kill_grace);
                         break 143;
                     }
                     if Instant::now() >= hard_deadline {
                         timed_out = true;
-                        proc_util::signal_process_group(child_pid, libc::SIGTERM);
-                        thread::sleep(kill_grace);
-                        proc_util::signal_process_group(child_pid, libc::SIGKILL);
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        managed_child.terminate_and_reap(kill_grace);
                         break 124;
+                    }
+                    if Instant::now() >= next_db_check {
+                        next_db_check = Instant::now() + db_check_interval;
+                        if let Ok(check_conn) = db::open_workspace_db(ws) {
+                            if matches!(
+                                is_review_still_owned_by_ocr_worker(&check_conn, review_id, pid),
+                                Ok(false)
+                            ) {
+                                aborted_by_review_state = true;
+                                managed_child.terminate_and_reap(stop_kill_grace);
+                                break 143;
+                            }
+                        }
                     }
                     thread::sleep(poll_sleep);
                 }
-                Err(_) => break 1,
+                Err(_) => {
+                    managed_child.terminate_and_reap(stop_kill_grace);
+                    break 1;
+                }
             }
         };
+        drop(managed_child);
 
         let duration_ms = run_started.elapsed().as_millis() as u64;
         let (raw_stderr, stderr_file_bytes, stderr_read_truncated) =
@@ -4707,12 +5330,15 @@ pub fn execute_ocr_review_with_wall_timeout(
         // Always clean up temporary OCR_HOME scratch dir (bounded scrubbed diag is persisted separately on failure).
         let _ = fs::remove_dir_all(&run_dir);
 
-        // Check if review was manually submitted/cancelled/waived/rerouted while OCR was running
+        // Check if review was manually submitted/cancelled/waived/rerouted/fallen-back while OCR was running
         let current = review::get_review(&conn, review_id)?;
-        if matches!(
-            current.status.as_str(),
-            "approved" | "changes_requested" | "commented" | "waived" | "cancelled"
-        ) || current.review_engine != "ocr"
+        if aborted_by_review_state
+            || matches!(
+                current.status.as_str(),
+                "approved" | "changes_requested" | "commented" | "waived" | "cancelled"
+            )
+            || current.review_engine != "ocr"
+            || current.ocr_status.as_deref() != Some("running")
         {
             return Ok(current);
         }
@@ -5071,6 +5697,10 @@ fn fallback_review_to_peer_with_category(
         params![stored_note, now, review_id],
     )?;
 
+    // Ensure any orphaned or superseded OCR child for this exact review is torn down before
+    // handing off to a peer reviewer (never touches unrelated reviews).
+    let _ = reap_orphaned_leases_for_review(ws, conn, review_id);
+
     let mut rv = review::get_review(conn, review_id)?;
     if changed == 0 {
         return Ok(rv);
@@ -5208,12 +5838,18 @@ pub fn fallback_all_queued_to_peer(
     Ok(count)
 }
 
-/// Reclaim any OCR reviews stuck in `running` whose worker PID is no longer alive (e.g., server restart).
+/// Reclaim any OCR reviews stuck in `running` whose worker PID is no longer alive (e.g., server
+/// restart) AND tear down any verified orphaned `ocr` child processes tracked in lease files
+/// (including leases whose DB review already reached terminal/fallback/peer state).
 pub fn reclaim_orphaned_ocr_runs(
     ws: &Workspace,
     conn: &Connection,
     version: Option<&AtomicU64>,
 ) -> Result<usize> {
+    // First tear down any orphaned child processes from crashed/restarted workers or reviews that
+    // already transitioned out of active OCR ownership.
+    let _ = reclaim_orphaned_ocr_leases(ws, conn);
+
     let mut stmt = conn.prepare(
         "SELECT id, reviewer_peer, ocr_worker_pid FROM reviews
          WHERE review_engine = 'ocr' AND ocr_status = 'running' AND status IN ('pending', 'in_progress')",
@@ -5277,29 +5913,44 @@ fn claim_next_queued_ocr_review(conn: &mut Connection) -> Result<Option<i64>> {
     Ok((changed > 0).then_some(id))
 }
 
+struct InFlightGuard(Arc<AtomicUsize>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Spawn the background OpenCodeReview worker loop inside `peerswarm serve`.
 /// Always runs when `[ocr]` has configured models so live UI toggling works without server restart.
 pub fn spawn_ocr_worker_thread(
     ws: Workspace,
     stop: Arc<AtomicBool>,
     version: Arc<AtomicU64>,
-) {
+) -> Option<OcrWorkerHandle> {
     if !ws.config.ocr.is_configured() {
-        return;
+        return None;
     }
     let max_concurrent = ws.config.ocr.max_concurrent.max(1);
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let handle_ws = ws.clone();
+    let handle_stop = Arc::clone(&stop);
+    let handle_in_flight = Arc::clone(&in_flight);
 
-    thread::spawn(move || {
-        // Recover any interrupted OCR runs from a prior server process on startup.
+    let loop_handle = thread::spawn(move || {
+        // Recover any interrupted OCR runs and orphan child leases from a prior server process.
         if let Ok(conn) = db::open_workspace_db(&ws) {
             record_worker_heartbeat(&conn);
             let _ = reclaim_orphaned_ocr_runs(&ws, &conn, Some(&version));
         }
 
+        let mut tick: u64 = 0;
         while !stop.load(Ordering::Relaxed) {
+            tick = tick.wrapping_add(1);
             if let Ok(mut conn) = db::open_workspace_db(&ws) {
                 record_worker_heartbeat(&conn);
+                if tick % 6 == 0 {
+                    let _ = reclaim_orphaned_ocr_runs(&ws, &conn, Some(&version));
+                }
 
                 if !is_ocr_enabled(&ws, &conn) {
                     let _ = fallback_all_queued_to_peer(
@@ -5308,7 +5959,7 @@ pub fn spawn_ocr_worker_thread(
                         OcrOutwardCategory::ToggledOff,
                     );
                 } else {
-                    while in_flight.load(Ordering::Relaxed) < max_concurrent {
+                    while in_flight.load(Ordering::Acquire) < max_concurrent {
                         let Ok(Some(review_id)) = claim_next_queued_ocr_review(&mut conn) else {
                             break;
                         };
@@ -5316,8 +5967,9 @@ pub fn spawn_ocr_worker_thread(
                         let stop_c = Arc::clone(&stop);
                         let ver_c = Arc::clone(&version);
                         let inflight_c = Arc::clone(&in_flight);
-                        inflight_c.fetch_add(1, Ordering::Relaxed);
+                        inflight_c.fetch_add(1, Ordering::AcqRel);
                         thread::spawn(move || {
+                            let _guard = InFlightGuard(inflight_c);
                             let res = execute_ocr_review(
                                 &ws_c,
                                 review_id,
@@ -5332,20 +5984,26 @@ pub fn spawn_ocr_worker_thread(
                                     &format!("OCR worker error on review #{review_id}: {err}"),
                                 );
                             }
-                            inflight_c.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                 }
             }
 
-            for _ in 0..20 {
+            for _ in 0..50 {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                thread::sleep(Duration::from_millis(250));
+                thread::sleep(Duration::from_millis(100));
             }
         }
     });
+
+    Some(OcrWorkerHandle {
+        ws: handle_ws,
+        stop: handle_stop,
+        in_flight: handle_in_flight,
+        loop_handle: Some(loop_handle),
+    })
 }
 
 #[cfg(test)]
@@ -7843,5 +8501,707 @@ model = "opus"
             worker_pid, None,
             "ocr_worker_pid must be cleared on fallback so review is never stranded"
         );
+    }
+
+    fn wait_until_pid_gone(pid: i64, expected_ticks: i64, label: &str) {
+        let dl = Instant::now() + Duration::from_secs(3);
+        loop {
+            match proc_util::read_proc_stat(pid) {
+                None => return,
+                Some(st) if expected_ticks > 0 && st.start_ticks != expected_ticks => return,
+                Some(st) => {
+                    assert!(
+                        Instant::now() < dl,
+                        "{label} PID {pid} (state={}, ppid={}, pgid={}, ticks={}) still present after teardown",
+                        st.state,
+                        st.ppid,
+                        st.pgid,
+                        st.start_ticks
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    fn wait_for_pid_file(path: &Path, label: &str) -> (i64, i64) {
+        let dl = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = fs::read_to_string(path) {
+                if let Ok(pid) = raw.trim().parse::<i64>() {
+                    if pid > 1 {
+                        if let Some(st) = proc_util::read_proc_stat(pid) {
+                            return (pid, st.start_ticks);
+                        }
+                    }
+                }
+            }
+            assert!(Instant::now() < dl, "timed out waiting for {label} at {}", path.display());
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn make_fake_ocr_git_workspace(
+        script_body: &str,
+        extra_ocr_toml: &str,
+    ) -> (tempfile::TempDir, Workspace, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .expect("git failed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "dev"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+
+        let fake_bin = root.join("fake-ocr");
+        fs::write(&fake_bin, script_body).unwrap();
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let key_file = root.join("ocr.apikey");
+        fs::write(&key_file, "sk-or-v1-fake-test-key-183\n").unwrap();
+
+        fs::write(
+            root.join("peerswarm.toml"),
+            format!(
+                r#"[project]
+name = "test-ocr-183"
+integration_branch = "dev"
+master = "agy"
+
+[ocr]
+enabled = true
+binary = "{bin}"
+api_base = "https://openrouter.ai/api/v1"
+protocol = "openai"
+api_key_env = ""
+api_key_file = "{key}"
+{extra}
+
+[ocr.vendors.anthropic]
+standard = {{ model = "anthropic/claude-opus-5.5", reasoning_effort = "high", ocr_effort = "medium" }}
+
+[ocr.vendors.openai]
+standard = {{ model = "openai/gpt-6.2-sol", reasoning_effort = "high", ocr_effort = "medium" }}
+
+[peers.agy]
+cli = "agy"
+vendor = "google"
+model = "gemini"
+
+[peers.claude]
+cli = "claude"
+vendor = "anthropic"
+model = "opus"
+
+[peers.codex]
+cli = "codex"
+vendor = "openai"
+model = "sol"
+"#,
+                bin = fake_bin.display(),
+                key = key_file.display(),
+                extra = extra_ocr_toml,
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        git(&["add", "peerswarm.toml", "a.rs"]);
+        git(&["commit", "-m", "base"]);
+
+        git(&["checkout", "-b", "work/agy/item183-test"]);
+        fs::write(root.join("a.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+        git(&["add", "a.rs"]);
+        git(&["commit", "-m", "feat"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let ws = Workspace::load_from_root(root).unwrap();
+        let _conn = db::open_workspace_db(&ws).unwrap();
+        (tmp, ws, head_sha)
+    }
+
+    #[test]
+    fn test_managed_ocr_child_drop_and_normal_exit_reap_grandchild_and_lease() {
+        let (_tmp, ws, _head_sha) = make_fake_ocr_git_workspace("#!/bin/sh\nexit 0\n", "");
+
+        // 1. Drop guard: fake child traps SIGTERM, spawns a grandchild, and is dropped without
+        //    calling `terminate_and_reap`. Both child and grandchild MUST be dead/reaped and lease removed!
+        let gc_file = ws.repo_root.join("drop-gc.pid");
+        let script = ws.repo_root.join("drop-child.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntrap '' TERM\nsleep 60 &\necho $! > \"{}\"\nwhile true; do sleep 1; done\n",
+                gc_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (child_pid, child_ticks, gc_pid, gc_ticks, lease_path) = {
+            let mut cmd = Command::new(&script);
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let managed = ManagedOcrChild::spawn(&ws, 901, 0, None, cmd).unwrap();
+            let cpid = managed.child_pid() as i64;
+            let cticks = proc_util::read_proc_stat(cpid).unwrap().start_ticks;
+            let (gpid, gticks) = wait_for_pid_file(&gc_file, "drop grandchild");
+            let lp = managed.lease_path().expect("lease file must be persisted").to_path_buf();
+            assert!(lp.is_file(), "lease file should exist while child is live");
+            (cpid, cticks, gpid, gticks, lp)
+            // `managed` drops here without explicit `terminate_and_reap`
+        };
+
+        wait_until_pid_gone(child_pid, child_ticks, "dropped fake child");
+        wait_until_pid_gone(gc_pid, gc_ticks, "dropped fake grandchild");
+        assert!(!lease_path.exists(), "lease file must be removed on Drop");
+
+        // 2. Normal exit with lingering grandchild: child exits 0 while grandchild sleeps 60s.
+        //    `poll_exited()` MUST preserve exit code 0 AND reap the lingering grandchild!
+        let norm_gc_file = ws.repo_root.join("normal-gc.pid");
+        let norm_script = ws.repo_root.join("normal-child.sh");
+        fs::write(
+            &norm_script,
+            format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > \"{}\"\nexit 0\n",
+                norm_gc_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&norm_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cmd2 = Command::new(&norm_script);
+        cmd2.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut managed2 = ManagedOcrChild::spawn(&ws, 902, 0, None, cmd2).unwrap();
+        let cpid2 = managed2.child_pid() as i64;
+        let cticks2 = proc_util::read_proc_stat(cpid2).map(|s| s.start_ticks).unwrap_or(0);
+        let lp2 = managed2.lease_path().expect("lease file must be persisted").to_path_buf();
+        let (gpid2, gticks2) = wait_for_pid_file(&norm_gc_file, "normal-exit grandchild");
+
+        let dl = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            if let Some(st) = managed2.poll_exited().unwrap() {
+                break st;
+            }
+            assert!(Instant::now() < dl, "normal-exit fake child did not exit in time");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(0), "normal exit status 0 must be preserved");
+        wait_until_pid_gone(cpid2, cticks2, "normal-exit child");
+        wait_until_pid_gone(gpid2, gticks2, "normal-exit lingering grandchild");
+        assert!(!lp2.exists(), "lease file must be removed after normal exit");
+    }
+
+    #[test]
+    fn test_execute_ocr_review_timeout_and_fallback_teardown_child_and_grandchild() {
+        // Attempt 0 fails with HTTP 402 (after spawning a lingering grandchild) -> retries
+        // fallback route (attempt 1), which ignores SIGTERM, spawns a grandchild, and times out
+        // -> falls back to peer. Every child & grandchild from BOTH attempts must be dead/reaped!
+        let tmp_marker = tempfile::tempdir().unwrap();
+        let a0_gc = tmp_marker.path().join("a0-gc.pid");
+        let a1_child = tmp_marker.path().join("a1-child.pid");
+        let a1_gc = tmp_marker.path().join("a1-gc.pid");
+        let counter = tmp_marker.path().join("attempt-count.txt");
+
+        let script = format!(
+            r#"#!/bin/sh
+n=0
+if [ -f "{counter}" ]; then n=$(cat "{counter}"); fi
+n=$((n + 1))
+echo "$n" > "{counter}"
+if [ "$n" -eq 1 ]; then
+    sleep 60 &
+    echo $! > "{a0_gc}"
+    echo "HTTP 402 Payment Required: insufficient credits" >&2
+    exit 1
+fi
+trap '' TERM
+echo $$ > "{a1_child}"
+sleep 60 &
+echo $! > "{a1_gc}"
+while true; do sleep 1; done
+"#,
+            counter = counter.display(),
+            a0_gc = a0_gc.display(),
+            a1_child = a1_child.display(),
+            a1_gc = a1_gc.display(),
+        );
+        let extra_toml = r#"fallback_enabled = true
+[[ocr.fallbacks]]
+model = "deepseek/deepseek-v4-pro-0813"
+reasoning_effort = "high"
+ocr_effort = "medium"
+"#;
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace(&script, extra_toml);
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/item183-test', ?1, 1, 'pending', 'Timeout fallback test', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            params![head_sha],
+        )
+        .unwrap();
+        let review_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let rv = execute_ocr_review_with_wall_timeout(
+            &ws,
+            review_id,
+            None,
+            None,
+            Some(Duration::from_millis(450)),
+        )
+        .unwrap();
+
+        assert_eq!(rv.review_engine, "peer");
+        assert_eq!(rv.ocr_status.as_deref(), Some("fallback"));
+        assert!(
+            rv.ocr_error.as_deref().unwrap_or("").contains("timeout"),
+            "expected timeout fallback error, got {:?}",
+            rv.ocr_error
+        );
+
+        let a0_gc_pid: i64 = fs::read_to_string(&a0_gc).unwrap().trim().parse().unwrap();
+        let a1_child_pid: i64 = fs::read_to_string(&a1_child).unwrap().trim().parse().unwrap();
+        let a1_gc_pid: i64 = fs::read_to_string(&a1_gc).unwrap().trim().parse().unwrap();
+        wait_until_pid_gone(a0_gc_pid, 0, "attempt-0 grandchild");
+        wait_until_pid_gone(a1_child_pid, 0, "attempt-1 timed-out child");
+        wait_until_pid_gone(a1_gc_pid, 0, "attempt-1 timed-out grandchild");
+        assert!(
+            list_ocr_child_leases(&ws, None).is_empty(),
+            "no active OCR leases may remain after fallback"
+        );
+    }
+
+    #[test]
+    fn test_execute_ocr_review_external_cancel_and_submit_abort_child_without_affecting_other_review() {
+        let tmp_marker = tempfile::tempdir().unwrap();
+        let r1_child_file = tmp_marker.path().join("r1-child.pid");
+        let r1_gc_file = tmp_marker.path().join("r1-gc.pid");
+        let r2_child_file = tmp_marker.path().join("r2-child.pid");
+        let r2_release_file = tmp_marker.path().join("r2-release.flag");
+
+        // Fake `ocr` reads `--output <path>` and distinguishes review 1 vs review 2 by `OCR_HOME`
+        // (which lives inside `review-<id>-a0-...`).
+        let script = format!(
+            r#"#!/bin/sh
+out=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = "--output" ]; then out="$2"; shift 2; continue; fi
+    shift
+done
+case "$OCR_HOME" in
+    *"/review-1-"*)
+        trap '' TERM
+        echo $$ > "{r1_c}"
+        sleep 60 &
+        echo $! > "{r1_gc}"
+        while true; do sleep 1; done
+        ;;
+    *"/review-2-"*)
+        echo $$ > "{r2_c}"
+        while [ ! -f "{r2_rel}" ]; do sleep 0.05; done
+        cat > "$out" <<'EOF'
+{{"status":"success","message":"Clean","summary":{{"files_reviewed":1,"total_tokens":1000}},"comments":[],"manifest":{{"terminal_state":"complete"}}}}
+EOF
+        exit 0
+        ;;
+esac
+exit 1
+"#,
+            r1_c = r1_child_file.display(),
+            r1_gc = r1_gc_file.display(),
+            r2_c = r2_child_file.display(),
+            r2_rel = r2_release_file.display(),
+        );
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace(&script, "");
+        let conn = db::open_workspace_db(&ws).unwrap();
+        for (idx, reviewer) in [(1, "claude"), (2, "codex")] {
+            conn.execute(
+                "INSERT INTO reviews (id, kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+                 VALUES (?1, 'code', 'agy', ?2, 'standard', 'work/agy/item183-test', ?3, 1, 'pending', 'Concurrent review', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                params![idx, reviewer, head_sha],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let ws1 = ws.clone();
+        let t1 = thread::spawn(move || {
+            execute_ocr_review_with_wall_timeout(&ws1, 1, None, None, Some(Duration::from_secs(30)))
+        });
+        let ws2 = ws.clone();
+        let t2 = thread::spawn(move || {
+            execute_ocr_review_with_wall_timeout(&ws2, 2, None, None, Some(Duration::from_secs(30)))
+        });
+
+        let (r1_cpid, r1_cticks) = wait_for_pid_file(&r1_child_file, "review-1 child");
+        let (r1_gpid, r1_gticks) = wait_for_pid_file(&r1_gc_file, "review-1 grandchild");
+        let (r2_cpid, r2_cticks) = wait_for_pid_file(&r2_child_file, "review-2 child");
+
+        // Externally submit Review #1 as `changes_requested` (terminal state!) while BOTH are running.
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let submitted = review::submit_review(
+            &ws,
+            &conn,
+            SubmitReviewInput {
+                id: 1,
+                actor: "claude",
+                verdict: "changes_requested",
+                actual_tier: Some("standard"),
+                blockers_count: 1,
+                important_count: 0,
+                nits_count: 0,
+                summary: "Peer completed fallback review",
+                report_path: None,
+                send_mail: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(submitted.status, "changes_requested");
+
+        // Review #1's worker MUST abort promptly and reap its child + grandchild.
+        let r1_res = t1.join().unwrap().unwrap();
+        assert_eq!(r1_res.status, "changes_requested");
+        wait_until_pid_gone(r1_cpid, r1_cticks, "review-1 aborted child");
+        wait_until_pid_gone(r1_gpid, r1_gticks, "review-1 aborted grandchild");
+
+        // Unrelated Review #2 MUST still be alive and completely undisturbed!
+        assert!(
+            proc_util::is_process_alive(r2_cpid, r2_cticks),
+            "unrelated review #2 child pid={r2_cpid} must NOT be touched when tearing down review #1"
+        );
+
+        // Release Review #2 so it completes normally.
+        fs::write(&r2_release_file, "go").unwrap();
+        let r2_res = t2.join().unwrap().unwrap();
+        assert_eq!(r2_res.ocr_status.as_deref(), Some("completed"));
+        assert_eq!(r2_res.status, "approved");
+        wait_until_pid_gone(r2_cpid, r2_cticks, "review-2 completed child");
+        assert!(list_ocr_child_leases(&ws, None).is_empty());
+    }
+
+    #[test]
+    fn test_reclaim_orphaned_ocr_runs_terminates_verified_orphan_and_respects_pid_reuse_guard() {
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace("#!/bin/sh\nexit 0\n", "");
+        let conn = db::open_workspace_db(&ws).unwrap();
+
+        // Simulate Review #552 exact terminal DB state: `changes_requested`, `review_engine='peer'`,
+        // `ocr_status='fallback'`, `ocr_worker_pid=NULL`, while a detached orphan fake `ocr` child
+        // from a dead worker (plus its grandchild) is still alive in its own PGID!
+        conn.execute(
+            "INSERT INTO reviews (id, kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, ocr_worker_pid, created_at, updated_at)
+             VALUES (552, 'code', 'agy', 'claude', 'standard', 'work/agy/item183-test', ?1, 1, 'changes_requested', 'Fallback completed', 'peer', 'fallback', NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            params![head_sha],
+        )
+        .unwrap();
+
+        // Obtain a guaranteed-dead worker PID by spawning and reaping a trivial `true` process.
+        let mut dead_worker = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let dead_worker_pid = dead_worker.id() as i64;
+        let _ = dead_worker.wait();
+
+        // Spawn a detached fake orphan child (in its own PGID, ignoring SIGTERM, with grandchild).
+        let gc_file = ws.repo_root.join("orphan-552-gc.pid");
+        let orphan_script = ws.repo_root.join("orphan-552.sh");
+        fs::write(
+            &orphan_script,
+            format!(
+                "#!/bin/sh\ntrap '' TERM\nsleep 60 &\necho $! > \"{}\"\nwhile true; do sleep 1; done\n",
+                gc_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&orphan_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let lease_token = "r552-a2-orphan-test-token".to_string();
+        let mut cmd = Command::new(&orphan_script);
+        cmd.env(OCR_CHILD_LEASE_ENV, &lease_token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut orphan_child = cmd.spawn().unwrap();
+        let orphan_pid = orphan_child.id() as i64;
+        let orphan_stat = proc_util::read_proc_stat(orphan_pid).unwrap();
+        let (gc_pid, gc_ticks) = wait_for_pid_file(&gc_file, "orphan-552 grandchild");
+
+        let lease = OcrChildLease {
+            review_id: 552,
+            attempt_idx: 2,
+            worker_pid: dead_worker_pid,
+            worker_start_ticks: 1,
+            child_pid: orphan_pid,
+            child_pgid: orphan_pid,
+            child_start_ticks: orphan_stat.start_ticks,
+            lease_token: lease_token.clone(),
+            run_dir: None,
+            started_at: now_iso(),
+        };
+        let lease_path = write_ocr_child_lease(&ws, &lease).expect("write lease");
+        assert!(lease_path.is_file());
+
+        // `reclaim_orphaned_ocr_runs` MUST terminate the verified orphan + grandchild even though
+        // DB row #552 is already in terminal state (`changes_requested` / `peer` / `fallback`)!
+        let _ = reclaim_orphaned_ocr_runs(&ws, &conn, None).unwrap();
+        let _ = orphan_child.wait(); // reap our direct test child handle after external SIGKILL
+        wait_until_pid_gone(orphan_pid, orphan_stat.start_ticks, "orphan-552 child");
+        wait_until_pid_gone(gc_pid, gc_ticks, "orphan-552 grandchild");
+        assert!(!lease_path.exists(), "reclaimed orphan lease file must be removed");
+
+        // PID-reuse guard: spawn an unrelated innocent fake child, then present a stale lease with
+        // that child's PID but DIFFERENT `child_start_ticks`. Teardown MUST refuse to signal it!
+        let mut innocent_cmd = Command::new("/bin/sh");
+        innocent_cmd
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            innocent_cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut innocent = innocent_cmd.spawn().unwrap();
+        let innocent_pid = innocent.id() as i64;
+        let innocent_ticks = proc_util::read_proc_stat(innocent_pid).unwrap().start_ticks;
+
+        let mismatched_lease = OcrChildLease {
+            review_id: 553,
+            attempt_idx: 0,
+            worker_pid: dead_worker_pid,
+            worker_start_ticks: 1,
+            child_pid: innocent_pid,
+            child_pgid: innocent_pid,
+            child_start_ticks: innocent_ticks.saturating_add(99_999),
+            lease_token: "stale-other-token".into(),
+            run_dir: None,
+            started_at: now_iso(),
+        };
+        assert_eq!(
+            terminate_verified_ocr_lease(&mismatched_lease, Duration::from_millis(200)),
+            LeaseTeardownOutcome::PidReused,
+            "mismatched start_ticks MUST be treated as PID reuse and never signaled"
+        );
+        assert!(
+            proc_util::is_process_alive(innocent_pid, innocent_ticks),
+            "innocent process with reused PID must remain alive"
+        );
+
+        // Invalid identity guards (start_ticks=0, pid=1, self-pid) must fail closed without signaling.
+        let zero_ticks = OcrChildLease { child_start_ticks: 0, ..mismatched_lease.clone() };
+        assert_eq!(
+            terminate_verified_ocr_lease(&zero_ticks, Duration::from_millis(50)),
+            LeaseTeardownOutcome::SkippedInvalidIdentity
+        );
+        let pid_one = OcrChildLease { child_pid: 1, child_pgid: 1, ..mismatched_lease.clone() };
+        assert_eq!(
+            terminate_verified_ocr_lease(&pid_one, Duration::from_millis(50)),
+            LeaseTeardownOutcome::SkippedInvalidIdentity
+        );
+        let self_pid_lease = OcrChildLease {
+            child_pid: std::process::id() as i64,
+            child_pgid: std::process::id() as i64,
+            ..mismatched_lease
+        };
+        assert_eq!(
+            terminate_verified_ocr_lease(&self_pid_lease, Duration::from_millis(50)),
+            LeaseTeardownOutcome::SkippedInvalidIdentity
+        );
+
+        // Clean up our innocent fake test process.
+        let _ = innocent.kill();
+        let _ = innocent.wait();
+        wait_until_pid_gone(innocent_pid, innocent_ticks, "innocent test child");
+    }
+
+    #[test]
+    fn test_ocr_worker_handle_shutdown_drains_and_reaps_in_flight_child() {
+        let tmp_marker = tempfile::tempdir().unwrap();
+        let child_file = tmp_marker.path().join("srv-child.pid");
+        let gc_file = tmp_marker.path().join("srv-gc.pid");
+        let script = format!(
+            "#!/bin/sh\ntrap '' TERM\necho $$ > \"{}\"\nsleep 60 &\necho $! > \"{}\"\nwhile true; do sleep 1; done\n",
+            child_file.display(),
+            gc_file.display(),
+        );
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace(&script, "");
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/item183-test', ?1, 1, 'pending', 'Shutdown drain test', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            params![head_sha],
+        )
+        .unwrap();
+        let review_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let version = Arc::new(AtomicU64::new(1));
+        let handle = spawn_ocr_worker_thread(ws.clone(), Arc::clone(&stop), Arc::clone(&version))
+            .expect("configured OCR worker must return handle");
+
+        let (cpid, cticks) = wait_for_pid_file(&child_file, "worker child");
+        let (gpid, gticks) = wait_for_pid_file(&gc_file, "worker grandchild");
+
+        // Graceful shutdown must drain the in-flight worker, terminate child + grandchild,
+        // remove lease files, and fall back the review cleanly!
+        handle.wait_for_shutdown(Duration::from_secs(5));
+
+        wait_until_pid_gone(cpid, cticks, "shutdown worker child");
+        wait_until_pid_gone(gpid, gticks, "shutdown worker grandchild");
+        assert!(list_ocr_child_leases(&ws, None).is_empty());
+
+        let conn2 = db::open_workspace_db(&ws).unwrap();
+        let rv = review::get_review(&conn2, review_id).unwrap();
+        assert_eq!(rv.review_engine, "peer");
+        assert_eq!(rv.ocr_status.as_deref(), Some("fallback"));
+        assert!(
+            rv.ocr_error
+                .as_deref()
+                .unwrap_or("")
+                .starts_with(OcrOutwardCategory::InterruptedByShutdown.fixed_message()),
+            "expected InterruptedByShutdown outward message, got {:?}",
+            rv.ocr_error
+        );
+        let worker_pid: Option<i64> = conn2
+            .query_row(
+                "SELECT ocr_worker_pid FROM reviews WHERE id = ?1",
+                params![review_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(worker_pid, None);
+    }
+
+    #[test]
+    fn test_cancel_review_aborts_live_ocr_child_and_dead_leader_grandchild_reap_uses_token_guard() {
+        let tmp_marker = tempfile::tempdir().unwrap();
+        let c_file = tmp_marker.path().join("cancel-child.pid");
+        let gc_file = tmp_marker.path().join("cancel-gc.pid");
+        let script = format!(
+            "#!/bin/sh\ntrap '' TERM\necho $$ > \"{}\"\nsleep 60 &\necho $! > \"{}\"\nwhile true; do sleep 1; done\n",
+            c_file.display(),
+            gc_file.display(),
+        );
+        let (_tmp, ws, head_sha) = make_fake_ocr_git_workspace(&script, "");
+        let conn = db::open_workspace_db(&ws).unwrap();
+        conn.execute(
+            "INSERT INTO reviews (kind, author_peer, reviewer_peer, requested_tier, branch, head_sha, round, status, summary, review_engine, ocr_status, created_at, updated_at)
+             VALUES ('code', 'agy', 'claude', 'standard', 'work/agy/item183-test', ?1, 1, 'pending', 'Cancel test', 'ocr', 'queued', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+            params![head_sha],
+        )
+        .unwrap();
+        let review_id = conn.last_insert_rowid();
+        drop(conn);
+
+        let ws_c = ws.clone();
+        let worker = thread::spawn(move || {
+            execute_ocr_review_with_wall_timeout(&ws_c, review_id, None, None, Some(Duration::from_secs(30)))
+        });
+
+        let (cpid, cticks) = wait_for_pid_file(&c_file, "cancel child");
+        let (gpid, gticks) = wait_for_pid_file(&gc_file, "cancel grandchild");
+
+        let conn = db::open_workspace_db(&ws).unwrap();
+        let cancelled = review::cancel_review(&conn, review_id, "operator", Some("superseded")).unwrap();
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.ocr_status.as_deref(), Some("cancelled"));
+        let _ = reap_orphaned_leases_for_review(&ws, &conn, review_id);
+
+        let res = worker.join().unwrap().unwrap();
+        assert_eq!(res.status, "cancelled");
+        wait_until_pid_gone(cpid, cticks, "cancelled child");
+        wait_until_pid_gone(gpid, gticks, "cancelled grandchild");
+        assert!(list_ocr_child_leases(&ws, Some(review_id)).is_empty());
+
+        // Dead-leader surviving grandchild in PGID: leader exits after spawning a `sleep 60`
+        // grandchild carrying `PEERSWARM_OCR_LEASE=<token>`. Verified teardown must kill ONLY the
+        // token-verified grandchild, and a mismatched token must NOT kill it!
+        let dl_gc_file = tmp_marker.path().join("dead-leader-gc.pid");
+        let dl_script = tmp_marker.path().join("dead-leader.sh");
+        fs::write(
+            &dl_script,
+            format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > \"{}\"\nexit 0\n",
+                dl_gc_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&dl_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let real_token = "r999-a0-dead-leader-token".to_string();
+        let mut cmd = Command::new(&dl_script);
+        cmd.env(OCR_CHILD_LEASE_ENV, &real_token)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut leader = cmd.spawn().unwrap();
+        let leader_pid = leader.id() as i64;
+        let leader_ticks = proc_util::read_proc_stat(leader_pid)
+            .map(|s| s.start_ticks)
+            .unwrap_or(1);
+        let _ = leader.wait();
+        wait_until_pid_gone(leader_pid, leader_ticks, "dead leader");
+        let (dl_gpid, dl_gticks) = wait_for_pid_file(&dl_gc_file, "dead-leader grandchild");
+
+        let wrong_token_lease = OcrChildLease {
+            review_id: 999,
+            attempt_idx: 0,
+            worker_pid: leader_pid,
+            worker_start_ticks: 1,
+            child_pid: leader_pid,
+            child_pgid: leader_pid,
+            child_start_ticks: leader_ticks,
+            lease_token: "wrong-token".into(),
+            run_dir: None,
+            started_at: now_iso(),
+        };
+        assert_eq!(
+            terminate_verified_ocr_lease(&wrong_token_lease, Duration::from_millis(150)),
+            LeaseTeardownOutcome::AlreadyGone,
+            "mismatched lease_token must NOT signal surviving PGID member"
+        );
+        assert!(
+            proc_util::is_process_alive(dl_gpid, dl_gticks),
+            "grandchild must remain alive when lease_token does not match"
+        );
+
+        let right_token_lease = OcrChildLease {
+            lease_token: real_token,
+            ..wrong_token_lease
+        };
+        assert_eq!(
+            terminate_verified_ocr_lease(&right_token_lease, Duration::from_millis(200)),
+            LeaseTeardownOutcome::Terminated,
+            "matching lease_token must terminate surviving PGID grandchild"
+        );
+        wait_until_pid_gone(dl_gpid, dl_gticks, "dead-leader verified grandchild");
     }
 }

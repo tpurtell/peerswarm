@@ -661,6 +661,8 @@ pub fn submit_review(
             nits_count = ?5,
             summary = CASE WHEN ?6 != '' THEN ?6 ELSE summary END,
             report_path = COALESCE(?7, report_path),
+            ocr_status = CASE WHEN ocr_status IN ('queued', 'running') THEN 'cancelled' ELSE ocr_status END,
+            ocr_worker_pid = NULL,
             updated_at = ?8
          WHERE id = ?9",
         params![
@@ -675,6 +677,7 @@ pub fn submit_review(
             input.id
         ],
     )?;
+    let _ = crate::ocr::reap_orphaned_leases_for_review(ws, conn, input.id);
 
     // Synchronize linked merge entry when a code review completes
     if existing.kind == "code" {
@@ -910,10 +913,13 @@ pub fn waive_review(
             status = 'waived',
             waived_by = ?1,
             waive_reason = ?2,
+            ocr_status = CASE WHEN ocr_status IN ('queued', 'running') THEN 'cancelled' ELSE ocr_status END,
+            ocr_worker_pid = NULL,
             updated_at = ?3
          WHERE id = ?4",
         params![input.actor, reason_full, now, input.id],
     )?;
+    let _ = crate::ocr::reap_orphaned_leases_for_review(ws, conn, input.id);
 
     if existing.kind == "code" {
         if let Some(mid) = existing.merge_id {
@@ -1119,6 +1125,7 @@ pub fn reroute_review(
             params![target, now, mid],
         );
     }
+    let _ = crate::ocr::reap_orphaned_leases_for_review(ws, conn, id);
 
     let updated = get_review(conn, id)?;
     log_event(
