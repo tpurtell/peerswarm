@@ -2926,7 +2926,7 @@ fn build_snapshot_value_opts(
         .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
         .unwrap_or(0);
     let operator_read = operator::load_operator_read_state(&conn)?;
-    let completions = crate::completions::recent_from(&conn, crate::completions::LIMIT, &all_jobs)?;
+    let completions = crate::completions::recent(&conn, crate::completions::LIMIT)?;
     let operator_chat = operator::load_operator_chat_overview(ws, &conn)?;
 
     let mut capabilities = vec![

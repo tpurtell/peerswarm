@@ -1,7 +1,7 @@
 // Home page (#190): the "Just finished" tickers in src/dashboard.html.
 // Runs the page's own ticker code in node:vm with a small fake list, fake timers and fake animation frames.
 // Covers: what the page no longer has, the order of the rows, chip colours, the lazy sentence fill, the motion
-// state machine, and reduced motion.
+// state machine, reduced motion, and the jobs line under the eight rows.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -58,14 +58,19 @@ function fakeCard() {
 function makeApp(over = {}) {
   const timers = [];
   const calls = { api: [], set: [], changed: [], sync: 0 };
-  const card = fakeCard();
+  const card = fakeCard(), cardEl = { hidden: true };
+  const jl = { hidden: true, html: null, cls: new Set(), style: {}, querySelector: () => null };
+  Object.defineProperty(jl, 'innerHTML', { get() { return jl.html; }, set(v) { jl.html = v; jl.builds = (jl.builds || 0) + 1; } });
+  jl.classList = { toggle: (c, on) => { if (on) jl.cls.add(c); else jl.cls.delete(c); }, contains: (c) => jl.cls.has(c) };
   const ctx = {
-    esc, card, calls, timers,
+    esc, card, cardEl, jl, calls, timers, calm: false,
+    window: { matchMedia: () => ({ matches: ctx.calm }) },
+    ms: (iso) => { const t = Date.parse(iso); return Number.isNaN(t) ? null : t; }, clock: (iso) => `at ${iso}`, clearTimeout: () => {},
     SNAP: { capabilities: ['completions'], completions: [] },
     UI: { tab: 'now' }, AUTH: { locked: false }, MODE: 'live',
     document: { hidden: false, addEventListener() {} },
     cap: (n) => ctx.SNAP.capabilities.includes(n),
-    $: (id) => (id === 'doneCard' ? card : null),
+    $: (id) => ({ doneCard: cardEl, doneBox: card, jobLine: jl }[id] || null),
     ago: (iso) => `<${iso}>`, agoWords: (iso) => `<${iso}> ago`,
     answers: {},
     api: async (url) => { calls.api.push(url); const key = decodeURIComponent(url.split('&id=')[1]); return (ctx.answers[key] || (() => ({ status: 202, json: async () => ({ pending: true }) })))(); },
@@ -75,7 +80,7 @@ function makeApp(over = {}) {
     ...over,
   };
   vm.createContext(ctx);
-  vm.runInContext(tickerCode + '\nthis.app = { doneRows, doneView, doneRowHtml, renderDone, doneAskLine, makeTicker, DONE };', ctx);
+  vm.runInContext(tickerCode + '\nthis.app = { doneRows, doneView, doneRowHtml, renderDone, doneAskLine, makeTicker, DONE, jobEvents, jobLineHtml, renderJobLine, JOBLINE };', ctx);
   return ctx;
 }
 const row = (type, id, status, tone, extra = {}) => ({ key: `${type}:${id}`, type, id, status, tone, title: `${type} ${id} title`, at: `t${id}`, peer: 'codex', line: null, ...extra });
@@ -84,73 +89,75 @@ const settle = () => new Promise((r) => setImmediate(r));
 // ---- 2. Order: the server's last eight, newest first, as sent ----
 {
   const c = makeApp();
-  c.SNAP.completions = Array.from({ length: 11 }, (_, i) => row('job', 100 - i, 'succeeded', 'good', { line: `line ${i}` }));
+  c.SNAP.completions = Array.from({ length: 11 }, (_, i) => row('item', 100 - i, 'succeeded', 'good', { line: `line ${i}` }));
   assert.deepEqual(c.app.doneRows().map(r => r.id), [100, 99, 98, 97, 96, 95, 94, 93], 'strictly the first eight, in the server order');
   c.app.renderDone();
-  assert.equal(c.card.hidden, false);
-  assert.deepEqual(c.card.rows.map(r => r.dataset.key), ['job:100', 'job:99', 'job:98', 'job:97', 'job:96', 'job:95', 'job:94', 'job:93']);
+  assert.equal(c.cardEl.hidden, false);
+  assert.deepEqual(c.card.rows.map(r => r.dataset.key), ['item:100', 'item:99', 'item:98', 'item:97', 'item:96', 'item:95', 'item:94', 'item:93']);
   assert.ok(c.card.innerHTML.includes('Just finished'));
   assert.equal(c.calls.api.length, 0, 'rows that already have a sentence ask for nothing');
 
   c.SNAP.capabilities = [];
   assert.equal(c.app.doneRows().length, 0, 'an older server without the list');
   c.app.renderDone();
-  assert.equal(c.card.hidden, true, 'no list: the card is not shown');
+  assert.equal(c.cardEl.hidden, true, 'no list: the card is not shown');
   c.SNAP.capabilities = ['completions']; c.SNAP.completions = [];
   c.app.renderDone();
-  assert.equal(c.card.hidden, true, 'nothing finished yet: the card is not shown');
+  assert.equal(c.cardEl.hidden, true, 'nothing finished yet: the card is not shown');
 }
 
-// ---- 3. Chips: a type, a number, and a colour and mark for how it ended ----
+// ---- 3. Chips: what the thing is, with a colour and mark for what happened to it ----
 {
   const c = makeApp();
   const cases = [
-    [row('job', 1, 'succeeded', 'good'), 'tc good', '✓', 'passed'],
-    [row('job', 2, 'succeeded', 'warn'), 'tc warn', '✓', 'passed on retry'],
-    [row('job', 3, 'failed', 'crit'), 'tc crit', '!', 'failed'],
-    [row('job', 4, 'stopped', 'neutral'), 'tc ', '–', 'stopped'],
-    [row('merge', 5, 'merged', 'good'), 'tc good', '✓', 'landed'],
-    [row('merge', 6, 'rejected', 'crit'), 'tc crit', '!', 'rejected'],
-    [row('item', 7, 'done', 'good'), 'tc good', '✓', 'done'],
-    [row('item', 8, 'cancelled', 'neutral'), 'tc ', '–', 'cancelled'],
-    [row('item', 10, 'created', 'info', { key: 'new:10' }), 'tc info', '+', 'new'],
-    [row('job', 9, 'failed', 'surprise'), 'tc ', '–', 'failed'],
+    [row('item', 1, 'created', 'info'), 'tc info', '+', 'new', 'item #1'],
+    [row('item', 2, 'blocked', 'hold'), 'tc hold', '‖', 'blocked', 'item #2'],
+    [row('item', 7, 'done', 'good'), 'tc good', '✓', 'done', 'item #7'],
+    [row('item', 8, 'cancelled', 'neutral'), 'tc ', '–', 'cancelled', 'item #8'],
+    [row('merge', 5, 'merged', 'good'), 'tc good', '✓', 'landed', 'merge #5'],
+    [row('merge', 6, 'rejected', 'crit'), 'tc crit', '!', 'rejected', 'merge #6'],
+    [row('milestone', 1, 'closed', 'good', { title: 'v8' }), 'tc good', '★', 'released', 'v8'],
+    [row('item', 9, 'done', 'surprise'), 'tc ', '–', 'done', 'item #9'],
   ];
-  for (const [r, cls, mark, said] of cases) {
+  for (const [r, cls, mark, said, what] of cases) {
     const v = c.app.doneView(r), html = c.app.doneRowHtml(v);
     assert.equal(v.mark, mark, r.key); assert.equal(v.said, said, r.key);
-    assert.ok(html.includes(`<span class="${cls}"><u aria-hidden="true">${mark}</u>${r.type} #${r.id}</span>`), `${r.key}: ${html}`);
-    assert.ok(html.includes(`data-act="ref" data-type="${r.type}" data-id="${r.id}" aria-label="Open ${r.type} #${r.id}, ${said}"`), 'the chip opens the thing, and says how it ended without colour');
+    assert.ok(html.includes(`<span class="${cls}"><u aria-hidden="true">${mark}</u><span class="tc-n">${what}</span></span>`), `${r.key}: ${html}`);
+    assert.ok(html.includes(`aria-label="Open ${what}, ${said}"`), 'the chip says what happened without colour');
+    assert.ok(html.includes(r.type === 'milestone' ? 'data-act="go" data-tab="work" data-seg="board"' : `data-act="ref" data-type="${r.type}" data-id="${r.id}"`), 'the chip opens the thing');
     assert.ok(html.indexOf('class="tc-hit"') < html.indexOf('class="tk-main"') && html.indexOf('class="tk-text') < html.indexOf('class="tk-age"'), 'chip pinned left, then the sentence, then the age');
-    assert.ok(html.includes(`<span class="sr">${r.type} #${r.id}, ${said}, <t${r.id}> ago: </span>`), 'read aloud with its status');
+    assert.ok(html.includes(`<span class="sr">${what}, ${said}, <t${r.id}> ago: </span>`), 'read aloud with its status');
   }
-  const bad = c.app.doneRowHtml(c.app.doneView(row('job', 1, 'failed', 'crit', { title: '<img src=x onerror=1>', line: '"><script>x</script>', key: 'job:1"><b>' })));
+  const bad = c.app.doneRowHtml(c.app.doneView(row('item', 1, 'done', 'good', { title: '<img src=x onerror=1>', line: '"><script>x</script>', key: 'item:1"><b>' })));
   assert.ok(!bad.includes('<img') && !bad.includes('<script>') && !bad.includes('"><b>'), 'titles, sentences and keys are escaped');
-  const plain = c.app.doneView(row('job', 1, 'failed', 'crit'));
-  assert.equal(plain.text, 'job 1 title'); assert.equal(plain.wait, true, 'no sentence yet: the plain name, marked as being written');
-  const said = c.app.doneView(row('job', 1, 'failed', 'crit', { line: '  Gate failed on one test.  ' }));
-  assert.equal(said.text, 'Gate failed on one test.'); assert.equal(said.wait, false);
-}
-
-{ // a new item and the same item closed are two rows; each asks for its own sentence by its own key
-  const c = makeApp();
-  c.SNAP.completions = [row('item', 7, 'done', 'good'), row('job', 5, 'failed', 'crit', { line: 'x' }), row('item', 7, 'created', 'info', { key: 'new:7' })];
-  c.app.renderDone();
-  assert.deepEqual(c.card.rows.map(r => r.dataset.key), ['item:7', 'job:5', 'new:7'], 'one list, in the server order, whatever the kind');
-  assert.deepEqual(c.calls.api, ['/api/summary?kind=completion&id=item%3A7', '/api/summary?kind=completion&id=new%3A7']);
-  assert.ok(c.card.rows[2].html.includes('class="tc info"') && c.card.rows[2].html.includes('aria-label="Open item #7, new"') && c.card.rows[0].html.includes('class="tc good"'));
+  const plain = c.app.doneView(row('item', 1, 'created', 'info'));
+  assert.equal(plain.text, 'item 1 title'); assert.equal(plain.wait, true, 'no sentence yet: the plain name, marked as being written');
+  const said = c.app.doneView(row('item', 1, 'created', 'info', { line: '  Adds a jobs line to Home.  ' }));
+  assert.equal(said.text, 'Adds a jobs line to Home.'); assert.equal(said.wait, false);
   assert.match(page, /\.tc\.info \{[^}]*var\(--accent-bg\)[^}]*var\(--accent\)/, 'the new chip uses the accent colour, not a success or failure colour');
+  assert.match(page, /\.tc\.hold \{[^}]*var\(--warn-bg\)[^}]*var\(--warn\)/, 'the blocked chip is amber');
+}
+{ // the same thing changing again keeps its key and its place in the server order, and asks for the new sentence
+  const c = makeApp();
+  c.SNAP.completions = [row('item', 7, 'created', 'info', { line: 'What it is for.' }), row('merge', 5, 'merged', 'good', { line: 'x' })];
+  c.app.renderDone();
+  assert.equal(c.calls.api.length, 0);
+  c.SNAP = { capabilities: ['completions'], completions: [row('item', 7, 'blocked', 'hold'), row('merge', 5, 'merged', 'good', { line: 'x' })] };
+  c.app.renderDone();
+  assert.deepEqual(c.card.rows.map(r => r.dataset.key), ['item:7', 'merge:5']);
+  assert.ok(c.card.rows[0].html.includes('class="tc hold"'), 'the chip follows the change');
+  assert.deepEqual(c.calls.api, ['/api/summary?kind=completion&id=item%3A7'], 'one row per thing, one new sentence per change');
 }
 
 // ---- 4. Lazy sentences: asked for at once when rows show, shown the moment they arrive ----
 {
   const c = makeApp();
-  c.SNAP.completions = [row('job', 3, 'failed', 'crit'), row('merge', 2, 'merged', 'good', { line: 'Search landed.' }), row('item', 1, 'done', 'good')];
+  c.SNAP.completions = [row('item', 3, 'failed', 'crit'), row('merge', 2, 'merged', 'good', { line: 'Search landed.' }), row('item', 1, 'done', 'good')];
   c.app.renderDone();
-  assert.deepEqual(c.calls.api, ['/api/summary?kind=completion&id=job%3A3', '/api/summary?kind=completion&id=item%3A1'],
+  assert.deepEqual(c.calls.api, ['/api/summary?kind=completion&id=item%3A3', '/api/summary?kind=completion&id=item%3A1'],
     'only the rows without a sentence, all in the same turn');
   assert.equal(c.timers.length, 0, 'nothing is delayed or staggered before asking');
-  assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'job 3 title');
+  assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'item 3 title');
   assert.ok(c.card.rows[0].parts['.tk-text'].cls.has('wait') && !c.card.rows[1].parts['.tk-text'].cls.has('wait'));
   c.app.renderDone(); c.app.renderDone();
   assert.equal(c.calls.api.length, 2, 'drawing again never asks again');
@@ -158,31 +165,31 @@ const settle = () => new Promise((r) => setImmediate(r));
 
   // the next snapshot brings one sentence: it goes into its row in place
   await settle();
-  c.SNAP = { capabilities: ['completions'], completions: [row('job', 3, 'failed', 'crit', { line: 'Colab refused the G4 hold again.' }), row('merge', 2, 'merged', 'good', { line: 'Search landed.' }), row('item', 1, 'done', 'good')] };
+  c.SNAP = { capabilities: ['completions'], completions: [row('item', 3, 'failed', 'crit', { line: 'Colab refused the G4 hold again.' }), row('merge', 2, 'merged', 'good', { line: 'Search landed.' }), row('item', 1, 'done', 'good')] };
   c.app.renderDone();
   assert.equal(c.card.builds, 1, 'a sentence arriving does not rebuild the list');
   assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'Colab refused the G4 hold again.');
   assert.ok(!c.card.rows[0].parts['.tk-text'].cls.has('wait'));
   assert.deepEqual(c.calls.changed, [0], 'only that row goes back to its start');
-  assert.equal(c.card.rows[0].parts['.tk-more'].textContent, 'job 3 title · failed · codex', 'unfolded, it also names the thing');
+  assert.equal(c.card.rows[0].parts['.tk-more'].textContent, 'item 3 title · failed · codex', 'unfolded, it also names the thing');
   assert.equal(c.calls.api.length, 2);
 }
 { // an answer that already has the sentence is shown straight away, without waiting for a snapshot
   const c = makeApp();
-  c.answers['job:3'] = () => ({ status: 200, json: async () => ({ summary: 'Gate passed on maxq.' }) });
-  c.SNAP.completions = [row('job', 3, 'succeeded', 'good')];
+  c.answers['item:3'] = () => ({ status: 200, json: async () => ({ summary: 'Gate passed on maxq.' }) });
+  c.SNAP.completions = [row('item', 3, 'succeeded', 'good')];
   c.app.renderDone();
   await settle();
   assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'Gate passed on maxq.');
   assert.equal(c.timers.length, 0, 'no retry is planned once it is here');
-  c.SNAP = { capabilities: ['completions'], completions: [row('job', 3, 'succeeded', 'good')] };   // an older snapshot, built before the save
+  c.SNAP = { capabilities: ['completions'], completions: [row('item', 3, 'succeeded', 'good')] };   // an older snapshot, built before the save
   c.app.renderDone();
   assert.equal(c.card.rows[0].parts['.tk-in'].textContent, 'Gate passed on maxq.', 'a late snapshot does not take it away');
   assert.equal(c.calls.api.length, 1);
 }
 { // still being written: two more asks at most, then it waits for the stream
   const c = makeApp();
-  c.SNAP.completions = [row('job', 3, 'failed', 'crit')];
+  c.SNAP.completions = [row('item', 3, 'failed', 'crit')];
   c.app.renderDone();
   await settle();
   assert.deepEqual(c.timers.map(t => t.ms), [6000]);
@@ -209,25 +216,25 @@ const settle = () => new Promise((r) => setImmediate(r));
 { // nothing is asked for while the list is not being looked at
   for (const over of [{ UI: { tab: 'work' } }, { document: { hidden: true, addEventListener() {} } }, { AUTH: { locked: true } }, { MODE: 'replay' }]) {
     const c = makeApp(over);
-    c.SNAP.completions = [row('job', 3, 'failed', 'crit')];
+    c.SNAP.completions = [row('item', 3, 'failed', 'crit')];
     c.app.renderDone();
     assert.equal(c.calls.api.length, 0, JSON.stringify(Object.keys(over)));
   }
   const c = makeApp();
-  c.SNAP.completions = [row('job', 3, 'failed', 'crit'), row('job', 2, 'failed', 'crit')];
+  c.SNAP.completions = [row('item', 3, 'failed', 'crit'), row('item', 2, 'failed', 'crit')];
   c.app.renderDone();
-  c.SNAP = { capabilities: ['completions'], completions: [row('job', 4, 'failed', 'crit'), row('job', 3, 'failed', 'crit')] };
+  c.SNAP = { capabilities: ['completions'], completions: [row('item', 4, 'failed', 'crit'), row('item', 3, 'failed', 'crit')] };
   c.app.renderDone();
   assert.equal(c.card.builds, 2, 'a new completion redraws the list');
-  assert.deepEqual(c.calls.api.map(u => u.split('id=')[1]), ['job%3A3', 'job%3A2', 'job%3A4'], 'only the new row is asked for');
-  assert.ok(!c.app.DONE.asked.has('job:2'), 'rows that left the list are forgotten');
+  assert.deepEqual(c.calls.api.map(u => u.split('id=')[1]), ['item%3A3', 'item%3A2', 'item%3A4'], 'only the new row is asked for');
+  assert.ok(!c.app.DONE.asked.has('item:2'), 'rows that left the list are forgotten');
 }
 { // unfolding a row redraws it open, and an open row has no ticker
   const c = makeApp();
-  c.SNAP.completions = [row('job', 3, 'failed', 'crit', { line: 'a' }), row('job', 2, 'failed', 'crit', { line: 'b' })];
+  c.SNAP.completions = [row('item', 3, 'failed', 'crit', { line: 'a' }), row('item', 2, 'failed', 'crit', { line: 'b' })];
   c.app.renderDone();
   assert.ok(c.calls.set.at(-1).every(Boolean));
-  c.app.DONE.open.add('job:2');
+  c.app.DONE.open.add('item:2');
   c.app.renderDone();
   assert.ok(c.card.rows[1].open && c.card.rows[1].html.includes('aria-expanded="true"') && c.card.rows[0].html.includes('aria-expanded="false"'));
   assert.deepEqual([...c.calls.set.at(-1)].map(Boolean), [true, false]);
@@ -379,6 +386,75 @@ const line = (overflow) => ({ scrollLeft: 0, scrollWidth: 200 + overflow, client
   run(5000); assert.equal(A.scrollLeft, 0);
   assert.match(page, /calm: \(\) => window\.matchMedia\('\(prefers-reduced-motion: reduce\)'\)\.matches/, 'the page reads the reduced-motion setting each time');
   assert.match(page, /\.tk-text \{[^}]*overflow-x: auto/, 'a line can still be dragged sideways by hand');
+}
+
+// ---- 7. The jobs line: the last 30 job events as item tag, job tag pairs, with no AI ----
+{
+  const c = makeApp();
+  const job = (id, status, started, finished, item = 190, name = `gate-${id}`) => ({ id, name, item_id: item, status, started_at: started, finished_at: finished });
+  const jobs = [
+    job(1, 'succeeded', '2026-12-02T01:00:00Z', '2026-12-02T01:30:00Z'),
+    job(2, 'failed', '2026-12-02T01:10:00Z', '2026-12-02T01:20:00Z', 191),
+    job(3, 'stopped', '2026-12-02T01:40:00Z', '2026-12-02T01:50:00Z', null, 'a-very-long-job-name-that-does-not-fit-the-tag-at-all'),
+    job(4, 'running', '2026-12-02T01:45:00Z', null),
+    job(5, 'staging', null, null),
+    job(6, 'failed', '2026-12-02T02:00:00Z', '2026-12-02T02:00:00Z'),
+  ];
+  const ev = c.app.jobEvents(jobs);
+  assert.deepEqual([...ev].map(e => `${e.job}:${e.kind}`), ['6:failed', '6:launched', '3:cancelled', '4:launched', '3:launched', '1:passed', '2:failed', '2:launched', '1:launched'],
+    'launches and endings in one order, newest first; an end beats its own launch in the same second');
+  assert.equal(ev.find(e => e.job === 3).item, null);
+
+  const many = Array.from({ length: 40 }, (_, i) => job(100 + i, 'succeeded', `2026-12-02T03:${String(i).padStart(2, '0')}:00Z`, `2026-12-02T03:${String(i).padStart(2, '0')}:30Z`));
+  const capped = c.app.jobEvents(many);
+  assert.equal(capped.length, 30, 'the last 30 events');
+  assert.equal(`${capped[0].job}:${capped[0].kind}`, '139:passed'); assert.equal(`${capped[29].job}:${capped[29].kind}`, '125:launched');
+  assert.equal(c.app.jobEvents(null).length, 0); assert.equal(c.app.jobEvents([]).length, 0);
+
+  const html = c.app.jobLineHtml(ev, false);
+  const tags = [...html.split('aria-hidden="true" inert')[0].matchAll(/class="(jl-item|tc jl-job [a-z]*)"/g)].map(m => m[1].trim());
+  assert.deepEqual(tags.slice(0, 5), ['jl-item', 'tc jl-job crit', 'jl-item', 'tc jl-job info', 'tc jl-job'], 'item tag, job tag, item tag, job tag; a job with no item has only its job tag');
+  for (const [kind, cls, mark] of [['launched', 'info', '▸'], ['passed', 'good', '✓'], ['failed', 'crit', '!'], ['cancelled', '', '–']]) {
+    const one = c.app.jobLineHtml([{ job: 9, name: 'n', item: 1, kind, at: '2026-12-02T01:00:00Z' }], true);
+    assert.ok(one.includes(`class="tc jl-job ${cls}"`) && one.includes(`<u aria-hidden="true">${mark}</u>`) && one.includes(`aria-label="Job n, ${kind}, at 2026-12-02T01:00:00Z"`), kind);
+  }
+  assert.ok(html.includes('data-act="ref" data-type="item" data-id="191"') && html.includes('data-act="ref" data-type="job" data-id="2"'), 'each tag opens its item or its job');
+  assert.ok(html.includes('title="a-very-long-job-name-that-does-not-fit-the-tag-at-all · cancelled · at 2026-12-02T01:50:00Z"'), 'the full name is in the tooltip');
+  assert.match(page, /\.jl-name \{[^}]*max-width: 150px[^}]*text-overflow: ellipsis/, 'a long name is cut with an ellipsis');
+  assert.ok(!c.app.jobLineHtml([{ job: 1, name: '<img onerror=1>', item: '"><b>', kind: 'failed', at: 'x' }], true).match(/<img|"><b>/), 'names and ids are escaped');
+  assert.equal(html.split('class="jl-copy"').length - 1, 2, 'two copies, so the loop has no seam');
+  assert.ok(/<div class="jl-copy" aria-hidden="true" inert>/.test(html), 'the second copy is for the eye only: not read out, not focusable');
+  assert.match(page, /\.jl-track \{[^}]*animation: jl-roll var\(--jl-dur, 120s\) linear infinite/, 'it rolls the whole time');
+  assert.match(page, /@keyframes jl-roll \{ to \{ transform: translateX\(-50%\); \} \}/);
+
+  // drawn with the page: it makes no summary request, with or without the eight rows above it
+  c.SNAP.jobs = jobs; c.SNAP.completions = [];
+  c.app.renderDone();
+  assert.equal(c.cardEl.hidden, false, 'job events alone are enough to show the card');
+  assert.equal(c.jl.hidden, false);
+  assert.ok(c.jl.html.includes('gate-6') && c.jl.html.includes('>Jobs<'));
+  c.app.renderDone(); c.app.renderDone();
+  assert.equal(c.jl.builds, 1, 'the same events are not drawn again, so the roll never restarts');
+  await settle();
+  assert.equal(c.calls.api.length, 0, 'the jobs line never asks for a sentence');
+  assert.equal(c.timers.length, 0);
+  assert.ok(!cut('// The jobs line, under the eight rows', '// The tickers. Rows roll in turn').includes('api('), 'its code has no request in it at all');
+  c.SNAP.jobs = [...jobs, job(7, 'running', '2026-12-02T02:30:00Z', null)];
+  c.app.renderDone();
+  assert.equal(c.jl.builds, 2); assert.ok(c.jl.html.indexOf('gate-7') < c.jl.html.indexOf('gate-6'), 'a new event comes in at the front');
+  c.SNAP.jobs = [];
+  c.app.renderDone();
+  assert.equal(c.jl.hidden, true); assert.equal(c.cardEl.hidden, true, 'nothing finished and no job events: no card');
+
+  // reduced motion: one copy, no roll, and the row scrolls sideways by hand
+  const calm = makeApp({ calm: true });
+  calm.SNAP.jobs = jobs;
+  calm.app.renderDone();
+  assert.equal(calm.jl.html.split('class="jl-copy"').length - 1, 1, 'no second copy');
+  assert.ok(calm.jl.cls.has('calm'));
+  assert.match(page, /\.jl\.calm \.jl-track \{ animation: none; \}/);
+  assert.match(page, /\.jl\.calm \.jl-view \{ overflow-x: auto;/);
+  assert.match(page, /@media \(prefers-reduced-motion: reduce\) \{ \.jl-track \{ animation: none !important; \} \.jl-view \{ overflow-x: auto;/, 'and the style sheet says so too');
 }
 
 console.log('dashboard_home_ticker: ok');
