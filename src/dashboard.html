@@ -758,7 +758,6 @@
   .qabody { display: flex; flex-direction: column; gap: 10px; padding: 2px 14px 14px; min-width: 0; }
   .qabody textarea { resize: vertical; min-height: 64px; max-height: 40vh; line-height: 1.4; }
   .btn.qabtn { min-height: 44px; min-width: 64px; }
-  .qawhat summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--accent); font-size: 13.5px; font-weight: 600; }
   .qaout { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
   .qaout:empty { display: none; }
   .qaentry { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding-top: 12px; border-top: 1px solid var(--line); }
@@ -5360,9 +5359,7 @@ function qaClearAll() { // Lock, sign-out, 401: the typed text, every question a
 function qaShellHtml() { // drawn once per Overview: the text box is never replaced by an update
   return `<div class="xp-h qahead" id="itQaToggle" role="button" tabindex="0" data-act="qa-toggle" aria-expanded="false" aria-controls="itQaBody"><div class="xp-main"><div class="meta nowrap"><b class="t1" style="font-size:15px">Ask about this item</b><span class="ai-tag">✦ AI</span><span class="spacer"></span><span class="t3 clamp1" id="itQaHint"></span></div></div>${CHEV}</div>
     <div class="qabody" id="itQaBody" hidden>
-      <div class="t3" id="itQaNote">This sends your question and text from this item's records to a DeepSeek AI model. PeerSwarm removes secrets it recognizes first, but it can't catch everything. One press can make more than one model call, and any of them may be charged. Nothing is sent until you press Ask.</div>
-      <details class="qawhat"><summary>What's sent?</summary><div class="t3">That can include comments, messages, reviews and linked GitHub text. It doesn't read job commands or logs, files or screens, but a comment or message might quote them. A big item isn't always sent in full. Each answer names the exact model and says what it was given.</div></details>
-      <textarea class="field" id="itQaText" rows="2" enterkeyhint="send" autocomplete="off" placeholder="A question about this item" aria-label="Your question about this item. Enter sends it." aria-describedby="itQaNote"></textarea>
+      <textarea class="field" id="itQaText" rows="2" enterkeyhint="send" autocomplete="off" placeholder="A question about this item" aria-label="Your question about this item. Enter sends it."></textarea>
       <div class="meta"><span class="spacer"></span><span class="t3 num" id="itQaCount"></span><button class="btn sm primary qabtn" id="itQaSend" data-act="qa-send">Ask</button></div>
       <div class="qaout" id="itQaOut" role="status" aria-live="polite"></div>
     </div>`;
@@ -5374,27 +5371,23 @@ function qaNewId() { // one press's ID: 13 digits of time, "-", 32 random hex ch
     return /^[0-9]{13}-[0-9a-f]{32}$/.test(id) ? id : '';
   } catch { return ''; }
 }
-function qaCounted(st, d) { // what an error says about whether the question counted. null means unknown. Missing means "no" for a 4xx, and unknown otherwise.
-  const c = d && d.counted === null ? null : d && typeof d.counted === 'boolean' ? d.counted : (st >= 400 && st < 500 ? false : null);
-  return c === true ? 'It counted as a question, and a call may have been charged.' : c === false ? 'It did not count.' : 'It may have counted.';
-}
 function qaWaitWords(secs) { const s = Math.max(1, Math.round(Number(secs) || 0)); return s < 90 ? `${s} seconds` : `about ${Math.round(s / 60)} minutes`; }
 function qaFailure(st, d) { // -> { msg, retry } for a reply that is not an answer
   const code = d && typeof d.code === 'string' ? d.code : '', wait = d && d.retry_after_secs != null ? qaWaitWords(d.retry_after_secs) : '';
   const by = {
-    bad_request: ['The question was empty or too long, so nothing was sent to the model.', false],
-    not_found: ['There is no item with this number.', false],
+    bad_request: ['The question is empty or too long.', false],
+    not_found: ['No item with this number.', false],
     questions_off: ['Questions are turned off.', false],
-    question_busy: [`Two questions are already being answered.${wait ? ` Try again in ${wait}.` : ' Try again in a moment.'}`, true],
-    question_failed: ['The server could not finish this question.', true],
-    provider_failed: ['The AI model\'s reply failed or could not be used.', true],
-    timed_out: ['No complete answer came within 45 seconds.', true],
+    question_busy: [`Two questions are running.${wait ? ` Try again in ${wait}.` : ' Try again in a moment.'}`, true],
+    question_failed: ['The server couldn\'t finish it.', true],
+    provider_failed: ['The model\'s reply failed.', true],
+    timed_out: ['No answer within 45 seconds.', true],
   };
-  // The two answers to a copy of a press. Their own words already say what may have counted, so nothing is added.
-  if (code === 'already_received') return { msg: 'The server had already received this question, so it wasn\'t asked again. The answer may have been lost. It may have counted and been charged.', retry: true };
-  if (code === 'request_expired') return { msg: 'This question was sent too long ago, or this device\'s clock is wrong, so it wasn\'t asked. An earlier copy may have counted. If the clock is wrong, asking again won\'t work until it is set right.', retry: true };
-  const known = Object.hasOwn(by, code) ? by[code] : st === 413 ? ['The question was too large to send.', false] : [`The question could not be answered (${code || 'HTTP ' + st}).`, st >= 500];
-  return { msg: `${known[0]} ${qaCounted(st, d)}`, retry: known[1] };
+  // The two answers to a copy of a press.
+  if (code === 'already_received') return { msg: 'Already asked. The answer may have been lost.', retry: true };
+  if (code === 'request_expired') return { msg: 'Request expired. Check this device\'s clock if it keeps happening.', retry: true };
+  const known = Object.hasOwn(by, code) ? by[code] : st === 413 ? ['The question is too large to send.', false] : [`Not answered (${code || 'HTTP ' + st}).`, st >= 500];
+  return { msg: known[0], retry: known[1] };
 }
 function qaSourceTarget(doc, s) { // -> how one source opens: { go: [tab, key] } on this page, { ref: [kind, id] }, { top }, { url }, or null for plain text
   const kind = String(s.kind || ''), id = s.id, here = (tab, key) => itemRowsOf(doc.itemData, tab).some(x => x.key === key);
@@ -5443,24 +5436,22 @@ function qaAnswerHtml(doc, e, i) {
       : t ? `<button class="btn sm ghost qasrc" data-act="qa-src" data-e="${i}" data-n="${s.n}">${label}</button>` : `<span class="t2">${label}</span>`}</li>`;
   }).join('');
   const total = Number.isFinite(cov.records_total) ? cov.records_total : null, full = Number.isFinite(cov.read_in_full) ? cov.read_in_full : null, part = Number.isFinite(cov.shown_in_part) ? cov.shown_in_part : null;
-  // What the server counted, in its words. "In full" is about what was sent: it does not say the model understood it,
-  // or that nothing outside these records matters. Only the server's own "complete" may say everything was sent.
-  const read = cov.complete === true ? `The server sent the model all ${total != null ? total.toLocaleString() + ' ' : ''}records it counted for this item, in full. That doesn't mean the model understood them, or that nothing outside those records matters.`
-    : `It didn't look through everything.${full != null && total != null ? ` The server sent ${full.toLocaleString()} of the ${total.toLocaleString()} records it counted in full${part ? `, and part of ${part.toLocaleString()} more` : ''}.` : ''}`;
-  const never = Array.isArray(cov.not_included) && cov.not_included.length ? ` Not included: ${cov.not_included.map(x => esc(String(x))).join(', ')}.` : '';
+  // What the server counted. Only the server's own "complete" may say that every record was read.
+  const read = cov.complete === true ? `Read all ${total != null ? total.toLocaleString() + ' ' : ''}records.`
+    : full != null && total != null ? `Read ${full.toLocaleString()} of ${total.toLocaleString()} records${part ? `, and part of ${part.toLocaleString()} more` : ''}.` : 'Didn\'t read every record.';
   return `<div class="qameta"><span class="ai-tag" title="Answered by an AI model">✦ AI</span> · <span class="mono">${esc(d.model || 'model not named')}</span> · data from ${esc(clock(d.data_at) || 'an unknown time')}</div>
     ${said ? `<div class="qasaid">${said}</div>` : ''}
     <div class="qaans">${body || '<span class="t3">The answer was empty.</span>'}</div>
-    ${d.cut_short ? '<div class="t3">The answer was cut off at its length limit.</div>' : ''}
-    ${srcs.length ? `<div class="qasrcs"><div class="itk">Sources</div><ol>${src}</ol><div class="t3">Sources are records the model was given. That doesn't prove they support the answer.</div></div>` : '<div class="t3">It named no source.</div>'}
-    ${Number(d.sources_removed) > 0 ? `<div class="t3">${Number(d.sources_removed)} source mark${Number(d.sources_removed) === 1 ? ' was' : 's were'} removed, because ${Number(d.sources_removed) === 1 ? 'it' : 'they'} did not match a record it was given.</div>` : ''}
-    <div class="t3">${read}${never}</div>`;
+    ${d.cut_short ? '<div class="t3">Cut off at the length limit.</div>' : ''}
+    ${srcs.length ? `<div class="qasrcs"><div class="itk">Sources</div><ol>${src}</ol></div>` : '<div class="t3">No sources.</div>'}
+    ${Number(d.sources_removed) > 0 ? `<div class="t3">${Number(d.sources_removed)} unmatched source mark${Number(d.sources_removed) === 1 ? '' : 's'} removed.</div>` : ''}
+    <div class="t3">${read}</div>`;
 }
 function qaOutHtml(doc, a) {
   const wait = a.busy ? `<div class="qaentry"><div class="qaq"><span class="itk">You asked</span>${esc(a.busy.q)}</div>
-      <div class="meta"><span class="t2">Reading this item… This can take up to 45 seconds.</span><span class="spacer"></span><button class="btn sm qabtn" data-act="qa-stop">Stop</button></div></div>` : '';
+      <div class="meta"><span class="t2">Reading this item…</span><span class="spacer"></span><button class="btn sm qabtn" data-act="qa-stop">Stop</button></div></div>` : '';
   return wait + a.list.map((e, i) => `<div class="qaentry"><div class="qaq"><span class="itk">You asked</span>${esc(e.q)}</div>${e.d ? qaAnswerHtml(doc, e, i)
-    : `<div class="${e.soft ? 'ghnote' : 'banner crit'}" style="border-radius:10px;font-weight:500"><span>${esc(e.msg)}</span></div>${e.retry ? `<button class="btn sm qabtn" data-act="qa-retry" data-e="${i}" style="align-self:flex-start"${a.busy ? ' disabled' : ''}>Try again</button><div class="t3">Try again sends the question as a new one, which may count and be charged again.</div>` : ''}`}</div>`).join('');
+    : `<div class="${e.soft ? 'ghnote' : 'banner crit'}" style="border-radius:10px;font-weight:500"><span>${esc(e.msg)}</span></div>${e.retry ? `<button class="btn sm qabtn" data-act="qa-retry" data-e="${i}" style="align-self:flex-start"${a.busy ? ' disabled' : ''}>Try again</button>` : ''}`}</div>`).join('');
 }
 function qaPaint(doc) { // draw, or bring up to date, the box on the Overview. The text box itself is made once and then left alone.
   const box = $('itQa'); if (!box) return;
@@ -5486,7 +5477,7 @@ async function qaSend(doc, question) { // one press, one request. Never called b
   const a = qaState(doc), q = String(question == null ? a.text : question).trim();
   if (a.busy || !q || qaLen(q) > QA_MAX) return;          // too long: the text stays in the box, and the count says so
   const rid = qaNewId();                                  // new for this press, used for this one send, and kept nowhere
-  if (!rid) return qaDone(doc, a, { q, msg: 'This browser can\'t make the random number a question needs, so nothing was sent. It did not count.', retry: false });
+  if (!rid) return qaDone(doc, a, { q, msg: 'This browser can\'t make a request ID, so nothing was sent.', retry: false });
   const stop = new AbortController(), mine = { id: ++a.seq, q, stop, timer: 0, stopped: false }, gen = AUTH.gen, clearedAt = QA_GEN;
   a.busy = mine;                                          // before anything is sent, so one press cannot send twice
   if (question == null) { a.text = ''; const t = $('itQaText'); if (t) t.value = ''; }   // the question now shows above the wait; the box is free
@@ -5512,14 +5503,14 @@ async function qaSend(doc, question) { // one press, one request. Never called b
   }
   if (st === 200 && d && typeof d.answer === 'string') return qaDone(doc, a, { q, d });
   if (!a.text) { a.text = q; const t = $('itQaText'); if (t && !t.value) t.value = q; }   // no answer: the question is kept in the box
-  if (lost || st === 200) return qaDone(doc, a, { q, msg: 'No answer arrived. It may have counted.', retry: true });
+  if (lost || st === 200) return qaDone(doc, a, { q, msg: 'No answer arrived.', retry: true });
   const f = qaFailure(st, d);
   qaDone(doc, a, { q, msg: f.msg, retry: f.retry });
 }
 function qaStop(doc) { // stops the page waiting; the server may still finish
   const a = doc && doc.qa; if (!a || !a.busy) return;
   const q = a.busy.q; qaStopWait(a);
-  qaDone(doc, a, { q, msg: 'Stopped waiting. The server may still finish this question, so it may still count and be charged.', retry: true, soft: true });
+  qaDone(doc, a, { q, msg: 'Stopped waiting.', retry: true, soft: true });
 }
 function qaOpenSource(doc, i, n) {
   const a = doc && doc.qa, e = a && a.list[i], s = e && e.d && (e.d.sources || []).find(x => x && x.n === n); if (!s || !docLive(doc)) return;
