@@ -191,13 +191,26 @@ fn own_landing_is_seen_in_either_order_and_every_view_agrees() {
     assert_eq!((tile.unread, tile.owner_unread, tile.mine_only_unread), (0, 0, 0));
     assert!(intake::list(&c, None, true, 10, 0).unwrap().is_empty());
     let threads = |unread| {
-        intake::thread_list_payload(&c, None, unread, "activity_desc", 10, 0, Default::default()).unwrap()
+        intake::thread_list_payload(&c, &config(), None, unread, "activity_desc", 10, 0, Default::default()).unwrap()
     };
     assert_eq!(threads(true)["total"], 0);
     let all = threads(false);
     assert_eq!((&all["total"], &all["threads"][0]["unread_count"]), (&json!(1), &json!(0)));
     assert_eq!(all["facets"]["activity"]["new"], 0);
     assert_eq!(all["facets"]["activity"]["seen"], 1);
+}
+
+#[test]
+fn legacy_bridge_cannot_acknowledge_a_retired_exact_receipt() {
+    let (_dir, mut c) = db();
+    poll(&mut c, &config(), POLL1, &[row(101)]);
+    // This fixture isolates precedence, not receipt authentication. The old
+    // bridge has valid landing evidence, but a retired exact operation is known.
+    c.execute("INSERT INTO gh_pr_receipts(repo,number,remote_id,revision,updated_at,lower_at,operation,consumed)
+        VALUES('demo/project',101,'id:1010','superseded',?1,?1,'create',2)", [CLOSED]).unwrap();
+    land(&c, 101);
+    poll(&mut c, &config(), POLL2, &[]);
+    assert_new(&c, 101, "legacy evidence cannot override retired exact receipt");
 }
 
 #[test]
