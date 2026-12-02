@@ -715,7 +715,7 @@ pub struct SummaryScope {
 impl SummaryScope {
     pub fn includes(&self, entity_type: &str, entity_id: &str) -> bool {
         match entity_type {
-            "pulse" | "digest" | "peer" | "chat" => self.include_globals,
+            "pulse" | "peer" | "chat" => self.include_globals,
             "item" => self.items.contains(entity_id),
             "merge" => self.merges.contains(entity_id),
             "review" => self.reviews.contains(entity_id),
@@ -900,7 +900,7 @@ fn load_summary_map_scoped_best_effort_with_literals(
         let sql = format!(
             "SELECT {SUMMARY_SELECT_COLS}
              FROM llm_summaries
-             WHERE entity_type IN ('pulse', 'digest', 'peer', 'chat')"
+             WHERE entity_type IN ('pulse', 'peer', 'chat')"
         );
         match conn.prepare(&sql) {
             Ok(mut stmt) => match stmt.query_map([], map_summary_row) {
@@ -951,7 +951,7 @@ fn load_summary_map_with_literals(
             let sql = format!(
                 "SELECT {SUMMARY_SELECT_COLS}
                  FROM llm_summaries
-                 WHERE entity_type IN ('pulse', 'digest', 'peer', 'chat')"
+                 WHERE entity_type IN ('pulse', 'peer', 'chat')"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], map_summary_row)?;
@@ -1348,7 +1348,7 @@ pub fn map_entity_to_utility_area(entity_type: &str) -> &'static str {
     match entity_type.trim().to_ascii_lowercase().as_str() {
         "mail" | "thread" | "chat" => "mail_chat",
         "item" | "review" | "merge" | "ask" | "artifact" => "work_reviews",
-        "peer" | "subagent" | "job" | "pulse" | "digest" => "status_pulse",
+        "peer" | "subagent" | "job" | "pulse" | "completion" => "status_pulse",
         "screen_check" | "screen" | "situation" => "screen_check",
         "question" | "questions" => "questions",
         "followup" | "followups" | "dependency" => "followups",
@@ -1987,11 +1987,13 @@ Rules:
 - summary: 1-2 crisp sentences (<= 200 chars) summarizing what the coordinators, active jobs, and GPUs are accomplishing right now in plain English.
 - next: optional concise next milestone or blocker (<= 90 chars)."#;
 
-const SYS_DIGEST_PROMPT: &str = r#"You write a concise "since you last looked" operator digest for a multi-agent engineering swarm.
+const SYS_COMPLETION_PROMPT: &str = r#"You write one ticker line for a phone dashboard about one thing that just finished in a multi-agent engineering swarm.
 Return ONLY valid JSON: {"short_title":"...","summary":"..."}
 Rules:
-- short_title: 3-6 words headline (<= 48 chars), e.g. "F1 landed; duel round 1 running".
-- summary: 1-2 crisp sentences (<= 210 chars) highlighting landings, failures, and whether any decision awaits the operator."#;
+- summary: exactly one plain sentence, at most 90 characters, with the outcome in the first few words.
+- If it succeeded: say what it delivers, proves or unblocks. If it failed or was rejected: say what went wrong and what it holds up. If it was stopped or cancelled: say why, when known.
+- Do not repeat the kind, the number or the status word; a chip beside the line already shows them. No markdown, no quotes.
+- short_title: 2-4 plain words naming the subject."#;
 
 fn path_has_operator_uploads_component(path: &Path) -> bool {
     path.components().any(|c| match c {
@@ -2312,10 +2314,10 @@ pub fn lookup_or_request_summary(
     }
     if !matches!(
         kind_clean,
-        "item" | "peer" | "job" | "review" | "thread" | "artifact"
+        "item" | "peer" | "job" | "review" | "thread" | "artifact" | "completion"
     ) {
         return Ok(SummaryLookupOutcome::BadRequest(format!(
-            "unsupported summary kind '{kind_clean}' (expected item|peer|job|review|thread|artifact)"
+            "unsupported summary kind '{kind_clean}' (expected item|peer|job|review|thread|artifact|completion)"
         )));
     }
 
@@ -2388,6 +2390,17 @@ pub fn lookup_or_request_summary(
             }
             None
         }
+        "completion" => {
+            // `job:N`, `merge:N` or `item:N`, and only once it has finished: the line is written once.
+            match crate::completions::lookup(conn, id_clean)? {
+                Some(c) => Some(c.source_hash()),
+                None => {
+                    return Ok(SummaryLookupOutcome::NotFound(format!(
+                        "completion '{id_clean}' not found"
+                    )))
+                }
+            }
+        }
         "thread" => {
             let exists: i64 = conn
                 .query_row(
@@ -2419,6 +2432,9 @@ pub fn lookup_or_request_summary(
 
     if !available_routes(ws).is_empty() {
         enqueue_summary_request_for_hash(conn, kind_clean, id_clean, current_hash.as_deref())?;
+        if kind_clean == "completion" {
+            crate::completions::cap_requests(conn)?;
+        }
         Ok(SummaryLookupOutcome::Pending {
             kind: kind_clean.to_string(),
             id: id_clean.to_string(),
@@ -2503,9 +2519,9 @@ fn fetch_recent_item_comments(
 }
 
 /// Collect ALL pending summarization jobs across all entity types, ordered by priority:
-///   0: explicit on-demand `summary_requests` (artifacts/reviews), open asks & failed/stopped jobs
+///   0: explicit on-demand `summary_requests` (artifacts/reviews, ticker lines), open asks & failed/stopped jobs
 ///   1: peers
-///   2: reviews, merges, enriched items, subagents, running/succeeded jobs, chat, threads, mail, pulse, digest
+///   2: reviews, merges, enriched items, subagents, running/succeeded jobs, chat, threads, mail, pulse
 /// ALL inputs are redacted with `sessions::redact_secrets_for_workspace` (`I1`) before hashing or sending!
 pub fn collect_all_pending_jobs(
     ws: &Workspace,
@@ -2680,6 +2696,56 @@ pub fn collect_all_pending_jobs(
                 None,
             );
         }
+    }
+
+    // --- Priority 0: Home ticker lines, only for completions the dashboard asked for (`/api/summary?kind=completion`).
+    // A completion is terminal, so its line is written once. Requests for things no longer finished are dropped.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT entity_id FROM summary_requests WHERE entity_type = 'completion'
+             ORDER BY requested_at DESC, entity_id LIMIT ?1",
+        )?;
+        let keys: Vec<String> = stmt
+            .query_map(params![crate::completions::LIMIT as i64], |r| r.get::<_, String>(0))?
+            .flatten()
+            .collect();
+        for key in keys {
+            let done = crate::completions::lookup(conn, &key)
+                .ok()
+                .flatten()
+                .filter(|c| get_existing("completion", &key).map(|p| p.source_hash != c.source_hash()).unwrap_or(true));
+            let Some(c) = done else {
+                let _ = conn.execute(
+                    "DELETE FROM summary_requests WHERE entity_type = 'completion' AND entity_id = ?1",
+                    params![key],
+                );
+                continue;
+            };
+            let log_tail = c
+                .log_path
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .and_then(|p| read_tail_lines(ws, Path::new(p), 40, 1500, &scrub));
+            let comments = match c.kind.as_str() {
+                "item" => fetch_recent_item_comments(conn, &[c.id], &scrub, &redact)
+                    .ok()
+                    .and_then(|mut m| m.remove(&c.id))
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let prompt = crate::completions::prompt(&c, log_tail.as_deref(), &comments, &scrub, &shorten);
+            maybe_enqueue(
+                0,
+                "completion",
+                key,
+                c.source_hash(),
+                "what finished and how".into(),
+                SYS_COMPLETION_PROMPT,
+                prompt,
+                None,
+            );
+        }
+        let _ = crate::completions::prune_lines(conn);
     }
 
     // --- Priority 0c & 2: Jobs (failed/stopped -> P0; running >10m -> P2 every 5m; succeeded -> P3) ---
@@ -3301,20 +3367,6 @@ pub fn collect_all_pending_jobs(
         }
     }
 
-    // --- Priority 2: Digest summary ---
-    if let Ok(Some((digest_hash, digest_prompt))) = build_digest_context(conn, &scrub, &redact) {
-        maybe_enqueue(
-            2,
-            "digest",
-            "current".into(),
-            digest_hash,
-            "events since last read".into(),
-            SYS_DIGEST_PROMPT,
-            digest_prompt,
-            Some(300),
-        );
-    }
-
     // --- Priority 2: Executive Live Swarm Pulse ---
     if include_pulse {
         if let Ok(pulse_prompt) = build_pulse_context(conn, &scrub, &redact) {
@@ -3334,73 +3386,6 @@ pub fn collect_all_pending_jobs(
 
     jobs.sort_by_key(|j| j.priority);
     Ok(jobs)
-}
-
-fn build_digest_context(
-    conn: &Connection,
-    scrub: &dyn Fn(&str) -> String,
-    redact: &dyn Fn(&str) -> String,
-) -> Result<Option<(String, String)>> {
-    let watermark: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT watermark, updated_at FROM operator_read_marks WHERE scope = 'digest' AND peer = ''",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let mut events = Vec::new();
-    let mut last_ev_id = 0i64;
-    if let Some((wm, _at)) = watermark {
-        let mut stmt = conn.prepare(
-            "SELECT id, kind, actor, summary FROM events WHERE id > ?1 ORDER BY id DESC LIMIT 40",
-        )?;
-        let rows = stmt.query_map(params![wm], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-        for r in rows.flatten() {
-            last_ev_id = last_ev_id.max(r.0);
-            events.push(format!("#{} [{}|{}] {}", r.0, r.1, scrub(&r.2), redact(&r.3)));
-        }
-    } else {
-        let since = (Utc::now() - ChronoDuration::hours(6))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let mut stmt = conn.prepare(
-            "SELECT id, kind, actor, summary FROM events WHERE created_at >= ?1 ORDER BY id DESC LIMIT 40",
-        )?;
-        let rows = stmt.query_map(params![since], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-        for r in rows.flatten() {
-            last_ev_id = last_ev_id.max(r.0);
-            events.push(format!("#{} [{}|{}] {}", r.0, r.1, scrub(&r.2), redact(&r.3)));
-        }
-    }
-    if events.is_empty() {
-        return Ok(None);
-    }
-    let open_asks: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM operator_asks WHERE status = 'open'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let prompt = format!(
-        "Events since operator last checked (open_asks={open_asks}, newest_event_id={last_ev_id}):\n{}",
-        truncate_input(&events.join("\n"), 2200)
-    );
-    let h = content_hash(&format!("digest|{last_ev_id}|{open_asks}|{}", events.len()));
-    Ok(Some((h, prompt)))
 }
 
 fn build_pulse_context(
@@ -4225,6 +4210,90 @@ mod tests {
         assert_eq!(calls_in_last_secs(&conn, 60), 2);
     }
 
+    fn finished_job(conn: &Connection, id: i64, status: &str) {
+        conn.execute(
+            "INSERT INTO jobs (id, name, unit_name, workdir, command, log_path, exit_file, status, exit_code, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, 'true', '', '', ?5, 1, '2026-12-02T01:00:00Z', ?6)",
+            params![id, format!("gate-{id}"), format!("unit-{id}"), format!("/w/{id}"), status,
+                if status == "running" { None } else { Some(format!("2026-12-02T02:{id:02}:00Z")) }],
+        ).unwrap();
+    }
+
+    #[test]
+    fn ticker_line_is_written_once_on_request_through_the_normal_route_and_limits() {
+        let (_tmp, mut ws, conn) = fallback_test_workspace(true, 20);
+        ws.config.summarizer.batch_per_tick = 4;
+        finished_job(&conn, 1, "failed");
+        finished_job(&conn, 2, "running");
+
+        // Nothing is generated until the dashboard asks for a row it is showing.
+        let mut calls = 0;
+        run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, system, _| {
+            assert_ne!(system, SYS_COMPLETION_PROMPT, "a ticker line was generated without being asked for");
+            mock_summary()
+        }).unwrap();
+        assert!(get_summary(&conn, "completion", "job:1").unwrap().is_none());
+
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "job:2").unwrap(), SummaryLookupOutcome::NotFound(_)),
+            "a running job has no ticker line");
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "review:1").unwrap(), SummaryLookupOutcome::NotFound(_)));
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "job:1").unwrap(), SummaryLookupOutcome::Pending { .. }));
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "job:1").unwrap(), SummaryLookupOutcome::Pending { .. }));
+        let queued: i64 = conn.query_row("SELECT COUNT(*) FROM summary_requests WHERE entity_type='completion'", [], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 1, "asking twice queues once");
+
+        let before = calls_in_last_secs(&conn, 60);
+        run_summarizer_pass_with(&ws, &conn, false, |api_base, _, _, _, system, user| {
+            if system == SYS_COMPLETION_PROMPT {
+                calls += 1;
+                assert_eq!(api_base, "https://primary.example", "the existing summarizer route");
+                assert!(user.contains("Name: gate-1") && user.contains("How it ended: failed"), "{user}");
+            }
+            mock_summary()
+        }).unwrap();
+        assert_eq!(calls, 1);
+        assert!(calls_in_last_secs(&conn, 60) > before, "the call is charged to the shared per-minute limit");
+        let SummaryLookupOutcome::Ready(line) = lookup_or_request_summary(&ws, &conn, "completion", "job:1").unwrap() else { panic!("not ready") };
+        assert_eq!(line.summary, "Test summary");
+        assert_eq!(crate::completions::lookup(&conn, "job:1").unwrap().unwrap().line.as_deref(), Some("Test summary"));
+        let queued: i64 = conn.query_row("SELECT COUNT(*) FROM summary_requests WHERE entity_type='completion'", [], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 0);
+
+        // Written once: later passes and later asks never call again.
+        run_summarizer_pass_with(&ws, &conn, false, |_, _, _, _, system, _| {
+            assert_ne!(system, SYS_COMPLETION_PROMPT, "a ticker line was generated twice");
+            mock_summary()
+        }).unwrap();
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "job:1").unwrap(), SummaryLookupOutcome::Ready(_)));
+        assert!(!load_summary_map_for_workspace_scoped(&ws, &conn, &SummaryScope { include_globals: true, ..Default::default() })
+            .unwrap().contains_key("completion"), "ticker lines travel in `completions`, not in the snapshot's summaries");
+    }
+
+    #[test]
+    fn ticker_line_request_is_dropped_when_its_completion_is_gone_and_capped_at_eight() {
+        let (_tmp, ws, conn) = fallback_test_workspace(true, 20);
+        for id in 1..=10 { finished_job(&conn, id, "succeeded"); }
+        for id in 1..=10 {
+            assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", &format!("job:{id}")).unwrap(), SummaryLookupOutcome::Pending { .. }));
+        }
+        let queued: i64 = conn.query_row("SELECT COUNT(*) FROM summary_requests WHERE entity_type='completion'", [], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 8);
+        conn.execute("DELETE FROM jobs", []).unwrap();
+        let pending = collect_all_pending_jobs(&ws, &conn, &BTreeMap::new(), false).unwrap();
+        assert!(!pending.iter().any(|j| j.entity_type == "completion"));
+        let queued: i64 = conn.query_row("SELECT COUNT(*) FROM summary_requests WHERE entity_type='completion'", [], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 0);
+    }
+
+    #[test]
+    fn ticker_line_is_off_when_the_summarizer_is_off() {
+        let (_tmp, ws, conn) = temp_workspace();
+        finished_job(&conn, 1, "succeeded");
+        assert!(matches!(lookup_or_request_summary(&ws, &conn, "completion", "job:1").unwrap(), SummaryLookupOutcome::Disabled { .. }));
+        let queued: i64 = conn.query_row("SELECT COUNT(*) FROM summary_requests", [], |r| r.get(0)).unwrap();
+        assert_eq!(queued, 0);
+    }
+
     #[test]
     fn reservation_failure_never_dispatches_and_rolls_back_reasoning_budget() {
         let (_tmp, mut ws, conn) = fallback_test_workspace(true, 3);
@@ -4642,8 +4711,8 @@ mod tests {
         let existing = BTreeMap::new();
         let pending = collect_all_pending_jobs(&ws, &conn, &existing, true).unwrap();
         assert!(
-            pending.iter().any(|j| j.entity_type == "digest"),
-            "expected digest summary job covering events"
+            !pending.iter().any(|j| j.entity_type == "digest"),
+            "the since-you-last-looked digest is gone and must never be summarized"
         );
         assert!(
             pending.iter().any(|j| j.entity_type == "pulse"),

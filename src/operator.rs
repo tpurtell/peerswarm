@@ -463,14 +463,8 @@ pub fn dismiss_ask(
 }
 
 // ---------------------------------------------------------------------------
-// §2.1 Read watermarks (`operator_read_marks`), §2.2 Digest, §3 Chat & Dedupe
+// §2.1 Read watermarks (`operator_read_marks`), §3 Chat & Dedupe
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DigestReadMark {
-    pub event_id: i64,
-    pub at: String,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatReadMark {
@@ -480,13 +474,11 @@ pub struct ChatReadMark {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OperatorReadState {
-    pub digest: Option<DigestReadMark>,
     pub chat: std::collections::BTreeMap<String, ChatReadMark>,
 }
 
 /// Monotonic forward-only read watermark update (`N1`):
-/// - Caps `digest` at `MAX(events.id)` and `chat` at `MAX(messages.id)` so a bogus huge value
-///   cannot hide future digests/messages.
+/// - Caps `chat` at `MAX(messages.id)` so a bogus huge value cannot hide future messages.
 /// - Validates `peer` for `chat` (`"all"` or configured peer).
 /// - Marking `chat` for `"all"` advances every configured peer's chat watermark up to
 ///   `min(up_to, peer's max message id)` so `unread_total` drops cleanly.
@@ -499,9 +491,6 @@ pub fn advance_read_mark(
     up_to: i64,
 ) -> Result<(i64, String, bool)> {
     let cap_max: i64 = match scope {
-        "digest" => conn
-            .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))
-            .unwrap_or(0),
         "chat" => {
             if peer != "all" && !ws.config.peers.contains_key(peer) {
                 bail!("unknown chat peer '{peer}'");
@@ -574,7 +563,6 @@ pub fn load_operator_read_state(conn: &Connection) -> Result<OperatorReadState> 
     let mut stmt = conn.prepare(
         "SELECT scope, peer, watermark, updated_at FROM operator_read_marks ORDER BY scope, peer",
     )?;
-    let mut digest = None;
     let mut chat = std::collections::BTreeMap::new();
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -587,383 +575,13 @@ pub fn load_operator_read_state(conn: &Connection) -> Result<OperatorReadState> 
     for r in rows {
         let (scope, peer, wm, at) = r?;
         match scope.as_str() {
-            "digest" => {
-                digest = Some(DigestReadMark { event_id: wm, at });
-            }
             "chat" if !peer.is_empty() => {
                 chat.insert(peer, ChatReadMark { message_id: wm, at });
             }
             _ => {}
         }
     }
-    Ok(OperatorReadState { digest, chat })
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct DigestCounts {
-    pub asks_opened: i64,
-    pub asks_answered: i64,
-    pub merges_landed: i64,
-    pub merges_rejected: i64,
-    pub reviews_changes_requested: i64,
-    pub reviews_approved: i64,
-    pub jobs_failed: i64,
-    pub jobs_succeeded: i64,
-    pub items_done: i64,
-    pub items_created: i64,
-    pub mail: i64,
-    pub peer_restarts: i64,
-    pub account_switches: i64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DigestRef {
-    #[serde(rename = "type")]
-    pub ref_type: String,
-    pub id: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DigestHighlight {
-    pub kind: String,
-    pub text: String,
-    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
-    pub target_ref: Option<DigestRef>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DigestSummarySnippet {
-    pub short_title: String,
-    pub summary: String,
-    pub model: String,
-    pub updated_at: String,
-    pub stale: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DigestPayload {
-    pub since_event_id: i64,
-    pub since: String,
-    pub counts: DigestCounts,
-    pub highlights: Vec<DigestHighlight>,
-    pub summary: Option<DigestSummarySnippet>,
-}
-
-fn extract_first_hash_int(s: &str) -> Option<i64> {
-    let idx = s.find('#')?;
-    let digits: String = s[idx + 1..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse::<i64>().ok()
-    }
-}
-
-pub fn compute_digest(conn: &Connection) -> Result<DigestPayload> {
-    let read_state = load_operator_read_state(conn)?;
-    let (since_event_id, since): (i64, String) = if let Some(dm) = read_state.digest {
-        (dm.event_id, dm.at)
-    } else {
-        let since_dt = chrono::Utc::now() - chrono::Duration::hours(6);
-        let since_iso = since_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let base_id: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(id), 0) FROM events WHERE created_at < ?1",
-                params![since_iso],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        (base_id, since_iso)
-    };
-
-    // N4: Aggregate all 13 digest counts directly in SQL instead of loading every event row!
-    let (counts, total_events): (DigestCounts, i64) = conn.query_row(
-        "SELECT
-            COALESCE(SUM(CASE WHEN kind = 'operator.ask' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'operator.reply' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'merge.status' AND (
-                COALESCE(details_json, '') LIKE '%\"status\":\"merged\"%' OR summary LIKE '%-> merged%'
-            ) THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'merge.status' AND (
-                COALESCE(details_json, '') LIKE '%\"status\":\"rejected\"%' OR summary LIKE '%-> rejected%'
-            ) THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'review.submit' AND (
-                COALESCE(details_json, '') LIKE '%\"verdict\":\"changes_requested\"%' OR summary LIKE '%changes_requested%'
-            ) THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'review.submit' AND (
-                COALESCE(details_json, '') LIKE '%\"verdict\":\"approved\"%' OR summary LIKE '%-> approved%'
-            ) THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'job.failed' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'job.succeeded' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'item.update' AND (
-                COALESCE(details_json, '') LIKE '%\"status\":\"done\"%'
-            ) THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'item.create' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'mail.send' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind IN ('peer.restart', 'peer.auto_restart') THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN kind = 'account.switch' THEN 1 ELSE 0 END), 0),
-            COUNT(*)
-         FROM events
-         WHERE id > ?1",
-        params![since_event_id],
-        |r| {
-            Ok((
-                DigestCounts {
-                    asks_opened: r.get(0)?,
-                    asks_answered: r.get(1)?,
-                    merges_landed: r.get(2)?,
-                    merges_rejected: r.get(3)?,
-                    reviews_changes_requested: r.get(4)?,
-                    reviews_approved: r.get(5)?,
-                    jobs_failed: r.get(6)?,
-                    jobs_succeeded: r.get(7)?,
-                    items_done: r.get(8)?,
-                    items_created: r.get(9)?,
-                    mail: r.get(10)?,
-                    peer_restarts: r.get(11)?,
-                    account_switches: r.get(12)?,
-                },
-                r.get(13)?,
-            ))
-        },
-    )?;
-
-    // N4: Bounded highlight query (at most 60 highlight-eligible events instead of full table)
-    let mut scored_highlights: Vec<(u8, i64, DigestHighlight)> = Vec::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT id, kind, actor, summary, details_json, created_at
-             FROM events
-             WHERE id > ?1
-               AND kind IN (
-                 'operator.ask', 'job.failed', 'peer.crash_loop', 'peer.breaker_open',
-                 'merge.status', 'review.submit', 'peer.restart', 'peer.auto_restart',
-                 'account.switch', 'item.update'
-               )
-             ORDER BY id DESC
-             LIMIT 60",
-        )?;
-        let rows = stmt.query_map(params![since_event_id], |r| {
-            Ok(crate::models::EventRecord {
-                id: r.get(0)?,
-                kind: r.get(1)?,
-                actor: r.get(2)?,
-                summary: r.get(3)?,
-                details_json: r.get(4)?,
-                created_at: r.get(5)?,
-            })
-        })?;
-        for ev_res in rows {
-            let ev = ev_res?;
-            let details: Option<serde_json::Value> = ev
-                .details_json
-                .as_deref()
-                .and_then(|s| serde_json::from_str(s).ok());
-            match ev.kind.as_str() {
-                "operator.ask" => {
-                    let aid = details
-                        .as_ref()
-                        .and_then(|d| d.get("ask_id").and_then(|v| v.as_i64()))
-                        .or_else(|| extract_first_hash_int(&ev.summary));
-                    scored_highlights.push((
-                        0,
-                        ev.id,
-                        DigestHighlight {
-                            kind: "ask".into(),
-                            text: ev.summary,
-                            target_ref: aid.map(|id| DigestRef {
-                                ref_type: "ask".into(),
-                                id: serde_json::json!(id),
-                            }),
-                        },
-                    ));
-                }
-                "job.failed" => {
-                    let jid = details
-                        .as_ref()
-                        .and_then(|d| d.get("job_id").and_then(|v| v.as_i64()))
-                        .or_else(|| extract_first_hash_int(&ev.summary));
-                    scored_highlights.push((
-                        1,
-                        ev.id,
-                        DigestHighlight {
-                            kind: "job".into(),
-                            text: ev.summary,
-                            target_ref: jid.map(|id| DigestRef {
-                                ref_type: "job".into(),
-                                id: serde_json::json!(id),
-                            }),
-                        },
-                    ));
-                }
-                "peer.crash_loop" | "peer.breaker_open" => {
-                    scored_highlights.push((
-                        1,
-                        ev.id,
-                        DigestHighlight {
-                            kind: "peer".into(),
-                            text: ev.summary,
-                            target_ref: Some(DigestRef {
-                                ref_type: "peer".into(),
-                                id: serde_json::json!(ev.actor),
-                            }),
-                        },
-                    ));
-                }
-                "merge.status" => {
-                    let st = details
-                        .as_ref()
-                        .and_then(|d| d.get("status").and_then(|v| v.as_str()))
-                        .unwrap_or_else(|| {
-                            if ev.summary.contains("-> merged") {
-                                "merged"
-                            } else if ev.summary.contains("-> rejected") {
-                                "rejected"
-                            } else {
-                                ""
-                            }
-                        });
-                    if st == "merged" || st == "rejected" {
-                        let mid = details
-                            .as_ref()
-                            .and_then(|d| d.get("merge_id").and_then(|v| v.as_i64()))
-                            .or_else(|| extract_first_hash_int(&ev.summary));
-                        scored_highlights.push((
-                            2,
-                            ev.id,
-                            DigestHighlight {
-                                kind: "merge".into(),
-                                text: ev.summary,
-                                target_ref: mid.map(|id| DigestRef {
-                                    ref_type: "merge".into(),
-                                    id: serde_json::json!(id),
-                                }),
-                            },
-                        ));
-                    }
-                }
-                "review.submit" => {
-                    let verdict = details
-                        .as_ref()
-                        .and_then(|d| d.get("verdict").and_then(|v| v.as_str()))
-                        .unwrap_or_else(|| {
-                            if ev.summary.contains("changes_requested") {
-                                "changes_requested"
-                            } else if ev.summary.contains("approved") {
-                                "approved"
-                            } else {
-                                ""
-                            }
-                        });
-                    let rid = details
-                        .as_ref()
-                        .and_then(|d| d.get("review_id").and_then(|v| v.as_i64()))
-                        .or_else(|| extract_first_hash_int(&ev.summary));
-                    if verdict == "changes_requested" || verdict == "approved" {
-                        let prio = if verdict == "changes_requested" { 3 } else { 4 };
-                        scored_highlights.push((
-                            prio,
-                            ev.id,
-                            DigestHighlight {
-                                kind: "review".into(),
-                                text: ev.summary,
-                                target_ref: rid.map(|id| DigestRef {
-                                    ref_type: "review".into(),
-                                    id: serde_json::json!(id),
-                                }),
-                            },
-                        ));
-                    }
-                }
-                "peer.restart" | "peer.auto_restart" => {
-                    scored_highlights.push((
-                        3,
-                        ev.id,
-                        DigestHighlight {
-                            kind: "peer".into(),
-                            text: ev.summary,
-                            target_ref: Some(DigestRef {
-                                ref_type: "peer".into(),
-                                id: serde_json::json!(ev.actor),
-                            }),
-                        },
-                    ));
-                }
-                "account.switch" => {
-                    scored_highlights.push((
-                        4,
-                        ev.id,
-                        DigestHighlight {
-                            kind: "peer".into(),
-                            text: ev.summary,
-                            target_ref: Some(DigestRef {
-                                ref_type: "peer".into(),
-                                id: serde_json::json!(ev.actor),
-                            }),
-                        },
-                    ));
-                }
-                "item.update" => {
-                    let st = details
-                        .as_ref()
-                        .and_then(|d| d.get("status").and_then(|v| v.as_str()))
-                        .unwrap_or("");
-                    if st == "done" {
-                        let iid = details
-                            .as_ref()
-                            .and_then(|d| d.get("item_id").and_then(|v| v.as_i64()))
-                            .or_else(|| extract_first_hash_int(&ev.summary));
-                        scored_highlights.push((
-                            5,
-                            ev.id,
-                            DigestHighlight {
-                                kind: "item".into(),
-                                text: ev.summary,
-                                target_ref: iid.map(|id| DigestRef {
-                                    ref_type: "item".into(),
-                                    id: serde_json::json!(id),
-                                }),
-                            },
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    scored_highlights.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    let highlights: Vec<DigestHighlight> = scored_highlights
-        .into_iter()
-        .take(6)
-        .map(|(_, _, h)| h)
-        .collect();
-
-    let summary = if total_events == 0 {
-        None
-    } else {
-        crate::summarizer::get_summary(conn, "digest", "current")
-            .ok()
-            .flatten()
-            .map(|s| DigestSummarySnippet {
-                short_title: s.short_title,
-                summary: s.summary,
-                model: s.model,
-                updated_at: s.updated_at,
-                stale: s.stale,
-            })
-    };
-
-    Ok(DigestPayload {
-        since_event_id,
-        since,
-        counts,
-        highlights,
-        summary,
-    })
+    Ok(OperatorReadState { chat })
 }
 
 // ---------------------------------------------------------------------------
